@@ -352,6 +352,32 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
                 Err(DbError::ServerBusy(_))
             ));
             n.cluster.read_barrier(id, &before, vec![1]).await.unwrap();
+            // The combined row and version probe obeys the same protection
+            // boundary, including when the ingress hosts no local replica.
+            assert!(matches!(
+                n.cluster
+                    .small_point(id, &later, format!("X-{id}").into())
+                    .await,
+                Err(DbError::ServerBusy(_))
+            ));
+            assert_eq!(
+                n.cluster
+                    .small_point(id, &before, format!("X-{id}").into())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version(),
+                None
+            );
+            if id == 2 {
+                let point = n
+                    .cluster
+                    .small_point(2, &later, "Y".into())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(point.row(), Some((y, "independent".into())));
+            }
             // A point barrier can bypass only unrelated locks. That success
             // must not authorize a read of X or an entire scan.
             n.cluster
@@ -376,6 +402,25 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
         .await
         .unwrap();
     assert!(proved.protection.unwrap().strict_delta);
+    let pinned = c.snapshot(0, None, false).await.unwrap();
+    for id in [2, 3, 4] {
+        // The M publication covers all acknowledged writes before every
+        // D necessarily installs Protect. A narrow read must wait or return
+        // that exact value. It must never see the previous version or None.
+        let row = timeout(Duration::from_secs(8), async {
+            loop {
+                match c.small_point(id, &pinned, format!("X-{id}").into()).await {
+                    Err(DbError::ServerBusy(ref m)) if m == "read waiting for publication" => {
+                        sleep(Duration::from_millis(3)).await
+                    }
+                    result => break result.unwrap().unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(row.row(), Some((v.commit.unwrap(), "complete".into())));
+    }
     let latest = replay_archive(s.clone()).await.unwrap();
     assert!(latest.manifest.strict.as_ref().unwrap().is_empty());
     assert_eq!(latest.manifest.round, 0);
@@ -393,14 +438,144 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
         .values()
         .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
         .unwrap();
-    let sealed = leader.cluster.publish_round(true).await.unwrap();
+    // A rolling reconstruction may start on the open X prefix and must
+    // extend only through that exact immutable history before publishing.
+    let cfg = simpledb_common::config::ObjectStoreConfig::from_uri(&s.dr.root).unwrap();
+    let repo = simpledb_storage::backup::Repository::new(
+        s.clone(),
+        simpledb_storage::ObjectStoreClient::new(&cfg).unwrap(),
+    );
+    let suffix = repo.descendants(&partial.head, &latest.head).await.unwrap();
+    assert_eq!(suffix.last(), Some(&latest.manifest));
+    assert_eq!(
+        suffix.len() as u64,
+        latest.head.sequence - partial.head.sequence
+    );
+    let mut invalid = partial.head.clone();
+    invalid.tip.as_mut().unwrap().digest[0] ^= 1;
+    assert!(repo.descendants(&invalid, &latest.head).await.is_err());
+    assert!(repo.descendants(&latest.head, &partial.head).await.is_err());
+
+    // Start on the delta itself. Even sustained Strict traffic must be
+    // able to obtain a complete seal and a fresh restore base.
+    let sealed = leader.cluster.roll_base().await.unwrap();
     assert_eq!(sealed.round, 1);
     assert!(!sealed.strict_delta);
-    leader.cluster.roll_base().await.unwrap();
     let base = replay_archive(s.clone()).await.unwrap();
     assert!(base.manifest.base);
+    assert!(repo.descendants(&latest.head, &base.head).await.is_err());
     assert_eq!(base.groups[&2].cursor().visible_lsn, 2);
     support::teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires an isolated MinIO instance"]
+async fn uploaded_async_prepares_do_not_decide_a_transaction_after_loss_of_meta() {
+    use simpledb_common::config::ObjectStoreConfig;
+    use simpledb_storage::{
+        ObjectStoreClient,
+        backup::Repository,
+        engine::native::transaction::{Protocol, Status},
+    };
+
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| s.dr.interval_ms = 950).await;
+    let c = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let router = TxnRouter::new(c.clone());
+    write(&router, 2, "anchor", "prior".into()).await.unwrap();
+    let published = c.publish_round(true).await.unwrap();
+    let snap = c.snapshot(0, None, false).await.unwrap();
+    let writes = BTreeMap::from_iter([2, 3, 4].map(|id| {
+        (
+            id,
+            vec![WriteOp::Put {
+                key: "no-decision".into(),
+                value: "unpublished".into(),
+            }],
+        )
+    }));
+    let mut tx = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+    tx.resolve_after_ms += 120_000;
+    assert_eq!(tx.protocol, Protocol::Async);
+    let all = c.prepare_transaction(&tx, writes).await.unwrap();
+    tx.validate_prepares(&all).unwrap();
+
+    // Lose only M so D still has a quorum for an explicit rollback. Freeze
+    // publication as well as TSO before staging a complete set of orphan deltas.
+    for n in nodes.values() {
+        n.cluster.net.peer(META).unwrap().shutdown().await;
+    }
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::from_uri(&s.dr.root).unwrap()).unwrap();
+    let repo = Repository::new(s.clone(), store);
+    let staged = replay_archive(s.clone()).await.unwrap();
+    assert_eq!(staged.manifest.sequence, published.sequence);
+    for (&id, proof) in &all {
+        let peer = nodes
+            .values()
+            .filter_map(|n| n.cluster.net.peer(id))
+            .find(|p| p.status().is_leader())
+            .unwrap();
+        let prior = &staged.manifest.pieces[&id];
+        let owner = &staged.manifest.owner;
+        let delta = repo
+            .archive(
+                &peer,
+                owner,
+                tx.round,
+                prior,
+                proof.applied.position,
+                prior.lsn,
+            )
+            .await
+            .unwrap();
+        let machine = &staged.groups[&id];
+        repo.replay(owner, tx.round, prior, &delta, machine.as_ref())
+            .await
+            .unwrap();
+        assert!(matches!(
+            machine.transaction_status(tx.id),
+            Some(Status::Prepared(ref plan, ref witness)) if plan == &tx && witness == proof
+        ));
+    }
+    assert!(c.decide_primary(&tx, all).await.is_err());
+    let aborted = c.abort_primary(&tx).await.unwrap();
+    assert_eq!(aborted.commit, None);
+    assert_eq!(
+        c.lookup_decision(tx.primary, tx.id).await.unwrap().verdict,
+        aborted
+    );
+    drop(staged);
+    drop(snap);
+    drop(router);
+    drop(c);
+    support::teardown(root, nodes).await;
+
+    // The abort itself was never uploaded. Recovery gets only the accepted
+    // root, despite the existence of valid, replayable prepares on every D.
+    let restored = replay_archive(s).await.unwrap();
+    assert_eq!(restored.manifest.sequence, published.sequence);
+    for machine in restored.groups.values() {
+        let view = machine.view();
+        assert!(machine.transaction_status(tx.id).is_none());
+        assert!(
+            view.get_raw(b"no-decision", view.limit())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let view = restored.groups[&2].view();
+    assert_eq!(
+        view.get_raw(b"anchor", view.limit())
+            .await
+            .unwrap()
+            .unwrap(),
+        "prior"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -431,6 +606,7 @@ async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decis
     };
     let (committed, writes) = transaction("committed");
     let (orphan, pending) = transaction("orphan");
+    let (late, _) = transaction("late");
     let receipts = c.prepare_transaction(&committed, writes).await.unwrap();
     let v = c.decide_primary(&committed, receipts).await.unwrap();
     // No coordinator for the secondaries. A second transaction has a single
@@ -442,6 +618,12 @@ async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decis
         .await
         .unwrap()
         .unwrap();
+    // A failed start with no participant must not add a new dependency
+    // after the cut. A real orphan, in contrast, needs a durable outcome.
+    assert!(c.abort_primary(&late).await.is_err());
+    for id in late.participants.keys() {
+        assert!(c.lookup_internal(*id, late.id).await.unwrap().is_none());
+    }
     let verdict = c.lookup_decision(2, orphan.id).await.unwrap();
     assert_eq!(verdict.verdict.commit, None);
     assert_eq!(c.lookup_decision(2, committed.id).await.unwrap().verdict, v);

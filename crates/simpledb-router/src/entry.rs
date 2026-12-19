@@ -11,6 +11,7 @@ mod dist_txn {
 }
 #[cfg(not(feature = "managed"))]
 mod join {
+    pub(crate) mod exchange;
     pub(crate) use crate::native::executor::Input;
 }
 #[cfg(not(feature = "managed"))]

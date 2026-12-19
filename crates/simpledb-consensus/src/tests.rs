@@ -23,11 +23,12 @@ use tokio::{
 struct Prefix {
     values: RwLock<Vec<u8>>,
     reject: AtomicBool,
+    reject_at: Option<u64>,
 }
 #[async_trait::async_trait]
 impl StateMachine for Prefix {
-    async fn apply(&self, _: Position, cmd: &[u8]) -> DbResult<Vec<u8>> {
-        if self.reject.load(Ordering::Relaxed) {
+    async fn apply(&self, at: Position, cmd: &[u8]) -> DbResult<Vec<u8>> {
+        if self.reject.load(Ordering::Relaxed) || self.reject_at == Some(at.index) {
             return Err(fault("apply failed"));
         }
         self.values.write().extend(cmd);
@@ -133,8 +134,10 @@ async fn partition_reorder_membership_and_io_errors() {
     until(|| nodes[&3].2.values.read().as_slice() == [1]).await;
     assert!(first.change(ConfChangeV2::default()).await.is_err());
     let mut add = ConfChangeV2::default();
-    let mut learner = ConfChangeSingle::default();
-    learner.node_id = 4;
+    let mut learner = ConfChangeSingle {
+        node_id: 4,
+        ..Default::default()
+    };
     learner.set_change_type(ConfChangeType::AddLearnerNode);
     add.mut_changes().push(learner);
     first.change(add).await.unwrap();
@@ -145,8 +148,10 @@ async fn partition_reorder_membership_and_io_errors() {
         (4, ConfChangeType::AddNode),
         (3, ConfChangeType::RemoveNode),
     ] {
-        let mut c = ConfChangeSingle::default();
-        c.node_id = id;
+        let mut c = ConfChangeSingle {
+            node_id: id,
+            ..Default::default()
+        };
         c.set_change_type(op);
         joint.mut_changes().push(c);
     }
@@ -171,7 +176,7 @@ async fn partition_reorder_membership_and_io_errors() {
         (4, 2)
     };
     let current = &nodes[&leader].0;
-    until(|| current.status().applied >= first.status().applied + 1).await;
+    until(|| current.status().applied > first.status().applied).await;
     current.propose(vec![2]).await.unwrap();
     connected.write().insert(1, first.clone());
     until(|| nodes[&1].2.values.read().as_slice() == [1, 2]).await;
@@ -226,15 +231,19 @@ async fn persisted_then_commit_only_ready_replays_once() {
     )
     .await
     .unwrap();
-    let mut m = Message::default();
-    m.from = 1;
-    m.to = 2;
-    m.term = 1;
+    let mut m = Message {
+        from: 1,
+        to: 2,
+        term: 1,
+        ..Message::default()
+    };
     m.set_msg_type(MessageType::MsgAppend);
-    let mut e = Entry::default();
-    e.term = 1;
-    e.index = 1;
-    e.data = vec![42].into();
+    let e = Entry {
+        term: 1,
+        index: 1,
+        data: vec![42].into(),
+        ..Entry::default()
+    };
     m.mut_entries().push(e);
     p.receive(m.clone()).unwrap();
     until(|| p.status().stable == 1).await;
@@ -257,6 +266,115 @@ async fn persisted_then_commit_only_ready_replays_once() {
     assert_eq!(&*restart.values.read(), &[42]);
     assert_eq!(p.status().applied, 1);
     p.shutdown().await;
+}
+
+#[tokio::test]
+async fn committed_prefix_survives_ready_boundaries_and_interrupted_apply() {
+    use protobuf::Message as _;
+    use raft::eraftpb::{Entry, EntryType, MessageType};
+
+    let mut change = ConfChangeV2::default();
+    let mut add = ConfChangeSingle {
+        node_id: 4,
+        ..Default::default()
+    };
+    add.set_change_type(ConfChangeType::AddLearnerNode);
+    change.mut_changes().push(add);
+    let membership = change.write_to_bytes().unwrap();
+    let mut entries = [vec![42], membership.clone(), vec![43]].map(|data| Entry {
+        term: 1,
+        data: data.into(),
+        ..Default::default()
+    });
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.index = i as u64 + 1;
+    }
+    entries[1].set_entry_type(EntryType::EntryConfChangeV2);
+
+    // At commit time raft-rs returns the already persisted prefix in Ready,
+    // and any newly persisted suffix in LightReady after advance_append.
+    for stable in 0..=entries.len() {
+        for interrupt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (out, _rx) = mpsc::channel(32);
+            let machine = Arc::new(Prefix {
+                reject_at: interrupt.then_some(3),
+                ..Default::default()
+            });
+            let p = Peer::start(
+                Journal::open(dir.path()).unwrap(),
+                replica(2),
+                true,
+                machine.clone(),
+                out.clone(),
+                settings(),
+            )
+            .await
+            .unwrap();
+            let mut m = Message {
+                from: 1,
+                to: 2,
+                term: 1,
+                ..Default::default()
+            };
+            m.set_msg_type(MessageType::MsgAppend);
+            if stable > 0 {
+                m.mut_entries().extend(entries[..stable].iter().cloned());
+                p.receive(m.clone()).unwrap();
+                until(|| p.status().stable == stable as u64).await;
+                assert!(machine.values.read().is_empty());
+                assert!(p.status().learners.is_empty());
+                assert_eq!(p.status().applied, 0);
+                assert!(p.log_range(1, 1).await.is_err());
+                m.clear_entries();
+            }
+            m.commit = 3;
+            if stable == entries.len() {
+                m.set_msg_type(MessageType::MsgHeartbeat);
+            } else {
+                m.index = stable as u64;
+                m.log_term = u64::from(stable > 0);
+                m.mut_entries().extend(entries[stable..].iter().cloned());
+            }
+            p.receive(m).unwrap();
+            if interrupt {
+                until(|| p.status().fault.is_some()).await;
+                assert_eq!(&*machine.values.read(), &[42]);
+                assert!(p.status().applied < 3);
+                assert!(p.log_range(1, 3).await.is_err());
+                assert!(p.checkpoint().await.is_err());
+                assert!(p.read_index().await.is_err());
+            } else {
+                until(|| p.status().applied == 3).await;
+                assert_eq!(&*machine.values.read(), &[42, 43]);
+                assert_eq!(p.status().learners, [4]);
+                assert_eq!(p.status().config_index, 2);
+            }
+            p.shutdown().await;
+            let restored = Arc::new(Prefix::default());
+            let p = Peer::start(
+                Journal::open(dir.path()).unwrap(),
+                replica(2),
+                false,
+                restored.clone(),
+                out,
+                settings(),
+            )
+            .await
+            .unwrap();
+            let s = p.status();
+            assert_eq!((s.stable, s.committed, s.applied), (3, 3, 3));
+            assert_eq!(s.config_index, 2);
+            assert_eq!(s.learners, [4]);
+            assert_eq!(&*restored.values.read(), &[42, 43]);
+            let records = p.log_range(1, 3).await.unwrap();
+            assert_eq!(records[0].kind, RecordKind::Command(vec![42]));
+            assert_eq!(records[1].kind, RecordKind::Membership(membership.clone()));
+            assert_eq!(records[2].kind, RecordKind::Command(vec![43]));
+            assert_eq!(p.checkpoint().await.unwrap().index, 3);
+            p.shutdown().await;
+        }
+    }
 }
 
 #[test]
@@ -457,16 +575,22 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
     let mut nodes = BTreeMap::new();
     let (tx, mut rx) = mpsc::channel::<Outbound>(2048);
     let mut states = Vec::new();
+    let mut journals = Vec::new();
     for id in 1..=3 {
         let machine = Arc::new(Prefix::default());
         let j = Journal::open(&dir.path().join(id.to_string())).unwrap();
+        journals.push(j.clone());
         let p = Peer::start(
             j,
             replica(id),
             true,
             machine.clone(),
             tx.clone(),
-            settings(),
+            Settings {
+                piggyback_commits: true,
+                queue: 32,
+                ..settings()
+            },
         )
         .await
         .unwrap();
@@ -494,6 +618,25 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
     leader.campaign().await.unwrap();
     until(|| leader.status().is_leader() && leader.status().applied > 0).await;
     let base = leader.read_index().await.unwrap().index;
+    journals[0].pause_flush();
+    let copy = leader.clone();
+    let pending = tokio::spawn(async move { copy.propose(vec![0]).await });
+    // Followers can persist before the leader finishes its local sync.
+    // No acknowledgement or state-machine application can escape that hold.
+    until(|| nodes[&2].status().stable > base && nodes[&3].status().stable > base).await;
+    assert_eq!(leader.status().stable, base);
+    assert!(states.iter().all(|s| s.values.read().is_empty()) && !pending.is_finished());
+    journals[0].resume_flush();
+    let base = pending.await.unwrap().unwrap().position.index;
+    // A batch must consume one queue slot per item, reject an impossible
+    // cohort before accepting any prefix and release every reservation.
+    let refused = leader.propose_many(vec![vec![99]; 33]).await;
+    assert!(
+        refused
+            .iter()
+            .all(|r| matches!(r, Err(DbError::ServerBusy(_))))
+    );
+    assert_eq!(leader.read_index().await.unwrap().index, base);
     delay.store(true, Ordering::SeqCst);
     let copy = leader.clone();
     let flight = tokio::spawn(async move {
@@ -501,7 +644,7 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
             .await
     });
     until(|| held.lock().iter().any(|m| m.index == base + 24)).await;
-    assert!(states[0].values.read().is_empty() && !flight.is_finished());
+    assert!(states[0].values.read().as_slice() == [0] && !flight.is_finished());
     delay.store(false, Ordering::SeqCst);
     let mut responses = std::mem::take(&mut *held.lock());
     responses.sort_by_key(|m| std::cmp::Reverse(m.index));
@@ -527,7 +670,7 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
     assert!(leader.read_index().await.unwrap().index >= late.position.index);
     let s = leader.status().counters;
     assert!(s.peak_pending >= 2 && s.peak_read_batch >= 2 && s.read_rounds < s.read_requests);
-    let expected: Vec<u8> = (1..=25).collect();
+    let expected: Vec<u8> = (0..=25).collect();
     until(|| states.iter().all(|s| *s.values.read() == expected)).await;
     pump.abort();
     for p in nodes.values() {

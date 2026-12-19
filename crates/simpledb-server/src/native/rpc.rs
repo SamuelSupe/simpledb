@@ -43,6 +43,7 @@ pub(super) enum Call {
     Change(MetaCommand),
     DataRead(u64, DataRead),
     DataWrite(u64, simpledb_storage::engine::native::Action),
+    Collect(Collect),
 }
 impl Call {
     fn mutates(&self) -> bool {
@@ -51,6 +52,7 @@ impl Call {
             Self::Change(_)
                 | Self::DataWrite(..)
                 | Self::Retire(_)
+                | Self::Collect(Collect { apply: true, .. })
                 | Self::Admin(
                     membership::Administration::Submit { preview: false, .. }
                         | membership::Administration::Cancel { .. }
@@ -74,6 +76,7 @@ pub(super) enum Reply {
     Redirect(u64),
     Time(simpledb_tso::native::Ticket),
     Data(DataReply),
+    Collected(CollectionReport),
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Info {
@@ -100,6 +103,8 @@ pub struct Info {
     pub clock: ClockStats,
     pub objects: simpledb_storage::store::ObjectStoreMetricsSnapshot,
     pub pipelines: BTreeMap<u64, data::Measurements>,
+    pub lsm: BTreeMap<u64, data::LsmStatus>,
+    pub memory: Option<simpledb_common::MemoryArbiterSnapshot>,
     pub streams: BTreeMap<u64, simpledb_storage::engine::native::Frontier>,
     pub meta_initialized: bool,
     pub sql_ready: bool,
@@ -169,6 +174,25 @@ pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbR
         })?;
     decode::<DbResult<Reply>>(&reply)
 }
+/// Administrative commands address M using a member list that may include
+/// retired seeds. Retry delivery only for calls with durable job identities.
+pub(super) async fn meta_admin(net: &Network, cmd: Call) -> DbResult<Reply> {
+    let mut last = crate::busy_err("no responding M leader");
+    let mut candidates = net.nodes();
+    candidates.reverse();
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(id) = candidates.pop() {
+        if id == 0 || !visited.insert(id) {
+            continue;
+        }
+        match remote(net, id, &cmd).await {
+            Ok(Ok(Reply::Redirect(next))) => candidates.push(next),
+            Ok(result) => return result,
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
 pub async fn inspect(net: &Network, id: u64) -> DbResult<Info> {
     match remote(net, id, &Call::Info).await?? {
         Reply::Info(info) => Ok(*info),
@@ -229,6 +253,8 @@ impl Cluster {
             meta_sync: self._meta_pool.as_ref().map(|p| p.journal().sync_stats()),
             data_sync: self.data.sync_stats(),
             pipelines: self.data.pipelines(),
+            lsm: self.data.lsm(),
+            memory: self.data.queries.global_budget().map(|b| b.snapshot()),
             clock: self.clock_stats(),
             objects: self.data.objects(),
             sql_ready: self.accepts_sql()
@@ -301,6 +327,7 @@ impl Cluster {
                 Box::pin(self.handoff(&peer, *job, *revision)).await?,
             )),
             Call::Retire(job) => Ok(Reply::Meta(Box::pin(self.begin_retirement(*job)).await?)),
+            Call::Collect(request) => Ok(Reply::Collected(Box::pin(self.collect(*request)).await?)),
             Call::Time(d) => Ok(Reply::Time(self.clock.request(*d).await?)),
             Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
             Call::DataWrite(_, action) => Ok(Reply::Data(

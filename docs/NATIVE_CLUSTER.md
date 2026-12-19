@@ -1,6 +1,6 @@
 # SimpleDB 原生 Multi-Raft 集群
 
-[第五阶段设计](PHASE5_MULTI_RAFT_DESIGN.md)说明目标协议与放行条件。以下记录各阶段已经接入的入口。旧受管配置仍使用原来的校验命令，不能把旧目录直接挂到新集群。
+[第五阶段设计](PHASE5_MULTI_RAFT_DESIGN.md)说明目标协议与放行条件。实测范围、已知限制和复现方法见[联合验收报告](PHASE5_ACCEPTANCE.md)。旧受管配置仍使用原来的校验命令，不能把旧目录直接挂到新集群。
 
 生产部署与变更见[原生集群部署和受控升级](NATIVE_OPERATIONS.md)。内部 HTTPS 节点须分别设置 `peer_cert_sha256`，值为本机 mTLS 叶证书 DER 摘要的 32 个字节组成的 JSON 数组。Kubernetes 工具从已核对的公开叶证书生成。回环 HTTP 测试无需这个字段。
 
@@ -44,6 +44,10 @@ simpledb cluster native-status --file "$SPEC" --node-id "$NODE" --peer-key "$KEY
 
 ## 数据组与恢复边界
 
+**处理日志 I/O 错误。** 同一节点的多个 D 共用一套 Raft 日志，M 使用独立日志。若刷盘返回错误，或 Raft Engine 在同步时触发 panic，日志队列会拒绝当前批次、已排队批次和后续追加。共享该日志的本地副本全部停止服务。`groups[].fault` 与 `data_sync.failures` 用于排查。底层 panic 钩子仍可能打印堆栈。M 与其它节点按各自日志的实际状态工作，单个 Server 进程仍可响应探针。
+
+先核对设备和可用容量，保留原卷。即使空间恢复，已隔离的日志也不能在本进程内自动恢复写入。按组检查其余多数派，逐台原盘重启并核对应用、配置和追平位置。日志损坏时停止原盘恢复并按补副本流程处理。客户端超时的请求按原身份查证，禁止把重启当作提交或回滚证据。
+
 每个 D 使用 M 已确认的初始布局建群。已经绑盘的 D 可以不经 M 重新授权而恢复自己的日志和心跳。`cluster native-status` 的 `groups` 列出各组实际任期、Leader、稳定位置、提交和应用位置。`streams` 的 `lsn` 是业务写序号，`visible_lsn` 是已对读视图发布的位置，`protected_lsn` 是已获恢复证明的位置。持久化队列不返回 SQL 成功。
 
 内部单批写入核对组、任期、租户、路由、Schema、轮次、时间戳和预期序号，重试保留原请求身份及输入。状态机复用 LSM 读路径。只有已提交的数据进入应用，Strict 的待发布变更单独留存。刷表先由 D 冻结同一段 MemTable，Leader 在事件循环外登记引用、上传和读回校验，再由全组按父版本安装 Manifest。检查点使用 Manifest 的完整编码，保存去重、MVCC 尾部和未刷表内容。未覆盖的日志会阻止截断。接收快照时先验证对象及摘要，完成后再切换状态。M 对每个对象版本串行处理 Pin、释放、撤销、各副本排空证明和删除许可，许可一经提交就不能再次引用同名文件。
@@ -80,6 +84,23 @@ OrbStack 中的一组本机 MinIO 模拟试验使用 4 组、每批 64 条逻辑
 M Leader 关批后取 ReadIndex。窗口只在同一进程、任期、最新预留和代际内使用，换主跳过完整旧窗口。基准路径 `Demand.logged` 每批写 M。正常路径为首次分配、扩窗和 ID 分配写 M。S3 中的排他上界覆盖 M 和 D，提前五分钟或剩余 65,536 个 ID 时尝试续订。D 把预存读下界限制在仍允许一个奇数提交和下一个偶数时间戳的范围，换主和装载快照时视为已读。无法满足实际时间要求时拒绝进入提议。
 
 变更由 M 固定受影响的表和组版本，D 提交准备见证，M 决定后 D 持久化终态，最后 M 放行。回滚同样推进版本。`Query::Catalog` 按代际与版本返回全量或连续增量，空过滤结果也携带版本。读取端只在整个批次核验后替换缓存，发生缺口需重建。GC 同时受 10 秒最小保留、配置保留期、读者、备份安全时间与 D 未决锁限制。
+
+### 管理 MVCC 历史版本
+
+通过 [gc-native](../crates/simpledb-server/src/native/gc.rs) 预览或提交**包含端点**的历史水位。使用本代业务返回的时间戳，不能填物理毫秒、组内日志序号或其他代际的 LSN。以下 Bash 示例假设已经选定要保留的历史窗口、候选水位以及本次唯一作业 ID。接入非初始节点时沿用运维命令的 `--contacts` 和 TLS 参数。
+
+```bash
+args=(--file "$SPEC" --node-id "$NODE_ID" --peer-key "$PEER_KEY"
+      --job-id "$JOB" --retain-seconds "$RETENTION_SECONDS" --through "$TSO")
+simpledb cluster gc-native "${args[@]}"
+# 确认 generation、目标范围和 eligible 后执行。推进成功不可撤销。
+simpledb cluster gc-native "${args[@]}" --apply
+```
+
+- 未指定 `--apply` 只查询。`limits.max_through` 是墙钟与已提交发号窗口上界中较小值扣除保留期后，再取全局备份安全时间和最早读者的最小值，最后减一。保留期至少 10 秒。空闲、失联或未完成排空的实例都可能使水位停留。等待健康实例继续读、正常关闭旧事务或走有证明的排空流程，禁止按失联时长清除读者。
+- M 在提交时重查条件并阻止新读者越过待决边界。D 检查锁并逐组提交见证。M 取得全部终态，Strict 另待 S3 证明，才返回 `completed`。超时后用原参数重查，必要时原样加 `--apply` 续做。完成后 `witnesses` 应等于 LS 数。用同一作业 ID 改水位或保留期会被拒绝。历史请求 `as_of_lsn ≤ through` 返回不可重试的 HTTP 400，消息包含 `GC watermark`。
+- [压实](../crates/simpledb-storage/src/engine/native/compact.rs)在合并时才淘汰已获批准的历史版本。每个用户键留下水位之上的全部版本和水位处或之前的最后一个版本，包含删除标记。主节点先登记新对象、条件上传并校验，再按原输入摘要提交 D 日志切换文件集合。切换期间并发写入的新 L0 不得丢失。新快照校验裁剪边界不超过回收水位及已可见时间。
+- 命令不会直接删除 S3 对象，也不后台定时提升历史水位。受保留根、旧读视图或在途快照引用的输入继续保留，容量估算应计入历史对象。不能按对象年龄清理存量 SST。仅凭 S3 恢复后，新代延续已封定水位，旧作业和读者身份失效。演练见 [phase5_gc.py](../crates/simpledb-bin/tests/phase5_gc.py)。
 
 ### 三节点准入微测
 
@@ -176,7 +197,7 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 
 每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证。无法确认提议结果时，后续验证先等待同任期屏障。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
 
-`SIMPLEDB_NATIVE_BASELINE` 可选逗号分隔的对照项。`write` 使用单批，`read` 使用逐次 ReadIndex，`sync` 独立刷盘，`clock` 逐次记录发号，`reader` 逐读登记，`round` 单独取得轮次，`strict` 取最小可发布闭包，`2pc` 关闭 Async Commit。默认均不设置。在相同流量下比较 Balanced 和 Strict 时，两边先固定 `2pc`。
+`SIMPLEDB_NATIVE_BASELINE` 可选逗号分隔的对照项。`write` 使用单批，`read` 使用逐次 ReadIndex，`sync` 独立刷盘，`clock` 逐次记录发号，`reader` 逐读登记，`round` 单独取得轮次，`strict` 取最小可发布闭包，`2pc` 关闭 Async Commit。`broadcast` 立即广播数据组的提交位置，`immediate` 关闭持续写入时的短暂收批等待，`separate_point` 将首个点查与单键读屏障拆开。默认均不设置。在相同流量下比较 Balanced 和 Strict 时，两边先固定 `2pc`。
 
 ```sh
 SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py "$BINARY" \
@@ -304,7 +325,7 @@ simpledb cluster membership "${PEER[@]}" status --job-id "$DRAIN"
 - `blocked` 是当前 Leader 最近一次探测的等待原因。通过 `job.phase`、`changes`、`completed` 和 `reserved` 区分等待进程、追平、换票和终态。`groups` 中的 `voters`、`learners`、`outgoing` 和 `config_index` 反映本机的真实配置。`epoch` 是业务路由版本，换票不改分区、默认 LS 或幂等桶。
 - 排空会摘除入口流量，保留事务收尾。快照、脱离连接的提交和次级处理结束后才封禁旧实例。原卷独占锁重新取得后，后继进程可清理该卷上一次运行的读者登记。M 先禁止旧实例登记，再由所有 D 提交围栏，最后移除保护。单纯失联不会释放读者。
 - 取消排空使用 `simpledb cluster membership "${PEER[@]}" cancel --job-id "$DRAIN" --revision "$CURRENT"`。每次重试前重读版本。进入联合配置前，目标组提交清除 learner 或阻止迟到指令的配置记录。已进入联合配置时先安全完成这一组，已完成组不回滚。
-- **只在 `job.phase=Completed` 且 `job.stop` 的代际、作业、节点、卷及运行实例均吻合时停机。** 排空末尾重查所有投票副本、实例保护、目标组清空和发布权移交。取消、超时、仅 SQL 未就绪都不能当作停机凭证。保留旧卷供诊断，禁止重用已退役节点或卷的 ID。
+- **只在 `job.phase=Completed` 且 `job.stop` 的代际、作业、节点、卷及运行实例均吻合时停机。** 排空末尾重查所有投票副本、实例保护和目标组清空，再回读对象存储的 `HEAD`，核对代际、活动根和接任发布者。M 在记录移除时再次校验同一份授权和提交任期。S3 无法验证时暂停签发，恢复后以同一作业继续。此检查只约束计划移除，Balanced 的普通提交沿用原规则。取消、超时、仅 SQL 未就绪都不能当作停机凭证。保留旧卷供诊断，禁止重用已退役节点或卷的 ID。
 
 ### 换票与日志连续性
 
@@ -353,7 +374,8 @@ python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1 --mode stric
 | `lost`、`default`、`return` | 短断联保留全部选票。长期宕机替换 M 与三个 D。M 修复中返场仅替换 M，三份原 D 保持有效 |
 | `disk`、`meta` | 丢失 D 日志时保留 M，仅替换 D。原卷正常重启时单独缺 M 日志，拒绝自行重建旧票，保留三个 D 并使用远程 M。显式引导仍拒绝缺失已绑定日志的卷 |
 | `spare`、`zone` | 无合格目标时给出具体阻塞原因。两票仍能读写，加入合格主机后补齐 |
-| `quorum`、`storage` | 再失一票时不提票、不确认写入。专用 MinIO 暂停时无新换票，恢复后完成 |
+| `quorum`、`meta-quorum` | 分别让明确承载目标行的 D 或 M 在补副本中再失一票。检查原配置不变、新写无成功回执、新强读无结果。恢复后按原键查证并冷启核账 |
+| `storage` | 专用 MinIO 暂停时无新换票，恢复后完成 |
 | `retarget`、`reverify` | 新目标在入联合配置前或刚进入联合配置后中断，分别记录取消或降级，最终在另一台独立主机补齐 |
 
 以上均在 OrbStack Ubuntu 上以真实进程故障和隔离的本机存储目录验证。每轮核对四组的物理票数、旧 peer 失效、原盘冷重启和 SQL 结果。磁盘目录移出用于模拟日志目录丢失，未模拟硬件断电或真实可用区毁损。

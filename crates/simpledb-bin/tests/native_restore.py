@@ -16,7 +16,7 @@ import time
 import uuid
 
 from native_cluster import Cluster
-from native_strict import pause_s3, wait_until, request
+from native_strict import pause_s3, private_after, wait_until, request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sdks/python"))
 from simpledb_sdk.client import SimpleDbClient, GenerationMismatch
@@ -37,10 +37,10 @@ def digest(sql):
     return hashlib.sha256(json.dumps([sql, [], "default", False], separators=(",", ":")).encode()).hexdigest()
 
 
-def covered(c):
+def covered(c, through=0):
     st = c.status(1)
-    return st and st["streams"] and all(
-        g["publication"] and g["protected_index"] >= g["last_business"] and not g["pending_writes"]
+    return st and len(st["streams"]) == len(c.cfg["streams"]) and all(
+        g["visible_ts"] >= through and g["publication"] and g["protected_index"] >= g["last_business"] and not g["pending_writes"]
         for g in st["streams"].values())
 
 
@@ -157,6 +157,7 @@ def _drill(exe, mode, retire, race, clients, stack):
     rows = [[1,11],[11,21],[21,31]]
     sql = "INSERT INTO t VALUES(1,10),(11,20),(21,30)"
     tail = "UPDATE t SET v=v+100"
+    tail_ack = None
     job = str(uuid.uuid4())
     with c, closing(c.connect()) as a, ThreadPoolExecutor(2) as pool:
         old = SimpleDbClient.native(url)
@@ -166,7 +167,7 @@ def _drill(exe, mode, retire, race, clients, stack):
         first = a.sql(sql, "same")
         tx = a.call("/v1/tx/begin", {})["tx_id"]
         a.sql("UPDATE t SET v=v+1", tx_id=tx)
-        last = a.call("/v1/tx/commit", {"tx_id":tx}, {"Idempotency-Key":"proof"})["commit_lsn"]
+        commit = last = a.call("/v1/tx/commit", {"tx_id":tx}, {"Idempotency-Key":"proof"})["commit_lsn"]
         assert old.query("SELECT k,v FROM t ORDER BY k").rows == rows
         resume = start_clients(stack, clients, c, sql, first["lsn"]) if clients else None
         raw = c.connect()
@@ -174,7 +175,7 @@ def _drill(exe, mode, retire, race, clients, stack):
         raw.close()
         if retire:
             rid = str(uuid.uuid4())
-            last = a.sql(tail,"tail")["lsn"]
+            tail_ack = last = a.sql(tail,"tail")["lsn"]
             rows = [[k,v+100] for k,v in rows]
             cmd = ["retire-native", *c.args(1), "--job-id", rid, "--timeout-secs", "45"]
             with pause_s3():
@@ -194,15 +195,16 @@ def _drill(exe, mode, retire, race, clients, stack):
             assert request(c,2,"/v1/query",{"sql":tail})[0]!=200
             kill_all(c)
         else:
-            wait_until(lambda: covered(c), 30)
+            wait_until(lambda: covered(c, commit), 30)
             prior = command(exe,"inspect-archive","--source",root)
             with pause_s3():
                 if mode=="balanced":
-                    assert a.sql(tail,"tail")["lsn"] > last
+                    tail_ack = a.sql(tail,"tail")["lsn"]
+                    assert tail_ack > last
+                    last = tail_ack
                 else:
                     pending = pool.submit(request,c,2,"/v1/query",{"sql":tail},{"Idempotency-Key":"tail"})
-                    wait_until(lambda: (s:=c.status(1)) and all(
-                        g["lsn"]>g["visible_lsn"] for g in s["streams"].values()),20)
+                    wait_until(lambda: private_after(c, 1, commit), 20)
                     assert not pending.done()
                 kill_all(c)
             if mode=="strict":
@@ -238,11 +240,16 @@ def _drill(exe, mode, retire, race, clients, stack):
         assert current.last_lsn==0
         rec=current.lookup_receipt(old.cluster_identity,"query","same",digest(sql))
         assert rec["source_lsn"]==first["lsn"] and current.last_lsn==0
-        assert current.lookup_receipt(old.cluster_identity,"tx_commit","proof",
-            hashlib.sha256(json.dumps(tx).encode()).hexdigest())["state"]=="found"
-        assert current.lookup_receipt(old.cluster_identity,"query","tail",digest(tail))["state"]==(
-            "found" if retire else "unknown")
-        assert b.sql("SELECT k,v FROM t ORDER BY k")["rows"]==rows
+        proof = current.lookup_receipt(old.cluster_identity,"tx_commit","proof",
+            hashlib.sha256(json.dumps(tx).encode()).hexdigest())
+        assert proof["state"] == "found" and proof["source_lsn"] == commit, proof
+        recovered = current.lookup_receipt(old.cluster_identity,"query","tail",digest(tail))
+        assert recovered["state"] == ("found" if retire else "unknown"), recovered
+        if recovered["state"] == "found":
+            assert recovered["source_lsn"] == tail_ack
+        actual = b.sql("SELECT k,v FROM t ORDER BY k")["rows"]
+        tail_visible = actual == [[1,111],[11,121],[21,131]]
+        assert actual == rows and tail_visible == (recovered["state"] == "found"), actual
         assert b.sql("SELECT k,v FROM t ORDER BY k",as_of_lsn=first["lsn"])["rows"]==[[1,10],[11,20],[21,30]]
         changed=b.sql("UPDATE t SET v=v+1","same")
         assert changed["lsn"]>=plan["source"]["limits"]["timestamp"] and changed["lsn"]>last
@@ -256,7 +263,9 @@ def _drill(exe, mode, retire, race, clients, stack):
         assert b.sql("SELECT k,v FROM t ORDER BY k")["rows"]==[[k,v+1] for k,v in rows]
         assert "after_restore" in str(b.sql("SHOW TABLES"))
     print(json.dumps(dict(mode=mode,retirement=retire,rto_seconds=round(elapsed,3),
-        confirmed_lost=int(mode=="balanced" and not retire),unknown=int(mode=="strict" and not retire),
+        tail_ack=tail_ack is not None, tail_visible=tail_visible, tail_lookup=recovered["state"],
+        confirmed_lost=int(tail_ack is not None and not tail_visible),
+        unknown=int(tail_ack is None and recovered["state"]=="unknown"),
         protected_delta=plan["protected_delta"],manifest=plan["manifest"],
         transactions=plan["transactions"],copied_bytes=report["copied_sst_bytes"])),flush=True)
 

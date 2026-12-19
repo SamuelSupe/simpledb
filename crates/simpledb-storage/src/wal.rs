@@ -112,6 +112,7 @@ impl WalSegment {
             })
         }
         /// Fast header read when the caller already verified CRC32 on an async worker task.
+        #[cfg(feature = "etcd")]
         pub(crate) fn peek_header_verified(data: &[u8]) -> R<WalHeader> {
             if data.len() >= 12 + WAL_V5_HEADER_LEN && &data[0..8] == MAGICS[4] && (data[12 + 36] & !1) == 0 {
                 return Ok(Self::parse_v5_header(&data[12..12 + WAL_V5_HEADER_LEN]));

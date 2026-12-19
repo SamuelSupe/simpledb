@@ -44,6 +44,9 @@ pub struct PipelineStats {
     pub peak_read_batch: u64,
     pub queue_us: u64,
     pub ready_sync_us: u64,
+    pub durable_readies: u64,
+    pub progress_readies: u64,
+    pub progress_sync_us: u64,
     pub committed_us: u64,
     pub apply_us: u64,
     pub applied_commands: u64,
@@ -83,11 +86,17 @@ impl Status {
 pub struct Settings {
     pub tick: Duration,
     pub election_ticks: usize,
+    /// Stagger initial voter timeouts within Raft's normal [T, 2T)
+    /// interval. A preference never grants leadership or suppresses votes.
+    pub preferred_peer: Option<u64>,
     pub deadline: Duration,
     pub max_bytes: usize,
     pub queue: usize,
     pub batch_reads: bool,
     pub batch_proposals: bool,
+    /// Permit the library to piggyback an empty commit notification on the
+    /// next append or heartbeat. This changes no local sync or quorum rule.
+    pub piggyback_commits: bool,
 }
 
 impl Default for Settings {
@@ -95,11 +104,13 @@ impl Default for Settings {
         Self {
             tick: Duration::from_millis(100),
             election_ticks: 15,
+            preferred_peer: None,
             deadline: Duration::from_secs(5),
             max_bytes: 32 << 20,
             queue: 1024,
             batch_reads: true,
             batch_proposals: true,
+            piggyback_commits: false,
         }
     }
 }

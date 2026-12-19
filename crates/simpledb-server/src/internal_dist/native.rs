@@ -1,6 +1,6 @@
 //! Native transaction RPC. Only an internal caller may consume an Applied
 //! reply. A Strict external observer needs coverage of the primary and redo.
-use crate::native::{Cluster, DataRead, DataReply, Demand};
+use crate::native::{Cluster, DataRead, DataReply, Demand, Snapshot};
 use futures::{StreamExt, TryStreamExt, stream};
 use simpledb_common::{
     DbError, DbResult,
@@ -93,11 +93,20 @@ impl Cluster {
         visible(self.spec.dr.mode, v, proof.as_ref())
     }
     pub async fn wait_for_decision(&self, v: &Verdict, budget: Duration) -> DbResult<Resolved> {
+        if self.spec.dr.mode == Mode::Balanced {
+            return self.client_decision(v).await;
+        }
+        let mut published = self.publication_updates();
         let wait = async {
             loop {
                 match self.client_decision(v).await {
                     Err(DbError::CommitOutcomeUnknown(_)) => {
-                        tokio::time::sleep(Duration::from_millis(25)).await
+                        // A local M apply can wake us early. Entrances without
+                        // M, and those missing a wakeup during a snapshot, poll
+                        // the same quorum-backed check on the normal deadline.
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(25), published.changed())
+                                .await;
                     }
                     r => return r,
                 }
@@ -164,7 +173,7 @@ impl Cluster {
                 ..Default::default()
             })
             .await?;
-        if p.round != t.round {
+        if t.sealing || p.round != t.round {
             return Err(crate::busy_err("transaction round closed before decision"));
         }
         let ts = p.guard.next_commit(t.first)?;
@@ -185,13 +194,35 @@ impl Cluster {
         }
     }
     pub async fn abort_primary(&self, p: &Plan) -> DbResult<Verdict> {
+        self.abort_with_witness(p, None).await
+    }
+    pub(crate) async fn abort_with_witness(
+        &self,
+        p: &Plan,
+        evidence: Option<&Prepared>,
+    ) -> DbResult<Verdict> {
+        let mut prepared = BTreeMap::new();
+        if let Some(w) = evidence {
+            let (&id, _) = p
+                .participants
+                .iter()
+                .find(|(_, part)| part.group == w.applied.position.group)
+                .ok_or(DbError::WriterFenced)?;
+            prepared.insert(id, w.clone());
+        }
         let step = Step::Decide {
             plan: p.clone(),
             commit: None,
-            prepared: Default::default(),
+            prepared,
         };
         match self.transaction_step(p.primary, step).await {
             Ok(Status::Final { verdict, .. }) => Ok(verdict),
+            // A closed round rejected creation of a new record under the
+            // primary's serial gate. A known decision always wins above or
+            // through the normal readback on an ambiguous RPC.
+            Err(DbError::ServerBusy(m)) if m == "stale recovery round" => {
+                Err(DbError::ServerBusy(m))
+            }
             _ => self.read_primary(p).await,
         }
     }
@@ -235,8 +266,19 @@ impl Cluster {
     pub async fn commit_internal(
         &self,
         p: &Plan,
-        mut writes: BTreeMap<u64, Vec<WriteOp>>,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
     ) -> DbResult<Verdict> {
+        self.commit_and_advance(p, writes, false)
+            .await
+            .map(|(v, _)| v)
+    }
+
+    pub async fn commit_and_advance(
+        &self,
+        p: &Plan,
+        mut writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+    ) -> DbResult<(Verdict, Option<Snapshot>)> {
         if !p.participants.keys().eq(writes.keys()) {
             return Err(DbError::WriterFenced);
         }
@@ -251,24 +293,36 @@ impl Cluster {
         } else {
             let prepared = match self.prepare_transaction(p, writes).await {
                 Ok(pr) => pr,
-                Err(e) => return self.abort_on_error(p, e).await,
+                Err(e) => return self.abort_on_error(p, e).await.map(|v| (v, None)),
             };
             match self.decide_primary(p, prepared).await {
                 Ok(v) => v,
                 Err(e @ DbError::CommitOutcomeUnknown(_)) => return Err(e),
-                Err(e) => return self.abort_on_error(p, e).await,
+                Err(e) => return self.abort_on_error(p, e).await.map(|v| (v, None)),
             }
         };
+        let mut next = None;
         if let Some(ts) = v.commit
             && p.protocol == Protocol::One
             && ts > p.start + 1
         {
-            self.timestamp(Demand {
-                floor: ts,
-                ..Default::default()
-            })
-            .await
-            .map_err(|_| unknown(p.id))?;
+            // The mandatory post-apply TSO advance can also acquire the
+            // protected snapshot for a subsequent statement. Never reuse
+            // an unpinned ticket from before a decision or another ingress.
+            if pin_next {
+                next = Some(
+                    self.snapshot(ts, None, false)
+                        .await
+                        .map_err(|_| unknown(p.id))?,
+                );
+            } else {
+                self.timestamp(Demand {
+                    floor: ts,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| unknown(p.id))?;
+            }
         }
         if p.protocol == Protocol::Two {
             // The durable decision outlives a failed secondary RPC. The repair
@@ -277,7 +331,7 @@ impl Cluster {
                 tracing::debug!(%e,tx=%p.id,"secondary repair pending")
             }
         }
-        Ok(v)
+        Ok((v, next))
     }
     pub async fn reconcile_transaction(&self, status: Status, now: u64) -> DbResult<()> {
         let p = status.plan();
@@ -286,7 +340,12 @@ impl Cluster {
         } else {
             match self.lookup_internal(p.primary, p.id).await? {
                 Some(Status::Final { verdict, .. }) if verdict.plan == *p => verdict,
-                _ if now >= p.resolve_after_ms => self.abort_primary(p).await?,
+                _ if now >= p.resolve_after_ms => {
+                    let Status::Prepared(_, w) = &status else {
+                        return Err(DbError::WriterFenced);
+                    };
+                    self.abort_with_witness(p, Some(w)).await?
+                }
                 _ => return Err(crate::busy_err("undecided transaction")),
             }
         };

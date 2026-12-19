@@ -80,14 +80,28 @@ pub enum Query {
         cursor: Option<(Identity, u64)>,
         tables: BTreeSet<u64>,
     },
+    Collection {
+        wall_ts: u64,
+        retain_ms: u64,
+    },
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Collection {
+    pub current: u64,
+    pub now: u64,
+    pub oldest_reader: Option<u64>,
+    pub backup_safe_ts: u64,
+    pub max_through: u64,
+    pub changing: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Reply {
     Window(Window),
-    Clock(Summary),
+    Clock(Box<Summary>),
     Job(Option<Box<Job>>),
     Catalog(Feed),
     Acknowledged,
+    Collection(Collection),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Summary {
@@ -267,13 +281,43 @@ impl Admission {
             || self.drained.contains(&instance)
             || matches!(self.pending(),Some(Operation::Revoke{instance:i}) if *i==instance)
     }
+    fn oldest_reader(&self) -> Option<u64> {
+        self.floors
+            .values()
+            .chain(self.readers.values().map(|(_, t)| t))
+            .copied()
+            .min()
+    }
     fn safe(&self, through: u64) -> bool {
-        self.floors.values().all(|f| *f > through)
-            && self.readers.values().all(|(_, v)| *v > through)
+        self.oldest_reader().is_none_or(|v| v > through)
+    }
+    fn collection(&self, r: &Recovery, wall_ts: u64, retain_ms: u64) -> DbResult<Collection> {
+        let now = wall_ts.min(self.clock.next);
+        let oldest_reader = self.oldest_reader();
+        let retention = retain_ms
+            .max(10_000)
+            .checked_mul(1 << simpledb_common::timestamp::TSO_LOGICAL_BITS)
+            .ok_or_else(busy)?;
+        let max_through = now
+            .saturating_sub(retention)
+            .min(r.safe_ts)
+            .min(oldest_reader.unwrap_or(u64::MAX))
+            .saturating_sub(1);
+        Ok(Collection {
+            current: self.gc,
+            now,
+            oldest_reader,
+            backup_safe_ts: r.safe_ts,
+            max_through,
+            changing: self.current.is_some() || r.retirement.is_some(),
+        })
     }
     pub(super) fn query(&self, dir: &Directory, r: &Recovery, q: &Query) -> DbResult<Reply> {
         Ok(match q {
-            Query::Clock => Reply::Clock(Summary {
+            Query::Collection { wall_ts, retain_ms } => {
+                Reply::Collection(self.collection(r, *wall_ts, *retain_ms)?)
+            }
+            Query::Clock => Reply::Clock(Box::new(Summary {
                 retiring: r.retirement.is_some(),
                 sealing: r.closing.as_ref().is_some_and(|c| c.seals.is_empty()),
                 guard: guard(r)?,
@@ -285,7 +329,7 @@ impl Admission {
                 lower: self.lower(),
                 floors: self.floors.clone(),
                 changing: self.pending().cloned(),
-            }),
+            })),
             Query::Job(job) => Reply::Job(
                 job.or(self.current)
                     .and_then(|id| self.jobs.get(&id).cloned())
@@ -392,6 +436,14 @@ impl Admission {
                 reader,
                 ts,
             } => {
+                // A completed collection cannot be undone by retrying on
+                // another leader. A pending one can still be aborted.
+                if ts <= self.gc && self.gc != 0 {
+                    return Err(DbError::SemanticError(format!(
+                        "historical snapshot {ts} has expired at GC watermark {}",
+                        self.gc
+                    )));
+                }
                 if reader.is_nil()
                     || self.blocked(instance)
                     || !self.floors.contains_key(&instance)
@@ -480,15 +532,11 @@ impl Admission {
                         now,
                         retain_ms,
                     } => {
-                        let retention = (*retain_ms)
-                            .max(10_000)
-                            .checked_mul(1 << 18)
-                            .ok_or_else(busy)?;
-                        if *now > self.clock.next
-                            || *through <= self.gc
-                            || *through >= now.saturating_sub(retention)
-                            || *through >= r.safe_ts
-                            || !self.safe(*through)
+                        let limits = self.collection(r, *now, *retain_ms)?;
+                        if limits.changing
+                            || *now != limits.now
+                            || *through <= limits.current
+                            || *through > limits.max_through
                         {
                             return Err(busy());
                         }

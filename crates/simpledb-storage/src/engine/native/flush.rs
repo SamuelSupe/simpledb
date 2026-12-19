@@ -14,35 +14,67 @@ pub struct Upload {
     core: Arc<LsmCore>,
 }
 
+pub(super) fn owner(sst: &Sm) -> R<Uuid> {
+    let owner = ulid::Ulid::from_string(&sst.id).map_err(cor)?;
+    Ok(Uuid::from_bytes(owner.to_bytes()))
+}
+
+pub(super) async fn upload_sst(core: &LsmCore, sst: &Sm, obj: &ObjectVersion, data: &B) -> R<()> {
+    obj.check(data)?;
+    match core.store.put_if_not_exists(&obj.path, data.clone()).await {
+        Ok(()) | Err(Cpe::AlreadyExists) => {}
+        Err(Cpe::Other(e)) => return Err(e),
+    }
+    let bytes = core
+        .store
+        .get(&obj.path)
+        .await?
+        .ok_or_else(|| cor("uploaded object disappeared"))?;
+    obj.check(&bytes)?;
+    SstReader::cache_uploaded(&core.cache, sst, &bytes).await
+}
+
 impl Upload {
-    /// Only the elected flush worker uploads. Callers pin these immutable versions
-    /// before submitting Install to their D group.
+    /// Pin each immutable version in M before uploading and installing in D.
     pub async fn upload(&self) -> R<()> {
         for ((sst, obj), data) in self.plan.files.iter().zip(&self.bytes) {
-            obj.check(data)?;
-            match self
-                .core
-                .store
-                .put_if_not_exists(&obj.path, data.clone())
-                .await
-            {
-                Ok(()) | Err(Cpe::AlreadyExists) => {}
-                Err(Cpe::Other(e)) => return Err(e),
-            }
-            let bytes = self
-                .core
-                .store
-                .get(&obj.path)
-                .await?
-                .ok_or_else(|| cor("uploaded object disappeared"))?;
-            obj.check(&bytes)?;
-            SstReader::cache_uploaded(&self.core.cache, sst, &bytes).await?;
+            upload_sst(&self.core, sst, obj, data).await?;
         }
         Ok(())
     }
 }
 
 impl DataMachine {
+    pub(super) fn make_sst(
+        &self,
+        prefix: &str,
+        level: u8,
+        file: crate::sstable::BuiltSst,
+    ) -> (Sm, ObjectVersion, B) {
+        let id = ulid::Ulid::new().to_string();
+        let path = format!("{}{prefix}{id}.sst", self.prefix());
+        let obj = ObjectVersion {
+            owner: self.group.uuid,
+            path: path.clone(),
+            digest: sum(&file.bytes),
+            bytes: file.bytes.len() as u64,
+        };
+        let b = file.bounds;
+        let sst = Sm {
+            path,
+            id,
+            level,
+            file_size: obj.bytes,
+            meta_tail_offset: file.meta_tail_offset,
+            min_user_key: b.min_user_key,
+            max_user_key: b.max_user_key,
+            min_ts: b.min_ts,
+            max_ts: b.max_ts,
+            entry_count: b.entry_count,
+            tenant_bytes: file.tenant_bytes,
+        };
+        (sst, obj, file.bytes)
+    }
     pub(super) fn prefix(&self) -> String {
         format!(
             "sst/{}/{}/{}/",
@@ -79,30 +111,9 @@ impl DataMachine {
         let mut files = Vec::new();
         let mut bytes = Vec::new();
         for (prefix, file) in built {
-            let id = ulid::Ulid::new().to_string();
-            let path = format!("{}{prefix}{id}.sst", self.prefix());
-            let obj = ObjectVersion {
-                owner: self.group.uuid,
-                path: path.clone(),
-                digest: sum(&file.bytes),
-                bytes: file.bytes.len() as u64,
-            };
-            let b = file.bounds;
-            let sst = Sm {
-                path,
-                id,
-                level: 0,
-                file_size: obj.bytes,
-                meta_tail_offset: file.meta_tail_offset,
-                min_user_key: b.min_user_key,
-                max_user_key: b.max_user_key,
-                min_ts: b.min_ts,
-                max_ts: b.max_ts,
-                entry_count: b.entry_count,
-                tenant_bytes: file.tenant_bytes,
-            };
+            let (sst, obj, payload) = self.make_sst(prefix, 0, file);
             files.push((sst, obj));
-            bytes.push(file.bytes);
+            bytes.push(payload);
         }
         Ok(Some(Upload {
             plan: Install {
@@ -140,7 +151,14 @@ impl DataMachine {
         let mut paths = std::collections::BTreeSet::new();
         let mut count = 0u64;
         for (sst, v) in &plan.files {
-            if v.owner != self.group.uuid
+            if sst.level != 0
+                || sst.cf_filter().is_none()
+                || owner(sst).is_err()
+                || sst.meta_tail_offset >= v.bytes
+                || sst.min_user_key > sst.max_user_key
+                || sst.min_ts > sst.max_ts
+                || sst.entry_count == 0
+                || v.owner != self.group.uuid
                 || v.path != sst.path
                 || !v.path.starts_with(&self.prefix())
                 || v.bytes != sst.file_size

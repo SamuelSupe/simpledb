@@ -199,6 +199,20 @@ enum ClusterOp {
         #[arg(long)]
         source: String,
     },
+    /// Preview the MVCC cutoff. Only --apply advances it on all data groups.
+    GcNative {
+        #[command(flatten)]
+        peer: PeerOptions,
+        #[arg(long)]
+        job_id: uuid::Uuid,
+        /// Inclusive TSO cutoff. Use a value observed on this generation.
+        #[arg(long)]
+        through: u64,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(10..))]
+        retain_seconds: u64,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Permanently stop admission. Finishing requires a fresh, replayable global cut.
     RetireNative {
         #[command(flatten)]
@@ -320,6 +334,22 @@ async fn run() -> Result<()> {
                     serde_json::to_value(
                         native::restore_native(&source, spec, job_id, proof).await?,
                     )?
+                }
+                ClusterOp::GcNative {
+                    peer,
+                    job_id,
+                    through,
+                    retain_seconds,
+                    apply,
+                } => {
+                    let (_, net) = peer.network()?;
+                    let request = native::Collect {
+                        job: job_id,
+                        through,
+                        retain_secs: retain_seconds,
+                        apply,
+                    };
+                    serde_json::to_value(native::collect_native(&net, request).await?)?
                 }
                 ClusterOp::RetireNative {
                     peer,

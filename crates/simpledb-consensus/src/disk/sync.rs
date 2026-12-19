@@ -30,15 +30,79 @@ struct State {
     queue: VecDeque<Write>,
     draining: bool,
     counters: SyncStats,
-    failed: Option<DbError>,
 }
 #[derive(Default)]
 pub(super) struct Lane {
     state: Mutex<State>,
     separate: AtomicBool,
+    append: Mutex<()>,
+    failure: std::sync::OnceLock<DbError>,
+    #[cfg(test)]
+    panic_sync: AtomicBool,
 }
 
 impl Journal {
+    #[cfg(test)]
+    pub(crate) fn pause_flush(&self) {
+        let mut state = self.2.state.lock();
+        assert!(!state.draining && state.queue.is_empty());
+        state.draining = true;
+    }
+    #[cfg(test)]
+    pub(crate) fn resume_flush(&self) {
+        self.drain();
+    }
+    pub(crate) fn healthy(&self) -> DbResult<()> {
+        match self.2.failure.get() {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    // raft-engine 0.4 aborts a sync by unwinding its write group. Discard
+    // the entire lane until it is reopened. Never retry on this engine or
+    // leave a queued driver waiting for a worker that has unwound.
+    pub(super) fn protected_io<T>(&self, io: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
+        self.healthy()?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(io))
+            .unwrap_or_else(|_| Err(fault("journal I/O panicked, restart required")))
+        {
+            Ok(value) => {
+                self.healthy()?;
+                Ok(value)
+            }
+            Err(e) => Err(self.2.failure.get_or_init(|| e).clone()),
+        }
+    }
+
+    // Initialization and learner provisioning write synchronously too.
+    // They must not enter the engine's internal write barrier behind a
+    // failing worker and consume a result for an unsynced append.
+    fn append(&self, build: impl FnOnce() -> DbResult<LogBatch>) -> DbResult<()> {
+        let _one = self.2.append.lock();
+        self.protected_io(|| {
+            let mut batch = build()?;
+            #[cfg(test)]
+            {
+                if self.3.load(Ordering::Relaxed) {
+                    return Err(fault("injected sync failure"));
+                }
+                assert!(
+                    !self.2.panic_sync.load(Ordering::Relaxed),
+                    "injected sync panic"
+                );
+            }
+            if !batch.is_empty() {
+                self.0.write(&mut batch, true).map_err(fault)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn write(&self, batch: LogBatch) -> DbResult<()> {
+        self.append(|| Ok(batch))
+    }
+
     pub fn merge_writes(&self, enable: bool) {
         self.2.separate.store(!enable, Ordering::Relaxed);
     }
@@ -47,14 +111,12 @@ impl Journal {
     }
     pub(crate) async fn sync(&self, batch: LogBatch) -> DbResult<()> {
         if batch.is_empty() {
-            return Ok(());
+            return self.healthy();
         }
         let (done, rx) = oneshot::channel();
         let start = {
             let mut s = self.2.state.lock();
-            if let Some(e) = &s.failed {
-                return Err(e.clone());
-            }
+            self.healthy()?;
             s.queue.push_back(Write {
                 batch,
                 queued: Instant::now(),
@@ -93,13 +155,13 @@ impl Journal {
                 v
             };
             let start = Instant::now();
-            let result = (|| {
+            let result = self.append(|| {
                 let mut batch = std::mem::take(&mut work[0].batch);
                 for w in &mut work[1..] {
                     batch.merge(&mut w.batch).map_err(fault)?;
                 }
-                self.write(batch)
-            })();
+                Ok(batch)
+            });
             let n = work.len() as u64;
             {
                 let mut s = self.2.state.lock();
@@ -113,9 +175,8 @@ impl Journal {
                     .map(|w| start.duration_since(w.queued).as_micros() as u64)
                     .sum::<u64>();
                 c.sync_us += start.elapsed().as_micros() as u64;
-                if let Err(e) = &result {
+                if result.is_err() {
                     c.failures += 1;
-                    s.failed = Some(e.clone());
                     work.extend(s.queue.drain(..));
                     s.draining = false;
                 }
@@ -135,6 +196,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn sync_panic_rejects_current_queued_and_future_appends_only_on_that_lane() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&root.path().join("data")).unwrap();
+        let meta = Journal::open(&root.path().join("meta")).unwrap();
+        let batch = |group| {
+            let mut b = LogBatch::default();
+            b.put(group, b"evidence".to_vec(), vec![1]).unwrap();
+            b
+        };
+
+        // A failure in the first batch must also complete the two batches
+        // waiting behind it. Clearing the OS fault must not revive this lane.
+        journal.merge_writes(false);
+        journal.pause_flush();
+        let mut pending = Vec::new();
+        for id in 2..=4 {
+            let j = journal.clone();
+            let b = batch(id);
+            pending.push(tokio::spawn(async move { j.sync(b).await }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while journal.2.state.lock().queue.len() != 3 {
+                tokio::task::yield_now().await;
+            }
+            journal.2.panic_sync.store(true, Ordering::Relaxed);
+            journal.resume_flush();
+            journal.2.panic_sync.store(false, Ordering::Relaxed);
+            for waiter in pending {
+                assert!(waiter.await.unwrap().is_err());
+            }
+            assert!(journal.sync(batch(5)).await.is_err());
+            assert!(journal.write(batch(6)).is_err());
+            meta.sync(batch(1)).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(journal.sync_stats().failures, 1);
+        assert_eq!(meta.0.get(1, b"evidence"), Some(vec![1]));
+        assert!(journal.groups().is_empty());
+    }
+
+    #[tokio::test]
     async fn merged_ready_is_all_durable_or_all_failed() {
         for fail in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -143,7 +246,7 @@ mod tests {
                 j.fail_writes();
             }
             // Hold the drain so the three requests are in a known cohort.
-            j.2.state.lock().draining = true;
+            j.pause_flush();
             let mut pending = Vec::new();
             for id in 2..=4 {
                 let mut b = LogBatch::default();
@@ -154,7 +257,7 @@ mod tests {
             while j.2.state.lock().queue.len() < 3 {
                 tokio::task::yield_now().await
             }
-            j.drain();
+            j.resume_flush();
             for job in pending {
                 assert_eq!(job.await.unwrap().is_err(), fail);
             }

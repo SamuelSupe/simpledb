@@ -1,5 +1,28 @@
 use super::*;
 
+/// Preserve tombstones for first-write conflict checks. A missing value and
+/// an observed deletion have the same SQL row result but different versions.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub enum PointVersion {
+    Missing,
+    Deleted(u64),
+    Value(u64, B),
+}
+impl PointVersion {
+    pub fn version(&self) -> Option<u64> {
+        match self {
+            Self::Missing => None,
+            Self::Deleted(at) | Self::Value(at, _) => Some(*at),
+        }
+    }
+    pub fn row(&self) -> Option<(u64, B)> {
+        match self {
+            Self::Value(at, b) => Some((*at, b.clone())),
+            _ => None,
+        }
+    }
+}
+
 /// Stable read upper bound captured after the caller's ReadIndex and visibility checks.
 pub struct DataView {
     core: Arc<LsmCore>,
@@ -17,6 +40,20 @@ impl DataView {
             });
         }
         Ok(())
+    }
+    /// Read the exact version once under the same snapshot as a certified
+    /// barrier. Large rows fall back to the normal, separately budgeted path.
+    pub async fn small_point(&self, key: &[u8], ts: u64) -> R<Option<PointVersion>> {
+        self.ensure_visible(ts)?;
+        let value = match self.core.read_entry(key, ts).await? {
+            None => PointVersion::Missing,
+            Some((at, Ev::Delete)) => PointVersion::Deleted(at),
+            Some((at, Ev::Put(v))) if v.len() <= 4096 => {
+                PointVersion::Value(at, B::copy_from_slice(&v))
+            }
+            Some((_, Ev::Put(_))) => return Ok(None),
+        };
+        Ok(Some(value))
     }
     pub fn limit(&self) -> u64 {
         self.limit

@@ -123,7 +123,7 @@ pub enum MetaReply {
     Job(Option<Box<membership::Job>>),
     Directory(Box<Directory>),
     Recovery(Box<Recovery>),
-    Object(Option<ObjectState>),
+    Object(Option<Box<ObjectState>>),
     Owner(u64),
     Buckets(Vec<u64>),
     Pending,
@@ -165,13 +165,16 @@ impl Image {
             )),
             MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
             MetaQuery::Recovery => Ok(MetaReply::Recovery(Box::new(self.recovery.clone()))),
-            MetaQuery::Object(path) => Ok(MetaReply::Object(self.objects.get(path).cloned())),
+            MetaQuery::Object(path) => Ok(MetaReply::Object(
+                self.objects.get(path).cloned().map(Box::new),
+            )),
         }
     }
 }
 pub struct MetaMachine {
     spec: Arc<ClusterSpec>,
     image: RwLock<Option<Image>>,
+    publications: tokio::sync::watch::Sender<u64>,
 }
 
 fn bad(s: impl std::fmt::Display) -> DbError {
@@ -180,12 +183,19 @@ fn bad(s: impl std::fmt::Display) -> DbError {
 impl MetaMachine {
     /// Called only after stopping the old local peer and its apply loop.
     pub fn unmount(&self) {
-        *self.image.write() = None
+        *self.image.write() = None;
+        self.publications.send_replace(0);
+    }
+    /// A scheduling hint only. Notifications never substitute for a
+    /// quorum read or a check of the manifest and participant positions.
+    pub fn publications(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.publications.subscribe()
     }
     pub fn new(spec: Arc<ClusterSpec>) -> Self {
         Self {
             spec,
             image: RwLock::new(None),
+            publications: tokio::sync::watch::channel(0).0,
         }
     }
     /// Finish only a catalog decision covered by the verified archive. This
@@ -393,7 +403,17 @@ impl MetaMachine {
                 let state = guard
                     .as_mut()
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
+                let accepted = matches!(op, RecoveryOp::Accepted(_));
                 state.recovery.apply(&state.layout, at, op)?;
+                if accepted && let Some(p) = &state.recovery.active {
+                    self.publications.send_if_modified(|seq| {
+                        if *seq == p.sequence {
+                            return false;
+                        }
+                        *seq = p.sequence;
+                        true
+                    });
+                }
                 state.query(&MetaQuery::Recovery)
             }
             MetaCommand::Admission(cmd) => {
@@ -433,11 +453,11 @@ impl MetaMachine {
                 let state = guard
                     .as_mut()
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
-                Ok(MetaReply::Object(Some(state.objects.apply(
+                Ok(MetaReply::Object(Some(Box::new(state.objects.apply(
                     &state.layout,
                     at,
                     op,
-                )?)))
+                )?))))
             }
         }
     }

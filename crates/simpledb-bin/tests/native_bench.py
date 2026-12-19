@@ -55,6 +55,9 @@ def seed(c, args, reuse=False):
         if not reuse:
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(load, range(4)))
+            # The connection that created the tables was idle during the load.
+            # Reconnect with its original generation before verifying the ranges.
+            client.close()
         totals = Counter()
         for idx, hi in enumerate(edges["bench_read"]):
             lo = edges["bench_read"][idx-1] if idx else 0
@@ -96,7 +99,12 @@ def drain(c, out, label, timeout=120):
     while time.monotonic()-start < timeout:
         sample = metrics(c, out, label)
         elected = leaders(sample)
-        if len(elected) == len(c.cfg["streams"])+1 and all(
+        cache_busy = any(s.get("caching", False) for n in sample["nodes"] if n
+                         for s in n.get("lsm", {}).values())
+        merges = any(s["running"] or s.get("pending", False)
+                     for g, (n, _) in elected.items() if g > 1
+                     for s in [n.get("lsm", {}).get(str(g))] if s)
+        if not (cache_busy or merges) and len(elected) == len(c.cfg["streams"])+1 and all(
             f["last_business"] <= f["protected_index"] and not f["closing"] and
             f["debt"] == f["prewrite_bytes"] == f["staged_ddl_bytes"] == 0
             for g, (n, _) in elected.items() if g > 1 for f in [n["streams"][str(g)]]
@@ -153,8 +161,10 @@ def statement(i, kind, args):
     return "write", keys, "INSERT INTO bench_log VALUES " + ",".join(f"({k},{k*7})" for k in keys)
 
 
-def request(conn, sql, op, keys, token):
+def request(conn, sql, op, keys, token, trace_id=None):
     headers = {**HEADERS}
+    if trace_id:
+        headers["traceparent"] = f"00-{trace_id}-0000000000000001-00"
     if token:
         headers["Idempotency-Key"] = token
     try:
@@ -166,7 +176,8 @@ def request(conn, sql, op, keys, token):
             raise RuntimeError(("retired generation", conn.identity, token))
         if r.status != 200 or data.get("error"):
             err = data.get("error", {})
-            why = "unknown" if err.get("code") == 1180 else "failed"
+            why = ("unknown" if str(err.get("code")) == "1180" or
+                   r.getheader("x-simpledb-outcome") == "unknown" else "failed")
             return why, None, str(err)[:320]
         valid = (data["rows_affected"] == len(keys) if op == "write"
                  else data["rows"] == [[keys[0]*7, PAYLOAD]])
@@ -181,7 +192,7 @@ def stream_key(placement, op, k):
     return placement["layout"][table][bisect_right(placement["edges"][table], k)]
 
 
-def window(c, args, placed, label, profile, offset, ledger):
+def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, settle=drain, on_start=None):
     """profile is (workload, rate or 0 for closed-loop, seconds or '#request-count')."""
     kind, rate, duration = profile
     fixed = int(duration[1:]) if duration.startswith("#") else None
@@ -218,12 +229,20 @@ def window(c, args, placed, label, profile, offset, ledger):
                 idx = offset+slot
                 op, keys, sql = statement(idx, kind, args)
                 target = (idx*17+idx//n+args.seed) % len(conns)
-                token = f"bench-{idx}" if op=="write" else None
+                token = (f"bench-{idx}" if op=="write"
+                         and not getattr(args, "no_idempotency", False) else None)
+                trace = f"{idx+1:032x}" if getattr(args,"trace",False) else None
                 sent = time.monotonic()
-                state, lsn, detail = request(conns[target], sql, op, keys, token)
+                state, lsn, detail = request(conns[target], sql, op, keys, token, trace)
                 end = time.monotonic()
-                entry = dict(label=label, id=idx, keys=keys, op=op, target=target+1, token=token,
+                entry = dict(ack_wall_us=time.time_ns()//1000, label=label, id=idx, keys=keys, op=op, target=target+1, token=token,
                              due=due, sent=sent, end=end, state=state, lsn=lsn, error=detail)
+                if op == "write" and c.identity:
+                    entry["receipt"] = getattr(conns[target], "last_receipt", None)
+                    if state == "ok" and not entry["receipt"]:
+                        raise AssertionError(("no transaction receipt", entry))
+                if trace:
+                    entry["trace"] = trace
                 if token:
                     entry["digest"] = hashlib.sha256(json.dumps(
                         [sql, [], "default", False], separators=(",",":")).encode()).hexdigest()
@@ -236,17 +255,19 @@ def window(c, args, placed, label, profile, offset, ledger):
     with ThreadPoolExecutor(n) as pool:
         tasks = [pool.submit(worker, i) for i in range(n)]
         ready.wait()
-        before = metrics(c, args.output, label+"-before")
+        before = observe(c, args.output, label+"-before")
         start = time.monotonic()+.1
+        if on_start:
+            on_start(start)
         ready.wait()
         while not all(t.done() for t in tasks):
             if time.monotonic() >= start+args.sample*(len(snapshots)+1):
-                snapshots.append(metrics(c, args.output, label))
+                snapshots.append(observe(c, args.output, label))
             time.sleep(.02)
         results = [r for t in tasks for r in t.result()]
     if not results:
         raise AssertionError(("no requests sent", label))
-    after = metrics(c, args.output, label+"-after")
+    after = observe(c, args.output, label+"-after")
     last = max(r["end"] for r in results)
     elapsed = max(seconds or 0, last-start)
     planned = math.ceil(seconds*rate) if rate else (fixed or len(results))
@@ -274,7 +295,7 @@ def window(c, args, placed, label, profile, offset, ledger):
     stats.update(success=len(ok), failed=len(results)-len(ok), qps=round(len(ok)/elapsed,2),
                  unknown=sum(r["state"]=="unknown" for r in results),
                  timely_pct=round(100*sum(r["end"]-r["due"] <= .1 for r in ok)/planned,3))
-    stats["drain_s"] = drain(c, args.output, label+"-drain")
+    stats["drain_s"] = settle(c, args.output, label+"-drain")
     save(args.output/(label+".json"), stats)
     print({k:v for k,v in stats.items() if k not in ("costs","streams","errors")}, flush=True)
     if stats["errors"]:
@@ -312,7 +333,10 @@ def reconcile(c, args, placed, ledger):
                     break
             lo = hi
         for r in ledger:
-            if (r["state"] != "ok" or args.receipts) and r["token"]:
+            if (c.identity and args.receipts and r["state"] == "ok" and
+                    r.get("receipt") and not r["token"]):
+                client.receipt(r["receipt"], r["lsn"])
+            if c.identity and (r["state"] != "ok" or args.receipts) and r["token"]:
                 result = client.call("/v1/recovery/lookup", dict(
                     source=c.identity, scope="query", key=r["token"],digest=r["digest"]))
                 if (result["state"]=="found") != (found[r["id"]] == len(r["keys"])):
@@ -324,6 +348,8 @@ def reconcile(c, args, placed, ledger):
     bad = [r["id"] for r in ledger if found[r["id"]] and r["state"]=="failed"]
     report = dict(writes=len(ledger), confirmed=sum(r["state"]=="ok" for r in ledger),
                   recovered_rows=states, per_stream=totals, missing=len(missing),
+                  unknown_committed=sum(r["state"]=="unknown" and found[r["id"]]==len(r["keys"]) for r in ledger),
+                  unknown_absent=sum(r["state"]=="unknown" and not found[r["id"]] for r in ledger),
                   unexpected=len(extra), partial=len(torn), rejected_but_committed=len(bad),
                   examples=(missing+extra+torn+bad)[:8])
     save(args.output/"ledger-check.json", report)

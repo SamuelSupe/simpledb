@@ -123,6 +123,42 @@ async fn strict_waits_for_proof_and_rejects_stale_writers() {
     );
 }
 #[tokio::test]
+async fn point_result_distinguishes_tombstones_and_never_caches_large_values() {
+    let s = spec(Mode::Balanced);
+    let m = machine(
+        &s,
+        Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap(),
+    )
+    .await;
+    init(&s, &m).await;
+    step(&m, 3, Action::Batch(batch(1))).await.unwrap();
+    let mut removed = batch(2);
+    removed.writes = vec![WriteOp::Delete {
+        key: B::from_static(b"key"),
+    }];
+    step(&m, 4, Action::Batch(removed)).await.unwrap();
+    let mut large = batch(3);
+    large.writes = vec![WriteOp::Put {
+        key: B::from_static(b"key"),
+        value: vec![7; 8192].into(),
+    }];
+    step(&m, 5, Action::Batch(large)).await.unwrap();
+    let v = m.view();
+    assert_eq!(
+        v.small_point(b"absent", 103).await.unwrap(),
+        Some(PointVersion::Missing)
+    );
+    assert_eq!(
+        v.small_point(b"key", 101).await.unwrap().unwrap().row(),
+        Some((101, "1".into()))
+    );
+    let deleted = v.small_point(b"key", 102).await.unwrap().unwrap();
+    assert_eq!(deleted.version(), Some(102));
+    assert_eq!(deleted.row(), None);
+    assert_eq!(v.small_point(b"key", 103).await.unwrap(), None);
+    assert!(v.small_point(b"key", 104).await.is_err());
+}
+#[tokio::test]
 async fn flush_snapshot_keeps_history_tail_and_manifest() {
     let s = spec(Mode::Balanced);
     let dir = tempfile::tempdir().unwrap();
@@ -332,4 +368,330 @@ async fn follower_must_have_installed_release_even_if_data_index_is_current() {
     step(&follower, 5, protect(&follower, 4)).await.unwrap();
     let view = follower.certified_view(&read, &required).unwrap();
     assert_eq!(view.get_raw(b"key", 101).await.unwrap().unwrap(), "1");
+}
+
+#[tokio::test]
+async fn close_allows_only_proven_orphans_and_late_replay_requires_a_full_cut() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Prepared, Protocol, Step, Verdict};
+    let s = spec(Mode::Strict);
+    let m = machine(
+        &s,
+        Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap(),
+    )
+    .await;
+    init(&s, &m).await;
+    let at = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: at })
+        .await
+        .unwrap();
+    let groups: BTreeMap<_, _> = s.groups().skip(1).map(|g| (g.id, g.uuid)).collect();
+    let plan = Plan {
+        id: Uuid::new_v4(),
+        tenant: 1,
+        start: 100,
+        instance: Uuid::new_v4(),
+        round: 1,
+        schema: 1,
+        tables: vec![1],
+        guard: ClockGuard {
+            identity: m.identity,
+            revision: 1,
+            exclusive: 5000,
+        },
+        protocol: Protocol::Two,
+        primary: m.group.id,
+        participants: groups
+            .iter()
+            .map(|(&id, &uuid)| (id, Participant::new(uuid, 1, &batch(1).writes).unwrap()))
+            .collect(),
+        created_ms: 0,
+        resolve_after_ms: 60_000,
+    };
+    let veto = |prepared| Step::Decide {
+        plan: plan.clone(),
+        commit: None,
+        prepared,
+    };
+    m.validate_transaction(&mut veto(BTreeMap::new()))
+        .await
+        .unwrap();
+    let secondary = *groups.keys().find(|&&g| g != plan.primary).unwrap();
+    let receipt = Prepared {
+        id: plan.id,
+        plan: plan.digest().unwrap(),
+        min_commit: 101,
+        applied: Applied {
+            identity: m.identity,
+            position: Position {
+                group: groups[&secondary],
+                index: 6,
+                term: 1,
+            },
+            digest: plan.participants[&secondary].digest,
+            round: 1,
+        },
+    };
+    let cut = crate::backup::Cut {
+        identity: m.identity,
+        at,
+        round: 1,
+        timestamp: 200,
+        layout: 1,
+        schema: 1,
+        groups,
+    };
+    step(&m, 4, Action::Close(cut.clone())).await.unwrap();
+    assert!(
+        m.validate_transaction(&mut veto(BTreeMap::new()))
+            .await
+            .is_err()
+    );
+    let mut forged = receipt.clone();
+    forged.applied.round += 1;
+    assert!(
+        m.validate_transaction(&mut veto(BTreeMap::from([(secondary, forged)])))
+            .await
+            .is_err()
+    );
+    let witnessed = || veto(BTreeMap::from([(secondary, receipt.clone())]));
+    m.validate_transaction(&mut witnessed()).await.unwrap();
+    step(&m, 5, Action::Seal(cut)).await.unwrap();
+    assert!(m.validate_transaction(&mut witnessed()).await.is_err());
+    // A previously accepted Resolve may remain in a replicated suffix. It
+    // must replay deterministically, but never stall a new-round delta.
+    let mut old = plan.clone();
+    old.primary = secondary;
+    let delayed = Step::Resolve(Verdict {
+        commit: None,
+        prepared: BTreeMap::new(),
+        applied: Applied {
+            digest: old.digest().unwrap(),
+            ..receipt.applied.clone()
+        },
+        plan: old,
+    });
+    assert!(m.validate_transaction(&mut delayed.clone()).await.is_err());
+    step(&m, 6, Action::Transaction(Box::new(delayed)))
+        .await
+        .unwrap();
+    let window = m.strict_window(5, 2).unwrap();
+    assert!(window.is_empty() && window.needs_cut);
+}
+
+use crate::compaction::CompactionIoLimiter;
+
+#[tokio::test]
+async fn compaction_preserves_all_versions_concurrent_flush_and_cold_restore() {
+    let s = spec(Mode::Balanced);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::LocalFs {
+        root: dir.path().to_str().unwrap().into(),
+    })
+    .unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let mut index = 2;
+    let limit = CompactionIoLimiter::new(0);
+    let mut plan = None;
+    let mut pinned = Vec::new();
+    let mut held_view = None;
+    let mut retired = None;
+    for n in 1..=8 {
+        let mut b = batch(n);
+        if n == 3 || n == 7 {
+            b.writes = vec![WriteOp::Delete {
+                key: B::from_static(b"key"),
+            }];
+        }
+        index += 1;
+        step(&m, index, Action::Batch(b)).await.unwrap();
+        index += 1;
+        step(&m, index, Action::Freeze { through: n })
+            .await
+            .unwrap();
+        let flush = m.plan_flush().await.unwrap().unwrap();
+        flush.upload().await.unwrap();
+        if n == 1 {
+            retired = Some(flush.plan.files[0].1.clone());
+        }
+        index += 1;
+        step(&m, index, Action::Install(flush.plan)).await.unwrap();
+        if n == 4 || n == 8 {
+            assert!(m.needs_compaction());
+            let deny = m
+                .plan_compaction(&limit, &|| false, |_, _| async { Err(E::WriterFenced) })
+                .await;
+            assert!(deny.is_err());
+            let reserved = std::sync::Mutex::new(Vec::new());
+            let candidate = m
+                .plan_compaction(&limit, &|| false, |token, v| {
+                    assert!(!token.is_nil());
+                    reserved.lock().unwrap().push(v);
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            let Action::Compact(candidate) = candidate else {
+                panic!("no GC barrier was committed")
+            };
+            pinned.extend(reserved.into_inner().unwrap());
+            assert!(candidate.files.iter().all(|(_, v)| pinned.contains(v)));
+            if n == 4 {
+                held_view = Some(m.view());
+            }
+            plan = Some(candidate);
+        }
+        if n == 5 || n == 8 {
+            let p = plan.take().unwrap();
+            let mut bad = p.clone();
+            bad.files[0].0.entry_count += 1;
+            index += 1;
+            assert!(step(&m, index, Action::Compact(bad)).await.is_err());
+            let before = m.cursor();
+            index += 1;
+            let installed = index;
+            step(&m, index, Action::Compact(p.clone())).await.unwrap();
+            assert_eq!(m.manifest().last_flushed_wal_seq, n);
+            assert_eq!(m.cursor().lsn, before.lsn);
+            assert_eq!(m.cursor().visible_ts, before.visible_ts);
+            assert_eq!(m.manifest().l0_ssts.len(), usize::from(n == 5));
+            assert_eq!(m.manifest().levels.len(), if n == 5 { 1 } else { 2 });
+            index += 1;
+            assert!(step(&m, index, Action::Compact(p)).await.is_err());
+            if n == 5 {
+                index += 1;
+                let ResultData::Retired(proof) =
+                    step(&m, index, Action::Retire(retired.take().unwrap()))
+                        .await
+                        .unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(proof.index, installed);
+            }
+        }
+    }
+    let view = held_view.unwrap();
+    assert_eq!(view.get_raw(b"key", 104).await.unwrap().unwrap(), "4");
+    assert!(view.get_raw(b"key", 103).await.unwrap().is_none());
+    index += 1;
+    step(&m, index, protect(&m, index - 1)).await.unwrap();
+    let at = pos(&m, index);
+    let image = m.checkpoint(at).await.unwrap().unwrap();
+    let cold = machine(&s, store).await;
+    cold.restore(at, &image).await.unwrap();
+    for n in 1..=8 {
+        let expected = if n == 3 || n == 7 {
+            None
+        } else {
+            Some(B::from(n.to_string()))
+        };
+        assert_eq!(
+            cold.view().get_raw(b"key", 100 + n).await.unwrap(),
+            expected
+        );
+    }
+    assert!(cold.retired_bytes() > 0);
+    assert_eq!(cold.objects().len(), 1);
+    cold.verify_files().await.unwrap();
+}
+
+#[tokio::test]
+async fn collection_keeps_boundary_tombstone_and_pinned_values_after_replay() {
+    use gate::{Barrier, Decision, Operation};
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let mut i = 2;
+    let limit = CompactionIoLimiter::new(0);
+    for n in 1..=4 {
+        let mut b = batch(n);
+        if n == 3 {
+            b.writes = vec![WriteOp::Delete {
+                key: B::from_static(b"key"),
+            }];
+        }
+        // Keep another key with no write in the suffix. Discarding all
+        // versions at or below the cutoff would lose this row entirely.
+        if n < 4 {
+            b.writes.push(WriteOp::Put {
+                key: B::from_static(b"last"),
+                value: B::from(n.to_string()),
+            });
+        }
+        i += 1;
+        step(&m, i, Action::Batch(b)).await.unwrap();
+        i += 1;
+        step(&m, i, Action::Freeze { through: n }).await.unwrap();
+        let f = m.plan_flush().await.unwrap().unwrap();
+        f.upload().await.unwrap();
+        i += 1;
+        step(&m, i, Action::Install(f.plan)).await.unwrap();
+    }
+    let barrier = Barrier {
+        job: Uuid::new_v4(),
+        begin: Position {
+            group: m.meta,
+            term: 6,
+            index: 50,
+        },
+        operation: Operation::Garbage { through: 103 },
+    };
+    i += 1;
+    step(&m, i, Action::Fence(barrier.clone(), None))
+        .await
+        .unwrap();
+    let pin = |_, _| std::future::ready(Ok(()));
+    assert!(matches!(
+        m.plan_compaction(&limit, &|| false, pin).await.unwrap(),
+        Some(Action::Compact(_))
+    ));
+    let decision = Decision {
+        at: Position {
+            group: m.meta,
+            term: 6,
+            index: 51,
+        },
+        commit: true,
+    };
+    i += 1;
+    step(&m, i, Action::Fence(barrier, Some(decision)))
+        .await
+        .unwrap();
+    let action = m
+        .plan_compaction(&limit, &|| false, pin)
+        .await
+        .unwrap()
+        .unwrap();
+    let Action::CompactHistory(plan, _) = &action else {
+        panic!("no obsolete versions removed")
+    };
+    assert_eq!(plan.files.iter().map(|f| f.0.entry_count).sum::<u64>(), 3);
+    i += 1;
+    step(&m, i, action).await.unwrap();
+    assert_eq!(m.manifest().min_retained_gc_ts, 103);
+    i += 1;
+    step(&m, i, protect(&m, i - 1)).await.unwrap();
+    let at = pos(&m, i);
+    let image = m.checkpoint(at).await.unwrap().unwrap();
+    let cold = machine(&s, store).await;
+    cold.restore(at, &image).await.unwrap();
+    for db in [&m, &cold] {
+        let v = db.view();
+        assert!(v.get_raw(b"key", 102).await.is_err());
+        assert_eq!(v.get_raw(b"key", 103).await.unwrap(), None);
+        assert_eq!(
+            v.get_latest_commit_ts(b"key", 103).await.unwrap(),
+            Some(103)
+        );
+        assert_eq!(v.get_raw(b"key", 104).await.unwrap().unwrap(), "4");
+        assert_eq!(v.get_raw(b"last", 104).await.unwrap().unwrap(), "3");
+    }
 }

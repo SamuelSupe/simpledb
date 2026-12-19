@@ -145,7 +145,7 @@ impl Cluster {
         // imbalance. It is outside the foreground path and cannot cause repair.
         if !matches!(
             timeout(Duration::from_millis(350), self.check_shared_store()).await,
-            Ok(Ok(()))
+            Ok(Ok(_))
         ) {
             mon.since.clear();
             view.blocked = Some("shared object store slow or publication unavailable".into());

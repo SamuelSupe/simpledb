@@ -60,8 +60,10 @@ async fn execute<T>(
         return Err(paged_join_refusal());
     }
     let _requests = ctx.budget.reserve(bytes)?;
+    // Nested joins poll several exchanges on one task stack. Keep the
+    // retry/RPC future out of each intermediate iterator's item and Option.
     let mut results = stream::iter(specs.map(|(cid, op)| {
-        async move {
+        Box::pin(async move {
             let start = Instant::now();
             let compound = matches!(
                 op.as_ref(), DistReadOp::CellTask(_,_, spec) if matches!(spec.stages.as_slice(),
@@ -85,7 +87,7 @@ async fn execute<T>(
                 other => other,
             };
             (cid, start.elapsed().as_micros() as u64, result)
-        }
+        })
     }))
     .buffer_unordered(concurrency);
     profile.attempted_stages.fetch_add(1, Relaxed);

@@ -1,0 +1,544 @@
+"""Validate and reduce a set of phase5_matrix.py outputs without cluster secrets.
+
+Input directories in chronological order. With --gate, supply complete triples
+per scenario (A/B/C, B/C/A, C/A/B), including their warmups. The JSON includes
+all samples and the regression decision. A failed budget is exit status 2.
+"""
+
+import argparse
+import hashlib
+import json
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from itertools import pairwise
+from pathlib import Path
+from statistics import median
+
+MODES = {"managed": "A", "balanced": "B", "strict": "C"}
+TYPES = ("oltp", "sf1", "overlap")
+GIB = 1 << 30
+
+
+def require(value, *reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def read(d, filename):
+    return json.loads((d / filename).read_text())
+
+
+def records(d, filename):
+    with (d / filename).open() as f:
+        for line in f:
+            yield json.loads(line)
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def resources(d, args):
+    doc = read(d, "budget.json")
+    require(doc["before"] == doc["after"], d, "limits changed or OOM")
+    keys = list(doc["before"])
+    names = [k for k in keys if k.startswith("server-")]
+    require(len(names) == args["nodes"], d, "incorrect number of servers")
+    for name in names:
+        b = doc["before"][name]
+        amount, period = map(int, b["cpu"].split())
+        require(amount == 4 * period and int(b["memory"]) == 6 * GIB, d, name, b)
+    require(len({doc["before"][name]["path"] for name in names}) == len(names), d, "shared CPU budget")
+    require(
+        "s3" in keys
+        and sum(k.startswith("etcd-") for k in keys) == (3 if args["mode"] == "managed" else 0),
+        d,
+        "missing process monitoring",
+    )
+    rows = list(records(d, "resources.jsonl"))
+    require(
+        len(rows) >= 2 and all(r["processes"].keys() == doc["before"].keys() for r in rows),
+        d,
+        "incomplete process samples",
+    )
+    require(all(x["at"] < y["at"] for x, y in pairwise(rows)), d, "out of order samples")
+    return doc["server_sha256"], rows
+
+
+def utilization(rows):
+    keys = list(rows[0]["processes"])
+    names = [k for k in keys if k.startswith("server-")]
+    seconds = rows[-1]["at"] - rows[0]["at"]
+    output = {"sample_seconds": round(seconds, 4)}
+    for group in ["all", "server", "s3", "etcd", *names]:
+        subset = [k for k in keys if group == "all" or k == group or k.startswith(group + "-")]
+        if subset:
+
+            def total(row, metric, subset=subset):
+                return sum(row["processes"][k][metric] for k in subset)
+
+            output[group] = {
+                "avg_cores": round((total(rows[-1], "cpu") - total(rows[0], "cpu")) / seconds, 3),
+                "peak_rss_mib": round(max(total(r, "rss") for r in rows) / (1 << 20), 1),
+            }
+    if "system" in rows[0]:
+        vm = rows[-1]["system"]
+        rates = {key: (vm[key] - value) / seconds for key, value in rows[0]["system"].items()}
+        output["vm"] = {
+            "busy_cores": round(rates["busy_s"], 3),
+            "io_wait_cores": round(rates["iowait_s"], 3),
+            "other_cores_including_client": round(rates["busy_s"] - output["all"]["avg_cores"], 3),
+        }
+        if "busy_ms" in rates:
+            output["vm"].update(
+                read_mib_s=round(rates["read_bytes"] / (1 << 20), 2),
+                write_mib_s=round(rates["write_bytes"] / (1 << 20), 2),
+                device_busy_pct=round(rates["busy_ms"] / 10, 2),
+            )
+    return output
+
+
+def windows(d, samples):
+    # Include the two samples adjacent to the active interval, excluding
+    # startup and post-test drain. Very short probes can span only one tick.
+    times = [r["at"] for r in samples]
+    profiles = []
+    for raw in read(d, "summary.json"):
+        values = profile(raw)
+        first = max(0, bisect_right(times, raw["start"]) - 1)
+        last = min(len(times) - 1, bisect_left(times, raw["last"]))
+        if first < last:
+            span = samples[first : last + 1]
+            values["resources"] = utilization(span)
+            values["resources"]["covered_seconds"] = round(
+                max(0, min(raw["last"], span[-1]["at"]) - max(raw["start"], span[0]["at"])), 4
+            )
+        profiles.append(values)
+    return profiles
+
+
+def sf1(d, args):
+    audit = read(d, "audit-buckets.json")
+    require(audit == read(d, "final-buckets.json"), d, "SF1 inputs changed")
+    streams = audit["per_stream"]
+    require(
+        len(streams) == args["groups"]
+        and min(streams.values()) > 0
+        and sum(streams.values()) == 8661245
+        and len(audit["tables"]) == 8,
+        d,
+        "incomplete SF1 distribution",
+    )
+    runs = list(records(d, "runs.jsonl"))
+    require(
+        [r["n"] for r in runs] == list(range(1, 23))
+        and all(r["status"] == "ok" and r["rows"] == r["expected"] for r in runs),
+        d,
+        "query failed",
+    )
+    metadata = read(d, "metadata.json")
+    indexes = set()
+    estimates = {}
+    for name, data in metadata.items():
+        indexes.add(digest({t: [r[4] for r in data[t]["indexes"]] for t in audit["tables"]}))
+        estimates[name] = {row[0]: row[2:4] for row in data["status"] if row[0] in audit["tables"]}
+    require(len(indexes) == 1, d, "different primary keys")
+    return {
+        "bucket_digest": digest(audit),
+        "per_stream": audit["per_stream"],
+        "index_digest": indexes.pop(),
+        "table_estimates": estimates,
+        "ms": [round(r["ms"], 3) for r in runs],
+        "seconds": round(sum(r["ms"] for r in runs) / 1000, 6),
+    }
+
+
+def profile(row):
+    require(
+        row["success"] + row["failed"] == row["attempted"] == row["planned"] - row["unsent"],
+        "accounting",
+        row.get("label"),
+    )
+    result = {
+        k: row[k]
+        for k in (
+            "label",
+            "seconds",
+            "qps",
+            "planned",
+            "attempted",
+            "success",
+            "failed",
+            "unknown",
+            "unsent",
+            "timely_pct",
+            "drain_s",
+            "rate",
+            "cross",
+            "streams",
+        )
+        if k in row
+    }
+    for k in ["read", "write"]:
+        result[k] = {
+            "success": row[k]["success"],
+            "p99": row[k]["latency"].get("p99"),
+            "scheduled_p99": row[k]["scheduled"].get("p99"),
+        }
+    if costs := row.get("costs"):
+        result["costs"] = {k: v for k, v in costs.items() if k != "replicas" and v}
+    return result
+
+
+def ledger(d, args):
+    place = read(d, "placement.json")
+    count = place["seeded_rows"]
+    require(
+        len(count) == args["groups"] and min(count.values()) > 0 and sum(count.values()) == args["rows"],
+        d,
+        "wrong seed",
+    )
+    restart = read(d, "restart.json")
+    ledger = restart["checked"]
+    require(ledger == read(d, "ledger-check.json"), d, "cold reconciliation mismatch")
+    require(
+        not any(ledger[k] for k in ("missing", "unexpected", "partial", "rejected_but_committed")),
+        d,
+        "ledger mismatch",
+    )
+    return {
+        "placement": digest(place),
+        "rows": count,
+        "cold_seconds": round(restart["ready_seconds"], 3),
+        **{k: v for k, v in ledger.items() if k != "examples"},
+    }
+
+
+def observations(d, args, profiles):
+    """Use before/after counter deltas. Never add cumulative per-group peaks."""
+    series = list(records(d, "metrics.jsonl"))
+    a = next(i for i, r in enumerate(series) if r["label"].endswith("-before") or r["label"] == "q-start")
+    rows = [r for r in series[a:] if r["label"] != "cold"]
+    topology = defaultdict(list)
+    peaks = defaultdict(Counter)
+    snapshots = {}
+    for sample in rows:
+        actual = {}
+        high = Counter()
+        pipeline = Counter()
+        if "health" in sample:
+            for n in sample["health"]:
+                if not n:
+                    continue
+                for name, g in n["shards"].items():
+                    if g["role"] == "primary":
+                        actual[name] = (n["node_id"], g["ha_term"])
+            for name, lines in sample["wal"].items():
+                for line in lines:
+                    key, val = line.split()
+                    key = key.split("{")[0].removeprefix("simpledb_wal_")
+                    value = int(float(val))
+                    if key in (
+                        "pending_bytes",
+                        "pending_transactions",
+                        "archive_remaining",
+                        "pending_snapshot_batches",
+                        "pending_snapshot_oldest_ms",
+                    ):
+                        high[key] += value
+                        peaks[name][key] = max(value, peaks[name][key])
+                    elif key.endswith("_total"):
+                        pipeline[key] += value
+        else:
+            for n in sample["nodes"]:
+                if not n:
+                    continue
+                for g in n["groups"]:
+                    group = str(g["group"])
+                    lag = g["committed"] - g["applied"]
+                    require(
+                        lag >= 0 and g["applied"] <= g["stable"] and not g["fault"],
+                        d,
+                        "faulted replica",
+                        n["node"],
+                        g,
+                    )
+                    peaks[group]["apply_gap"] = max(peaks[group]["apply_gap"], lag)
+                    if group in n["pipelines"]:
+                        pipeline.update(n["pipelines"][group])
+                    if g["leader"] != g["peer"]:
+                        continue
+                    layout = (n["node"], g["term"], g["voters"])
+                    require(
+                        group not in actual
+                        and len(set(g["voters"])) == 3
+                        and not g["outgoing"]
+                        and not g["learners"],
+                        d,
+                        "unstable voters",
+                        layout,
+                    )
+                    actual[group] = layout
+                    if group == "1":
+                        continue
+                    s = n["streams"][group]
+                    values = {
+                        k: s[k] for k in ["debt", "pending_writes", "prewrite_bytes", "staged_ddl_bytes"]
+                    }
+                    values["unprotected_lsn"] = s["lsn"] - s["protected_lsn"]
+                    values["log_and_storage_bytes"] = n["bytes"][group]
+                    for key in ("l0", "live_bytes", "memtable_bytes", "retired_bytes"):
+                        values[key] = n.get("lsm", {}).get(group, {}).get(key, 0)
+                    for key, v in values.items():
+                        peaks[group][key] = max(peaks[group][key], v)
+                    high.update(values)
+        for key, v in actual.items():
+            if not topology[key] or topology[key][-1] != v:
+                topology[key].append(v)
+        if sample["label"] == "final":
+            require(
+                len(actual) == args["groups"] + (args["mode"] != "managed"),
+                d,
+                "missing final leader or backlog sample",
+            )
+        snapshots[sample["label"]] = (pipeline, high)
+    require(len(topology) == args["groups"] + (args["mode"] != "managed"), d, "not all groups observed")
+    for r in profiles:
+        old, _ = snapshots[r["label"] + "-before"]
+        new, after = snapshots[r["label"] + "-after"]
+        result = new - old
+        result.pop("peak_width", None)
+        r["pipeline"] = dict(result)
+        r["backlog_at_stop"] = dict(after)
+    return {
+        "topology": dict(topology),
+        "peaks": dict(peaks),
+        "changes": sum(len(v) - 1 for v in topology.values()),
+        "final": dict(snapshots["final"][1]),
+    }
+
+
+def collect(d):
+    args = read(d, "config.json")["args"]
+    scenario = args["scenario"]
+    require(scenario in TYPES, d, "not a timed run")
+    sha, samples = resources(d, args)
+    row = {
+        "name": d.name,
+        "kind": MODES[args["mode"]],
+        "scenario": scenario,
+        "server_sha256": sha,
+        "resources": utilization(samples),
+        "drain_s": read(d, "drain.json")["seconds"],
+        "settings": {
+            key: args[key]
+            for key in (
+                "nodes",
+                "groups",
+                "partitions",
+                "rows",
+                "clients",
+                "seed",
+                "cross_every",
+                "no_idempotency",
+                "trace",
+                "windows",
+                "ordinal",
+            )
+        },
+    }
+    if row["kind"] != "A":
+        row["baseline"] = [name for name, b in read(d, "baseline.json").items() if b]
+    if scenario != "oltp":
+        row["sf1"] = sf1(d, args)
+    if scenario != "sf1":
+        row["profiles"] = windows(d, samples)
+        row["ledger"] = ledger(d, args)
+    if scenario == "overlap":
+        row["overlap"] = profile(read(d, "overlap.json"))
+    row.update(observations(d, args, row.get("profiles", [])))
+    return row
+
+
+def gate(runs):
+    """Require matched inputs, compare medians and preserve per-pair directions."""
+    index = defaultdict(list)
+    for row in runs:
+        index[row["scenario"]].append(row)
+    for key in ["server_sha256", "index_digest", "bucket_digest", "placement"]:
+        if key == "server_sha256":
+            for native in (False, True):
+                require(
+                    len({r[key] for r in runs if (r["kind"] != "A") == native}) == 1,
+                    "mixed binaries",
+                    native,
+                )
+        else:
+            section = "ledger" if key == "placement" else "sf1"
+            require(len({r[section][key] for r in runs if section in r}) == 1, "different inputs", key)
+    values = defaultdict(lambda: defaultdict(list))
+    rules = {}
+    failures = []
+    for scenario in TYPES:
+        rows = index[scenario]
+        require(len(rows) >= 9 and len(rows) % 3 == 0, scenario, "need at least three matched triples")
+        require(len({digest(r["settings"]) for r in rows}) == 1, scenario, "different settings")
+        for start in range(0, len(rows), 3):
+            block = rows[start : start + 3]
+            require(
+                "".join(r["kind"] for r in block) == ("ABC", "BCA", "CAB")[(start // 3) % 3],
+                scenario,
+                "run order",
+            )
+        for row in rows:
+            s = row["settings"]
+            require(
+                s["nodes"] == s["groups"] == s["partitions"] == 3
+                and s["rows"] == 1_000_000
+                and s["clients"] == 16
+                and s["cross_every"] == 0
+                and not s["trace"]
+                and (s["no_idempotency"] or scenario == "sf1")
+                and row.get("baseline", ["two_phase"]) == ["two_phase"],
+                row["name"],
+                "not a primary comparison",
+            )
+            if row["changes"] or any(
+                row["final"].get(k)
+                for k in (
+                    "debt",
+                    "pending_writes",
+                    "prewrite_bytes",
+                    "staged_ddl_bytes",
+                    "unprotected_lsn",
+                    "pending_transactions",
+                    "pending_bytes",
+                    "archive_remaining",
+                )
+            ):
+                failures.append([row["name"], "leadership or drain"])
+            if "ledger" in row:
+                require(
+                    row["ledger"]["confirmed"] == sum(p["write"]["success"] for p in row["profiles"]),
+                    row["name"],
+                    "primary comparison needs an isolated cold ledger",
+                )
+            if any(p["failed"] or p["unknown"] for p in row.get("profiles", [])):
+                failures.append([row["name"], "request failure"])
+
+            def record(k, v, test="report", row=row):
+                require(v is not None, row["name"], k, "missing metric")
+                rules[k] = test
+                values[k][row["kind"]].append(v)
+
+            def window(label, p, rule="report", latency=True):
+                record(label + ".qps", p["qps"], rule)
+                record(
+                    label + ".timely",
+                    p["timely_pct"],
+                    "timely" if label in ("mixed1000", "overlap30", "overlap_busy") else "report",
+                )
+                for k in ("read", "write"):
+                    if p[k]["success"]:
+                        record(label + "." + k + "_ms", p[k]["p99"], "latency" if latency else "report")
+                        record(label + "." + k + "_scheduled_ms", p[k]["scheduled_p99"])
+
+            if scenario == "sf1":
+                record("sf1.seconds", row["sf1"]["seconds"], "sf1")
+                for i, ms in enumerate(row["sf1"]["ms"]):
+                    record(f"Q{i + 1:02}.ms", ms)
+            elif scenario == "oltp":
+                # Pin the release workload independently of the CLI's defaults.
+                # Short diagnostics belong in un-gated reports only.
+                require(
+                    s["windows"]
+                    == "read:0:4,write:0:3,read:0:12,write:0:12,mixed:0:16,read:4000:8,write:600:8,mixed:1000:15",
+                    row["name"],
+                    "incorrect window durations",
+                )
+                ps = row["profiles"]
+                require(
+                    [(p["label"].split("-")[1], p["rate"]) for p in ps]
+                    == [
+                        ("read", 0),
+                        ("write", 0),
+                        ("read", 0),
+                        ("write", 0),
+                        ("mixed", 0),
+                        ("read", 4000),
+                        ("write", 600),
+                        ("mixed", 1000),
+                    ],
+                    row["name"],
+                    "profile",
+                )
+                require(
+                    [p["planned"] for p in ps[-3:]] == [32_000, 4800, 15_000],
+                    row["name"],
+                    "incorrect scheduled load",
+                )
+                for label, p in zip(
+                    ["read", "write", "mixed", "read4000", "write600", "mixed1000"], ps[2:], strict=True
+                ):
+                    window(label, p, "throughput" if p["rate"] == 0 else "report")
+            else:
+                record("overlap.seconds", row["sf1"]["seconds"])
+                p = row["profiles"][0]
+                require(p["rate"] == 1000 and p["planned"] == 30000, row["name"], "overlap window")
+                window("overlap30", p)
+                window("overlap_busy", row["overlap"])
+    checks = {}
+    for key, measurements in values.items():
+        rule = rules[key]
+        require(
+            set(measurements) == set("ABC") and len({len(v) for v in measurements.values()}) == 1,
+            "missing matched observations",
+            key,
+        )
+        med = {k: median(v) for k, v in sorted(measurements.items())}
+        delta = key.endswith(".timely")
+
+        def change(a, b, delta=delta):
+            return b - a if delta else (b / a - 1) * 100
+
+        pairs = [change(a, b) for a, b in zip(measurements["A"], measurements["B"], strict=True)]
+        diff = change(med["A"], med["B"])
+        verdict = {
+            "medians": med,
+            "B_vs_A_pp" if delta else "B_vs_A_pct": round(diff, 3),
+            "pair_deltas": [round(p, 3) for p in pairs],
+        }
+        if rule != "report":
+            passed = {
+                "sf1": diff <= 5 + 1e-8,
+                "latency": diff <= 10 + 1e-8,
+                "throughput": diff >= -5 - 1e-8,
+                "timely": diff >= -1 - 1e-8,
+            }[rule]
+            verdict.update(pass_budget=passed, mixed_direction=min(pairs) < 0 < max(pairs))
+            if not passed or verdict["mixed_direction"]:
+                failures.append([key, "budget" if not passed else "mixed direction"])
+        checks[key] = verdict
+    return {"checks": checks, "blocked_by": failures, "passed": not failures}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--gate", action="store_true")
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("runs", nargs="+", type=Path)
+    args = p.parse_args()
+    require(len({d.resolve() for d in args.runs}) == len(args.runs), "reused run")
+    data = {"runs": [collect(d) for d in args.runs]}
+    if args.gate:
+        data["gate"] = gate(data["runs"])
+    with args.out.open("x") as f:
+        json.dump(data, f, indent=2, sort_keys=True, allow_nan=False)
+        print(file=f)
+    if args.gate and not data["gate"]["passed"]:
+        print("Review regression decisions in", args.out)
+        raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()

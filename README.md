@@ -22,6 +22,12 @@
 
 **SimpleDB** is a stateless-compute, object-storage-native OLTP SQL database built from the ground up in Rust. Compute nodes (**Primary**, **Replica**, **Multi-Cell Distributed Router**, and optional **TSO**) share an immutable S3 / filesystem persistence layer via [Apache OpenDAL](https://opendal.apache.org/), delivering single-cell and cross-shard MVCC ACID transactions (**Percolator 2PC + 1-RTT Async Commit + 1PC fast path**), horizontal table partitioning (`HASH` / `KEY` / `RANGE`) with online `SPLIT PARTITION`, global secondary/unique indexes, transparent distributed SQL, causal Read-Your-Writes (`X-DB-Min-LSN`), millisecond lease failover, streaming PITR, live cross-cell tenant migration, and an embedded SQL Workbench (**SimpleDB Studio**) — all in a single binary with zero external database dependencies.
 
+### Native Multi-Raft clusters
+
+For new distributed deployments, [the native build](docs/NATIVE_CLUSTER.md) runs one fused Server per node, with three persistent voters per metadata or data group. Build with `cargo build --release --locked -p simpledb-bin --no-default-features --bin simpledb`. This target has no etcd dependency. Balanced backs up asynchronously to S3. Strict waits for S3 protection before acknowledging a change. Both modes require durable local volumes. Keep managed and native cluster directories separate.
+
+See [deployment and maintenance](docs/NATIVE_OPERATIONS.md) and [validation results and release limits](docs/PHASE5_ACCEPTANCE.md) before rollout.
+
 ## ✨ Highlights
 
 <table>

@@ -187,9 +187,21 @@ impl Publisher {
                 Ok(())
             })
             .await?;
+        let proof = manifest.proof(blob.digest);
+        // Optional audit trail at successful root CAS (including readback
+        // after a lost reply), before M can activate this proof for clients.
+        if tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG) {
+            let us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros();
+            if let Ok(row) = serde_json::to_string(&(us, &proof)) {
+                tracing::debug!(target: "simpledb::protection", "native-root {row}");
+            }
+        }
         Ok(Publication {
             head,
-            proof: manifest.proof(blob.digest),
+            proof,
             manifest,
         })
     }

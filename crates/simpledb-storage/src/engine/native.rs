@@ -7,13 +7,15 @@ use simpledb_common::native::{Applied, Group, Identity, Mode, ObjectVersion, Pos
 use simpledb_consensus::StateMachine;
 use uuid::Uuid;
 mod checkpoint;
+mod compact;
 mod flush;
 pub mod gate;
 pub mod strict;
 pub mod transaction;
 mod view;
+pub use compact::{Compact, Pruned};
 pub use flush::{Install, Upload};
-pub use view::DataView;
+pub use view::{DataView, PointVersion};
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +62,8 @@ pub enum Action {
     Seal(crate::backup::Cut),
     Retire(ObjectVersion),
     Stage(gate::Barrier, Vec<WriteOp>),
+    Compact(Compact),
+    CompactHistory(Compact, Pruned),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
@@ -98,7 +102,7 @@ pub struct Frontier {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ResultData {
-    Progress(Frontier),
+    Progress(Box<Frontier>),
     Written(BatchResult),
     Retired(Position),
     Witness(gate::Witness),
@@ -136,6 +140,7 @@ pub struct DataMachine {
     meta: Uuid,
     mode: Mode,
     active: RwLock<Active>,
+    serving_cache: bool,
     staged: SyncMutex<Option<(Position, [u8; 32], Active)>>,
     changes: watch::Sender<u64>,
 }
@@ -158,6 +163,7 @@ impl DataMachine {
         if group.id <= simpledb_common::native::META || !spec.groups().any(|g| g == group) {
             return Err(cor("unrecognized data group"));
         }
+        let serving_cache = cache.is_some();
         let mem = Arc::new(MemTable::for_storage(&cfg));
         let core =
             Arc::new(LsmCore::open_with_cache(cfg, store, mem, Mf::default(), 0, cache).await?);
@@ -172,12 +178,22 @@ impl DataMachine {
                 state: State::default(),
                 core,
             }),
+            serving_cache,
             staged: SyncMutex::new(None),
             changes: watch::channel(0).0,
         }))
     }
     pub fn group(&self) -> &Group {
         &self.group
+    }
+    pub fn retired_bytes(&self) -> u64 {
+        self.active
+            .read()
+            .state
+            .retired
+            .values()
+            .map(|(v, _)| v.bytes)
+            .sum()
     }
     pub fn resident_bytes(&self) -> u64 {
         self.active
@@ -449,6 +465,10 @@ impl DataMachine {
             Action::Install(plan) => {
                 self.install(at, state, core, plan)?;
             }
+            Action::Compact(plan) => self.install_compaction(at, state, core, plan, None)?,
+            Action::CompactHistory(plan, pruned) => {
+                self.install_compaction(at, state, core, plan, Some(pruned))?
+            }
             Action::Retire(v) => {
                 if let Some((version, pos)) = state.retired.get(&v.path) {
                     if *version != v {
@@ -467,7 +487,7 @@ impl DataMachine {
                 return Ok(ResultData::Retired(at));
             }
         }
-        Ok(ResultData::Progress(state.cursor.clone()))
+        Ok(ResultData::Progress(Box::new(state.cursor.clone())))
     }
 }
 
@@ -591,7 +611,7 @@ impl StateMachine for DataMachine {
         self.export(at, false)
     }
     async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
-        let active = self.load(at, image, None).await?;
+        let active = self.load(at, image, None, false).await?;
         *self.staged.lock() = Some((at, sum(image), active));
         Ok(())
     }
@@ -601,7 +621,7 @@ impl StateMachine for DataMachine {
         image: &[u8],
         limit: &simpledb_consensus::CopyBudget,
     ) -> R<()> {
-        let active = self.load(at, image, Some(limit)).await?;
+        let active = self.load(at, image, Some(limit), false).await?;
         *self.staged.lock() = Some((at, sum(image), active));
         Ok(())
     }
@@ -609,7 +629,7 @@ impl StateMachine for DataMachine {
         let staged = self.staged.lock().take();
         let active = match staged {
             Some((position, digest, active)) if position == at && digest == sum(image) => active,
-            _ => self.load(at, image, None).await?,
+            _ => self.load(at, image, None, self.serving_cache).await?,
         };
         *self.active.write() = active;
         self.changes.send_replace(at.index);

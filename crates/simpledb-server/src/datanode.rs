@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use simpledb_common::cluster::{ManagedClusterSpec, ManagedWalMode, derive_ls_url};
 use simpledb_common::config::{AuthConfig, ClientTlsConfig, CoordinatorConfig, EtcdConfig, EtcdCoordMode, HaConfig, ObjectStoreConfig, StorageConfig, TxnConfig, WalVoters};
-use simpledb_common::{DbError, DbResult, NodeRole};
+#[cfg(feature = "managed")]
+use simpledb_common::DbError;
+use simpledb_common::{DbResult, NodeRole};
 use simpledb_storage::cache::{CacheMetricsSnapshot, TieredCache};
 use simpledb_storage::{InMemorySstRefTracker, ObjectStoreSstRefTracker, PrimaryStorage, ReplicaStorage, SstRefTracker, StorageEngine, StorageRuntimeHooks};
 use std::net::SocketAddr;
@@ -66,6 +68,7 @@ pub struct LogStreamHost {
     shutdown_tx: watch::Sender<bool>, lease_shutdown_tx: watch::Sender<bool>,
     reaper_handle: AsyncMutex<Option<JoinHandle<()>>>,
     bg_handles: AsyncMutex<Vec<JoinHandle<()>>>,
+    #[cfg(feature = "managed")]
     ha: Option<HaConfig>,
     follower_stop_tx: watch::Sender<bool>,
 }
@@ -263,6 +266,7 @@ impl DataNodeState {
         state.shared_sql_plans = Some(self.shared_sql_plans.clone());
         let reaper_handle = AsyncMutex::new(Some(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone())));
         let ftx_stored = follower_stop_tx.unwrap_or_else(|| watch::channel(false).0);
+        #[cfg(feature = "managed")]
         let ha_cfg = cfg.opts.ha.clone();
         if let Some((l, c, ha, adv)) = pre_ha {
             *state.ha_lease_handle.lock().await = Some(spawn_primary_lease_loop(state.clone(), ha, adv, l, c, lease_shutdown_rx));
@@ -275,7 +279,9 @@ impl DataNodeState {
             ls_id: cfg.ls_id.clone(), http_router: build_router(state.clone()), grpc_router: build_cell_grpc_router(Arc::new(state.clone())),
             state, sst_refs: self.sst_refs.clone(), mem_arbiter: self.mem_arbiter.clone(), bg_runtime: self.bg_runtime.clone(),
             storage_root_key: root_key, ha_enabled, shutdown_tx, lease_shutdown_tx, reaper_handle, bg_handles: AsyncMutex::new(bg),
-            ha: ha_cfg, follower_stop_tx: ftx_stored,
+            #[cfg(feature = "managed")]
+            ha: ha_cfg,
+            follower_stop_tx: ftx_stored,
         }); self.shards.insert(cfg.ls_id.clone(), host.clone()); let mut def = self.default_ls.write(); if def.is_none() { *def = Some(cfg.ls_id); }
         Ok(host)
     }

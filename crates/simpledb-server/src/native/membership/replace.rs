@@ -14,8 +14,10 @@ fn config(changes: &[(u64, Op)], job: Uuid, revision: u64) -> ConfChangeV2 {
         cc.set_transition(ConfChangeTransition::Explicit)
     }
     for &(id, op) in changes {
-        let mut c = ConfChangeSingle::default();
-        c.node_id = id;
+        let mut c = ConfChangeSingle {
+            node_id: id,
+            ..Default::default()
+        };
         c.set_change_type(op);
         cc.mut_changes().push(c);
     }

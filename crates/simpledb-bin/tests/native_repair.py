@@ -46,12 +46,73 @@ def sql(c, node, statement, key=None, **kw):
             time.sleep(.15)
 
 
+def lost_quorum(c, old, group):
+    # Inject the second outage before the learner can be promoted. Only the
+    # requested group uses host 3, so the other consensus groups retain two votes.
+    def adding(r):
+        j = r["job"]
+        return j and j["changes"][0]["group"] == group and phase(j) in ("Adding", "Catching")
+
+    paused = wait(c, adding, "interrupt repairing group")
+    assert not paused["directory"]["fleet"]["repairs"]
+    voters = old["directory"]["placements"][str(group)]["peers"]
+    assert sorted(voters.values()) == [1, 2, 3]
+
+    def unpromoted():
+        local = c.status(1)
+        peer = next(g for g in local["groups"] if g["group"] == group)
+        assert sorted(peer["voters"]) == sorted(map(int, voters)) and not peer["outgoing"], peer
+        assert set(c.nodes).intersection(voters.values()) == {1}
+        if group != 1:
+            state = wait(c, lambda r: True, "verify surviving Meta majority", timeout=15)
+            assert state["directory"]["placements"][str(group)]["peers"] == voters
+            assert not state["directory"]["fleet"]["repairs"]
+        return peer["applied"]
+
+    def denied(stmt, key=None):
+        with contextlib.closing(c.connect(1)) as conn:
+            conn.sock.settimeout(4)
+            try:
+                result = conn.sql(stmt, key)
+            except TimeoutError:
+                return "timeout"
+            except AssertionError as exc:
+                _, _, status_code, body = exc.args[0]
+                assert status_code in (500, 503, 504), exc
+                code = json.loads(body)["error"]["code"]
+                assert code in (1180, 1205), exc
+                return code
+            raise AssertionError(("served without majority", group, stmt, result))
+
+    c.stop(2, kill=True)
+    try:
+        time.sleep(2.5)
+        at = unpromoted()
+        write = denied("INSERT INTO ledger VALUES (4, 100)", "no-quorum")
+        read = denied("SELECT v FROM ledger WHERE k=1")
+        assert unpromoted() == at
+        print("no majority", group, "no promotion, write ACK or strong read", write, read, flush=True)
+    finally:
+        c.start(2)
+
+
 def permanent(c, scenario):
     old = status(c)
     assert not old["directory"]["fleet"]["repairs"]
     victim = 3
     m = old["directory"]["placements"]["1"]
-    sql(c, 1, "CREATE TABLE ledger (k INT PRIMARY KEY, v INT)")
+    quorum = scenario in ("quorum", "meta-quorum")
+    ddl = "CREATE TABLE ledger (k INT PRIMARY KEY, v INT)"
+    if quorum:
+        # An unpartitioned table is routed by table ID and may still have
+        # quorum when ls-0 is down. All test rows must hit the first range.
+        ddl += (" PARTITION BY RANGE(k) (PARTITION a VALUES LESS THAN (10),"
+                " PARTITION b VALUES LESS THAN (20), PARTITION c VALUES LESS THAN (30))")
+    sql(c, 1, ddl)
+    if quorum:
+        parts = sql(c, 1, "SHOW PARTITIONS FROM ledger")["rows"]
+        assert next(p for p in parts if int(p[0]) == 0)[2:4] == ["ls-0", "Active"], parts
+        assert old["directory"]["placements"]["2"]["group"]["name"] == "ls-0"
     first = sql(c, 1, "INSERT INTO ledger VALUES (1, 50)", "before")
     assert sql(c, 3, "SELECT * FROM ledger", min_lsn=first["lsn"])["rows"] == [[1,50]]
     c.stop(victim, kill=True)
@@ -129,28 +190,8 @@ def permanent(c, scenario):
         c.wait()
         assert first_job["directory"]["fleet"]["repairs"] == 0
         expected = ["1"]
-    if scenario == "quorum":
-        def first_data(r):
-            j = r["job"]
-            return j and j["changes"][0]["group"] == 2 and phase(j) in ("Adding", "Catching")
-        paused = wait(c, first_data, "interrupt repairing group")
-        assert paused["directory"]["fleet"]["repairs"] == 1
-        c.stop(2, kill=True)
-        try:
-            time.sleep(2.5)
-            lost = status(c)
-            assert lost["directory"]["fleet"]["repairs"] == 1
-            assert lost["directory"]["placements"]["2"] == old["directory"]["placements"]["2"]
-            with contextlib.closing(c.connect(1)) as conn:
-                conn.sock.settimeout(3)
-                try:
-                    ack = conn.sql("INSERT INTO ledger VALUES (4, 100)", "no-quorum")
-                except (OSError, AssertionError, http.client.HTTPException):
-                    ack = None
-                assert ack is None
-            print("no majority, no promotion or write ACK")
-        finally:
-            c.start(2)
+    if quorum:
+        lost_quorum(c, old, 1 if scenario == "meta-quorum" else 2)
     result = wait(c, lambda r: r["directory"]["fleet"]["repairs"] == len(expected)
                   and r["job"] is None, "completed", timeout=100 if scenario == "default" else 55)
     if scenario in ("retarget","reverify"):
@@ -178,6 +219,10 @@ def permanent(c, scenario):
     retained = sorted(int(g) for g,p in old["directory"]["placements"].items()
                       if victim in p["peers"].values() and g not in expected)
     assert sorted(g["group"] for g in after["groups"]) == retained
+    if quorum:
+        retry = sql(c, 1, "INSERT INTO ledger VALUES (4, 100)", "no-quorum")
+        assert sql(c, 2, "INSERT INTO ledger VALUES (4, 100)", "no-quorum")["lsn"] == retry["lsn"]
+        assert sql(c, 1, "SELECT k,v FROM ledger WHERE k=4")["rows"] == [[4,100]]
     assert sum(c.status(i)["copy"]["bytes"] for i in c.nodes) > 0
     sql(c, 1, "INSERT INTO ledger VALUES (3, 90)", "after")
     assert sql(c, 3, "SELECT k,v FROM ledger WHERE k IN (1,3) ORDER BY k")["rows"] == [[1,50],[3,90]]
@@ -192,6 +237,8 @@ def permanent(c, scenario):
     c.wait()
     verify(c, status(c))
     assert sql(c, 3, "SELECT k,v FROM ledger WHERE k IN (1,3) ORDER BY k")["rows"] == [[1,50],[3,90]]
+    if quorum:
+        assert sql(c, 3, "SELECT k,v FROM ledger WHERE k=4")["rows"] == [[4,100]]
     assert status(c)["directory"]["fleet"]["repairs"] == len(expected)
     print("cold restart verified", scenario, flush=True)
 
@@ -200,7 +247,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--mode", choices=["balanced", "strict"], default="balanced")
-    parser.add_argument("--scenario", choices=["spare", "quorum", "disk", "zone", "storage", "lost", "default", "return", "retarget", "reverify", "meta"],
+    parser.add_argument("--scenario", choices=["spare", "quorum", "meta-quorum", "disk", "zone", "storage", "lost", "default", "return", "retarget", "reverify", "meta"],
                         default="lost")
     args = parser.parse_args()
     size = {"spare": 3, "retarget": 5, "reverify": 5}.get(args.scenario, 4)
@@ -209,6 +256,10 @@ def main():
         c.cfg["scheduling"] = {"offline_grace_ms": 4000, "recovery_bytes_per_sec": 2 << 20}
     if args.scenario == "zone":
         c.cfg["placement"] = "require_three_zones"
+    if args.scenario in ("quorum", "meta-quorum"):
+        c.cfg["meta"] = [1, 2, 3] if args.scenario == "meta-quorum" else [1, 2, 4]
+        for g in c.cfg["streams"]:
+            c.cfg["streams"][g] = [1, 2, 3] if g == "ls-0" and args.scenario == "quorum" else [1, 2, 4]
     if args.scenario in ("zone", "retarget", "reverify"):
         for g in c.cfg["streams"]:
             c.cfg["streams"][g] = [1,2,3]

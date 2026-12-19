@@ -169,10 +169,18 @@ impl SqlEngine {
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
         global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>, shared_plans: Option<SharedPlanCache>,
     ) -> Arc<Self> {
+        Self::new_with_tenant_memory(eng, txn, cat, ten, blob_inline, lsn_wait_ms, TenantMemRegistry::new_with_global_budget(global_budget), shared_plans)
+    }
+    /// Share tenant accounting between the SQL coordinator and its local cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tenant_memory(
+        eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
+        tmem: Arc<TenantMemRegistry>, shared_plans: Option<SharedPlanCache>,
+    ) -> Arc<Self> {
         let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
-        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new_with_global_budget(global_budget), Arc::default());
+        let (prep, jobs) = (DashMap::new(), Arc::default());
         Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs, distributed: Default::default() })
     }
     m_fns! { self; @a pub fn new(

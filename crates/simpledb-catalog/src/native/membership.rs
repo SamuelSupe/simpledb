@@ -3,6 +3,7 @@
 //! having sent the last request. Physical movement preserves the logical LS epoch.
 use super::*;
 use simpledb_common::native::Placement as Policy;
+use simpledb_storage::backup::Authority;
 use std::collections::BTreeSet;
 mod balance;
 mod maintenance;
@@ -221,6 +222,12 @@ pub enum Command {
         revision: u64,
     },
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Departure {
+    pub instance: Uuid,
+    pub publisher: Authority,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Evidence {
     Ready,
@@ -233,7 +240,7 @@ pub enum Evidence {
     LeftJoint,
     Stable(Position),
     CancelFence(Position),
-    Finished(Option<Uuid>),
+    Finished(Option<Departure>),
 }
 
 fn conflict(s: &str) -> DbError {
@@ -570,6 +577,16 @@ impl Image {
             } => {
                 observed_ms = now;
                 let mut j = d.take(job, revision)?;
+                // The scheduler may lose leadership after reading the object
+                // store. Never forward a stale publisher proof into a new term.
+                if let Evidence::Finished(Some(proof)) = &evidence
+                    && (!matches!(j.request.intent, Intent::Drain(id) if id != proof.publisher.node)
+                        || j.cancel
+                        || proof.publisher.grant.term != at.term
+                        || Some(proof.publisher) != self.recovery.grant)
+                {
+                    return Err(DbError::WriterFenced);
+                }
                 d.advance(spec, at, &mut j, evidence)?;
                 j
             }
@@ -743,7 +760,7 @@ impl Directory {
                 self.fleet.invalid_peers.insert((m.group, m.to));
                 Phase::Finalizing
             }
-            (Phase::Finalizing, Evidence::Finished(instance)) => {
+            (Phase::Finalizing, Evidence::Finished(departure)) => {
                 j.finished = Some(at);
                 if j.unavailable.is_some() {
                     if !j.request.intent.automatic_move() || j.completed.len() != 1 {
@@ -773,7 +790,8 @@ impl Directory {
                         node: id,
                         store: n.store_id,
                         peer_cert_sha256: n.peer_cert_sha256,
-                        instance: instance
+                        instance: departure
+                            .map(|p| p.instance)
                             .filter(|i| !i.is_nil())
                             .ok_or(DbError::WriterFenced)?,
                         job: j.request.job,
@@ -944,6 +962,78 @@ mod tests {
     }
 
     #[test]
+    fn stop_requires_a_live_grant_in_the_committing_meta_term() {
+        let (s, mut image, mut at, mut req, r) = fixture();
+        req.intent = Intent::Drain(4);
+        let job = req.job;
+        image.schedule(&s, at, Command::Submit(req, r)).unwrap();
+        let publisher = Authority { node: 1, grant: at };
+        image.recovery.grant = Some(publisher);
+        let revision = image.layout.fleet.revision;
+        at.index += 1;
+        image
+            .schedule(
+                &s,
+                at,
+                Command::Advance {
+                    job,
+                    revision,
+                    observed_ms: 100,
+                    evidence: Evidence::Ready,
+                },
+            )
+            .unwrap();
+        let frozen = image.layout.clone();
+        let proof = Departure {
+            publisher,
+            instance: Uuid::new_v4(),
+        };
+        let advance = |proof| Command::Advance {
+            job,
+            revision: frozen.fleet.revision,
+            observed_ms: 101,
+            evidence: Evidence::Finished(Some(proof)),
+        };
+        at.index += 1;
+        at.term += 1;
+        assert!(image.schedule(&s, at, advance(proof)).is_err());
+        let successor = Authority { node: 2, grant: at };
+        image.recovery.grant = Some(successor);
+        at.index += 1;
+        let wrong_grant = Authority {
+            node: 1,
+            ..successor
+        };
+        assert!(
+            image
+                .schedule(
+                    &s,
+                    at,
+                    advance(Departure {
+                        publisher: wrong_grant,
+                        ..proof
+                    })
+                )
+                .is_err()
+        );
+        assert_eq!(image.layout, frozen);
+        assert!(!image.history.contains_key(&job));
+        at.index += 1;
+        image
+            .schedule(
+                &s,
+                at,
+                advance(Departure {
+                    publisher: successor,
+                    ..proof
+                }),
+            )
+            .unwrap();
+        let stop = image.history[&job].stop.as_ref().unwrap();
+        assert_eq!((stop.at, stop.instance, stop.node), (at, proof.instance, 4));
+    }
+
+    #[test]
     fn cancellation_fences_late_add_or_finishes_an_already_committed_joint() {
         for joint in [false, true] {
             let (s, mut image, mut at, req, resources) = fixture();
@@ -979,7 +1069,7 @@ mod tests {
             step(&mut image, Some(Evidence::CaughtUp)).unwrap();
             step(&mut image, None).unwrap();
             let frozen = image.layout.clone();
-            assert!(step(&mut image, Some(Evidence::Finished(Some(Uuid::new_v4())))).is_err());
+            assert!(step(&mut image, Some(Evidence::Finished(None))).is_err());
             assert_eq!(image.layout, frozen);
             if joint {
                 step(&mut image, Some(Evidence::EnteredJoint)).unwrap();

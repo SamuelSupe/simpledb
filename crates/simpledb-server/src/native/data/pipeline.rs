@@ -128,6 +128,7 @@ struct Worker {
     slot: Weak<Slot>,
     peer: Peer,
     width: usize,
+    coalesce: bool,
     dr: Backup,
     path: PathBuf,
 }
@@ -143,6 +144,7 @@ impl Writer {
             data: Arc::downgrade(&c.data),
             peer,
             width: if c.baseline.write { 1 } else { MAX_WAVE },
+            coalesce: !c.baseline.immediate && !c.baseline.write,
             dr: c.spec.dr.clone(),
             path: c.volume.path.clone(),
         };
@@ -180,7 +182,9 @@ impl Writer {
 impl Worker {
     async fn run(mut self) {
         let mut carry = None;
+        let mut last_wave = None::<Instant>;
         loop {
+            let conflict = carry.is_some();
             let first = match carry.take() {
                 Some(w) => w,
                 None => match self.rx.recv().await {
@@ -191,6 +195,19 @@ impl Worker {
             let (Some(slot), Some(data)) = (self.slot.upgrade(), self.data.upgrade()) else {
                 return;
             };
+            // Under sustained load gather concurrent writers before taking
+            // the sequencer. During this wait the next read cohort may still
+            // validate and raise its observed timestamp. Never delay an idle
+            // write, a conflicting carry or completion of an existing 2PC.
+            if self.coalesce
+                && !conflict
+                && self.rx.len() < 3
+                && matches!(&first.step, Step::Start{plan,..} if plan.protocol==Protocol::One)
+                && first.queued.elapsed() < Duration::from_millis(1)
+                && last_wave.is_some_and(|t| t.elapsed() < Duration::from_millis(4))
+            {
+                tokio::time::sleep_until((first.queued + Duration::from_micros(750)).into()).await;
+            }
             let mut seen = slot.serial.lock().await;
             let term = match slot.enter(&self.peer, &mut seen).await {
                 Ok(t) => t,
@@ -200,7 +217,7 @@ impl Worker {
                 }
             };
             let mut batch = vec![first];
-            let starts = matches!(batch[0].step, Step::Start { .. });
+            let mut finishing = !matches!(batch[0].step, Step::Start { .. });
             let mut ids = BTreeSet::from([batch[0].id()]);
             let mut keys = BTreeSet::new();
             if self.width > 1 {
@@ -213,20 +230,26 @@ impl Worker {
             }
             while batch.len() < self.width {
                 let Ok(w) = self.rx.try_recv() else { break };
-                if starts != matches!(w.step, Step::Start { .. }) {
-                    carry = Some(w);
-                    break;
-                }
                 if !ids.insert(w.id())
-                    || matches!(&w.step,Step::Start{writes,..} if writes.iter().any(|op|!keys.insert(op.key().clone())))
+                    || matches!(&w.step, Step::Start {writes,..}
+                        if (finishing && slot.machine.has_write_intent(writes))
+                        || writes.iter().any(|op|!keys.insert(op.key().clone())))
                 {
                     slot.pipeline.metrics.lock().overlaps += 1;
                     carry = Some(w);
                     break;
                 }
+                finishing |= !matches!(w.step, Step::Start { .. });
                 batch.push(w);
             }
+            // Finish steps may advance LSN and time. Validate and order
+            // disjoint starts first, while keeping the original order within
+            // each class. No transaction or locked key crosses this boundary.
+            if finishing && batch.len() > 1 {
+                batch.sort_by_key(|w| !matches!(w.step, Step::Start { .. }));
+            }
             self.write(&slot, &data, batch, term, &mut seen).await;
+            last_wave = Some(Instant::now());
         }
     }
     async fn write(&self, slot: &Slot, data: &Data, batch: Vec<Work>, term: u64, seen: &mut u64) {

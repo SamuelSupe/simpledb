@@ -114,8 +114,10 @@ afns! {
         if let Err(e) = primary.bind_lease_fence(coord.clone(), &lease, fence_ttl) { abort_primary(&primary, &coord, &lease).await; return Err(e); }
         Ok((primary, lease, coord))
     }
-    async fn try_promote_standby(state: &AppState, ha: &HaConfig, adv: &str, mut coord: Arc<dyn LeaseBackend>, (exp, ttl_ms): (Option<u64>, u64), f_stop: &watch::Sender<bool>, sd: &watch::Receiver<bool>) -> bool {
-        let mut cfg = state.storage_cfg.clone();
+    async fn try_promote_standby(state: &AppState, ha: &HaConfig, adv: &str, coord: Arc<dyn LeaseBackend>, (exp, ttl_ms): (Option<u64>, u64), f_stop: &watch::Sender<bool>, sd: &watch::Receiver<bool>) -> bool {
+        let cfg = state.storage_cfg.clone();
+        #[cfg(feature = "managed")]
+        let (mut cfg, mut coord) = (cfg, coord);
         #[cfg(feature = "managed")]
         if let CoordinatorConfig::Etcd(ec) = &cfg.coordinator && let Some(live) = simpledb_storage::coord::etcd::promotion_endpoints(ec).await {
             cfg.coordinator = CoordinatorConfig::Etcd(live); match build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await {

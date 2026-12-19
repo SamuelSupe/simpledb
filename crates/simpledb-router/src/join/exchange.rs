@@ -5,7 +5,7 @@ use simpledb_sql::{QueryQos, qos::approx_row_bytes};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-pub(super) struct Page {
+pub(crate) struct Page {
     pub rows: Vec<Row>,
     _reservation: Reservation,
 }
@@ -22,7 +22,7 @@ impl Drop for Reservation {
 }
 
 #[derive(Clone)]
-pub(super) struct Producer {
+pub(crate) struct Producer {
     pub errors: mpsc::Sender<DbResult<Page>>,
     credits: Arc<Semaphore>,
     limit: u32,

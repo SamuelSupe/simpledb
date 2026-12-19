@@ -9,17 +9,14 @@ use simpledb_server::internal_dist::{
     bincode_decode_rpc,
     wire::{DistReadOp, DistRpcResp, TableTarget},
 };
-use simpledb_sql::{
-    DistributedPlan, SqlEngine,
-    dist_cell::join::{CompiledJoinScan, JoinScan},
-};
+use simpledb_sql::{DistributedPlan, SqlEngine, dist_cell::join::JoinScan};
 use simpledb_sql::{
     ExecutionOutput, QueryQos, QueryRequestOpts,
     engine::DistributedQuery,
     parser::{ExtendedCommand, ParsedSql},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     sync::{OnceLock, Weak},
 };
 #[derive(Default)]
@@ -339,17 +336,20 @@ impl DistributedRuntime {
     }
 }
 
-/// The paged join fallback uses bounded input even when a CellTask refuses a large build.
+/// Filter and project pages where the certified table view lives. The
+/// exchange holds both page slots and query-scoped byte credits.
 pub(crate) struct Input {
-    state: Arc<Read>,
-    schema: Arc<simpledb_catalog::TableSchema>,
-    qos: QueryQos,
-    scan: CompiledJoinScan,
-    cells: VecDeque<u64>,
-    prefix: Bytes,
-    start: Bytes,
-    end: Bytes,
+    rx: tokio::sync::mpsc::Receiver<DbResult<crate::join::exchange::Page>>,
+    driver: Option<tokio::task::JoinHandle<DbResult<()>>>,
 }
+impl Drop for Input {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            driver.abort();
+        }
+    }
+}
+
 impl Input {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_qos(
@@ -357,9 +357,9 @@ impl Input {
         meta: &GlobalTableMeta,
         scan: JoinScan,
         ts: u64,
-        _pref: ReadPreference,
+        pref: ReadPreference,
         _staged: Option<&StagedMap>,
-        _sequential: bool,
+        sequential: bool,
         qos: &QueryQos,
     ) -> DbResult<(Self, bool)> {
         if ts != rt.state.snap.ts || rt.tenant.tenant_id != meta.tenant_id {
@@ -371,76 +371,107 @@ impl Input {
             scan.filters(),
         )?;
         let mut seen = HashSet::new();
-        let mut cells = VecDeque::new();
-        for pl in positions {
-            let g = rt.state.cell_id(&pl.cell_id)?;
-            if seen.insert(g) {
-                cells.push_back(g)
+        let mut cells = Vec::new();
+        let mut ordered = true;
+        for p in positions {
+            let group = rt.state.cell_id(&p.cell_id)?;
+            if seen.insert(group) {
+                cells.push((group, p.cell_id));
+            } else if cells.last().is_none_or(|(prior, _)| *prior != group) {
+                ordered = false;
             }
         }
-        let scan = scan.compile(&meta.schema)?;
-        let prefix = codec::encode_table_row_prefix(meta.tenant_id, meta.schema.table_id);
-        let end = codec::prefix_end(&prefix).ok_or(DbError::WriterFenced)?;
+        tracing::debug!(target:"simpledb::native_scan",table_id=meta.schema.table_id,groups=cells.len(),"projected join");
+        let parallelism = if sequential && ordered {
+            1
+        } else {
+            cells.len().clamp(1, 8)
+        };
+        let (tx, rx) = crate::join::exchange::Producer::channel(qos);
+        let (rt, meta) = (rt.clone(), meta.clone());
+        let driver = tokio::spawn(async move {
+            // A local hot-cache scan can finish a page without yielding.
+            // Schedule independent replicas, keeping a shared credit window
+            // and aborting every child if the consumer or a sibling fails.
+            let mut workers = tokio::task::JoinSet::new();
+            for (id, cid) in cells {
+                if workers.len() == parallelism {
+                    workers
+                        .join_next()
+                        .await
+                        .expect("nonempty scan set")
+                        .map_err(crate::int_err)??;
+                }
+                if tx.is_closed() {
+                    break;
+                }
+                let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
+                workers.spawn(async move {
+                    let meta = &meta;
+                    let shard = rt.state.shard(id).await?;
+                    let compiled = scan.compile(&meta.schema)?;
+                    let mut after = None;
+                    while !tx.is_closed() {
+                        tx.qos.check_deadline()?;
+                        let (rows, next) = if let Some(view) = &shard.view {
+                            compiled
+                                .direct_page(
+                                    view.as_ref(),
+                                    &meta.schema,
+                                    meta.tenant_id,
+                                    ts.min(view.limit()),
+                                    after.as_ref(),
+                                    simpledb_sql::dist_cell::CellBudget::from_qos(&tx.qos),
+                                )
+                                .await?
+                        } else {
+                            let op = DistReadOp::JoinPage(
+                                meta_target(meta),
+                                after.clone(),
+                                scan.clone(),
+                            );
+                            let DistRpcResp::RowPage(rows, next) = rt
+                                .partial_read_retry(meta, None, &cid, ts, pref, Arc::new(op))
+                                .await?
+                            else {
+                                return Err(DbError::WriterFenced);
+                            };
+                            (rows, next)
+                        };
+                        if !rows.is_empty() && !tx.push(rows).await? {
+                            return Ok(());
+                        }
+                        let Some(cursor) = next else {
+                            break;
+                        };
+                        if after.as_ref().is_some_and(|prev| prev >= &cursor) {
+                            return Err(crate::cor_err("non-advancing native join cursor"));
+                        }
+                        after = Some(cursor);
+                    }
+                    Ok::<_, DbError>(())
+                });
+            }
+            while let Some(done) = workers.join_next().await {
+                done.map_err(crate::int_err)??;
+            }
+            Ok(())
+        });
         Ok((
             Self {
-                state: rt.state.clone(),
-                schema: Arc::new(meta.schema.clone()),
-                qos: qos.clone(),
-                scan,
-                cells,
-                start: prefix.clone(),
-                prefix,
-                end,
+                rx,
+                driver: Some(driver),
             },
-            false,
+            ordered,
         ))
     }
     pub(crate) async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
-        while let Some(&id) = self.cells.front() {
-            self.qos.check_deadline()?;
-            let shard = self.state.shard(id).await?;
-            let page = shard
-                .page(
-                    &self.start,
-                    &self.end,
-                    self.state.snap.ts,
-                    1024,
-                    1 << 20,
-                    false,
-                )
-                .await?;
-            if page.has_more {
-                let mut start = page.entries.last().ok_or(DbError::WriterFenced)?.0.to_vec();
-                start.push(0);
-                self.start = start.into()
-            } else {
-                self.cells.pop_front();
-                self.start = self.prefix.clone()
-            }
-            let mut rows = Vec::with_capacity(page.entries.len());
-            let mut bytes = 0u64;
-            for (_, raw) in page.entries {
-                if !self.scan.eval_raw(&raw)? {
-                    continue;
-                }
-                let mut row = simpledb_sql::dist_cell::decode_row_inline_pruned(
-                    &self.schema,
-                    &raw,
-                    self.scan.needed_mask(),
-                )?;
-                if self.scan.project(&mut row)? {
-                    bytes = bytes.saturating_add(simpledb_sql::qos::approx_row_bytes(&row));
-                    if bytes > self.qos.remaining_budget_bytes() {
-                        return Err(DbError::QueryLimitExceeded(
-                            "input page exceeds tenant limit".into(),
-                        ));
-                    }
-                    rows.push(row)
-                }
-            }
-            if !rows.is_empty() {
-                return Ok(Some(rows));
-            }
+        if let Some(page) = self.rx.recv().await {
+            return Ok(Some(page?.rows));
+        }
+        // A task failure must not be mistaken for end of input.
+        if let Some(driver) = self.driver.take() {
+            driver.await.map_err(crate::int_err)??;
         }
         Ok(None)
     }

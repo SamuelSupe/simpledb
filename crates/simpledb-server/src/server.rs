@@ -145,9 +145,14 @@ afns! {
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_node_runtime_with_resources(cell_id: String, role: NodeRole, eng: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, replica_storage: Option<Arc<ReplicaStorage>>, cfg: &StorageConfig, txn_cfg: TxnConfig, global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>, shared_plans: Option<simpledb_sql::engine::SharedPlanCache>) -> DbResult<Arc<NodeRuntime>> {
+        let mem = simpledb_sql::TenantMemRegistry::new_with_global_budget(global_budget);
+        build_node_runtime_with_memory(cell_id, role, eng, primary_storage, replica_storage, cfg, txn_cfg, mem, shared_plans).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn build_node_runtime_with_memory(cell_id: String, role: NodeRole, eng: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, replica_storage: Option<Arc<ReplicaStorage>>, cfg: &StorageConfig, txn_cfg: TxnConfig, mem: Arc<simpledb_sql::TenantMemRegistry>, shared_plans: Option<simpledb_sql::engine::SharedPlanCache>) -> DbResult<Arc<NodeRuntime>> {
         let tenants = TenantRegistry::new(eng.clone()); if role == NodeRole::Primary { tenants.bootstrap().await?; }
-        let copr_cache = Arc::new(crate::internal_dist::CellCoprCache::new(global_budget.as_deref()));
-        let sql = SqlEngine::new_with_shared_resources(eng.clone(), TxnManager::new(cell_id, txn_cfg, eng.clone()), CatalogManager::new(eng), tenants, cfg.blob_inline_threshold_bytes, cfg.replica_lsn_wait_timeout_ms, global_budget, shared_plans);
+        let copr_cache = Arc::new(crate::internal_dist::CellCoprCache::new(mem.global_budget().as_deref()));
+        let sql = SqlEngine::new_with_tenant_memory(eng.clone(), TxnManager::new(cell_id, txn_cfg, eng.clone()), CatalogManager::new(eng), tenants, cfg.blob_inline_threshold_bytes, cfg.replica_lsn_wait_timeout_ms, mem, shared_plans);
         if role == NodeRole::Primary { let _ = sql.recover_orphan_write_only_indexes().await; }
         Ok(Arc::new(NodeRuntime { control: Default::default(), phys_schema_cache: DashMap::new(), copr_cache, role, sql, primary_storage, replica_storage }))
     }
@@ -547,14 +552,15 @@ fns! {
         rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(extra)
     }
     fn raw_qopts(r: &QueryRequest) -> RawOpts<'_> { (r.tx_id.as_deref(), r.durability, r.min_lsn, r.as_of_lsn, r.timeout_ms) }
-    fn resolve_client_tx_id(h: &HeaderMap, is_write: bool) -> Option<String> {
+    fn resolve_client_tx_id(h: &HeaderMap, is_write: bool, allow_placement: bool) -> Option<String> {
         is_write.then(|| {
             header_str(h, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+                .unwrap_or_else(|| crate::native::receipt::generate(allow_placement))
         })
     }
     fn attach_tx_id_hdr(resp: &mut Response, tx_id: Option<&str>) {
-        if let Some(id) = tx_id && let Ok(v) = axum::http::HeaderValue::from_str(id) {
+        let assigned = tx_id.and_then(crate::native::receipt::response_id);
+        if let Some(id) = assigned.as_deref().or(tx_id) && let Ok(v) = axum::http::HeaderValue::from_str(id) {
             resp.headers_mut().insert(HDR_CLIENT_TX_ID, v);
         }
     }
@@ -616,7 +622,7 @@ afns! {
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
-        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none());
+        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_none());
         opts.tx_receipt_id = client_tx_id.clone();
         if let Some(parts) = parts {
             let tm = tr.rt.sql.txn_manager();
@@ -763,7 +769,7 @@ afns! {
             }
         }; let tr = TenantReq::finalize(&s, p, (!tx_ro && !missing, Some(1), true)).await?;
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_commit", !tx_ro && tr.tenant.role != ApiKeyRole::ReadOnly, &raw).await?);
-        let client_tx_id = resolve_client_tx_id(&h, !tx_ro);
+        let client_tx_id = resolve_client_tx_id(&h, !tx_ro, true);
         let (tx_id, prev) = (validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?, serde_json::to_value(mk_commit_tx_resp(0, 0.0)).unwrap_or_default());
         if let Some(ref rid) = client_tx_id { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
         let res = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, &prev)))).await;
@@ -783,7 +789,7 @@ afns! {
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, entry.sql(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
-        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none());
+        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none(), true);
         opts.tx_receipt_id = client_tx_id.clone();
         let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role)).await;
         let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &req.stmt_id, kind == StatementKind::Ddl, res);
@@ -797,7 +803,7 @@ afns! {
         let tr = TenantReq::finalize(&s, pre, (true, Some(req.statements.len().max(1) as u32), false)).await?;
         let db = extract_database(&h, req.database.as_deref());
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_batch", true, &(&req, &db)).await?);
-        let client_tx_id = resolve_client_tx_id(&h, true);
+        let client_tx_id = resolve_client_tx_id(&h, true, true);
         let (n, role) = (req.statements.len(), tr.rt.role); let stmt_sqls: Vec<_> = req.statements.iter().map(|x| x.sql.clone()).collect();
         let stmts: Vec<_> = req.statements.into_iter().map(|x| (x.sql, x.params)).collect();
         let idem_fmt = ik_pair.map(|(k, eh)| (k, Box::new(move |outs: &[ExecutionOutput], lsn: Lsn| {
@@ -1045,11 +1051,11 @@ fn scoped_idempotency(id: Option<simpledb_common::native::Identity>, scope: &str
 pub async fn native_sql_state(
     identity: simpledb_common::native::Identity,
     engine: Arc<dyn StorageEngine>, cell: String, auth: AuthConfig,
-    queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, stop: watch::Receiver<bool>,
+    queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, memory: Arc<simpledb_sql::TenantMemRegistry>, stop: watch::Receiver<bool>,
 ) -> DbResult<AppState> {
     let cfg = StorageConfig::default();
     let txn = TxnConfig::default();
-    let rt = build_node_runtime(cell.clone(), NodeRole::Primary, engine, None, None, &cfg, txn.clone()).await?;
+    let rt = build_node_runtime_with_memory(cell.clone(), NodeRole::Primary, engine, None, None, &cfg, txn.clone(), memory, None).await?;
     rt.sql.distributed.set(queries).map_err(|_| int_err("duplicate SQL adapter"))?;
     let mut app = make_app_state(cell, rt, cfg, None, auth, None, txn, NodeRole::Primary,
         Default::default(), None, OtelTracer::disabled("simpledb-native"), 0, stop.clone(), stop);

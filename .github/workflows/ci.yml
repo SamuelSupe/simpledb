@@ -72,7 +72,7 @@ jobs:
         env:
           SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
         run: |
-          cargo test -p simpledb-storage -- --ignored --nocapture
+          cargo test -p simpledb-storage -- --ignored --nocapture --skip backup::tests::
           cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
           cargo test -p simpledb-bin --test distributed_v20_e2e -- --ignored --nocapture
       - name: Run live MinIO S3 storage + compaction + recovery E2E
@@ -83,6 +83,26 @@ jobs:
           SIMPLEDB_TEST_S3_SECRET_KEY: minioadmin
           SIMPLEDB_TEST_S3_REGION: us-east-1
         run: cargo test -p simpledb-bin --test s3_minio_live_e2e -- --ignored --nocapture
+      - name: Check native dependency graph and Raft recovery on a private S3 prefix
+        env:
+          SIMPLEDB_TEST_S3: s3://simpledb-ci-test/native
+          AWS_ENDPOINT_URL: http://127.0.0.1:19000
+          AWS_ACCESS_KEY_ID: minioadmin
+          AWS_SECRET_ACCESS_KEY: minioadmin
+          AWS_REGION: us-east-1
+        run: |
+          cargo tree --locked -p simpledb-bin --no-default-features -e normal,build,features > native-tree
+          if grep -i etcd native-tree || grep -ri etcd deploy/native; then exit 1; fi
+          cargo build --locked -p simpledb-bin --no-default-features --bin simpledb
+          # Each test owns its Tokio runtimes. Keep MinIO connections from
+          # being reused while a different test tears down its runtime.
+          cargo test --locked -p simpledb-storage --no-default-features --lib backup::tests:: -- --ignored --test-threads=1
+          cargo test --locked -p simpledb-server --no-default-features --test native_cluster -- --include-ignored --test-threads=1
+          cargo test --locked -p simpledb-router --no-default-features --test native -- --ignored --test-threads=1
+          # These two fault drills require their own MinIO process to suspend.
+          cargo test --locked -p simpledb-router --no-default-features --test native_archive -- --ignored --test-threads=1 \
+            --skip ordered_cut_stall_bounded_debt_and_diskless_replay \
+            --skip strict_open_prepare_then_independent_write_and_private_decision
       - name: Stop MinIO container
         if: always()
         run: docker rm -f simpledb-minio || true

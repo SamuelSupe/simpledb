@@ -102,7 +102,7 @@ fn summary(reply: MetaReply) -> DbResult<Summary> {
     if let MetaReply::Admission(v) = reply
         && let Answer::Clock(s) = *v
     {
-        return Ok(s);
+        return Ok(*s);
     }
     Err(unavailable())
 }
@@ -158,7 +158,13 @@ impl Cluster {
     }
     pub async fn timestamp(&self, mut d: Demand) -> DbResult<Ticket> {
         d.logged |= self.baseline.clock;
-        match self.route(META, &Call::Time(d)).await? {
+        let started = tracing::enabled!(target: "simpledb::scheduling", tracing::Level::DEBUG)
+            .then(Instant::now);
+        let reply = self.route(META, &Call::Time(d)).await;
+        if let Some(started) = started {
+            tracing::debug!(target: "simpledb::scheduling", "native-tso-us {}", started.elapsed().as_micros());
+        }
+        match reply? {
             Reply::Time(ticket) => Ok(ticket),
             _ => Err(unavailable()),
         }

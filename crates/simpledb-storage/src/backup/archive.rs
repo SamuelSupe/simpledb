@@ -166,6 +166,23 @@ impl Repository {
         Ok(bytes)
     }
     pub async fn chain(&self, head: &Head) -> R<Vec<Manifest>> {
+        self.read_chain(head, None).await
+    }
+
+    /// Extend an already verified immutable prefix. A different parent at
+    /// the same sequence, a rollover or a change of ownership invalidates it.
+    pub async fn descendants(&self, prior: &Head, head: &Head) -> R<Vec<Manifest>> {
+        if prior.owner != head.owner
+            || prior.sequence > head.sequence
+            || prior.tip.is_none()
+            || prior.limits.merge(head.limits) != head.limits
+        {
+            return Err(E::WriterFenced);
+        }
+        self.read_chain(head, Some(prior)).await
+    }
+
+    async fn read_chain(&self, head: &Head, prior: Option<&Head>) -> R<Vec<Manifest>> {
         let mut tip = head
             .tip
             .clone()
@@ -177,8 +194,14 @@ impl Repository {
             if m.sequence != sequence || m.safe_ts >= head.limits.timestamp {
                 return Err(cor("broken manifest sequence"));
             }
-            let base = m.base;
-            if !base {
+            let anchored = prior.is_some_and(|p| p.sequence == sequence);
+            if let Some(p) = prior
+                && (anchored && p.tip.as_ref() != Some(&tip) || !anchored && m.base)
+            {
+                return Err(E::WriterFenced);
+            }
+            let stop = m.base || anchored;
+            if !stop {
                 tip = m
                     .parent
                     .clone()
@@ -188,7 +211,7 @@ impl Repository {
                     .ok_or_else(|| cor("invalid manifest sequence"))?;
             }
             all.push(m);
-            if base {
+            if stop {
                 break;
             }
         }
@@ -198,6 +221,9 @@ impl Repository {
             if !b.follows(a) {
                 return Err(cor("non-contiguous global recovery rounds"));
             }
+        }
+        if prior.is_some() {
+            all.remove(0);
         }
         Ok(all)
     }

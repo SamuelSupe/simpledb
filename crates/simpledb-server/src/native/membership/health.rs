@@ -246,7 +246,7 @@ impl Cluster {
         self.record(model::Command::Submit(req, r.clone())).await?;
         Ok(())
     }
-    pub(super) async fn check_shared_store(&self) -> DbResult<()> {
+    pub(super) async fn check_shared_store(&self) -> DbResult<simpledb_storage::backup::Authority> {
         // Provisioning needs a verified base and a working object store.
         // Shared trouble must not be mistaken for independent failed disks.
         let recovery = self.recovery().await?;
@@ -257,13 +257,14 @@ impl Cluster {
             .0;
         if head.owner != recovery.owner
             || recovery.active.is_none()
+            || head.tip.is_none()
             || recovery.retirement.is_some()
             || head.lifecycle != simpledb_storage::backup::Lifecycle::Active
             || Some(head.publisher) != recovery.grant
         {
             return Err(wait("backup ownership not ready"));
         }
-        Ok(())
+        Ok(head.publisher)
     }
     // A second fault must neither wedge the serial placement queue on a
     // dead learner nor skip a joint configuration. Check actual Raft traffic

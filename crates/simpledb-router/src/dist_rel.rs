@@ -214,7 +214,27 @@ impl BatchContext<'_>{
         let b=self.budget.clone();
         tokio::task::spawn_blocking(move||work(&b)).await.map_err(|e|int_err(format!("relational worker failed: {e}")))?
     }
+    fn eval_join(&self, left: RelPlan, right: RelPlan, op: hash::Operation)
+        -> Pin<Box<dyn Future<Output = DbResult<Batch>> + Send + '_>>
+    {
+        Box::pin(async move {
+            self.budget.qos.check_deadline()?;
+            Ok(pushdown::execute_join_with_pushdown(self, left, right, op, None).await?.0)
+        })
+    }
     fn eval(&self,node:RelPlan)->Pin<Box<dyn Future<Output=DbResult<Batch>>+Send+'_>>{
+        // Pick the recursive join future before constructing the wider
+        // project/aggregate future. Each nested poll shares its caller's stack.
+        match node {
+            RelPlan::HashJoin { left, right, join_type, equi_pairs_sql, residual_on_sql } => {
+                let op = hash::Operation::Join(join_type, equi_pairs_sql, residual_on_sql);
+                return self.eval_join(*left, *right, op);
+            }
+            RelPlan::SemiAntiJoin { outer, inner, kind } => {
+                return self.eval_join(*outer, *inner, hash::Operation::Filter(kind));
+            }
+            _ => {}
+        }
         Box::pin(async move{
             let b=&self.budget;
             b.qos.check_deadline()?;
@@ -252,14 +272,6 @@ impl BatchContext<'_>{
                     let mut t=self.eval(*input).await?;
                     t.cols=RelTable{cols:t.cols,rows:vec![]}.re_alias(&alias,&col_aliases)?.cols;
                     Ok(t)
-                }
-                RelPlan::HashJoin{left,right,join_type,equi_pairs_sql,residual_on_sql}=>{
-                    let op=hash::Operation::Join(join_type,equi_pairs_sql,residual_on_sql);
-                    Ok(pushdown::execute_join_with_pushdown(self,*left,*right,op,None).await?.0)
-                }
-                RelPlan::SemiAntiJoin{outer,inner,kind}=>{
-                    let op=hash::Operation::Filter(kind);
-                    Ok(pushdown::execute_join_with_pushdown(self,*outer,*inner,op,None).await?.0)
                 }
                 RelPlan::ProjectFilterAggWindow{input,query_sql,scalar_subs}=>{
                     let mut values=HashMap::new();

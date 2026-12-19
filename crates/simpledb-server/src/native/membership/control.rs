@@ -20,24 +20,10 @@ pub struct Report {
 }
 
 pub async fn administer(net: &Network, admin: Administration) -> DbResult<Report> {
-    let mut last = wait("no responding M leader");
-    let mut candidates = net.nodes();
-    candidates.reverse();
-    let mut visited = std::collections::BTreeSet::new();
-    let cmd = Call::Admin(admin);
-    while let Some(id) = candidates.pop() {
-        if id == 0 || !visited.insert(id) {
-            continue;
-        }
-        match remote(net, id, &cmd).await {
-            Ok(Ok(Reply::Admin(r))) => return Ok(*r),
-            Ok(Ok(Reply::Redirect(id))) => candidates.push(id),
-            Ok(Err(e)) => return Err(e),
-            Err(e) => last = e,
-            _ => return Err(DbError::WriterFenced),
-        }
+    match crate::native::rpc::meta_admin(net, Call::Admin(admin)).await? {
+        Reply::Admin(r) => Ok(*r),
+        _ => Err(DbError::WriterFenced),
     }
-    Err(last)
 }
 
 impl Cluster {
@@ -324,17 +310,18 @@ impl Cluster {
                         // A previous group's last observation may be stale by
                         // the time M finishes the last move. Recheck all voters.
                         self.capacity(d, false).await?;
-                        departing = Some(info.instance);
-                        let r = self.recovery().await?;
+                        // A cached grant also survives a shared-store outage.
+                        // Confirm ownership before permanently retiring a node.
+                        let authority = self.check_shared_store().await?;
                         let publisher = self
                             .backup
                             .publisher
                             .read()
                             .clone()
                             .ok_or_else(|| wait("publisher handoff"))?;
-                        if Some(publisher.authority()) != r.grant
-                            || publisher.authority().node == node
-                            || publisher.authority().grant.term
+                        if publisher.authority() != authority
+                            || authority.node == node
+                            || authority.grant.term
                                 != self
                                     .net
                                     .peer(META)
@@ -344,6 +331,10 @@ impl Cluster {
                         {
                             return Err(wait("new M publisher has not taken over"));
                         }
+                        departing = Some(model::Departure {
+                            instance: info.instance,
+                            publisher: authority,
+                        });
                     }
                 }
                 Ok(Evidence::Finished(departing))

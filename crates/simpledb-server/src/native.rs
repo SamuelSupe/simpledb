@@ -5,7 +5,10 @@ mod compute;
 mod cut;
 mod data;
 mod ddl;
+mod gc;
+pub use gc::{Collect, CollectionReport, collect_native};
 pub mod membership;
+pub mod receipt;
 mod replay;
 mod restore;
 pub use restore::{
@@ -50,6 +53,9 @@ pub struct Baseline {
     pub two_phase: bool,
     pub round: bool,
     pub strict: bool,
+    pub broadcast: bool,
+    pub immediate: bool,
+    pub separate_point: bool,
 }
 impl Baseline {
     fn from_env() -> DbResult<Self> {
@@ -67,6 +73,9 @@ impl Baseline {
                 "2pc" => b.two_phase = true,
                 "round" => b.round = true,
                 "strict" => b.strict = true,
+                "broadcast" => b.broadcast = true,
+                "immediate" => b.immediate = true,
+                "separate_point" => b.separate_point = true,
                 "" => {}
                 _ => {
                     return Err(crate::sem_err(format!(
@@ -87,6 +96,7 @@ impl Baseline {
 }
 pub struct Cluster {
     pub baseline: Baseline,
+    initial_leaders: std::collections::BTreeMap<u64, u64>,
     pub spec: Arc<ClusterSpec>,
     pub member: simpledb_common::native::Node,
     topology: membership::Topology,
@@ -190,6 +200,7 @@ impl Cluster {
         volume.track(clock.instance())?;
         let cluster = Arc::new(Self {
             member,
+            initial_leaders: membership::initial_leaders(&spec),
             topology: membership::Topology::new(known),
             baseline,
             backup,

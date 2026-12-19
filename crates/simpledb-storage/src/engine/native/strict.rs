@@ -117,7 +117,13 @@ impl DataMachine {
             .0
             .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
         {
-            if matches!(m.event, Event::Catalog) || marks.len() == 4096 {
+            // A delayed rollback from a previously sealed round cannot
+            // form a same-round delta. Reconcile the complete global cut
+            // instead of waiting forever for an already archived partner.
+            if matches!(&m.event, Event::Decision(d, _) if d.applied.round != round)
+                || matches!(m.event, Event::Catalog)
+                || marks.len() == 4096
+            {
                 needs_cut = true;
                 break;
             }

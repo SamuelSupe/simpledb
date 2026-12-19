@@ -103,6 +103,23 @@ impl Plan {
         self.guard.next_commit(self.start)?;
         Ok(())
     }
+    fn check_prepare(&self, member: &Participant, w: &Prepared, digest: [u8; 32]) -> R<()> {
+        if w.id != self.id
+            || w.plan != digest
+            || w.applied.identity != self.guard.identity
+            || w.applied.position.group != member.group
+            || w.applied.position.index == 0
+            || w.applied.position.term == 0
+            || w.applied.digest != member.digest
+            || w.applied.round != self.round
+            || w.min_commit <= self.start
+            || w.min_commit & 1 != 1
+        {
+            return Err(reject("inconsistent prewrite receipt"));
+        }
+        self.guard.next_commit(w.min_commit - 1)?;
+        Ok(())
+    }
     pub fn validate_prepares(&self, proofs: &BTreeMap<u64, Prepared>) -> R<u64> {
         let digest = self.digest()?;
         if proofs.len() != self.participants.len() {
@@ -113,19 +130,7 @@ impl Plan {
             let w = proofs
                 .get(id)
                 .ok_or_else(|| reject("missing prewrite receipt"))?;
-            if w.id != self.id
-                || w.plan != digest
-                || w.applied.identity != self.guard.identity
-                || w.applied.position.group != p.group
-                || w.applied.position.index == 0
-                || w.applied.position.term == 0
-                || w.applied.digest != p.digest
-                || w.applied.round != self.round
-                || w.min_commit <= self.start
-                || w.min_commit & 1 != 1
-            {
-                return Err(reject("inconsistent prewrite receipt"));
-            }
+            self.check_prepare(p, w, digest)?;
             min = min.max(w.min_commit);
         }
         self.guard.next_commit(min - 1)?;
@@ -286,6 +291,14 @@ impl Transactions {
 }
 
 impl DataMachine {
+    /// A wave may move an independent prewrite ahead of a queued decision.
+    /// Do not do that if it might observe a lock that the decision releases.
+    pub fn has_write_intent(&self, writes: &[WriteOp]) -> bool {
+        let active = self.active.read();
+        writes
+            .iter()
+            .any(|w| active.state.transactions.locks.contains_key(w.key()))
+    }
     pub fn transaction_status(&self, id: Uuid) -> Option<Status> {
         self.active
             .read()
@@ -371,6 +384,48 @@ impl DataMachine {
     /// Called while the local leader's proposal sequencer is held. Only the
     /// concrete precondition and timestamp are logged, never an SST read on apply.
     pub async fn validate_transaction(&self, step: &mut Step) -> R<()> {
+        // Close and Seal hold this same sequencer. Once every group is
+        // closed, the union of pending transactions must never grow. A
+        // coordinator whose first RPC lost the race cannot manufacture a
+        // new abort on an empty primary after another D has already sealed.
+        match step {
+            Step::Decide {
+                plan,
+                commit: None,
+                prepared,
+            } => {
+                let a = self.active.read();
+                let state = &a.state;
+                let known = state.transactions.records.contains_key(&plan.id);
+                if !known
+                    && (state.cursor.round != plan.round
+                        || state.cursor.closing.is_some() && prepared.is_empty())
+                {
+                    return Err(E::ServerBusy("stale recovery round".into()));
+                }
+                // An orphan can have a real secondary prewrite but no primary.
+                // This evidence authorizes a veto only, never a commit. Keep
+                // the durable rollback format proof-free for deterministic replay.
+                if !prepared.is_empty() {
+                    let (&id, receipt) = prepared.first_key_value().unwrap();
+                    if prepared.len() != 1 {
+                        return Err(reject("expected one orphan proof"));
+                    }
+                    let member = plan.participants.get(&id).ok_or(E::WriterFenced)?;
+                    plan.check_prepare(member, receipt, plan.digest()?)?;
+                    prepared.clear();
+                }
+            }
+            Step::Resolve(v) => {
+                let a = self.active.read();
+                if v.plan.round != a.state.cursor.round
+                    && !a.state.transactions.records.contains_key(&v.plan.id)
+                {
+                    return Err(E::ServerBusy("stale recovery round".into()));
+                }
+            }
+            _ => {}
+        }
         let Step::Start {
             plan,
             writes,

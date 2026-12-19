@@ -105,6 +105,7 @@ impl DataMachine {
         at: Position,
         bytes: &[u8],
         limit: Option<&simpledb_consensus::CopyBudget>,
+        warm: bool,
     ) -> R<Active> {
         if bytes.len() < 40
             || &bytes[..4] != MAGIC
@@ -136,6 +137,7 @@ impl DataMachine {
             || m.manifest_id != cur.manifest
             || m.last_flushed_wal_seq > cur.visible_lsn
             || m.last_flushed_ts > cur.visible_ts
+            || m.min_retained_gc_ts > cur.gc.min(cur.visible_ts)
         {
             return Err(cor("snapshot position, version or identity mismatch"));
         }
@@ -174,6 +176,12 @@ impl DataMachine {
                 .await?
                 .ok_or_else(|| cor("missing checkpoint SST"))?;
             v.check(&bytes)?;
+            // Cold boot already fetched and verified these bytes. Keep their
+            // encoded blocks in the shared bounded cache. Offline replay and
+            // tentative installs must never evict the serving working set.
+            if warm {
+                SstReader::cache_uploaded(&old.cache, sst, &bytes).await?;
+            }
             count += 1;
         }
         if count != image.state.objects.len() {
@@ -341,5 +349,103 @@ impl DataMachine {
             Self::pack(image)?.ok_or_else(|| cor("restore seed exceeds snapshot budget"))?;
         target.restore(at, &bytes).await?;
         Ok(bytes)
+    }
+}
+
+impl DataMachine {
+    /// Reconcile a mounted replica's L1 with the manifest *after* suffix
+    /// replay. A checkpoint can still name the inputs of a later compaction.
+    /// This is best effort. A cold cache cannot delay voting or block apply.
+    pub async fn refresh_cache(
+        &self,
+        prior: Option<&Mf>,
+        current: &Mf,
+        allowance: u64,
+        limiter: &crate::compaction::CompactionIoLimiter,
+        cancel: &(dyn Fn() -> bool + Send + Sync),
+    ) -> R<u64> {
+        use crate::cache::{BlockCacheKey, sst_id_key};
+        let files = |m: &Mf| {
+            m.l0_ssts
+                .iter()
+                .chain(m.levels.iter().flatten())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let live = files(current);
+        let current_ids = live
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let old = prior.map(files).unwrap_or_default();
+        let (core, retired) = {
+            let a = self.active.read();
+            let retired = if prior.is_none() {
+                a.state
+                    .retired
+                    .keys()
+                    .filter_map(|p| {
+                        p.strip_suffix(".sst")?
+                            .rsplit_once('_')
+                            .map(|(_, id)| id.to_string())
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
+            (a.core.clone(), retired)
+        };
+        for id in old
+            .iter()
+            .map(|s| s.id.as_str())
+            .chain(retired.iter().map(String::as_str))
+        {
+            if !current_ids.contains(id) {
+                core.cache.retire_sst(id).await;
+            }
+        }
+        // Large working sets retain demand caching. Never read an entire
+        // unbounded database for cache population or evict another LS's share.
+        if live.iter().fold(0u64, |n, s| n.saturating_add(s.file_size)) > allowance {
+            return Ok(0);
+        }
+        let old_ids = old
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut fetched = 0u64;
+        for s in &live {
+            if old_ids.contains(s.id.as_str()) {
+                continue;
+            }
+            let id = sst_id_key(&s.id);
+            if core.cache.peek_meta(id).is_some()
+                && core.cache.has_l1_block(BlockCacheKey {
+                    sst_id: id,
+                    offset: 0,
+                })
+            {
+                continue;
+            }
+            if cancel() {
+                break;
+            }
+            let Some(v) = self.active.read().state.objects.get(&s.path).cloned() else {
+                continue;
+            };
+            limiter.throttle(v.bytes, cancel).await;
+            if cancel() {
+                break;
+            }
+            let bytes = core
+                .store
+                .get(&s.path)
+                .await?
+                .ok_or_else(|| cor("missing live SST"))?;
+            v.check(&bytes)?;
+            SstReader::cache_uploaded(&core.cache, s, &bytes).await?;
+            fetched += v.bytes;
+        }
+        Ok(fetched)
     }
 }

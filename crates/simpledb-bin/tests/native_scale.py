@@ -132,7 +132,7 @@ def remove(c, i):
     id = submit(c, "drain", "--target", i)
     def pause(r):
         j = r["job"]
-        if not getattr(c, "pause_publisher", False) or phase(j) not in ("Catching", "Promoting", "Joint"):
+        if not getattr(c, "pause_publisher", False) or phase(j) not in ("Promoting", "Joint", "Verifying"):
             return
         if j["changes"][len(j["completed"])]["group"] != 1:
             return
@@ -140,10 +140,24 @@ def remove(c, i):
         assert pid > 1
         os.kill(pid, signal.SIGSTOP)
         try:
-            time.sleep(1.8)
-            pending = status(c, id)
-            assert not pending["job"]["stop"], pending["job"]
-            print("publisher outage", phase(pending["job"]), pending["blocked"], flush=True)
+            # A slow move alone cannot demonstrate that the final proof is
+            # required. Observe the blocked drain after the last vote moves.
+            deadline = time.monotonic() + 20
+            pending = None
+            while time.monotonic() < deadline:
+                time.sleep(.12)
+                try:
+                    pending = status(c, id)
+                except RuntimeError:
+                    continue  # M can be transferring leadership here.
+                job = pending["job"]
+                assert not job["stop"] and not job["finished"], job
+                if (phase(job) == "Finalizing" and len(job["completed"]) == len(job["changes"])
+                        and "object store pending" in (pending["blocked"] or "")):
+                    print("publisher outage", phase(job), pending["blocked"], flush=True)
+                    break
+            else:
+                raise TimeoutError(("did not observe publisher gate", pending))
         finally:
             os.kill(pid, signal.SIGCONT)
         c.pause_publisher = False
@@ -243,6 +257,7 @@ class Ledger:
         self.quit = threading.Event()
         self.records = []
         self.retry = []
+        self.attempts = []
         self.reads = 0
         with contextlib.closing(c.connect(c.sponsor)) as a:
             self.layout = placement(c, a, "online", boundaries(1000000*self.g, self.g), True)
@@ -258,7 +273,9 @@ class Ledger:
                 token = f"online-{i}"
                 deadline = time.monotonic()+70
                 while True:
+                    sent = time.monotonic()
                     state, lsn, why = request(a, stmt, "write", ks, token)
+                    self.attempts.append((i, "write", sent, time.monotonic(), state, len(ks)))
                     if state == "ok":
                         break
                     if state == "mismatch" or time.monotonic() > deadline:
@@ -268,6 +285,7 @@ class Ledger:
                 self.records.append((ks, stmt, token, lsn))
                 if i % 4 == 0:
                     deadline = time.monotonic()+30
+                    sent = time.monotonic()
                     while True:
                         try:
                             r = a.sql(f"SELECT v FROM online WHERE id={ks[-1]}", min_lsn=lsn)
@@ -278,6 +296,7 @@ class Ledger:
                             time.sleep(.03)
                     assert r["rows"] == [[ks[-1]*7]], r
                     self.reads += 1
+                    self.attempts.append((i, "read", sent, time.monotonic(), "ok", 1))
                 time.sleep(.02)
 
     def check(self):
@@ -288,7 +307,7 @@ class Ledger:
             assert actual == expected, (len(actual), len(expected))
             for _, stmt, token, lsn in self.records[::max(1, len(self.records)//16)]:
                 assert a.sql(stmt, token)["lsn"] == lsn
-        (self.c.dir / "ledger.json").write_text(json.dumps(dict(records=self.records, retries=self.retry, reads=self.reads)))
+        (self.c.dir / "ledger.json").write_text(json.dumps(dict(records=self.records, retries=self.retry, reads=self.reads, attempts=self.attempts)))
         print("verified", len(self.records), "writes", len(expected), "rows",
               self.reads, "causal reads", len(self.retry), "same-key retries", self.retry[:2], flush=True)
 

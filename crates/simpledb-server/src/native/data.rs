@@ -22,7 +22,28 @@ use uuid::Uuid;
 
 mod pipeline;
 pub use pipeline::Measurements;
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LsmStatus {
+    pub running: bool,
+    pub pending: bool,
+    pub caching: bool,
+    pub cache_bytes_fetched: u64,
+    pub cache_errors: u64,
+    pub installed: u64,
+    pub failed: u64,
+    pub merges_us: u64,
+    pub l0: usize,
+    pub levels: Vec<usize>,
+    pub live_bytes: u64,
+    pub memtable_bytes: u64,
+    pub retired_bytes: u64,
+}
+
 struct Slot {
+    compact: Mutex<()>,
+    cached: Mutex<Option<Arc<simpledb_storage::Manifest>>>,
+    cache_version: std::sync::atomic::AtomicU64,
+    lsm: parking_lot::Mutex<LsmStatus>,
     pipeline: pipeline::Writer,
     machine: Arc<DataMachine>,
     serial: Mutex<u64>,
@@ -35,7 +56,10 @@ pub(super) struct Data {
     pool: OnceCell<Pool>,
     slots: RwLock<BTreeMap<u64, Arc<Slot>>>,
     cache: TieredCache,
-    store: ObjectStoreClient,
+    cache_bytes: u64,
+    compactions: tokio::sync::Semaphore,
+    limiter: simpledb_storage::compaction::CompactionIoLimiter,
+    pub(super) store: ObjectStoreClient,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -84,14 +108,15 @@ pub enum DataRead {
         key: Bytes,
         ts: Option<u64>,
     },
+    SmallPoint(Access, Bytes),
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
     Computed(Bytes),
     StrictWindow(simpledb_storage::engine::native::strict::Window),
     Captured(simpledb_storage::backup::Piece),
-    Progress(Position, Frontier),
-    Barrier(Position, Frontier, u64),
+    Progress(Position, Box<Frontier>),
+    Barrier(Position, Box<Frontier>, u64),
     Applied(ResultData),
     Resolution(Option<BatchResult>),
     Transaction(Option<Box<TxStatus>>),
@@ -99,15 +124,24 @@ pub enum DataReply {
     Version(Option<u64>),
     Page(Vec<(Bytes, Bytes)>, bool),
     Point(Option<(u64, Bytes)>),
+    SmallPoint(Option<simpledb_storage::engine::native::PointVersion>),
 }
 impl Data {
     pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
+        let budget = simpledb_common::GlobalMemoryBudget::new(None);
+        let budget_bytes = budget.block_cache_budget_bytes();
+        let cache = TieredCache::new(budget_bytes, None);
         Ok(Self {
             reserved: Default::default(),
-            queries: simpledb_sql::qos::TenantMemRegistry::new(),
+            queries: simpledb_sql::TenantMemRegistry::new_with_global_budget(Some(budget)),
             pool: Default::default(),
             slots: Default::default(),
-            cache: TieredCache::new(StorageConfig::default().block_cache_bytes, None),
+            cache,
+            cache_bytes: budget_bytes,
+            compactions: tokio::sync::Semaphore::new(1),
+            limiter: simpledb_storage::compaction::CompactionIoLimiter::new(
+                StorageConfig::default().compaction_io_limit_bytes_per_sec,
+            ),
             store,
         })
     }
@@ -126,6 +160,32 @@ impl Data {
             .read()
             .iter()
             .map(|(&id, s)| (id, s.pipeline.metrics()))
+            .collect()
+    }
+    pub fn lsm(&self) -> BTreeMap<u64, LsmStatus> {
+        self.slots
+            .read()
+            .iter()
+            .map(|(&id, slot)| {
+                let mut out = slot.lsm.lock().clone();
+                let m = slot.machine.manifest();
+                out.l0 = m.l0_ssts.len();
+                out.pending = slot.machine.needs_compaction();
+                out.caching = m.manifest_id
+                    != slot
+                        .cache_version
+                        .load(std::sync::atomic::Ordering::Acquire);
+                out.levels = m.levels.iter().map(Vec::len).collect();
+                out.live_bytes = m
+                    .l0_ssts
+                    .iter()
+                    .chain(m.levels.iter().flatten())
+                    .map(|s| s.file_size)
+                    .sum();
+                out.memtable_bytes = slot.machine.resident_bytes();
+                out.retired_bytes = slot.machine.retired_bytes();
+                (id, out)
+            })
             .collect()
     }
     pub fn objects(&self) -> simpledb_storage::store::ObjectStoreMetricsSnapshot {
@@ -169,6 +229,9 @@ impl Data {
     }
 }
 impl Cluster {
+    pub fn query_memory(&self) -> Arc<simpledb_sql::TenantMemRegistry> {
+        self.data.queries.clone()
+    }
     pub fn local_machine(&self, id: u64) -> DbResult<Arc<DataMachine>> {
         let s = self.net.peer(id).ok_or(DbError::WriterFenced)?.status();
         if !s.voters.contains(&s.peer) || s.fault.is_some() {
@@ -236,7 +299,10 @@ impl Cluster {
         peer: &Peer,
         q: &DataRead,
     ) -> DbResult<DataReply> {
-        if let DataRead::Barrier(access) | DataRead::PointBarrier(access, _) = q {
+        if let DataRead::Barrier(access)
+        | DataRead::PointBarrier(access, _)
+        | DataRead::SmallPoint(access, _) = q
+        {
             let slot = self.data.local(id)?;
             let m = &slot.machine;
             let mut at = peer.read_index().await?;
@@ -247,15 +313,32 @@ impl Cluster {
             // A write, resolution or Protect may have won the serial gate
             // while this reader was collecting its batched proof. Do not
             // pair that earlier index with a newer visibility frontier.
-            if *m.subscribe().borrow() > at.index {
-                at = peer.read_index().await?;
-                if *seen != at.term || *m.subscribe().borrow() > at.index {
-                    return Err(DbError::WriterFenced);
+            let latest = *m.subscribe().borrow();
+            if latest > at.index {
+                // A quorum proof taken after this call began is still needed.
+                // While the sequencer is held, a later committed and applied
+                // prefix of that same leader and configuration can only
+                // strengthen the index that a local follower must await.
+                let progress = peer.status();
+                if progress.is_leader()
+                    && progress.serving
+                    && progress.term == at.term
+                    && progress.config_index <= at.index
+                    && progress.applied >= latest
+                    && progress.stable >= progress.applied
+                    && progress.committed >= progress.applied
+                {
+                    at.index = progress.applied;
+                } else {
+                    at = peer.read_index().await?;
+                    if *seen != at.term || *m.subscribe().borrow() > at.index {
+                        return Err(DbError::WriterFenced);
+                    }
                 }
             }
             let cur = m.cursor();
             m.check_access(access)?;
-            if let DataRead::PointBarrier(_, key) = q {
+            if let DataRead::PointBarrier(_, key) | DataRead::SmallPoint(_, key) = q {
                 m.check_point_pending(access, key)?;
             } else if m.waiting_for_publication(access.ts) {
                 return Err(crate::busy_err("read waiting for publication"));
@@ -282,7 +365,23 @@ impl Cluster {
             if peer.status().term != at.term || !peer.status().is_leader() {
                 return Err(DbError::WriterFenced);
             }
-            return Ok(DataReply::Barrier(at, m.cursor(), m.max_read()));
+            if let DataRead::SmallPoint(_, key) = q {
+                let bound = m.cursor();
+                if bound.activated.is_none() || bound.protected_index == 0 {
+                    return Err(crate::busy_err("initial baseline not installed"));
+                }
+                // No follower catchup or second quorum read. Bind the view
+                // while sequenced and release the gate before any SST I/O.
+                let view = m.view();
+                drop(seen);
+                let value = view.small_point(key, access.ts.min(view.limit())).await?;
+                let current = peer.status();
+                if !current.is_leader() || current.term != at.term {
+                    return Err(DbError::WriterFenced);
+                }
+                return Ok(DataReply::SmallPoint(value));
+            }
+            return Ok(DataReply::Barrier(at, Box::new(m.cursor()), m.max_read()));
         }
         let machine = self.local_machine(id)?;
         let at = peer.read_index().await?;
@@ -356,8 +455,10 @@ impl Cluster {
                     lsn: cursor.lsn,
                 })
             }
-            DataRead::Barrier(_) | DataRead::PointBarrier(_, _) => unreachable!(),
-            DataRead::Progress => DataReply::Progress(at, machine.cursor()),
+            DataRead::Barrier(_) | DataRead::PointBarrier(_, _) | DataRead::SmallPoint(_, _) => {
+                unreachable!()
+            }
+            DataRead::Progress => DataReply::Progress(at, Box::new(machine.cursor())),
             DataRead::Transaction(id) => {
                 DataReply::Transaction(machine.transaction_status(*id).map(Box::new))
             }
@@ -438,6 +539,28 @@ impl Cluster {
     ) -> DbResult<(Position, Frontier, u64)> {
         self.read_barrier_for(id, snap, tables, None).await
     }
+    pub async fn small_point(
+        &self,
+        id: u64,
+        snap: &Snapshot,
+        key: Bytes,
+    ) -> DbResult<Option<simpledb_storage::engine::native::PointVersion>> {
+        let a = Self::access(snap, vec![]);
+        match self.read_group(id, DataRead::SmallPoint(a, key)).await? {
+            DataReply::SmallPoint(point) => Ok(point),
+            _ => Err(crate::cor_err("invalid point response")),
+        }
+    }
+    fn access(snap: &Snapshot, tables: Vec<u64>) -> Access {
+        Access {
+            instance: snap.instance,
+            ts: snap.ts,
+            proof: snap.ticket.guard,
+            tables,
+            schema: snap.ticket.schema,
+            epoch: 1,
+        }
+    }
     pub async fn read_barrier_for(
         &self,
         id: u64,
@@ -445,20 +568,13 @@ impl Cluster {
         tables: Vec<u64>,
         key: Option<Bytes>,
     ) -> DbResult<(Position, Frontier, u64)> {
-        let access = Access {
-            instance: snap.instance,
-            ts: snap.ts,
-            proof: snap.ticket.guard,
-            tables,
-            schema: snap.ticket.schema,
-            epoch: 1,
-        };
+        let access = Self::access(snap, tables);
         let q = match key {
             Some(k) => DataRead::PointBarrier(access, k),
             None => DataRead::Barrier(access),
         };
         match self.read_group(id, q).await? {
-            DataReply::Barrier(at, cur, floor) => Ok((at, cur, floor)),
+            DataReply::Barrier(at, cur, floor) => Ok((at, *cur, floor)),
             _ => Err(crate::cor_err("missing read proof")),
         }
     }
@@ -508,10 +624,88 @@ impl Cluster {
                 machine,
                 serial: Mutex::new(0),
                 flush: Mutex::new(()),
+                compact: Mutex::new(()),
+                cached: Mutex::new(None),
+                cache_version: Default::default(),
+                lsm: Default::default(),
                 upload: Mutex::new(None),
             }),
         );
         Ok(())
+    }
+
+    async fn pin_sst(
+        &self,
+        owner: Uuid,
+        object: simpledb_common::native::ObjectVersion,
+    ) -> DbResult<()> {
+        self.write_meta(MetaCommand::Object(ObjectAction {
+            object,
+            operation: Operation::Pin(owner),
+        }))
+        .await?;
+        Ok(())
+    }
+
+    async fn compact(&self, id: u64, peer: &Peer, slot: &Slot) -> DbResult<()> {
+        let Ok(_lock) = slot.compact.try_lock() else {
+            return Ok(());
+        };
+        let term = peer.status().term;
+        let cancel = || {
+            let s = peer.status();
+            !s.is_leader()
+                || s.term != term
+                || !s.serving
+                || !self
+                    .data
+                    .local(id)
+                    .is_ok_and(|s| std::ptr::eq(s.as_ref(), slot))
+        };
+        let _permit = self
+            .data
+            .compactions
+            .acquire()
+            .await
+            .map_err(crate::int_err)?;
+        if cancel() {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        slot.lsm.lock().running = true;
+        let result = async {
+            let Some(plan) = slot
+                .machine
+                .plan_compaction(&self.data.limiter, &cancel, |owner, v| {
+                    self.pin_sst(owner, v)
+                })
+                .await?
+            else {
+                return Ok(false);
+            };
+            // Serialize only the swap with flush. A newly appended L0 file
+            // can survive unchanged while an older prefix is being merged.
+            let _install = slot.flush.lock().await;
+            if cancel() {
+                return Err(DbError::WriterFenced);
+            }
+            self.local_write(id, peer, plan).await?;
+            Ok(true)
+        }
+        .await;
+        let mut stats = slot.lsm.lock();
+        stats.running = false;
+        stats.merges_us += start.elapsed().as_micros() as u64;
+        match result {
+            Ok(merged) => {
+                stats.installed += u64::from(merged);
+                Ok(())
+            }
+            Err(e) => {
+                stats.failed += 1;
+                Err(e)
+            }
+        }
     }
 
     async fn flush(&self, id: u64, peer: &Peer, slot: &Slot) -> DbResult<()> {
@@ -535,11 +729,8 @@ impl Cluster {
         };
         for (sst, v) in &upload.plan.files {
             let owner = ulid::Ulid::from_string(&sst.id).map_err(crate::cor_err)?;
-            self.write_meta(MetaCommand::Object(ObjectAction {
-                object: v.clone(),
-                operation: Operation::Pin(Uuid::from_bytes(owner.to_bytes())),
-            }))
-            .await?;
+            self.pin_sst(Uuid::from_bytes(owner.to_bytes()), v.clone())
+                .await?;
         }
         upload.upload().await?;
         if peer.status().term != term {
@@ -550,11 +741,64 @@ impl Cluster {
         Ok(())
     }
 
+    async fn refresh_cache(&self, id: u64, slot: &Slot) {
+        let Ok(mut prior) = slot.cached.try_lock() else {
+            return;
+        };
+        let m = slot.machine.manifest();
+        if prior
+            .as_ref()
+            .is_some_and(|p| p.manifest_id == m.manifest_id)
+        {
+            return;
+        }
+        let allowance = self.data.cache_bytes / self.spec.streams.len().max(1) as u64;
+        let cancelled = || {
+            self.stopping.load(std::sync::atomic::Ordering::Acquire)
+                || !self
+                    .data
+                    .local(id)
+                    .is_ok_and(|s| std::ptr::eq(s.as_ref(), slot))
+        };
+        match slot
+            .machine
+            .refresh_cache(
+                prior.as_deref(),
+                &m,
+                allowance,
+                &self.data.limiter,
+                &cancelled,
+            )
+            .await
+        {
+            Ok(bytes) => slot.lsm.lock().cache_bytes_fetched += bytes,
+            Err(e) => {
+                slot.lsm.lock().cache_errors += 1;
+                tracing::warn!(id,%e,"SST cache refresh deferred to demand reads");
+            }
+        }
+        slot.cache_version
+            .store(m.manifest_id, std::sync::atomic::Ordering::Release);
+        *prior = Some(m);
+    }
+
     pub(super) async fn serve_streams(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let mut tick = crate::skip_interval(Duration::from_millis(200));
         loop {
             tokio::select! {_=crate::tls::wait_shutdown(&mut shutdown)=>break,_=tick.tick()=>{}}
             for (id, cursor) in self.data.cursors() {
+                if let Ok(slot) = self.data.local(id)
+                    && cursor.manifest
+                        != slot
+                            .cache_version
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    && slot.cached.try_lock().is_ok()
+                {
+                    let cluster = self.clone();
+                    tokio::spawn(async move {
+                        cluster.refresh_cache(id, &slot).await;
+                    });
+                }
                 let Some(peer) = self.net.peer(id).filter(|p| p.status().is_leader()) else {
                     continue;
                 };
@@ -566,9 +810,18 @@ impl Cluster {
                     if let Err(e) = self.local_write(id, &peer, init).await {
                         tracing::debug!(id,%e,"stream initialization pending");
                     }
-                } else if let Ok(slot) = self.data.local(id)
-                    && (slot.machine.needs_freeze() || slot.machine.has_frozen())
-                {
+                } else if let Ok(slot) = self.data.local(id) {
+                    if slot.machine.needs_compaction() && slot.compact.try_lock().is_ok() {
+                        let (cluster, slot, peer) = (self.clone(), slot.clone(), peer.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = cluster.compact(id, &peer, &slot).await {
+                                tracing::warn!(id,%e,"stream compaction pending");
+                            }
+                        });
+                    }
+                    if !(slot.machine.needs_freeze() || slot.machine.has_frozen()) {
+                        continue;
+                    }
                     let cluster = self.clone();
                     tokio::spawn(async move {
                         if let Err(e) = cluster.flush(id, &peer, &slot).await {

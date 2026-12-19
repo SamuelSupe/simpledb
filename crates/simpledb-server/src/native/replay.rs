@@ -115,7 +115,14 @@ pub(super) async fn replay_at(
     publish_view: bool,
 ) -> DbResult<Rebuild> {
     let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
-    let store = ObjectStoreClient::new(&cfg)?;
+    replay_from(spec, head, publish_view, ObjectStoreClient::new(&cfg)?).await
+}
+async fn replay_from(
+    spec: Arc<ClusterSpec>,
+    head: Head,
+    publish_view: bool,
+    store: ObjectStoreClient,
+) -> DbResult<Rebuild> {
     let repo = Repository::new(spec.clone(), store.clone());
     let mut chain = repo.chain(&head).await?.into_iter();
     let base = chain
@@ -142,45 +149,7 @@ pub(super) async fn replay_at(
         replay_bytes: 0,
     };
     rebuilt.validate(&rebuilt.manifest)?;
-    for m in chain {
-        let previous = &rebuilt.manifest.pieces;
-        let mut windows = BTreeMap::new();
-        let mut expected = BTreeMap::new();
-        let round = m.log_round()?;
-        for (&id, piece) in &m.pieces {
-            if piece.position == previous[&id].position {
-                continue;
-            }
-            let machine: &dyn StateMachine = if id == META {
-                rebuilt.meta.as_ref()
-            } else {
-                rebuilt.groups[&id].as_ref()
-            };
-            rebuilt.replay_bytes += repo
-                .replay(&m.owner, round, &previous[&id], piece, machine)
-                .await?;
-            if m.strict.is_some() {
-                let w = rebuilt
-                    .groups
-                    .get(&id)
-                    .ok_or(DbError::WriterFenced)?
-                    .strict_window(previous[&id].position.index, round)?;
-                windows.insert(id, w);
-                expected.insert(id, (piece.position, piece.lsn));
-            }
-        }
-        if let Some(open) = &m.strict {
-            let selection = simpledb_storage::engine::native::strict::select(
-                &windows,
-                rebuilt.manifest.strict.as_ref(),
-            )?;
-            if selection.ends != expected || selection.open != *open {
-                return Err(crate::cor_err("invalid Strict dependency closure"));
-            }
-        }
-        rebuilt.validate(&m)?;
-        rebuilt.manifest = m;
-    }
+    rebuilt.extend(&repo, chain).await?;
     let proof = rebuilt.proof()?;
     if publish_view {
         rebuilt
@@ -195,6 +164,63 @@ pub(super) async fn replay_at(
     }
     Ok(rebuilt)
 }
+impl Rebuild {
+    async fn extend(
+        &mut self,
+        repo: &Repository,
+        chain: impl IntoIterator<Item = Manifest>,
+    ) -> DbResult<()> {
+        for m in chain {
+            let previous = &self.manifest.pieces;
+            let mut windows = BTreeMap::new();
+            let mut expected = BTreeMap::new();
+            let round = m.log_round()?;
+            for (&id, piece) in &m.pieces {
+                if piece.position == previous[&id].position {
+                    continue;
+                }
+                let machine: &dyn StateMachine = if id == META {
+                    self.meta.as_ref()
+                } else {
+                    self.groups[&id].as_ref()
+                };
+                self.replay_bytes += repo
+                    .replay(&m.owner, round, &previous[&id], piece, machine)
+                    .await?;
+                if m.strict.is_some() {
+                    let w = self
+                        .groups
+                        .get(&id)
+                        .ok_or(DbError::WriterFenced)?
+                        .strict_window(previous[&id].position.index, round)?;
+                    windows.insert(id, w);
+                    expected.insert(id, (piece.position, piece.lsn));
+                }
+            }
+            if let Some(open) = &m.strict {
+                let selection = simpledb_storage::engine::native::strict::select(
+                    &windows,
+                    self.manifest.strict.as_ref(),
+                )?;
+                if selection.ends != expected || selection.open != *open {
+                    return Err(crate::cor_err("invalid Strict dependency closure"));
+                }
+            }
+            self.validate(&m)?;
+            self.manifest = m;
+        }
+        Ok(())
+    }
+
+    async fn catch_up(&mut self, repo: &Repository, head: Head) -> DbResult<()> {
+        if head == self.head {
+            return Ok(());
+        }
+        let suffix = repo.descendants(&self.head, &head).await?;
+        self.head = head;
+        self.extend(repo, suffix).await
+    }
+}
 pub async fn replay_archive(spec: Arc<ClusterSpec>) -> DbResult<Rebuild> {
     let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
     let repo = Repository::new(spec.clone(), ObjectStoreClient::new(&cfg)?);
@@ -207,35 +233,62 @@ pub async fn verify_baseline(spec: Arc<ClusterSpec>) -> DbResult<VerifiedBase> {
 impl Cluster {
     /// Use the already sealed positions, not live captures taken at different times.
     pub async fn roll_base(&self) -> DbResult<Published> {
-        // Freeze only root publication. The data round is open throughout
-        // reconstruction. Otherwise a busy writer can starve every base CAS.
-        let _serial = self.backup.serial.lock().await;
-        let state = self.recovery().await?;
-        if state.closing.is_some() || state.retirement.is_some() {
-            return Err(crate::busy_err(
-                "finish the active cut before rolling the base",
-            ));
-        }
+        // Only one image can be rebuilt per publisher. Replaying the entire
+        // immutable chain does not block foreground Strict publication.
+        let _builder = self
+            .backup
+            .rebuilding
+            .try_lock()
+            .map_err(|_| crate::busy_err("rolling base already in progress"))?;
         let p = self
             .backup
             .publisher
             .read()
             .clone()
             .ok_or(DbError::WriterFenced)?;
-        let (head, previous) = p.repo().latest().await?;
-        if previous.strict.is_some() {
-            return Err(crate::busy_err("seal Strict deltas before rolling base"));
+        let repo = p.repo();
+        let (initial, first) = repo.latest().await?;
+        if initial.publisher != p.authority() {
+            return Err(DbError::WriterFenced);
         }
-        if previous.base {
-            return Ok(previous.proof(head.tip.as_ref().unwrap().digest));
+        if first.base {
+            return Ok(first.proof(initial.tip.as_ref().unwrap().digest));
         }
-        let rebuilt = replay_at(self.spec.clone(), head.clone(), false).await?;
+        let mut rebuilt =
+            replay_from(self.spec.clone(), initial, false, self.data.store.clone()).await?;
+        // Catch up once outside the lock as well. A busy cluster can append
+        // several manifests while previous snapshots and SSTs are verified.
+        let (recent, _) = repo.latest().await?;
+        rebuilt.catch_up(repo, recent).await?;
+
+        let serial = self.backup.serial.lock().await;
+        let state = self.recovery().await?;
+        if state.closing.is_some() || state.retirement.is_some() {
+            return Err(crate::busy_err(
+                "finish the active cut before rolling the base",
+            ));
+        }
+        if state.active.as_ref().is_some_and(|a| a.strict_delta) {
+            // A stream of fast publications must never starve a full base.
+            // Reuse the complete seal protocol, including orphan resolution.
+            self.publish_locked(true, &serial).await?;
+        }
+        let (head, previous) = repo.latest().await?;
+        if head.publisher != p.authority() || previous.strict.is_some() {
+            return Err(DbError::WriterFenced);
+        }
+        rebuilt.catch_up(repo, head.clone()).await?;
+        if rebuilt.manifest != previous {
+            return Err(DbError::WriterFenced);
+        }
         let mut pieces = BTreeMap::new();
         for (&id, prior) in &previous.pieces {
             let machine: &dyn StateMachine = if id == META {
                 rebuilt.meta.as_ref()
             } else {
-                rebuilt.groups[&id].as_ref()
+                let data = &rebuilt.groups[&id];
+                data.verify_files().await?;
+                data.as_ref()
             };
             let bytes = machine
                 .backup(prior.position)
@@ -253,7 +306,10 @@ impl Cluster {
             );
         }
         let r = self.recovery().await?;
-        if r.closing.is_some() || r.active.as_ref() != Some(&rebuilt.proof()?) {
+        if r.closing.is_some()
+            || r.retirement.is_some()
+            || r.active.as_ref() != Some(&rebuilt.proof()?)
+        {
             return Err(DbError::WriterFenced);
         }
         let base = Manifest {
@@ -352,7 +408,7 @@ impl Cluster {
                 };
                 if self.net.peer(META).is_some_and(|p| p.status().is_leader())
                     && r.closing.is_none()
-                    && !active.strict_delta
+                    && r.retirement.is_none()
                     && (active.sequence.saturating_sub(b.sequence) >= 128
                         || r.replay_bytes >= 128 << 20)
                 {

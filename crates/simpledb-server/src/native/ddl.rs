@@ -39,6 +39,39 @@ impl Cluster {
             .try_collect()
             .await
     }
+    /// A recovery worker may have finished this barrier while the original
+    /// coordinator was still collecting prepare replies. Only Expose certifies
+    /// the outcome, including the S3 proof required by Strict.
+    pub async fn confirm_change(&self, begun: &Job, commit: bool) -> DbResult<Job> {
+        let id = begun.barrier.job;
+        let verify = async {
+            let mut delay = 20;
+            loop {
+                match self.admission_query(Query::Job(Some(id))).await {
+                    Ok(Reply::Job(Some(j))) => {
+                        if j.barrier != begun.barrier
+                            || j.change != begun.change
+                            || j.decision.as_ref().is_some_and(|d| d.commit != commit)
+                        {
+                            return Err(DbError::WriterFenced);
+                        }
+                        if j.final_at.is_some() && j.decision.is_some() {
+                            return Ok(*j);
+                        }
+                    }
+                    Err(e) if e.is_retryable() || matches!(e, DbError::CommitOutcomeUnknown(_)) => {
+                    }
+                    Err(e) => return Err(e),
+                    _ => return Err(DbError::WriterFenced),
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(160);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), verify)
+            .await
+            .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
+    }
     pub async fn finish_change(&self, id: Uuid, commit: bool) -> DbResult<Job> {
         self.finish_with_rows(id, commit, &Default::default()).await
     }

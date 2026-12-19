@@ -458,6 +458,16 @@ async fn s3_schema_redo_requires_every_participant_and_survives_coordinator_exit
             .await
             .unwrap();
         assert!(origin.finish_change(id, true).await.is_err());
+        // The metadata job exists, but a missing participant cannot be
+        // mistaken for a completed operation even from a different ingress.
+        assert!(
+            timeout(
+                Duration::from_millis(80),
+                replacement.confirm_change(&job, true)
+            )
+            .await
+            .is_err()
+        );
         assert!(origin.read_barrier(2, &snapshot, vec![]).await.is_err());
         if commit {
             origin
@@ -477,6 +487,19 @@ async fn s3_schema_redo_requires_every_participant_and_survives_coordinator_exit
         })
         .await
         .unwrap();
+        // A caller which lost the reply may still have the initial
+        // undecided job. Resolve, without replaying the row rewrite.
+        let resolved = nodes[&3]
+            .cluster
+            .confirm_change(&job, commit)
+            .await
+            .unwrap();
+        assert!(resolved.final_at.is_some());
+        assert_eq!(resolved.finished.len(), 3);
+        assert!(replacement.confirm_change(&job, !commit).await.is_err());
+        let mut wrong = job.clone();
+        wrong.barrier.begin.index += 1;
+        assert!(replacement.confirm_change(&wrong, commit).await.is_err());
         assert!(replacement.finish_change(id, !commit).await.is_err());
         for g in [2, 3] {
             let DataReply::Point(row) = replacement
@@ -497,4 +520,198 @@ async fn s3_schema_redo_requires_every_participant_and_survives_coordinator_exit
     }
     drop((origin, replacement, s));
     teardown(root, nodes).await;
+}
+
+#[tokio::test]
+async fn native_projected_join_advances_an_empty_page_and_scopes_the_cursor() {
+    use simpledb_common::{
+        Datum, codec,
+        config::{ObjectStoreConfig, StorageConfig},
+        native::Position,
+    };
+    use simpledb_consensus::StateMachine;
+    use simpledb_sql::dist_cell::{CellBudget, join::JoinScan};
+    use simpledb_storage::{
+        ObjectStoreClient, WriteOp,
+        engine::native::{Action, BatchCommand, DataMachine, ResultData},
+    };
+
+    let s = spec();
+    let g = s.groups().nth(1).unwrap();
+    let m = DataMachine::new(
+        &s,
+        g.clone(),
+        StorageConfig::default(),
+        ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let apply = async |index, action| {
+        let cmd = bincode::serialize(&m.command(1, action)).unwrap();
+        let bytes = m
+            .apply(
+                Position {
+                    index,
+                    term: 1,
+                    group: g.uuid,
+                },
+                &cmd,
+            )
+            .await
+            .unwrap();
+        bincode::deserialize::<simpledb_common::DbResult<ResultData>>(&bytes)
+            .unwrap()
+            .unwrap();
+    };
+    apply(
+        1,
+        Action::Initialize {
+            bootstrap: s.bootstrap_id,
+            digest: s.digest(),
+        },
+    )
+    .await;
+    let key = |id| {
+        codec::encode_row_key_from_pk_bytes(1, 7, &codec::encode_pk_suffix(&[Datum::Int64(id)]))
+    };
+    let writes = (1..=131_075)
+        .map(|id| WriteOp::Put {
+            key: key(id),
+            value: codec::encode_row_inline_datums(&[Datum::Int64(id), Datum::Int64(2 * id)]),
+        })
+        .collect();
+    apply(
+        2,
+        Action::Batch(BatchCommand {
+            request: Uuid::new_v4(),
+            tenant: 1,
+            expected_lsn: 0,
+            schema: 1,
+            round: 1,
+            epoch: 1,
+            timestamp: 100,
+            unix_ms: 1,
+            writes,
+        }),
+    )
+    .await;
+    let schema=serde_json::from_value::<simpledb_catalog::TableSchema>(serde_json::json!({
+        "table_id":7,"db_id":1,"name":"t","columns":[
+        {"col_id":1,"name":"id","data_type":"BigInt","nullable":false,"auto_increment":false},
+        {"col_id":2,"name":"val","data_type":"BigInt","nullable":false,"auto_increment":false}],
+        "primary_key":["id"],"has_implicit_rowid":false,"indexes":[],"next_col_id":3,"next_index_id":1,
+        "blob_inline_threshold_bytes":4096,"schema_version":1
+    })).unwrap();
+    let scan = JoinScan::from_parts("t".into(), vec![0], vec!["val > 262144".into()])
+        .compile(&schema)
+        .unwrap();
+    let view = m.view();
+    let (first, after) = scan
+        .direct_page(&view, &schema, 1, 100, None, CellBudget::new())
+        .await
+        .unwrap();
+    assert!(first.is_empty());
+    let last = after.unwrap();
+    let (next, end) = scan
+        .direct_page(&view, &schema, 1, 100, Some(&last), CellBudget::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        next,
+        (131073..=131075)
+            .map(|i| vec![Datum::Int64(i)])
+            .collect::<Vec<_>>()
+    );
+    assert!(end.is_none());
+    assert!(
+        scan.direct_page(&view, &schema, 2, 100, Some(&last), CellBudget::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        scan.direct_page(&view, &schema, 1, 101, None, CellBudget::new())
+            .await
+            .is_err()
+    );
+    let slice = JoinScan::from_parts("t".into(), vec![1], vec!["id >= 4095 AND id < 4097".into()])
+        .compile(&schema)
+        .unwrap();
+    let (rows, none) = slice
+        .direct_page(&view, &schema, 1, 100, None, CellBudget::new())
+        .await
+        .unwrap();
+    assert_eq!(rows, [vec![Datum::Int64(8190)], vec![Datum::Int64(8192)]]);
+    assert!(none.is_none());
+
+    let mut qos = simpledb_sql::QueryQos::new(
+        &simpledb_common::TenantContext::default_tenant(),
+        Duration::from_secs(30),
+        Arc::default(),
+    );
+    let all = JoinScan::from_parts("t".into(), vec![0, 1], vec![])
+        .compile(&schema)
+        .unwrap();
+    let (chunk, pos) = all
+        .direct_page(&view, &schema, 1, 100, None, CellBudget::from_qos(&qos))
+        .await
+        .unwrap();
+    assert!(!chunk.is_empty() && chunk.len() < 131_072);
+    assert_eq!(pos, Some(key(chunk.len() as i64)));
+    assert!(qos.peak_reserved_bytes() > 0);
+    assert_eq!(qos.used_bytes(), 0);
+    qos.deadline = std::time::Instant::now();
+    assert!(matches!(
+        all.direct_page(
+            &view,
+            &schema,
+            1,
+            100,
+            pos.as_ref(),
+            CellBudget::from_qos(&qos)
+        )
+        .await,
+        Err(simpledb_common::DbError::QueryLimitExceeded(_))
+    ));
+
+    // A prefix bound on a composite PK must include zero and 0xff bytes
+    // in the second column but no row belonging to the next prefix.
+    let mut pair = schema.clone();
+    pair.table_id = 8;
+    pair.primary_key.push("val".to_owned());
+    pair.columns[1].data_type = simpledb_common::DataType::Blob;
+    let blob = Datum::Bytes(vec![0, 255, 0].into());
+    let mut writes = Vec::new();
+    for id in [3, 4, 5] {
+        let row = [Datum::Int64(id), blob.clone()];
+        writes.push(WriteOp::Put {
+            key: codec::encode_row_key_from_pk_bytes(1, 8, &codec::encode_pk_suffix(&row)),
+            value: codec::encode_row_inline_datums(&row),
+        });
+    }
+    apply(
+        3,
+        Action::Batch(BatchCommand {
+            request: Uuid::new_v4(),
+            tenant: 1,
+            expected_lsn: 1,
+            schema: 1,
+            round: 1,
+            epoch: 1,
+            timestamp: 101,
+            unix_ms: 2,
+            writes,
+        }),
+    )
+    .await;
+    let by_prefix = JoinScan::from_parts("t".into(), vec![1], vec!["id = 4".into()])
+        .compile(&pair)
+        .unwrap();
+    assert!(by_prefix.pk_range().is_some());
+    let (rows, end) = by_prefix
+        .direct_page(&m.view(), &pair, 1, 101, None, CellBudget::new())
+        .await
+        .unwrap();
+    assert_eq!(rows, [vec![blob]]);
+    assert!(end.is_none());
 }

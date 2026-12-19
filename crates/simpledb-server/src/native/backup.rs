@@ -17,6 +17,7 @@ pub(super) struct Backup {
     pub repo: Repository,
     pub(super) publisher: RwLock<Option<Publisher>>,
     pub(super) serial: tokio::sync::Mutex<()>,
+    pub(super) rebuilding: tokio::sync::Mutex<()>,
 }
 impl Backup {
     pub fn new(spec: Arc<ClusterSpec>, store: ObjectStoreClient) -> Self {
@@ -24,6 +25,7 @@ impl Backup {
             repo: Repository::new(spec, store),
             publisher: Default::default(),
             serial: Default::default(),
+            rebuilding: Default::default(),
         }
     }
 }
@@ -51,6 +53,9 @@ impl Cluster {
             Ok(Err(e @ DbError::Corruption(_))) => Err(e),
             Ok(Err(_)) | Err(_) => Ok(()),
         }
+    }
+    pub(crate) fn publication_updates(&self) -> watch::Receiver<u64> {
+        self.meta.publications()
     }
     pub async fn recovery(&self) -> DbResult<Recovery> {
         match self.read_meta(MetaQuery::Recovery).await? {

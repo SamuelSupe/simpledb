@@ -20,6 +20,24 @@ mod replace;
 pub use control::{Administration, Report, administer};
 pub use health::{Degraded, Health};
 
+/// Spread cold elections by the immutable bootstrap voter IDs. Replacements
+/// have new IDs and are equally eligible to win through normal PreVote.
+pub(super) fn initial_leaders(spec: &ClusterSpec) -> BTreeMap<u64, u64> {
+    let mut counts = BTreeMap::<u64, usize>::new();
+    spec.groups()
+        .skip(1)
+        .map(|g| {
+            let first = g
+                .voters
+                .into_iter()
+                .min_by_key(|id| counts.get(id).copied().unwrap_or(0))
+                .expect("three voters");
+            *counts.entry(first).or_default() += 1;
+            (g.id, first)
+        })
+        .collect()
+}
+
 pub(super) struct Topology {
     cached: RwLock<Option<Arc<Directory>>>,
     pub(super) blocked: RwLock<Option<String>>,
@@ -176,9 +194,10 @@ impl Cluster {
                 restore::seed_replica(&self.backup.repo, pool, &replica, machine.as_ref()).await?;
             }
         }
-        let peer = pool
-            .start(replica, created, machine, self.baseline.settings())
-            .await?;
+        let mut settings = self.baseline.settings();
+        settings.preferred_peer = self.initial_leaders.get(&group).copied();
+        settings.piggyback_commits = group != META && !self.baseline.broadcast;
+        let peer = pool.start(replica, created, machine, settings).await?;
         self.volume.bind(group)?;
         Ok(peer)
     }

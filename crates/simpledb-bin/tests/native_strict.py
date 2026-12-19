@@ -51,6 +51,17 @@ def verify(cluster):
     return json.loads(out)
 
 
+def private_after(cluster, node, prior):
+    # The HTTP acknowledgement need not wait for every follower to apply
+    # Protect. An older private prefix must never satisfy this observation.
+    report = cluster.status(node)
+    if not report or set(report["streams"]) != {"2", "3", "4"}:
+        return False
+    streams = report["streams"].values()
+    return all(g["visible_ts"] >= prior and g["lsn"] > g["visible_lsn"] == g["protected_lsn"]
+               for g in streams) and len({g["timestamp"] for g in streams}) == 1
+
+
 def test_strict(exe):
     with Cluster(exe, mode="strict") as c, ThreadPoolExecutor(10) as pool:
         with closing(c.connect()) as client:
@@ -68,12 +79,7 @@ def test_strict(exe):
         with pause_s3():
             commit = pool.submit(request, c, 1, "/v1/query", change, key)
 
-            def all_private():
-                report = c.status(2)
-                return report and len(report["streams"]) == 3 and all(
-                    g["lsn"] > g["visible_lsn"] == g["protected_lsn"] for g in report["streams"].values())
-
-            wait_until(all_private)
+            wait_until(lambda: private_after(c, 2, seed["lsn"]))
             reads = [pool.submit(request, c, i, "/v1/query", {"sql": select}) for i in (1, 2, 3)]
             stream = pool.submit(request, c, 2, "/v1/query/stream", {"sql": select})
             lookup = pool.submit(request, c, 3, "/v1/recovery/lookup", receipt)
@@ -120,10 +126,10 @@ def test_strict(exe):
 
         with pause_s3():
             delayed = pool.submit(request, c, 1, "/v1/query", change, {"Idempotency-Key":"timeout"})
-            wait_until(all_private)
+            wait_until(lambda: private_after(c, 2, written["lsn"]))
             status, data = delayed.result(20)
             assert status >= 400 and data["error"]["code"] == 1180, (status, data)
-            wait_until(all_private)
+            wait_until(lambda: private_after(c, 2, written["lsn"]))
         with closing(c.connect(3)) as client:
             replayed = client.sql(update, "timeout")
             assert replayed["rows_affected"] == 3
@@ -134,10 +140,12 @@ def test_strict(exe):
         # Disconnect the original SQL coordinator and the active Meta publisher.
         victim = next(g["leader"] for g in c.status(1)["groups"] if g["group"] == 1)
         live = next(i for i in c.nodes if i != victim)
-        active = c.status(live)["recovery"]["active"]
+        sequence = verify(c)["sequence"]
+        active = wait_until(lambda: (r := c.status(live)) and (root := r["recovery"]["active"]) and
+                            root["sequence"] >= sequence and root)
         with pause_s3():
             lost = pool.submit(request, c, victim, "/v1/query", change, {"Idempotency-Key":"lost"})
-            wait_until(all_private)
+            wait_until(lambda: private_after(c, live, replayed["lsn"]))
             c.stop(victim, kill=True)
             try:
                 raise AssertionError(lost.result(5))

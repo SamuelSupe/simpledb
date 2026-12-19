@@ -24,6 +24,9 @@ use simpledb_storage::{
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
+// The coordinator task outlives a cancelled HTTP request. Carry only
+// the validated W3C trace ID into its optional proof audit.
+tokio::task_local! { static TRACE_ID: String; }
 pub type Changes = BTreeMap<u64, Vec<WriteOp>>;
 pub struct TxnRouter {
     pub cluster: Arc<Cluster>,
@@ -96,15 +99,29 @@ impl TxnRouter {
         })
     }
     pub async fn commit(&self, p: &Plan, ops: Changes, budget: Duration) -> DbResult<Resolved> {
+        self.commit_for_statement(p, ops, budget, false)
+            .await
+            .map(|(r, _)| r)
+    }
+    async fn commit_for_statement(
+        &self,
+        p: &Plan,
+        ops: Changes,
+        budget: Duration,
+        pin_next: bool,
+    ) -> DbResult<(Resolved, Option<Snapshot>)> {
         let c = self.cluster.clone();
         let p = p.clone();
         let id = p.id;
         let deadline = tokio::time::Instant::now() + budget;
         // A network cancellation does not cancel a dispatched primary decision.
         let ownership = c.track_commit()?;
+        let trace = tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG)
+            .then(|| TRACE_ID.try_with(Clone::clone).ok())
+            .flatten();
         let task = tokio::spawn(async move {
             let commit_guard = ownership;
-            let v = match c.commit_internal(&p, ops).await {
+            let (v, next) = match c.commit_and_advance(&p, ops, pin_next).await {
                 Ok(v) => v,
                 Err(DbError::CommitOutcomeUnknown(_)) => {
                     // A quorum can be changing leaders while the first status
@@ -114,7 +131,7 @@ impl TxnRouter {
                         let mut backoff = Duration::from_millis(20);
                         loop {
                             match c.lookup_decision(p.primary, id).await {
-                                Ok(res) if res.verdict.plan == p => return Ok(res.verdict),
+                                Ok(res) if res.verdict.plan == p => return Ok((res.verdict, None)),
                                 Err(
                                     DbError::ServerBusy(_)
                                     | DbError::CommitOutcomeUnknown(_)
@@ -151,7 +168,26 @@ impl TxnRouter {
             if v.commit.is_none() {
                 return Err(DbError::TransactionAborted(id.to_string()));
             }
-            Ok(r)
+            // Never log SQL, keys or row values. An offline audit must check
+            // every involved group, including the prepared secondary redo.
+            if let Some(trace) = trace {
+                let positions = std::iter::once(v.applied.position)
+                    .chain(v.prepared.values().map(|part| part.applied.position))
+                    .collect::<Vec<_>>();
+                let proof = r.protection.as_ref().map(|p| (p.sequence, p.manifest));
+                if let Ok(row) = serde_json::to_string(&(
+                    v.commit,
+                    p.round,
+                    positions,
+                    proof,
+                    p.protocol,
+                    p.guard.identity,
+                    trace,
+                )) {
+                    tracing::debug!(target: "simpledb::protection", "native-decision {row}");
+                }
+            }
+            Ok((r, next))
         });
         tokio::time::timeout_at(deadline, task)
             .await

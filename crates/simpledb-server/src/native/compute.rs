@@ -50,6 +50,7 @@ impl Cluster {
             mem.counter_for(tenant.tenant_id),
             mem.global_budget(),
         );
+        let started = std::time::Instant::now();
         let out = match bincode_decode_rpc::<DistReadOp>(request)? {
             DistReadOp::CellTask(pt, st, spec) => {
                 check(&tenant, &pt, &primary)?;
@@ -71,6 +72,21 @@ impl Cluster {
                 .map_err(|e| e.error)?;
                 DistRpcResp::CellTask(rows)
             }
+            DistReadOp::JoinPage(pt, after, scan) if secondary.is_none() => {
+                check(&tenant, &pt, &primary)?;
+                let compiled = scan.compile(&primary)?;
+                let (rows, next) = compiled
+                    .direct_page(
+                        eng.as_ref(),
+                        &primary,
+                        tenant.tenant_id,
+                        ts,
+                        after.as_ref(),
+                        budget,
+                    )
+                    .await?;
+                DistRpcResp::RowPage(rows, next)
+            }
             DistReadOp::PartialAgg(pt, plan, writes) if writes.is_empty() => {
                 check(&tenant, &pt, &primary)?;
                 let partial = partial_agg::execute_partial_agg_with_overlay_budgeted(
@@ -91,6 +107,7 @@ impl Cluster {
         if bytes.len() > 32 << 20 {
             return Err(cell_task::paged_join_refusal());
         }
+        tracing::debug!(target:"simpledb::native_scan", table_id=primary.table_id, bytes=bytes.len(),us=started.elapsed().as_micros() as u64, "cell task");
         Ok(bytes.into())
     }
 }

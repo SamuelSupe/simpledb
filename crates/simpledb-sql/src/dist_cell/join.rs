@@ -1,5 +1,6 @@
 //! Hash join over a sequence of pages, with one aggregate/output budget for all partitions.
 use super::*;
+mod direct;
 use crate::collated_ops::{InMemoryGroupAgg, PredStep, expand_select_aliases};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{BinaryOperator, visit_expressions};

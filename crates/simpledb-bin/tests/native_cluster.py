@@ -47,12 +47,21 @@ class BoundConnection(http.client.HTTPConnection):
     def request(self, method, url, body=None, headers=None, **kwargs):
         if self.stale:
             raise RuntimeError("stale generation")
+        self.last_receipt = None
         super().request(method, url, body, {**(headers or {}), **self.binding}, **kwargs)
 
     def getresponse(self):
         r = super().getresponse()
         self.check(r)
+        self.last_receipt = r.getheader("X-SimpleDB-Tx-Id")
         return r
+
+    def receipt(self, key, lsn):
+        self.request("GET","/v1/tx/status/"+key)
+        r=self.getresponse()
+        result=json.loads(r.read())
+        assert (r.status==200 and result["tx_id"]==key and result["status"]=="committed"
+                and result["commit_lsn"]==lsn), (key,lsn,result)
 
     def call(self, path, data, headers=None, status=200):
         self.request("POST", path, json.dumps(data), {"Content-Type": "application/json", **(headers or {})})
@@ -122,12 +131,17 @@ class NativeTpch(Tpch):
 def load_chunk(client, sql):
     """Retry a load only with its original key, never under a new identity."""
     key = "load-" + hashlib.sha256(sql.encode()).hexdigest()
-    for attempt in range(10):
+    for attempt in range(65):
         r = tpch_query(client, sql, {"Idempotency-Key": key})
         if "error" not in r:
             return r
         if client.stale or r.get("http") not in (None, 0, 500, 503, 504) and "1180" not in r["error"]:
             break
+        if attempt >= 9 and not any(s in r["error"] for s in (
+                "write backpressure active", "primary writer was fenced by a newer epoch")):
+            break
+        if attempt in (0, 9, 29, 49):
+            print("load retry", key, attempt+1, r["error"][:150], flush=True)
         time.sleep(min(.1 * 2**attempt, 2))
     raise RuntimeError((key, r))
 
@@ -194,6 +208,8 @@ class Cluster:
             cmd.append("--join")
         elif not store.exists():
             cmd.append("--bootstrap")
+        if wrapper := getattr(self, "process_wrapper", None):
+            cmd = [*wrapper(i), *cmd]
         if group := os.environ.get("SIMPLEDB_TEST_CGROUP"):
             # Join before exec so helper threads cannot escape the configured limits.
             join = os.environ.get("SIMPLEDB_CGROUP_JOIN")
@@ -305,6 +321,20 @@ def smoke(c):
     assert a.sql("INSERT INTO counters(v) VALUES(1)")["last_insert_id"]==25
     assert b.sql("INSERT INTO counters(v) VALUES(2)")["last_insert_id"]>25
     a.sql("DROP TABLE counters")
+    # Server-generated status IDs must resolve through another entrance,
+    # even when the request key and the row live on different data groups.
+    cases={}
+    for i in range(31,43):
+        result=a.sql(f"INSERT INTO t(k,v) VALUES({i},{i})",f"named-{i}" if i%2 else None)
+        assert a.last_receipt and uuid.UUID(hex=a.last_receipt).version==4
+        assert a.last_receipt not in cases
+        cases[a.last_receipt]=result["lsn"]
+        b.receipt(a.last_receipt,result["lsn"])
+    fixed="client-specified-identifier"
+    batch=a.call("/v1/tx/batch",{"statements":[{"sql":"INSERT INTO t(k,v) VALUES(46,80)"}]},
+                 {"X-SimpleDB-Tx-Id":fixed})
+    assert a.last_receipt==fixed
+    cases[fixed]=batch["commit_lsn"]
     a.close()
     b.close()
     victim = next(g["leader"] for g in c.status(1)["groups"] if g["group"]==1)
@@ -325,10 +355,26 @@ def smoke(c):
     c.wait()
     with contextlib.closing(c.connect(victim)) as follower:
         assert follower.sql(insert,"first")["lsn"]==first["lsn"]
+        for key,lsn in cases.items():
+            follower.receipt(key,lsn)
         follower.sql("DROP TABLE t")
         assert live.sql("SELECT * FROM t WHERE k=11",as_of_lsn=first["lsn"])["rows"]==[[11,2]]
         assert int(live.sql("SELECT SUM(v) FROM t",as_of_lsn=first["lsn"])["rows"][0][0])==6
     live.close()
+    # The first SQL request can race post-crash revocation of the previous
+    # readers. Submit this DDL once and require visibility on every entrance.
+    nodes = list(c.nodes)
+    for node in nodes:
+        c.stop(node, kill=True)
+    for node in nodes:
+        c.start(node)
+    c.wait()
+    with contextlib.closing(c.connect(1)) as first_client:
+        first_client.sql("CREATE TABLE reopened (k INT PRIMARY KEY)")
+        first_client.sql("INSERT INTO reopened VALUES(3)")
+    for node in nodes:
+        with contextlib.closing(c.connect(node)) as client:
+            assert client.sql("SELECT k FROM reopened")["rows"] == [[3]]
     print("native SQL generation, DDL, transactions, historical reads and lookup passed",flush=True)
 
 
@@ -370,6 +416,7 @@ if __name__=="__main__":
     args.add_argument("--sf1",type=Path)
     args.add_argument("--work",type=Path)
     args.add_argument("--loaded",action="store_true")
+    args.add_argument("--load-only",action="store_true", help="prepare and validate a reusable SF1 volume")
     args.add_argument("--nodes",type=int,default=3)
     args.add_argument("--groups",type=int,default=3)
     args.add_argument("--partitions",type=int)
@@ -378,6 +425,8 @@ if __name__=="__main__":
     args.add_argument("--workers",type=int,default=4)
     args.add_argument("--audit",action="store_true")
     ns=args.parse_args()
+    if ns.load_only and (not ns.work or not ns.sf1 or ns.loaded):
+        args.error("--load-only requires --work and --sf1 on a fresh volume")
     if ns.loaded and (not ns.sf1 or not ns.work or not (ns.work/"cluster.json").exists()):
         args.error("--loaded requires --sf1 and an existing --work")
     with Cluster(ns.exe,work=ns.work,mode=os.environ.get("SIMPLEDB_TEST_MODE","balanced"),
@@ -392,9 +441,15 @@ if __name__=="__main__":
                 bench.load()
             if ns.audit:
                 bench.audit("before")
-            bench.run(repeats=ns.repeats)
-            if ns.audit:
-                bench.audit("after")
+            if ns.load_only:
+                from native_bench import drain
+                print("archive drained", drain(cluster, ns.sf1, "loaded", timeout=600), flush=True)
+                if not bench.verify("loaded"):
+                    raise RuntimeError("input verification failed")
+            else:
+                bench.run(repeats=ns.repeats)
+                if ns.audit:
+                    bench.audit("after")
         else:
             smoke(cluster)
     if not ns.sf1:

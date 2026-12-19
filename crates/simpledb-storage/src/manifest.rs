@@ -75,9 +75,18 @@ def_struct! {
 }
 impl SstMeta {
     #[inline] pub fn cf_filter(&self) -> Option<ColumnFamily> {
-        if self.path.starts_with("sst/l0/lock_") { Some(ColumnFamily::Lock) }
-        else if self.path.starts_with("sst/l0/write_") { Some(ColumnFamily::Write) }
-        else if self.path.starts_with("sst/l0/data_") { Some(ColumnFamily::Default) } else { None }
+        let name = if let Some(name) = self.path.strip_prefix("sst/l0/") { name }
+        else if self.level == 0 {
+            // Native immutable L0 objects use sst/<cluster>/<generation>/<group>/<cf>_<id>.sst.
+            let mut parts = self.path.strip_prefix("sst/")?.split('/');
+            if parts.next()?.len() != 36 || parts.next()?.parse::<u64>().is_err() || parts.next()?.len() != 36 { return None; }
+            let name = parts.next()?;
+            if parts.next().is_some() || !name.strip_suffix(".sst")?.ends_with(&self.id) { return None; }
+            name
+        } else { return None };
+        if name.starts_with("lock_") { Some(ColumnFamily::Lock) }
+        else if name.starts_with("write_") { Some(ColumnFamily::Write) }
+        else if name.starts_with("data_") { Some(ColumnFamily::Default) } else { None }
     }
     #[inline] pub fn is_non_lock_sst(&self) -> bool { self.path.contains("/nl_") }
     #[inline] pub fn matches_cf(&self, cf: ColumnFamily) -> bool {

@@ -4,6 +4,7 @@ use crate::store::ObjectStoreClient as Osc;
 use crate::wal::{WalSegment, parse_epoch_wal_path};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 pub(crate) const PENDING_SUFFIX: &str = "_pending.wal";
+#[cfg(feature = "etcd")]
 pub(crate) const MAX_ENTRY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_VOTER_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const PAGE: usize = 60;

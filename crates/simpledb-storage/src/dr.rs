@@ -1,6 +1,8 @@
 //! Per-LS S3 Disaster Recovery: authoritative immutable commit slots (`If-None-Match: *`),
 //! zero-STW GC protection pins, and deterministic stream verification & restore.
-use crate::coord::{ManifestEntryRef, WalEntryRef, blob_digest};
+#[cfg(feature = "etcd")]
+use crate::coord::ManifestEntryRef;
+use crate::coord::{WalEntryRef, blob_digest};
 use crate::manifest::{Manifest, decode_manifest_with_store};
 use crate::prelude::*;
 use crate::store::{ConditionalPutError, ObjectStoreClient};

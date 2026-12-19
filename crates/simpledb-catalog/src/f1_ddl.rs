@@ -160,7 +160,9 @@ impl SchemaLeaseTracker {
     #[inline] pub fn record_watch_rev(&self, rev: i64) {
         if rev > 0 { self.watch_observed_rev.fetch_max(rev, Ordering::SeqCst); }
     }
+    #[cfg(any(feature = "etcd", test))]
     pub(crate) fn suspend_watch(&self) { self.watch_suspended.store(true, Ordering::SeqCst); }
+    #[cfg(any(feature = "etcd", test))]
     pub(crate) fn resume_watch(&self, rev: i64) {
         self.record_watch_rev(rev);
         self.watch_suspended.store(false, Ordering::SeqCst);
@@ -168,6 +170,7 @@ impl SchemaLeaseTracker {
     pub fn watch_lag(&self) -> i64 {
         self.node_lease_reg_rev.load(Ordering::SeqCst).saturating_sub(self.watch_observed_rev.load(Ordering::SeqCst)).max(0)
     }
+    #[cfg(feature = "etcd")]
     pub(crate) fn record_published_ack(&self, rev: i64) {
         self.published_ack.fetch_max(rev, Ordering::SeqCst);
     }

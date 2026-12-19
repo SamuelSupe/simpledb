@@ -14,7 +14,7 @@ use simpledb_storage::{
     ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
     engine::{
         COMMIT_PIN, TransactionPin,
-        native::{DataView, gate::Access},
+        native::{DataView, PointVersion, gate::Access},
     },
 };
 use tokio::sync::OnceCell;
@@ -51,6 +51,7 @@ pub(super) struct Read {
     pub cluster: Arc<Cluster>,
     shards: BTreeMap<u64, OnceCell<Arc<Shard>>>,
     point_fallbacks: std::sync::atomic::AtomicU64,
+    first_point: OnceCell<Option<(u64, Bytes, PointVersion)>>,
 }
 pub(super) struct Shard {
     pub id: u64,
@@ -101,7 +102,12 @@ impl Store {
     }
     pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
         let c = &self.tx.cluster;
-        let snap = Arc::new(c.snapshot(floor, history, false).await?);
+        let snap = c.snapshot(floor, history, false).await?;
+        self.bind_snapshot(snap, history).await
+    }
+    async fn bind_snapshot(&self, snap: Snapshot, history: Option<u64>) -> DbResult<Arc<Read>> {
+        let c = &self.tx.cluster;
+        let snap = Arc::new(snap);
         let mut cached = self.catalog.lock().await;
         if cached
             .as_ref()
@@ -125,6 +131,7 @@ impl Store {
             cat,
             shards,
             point_fallbacks: Default::default(),
+            first_point: Default::default(),
         }))
     }
     pub async fn begin(self: &Arc<Self>) -> DbResult<Arc<Frame>> {
@@ -135,10 +142,13 @@ impl Store {
             poisoned: Default::default(),
         }))
     }
+    fn receipt_group(&self, k: &[u8]) -> u64 {
+        let h = Sha256::digest(k);
+        self.buckets[usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096]
+    }
     fn route(&self, cat: &Catalog, k: &[u8]) -> DbResult<u64> {
         if codec::is_idem_key(k) {
-            let h = Sha256::digest(k);
-            return Ok(self.buckets[usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096]);
+            return Ok(self.receipt_group(k));
         }
         if let Some((tenant, table, _)) = codec::extract_data_table_and_write_ts(k) {
             if k[14] == codec::DATA_TAG_ROW
@@ -157,7 +167,12 @@ impl Store {
         }
         group_id(&self.tx.cluster.spec, &self.tx.cluster.spec.default_cell)
     }
-    async fn commit_data(&self, ctx: &Read, tid: u64, ops: Vec<WriteOp>) -> DbResult<u64> {
+    async fn commit_data(
+        &self,
+        ctx: &Read,
+        tid: u64,
+        ops: Vec<WriteOp>,
+    ) -> DbResult<(u64, Option<Snapshot>)> {
         let start = COMMIT_PIN
             .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
             .unwrap_or_else(|_| Ok(ctx.snap.clone()))?;
@@ -166,12 +181,33 @@ impl Store {
         }
         let mut groups = Changes::new();
         let mut owner = None;
+        let generated = simpledb_server::native::receipt::current();
+        let original = generated.as_ref().map(|r| r.original_key(tid));
+        let mut automatic = None;
         for op in ops {
+            if Some(op.key()) == original.as_ref() && matches!(op, WriteOp::Put { .. }) {
+                if automatic.replace(op).is_some() {
+                    return Err(DbError::Corruption("duplicate transaction receipt".into()));
+                }
+                continue;
+            }
             let id = self.route(&ctx.cat, op.key())?;
             if codec::is_idem_key(op.key()) {
                 owner.get_or_insert(id);
             }
             groups.entry(id).or_default().push(op);
+        }
+        if let (Some(receipt), Some(WriteOp::Put { value, .. })) = (generated, automatic) {
+            let key = receipt.place(tid, |k| {
+                groups.is_empty() || groups.contains_key(&self.receipt_group(k))
+            });
+            let id = self.receipt_group(&key);
+            groups
+                .entry(id)
+                .or_default()
+                .push(WriteOp::Put { key, value });
+            // A real idempotency record always retains primary ownership.
+            owner.get_or_insert(id);
         }
         let primary = owner
             .or_else(|| groups.keys().next().copied())
@@ -206,8 +242,12 @@ impl Store {
             if budget.is_zero() {
                 return Err(pending("transaction admission timeout"));
             }
-            match self.tx.commit(&plan, groups.clone(), budget).await {
-                Ok(r) => return r.verdict.commit.ok_or_else(stale),
+            match self
+                .tx
+                .commit_for_statement(&plan, groups.clone(), budget, true)
+                .await
+            {
+                Ok((r, next)) => return Ok((r.verdict.commit.ok_or_else(stale)?, next)),
                 // Only definitive pre-dispatch rejection or a durably aborted
                 // decision is retried. Unknown outcomes retain their original ID.
                 Err(e) if retry_round(&e) => {
@@ -303,26 +343,30 @@ impl Store {
         }
         let id = Uuid::new_v4();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        loop {
+        // A seal or another node's post-restart reader revocation may
+        // temporarily own the catalog. Begin is idempotent for the same
+        // job and change. Never restart the SQL or resubmit an unknown Finish.
+        let mut backoff = Duration::from_millis(10);
+        let begun = loop {
             match c.begin_change(id, change.clone()).await {
-                Err(DbError::ServerBusy(reason))
-                    if reason == "catalog frozen for recovery round"
-                        && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                Err(DbError::ServerBusy(_)) if tokio::time::Instant::now() + backoff < deadline => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(160));
                 }
-                result => {
-                    result?;
-                    break;
-                }
+                result => break result?,
             }
-        }
+        };
         let job = match c.finish_with_rows(id, true, &rows).await {
             Ok(j) => j,
             Err(e) if !rows.is_empty() && c.finish_change(id, false).await.is_ok() => {
                 return Err(e);
             }
-            Err(_) => return Err(DbError::CommitOutcomeUnknown(id.to_string())),
+            Err(e) => {
+                tracing::debug!(job=%id, %e, "checking DDL outcome after incomplete acknowledgement");
+                c.confirm_change(&begun, true)
+                    .await
+                    .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
+            }
         };
         if job.final_at.is_none() || !job.decision.is_some_and(|d| d.commit) {
             return Err(stale());
@@ -365,6 +409,38 @@ impl Read {
         slot.get_or_try_init(|| self.acquire_shard(id, None, true))
             .await
             .cloned()
+    }
+    /// The first key in this snapshot can fetch a small row and its version
+    /// with the leader proof. Never use that proof for another key, an older
+    /// MVCC timestamp or a scan. Bulk reads keep their per-group barrier.
+    async fn small_point(&self, id: u64, key: &[u8], ts: u64) -> DbResult<Option<&PointVersion>> {
+        if self.cluster.baseline.separate_point
+            || ts < self.snap.ts
+            || key.len() > 512
+            || self.shards.get(&id).ok_or_else(stale)?.initialized()
+        {
+            return Ok(None);
+        }
+        let result = self
+            .first_point
+            .get_or_try_init(|| async {
+                let k = Bytes::copy_from_slice(key);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                loop {
+                    match self.cluster.small_point(id, &self.snap, k.clone()).await {
+                        Err(DbError::ServerBusy(m))
+                            if pending_read(&m) && tokio::time::Instant::now() < deadline =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                        }
+                        v => return v.map(|point| point.map(|value| (id, k, value))),
+                    }
+                }
+            })
+            .await?;
+        Ok(result
+            .as_ref()
+            .and_then(|(group, k, v)| (*group == id && k.as_ref() == key).then_some(v)))
     }
     async fn for_point(&self, id: u64, key: &[u8]) -> DbResult<Arc<Shard>> {
         let slot = self.shards.get(&id).ok_or_else(stale)?;
@@ -715,10 +791,11 @@ impl StorageEngine for Store {
                 return Ok(v.and_then(|(ts, b)| b.map(|b| (ts, b))));
             }
         }
-        r.for_point(self.route(&r.cat, k)?, k)
-            .await?
-            .point(k, ts)
-            .await
+        let id = self.route(&r.cat, k)?;
+        if let Some(v) = r.small_point(id, k, ts).await? {
+            return Ok(v.row());
+        }
+        r.for_point(id, k).await?.point(k, ts).await
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
         let r = read()?;
@@ -736,10 +813,11 @@ impl StorageEngine for Store {
                 return Ok(v.map(|(ts, _)| ts));
             }
         }
-        r.for_point(self.route(&r.cat, k)?, k)
-            .await?
-            .latest(k, ts)
-            .await
+        let id = self.route(&r.cat, k)?;
+        if let Some(v) = r.small_point(id, k, ts).await? {
+            return Ok(v.version());
+        }
+        r.for_point(id, k).await?.latest(k, ts).await
     }
     async fn scan_raw(&self, s: &[u8], e: &[u8], ts: u64) -> DbResult<Pairs> {
         self.ordered(s, e, ts, usize::MAX, false).await
@@ -843,14 +921,20 @@ impl StorageEngine for Store {
         if ops.is_empty() {
             return Ok(ctx.snap.ts);
         }
-        let ts = if ops.iter().any(|op| metadata(op.key())) {
-            self.commit_catalog(&f, &ctx, tid, ops).await?
+        let (ts, next) = if ops.iter().any(|op| metadata(op.key())) {
+            (self.commit_catalog(&f, &ctx, tid, ops).await?, None)
         } else {
             self.commit_data(&ctx, tid, ops).await?
         };
         // A later statement in a script must see its own commit. Losing the
         // following read barrier cannot revoke the already durable result.
-        match self.snapshot(ts, None).await {
+        let refreshed = match next {
+            Some(pin) if pin.ts > ts && pin.instance == ctx.snap.instance => {
+                self.bind_snapshot(pin, None).await
+            }
+            _ => self.snapshot(ts, None).await,
+        };
+        match refreshed {
             Ok(r) => *f.current.write() = r,
             Err(_) => f.poisoned.store(true, std::sync::atomic::Ordering::Release),
         }

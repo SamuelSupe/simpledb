@@ -172,7 +172,23 @@ async fn gate(
         Ok(v) => v,
         Err(e) => return identify(ApiError(e).into_response(), id),
     };
-    let r = CURRENT.scope(f.clone(), next.run(req)).await;
+    let dispatch = |req| {
+        CURRENT.scope(
+            f.clone(),
+            simpledb_server::native::receipt::scope(next.run(req)),
+        )
+    };
+    let r = if tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG)
+        && let Some((trace, _, _)) = req
+            .headers()
+            .get("traceparent")
+            .and_then(|h| h.to_str().ok())
+            .and_then(simpledb_server::otel::parse_traceparent)
+    {
+        TRACE_ID.scope(trace, dispatch(req)).await
+    } else {
+        dispatch(req).await
+    };
     let (head, body) = r.into_parts();
     // Streaming work can be polled after the handler has returned and on a
     // different executor thread. Keep the same snapshot pinned until EOF/drop.
@@ -198,6 +214,7 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
                 cell,
                 auth,
                 dispatcher.clone(),
+                c.query_memory(),
                 stop,
             ),
         )

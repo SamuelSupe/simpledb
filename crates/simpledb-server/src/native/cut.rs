@@ -21,7 +21,7 @@ impl Cluster {
         stream::iter(self.groups())
             .map(|g| async move {
                 match self.read_group(g, DataRead::Progress).await? {
-                    DataReply::Progress(_, f) => Ok((g, f)),
+                    DataReply::Progress(_, f) => Ok((g, *f)),
                     _ => Err(waiting()),
                 }
             })
@@ -105,9 +105,10 @@ impl Cluster {
             .map(|s| async move {
                 // Every D has fenced new starts. Race the coordinator by
                 // ordering an abort on the primary. A prior commit wins.
-                let v = match s.verdict() {
-                    Some(v) => v.clone(),
-                    None => self.abort_primary(s.plan()).await?,
+                use simpledb_storage::engine::native::transaction::Status;
+                let v = match s {
+                    Status::Final { verdict, .. } => verdict,
+                    Status::Prepared(p, w) => self.abort_with_witness(&p, Some(&w)).await?,
                 };
                 self.complete_secondaries(&v).await
             })
@@ -201,7 +202,14 @@ impl Cluster {
         p.publish(manifest, r.limits).await
     }
     pub async fn publish_round(&self, force: bool) -> DbResult<Published> {
-        let _guard = self.backup.serial.lock().await;
+        let guard = self.backup.serial.lock().await;
+        self.publish_locked(force, &guard).await
+    }
+    pub(super) async fn publish_locked(
+        &self,
+        force: bool,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> DbResult<Published> {
         let peer = self.net.peer(META).ok_or_else(waiting)?;
         let status = peer.status();
         if !status.is_leader() {

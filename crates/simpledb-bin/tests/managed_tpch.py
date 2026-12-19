@@ -204,7 +204,10 @@ class Tpch:
     def insert_chunk(self, client, sql):
         return checked(client, sql)
 
-    def load(self):
+    def existing_summary(self, client, sql):
+        raise ValueError("resume requires an idempotent loader")
+
+    def load(self, *, resume=False):
         import duckdb
 
         if self.read("settings.json")["sf"] != "1":
@@ -215,7 +218,8 @@ class Tpch:
         self.save("loaded-schema.json", tables)
         start = time.monotonic()
         for name, m in tables.items():
-            checked(c, m["ddl"])
+            if not resume:
+                checked(c, m["ddl"])
             place = checked(c, "SHOW PARTITIONS FROM " + name)["rows"]
             self.line("placement.jsonl", dict(table=name, rows=place))
             if (
@@ -244,6 +248,15 @@ class Tpch:
             return ack
 
         for name, pk in keys.items():
+            if resume:
+                # Only the preparation harness supports this path. It uses
+                # deterministic chunks, the same generation and the original
+                # request key for every retry. Recheck every range afterwards.
+                meta = tables[name]
+                current = self.existing_summary(c, meta["check"])
+                print("resume", name, current, flush=True)
+                if [None if x is None else Decimal(str(x)) for x in current] == meta["expected"]:
+                    continue
             t = time.monotonic()
             count = 0
             cur = d.execute("select * from " + name + " order by " + pk)
@@ -297,7 +310,7 @@ class Tpch:
         c.close()
         return all(r["ok"] for r in data.values())
 
-    def run(self, snapshot=None, repeats=3):
+    def run(self, snapshot=None, repeats=3, *, start_queries=None):
         if self.read("settings.json")["sf"] != "1":
             raise ValueError("expected SF1")
         if not self.verify("before"):
@@ -309,16 +322,20 @@ class Tpch:
             snapshot("q-start")
         if repeats < 1:
             raise ValueError('repeats must be positive')
+        if start_queries:
+            start_queries()
         for rep in range(1, repeats + 1):
             for n in range(1, 23):
                 q = self.read("q%02d.json" % n)
+                sent = time.monotonic()
                 r = query(client, q["sql"])
+                finished = time.monotonic()
                 msg = r.get("error") or compare(q, r["rows"])
                 tag = "error" if "error" in r else "mismatch" if msg else "ok"
                 item = dict(
                     n=n,
                     rep=rep,
-                    status=tag,
+                    sent=sent, finished=finished, status=tag,
                     detail=msg,
                     ms=round(r["ms"], 4),
                     rows=len(r.get("rows", [])),

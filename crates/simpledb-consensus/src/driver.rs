@@ -26,6 +26,13 @@ enum Action {
     Campaign,
 }
 enum Event {
+    Proposals {
+        entries: Vec<(Vec<u8>, Reply, OwnedSemaphorePermit)>,
+        deadline: Instant,
+        // Reserve one queue slot per command even though there is one
+        // wakeup. Excess reservations are released on dequeue or stop.
+        slots: Vec<mpsc::OwnedPermit<Event>>,
+    },
     Request {
         cmd: Action,
         deadline: Instant,
@@ -144,7 +151,15 @@ impl Peer {
                 )
                 .await?;
         }
+        let t = settings.election_ticks;
+        let (min_election_tick, max_election_tick) = match settings.preferred_peer {
+            Some(p) if t >= 6 && p == spec.peer => (t, t.saturating_add(t / 4)),
+            Some(_) if t >= 6 => (t.saturating_add(t / 3), t.saturating_mul(2)),
+            _ => (0, 0),
+        };
         let config = raft::Config {
+            min_election_tick,
+            max_election_tick,
             id: spec.peer,
             applied,
             heartbeat_tick: 1,
@@ -157,6 +172,9 @@ impl Peer {
             max_uncommitted_size: settings.max_bytes as u64,
             max_committed_size_per_ready: 8 << 20,
             batch_append: true,
+            // Keep the full synchronous Ready path. raft-rs still broadcasts
+            // for pending membership changes and ReadIndex heartbeats.
+            skip_bcast_commit: settings.piggyback_commits,
             ..Default::default()
         };
         let logger = slog::Logger::root(slog::Discard, slog::o!());
@@ -215,9 +233,18 @@ impl Peer {
 
     pub fn status(&self) -> Status {
         let mut s = self.0.status.borrow().clone();
-        if self.0.tx.is_closed() && s.fault.is_none() {
+        if s.fault.is_none() {
+            if self.0.tx.is_closed() {
+                s.fault = Some("stopped".into());
+            } else if let Some(j) = self.0.journal.upgrade()
+                && let Err(e) = j.healthy()
+            {
+                s.fault = Some(e.to_string());
+            }
+        }
+        if s.fault.is_some() {
             s.leader = 0;
-            s.fault = Some("stopped".into());
+            s.serving = false;
         }
         s
     }
@@ -288,6 +315,62 @@ impl Peer {
     /// Enqueue in caller order, before waiting on the first receipt. Never
     /// enqueue a suffix if backpressure rejected a predecessor.
     pub async fn propose_many(&self, commands: Vec<Vec<u8>>) -> Vec<DbResult<Receipt>> {
+        let n = commands.len();
+        if self.0.settings.batch_proposals && (2..=64).contains(&n) {
+            // Send one event so a runtime wakeup cannot split an admitted
+            // wave across Ready cycles. Each entry retains its own permit,
+            // Raft index, token and application result.
+            let deadline = Instant::now() + self.0.settings.deadline;
+            let mut slots = Vec::with_capacity(n - 1);
+            for _ in 1..n {
+                let Ok(permit) = self.0.tx.clone().try_reserve_owned() else {
+                    return vec![Err(busy("raft queue unavailable")); n];
+                };
+                slots.push(permit);
+            }
+            let mut requests = Vec::with_capacity(n);
+            let mut waiters = Vec::with_capacity(n);
+            for command in commands {
+                if command.is_empty() || command.len() > self.0.settings.max_bytes {
+                    return vec![
+                        Err(DbError::SemanticError("invalid Raft command size".into()));
+                        n
+                    ];
+                }
+                let Ok(bytes) = self
+                    .0
+                    .budget
+                    .clone()
+                    .try_acquire_many_owned(command.len() as u32)
+                else {
+                    return vec![Err(busy("raft bytes exhausted")); n];
+                };
+                let (reply, rx) = oneshot::channel();
+                requests.push((command, reply, bytes));
+                waiters.push(Wait {
+                    rx,
+                    deadline,
+                    mutation: true,
+                });
+            }
+            if self
+                .0
+                .tx
+                .try_send(Event::Proposals {
+                    entries: requests,
+                    deadline,
+                    slots,
+                })
+                .is_err()
+            {
+                return vec![Err(busy("raft queue unavailable")); n];
+            }
+            let mut out = Vec::with_capacity(n);
+            for item in waiters {
+                out.push(item.finish().await);
+            }
+            return out;
+        }
         let mut blocked = false;
         let queued: Vec<_> = commands
             .into_iter()
@@ -436,10 +519,10 @@ impl Driver {
             last_ack_ms: self
                 .last_ack
                 .iter()
-                .filter_map(|(&id, (term, at))| {
-                    (*term == r.term && r.state == StateRole::Leader && r.prs().get(id).is_some())
-                        .then(|| (id, at.elapsed().as_millis() as u64))
+                .filter(|&(&id, (term, _))| {
+                    *term == r.term && r.state == StateRole::Leader && r.prs().get(id).is_some()
                 })
+                .map(|(&id, (_, at))| (id, at.elapsed().as_millis() as u64))
                 .collect(),
             fault: None,
             counters: self.counters,
@@ -457,7 +540,7 @@ impl Driver {
         }
         self.waiting = 0;
     }
-    fn dispatch(&mut self, messages: Vec<Message>) {
+    fn dispatch(&self, messages: Vec<Message>, failed: &mut Vec<(u64, bool)>) {
         for m in messages {
             let Some(source) = self.endpoint.upgrade() else {
                 return;
@@ -479,10 +562,7 @@ impl Driver {
                         .is_ok()
                 });
             if !sent {
-                if snapshot {
-                    self.node.report_snapshot(to, SnapshotStatus::Failure);
-                }
-                self.node.report_unreachable(to);
+                failed.push((to, snapshot));
             }
         }
     }
@@ -540,6 +620,7 @@ impl Driver {
         Ok(())
     }
     async fn ready(&mut self) -> DbResult<()> {
+        self.node.store().journal.healthy()?;
         while self.node.has_ready() {
             let mut rd = self.node.ready();
             if !rd.snapshot().is_empty() {
@@ -550,10 +631,24 @@ impl Driver {
                     .await?;
             }
             let batch = self.node.store().prepare(&rd)?;
+            // RawNode exposes only leader messages that need no disk
+            // acknowledgement here. Replicate in parallel with the local
+            // sync. Never step the node again until Ready is advanced.
+            let mut failed = Vec::new();
+            self.dispatch(rd.take_messages(), &mut failed);
             if !batch.is_empty() {
                 let before = Instant::now();
                 self.node.store().journal.sync(batch).await?;
-                self.counters.ready_sync_us += before.elapsed().as_micros() as u64;
+                let elapsed = before.elapsed().as_micros() as u64;
+                self.counters.ready_sync_us += elapsed;
+                // Account for commit-only progress separately. Both paths
+                // have completed the same synchronous write at this point.
+                if rd.must_sync() {
+                    self.counters.durable_readies += 1;
+                } else {
+                    self.counters.progress_readies += 1;
+                    self.counters.progress_sync_us += elapsed;
+                }
             }
             if !rd.snapshot().is_empty() {
                 let snap = rd.snapshot();
@@ -568,8 +663,7 @@ impl Driver {
                 self.applied = md.index;
                 self.applied_term = md.term;
             }
-            let mut send = rd.take_messages();
-            send.extend(rd.take_persisted_messages());
+            let mut send = rd.take_persisted_messages();
             let mut apply = rd.take_committed_entries();
             for rs in rd.take_read_states() {
                 if let Some(r) = self.reads.get_mut(&rs.request_ctx) {
@@ -584,7 +678,13 @@ impl Driver {
             if self.node.raft.raft_log.applied() < self.applied {
                 self.node.advance_apply_to(self.applied);
             }
-            self.dispatch(send);
+            self.dispatch(send, &mut failed);
+            for (to, snapshot) in failed {
+                if snapshot {
+                    self.node.report_snapshot(to, SnapshotStatus::Failure);
+                }
+                self.node.report_unreachable(to);
+            }
             for e in apply {
                 self.apply(e).await?;
             }
@@ -843,10 +943,19 @@ impl Driver {
                 carry.take()
             } else {
                 tokio::select! {
-                    _=tick.tick()=>{self.node.tick();None},
+                    scheduled = tick.tick() => {
+                        if self.spec.group.id == simpledb_common::native::META {
+                            tracing::debug!(target: "simpledb::scheduling", "native-meta-late-us {}", scheduled.elapsed().as_micros());
+                        }
+                        self.node.tick();
+                        None
+                    },
                     next=rx.recv()=>match next{Some(e)=>Some(e),None=>break}
                 }
             };
+            // Another group on the same journal may have lost its disk
+            // even while this idle group had no Ready of its own.
+            self.node.store().journal.healthy()?;
             // Seal a read cohort before issuing its ReadIndex. An RPC arriving
             // after the proof starts must not consume the earlier proof.
             let merge = match &event {
@@ -914,6 +1023,36 @@ impl Driver {
             }
             if let Some(e) = event {
                 match e {
+                    Event::Proposals {
+                        entries: batch,
+                        deadline,
+                        slots,
+                    } => {
+                        drop(slots);
+                        let queued = settings
+                            .deadline
+                            .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                            .as_micros() as u64;
+                        self.counters.queue_us += queued * batch.len() as u64;
+                        let mut rejected =
+                            self.pending.len().saturating_add(batch.len()) > settings.queue;
+                        for (command, reply, bytes) in batch {
+                            if rejected {
+                                let _ = reply.send(Err(busy("raft wave not admitted")));
+                                continue;
+                            }
+                            let before = self.pending.len();
+                            self.request(
+                                Action::Propose(command),
+                                deadline,
+                                reply,
+                                bytes,
+                                settings.queue,
+                            )
+                            .await?;
+                            rejected = self.pending.len() == before;
+                        }
+                    }
                     Event::Received(msg, _bytes) => {
                         let ack = matches!(
                             msg.get_msg_type(),

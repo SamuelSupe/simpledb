@@ -79,17 +79,7 @@ impl Journal {
         self.0.raft_groups()
     }
     pub fn purge(&self) -> DbResult<Vec<u64>> {
-        self.0.purge_expired_files().map_err(fault)
-    }
-    fn write(&self, mut batch: LogBatch) -> DbResult<()> {
-        #[cfg(test)]
-        if self.3.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(fault("injected sync failure"));
-        }
-        if !batch.is_empty() {
-            self.0.write(&mut batch, true).map_err(fault)?;
-        }
-        Ok(())
+        self.protected_io(|| self.0.purge_expired_files().map_err(fault))
     }
 
     /// Install a verified recovery image as the *initial* log. A crash before
@@ -123,9 +113,11 @@ impl Journal {
         if self.groups().contains(&id) {
             return Err(fault("partial group, refusing to seed"));
         }
-        let mut hs = HardState::default();
-        hs.term = 1;
-        hs.commit = 1;
+        let hs = HardState {
+            term: 1,
+            commit: 1,
+            ..HardState::default()
+        };
         let mut b = LogBatch::default();
         b.put(
             id,
@@ -177,9 +169,11 @@ impl Journal {
         md.index = at.index;
         md.term = at.term;
         md.set_conf_state(cs);
-        let mut hs = HardState::default();
-        hs.term = at.term;
-        hs.commit = at.index;
+        let hs = HardState {
+            term: at.term,
+            commit: at.index,
+            ..HardState::default()
+        };
         let mut batch = LogBatch::default();
         if old.is_some() {
             batch.add_command(id, Command::Clean);
@@ -193,6 +187,7 @@ impl Journal {
     }
 
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
+        self.healthy()?;
         self.0
             .get(id, BIND)
             .map(|b| bincode::deserialize(&b).map_err(fault))

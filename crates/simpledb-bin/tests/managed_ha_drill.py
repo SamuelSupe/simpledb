@@ -174,11 +174,13 @@ class ManagedCluster(Cluster):
             if key.startswith(("SIMPLEDB_", "AWS_")):
                 del os.environ[key]
         ports = set(self.cells + self.routers + self.etcd + self.peers)
+        # Managed volumes are bound to the exact object endpoint across restarts.
         extra = set()
         while len(extra) < 2:
             extra.add(port())
             extra.difference_update(ports)
-        self.s3, console = sorted(extra)
+        self.s3 = getattr(self, "s3", min(extra))
+        console = min(extra - {self.s3})
         key = secrets.token_hex(20)
         os.environ.update(AWS_ENDPOINT_URL=url(self.s3), AWS_REGION="us-east-1",
                           AWS_ACCESS_KEY_ID="drill-user", AWS_SECRET_ACCESS_KEY=key,
@@ -193,6 +195,9 @@ class ManagedCluster(Cluster):
         for wait in ready:
             eventually(wait)
         eventually(self.leader)
+        if (self.root / "store" / "managed-ha").is_dir():
+            # Reopening a private volume must not require a second CreateBucket.
+            return
         eventually(lambda: subprocess.run(
             ["curl", "-fsS", "--aws-sigv4", "aws:amz:us-east-1:s3", "--config", "-",
              "-X", "PUT", url(self.s3) + "/managed-ha"],
