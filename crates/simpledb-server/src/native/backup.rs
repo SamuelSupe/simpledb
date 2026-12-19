@@ -11,7 +11,7 @@ use simpledb_storage::{
     backup::{
         Limits, Manifest, Piece, Publication, Publisher, Repository, archive::ArchiveMetrics,
     },
-    engine::native::Action,
+    engine::native::{Action, ResultData},
 };
 use std::collections::BTreeMap;
 
@@ -228,21 +228,40 @@ impl Cluster {
         p.publish(base, limits).await
     }
     pub(super) async fn activate_proof(&self, proof: &Published) -> DbResult<()> {
+        self.protect_groups(proof, false).await
+    }
+
+    pub(super) async fn protect_groups(&self, proof: &Published, new_seal: bool) -> DbResult<()> {
         let targets = self.spec.groups().skip(1).collect::<Vec<_>>();
         stream::iter(targets)
             .map(|g| async move {
-                let DataReply::Progress(_, state) =
-                    self.read_group(g.id, DataRead::Progress).await?
-                else {
-                    return Err(not_ready());
-                };
-                if state.protected_index < proof.through[&g.uuid]
-                    || (!proof.strict_delta && state.publication < proof.sequence)
-                {
-                    self.write_group(g.id, Action::Protect(proof.clone()))
-                        .await?;
+                let through = *proof.through.get(&g.uuid).ok_or(DbError::WriterFenced)?;
+                // A newly sealed full cut advances every group. Its ordered
+                // Protect receipt already supplies the authoritative frontier.
+                // Repairs and partial deltas can leave groups unchanged.
+                if !new_seal {
+                    let DataReply::Progress(_, state) =
+                        self.read_group(g.id, DataRead::Progress).await?
+                    else {
+                        return Err(not_ready());
+                    };
+                    if state.protected_index >= through
+                        && (proof.strict_delta || state.publication >= proof.sequence)
+                    {
+                        return Ok(());
+                    }
                 }
-                Ok::<_, DbError>(())
+                match self
+                    .write_group(g.id, Action::Protect(proof.clone()))
+                    .await?
+                {
+                    ResultData::Progress(f)
+                        if f.protected_index == through && f.publication == proof.sequence =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(DbError::WriterFenced),
+                }
             })
             .buffer_unordered(16)
             .try_collect::<Vec<_>>()

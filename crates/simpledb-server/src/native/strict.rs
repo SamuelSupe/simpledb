@@ -12,11 +12,15 @@ use std::collections::BTreeMap;
 
 impl Cluster {
     pub(super) async fn accept_publication(&self, publication: Publication) -> DbResult<Published> {
+        let new_seal = self.optimizations.seal_notify
+            && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
+            && !publication.manifest.base
+            && publication.manifest.strict.is_none();
         let accepted = self
             .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
             .await?;
         let proof = accepted.active.ok_or(DbError::WriterFenced)?;
-        self.activate_proof(&proof).await?;
+        self.protect_groups(&proof, new_seal).await?;
         Ok(proof)
     }
     /// A None result requests a normal seal (DDL, checkpoint or explicit drain).
