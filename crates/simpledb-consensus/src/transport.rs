@@ -20,10 +20,14 @@ use simpledb_common::{
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
+mod read_replies;
+use read_replies::{Probe, ReadReplies};
 const FRAME: usize = 32 + 8 + 8 + 16;
 const LIMIT: usize = 64 << 20;
 const PATH: &str = "/internal/v1/raft";
 const SNAP_PATH: &str = "/internal/v1/snapshot";
+const READ_PATH: &str = "/internal/v1/raft/read";
+const READ_LIMIT: usize = 24 + 512;
 
 #[derive(Clone)]
 pub struct Network(Arc<Inner>);
@@ -39,6 +43,7 @@ struct Inner {
     client: reqwest::Client,
     budget: crate::CopyBudget,
     learner: RwLock<Option<(u64, u64)>>,
+    replies: ReadReplies,
 }
 
 pub struct Request {
@@ -91,7 +96,17 @@ impl Network {
             client,
             budget: crate::CopyBudget::new(spec.scheduling.recovery_bytes_per_sec),
             learner: Default::default(),
+            replies: ReadReplies::default(),
         })))
+    }
+    /// Return Raft's actual ReadIndex heartbeat response over the authenticated
+    /// request when both peers support it. Does not itself grant a read proof.
+    pub fn enable_read_replies(&self) {
+        self.0.replies.enable();
+    }
+    /// Authenticated read responses accepted by local Raft queues.
+    pub fn read_reply_count(&self) -> u64 {
+        self.0.replies.count()
     }
     pub fn copy_budget(&self) -> &crate::CopyBudget {
         &self.0.budget
@@ -237,18 +252,27 @@ impl Network {
             .get(&node)
             .cloned()
             .ok_or_else(|| fault("unknown target"))?;
-        let nonce = Uuid::new_v4();
-        let mut res = self
-            .0
-            .client
-            .post(format!("{}{path}", endpoint.internal.trim_end_matches('/')))
-            .timeout(timeout)
-            .body(self.frame(path, node, nonce, false, body))
-            .send()
-            .await
-            .map_err(fault)?
-            .error_for_status()
-            .map_err(fault)?;
+        let reply_limit = if path == READ_PATH { READ_LIMIT } else { LIMIT };
+        let mut path = path;
+        let (nonce, mut res) = loop {
+            let nonce = Uuid::new_v4();
+            let res = self
+                .0
+                .client
+                .post(format!("{}{path}", endpoint.internal.trim_end_matches('/')))
+                .timeout(timeout)
+                .body(self.frame(path, node, nonce, false, body))
+                .send()
+                .await
+                .map_err(fault)?;
+            // An older server has no read endpoint. Re-sign just this
+            // heartbeat for the legacy endpoint, which replies out of band.
+            if path == READ_PATH && res.status() == StatusCode::NOT_FOUND {
+                path = PATH;
+                continue;
+            }
+            break (nonce, res.error_for_status().map_err(fault)?);
+        };
         let leaf = res
             .extensions()
             .get::<reqwest::tls::TlsInfo>()
@@ -259,7 +283,7 @@ impl Network {
         }
         let mut buf = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(fault)? {
-            if buf.len() + chunk.len() > LIMIT + FRAME {
+            if buf.len() + chunk.len() > reply_limit + FRAME {
                 return Err(fault("oversized response"));
             }
             buf.extend_from_slice(&chunk);
@@ -274,16 +298,20 @@ impl Network {
         Router::new()
             .route(
                 PATH,
-                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(PATH, b,leaf) }),
+                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(PATH, b,leaf).await }),
+            )
+            .route(
+                READ_PATH,
+                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(READ_PATH, b,leaf).await }),
             )
             .route(
                 SNAP_PATH,
-                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(SNAP_PATH, b,leaf) }),
+                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(SNAP_PATH, b,leaf).await }),
             )
             .layer(DefaultBodyLimit::max(LIMIT + FRAME))
             .with_state(self.clone())
     }
-    fn receive(
+    async fn receive(
         &self,
         path: &str,
         body: Bytes,
@@ -293,7 +321,7 @@ impl Network {
             .verify(path, body, leaf)
             .map_err(|_| StatusCode::FORBIDDEN)?;
         let buf = &req.body;
-        if buf.len() < 24 {
+        if buf.len() < 24 || (path == READ_PATH && buf.len() > READ_LIMIT) {
             return Err(StatusCode::BAD_REQUEST);
         }
         let id = u64::from_be_bytes(buf[..8].try_into().unwrap());
@@ -326,10 +354,28 @@ impl Network {
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        let waiter = if path == READ_PATH {
+            let probe = Probe::request(id, &msg).ok_or(StatusCode::BAD_REQUEST)?;
+            self.0.replies.register(probe)
+        } else {
+            None
+        };
         self.peer(id)
             .ok_or(StatusCode::NOT_FOUND)?
             .receive(msg)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if let Some(waiter) = waiter
+            && let Some(mut delivery) = waiter.wait().await
+            && self.node(id, delivery.message().to) == Some(req.from)
+            && self.node(id, delivery.message().from) == Some(self.local())
+        {
+            let mut buf = req.body[..24].to_vec();
+            if delivery.message().write_to_vec(&mut buf).is_ok() {
+                let signed = self.reply(path, &req, &buf);
+                delivery.complete();
+                return Ok(signed);
+            }
+        }
         Ok(self.reply(path, &req, &[]))
     }
     async fn send(&self, packet: &Outbound, snapshot: bool) -> DbResult<()> {
@@ -346,6 +392,31 @@ impl Network {
                 .as_bytes(),
         );
         packet.message.write_to_vec(&mut buf).map_err(fault)?;
+        if self.0.replies.enabled()
+            && let Some(probe) = Probe::request(packet.group, &packet.message)
+            && let Some(_slot) = self.0.replies.outgoing()
+        {
+            let reply = self
+                .call(target, READ_PATH, &buf, Duration::from_secs(2))
+                .await?;
+            if !reply.is_empty() {
+                if reply.get(..24) != Some(&buf[..24]) {
+                    return Err(fault("read response group changed"));
+                }
+                let msg = Message::parse_from_bytes(&reply[24..]).map_err(fault)?;
+                if Probe::response(packet.group, &msg) != Some(probe)
+                    || self.node(packet.group, msg.from) != Some(target)
+                    || self.node(packet.group, msg.to) != Some(self.local())
+                {
+                    return Err(fault("unexpected read response"));
+                }
+                self.peer(packet.group)
+                    .ok_or_else(|| fault("read group detached"))?
+                    .receive(msg)?;
+                self.0.replies.accepted();
+            }
+            return Ok(());
+        }
         let (path, timeout) = if snapshot { (SNAP_PATH, 30) } else { (PATH, 2) };
         self.call(target, path, &buf, Duration::from_secs(timeout))
             .await?;
@@ -355,6 +426,7 @@ impl Network {
     /// Start one dispatcher per runtime. Congestion never blocks the Raft loop.
     pub fn dispatcher(&self, capacity: usize) -> mpsc::Sender<Outbound> {
         let (tx, mut rx) = mpsc::channel::<Outbound>(capacity);
+        let fallback = tx.downgrade();
         let inner = Arc::downgrade(&self.0);
         let control = Arc::new(Semaphore::new(64));
         let data = Arc::new(Semaphore::new(64));
@@ -364,6 +436,15 @@ impl Network {
             while let Some(packet) = rx.recv().await {
                 let Some(inner) = inner.upgrade() else { break };
                 let typ = packet.message.get_msg_type();
+                let packet = if typ == MessageType::MsgHeartbeatResponse && inner.replies.enabled()
+                {
+                    let Some(packet) = inner.replies.deliver(packet, &fallback) else {
+                        continue;
+                    };
+                    packet
+                } else {
+                    packet
+                };
                 let snapshot = typ == MessageType::MsgSnapshot;
                 let catchup = typ == MessageType::MsgAppend
                     && !packet.message.entries.is_empty()
@@ -405,6 +486,105 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Journal, Replica, Settings, StateMachine};
+    use simpledb_common::native::Position;
+
+    pub(super) struct Echo;
+    #[async_trait::async_trait]
+    impl StateMachine for Echo {
+        async fn apply(&self, _: Position, command: &[u8]) -> DbResult<Vec<u8>> {
+            Ok(command.to_vec())
+        }
+        async fn checkpoint(&self, _: Position) -> DbResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        async fn restore(&self, _: Position, _: &[u8]) -> DbResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn read_index_works_with_a_legacy_or_inline_voter() {
+        let root = tempfile::tempdir().unwrap();
+        let mut spec = ClusterSpec::parse(include_bytes!(
+            "../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let mut sockets = Vec::new();
+        for n in &mut spec.nodes {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            n.internal = format!("http://{}", socket.local_addr().unwrap());
+            sockets.push(socket);
+        }
+        let group = spec.groups().nth(1).unwrap();
+        let mut hosts = Vec::new();
+        for (n, socket) in spec.nodes.iter().zip(sockets) {
+            let net = Network::new(&spec, n.id, &[5; 32]).unwrap();
+            let replica = Replica {
+                peer: n.id,
+                group: group.clone(),
+                identity: spec.identity,
+                learner: false,
+            };
+            let peer = Peer::start(
+                Journal::open(&root.path().join(n.id.to_string())).unwrap(),
+                replica,
+                true,
+                Arc::new(Echo),
+                net.dispatcher(128),
+                Settings::default(),
+            )
+            .await
+            .unwrap();
+            net.attach(&group, peer.clone()).unwrap();
+            let app = if n.id == 3 {
+                Router::new()
+                    .route(
+                        PATH,
+                        post(|State(n): State<Network>, b: Bytes| async move {
+                            n.receive(PATH, b, None).await
+                        }),
+                    )
+                    .with_state(net.clone())
+            } else {
+                net.router()
+            };
+            let task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+            hosts.push((net, peer, task));
+        }
+        let (net, leader, _) = &hosts[0];
+        net.enable_read_replies();
+        leader.campaign().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !leader.status().serving {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let first = leader.propose(vec![1]).await.unwrap().position;
+        // The sole reachable follower exposes only the old endpoint.
+        let (follower, p, _) = &hosts[1];
+        follower.detach(group.id);
+        assert!(leader.read_index().await.unwrap().index >= first.index);
+        assert_eq!(net.read_reply_count(), 0);
+        follower.attach(&group, p.clone()).unwrap();
+        follower.enable_read_replies();
+        hosts[2].0.detach(group.id);
+        let second = leader.propose(vec![2]).await.unwrap().position;
+        for _ in 0..8 {
+            assert!(leader.read_index_local().await.unwrap().index >= second.index);
+            if net.read_reply_count() != 0 {
+                break;
+            }
+        }
+        assert!(net.read_reply_count() > 0);
+        for (_, peer, task) in hosts {
+            peer.shutdown().await;
+            task.abort();
+        }
+    }
+
     #[test]
     fn bind_peer_path_generation_and_challenge() {
         let mut spec = ClusterSpec::parse(include_bytes!(
