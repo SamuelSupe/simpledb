@@ -250,6 +250,7 @@ mod tests {
         m.to = 1;
         let packet = Outbound {
             group: 2,
+            probe: None,
             source: peer.clone(),
             message: m,
             _bytes: budget.clone().try_acquire_owned().unwrap(),

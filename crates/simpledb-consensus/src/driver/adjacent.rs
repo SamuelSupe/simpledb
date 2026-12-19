@@ -37,7 +37,7 @@ impl Driver {
     pub(super) fn local_read_index(&mut self, token: &[u8]) {
         let begin = self.node.raft.msgs.len();
         self.node.read_index(token.to_vec());
-        let r = &mut self.node.raft;
+        let r = &self.node.raft;
         if self.spec.group.id == simpledb_common::native::META
             || r.state != StateRole::Leader
             || r.lead_transferee.is_some()
@@ -55,18 +55,32 @@ impl Driver {
         // Only limit the hint on these fresh probes. Ticks can reuse a pending
         // context and must still propagate the full commit, as do all appends.
         for i in begin..r.msgs.len() {
-            let m = &r.msgs[i];
+            let m = &self.node.raft.msgs[i];
             if m.get_msg_type() == MessageType::MsgHeartbeat
                 && m.get_context() == token
-                && m.term == r.term
-                && let Some(p) = r.prs().get(m.to)
-                && p.matched >= m.commit
-                && p.committed_index >= self.last_config
-                && p.committed_index < m.commit
+                && m.term == self.node.raft.term
+                && let Some(known) = self.known_commit(m)
             {
-                let known = p.committed_index;
-                r.msgs[i].commit = known;
+                self.node.raft.msgs[i].commit = known;
                 self.counters.deferred_read_commits += 1;
+            }
+        }
+    }
+    fn known_commit(&self, msg: &Message) -> Option<u64> {
+        let p = self.node.raft.prs().get(msg.to)?;
+        (p.matched >= msg.commit
+            && p.committed_index >= self.last_config
+            && p.committed_index < msg.commit)
+            .then_some(p.committed_index)
+    }
+    // Only the verified, fresh heartbeat-only successor may use this while
+    // applied trails commit. The committed prefix contains no config change.
+    pub(super) fn restrict_probe_hints(&mut self, messages: &mut [Message]) {
+        for msg in messages {
+            if let Some(known) = self.known_commit(msg) {
+                msg.commit = known;
+                self.counters.deferred_read_commits += 1;
+                self.overlap.early_hints += 1;
             }
         }
     }
@@ -116,7 +130,7 @@ impl Driver {
         }
     }
     pub(super) fn predecessor_ack(&self, prior: WaveGuard, next: &Event) -> bool {
-        let Event::Received(m, _) = next else {
+        let Event::Received(m, _, _) = next else {
             return false;
         };
         m.index <= prior.tail
@@ -133,7 +147,7 @@ impl Driver {
             return false;
         }
         match (first, next) {
-            (First::Follower { leader, term, tail }, Event::Received(m, _)) => {
+            (First::Follower { leader, term, tail }, Event::Received(m, _, _)) => {
                 r.state == StateRole::Follower
                     && r.leader_id == leader
                     && r.term == term

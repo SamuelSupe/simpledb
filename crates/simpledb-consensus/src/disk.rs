@@ -13,6 +13,7 @@ mod exact;
 mod sync;
 use exact::Exact;
 pub use sync::SyncStats;
+pub(crate) use sync::SyncTicket;
 
 const BIND: &[u8] = b"replica/v1";
 const HS: &[u8] = b"hard-state";
@@ -230,9 +231,15 @@ impl Journal {
             replica: spec.clone(),
             base: md.index,
             base_term: md.term,
-            _lease: lease,
+            lease: Arc::new(lease),
+            durable_hs: self
+                .0
+                .get_message(id, HS)
+                .map_err(fault)?
+                .unwrap_or_default(),
+            pending_hs: None,
         };
-        let hard = disk.initial_state().map_err(fault)?.hard_state;
+        let hard = disk.durable_hs();
         let last = disk.last_index().map_err(fault)?;
         if hard.commit < disk.base
             || hard.commit > last
@@ -252,16 +259,62 @@ impl Journal {
 }
 
 pub(crate) struct Disk {
-    _lease: Lease,
+    lease: Arc<Lease>,
     pub journal: Journal,
     replica: Replica,
     pub base: u64,
     base_term: u64,
+    durable_hs: HardState,
+    // Only the owning RawNode may see an update before the sync completes.
+    pending_hs: Option<(u64, HardState)>,
 }
 
 impl Disk {
     fn id(&self) -> u64 {
         self.replica.group.id
+    }
+    pub(crate) fn submit_ready(
+        &self,
+        batch: LogBatch,
+        trace: Option<(u64, u64)>,
+    ) -> DbResult<SyncTicket> {
+        if self.pending_hs.is_some() {
+            return Err(fault("another HardState is pending"));
+        }
+        self.journal.submit(batch, trace, Some(self.lease.clone()))
+    }
+    pub(crate) fn durable_hs(&self) -> &HardState {
+        &self.durable_hs
+    }
+    /// Expose only commit progress over already stable entries to Raft.
+    pub(crate) fn stage_hs(&mut self, number: u64, hs: HardState) -> DbResult<()> {
+        self.journal.healthy()?;
+        if number == 0
+            || self.pending_hs.is_some()
+            || hs.term != self.durable_hs.term
+            || hs.vote != self.durable_hs.vote
+            || hs.commit <= self.durable_hs.commit
+            || hs.commit > self.last_index().map_err(fault)?
+        {
+            return Err(fault("invalid commit-only HardState"));
+        }
+        self.pending_hs = Some((number, hs));
+        Ok(())
+    }
+    /// Called after the original Ready's ticket succeeds, including on the
+    /// synchronous path where Raft has not yet seen the new HardState.
+    pub(crate) fn finish_hs(&mut self, number: u64, hs: HardState) -> DbResult<()> {
+        self.journal.healthy()?;
+        if self
+            .pending_hs
+            .as_ref()
+            .is_some_and(|(n, h)| *n != number || *h != hs)
+        {
+            return Err(fault("HardState completion does not match staged Ready"));
+        }
+        self.durable_hs = hs;
+        self.pending_hs = None;
+        Ok(())
     }
     pub fn prepare(&self, rd: &Ready) -> DbResult<LogBatch> {
         let id = self.id();
@@ -313,7 +366,8 @@ impl Disk {
                 index: md.index + 1,
             },
         );
-        self.journal.sync(b).await?;
+        self.submit_ready(b, None)?.await?;
+        self.durable_hs = hard;
         self.installed(&s);
         Ok(())
     }
@@ -321,12 +375,11 @@ impl Disk {
 
 impl Storage for Disk {
     fn initial_state(&self) -> raft::Result<RaftState> {
+        self.journal.healthy().map_err(other)?;
         let hs = self
-            .journal
-            .0
-            .get_message(self.id(), HS)
-            .map_err(other)?
-            .unwrap_or_default();
+            .pending_hs
+            .as_ref()
+            .map_or(&self.durable_hs, |(_, hs)| hs);
         let cs = if self.base > 0 {
             self.snapshot(0, 0)?.get_metadata().get_conf_state().clone()
         } else {
@@ -334,7 +387,7 @@ impl Storage for Disk {
             // index one or install a later snapshot with its actual membership.
             (self.replica.group.voters.to_vec(), Vec::<u64>::new()).into()
         };
-        Ok(RaftState::new(hs, cs))
+        Ok(RaftState::new(hs.clone(), cs))
     }
     fn entries(
         &self,

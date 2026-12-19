@@ -199,6 +199,12 @@ impl Cluster {
         settings.merge_ready = self.optimizations.ready && group != META;
         settings.preferred_peer = self.initial_leaders.get(&group).copied();
         settings.piggyback_commits = group != META && !self.baseline.broadcast;
+        settings.ready_read_overlap = group != META
+            && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
+            && self.optimizations.ready_read_overlap;
+        settings.overlap_commit_hint = settings.ready_read_overlap
+            && settings.piggyback_commits
+            && self.optimizations.overlap_commit_hint;
         let peer = pool.start(replica, created, machine, settings).await?;
         self.volume.bind(group)?;
         Ok(peer)

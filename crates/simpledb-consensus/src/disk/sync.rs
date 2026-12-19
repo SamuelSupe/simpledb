@@ -1,9 +1,11 @@
-//! Group commit within a single durability lane. Drivers submit at most
-//! one Ready each and wait for the synchronous write before advancing Raft.
+//! Group commit within a single durability lane. Each driver has at most
+//! one outstanding disk write and confirms persistence only on completion.
 use super::*;
 use std::{
     collections::VecDeque,
+    pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, ready},
     time::Instant,
 };
 use tokio::sync::oneshot;
@@ -25,6 +27,36 @@ struct Write {
     queued: Instant,
     done: oneshot::Sender<DbResult<()>>,
     trace: Option<(u64, u64)>,
+    // A cancelled driver must not let a new incarnation attach until the
+    // old write can no longer modify this group.
+    lease: Option<Arc<Lease>>,
+}
+
+/// The batch is already queued. Dropping this handle never cancels the I/O.
+#[must_use]
+pub(crate) struct SyncTicket {
+    done: oneshot::Receiver<DbResult<()>>,
+    lane: Arc<Lane>,
+}
+impl SyncTicket {
+    /// As with polling a Future to completion, Some consumes the result.
+    pub(crate) fn try_complete(&mut self) -> Option<DbResult<()>> {
+        use oneshot::error::TryRecvError;
+        match self.done.try_recv() {
+            Ok(result) => Some(result.and_then(|()| self.lane.healthy())),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err(self.lane.lost_completion())),
+        }
+    }
+}
+impl Future for SyncTicket {
+    type Output = DbResult<()>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(match ready!(Pin::new(&mut self.done).poll(cx)) {
+            Ok(result) => result.and_then(|()| self.lane.healthy()),
+            Err(_) => Err(self.lane.lost_completion()),
+        })
+    }
 }
 #[derive(Default)]
 struct State {
@@ -40,9 +72,82 @@ pub(super) struct Lane {
     failure: std::sync::OnceLock<DbError>,
     #[cfg(test)]
     panic_sync: AtomicBool,
+    #[cfg(test)]
+    crash_cut: std::sync::OnceLock<(bool, tokio::sync::Notify)>,
+}
+
+impl Lane {
+    fn healthy(&self) -> DbResult<()> {
+        match self.failure.get() {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+    fn lost_completion(&self) -> DbError {
+        let (error, pending) = {
+            let mut state = self.state.lock();
+            let error = self.failure.get_or_init(|| {
+                state.counters.failures += 1;
+                fault("journal completion lost, restart required")
+            });
+            state.draining = false;
+            (error.clone(), std::mem::take(&mut state.queue))
+        };
+        for write in pending {
+            let _ = write.done.send(Err(error.clone()));
+        }
+        error
+    }
+}
+
+// A runtime may discard a blocking task before it starts. Also cover
+// unwinding outside the engine's protected I/O section.
+struct DrainWorker(Option<Journal>);
+impl DrainWorker {
+    fn run(mut self) {
+        self.0.as_ref().unwrap().drain();
+        self.0 = None;
+    }
+}
+impl Drop for DrainWorker {
+    fn drop(&mut self) {
+        if let Some(j) = &self.0 {
+            j.2.lost_completion();
+        }
+    }
 }
 
 impl Journal {
+    #[cfg(test)]
+    pub(crate) fn arm_crash_cut(&self, after_apply: bool) -> &tokio::sync::Notify {
+        assert!(
+            self.2
+                .crash_cut
+                .set((after_apply, Default::default()))
+                .is_ok()
+        );
+        &self.2.crash_cut.get().unwrap().1
+    }
+    // Only armed inside a child that the test parent kills at the selected boundary.
+    #[cfg(test)]
+    pub(crate) fn crash_cut(&self, after_apply: bool) {
+        if let Some((cut, reached)) = self.2.crash_cut.get()
+            && *cut == after_apply
+        {
+            reached.notify_one();
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pending_flushes(&self) -> usize {
+        self.2.state.lock().queue.len()
+    }
+    #[cfg(test)]
+    pub(crate) fn flush_idle(&self) -> bool {
+        !self.2.state.lock().draining
+    }
     #[cfg(test)]
     pub(crate) fn pause_flush(&self) {
         let mut state = self.2.state.lock();
@@ -54,10 +159,7 @@ impl Journal {
         self.drain();
     }
     pub(crate) fn healthy(&self) -> DbResult<()> {
-        match self.2.failure.get() {
-            Some(e) => Err(e.clone()),
-            None => Ok(()),
-        }
+        self.2.healthy()
     }
 
     // raft-engine 0.4 aborts a sync by unwinding its write group. Discard
@@ -110,9 +212,11 @@ impl Journal {
     pub fn sync_stats(&self) -> SyncStats {
         self.2.state.lock().counters
     }
+    #[cfg(test)]
     pub(crate) async fn sync(&self, batch: LogBatch) -> DbResult<()> {
         self.sync_ready(batch, None).await
     }
+    #[cfg(test)]
     pub(crate) async fn sync_ready(
         &self,
         batch: LogBatch,
@@ -120,6 +224,17 @@ impl Journal {
     ) -> DbResult<()> {
         if batch.is_empty() {
             return self.healthy();
+        }
+        self.submit(batch, trace, None)?.await
+    }
+    pub(super) fn submit(
+        &self,
+        batch: LogBatch,
+        trace: Option<(u64, u64)>,
+        lease: Option<Arc<Lease>>,
+    ) -> DbResult<SyncTicket> {
+        if batch.is_empty() {
+            return Err(fault("empty journal submission"));
         }
         let (done, rx) = oneshot::channel();
         let start = {
@@ -130,14 +245,18 @@ impl Journal {
                 queued: Instant::now(),
                 done,
                 trace,
+                lease,
             });
             !std::mem::replace(&mut s.draining, true)
         };
         if start {
-            let j = self.clone();
-            tokio::task::spawn_blocking(move || j.drain());
+            let worker = DrainWorker(Some(self.clone()));
+            tokio::task::spawn_blocking(move || worker.run());
         }
-        rx.await.map_err(fault)?
+        Ok(SyncTicket {
+            done: rx,
+            lane: self.2.clone(),
+        })
     }
     fn drain(&self) {
         loop {
@@ -190,6 +309,10 @@ impl Journal {
                     s.draining = false;
                 }
             }
+            #[cfg(test)]
+            if result.is_ok() {
+                self.crash_cut(false);
+            }
             let flush = work
                 .iter()
                 .any(|w| w.trace.is_some())
@@ -198,6 +321,7 @@ impl Journal {
                 if let (Some((group, ready)), Some(flush)) = (w.trace, flush) {
                     tracing::debug!(target:"simpledb::native_perf",group,ready,flush,merged=n,queue_us=start.duration_since(w.queued).as_micros() as u64, service_us=start.elapsed().as_micros() as u64,ok=result.is_ok(),"journal");
                 }
+                drop(w.lease);
                 let _ = w.done.send(result.clone());
             }
             if result.is_err() {
@@ -210,6 +334,120 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn data_replica() -> Replica {
+        let spec = crate::tests::manifest();
+        let group = spec.groups().nth(1).unwrap();
+        Replica {
+            identity: spec.identity,
+            peer: group.voters[0],
+            group,
+            learner: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_overlay_is_private_until_sync_and_checkpoint_refreshes_durable_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let r = data_replica();
+        let id = r.group.id;
+        let mut disk = j.attach(&r, true).unwrap();
+        let hs = HardState {
+            term: 1,
+            vote: r.peer,
+            ..Default::default()
+        };
+        let mut batch = LogBatch::default();
+        let entries = [1, 2].map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        });
+        batch.add_entries::<Entries>(id, &entries).unwrap();
+        batch.put_message(id, HS.to_vec(), &hs).unwrap();
+        j.pause_flush();
+        let first = disk.submit_ready(batch, None).unwrap();
+        j.resume_flush();
+        first.await.unwrap();
+        disk.finish_hs(1, hs.clone()).unwrap();
+
+        let commit = HardState {
+            commit: 1,
+            ..hs.clone()
+        };
+        let mut batch = LogBatch::default();
+        batch.put_message(id, HS.to_vec(), &commit).unwrap();
+        j.pause_flush();
+        let mut ticket = disk.submit_ready(batch, None).unwrap();
+        assert_eq!(j.pending_flushes(), 1);
+        disk.stage_hs(2, commit.clone()).unwrap();
+        assert_eq!(disk.initial_state().unwrap().hard_state, commit);
+        assert_eq!(disk.durable_hs(), &hs);
+        assert_eq!(j.0.get_message::<HardState>(id, HS).unwrap(), Some(hs));
+        assert!(ticket.try_complete().is_none());
+        j.resume_flush();
+        ticket.await.unwrap();
+        assert!(disk.finish_hs(3, commit.clone()).is_err());
+        disk.finish_hs(2, commit.clone()).unwrap();
+        assert_eq!(disk.durable_hs(), &commit);
+
+        // LightReady may advance commit in memory before checkpointing.
+        let mut snapshot = Snapshot::default();
+        let md = snapshot.mut_metadata();
+        md.index = 2;
+        md.term = 1;
+        md.set_conf_state((r.group.voters.to_vec(), Vec::<u64>::new()).into());
+        let checkpoint = HardState {
+            commit: 2,
+            ..commit
+        };
+        disk.checkpoint(snapshot, checkpoint.clone()).await.unwrap();
+        assert_eq!(disk.durable_hs(), &checkpoint);
+        drop(disk);
+        let reopened = j.attach(&r, false).unwrap();
+        assert_eq!(reopened.initial_state().unwrap().hard_state, checkpoint);
+    }
+
+    #[tokio::test]
+    async fn cancelled_driver_cannot_be_replaced_while_its_write_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let r = data_replica();
+        let disk = j.attach(&r, true).unwrap();
+        let hard = HardState {
+            term: 1,
+            vote: r.peer,
+            ..Default::default()
+        };
+        let mut batch = LogBatch::default();
+        batch.put_message(r.group.id, HS.to_vec(), &hard).unwrap();
+        j.pause_flush();
+        drop(disk.submit_ready(batch, None).unwrap());
+        drop(disk);
+        assert!(j.attach(&r, false).is_err());
+        j.resume_flush();
+        assert_eq!(j.attach(&r, false).unwrap().durable_hs(), &hard);
+    }
+
+    #[tokio::test]
+    async fn lost_completion_fences_other_tickets_sharing_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        let submit = |id| {
+            let mut batch = LogBatch::default();
+            batch.put(id, b"key".to_vec(), vec![1]).unwrap();
+            j.submit(batch, None, None)
+        };
+        j.pause_flush();
+        let mut lost = submit(2).unwrap();
+        let mut waiting = submit(3).unwrap();
+        drop(j.2.state.lock().queue.pop_front().unwrap());
+        assert!(lost.try_complete().unwrap().is_err());
+        assert!(waiting.try_complete().unwrap().is_err());
+        assert!(submit(4).is_err());
+        assert_eq!(j.sync_stats().failures, 1);
+    }
 
     #[tokio::test]
     async fn sync_panic_rejects_current_queued_and_future_appends_only_on_that_lane() {

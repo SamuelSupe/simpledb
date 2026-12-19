@@ -60,6 +60,26 @@ pub struct PipelineStats {
     #[serde(default)]
     pub deferred_read_commits: u64,
 }
+
+/// Per-replica counters. Only the versioned diagnostic response carries these
+/// across the wire. Keep positional Status frames readable by older peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlapStats {
+    pub points: u64,
+    pub eligible: u64,
+    pub blocked: u64,
+    pub early_rounds: u64,
+    pub early_points: u64,
+    pub proved_points: u64,
+    pub early_hints: u64,
+    pub early_sync_us: u64,
+    pub early_apply_us: u64,
+    pub ack_before_apply: u64,
+    pub timed_rounds: u64,
+    /// Wall time shared by a fresh probe and the remaining sync and apply.
+    pub overlap_us: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub group: u64,
@@ -82,6 +102,8 @@ pub struct Status {
     pub last_ack_ms: BTreeMap<u64, u64>,
     pub fault: Option<String>,
     pub counters: PipelineStats,
+    #[serde(skip)]
+    pub overlap: OverlapStats,
 }
 
 impl Status {
@@ -107,6 +129,10 @@ pub struct Settings {
     pub piggyback_commits: bool,
     pub trace_ready: bool,
     pub merge_ready: bool,
+    /// Allow one fresh point proof during a data leader's commit-only sync.
+    pub ready_read_overlap: bool,
+    /// Restrict commit hints only on those fresh probes.
+    pub overlap_commit_hint: bool,
 }
 
 impl Default for Settings {
@@ -123,6 +149,8 @@ impl Default for Settings {
             piggyback_commits: false,
             trace_ready: false,
             merge_ready: false,
+            ready_read_overlap: false,
+            overlap_commit_hint: false,
         }
     }
 }
@@ -156,7 +184,13 @@ pub trait StateMachine: Send + Sync + 'static {
 
 pub struct Outbound {
     _bytes: tokio::sync::OwnedSemaphorePermit,
+    probe: Option<std::sync::Arc<ProbeTiming>>,
     pub group: u64,
     pub message: Message,
     pub source: Peer,
+}
+
+struct ProbeTiming {
+    round: u64,
+    sent: std::sync::OnceLock<tokio::time::Instant>,
 }

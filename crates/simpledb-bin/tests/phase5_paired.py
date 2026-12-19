@@ -78,6 +78,20 @@ def check_idle():
         require(not (group / "cgroup.procs").read_text().strip(), "busy cgroup", group)
 
 
+def failed_run(directory):
+    # The workload driver reconciles the ledger before reporting request
+    # failures. Preserve those outcomes even though the pair is incomplete.
+    evidence = {"name": directory.name}
+    for key, filename in (("profiles", "summary.json"), ("ledger", "ledger-check.json")):
+        path = directory / filename
+        if path.exists():
+            try:
+                evidence[key] = json.loads(path.read_text())
+            except (OSError, ValueError):
+                evidence.setdefault("unreadable", []).append(filename)
+    return evidence
+
+
 def run_one(args, kind, scenario, label, variant):
     binary, switches, sha = variant
     check_idle()
@@ -113,6 +127,8 @@ def run_one(args, kind, scenario, label, variant):
         )
         split_evidence(target, row)
         row["scenario"] = scenario
+    if (target / "point_trace.json").exists():
+        row["point_trace"] = read(target, "point_trace.json")
     if args.discard_volumes:
         # Both names were created by clone() inside this invocation's new,
         # exclusive directory. Never remove source images or failed runs.
@@ -133,6 +149,10 @@ def run(args):
     ]:
         if binary is None:
             continue
+        # Tracing must have the same cost and visibility on both sides.
+        # The client header alone does not turn on Driver events.
+        if args.trace and "trace" not in flags.split(","):
+            flags = (flags + ",trace").lstrip(",")
         with binary.open("rb") as file:
             sha = hashlib.file_digest(file, "sha256").hexdigest()
         variants[name] = (binary.resolve(strict=True), flags, sha)
@@ -177,6 +197,7 @@ def run(args):
                         row = run_one(args, kind, scenario, label, variants[name])
                     except Exception as exc:
                         result.update(failed=label, error=type(exc).__name__, passed=False)
+                        result["incomplete"] = failed_run(args.output / label)
                         checkpoint()
                         raise
                     result["runs"].append(row)
@@ -251,6 +272,10 @@ def main():
             parser.error("double requires prepare")
         if "point_queue" in names and "point" not in names:
             parser.error("point_queue requires point")
+        if "ready_read_overlap" in names and not {"ready", "point"}.issubset(names):
+            parser.error("ready_read_overlap requires ready and point")
+        if "overlap_commit_hint" in names and "ready_read_overlap" not in names:
+            parser.error("overlap_commit_hint requires ready_read_overlap")
         if "trace" in names:
             args.trace = True
         setattr(args, key, ",".join(names))

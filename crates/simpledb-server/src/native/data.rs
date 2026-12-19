@@ -399,11 +399,22 @@ impl Cluster {
                     | DataRead::SmallPoint(..)
                     | DataRead::ConcurrentPoint(..)
             );
-            let concurrent = self.optimizations.point && matches!(q, DataRead::ConcurrentPoint(..));
+            // The sender checks the snapshot ticket. A receiving leader must
+            // also opt in locally. Only the initial proof gets the point tag.
+            let concurrent = leader_only
+                && self.optimizations.point
+                && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
+                && matches!(q, DataRead::ConcurrentPoint(..));
             let queue =
                 concurrent && self.optimizations.point_queue && slot.serial.try_lock().is_err();
+            let point_id =
+                (concurrent && self.optimizations.trace).then(|| Uuid::new_v4().as_u64_pair().0);
             let proof = async {
-                if leader_only {
+                if let Some(id) = point_id {
+                    peer.read_index_point_traced(id).await
+                } else if concurrent {
+                    peer.read_index_point().await
+                } else if leader_only {
                     peer.read_index_local().await
                 } else {
                     peer.read_index().await
@@ -427,8 +438,19 @@ impl Cluster {
                 slot.pipeline.record_turn(yielded);
             }
             if point {
-                slot.pipeline
-                    .record_read(proved.duration_since(before), proved.elapsed());
+                let proof = proved.duration_since(before);
+                let ordering = proved.elapsed();
+                slot.pipeline.record_read(proof, ordering);
+                if concurrent && self.optimizations.trace {
+                    tracing::debug!(
+                        target: "simpledb::native_perf",
+                        group = id, term = at.term, index = at.index, point_id,
+                        proof_us = proof.as_micros() as u64,
+                        after_proof_us = ordering.as_micros() as u64,
+                        queue, yielded, bound = matches!(order, pipeline::Order::Bound(_)),
+                        "point ordered"
+                    );
+                }
             }
             let mut seen = match order {
                 pipeline::Order::Bound((view, key)) => {

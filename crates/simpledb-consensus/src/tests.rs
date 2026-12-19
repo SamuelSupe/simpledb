@@ -15,19 +15,26 @@ use std::{
     },
 };
 use tokio::{
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{sleep, timeout},
 };
+
+mod overlap;
 
 #[derive(Default)]
 struct Prefix {
     values: RwLock<Vec<u8>>,
     reject: AtomicBool,
     reject_at: Option<u64>,
+    apply_gate: Option<(Notify, Notify)>,
 }
 #[async_trait::async_trait]
 impl StateMachine for Prefix {
     async fn apply(&self, at: Position, cmd: &[u8]) -> DbResult<Vec<u8>> {
+        if let Some((entered, release)) = &self.apply_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         if self.reject.load(Ordering::Relaxed) || self.reject_at == Some(at.index) {
             return Err(fault("apply failed"));
         }
@@ -51,7 +58,7 @@ fn settings() -> Settings {
         ..Default::default()
     }
 }
-fn manifest() -> ClusterSpec {
+pub(crate) fn manifest() -> ClusterSpec {
     ClusterSpec::parse(include_bytes!(
         "../../../deploy/native/cluster.example.json"
     ))

@@ -18,6 +18,12 @@ pub struct Optimizations {
     pub read_reply: bool,
     #[serde(default)]
     pub point_queue: bool,
+    // RPC status carries these in a versioned tail. Adding fields here
+    // would shift every positional field following Optimizations in Info.
+    #[serde(skip)]
+    pub ready_read_overlap: bool,
+    #[serde(skip)]
+    pub overlap_commit_hint: bool,
 }
 
 impl Optimizations {
@@ -39,6 +45,8 @@ impl Optimizations {
                 "trace" => options.trace = true,
                 "read_reply" => options.read_reply = true,
                 "point_queue" => options.point_queue = true,
+                "ready_read_overlap" => options.ready_read_overlap = true,
+                "overlap_commit_hint" => options.overlap_commit_hint = true,
                 _ => {
                     return Err(crate::sem_err(format!(
                         "unknown native optimization {name}"
@@ -55,6 +63,16 @@ impl Optimizations {
         if options.point_queue && !options.point {
             return Err(crate::sem_err("point_queue requires point"));
         }
+        if options.ready_read_overlap && !(options.ready && options.point) {
+            return Err(crate::sem_err(
+                "ready_read_overlap requires ready and point",
+            ));
+        }
+        if options.overlap_commit_hint && !options.ready_read_overlap {
+            return Err(crate::sem_err(
+                "overlap_commit_hint requires ready_read_overlap",
+            ));
+        }
         Ok(options)
     }
 }
@@ -69,6 +87,9 @@ mod tests {
             "guarded",
             "double",
             "point_queue",
+            "ready,ready_read_overlap",
+            "point,ready_read_overlap",
+            "ready,point,overlap_commit_hint",
             "conditional,guarded,double",
             "typo",
         ] {
@@ -79,5 +100,10 @@ mod tests {
                 .unwrap()
                 .guarded
         );
+        let full = Optimizations::parse("point,ready,ready_read_overlap").unwrap();
+        assert!(full.ready_read_overlap && !full.overlap_commit_hint);
+        let limited =
+            Optimizations::parse("point,ready,ready_read_overlap,overlap_commit_hint").unwrap();
+        assert!(limited.ready_read_overlap && limited.overlap_commit_hint);
     }
 }

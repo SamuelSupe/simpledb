@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+mod diagnostics;
+
 const RPC: &str = "/internal/v1/cluster";
 const MAX: usize = (36 << 20) + 64;
 
@@ -102,9 +104,10 @@ pub struct Info {
     pub restoring: std::collections::BTreeSet<u64>,
     pub mount_errors: BTreeMap<u64, String>,
     pub identity: simpledb_common::native::Identity,
+    #[serde(serialize_with = "diagnostics::groups")]
     pub groups: Vec<Status>,
     pub baseline: Baseline,
-    #[serde(default)]
+    #[serde(default, serialize_with = "diagnostics::options")]
     pub optimizations: super::Optimizations,
     #[serde(default)]
     pub read_replies: u64,
@@ -184,7 +187,11 @@ pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbR
                 crate::busy_err(e)
             }
         })?;
-    decode::<DbResult<Reply>>(&reply)
+    if matches!(cmd, Call::Info) {
+        diagnostics::decode_info(&reply)
+    } else {
+        decode::<DbResult<Reply>>(&reply)
+    }
 }
 /// Administrative commands address M using a member list that may include
 /// retired seeds. Retry delivery only for calls with durable job identities.
@@ -221,8 +228,12 @@ async fn accept(
         .verify(RPC, frame, leaf)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let call: Call = decode(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let body =
-        encode(&cluster.execute(&call).await).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = cluster.execute(&call).await;
+    let body = match &result {
+        Ok(Reply::Info(info)) => diagnostics::encode_info(&result, info),
+        _ => encode(&result),
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(cluster.net.reply(RPC, &req, &body))
 }
 

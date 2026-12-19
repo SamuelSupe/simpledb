@@ -234,6 +234,77 @@ def ledger(d, args):
     }
 
 
+def ready_costs(samples, expected_groups):
+    """Attribute D deltas only with a stable replica identity, term and configuration."""
+    if len(samples) < 2:
+        return {"unavailable": "missing sample boundary"}
+    layout = None
+    previous = {}
+    roles = {"leader": Counter(), "follower": Counter()}
+    overlap = Counter()
+    for sample in samples:
+        current = {}
+        voters = {}
+        if not all(sample["nodes"]):
+            return {"unavailable": "missing node sample"}
+        for node in sample["nodes"]:
+            for g in node["groups"]:
+                group, peer = g["group"], g["peer"]
+                if group == 1:
+                    continue
+                key = (group, peer)
+                state = (g["leader"], g["term"], tuple(sorted(g["voters"])))
+                if (
+                    key in current
+                    or len(set(g["voters"])) != 3
+                    or g["leader"] not in g["voters"]
+                    or g["fault"] or g["outgoing"] or g["learners"]
+                    or state != voters.setdefault(group, state)
+                ):
+                    return {"unavailable": "inconsistent data group"}
+                # Startup initializes config_index from the replica's own
+                # checkpoint. It must be stable per peer, not equal across peers.
+                current[key] = (node["node"], node["instance"], g["config_index"], state)
+                now = {k: v for k, v in g["counters"].items() if not k.startswith("peak_")}
+                extra = g.get("overlap", {})
+                if key in previous:
+                    old, prior = previous[key]
+                    if (
+                        old.keys() != now.keys() or prior.keys() != extra.keys()
+                        or any(now[k] < v for k, v in old.items())
+                        or any(extra[k] < v for k, v in prior.items())
+                    ):
+                        return {"unavailable": "reset replica counters"}
+                    leader = peer == g["leader"]
+                    roles["leader" if leader else "follower"].update({k: v - old[k] for k, v in now.items()})
+                    if leader:
+                        overlap.update({k: v - prior[k] for k, v in extra.items()})
+                previous[key] = (now, extra)
+        if (
+            len(voters) != expected_groups
+            or set(current) != {(g, p) for g, state in voters.items() for p in state[2]}
+            or (layout is not None and current != layout)
+        ):
+            return {"unavailable": "changed or incomplete replica layout"}
+        layout = current
+    duration_us = (samples[-1]["at"] - samples[0]["at"]) * 1e6
+    if duration_us <= 0:
+        return {"unavailable": "invalid sample window"}
+    for role, data in roles.items():
+        count = expected_groups if role == "leader" else len(layout) - expected_groups
+        data["progress_window_pct"] = round(100 * data["progress_sync_us"] / (duration_us * count), 3)
+        if data["read_rounds"]:
+            data["read_batch"] = round(data["read_requests"] / data["read_rounds"], 3)
+            data["proof_us_per_round"] = round(data["barrier_us"] / data["read_rounds"], 2)
+        if data["read_requests"]:
+            data["queue_us_per_read"] = round(data["read_queue_us"] / data["read_requests"], 2)
+    if overlap["points"]:
+        overlap["early_pct"] = round(100 * overlap["early_points"] / overlap["points"], 3)
+    if overlap["timed_rounds"]:
+        overlap["overlap_us_per_round"] = round(overlap["overlap_us"] / overlap["timed_rounds"], 2)
+    return {**roles, "overlap": overlap or None}
+
+
 def observations(d, args, profiles):
     """Use before/after counter deltas. Never add cumulative per-group peaks."""
     series = list(records(d, "metrics.jsonl"))
@@ -279,6 +350,14 @@ def observations(d, args, profiles):
                 pipeline["read_replies"] += n.get("read_replies", 0)
                 for g in n["groups"]:
                     group = str(g["group"])
+                    if extra := g.get("overlap"):
+                        flags = n["optimizations"]
+                        active = group != "1" and args["mode"] == "balanced" and flags["ready_read_overlap"]
+                        require(active or not extra["early_rounds"], d, "unexpected early proof", group)
+                        require(
+                            (active and flags["overlap_commit_hint"]) or not extra["early_hints"],
+                            d, "unexpected commit hint adjustment", group,
+                        )
                     lag = g["committed"] - g["applied"]
                     require(
                         lag >= 0 and g["applied"] <= g["stable"] and not g["fault"],
@@ -334,6 +413,10 @@ def observations(d, args, profiles):
             debt[sample["label"]].append(high["debt"] + high["prewrite_bytes"] + high["staged_ddl_bytes"])
     require(len(topology) == args["groups"] + (args["mode"] != "managed"), d, "not all groups observed")
     for r in profiles:
+        if args["mode"] != "managed":
+            label = r["label"]
+            window = [s for s in rows if s["label"] in (label + "-before", label, label + "-after")]
+            r["ready"] = ready_costs(window, args["groups"])
         old, _ = snapshots[r["label"] + "-before"]
         new, after = snapshots[r["label"] + "-after"]
         result = new - old
@@ -348,12 +431,16 @@ def observations(d, args, profiles):
             r["growing_debt"] = bool(
                 span and median(samples[-span:]) > median(samples[:span]) and samples[-1] > samples[0]
             )
-    return {
+    report = {
         "topology": dict(topology),
         "peaks": dict(peaks),
         "changes": sum(len(v) - 1 for v in topology.values()),
         "final": dict(snapshots["final"][1]),
     }
+    if args["mode"] != "managed" and args["scenario"] == "sf1":
+        query = [s for s in rows if s["label"] in ("q-start", "q-end")]
+        report["query_ready"] = ready_costs(query, args["groups"])
+    return report
 
 
 def collect(d):
@@ -440,6 +527,17 @@ def paired_gate(pairs):
             require(old.get(section, {}).get(key) == new.get(section, {}).get(key), key, "different input")
         for row in (old, new):
             require(row["baseline"] == ["two_phase"], row["name"], "different protocol")
+            flags = row.get("optimizations", [])
+            if row["kind"] == "B" and row["scenario"] == "oltp" and "ready_read_overlap" in flags:
+                mixed = [p.get("ready", {}) for p in row["profiles"] if "mixed" in p["label"]]
+                if mixed and any(not r.get("overlap") for r in mixed):
+                    failures.append([row["name"], "missing stable mixed-window overlap counters"])
+                if mixed and not any(r.get("overlap", {}).get("timed_rounds") for r in mixed):
+                    failures.append([row["name"], "no timed early proof in mixed windows"])
+                if mixed and "overlap_commit_hint" in flags and not any(
+                    r.get("overlap", {}).get("early_hints") for r in mixed
+                ):
+                    failures.append([row["name"], "no reduced hint in mixed windows"])
             if row["changes"] or any(
                 row["final"].get(k)
                 for k in ("debt", "pending_writes", "prewrite_bytes", "staged_ddl_bytes", "unprotected_lsn")

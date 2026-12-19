@@ -7,9 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from native_bench import costs, operation_stats, write_stalls
-from phase5_paired import split_evidence
-from phase5_summary import paired_gate
-from phase5_profile import profile
+from phase5_paired import failed_run, split_evidence
+from phase5_summary import paired_gate, ready_costs
+from phase5_profile import point_coverage, profile
 
 
 def row():
@@ -26,6 +26,86 @@ def row():
 
 
 class PairedTest(unittest.TestCase):
+    def test_reconciled_failure_keeps_rejections_and_skipped_starts(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "summary.json").write_text('[{"failed":1,"unsent":8}]')
+            (root / "ledger-check.json").write_text('{"confirmed":14,"rejected_but_committed":0}')
+            evidence = failed_run(root)
+        self.assertEqual(evidence["profiles"][0], dict(failed=1, unsent=8))
+        self.assertEqual(evidence["ledger"]["confirmed"], 14)
+
+    def test_zero_hits_cannot_qualify_an_overlap_run(self):
+        step = dict(label="01-mixed", rate=100, read=self.read_metrics(), write={"planned": 0})
+        control = dict(row(), profiles=[step])
+        candidate = deepcopy(control)
+        candidate["optimizations"] = ["ready_read_overlap", "overlap_commit_hint"]
+        counts = dict(timed_rounds=0, early_hints=0)
+        candidate["profiles"][0]["ready"] = {"overlap": counts}
+        self.assertFalse(paired_gate([(control, candidate)])["passed"])
+        counts["timed_rounds"] = 2
+        self.assertFalse(paired_gate([(control, candidate)])["passed"])
+        counts["early_hints"] = 1
+        self.assertTrue(paired_gate([(control, candidate)])["passed"])
+
+    def test_trace_distinguishes_an_observed_head_from_an_actual_early_read(self):
+        with TemporaryDirectory() as directory:
+            log = Path(directory) / "node-1.log"
+            events = [
+                'progress decision reason="eligible" carry=true',
+                'read opportunity head="point" point_id=11 queued=false remaining_us=20',
+                'point admitted point_id=11 early=false group=2 round=3',
+                'proof response group=3 round=3 transport_us=1',
+                'proof response group=2 round=3 transport_us=8',
+                'point admitted point_id=22 early=true',
+                'point ordered point_id=22 proof_us=15 after_proof_us=1',
+                'point ordered point_id=11 proof_us=10 after_proof_us=30 queue=true bound=false',
+                'point admitted point_id=33 early=true',
+            ]
+            prefix = "native_perf: point admitted point_id=99 early=true\n"
+            log.write_text(prefix + "".join("native_perf: " + evt + "\n" for evt in events))
+            end = log.stat().st_size
+            with log.open("a") as out:
+                print("native_perf: point ordered point_id=33 proof_us=900 after_proof_us=9", file=out)
+            trace = point_coverage({log: len(prefix)}, {log: end})
+        self.assertEqual(trace["all"], dict(points=2, early=1, observed_heads={"during_sync": 1}))
+        self.assertEqual(trace["slowest_pct"]["early"], 0)
+        self.assertEqual(trace["unmatched_admissions"], 1)
+        self.assertEqual(trace["eligible_with_carry"], 1)
+        self.assertEqual(trace["ordering_p99_us"], dict(observed=40, heads=32, uncontended_heads=40))
+
+    def test_raft_costs_use_per_replica_deltas_only_for_stable_roles(self):
+        def sample(at, leader):
+            nodes = []
+            for peer in (1, 2, 3):
+                counters = dict(
+                    read_requests=at * 6, read_rounds=at * 2, barrier_us=at * 8,
+                    progress_sync_us=at * peer * 10000, peak_read_batch=20,
+                )
+                stats = dict(points=at * 10, early_points=at * 3, early_rounds=at * 2,
+                             timed_rounds=at, overlap_us=at * 40)
+                group = dict(
+                    group=2, peer=peer, leader=leader, term=1, config_index=peer * 4, voters=[1, 2, 3],
+                    outgoing=[], learners=[], fault=None, counters=counters, overlap=stats,
+                )
+                nodes.append(dict(node=peer, instance=str(peer), groups=[dict(group, group=1), group]))
+            return dict(at=at, nodes=nodes)
+
+        before, after = sample(5, 2), sample(7, 2)
+        after["nodes"].reverse()
+        results = ready_costs([before, after], 1)
+        self.assertEqual(results["leader"]["progress_sync_us"], 40000)
+        self.assertEqual(results["leader"]["progress_window_pct"], 2)
+        self.assertEqual(results["leader"]["read_batch"], 3)
+        self.assertNotIn("peak_read_batch", results["leader"])
+        self.assertEqual(results["follower"]["progress_sync_us"], 80000)
+        self.assertEqual(results["overlap"]["early_points"], 6)
+        self.assertEqual(results["overlap"]["early_pct"], 30)
+        self.assertEqual(results["overlap"]["overlap_us_per_round"], 40)
+        self.assertIn("unavailable", ready_costs([before, sample(6, 3), after], 1))
+        after["nodes"][1]["groups"][1]["overlap"]["points"] = 0
+        self.assertIn("unavailable", ready_costs([before, after], 1))
+
     def test_profile_does_not_pair_across_threads_or_benchmark_windows(self):
         lines = [
             "data-raft 8 [001] 1.800: syscalls:sys_enter_fdatasync: fd: 5",

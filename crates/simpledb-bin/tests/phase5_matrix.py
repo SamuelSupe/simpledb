@@ -22,6 +22,7 @@ from managed_tpch import keys
 from native_bench import drain, is_write, metrics, operation_stats, parse_profiles, reconcile, seed, window
 from native_cluster import Cluster
 from phase5_cluster import Managed, SharedTpch, managed_drain, managed_metrics
+from phase5_profile import point_coverage
 from preproduction import call
 
 SHORT = "read:0:4,write:0:3,read:0:12,write:0:12,mixed:0:16,read:4000:8,write:600:8,mixed:1000:15"
@@ -249,6 +250,10 @@ def run(c, a):
                 expected = sorted(filter(None, a.verify_optimizations.split(",")))
                 if enabled != expected:
                     raise AssertionError(("unexpected optimization settings", expected, enabled))
+                if "ready_read_overlap" in expected and any(
+                    "overlap" not in g for n in init["nodes"] for g in n["groups"] if g["group"] != 1
+                ):
+                    raise AssertionError("missing per-replica read overlap counters")
             save(a.output / "optimizations.json", options[0])
         if audit:
             t = reference(c, a)
@@ -273,6 +278,17 @@ def run(c, a):
             if a.ordinal in [row["ordinal"] for row in previous]:
                 raise ValueError("allocate a distinct --ordinal for each run on this volume")
             save(history, previous + [{"ordinal": a.ordinal, "output": str(a.output.resolve())}])
+        # Node logs are append-only across clone, startup and cold recovery.
+        # Exclude the receipt audit, which issues one point query per write.
+        trace_ranges = {}
+
+        def record(c, output, label):
+            result = observed(c, output, label)
+            if a.trace and not isinstance(c, Managed):
+                if label.endswith(("-before", "-after")) or label in ("q-start", "q-end"):
+                    trace_ranges[label] = {p: p.stat().st_size for p in a.volume.glob("node-*.log")}
+            return result
+
         offset = a.ordinal * 10_000_000
 
         def measure(profile, i, on_start=None):
@@ -285,7 +301,7 @@ def run(c, a):
                 profile,
                 offset + i * 1_000_000,
                 ledger,
-                observe=observed,
+                observe=record,
                 settle=settle,
                 on_start=on_start,
             )
@@ -302,9 +318,9 @@ def run(c, a):
             for i, profile in enumerate(profiles):
                 measure(profile, i)
         elif a.scenario == "sf1":
-            sample("q-start")
+            record(c, a.output, "q-start")
             t.run(repeats=1)
-            sample("q-end")
+            record(c, a.output, "q-end")
         elif a.scenario == "overlap":
             ready, start = Event(), Future()
 
@@ -330,6 +346,14 @@ def run(c, a):
         if audit:
             t.audit("final")
         save(a.output / "drain.json", {"seconds": settle(c, a.output, "final", timeout=300)})
+    if trace_ranges:
+        windows = {r["label"]: (r["label"] + "-before", r["label"] + "-after") for r in reports}
+        if "q-start" in trace_ranges:
+            windows["sf1"] = ("q-start", "q-end")
+        save(a.output / "point_trace.json", {
+            label: point_coverage(trace_ranges[start], trace_ranges[end])
+            for label, (start, end) in windows.items()
+        })
     if writes or a.scenario == "verify":
         for row in previous:
             ledger.extend(r for r in requests(Path(row["output"])) if r["op"] == "write")

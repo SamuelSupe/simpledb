@@ -13,13 +13,15 @@ use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
 mod adjacent;
+mod overlap;
+use overlap::{Inbox, ProofFence};
 
 type Reply = oneshot::Sender<DbResult<Receipt>>;
 enum Action {
     Fence,
     Propose(Vec<u8>),
     Change(ConfChangeV2, Option<(u64, u64)>),
-    Read { local: bool },
+    Read { local: bool, point: Option<u64> },
     Transfer(u64, Option<(u64, u64)>),
     Checkpoint,
     Archived(Position, Vec<u8>),
@@ -43,7 +45,7 @@ enum Event {
         reply: Reply,
         bytes: OwnedSemaphorePermit,
     },
-    Received(Message, OwnedSemaphorePermit),
+    Received(Message, OwnedSemaphorePermit, Option<Instant>),
     Feedback(u64, bool, bool),
     Shutdown(oneshot::Sender<()>),
 }
@@ -72,6 +74,8 @@ struct Reader {
     index: Option<u64>,
     term: u64,
     since: Instant,
+    fence: Option<ProofFence>,
+    timing: Option<Arc<ProbeTiming>>,
 }
 
 struct Driver {
@@ -86,6 +90,8 @@ struct Driver {
     read_batch: Option<Vec<u8>>,
     waiting: usize,
     counters: PipelineStats,
+    overlap: OverlapStats,
+    persisted_ready: u64,
     last_ack: BTreeMap<u64, (u64, Instant)>,
     applied: u64,
     applied_term: u64,
@@ -304,6 +310,8 @@ impl Peer {
             read_batch: None,
             waiting: 0,
             counters: Default::default(),
+            overlap: Default::default(),
+            persisted_ready: 0,
             last_ack: Default::default(),
             applied,
             applied_term,
@@ -311,7 +319,7 @@ impl Peer {
             trace_ready: settings.trace_ready,
             last_quorum: applied,
         };
-        driver.ready().await?;
+        driver.ready(None).await?;
         driver.publish();
         tokio::spawn(async move {
             if let Err(e) = driver.run(rx, settings).await {
@@ -356,9 +364,13 @@ impl Peer {
             .clone()
             .try_acquire_many_owned(m.compute_size())
             .map_err(|_| busy("raft inbound bytes exhausted"))?;
+        let arrival = ((self.0.settings.ready_read_overlap || self.0.settings.trace_ready)
+            && m.get_msg_type() == MessageType::MsgHeartbeatResponse
+            && !m.get_context().is_empty())
+        .then(Instant::now);
         self.0
             .tx
-            .try_send(Event::Received(m, bytes))
+            .try_send(Event::Received(m, bytes, arrival))
             .map_err(|_| busy("raft receive queue unavailable"))
     }
     pub fn feedback(&self, to: u64, snapshot: bool, success: bool) {
@@ -515,15 +527,32 @@ impl Peer {
         self.call(Action::Fence).await.map(|r| r.position)
     }
     pub async fn read_index(&self) -> DbResult<Position> {
-        self.call(Action::Read { local: false })
-            .await
-            .map(|r| r.position)
+        self.call(Action::Read {
+            local: false,
+            point: None,
+        })
+        .await
+        .map(|r| r.position)
     }
     /// Safe ReadIndex for data consumed on this leader. Callers that wait
     /// for another replica to apply the result must use `read_index` instead.
     pub async fn read_index_local(&self) -> DbResult<Position> {
+        self.local_proof(None).await
+    }
+    /// First Safe ReadIndex for a current point lookup consumed on this leader.
+    /// The caller must still validate its view and any intervening mutations.
+    pub async fn read_index_point(&self) -> DbResult<Position> {
+        self.local_proof(Some(0)).await
+    }
+    /// The diagnostic id is process-local and never used to identify a proof.
+    pub async fn read_index_point_traced(&self, id: u64) -> DbResult<Position> {
+        self.local_proof(Some(id)).await
+    }
+    async fn local_proof(&self, point: Option<u64>) -> DbResult<Position> {
         let local = self.0.settings.merge_ready && self.0.settings.piggyback_commits;
-        self.call(Action::Read { local }).await.map(|r| r.position)
+        self.call(Action::Read { local, point })
+            .await
+            .map(|r| r.position)
     }
     /// Return the exact historical membership matching an archived state image.
     /// A Raft snapshot for that index predates a new learner and cannot simply
@@ -649,6 +678,7 @@ impl Driver {
                 .collect(),
             fault: None,
             counters: self.counters,
+            overlap: self.overlap,
         };
         self.view.send_replace(s);
     }
@@ -679,6 +709,15 @@ impl Driver {
                         .try_send(Outbound {
                             _bytes,
                             group: self.spec.group.id,
+                            probe: if m.get_msg_type() == MessageType::MsgHeartbeat
+                                && !m.get_context().is_empty()
+                            {
+                                self.reads
+                                    .get(m.get_context())
+                                    .and_then(|r| r.timing.clone())
+                            } else {
+                                None
+                            },
                             source: Peer(source),
                             message: m,
                         })
@@ -738,11 +777,13 @@ impl Driver {
             } else {
                 Err(unknown())
             };
+            #[cfg(test)]
+            self.node.store().journal.crash_cut(true);
             let _ = p.reply.send(r);
         }
         Ok(())
     }
-    async fn ready(&mut self) -> DbResult<()> {
+    async fn ready(&mut self, mut window: Option<&mut Inbox>) -> DbResult<()> {
         self.node.store().journal.healthy()?;
         while self.node.has_ready() {
             let commit = self.node.raft.raft_log.committed;
@@ -771,11 +812,35 @@ impl Driver {
             // sync. Never step the node again until Ready is advanced.
             let mut failed = Vec::new();
             self.dispatch(rd.take_messages(), &mut failed);
+            let mut early = None;
             if !batch.is_empty() {
                 let before = Instant::now();
-                let trace = self.trace_ready.then(|| (self.spec.group.id, rd.number()));
+                let number = rd.number();
+                let must_sync = rd.must_sync();
+                let trace = self.trace_ready.then_some((self.spec.group.id, number));
                 if let Some((group, ready)) = trace {
                     tracing::debug!(target:"simpledb::native_perf",group,ready,peer=self.spec.peer,leader=self.node.raft.leader_id,term=self.node.raft.term,config=self.last_config,first=rd.entries().first().map(|e|e.index),last=rd.entries().last().map(|e|e.index),commit=rd.hs().map(|h|h.commit),must_sync=rd.must_sync(),"ready");
+                    if !must_sync
+                        && self.node.raft.state == StateRole::Leader
+                        && group != simpledb_common::native::META
+                    {
+                        let reason = if !self.reads.is_empty()
+                            || self.node.raft.pending_read_count() != 0
+                            || self.node.raft.ready_read_count() != 0
+                        {
+                            "open_read"
+                        } else if self.proof_config().is_none() {
+                            "leader_or_config"
+                        } else if window.is_none() {
+                            "other_event"
+                        } else if !self.can_overlap(&rd) {
+                            "ready_or_log"
+                        } else {
+                            "eligible"
+                        };
+                        tracing::debug!(target:"simpledb::native_perf",group,ready,reason,
+                            carry=window.as_ref().is_some_and(|i| !i.buffer.is_empty()),"progress decision");
+                    }
                 }
                 if !rd.must_sync()
                     && self
@@ -785,17 +850,40 @@ impl Driver {
                 {
                     self.counters.progress_with_backlog += 1;
                 }
-                self.node.store().journal.sync_ready(batch, trace).await?;
+                let ticket = self.node.store().submit_ready(batch, trace)?;
+                if let Some(inbox) = window.take()
+                    && self.can_overlap(&rd)
+                {
+                    self.overlap.eligible += 1;
+                    early = self
+                        .wait_progress(&mut rd, inbox, ticket, &mut failed)
+                        .await?;
+                } else {
+                    ticket.await?;
+                }
+                if early.is_none()
+                    && let Some(hs) = rd.hs()
+                {
+                    self.node.mut_store().finish_hs(number, hs.clone())?;
+                }
+                self.node.store().journal.healthy()?;
                 let elapsed = before.elapsed().as_micros() as u64;
                 self.counters.ready_sync_us += elapsed;
                 // Account for commit-only progress separately. Both paths
                 // have completed the same synchronous write at this point.
-                if rd.must_sync() {
+                if must_sync {
                     self.counters.durable_readies += 1;
                 } else {
                     self.counters.progress_readies += 1;
                     self.counters.progress_sync_us += elapsed;
                 }
+            }
+            if let Some(early) = early {
+                // Both Ready records were already returned using async append.
+                // Calling advance_append here would acknowledge them twice.
+                self.report_failures(failed);
+                self.apply_progress(early).await?;
+                continue;
             }
             if !rd.snapshot().is_empty() {
                 let snap = rd.snapshot();
@@ -817,7 +905,9 @@ impl Driver {
                     r.index = Some(rs.index);
                 }
             }
+            let number = rd.number();
             let mut light = self.node.advance_append(rd);
+            self.persisted_ready = number;
             send.extend(light.take_messages());
             apply.extend(light.take_committed_entries());
             // The LightReady commit index alone is volatile. Persisted entries and voter state
@@ -826,12 +916,7 @@ impl Driver {
                 self.node.advance_apply_to(self.applied);
             }
             self.dispatch(send, &mut failed);
-            for (to, snapshot) in failed {
-                if snapshot {
-                    self.node.report_snapshot(to, SnapshotStatus::Failure);
-                }
-                self.node.report_unreachable(to);
-            }
+            self.report_failures(failed);
             for e in apply {
                 self.apply(e).await?;
             }
@@ -839,7 +924,16 @@ impl Driver {
         if self.node.raft.state != StateRole::Leader {
             self.cancel();
         }
+        if self.reads.is_empty() {
+            return Ok(());
+        }
+        self.node.store().journal.healthy()?;
         let mut completed = Vec::new();
+        let config = if self.overlap.early_rounds > 0 {
+            self.proof_config()
+        } else {
+            None
+        };
         self.reads.retain(|id, r| {
             let n = r.waiters.len();
             r.waiters
@@ -848,14 +942,22 @@ impl Driver {
             if r.waiters.is_empty() {
                 return false;
             }
-            if r.index.is_some_and(|idx| idx <= self.applied) || r.term != self.node.raft.term {
+            if r.index.is_some_and(|idx| idx <= self.applied)
+                || r.term != self.node.raft.term
+                || r.fence.as_ref().is_some_and(|f| Some(f.config) != config)
+            {
                 completed.push(id.clone());
             }
             true
         });
         for id in completed {
             let r = self.reads.remove(&id).unwrap();
-            let result = if self.node.raft.term == r.term {
+            let valid = self.node.raft.term == r.term
+                && r.fence
+                    .as_ref()
+                    .is_none_or(|f| f.permits(config, self.persisted_ready, r.index, self.applied));
+            let result = if valid {
+                self.record_proof(&r);
                 Ok(self.receipt())
             } else {
                 Err(busy("obsolete read proof"))
@@ -867,6 +969,14 @@ impl Driver {
             }
         }
         Ok(())
+    }
+    fn report_failures(&mut self, failed: Vec<(u64, bool)>) {
+        for (to, snapshot) in failed {
+            if snapshot {
+                self.node.report_snapshot(to, SnapshotStatus::Failure);
+            }
+            self.node.report_unreachable(to);
+        }
     }
     async fn checkpoint(&mut self) -> DbResult<Receipt> {
         if self.node.store().base == self.applied {
@@ -1015,42 +1125,20 @@ impl Driver {
                     Err(busy("transfer target not ready"))
                 }
             }
-            Action::Read { local } if self.waiting < max => {
+            Action::Read { local, point } if self.waiting < max => {
                 let token = if let Some(token) = &self.read_batch {
                     token.clone()
                 } else {
-                    let token = Uuid::new_v4().as_bytes().to_vec();
+                    let token = self.new_reader(None);
                     if local {
                         self.local_read_index(&token);
                     } else {
                         self.node.read_index(token.clone());
                     }
-                    self.counters.read_rounds += 1;
                     self.read_batch = Some(token.clone());
-                    self.reads.insert(
-                        token.clone(),
-                        Reader {
-                            waiters: Vec::new(),
-                            index: None,
-                            term: self.node.raft.term,
-                            since: Instant::now(),
-                        },
-                    );
                     token
                 };
-                let r = self.reads.get_mut(&token).unwrap();
-                r.waiters.push((deadline, reply));
-                self.waiting += 1;
-                self.counters.read_requests += 1;
-                if let Some(peer) = self.endpoint.upgrade() {
-                    self.counters.read_queue_us += peer
-                        .settings
-                        .deadline
-                        .saturating_sub(deadline.saturating_duration_since(Instant::now()))
-                        .as_micros() as u64;
-                }
-                self.counters.peak_read_batch =
-                    self.counters.peak_read_batch.max(r.waiters.len() as u64);
+                self.add_reader(&token, deadline, reply, point);
                 return Ok(());
             }
             Action::Read { .. } => Err(busy("too many pending raft reads")),
@@ -1092,28 +1180,30 @@ impl Driver {
         let _ = reply.send(r);
         Ok(())
     }
-    async fn run(&mut self, mut rx: mpsc::Receiver<Event>, settings: Settings) -> DbResult<()> {
-        let mut tick = tokio::time::interval_at(Instant::now() + settings.tick, settings.tick);
+    async fn run(&mut self, rx: mpsc::Receiver<Event>, settings: Settings) -> DbResult<()> {
+        let mut inbox = Inbox::new(rx, settings);
+        let mut tick = tokio::time::interval_at(inbox.next_tick, settings.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut carry = None;
         'driver: loop {
-            let mut event = if carry.is_some() {
-                carry.take()
+            let mut event = if let Some(first) = inbox.buffer.pop_front() {
+                Some(first)
             } else {
                 tokio::select! {
                     scheduled = tick.tick() => {
+                        inbox.after_tick(scheduled, Instant::now());
                         if self.spec.group.id == simpledb_common::native::META {
                             tracing::debug!(target: "simpledb::scheduling", "native-meta-late-us {}", scheduled.elapsed().as_micros());
                         }
                         self.node.tick();
                         None
                     },
-                    next=rx.recv()=>match next{Some(e)=>Some(e),None=>break}
+                    next=inbox.rx.recv()=>match next{Some(e)=>Some(e),None=>break}
                 }
             };
             // Another group on the same journal may have lost its disk
             // even while this idle group had no Ready of its own.
             self.node.store().journal.healthy()?;
+            inbox.observe_head(self, event.as_ref());
             // Seal a read cohort before issuing its ReadIndex. An RPC arriving
             // after the proof starts must not consume the earlier proof.
             let merge = match &event {
@@ -1129,12 +1219,12 @@ impl Driver {
             };
             if let Some(read) = merge {
                 let mut cohort = vec![event.take().unwrap()];
-                if read && rx.is_empty() {
+                if read && inbox.buffer.is_empty() && inbox.rx.is_empty() {
                     tokio::task::yield_now().await;
                 }
                 while cohort.len() < 64 {
-                    match rx.try_recv() {
-                        Ok(e)
+                    match inbox.try_next() {
+                        Some(e)
                             if matches!(
                                 e,
                                 Event::Request {
@@ -1145,7 +1235,7 @@ impl Driver {
                         {
                             cohort.push(e)
                         }
-                        Ok(e)
+                        Some(e)
                             if matches!(
                                 e,
                                 Event::Request {
@@ -1156,11 +1246,11 @@ impl Driver {
                         {
                             cohort.push(e)
                         }
-                        Ok(e) => {
-                            carry = Some(e);
+                        Some(e) => {
+                            inbox.buffer.push_front(e);
                             break;
                         }
-                        Err(_) => break,
+                        None => break,
                     }
                 }
                 // Any reader waiting on a follower requires the original
@@ -1170,7 +1260,7 @@ impl Driver {
                         matches!(
                             e,
                             Event::Request {
-                                cmd: Action::Read { local: false },
+                                cmd: Action::Read { local: false, .. },
                                 ..
                             }
                         )
@@ -1187,17 +1277,17 @@ impl Driver {
                             .deadline
                             .saturating_sub(deadline.saturating_duration_since(Instant::now()))
                             .as_micros() as u64;
-                        let cmd = if full {
-                            Action::Read { local: false }
-                        } else {
-                            cmd
-                        };
+                        let mut cmd = cmd;
+                        if full && let Action::Read { local, .. } = &mut cmd {
+                            *local = false;
+                        }
                         self.request(cmd, deadline, reply, bytes, settings.queue)
                             .await?
                     }
                 }
             }
             let mut check_next = settings.merge_ready;
+            let mut advanced = false;
             while let Some(e) = event.take() {
                 match e {
                     Event::Proposals {
@@ -1259,19 +1349,22 @@ impl Driver {
                             && !g.require_applied
                             && g.tail.checked_add(width)
                                 == Some(self.node.raft.raft_log.last_index())
-                            && let Ok(next) = rx.try_recv()
+                            && let Some(next) = inbox.try_next()
                         {
                             if self.predecessor_ack(g, &next) {
                                 self.counters.adjacent_pairs += 1;
                                 event = Some(next);
                                 check_next = false;
                             } else {
-                                carry = Some(next);
+                                inbox.buffer.push_front(next);
                             }
                         }
                     }
-                    Event::Received(msg, _bytes) => {
+                    Event::Received(msg, _bytes, arrival) => {
                         let adjacent = check_next.then(|| self.adjacent_start(&msg)).flatten();
+                        if let Some(at) = arrival {
+                            self.record_arrival(&msg, at);
+                        }
                         let ack = matches!(
                             msg.get_msg_type(),
                             MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
@@ -1285,15 +1378,17 @@ impl Driver {
                             if ack && self.node.raft.prs().get(from).is_some() {
                                 self.last_ack.insert(from, (term, Instant::now()));
                             }
+                            advanced = matches!(&adjacent, Some(adjacent::First::Leader { committed, .. })
+                                if self.node.raft.raft_log.committed > *committed);
                             if let Some(first) = adjacent
-                                && let Ok(next) = rx.try_recv()
+                                && let Some(next) = inbox.try_next()
                             {
                                 if self.adjacent_end(first, &next) {
                                     self.counters.adjacent_pairs += 1;
                                     event = Some(next);
                                     check_next = false;
                                 } else {
-                                    carry = Some(next);
+                                    inbox.buffer.push_front(next);
                                 }
                             }
                         }
@@ -1333,7 +1428,8 @@ impl Driver {
                 }
             }
             self.read_batch = None;
-            self.ready().await?;
+            let inspect = advanced && (settings.ready_read_overlap || settings.trace_ready);
+            self.ready(inspect.then_some(&mut inbox)).await?;
             self.publish();
         }
         Ok(())

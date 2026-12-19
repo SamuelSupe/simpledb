@@ -311,7 +311,7 @@ Strict 追踪使用加入后继收批限制前的原生构建 `63eb51c08df66c050
 
 **放行判断。** 改造减少了 CPU 和每笔写的同步次数。当前每个 D 驱动仍需在 [Ready 写稳](../crates/simpledb-consensus/src/driver.rs) 完成后才能继续消费消息，点读提前排队只能消除第二次排队的一部分。在高 I/O 压力下，排队中的新读证明和仅推进提交位置的同步仍受影响。固定速率仍有漏发，慢盘下混合读 P99 和部分 SF1 语句未达标，继续保持实验开关默认关闭。
 
-后续优先隔离测量 M、D 和对象存储的排队时间。在相同的独立卷和固定 Leader 布局下复跑，再评估仅在稳定 D Leader 的 commit-only Ready 上并行发起读证明。需先让 Storage 视图能正确读取已登记而尚未写稳的 HardState，按 raft-rs 的异步追加契约严格区分登记和实际写稳。日志同步失败、转主、成员改变或应用落后均不可提前确认读写。现有同步 Ready 中禁止直接插入 step。此方向尚未实现。
+后续优先隔离测量 M、D 和对象存储的排队时间。在相同的独立卷和固定 Leader 布局下复跑，再评估仅在稳定 D Leader 的 commit-only Ready 上并行发起读证明。需先让 Storage 视图能正确读取已登记而尚未写稳的 HardState，按 raft-rs 的异步追加契约严格区分登记和实际写稳。日志同步失败、转主、成员改变或应用落后均不可提前确认读写。现有同步 Ready 中禁止直接插入 step。后续已实现默认关闭的实验路径，详见[Raft 写稳与点读证明解耦的实施与验证](RAFT_PERSISTENCE_READ_INDEX_DESIGN.md#实施与验证)。
 
 原始证据位于本机 OrbStack Ubuntu 的 `/var/tmp/simpledb-p5/`。各目录保留 `results.json`、各轮请求日志、`metrics.jsonl`、`resources.jsonl`、逐题结果和适用的冷启记录。临时数据卷已删除。采样文件与构建日志在 `logs/`，便于结合二进制版本和窗口起止时间复查。
 

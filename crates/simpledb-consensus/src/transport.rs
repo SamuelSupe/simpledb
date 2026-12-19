@@ -392,6 +392,11 @@ impl Network {
                 .as_bytes(),
         );
         packet.message.write_to_vec(&mut buf).map_err(fault)?;
+        if let Some(probe) = &packet.probe {
+            // One timer for both voters. Exclude outbound queueing and don't
+            // restart the timer when a tick retries the same read context.
+            probe.sent.get_or_init(tokio::time::Instant::now);
+        }
         if self.0.replies.enabled()
             && let Some(probe) = Probe::request(packet.group, &packet.message)
             && let Some(_slot) = self.0.replies.outgoing()
