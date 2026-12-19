@@ -119,9 +119,11 @@ def costs(before, after):
         v = Counter()
         for row in sample["nodes"]:
             if row and row.get(source):
-                # Per-group archive positions are gauges, retained only in
-                # metrics.jsonl. Never sum them into a per-window delta.
-                v.update({k: n for k, n in row[source].items() if k != "staged_through"})
+                # Group position maps and the last verified cut are gauges,
+                # retained in metrics.jsonl, never per-window deltas.
+                gauges = ("shadow_sequence", "shadow_safe_ts", "shadow_transactions")
+                v.update({k: n for k, n in row[source].items()
+                          if isinstance(n, (int, float)) and k not in gauges})
         return v
 
     def sum_group(sample, meta):

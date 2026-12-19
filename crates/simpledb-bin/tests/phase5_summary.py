@@ -178,6 +178,7 @@ def profile(row):
             "streams",
             "split",
             "write_stalls",
+            "by_query",
         )
         if k in row
     }
@@ -375,6 +376,8 @@ def collect(d):
         row["baseline"] = [name for name, b in read(d, "baseline.json").items() if b]
         if (d / "optimizations.json").is_file():
             row["optimizations"] = sorted(k for k, v in read(d, "optimizations.json").items() if v)
+    if scenario == "oltp" and "split:" in args["windows"]:
+        row["settings"].update(read_clients=args["read_clients"], read_rate=args["read_rate"])
     if scenario != "oltp":
         row["sf1"] = sf1(d, args)
     if scenario != "sf1":
@@ -452,6 +455,11 @@ def paired_gate(pairs):
                 measure(f"Q{i:02}.ms", x, y, "max")
         if "overlap" in old:
             compare_reads("overlap_busy", old["overlap"], new["overlap"])
+            for row in (old, new):
+                covered = {int(q) for q, seconds in row["overlap"]["by_query"].items() if seconds > 0}
+                missing = sorted(set(range(1, 23)) - covered)
+                if missing:
+                    failures.append([row["name"], "queries outside the mixed window", missing])
             for op in ("read", "write"):
                 # Different SF1 execution times produce different slot counts.
                 def missed(row):
@@ -476,15 +484,16 @@ def paired_gate(pairs):
                     require(p["write"]["success"] > 0, label, "write starvation")
                 for key in ("qps", "p99", "unsent", "timely_pct"):
                     measure(f"{label}.write.{key}", a["write"][key], b["write"][key], "report")
-                if a["rate"] and b["write"]["unsent"] > a["write"]["unsent"]:
-                    failures.append([new["name"], label + " more missed write slots"])
+                if a["rate"]:
+                    if b["write"]["unsent"] > a["write"]["unsent"]:
+                        failures.append([new["name"], label + " more missed write slots"])
+                    measure(label + ".drain_s", a["drain_s"], b["drain_s"], "max")
                 if not a["rate"]:
                     measure(label + ".write_gain", a["write"]["qps"], b["write"]["qps"], "gain")
             if "split" in a:
                 first = old["profiles"][0]
                 if a is not first:
                     compare_reads(label + ".reference", first, b)
-                measure(label + ".drain_s", a["drain_s"], b["drain_s"], "max")
                 staircase[label].append((a, b))
     checks = {}
     for name, values in changes.items():

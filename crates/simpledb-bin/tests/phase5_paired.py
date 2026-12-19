@@ -10,15 +10,16 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
-from native_bench import statement
+from native_bench import parse_profiles, statement
 from phase5_compare import clone, execute
-from phase5_matrix import SHORT, requests
+from phase5_matrix import SHORT, lines
 from phase5_summary import collect, paired_gate, read, require
 
 SCENARIOS = ("oltp", "split", "sf1", "overlap")
@@ -29,35 +30,43 @@ def split_evidence(directory, row):
     profiles = read(directory, "summary.json")
     cfg = row["settings"]
     schedule = SimpleNamespace(**cfg)
+    readers, writers = cfg["read_clients"], cfg["clients"] - cfg["read_clients"]
     lanes = {}
-    for step, profile in enumerate(profiles):
+    for step, (profile, plan) in enumerate(zip(profiles, parse_profiles(cfg["windows"]), strict=True)):
+        kind, write_rate, seconds = plan
+        label = f"{step:02}-split"
         base = cfg["ordinal"] * 10_000_000 + step * 1_000_000
         require(
-            profile["split"]["read_clients"] + profile["split"]["write_clients"] == cfg["clients"],
+            kind == "split"
+            and profile["label"] == label
+            and profile["split"]
+            == dict(
+                read_clients=readers, write_clients=writers, read_rate=cfg["read_rate"], write_rate=write_rate
+            ),
             directory,
-            "split exceeds total client budget",
+            "unexpected split pressure",
         )
-        for op in ("read", "write"):
-            expected = profile[op]["planned"]
-            lanes[profile["label"], op] = (
-                base,
-                profile["start"],
-                profile["split"][op + "_rate"],
-                bytearray(expected),
-                profile[op],
-            )
+        for op, rate in (("read", cfg["read_rate"]), ("write", write_rate)):
+            expected = math.ceil(float(seconds) * rate)
+            require(expected == profile[op]["planned"], directory, label, op, "incomplete offer")
+            lanes[label, op] = (base, profile["start"], rate, bytearray(expected), profile[op])
             base += expected
-    for event in requests(directory):
-        label, op = event["label"], event["op"]
-        base, start, rate, emitted, _ = lanes[label, op]
-        slot = event["id"] - base
-        require(0 <= slot < len(emitted) and not emitted[slot], directory, label, op, "duplicate slot")
-        require(rate and abs(event["due"] - start - slot / rate) < 1e-6, directory, label, op, "bad due")
-        emitted[slot] = 1
-        logical = slot if op == "read" else event["id"]
-        _, keys, _ = statement(logical, op, schedule)
-        ingress = 1 + (logical * 17 + logical // cfg["clients"] + cfg["seed"]) % cfg["nodes"]
-        require(event["keys"] == keys and event["target"] == ingress, directory, op, "changed trace")
+    for worker in range(cfg["clients"]):
+        op, lane, width = (
+            ("read", worker, readers) if worker < readers else ("write", worker - readers, writers)
+        )
+        for event in lines(directory / f"client-{worker}.jsonl"):
+            label = event["label"]
+            base, start, rate, emitted, _ = lanes[label, op]
+            slot = event["id"] - base
+            require(event["op"] == op and slot % width == lane, directory, label, "wrong worker")
+            require(0 <= slot < len(emitted) and not emitted[slot], directory, label, op, "invalid slot")
+            require(rate and abs(event["due"] - start - slot / rate) < 1e-6, directory, label, op, "bad due")
+            emitted[slot] = 1
+            logical = slot if op == "read" else event["id"]
+            _, keys, _ = statement(logical, op, schedule)
+            ingress = 1 + (logical * 17 + logical // cfg["clients"] + cfg["seed"]) % cfg["nodes"]
+            require(event["keys"] == keys and event["target"] == ingress, directory, op, "changed trace")
     for name, (_, _, _, seen, observed) in lanes.items():
         require(sum(seen) == observed["attempted"], directory, name, "incomplete trace")
 
@@ -93,6 +102,13 @@ def run_one(args, kind, scenario, label, variant):
     if scenario == "oltp" and windows == SHORT:
         row["warmups"] = ["00-read", "01-write"]
     if scenario == "split":
+        require(
+            row["settings"]["windows"] == windows
+            and row["settings"]["read_rate"] == args.read_rate
+            and row["settings"]["read_clients"] == args.read_clients,
+            label,
+            "changed split plan",
+        )
         split_evidence(target, row)
         row["scenario"] = scenario
     if args.discard_volumes:
@@ -120,7 +136,7 @@ def run(args):
         variants[name] = (binary.resolve(strict=True), flags, sha)
     args.output.mkdir(mode=0o700)
     pairs = defaultdict(list)
-    result = {"runs": [], "comparisons": {}}
+    result = {"runs": [], "comparisons": {}, "passed": False}
     full = (
         args.rounds >= 3
         and set(args.scenarios) == set(SCENARIOS)

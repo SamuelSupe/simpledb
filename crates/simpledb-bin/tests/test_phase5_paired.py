@@ -1,9 +1,13 @@
 """Regression checks for the native matched performance gates."""
 
+import json
 import unittest
 from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from native_bench import costs, operation_stats, write_stalls
+from phase5_paired import split_evidence
 from phase5_summary import paired_gate
 
 
@@ -21,6 +25,35 @@ def row():
 
 
 class PairedTest(unittest.TestCase):
+    def test_split_cannot_hide_missed_offer_or_borrow_a_writer(self):
+        settings = dict(
+            ordinal=0, seed=0, rows=10, nodes=3, clients=2, read_clients=1, windows="split:0:1", read_rate=2
+        )
+        stage = dict(
+            label="00-split",
+            start=1,
+            read=dict(planned=2, attempted=1),
+            write=dict(planned=0, attempted=0),
+            split=dict(read_clients=1, write_clients=1, read_rate=2, write_rate=0),
+        )
+        event = json.dumps(dict(label="00-split", id=0, op="read", due=1, keys=[0], target=1))
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "client-0.jsonl").write_text(event)
+            (out / "client-1.jsonl").write_text("")
+            (out / "summary.json").write_text(json.dumps([stage]))
+            split_evidence(out, dict(settings=settings))
+            stage["read"]["planned"] = 1
+            (out / "summary.json").write_text(json.dumps([stage]))
+            with self.assertRaises(ValueError):
+                split_evidence(out, dict(settings=settings))
+            stage["read"]["planned"] = 2
+            (out / "summary.json").write_text(json.dumps([stage]))
+            (out / "client-0.jsonl").write_text("")
+            (out / "client-1.jsonl").write_text(event)
+            with self.assertRaises(ValueError):
+                split_evidence(out, dict(settings=settings))
+
     def test_read_deadline_denominator_includes_missed_starts(self):
         events = [
             dict(op="read", state="ok", due=1, sent=1.2, end=1.21),
@@ -50,9 +83,13 @@ class PairedTest(unittest.TestCase):
 
     def test_archive_positions_are_not_additive(self):
         def snapshot(index):
-            return dict(
-                nodes=[dict(groups=[], archive=dict(staged_blocks=index, staged_through={"1": index}))]
+            archive = dict(
+                staged_blocks=index,
+                staged_through={"1": index},
+                shadow_sequence=index,
+                shadow_groups={"1": {"uploaded": index}},
             )
+            return dict(nodes=[dict(groups=[], archive=archive)])
 
         self.assertEqual(costs(snapshot(3), snapshot(5))["archive"], {"staged_blocks": 2})
 
@@ -64,8 +101,8 @@ class PairedTest(unittest.TestCase):
         self.assertFalse(verdict["checks"]["Q01.ms"]["passed"])
         self.assertTrue(verdict["checks"]["sf1.seconds"]["passed"])
 
-    def test_fixed_read_budget_blocks_faster_writes(self):
-        read = dict(
+    def read_metrics(self):
+        return dict(
             planned=100,
             success=100,
             qps=100,
@@ -78,12 +115,14 @@ class PairedTest(unittest.TestCase):
             scheduled_p95=2,
             scheduled_p99=3,
         )
+
+    def test_fixed_read_budget_blocks_faster_writes(self):
         step = dict(
             label="00-split",
             rate=110,
             split=dict(write_rate=10),
             unsent=0,
-            read=read,
+            read=self.read_metrics(),
             write=dict(planned=10, success=10, qps=10, p99=1, unsent=0, timely_pct=100),
             drain_s=0.1,
             debt_samples=[0, 1, 0],
@@ -96,6 +135,18 @@ class PairedTest(unittest.TestCase):
         verdict = paired_gate([(old, new)])
         self.assertFalse(verdict["passed"])
         self.assertIsNone(verdict["max_qualified_write_qps"])
+
+    def test_queries_outside_mixed_window_do_not_qualify(self):
+        overlap = dict(
+            read=self.read_metrics(),
+            write=dict(planned=10, unsent=0),
+            by_query={str(i): 1 for i in range(1, 23)},
+        )
+        control = dict(row(), scenario="overlap", overlap=overlap)
+        candidate = deepcopy(control)
+        self.assertTrue(paired_gate([(control, candidate)])["passed"])
+        del candidate["overlap"]["by_query"]["22"]
+        self.assertFalse(paired_gate([(control, candidate)])["passed"])
 
 
 if __name__ == "__main__":
