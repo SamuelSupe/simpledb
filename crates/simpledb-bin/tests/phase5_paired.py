@@ -88,6 +88,8 @@ def run_one(args, kind, scenario, label, variant):
     extra = ["--clients", str(args.clients), "--cross-every", str(args.cross_every)]
     if args.trace:
         extra.append("--trace")
+    if args.receipts and scenario != "sf1":
+        extra.append("--receipts")
     if scenario == "split":
         windows = ",".join(f"split:{r}:{args.step_seconds}" for r in args.write_rates)
         extra.extend(["--read-rate", str(args.read_rate), "--read-clients", str(args.read_clients)])
@@ -147,6 +149,10 @@ def run(args):
         and len(args.write_rates) >= 2
         and args.step_seconds >= 15
     )
+    # A full gate also checks every generated receipt via /v1/tx/status
+    # after the cold restart. This is deliberately outside the timed windows.
+    args.receipts = args.receipts or full
+    result["receipt_lookup"] = args.receipts
     result["diagnostic_only"] = not full
     path = args.output / "results.json"
 
@@ -209,6 +215,7 @@ def main():
     parser.add_argument("--write-rates", default="100,300,600,900", help="ascending split writes/s")
     parser.add_argument("--step-seconds", type=float, default=15)
     parser.add_argument("--cross-every", type=int, default=0)
+    parser.add_argument("--receipts", action="store_true", help="also check each cold receipt on short runs")
     parser.add_argument("--trace", action="store_true", help="collect diagnostic traces on all variants")
     parser.add_argument(
         "--discard-volumes", action="store_true", help="remove successful working clones only"
