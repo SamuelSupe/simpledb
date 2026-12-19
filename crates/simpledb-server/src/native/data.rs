@@ -239,6 +239,35 @@ impl Cluster {
         }
         Ok(self.data.local(id)?.machine.clone())
     }
+    pub(super) async fn local_conditional(
+        &self,
+        id: u64,
+        peer: &Peer,
+        step: simpledb_storage::engine::native::transaction::Step,
+        key: Bytes,
+    ) -> DbResult<DataReply> {
+        use simpledb_storage::engine::native::transaction::{Protocol, Step};
+        let Step::Start { plan, .. } = &step else {
+            return Err(DbError::WriterFenced);
+        };
+        if !self.optimizations.conditional
+            || self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || plan.protocol != Protocol::One
+            || plan.primary != id
+            || plan.participants.len() != 1
+        {
+            return Err(DbError::WriterFenced);
+        }
+        let slot = self.data.local(id)?;
+        let access = plan.access(id)?;
+        let DataReply::Barrier(at, ..) = self
+            .local_read(id, peer, &DataRead::PointBarrier(access, key.clone()))
+            .await?
+        else {
+            return Err(DbError::WriterFenced);
+        };
+        slot.pipeline.submit_inner(step, at.term, Some(key)).await
+    }
     pub(super) async fn local_write(
         &self,
         id: u64,

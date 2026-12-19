@@ -108,6 +108,8 @@ pub struct Measurements {
     pub read_barrier_us: u64,
     pub read_serial_us: u64,
     pub read_points: u64,
+    pub conditional: u64,
+    pub condition_us: u64,
     pub serial_wait_us: u64,
     pub between_waves_us: u64,
 }
@@ -117,6 +119,7 @@ pub(super) struct Writer {
     metrics: parking_lot::Mutex<Measurements>,
 }
 struct Work {
+    absent: Option<Bytes>,
     step: Step,
     term: u64,
     queued: Instant,
@@ -177,7 +180,17 @@ impl Writer {
         *self.metrics.lock()
     }
     pub(super) async fn submit(&self, step: Step, term: u64) -> DbResult<DataReply> {
-        let bytes = bincode::serialized_size(&step).map_err(crate::int_err)?;
+        self.submit_inner(step, term, None).await
+    }
+    pub(super) async fn submit_inner(
+        &self,
+        step: Step,
+        term: u64,
+        absent: Option<Bytes>,
+    ) -> DbResult<DataReply> {
+        let bytes = bincode::serialized_size(&step)
+            .map_err(crate::int_err)?
+            .saturating_add(absent.as_ref().map_or(0, |k| k.len() as u64));
         let size = u32::try_from(bytes).map_err(crate::sem_err)?;
         let permit = self
             .budget
@@ -187,6 +200,7 @@ impl Writer {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Work {
+                absent,
                 step,
                 term,
                 queued: Instant::now(),
@@ -329,6 +343,14 @@ impl Worker {
                     return Err(crate::busy_err("expired before data admission"));
                 }
                 m.validate_transaction(&mut w.step).await?;
+                if let Some(key) = &w.absent {
+                    let check=Instant::now();
+                    let result=m.check_insert_absent(&w.step,key).await;
+                    let mut stats=slot.pipeline.metrics.lock();
+                    stats.conditional+=1;
+                    stats.condition_us+=check.elapsed().as_micros() as u64;
+                    result?;
+                }
                 let mut hold = None;
                 if let Step::Start {
                     plan,
