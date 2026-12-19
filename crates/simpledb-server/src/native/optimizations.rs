@@ -40,10 +40,8 @@ impl Optimizations {
                 }
             }
         }
-        if options.guarded && (!options.conditional || options.double) {
-            return Err(crate::sem_err(
-                "guarded needs conditional and excludes double",
-            ));
+        if options.guarded && !options.conditional {
+            return Err(crate::sem_err("guarded needs conditional"));
         }
         if options.double && !options.prepare {
             return Err(crate::sem_err("double requires prepare"));
@@ -58,16 +56,11 @@ mod tests {
     #[test]
     fn reject_incompatible_dispatch_policies() {
         assert_eq!(Optimizations::parse("").unwrap(), Optimizations::default());
-        for s in [
-            "guarded",
-            "double",
-            "conditional,guarded,prepare,double",
-            "typo",
-        ] {
+        for s in ["guarded", "double", "conditional,guarded,double", "typo"] {
             assert!(Optimizations::parse(s).is_err(), "{s}");
         }
         assert!(
-            Optimizations::parse("conditional,guarded,prepare,point")
+            Optimizations::parse("conditional,guarded,prepare,double,point")
                 .unwrap()
                 .guarded
         );

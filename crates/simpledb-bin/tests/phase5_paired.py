@@ -245,8 +245,8 @@ def main():
         names = [s.strip() for s in getattr(args, key).split(",") if s.strip()]
         if len(set(names)) != len(names):
             parser.error(f"duplicate optimization in {key}")
-        if "guarded" in names and ("conditional" not in names or "double" in names):
-            parser.error("guarded requires conditional and excludes double")
+        if "guarded" in names and "conditional" not in names:
+            parser.error("guarded requires conditional")
         if "double" in names and "prepare" not in names:
             parser.error("double requires prepare")
         if "trace" in names:

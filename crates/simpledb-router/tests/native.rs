@@ -383,24 +383,34 @@ async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write(
     let other = &nodes[&(id % 3 + 1)].cluster;
     assert!(c.optimizations.double && c.optimizations.point && !c.baseline.write);
     let router = TxnRouter::new(c.clone());
+    let remote = after_publication(other).await;
     let snapshot = after_publication(c).await;
-    let key = bytes::Bytes::from_static(b"ordered-0");
+    assert_ne!(remote.instance, snapshot.instance);
+    use simpledb_common::codec;
+    let row = |i: u64| codec::encode_row_key_from_pk_bytes(1, 7, &i.to_be_bytes());
+    let key = row(0);
     assert_eq!(
         c.small_point(2, &snapshot, key.clone()).await.unwrap(),
         Some(PointVersion::Missing)
     );
     let mut requests = Vec::new();
     for i in 0..96 {
-        let writes = vec![WriteOp::Put {
-            key: format!("ordered-{i}").into(),
+        let mut writes = vec![WriteOp::Put {
+            key: row(i),
             value: format!("v-{i}").into(),
         }];
+        if c.optimizations.guarded {
+            writes.push(WriteOp::Put {
+                key: codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{i:032x}"))),
+                value: codec::encode_idem_value(12345, b"OK"),
+            });
+        }
         let plan = router
             .plan(
-                &snapshot,
+                if i % 2 == 0 { &snapshot } else { &remote },
                 1,
                 2,
-                vec![1],
+                vec![7],
                 &BTreeMap::from([(2, writes.clone())]),
             )
             .unwrap();
@@ -408,11 +418,17 @@ async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write(
     }
     // Submit the burst directly to one D leader to avoid depending on the
     // SQL client's receipt placement and on clock windows lining up by chance.
-    let writes = futures::future::join_all(
-        requests
-            .iter()
-            .map(|(p, w)| c.start_participant(2, p, w.clone())),
-    );
+    let writes = futures::future::join_all(requests.iter().map(|(p, w)| async move {
+        if !c.optimizations.guarded {
+            return c.start_participant(2, p, w.clone()).await;
+        }
+        let absent = w[0].key().clone();
+        let (decision, _) = c
+            .commit_statement(p, BTreeMap::from([(2, w.clone())]), false, Some(absent))
+            .await?;
+        assert_eq!(decision.plan.id, p.id);
+        Ok(c.local_machine(2)?.transaction_status(p.id).unwrap())
+    }));
     let pinned = async {
         // Let the writer admit at least one successor before taking read priority.
         let _ = timeout(Duration::from_millis(400), async {
@@ -449,6 +465,9 @@ async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write(
     let measured = c.info().pipelines[&2];
     eprintln!("disjoint {measured:?}");
     assert!(measured.successors > 0 && measured.peak_inflight_batches == 2);
+    if c.optimizations.guarded {
+        assert!(measured.guarded >= measured.successor_entries && measured.successor_entries > 0);
+    }
     assert_eq!(c.local_machine(2).unwrap().cursor().lsn, 96);
     let fresh = other
         .snapshot(committed.last().unwrap().2, None, false)
@@ -469,6 +488,6 @@ async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write(
         c.small_point(2, &snapshot, key).await.unwrap(),
         Some(PointVersion::Missing)
     );
-    drop((fresh, snapshot, router));
+    drop((fresh, snapshot, remote, router));
     teardown(root, nodes).await;
 }

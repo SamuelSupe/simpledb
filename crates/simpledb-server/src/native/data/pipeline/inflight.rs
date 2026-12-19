@@ -74,6 +74,7 @@ impl Batch {
 
 pub(super) struct Prefix {
     base: WaveGuard,
+    guarded: bool,
     plan: Plan,
     ids: BTreeSet<Uuid>,
     keys: BTreeSet<Bytes>,
@@ -84,14 +85,14 @@ pub(super) struct Prefix {
 }
 impl Prefix {
     pub(super) fn new(
-        peer: &Peer,
+        base: WaveGuard,
         slot: &Slot,
         batch: &[Work],
         term: u64,
         cur: &Frontier,
     ) -> Option<Self> {
-        let base = WaveGuard::applied(&peer.status())?;
-        let Step::Start { plan, .. } = &batch.first()?.step else {
+        let first = batch.first()?;
+        let Step::Start { plan, .. } = &first.step else {
             return None;
         };
         if base.term() != term
@@ -106,6 +107,7 @@ impl Prefix {
         }
         let mut state = Self {
             base,
+            guarded: first.guarded,
             plan: plan.clone(),
             ids: BTreeSet::new(),
             keys: BTreeSet::new(),
@@ -121,7 +123,9 @@ impl Prefix {
             return false;
         };
         let a = &self.plan;
-        !w.guarded
+        // Each plan validates its own instance against the replicated gates.
+        // Revocation, DDL and Close cannot cross the held group sequencer.
+        w.guarded == self.guarded
             && w.term == self.base.term()
             && !w.reply.is_closed()
             && plan.protocol == Protocol::One
@@ -129,7 +133,7 @@ impl Prefix {
             && plan.primary == a.primary
             && plan.round == a.round
             && plan.schema == a.schema
-            && plan.instance == a.instance
+            && !plan.instance.is_nil()
             && plan
                 .participants
                 .get(&a.primary)
@@ -167,9 +171,16 @@ impl Worker {
         if slot.pipeline.waiting() {
             return None;
         }
-        if pending.buffer.is_empty() {
+        // Do not split a guarded burst into singleton Raft appends. This
+        // future races the predecessor's completion, so sparse traffic pays no
+        // extra wait. A partial cohort remains in FIFO order for the next wave.
+        let minimum = if state.guarded { 2 } else { 1 };
+        while pending.buffer.len() < minimum {
             let w = pending.rx.recv().await?;
             pending.buffer.push_back(w);
+            if slot.pipeline.waiting() {
+                return None;
+            }
         }
         let start = Instant::now();
         let mut candidate = Candidate {
@@ -184,7 +195,10 @@ impl Worker {
                 pending.buffer.push_back(w);
             }
             let w = &pending.buffer[i];
-            if !state.add(slot, w) || w.queued.elapsed() > Duration::from_secs(5) {
+            if !state.add(slot, w)
+                || w.queued.elapsed() > Duration::from_secs(5)
+                || (w.guarded && !w.covered_insert(&m.cursor()))
+            {
                 break;
             }
             let mut step = w.step.clone();
@@ -215,7 +229,7 @@ impl Worker {
             *expected_lsn = state.lsn;
             *min_commit = plan
                 .guard
-                .next_commit((*min_commit - 1).max(state.high).max(m.max_read()))
+                .next_commit(min_commit.checked_sub(1)?.max(state.high).max(m.max_read()))
                 .ok()?;
             state.lsn = state.lsn.checked_add(1)?;
             state.high = *min_commit;
@@ -226,7 +240,7 @@ impl Worker {
             candidate.holds.push(hold);
         }
         let progress = self.peer.status();
-        if candidate.commands.is_empty()
+        if candidate.commands.len() < minimum
             || slot.pipeline.waiting()
             || !progress.is_leader()
             || progress.term != state.base.term()
@@ -249,12 +263,13 @@ impl Worker {
         pending: &mut Collector,
         first: Batch,
         commands: Vec<Vec<u8>>,
-        state: Prefix,
+        guard: Option<WaveGuard>,
+        state: Option<Prefix>,
         seen: &mut u64,
     ) {
         let term = first.term;
         let n = commands.len();
-        let mut wave = match self.peer.submit_wave(commands, None) {
+        let mut wave = match self.peer.submit_wave(commands, guard) {
             Ok(v) => v,
             Err(e) => {
                 first.complete(slot, vec![Err(e); n], self.opts.trace);
@@ -262,12 +277,38 @@ impl Worker {
             }
         };
         let admission = wave.admission().await;
+        if guard.is_some() {
+            if matches!(admission, Admission::Stale) {
+                // No command was offered. Only this result permits the
+                // caller to retry under a fresh point barrier.
+                *seen = term;
+                let mut stats = slot.pipeline.metrics.lock();
+                stats.guard_fallbacks += n as u64;
+                stats.errors += n as u64;
+                drop(stats);
+                for permit in first.replies {
+                    let _ = permit.reply.send(Ok(None));
+                }
+                return;
+            }
+            slot.pipeline.metrics.lock().guarded += n as u64;
+        }
+        let (tail, state) = match (admission, state) {
+            (Admission::Accepted(tail), Some(s)) if tail.follows(s.base, n) => (tail, s),
+            _ => {
+                let results = pending
+                    .collect_until(wave.finish(), self.width, self.opts.prepare, slot)
+                    .await;
+                if first.complete(slot, results, self.opts.trace) {
+                    *seen = term;
+                }
+                return;
+            }
+        };
         // The short mutex protects observe + view binding only. The worker
         // continues to exclude all conflicting writes and lifecycle commands.
-        let contiguous =
-            matches!(admission, Admission::Accepted(tail) if tail.follows(state.base,n));
         let deadline = wave.deadline();
-        let mut window = (self.opts.point && contiguous).then(|| {
+        let mut window = self.opts.point.then(|| {
             slot.pipeline
                 .points
                 .open(term, state.low, state.plan.round, deadline)
@@ -275,11 +316,7 @@ impl Worker {
         let finish = wave.finish();
         tokio::pin!(finish);
         let mut next = None;
-        if let Admission::Accepted(tail) = admission
-            && tail.follows(state.base, n)
-            && self.opts.double
-            && !slot.pipeline.waiting()
-        {
+        if self.opts.double && !slot.pipeline.waiting() {
             let candidate = tokio::select! {
                 biased;
                 results=&mut finish=>{
@@ -299,12 +336,27 @@ impl Worker {
                     }
                     if matches!(admitted, Admission::Stale) {
                         slot.pipeline.metrics.lock().prefix_fallbacks += 1;
+                        if guard.is_some() {
+                            let count = b.holds.len() as u64;
+                            let mut stats = slot.pipeline.metrics.lock();
+                            stats.requests += count;
+                            stats.guard_fallbacks += count;
+                            stats.errors += count;
+                            drop(stats);
+                            for _ in b.holds {
+                                let w = pending.buffer.pop_front().expect("retained candidate");
+                                let _ = w.reply.send(Ok(None));
+                            }
+                        }
                     } else {
                         // Even a partial append owns its requests until their
                         // individual outcomes arrive. Never resubmit this FIFO.
                         let mut replies = Vec::with_capacity(b.holds.len());
                         let mut stats = slot.pipeline.metrics.lock();
                         stats.successors += 1;
+                        if guard.is_some() {
+                            stats.guarded += b.holds.len() as u64;
+                        }
                         for hold in b.holds {
                             let w = pending.buffer.pop_front().expect("retained candidate");
                             stats.successor_entries += 1;

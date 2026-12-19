@@ -115,7 +115,7 @@ def main():
     receipts, replays = {}, []
     with tempfile.TemporaryDirectory(prefix="simpledb-conditional-") as root:
         cluster = Cluster(args.binary, root)
-        for i, flags in enumerate(("", "conditional,guarded,lazy_refresh,seal_notify", "")):
+        for i, flags in enumerate(("", "conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify", "")):
             os.environ["SIMPLEDB_NATIVE_OPTIMIZATIONS"] = flags
             with cluster:
                 exercise(cluster, bool(flags), i * 100, receipts, replays)

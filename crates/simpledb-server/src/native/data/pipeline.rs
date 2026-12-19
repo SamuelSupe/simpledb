@@ -2,7 +2,7 @@
 //! ordered Raft entries without waiting between them. Only actual apply
 //! receipts escape the wave. No speculative version enters the read path.
 use super::*;
-use simpledb_common::native::Backup;
+use simpledb_common::native::{Backup, ClockGuard};
 use simpledb_consensus::{Admission, Receipt, WaveGuard};
 use simpledb_storage::engine::native::transaction::{Protocol, Step};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -162,6 +162,12 @@ struct Work {
     reply: oneshot::Sender<DbResult<Option<DataReply>>>,
 }
 impl Work {
+    fn covered_insert(&self, cur: &Frontier) -> bool {
+        let Step::Start { plan, .. } = &self.step else {
+            return false;
+        };
+        self.absent.is_some() && covered_start(cur, plan.guard, plan.start)
+    }
     fn id(&self) -> Uuid {
         match &self.step {
             Step::Start { plan, .. } | Step::Decide { plan, .. } => plan.id,
@@ -169,6 +175,17 @@ impl Work {
             Step::Complete { tx, .. } => *tx,
         }
     }
+}
+// Publishing a new HEAD can advance the revision without extending the
+// protected timestamp interval. Start installs that newer revision on apply.
+fn covered_start(cur: &Frontier, next: ClockGuard, start: u64) -> bool {
+    cur.protected_index != 0
+        && cur.read_floor >= start
+        && cur.clock.is_some_and(|old| {
+            old.identity == next.identity
+                && old.exclusive == next.exclusive
+                && old.revision <= next.revision
+        })
 }
 struct Worker {
     data: Weak<Data>,
@@ -383,19 +400,42 @@ impl Worker {
         let m = &slot.machine;
         let start = Instant::now();
         let guarded = batch[0].guarded;
-        let guard = guarded
-            .then(|| simpledb_consensus::WaveGuard::applied(&self.peer.status()))
-            .flatten();
-        let cur = m.cursor();
-        let mut prefix = if (self.opts.double || self.opts.point)
+        let pipeline = (self.opts.double || self.opts.point)
             && self.width > 1
-            && !guarded
-            && self.dr.mode == simpledb_common::native::Mode::Balanced
-        {
-            Prefix::new(&self.peer, slot, &batch, term, &cur)
+            && self.dr.mode == simpledb_common::native::Mode::Balanced;
+        let base = if guarded || pipeline {
+            let mut status = self.peer.status();
+            // Apply replies can wake this worker before the driver publishes
+            // its updated Status. Align a whole waiting cohort once instead of
+            // splitting it into independent barrier requests and re-enqueues.
+            // The driver still checks the exact tail when admitting the batch.
+            if guarded
+                && batch.len() > 1
+                && status.term == term
+                && status.is_leader()
+                && status.applied < *m.subscribe().borrow()
+            {
+                tokio::task::yield_now().await;
+                status = self.peer.status();
+                if status.applied < *m.subscribe().borrow()
+                    && self
+                        .peer
+                        .read_index_local()
+                        .await
+                        .is_ok_and(|p| p.term == term)
+                {
+                    status = self.peer.status();
+                }
+            }
+            WaveGuard::applied(&status)
         } else {
             None
         };
+        let guard = base.filter(|_| guarded);
+        let cur = m.cursor();
+        let prefix = base
+            .filter(|_| pipeline)
+            .and_then(|b| Prefix::new(b, slot, &batch, term, &cur));
         let (mut lsn, mut high) = (cur.lsn, cur.timestamp);
         let mut low = u64::MAX;
         let mut commands = Vec::with_capacity(batch.len());
@@ -442,6 +482,7 @@ impl Worker {
                 }
             }
             let id = w.id();
+            let covered = !guarded || w.covered_insert(&cur);
             let planned = async {
                 if w.term != term {
                     return Err(DbError::WriterFenced);
@@ -449,18 +490,12 @@ impl Worker {
                 if w.queued.elapsed() > Duration::from_secs(5) {
                     return Err(crate::busy_err("expired before data admission"));
                 }
-                if guarded {
-                    let Step::Start { plan, .. } = &w.step else {
-                        return Err(DbError::WriterFenced);
-                    };
-                    if guard.is_none_or(|g| g.term() != term)
-                        || cur.read_floor < plan.start
-                        || cur.clock != Some(plan.guard)
-                        || cur.protected_index == 0
-                        || m.transaction_status(plan.id).is_some()
-                    {
-                        return Err(DbError::WriterFenced);
-                    }
+                if guarded
+                    && (guard.is_none_or(|g| g.term() != term)
+                        || !covered
+                        || m.transaction_status(id).is_some())
+                {
+                    return Err(DbError::WriterFenced);
                 }
                 if let Some(key) = &w.absent {
                     let check = Instant::now();
@@ -526,7 +561,6 @@ impl Worker {
         if commands.is_empty() {
             return;
         }
-        let width = commands.len() as u64;
         let before = Instant::now();
         let batch = Batch {
             replies,
@@ -535,49 +569,62 @@ impl Worker {
             term,
         };
         *seen = UNCERTAIN;
-        if let Some(mut state) = prefix.take()
-            && state.len() == commands.len()
-            && low != u64::MAX
-        {
+        let mut prefix = prefix.filter(|s| s.len() == commands.len() && low != u64::MAX);
+        if let Some(state) = &mut prefix {
             state.end(lsn, high, wave_bytes, low);
-            self.drain(slot, data, pending, batch, commands, state, seen)
+        }
+        if guard.is_some() || prefix.is_some() {
+            self.drain(slot, data, pending, batch, commands, guard, prefix, seen)
                 .await;
             return;
         }
-        let results = if let Some(prefix) = guard {
-            match self.peer.submit_wave(commands, Some(prefix)) {
-                Err(e) => vec![Err(e); width as usize],
-                Ok(mut wave) => {
-                    if matches!(wave.admission().await, simpledb_consensus::Admission::Stale) {
-                        // Reissue only after the driver proved no entry was offered.
-                        *seen = term;
-                        let mut stats = slot.pipeline.metrics.lock();
-                        stats.guard_fallbacks += width;
-                        stats.errors += width;
-                        drop(stats);
-                        for permit in batch.replies {
-                            let _ = permit.reply.send(Ok(None));
-                        }
-                        return;
-                    }
-                    slot.pipeline.metrics.lock().guarded += width;
-                    pending
-                        .collect_until(wave.finish(), self.width, self.opts.prepare, slot)
-                        .await
-                }
-            }
-        } else {
-            pending
-                .collect_until(
-                    self.peer.propose_many(commands),
-                    self.width,
-                    self.opts.prepare,
-                    slot,
-                )
-                .await
-        };
+        let results = pending
+            .collect_until(
+                self.peer.propose_many(commands),
+                self.width,
+                self.opts.prepare,
+                slot,
+            )
+            .await;
         if batch.complete(slot, results, self.opts.trace) {
             *seen = term;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishing_a_new_head_can_reuse_only_the_covered_read_interval() {
+        let clock = ClockGuard {
+            identity: simpledb_common::native::Identity {
+                cluster_uuid: Uuid::new_v4(),
+                generation: 1,
+            },
+            revision: 8,
+            exclusive: 100,
+        };
+        let cur = Frontier {
+            protected_index: 15,
+            read_floor: 80,
+            clock: Some(clock),
+            ..Default::default()
+        };
+        let mut next = ClockGuard {
+            revision: 9,
+            ..clock
+        };
+        assert!(covered_start(&cur, next, 80));
+        assert!(!covered_start(&cur, next, 82));
+        next.exclusive = 200;
+        assert!(!covered_start(&cur, next, 80));
+        next.exclusive = clock.exclusive;
+        next.identity.generation += 1;
+        assert!(!covered_start(&cur, next, 80));
+        next.identity = clock.identity;
+        next.revision = 7;
+        assert!(!covered_start(&cur, next, 80));
     }
 }
