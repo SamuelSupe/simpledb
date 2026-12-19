@@ -108,6 +108,10 @@ fns! {
     fn scan_err(n: usize) -> DbError => lim_err(format!("scan exceeded max_scan_rows ({n})"));
     fn arg_mp(a: &FastArg) -> usize => match *a { FastArg::Param(i) => i + 1, _ => 0 };
     fn is_plain_int(dt: &DataType) -> bool => matches!(dt, DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt);
+    fn is_plain_uint(dt: &DataType) -> bool => matches!(dt, DataType::UnsignedTinyInt | DataType::UnsignedSmallInt | DataType::UnsignedInt | DataType::UnsignedBigInt);
+    fn is_fast_pk_col(col: &ColumnDef) -> bool => is_plain_int(&col.data_type)
+        || is_plain_uint(&col.data_type)
+        || (matches!(col.data_type, DataType::Varchar(_) | DataType::Text) && !col.collation.normalizes_keys());
     fn cm(name: String, dt: &str) -> ColumnMeta => ColumnMeta { name, data_type: dt.into() };
     fn mk_tpl(spec: TemplateSpec) -> Option<FastReadTemplate> => Some(FastReadTemplate { spec, cache: RwLock::new(Vec::new()) });
     #[inline] fn unwrap_nested(e: &Expr) -> &Expr => { let mut cur = e; while let Expr::Nested(inner) = cur { cur = inner; } cur };
@@ -151,9 +155,29 @@ fns! {
             DataType::Int => i32::try_from(v).ok().map(|_| v), DataType::BigInt => Some(v), _ => None,
         }
     };
+    #[inline] fn eval_uint(arg: &FastArg, p: &[Datum], dt: &DataType) -> Option<u64> => {
+        let v = match arg {
+            FastArg::LitInt(i) => u64::try_from(*i).ok()?,
+            FastArg::Param(i) => match p.get(*i)? {
+                Datum::UInt64(u) => *u,
+                Datum::Int64(v) => u64::try_from(*v).ok()?,
+                _ => return None,
+            },
+            FastArg::LitStr(_) => return None,
+        };
+        match dt {
+            DataType::UnsignedTinyInt => u8::try_from(v).ok().map(|_| v),
+            DataType::UnsignedSmallInt => u16::try_from(v).ok().map(|_| v),
+            DataType::UnsignedInt => u32::try_from(v).ok().map(|_| v),
+            DataType::UnsignedBigInt => Some(v),
+            _ => None,
+        }
+    };
     #[inline] fn eval_typed(a: &FastArg, p: &[Datum], dt: &DataType) -> Option<Datum> => match dt {
         DataType::Varchar(_) | DataType::Text => eval_str(a, p).map(|s| Datum::String(s.into())),
-        dt if is_plain_int(dt) => eval_int(a, p, dt).map(Datum::Int64), _ => None,
+        dt if is_plain_int(dt) => eval_int(a, p, dt).map(Datum::Int64),
+        dt if is_plain_uint(dt) => eval_uint(a, p, dt).map(Datum::UInt64),
+        _ => None,
     };
     fn decode_pks(rem: &[u8], pk_len: usize) -> DbResult<Vec<Datum>> => {
         let (mut r, mut pks) = (rem, Vec::with_capacity(pk_len));
@@ -244,7 +268,7 @@ fns! {
     };
     fn build_table_scan(s: &TableSchema, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
         g!(if s.primary_key.len() != 1 => None); g!(if s.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) => None);
-        let pk = &s.columns[s.pk_col_indices()[0]]; g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_plain_int(&pk.data_type) => None);
+        let pk = &s.columns[s.pk_col_indices()[0]]; g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_fast_pk_col(pk) => None);
         let (mut pc, mut cols, mut need) = (Vec::new(), Vec::new(), vec![false; s.columns.len()]);
         let mut add = |ci: usize, out: String| { pc.push(ci); need[ci] = true; cols.push(cm(out, &s.columns[ci].data_type.to_string())); };
         if let Some(list) = proj { for (c, o) in list { add(s.column_index(c)?, o.clone()); } } else {
@@ -348,22 +372,27 @@ afns! {
         }; tenant.check_privilege(eff_db, Some(tname), Privilege::Select)?;
         let scoped = TenantScopedStorage::new(engine.clone(), tid); let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
         let opt = (off, lim, max_scan, deadline, snap_lsn); let empty = |c: &[ColumnMeta]| Ok(Some(rows_out(c, Vec::new(), snap_lsn)));
-        let rk = |t, v| cd::encode_row_key(tid, t, &[Datum::Int64(v)]); match (&entry.3, kind) {
+        let rk = |t, v: &Datum| cd::encode_row_key(tid, t, std::slice::from_ref(v)); match (&entry.3, kind) {
             (ResolvedPlan::TableScan(ts), FastKind::SingleColEq(_, _, arg)) => {
-                let pk = g!(some eval_int(arg, params, &ts.2) => Ok(None)); g!(if lim == Some(0) || off > 0 => empty(&ts.7));
-                let raw = scoped.get(&rk(ts.1, pk), snap_lsn).await?; let it = raw.as_ref().into_iter().map(Some);
+                let pk = g!(some eval_typed(arg, params, &ts.2) => Ok(None)); g!(if lim == Some(0) || off > 0 => empty(&ts.7));
+                let raw = scoped.get(&rk(ts.1, &pk), snap_lsn).await?; let it = raw.as_ref().into_iter().map(Some);
                 let p_opt = (0, Some(1), max_scan, deadline, snap_lsn); finish_table_rows(ts, it, (0, 0), p_opt, &mut mem)
             }
             (ResolvedPlan::TableScan(ts), FastKind::PkMultiGet(_, _, args)) => {
-                let mut ids = Vec::with_capacity(args.len()); for a in args { ids.push(g!(some eval_int(a, params, &ts.2) => Ok(None))); }
-                ids.sort_unstable(); ids.dedup(); g!(if ids.len() > max_scan => Err(scan_err(max_scan))); g!(if lim == Some(0) => empty(&ts.7));
-                let keys: Vec<Bytes> = ids.iter().map(|&id| rk(ts.1, id)).collect(); let vals = scoped.multi_get(&keys, snap_lsn).await?;
+                let mut keys: Vec<Bytes> = Vec::with_capacity(args.len());
+                for a in args {
+                    let pk = g!(some eval_typed(a, params, &ts.2) => Ok(None));
+                    keys.push(rk(ts.1, &pk));
+                }
+                keys.sort_unstable(); keys.dedup(); g!(if keys.len() > max_scan => Err(scan_err(max_scan))); g!(if lim == Some(0) => empty(&ts.7));
+                let vals = scoped.multi_get(&keys, snap_lsn).await?;
                 let raw_b: u64 = vals.iter().flatten().map(|b| (b.len() + 24) as u64).sum();
                 finish_table_rows(ts, vals.iter().map(|v| v.as_ref()), (0, raw_b), opt, &mut mem)
             }
             (ResolvedPlan::TableScan(ts), FastKind::PkRangeLimit(_, _, lo, hi, rev)) => {
-                let lv = g!(some eval_int(lo, params, &ts.2) => Ok(None)); let hv = g!(some eval_int(hi, params, &ts.2) => Ok(None));
-                g!(if lv > hv || lim == Some(0) => empty(&ts.7)); let (sk, ek) = (rk(ts.1, lv), g!(some cd::prefix_end(&rk(ts.1, hv)) => Ok(None)));
+                let lv = g!(some eval_typed(lo, params, &ts.2) => Ok(None)); let hv = g!(some eval_typed(hi, params, &ts.2) => Ok(None));
+                let (sk, hk) = (rk(ts.1, &lv), rk(ts.1, &hv));
+                g!(if sk > hk || lim == Some(0) => empty(&ts.7)); let ek = g!(some cd::prefix_end(&hk) => Ok(None));
                 let lcap = max_scan.saturating_add(1); let cap = lim.map_or(lcap, |l| off.saturating_add(l).min(lcap));
                 let kvs = scoped.scan_ordered(&sk, &ek, snap_lsn, Some(cap), *rev).await?;
                 let raw_b: u64 = kvs.iter().map(|(k, v)| (k.len() + v.len() + 32) as u64).sum(); let it = kvs.iter().skip(off).map(|(_, v)| Some(v));

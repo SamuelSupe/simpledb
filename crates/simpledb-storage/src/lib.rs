@@ -148,6 +148,10 @@ pub use percolator::{
 };
 pub use pitr::{PitrReport, PitrTarget, restore_pitr, restore_pitr_with_coord};
 pub use split::{InMemorySstRefTracker, ObjectStoreSstRefTracker, SplitDeltaBatch, SplitSnapshotDescriptor, SstRefTracker};
-pub use sstable::{BlockZoneMap, ColMinMax, ScanOpts, ZoneMapPred};
+pub use sstable::block::{compress_rpc_lz4, decompress_rpc_lz4};
+pub use sstable::{
+    BlockZoneMap, ColMinMax, MvccPaxState, PAX_MODE_DIRECT_ROW, PAX_MODE_MVCC_INLINE_ROW,
+    PaxBlock, PaxColKind, PaxColMeta, PaxOrKv, PaxOrRaw, ScanOpts, SstCompression, ZoneMapPred,
+};
 pub use store::ObjectStoreClient;
 pub use wal::{ReplicationEvent, WriteOp, WriteOpStream};

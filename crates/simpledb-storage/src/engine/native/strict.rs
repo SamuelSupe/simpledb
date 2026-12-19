@@ -38,7 +38,9 @@ struct Mark {
 pub(super) struct Journal(BTreeMap<u64, Mark>);
 impl Journal {
     fn add(&mut self, at: Position, lsn: u64, event: Event) {
-        self.0.insert(at.index, Mark { at, lsn, event });
+        if self.0.len() < 65536 || self.0.contains_key(&at.index) {
+            self.0.insert(at.index, Mark { at, lsn, event });
+        }
     }
     pub(super) fn published(&mut self, through: u64) {
         while self.0.first_key_value().is_some_and(|(i, _)| *i <= through) {
@@ -83,7 +85,7 @@ impl Journal {
         self.add(at, lsn, event)
     }
     pub(super) fn full(&self) -> bool {
-        self.0.len() >= 16384
+        self.0.len() >= 65536
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,12 +105,18 @@ impl DataMachine {
     pub fn strict_window(&self, after: u64, round: u64) -> R<Window> {
         let a = self.active.read();
         let s = &a.state;
-        if self.mode != Mode::Strict
-            || s.cursor.round != round
+        if s.cursor.round != round
             || s.cursor.closing.is_some()
             || after < s.cursor.protected_index
         {
             return Err(E::WriterFenced);
+        }
+        if s.strict.full() {
+            return Ok(Window {
+                marks: Vec::new(),
+                needs_cut: true,
+                installed: s.cursor.protected_index,
+            });
         }
         let mut marks = Vec::new();
         let mut needs_cut = false;
@@ -122,12 +130,17 @@ impl DataMachine {
             // instead of waiting forever for an already archived partner.
             if matches!(&m.event, Event::Decision(d, _) if d.applied.round != round)
                 || matches!(m.event, Event::Catalog)
-                || marks.len() == 4096
+                || marks.len() == 16_384
             {
                 needs_cut = true;
                 break;
             }
             marks.push(m.clone());
+        }
+        // If an upgraded/restored volume had unarchived writes predating incremental
+        // journal tracking, fall back cleanly to a full sealed cut once.
+        if marks.is_empty() && s.cursor.last_business > after {
+            needs_cut = true;
         }
         Ok(Window {
             marks,
@@ -138,8 +151,7 @@ impl DataMachine {
     pub fn strict_target(&self, after: u64, round: u64, end: Position, lsn: u64) -> R<()> {
         let a = self.active.read();
         let s = &a.state;
-        if self.mode != Mode::Strict
-            || s.cursor.round != round
+        if s.cursor.round != round
             || s.cursor.closing.is_some()
             || after < s.cursor.protected_index
             || after >= end.index

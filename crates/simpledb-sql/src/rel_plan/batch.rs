@@ -1,7 +1,7 @@
 //! Compiled operators for the router's partition-at-a-time relational executor.
 //! Hashes select candidate buckets only. Equality is rechecked with the SQL collation.
 use super::*;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
 struct Pair {
     left: EvalStep,
@@ -14,6 +14,53 @@ pub struct MatchKeys {
     equal: Vec<Pair>,
     unequal: Vec<Pair>,
     residual: Option<(RowScope, PredStep)>,
+}
+
+/// Ultra-fast FNV-1a/FxHash hasher replacing 24-round SipHash on internal join & group-by keys.
+#[derive(Default)]
+pub struct FastKeyHasher(u64);
+impl std::hash::Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // SplitMix64 finalizer so upper & lower bits are uniformly mixed for power-of-2 tables.
+        let mut z = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(5).wrapping_add(i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+/// 1-cycle identity hasher for `HashMap<u64, _>` whose keys are already well-mixed `u64` hashes.
+#[derive(Default)]
+pub struct IdU64Hasher(u64);
+impl std::hash::Hasher for IdU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 { self.0 }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in bytes { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) { self.0 = i; }
 }
 
 impl MatchKeys {
@@ -68,7 +115,7 @@ impl MatchKeys {
     }
 
     pub fn hash(&self, row: &[Datum], side: usize) -> DbResult<Option<u64>> {
-        let mut h = DefaultHasher::new();
+        let mut h = FastKeyHasher::default();
         for pair in &self.equal {
             let v = if side == 0 { &pair.left } else { &pair.right }.eval(row, &self.scopes[side])?;
             if v.is_null() {
@@ -80,6 +127,12 @@ impl MatchKeys {
     }
 
     pub fn matches(&self, left: &[Datum], right: &[Datum]) -> DbResult<bool> {
+        let mut scratch = Row::new();
+        self.matches_with_scratch(left, right, &mut scratch)
+    }
+
+    #[inline]
+    pub fn matches_with_scratch(&self, left: &[Datum], right: &[Datum], scratch: &mut Row) -> DbResult<bool> {
         for (pairs, equal) in [(&self.equal, true), (&self.unequal, false)] {
             for pair in pairs {
                 let l = pair.left.eval(left, &self.scopes[0])?;
@@ -90,14 +143,17 @@ impl MatchKeys {
             }
         }
         if let Some((sc, p)) = &self.residual {
-            return p.eval(&[left, right].concat(), sc);
+            scratch.clear();
+            scratch.reserve(left.len() + right.len());
+            scratch.extend_from_slice(left);
+            scratch.extend_from_slice(right);
+            return p.eval(scratch, sc);
         }
         Ok(true)
     }
 }
 
 pub struct GroupStage {
-    query: Box<a::Query>,
     scope: RowScope,
     pred: Option<PredStep>,
     agg: InMemoryGroupAgg,
@@ -156,7 +212,6 @@ impl GroupStage {
         let (limit, offset) = dp::extract_limit_offset(&query)?;
         let distinct = sel.distinct.is_some();
         Ok(Some(Self {
-            query,
             scope,
             pred,
             agg,
@@ -197,7 +252,7 @@ impl GroupStage {
         }
     }
     pub fn partition(&self, row: &[Datum]) -> DbResult<u64> {
-        let mut h = DefaultHasher::new();
+        let mut h = FastKeyHasher::default();
         for (s, &c) in self.agg.group_steps.iter().zip(&self.agg.group_colls) {
             EqKey::from_datum(&s.eval(row, &self.scope)?, c).hash(&mut h);
         }
@@ -207,12 +262,8 @@ impl GroupStage {
         self.agg.feed_row(row, &self.scope, budget)
     }
     pub fn flush(&mut self, budget: &mut CellBudget) -> DbResult<Vec<Row>> {
-        let Se::Select(sel) = self.query.body.as_ref() else {
-            unreachable!()
-        };
-        let fresh = InMemoryGroupAgg::compile(sel, self.query.order_by.as_ref(), &self.scope, true, false)?.0;
         let mut rows = vec![];
-        std::mem::replace(&mut self.agg, fresh).finish_into(budget, &mut rows)?;
+        self.agg.finish_and_reset_into(budget, &mut rows)?;
         Ok(rows)
     }
     pub fn finish(&self, rows: &mut Vec<Row>, qos: &QueryQos) -> DbResult<()> {

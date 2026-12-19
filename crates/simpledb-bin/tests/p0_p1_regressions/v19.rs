@@ -67,7 +67,7 @@ async fn test_v19_storage_replica_gc_watermark_empty_key_and_l2_weak() {
     // 3. TieredCache with L2 disk cache works and drops cleanly (Weak breaks Arc cycle)
     let l2_dir = tmp.path().join("l2"); {
         let cache = TieredCache::new(4 * 1024 * 1024, Some(l2_dir.to_string_lossy().into_owned())); let key = BlockCacheKey { sst_id: 7, offset: 0 };
-        let dec = Arc::new(DecodedBlock { entries: Vec::new(), approx_bytes: 32 }); cache.put_decoded(key, "01SST_V19", dec, Some(Bytes::from_static(b"block-v19")));
+        let dec = Arc::new(DecodedBlock::empty(32)); cache.put_decoded(key, "01SST_V19", dec, Some(Bytes::from_static(b"block-v19")));
         tokio::time::sleep(Duration::from_millis(50)).await; assert_eq!(cache.get_raw_l2("01SST_V19", 0).await.as_deref(), Some(b"block-v19".as_slice()));
     }
     primary.graceful_shutdown().await.unwrap();

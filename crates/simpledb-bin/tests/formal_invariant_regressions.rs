@@ -138,7 +138,7 @@ async fn inv_v15_functional_index_wide_float_matches_wide_decimal() {
     let (_, _, _, _, sql, tc) = make_sql_env().await; sql.execute(&tc, qopts(), "CREATE TABLE fi_big (id INT PRIMARY KEY, x DOUBLE, INDEX idx_x ((x + 0)))", &[])
     .await.unwrap(); let big_f = 2.0_f64.powi(100); let big_dec = Datum::Float64(big_f).as_big_decimal().unwrap().normalized();
     sql.execute(&tc, qopts(), "INSERT INTO fi_big VALUES (1, ?)", &[Datum::Float64(big_f)]).await.unwrap(); let res = sql
-        .execute(&tc, qopts(), "SELECT id FROM fi_big WHERE (x + 0) = ?", &[Datum::WideDecimal(big_dec)]).await.unwrap();
+        .execute(&tc, qopts(), "SELECT id FROM fi_big WHERE (x + 0) = ?", &[Datum::WideDecimal(Box::new(big_dec))]).await.unwrap();
     assert_eq!(res.rows, vec![vec![Datum::Int64(1)]]);
 }
 /// V16: `SqlEngine::execute_script` propagates `opts.timeout_ms` to session acquisition.

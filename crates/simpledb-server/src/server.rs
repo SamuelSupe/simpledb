@@ -387,9 +387,16 @@ fn raw_wire_limit_for(path: &str) -> usize {
     { RAW_WIRE_LIMIT_LARGE } else { QUERY_BODY_LIMIT }
 }
 async fn enforce_raw_wire_limit(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let cap = raw_wire_limit_for(req.uri().path()); if req.headers().get(axum::http::header::CONTENT_LENGTH)
+    use axum::body::HttpBody;
+    let cap = raw_wire_limit_for(req.uri().path());
+    if req.headers().get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).is_some_and(|n| n > cap)
     { return StatusCode::PAYLOAD_TOO_LARGE.into_response(); }
+    // Fast path: when hyper already knows the exact body length and it fits within `cap`,
+    // avoid allocating `Arc<AtomicBool>` and re-boxing the body into a stream wrapper.
+    if req.body().size_hint().exact().is_some_and(|n| n <= cap as u64) {
+        return next.run(req).await;
+    }
     let exceeded = Arc::new(AtomicBool::new(false)); let flag = exceeded.clone(); let req = req.map(move |body| {
         let (mut stream, mut seen) = (body.into_data_stream(), 0usize); Body::from_stream(futures::stream::poll_fn(move |cx| {
             use futures::Stream;
@@ -406,28 +413,33 @@ async fn enforce_raw_wire_limit(req: axum::extract::Request, next: axum::middlew
         }))
     }); let resp = next.run(req).await; if exceeded.load(Ordering::Acquire) { StatusCode::PAYLOAD_TOO_LARGE.into_response() } else { resp }
 }
-async fn next_body_chunk(stream: &mut axum::body::BodyDataStream, dl: Instant) -> Result<Option<Bytes>, StatusCode> {
-    use futures::StreamExt;
-    const BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
-    let rem = dl.saturating_duration_since(Instant::now()); if rem.is_zero() { return Err(StatusCode::REQUEST_TIMEOUT); }
-    match tokio::time::timeout(rem.min(BODY_CHUNK_TIMEOUT), stream.next()).await {
-        Ok(Some(Ok(c))) => Ok(Some(c)), Ok(Some(Err(_))) => Err(StatusCode::BAD_REQUEST),
-        Ok(None) => Ok(None), Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-    }
-}
 pub(crate) async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, StatusCode> {
+    use axum::body::HttpBody;
+    use futures::StreamExt;
     const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
-    let dl = Instant::now() + BODY_TOTAL_TIMEOUT; let mut stream = body.into_data_stream();
-    let Some(first) = next_body_chunk(&mut stream, dl).await? else { return Ok(Bytes::new()); };
-    if first.len() > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
-    let Some(second) = next_body_chunk(&mut stream, dl).await? else { return Ok(first); };
-    if first.len().saturating_add(second.len()) > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
-    let mut buf = bytes::BytesMut::with_capacity(first.len() + second.len()); buf.extend_from_slice(&first);
-    buf.extend_from_slice(&second); while let Some(chunk) = next_body_chunk(&mut stream, dl).await? {
-        if buf.len().saturating_add(chunk.len()) > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
-        buf.extend_from_slice(&chunk);
+    if body.size_hint().exact().is_some_and(|n| n > limit as u64) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    Ok(buf.freeze())
+    tokio::time::timeout(BODY_TOTAL_TIMEOUT, async move {
+        let mut stream = body.into_data_stream();
+        let Some(first) = stream.next().await else { return Ok(Bytes::new()); };
+        let first = first.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if first.len() > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+        let Some(second) = stream.next().await else { return Ok(first); };
+        let second = second.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if first.len().saturating_add(second.len()) > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+        let mut buf = bytes::BytesMut::with_capacity(first.len() + second.len());
+        buf.extend_from_slice(&first);
+        buf.extend_from_slice(&second);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if buf.len().saturating_add(chunk.len()) > limit { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf.freeze())
+    })
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 async fn read_json_body<T: serde::de::DeserializeOwned>(body: Body, limit: usize) -> Result<T, Response> {
     let bytes = read_body_limited(body, limit).await.map_err(IntoResponse::into_response)?;
@@ -472,7 +484,7 @@ fns! {
         }
         Ok((Bytes::from(serde_json::to_vec(&env.b).unwrap_or_default()), "application/json"))
     }
-    pub fn build_router(state: AppState) -> Router {
+    pub fn build_router_no_cors(state: AppState) -> Router {
         let state = Arc::new(state);
         let q_routes = add_routes! { Router::new(), "/v1/query" => post(handle_query), "/v1/query/batch" => post(handle_query_batch), "/v1/tx/batch" => post(handle_tx_batch) };
         let imp = Router::new().route("/internal/tenant/import", post(handle_internal_tenant_import)).layer(DefaultBodyLimit::max(32 * 1024 * 1024));
@@ -500,9 +512,12 @@ fns! {
             "/v1/admin/migrations" => post(handle_admin_start_migration), "/v1/admin/migrations/{job_id}" => get(handle_admin_get_migration),
             "/internal/wal/{seq}" => get(handle_internal_wal),
         }.merge(q_routes).merge(imp).layer(CompressionLayer::new().compress_when(SizeAbove::new(4096)))
-        .merge(stream).layer(RequestDecompressionLayer::new()).layer(CorsLayer::permissive())
+        .merge(stream).layer(RequestDecompressionLayer::new())
         .with_state(state.clone()).merge(crate::internal_dist::build_internal_dist_routes(state))
         .layer(axum::middleware::from_fn(enforce_raw_wire_limit)).layer(axum::middleware::from_fn(catch_panic_mw))
+    }
+    pub fn build_router(state: AppState) -> Router {
+        build_router_no_cors(state).layer(CorsLayer::permissive())
     }
     fn validate_tx_token(s: &AppState, rt: &NodeRuntime, ten: &TenantContext, raw: &str) -> Result<TxId, ApiError> {
         let tok = TxToken::decode(raw)?;

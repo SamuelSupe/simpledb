@@ -137,7 +137,7 @@ impl Cluster {
         .ok_or_else(waiting)
     }
     async fn upload_cut(&self, p: &Publisher, r: &Recovery, c: &Closing) -> DbResult<Publication> {
-        let (head, previous) = p.repo().latest().await?;
+        let (head, previous) = p.latest_cached().await?;
         let tip = head.tip.clone().ok_or_else(waiting)?;
         if head.publisher != p.authority() || head.owner != r.owner {
             return Err(DbError::WriterFenced);
@@ -226,7 +226,11 @@ impl Cluster {
             return Ok(active);
         }
         let strict = self.spec.dr.mode == Mode::Strict;
-        if strict && r.closing.is_none() {
+        // Non-blocking causally-closed incremental archiving eliminates the
+        // periodic Close -> Seal cluster-wide write freeze in Balanced mode too,
+        // while preserving explicit full seals for shadow_cut, DDL, force, and retirement.
+        let incremental = strict || (!self.optimizations.shadow_cut && !force);
+        if incremental && r.closing.is_none() {
             let publisher = self
                 .backup
                 .publisher
@@ -350,29 +354,68 @@ impl Cluster {
     }
 
     async fn publish_worker(&self, mut stop: watch::Receiver<bool>) {
-        let interval = if self.spec.dr.mode == Mode::Strict {
-            self.spec.dr.interval_ms.min(15)
+        let is_strict = self.spec.dr.mode == Mode::Strict;
+        let normal = if is_strict {
+            Duration::from_millis(self.spec.dr.interval_ms.min(2).max(1))
         } else {
-            self.spec.dr.interval_ms
+            Duration::from_millis(self.spec.dr.interval_ms.max(5))
         };
-        let normal = Duration::from_millis(interval.max(5));
+        let max_idle_strict = Duration::from_millis(50);
         let mut delay = normal;
+        let mut idle_streak = 0u32;
+        let mut last_seq = 0u64;
         loop {
-            // A long cut must leave an admission window before the next
-            // one. Retry an unfinished local seal without waiting a full interval.
-            tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tokio::time::sleep(delay)=>{}}
+            // In Strict mode wake immediately on write arrival (`strict_wake`) or immediately
+            // re-poll when the previous round published new writes; back off up to 50ms when
+            // completely idle to eliminate >95% of idle StrictWindow RPC polling storms.
+            if !delay.is_zero() {
+                if is_strict {
+                    tokio::select! {
+                        _ = crate::tls::wait_shutdown(&mut stop) => break,
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = self.backup.strict_wake.notified() => {
+                            idle_streak = 0;
+                        },
+                    }
+                } else {
+                    tokio::select! {
+                        _ = crate::tls::wait_shutdown(&mut stop) => break,
+                        _ = tokio::time::sleep(delay) => {},
+                    }
+                }
+            } else if *stop.borrow() {
+                break;
+            }
             delay = normal;
-            if !self.net.peer(META).is_some_and(|p| p.status().is_leader())
+            if !self.net.peer(META).is_some_and(|p| p.is_leader_fast())
                 || self.local_clock().is_err()
             {
+                if is_strict {
+                    delay = max_idle_strict;
+                }
                 continue;
             }
             let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round(false)=>r};
-            if let Err(e) = outcome {
-                if self.local_clock().is_ok_and(|s| s.sealing) {
-                    delay = Duration::from_millis(20).min(normal);
+            match outcome {
+                Ok(proof) => {
+                    if is_strict && proof.sequence > last_seq {
+                        last_seq = proof.sequence;
+                        idle_streak = 0;
+                        delay = Duration::ZERO;
+                    } else {
+                        last_seq = proof.sequence;
+                        if is_strict {
+                            idle_streak = idle_streak.saturating_add(1).min(6);
+                            delay = (normal * (1u32 << idle_streak.min(5))).min(max_idle_strict);
+                        }
+                    }
                 }
-                tracing::debug!(%e,"incremental publication pending")
+                Err(e) => {
+                    if self.local_clock().is_ok_and(|s| s.sealing) {
+                        delay = Duration::from_millis(20).min(normal);
+                    }
+                    tracing::debug!(%e,"incremental publication pending")
+                }
             }
         }
     }

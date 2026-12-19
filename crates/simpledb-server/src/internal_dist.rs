@@ -219,6 +219,97 @@ impl CellCoprCache {
         }
         Ok(ReadOpOut::Resp(resp, dep))
     }
+
+    /// Native-mode coprocessor cache lookup + singleflight coalescing keyed directly on the
+    /// already-serialized `request: &Bytes` (zero re-serialization!) and caching the final
+    /// LZ4-compressed wire `Bytes`. Relies on `LsmCore`'s unique per-instance `copr_global_epoch`
+    /// and strict Dekker barrier (`dekker_probe`) to prevent cross-shard or stale hits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_cached_native<F, Fut>(
+        &self,
+        eng: &Arc<dyn StorageEngine>,
+        tid: TenantId,
+        sch: &TableSchema,
+        rts: u64,
+        op_tag: u8,
+        cacheable: bool,
+        request_bytes: &Bytes,
+        compute: F,
+    ) -> DbResult<Bytes>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = DbResult<Bytes>>,
+    {
+        let mut cache_ctx = None;
+        if self.enabled
+            && cacheable
+            && request_bytes.len() <= (64 << 10)
+            && let Some((gen_b, _, ep_b)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+        {
+            let key = CoprCacheKey {
+                op_tag,
+                tenant_id: tid,
+                table_id: sch.table_id,
+                schema_version: sch.schema_version,
+                partition_epoch: sch.partition.as_ref().map_or(0, |p| p.epoch),
+                table_write_gen: gen_b,
+                global_epoch: ep_b,
+                payload: request_bytes.clone(),
+            };
+            if let Some(entry) = self.cache.get(&key)
+                && rts >= entry.min_valid_read_ts
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry.wire_ok);
+            }
+            if let Some(wait_n) = self.inflight.get(&key).map(|v| v.value().clone()) {
+                let fut = wait_n.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                if self.inflight.get(&key).is_some_and(|v| Arc::ptr_eq(v.value(), &wait_n)) {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
+                }
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                if let Some((gen_c, _, ep_c)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+                    && gen_c == gen_b
+                    && ep_c == ep_b
+                    && let Some(entry) = self.cache.get(&key)
+                    && rts >= entry.min_valid_read_ts
+                {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(entry.wire_ok);
+                }
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let guard = match self.inflight.entry(key.clone()) {
+                dashmap::mapref::entry::Entry::Vacant(v) => {
+                    v.insert(notify.clone());
+                    Some(InflightGuard { map: &self.inflight, key: key.clone(), notify })
+                }
+                dashmap::mapref::entry::Entry::Occupied(_) => None,
+            };
+            cache_ctx = Some((key, gen_b, ep_b, guard));
+        }
+        let wire = compute().await?;
+        if wire.len() <= MAX_COPR_ENTRY_BYTES
+            && let Some((key, gen_b, ep_b, _guard)) = cache_ctx
+            && let Some((gen_a, _, ep_a)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+            && gen_a == gen_b
+            && ep_a == ep_b
+        {
+            self.cache.insert(
+                key,
+                CachedCoprEntry {
+                    wire_ok: wire.clone(),
+                    min_valid_read_ts: rts,
+                    dep_lsn: eng.visible_lsn(),
+                },
+            );
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(wire)
+    }
 }
 
 /// Zero-allocation ASCII SQL token scanner rejecting locking reads, session variables (`@@`),
@@ -281,11 +372,46 @@ fn sql_is_copr_cacheable(sql: &str) -> bool {
     true
 }
 
-fn partial_agg_is_copr_cacheable(plan: &PartialAggPlan) -> bool {
+pub fn partial_agg_is_copr_cacheable_pub(plan: &PartialAggPlan) -> bool {
+    partial_agg_is_copr_cacheable(plan)
+}
+
+pub(crate) fn partial_agg_is_copr_cacheable(plan: &PartialAggPlan) -> bool {
     if let Some(w) = &plan.where_sql && !sql_is_copr_cacheable(w) { return false; }
     if let Some(h) = &plan.having_sql && !sql_is_copr_cacheable(h) { return false; }
     if plan.group_by_sql.iter().any(|g| !sql_is_copr_cacheable(g)) { return false; }
     plan.agg_items.iter().all(|it| it.op.expr_sql().is_none_or(sql_is_copr_cacheable))
+}
+
+pub fn cell_task_is_copr_cacheable(spec: &simpledb_sql::cell_task::CellTaskSpec) -> bool {
+    use simpledb_sql::cell_task::CellStage;
+    if spec.scan.filters.iter().any(|f| !sql_is_copr_cacheable(f)) {
+        return false;
+    }
+    let fused_ok = |f: &simpledb_sql::cell_task::FusedAggSpec| {
+        f.where_sql.as_deref().is_none_or(sql_is_copr_cacheable)
+            && f.group_by_sql.iter().all(|g| sql_is_copr_cacheable(g))
+            && f.agg_items.iter().all(|it| it.op.expr_sql().is_none_or(sql_is_copr_cacheable))
+    };
+    !spec.stages.iter().any(|st| match st {
+        CellStage::BroadcastHashJoin {
+            equi_pairs_sql,
+            inequalities_sql,
+            residual_on_sql,
+            ..
+        } => {
+            equi_pairs_sql.iter().any(|(a, b)| !sql_is_copr_cacheable(a) || !sql_is_copr_cacheable(b))
+                || inequalities_sql.iter().any(|(a, b)| !sql_is_copr_cacheable(a) || !sql_is_copr_cacheable(b))
+                || residual_on_sql.as_deref().is_some_and(|s| !sql_is_copr_cacheable(s))
+        }
+        CellStage::ColocatedJoin { .. } => true,
+        CellStage::StreamingGroupAgg { agg, having_post_sql, .. } => {
+            !fused_ok(agg) || having_post_sql.as_deref().is_some_and(|s| !sql_is_copr_cacheable(s))
+        }
+        CellStage::FusedPartialAgg(agg) => !fused_ok(agg),
+        CellStage::TopN { .. } => false,
+        CellStage::PeerGroups { predicate_sql, .. } => !sql_is_copr_cacheable(predicate_sql),
+    })
 }
 
 fn bincode_encode_ok_resp(resp: &wire::DistRpcResp) -> DbResult<Bytes> {

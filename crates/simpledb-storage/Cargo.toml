@@ -20,6 +20,7 @@ etcd-client = { workspace = true, optional = true }
 futures.workspace = true
 hex.workspace = true
 lz4_flex.workspace = true
+zstd.workspace = true
 moka.workspace = true
 opendal.workspace = true
 parking_lot.workspace = true

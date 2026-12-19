@@ -13,7 +13,7 @@ use simpledb_sql::{
 };
 
 struct Counts {
-    values: HashMap<i64, i64>,
+    values: HashMap<i64, i64, std::hash::BuildHasherDefault<simpledb_sql::vec_batch::FnvHasher>>,
     memory: Reservation,
 }
 
@@ -103,7 +103,7 @@ pub(in crate::dist_rel) async fn try_execute(
         .collect();
     let qos = &ctx.budget.qos;
     let initial = Counts {
-        values: HashMap::new(),
+        values: Default::default(),
         memory: ctx.budget.reserve(0)?,
     };
     let counts = match fanout_cell_fold(ctx, r.meta, None, tasks, initial, |counts, out| {

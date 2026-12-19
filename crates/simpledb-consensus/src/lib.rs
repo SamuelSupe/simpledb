@@ -133,6 +133,13 @@ pub struct Settings {
     pub ready_read_overlap: bool,
     /// Restrict commit hints only on those fresh probes.
     pub overlap_commit_hint: bool,
+    /// Skip synchronous fsync on commit-only HardState advances (!rd.must_sync()),
+    /// deferring them to the next must_sync write, checkpoint, or graceful shutdown.
+    pub skip_commit_sync: bool,
+    /// Serve linearizable reads locally without a ReadIndex heartbeat RTT while
+    /// the leader holds a monotonic-clock quorum lease strictly shorter than the
+    /// minimum election timeout (requires check_quorum + pre_vote).
+    pub lease_read: bool,
 }
 
 impl Default for Settings {
@@ -151,6 +158,8 @@ impl Default for Settings {
             merge_ready: false,
             ready_read_overlap: false,
             overlap_commit_hint: false,
+            skip_commit_sync: false,
+            lease_read: false,
         }
     }
 }
@@ -166,6 +175,12 @@ pub struct Receipt {
 #[async_trait::async_trait]
 pub trait StateMachine: Send + Sync + 'static {
     async fn apply(&self, at: Position, command: &[u8]) -> DbResult<Vec<u8>>;
+    /// Optional fast path letting replicas skip result serialization when `need_result == false`
+    /// (e.g. followers or recovery replay where no client awaits a `Receipt`).
+    async fn apply_opt(&self, at: Position, command: &[u8], need_result: bool) -> DbResult<Vec<u8>> {
+        let _ = need_result;
+        self.apply(at, command).await
+    }
     /// Return None when a consumer (backup, learner, etc.) still needs the current log.
     async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>>;
     /// Capture a portable base without authorizing truncation of any local log.

@@ -2,18 +2,32 @@
 //! materialize only selected rows, in storage order. Non-exact encodings and
 //! legacy rows are handed back to the scalar path at their original position.
 use super::*;
-use crate::vec_batch::{InlineStr16, extract_raw_preds};
+use crate::vec_batch::extract_raw_preds;
 use simpledb_common::codec::{RawMatch, cell_tags as tags, filter_and_visit_raw_row};
 use sqlparser::ast::BinaryOperator as Op;
 const N: usize = 512;
+const MAX_LANE_STR_BYTES: usize = 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumKind {
+    Int64,
+    Date,
+    Timestamp,
+}
 struct Numbers {
     values: Vec<i64>,
     valid: Vec<u8>,
-    date: bool,
+    kind: NumKind,
+}
+struct StrLane {
+    arena: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    valid: Vec<u8>,
 }
 enum Lane {
     Number(Numbers),
-    Text(Vec<Option<InlineStr16>>),
+    Decimal(Vec<Option<rust_decimal::Decimal>>),
+    Bool(Vec<Option<bool>>),
+    Text(StrLane),
 }
 impl Lane {
     fn new(t: &DataType) -> Option<Self> {
@@ -21,35 +35,72 @@ impl Lane {
             DataType::BigInt
             | DataType::Int
             | DataType::SmallInt
-            | DataType::TinyInt
-            | DataType::Date => Some(Self::Number(Numbers {
+            | DataType::TinyInt => Some(Self::Number(Numbers {
                 values: Vec::with_capacity(N),
                 valid: Vec::with_capacity(N),
-                date: matches!(t, DataType::Date),
+                kind: NumKind::Int64,
             })),
-            DataType::Varchar(_) | DataType::Text => Some(Self::Text(Vec::with_capacity(N))),
+            DataType::Date => Some(Self::Number(Numbers {
+                values: Vec::with_capacity(N),
+                valid: Vec::with_capacity(N),
+                kind: NumKind::Date,
+            })),
+            DataType::Timestamp
+            | DataType::DateTime
+            | DataType::TimestampFsp(_)
+            | DataType::DateTimeFsp(_) => Some(Self::Number(Numbers {
+                values: Vec::with_capacity(N),
+                valid: Vec::with_capacity(N),
+                kind: NumKind::Timestamp,
+            })),
+            DataType::Decimal { .. } => Some(Self::Decimal(Vec::with_capacity(N))),
+            DataType::Boolean => Some(Self::Bool(Vec::with_capacity(N))),
+            DataType::Varchar(_) | DataType::Text => Some(Self::Text(StrLane {
+                arena: Vec::with_capacity(N * 16),
+                spans: Vec::with_capacity(N),
+                valid: Vec::with_capacity(N),
+            })),
             _ => None,
         }
     }
     fn push(&mut self, tag: u8, b: &[u8]) -> bool {
         match self {
             Self::Number(c) => {
-                let n = match tag {
-                    tags::INT64 if !c.date => i64::from_le_bytes(b.try_into().unwrap()),
-                    tags::DATE if c.date => i32::from_le_bytes(b.try_into().unwrap()) as i64,
-                    tags::NULL => 0,
+                let n = match (tag, c.kind) {
+                    (tags::INT64, NumKind::Int64) => i64::from_le_bytes(b.try_into().unwrap()),
+                    (tags::DATE, NumKind::Date) => i32::from_le_bytes(b.try_into().unwrap()) as i64,
+                    (tags::TIMESTAMP, NumKind::Timestamp) => i64::from_le_bytes(b.try_into().unwrap()),
+                    (tags::NULL, _) => 0,
                     _ => return false,
                 };
                 c.values.push(n);
                 c.valid.push(u8::from(tag != tags::NULL));
             }
-            Self::Text(v) => match tag {
+            Self::Decimal(v) => match tag {
                 tags::NULL => v.push(None),
-                tags::STRING if std::str::from_utf8(b).is_ok() => {
-                    let Some(t) = InlineStr16::from_slice(b) else {
-                        return false;
-                    };
-                    v.push(Some(t));
+                tags::DECIMAL if b.len() == 16 => {
+                    v.push(Some(rust_decimal::Decimal::deserialize(b.try_into().unwrap())));
+                }
+                tags::INT64 if b.len() == 8 => {
+                    v.push(Some(rust_decimal::Decimal::from(i64::from_le_bytes(b.try_into().unwrap()))));
+                }
+                _ => return false,
+            },
+            Self::Bool(v) => match tag {
+                tags::NULL => v.push(None),
+                tags::BOOL if b.len() == 1 => v.push(Some(b[0] != 0)),
+                _ => return false,
+            },
+            Self::Text(s) => match tag {
+                tags::NULL => {
+                    s.spans.push((s.arena.len() as u32, 0));
+                    s.valid.push(0);
+                }
+                tags::STRING if b.len() <= MAX_LANE_STR_BYTES && std::str::from_utf8(b).is_ok() => {
+                    let start = s.arena.len() as u32;
+                    s.arena.extend_from_slice(b);
+                    s.spans.push((start, b.len() as u32));
+                    s.valid.push(1);
                 }
                 _ => return false,
             },
@@ -62,17 +113,42 @@ impl Lane {
                 c.values.truncate(n);
                 c.valid.truncate(n)
             }
-            Self::Text(v) => v.truncate(n),
+            Self::Decimal(v) => v.truncate(n),
+            Self::Bool(v) => v.truncate(n),
+            Self::Text(s) => {
+                if n < s.spans.len() {
+                    let end = if n == 0 {
+                        0
+                    } else {
+                        let (off, len) = s.spans[n - 1];
+                        (off + len) as usize
+                    };
+                    s.arena.truncate(end);
+                    s.spans.truncate(n);
+                    s.valid.truncate(n);
+                }
+            }
         }
     }
     fn get(&self, i: usize) -> Datum {
         match self {
             Self::Number(c) if c.valid[i] == 0 => Datum::Null,
-            Self::Number(c) if c.date => Datum::Date(c.values[i] as i32),
-            Self::Number(c) => Datum::Int64(c.values[i]),
-            Self::Text(v) => v[i].map_or(Datum::Null, |s| {
-                Datum::String(std::str::from_utf8(s.as_bytes()).unwrap().to_owned())
-            }),
+            Self::Number(c) => match c.kind {
+                NumKind::Int64 => Datum::Int64(c.values[i]),
+                NumKind::Date => Datum::Date(c.values[i] as i32),
+                NumKind::Timestamp => Datum::Timestamp(c.values[i]),
+            },
+            Self::Decimal(v) => v[i].map_or(Datum::Null, Datum::Decimal),
+            Self::Bool(v) => v[i].map_or(Datum::Null, Datum::Bool),
+            Self::Text(s) => {
+                if s.valid[i] == 0 {
+                    Datum::Null
+                } else {
+                    let (off, len) = s.spans[i];
+                    let sl = &s.arena[off as usize..(off + len) as usize];
+                    Datum::String(std::str::from_utf8(sl).unwrap().to_owned())
+                }
+            }
         }
     }
 }
@@ -108,6 +184,10 @@ fn conjuncts(
                     || !matches!(
                         dt,
                         DataType::Date
+                            | DataType::Timestamp
+                            | DataType::DateTime
+                            | DataType::TimestampFsp(_)
+                            | DataType::DateTimeFsp(_)
                             | DataType::Int
                             | DataType::SmallInt
                             | DataType::TinyInt
@@ -161,7 +241,7 @@ impl Selection {
                 &mut tests,
             )?;
         }
-        if tests.is_empty() {
+        if tests.is_empty() && compiled.compiled.raw_preds().is_empty() {
             return None;
         }
         let mut needed = vec![false; schema.columns.len()];
@@ -173,12 +253,10 @@ impl Selection {
             needed[col] = true;
         }
         let cols = needed.iter().filter(|x| **x).count();
-        if cols > 16 {
+        if cols == 0 || cols > 16 {
             return None;
         }
-        let bytes = (cols * (N * std::mem::size_of::<Option<InlineStr16>>() + 128)
-            + N
-            + schema.columns.len() * 16) as u64;
+        let bytes = (cols * (N * 24 + 128) + N + schema.columns.len() * 16) as u64;
         if bytes > budget.remaining_bytes() / 8 {
             return None;
         }
@@ -234,6 +312,137 @@ impl Selection {
             }
         }
         Ok(outcome)
+    }
+
+    /// Directly gather needed columns for a pre-filtered row index `ri` from a `PaxBlock`
+    /// into `self.lanes`, avoiding PAX -> Row -> Column double-transposition!
+    /// Returns `true` if gathered cleanly, or `false` if this row requires scalar fallback.
+    pub(super) fn push_pax_row(&mut self, pax: &simpledb_storage::PaxBlock, ri: usize) -> bool {
+        use simpledb_storage::PaxColKind;
+        let prev = self.len;
+        for (col, &need) in self.needed.iter().enumerate() {
+            if !need {
+                continue;
+            }
+            let Some(m) = pax.col_meta(col) else {
+                for c in &mut self.lanes {
+                    c.truncate(prev);
+                }
+                return false;
+            };
+            let lane = &mut self.lanes[self.slots[col]];
+            let ok = match (lane, m.kind) {
+                (Lane::Number(c), PaxColKind::AllNull) => {
+                    c.values.push(0);
+                    c.valid.push(0);
+                    true
+                }
+                (Lane::Number(c), PaxColKind::I64) if c.kind == NumKind::Int64 => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        c.values.push(0);
+                        c.valid.push(0);
+                    } else {
+                        c.values.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
+                        c.valid.push(1);
+                    }
+                    true
+                }
+                (Lane::Number(c), PaxColKind::Date) if c.kind == NumKind::Date => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        c.values.push(0);
+                        c.valid.push(0);
+                    } else {
+                        c.values.push(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap()) as i64);
+                        c.valid.push(1);
+                    }
+                    true
+                }
+                (Lane::Number(c), PaxColKind::Timestamp) if c.kind == NumKind::Timestamp => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        c.values.push(0);
+                        c.valid.push(0);
+                    } else {
+                        c.values.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
+                        c.valid.push(1);
+                    }
+                    true
+                }
+                (Lane::Decimal(v), PaxColKind::AllNull) => {
+                    v.push(None);
+                    true
+                }
+                (Lane::Decimal(v), PaxColKind::Decimal16) => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        v.push(None);
+                    } else {
+                        v.push(Some(rust_decimal::Decimal::deserialize(
+                            data[ri * 16..ri * 16 + 16].try_into().unwrap(),
+                        )));
+                    }
+                    true
+                }
+                (Lane::Decimal(v), PaxColKind::I64) => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        v.push(None);
+                    } else {
+                        v.push(Some(rust_decimal::Decimal::from(i64::from_le_bytes(
+                            data[ri * 8..ri * 8 + 8].try_into().unwrap(),
+                        ))));
+                    }
+                    true
+                }
+                (Lane::Bool(v), PaxColKind::AllNull) => {
+                    v.push(None);
+                    true
+                }
+                (Lane::Bool(v), PaxColKind::Bool) => {
+                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                        v.push(None);
+                    } else {
+                        v.push(Some(data[ri] != 0));
+                    }
+                    true
+                }
+                (Lane::Text(s), PaxColKind::AllNull) => {
+                    s.spans.push((s.arena.len() as u32, 0));
+                    s.valid.push(0);
+                    true
+                }
+                (Lane::Text(s), PaxColKind::Str) => match pax.var_cell_at(col, ri) {
+                    None => {
+                        s.spans.push((s.arena.len() as u32, 0));
+                        s.valid.push(0);
+                        true
+                    }
+                    Some(b) => {
+                        if b.len() <= MAX_LANE_STR_BYTES && std::str::from_utf8(b).is_ok() {
+                            let start = s.arena.len() as u32;
+                            s.arena.extend_from_slice(b);
+                            s.spans.push((start, b.len() as u32));
+                            s.valid.push(1);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
+                _ => false,
+            };
+            if !ok {
+                for c in &mut self.lanes {
+                    c.truncate(prev);
+                }
+                return false;
+            }
+        }
+        self.len = prev + 1;
+        true
     }
     pub(super) fn full(&self) -> bool {
         self.len == N
@@ -332,14 +541,15 @@ mod tests {
         }
         assert!(s.full());
         assert!(s.drain(&profile, &mut budget, &mut emit).unwrap());
-        for name in ["a", "a".repeat(17).as_str(), "b"] {
+        let long = "a".repeat(MAX_LANE_STR_BYTES + 1);
+        for name in ["a", long.as_str(), "b"] {
             let raw = encode_row_inline_datums(&[
                 Datum::Date(-1),
                 Datum::Date(0),
                 Datum::String(name.into()),
             ]);
             let result = s.add(&raw, &[]).unwrap();
-            if name.len() > 16 {
+            if name.len() > MAX_LANE_STR_BYTES {
                 assert!(matches!(result, RawMatch::NeedsFallback));
                 assert!(s.drain(&profile, &mut budget, &mut emit).unwrap());
             } else {

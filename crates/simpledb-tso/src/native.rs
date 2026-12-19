@@ -109,13 +109,12 @@ impl Clock {
             .ok_or_else(exhausted)?;
         proof.next_commit(minimum - 2)?;
         let boundary = proof.exclusive.saturating_sub(1) & !1;
+        let headroom = boundary.saturating_sub(first);
+        let span = (30_000u64 << TSO_LOGICAL_BITS).min(headroom / 2);
         let end = if req.logged {
             minimum
         } else {
-            first
-                .saturating_add(1000 << TSO_LOGICAL_BITS)
-                .min(boundary)
-                .max(minimum)
+            first.saturating_add(span).min(boundary).max(minimum)
         };
         if end >= proof.exclusive {
             return Err(exhausted());

@@ -1,3 +1,14 @@
+pub mod block;
+mod prefetch;
+
+pub use block::{
+    DecodedBlock, PAX_MODE_DIRECT_ROW, PAX_MODE_MVCC_INLINE_ROW, PaxBlock, PaxColKind, PaxColMeta,
+    SstCompression, decode_data_block, encode_data_block,
+};
+use block::{
+    AdvanceState, OwnedBlockCursor, OwnedBlockRevCursor, RevStep, compress_framed,
+    decompress_framed, get_varu32, put_varu32,
+};
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCacheKey as Bck, TieredCache as Tc, sst_id_key};
 use crate::manifest::{SstClipMeta as Scm, SstMeta as Sm};
@@ -6,27 +17,44 @@ use crate::prelude::*;
 use crate::store::ObjectStoreClient as Osc;
 use crate::{de_exact, push_budget, u32_le, u64_le};
 use bytes::{BufMut, BytesMut};
+use prefetch::Pending;
 use serde::{Deserialize, Serialize};
 use simpledb_common::TenantId as Tid;
-use simpledb_common::codec::{InternalKey, cmp_internal_key_parts as cmp_ik, decode_mvcc_key, extract_tenant_id};
-use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
-const SST_MAGIC_V1: &[u8; 8] = b"SMDBSST1";
-const SST_MAGIC_V2: &[u8; 8] = b"SMDBSST2";
-const SST_MAGIC_V3: &[u8; 8] = b"SMDBSST3";
-const ZM_TRAILER_MAGIC: &[u8; 4] = b"ZM01";
+use simpledb_common::codec::{
+    InternalKey, cmp_internal_key_parts as cmp_ik, decode_mvcc_key, extract_tenant_id,
+};
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+};
+
+pub const SST_MAGIC_V4: &[u8; 8] = b"SMDBSST4";
 const FOOTER_LEN: usize = 64;
 const MAX_ZONEMAP_COLS: usize = 16;
+const COMPACT_PREFETCH_BLOCKS: usize = 16;
 
-/// Stage 4: Block-level Min/Max envelope for numeric/date columns inside an SST v3 data block.
+/// Block-level Min/Max envelope for numeric/date/string-prefix columns inside an SST v4/v4.1 data block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColMinMax {
     I64(i64, i64),
     Date(i32, i32),
     Timestamp(i64, i64),
     Dec { min: i128, max: i128, scale: u8 },
+    U64(u64, u64),
+    /// Canonical `f64::to_bits()` min/max (only recorded when all non-null values in block are non-NaN).
+    F64(u64, u64),
+    /// Lexicographical UTF-8 binary prefix envelope (first <= 16 bytes; sound lower/upper bounds).
+    StrPrefix16 {
+        min: [u8; 16],
+        min_len: u8,
+        max: [u8; 16],
+        max_len: u8,
+        max_truncated: bool,
+    },
 }
 
-/// Stage 4: Per-block Zone Map persisted in SST v3 footer tail.
+/// Per-block Zone Map persisted in the SST v4/v4.1 compressed metadata tail.
 ///
 /// MVCC safety invariant: `has_non_pure_row == true` disables skipping for the block whenever ANY
 /// entry is a storage tombstone, MVCC delete/rollback/lock/DataRef, or non-row key. Furthermore,
@@ -36,13 +64,20 @@ pub enum ColMinMax {
 pub struct BlockZoneMap {
     pub has_non_pure_row: bool,
     pub cols: Vec<(u16, ColMinMax)>,
+    #[serde(default)]
+    pub row_count: u32,
+    /// Per-column NULL counts for `IS NULL` / `IS NOT NULL` block skipping (columns `< min_col_count`).
+    #[serde(default)]
+    pub null_counts: Vec<(u16, u32)>,
 }
 
-/// Stage 4: Conjunctive range predicate tested against `BlockZoneMap` before reading/decompressing
-/// an SST v3 data block.
+/// Conjunctive range/null predicate tested against `BlockZoneMap` before reading/decompressing
+/// an SST v4/v4.1 data block.
 #[derive(Debug, Clone)]
 pub enum ZoneMapPred {
     I64Range { col_idx: u16, lo: Option<(i64, bool)>, hi: Option<(i64, bool)> },
+    U64Range { col_idx: u16, lo: Option<(u64, bool)>, hi: Option<(u64, bool)> },
+    F64Range { col_idx: u16, lo: Option<(f64, bool)>, hi: Option<(f64, bool)> },
     DateRange { col_idx: u16, lo: Option<(i32, bool)>, hi: Option<(i32, bool)> },
     TimestampRange { col_idx: u16, lo: Option<(i64, bool)>, hi: Option<(i64, bool)> },
     DecRange {
@@ -51,26 +86,69 @@ pub enum ZoneMapPred {
         lo: Option<(i128, u8, bool)>,
         hi: Option<(i128, u8, bool)>,
     },
+    /// Binary-collation string range (`lo = Some((val, inclusive))`, `hi = Some((val, inclusive))`).
+    StrBinRange {
+        col_idx: u16,
+        lo: Option<(Vec<u8>, bool)>,
+        hi: Option<(Vec<u8>, bool)>,
+    },
+    IsNull { col_idx: u16 },
+    IsNotNull { col_idx: u16 },
 }
 
-/// Stage 4: Optional scan configuration controlling block-cache pollution guard and ZoneMap skipping.
+/// Optional scan configuration controlling block-cache pollution guard, ZoneMap skipping,
+/// and HTAP Delta-Overlay PAX eligibility.
 #[derive(Clone, Default)]
 pub struct ScanOpts {
-    /// Reuse L1 if hot, but bypass L1/L2 insertion on miss (prevents OLAP scans from evicting OLTP cache).
+    /// Reuse L1 if hot, but bypass L1 insertion on miss (prevents OLAP scans from evicting OLTP cache).
     pub bypass_cache: bool,
     /// Conjunctive block-level ZoneMap predicates for bottom-most disjoint SSTs.
     pub zone_preds: Option<Arc<[ZoneMapPred]>>,
-    /// Optional counter incremented for every SST v3 data block skipped by ZoneMaps.
+    /// Optional counter incremented for every SST v4 data block skipped by ZoneMaps.
     pub zonemap_blocks_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// When `true`, rows may be yielded out of PK order, enabling HTAP Delta-Overlay PAX scans
+    /// over compacted bottom-level SSTs even while MemTables / L0 hold active writes.
+    pub unordered: bool,
+}
+
+/// Cross-block Percolator MVCC visibility cursor state shared across `PaxBlock` and `KvBlock`
+/// boundaries during single-SST analytical scans.
+#[derive(Default)]
+pub struct MvccPaxState {
+    pub last_lk: Vec<u8>,
+    pub lk_done: bool,
+    pub skipped: u64,
+    pub max_future_cts: Option<u64>,
+}
+
+/// Unified zero-copy item yielded by `try_visit_pax_or_kv_opts`.
+pub enum PaxOrKv<'a> {
+    Pax(&'a PaxBlock, &'a [u32]),
+    Kv(&'a [u8], &'a [u8], Option<&'a mut MvccPaxState>),
+}
+
+/// Unified zero-copy item yielded by `PercolatorStorage::mvcc_visit_pax_or_raw_opts`.
+pub enum PaxOrRaw<'a> {
+    Pax(&'a PaxBlock, &'a [u32]),
+    Raw(&'a [u8]),
 }
 
 #[derive(Clone, Copy)]
 enum ZoneColAcc {
     Empty,
     I64(i64, i64),
+    U64(u64, u64),
+    F64(f64, f64),
     Date(i32, i32),
     Timestamp(i64, i64),
     Dec { min: i128, max: i128, scale: u8 },
+    StrPrefix16 {
+        min: [u8; 16],
+        min_len: u8,
+        max: [u8; 16],
+        max_len: u8,
+        max_truncated: bool,
+    },
     Invalid,
 }
 
@@ -81,9 +159,15 @@ const ZM_POW10: [i128; 19] = [
     1_000_000_000_000_000_000,
 ];
 
+fn is_native_row_key(uk: &[u8]) -> bool {
+    use simpledb_common::codec::{DATA_TAG_ROW, NS_TENANT, TENANT_NS_DATA};
+    uk.len() > 15 && uk[0] == NS_TENANT && uk[9] == TENANT_NS_DATA && uk[14] == DATA_TAG_ROW
+}
+
 fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
     use simpledb_common::codec::{MVCC_SUBTAG_ROW, cell_tags, is_mvcc_write_key};
     let mut accs = [ZoneColAcc::Empty; MAX_ZONEMAP_COLS];
+    let mut nulls = [0u32; MAX_ZONEMAP_COLS];
     let mut min_col_count = MAX_ZONEMAP_COLS;
     let mut block_tbl: Option<&[u8]> = None;
     let mut has_non_pure_row = false;
@@ -97,12 +181,22 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
             has_non_pure_row = true;
             break;
         };
-        if !is_mvcc_write_key(uk) || uk.get(15) != Some(&MVCC_SUBTAG_ROW) {
+        let raw_row = if is_mvcc_write_key(uk) && uk.get(15) == Some(&MVCC_SUBTAG_ROW) {
+            match crate::mvcc_lock::MvccWrite::decode_ref(val_bytes.as_ref()) {
+                Ok(crate::mvcc_lock::MvccWriteRef::PutInline(r)) if r.len() >= 2 => r,
+                _ => {
+                    has_non_pure_row = true;
+                    break;
+                }
+            }
+        } else if is_native_row_key(uk) && val_bytes.len() >= 2 {
+            val_bytes.as_ref()
+        } else {
             has_non_pure_row = true;
             break;
-        }
+        };
         // Bug B4 fix: Require every entry in a ZoneMap-enabled block to belong to the SAME
-        // `(tenant_id, table_id)` (bytes 0..15) so cross-table boundary blocks stay conservative.
+        // `(tenant_id, table_id, tag)` (bytes 0..15) so cross-table or mixed-mode boundary blocks stay conservative.
         if let Some(prev_tbl) = block_tbl {
             if prev_tbl != &uk[..15] {
                 has_non_pure_row = true;
@@ -111,17 +205,10 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
         } else {
             block_tbl = Some(&uk[..15]);
         }
-        let raw_row = match crate::mvcc_lock::MvccWrite::decode_ref(val_bytes.as_ref()) {
-            Ok(crate::mvcc_lock::MvccWriteRef::PutInline(r)) if r.len() >= 2 => r,
-            _ => {
-                has_non_pure_row = true;
-                break;
-            }
-        };
         let col_count = u16::from_le_bytes([raw_row[0], raw_row[1]]) as usize;
         let lim = col_count.min(MAX_ZONEMAP_COLS);
         // Bug B4 fix: Track minimum column count across all rows in the block so any column
-        // added via `ALTER TABLE ADD COLUMN ... DEFAULT` (`ci >= min_col_count`) is never emitted!
+        // added via `ALTER TABLE ADD COLUMN ... DEFAULT` (`ci >= min_col_count`) is never emitted.
         min_col_count = min_col_count.min(lim);
         let mut pos = 2usize;
         for ci in 0..lim {
@@ -131,10 +218,15 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
             };
             pos += 1;
             match tag {
-                cell_tags::NULL => {}
+                cell_tags::NULL => {
+                    nulls[ci] = nulls[ci].saturating_add(1);
+                }
                 cell_tags::BOOL => pos += 1,
                 cell_tags::DATE => {
-                    let Some(sl) = raw_row.get(pos..pos + 4) else { has_non_pure_row = true; break; };
+                    let Some(sl) = raw_row.get(pos..pos + 4) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
                     let v = i32::from_le_bytes(sl.try_into().unwrap());
                     pos += 4;
                     accs[ci] = match accs[ci] {
@@ -144,7 +236,10 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                     };
                 }
                 cell_tags::INT64 => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else { has_non_pure_row = true; break; };
+                    let Some(sl) = raw_row.get(pos..pos + 8) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
                     let v = i64::from_le_bytes(sl.try_into().unwrap());
                     pos += 8;
                     accs[ci] = match accs[ci] {
@@ -154,7 +249,10 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                     };
                 }
                 cell_tags::TIMESTAMP => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else { has_non_pure_row = true; break; };
+                    let Some(sl) = raw_row.get(pos..pos + 8) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
                     let v = i64::from_le_bytes(sl.try_into().unwrap());
                     pos += 8;
                     accs[ci] = match accs[ci] {
@@ -163,25 +261,75 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                         _ => ZoneColAcc::Invalid,
                     };
                 }
-                cell_tags::UINT64 | cell_tags::FLOAT64 => { pos += 8; accs[ci] = ZoneColAcc::Invalid; }
-                10 => { pos += 14; accs[ci] = ZoneColAcc::Invalid; }
-                cell_tags::DECIMAL => {
-                    let Some(sl) = raw_row.get(pos..pos + 16) else { has_non_pure_row = true; break; };
-                    pos += 16;
-                    if let Some((m, s)) = simpledb_common::codec::decode_raw_decimal_parts(sl.try_into().unwrap()) && s <= 18 {
+                cell_tags::UINT64 => {
+                    let Some(sl) = raw_row.get(pos..pos + 8) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    let v = u64::from_le_bytes(sl.try_into().unwrap());
+                    pos += 8;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::U64(v, v),
+                        ZoneColAcc::U64(mn, mx) => ZoneColAcc::U64(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }
+                cell_tags::FLOAT64 => {
+                    let Some(sl) = raw_row.get(pos..pos + 8) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    let v = f64::from_le_bytes(sl.try_into().unwrap());
+                    pos += 8;
+                    if v.is_nan() {
+                        accs[ci] = ZoneColAcc::Invalid;
+                    } else {
                         accs[ci] = match accs[ci] {
-                            ZoneColAcc::Empty => ZoneColAcc::Dec { min: m, max: m, scale: s },
-                            ZoneColAcc::Dec { min, max, scale } if s == scale => {
-                                ZoneColAcc::Dec { min: min.min(m), max: max.max(m), scale }
-                            }
-                            ZoneColAcc::Dec { min, max, scale } if s < scale => {
-                                m.checked_mul(ZM_POW10[(scale - s) as usize])
-                                    .map_or(ZoneColAcc::Invalid, |am| ZoneColAcc::Dec { min: min.min(am), max: max.max(am), scale })
-                            }
+                            ZoneColAcc::Empty => ZoneColAcc::F64(v, v),
+                            ZoneColAcc::F64(mn, mx) => ZoneColAcc::F64(mn.min(v), mx.max(v)),
+                            _ => ZoneColAcc::Invalid,
+                        };
+                    }
+                }
+                10 => {
+                    pos += 14;
+                    accs[ci] = ZoneColAcc::Invalid;
+                }
+                cell_tags::DECIMAL => {
+                    let Some(sl) = raw_row.get(pos..pos + 16) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    pos += 16;
+                    if let Some((m, s)) =
+                        simpledb_common::codec::decode_raw_decimal_parts(sl.try_into().unwrap())
+                        && s <= 18
+                    {
+                        accs[ci] = match accs[ci] {
+                            ZoneColAcc::Empty => ZoneColAcc::Dec {
+                                min: m,
+                                max: m,
+                                scale: s,
+                            },
+                            ZoneColAcc::Dec { min, max, scale } if scale == s => ZoneColAcc::Dec {
+                                min: min.min(m),
+                                max: max.max(m),
+                                scale,
+                            },
                             ZoneColAcc::Dec { min, max, scale } => {
-                                let f = ZM_POW10[(s - scale) as usize];
-                                match (min.checked_mul(f), max.checked_mul(f)) {
-                                    (Some(amn), Some(amx)) => ZoneColAcc::Dec { min: amn.min(m), max: amx.max(m), scale: s },
+                                let ns = scale.max(s);
+                                let f1 = ZM_POW10[(ns - scale) as usize];
+                                let f2 = ZM_POW10[(ns - s) as usize];
+                                match (
+                                    min.checked_mul(f1),
+                                    max.checked_mul(f1),
+                                    m.checked_mul(f2),
+                                ) {
+                                    (Some(a), Some(b), Some(c)) => ZoneColAcc::Dec {
+                                        min: a.min(c),
+                                        max: b.max(c),
+                                        scale: ns,
+                                    },
                                     _ => ZoneColAcc::Invalid,
                                 }
                             }
@@ -191,54 +339,162 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                         accs[ci] = ZoneColAcc::Invalid;
                     }
                 }
-                cell_tags::STRING | cell_tags::BYTES | cell_tags::ENUM | 9 | 13 => {
-                    let Some(ls) = raw_row.get(pos..pos + 4) else { has_non_pure_row = true; break; };
-                    let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
-                    pos = pos.saturating_add(4).saturating_add(len);
+                cell_tags::STRING => {
+                    let Some(lb) = raw_row.get(pos..pos + 4) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    let l = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
+                    let start = pos + 4;
+                    let end = start.saturating_add(l);
+                    let Some(sb) = raw_row.get(start..end) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    pos = end;
+                    let plen = sb.len().min(16);
+                    let mut pbuf = [0u8; 16];
+                    pbuf[..plen].copy_from_slice(&sb[..plen]);
+                    let trunc = sb.len() > 16;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::StrPrefix16 {
+                            min: pbuf,
+                            min_len: plen as u8,
+                            max: pbuf,
+                            max_len: plen as u8,
+                            max_truncated: trunc,
+                        },
+                        ZoneColAcc::StrPrefix16 {
+                            mut min,
+                            mut min_len,
+                            mut max,
+                            mut max_len,
+                            mut max_truncated,
+                        } => {
+                            let cur = &pbuf[..plen];
+                            if cur < &min[..min_len as usize] {
+                                min = pbuf;
+                                min_len = plen as u8;
+                            }
+                            match cur.cmp(&max[..max_len as usize]) {
+                                std::cmp::Ordering::Greater => {
+                                    max = pbuf;
+                                    max_len = plen as u8;
+                                    max_truncated = trunc;
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    max_truncated |= trunc;
+                                }
+                                std::cmp::Ordering::Less => {}
+                            }
+                            ZoneColAcc::StrPrefix16 {
+                                min,
+                                min_len,
+                                max,
+                                max_len,
+                                max_truncated,
+                            }
+                        }
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }
+                cell_tags::BYTES | 9 | cell_tags::ENUM | 13 => {
+                    let Some(lb) = raw_row.get(pos..pos + 4) else {
+                        has_non_pure_row = true;
+                        break;
+                    };
+                    let l = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
+                    pos = pos.saturating_add(4).saturating_add(l);
                     accs[ci] = ZoneColAcc::Invalid;
                 }
-                _ => { has_non_pure_row = true; break; }
+                _ => {
+                    has_non_pure_row = true;
+                    break;
+                }
             }
         }
-        if has_non_pure_row { break; }
-    }
-
-    if has_non_pure_row || entries.is_empty() {
-        return BlockZoneMap { has_non_pure_row: true, cols: Vec::new() };
-    }
-    let mut cols = Vec::new();
-    for (ci, acc) in accs.iter().take(min_col_count).enumerate() {
-        match *acc {
-            ZoneColAcc::I64(mn, mx) => cols.push((ci as u16, ColMinMax::I64(mn, mx))),
-            ZoneColAcc::Date(mn, mx) => cols.push((ci as u16, ColMinMax::Date(mn, mx))),
-            ZoneColAcc::Timestamp(mn, mx) => cols.push((ci as u16, ColMinMax::Timestamp(mn, mx))),
-            ZoneColAcc::Dec { min, max, scale } => cols.push((ci as u16, ColMinMax::Dec { min, max, scale })),
-            ZoneColAcc::Empty | ZoneColAcc::Invalid => {}
+        if has_non_pure_row {
+            break;
         }
     }
-    BlockZoneMap { has_non_pure_row: false, cols }
+    if has_non_pure_row {
+        return BlockZoneMap {
+            has_non_pure_row: true,
+            cols: Vec::new(),
+            row_count: 0,
+            null_counts: Vec::new(),
+        };
+    }
+    let mut cols = Vec::new();
+    let mut null_counts = Vec::with_capacity(min_col_count);
+    for (ci, acc) in accs.into_iter().enumerate().take(min_col_count) {
+        null_counts.push((ci as u16, nulls[ci]));
+        let cmm = match acc {
+            ZoneColAcc::I64(mn, mx) => ColMinMax::I64(mn, mx),
+            ZoneColAcc::U64(mn, mx) => ColMinMax::U64(mn, mx),
+            ZoneColAcc::F64(mn, mx) => ColMinMax::F64(mn.to_bits(), mx.to_bits()),
+            ZoneColAcc::Date(mn, mx) => ColMinMax::Date(mn, mx),
+            ZoneColAcc::Timestamp(mn, mx) => ColMinMax::Timestamp(mn, mx),
+            ZoneColAcc::Dec { min, max, scale } => ColMinMax::Dec { min, max, scale },
+            ZoneColAcc::StrPrefix16 {
+                min,
+                min_len,
+                max,
+                max_len,
+                max_truncated,
+            } => ColMinMax::StrPrefix16 {
+                min,
+                min_len,
+                max,
+                max_len,
+                max_truncated,
+            },
+            ZoneColAcc::Empty | ZoneColAcc::Invalid => continue,
+        };
+        cols.push((ci as u16, cmm));
+    }
+    BlockZoneMap {
+        has_non_pure_row: false,
+        cols,
+        row_count: entries.len() as u32,
+        null_counts,
+    }
 }
 
 #[inline]
-fn range_overlaps<T: Ord + Copy>(mn: T, mx: T, lo: Option<(T, bool)>, hi: Option<(T, bool)>) -> bool {
-    if let Some((l, inc)) = lo && (if inc { mx < l } else { mx <= l }) { return false; }
-    if let Some((h, inc)) = hi && (if inc { mn > h } else { mn >= h }) { return false; }
+fn range_overlaps<T: Ord>(mn: T, mx: T, lo: Option<(T, bool)>, hi: Option<(T, bool)>) -> bool {
+    if let Some((l, inc)) = lo
+        && (if inc { mx < l } else { mx <= l })
+    {
+        return false;
+    }
+    if let Some((h, inc)) = hi
+        && (if inc { mn > h } else { mn >= h })
+    {
+        return false;
+    }
     true
 }
 
 #[inline]
-fn cmp_dec_scaled(am: i128, asc: u8, bm: i128, bsc: u8) -> Option<std::cmp::Ordering> {
-    if asc == bsc {
-        Some(am.cmp(&bm))
-    } else if asc < bsc {
-        Some(am.checked_mul(*ZM_POW10.get((bsc - asc) as usize)?)?.cmp(&bm))
+fn cmp_dec_scaled(m1: i128, s1: u8, m2: i128, s2: u8) -> Option<std::cmp::Ordering> {
+    if s1 == s2 {
+        return Some(m1.cmp(&m2));
+    }
+    let d = s1.abs_diff(s2) as usize;
+    if d >= ZM_POW10.len() {
+        return None;
+    }
+    let f = ZM_POW10[d];
+    if s1 < s2 {
+        m1.checked_mul(f).map(|a| a.cmp(&m2))
     } else {
-        Some(am.cmp(&bm.checked_mul(*ZM_POW10.get((asc - bsc) as usize)?)?))
+        m2.checked_mul(f).map(|b| m1.cmp(&b))
     }
 }
 
 impl BlockZoneMap {
-    /// Returns `false` ONLY when it is mathematically impossible for ANY entry in this block
+    /// Returns `false` ONLY when it is mathematically impossible for ANY row in this block
     /// to satisfy all conjunctive predicates in `preds`.
     #[inline]
     pub fn may_match(&self, preds: &[ZoneMapPred]) -> bool {
@@ -248,30 +504,119 @@ impl BlockZoneMap {
         for pred in preds {
             match pred {
                 ZoneMapPred::I64Range { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::I64(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                    if let Some((_, ColMinMax::I64(mn, mx))) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
                         && !range_overlaps(*mn, *mx, *lo, *hi)
-                    { return false; }
+                    {
+                        return false;
+                    }
                 }
                 ZoneMapPred::DateRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Date(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                    if let Some((_, ColMinMax::Date(mn, mx))) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
                         && !range_overlaps(*mn, *mx, *lo, *hi)
-                    { return false; }
+                    {
+                        return false;
+                    }
                 }
                 ZoneMapPred::TimestampRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Timestamp(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                    if let Some((_, ColMinMax::Timestamp(mn, mx))) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
                         && !range_overlaps(*mn, *mx, *lo, *hi)
-                    { return false; }
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::U64Range { col_idx, lo, hi } => {
+                    if let Some((_, ColMinMax::U64(mn, mx))) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
+                        && !range_overlaps(*mn, *mx, *lo, *hi)
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::F64Range { col_idx, lo, hi } => {
+                    if let Some((_, ColMinMax::F64(mn_b, mx_b))) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
+                    {
+                        let (mn, mx) = (f64::from_bits(*mn_b), f64::from_bits(*mx_b));
+                        if let Some((l, inc)) = *lo
+                            && (if inc { mx < l } else { mx <= l })
+                        {
+                            return false;
+                        }
+                        if let Some((h, inc)) = *hi
+                            && (if inc { mn > h } else { mn >= h })
+                        {
+                            return false;
+                        }
+                    }
+                }
+                ZoneMapPred::StrBinRange { col_idx, lo, hi } => {
+                    if let Some((
+                        _,
+                        ColMinMax::StrPrefix16 {
+                            min,
+                            min_len,
+                            max,
+                            max_len,
+                            max_truncated,
+                        },
+                    )) = self.cols.iter().find(|(c, _)| c == col_idx)
+                    {
+                        let mn = &min[..*min_len as usize];
+                        let mx = &max[..*max_len as usize];
+                        if let Some((l, inc)) = lo {
+                            let l_pfx = &l[..l.len().min(16)];
+                            if *max_truncated {
+                                // Only prune when every block string's <=16B prefix is strictly < l_pfx.
+                                if mx < l_pfx {
+                                    return false;
+                                }
+                            } else if if *inc { mx < l.as_slice() } else { mx <= l.as_slice() } {
+                                return false;
+                            }
+                        }
+                        if let Some((h, inc)) = hi {
+                            // `mn` is always <= every full string in the block.
+                            if if *inc { mn > h.as_slice() } else { mn >= h.as_slice() } {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                ZoneMapPred::IsNull { col_idx } => {
+                    if self.row_count > 0
+                        && let Some(&(_, nc)) = self.null_counts.iter().find(|(c, _)| c == col_idx)
+                        && nc == 0
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::IsNotNull { col_idx } => {
+                    if self.row_count > 0
+                        && let Some(&(_, nc)) = self.null_counts.iter().find(|(c, _)| c == col_idx)
+                        && nc >= self.row_count
+                    {
+                        return false;
+                    }
                 }
                 ZoneMapPred::DecRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Dec { min, max, scale })) = self.cols.iter().find(|(c, _)| c == col_idx) {
+                    if let Some((_, ColMinMax::Dec { min, max, scale })) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
+                    {
                         if let Some((lm, ls, inc)) = *lo
                             && let Some(ord) = cmp_dec_scaled(*max, *scale, lm, ls)
                             && (if inc { ord.is_lt() } else { ord.is_le() })
-                        { return false; }
+                        {
+                            return false;
+                        }
                         if let Some((hm, hs, inc)) = *hi
                             && let Some(ord) = cmp_dec_scaled(*min, *scale, hm, hs)
                             && (if inc { ord.is_gt() } else { ord.is_ge() })
-                        { return false; }
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -281,8 +626,6 @@ impl BlockZoneMap {
 }
 
 def_struct! {
-    #[derive(Debug, Clone)]
-    pub struct DecodedBlock { pub entries: Vec<(B, Ev)>, pub approx_bytes: usize }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct BlockIndexEntry { pub first_internal_key: B, pub offset: u64, pub len: u32 }
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,674 +638,1889 @@ def_struct! {
     }
     pub struct BuiltSst { pub bytes: B, pub meta_tail_offset: u64, pub bounds: SstBounds, pub tenant_bytes: BTreeMap<Tid, u64> }
 }
+
+pub(crate) const L2_FOOTER_OFFSET: u64 = u64::MAX;
+
+impl SstFooterMeta {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let index_bytes: usize = self
+            .index
+            .iter()
+            .map(|e| e.first_internal_key.len() + 32)
+            .sum();
+        let zm_bytes: usize = self.zonemaps.iter().map(|z| z.cols.len() * 24 + 16).sum();
+        self.bloom
+            .approx_bytes()
+            .saturating_add(index_bytes)
+            .saturating_add(zm_bytes)
+            .saturating_add(self.bounds.min_user_key.len() + self.bounds.max_user_key.len() + 256)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SstMetaV4 {
+    bounds: SstBounds,
+    zonemaps: Vec<BlockZoneMap>,
+}
+
 use {BlockIndexEntry as Bie, BuiltSst as Bs, DecodedBlock as Db, SstFooterMeta as Sfm};
-def_struct! {
-    #[derive(Default)]
-    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool, Vec<BlockZoneMap>, Vec<Option<B>>);
-}
+
 #[inline]
-fn mvcc_write_prefix_of_ik(ik: &[u8]) -> Option<&[u8]> {
+fn row_version_prefix_of_ik(ik: &[u8]) -> Option<&[u8]> {
     let (uk, _) = decode_mvcc_key(ik).ok()?;
-    simpledb_common::codec::is_mvcc_write_key(uk).then(|| &uk[..uk.len() - 8])
-}
-impl SstBuilder {
-    def_fns! {
-        pub fn new(blk_sz: usize, bpk: usize) -> Self {
-            let mut s = Self::default(); (s.0, s.1, s.2, s.9) = (blk_sz.max(4096), bpk, BytesMut::with_capacity(64 << 10), u64::MAX); s
-        }
-        pub(crate) fn approx_bytes(&self) -> usize { self.2.len() + self.4 }
-        pub fn is_empty(&self) -> bool { self.11 == 0 }
-        pub fn add(&mut self, ik: B, val: Ev) -> R<()> {
-            let (uk, ts) = decode_mvcc_key(&ik)?; self.7.get_or_insert_with(|| B::copy_from_slice(uk));
-            when!(self.11 == 0 || self.8 != uk => {
-                self.6.push(crate::bloom::double_hash(uk));
-                if simpledb_common::codec::is_mvcc_write_key(uk) {
-                    let pfx = &uk[..uk.len() - 8];
-                    let prev_same = simpledb_common::codec::is_mvcc_write_key(&self.8) && &self.8[..self.8.len() - 8] == pfx;
-                    if !prev_same {
-                        self.6.push(crate::bloom::double_hash(pfx));
-                    }
-                    self.13 = true;
-                }
-                self.8.clear(); self.8.extend_from_slice(uk);
-            });
-            (self.9, self.10, self.11) = (self.9.min(ts), self.10.max(ts), self.11 + 1);
-            if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *self.12.entry(tid).or_insert(0) += tb; }
-            else if let Some(tid) = extract_tenant_id(uk) { self.12.entry(tid).or_insert(0); }
-            let entry_sz = 9usize.saturating_add(ik.len()).saturating_add(val.approx_len()); bail_if!(
-                4usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES, E::QueryLimitExceeded(format!(
-                    "sst entry uncompressed size {} exceeds block limit {}", 4usize.saturating_add(entry_sz), crate::wal::MAX_LZ4_DECOMPRESS_BYTES
-                ))
-            );
-            // Bug B5 fix: Prefer flushing BEFORE a different MVCC logical-key prefix (up to 4x block cap
-            // so a single hot key never bloats a block to 64 MiB); any hard split across the same prefix
-            // is guarded in `finish()` by disabling ZoneMaps on `bi - 1`.
-            let diff_pfx = self.3.last().is_some_and(|(prev_ik, _)| {
-                match (mvcc_write_prefix_of_ik(prev_ik), mvcc_write_prefix_of_ik(&ik)) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => true,
-                }
-            });
-            let cap_4x = self.0.saturating_mul(4);
-            when!(!self.3.is_empty() && ((self.4 >= self.0 && diff_pfx) || self.4 >= cap_4x || 4usize.saturating_add(self.4).saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES) => self.flush_block());
-            self.4 += entry_sz; self.3.push((ik, val)); Ok(())
-        }
-        fn flush_block(&mut self) {
-            ret_if!(self.3.is_empty(), ());
-            let zm = build_block_zonemap(&self.3);
-            let last_pfx = self.3.last().and_then(|(k, _)| mvcc_write_prefix_of_ik(k).map(B::copy_from_slice));
-            let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
-            raw.put_u32_le(self.3.len() as u32); for (k, v) in self.3.drain(..) {
-                let (tag, vb) = pick!(let Ev::Put(b) = v => (1u8, b) ; (0, B::new()));
-                raw.put_u32_le(k.len() as u32); raw.put_u8(tag); raw.put_u32_le(vb.len() as u32); raw.put_slice(&k); raw.put_slice(&vb);
-            }
-            self.4 = 0; let (comp, offset) = (lz4_flex::compress_prepend_size(&raw), self.2.len() as u64);
-            self.2.put_slice(&comp); self.2.put_u32_le(crc32fast::hash(&comp));
-            self.5.push(Bie { first_internal_key, offset, len: (self.2.len() as u64 - offset) as u32 });
-            self.14.push(zm);
-            self.15.push(last_pfx);
-        }
-        pub fn finish(mut self) -> R<Bs> {
-            bail_if!(self.11 == 0, int_err("cannot finish empty SSTable")); self.flush_block();
-            // Bug B5 belt-and-suspenders: if any hard block split placed MVCC versions of the same
-            // logical key across blocks `bi - 1` and `bi`, disable ZoneMap skipping on `bi - 1` so
-            // skipping `bi - 1` can NEVER unmask an overwritten older version in `bi`!
-            for bi in 1..self.14.len() {
-                if let (Some(prev_last), Some(next_first)) = (
-                    self.15[bi - 1].as_deref(),
-                    mvcc_write_prefix_of_ik(&self.5[bi].first_internal_key),
-                ) && prev_last == next_first
-                {
-                    self.14[bi - 1].has_non_pure_row = true;
-                    self.14[bi - 1].cols.clear();
-                }
-            }
-            let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes_with_prefix(self.6.into_iter(), self.1, self.13).encode();
-            let idx = bincode::serialize(&self.5).map_err(|e| int_err(format!("sst index: {e}")))?;
-            let bounds = SstBounds { min_user_key: self.7.unwrap_or_default(), max_user_key: B::from(self.8), min_ts: self.9, max_ts: self.10, entry_count: self.11 };
-            let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?;
-            let has_zm = self.14.iter().any(|z| !z.has_non_pure_row && !z.cols.is_empty());
-            let mut f = BytesMut::with_capacity(FOOTER_LEN);
-            for s in [flt.as_ref(), idx.as_ref(), meta.as_ref()] { f.put_u64_le(self.2.len() as u64); self.2.put_slice(s); f.put_u64_le(s.len() as u64); }
-            // Stage 4: Append optional `ZM01`-tagged block ZoneMaps right after `bounds` inside the
-            // CRC-protected SMDBSST2 tail — 100% backward- AND forward-compatible with SMDBSST2 readers!
-            if has_zm {
-                let zms = bincode::serialize(&self.14).map_err(|e| int_err(format!("sst zonemaps: {e}")))?;
-                self.2.put_slice(ZM_TRAILER_MAGIC);
-                self.2.put_slice(&zms);
-            }
-            let tail_crc = crc32fast::hash(&self.2[meta_tail_offset as usize..]);
-            f.put_u32_le(crc32fast::hash(&f)); f.put_u32_le(tail_crc); f.put_slice(SST_MAGIC_V2); self.2.put_slice(&f);
-            Ok(Bs { bytes: self.2.freeze(), meta_tail_offset, bounds, tenant_bytes: self.12 })
-        }
+    if simpledb_common::codec::is_mvcc_write_key(uk) {
+        Some(&uk[..uk.len() - 8])
+    } else if is_native_row_key(uk) {
+        Some(uk)
+    } else {
+        None
     }
 }
-def_fns! {
-    pub fn decode_data_block(raw: &[u8]) -> R<Db> {
-    bail_if!(raw.len() < 4, cor("sst block < 4 bytes")); let plen = raw.len() - 4;
-    bail_if!(u32_le(raw, plen) != crc32fast::hash(&raw[..plen]), cor("sst block crc32 mismatch"));
-    let dec = crate::wal::decompress_bounded(&raw[..plen], crate::wal::MAX_LZ4_DECOMPRESS_BYTES, "sst lz4")?;
-    bail_if!(dec.len() < 4, cor("decompressed sst block < 4 bytes")); let (count, buf) = (u32_le(&dec, 0) as usize, B::from(dec));
-    bail_if!(count > (buf.len() - 4) / 9, cor("sst block entry count overflow")); let (mut pos, mut entries) = (4usize, Vec::with_capacity(count));
-    for _ in 0..count {
-        bail_if!(pos + 9 > buf.len(), cor("truncated sst block entry header"));
-        let (kl, tag, vl) = (u32_le(&buf, pos) as usize, buf[pos + 4], u32_le(&buf, pos + 5) as usize); pos += 9;
-        let end = pos.checked_add(kl).and_then(|p| p.checked_add(vl)).ok_or_else(|| cor("sst overflow"))?;
-        bail_if!(end > buf.len(), cor("truncated sst entry payload")); let key = buf.slice(pos..pos + kl); pos += kl; let val = match (tag, vl) {
-            (1, _) => { pos += vl; Ev::Put(buf.slice(pos - vl..pos)) }
-            (0, 0) => Ev::Delete, _ => return Err(cor(format!("invalid sst tag {tag} (vlen={vl})"))),
-        }; entries.push((key, val));
-    }
-    bail_if!(pos != buf.len(), cor("trailing bytes in sst block")); Ok(Db { approx_bytes: buf.len() + entries.len() * 48, entries })
-    }
-    fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
-        bail_if!(tail.len() < FOOTER_LEN, cor("sst tail too small")); let f = &tail[tail.len() - FOOTER_LEN..];
-        let version: u8 = if &f[56..64] == SST_MAGIC_V3 { 3 } else if &f[56..64] == SST_MAGIC_V2 { 2 } else if &f[56..64] == SST_MAGIC_V1 { 1 } else { return Err(cor("invalid sst magic")); };
-        bail_if!(u32_le(f, 48) != crc32fast::hash(&f[0..48]), cor("sst footer crc mismatch")); let body_end = tail.len() - FOOTER_LEN; if version >= 2 {
-            let s = usize::try_from(u64_le(f, 0).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
-            bail_if!(s > body_end || u32_le(f, 52) != crc32fast::hash(&tail[s..body_end]), cor("sst tail crc mismatch"));
-        }
-        let part_range = |i: usize| -> R<(usize, usize)> {
-            let s = usize::try_from(u64_le(f, i).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
-            let len = usize::try_from(u64_le(f, i + 8)).map_err(|_| cor("sst tail overflow"))?;
-            let e = s.checked_add(len).ok_or_else(|| cor("sst tail overflow"))?; bail_if!(e > body_end, cor("sst tail out of bounds"));
-            Ok((s, e))
-        };
-        let (fs, fe) = part_range(0)?;
-        let (is, ie) = part_range(16)?;
-        let (bs, be) = part_range(32)?;
-        let index: Vec<Bie> = de_exact(&tail.slice(is..ie)).ok_or_else(|| cor("sst index: corrupt or trailing bytes"))?;
-        let bounds: SstBounds = de_exact(&tail.slice(bs..be)).ok_or_else(|| cor("sst meta: corrupt or trailing bytes"))?;
-        let zonemaps: Vec<BlockZoneMap> = if version >= 2 && be < body_end {
-            let extra = &tail[be..body_end];
-            let payload = if version >= 3 {
-                extra
-            } else if extra.len() >= 4 && &extra[..4] == ZM_TRAILER_MAGIC {
-                &extra[4..]
-            } else {
-                &[][..]
-            };
-            if payload.is_empty() {
-                Vec::new()
-            } else {
-                let zms: Vec<BlockZoneMap> = de_exact(payload).ok_or_else(|| cor("sst zonemaps: corrupt or trailing bytes"))?;
-                bail_if!(zms.len() != index.len(), cor("sst zonemaps length mismatch"));
-                zms
-            }
+
+#[inline]
+fn table_tag_prefix_of_ik(ik: &[u8]) -> Option<&[u8]> {
+    let (uk, _) = decode_mvcc_key(ik).ok()?;
+    if uk.len() >= 15 && uk[0] == simpledb_common::codec::NS_TENANT {
+        if uk[14] == simpledb_common::codec::DATA_TAG_MVCC_WRITE && uk.len() >= 16 {
+            Some(&uk[..16])
         } else {
-            Vec::new()
+            Some(&uk[..15])
+        }
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn put_varu64(out: &mut BytesMut, mut v: u64) {
+    while v >= 0x80 {
+        out.put_u8(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    out.put_u8(v as u8);
+}
+
+#[inline]
+fn get_varu64(buf: &[u8], pos: &mut usize) -> R<u64> {
+    let mut res = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(*pos).ok_or_else(|| cor("truncated sst4 varu64"))?;
+        *pos += 1;
+        let low = (b & 0x7F) as u64;
+        if shift == 63 && low > 1 {
+            return Err(cor("sst4 varu64 overflow"));
+        }
+        res |= low << shift;
+        if (b & 0x80) == 0 {
+            return Ok(res);
+        }
+        shift += 7;
+    }
+    Err(cor("unterminated sst4 varu64"))
+}
+
+fn encode_index_v4(index: &[Bie], compression: SstCompression) -> Vec<u8> {
+    let mut plain = BytesMut::with_capacity(4 + index.len() * 24);
+    plain.put_u32_le(index.len() as u32);
+    let mut prev_key: &[u8] = &[];
+    let mut prev_off = 0u64;
+    for e in index {
+        let shared = shared_prefix_len(prev_key, &e.first_internal_key);
+        let unshared = e.first_internal_key.len() - shared;
+        let off_delta = e.offset.saturating_sub(prev_off);
+        put_varu32(&mut plain, shared as u32);
+        put_varu32(&mut plain, unshared as u32);
+        put_varu64(&mut plain, off_delta);
+        put_varu32(&mut plain, e.len);
+        plain.put_slice(&e.first_internal_key[shared..]);
+        prev_key = &e.first_internal_key;
+        prev_off = e.offset;
+    }
+    compress_framed(&plain, compression)
+}
+
+fn decode_index_v4(raw: &[u8]) -> R<Vec<Bie>> {
+    let plain = decompress_framed(raw, crate::wal::MAX_LZ4_DECOMPRESS_BYTES)?;
+    bail_if!(plain.len() < 4, cor("sst4 index truncated"));
+    let count = u32_le(&plain, 0) as usize;
+    bail_if!(count > plain.len(), cor("sst4 index count overflow"));
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+    let mut key_buf = Vec::with_capacity(64);
+    let mut off = 0u64;
+    for _ in 0..count {
+        let shared = get_varu32(&plain, &mut pos)? as usize;
+        let unshared = get_varu32(&plain, &mut pos)? as usize;
+        let off_delta = get_varu64(&plain, &mut pos)?;
+        let len = get_varu32(&plain, &mut pos)?;
+        bail_if!(shared > key_buf.len(), cor("sst4 index shared > prev key"));
+        let end = pos
+            .checked_add(unshared)
+            .ok_or_else(|| cor("sst4 index key overflow"))?;
+        bail_if!(end > plain.len(), cor("sst4 index key truncated"));
+        key_buf.truncate(shared);
+        key_buf.extend_from_slice(&plain[pos..end]);
+        pos = end;
+        off = off
+            .checked_add(off_delta)
+            .ok_or_else(|| cor("sst4 index offset overflow"))?;
+        out.push(Bie {
+            first_internal_key: B::copy_from_slice(&key_buf),
+            offset: off,
+            len,
+        });
+    }
+    bail_if!(pos != plain.len(), cor("sst4 index trailing bytes"));
+    Ok(out)
+}
+
+pub struct SstBuilder {
+    blk_sz: usize,
+    bpk: usize,
+    compression: SstCompression,
+    pax_enabled: bool,
+    buf: BytesMut,
+    pending: Vec<(B, Ev)>,
+    pending_bytes: usize,
+    index: Vec<Bie>,
+    hashes: Vec<(u64, u64)>,
+    min_uk: Option<B>,
+    last_uk: Vec<u8>,
+    min_ts: Lsn,
+    max_ts: Lsn,
+    entry_count: u64,
+    tenant_bytes: BTreeMap<Tid, u64>,
+    has_write_prefix: bool,
+    zonemaps: Vec<BlockZoneMap>,
+    block_last_pfx: Vec<Option<B>>,
+}
+
+impl Default for SstBuilder {
+    fn default() -> Self {
+        Self::new(64 << 10, 10)
+    }
+}
+
+impl SstBuilder {
+    pub fn new(blk_sz: usize, bpk: usize) -> Self {
+        Self::with_options(blk_sz, bpk, SstCompression::Lz4, false)
+    }
+
+    pub fn with_options(
+        blk_sz: usize,
+        bpk: usize,
+        compression: SstCompression,
+        pax_enabled: bool,
+    ) -> Self {
+        Self {
+            blk_sz: blk_sz.max(4096),
+            bpk,
+            compression,
+            pax_enabled,
+            buf: BytesMut::with_capacity(64 << 10),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            index: Vec::new(),
+            hashes: Vec::new(),
+            min_uk: None,
+            last_uk: Vec::new(),
+            min_ts: u64::MAX,
+            max_ts: 0,
+            entry_count: 0,
+            tenant_bytes: BTreeMap::new(),
+            has_write_prefix: false,
+            zonemaps: Vec::new(),
+            block_last_pfx: Vec::new(),
+        }
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.buf.len() + self.pending_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entry_count == 0
+    }
+
+    pub fn add(&mut self, ik: B, val: Ev) -> R<()> {
+        let (uk, ts) = decode_mvcc_key(&ik)?;
+        self.min_uk.get_or_insert_with(|| B::copy_from_slice(uk));
+        if self.entry_count == 0 || self.last_uk != uk {
+            self.hashes.push(crate::bloom::double_hash(uk));
+            if simpledb_common::codec::is_mvcc_write_key(uk) {
+                let pfx = &uk[..uk.len() - 8];
+                let prev_same = simpledb_common::codec::is_mvcc_write_key(&self.last_uk)
+                    && &self.last_uk[..self.last_uk.len() - 8] == pfx;
+                if !prev_same {
+                    self.hashes.push(crate::bloom::double_hash(pfx));
+                }
+                self.has_write_prefix = true;
+            }
+            self.last_uk.clear();
+            self.last_uk.extend_from_slice(uk);
+        }
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        self.entry_count += 1;
+        if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) {
+            *self.tenant_bytes.entry(tid).or_insert(0) += tb;
+        } else if let Some(tid) = extract_tenant_id(uk) {
+            self.tenant_bytes.entry(tid).or_insert(0);
+        }
+        let entry_sz = 9usize
+            .saturating_add(ik.len())
+            .saturating_add(val.approx_len());
+        bail_if!(
+            16usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
+            E::QueryLimitExceeded(format!(
+                "sst entry uncompressed size {} exceeds block limit {}",
+                16usize.saturating_add(entry_sz),
+                crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+            ))
+        );
+        // SST v4 table-boundary flush: never mix two `(tenant_id, table_id, data_tag)` in one block
+        // so every table block keeps clean ZoneMaps and PAX columnar eligibility!
+        let diff_tbl = self.pending.last().is_some_and(|(prev_ik, _)| {
+            match (table_tag_prefix_of_ik(prev_ik), table_tag_prefix_of_ik(&ik)) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            }
+        });
+        // Bug B5 fix: Prefer flushing BEFORE a different MVCC logical-key prefix (up to 4x block cap);
+        // any hard split across the same prefix is guarded in `finish()` by disabling ZoneMaps on `bi - 1`.
+        let diff_pfx = self.pending.last().is_some_and(|(prev_ik, _)| {
+            match (row_version_prefix_of_ik(prev_ik), row_version_prefix_of_ik(&ik)) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            }
+        });
+        let cap_4x = self.blk_sz.saturating_mul(4);
+        if !self.pending.is_empty()
+            && (diff_tbl
+                || (self.pending_bytes >= self.blk_sz && diff_pfx)
+                || self.pending_bytes >= cap_4x
+                || 16usize
+                    .saturating_add(self.pending_bytes)
+                    .saturating_add(entry_sz)
+                    > crate::wal::MAX_LZ4_DECOMPRESS_BYTES)
+        {
+            self.flush_block();
+        }
+        self.pending_bytes += entry_sz;
+        self.pending.push((ik, val));
+        Ok(())
+    }
+
+    fn flush_block(&mut self) {
+        let Some(job) = self.take_pending_block() else {
+            return;
         };
-        Ok(Sfm {
-            sst_id_num: id, sst_id: Arc::from(sst.id.as_str()), sst_path: Arc::from(sst.path.as_str()),
-            bloom: BloomFilter::decode(tail.slice(fs..fe))?, index, bounds, zonemaps,
+        let enc = job.encode();
+        self.push_encoded_block(enc);
+    }
+
+    fn take_pending_block(&mut self) -> Option<PendingBlock> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let entries = std::mem::take(&mut self.pending);
+        let approx_bytes = std::mem::take(&mut self.pending_bytes);
+        Some(PendingBlock {
+            entries,
+            approx_bytes,
+            compression: self.compression,
+            pax_enabled: self.pax_enabled,
+        })
+    }
+
+    fn push_encoded_block(&mut self, enc: EncodedBlock) {
+        let offset = self.buf.len() as u64;
+        self.buf.put_slice(&enc.encoded);
+        self.index.push(Bie {
+            first_internal_key: enc.first_internal_key,
+            offset,
+            len: enc.encoded.len() as u32,
+        });
+        self.zonemaps.push(enc.zonemap);
+        self.block_last_pfx.push(enc.last_pfx);
+    }
+
+    /// Add an entry without compressing inline; returns a `PendingBlock` ready for background
+    /// parallel encoding whenever a block boundary is crossed.
+    pub(crate) fn add_deferred(&mut self, ik: B, val: Ev) -> R<Option<PendingBlock>> {
+        let (uk, ts) = decode_mvcc_key(&ik)?;
+        self.min_uk.get_or_insert_with(|| B::copy_from_slice(uk));
+        if self.entry_count == 0 || self.last_uk != uk {
+            self.hashes.push(crate::bloom::double_hash(uk));
+            if simpledb_common::codec::is_mvcc_write_key(uk) {
+                let pfx = &uk[..uk.len() - 8];
+                let prev_same = simpledb_common::codec::is_mvcc_write_key(&self.last_uk)
+                    && &self.last_uk[..self.last_uk.len() - 8] == pfx;
+                if !prev_same {
+                    self.hashes.push(crate::bloom::double_hash(pfx));
+                }
+                self.has_write_prefix = true;
+            }
+            self.last_uk.clear();
+            self.last_uk.extend_from_slice(uk);
+        }
+        self.min_ts = self.min_ts.min(ts);
+        self.max_ts = self.max_ts.max(ts);
+        self.entry_count += 1;
+        if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) {
+            *self.tenant_bytes.entry(tid).or_insert(0) += tb;
+        } else if let Some(tid) = extract_tenant_id(uk) {
+            self.tenant_bytes.entry(tid).or_insert(0);
+        }
+        let entry_sz = 9usize
+            .saturating_add(ik.len())
+            .saturating_add(val.approx_len());
+        bail_if!(
+            16usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
+            E::QueryLimitExceeded(format!(
+                "sst entry uncompressed size {} exceeds block limit {}",
+                16usize.saturating_add(entry_sz),
+                crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+            ))
+        );
+        let diff_tbl = self.pending.last().is_some_and(|(prev_ik, _)| {
+            match (table_tag_prefix_of_ik(prev_ik), table_tag_prefix_of_ik(&ik)) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            }
+        });
+        let diff_pfx = self.pending.last().is_some_and(|(prev_ik, _)| {
+            match (row_version_prefix_of_ik(prev_ik), row_version_prefix_of_ik(&ik)) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            }
+        });
+        let cap_4x = self.blk_sz.saturating_mul(4);
+        let ready = if !self.pending.is_empty()
+            && (diff_tbl
+                || (self.pending_bytes >= self.blk_sz && diff_pfx)
+                || self.pending_bytes >= cap_4x
+                || 16usize
+                    .saturating_add(self.pending_bytes)
+                    .saturating_add(entry_sz)
+                    > crate::wal::MAX_LZ4_DECOMPRESS_BYTES)
+        {
+            self.take_pending_block()
+        } else {
+            None
+        };
+        self.pending_bytes += entry_sz;
+        self.pending.push((ik, val));
+        Ok(ready)
+    }
+
+    pub fn finish(mut self) -> R<Bs> {
+        bail_if!(self.entry_count == 0, int_err("cannot finish empty SSTable"));
+        self.flush_block();
+        // Bug B5 belt-and-suspenders: if any hard block split placed MVCC versions of the same
+        // logical key across blocks `bi - 1` and `bi`, disable ZoneMap skipping on `bi - 1`.
+        for bi in 1..self.zonemaps.len() {
+            if let (Some(prev_last), Some(next_first)) = (
+                self.block_last_pfx[bi - 1].as_deref(),
+                row_version_prefix_of_ik(&self.index[bi].first_internal_key),
+            ) && prev_last == next_first
+            {
+                self.zonemaps[bi - 1].has_non_pure_row = true;
+                self.zonemaps[bi - 1].cols.clear();
+            }
+        }
+        let meta_tail_offset = self.buf.len() as u64;
+        let flt = BloomFilter::from_hashes_with_prefix(
+            self.hashes.into_iter(),
+            self.bpk,
+            self.has_write_prefix,
+        )
+        .encode();
+        let idx = encode_index_v4(&self.index, self.compression);
+        let bounds = SstBounds {
+            min_user_key: self.min_uk.unwrap_or_default(),
+            max_user_key: B::from(self.last_uk),
+            min_ts: self.min_ts,
+            max_ts: self.max_ts,
+            entry_count: self.entry_count,
+        };
+        let has_zm = self
+            .zonemaps
+            .iter()
+            .any(|z| !z.has_non_pure_row && !z.cols.is_empty());
+        let meta_v4 = SstMetaV4 {
+            bounds: bounds.clone(),
+            zonemaps: if has_zm { self.zonemaps } else { Vec::new() },
+        };
+        let meta_plain =
+            bincode::serialize(&meta_v4).map_err(|e| int_err(format!("sst4 meta: {e}")))?;
+        let meta = compress_framed(&meta_plain, self.compression);
+
+        let mut f = BytesMut::with_capacity(FOOTER_LEN);
+        for s in [flt.as_ref(), idx.as_ref(), meta.as_ref()] {
+            f.put_u64_le(self.buf.len() as u64);
+            self.buf.put_slice(s);
+            f.put_u64_le(s.len() as u64);
+        }
+        let tail_crc = crc32fast::hash(&self.buf[meta_tail_offset as usize..]);
+        f.put_u32_le(crc32fast::hash(&f));
+        f.put_u32_le(tail_crc);
+        f.put_slice(SST_MAGIC_V4);
+        self.buf.put_slice(&f);
+        Ok(Bs {
+            bytes: self.buf.freeze(),
+            meta_tail_offset,
+            bounds,
+            tenant_bytes: self.tenant_bytes,
         })
     }
 }
-#[derive(Clone)]
-pub struct SstReader(Arc<Sfm>, Osc, Tc);
-struct SstSeq(Osc, Tc, usize, Vec<Sm>, usize, Option<(B, B)>);
-impl SstSeq {
-    def_fns! {
-        async fn next_open(&mut self, mut skip: impl FnMut(&Sm) -> bool) -> R<Option<SstReader>> {
-            while self.4 < self.3.len() && skip(&self.3[self.4]) { self.4 += 1; }
-            ret_if!(self.4 >= self.3.len(), Ok(None)); let meta = self.3[self.4].clone();
-            self.4 += 1; Ok(Some(SstReader::open(self.0.clone(), self.1.clone(), &meta, self.2).await?))
+
+pub(crate) struct PendingBlock {
+    entries: Vec<(B, Ev)>,
+    approx_bytes: usize,
+    compression: SstCompression,
+    pax_enabled: bool,
+}
+
+pub(crate) struct EncodedBlock {
+    first_internal_key: B,
+    last_pfx: Option<B>,
+    zonemap: BlockZoneMap,
+    encoded: Vec<u8>,
+    raw_approx_bytes: usize,
+}
+
+impl PendingBlock {
+    pub(crate) fn encode(self) -> EncodedBlock {
+        let zonemap = build_block_zonemap(&self.entries);
+        let last_pfx = self
+            .entries
+            .last()
+            .and_then(|(k, _)| row_version_prefix_of_ik(k).map(B::copy_from_slice));
+        let first_internal_key = self.entries[0].0.clone();
+        let raw_approx_bytes = self.approx_bytes;
+        let encoded = encode_data_block(
+            &self.entries,
+            self.approx_bytes,
+            self.compression,
+            self.pax_enabled,
+        );
+        EncodedBlock {
+            first_internal_key,
+            last_pfx,
+            zonemap,
+            encoded,
+            raw_approx_bytes,
         }
     }
 }
-mod prefetch;
-use prefetch::Pending;
-const COMPACT_PREFETCH_BLOCKS: usize = 8;
+
+/// Asynchronous SST v4 builder that offloads block ZoneMap + PAX transposition + Zstd/LZ4
+/// compression to bounded parallel `spawn_blocking` tasks (up to 4 in-flight blocks),
+/// keeping Tokio async workers completely free during compaction.
+pub(crate) struct ParallelSstBuilder {
+    inner: Option<SstBuilder>,
+    in_flight: std::collections::VecDeque<tokio::task::JoinHandle<EncodedBlock>>,
+    max_in_flight: usize,
+    in_flight_raw_bytes: usize,
+    completed_raw_bytes: u64,
+    completed_encoded_bytes: u64,
+}
+
+impl ParallelSstBuilder {
+    pub(crate) fn with_options(
+        blk_sz: usize,
+        bpk: usize,
+        compression: SstCompression,
+        pax_enabled: bool,
+    ) -> Self {
+        Self {
+            inner: Some(SstBuilder::with_options(blk_sz, bpk, compression, pax_enabled)),
+            in_flight: std::collections::VecDeque::with_capacity(4),
+            max_in_flight: 4,
+            in_flight_raw_bytes: 0,
+            completed_raw_bytes: 0,
+            completed_encoded_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.as_ref().is_none_or(SstBuilder::is_empty)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map_or(0, SstBuilder::approx_bytes)
+            .saturating_add(self.in_flight_raw_bytes)
+    }
+
+    /// Estimated on-disk compressed SST size (written encoded bytes + ratio-scaled pending/in-flight
+    /// bytes), used to cut SST files near their true compressed target size rather than uncompressed bytes.
+    #[inline]
+    pub(crate) fn estimated_compressed_bytes(&self) -> usize {
+        let Some(inner) = self.inner.as_ref() else {
+            return 0;
+        };
+        let written = inner.buf.len();
+        let unencoded = inner.pending_bytes.saturating_add(self.in_flight_raw_bytes);
+        let scaled = if self.completed_raw_bytes > 0 {
+            let num = (unencoded as u128).saturating_mul(self.completed_encoded_bytes as u128);
+            let est = (num / (self.completed_raw_bytes as u128)) as usize;
+            est.clamp(unencoded / 10, unencoded)
+        } else {
+            unencoded
+        };
+        written.saturating_add(scaled)
+    }
+
+    pub(crate) async fn add(&mut self, ik: B, val: Ev) -> R<()> {
+        if let Some(job) = self.inner.as_mut().unwrap().add_deferred(ik, val)? {
+            let job_bytes = job.approx_bytes;
+            let h = tokio::task::spawn_blocking(move || job.encode());
+            self.in_flight.push_back(h);
+            self.in_flight_raw_bytes = self.in_flight_raw_bytes.saturating_add(job_bytes);
+            if self.in_flight.len() >= self.max_in_flight {
+                self.drain_one().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drain_one(&mut self) -> R<()> {
+        if let Some(h) = self.in_flight.pop_front() {
+            let enc = h
+                .await
+                .map_err(|e| int_err(format!("parallel sst block encode panicked: {e}")))?;
+            self.in_flight_raw_bytes = self
+                .in_flight_raw_bytes
+                .saturating_sub(enc.raw_approx_bytes);
+            self.completed_raw_bytes = self
+                .completed_raw_bytes
+                .saturating_add(enc.raw_approx_bytes as u64);
+            self.completed_encoded_bytes = self
+                .completed_encoded_bytes
+                .saturating_add(enc.encoded.len() as u64);
+            self.inner.as_mut().unwrap().push_encoded_block(enc);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn finish(mut self) -> R<Bs> {
+        while !self.in_flight.is_empty() {
+            self.drain_one().await?;
+        }
+        self.in_flight_raw_bytes = 0;
+        let inner = self.inner.take().unwrap();
+        if inner.approx_bytes() >= 256 << 10 {
+            blocking("SST finish", move || inner.finish()).await?
+        } else {
+            inner.finish()
+        }
+    }
+
+    pub(crate) async fn finish_with_sha256(mut self) -> R<(Bs, [u8; 32])> {
+        while !self.in_flight.is_empty() {
+            self.drain_one().await?;
+        }
+        self.in_flight_raw_bytes = 0;
+        let inner = self.inner.take().unwrap();
+        blocking("SST finish+sha256", move || {
+            use sha2::{Digest, Sha256};
+            let built = inner.finish()?;
+            let digest: [u8; 32] = Sha256::digest(&built.bytes).into();
+            Ok((built, digest))
+        })
+        .await?
+    }
+}
+
+impl Drop for ParallelSstBuilder {
+    fn drop(&mut self) {
+        for h in self.in_flight.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
+    bail_if!(tail.len() < FOOTER_LEN, cor("sst4 tail too small"));
+    let f = &tail[tail.len() - FOOTER_LEN..];
+    bail_if!(&f[56..64] != SST_MAGIC_V4, cor("invalid sst4 magic"));
+    bail_if!(
+        u32_le(f, 48) != crc32fast::hash(&f[0..48]),
+        cor("sst4 footer crc mismatch")
+    );
+    let body_end = tail.len() - FOOTER_LEN;
+    let tail_start = usize::try_from(
+        u64_le(f, 0)
+            .checked_sub(base)
+            .ok_or_else(|| cor("sst4 tail underflow"))?,
+    )
+    .map_err(|_| cor("sst4 tail overflow"))?;
+    bail_if!(
+        tail_start > body_end || u32_le(f, 52) != crc32fast::hash(&tail[tail_start..body_end]),
+        cor("sst4 tail crc mismatch")
+    );
+    let part_range = |i: usize| -> R<(usize, usize)> {
+        let s = usize::try_from(
+            u64_le(f, i)
+                .checked_sub(base)
+                .ok_or_else(|| cor("sst4 tail underflow"))?,
+        )
+        .map_err(|_| cor("sst4 tail overflow"))?;
+        let len = usize::try_from(u64_le(f, i + 8)).map_err(|_| cor("sst4 tail overflow"))?;
+        let e = s
+            .checked_add(len)
+            .ok_or_else(|| cor("sst4 tail overflow"))?;
+        bail_if!(e > body_end, cor("sst4 tail out of bounds"));
+        Ok((s, e))
+    };
+    let (fs, fe) = part_range(0)?;
+    let (is, ie) = part_range(16)?;
+    let (ms, me) = part_range(32)?;
+    let bloom = BloomFilter::decode(tail.slice(fs..fe))?;
+    let index = decode_index_v4(&tail[is..ie])?;
+    let meta_plain = decompress_framed(&tail[ms..me], crate::wal::MAX_LZ4_DECOMPRESS_BYTES)?;
+    let meta_v4: SstMetaV4 =
+        de_exact(&meta_plain).ok_or_else(|| cor("sst4 meta: corrupt or trailing bytes"))?;
+    if !meta_v4.zonemaps.is_empty() {
+        bail_if!(
+            meta_v4.zonemaps.len() != index.len(),
+            cor("sst4 zonemaps length mismatch")
+        );
+    }
+    Ok(Sfm {
+        sst_id_num: id,
+        sst_id: Arc::from(sst.id.as_str()),
+        sst_path: Arc::from(sst.path.as_str()),
+        bloom,
+        index,
+        bounds: meta_v4.bounds,
+        zonemaps: meta_v4.zonemaps,
+    })
+}
+
+#[derive(Clone)]
+pub struct SstReader(Arc<Sfm>, Osc, Tc);
+
+struct SstSeq(Osc, Tc, usize, Vec<Sm>, usize, Option<(B, B)>);
+impl SstSeq {
+    async fn next_open(&mut self, mut skip: impl FnMut(&Sm) -> bool) -> R<Option<SstReader>> {
+        while self.4 < self.3.len() && skip(&self.3[self.4]) {
+            self.4 += 1;
+        }
+        ret_if!(self.4 >= self.3.len(), Ok(None));
+        let meta = self.3[self.4].clone();
+        self.4 += 1;
+        Ok(Some(
+            SstReader::open(self.0.clone(), self.1.clone(), &meta, self.2).await?,
+        ))
+    }
+}
+
 struct CursorPrefetch {
     bypass_cache: bool,
+    use_l2: bool,
     seq_blocks: u16,
+    checked_up_to: usize,
     queue: std::collections::VecDeque<(usize, Pending)>,
     zone_preds: Option<Arc<[ZoneMapPred]>>,
     zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl CursorPrefetch {
     fn normal() -> Self {
-        Self { bypass_cache: false, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds: None, zonemap_skipped: None }
+        Self {
+            bypass_cache: false,
+            use_l2: true,
+            seq_blocks: 0,
+            checked_up_to: 0,
+            queue: std::collections::VecDeque::new(),
+            zone_preds: None,
+            zonemap_skipped: None,
+        }
     }
     fn bypass() -> Self {
-        Self { bypass_cache: true, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds: None, zonemap_skipped: None }
+        Self {
+            bypass_cache: true,
+            use_l2: false,
+            seq_blocks: 0,
+            checked_up_to: 0,
+            queue: std::collections::VecDeque::new(),
+            zone_preds: None,
+            zonemap_skipped: None,
+        }
     }
-    fn with_opts(bypass_cache: bool, zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>) -> Self {
-        Self { bypass_cache, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds, zonemap_skipped }
+    fn with_opts(
+        bypass_cache: bool,
+        zone_preds: Option<Arc<[ZoneMapPred]>>,
+        zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        Self {
+            bypass_cache,
+            use_l2: !bypass_cache,
+            seq_blocks: 0,
+            checked_up_to: 0,
+            queue: std::collections::VecDeque::new(),
+            zone_preds,
+            zonemap_skipped,
+        }
     }
     fn clear(&mut self) {
         self.seq_blocks = 0;
+        self.checked_up_to = 0;
         self.queue.clear();
     }
 }
 impl Drop for CursorPrefetch {
-    fn drop(&mut self) { self.clear(); }
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
-def_struct! { pub struct SstCursor(Option<SstReader>, usize, Option<B>, Option<B>, Option<Arc<Db>>, usize, Option<Box<SstSeq>>, CursorPrefetch); }
+
+/// Zero-copy SST v4 forward cursor backed by `OwnedBlockCursor` (no per-entry Vec allocation).
+pub struct SstCursor {
+    reader: Option<SstReader>,
+    next_blk: usize,
+    seek_target: Option<B>,
+    end_bound: Option<B>,
+    blk_cur: Option<OwnedBlockCursor>,
+    seq: Option<Box<SstSeq>>,
+    prefetch: CursorPrefetch,
+}
+
 impl SstCursor {
-    def_fns! {
-        #[allow(dead_code)]
-        pub(crate) fn concat(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>) -> Self {
-            Self::concat_with_bypass(st, ca, sm, ssts, r, false)
+    #[allow(dead_code)]
+    pub(crate) fn concat(
+        st: Osc,
+        ca: Tc,
+        sm: usize,
+        ssts: Vec<Sm>,
+        r: Option<(&[u8], &[u8])>,
+    ) -> Self {
+        Self::concat_with_bypass(st, ca, sm, ssts, r, false)
+    }
+
+    pub(crate) fn concat_with_bypass(
+        st: Osc,
+        ca: Tc,
+        sm: usize,
+        ssts: Vec<Sm>,
+        r: Option<(&[u8], &[u8])>,
+        bypass: bool,
+    ) -> Self {
+        Self::concat_opts(st, ca, sm, ssts, r, bypass, None, None)
+    }
+
+    pub(crate) fn concat_opts(
+        st: Osc,
+        ca: Tc,
+        sm: usize,
+        ssts: Vec<Sm>,
+        r: Option<(&[u8], &[u8])>,
+        bypass: bool,
+        zone_preds: Option<Arc<[ZoneMapPred]>>,
+        zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        let rng = r.map(|(s, e)| (B::copy_from_slice(s), B::copy_from_slice(e)));
+        Self {
+            reader: None,
+            next_blk: 0,
+            seek_target: None,
+            end_bound: None,
+            blk_cur: None,
+            seq: Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))),
+            prefetch: CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped),
         }
-        pub(crate) fn concat_with_bypass(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>, bypass: bool) -> Self {
-            Self::concat_opts(st, ca, sm, ssts, r, bypass, None, None)
-        }
-        pub(crate) fn concat_opts(
-            st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>,
-            bypass: bool, zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
-        ) -> Self {
-            let rng = r.map(|(s, e)| (B::copy_from_slice(s), B::copy_from_slice(e)));
-            Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))), CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped))
-        }
-        pub fn peek(&self) -> Option<(&[u8], &Ev)> { self.4.as_ref()?.entries.get(self.5).map(|(k, v)| (k.as_ref(), v)) }
-        /// Fast single-SST block-slice visitor avoiding per-row virtual dispatch & redundant `decode_mvcc_key`.
-        pub(crate) async fn visit_single_visible_seek(
-            &mut self, ts: Lsn, end_bound: &[u8],
-            mut on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<crate::VisitAction>,
-        ) -> R<(u64, u64, u64)> {
-            let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
-            let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
-            loop {
-                if let Some(blk) = self.4.clone() {
-                    let len = blk.entries.len();
-                    let mut i = self.5;
-                    let mut did_seek = false;
-                    while i < len {
-                        let (ref ik, ref val) = blk.entries[i];
-                        let (uk, kts) = decode_mvcc_key(ik)?;
-                        if uk >= end_bound || self.3.as_deref().is_some_and(|e| uk >= e) {
-                            self.7.clear();
-                            (self.4, self.0, self.6) = (None, None, None);
-                            return Ok((vis_keys, seek_jumps, blocks_skipped));
-                        }
-                        i += 1;
-                        if kts > ts || (has && uk == last.as_slice()) {
-                            continue;
-                        }
-                        vis_keys += 1;
-                        last.clear();
-                        last.extend_from_slice(uk);
-                        has = true;
-                        match on(&last, val, kts, &mut seek_buf)? {
-                            crate::VisitAction::Continue => {}
-                            crate::VisitAction::Stop => return Ok((vis_keys, seek_jumps, blocks_skipped)),
-                            crate::VisitAction::SeekTo => {
-                                if !seek_buf.is_empty() && seek_buf.as_slice() > last.as_slice() {
-                                    seek_jumps += 1;
-                                    if seek_buf.as_slice() >= end_bound {
-                                        return Ok((vis_keys, seek_jumps, blocks_skipped));
+    }
+
+    pub fn peek(&self) -> Option<(&[u8], &Ev)> {
+        self.blk_cur.as_ref()?.peek()
+    }
+
+    /// Fast single-SST block-slice visitor avoiding per-row virtual dispatch & Vec allocation.
+    pub(crate) async fn visit_single_visible_seek(
+        &mut self,
+        ts: Lsn,
+        end_bound: &[u8],
+        mut on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<crate::VisitAction>,
+    ) -> R<(u64, u64, u64)> {
+        let (mut last, mut has, mut seek_buf) =
+            (Vec::with_capacity(64), false, Vec::with_capacity(64));
+        let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
+        loop {
+            if let Some(mut cur) = self.blk_cur.take() {
+                let mut did_seek = false;
+                let mut first_in_cur = true;
+                loop {
+                    let step = !first_in_cur;
+                    first_in_cur = false;
+                    let eff_end = match self.end_bound.as_deref() {
+                        Some(e) if e < end_bound => e,
+                        _ => end_bound,
+                    };
+                    match cur.advance_visible_in_mem(
+                        ts,
+                        has.then_some(last.as_slice()),
+                        Some(eff_end),
+                        step,
+                    )? {
+                        AdvanceState::Ready => {
+                            let (ik, val) = cur.peek().unwrap();
+                            let (uk, kts) = decode_mvcc_key(ik)?;
+                            vis_keys += 1;
+                            last.clear();
+                            last.extend_from_slice(uk);
+                            has = true;
+                            match on(&last, val, kts, &mut seek_buf)? {
+                                crate::VisitAction::Continue => {}
+                                crate::VisitAction::Stop => {
+                                    self.blk_cur = Some(cur);
+                                    return Ok((vis_keys, seek_jumps, blocks_skipped));
+                                }
+                                crate::VisitAction::SeekTo => {
+                                    if !seek_buf.is_empty() && seek_buf.as_slice() > last.as_slice()
+                                    {
+                                        seek_jumps += 1;
+                                        if seek_buf.as_slice() >= end_bound {
+                                            return Ok((vis_keys, seek_jumps, blocks_skipped));
+                                        }
+                                        self.blk_cur = Some(cur);
+                                        let (alive, bskip) = self.seek_ge(&seek_buf, ts).await?;
+                                        blocks_skipped += bskip;
+                                        if !alive {
+                                            return Ok((vis_keys, seek_jumps, blocks_skipped));
+                                        }
+                                        did_seek = true;
+                                        break;
                                     }
-                                    self.5 = i;
-                                    let (alive, bskip) = self.seek_ge(&seek_buf, ts).await?;
-                                    blocks_skipped += bskip;
-                                    if !alive {
-                                        return Ok((vis_keys, seek_jumps, blocks_skipped));
-                                    }
-                                    did_seek = true;
-                                    break;
                                 }
                             }
                         }
-                    }
-                    if did_seek { continue; }
-                    self.4 = None;
-                    self.5 = 0;
-                }
-                if !self.load_next(has.then_some(last.as_slice()), None).await? {
-                    return Ok((vis_keys, seek_jumps, blocks_skipped));
-                }
-            }
-        }
-        pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
-            ret_if!(!self.seek_next_visible(u64::MAX, skip, false).await?, Ok(None)); let it = self.4.as_ref().unwrap().entries[self.5].clone();
-            self.5 += 1; Ok(Some(it))
-        }
-        pub async fn seek_next_visible(&mut self, ts: Lsn, skip: Option<&[u8]>, mut st: bool) -> R<bool> {
-            loop {
-                when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r); st = false; ret_if!(!self.load_next(skip, None).await?, Ok(false));
-            }
-        }
-        /// R1: Jump forward to the first visible entry with `user_key >= target`, using galloping
-        /// search within the loaded block and index binary-search across SST blocks/files.
-        pub async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
-            let past_end = self.3.as_deref().is_some_and(|e| target >= e)
-                || self.6.as_ref().and_then(|t| t.5.as_ref()).is_some_and(|(_, e)| target >= e.as_ref());
-            if past_end {
-                self.7.clear();
-                (self.4, self.0, self.6) = (None, None, None);
-                return Ok((false, 0));
-            }
-            let mut blocks_skipped = 0u64;
-            if let Some(ref blk) = self.4 && self.5 < blk.entries.len() {
-                if let Ok((uk, kts)) = decode_mvcc_key(&blk.entries[self.5].0) && uk >= target {
-                    if self.3.as_deref().is_some_and(|e| uk >= e) {
-                        self.7.clear();
-                        (self.4, self.0, self.6) = (None, None, None);
-                        return Ok((false, 0));
-                    }
-                    if kts <= ts {
-                        return Ok((true, 0));
+                        AdvanceState::PastEnd => {
+                            self.prefetch.clear();
+                            self.reader = None;
+                            self.seq = None;
+                            return Ok((vis_keys, seek_jumps, blocks_skipped));
+                        }
+                        AdvanceState::Exhausted => break,
                     }
                 }
-                let in_cur_blk = blk.entries.last().is_some_and(|(lk, _)| !cmp_ik(lk, target, u64::MAX).is_lt());
-                if in_cur_blk {
-                    let len = blk.entries.len();
-                    let mut lo = self.5;
-                    let mut step = 1usize;
-                    while lo + step < len && cmp_ik(&blk.entries[lo + step].0, target, u64::MAX).is_lt() {
-                        lo += step;
-                        step <<= 1;
+                if did_seek {
+                    continue;
+                }
+            }
+            if !self.load_next(has.then_some(last.as_slice()), None).await? {
+                return Ok((vis_keys, seek_jumps, blocks_skipped));
+            }
+        }
+    }
+
+    /// Direct PAX-aware block visitor for vectorized OLAP scans over a single bottom-level SST.
+    /// Supports both direct native rows (`mvcc_read_ts = None`, `PAX_MODE_DIRECT_ROW`) and
+    /// Percolator MVCC inline rows (`mvcc_read_ts = Some((read_ts, state))`, `PAX_MODE_MVCC_INLINE_ROW`).
+    /// Yields `PaxOrKv::Pax(pax_block, visible_row_indices)` for eligible `BLOCK_KIND_PAX` blocks
+    /// and `PaxOrKv::Kv(uk, val_bytes, mvcc_state)` for `BLOCK_KIND_KV` Put entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn visit_single_pax_or_kv(
+        &mut self,
+        ts: Lsn,
+        start_bound: &[u8],
+        end_bound: &[u8],
+        mut mvcc_read_ts: Option<(u64, &mut MvccPaxState)>,
+        shadowed: Option<&std::collections::HashSet<B>>,
+        mut on_item: impl FnMut(PaxOrKv<'_>) -> R<bool>,
+    ) -> R<u64> {
+        let mut last = Vec::with_capacity(64);
+        let mut has = false;
+        let mut vis_keys = 0u64;
+        let mut vis_rows = Vec::with_capacity(512);
+        let target_mode = if mvcc_read_ts.is_some() {
+            PAX_MODE_MVCC_INLINE_ROW
+        } else {
+            PAX_MODE_DIRECT_ROW
+        };
+        loop {
+            if let Some(mut cur) = self.blk_cur.take() {
+                let eff_end = match self.end_bound.as_deref() {
+                    Some(e) if e < end_bound => e,
+                    _ => end_bound,
+                };
+                if let Some(pax) = cur.blk.as_pax().filter(|p| p.row_mode() == target_mode) {
+                    let hit_end = if let Some((read_ts, ref mut st)) = mvcc_read_ts {
+                        let (hit, skipped) = pax.collect_mvcc_visible_rows(
+                            (!has).then_some(start_bound),
+                            eff_end,
+                            ts,
+                            read_ts,
+                            &mut last,
+                            &mut has,
+                            &mut st.last_lk,
+                            &mut st.lk_done,
+                            shadowed,
+                            &mut vis_rows,
+                            &mut st.max_future_cts,
+                        )?;
+                        st.skipped += skipped;
+                        hit
+                    } else {
+                        pax.collect_visible_rows(
+                            (!has).then_some(start_bound),
+                            eff_end,
+                            ts,
+                            &mut last,
+                            &mut has,
+                            shadowed,
+                            &mut vis_rows,
+                        )?
+                    };
+                    if !vis_rows.is_empty() {
+                        vis_keys += vis_rows.len() as u64;
+                        if !on_item(PaxOrKv::Pax(pax, &vis_rows))? {
+                            return Ok(vis_keys);
+                        }
                     }
-                    let hi = (lo + step + 1).min(len);
-                    self.5 = lo + blk.entries[lo..hi].partition_point(|(k, _)| cmp_ik(k, target, u64::MAX).is_lt());
-                    if let Some(res) = self.try_advance_in_mem(ts, None, false) {
-                        return Ok((res?, 0));
+                    if hit_end {
+                        self.prefetch.clear();
+                        self.reader = None;
+                        self.seq = None;
+                        return Ok(vis_keys);
                     }
                 } else {
-                    self.4 = None;
-                    self.5 = 0;
+                    let mut first_in_cur = true;
+                    loop {
+                        let step = !first_in_cur;
+                        first_in_cur = false;
+                        match cur.advance_visible_in_mem(
+                            ts,
+                            has.then_some(last.as_slice()),
+                            Some(eff_end),
+                            step,
+                        )? {
+                            AdvanceState::Ready => {
+                                let (ik, val) = cur.peek().unwrap();
+                                let (uk, _kts) = decode_mvcc_key(ik)?;
+                                vis_keys += 1;
+                                last.clear();
+                                last.extend_from_slice(uk);
+                                has = true;
+                                if let Some(sh) = shadowed {
+                                    let check_k = if mvcc_read_ts.is_some() {
+                                        simpledb_common::codec::mvcc_write_key_prefix_and_ts(&last)
+                                            .map(|(p, _)| p)
+                                    } else {
+                                        Some(last.as_slice())
+                                    };
+                                    if check_k.is_some_and(|k| sh.contains(k)) {
+                                        continue;
+                                    }
+                                }
+                                if let Ev::Put(vb) = val {
+                                    let mvcc_opt = mvcc_read_ts.as_mut().map(|(_, s)| &mut **s);
+                                    if !on_item(PaxOrKv::Kv(&last, vb.as_ref(), mvcc_opt))? {
+                                        return Ok(vis_keys);
+                                    }
+                                }
+                            }
+                            AdvanceState::PastEnd => {
+                                self.prefetch.clear();
+                                self.reader = None;
+                                self.seq = None;
+                                return Ok(vis_keys);
+                            }
+                            AdvanceState::Exhausted => break,
+                        }
+                    }
+                }
+            }
+            if !self.load_next(has.then_some(last.as_slice()), None).await? {
+                return Ok(vis_keys);
+            }
+        }
+    }
+
+    pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
+        ret_if!(!self.seek_next_visible(u64::MAX, skip, false).await?, Ok(None));
+        let cur = self.blk_cur.as_mut().unwrap();
+        let it = cur.current_owned();
+        if !cur.advance()? {
+            self.blk_cur = None;
+        }
+        Ok(Some(it))
+    }
+
+    pub async fn seek_next_visible(
+        &mut self,
+        ts: Lsn,
+        skip: Option<&[u8]>,
+        mut st: bool,
+    ) -> R<bool> {
+        loop {
+            when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r);
+            st = false;
+            ret_if!(!self.load_next(skip, None).await?, Ok(false));
+        }
+    }
+
+    /// Jump forward to the first visible entry with `user_key >= target`, using restart-point
+    /// binary search inside the loaded block and index binary-search across SST blocks/files.
+    pub async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
+        let past_end = self.end_bound.as_deref().is_some_and(|e| target >= e)
+            || self
+                .seq
+                .as_ref()
+                .and_then(|t| t.5.as_ref())
+                .is_some_and(|(_, e)| target >= e.as_ref());
+        if past_end {
+            self.prefetch.clear();
+            self.blk_cur = None;
+            self.reader = None;
+            self.seq = None;
+            return Ok((false, 0));
+        }
+        let mut blocks_skipped = 0u64;
+        if let Some(ref mut cur) = self.blk_cur
+            && cur.is_valid()
+        {
+            if let Ok((uk, kts)) = decode_mvcc_key(&cur.key_buf)
+                && uk >= target
+            {
+                if self.end_bound.as_deref().is_some_and(|e| uk >= e) {
+                    self.prefetch.clear();
+                    self.blk_cur = None;
+                    self.reader = None;
+                    self.seq = None;
+                    return Ok((false, 0));
+                }
+                if kts <= ts {
+                    return Ok((true, 0));
+                }
+            }
+            if cur.last_key_ge(target)? {
+                if cur.seek_ge(target, u64::MAX)?
+                    && let Some(res) = self.try_advance_in_mem(ts, None, false)
+                {
+                    return Ok((res?, 0));
                 }
             } else {
-                self.4 = None;
+                self.blk_cur = None;
             }
-            if let Some(ref r) = self.0 {
-                if target > r.0.bounds.max_user_key.as_ref() {
-                    blocks_skipped += r.0.index.len().saturating_sub(self.1) as u64;
-                    self.7.clear();
-                    self.0 = None;
+        } else {
+            self.blk_cur = None;
+        }
+        if let Some(ref r) = self.reader {
+            if target > r.0.bounds.max_user_key.as_ref() {
+                blocks_skipped += r.0.index.len().saturating_sub(self.next_blk) as u64;
+                self.prefetch.clear();
+                self.reader = None;
+            } else {
+                let rel = r.0.index[self.next_blk..]
+                    .partition_point(|b| !cmp_ik(&b.first_internal_key, target, u64::MAX).is_gt());
+                let target_bi = if rel == 0 {
+                    self.next_blk
                 } else {
-                    let rel = r.0.index[self.1..].partition_point(|b| !cmp_ik(&b.first_internal_key, target, u64::MAX).is_gt());
-                    let target_bi = if rel == 0 { self.1 } else { self.1 + rel - 1 };
-                    if target_bi > self.1 {
-                        blocks_skipped += (target_bi - self.1) as u64;
-                        self.1 = target_bi;
-                        self.7.clear();
-                    }
-                    self.2 = Some(B::copy_from_slice(target));
+                    self.next_blk + rel - 1
+                };
+                if target_bi > self.next_blk {
+                    blocks_skipped += (target_bi - self.next_blk) as u64;
+                    self.next_blk = target_bi;
+                    self.prefetch.clear();
                 }
-            }
-            loop {
-                if let Some(r) = self.try_advance_in_mem(ts, None, false) { return Ok((r?, blocks_skipped)); }
-                if !self.load_next(None, Some(target)).await? { return Ok((false, blocks_skipped)); }
+                self.seek_target = Some(B::copy_from_slice(target));
             }
         }
-        fn init_reader(&mut self, r: SstReader, range: Option<(&[u8], &[u8])>) {
-            self.7.clear();
-            if let Some((s, e)) = range {
-                ret_if!(r.range_empty(s, e), ()); let bi = r.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, s, u64::MAX).is_gt());
-                (self.1, self.2, self.3) = (bi.saturating_sub(1), Some(B::copy_from_slice(s)), Some(B::copy_from_slice(e)));
-            } else { (self.1, self.2, self.3) = (0, None, None); }
-            self.0 = Some(r);
+        loop {
+            if let Some(r) = self.try_advance_in_mem(ts, None, false) {
+                return Ok((r?, blocks_skipped));
+            }
+            if !self.load_next(None, Some(target)).await? {
+                return Ok((false, blocks_skipped));
+            }
         }
-        async fn load_next(&mut self, skip: Option<&[u8]>, seek_ge: Option<&[u8]>) -> R<bool> {
-            loop {
-                if let Some(bm) = self.0.as_ref().and_then(|r| r.0.index.get(self.1).cloned()) {
-                    when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => self.7.clear(); (self.0, self.6) = (None, None); return Ok(false));
-                    let cur_bi = self.1;
-                    self.1 += 1;
-                    // Stage 4: Skip disjoint bottom-level SST v3 data blocks WITHOUT reading or decompressing!
-                    if let Some(ref zp) = self.7.zone_preds
-                        && let Some(zm) = self.0.as_ref().and_then(|r| r.0.zonemaps.get(cur_bi))
-                        && !zm.may_match(zp)
-                    {
-                        if let Some(ref cnt) = self.7.zonemap_skipped {
-                            cnt.fetch_add(1, RLX);
-                        }
-                        self.2 = None;
-                        continue;
+    }
+
+    fn init_reader(&mut self, r: SstReader, range: Option<(&[u8], &[u8])>) {
+        self.prefetch.clear();
+        self.blk_cur = None;
+        if let Some((s, e)) = range {
+            ret_if!(r.range_empty(s, e), ());
+            let bi = r
+                .0
+                .index
+                .partition_point(|b| !cmp_ik(&b.first_internal_key, s, u64::MAX).is_gt());
+            self.next_blk = bi.saturating_sub(1);
+            self.seek_target = Some(B::copy_from_slice(s));
+            self.end_bound = Some(B::copy_from_slice(e));
+        } else {
+            self.next_blk = 0;
+            self.seek_target = None;
+            self.end_bound = None;
+        }
+        self.reader = Some(r);
+    }
+
+    async fn load_next(&mut self, skip: Option<&[u8]>, seek_ge: Option<&[u8]>) -> R<bool> {
+        loop {
+            if let Some(bm) = self
+                .reader
+                .as_ref()
+                .and_then(|r| r.0.index.get(self.next_blk).cloned())
+            {
+                if let Some(e) = &self.end_bound
+                    && !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt()
+                {
+                    self.prefetch.clear();
+                    self.reader = None;
+                    self.seq = None;
+                    return Ok(false);
+                }
+                let cur_bi = self.next_blk;
+                self.next_blk += 1;
+                if let Some(ref zp) = self.prefetch.zone_preds
+                    && let Some(zm) = self.reader.as_ref().and_then(|r| r.0.zonemaps.get(cur_bi))
+                    && !zm.may_match(zp)
+                {
+                    if let Some(ref cnt) = self.prefetch.zonemap_skipped {
+                        cnt.fetch_add(1, RLX);
                     }
-                    self.7.seq_blocks = self.7.seq_blocks.saturating_add(1);
-                    let r = self.0.as_ref().unwrap();
-                    let prefetched = self.7.take(cur_bi, r).await?;
-                    self.7.schedule(r, self.1, self.3.as_deref());
-                    let dec = match prefetched {
-                        Some(d) => d,
-                        None if self.7.bypass_cache => r.0.read_block_bypass(&r.1, &r.2, &bm).await?,
-                        None => r.0.read_block(&r.1, &r.2, &bm, None).await?.0,
-                    };
-                    self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt())); self.4 = Some(dec);
+                    self.seek_target = None;
+                    continue;
+                }
+                let r = self.reader.as_ref().unwrap();
+                let prefetched = self.prefetch.take(cur_bi, r).await?;
+                if self.seek_target.is_none() && (self.prefetch.bypass_cache || self.prefetch.seq_blocks >= 1) {
+                    self.prefetch
+                        .schedule(r, self.next_blk, self.end_bound.as_deref());
+                }
+                let dec = match prefetched {
+                    Some(d) => d,
+                    None if self.prefetch.bypass_cache => {
+                        r.0.read_block_bypass(&r.1, &r.2, &bm, self.prefetch.use_l2).await?
+                    }
+                    None => r.0.read_block(&r.1, &r.2, &bm).await?,
+                };
+                let mut cur = OwnedBlockCursor::new(dec);
+                let positioned = if let Some(s) = self.seek_target.take() {
+                    cur.seek_ge(&s, u64::MAX)?
+                } else {
+                    cur.advance()?
+                };
+                if positioned {
+                    self.prefetch.seq_blocks = self.prefetch.seq_blocks.saturating_add(1);
+                    self.blk_cur = Some(cur);
                     return Ok(true);
                 }
-                self.7.clear();
-                self.0 = None; let t = some_or!(self.6.as_deref_mut() => return Ok(false));
-                let rng = t.5.clone();
-                let nxt = t.next_open(|m| {
+                continue;
+            }
+            self.prefetch.clear();
+            self.reader = None;
+            let t = some_or!(self.seq.as_deref_mut() => return Ok(false));
+            let rng = t.5.clone();
+            let nxt = t
+                .next_open(|m| {
                     skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)
                         || seek_ge.is_some_and(|tg| m.max_user_key.as_ref() < tg)
-                }).await?;
-                let r = some_or!(nxt => { self.6 = None; return Ok(false) });
-                let eff_range = rng.as_ref().map(|(s, e)| {
-                    let mut st: &[u8] = s.as_ref();
-                    if let Some(sk) = skip && sk > st { st = sk; }
-                    if let Some(tg) = seek_ge && tg > st { st = tg; }
-                    (st, e.as_ref())
-                });
-                self.init_reader(r, eff_range);
-                if eff_range.is_none()
-                    && let Some(tg) = seek_ge
-                    && let Some(ref rd) = self.0
+                })
+                .await?;
+            let r = some_or!(nxt => { self.seq = None; return Ok(false); });
+            let eff_range = rng.as_ref().map(|(s, e)| {
+                let mut st: &[u8] = s.as_ref();
+                if let Some(sk) = skip
+                    && sk > st
                 {
-                    let bi = rd.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, tg, u64::MAX).is_gt());
-                    self.1 = bi.saturating_sub(1);
-                    self.2 = Some(B::copy_from_slice(tg));
+                    st = sk;
                 }
+                if let Some(tg) = seek_ge
+                    && tg > st
+                {
+                    st = tg;
+                }
+                (st, e.as_ref())
+            });
+            self.init_reader(r, eff_range);
+            if eff_range.is_none()
+                && let Some(tg) = seek_ge
+                && let Some(ref rd) = self.reader
+            {
+                let bi = rd
+                    .0
+                    .index
+                    .partition_point(|b| !cmp_ik(&b.first_internal_key, tg, u64::MAX).is_gt());
+                self.next_blk = bi.saturating_sub(1);
+                self.seek_target = Some(B::copy_from_slice(tg));
             }
         }
-        pub fn try_advance_in_mem(&mut self, ts: Lsn, skip: Option<&[u8]>, step: bool) -> Option<R<bool>> {
-            let blk = self.4.as_ref()?; self.5 += usize::from(step);
-            if let Some(s) = skip && self.5 < blk.entries.len() && decode_mvcc_key(&blk.entries[self.5].0).is_ok_and(|(k, _)| k == s) {
-                self.5 += blk.entries[self.5..].partition_point(|(k, _)| !cmp_ik(k, s, 0).is_gt());
+    }
+
+    pub fn try_advance_in_mem(
+        &mut self,
+        ts: Lsn,
+        skip: Option<&[u8]>,
+        step: bool,
+    ) -> Option<R<bool>> {
+        let cur = self.blk_cur.as_mut()?;
+        match cur.advance_visible_in_mem(ts, skip, self.end_bound.as_deref(), step) {
+            Ok(AdvanceState::Ready) => Some(Ok(true)),
+            Ok(AdvanceState::PastEnd) => {
+                self.blk_cur = None;
+                self.reader = None;
+                self.seq = None;
+                Some(Ok(false))
             }
-            while self.5 < blk.entries.len() {
-                let (uk, kts) = ok_or!(decode_mvcc_key(&blk.entries[self.5].0) => |e| return Some(Err(e)));
-                when!(self.3.as_deref().is_some_and(|e| uk >= e) => (self.4, self.0, self.6) = (None, None, None); return Some(Ok(false)));
-                ret_if!(kts <= ts && skip != Some(uk), Some(Ok(true))); self.5 += 1;
+            Ok(AdvanceState::Exhausted) => {
+                self.blk_cur = None;
+                None
             }
-            self.4 = None; None
+            Err(e) => Some(Err(e)),
         }
     }
 }
-def_struct! { pub struct SstRevCursor(Option<SstReader>, B, B, Lsn, Option<usize>, Option<Arc<Db>>, usize, bool, Option<Box<SstSeq>>); }
+
+/// Reverse cursor over SST v4/v4.1 files (`ORDER BY pk DESC`) using lazy `OwnedBlockRevCursor`
+/// (decodes at most one 16-entry restart group at a time instead of `decode_all_entries()`).
+pub struct SstRevCursor(
+    Option<SstReader>,
+    B,
+    B,
+    Lsn,
+    Option<usize>,
+    Option<OwnedBlockRevCursor>,
+    bool,
+    Option<Box<SstSeq>>,
+);
+
 impl SstRevCursor {
-    def_fns! {
-        pub(crate) fn concat(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, s: &[u8], e: &[u8], ts: Lsn) -> Self {
-            let done = s >= e || ssts.is_empty();
-            Self(None, B::copy_from_slice(s), B::copy_from_slice(e), ts, None, None, 0, done, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, None))))
-        }
-        async fn next_sst(&mut self) -> R<bool> {
-        (self.0, self.4, self.5, self.6) = (None, None, None, 0); let hi = self.2.clone();
-        let t = some_or!(self.8.as_deref_mut() => { self.7 = true; return Ok(false) }); when!(self.2 <= self.1 => self.7 = true; return Ok(false));
-        let next = t.next_open(|m| m.min_user_key.as_ref() >= hi.as_ref()).await?; let r = some_or!(next => { self.7 = true; return Ok(false) });
-        when!(!r.0.index.is_empty() && !r.range_empty(&self.1, &self.2) => self.0 = Some(r)); Ok(true)
+    pub(crate) fn concat(
+        st: Osc,
+        ca: Tc,
+        sm: usize,
+        ssts: Vec<Sm>,
+        s: &[u8],
+        e: &[u8],
+        ts: Lsn,
+    ) -> Self {
+        let done = s >= e || ssts.is_empty();
+        Self(
+            None,
+            B::copy_from_slice(s),
+            B::copy_from_slice(e),
+            ts,
+            None,
+            None,
+            done,
+            Some(Box::new(SstSeq(st, ca, sm, ssts, 0, None))),
+        )
     }
+
+    async fn next_sst(&mut self) -> R<bool> {
+        (self.0, self.4, self.5) = (None, None, None);
+        let hi = self.2.clone();
+        let t = some_or!(self.7.as_deref_mut() => { self.6 = true; return Ok(false) });
+        when!(self.2 <= self.1 => self.6 = true; return Ok(false));
+        let next = t
+            .next_open(|m| m.min_user_key.as_ref() >= hi.as_ref())
+            .await?;
+        let r = some_or!(next => { self.6 = true; return Ok(false) });
+        when!(!r.0.index.is_empty() && !r.range_empty(&self.1, &self.2) => self.0 = Some(r));
+        Ok(true)
+    }
+
     pub async fn prev_visible(&mut self, below: Option<&[u8]>) -> R<Option<(B, Lsn, Ev)>> {
-        ret_if!(self.7, Ok(None)); let mut jumped = false;
-        when!(let Some(b) = below, b < self.2.as_ref() => (self.2, jumped) = (B::copy_from_slice(b), true)); loop {
-            when!(self.2 <= self.1 => self.7 = true; return Ok(None));
-            if self.0.as_ref().is_none_or(|r| self.2.as_ref() <= r.0.bounds.min_user_key.as_ref()) {
-                ret_if!(!self.next_sst().await?, Ok(None)); continue;
+        ret_if!(self.6, Ok(None));
+        let mut jumped = false;
+        when!(let Some(b) = below, b < self.2.as_ref() => (self.2, jumped) = (B::copy_from_slice(b), true));
+        loop {
+            when!(self.2 <= self.1 => self.6 = true; return Ok(None));
+            if self
+                .0
+                .as_ref()
+                .is_none_or(|r| self.2.as_ref() <= r.0.bounds.min_user_key.as_ref())
+            {
+                ret_if!(!self.next_sst().await?, Ok(None));
+                continue;
             }
-            let (bi, ep) = if !jumped && let (Some(bi), Some(_)) = (self.4, &self.5) && self.6 > 0 { (bi, self.6) } else {
-                jumped = false; let r = self.0.as_ref().unwrap();
-                let c = r.0.index.partition_point(|b| cmp_ik(&b.first_internal_key, &self.2, u64::MAX).is_lt());
-                let bi = some_or!(c.checked_sub(1) => { ret_if!(!self.next_sst().await?, Ok(None)); continue }); if self.4 != Some(bi) {
-                    let bm = r.0.index[bi].clone(); (self.5, self.4) = (Some(r.0.read_block(&r.1, &r.2, &bm, None).await?.0), Some(bi));
-                }
-                let ep = self.5.as_ref().unwrap().entries.partition_point(|(k, _)| cmp_ik(k, &self.2, u64::MAX).is_lt());
-                if ep == 0 { ret_if!(!self.next_sst().await?, Ok(None)); continue; }
-                (bi, ep)
-            }; let blk = self.5.as_ref().unwrap(); let (lk, lv) = &blk.entries[ep - 1]; let (uk, lts) = decode_mvcc_key(lk)?;
-            when!(uk < self.1.as_ref() => self.7 = true; return Ok(None)); let ukb = lk.slice(..uk.len());
-            self.2 = ukb.clone(); if ep >= 2 && decode_mvcc_key(&blk.entries[ep - 2].0).is_ok_and(|(p, _)| p != uk) {
-                self.6 = ep - 1; ret_if!(lts <= self.3, Ok(Some((ukb, lts, lv.clone())))); continue;
-            }
-            let ks = blk.entries[..ep].partition_point(|(k, _)| cmp_ik(k, &ukb, u64::MAX).is_lt()); self.6 = ks; if bi > 0 && ks == 0 {
-                let hit = self.0.as_ref().unwrap().get_latest_visible(&ukb, self.3).await?;
-                when!(let Some((t, v)) = hit => return Ok(Some((ukb, t, v))));
+            let bi = if !jumped
+                && let (Some(bi), Some(cur)) = (self.4, self.5.as_ref())
+                && cur.has_prev()
+            {
+                bi
             } else {
-                let sl = &blk.entries[ks..ep]; let i = sl.partition_point(|(k, _)| cmp_ik(k, &ukb, self.3).is_lt()); if let Some((k, v)) = sl.get(i) {
-                    let (ek, t) = decode_mvcc_key(k)?; ret_if!(ek == ukb.as_ref() && t <= self.3, Ok(Some((ukb, t, v.clone()))));
+                jumped = false;
+                let r = self.0.as_ref().unwrap();
+                let c = r
+                    .0
+                    .index
+                    .partition_point(|b| cmp_ik(&b.first_internal_key, &self.2, u64::MAX).is_lt());
+                let bi = some_or!(c.checked_sub(1) => { ret_if!(!self.next_sst().await?, Ok(None)); continue });
+                if self.4 != Some(bi) {
+                    let bm = r.0.index[bi].clone();
+                    let dec = r.0.read_block(&r.1, &r.2, &bm).await?;
+                    (self.5, self.4) = (Some(OwnedBlockRevCursor::new(dec)), Some(bi));
+                    if bi > 0 {
+                        let prev_bm = r.0.index[bi - 1].clone();
+                        let prev_key = Bck {
+                            sst_id: r.0.sst_id_num,
+                            offset: prev_bm.offset,
+                        };
+                        if !r.2.has_l1_block(prev_key) {
+                            let (meta, st, ca) = (r.0.clone(), r.1.clone(), r.2.clone());
+                            tokio::spawn(async move {
+                                let _ = meta.read_block(&st, &ca, &prev_bm).await;
+                            });
+                        }
+                    }
+                }
+                if !self.5.as_mut().unwrap().seek_lt(&self.2)? {
+                    ret_if!(!self.next_sst().await?, Ok(None));
+                    continue;
+                }
+                bi
+            };
+            match self
+                .5
+                .as_mut()
+                .unwrap()
+                .next_prev_visible(&self.1, self.3, bi > 0)?
+            {
+                RevStep::Hit(ukb, ts, ev) => {
+                    self.2 = ukb.clone();
+                    return Ok(Some((ukb, ts, ev)));
+                }
+                RevStep::NeedsCrossBlockLookup(ukb) => {
+                    self.2 = ukb.clone();
+                    let hit = self
+                        .0
+                        .as_ref()
+                        .unwrap()
+                        .get_latest_visible(&ukb, self.3)
+                        .await?;
+                    when!(let Some((t, v)) = hit => return Ok(Some((ukb, t, v))));
+                }
+                RevStep::BelowMin => {
+                    self.6 = true;
+                    return Ok(None);
+                }
+                RevStep::Exhausted => {
+                    if bi == 0 {
+                        ret_if!(!self.next_sst().await?, Ok(None));
+                    } else {
+                        jumped = true;
+                    }
                 }
             }
         }
     }
-    }
 }
+
 pub(crate) struct PointLookup<'a>(&'a [u8], Lsn, (u64, u64));
-impl<'a> PointLookup<'a> { def_fns! { pub(crate) fn new(uk: &'a [u8], ts: Lsn) -> Self { Self(uk, ts, crate::bloom::double_hash(uk)) } } }
+impl<'a> PointLookup<'a> {
+    pub(crate) fn new(uk: &'a [u8], ts: Lsn) -> Self {
+        Self(uk, ts, crate::bloom::double_hash(uk))
+    }
+}
+
 impl Sfm {
-    def_fns! {
-        async fn read_block(&self, st: &Osc, ca: &Tc, e: &Bie, h: Option<u64>) -> R<(Arc<Db>, Option<usize>)> {
-            let key = Bck { sst_id: self.sst_id_num, offset: e.offset }; ca.get_or_load_block(key, &self.sst_id, h, || async {
-                let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
-                let raw = st.get_range(&self.sst_path, e.offset, end).await?; let d = Arc::new(decode_data_block(&raw)?); Ok((d, Some(raw)))
-            }).await
-        }
-        /// Cache-bypassing block read for Compaction / PITR bulk scans: reuses L1 if already
-        /// resident, otherwise fetches from object storage WITHOUT polluting L1 or NVMe L2.
-        async fn read_block_bypass(&self, st: &Osc, ca: &Tc, e: &Bie) -> R<Arc<Db>> {
-            let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
-            if let Some((dec, _)) = ca.get_block(key, None) { return Ok(dec); }
-            let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
+    async fn read_block(&self, st: &Osc, ca: &Tc, e: &Bie) -> R<Arc<Db>> {
+        let key = Bck {
+            sst_id: self.sst_id_num,
+            offset: e.offset,
+        };
+        ca.get_or_load_block(key, &self.sst_id, || async {
+            let end = e
+                .offset
+                .checked_add(e.len as u64)
+                .ok_or_else(|| cor("sst range overflow"))?;
             let raw = st.get_range(&self.sst_path, e.offset, end).await?;
-            Ok(Arc::new(decode_data_block(&raw)?))
-        }
-        pub(crate) async fn lookup(&self, st: &Osc, ca: &Tc, &PointLookup(uk, ts, h): &PointLookup<'_>) -> R<Option<(Lsn, Ev)>> {
-            ret_if!(uk < self.bounds.min_user_key.as_ref() || uk > self.bounds.max_user_key.as_ref() || !self.bloom.may_contain_hashes(h) || self.index.is_empty(), Ok(None));
-            let idx = self.index.partition_point(|b| !cmp_ik(&b.first_internal_key, uk, ts).is_gt()).saturating_sub(1);
-            for blk in self.index[idx..].iter().take(2) {
-                let (dec, hint) = self.read_block(st, ca, blk, Some(h.0)).await?; if let Some(pos) = hint {
-                    let (k, kts) = decode_mvcc_key(&dec.entries[pos].0)?; ret_if!(k == uk && kts <= ts, Ok(Some((kts, dec.entries[pos].1.clone()))));
-                }
-                let pos = dec.entries.partition_point(|(k, _)| cmp_ik(k, uk, ts).is_lt()); if let Some((k, v)) = dec.entries.get(pos) {
-                    let (ek, kts) = decode_mvcc_key(k)?; ret_if!(ek == uk && kts <= ts, Ok(Some((kts, v.clone())))); ret_if!(ek > uk, Ok(None));
-                }
-            }
-            Ok(None)
-        }
+            let d = if raw.len() >= 8192 {
+                let raw_c = raw.clone();
+                Arc::new(blocking("decode SST block", move || decode_data_block(&raw_c)).await??)
+            } else {
+                Arc::new(decode_data_block(&raw)?)
+            };
+            Ok((d, Some(raw)))
+        })
+        .await
     }
-}
-impl SstReader {
-    def_fns! {
-        fn range_empty(&self, s: &[u8], e: &[u8]) -> bool {
-            s >= e || e <= self.0.bounds.min_user_key.as_ref() || s > self.0.bounds.max_user_key.as_ref()
+
+    /// L1-bypassing block read for OLAP (`use_l2 = true`) and Compaction (`use_l2 = false`):
+    /// reuses L1 if already resident; when `use_l2` is enabled, hits & populates local NVMe L2
+    /// without polluting OLTP L1 RAM; compaction sets `use_l2 = false` to bypass both tiers.
+    async fn read_block_bypass(&self, st: &Osc, ca: &Tc, e: &Bie, use_l2: bool) -> R<Arc<Db>> {
+        let key = Bck {
+            sst_id: self.sst_id_num,
+            offset: e.offset,
+        };
+        if let Some(dec) = ca.get_block_bypass(key) {
+            return Ok(dec);
         }
-        pub(crate) async fn cache_uploaded(ca: &Tc, sst: &Sm, b: &B) -> R<()> {
-            Self::cache_full_sst(ca, sst, sst_id_key(&sst.id), b).await.map(|_| ())
+        if use_l2 && let Some(dec) = ca.get_decoded_l2(key, &self.sst_id).await {
+            return Ok(dec);
         }
-        pub async fn open(st: Osc, ca: Tc, sst: &Sm, sm: usize) -> R<Self> { Ok(Self(Self::load_footer(&st, &ca, sst, sm).await?, st, ca)) }
-        pub async fn get_latest_visible(&self, uk: &[u8], ts: Lsn) -> R<Option<(Lsn, Ev)>> {
-            self.0.lookup(&self.1, &self.2, &PointLookup::new(uk, ts)).await
-        }
-        pub async fn scan_range(&self, s: &[u8], e: &[u8], ts: Lsn) -> R<Vec<(B, Lsn, Ev)>> {
-            self.scan_range_limit(s, e, ts, None, false, |_, _| false).await
-        }
-        pub(crate) fn sst_id(&self) -> &str { self.0.sst_id.as_ref() }
-        pub(crate) fn may_contain_write_prefix(&self, pfx_hash: (u64, u64)) -> bool {
-            !self.0.bloom.has_write_prefix_bloom() || self.0.bloom.may_contain_hashes(pfx_hash)
-        }
-        pub fn into_cursor_all(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::normal()) }
-        pub(crate) fn into_cursor_all_bypass(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::bypass()) }
-        pub fn into_cursor_range(self, s: &[u8], e: &[u8]) -> SstCursor {
-            self.into_cursor_range_opts(s, e, false, None, None)
-        }
-        pub(crate) fn into_cursor_range_opts(
-            self, s: &[u8], e: &[u8], bypass: bool,
-            zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
-        ) -> SstCursor {
-            let mut c = SstCursor(None, 0, None, None, None, 0, None, CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped));
-            c.init_reader(self, Some((s, e)));
-            c
-        }
-        pub fn into_cursor_range_rev(self, s: &[u8], e: &[u8], ts: Lsn) -> SstRevCursor {
-            let done = self.0.index.is_empty() || self.range_empty(s, e);
-            SstRevCursor(Some(self), B::copy_from_slice(s), B::copy_from_slice(e), ts, None, None, 0, done, None)
-        }
-        // BUG-27: copy tail & blocks out of `full` (never zero-copy slice of `full`).
-        async fn cache_full_sst(ca: &Tc, sst: &Sm, id: u128, full: &B) -> R<Arc<Sfm>> {
-            let toff = usize::try_from(sst.meta_tail_offset).map_err(|_| cor("sst tail overflow"))?;
-            let tail = full.get(toff..).ok_or_else(|| cor("truncated SST tail"))?;
-            let f = Arc::new(parse_tail(sst, id, &B::copy_from_slice(tail), sst.meta_tail_offset)?); for (i, b) in f.index.iter().enumerate() {
-                when!(i > 0 && i % 64 == 0 => tokio::task::yield_now().await);
-                let s = usize::try_from(b.offset).map_err(|_| cor("sst block offset overflow"))?;
-                let e = s.checked_add(b.len as usize).ok_or_else(|| cor("sst block end overflow"))?;
-                let blk = full.get(s..e).ok_or_else(|| cor("sst block out of bounds"))?;
-                ca.put_encoded(Bck { sst_id: id, offset: b.offset }, B::copy_from_slice(blk));
-            }
-            ca.put_meta(id, f.clone()); Ok(f)
-        }
-        pub(crate) async fn load_footer(st: &Osc, ca: &Tc, sst: &Sm, sm: usize) -> R<Arc<Sfm>> {
-            let id = sst_id_key(&sst.id); ca.get_or_load_meta(id, || async {
-                if sst.file_size <= sm as u64 {
-                    let full = st.get(&sst.path).await?.ok_or_else(|| sto(format!("missing SST '{}'", sst.path)))?;
-                    return Self::cache_full_sst(ca, sst, id, &full).await;
-                }
-                let tail = st.get_range(&sst.path, sst.meta_tail_offset, sst.file_size).await?;
-                Ok(Arc::new(parse_tail(sst, id, &tail, sst.meta_tail_offset)?))
-            }).await
-        }
-        async fn visit_visible(&self, s: &[u8], e: &[u8], ts: Lsn, mut skip: impl FnMut(&[u8], Lsn) -> bool, mut on_row: impl FnMut(B, Lsn, &Ev) -> bool) -> R<()> {
-            let (mut cur, mut last, mut has) = (self.clone().into_cursor_range(s, e), Vec::new(), false);
-            while cur.seek_next_visible(ts, has.then_some(last.as_slice()), has).await? {
-                let (ik, v) = cur.peek().unwrap(); let (uk, kts) = decode_mvcc_key(ik)?; last.clear(); last.extend_from_slice(uk); has = true;
-                brk_if!(!skip(&last, kts) && !on_row(B::copy_from_slice(&last), kts, v));
-            }
-            Ok(())
-        }
-        pub async fn scan_range_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>, puts: bool, skip: impl FnMut(&[u8], Lsn) -> bool) -> R<Vec<(B, Lsn, Ev)>> {
-            ret_if!(lim == Some(0), Ok(Vec::new())); let mut out = Vec::new();
-            self.visit_visible(s, e, ts, skip, |k, t, v| { when!(!(puts && matches!(v, Ev::Delete)) => out.push((k, t, v.clone()))); !lim.is_some_and(|l| out.len() >= l) }).await?;
-            Ok(out)
-        }
-        pub async fn scan_puts_budgeted(&self, s: &[u8], e: &[u8], ts: Lsn, mr: usize, mb: usize, skip: impl FnMut(&[u8], Lsn) -> bool) -> R<(Vec<(B, B)>, bool)> {
-            ret_if!(mr == 0, Ok((Vec::new(), false))); let (mut out, mut used, mut more) = (Vec::with_capacity(mr.min(1024)), 0, false);
-            self.visit_visible(s, e, ts, skip, |k, _, v| {
-                let Ev::Put(val) = v else { return true }; let ok = push_budget(&mut out, &mut used, mr, mb, k, val.clone()); more |= !ok; ok
-            }).await?; Ok((out, more))
-        }
-    }
-}
-def_enum! { pub(crate) enum MergeSource { Mem(MemCursor), Sst(Box<SstCursor>) } }
-impl MergeSource {
-    def_fns! {
-        pub(crate) async fn next_internal(&mut self, sk: Option<&[u8]>) -> R<Option<(B, Ev)>> {
-            match self { Self::Mem(m) => Ok(m.next_internal(sk)), Self::Sst(s) => s.next_internal(sk).await }
-        }
-        pub(crate) fn peek(&self) -> Option<(&[u8], &Ev)> { match self { Self::Mem(m) => m.peek(), Self::Sst(s) => s.peek() } }
-        pub(crate) fn try_advance_in_mem(&mut self, ts: Lsn, sk: Option<&[u8]>) -> Option<R<bool>> {
-            match self { Self::Mem(m) => Some(Ok(m.seek_next_visible(ts, sk, true))), Self::Sst(s) => s.try_advance_in_mem(ts, sk, true) }
-        }
-        pub(crate) async fn seek_next_visible(&mut self, ts: Lsn, sk: Option<&[u8]>, st: bool) -> R<bool> {
-            match self { Self::Mem(m) => Ok(m.seek_next_visible(ts, sk, st)), Self::Sst(s) => s.seek_next_visible(ts, sk, st).await }
-        }
-        pub(crate) async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
-            match self { Self::Mem(m) => Ok((m.seek_ge(target, ts), 0)), Self::Sst(s) => s.seek_ge(target, ts).await }
-        }
-    }
-}
-pub(crate) type ClippedSource = (MergeSource, Option<Scm>);
-def_struct! { pub(crate) struct HeapMerger(Vec<ClippedSource>, BinaryHeap<Reverse<(InternalKey, usize)>>, Vec<Option<Ev>>, pub(crate) u64); }
-impl HeapMerger {
-    def_fns! {
-        pub(crate) async fn new(sources: Vec<ClippedSource>) -> R<Self> {
-            let n = sources.len(); let mut s = Self(sources, BinaryHeap::with_capacity(n), vec![None; n], 0);
-            for i in 0..n { s.advance(i, None).await?; }
-            Ok(s)
-        }
-        pub(crate) fn pop(&mut self) -> Option<(B, Ev, usize)> {
-            let Reverse((InternalKey(ik), i)) = self.1.pop()?; Some((ik, self.2[i].take().expect("pending merge val"), i))
-        }
-        pub(crate) fn clip_allows(&self, i: usize, uk: &[u8]) -> bool { self.0[i].1.as_ref().is_none_or(|c| c.allows_key(uk)) }
-        pub(crate) async fn advance(&mut self, i: usize, skip: Option<&[u8]>) -> R<()> {
-            if let Some((nk, nv)) = self.0[i].0.next_internal(skip).await? {
-                (self.3, self.2[i]) = (self.3 + (nk.len() + nv.approx_len()) as u64, Some(nv)); self.1.push(Reverse((InternalKey::from_raw(nk), i)));
-            }
-            Ok(())
-        }
-    }
-}
-def_fns! {
-    pub(crate) async fn push_clipped_sst_sources(out: &mut Vec<ClippedSource>, st: &Osc, ca: &Tc, sm: usize, ssts: &[Sm], clips: &BTreeMap<String, Scm>, concat: bool) -> R<()> {
-        ret_if!(ssts.is_empty(), Ok(())); let any_c = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
-        if concat && !any_c && ssts.len() > 1 {
-            out.push((MergeSource::Sst(Box::new(SstCursor::concat_with_bypass(st.clone(), ca.clone(), sm, ssts.to_vec(), None, true))), None));
+        let end = e
+            .offset
+            .checked_add(e.len as u64)
+            .ok_or_else(|| cor("sst range overflow"))?;
+        let raw = st.get_range(&self.sst_path, e.offset, end).await?;
+        let dec = if raw.len() >= 8192 {
+            let raw_c = raw.clone();
+            Arc::new(blocking("decode SST block", move || decode_data_block(&raw_c)).await??)
         } else {
-            let cm: Vec<_> = ssts.iter().map(|s| clips.get(&s.id).cloned()).collect();
-            for (r, clip) in open_sst_readers(st, ca, sm, ssts.iter().cloned()).await?.into_iter().zip(cm) {
-                out.push((MergeSource::Sst(Box::new(r.into_cursor_all_bypass())), clip));
+            Arc::new(decode_data_block(&raw)?)
+        };
+        if use_l2 {
+            ca.schedule_l2_write_raw(key, &self.sst_id, raw);
+        }
+        Ok(dec)
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        st: &Osc,
+        ca: &Tc,
+        &PointLookup(uk, ts, h): &PointLookup<'_>,
+    ) -> R<Option<(Lsn, Ev)>> {
+        ret_if!(
+            uk < self.bounds.min_user_key.as_ref()
+                || uk > self.bounds.max_user_key.as_ref()
+                || !self.bloom.may_contain_hashes(h)
+                || self.index.is_empty(),
+            Ok(None)
+        );
+        let idx = self
+            .index
+            .partition_point(|b| !cmp_ik(&b.first_internal_key, uk, ts).is_gt())
+            .saturating_sub(1);
+        for blk in self.index[idx..].iter().take(2) {
+            let dec = self.read_block(st, ca, blk).await?;
+            if let Some(hit) = dec.lookup_latest(uk, ts)? {
+                return Ok(Some(hit));
             }
+            if let Some(lk) = dec.last_key()?
+                && cmp_ik(&lk, uk, ts).is_gt()
+            {
+                break;
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl SstReader {
+    fn range_empty(&self, s: &[u8], e: &[u8]) -> bool {
+        s >= e
+            || e <= self.0.bounds.min_user_key.as_ref()
+            || s > self.0.bounds.max_user_key.as_ref()
+    }
+
+    pub(crate) async fn cache_uploaded(ca: &Tc, sst: &Sm, b: &B) -> R<()> {
+        Self::cache_full_sst(ca, sst, sst_id_key(&sst.id), b)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn open(st: Osc, ca: Tc, sst: &Sm, sm: usize) -> R<Self> {
+        Ok(Self(Self::load_footer(&st, &ca, sst, sm).await?, st, ca))
+    }
+
+    pub async fn get_latest_visible(&self, uk: &[u8], ts: Lsn) -> R<Option<(Lsn, Ev)>> {
+        self.0.lookup(&self.1, &self.2, &PointLookup::new(uk, ts)).await
+    }
+
+    pub async fn scan_range(&self, s: &[u8], e: &[u8], ts: Lsn) -> R<Vec<(B, Lsn, Ev)>> {
+        self.scan_range_limit(s, e, ts, None, false, |_, _| false)
+            .await
+    }
+
+    pub(crate) fn sst_id(&self) -> &str {
+        self.0.sst_id.as_ref()
+    }
+
+    pub(crate) fn may_contain_write_prefix(&self, pfx_hash: (u64, u64)) -> bool {
+        !self.0.bloom.has_write_prefix_bloom() || self.0.bloom.may_contain_hashes(pfx_hash)
+    }
+
+    pub fn into_cursor_all(self) -> SstCursor {
+        SstCursor {
+            reader: Some(self),
+            next_blk: 0,
+            seek_target: None,
+            end_bound: None,
+            blk_cur: None,
+            seq: None,
+            prefetch: CursorPrefetch::normal(),
+        }
+    }
+
+    pub(crate) fn into_cursor_all_bypass(self) -> SstCursor {
+        SstCursor {
+            reader: Some(self),
+            next_blk: 0,
+            seek_target: None,
+            end_bound: None,
+            blk_cur: None,
+            seq: None,
+            prefetch: CursorPrefetch::bypass(),
+        }
+    }
+
+    pub fn into_cursor_range(self, s: &[u8], e: &[u8]) -> SstCursor {
+        self.into_cursor_range_opts(s, e, false, None, None)
+    }
+
+    pub(crate) fn into_cursor_range_opts(
+        self,
+        s: &[u8],
+        e: &[u8],
+        bypass: bool,
+        zone_preds: Option<Arc<[ZoneMapPred]>>,
+        zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> SstCursor {
+        let mut c = SstCursor {
+            reader: None,
+            next_blk: 0,
+            seek_target: None,
+            end_bound: None,
+            blk_cur: None,
+            seq: None,
+            prefetch: CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped),
+        };
+        c.init_reader(self, Some((s, e)));
+        c
+    }
+
+    pub fn into_cursor_range_rev(self, s: &[u8], e: &[u8], ts: Lsn) -> SstRevCursor {
+        let done = self.0.index.is_empty() || self.range_empty(s, e);
+        SstRevCursor(
+            Some(self),
+            B::copy_from_slice(s),
+            B::copy_from_slice(e),
+            ts,
+            None,
+            None,
+            done,
+            None,
+        )
+    }
+
+    // BUG-27: copy tail & blocks out of `full` (never zero-copy slice of `full`).
+    async fn cache_full_sst(ca: &Tc, sst: &Sm, id: u128, full: &B) -> R<Arc<Sfm>> {
+        let toff =
+            usize::try_from(sst.meta_tail_offset).map_err(|_| cor("sst tail overflow"))?;
+        let tail = full.get(toff..).ok_or_else(|| cor("truncated SST tail"))?;
+        let tail_bytes = B::copy_from_slice(tail);
+        let f = Arc::new(parse_tail(
+            sst,
+            id,
+            &tail_bytes,
+            sst.meta_tail_offset,
+        )?);
+        ca.schedule_l2_write_raw(
+            Bck {
+                sst_id: id,
+                offset: L2_FOOTER_OFFSET,
+            },
+            &sst.id,
+            tail_bytes,
+        );
+        for (i, b) in f.index.iter().enumerate() {
+            when!(i > 0 && i % 64 == 0 => tokio::task::yield_now().await);
+            let s = usize::try_from(b.offset).map_err(|_| cor("sst block offset overflow"))?;
+            let e = s
+                .checked_add(b.len as usize)
+                .ok_or_else(|| cor("sst block end overflow"))?;
+            let blk = full
+                .get(s..e)
+                .ok_or_else(|| cor("sst block out of bounds"))?;
+            ca.put_encoded(
+                Bck {
+                    sst_id: id,
+                    offset: b.offset,
+                },
+                B::copy_from_slice(blk),
+            );
+        }
+        ca.put_meta(id, f.clone());
+        Ok(f)
+    }
+
+    pub(crate) async fn load_footer(st: &Osc, ca: &Tc, sst: &Sm, sm: usize) -> R<Arc<Sfm>> {
+        let id = sst_id_key(&sst.id);
+        ca.get_or_load_meta(id, || async {
+            if let Some(tail) = ca.get_footer_l2(&sst.id).await
+                && let Ok(parsed) = parse_tail(sst, id, &tail, sst.meta_tail_offset)
+            {
+                return Ok(Arc::new(parsed));
+            }
+            if sst.file_size <= sm as u64 {
+                let full = st
+                    .get(&sst.path)
+                    .await?
+                    .ok_or_else(|| sto(format!("missing SST '{}'", sst.path)))?;
+                return Self::cache_full_sst(ca, sst, id, &full).await;
+            }
+            let tail = st
+                .get_range(&sst.path, sst.meta_tail_offset, sst.file_size)
+                .await?;
+            let parsed = Arc::new(parse_tail(sst, id, &tail, sst.meta_tail_offset)?);
+            ca.schedule_l2_write_raw(
+                Bck {
+                    sst_id: id,
+                    offset: L2_FOOTER_OFFSET,
+                },
+                &sst.id,
+                tail,
+            );
+            Ok(parsed)
+        })
+        .await
+    }
+
+    async fn visit_visible(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: Lsn,
+        mut skip: impl FnMut(&[u8], Lsn) -> bool,
+        mut on_row: impl FnMut(B, Lsn, &Ev) -> bool,
+    ) -> R<()> {
+        let (mut cur, mut last, mut has) = (self.clone().into_cursor_range(s, e), Vec::new(), false);
+        while cur
+            .seek_next_visible(ts, has.then_some(last.as_slice()), has)
+            .await?
+        {
+            let (ik, v) = cur.peek().unwrap();
+            let (uk, kts) = decode_mvcc_key(ik)?;
+            last.clear();
+            last.extend_from_slice(uk);
+            has = true;
+            brk_if!(!skip(&last, kts) && !on_row(B::copy_from_slice(&last), kts, v));
         }
         Ok(())
     }
-    pub(crate) async fn open_sst_readers(st: &Osc, ca: &Tc, sm: usize, ssts: impl IntoIterator<Item = Sm>) -> R<Vec<SstReader>> {
-        let (mut hit, mut miss) = (Vec::new(), Vec::new()); for (i, sst) in ssts.into_iter().enumerate() {
-            match ca.peek_meta(sst_id_key(&sst.id)) { Some(f) => { let _ = ca.get_meta(sst_id_key(&sst.id)); hit.push((i, SstReader(f, st.clone(), ca.clone()))); } None => miss.push((i, sst)) }
+
+    pub async fn scan_range_limit(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: Lsn,
+        lim: Option<usize>,
+        puts: bool,
+        skip: impl FnMut(&[u8], Lsn) -> bool,
+    ) -> R<Vec<(B, Lsn, Ev)>> {
+        ret_if!(lim == Some(0), Ok(Vec::new()));
+        let mut out = Vec::new();
+        self.visit_visible(s, e, ts, skip, |k, t, v| {
+            when!(!(puts && matches!(v, Ev::Delete)) => out.push((k, t, v.clone())));
+            !lim.is_some_and(|l| out.len() >= l)
+        })
+        .await?;
+        Ok(out)
+    }
+
+    pub async fn scan_puts_budgeted(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: Lsn,
+        mr: usize,
+        mb: usize,
+        skip: impl FnMut(&[u8], Lsn) -> bool,
+    ) -> R<(Vec<(B, B)>, bool)> {
+        ret_if!(mr == 0, Ok((Vec::new(), false)));
+        let (mut out, mut used, mut more) = (Vec::with_capacity(mr.min(1024)), 0, false);
+        self.visit_visible(s, e, ts, skip, |k, _, v| {
+            let Ev::Put(val) = v else { return true };
+            let ok = push_budget(&mut out, &mut used, mr, mb, k, val.clone());
+            more |= !ok;
+            ok
+        })
+        .await?;
+        Ok((out, more))
+    }
+}
+
+pub(crate) enum MergeSource {
+    Mem(MemCursor),
+    Sst(Box<SstCursor>),
+}
+impl MergeSource {
+    pub(crate) async fn next_internal(&mut self, sk: Option<&[u8]>) -> R<Option<(B, Ev)>> {
+        match self {
+            Self::Mem(m) => Ok(m.next_internal(sk)),
+            Self::Sst(s) => s.next_internal(sk).await,
         }
-        ret_if!(miss.is_empty(), Ok(hit.into_iter().map(|(_, r)| r).collect()));
-        let loaded = crate::load_parallel(miss, 16, |(i, sst)| { let (st, ca) = (st.clone(), ca.clone()); async move { Ok(Some((i, SstReader::open(st, ca, &sst, sm).await?))) } }).await?;
-        let mut slots: Vec<Option<SstReader>> = (0..hit.len() + loaded.len()).map(|_| None).collect();
-        hit.into_iter().chain(loaded).for_each(|(i, r)| slots[i] = Some(r)); Ok(slots.into_iter().flatten().collect())
     }
-    // STOR-P0-4: Normalize MVCC_WRITE (0x06) bounds by stripping `!commit_ts`.
-    pub(crate) fn mvcc_bound<'a>(uk: &'a [u8], fill: u8) -> Cow<'a, [u8]> {
-        ret_if!(!simpledb_common::codec::is_mvcc_write_key(uk), Cow::Borrowed(uk)); let (mut v, n) = (uk.to_vec(), uk.len());
-        v[n - 8..].fill(fill); Cow::Owned(v)
+    pub(crate) fn peek(&self) -> Option<(&[u8], &Ev)> {
+        match self {
+            Self::Mem(m) => m.peek(),
+            Self::Sst(s) => s.peek(),
+        }
     }
-    pub(crate) fn is_level_disjoint(ssts: &[Sm]) -> bool {
-        ssts.windows(2).all(|w| mvcc_bound(&w[0].max_user_key, 0xFF).as_ref() < mvcc_bound(&w[1].min_user_key, 0).as_ref())
+    pub(crate) fn try_advance_in_mem(&mut self, ts: Lsn, sk: Option<&[u8]>) -> Option<R<bool>> {
+        match self {
+            Self::Mem(m) => Some(Ok(m.seek_next_visible(ts, sk, true))),
+            Self::Sst(s) => s.try_advance_in_mem(ts, sk, true),
+        }
     }
+    pub(crate) async fn seek_next_visible(&mut self, ts: Lsn, sk: Option<&[u8]>, st: bool) -> R<bool> {
+        match self {
+            Self::Mem(m) => Ok(m.seek_next_visible(ts, sk, st)),
+            Self::Sst(s) => s.seek_next_visible(ts, sk, st).await,
+        }
+    }
+    pub(crate) async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
+        match self {
+            Self::Mem(m) => Ok((m.seek_ge(target, ts), 0)),
+            Self::Sst(s) => s.seek_ge(target, ts).await,
+        }
+    }
+}
+
+pub(crate) type ClippedSource = (MergeSource, Option<Scm>);
+pub(crate) struct HeapMerger(
+    Vec<ClippedSource>,
+    BinaryHeap<Reverse<(InternalKey, usize)>>,
+    Vec<Option<Ev>>,
+    pub(crate) u64,
+);
+impl HeapMerger {
+    pub(crate) async fn new(sources: Vec<ClippedSource>) -> R<Self> {
+        let n = sources.len();
+        let mut s = Self(sources, BinaryHeap::with_capacity(n), vec![None; n], 0);
+        for i in 0..n {
+            s.advance(i, None).await?;
+        }
+        Ok(s)
+    }
+    pub(crate) fn pop(&mut self) -> Option<(B, Ev, usize)> {
+        let Reverse((InternalKey(ik), i)) = self.1.pop()?;
+        Some((ik, self.2[i].take().expect("pending merge val"), i))
+    }
+    pub(crate) fn clip_allows(&self, i: usize, uk: &[u8]) -> bool {
+        self.0[i].1.as_ref().is_none_or(|c| c.allows_key(uk))
+    }
+    pub(crate) async fn advance(&mut self, i: usize, skip: Option<&[u8]>) -> R<()> {
+        if let Some((nk, nv)) = self.0[i].0.next_internal(skip).await? {
+            (self.3, self.2[i]) = (self.3 + (nk.len() + nv.approx_len()) as u64, Some(nv));
+            self.1.push(Reverse((InternalKey::from_raw(nk), i)));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn push_clipped_sst_sources(
+    out: &mut Vec<ClippedSource>,
+    st: &Osc,
+    ca: &Tc,
+    sm: usize,
+    ssts: &[Sm],
+    clips: &BTreeMap<String, Scm>,
+    concat: bool,
+) -> R<()> {
+    ret_if!(ssts.is_empty(), Ok(()));
+    let any_c = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
+    if concat && !any_c && ssts.len() > 1 {
+        out.push((
+            MergeSource::Sst(Box::new(SstCursor::concat_with_bypass(
+                st.clone(),
+                ca.clone(),
+                sm,
+                ssts.to_vec(),
+                None,
+                true,
+            ))),
+            None,
+        ));
+    } else {
+        let cm: Vec<_> = ssts.iter().map(|s| clips.get(&s.id).cloned()).collect();
+        for (r, clip) in open_sst_readers(st, ca, sm, ssts.iter().cloned())
+            .await?
+            .into_iter()
+            .zip(cm)
+        {
+            out.push((MergeSource::Sst(Box::new(r.into_cursor_all_bypass())), clip));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn open_sst_readers(
+    st: &Osc,
+    ca: &Tc,
+    sm: usize,
+    ssts: impl IntoIterator<Item = Sm>,
+) -> R<Vec<SstReader>> {
+    let (mut hit, mut miss) = (Vec::new(), Vec::new());
+    for (i, sst) in ssts.into_iter().enumerate() {
+        match ca.peek_meta(sst_id_key(&sst.id)) {
+            Some(f) => {
+                let _ = ca.get_meta(sst_id_key(&sst.id));
+                hit.push((i, SstReader(f, st.clone(), ca.clone())));
+            }
+            None => miss.push((i, sst)),
+        }
+    }
+    ret_if!(
+        miss.is_empty(),
+        Ok(hit.into_iter().map(|(_, r)| r).collect())
+    );
+    let loaded = crate::load_parallel(miss, 16, |(i, sst)| {
+        let (st, ca) = (st.clone(), ca.clone());
+        async move { Ok(Some((i, SstReader::open(st, ca, &sst, sm).await?))) }
+    })
+    .await?;
+    let mut slots: Vec<Option<SstReader>> = (0..hit.len() + loaded.len()).map(|_| None).collect();
+    hit.into_iter()
+        .chain(loaded)
+        .for_each(|(i, r)| slots[i] = Some(r));
+    Ok(slots.into_iter().flatten().collect())
+}
+
+// STOR-P0-4: Normalize MVCC_WRITE (0x06) bounds by stripping `!commit_ts`.
+pub(crate) fn mvcc_bound<'a>(uk: &'a [u8], fill: u8) -> Cow<'a, [u8]> {
+    ret_if!(
+        !simpledb_common::codec::is_mvcc_write_key(uk),
+        Cow::Borrowed(uk)
+    );
+    let (mut v, n) = (uk.to_vec(), uk.len());
+    v[n - 8..].fill(fill);
+    Cow::Owned(v)
+}
+
+pub(crate) fn is_level_disjoint(ssts: &[Sm]) -> bool {
+    ssts.windows(2)
+        .all(|w| mvcc_bound(&w[0].max_user_key, 0xFF).as_ref() < mvcc_bound(&w[1].min_user_key, 0).as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ObjectStoreClient, bloom::double_hash, cache::TieredCache};
+    use crate::mvcc_lock::{MvccWrite, MvccWriteKind};
+    use proptest::prelude::*;
     use simpledb_common::Datum;
-    use simpledb_common::codec::{encode_mvcc_key, encode_mvcc_row_logical_key, encode_mvcc_write_key, encode_mvcc_write_key_prefix, encode_pk_suffix};
+    use simpledb_common::codec::{
+        encode_mvcc_key, encode_mvcc_row_logical_key, encode_mvcc_write_key,
+        encode_mvcc_write_key_prefix, encode_pk_suffix, encode_row_inline_datums,
+    };
 
     #[tokio::test]
-    async fn phase_e2_cf_write_prefix_bloom_preserves_smdbsst2_and_filters_misses() {
+    async fn phase_e2_cf_write_prefix_bloom_writes_smdbsst4_and_filters_misses() {
         let mut b = SstBuilder::new(4096, 10);
         let (tid, tbl) = (7u64, 42u32);
         let mut present = Vec::new();
@@ -971,29 +2529,26 @@ mod tests {
             let wk = encode_mvcc_write_key(tid, tbl, &lk, 1000 + id as u64);
             let pfx = encode_mvcc_write_key_prefix(tid, tbl, &lk);
             present.push(pfx);
-            b.add(encode_mvcc_key(&wk, 100), Ev::Put(B::from_static(b"v"))).unwrap();
+            b.add(encode_mvcc_key(&wk, 100), Ev::Put(B::from_static(b"v")))
+                .unwrap();
         }
         let built = b.finish().unwrap();
-        assert_eq!(&built.bytes[built.bytes.len() - 8..], b"SMDBSST2", "SST magic must remain SMDBSST2");
-        let meta = Sm {
-            id: "sst-pfx".into(),
-            path: "sst/l0/write_test.sst".into(),
-            level: 0,
-            file_size: built.bytes.len() as u64,
-            meta_tail_offset: built.meta_tail_offset,
-            min_user_key: built.bounds.min_user_key,
-            max_user_key: built.bounds.max_user_key,
-            min_ts: built.bounds.min_ts,
-            max_ts: built.bounds.max_ts,
-            entry_count: built.bounds.entry_count,
-            tenant_bytes: built.tenant_bytes,
-        };
-        let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        assert_eq!(
+            &built.bytes[built.bytes.len() - 8..],
+            SST_MAGIC_V4,
+            "SST magic must be SMDBSST4"
+        );
+        let meta = mk_meta("sst-pfx", "sst/l0/write_test.sst", &built);
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
         osc.put(&meta.path, built.bytes.clone()).await.unwrap();
         let cache = TieredCache::new(1 << 20, None);
         let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
         for pfx in &present {
-            assert!(reader.may_contain_write_prefix(double_hash(pfx)), "present CF_WRITE prefix must never false-negative");
+            assert!(
+                reader.may_contain_write_prefix(double_hash(pfx)),
+                "present CF_WRITE prefix must never false-negative"
+            );
         }
         let mut rejected = 0usize;
         for id in 10_000i64..10_200 {
@@ -1003,12 +2558,11 @@ mod tests {
                 rejected += 1;
             }
         }
-        assert!(rejected >= 180, "expected >=90% prefix Bloom rejection for absent keys, got {rejected}/200");
+        assert!(
+            rejected >= 180,
+            "expected >=90% prefix Bloom rejection for absent keys, got {rejected}/200"
+        );
     }
-
-    use crate::mvcc_lock::{MvccWrite, MvccWriteKind};
-    use proptest::prelude::*;
-    use simpledb_common::codec::encode_row_inline_datums;
 
     fn mk_meta(id: &str, path: &str, built: &BuiltSst) -> Sm {
         Sm {
@@ -1027,43 +2581,540 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sst_v4_pax_roundtrip_columnar_access_and_zstd_ratio() {
+        let mut b_kv_lz4 = SstBuilder::with_options(16 << 10, 10, SstCompression::Lz4, false);
+        let mut b_pax_zstd = SstBuilder::with_options(16 << 10, 10, SstCompression::Zstd(1), true);
+        let (tid, tbl) = (1u64, 55u32);
+        let mut expected_rows = Vec::new();
+        for pk in 0i64..600 {
+            let rk = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+            let ik = encode_mvcc_key(&rk, 100);
+            let row = encode_row_inline_datums(&[
+                Datum::Int64(pk),
+                Datum::Date(10_000 + (pk % 30) as i32),
+                if pk % 7 == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Decimal(simpledb_common::Decimal::new(1000 + pk, 2))
+                },
+                Datum::Bool(pk % 2 == 0),
+                Datum::String(if pk % 3 == 0 { "MAIL" } else { "SHIP" }.into()),
+                Datum::String(format!("verbose comment text padding for row {}", pk % 11)),
+            ]);
+            expected_rows.push((rk, row.clone()));
+            b_kv_lz4.add(ik.clone(), Ev::Put(row.clone())).unwrap();
+            b_pax_zstd.add(ik, Ev::Put(row)).unwrap();
+        }
+        let built_lz4 = b_kv_lz4.finish().unwrap();
+        let built_pax = b_pax_zstd.finish().unwrap();
+        assert_eq!(&built_pax.bytes[built_pax.bytes.len() - 8..], SST_MAGIC_V4);
+        assert!(
+            built_pax.bytes.len() < built_lz4.bytes.len(),
+            "PAX+Zstd ({}) should be smaller than KV+LZ4 ({})",
+            built_pax.bytes.len(),
+            built_lz4.bytes.len()
+        );
+
+        let meta = mk_meta("sst-pax", "sst/l2/pax.sst", &built_pax);
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built_pax.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(4 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+
+        // Point lookups must return bit-for-bit identical row bytes.
+        for (rk, orig) in expected_rows.iter().step_by(17) {
+            let hit = reader.get_latest_visible(rk, 200).await.unwrap().unwrap();
+            assert_eq!(hit.0, 100);
+            assert_eq!(hit.1, Ev::Put(orig.clone()));
+        }
+
+        // Direct PAX columnar visitor must see PAX blocks and exact typed column values.
+        let start = simpledb_common::codec::encode_table_row_prefix(tid, tbl);
+        let end = simpledb_common::codec::prefix_end(&start).unwrap();
+        let mut cur = reader.clone().into_cursor_range(&start, &end);
+        let mut pax_blocks = 0usize;
+        let mut sum_pk = 0i64;
+        let mut non_null_dec = 0usize;
+        let mut mail_cnt = 0usize;
+        cur.visit_single_pax_or_kv(
+            200,
+            &start,
+            &end,
+            None,
+            None,
+            |item| match item {
+                PaxOrKv::Pax(pax, rows) => {
+                    pax_blocks += 1;
+                    let (k0, bm0, data0) = pax.fixed_col_raw(0).unwrap();
+                    assert_eq!(k0, PaxColKind::I64);
+                    assert!(bm0.is_none());
+                    let (k2, bm2, _data2) = pax.fixed_col_raw(2).unwrap();
+                    assert_eq!(k2, PaxColKind::Decimal16);
+                    let bm2 = bm2.unwrap();
+                    for &ri in rows {
+                        let ri = ri as usize;
+                        let pk = i64::from_le_bytes(data0[ri * 8..ri * 8 + 8].try_into().unwrap());
+                        sum_pk += pk;
+                        if (bm2[ri >> 3] & (1u8 << (ri & 7))) != 0 {
+                            non_null_dec += 1;
+                        }
+                        if pax.var_cell_at(4, ri) == Some(b"MAIL") {
+                            mail_cnt += 1;
+                        }
+                    }
+                    Ok(true)
+                }
+                PaxOrKv::Kv(_, _, _) => panic!("expected pure PAX blocks, got KV fallback"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pax_blocks >= 2);
+        assert_eq!(sum_pk, (0i64..600).sum::<i64>());
+        assert_eq!(non_null_dec, (0..600).filter(|i| i % 7 != 0).count());
+        assert_eq!(mail_cnt, 200);
+
+        // Reverse scan must also reconstruct exact bit-identical rows in descending order.
+        let mut rev = reader.into_cursor_range_rev(&start, &end, 200);
+        let mut got_rev = Vec::new();
+        while let Some((uk, _, Ev::Put(val))) = rev.prev_visible(None).await.unwrap() {
+            got_rev.push((uk, val));
+        }
+        got_rev.reverse();
+        assert_eq!(got_rev, expected_rows);
+    }
+
+    #[tokio::test]
+    async fn sst_v4_mvcc_pax_roundtrip_and_visibility() {
+        use crate::mvcc_lock::{MvccWrite, MvccWriteKind};
+        use simpledb_common::codec::{
+            MVCC_SUBTAG_ROW, encode_mvcc_write_key, encode_mvcc_write_subtag_prefix,
+            encode_row_inline_datums,
+        };
+        use simpledb_common::types::Datum;
+
+        let (tid, tbl) = (3u64, 19u32);
+        let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Zstd(1), true);
+        let mut expected_v1 = 0i64;
+        let mut expected_v2 = 0i64;
+        let mut samples = Vec::new();
+        for pk in 0i64..400 {
+            let mut lk = vec![MVCC_SUBTAG_ROW];
+            lk.extend_from_slice(&pk.to_be_bytes());
+            // Newer version at commit_ts = 200 (only for even pks!)
+            if pk % 2 == 0 {
+                let wk2 = encode_mvcc_write_key(tid, tbl, &lk, 200);
+                let row2 = encode_row_inline_datums(&[
+                    Datum::Int64(pk * 10),
+                    Datum::Date(12_000 + (pk % 20) as i32),
+                    Datum::String("V2".into()),
+                ]);
+                let mw2 = MvccWrite {
+                    start_ts: 190,
+                    kind: MvccWriteKind::PutInline(row2),
+                    has_overlapped_rollback: pk % 4 == 0,
+                }
+                .encode()
+                .unwrap();
+                samples.push((wk2.clone(), mw2.clone()));
+                builder.add(encode_mvcc_key(&wk2, 201), Ev::Put(mw2)).unwrap();
+                expected_v2 += pk * 10;
+            } else {
+                expected_v2 += pk;
+            }
+            // Base version at commit_ts = 100 (for every pk)
+            let wk1 = encode_mvcc_write_key(tid, tbl, &lk, 100);
+            let row1 = encode_row_inline_datums(&[
+                Datum::Int64(pk),
+                Datum::Date(10_000 + (pk % 20) as i32),
+                Datum::String("V1".into()),
+            ]);
+            let mw1 = MvccWrite {
+                start_ts: 90,
+                kind: MvccWriteKind::PutInline(row1),
+                has_overlapped_rollback: false,
+            }
+            .encode()
+            .unwrap();
+            samples.push((wk1.clone(), mw1.clone()));
+            builder.add(encode_mvcc_key(&wk1, 101), Ev::Put(mw1)).unwrap();
+            expected_v1 += pk;
+        }
+        let built = builder.finish().unwrap();
+        let meta = mk_meta("sst-mvcc-pax", "sst/l1/mvcc_pax.sst", &built);
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(4 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+
+        // Point lookups reconstruct bit-identical MvccWrite::PutInline (including overlapped_rollback bit).
+        for (wk, orig) in samples.iter().step_by(23) {
+            let hit = reader.get_latest_visible(wk, 500).await.unwrap().unwrap();
+            assert_eq!(hit.1, Ev::Put(orig.clone()));
+        }
+
+        let start = encode_mvcc_write_subtag_prefix(tid, tbl, MVCC_SUBTAG_ROW);
+        let end = simpledb_common::codec::prefix_end(&start).unwrap();
+
+        // Snapshot at read_ts = 150 must see ONLY v1 (skipping future commit_ts = 200).
+        let mut st150 = MvccPaxState::default();
+        let mut sum150 = 0i64;
+        let mut pax_blks = 0usize;
+        let mut cur150 = reader.clone().into_cursor_range(&start, &end);
+        cur150
+            .visit_single_pax_or_kv(500, &start, &end, Some((150, &mut st150)), None, |item| {
+                match item {
+                    PaxOrKv::Pax(pax, rows) => {
+                        assert_eq!(pax.row_mode(), PAX_MODE_MVCC_INLINE_ROW);
+                        pax_blks += 1;
+                        let (_, _, data0) = pax.fixed_col_raw(0).unwrap();
+                        for &ri in rows {
+                            let ri = ri as usize;
+                            sum150 += i64::from_le_bytes(data0[ri * 8..ri * 8 + 8].try_into().unwrap());
+                        }
+                        Ok(true)
+                    }
+                    PaxOrKv::Kv(_, _, _) => panic!("expected PAX_MODE_MVCC_INLINE_ROW blocks"),
+                }
+            })
+            .await
+            .unwrap();
+        assert!(pax_blks >= 2);
+        assert_eq!(sum150, expected_v1);
+        assert_eq!(st150.max_future_cts, Some(200));
+
+        // Snapshot at read_ts = 250 must see v2 for even pks and v1 for odd pks (deduping older v1 on evens!).
+        let mut st250 = MvccPaxState::default();
+        let mut sum250 = 0i64;
+        let mut cur250 = reader.into_cursor_range(&start, &end);
+        cur250
+            .visit_single_pax_or_kv(500, &start, &end, Some((250, &mut st250)), None, |item| {
+                match item {
+                    PaxOrKv::Pax(pax, rows) => {
+                        let (_, _, data0) = pax.fixed_col_raw(0).unwrap();
+                        for &ri in rows {
+                            let ri = ri as usize;
+                            sum250 += i64::from_le_bytes(data0[ri * 8..ri * 8 + 8].try_into().unwrap());
+                        }
+                        Ok(true)
+                    }
+                    PaxOrKv::Kv(_, _, _) => panic!("expected PAX_MODE_MVCC_INLINE_ROW blocks"),
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(sum250, expected_v2);
+        assert_eq!(st250.skipped, 200);
+    }
+
+    #[tokio::test]
+    #[ignore = "manual release benchmark for SST v4 compression, bloom, lookup, and PAX scan"]
+    async fn bench_sst_v4_formats_compression_lookup_and_pax_scan() {
+        use simpledb_common::codec::{
+            encode_row_inline_datums, encode_row_key, encode_table_row_prefix, prefix_end,
+            RawCmpOp, RawColPred, RawPredCond,
+        };
+        use simpledb_common::types::Datum;
+        use std::time::Instant;
+
+        let (tid, tbl) = (1u64, 100u32);
+        let n_rows = 50_000i64;
+        let comments = [
+            "furiously regular packages cajole slyly final deposits",
+            "ironic dependencies boost carefully along the ironic foxes",
+            "blithely pending instructions sleep slyly about the express accounts",
+            "carefully unusual packages wake quickly across the regular dolphins",
+            "slyly final asymptotes haggle furiously against the bold platelets",
+        ];
+        let shipmodes = ["MAIL", "SHIP", "AIR", "RAIL", "TRUCK", "FOB", "REG AIR"];
+        let instructs = [
+            "DELIVER IN PERSON",
+            "COLLECT COD",
+            "NONE",
+            "TAKE BACK RETURN",
+        ];
+
+        // Build 50k TPC-H lineitem-like 16-column rows.
+        let mut rows: Vec<(B, B)> = Vec::with_capacity(n_rows as usize);
+        let mut raw_payload_bytes = 0usize;
+        for i in 0..n_rows {
+            let rk = encode_row_key(tid, tbl, &[Datum::Int64(i / 4), Datum::Int64((i % 4) + 1)]);
+            let qty = (i % 50) + 1;
+            let price = (qty * (90_000 + (i % 10_000))) as i64;
+            let disc = (i % 11) as i64;
+            let tax = (i % 9) as i64;
+            let shipdate = 8_500 + (i % 2_500) as i32;
+            let row = encode_row_inline_datums(&[
+                Datum::Int64(i / 4),
+                Datum::Int64((i * 7) % 200_000),
+                Datum::Int64((i * 13) % 10_000),
+                Datum::Int64((i % 4) + 1),
+                Datum::Decimal(simpledb_common::Decimal::new(qty * 100, 2)),
+                Datum::Decimal(simpledb_common::Decimal::new(price, 2)),
+                Datum::Decimal(simpledb_common::Decimal::new(disc, 2)),
+                Datum::Decimal(simpledb_common::Decimal::new(tax, 2)),
+                Datum::String(if shipdate < 9_800 { "A" } else { "N" }.into()),
+                Datum::String(if shipdate < 9_800 { "F" } else { "O" }.into()),
+                Datum::Date(shipdate),
+                Datum::Date(shipdate + 30),
+                Datum::Date(shipdate + 45),
+                Datum::String(instructs[(i as usize) % instructs.len()].into()),
+                Datum::String(shipmodes[(i as usize) % shipmodes.len()].into()),
+                Datum::String(comments[(i as usize) % comments.len()].into()),
+            ]);
+            raw_payload_bytes += rk.len() + row.len();
+            rows.push((rk, row));
+        }
+
+        let build_sst = |comp: SstCompression, pax: bool| {
+            let t0 = Instant::now();
+            let mut b = SstBuilder::with_options(32 << 10, 10, comp, pax);
+            for (rk, row) in &rows {
+                b.add(encode_mvcc_key(rk, 100), Ev::Put(row.clone())).unwrap();
+            }
+            let built = b.finish().unwrap();
+            (built, t0.elapsed())
+        };
+
+        let (kv_lz4, t_kv_lz4) = build_sst(SstCompression::Lz4, false);
+        let (pax_lz4, t_pax_lz4) = build_sst(SstCompression::Lz4, true);
+        let (pax_zstd, t_pax_zstd) = build_sst(SstCompression::Zstd(1), true);
+
+        println!("\n=== SST v4 Storage Footprint (50,000 x 16-col TPC-H lineitem rows, raw={:.2} MiB) ===", raw_payload_bytes as f64 / (1024.0 * 1024.0));
+        println!("  KV  + LZ4     : {:>7.2} MiB ({:.2}x ratio), build={:.1} ms, meta_tail={} KiB",
+            kv_lz4.bytes.len() as f64 / (1024.0 * 1024.0),
+            raw_payload_bytes as f64 / kv_lz4.bytes.len() as f64,
+            t_kv_lz4.as_secs_f64() * 1000.0,
+            (kv_lz4.bytes.len() as u64 - kv_lz4.meta_tail_offset) / 1024);
+        println!("  PAX + LZ4     : {:>7.2} MiB ({:.2}x ratio), build={:.1} ms, meta_tail={} KiB",
+            pax_lz4.bytes.len() as f64 / (1024.0 * 1024.0),
+            raw_payload_bytes as f64 / pax_lz4.bytes.len() as f64,
+            t_pax_lz4.as_secs_f64() * 1000.0,
+            (pax_lz4.bytes.len() as u64 - pax_lz4.meta_tail_offset) / 1024);
+        println!("  PAX + Zstd(1) : {:>7.2} MiB ({:.2}x ratio), build={:.1} ms, meta_tail={} KiB",
+            pax_zstd.bytes.len() as f64 / (1024.0 * 1024.0),
+            raw_payload_bytes as f64 / pax_zstd.bytes.len() as f64,
+            t_pax_zstd.as_secs_f64() * 1000.0,
+            (pax_zstd.bytes.len() as u64 - pax_zstd.meta_tail_offset) / 1024);
+
+        let open_reader = |id: &str, built: &BuiltSst| {
+            let meta = mk_meta(id, &format!("sst/{id}.sst"), built);
+            let bytes = built.bytes.clone();
+            async move {
+                let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+                osc.put(&meta.path, bytes).await.unwrap();
+                let cache = TieredCache::new(64 << 20, None);
+                SstReader::open(osc, cache, &meta, 0).await.unwrap()
+            }
+        };
+
+        let r_kv = open_reader("kv-lz4", &kv_lz4).await;
+        let r_pax = open_reader("pax-zstd", &pax_zstd).await;
+
+        // Warm L1 cache for both readers and benchmark point lookups & Bloom miss rejection.
+        for (rk, _) in rows.iter().step_by(50) {
+            assert!(r_kv.get_latest_visible(rk, 200).await.unwrap().is_some());
+            assert!(r_pax.get_latest_visible(rk, 200).await.unwrap().is_some());
+        }
+
+        // Bloom negative probe benchmark (100k misses).
+        let miss_keys: Vec<B> = (0..10_000i64)
+            .map(|k| encode_row_key(tid, tbl, &[Datum::Int64(9_000_000 + k), Datum::Int64(1)]))
+            .collect();
+        let t_bloom = Instant::now();
+        let mut fp = 0usize;
+        for _ in 0..10 {
+            for mk in &miss_keys {
+                if r_pax.0.bloom.may_contain_hashes(crate::bloom::double_hash(mk)) {
+                    fp += 1;
+                }
+            }
+        }
+        let bloom_ns = t_bloom.elapsed().as_nanos() as f64 / 100_000.0;
+        println!("  Blocked Bloom : {:.1} ns/probe, FPR={:.3}%", bloom_ns, (fp as f64 / 100_000.0) * 100.0);
+
+        // Warm L1 point lookup benchmark (5,000 random hits).
+        let t_pt_kv = Instant::now();
+        for (rk, _) in rows.iter().step_by(10) {
+            assert!(r_kv.get_latest_visible(rk, 200).await.unwrap().is_some());
+        }
+        let kv_pt_us = t_pt_kv.elapsed().as_secs_f64() * 1e6 / 5_000.0;
+
+        let t_pt_pax = Instant::now();
+        for (rk, _) in rows.iter().step_by(10) {
+            assert!(r_pax.get_latest_visible(rk, 200).await.unwrap().is_some());
+        }
+        let pax_pt_us = t_pt_pax.elapsed().as_secs_f64() * 1e6 / 5_000.0;
+        println!("  Warm Point Get: KV={:.2} us/op, PAX={:.2} us/op", kv_pt_us, pax_pt_us);
+
+        // Analytical scan benchmark (TPC-H Q6 style: WHERE l_shipdate BETWEEN 9000 AND 9365 -> SUM(l_extendedprice * l_discount)).
+        let start = encode_table_row_prefix(tid, tbl);
+        let end = prefix_end(&start).unwrap();
+        let ship_pred = [RawColPred {
+            col_idx: 10,
+            cond: RawPredCond::DateBetween(9_000, 9_365),
+        }];
+        let need_cols = [false, false, false, false, false, true, true, false, false, false, true, false, false, false, false, false];
+
+        // Warm all blocks in both caches first for CPU-bound OLAP scan comparison.
+        let mut sum_kv = 0i128;
+        let mut cnt_kv = 0u64;
+        let t_kv_scan = Instant::now();
+        for _ in 0..5 {
+            sum_kv = 0;
+            cnt_kv = 0;
+            let mut cur = r_kv.clone().into_cursor_range(&start, &end);
+            cur.visit_single_pax_or_kv(200, &start, &end, None, None, |item| {
+                if let PaxOrKv::Kv(_, vb, _) = item {
+                    let (mut ep, mut disc) = (0i128, 0i128);
+                    let m = simpledb_common::codec::filter_and_visit_raw_row(vb, &ship_pred, &need_cols, 10, |ci, _tag, cb| {
+                        if ci == 5 { ep = simpledb_common::codec::decode_raw_decimal_parts(cb.try_into().unwrap()).unwrap().0; }
+                        else if ci == 6 { disc = simpledb_common::codec::decode_raw_decimal_parts(cb.try_into().unwrap()).unwrap().0; }
+                        Ok(true)
+                    })?;
+                    if m == simpledb_common::codec::RawMatch::ExactMatch {
+                        sum_kv += ep * disc;
+                        cnt_kv += 1;
+                    }
+                }
+                Ok(true)
+            }).await.unwrap();
+        }
+        let kv_scan_ms = t_kv_scan.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let mut sum_pax = 0i128;
+        let mut cnt_pax = 0u64;
+        let t_pax_scan = Instant::now();
+        for _ in 0..5 {
+            sum_pax = 0;
+            cnt_pax = 0;
+            let mut cur = r_pax.clone().into_cursor_range(&start, &end);
+            cur.visit_single_pax_or_kv(200, &start, &end, None, None, |item| {
+                if let PaxOrKv::Pax(pax, vis) = item {
+                    let (_, _, d_ship) = pax.fixed_col_raw(10).unwrap();
+                    let (_, _, d_ep) = pax.fixed_col_raw(5).unwrap();
+                    let (_, _, d_disc) = pax.fixed_col_raw(6).unwrap();
+                    for &r in vis {
+                        let ri = r as usize;
+                        let sd = i32::from_le_bytes(d_ship[ri * 4..ri * 4 + 4].try_into().unwrap());
+                        if (9_000..=9_365).contains(&sd) {
+                            let ep = simpledb_common::codec::decode_raw_decimal_parts(d_ep[ri * 16..ri * 16 + 16].try_into().unwrap()).unwrap().0;
+                            let disc = simpledb_common::codec::decode_raw_decimal_parts(d_disc[ri * 16..ri * 16 + 16].try_into().unwrap()).unwrap().0;
+                            sum_pax += ep * disc;
+                            cnt_pax += 1;
+                        }
+                    }
+                }
+                Ok(true)
+            }).await.unwrap();
+        }
+        let pax_scan_ms = t_pax_scan.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        let _ = RawCmpOp::Eq;
+        assert_eq!(cnt_kv, cnt_pax);
+        assert_eq!(sum_kv, sum_pax);
+        println!("  Warm OLAP Q6  : KV row-scan={:.2} ms ({:.1}M rows/s), PAX columnar={:.2} ms ({:.1}M rows/s) => {:.2}x faster! (matched={} rows)",
+            kv_scan_ms,
+            (n_rows as f64 / 1e6) / (kv_scan_ms / 1000.0),
+            pax_scan_ms,
+            (n_rows as f64 / 1e6) / (pax_scan_ms / 1000.0),
+            kv_scan_ms / pax_scan_ms,
+            cnt_pax);
+
+        // Cold (uncached decompression + scan) comparison: bypass cache!
+        let t_cold_kv = Instant::now();
+        {
+            let mut cur = r_kv.clone().into_cursor_range_opts(&start, &end, true, None, None);
+            let mut c = 0u64;
+            cur.visit_single_pax_or_kv(200, &start, &end, None, None, |item| {
+                if let PaxOrKv::Kv(_, vb, _) = item {
+                    let m = simpledb_common::codec::filter_and_visit_raw_row(vb, &ship_pred, &need_cols, 10, |_, _, _| Ok(true))?;
+                    if m == simpledb_common::codec::RawMatch::ExactMatch { c += 1; }
+                }
+                Ok(true)
+            }).await.unwrap();
+            assert_eq!(c, cnt_pax);
+        }
+        let cold_kv_ms = t_cold_kv.elapsed().as_secs_f64() * 1000.0;
+
+        let t_cold_pax = Instant::now();
+        {
+            let mut cur = r_pax.clone().into_cursor_range_opts(&start, &end, true, None, None);
+            let mut c = 0u64;
+            cur.visit_single_pax_or_kv(200, &start, &end, None, None, |item| {
+                if let PaxOrKv::Pax(pax, vis) = item {
+                    let (_, _, d_ship) = pax.fixed_col_raw(10).unwrap();
+                    for &r in vis {
+                        let ri = r as usize;
+                        let sd = i32::from_le_bytes(d_ship[ri * 4..ri * 4 + 4].try_into().unwrap());
+                        if (9_000..=9_365).contains(&sd) { c += 1; }
+                    }
+                }
+                Ok(true)
+            }).await.unwrap();
+            assert_eq!(c, cnt_pax);
+        }
+        let cold_pax_ms = t_cold_pax.elapsed().as_secs_f64() * 1000.0;
+        println!("  Cold Bypass   : KV+LZ4={:.2} ms, PAX+Zstd(1)={:.2} ms ({:.2}x)",
+            cold_kv_ms, cold_pax_ms, cold_kv_ms / cold_pax_ms);
+    }
+
+    #[tokio::test]
     async fn sequential_ranges_coalesce_without_crossing_end_cache_or_corruption() {
         let mut builder = SstBuilder::new(4096, 10);
         let key = |i: u64| encode_mvcc_key(&i.to_be_bytes(), 1);
         for i in 0..256 {
-            builder.add(key(i), Ev::Put(B::from(vec![i as u8; 1024]))).unwrap();
+            builder
+                .add(key(i), Ev::Put(B::from(vec![i as u8; 1024])))
+                .unwrap();
         }
         let built = builder.finish().unwrap();
         let meta = mk_meta("sequential", "sst/sequential", &built);
-        let store = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let store =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
         store.put(&meta.path, built.bytes.clone()).await.unwrap();
-        let reader = SstReader::open(store.clone(), TieredCache::new(1 << 20, None), &meta, 0).await.unwrap();
+        let reader = SstReader::open(store.clone(), TieredCache::new(1 << 20, None), &meta, 0)
+            .await
+            .unwrap();
         let blocks = &reader.0.index;
         assert!(blocks.len() >= 16);
         let start = store.metrics().range_gets;
         let mut cursor = reader.clone().into_cursor_all_bypass();
         for i in 0..256 {
-            let (k, Ev::Put(v)) = cursor.next_internal(None).await.unwrap().unwrap() else { panic!("missing value") };
+            let (k, Ev::Put(v)) = cursor.next_internal(None).await.unwrap().unwrap() else {
+                panic!("missing value")
+            };
             assert_eq!(k, key(i));
             assert_eq!(v.as_ref(), &[i as u8; 1024]);
         }
         assert!(cursor.next_internal(None).await.unwrap().is_none());
         let requests = store.metrics().range_gets - start;
-        assert!(requests * 2 < blocks.len() as u64, "{requests} requests for {} blocks", blocks.len());
+        assert!(
+            requests * 2 < blocks.len() as u64,
+            "{requests} requests for {} blocks",
+            blocks.len()
+        );
 
-        // A warm block in the middle must not be fetched again. Stop on the
-        // first key of another block and verify the exact compressed byte count.
-        reader.0.read_block(&store, &reader.2, &blocks[3], None).await.unwrap();
+        reader
+            .0
+            .read_block(&store, &reader.2, &blocks[3])
+            .await
+            .unwrap();
         let end = decode_mvcc_key(&blocks[10].first_internal_key).unwrap().0;
         let before = store.metrics().bytes_read;
-        let mut bounded = reader.clone().into_cursor_range_opts(&0u64.to_be_bytes(), end, true, None, None);
+        let mut bounded =
+            reader
+                .clone()
+                .into_cursor_range_opts(&0u64.to_be_bytes(), end, true, None, None);
         while let Some((k, _)) = bounded.next_internal(None).await.unwrap() {
             assert!(decode_mvcc_key(&k).unwrap().0 < end);
         }
-        assert_eq!(store.metrics().bytes_read - before, blocks[10].offset - blocks[0].offset - blocks[3].len as u64);
+        assert_eq!(
+            store.metrics().bytes_read - before,
+            blocks[10].offset - blocks[0].offset - blocks[3].len as u64
+        );
 
-        // A bad trailing block cannot invalidate a LIMIT, but consuming
-        // the same block must verify its independent checksum.
         let mut damaged = built.bytes.to_vec();
         damaged[blocks[6].offset as usize] ^= 1;
         store.put(&meta.path, damaged.into()).await.unwrap();
@@ -1092,7 +3143,6 @@ mod tests {
         (ik, Ev::Put(w.encode().unwrap()))
     }
 
-    /// Scan an SST applying MVCC latest-visible-per-logical-key semantics with optional ZoneMapPred.
     async fn scan_mvcc_latest_col1(
         reader: &SstReader,
         start: &[u8],
@@ -1101,11 +3151,15 @@ mod tests {
         zps: Option<Arc<[ZoneMapPred]>>,
         pred: impl Fn(Option<i64>) -> bool,
     ) -> Vec<(i64, Option<i64>)> {
-        let mut cur = reader.clone().into_cursor_range_opts(start, end, false, zps, None);
+        let mut cur = reader
+            .clone()
+            .into_cursor_range_opts(start, end, false, zps, None);
         let mut last_lk: Vec<u8> = Vec::new();
         let mut out = Vec::new();
         cur.visit_single_visible_seek(u64::MAX, end, |uk, val, _kts, _seek| {
-            let Some((pfx, commit_ts)) = simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk) else {
+            let Some((pfx, commit_ts)) =
+                simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk)
+            else {
                 return Ok(crate::VisitAction::Continue);
             };
             if commit_ts > read_ts || pfx == last_lk.as_slice() {
@@ -1140,8 +3194,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
-        /// Bug B4 Property Test: SST blocks mixing short legacy rows (ALTER TABLE ADD COLUMN) and wider
-        /// rows, OR straddling two `(tenant_id, table_id)`s, MUST NEVER falsely skip blocks via ZoneMap!
         #[test]
         fn prop_b4_sst_zonemap_short_legacy_rows_and_multitable_boundary(
             rows in prop::collection::vec((any::<bool>(), -500i64..500, -500i64..500), 4..40),
@@ -1166,14 +3218,11 @@ mod tests {
             }
             let zm = build_block_zonemap(&entries);
             if tables.len() > 1 {
-                // Multi-table boundary block MUST disable ZoneMap completely.
                 prop_assert!(zm.has_non_pure_row, "multi-table SST block must disable ZoneMap");
             }
             if has_short {
-                // Short legacy rows (2 cols) MUST prevent ZoneMap stats on col 2!
                 prop_assert!(zm.cols.iter().all(|(ci, _)| *ci < 2), "short legacy block emitted ZoneMap for col >= min_col_count: {:?}", zm.cols);
             }
-            // Soundness: if any row matches `c1 in [lo, hi]`, ZoneMap MUST say `may_match == true`!
             let any_match = rows.iter().any(|&(_, c1, _)| c1 >= lo && c1 <= hi);
             if any_match {
                 let zp = [ZoneMapPred::I64Range { col_idx: 1, lo: Some((lo, true)), hi: Some((hi, true)) }];
@@ -1181,11 +3230,8 @@ mod tests {
             }
         }
 
-        /// Bug B5 Property Test: Multi-version MVCC key histories across forced 4 KiB SST block splits
-        /// MUST NEVER resurrect overwritten older versions when scanned with `ZoneMapPred`!
         #[test]
         fn prop_b5_sst_zonemap_mvcc_cross_block_version_chain_no_resurrection(
-            // Each key has 1..=4 versions: (ts_step, col1_val)
             key_versions in prop::collection::vec(
                 prop::collection::vec((1u64..10, 0i64..1000), 1..=4),
                 12..32
@@ -1199,7 +3245,7 @@ mod tests {
             let (with_zm, oracle) = rt.block_on(async move {
                 let mut builder = SstBuilder::new(4096, 10);
                 let (tid, tbl) = (1u64, 77u32);
-                let pad = Datum::String("p".repeat(220)); // ~220 B per entry -> multiple 4 KiB blocks!
+                let pad = Datum::String("p".repeat(220));
                 for (k_idx, vers) in key_versions.iter().enumerate() {
                     let mut ts_list = Vec::with_capacity(vers.len());
                     let mut cur_ts = 2u64;
@@ -1207,7 +3253,6 @@ mod tests {
                         cur_ts += step;
                         ts_list.push((cur_ts, val));
                     }
-                    // MVCC internal-key order for same logical key: DESCENDING commit_ts!
                     for &(cts, val) in ts_list.iter().rev() {
                         let (ik, ev) = enc_mvcc_inline_row(tid, tbl, k_idx as i64, cts, &[Datum::Int64(k_idx as i64), Datum::Int64(val), pad.clone()]);
                         builder.add(ik, ev).unwrap();
@@ -1227,37 +3272,132 @@ mod tests {
                 let oracle = scan_mvcc_latest_col1(&reader, &start, &end, read_ts, None, pred).await;
                 (with_zm, oracle)
             });
-            prop_assert_eq!(
-                with_zm, oracle,
-                "Bug B5 violation: ZoneMap scan diverged from oracle (resurrected stale MVCC version or skipped live version)!"
-            );
+            prop_assert_eq!(with_zm, oracle, "Bug B5 violation!");
         }
     }
 
     #[tokio::test]
     async fn test_b5_hard_block_split_version_chain_disables_prev_block_zonemap() {
-        // Explicit adversarial B5 counterexample: key 1 has newer version (ts=20, col1=999) and older
-        // version (ts=10, col1=5), with >4*blk_sz payload forcing a HARD split across block 0 -> block 1.
         let mut builder = SstBuilder::new(4096, 10);
         let (tid, tbl) = (1u64, 88u32);
-        let big = Datum::String("Z".repeat(20_000)); // > 4 * 4096 -> forces hard split across same key!
-        let (ik_new, ev_new) = enc_mvcc_inline_row(tid, tbl, 1, 20, &[Datum::Int64(1), Datum::Int64(999), big.clone()]);
-        let (ik_old, ev_old) = enc_mvcc_inline_row(tid, tbl, 1, 10, &[Datum::Int64(1), Datum::Int64(5), big]);
+        let big = Datum::String("Z".repeat(20_000));
+        let (ik_new, ev_new) =
+            enc_mvcc_inline_row(tid, tbl, 1, 20, &[Datum::Int64(1), Datum::Int64(999), big.clone()]);
+        let (ik_old, ev_old) =
+            enc_mvcc_inline_row(tid, tbl, 1, 10, &[Datum::Int64(1), Datum::Int64(5), big]);
         builder.add(ik_new, ev_new).unwrap();
         builder.add(ik_old, ev_old).unwrap();
         let built = builder.finish().unwrap();
         let meta = mk_meta("sst-b5-hard", "sst/l1/b5_hard.sst", &built);
-        let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
         osc.put(&meta.path, built.bytes.clone()).await.unwrap();
         let cache = TieredCache::new(4 << 20, None);
         let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
         assert!(reader.0.index.len() >= 2, "expected forced multi-block hard split");
-        // Block 0 MUST have ZoneMap disabled by `finish()` belt-and-suspenders guard!
         assert!(reader.0.zonemaps.is_empty() || reader.0.zonemaps[0].has_non_pure_row);
-        let start = simpledb_common::codec::encode_mvcc_write_subtag_prefix(tid, tbl, simpledb_common::codec::MVCC_SUBTAG_ROW);
+        let start = simpledb_common::codec::encode_mvcc_write_subtag_prefix(
+            tid,
+            tbl,
+            simpledb_common::codec::MVCC_SUBTAG_ROW,
+        );
         let end = simpledb_common::codec::prefix_end(&start).unwrap();
-        let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range { col_idx: 1, lo: None, hi: Some((10, true)) }]);
-        let got = scan_mvcc_latest_col1(&reader, &start, &end, 25, Some(zps), |c1| c1.is_some_and(|v| v <= 10)).await;
-        assert!(got.is_empty(), "CRITICAL Bug B5: overwritten old version (col1=5) was resurrected! got={got:?}");
+        let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range {
+            col_idx: 1,
+            lo: None,
+            hi: Some((10, true)),
+        }]);
+        let got = scan_mvcc_latest_col1(&reader, &start, &end, 25, Some(zps), |c1| {
+            c1.is_some_and(|v| v <= 10)
+        })
+        .await;
+        assert!(got.is_empty(), "Bug B5: overwritten old version resurrected: {got:?}");
+    }
+
+    #[tokio::test]
+    async fn native_row_sst_zonemap_skips_blocks_and_guards_cross_block_versions() {
+        let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Zstd(1), true);
+        let (tid, tbl) = (1u64, 77u32);
+        for pk in 0i64..300 {
+            let rk = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+            let ik = encode_mvcc_key(&rk, 50);
+            let row = encode_row_inline_datums(&[
+                Datum::Int64(pk),
+                Datum::Int64(1000 + pk),
+                Datum::String(format!("payload-{pk:04}-{}", "x".repeat(64))),
+            ]);
+            builder.add(ik, Ev::Put(row)).unwrap();
+        }
+        let big = Datum::String("Z".repeat(20_000));
+        let split_rk = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(999)]);
+        builder
+            .add(
+                encode_mvcc_key(&split_rk, 60),
+                Ev::Put(encode_row_inline_datums(&[
+                    Datum::Int64(999),
+                    Datum::Int64(9999),
+                    big.clone(),
+                ])),
+            )
+            .unwrap();
+        builder
+            .add(
+                encode_mvcc_key(&split_rk, 40),
+                Ev::Put(encode_row_inline_datums(&[
+                    Datum::Int64(999),
+                    Datum::Int64(1005),
+                    big,
+                ])),
+            )
+            .unwrap();
+        let built = builder.finish().unwrap();
+        let meta = mk_meta("sst-native-zm", "sst/l1/native_zm.sst", &built);
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(4 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+        assert!(reader.0.index.len() >= 4, "expected multiple blocks");
+        assert!(
+            reader
+                .0
+                .zonemaps
+                .iter()
+                .any(|z| !z.has_non_pure_row && !z.cols.is_empty())
+        );
+        let start = simpledb_common::codec::encode_table_row_prefix(tid, tbl);
+        let end = simpledb_common::codec::prefix_end(&start).unwrap();
+        let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range {
+            col_idx: 1,
+            lo: Some((1000, true)),
+            hi: Some((1010, true)),
+        }]);
+        let mut cur = reader
+            .clone()
+            .into_cursor_range_opts(&start, &end, false, Some(zps), Some(skipped.clone()));
+        let mut seen = Vec::new();
+        cur.visit_single_visible_seek(100, &end, |_uk, val, _kts, _sb| {
+            if let Ev::Put(vb) = val {
+                let cells = simpledb_common::codec::decode_row_cells(vb).unwrap();
+                if let (
+                    Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(pk))),
+                    Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(c1))),
+                ) = (cells.first(), cells.get(1))
+                    && (1000..=1010).contains(c1)
+                {
+                    seen.push((*pk, *c1));
+                }
+            }
+            Ok(crate::VisitAction::Continue)
+        })
+        .await
+        .unwrap();
+        assert!(
+            skipped.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            "expected native ZoneMap to skip non-matching blocks"
+        );
+        let expected: Vec<(i64, i64)> = (0..=10).map(|i| (i, 1000 + i)).collect();
+        assert_eq!(seen, expected);
     }
 }

@@ -117,21 +117,31 @@ afns! {
             let src = ins.source.ok_or_else(|| DbError::SyntaxError("INSERT missing source".into()))?;
             let raw_rows: Vec<Vec<D>> = match *src.body {
                 Se::Values(v) => {
-                    let (mut isets, mut cache) = (InSetScope::new(), HashMap::<String, E>::new());
-                    let (multi, mut out) = (v.rows.len() > 1, Vec::with_capacity(v.rows.len())); for (i, rp) in v.rows.into_iter().enumerate() {
-                        ctx.tick(i)?; let mut r = Vec::with_capacity(rp.content.len()); for mut e in rp.content {
-                            if expr_has_subquery(&e) {
-                                let k = (multi && is_deterministic_expr(&e)).then(|| e.to_string());
-                                if let Some(c) = k.as_deref().and_then(|k| cache.get(k)) { e = c.clone(); } else {
-                                    e = QEnv(orig_ctx, Some(tx), ctes).mat_sq(e, None, &mut isets).await?;
-                                    if let Some(k) = k { cache.insert(k, e.clone()); }
-                                }
-                            }
-                            r.push(eval_expr(&e, &[], &Scope::default())?);
+                    if v.rows.len() == 1 && v.rows[0].content.iter().all(|e| matches!(e, E::Value(_))) {
+                        let mut r = Vec::with_capacity(v.rows[0].content.len());
+                        for e in &v.rows[0].content {
+                            let E::Value(vw) = e else { unreachable!() };
+                            r.push(crate::expr::eval_value(&vw.value)?);
                         }
-                        ctx.charge_row(&r)?; out.push(r);
+                        ctx.charge_row(&r)?;
+                        vec![r]
+                    } else {
+                        let (mut isets, mut cache) = (InSetScope::new(), HashMap::<String, E>::new());
+                        let (multi, mut out) = (v.rows.len() > 1, Vec::with_capacity(v.rows.len())); for (i, rp) in v.rows.into_iter().enumerate() {
+                            ctx.tick(i)?; let mut r = Vec::with_capacity(rp.content.len()); for mut e in rp.content {
+                                if expr_has_subquery(&e) {
+                                    let k = (multi && is_deterministic_expr(&e)).then(|| e.to_string());
+                                    if let Some(c) = k.as_deref().and_then(|k| cache.get(k)) { e = c.clone(); } else {
+                                        e = QEnv(orig_ctx, Some(tx), ctes).mat_sq(e, None, &mut isets).await?;
+                                        if let Some(k) = k { cache.insert(k, e.clone()); }
+                                    }
+                                }
+                                r.push(eval_expr(&e, &[], &Scope::default())?);
+                            }
+                            ctx.charge_row(&r)?; out.push(r);
+                        }
+                        out
                     }
-                    out
                 }
                 _ => { exec_query((orig_ctx, Some(tx), ctes), *src).await?.out.rows }
             };
@@ -188,7 +198,7 @@ afns! {
             return finish_dml(ctx, tx, &schema, (None, returning, res)).await;
         }
         let (rm, want_ret, sp) = (RowMut(ctx, &schema), returning.is_some(), tx.savepoint());
-        let conditional = plain_insert && targets.len() == schema.columns.len() && !schema.has_implicit_rowid
+        let conditional = plain_insert && !schema.has_implicit_rowid
             && !schema.primary_key.is_empty() && schema.indexes.is_empty() && schema.foreign_keys.is_empty()
             && !schema.has_inbound_fks && !schema.has_triggers && schema.check_constraints.is_empty()
             && schema.columns.iter().all(|c| c.generated.is_none() && !c.auto_increment);
@@ -231,16 +241,29 @@ afns! {
                         }
                         populate_generated_columns(&schema, &mut row)?;
                     } else { populate_generated_columns_best_effort(&schema, &mut row); }
-                    let mut row_aff = 0u64; if replace_into {
+                    let mut row_aff = 0u64;
+                    let mut pre_epk: Option<Bytes> = None;
+                    if replace_into {
                         validate_row(&schema, &row)?; let mut cpks: Vec<Bytes> = rm.conflict(tx, &row, false).await?.into_iter()
                             .map(|(p, _)| p).collect();
                         for upk in find_all_unique_conflict_pks(ctx, tx, &schema, &row).await? { if !cpks.contains(&upk) { cpks.push(upk); } }
                         for cpk in cpks { if let Some(old) = rm.reload(tx, &cpk).await? && rm.delete(tx, &cpk, old).await? { row_aff += 1; } }
                     } else if let Some((cpk, old_raw)) = match pre_dup {
                         Some(p) => Some(p),
-                        None if conditional && row.iter().all(|v| !v.is_null() && !matches!(v, D::Jsonb(_)))
-                            && tx.defer_insert_if_supported(ctx.engine, ctx.lock_mgr,
-                                ctx.row_key(schema.table_id, &encode_table_pk_suffix(&schema, &row))).await? => None,
+                        None if conditional
+                            && schema.pk_col_indices().into_iter().all(|pi| !row[pi].is_null())
+                            && row.iter().all(|v| !matches!(v, D::Jsonb(jb) if jb.len() > schema.blob_inline_threshold_bytes)) =>
+                        {
+                            validate_row(&schema, &row)?;
+                            let epk = encode_table_pk_suffix(&schema, &row);
+                            let deferred = tx.defer_insert_if_supported(
+                                ctx.engine,
+                                ctx.lock_mgr,
+                                ctx.row_key(schema.table_id, &epk),
+                            ).await?;
+                            pre_epk = Some(epk);
+                            if deferred { None } else { rm.conflict(tx, &row, on_dup.is_some()).await? }
+                        }
                         None => rm.conflict(tx, &row, on_dup.is_some()).await?,
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
@@ -285,8 +308,8 @@ afns! {
                         }
                         rm.refresh_ts(&or, &mut upd, |i| exp[i]); let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
                         return Ok((u64::from(d.is_some()) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
-                    } else { validate_row(&schema, &row)?; }
-                    let d = write_row_and_indexes(ctx, tx, &schema, &row, None).await?.max(0) as u64;
+                    } else if pre_epk.is_none() { validate_row(&schema, &row)?; }
+                    let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
                     validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
                     rm.trig(tx, (TriggerTiming::After, TriggerEvent::Insert), None, Some(&mut row)).await?;
                     Ok((row_aff + 1, d, ids, want_ret.then_some(row)))
@@ -442,13 +465,28 @@ afns! {
         let schema = ctx.need_tbl_dml(ctx.database, &tname, tx).await?; if is_upd { ctx.check_storage_quota(0)?; }
         let (eff_rel, scope) = (alias.as_deref().unwrap_or(&schema.name), table_scope(&schema, alias.as_deref()));
         let limit_n = limit.as_ref().map(|e| eval_strict_limit(e, "LIMIT")).transpose()?;
-        let (oa, mut isets, qe) = (HashSet::from([lc(eff_rel)]), InSetScope::new(), QEnv(orig_ctx, Some(tx), ctes));
-        if let DmlOp::Update(ref mut assigns) = op {
-            for a in assigns { let orig = std::mem::replace(&mut a.value, null_expr()); a.value = qe.hoist_uncorr(orig, &oa, &mut isets).await?; }
-        }
-        let selection = match selection { Some(we) => Some(qe.hoist_uncorr(we, &oa, &mut isets).await?), None => None };
-        let assign_sq = matches!(&op, DmlOp::Update(a) if a.iter().any(|x| expr_has_subquery(&x.value)));
-        let pre_tx = (selection.as_ref().is_some_and(expr_has_subquery) || assign_sq).then(|| snapshot_tx_for_dml(tx));
+        let any_sq = matches!(&op, DmlOp::Update(a) if a.iter().any(|x| expr_has_subquery(&x.value)))
+            || selection.as_ref().is_some_and(expr_has_subquery);
+        let mut _isets = InSetScope::new();
+        let selection = if any_sq {
+            let (oa, qe) = (HashSet::from([lc(eff_rel)]), QEnv(orig_ctx, Some(tx), ctes));
+            if let DmlOp::Update(ref mut assigns) = op {
+                for a in assigns {
+                    if expr_has_subquery(&a.value) {
+                        let orig = std::mem::replace(&mut a.value, null_expr());
+                        a.value = qe.hoist_uncorr(orig, &oa, &mut _isets).await?;
+                    }
+                }
+            }
+            match selection {
+                Some(we) if expr_has_subquery(&we) => Some(qe.hoist_uncorr(we, &oa, &mut _isets).await?),
+                other => other,
+            }
+        } else {
+            selection
+        };
+        let assign_sq = any_sq && matches!(&op, DmlOp::Update(a) if a.iter().any(|x| expr_has_subquery(&x.value)));
+        let pre_tx = (any_sq && (selection.as_ref().is_some_and(expr_has_subquery) || assign_sq)).then(|| snapshot_tx_for_dml(tx));
         let (compiled, need_stage) = match &op {
             DmlOp::Update(assigns) => {
                 let (mut items, mut exp, mut key_hit) = (Vec::with_capacity(assigns.len()), vec![false; schema.columns.len()], false);

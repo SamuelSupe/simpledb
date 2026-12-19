@@ -408,7 +408,7 @@ fn decode_sql_decimal(input: &[u8]) -> DbResult<(Datum, &[u8])> {
     }
     let bs: Vec<u8> = digits.iter().copied().map(u).collect(); let m = bigdecimal::num_bigint::BigInt::parse_bytes(&bs, 10)
         .ok_or_else(|| cor("invalid wide decimal in key"))?;
-    Ok((Datum::WideDecimal(bigdecimal::BigDecimal::new(if neg { -m } else { m }, scale)), rest))
+    Ok((Datum::WideDecimal(Box::new(bigdecimal::BigDecimal::new(if neg { -m } else { m }, scale))), rest))
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef { pub col_id: u16, pub byte_len: u32, pub fingerprint: u64 }
@@ -443,6 +443,18 @@ pub fn try_encode_row_cells(cells: &[StoredCell]) -> DbResult<Bytes> {
     }
     Ok(o.freeze())
 }
+/// Zero-clone direct inline row encoder when no column requires out-of-line BlobRef or virtual NULL substitution.
+pub fn try_encode_row_inline_ref(row: &[Datum]) -> DbResult<Bytes> {
+    let count = u16::try_from(row.len()).map_err(|_| {
+        DbError::DataOutOfRange(format!("row cell count {} exceeds maximum ({})", row.len(), u16::MAX))
+    })?;
+    let mut o = BytesMut::with_capacity(2 + row.len() * 12);
+    o.put_u16_le(count);
+    for d in row {
+        encode_inline_datum(d, &mut o);
+    }
+    Ok(o.freeze())
+}
 pub fn encode_row_cells(cells: &[StoredCell]) -> Bytes { try_encode_row_cells(cells).expect("row cell count exceeds u16::MAX") }
 pub type DecodedRowDatums = (Vec<Datum>, Vec<(usize, BlobRef)>);
 fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>, mut on_cell: impl FnMut(usize, StoredCell)) -> DbResult<usize> {
@@ -466,10 +478,10 @@ fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>,
                         .ok_or_else(|| cor("invalid ENUM payload"))?;
                     Datum::Enum(u16::from_le_bytes(p[..2].try_into().unwrap()), lbl.into())
                 }
-                CELL_WIDE_DECIMAL => Datum::WideDecimal(
+                CELL_WIDE_DECIMAL => Datum::WideDecimal(Box::new(
                     take_s(raw, &mut pos).ok().filter(|s| !s.contains(['e', 'E'])).and_then(|s| s.parse().ok())
                         .ok_or_else(|| cor("invalid wide decimal"))?,
-                ), CELL_DECIMAL => {
+                )), CELL_DECIMAL => {
                     let b: [u8; 16] = take(raw, &mut pos, 16)?.try_into().unwrap();
                     let ok = b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0; ensure!(ok => cor("invalid decimal payload in row"));
                     Datum::Decimal(Decimal::deserialize(b))
@@ -585,10 +597,14 @@ pub enum RawPredCond {
         op: RawCmpOp,
         val: String,
         ascii_ci: bool,
+        #[serde(default)]
+        pad_space: bool,
     },
     StrIn {
         vals: Vec<String>,
         ascii_ci: bool,
+        #[serde(default)]
+        pad_space: bool,
     },
     StrStartsWith {
         prefix: String,
@@ -617,14 +633,33 @@ pub struct RawColPred {
 }
 
 #[inline]
-fn cmp_ascii_bytes(a: &[u8], b: &[u8], ascii_ci: bool) -> Ordering {
+fn trim_pad_spaces(mut s: &[u8], pad_space: bool) -> &[u8] {
+    if pad_space {
+        while s.last() == Some(&b' ') {
+            s = &s[..s.len() - 1];
+        }
+    }
+    s
+}
+
+#[inline]
+fn cmp_ascii_bytes(a: &[u8], b: &[u8], ascii_ci: bool, upper_fold: bool) -> Ordering {
     if !ascii_ci {
         return a.cmp(b);
     }
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        if ord != Ordering::Equal {
-            return ord;
+    if upper_fold {
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let ord = x.to_ascii_uppercase().cmp(&y.to_ascii_uppercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    } else {
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
         }
     }
     a.len().cmp(&b.len())
@@ -671,7 +706,7 @@ fn read_raw_cell_slice<'a>(raw: &'a [u8], pos: &mut usize, tag: u8) -> DbResult<
 }
 
 #[inline]
-fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch {
+pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch {
     use RawMatch::{ExactMatch as Yes, NeedsFallback as Fb, Reject as No};
     let b2m = |ok: bool| if ok { Yes } else { No };
     if tag == CELL_NULL {
@@ -755,29 +790,35 @@ fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch {
             }
             _ => Fb,
         },
-        RawPredCond::StrCmp { op, val, ascii_ci } => match tag {
+        RawPredCond::StrCmp { op, val, ascii_ci, pad_space } => match tag {
             CELL_STRING => {
                 if *ascii_ci && (!cell_bytes.is_ascii() || !val.is_ascii()) {
                     return Fb;
                 }
-                b2m(op.matches_ord(cmp_ascii_bytes(cell_bytes, val.as_bytes(), *ascii_ci)))
+                let a = trim_pad_spaces(cell_bytes, *pad_space);
+                let b = trim_pad_spaces(val.as_bytes(), *pad_space);
+                // MysqlGeneralCi (pad_space + ascii_ci) maps ASCII letters to uppercase weights;
+                // non-pad CI collations (e.g. utf8mb4_0900_ai_ci) fold to lowercase.
+                b2m(op.matches_ord(cmp_ascii_bytes(a, b, *ascii_ci, *pad_space)))
             }
             _ => Fb,
         },
-        RawPredCond::StrIn { vals, ascii_ci } => match tag {
+        RawPredCond::StrIn { vals, ascii_ci, pad_space } => match tag {
             CELL_STRING => {
                 if *ascii_ci && !cell_bytes.is_ascii() {
                     return Fb;
                 }
+                let a = trim_pad_spaces(cell_bytes, *pad_space);
                 for v in vals {
+                    let vb = trim_pad_spaces(v.as_bytes(), *pad_space);
                     if *ascii_ci {
                         if !v.is_ascii() {
                             return Fb;
                         }
-                        if cell_bytes.eq_ignore_ascii_case(v.as_bytes()) {
+                        if a.eq_ignore_ascii_case(vb) {
                             return Yes;
                         }
-                    } else if cell_bytes == v.as_bytes() {
+                    } else if a == vb {
                         return Yes;
                     }
                 }

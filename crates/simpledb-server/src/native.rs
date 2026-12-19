@@ -137,8 +137,9 @@ pub fn network(
         Some(_) => return Err(crate::sem_err("peer TLS requires a client CA")),
         None => None,
     };
-    let builder = crate::tls::apply_client_tls(reqwest::Client::builder(), client.as_ref())?;
-    let net = Network::with_client(spec, node, key, builder)?;
+    let net = Network::with_client_factory(spec, node, key, || {
+        crate::tls::apply_client_tls(reqwest::Client::builder(), client.as_ref())
+    })?;
     add_contacts(&net, &spec.nodes, tls.is_some())?;
     Ok(net)
 }
@@ -178,9 +179,10 @@ impl Cluster {
     ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
         let baseline = Baseline::from_env()?;
-        let optimizations = Optimizations::parse(
-            &std::env::var("SIMPLEDB_NATIVE_OPTIMIZATIONS").unwrap_or_default(),
-        )?;
+        let optimizations = match std::env::var("SIMPLEDB_NATIVE_OPTIMIZATIONS") {
+            Ok(v) => Optimizations::parse(&v)?,
+            Err(_) => Optimizations::recommended(),
+        };
         if optimizations.read_reply {
             net.enable_read_replies();
         }
@@ -204,7 +206,7 @@ impl Cluster {
             .meta
             .then(|| Pool::open(&volume.path.join("meta"), &net, true, 2))
             .transpose()?;
-        let data = Arc::new(data::Data::new(store)?);
+        let data = Arc::new(data::Data::open(store, Some(volume.path.join("sst_cache"))).await?);
         let clock = clock::Sequencer::new();
         volume.track(clock.instance())?;
         let cluster = Arc::new(Self {
@@ -346,6 +348,7 @@ async fn start_member(
         tokio::spawn(cluster.clone().serve_streams(stop.clone())),
         tokio::spawn(cluster.clone().backup_worker(stop.clone())),
         tokio::spawn(cluster.clone().sequence(stop.clone())),
+        tokio::spawn(cluster.clone().batch_remote_tso(stop.clone())),
         tokio::spawn(cluster.clone().guard_readers(stop.clone())),
         tokio::spawn(cluster.clone().resume_changes(stop.clone())),
         tokio::spawn(cluster.clone().resolve_transactions(stop.clone())),

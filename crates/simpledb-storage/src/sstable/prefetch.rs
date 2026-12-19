@@ -4,8 +4,8 @@ use tokio::task::JoinHandle;
 
 // Bound both a single read and the compressed bytes retained by all cursors.
 // Falling back to the existing single-block path must never wait on another cursor.
-const MAX_SPAN: u64 = 512 << 10;
-static SPAN_BYTES: Semaphore = Semaphore::const_new(32 << 20);
+const MAX_SPAN: u64 = 2 << 20;
+static SPAN_BYTES: Semaphore = Semaphore::const_new(64 << 20);
 
 struct Payload(B, #[allow(dead_code)] SemaphorePermit<'static>);
 
@@ -61,35 +61,42 @@ impl CursorPrefetch {
         };
         let past =
             |b: &Bie| end.is_some_and(|e| !cmp_ik(&b.first_internal_key, e, u64::MAX).is_lt());
-        let mut i = self.queue.back().map_or(first, |(j, p)| j + p.count());
+        let mut i = self
+            .queue
+            .back()
+            .map_or(first, |(j, p)| j + p.count())
+            .max(self.checked_up_to);
+        let horizon = first.saturating_add(depth);
         let mut free = depth.saturating_sub(self.queue.iter().map(|(_, p)| p.count()).sum());
-        // Don't fetch through a disk-cache hit or bypass its in-flight loader.
-        let combine =
-            depth == COMPACT_PREFETCH_BLOCKS && (self.bypass_cache || r.2.l2_segment_count() == 0);
-        while free > 0 {
+        // Always allow 2 MiB S3 range coalescing across contiguous blocks missing from BOTH L1 & L2,
+        // while letting L2-resident blocks serve directly from NVMe without touching S3.
+        let combine = depth == COMPACT_PREFETCH_BLOCKS;
+        let is_locally_cached =
+            |b: &Bie| r.2.has_l1_block(cache_key(b)) || (self.use_l2 && r.2.has_l2_block(cache_key(b)));
+        while free > 0 && i < horizon {
             let Some(b) = r.0.index.get(i) else { break };
             if past(b) {
                 break;
             }
             if self.skip(r, i) {
                 i += 1;
+                self.checked_up_to = self.checked_up_to.max(i);
                 continue;
             }
             if r.2.has_l1_block(cache_key(b)) {
-                break;
+                // Wave 5C.3: Skip L1-resident blocks within the lookahead horizon (O(1) amortized via checked_up_to).
+                i += 1;
+                self.checked_up_to = self.checked_up_to.max(i);
+                continue;
             }
-            if combine {
+            if combine && !(self.use_l2 && r.2.has_l2_block(cache_key(b))) {
                 if free < depth / 2 {
                     break;
                 }
                 let mut n = 0;
                 let mut hi = b.offset;
                 for (j, x) in r.0.index.iter().enumerate().skip(i).take(free) {
-                    if x.offset != hi
-                        || past(x)
-                        || self.skip(r, j)
-                        || r.2.has_l1_block(cache_key(x))
-                    {
+                    if x.offset != hi || past(x) || self.skip(r, j) || is_locally_cached(x) {
                         break;
                     }
                     let Some(next) = hi.checked_add(x.len as u64) else {
@@ -115,33 +122,38 @@ impl CursorPrefetch {
                     });
                     self.queue.push_back((i, Pending::Span(n, task)));
                     i += n;
+                    self.checked_up_to = self.checked_up_to.max(i);
                     free -= n;
                     continue;
                 }
             }
-            let (sfm, st, ca, bypass, bm) = (
+            let (sfm, st, ca, bypass, use_l2, bm) = (
                 r.0.clone(),
                 r.1.clone(),
                 r.2.clone(),
                 self.bypass_cache,
+                self.use_l2,
                 b.clone(),
             );
             let h = tokio::spawn(async move {
                 if bypass {
-                    sfm.read_block_bypass(&st, &ca, &bm).await
+                    sfm.read_block_bypass(&st, &ca, &bm, use_l2).await
                 } else {
-                    sfm.read_block(&st, &ca, &bm, None).await.map(|v| v.0)
+                    sfm.read_block(&st, &ca, &bm).await
                 }
             });
             self.queue.push_back((i, Pending::Single(h)));
             i += 1;
+            self.checked_up_to = self.checked_up_to.max(i);
             free -= 1;
         }
     }
 
     pub(super) async fn take(&mut self, i: usize, r: &SstReader) -> R<Option<Arc<Db>>> {
+        while self.queue.front().is_some_and(|(j, _)| *j < i) {
+            self.queue.pop_front();
+        }
         if self.queue.front().is_none_or(|(j, _)| *j != i) {
-            self.queue.clear();
             return Ok(None);
         }
         let (_, mut pending) = self.queue.pop_front().unwrap();
@@ -162,18 +174,22 @@ impl CursorPrefetch {
             }
         };
         // Validate only the block actually visited. A seek/LIMIT may discard the tail.
+        let key = Bck {
+            sst_id: r.0.sst_id_num,
+            offset: r.0.index[i].offset,
+        };
         let dec = if self.bypass_cache {
-            Arc::new(decode_data_block(&raw)?)
+            let dec = Arc::new(decode_data_block(&raw)?);
+            if self.use_l2 {
+                r.2.schedule_l2_write_raw(key, &r.0.sst_id, raw);
+            }
+            dec
         } else {
-            let key = Bck {
-                sst_id: r.0.sst_id_num,
-                offset: r.0.index[i].offset,
-            };
-            r.2.get_or_load_block(key, &r.0.sst_id, None, || async {
-                Ok((Arc::new(decode_data_block(&raw)?), None))
+            let raw_for_l2 = self.use_l2.then(|| raw.clone());
+            r.2.get_or_load_block(key, &r.0.sst_id, || async {
+                Ok((Arc::new(decode_data_block(&raw)?), raw_for_l2))
             })
             .await?
-            .0
         };
         Ok(Some(dec))
     }

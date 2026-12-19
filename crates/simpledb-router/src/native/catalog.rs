@@ -123,35 +123,111 @@ impl Entry {
 pub(super) struct Catalog {
     pub version: u64,
     pub latest: u64,
-    entries: Arc<BTreeMap<Bytes, Entry>>,
+    entries: Arc<BTreeMap<Bytes, Arc<Entry>>>,
     pub by_id: HashMap<(u64, u32), GlobalTableMeta>,
     pub global: Arc<GlobalCatalogCache>,
 }
 impl Catalog {
-    pub async fn load(c: &Cluster, version: u64) -> DbResult<Self> {
+    /// Load SQL catalog at `version`, using incremental delta sync from `prior` when available.
+    pub async fn load_from(c: &Cluster, version: u64, prior: Option<&Catalog>) -> DbResult<Self> {
+        let cursor = prior
+            .filter(|p| p.version <= version)
+            .map(|p| (c.spec.identity, p.version));
         let Reply::Catalog(feed) = c
             .admission_query(Query::Catalog {
-                cursor: None,
+                cursor,
                 tables: Default::default(),
             })
             .await?
         else {
             return Err(DbError::WriterFenced);
         };
-        if feed.identity != c.spec.identity || feed.version != version || feed.updates.len() != 1 {
+        if feed.identity != c.spec.identity || feed.version != version {
             return Err(DbError::WriterFenced);
         }
-        let mut entries = BTreeMap::new();
-
-        let mut latest = 0;
-        for (id, data) in feed.updates.into_iter().next().unwrap().values.0 {
-            let entry: Entry =
-                bincode::deserialize(&data.ok_or(DbError::WriterFenced)?).map_err(corrupt)?;
-            if slot(&entry.key) != id || entry.versions.is_empty() {
-                return Err(corrupt("bad SQL catalog slot"));
+        let (mut entries, mut latest, mut incremental_by_id) = match (feed.from, prior) {
+            (Some(from_v), Some(prev)) if from_v == prev.version => (
+                (*prev.entries).clone(),
+                prev.latest,
+                Some(prev.by_id.clone()),
+            ),
+            (None, _) if feed.updates.len() == 1 => (BTreeMap::new(), 0, None),
+            _ => return Err(DbError::WriterFenced),
+        };
+        let mut changed_logical = false;
+        for delta in feed.updates {
+            for (id, data) in delta.values.0 {
+                match data {
+                    Some(raw) => {
+                        let entry: Entry = bincode::deserialize(&raw).map_err(corrupt)?;
+                        if slot(&entry.key) != id || entry.versions.is_empty() {
+                            return Err(corrupt("bad SQL catalog slot"));
+                        }
+                        latest = latest.max(entry.versions.last().unwrap().0);
+                        let key = entry.key.clone();
+                        let entry_arc = Arc::new(entry);
+                        let old_entry = entries.insert(key, entry_arc.clone());
+                        if let Some(ref mut by_id) = incremental_by_id {
+                            if let Some(prev_e) = &old_entry
+                                && prev_e.logical.is_some()
+                            {
+                                // Remove prior table mapping for this slot before inserting updated meta.
+                                if let Some((_, Some(old_meta))) =
+                                    prev_e.history()?.into_iter().rev().next()
+                                {
+                                    by_id.remove(&(old_meta.tenant_id, old_meta.schema.table_id));
+                                }
+                                changed_logical = true;
+                            }
+                            // Only JSON-parse the newly changed table entry (not every table in cluster!).
+                            if entry_arc.logical.is_some() {
+                                changed_logical = true;
+                                if let Some((_, Some(meta))) =
+                                    entry_arc.history()?.into_iter().rev().next()
+                                    && by_id
+                                        .insert((meta.tenant_id, meta.schema.table_id), meta)
+                                        .is_some()
+                                {
+                                    return Err(corrupt("duplicate SQL catalog table"));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let mut removed_logical = false;
+                        entries.retain(|k, e| {
+                            if slot(k) == id {
+                                if e.logical.is_some() {
+                                    removed_logical = true;
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if removed_logical {
+                            // Full rebuild only when a table slot is deleted (rare DDL).
+                            incremental_by_id = None;
+                        }
+                    }
+                }
             }
-            latest = latest.max(entry.versions.last().unwrap().0);
-            entries.insert(entry.key.clone(), entry);
+        }
+        if let Some(by_id) = incremental_by_id {
+            let global = if !changed_logical && let Some(prev) = prior {
+                prev.global.clone()
+            } else {
+                let g = GlobalCatalogCache::new(MemoryGlobalCatalog::new());
+                g.replace_snapshot(version, by_id.values().cloned().collect());
+                g
+            };
+            return Ok(Self {
+                version,
+                latest,
+                entries: Arc::new(entries),
+                by_id,
+                global,
+            });
         }
         Self::at(version, latest, Arc::new(entries), u64::MAX)
     }
@@ -161,7 +237,7 @@ impl Catalog {
     fn at(
         version: u64,
         latest: u64,
-        entries: Arc<BTreeMap<Bytes, Entry>>,
+        entries: Arc<BTreeMap<Bytes, Arc<Entry>>>,
         ts: u64,
     ) -> DbResult<Self> {
         let mut by_id = HashMap::new();
@@ -225,11 +301,15 @@ impl Catalog {
                 ));
             }
             let id = slot(&key);
-            let mut entry = self.entries.get(&key).cloned().unwrap_or_else(|| Entry {
-                key: key.clone(),
-                versions: vec![],
-                logical: None,
-            });
+            let mut entry = self
+                .entries
+                .get(&key)
+                .map(|e| (**e).clone())
+                .unwrap_or_else(|| Entry {
+                    key: key.clone(),
+                    versions: vec![],
+                    logical: None,
+                });
             if entry.versions.is_empty() && self.entries.keys().any(|k| slot(k) == id) {
                 return Err(corrupt("catalog key collision"));
             }
@@ -265,6 +345,12 @@ impl Catalog {
                 };
             }
             entry.versions.push((ts, v));
+            // Cap high-churn sequence & idempotency slot version history to prevent unbounded
+            // Meta-Raft definition growth (table/DDL keys preserve full history for AS OF queries).
+            if (sequence(&key) || codec::is_idem_key(&key)) && entry.versions.len() > 32 {
+                let drop_n = entry.versions.len() - 32;
+                entry.versions.drain(..drop_n);
+            }
             if deltas
                 .insert(id, Some(bincode::serialize(&entry).map_err(corrupt)?))
                 .is_some()

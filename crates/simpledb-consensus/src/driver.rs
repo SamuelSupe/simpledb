@@ -6,7 +6,10 @@ use raft::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -50,7 +53,39 @@ enum Event {
     Shutdown(oneshot::Sender<()>),
 }
 
+static MONO_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[inline]
+fn mono_now_ns() -> u64 {
+    let origin = *MONO_EPOCH.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+#[inline]
+fn mono_instant_to_ns(at: Instant) -> u64 {
+    let origin = *MONO_EPOCH.get_or_init(std::time::Instant::now);
+    at.into_std()
+        .saturating_duration_since(origin)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+
 struct Endpoint {
+    peer_id: u64,
+    group_id: u64,
+    group_uuid: Uuid,
+    applied: AtomicU64,
+    committed: AtomicU64,
+    stable: AtomicU64,
+    config_index: AtomicU64,
+    term: AtomicU64,
+    leader: AtomicU64,
+    serving: AtomicBool,
+    has_outgoing: AtomicBool,
+    transferring: AtomicBool,
+    is_voter: AtomicBool,
+    lease_term: AtomicU64,
+    lease_until_ns: AtomicU64,
     journal: Weak<Journal>,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
@@ -78,6 +113,20 @@ struct Reader {
     timing: Option<Arc<ProbeTiming>>,
 }
 
+struct ApplyJob {
+    at: Position,
+    data: bytes::Bytes,
+    context: bytes::Bytes,
+    pending: Option<Proposal>,
+}
+struct ApplyDone {
+    index: u64,
+    term: u64,
+    apply_us: u64,
+    cmds: u64,
+    error: Option<DbError>,
+}
+
 struct Driver {
     node: RawNode<Disk>,
     spec: Replica,
@@ -94,11 +143,23 @@ struct Driver {
     persisted_ready: u64,
     last_ack: BTreeMap<u64, (u64, Instant)>,
     applied: u64,
+    dispatched_apply: u64,
     applied_term: u64,
     last_config: u64,
     trace_ready: bool,
+    ready_read_overlap: bool,
+    skip_commit_sync: bool,
+    lease_read: bool,
+    lease_duration: Duration,
+    lease_term: u64,
+    lease_until: Option<Instant>,
+    lease_probe: Option<(Vec<u8>, u64, Instant)>,
     last_quorum: u64,
     configs: BTreeMap<u64, raft::eraftpb::ConfState>,
+    cached_conf_index: u64,
+    cached_conf: (Vec<u64>, Vec<u64>, Vec<u64>),
+    apply_tx: mpsc::Sender<Vec<ApplyJob>>,
+    apply_done_rx: mpsc::UnboundedReceiver<ApplyDone>,
 }
 
 fn busy(reason: impl Into<String>) -> DbError {
@@ -136,6 +197,37 @@ impl WaveGuard {
                 tail: s.applied,
                 require_applied: true,
             })
+    }
+    /// Lock-free / zero-allocation equivalent of `WaveGuard::applied(&peer.status())`.
+    #[inline]
+    pub fn applied_fast(p: &Peer) -> Option<Self> {
+        if !p.is_serving_leader() || !p.is_leader_fast() || p.has_outgoing() || !p.is_healthy_fast()
+        {
+            return None;
+        }
+        let applied = p.applied_index();
+        let stable = p.stable_index();
+        let committed = p.committed_index();
+        let term = p.current_term();
+        let config = p.config_index();
+        // Re-check serving & applied after reading the other atomics to ensure consistency.
+        if applied == stable
+            && applied == committed
+            && p.is_serving_leader()
+            && p.current_term() == term
+            && !p.has_outgoing()
+        {
+            Some(Self {
+                group: p.group_id(),
+                peer: p.peer_id(),
+                config,
+                term,
+                tail: applied,
+                require_applied: true,
+            })
+        } else {
+            None
+        }
     }
     /// Only a complete contiguous append on the sampled driver can seed a successor.
     pub fn follows(&self, base: Self, count: usize) -> bool {
@@ -287,7 +379,24 @@ impl Peer {
         // A retained routing or monitoring handle must not keep the old
         // engine's exclusive file lock after shutdown has acknowledged.
         let journal = Arc::new(node.store().journal.clone());
+        let init_stable = node.store().last_index().unwrap_or(applied);
+        let init_is_voter = node.raft.prs().conf().voters().contains(spec.peer);
         let inner = Arc::new(Endpoint {
+            peer_id: spec.peer,
+            group_id: spec.group.id,
+            group_uuid: spec.group.uuid,
+            applied: AtomicU64::new(applied),
+            committed: AtomicU64::new(node.raft.raft_log.committed),
+            stable: AtomicU64::new(init_stable),
+            config_index: AtomicU64::new(0),
+            term: AtomicU64::new(node.raft.term),
+            leader: AtomicU64::new(node.raft.leader_id),
+            serving: AtomicBool::new(false),
+            has_outgoing: AtomicBool::new(false),
+            transferring: AtomicBool::new(false),
+            is_voter: AtomicBool::new(init_is_voter),
+            lease_term: AtomicU64::new(0),
+            lease_until_ns: AtomicU64::new(0),
             journal: Arc::downgrade(&journal),
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
@@ -297,8 +406,99 @@ impl Peer {
             inbound: Arc::new(Semaphore::new(64 << 20)),
             outbound: Arc::new(Semaphore::new(96 << 20)),
         });
+        let election_timeout = settings.tick.saturating_mul(settings.election_ticks as u32);
+        let lease_duration = if settings.election_ticks >= 4 {
+            (election_timeout / 2).saturating_sub(settings.tick)
+        } else {
+            Duration::ZERO
+        };
+        let lease_read = settings.lease_read && !lease_duration.is_zero();
+        let init_conf = node.raft.prs().conf().to_conf_state();
+        let cached_conf = (
+            init_conf.voters.clone(),
+            init_conf.voters_outgoing.clone(),
+            init_conf.learners.clone(),
+        );
+        let (apply_tx, mut apply_rx) = mpsc::channel::<Vec<ApplyJob>>(128);
+        let (apply_done_tx, apply_done_rx) = mpsc::unbounded_channel::<ApplyDone>();
+        {
+            let apply_machine = machine.clone();
+            let apply_ep = Arc::downgrade(&inner);
+            #[cfg(test)]
+            let apply_journal = node.store().journal.clone();
+            tokio::spawn(async move {
+                'worker: while let Some(batch) = apply_rx.recv().await {
+                    let mut last_at = None::<Position>;
+                    let mut total_us = 0u64;
+                    let mut total_cmds = 0u64;
+                    for job in batch {
+                        let applying = Instant::now();
+                        let need_result = job.pending.is_some();
+                        let had_cmd = !job.data.is_empty();
+                        let res = if had_cmd {
+                            apply_machine
+                                .apply_opt(job.at, &job.data, need_result)
+                                .await
+                        } else {
+                            Ok(Vec::new())
+                        };
+                        if had_cmd {
+                            total_us += applying.elapsed().as_micros() as u64;
+                            total_cmds += 1;
+                        }
+                        match res {
+                            Ok(result) => {
+                                last_at = Some(job.at);
+                                if let Some(ep) = apply_ep.upgrade() {
+                                    ep.applied.store(job.at.index, Ordering::Release);
+                                }
+                                if let Some(p) = job.pending {
+                                    let r = if p.token.as_slice() == job.context.as_ref() {
+                                        Ok(Receipt {
+                                            position: job.at,
+                                            result,
+                                        })
+                                    } else {
+                                        Err(unknown())
+                                    };
+                                    #[cfg(test)]
+                                    apply_journal.crash_cut(true);
+                                    let _ = p.reply.send(r);
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(p) = job.pending {
+                                    let _ = p.reply.send(Err(e.clone()));
+                                }
+                                let _ = apply_done_tx.send(ApplyDone {
+                                    index: job.at.index,
+                                    term: job.at.term,
+                                    apply_us: total_us,
+                                    cmds: total_cmds,
+                                    error: Some(e),
+                                });
+                                break 'worker;
+                            }
+                        }
+                    }
+                    if let Some(at) = last_at
+                        && apply_done_tx
+                            .send(ApplyDone {
+                                index: at.index,
+                                term: at.term,
+                                apply_us: total_us,
+                                cmds: total_cmds,
+                                error: None,
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
         let mut driver = Driver {
-            configs: BTreeMap::from([(applied, node.raft.prs().conf().to_conf_state())]),
+            configs: BTreeMap::from([(applied, init_conf)]),
             node,
             spec,
             machine,
@@ -314,21 +514,42 @@ impl Peer {
             persisted_ready: 0,
             last_ack: Default::default(),
             applied,
+            dispatched_apply: applied,
             applied_term,
             last_config: applied,
             trace_ready: settings.trace_ready,
+            ready_read_overlap: settings.ready_read_overlap,
+            skip_commit_sync: settings.skip_commit_sync && !settings.ready_read_overlap,
+            lease_read,
+            lease_duration,
+            lease_term: 0,
+            lease_until: None,
+            lease_probe: None,
             last_quorum: applied,
+            cached_conf_index: applied,
+            cached_conf,
+            apply_tx,
+            apply_done_rx,
         };
         driver.ready(None).await?;
+        driver.drain_apply().await?;
         driver.publish();
         tokio::spawn(async move {
             if let Err(e) = driver.run(rx, settings).await {
                 tracing::error!(group=driver.spec.group.id,peer=driver.spec.peer, error=%e,"isolating failed Raft replica");
+                driver.invalidate_lease();
+                if let Some(ep) = driver.endpoint.upgrade() {
+                    ep.leader.store(0, Ordering::Release);
+                    ep.serving.store(false, Ordering::Release);
+                }
                 driver.view.send_modify(|s| {
                     s.fault = Some(e.to_string());
                     s.leader = 0;
                 });
             }
+            let _ = driver.drain_apply().await;
+            driver.invalidate_lease();
+            driver.flush_dirty_commit().await;
             driver.cancel();
             drop(driver);
             drop(journal);
@@ -337,8 +558,76 @@ impl Peer {
         Ok(Self(inner))
     }
 
+    #[inline]
+    pub fn peer_id(&self) -> u64 {
+        self.0.peer_id
+    }
+    #[inline]
+    pub fn group_id(&self) -> u64 {
+        self.0.group_id
+    }
+    #[inline]
+    pub fn applied_index(&self) -> u64 {
+        self.0.applied.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn committed_index(&self) -> u64 {
+        self.0.committed.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn stable_index(&self) -> u64 {
+        self.0.stable.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn config_index(&self) -> u64 {
+        self.0.config_index.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn current_term(&self) -> u64 {
+        self.0.term.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn leader_id(&self) -> u64 {
+        self.0.leader.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn is_leader_fast(&self) -> bool {
+        let l = self.0.leader.load(Ordering::Acquire);
+        l != 0 && l == self.0.peer_id
+    }
+    #[inline]
+    pub fn is_serving_leader(&self) -> bool {
+        self.0.serving.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn has_outgoing(&self) -> bool {
+        self.0.has_outgoing.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn is_transferring(&self) -> bool {
+        self.0.transferring.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn is_healthy_fast(&self) -> bool {
+        !self.0.tx.is_closed()
+            && self
+                .0
+                .journal
+                .upgrade()
+                .is_none_or(|j| j.healthy().is_ok())
+    }
+    #[inline]
+    pub fn is_healthy_voter(&self) -> bool {
+        self.0.is_voter.load(Ordering::Acquire) && self.is_healthy_fast()
+    }
     pub fn status(&self) -> Status {
         let mut s = self.0.status.borrow().clone();
+        let atomic_applied = self.0.applied.load(Ordering::Acquire);
+        if atomic_applied > s.applied {
+            s.applied = atomic_applied;
+            s.stable = s.stable.max(atomic_applied);
+            s.committed = s.committed.max(atomic_applied);
+        }
         if s.fault.is_none() {
             if self.0.tx.is_closed() {
                 s.fault = Some("stopped".into());
@@ -355,7 +644,7 @@ impl Peer {
         s
     }
     pub fn receive(&self, m: Message) -> DbResult<()> {
-        if m.to != self.0.status.borrow().peer || m.from == 0 || m.from == m.to {
+        if m.to != self.0.peer_id || m.from == 0 || m.from == m.to {
             return Err(fault("invalid Raft message identity"));
         }
         let bytes = self
@@ -526,7 +815,52 @@ impl Peer {
     pub async fn fence(&self) -> DbResult<Position> {
         self.call(Action::Fence).await.map(|r| r.position)
     }
+    #[inline]
+    pub fn has_valid_lease(&self) -> bool {
+        if !self.0.settings.lease_read {
+            return false;
+        }
+        let until = self.0.lease_until_ns.load(Ordering::Acquire);
+        until != 0 && mono_now_ns() < until && self.is_serving_leader()
+    }
+    /// Lock-free linearizable read proof while this leader holds a valid
+    /// monotonic-clock quorum lease and has applied through its committed index.
+    #[inline]
+    pub fn try_lease_read(&self) -> Option<Position> {
+        if !self.0.settings.lease_read {
+            return None;
+        }
+        let until = self.0.lease_until_ns.load(Ordering::Acquire);
+        if until == 0 || mono_now_ns() >= until || !self.is_serving_leader() {
+            return None;
+        }
+        let term = self.0.lease_term.load(Ordering::Acquire);
+        if term == 0 || term != self.current_term() {
+            return None;
+        }
+        let applied = self.applied_index();
+        let committed = self.committed_index();
+        if applied == 0 || applied < committed {
+            return None;
+        }
+        let until2 = self.0.lease_until_ns.load(Ordering::Acquire);
+        if until2 == 0
+            || mono_now_ns() >= until2
+            || self.current_term() != term
+            || !self.is_serving_leader()
+        {
+            return None;
+        }
+        Some(Position {
+            group: self.0.group_uuid,
+            index: applied,
+            term,
+        })
+    }
     pub async fn read_index(&self) -> DbResult<Position> {
+        if let Some(pos) = self.try_lease_read() {
+            return Ok(pos);
+        }
         self.call(Action::Read {
             local: false,
             point: None,
@@ -537,15 +871,24 @@ impl Peer {
     /// Safe ReadIndex for data consumed on this leader. Callers that wait
     /// for another replica to apply the result must use `read_index` instead.
     pub async fn read_index_local(&self) -> DbResult<Position> {
+        if let Some(pos) = self.try_lease_read() {
+            return Ok(pos);
+        }
         self.local_proof(None).await
     }
     /// First Safe ReadIndex for a current point lookup consumed on this leader.
     /// The caller must still validate its view and any intervening mutations.
     pub async fn read_index_point(&self) -> DbResult<Position> {
+        if let Some(pos) = self.try_lease_read() {
+            return Ok(pos);
+        }
         self.local_proof(Some(0)).await
     }
     /// The diagnostic id is process-local and never used to identify a proof.
     pub async fn read_index_point_traced(&self, id: u64) -> DbResult<Position> {
+        if let Some(pos) = self.try_lease_read() {
+            return Ok(pos);
+        }
         self.local_proof(Some(id)).await
     }
     async fn local_proof(&self, point: Option<u64>) -> DbResult<Position> {
@@ -647,42 +990,168 @@ impl Driver {
             result: Vec::new(),
         }
     }
-    fn publish(&self) {
+    async fn flush_dirty_commit(&mut self) {
+        if self.node.store().journal.healthy().is_err() {
+            return;
+        }
+        if let Ok(Some(batch)) = self.node.mut_store().take_dirty_commit_batch()
+            && let Ok(ticket) = self.node.store().submit_ready(batch, None)
+        {
+            let _ = ticket.await;
+        }
+    }
+    fn publish(&mut self) {
         let r = &self.node.raft;
-        let mut conf = r.prs().conf().to_conf_state();
-        let s = Status {
-            group: self.spec.group.id,
-            peer: self.spec.peer,
-            leader: r.leader_id,
-            serving: r.state == StateRole::Leader
-                && self.applied_term == r.term
-                && r.lead_transferee.is_none(),
-            transferring_to: r.lead_transferee,
-            term: r.term,
-            applied: self.applied,
-            committed: r.raft_log.committed,
-            stable: self.node.store().last_index().unwrap_or_default(),
-            snapshot: self.node.store().base,
-            config_index: self.last_config,
-            voters: conf.take_voters(),
-            outgoing: conf.take_voters_outgoing(),
-            learners: conf.take_learners(),
-            matched: r.prs().iter().map(|(id, p)| (*id, p.matched)).collect(),
-            last_ack_ms: self
-                .last_ack
-                .iter()
-                .filter(|&(&id, (term, _))| {
-                    *term == r.term && r.state == StateRole::Leader && r.prs().get(id).is_some()
-                })
-                .map(|(&id, (_, at))| (id, at.elapsed().as_millis() as u64))
-                .collect(),
-            fault: None,
-            counters: self.counters,
-            overlap: self.overlap,
+        let conf_changed = self.cached_conf_index != self.last_config;
+        if conf_changed {
+            let mut conf = r.prs().conf().to_conf_state();
+            self.cached_conf = (
+                conf.take_voters(),
+                conf.take_voters_outgoing(),
+                conf.take_learners(),
+            );
+            self.cached_conf_index = self.last_config;
+        }
+        let serving = r.state == StateRole::Leader
+            && self.applied_term == r.term
+            && r.lead_transferee.is_none();
+        let stable = self.node.store().last_index().unwrap_or_default();
+        let committed = r.raft_log.committed;
+        let has_outgoing = !self.cached_conf.1.is_empty();
+        let transferring = r.lead_transferee.is_some();
+        let is_voter = self.cached_conf.0.contains(&self.spec.peer);
+        if let Some(ep) = self.endpoint.upgrade() {
+            ep.applied.store(self.applied, Ordering::Release);
+            ep.committed.store(committed, Ordering::Release);
+            ep.stable.store(stable, Ordering::Release);
+            ep.config_index.store(self.last_config, Ordering::Release);
+            ep.term.store(r.term, Ordering::Release);
+            ep.leader.store(r.leader_id, Ordering::Release);
+            ep.serving.store(serving, Ordering::Release);
+            ep.has_outgoing.store(has_outgoing, Ordering::Release);
+            ep.transferring.store(transferring, Ordering::Release);
+            ep.is_voter.store(is_voter, Ordering::Release);
+        }
+        let snapshot = self.node.store().base;
+        let group = self.spec.group.id;
+        let peer = self.spec.peer;
+        let leader = r.leader_id;
+        let transferring_to = r.lead_transferee;
+        let term = r.term;
+        let applied = self.applied;
+        let config_index = self.last_config;
+        let counters = self.counters;
+        let overlap = self.overlap;
+        let is_leader_role = r.state == StateRole::Leader;
+        let cached_conf = &self.cached_conf;
+        let last_ack = &self.last_ack;
+        // Mutate the watch slot in place to reuse Vec / BTreeMap buffers across events.
+        self.view.send_modify(|s| {
+            s.group = group;
+            s.peer = peer;
+            s.leader = leader;
+            s.serving = serving;
+            s.transferring_to = transferring_to;
+            s.term = term;
+            s.applied = applied;
+            s.committed = committed;
+            s.stable = stable;
+            s.snapshot = snapshot;
+            s.config_index = config_index;
+            if conf_changed || s.voters.is_empty() {
+                s.voters.clone_from(&cached_conf.0);
+                s.outgoing.clone_from(&cached_conf.1);
+                s.learners.clone_from(&cached_conf.2);
+            }
+            s.matched.retain(|id, _| r.prs().get(*id).is_some());
+            for (id, p) in r.prs().iter() {
+                s.matched.insert(*id, p.matched);
+            }
+            if is_leader_role {
+                s.last_ack_ms.retain(|id, _| {
+                    last_ack
+                        .get(id)
+                        .is_some_and(|(t, _)| *t == term && r.prs().get(*id).is_some())
+                });
+                for (&id, &(t, at)) in last_ack {
+                    if t == term && r.prs().get(id).is_some() {
+                        s.last_ack_ms.insert(id, at.elapsed().as_millis() as u64);
+                    }
+                }
+            } else if !s.last_ack_ms.is_empty() {
+                s.last_ack_ms.clear();
+            }
+            s.fault = None;
+            s.counters = counters;
+            s.overlap = overlap;
+        });
+    }
+    fn can_hold_lease(&self) -> bool {
+        let r = &self.node.raft;
+        self.lease_read
+            && r.state == StateRole::Leader
+            && self.applied_term == r.term
+            && r.lead_transferee.is_none()
+            && !r.has_pending_conf()
+            && self.cached_conf.1.is_empty()
+    }
+    fn invalidate_lease(&mut self) {
+        self.lease_until = None;
+        self.lease_probe = None;
+        if let Some(ep) = self.endpoint.upgrade() {
+            ep.lease_until_ns.store(0, Ordering::Release);
+            ep.lease_term.store(0, Ordering::Release);
+        }
+    }
+    fn renew_lease(&mut self, sent_at: Instant, term: u64) {
+        if !self.can_hold_lease() || term != self.node.raft.term {
+            self.invalidate_lease();
+            return;
+        }
+        let until = sent_at + self.lease_duration;
+        if until <= Instant::now() {
+            return;
+        }
+        if self.lease_term != term || self.lease_until.is_none_or(|cur| until > cur) {
+            self.lease_term = term;
+            self.lease_until = Some(until);
+            if let Some(ep) = self.endpoint.upgrade() {
+                ep.lease_term.store(term, Ordering::Release);
+                ep.lease_until_ns
+                    .store(mono_instant_to_ns(until), Ordering::Release);
+            }
+        }
+    }
+    fn lease_valid(&self) -> bool {
+        self.can_hold_lease()
+            && self.lease_term == self.node.raft.term
+            && self.lease_until.is_some_and(|u| Instant::now() < u)
+    }
+    fn maybe_refresh_lease(&mut self) {
+        if !self.can_hold_lease() {
+            self.invalidate_lease();
+            return;
+        }
+        let now = Instant::now();
+        if let Some((_, term, sent)) = &self.lease_probe {
+            if *term != self.node.raft.term || now.saturating_duration_since(*sent) > self.lease_duration {
+                self.lease_probe = None;
+            } else {
+                return;
+            }
+        }
+        let needs_refresh = match self.lease_until {
+            None => true,
+            Some(until) => until.saturating_duration_since(now) <= self.lease_duration / 2,
         };
-        self.view.send_replace(s);
+        if needs_refresh {
+            let token = Uuid::new_v4().as_bytes().to_vec();
+            self.lease_probe = Some((token.clone(), self.node.raft.term, now));
+            self.node.read_index(token);
+        }
     }
     fn cancel(&mut self) {
+        self.invalidate_lease();
         for (_, p) in std::mem::take(&mut self.pending) {
             let _ = p.reply.send(Err(unknown()));
         }
@@ -728,7 +1197,43 @@ impl Driver {
             }
         }
     }
+    fn apply_done(&mut self, done: ApplyDone) -> DbResult<()> {
+        if let Some(err) = done.error {
+            return Err(err);
+        }
+        if done.cmds > 0 {
+            self.counters.apply_us += done.apply_us;
+            self.counters.applied_commands += done.cmds;
+        }
+        self.applied = done.index;
+        self.applied_term = done.term;
+        self.node.advance_apply_to(done.index);
+        if let Some(ep) = self.endpoint.upgrade() {
+            ep.applied.store(done.index, Ordering::Release);
+            ep.committed
+                .store(self.node.raft.raft_log.committed, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn try_drain_apply(&mut self) -> DbResult<bool> {
+        let mut progressed = false;
+        while let Ok(done) = self.apply_done_rx.try_recv() {
+            self.apply_done(done)?;
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+    async fn drain_apply(&mut self) -> DbResult<()> {
+        while self.applied < self.dispatched_apply {
+            let Some(done) = self.apply_done_rx.recv().await else {
+                return Err(fault("apply worker exited unexpectedly"));
+            };
+            self.apply_done(done)?;
+        }
+        Ok(())
+    }
     async fn apply(&mut self, e: Entry) -> DbResult<()> {
+        self.drain_apply().await?;
         if e.index != self.applied + 1 {
             return Err(fault("noncontiguous apply"));
         }
@@ -737,12 +1242,13 @@ impl Driver {
             self.last_config = e.index;
         }
         let applying = Instant::now();
+        let need_result = self.pending.contains_key(&e.index);
         if let Some(p) = self.pending.get(&e.index) {
             self.counters.committed_us += p.sent.elapsed().as_micros() as u64;
         }
         let result = match e.get_entry_type() {
             EntryType::EntryNormal if !e.data.is_empty() => {
-                let result = self.machine.apply(at, e.get_data()).await?;
+                let result = self.machine.apply_opt(at, e.get_data(), need_result).await?;
                 self.counters.apply_us += applying.elapsed().as_micros() as u64;
                 self.counters.applied_commands += 1;
                 result
@@ -766,8 +1272,14 @@ impl Driver {
                 .insert(e.index, self.node.raft.prs().conf().to_conf_state());
         }
         self.applied = e.index;
+        self.dispatched_apply = e.index;
         self.applied_term = e.term;
         self.node.advance_apply_to(e.index);
+        if let Some(ep) = self.endpoint.upgrade() {
+            ep.applied.store(e.index, Ordering::Release);
+            ep.committed
+                .store(self.node.raft.raft_log.committed, Ordering::Release);
+        }
         if let Some(p) = self.pending.remove(&e.index) {
             let r = if p.token == e.get_context() {
                 Ok(Receipt {
@@ -783,20 +1295,70 @@ impl Driver {
         }
         Ok(())
     }
+    async fn dispatch_apply_batch(&mut self, entries: Vec<Entry>) -> DbResult<()> {
+        let mut batch: Vec<ApplyJob> = Vec::with_capacity(entries.len());
+        for e in entries {
+            if e.get_entry_type() != EntryType::EntryNormal
+                || (e.data.is_empty() && batch.is_empty() && self.applied == self.dispatched_apply)
+            {
+                if !batch.is_empty() {
+                    self.apply_tx
+                        .send(std::mem::take(&mut batch))
+                        .await
+                        .map_err(|_| fault("apply worker closed"))?;
+                }
+                self.apply(e).await?;
+                continue;
+            }
+            if e.index != self.dispatched_apply + 1 {
+                return Err(fault("noncontiguous apply"));
+            }
+            let at = self.at(e.index, e.term);
+            let pending = self.pending.remove(&e.index);
+            if let Some(p) = &pending {
+                self.counters.committed_us += p.sent.elapsed().as_micros() as u64;
+            }
+            self.dispatched_apply = e.index;
+            batch.push(ApplyJob {
+                at,
+                data: e.data,
+                context: e.context,
+                pending,
+            });
+        }
+        if !batch.is_empty() {
+            self.apply_tx
+                .send(batch)
+                .await
+                .map_err(|_| fault("apply worker closed"))?;
+        }
+        Ok(())
+    }
     async fn ready(&mut self, mut window: Option<&mut Inbox>) -> DbResult<()> {
         self.node.store().journal.healthy()?;
         while self.node.has_ready() {
             let commit = self.node.raft.raft_log.committed;
             if commit > self.last_quorum {
+                if let Some(ep) = self.endpoint.upgrade() {
+                    ep.committed.store(commit, Ordering::Release);
+                }
+                let mut newest_sent = None::<Instant>;
                 for (&index, prop) in self.pending.range((self.last_quorum + 1)..=commit) {
                     let us = prop.sent.elapsed().as_micros() as u64;
                     self.counters.quorum_samples += 1;
                     self.counters.quorum_advance_us += us;
+                    newest_sent = Some(match newest_sent {
+                        Some(cur) => cur.max(prop.sent),
+                        None => prop.sent,
+                    });
                     if self.trace_ready {
                         tracing::debug!(target:"simpledb::native_perf",group=self.spec.group.id,index,term=self.node.raft.term,quorum_us=us,"commit observed");
                     }
                 }
                 self.last_quorum = commit;
+                if let Some(sent_at) = newest_sent {
+                    self.renew_lease(sent_at, self.node.raft.term);
+                }
             }
             let mut rd = self.node.ready();
             if !rd.snapshot().is_empty() {
@@ -806,14 +1368,21 @@ impl Driver {
                     .stage(self.at(md.index, md.term), snap.get_data())
                     .await?;
             }
-            let batch = self.node.store().prepare(&rd)?;
+            let batch = self.node.store().prepare(&rd, self.skip_commit_sync)?;
             // RawNode exposes only leader messages that need no disk
             // acknowledgement here. Replicate in parallel with the local
             // sync. Never step the node again until Ready is advanced.
             let mut failed = Vec::new();
             self.dispatch(rd.take_messages(), &mut failed);
             let mut early = None;
-            if !batch.is_empty() {
+            if batch.is_empty() {
+                if self.skip_commit_sync
+                    && !rd.must_sync()
+                    && let Some(hs) = rd.hs()
+                {
+                    self.node.mut_store().defer_commit_hs(hs.clone());
+                }
+            } else {
                 let before = Instant::now();
                 let number = rd.number();
                 let must_sync = rd.must_sync();
@@ -861,10 +1430,15 @@ impl Driver {
                 } else {
                     ticket.await?;
                 }
-                if early.is_none()
-                    && let Some(hs) = rd.hs()
-                {
-                    self.node.mut_store().finish_hs(number, hs.clone())?;
+                if early.is_none() {
+                    if !rd.entries().is_empty() {
+                        self.node.store().cache_entries(rd.entries());
+                    }
+                    if let Some(hs) = rd.hs() {
+                        self.node.mut_store().finish_hs(number, hs.clone())?;
+                    } else {
+                        self.node.mut_store().clear_dirty_commit();
+                    }
                 }
                 self.node.store().journal.healthy()?;
                 let elapsed = before.elapsed().as_micros() as u64;
@@ -886,6 +1460,7 @@ impl Driver {
                 continue;
             }
             if !rd.snapshot().is_empty() {
+                self.drain_apply().await?;
                 let snap = rd.snapshot();
                 let md = snap.get_metadata();
                 self.machine
@@ -896,13 +1471,25 @@ impl Driver {
                 self.configs.insert(md.index, md.get_conf_state().clone());
                 self.last_config = md.index;
                 self.applied = md.index;
+                self.dispatched_apply = md.index;
                 self.applied_term = md.term;
             }
             let mut send = rd.take_persisted_messages();
             let mut apply = rd.take_committed_entries();
             for rs in rd.take_read_states() {
+                if self
+                    .lease_probe
+                    .as_ref()
+                    .is_some_and(|(tok, term, _)| tok == &rs.request_ctx && *term == self.node.raft.term)
+                {
+                    let (_, term, sent_at) = self.lease_probe.take().unwrap();
+                    self.renew_lease(sent_at, term);
+                    continue;
+                }
                 if let Some(r) = self.reads.get_mut(&rs.request_ctx) {
                     r.index = Some(rs.index);
+                    let (since, term) = (r.since, r.term);
+                    self.renew_lease(since, term);
                 }
             }
             let number = rd.number();
@@ -917,13 +1504,18 @@ impl Driver {
             }
             self.dispatch(send, &mut failed);
             self.report_failures(failed);
-            for e in apply {
-                self.apply(e).await?;
-            }
+            self.dispatch_apply_batch(apply).await?;
+            self.try_drain_apply()?;
+        }
+        if !self.can_hold_lease() {
+            self.invalidate_lease();
         }
         if self.node.raft.state != StateRole::Leader {
             self.cancel();
         }
+        self.finish_reads()
+    }
+    fn finish_reads(&mut self) -> DbResult<()> {
         if self.reads.is_empty() {
             return Ok(());
         }
@@ -1052,6 +1644,7 @@ impl Driver {
         let r = match cmd {
             Action::Campaign => self.node.campaign().map(|_| self.receipt()).map_err(fault),
             Action::Archived(at, data) => {
+                self.drain_apply().await?;
                 let result = self.checkpoint_at(at, data).await;
                 if let Err(DbError::Storage(e)) = &result {
                     return Err(fault(e));
@@ -1059,6 +1652,7 @@ impl Driver {
                 result
             }
             Action::Checkpoint => {
+                self.drain_apply().await?;
                 let result = self.checkpoint().await;
                 if let Err(DbError::Storage(e)) = &result {
                     return Err(fault(e));
@@ -1070,6 +1664,7 @@ impl Driver {
                 self.spec.group.id, self.node.raft.leader_id
             ))),
             Action::ConfigAt(at) => {
+                self.drain_apply().await?;
                 if at.group != self.spec.group.uuid
                     || at.index == 0
                     || at.index > self.applied
@@ -1088,15 +1683,22 @@ impl Driver {
                 }
             }
             Action::Capture => {
+                self.drain_apply().await?;
                 let mut receipt = self.receipt();
-                match self.machine.backup(receipt.position).await {
-                    Ok(Some(image)) => {
-                        receipt.result = image;
-                        Ok(receipt)
-                    }
-                    Ok(None) => Err(busy("group not ready to capture a base")),
-                    Err(e) => Err(e),
-                }
+                let machine = self.machine.clone();
+                // Run backup/capture off the Raft event loop so heartbeats & proposals never pause.
+                tokio::spawn(async move {
+                    let res = match machine.backup(receipt.position).await {
+                        Ok(Some(image)) => {
+                            receipt.result = image;
+                            Ok(receipt)
+                        }
+                        Ok(None) => Err(busy("group not ready to capture a base")),
+                        Err(e) => Err(e),
+                    };
+                    let _ = reply.send(res);
+                });
+                return Ok(());
             }
             Action::Transfer(_, Some(seen)) | Action::Change(_, Some(seen))
                 if seen != (self.node.raft.term, self.last_config) =>
@@ -1119,6 +1721,7 @@ impl Driver {
                         .voters
                         .contains(&to)
                 {
+                    self.invalidate_lease();
                     self.node.transfer_leader(to);
                     Ok(self.receipt())
                 } else {
@@ -1126,6 +1729,32 @@ impl Driver {
                 }
             }
             Action::Read { local, point } if self.waiting < max => {
+                if self.lease_valid() {
+                    let committed = self.node.raft.raft_log.committed;
+                    if self.applied >= committed {
+                        let _ = reply.send(Ok(self.receipt()));
+                        return Ok(());
+                    }
+                    // Wait locally for the already-committed prefix to finish applying (0 RTTs).
+                    let token = Uuid::new_v4().as_bytes().to_vec();
+                    self.reads.insert(
+                        token.clone(),
+                        Reader {
+                            waiters: vec![(deadline, reply)],
+                            index: Some(committed),
+                            term: self.node.raft.term,
+                            since: Instant::now(),
+                            fence: None,
+                            timing: None,
+                        },
+                    );
+                    self.waiting += 1;
+                    self.counters.read_requests += 1;
+                    return Ok(());
+                }
+                if !self.ready_read_overlap && self.applied < self.dispatched_apply {
+                    self.drain_apply().await?;
+                }
                 let token = if let Some(token) = &self.read_batch {
                     token.clone()
                 } else {
@@ -1148,6 +1777,9 @@ impl Driver {
             }
             Action::Change(ref c, _) if let Err(e) = self.check_change(c) => Err(e),
             Action::Fence | Action::Propose(_) | Action::Change(..) => {
+                if matches!(cmd, Action::Change(..)) {
+                    self.invalidate_lease();
+                }
                 let index = self.node.raft.raft_log.last_index() + 1;
                 let token = Uuid::new_v4().as_bytes().to_vec();
                 let r = match cmd {
@@ -1185,16 +1817,34 @@ impl Driver {
         let mut tick = tokio::time::interval_at(inbox.next_tick, settings.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         'driver: loop {
+            if self.try_drain_apply()? {
+                self.finish_reads()?;
+                self.publish();
+            }
             let mut event = if let Some(first) = inbox.buffer.pop_front() {
                 Some(first)
             } else {
                 tokio::select! {
+                    biased;
+                    done = self.apply_done_rx.recv(), if self.applied < self.dispatched_apply => {
+                        match done {
+                            Some(d) => {
+                                self.apply_done(d)?;
+                                self.try_drain_apply()?;
+                                self.finish_reads()?;
+                                self.publish();
+                                continue 'driver;
+                            }
+                            None => return Err(fault("apply worker exited unexpectedly")),
+                        }
+                    }
                     scheduled = tick.tick() => {
                         inbox.after_tick(scheduled, Instant::now());
                         if self.spec.group.id == simpledb_common::native::META {
                             tracing::debug!(target: "simpledb::scheduling", "native-meta-late-us {}", scheduled.elapsed().as_micros());
                         }
                         self.node.tick();
+                        self.maybe_refresh_lease();
                         None
                     },
                     next=inbox.rx.recv()=>match next{Some(e)=>Some(e),None=>break}
@@ -1219,9 +1869,6 @@ impl Driver {
             };
             if let Some(read) = merge {
                 let mut cohort = vec![event.take().unwrap()];
-                if read && inbox.buffer.is_empty() && inbox.rx.is_empty() {
-                    tokio::task::yield_now().await;
-                }
                 while cohort.len() < 64 {
                     match inbox.try_next() {
                         Some(e)
@@ -1288,6 +1935,7 @@ impl Driver {
             }
             let mut check_next = settings.merge_ready;
             let mut advanced = false;
+            let mut drained_recv = 0usize;
             while let Some(e) = event.take() {
                 match e {
                     Event::Proposals {
@@ -1304,6 +1952,13 @@ impl Driver {
                             .as_micros() as u64;
                         self.counters.queue_us += queued * batch.len() as u64;
                         let width = batch.len() as u64;
+                        if let Some(g) = guard
+                            && g.require_applied
+                            && self.applied < self.dispatched_apply
+                            && self.dispatched_apply == g.tail
+                        {
+                            self.drain_apply().await?;
+                        }
                         let stale = guard.is_some_and(|g| !g.allows(self));
                         let mut rejected = stale
                             || self.pending.len().saturating_add(batch.len()) > settings.queue;
@@ -1387,6 +2042,20 @@ impl Driver {
                                     self.counters.adjacent_pairs += 1;
                                     event = Some(next);
                                     check_next = false;
+                                } else {
+                                    inbox.buffer.push_front(next);
+                                }
+                            }
+                            // Coalesce bursts of already-queued peer Raft messages into a single
+                            // `ready()` + `fsync` cycle when not awaiting an overlap read proof.
+                            if event.is_none()
+                                && !advanced
+                                && drained_recv < 16
+                                && let Some(next) = inbox.try_next()
+                            {
+                                if matches!(next, Event::Received(..)) {
+                                    drained_recv += 1;
+                                    event = Some(next);
                                 } else {
                                     inbox.buffer.push_front(next);
                                 }

@@ -27,6 +27,27 @@ pub struct Optimizations {
 }
 
 impl Optimizations {
+    /// Default production-ready foreground optimizations when
+    /// `SIMPLEDB_NATIVE_OPTIMIZATIONS` is not explicitly overridden.
+    pub fn recommended() -> Self {
+        Self {
+            conditional: true,
+            guarded: true,
+            prepare: true,
+            double: true,
+            point: true,
+            ready: true,
+            lazy_refresh: true,
+            seal_notify: true,
+            preupload: false,
+            shadow_cut: false,
+            trace: false,
+            read_reply: true,
+            point_queue: true,
+            ready_read_overlap: false,
+            overlap_commit_hint: false,
+        }
+    }
     pub(super) fn parse(value: &str) -> DbResult<Self> {
         let mut options = Self::default();
         for name in value.split(',').map(str::trim) {

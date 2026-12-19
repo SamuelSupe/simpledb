@@ -12,13 +12,13 @@ fns! {
     fn rate_err(t: &TenantContext, k: &str, max: u32) -> DbError { DbError::RateLimited(format!("tenant '{}' exceeded {k} ({max})", t.tenant_slug)) }
 }
 structs! {
-    struct TenantGuardState { epoch: Instant, qps_ns: AtomicU64, write_ns: Mutex<u64>, buckets: Mutex<(u128, u128)>, in_flight: AtomicU32 }
+    struct TenantGuardState { epoch: Instant, qps_ns: AtomicU64, write_ns: AtomicU64, buckets: Mutex<(u128, u128)>, in_flight: AtomicU32 }
     pub struct ConcurrencyGuard { state: Arc<TenantGuardState> }
     pub struct QuotaEnforcer { default_tenant: Arc<TenantGuardState>, tenants: DashMap<TenantId, Arc<TenantGuardState>> }
 }
 impl TenantGuardState {
     fns! {
-        fn new() -> Arc<Self> { Arc::new(Self { epoch: Instant::now(), qps_ns: AtomicU64::new(0), write_ns: Mutex::new(0), buckets: Mutex::new((0, 0)), in_flight: AtomicU32::new(0) }) }
+        fn new() -> Arc<Self> { Arc::new(Self { epoch: Instant::now(), qps_ns: AtomicU64::new(0), write_ns: AtomicU64::new(0), buckets: Mutex::new((0, 0)), in_flight: AtomicU32::new(0) }) }
         #[inline] fn now_ns(&self) -> u64 { let el = self.epoch.elapsed().as_nanos().min((QPS_FP_SENTINEL - 1) as u128) as u64; ONE_SEC_NS.saturating_add(el).min(QPS_FP_SENTINEL - 1) }
         #[inline] fn try_consume_qps_ns(&self, step_ns: u64) -> Option<bool> {
             let mut cur = self.qps_ns.load(Ordering::Acquire); loop {
@@ -26,6 +26,14 @@ impl TenantGuardState {
                 let Some(next) = cur.max(now - ONE_SEC_NS).checked_add(step_ns) else { return Some(false); };
                 ret_if!(next == QPS_FP_SENTINEL || next > now, Some(false));
                 match self.qps_ns.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => return Some(true), Err(v) => cur = v }
+            }
+        }
+        #[inline] fn try_consume_write_ns(&self, step_ns: u64) -> Option<bool> {
+            let mut cur = self.write_ns.load(Ordering::Acquire); loop {
+                ret_if!(cur == QPS_FP_SENTINEL, None); let now = self.now_ns();
+                let Some(next) = cur.max(now - ONE_SEC_NS).checked_add(step_ns) else { return Some(false); };
+                ret_if!(next == QPS_FP_SENTINEL || next > now, Some(false));
+                match self.write_ns.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => return Some(true), Err(v) => cur = v }
             }
         }
     }
@@ -60,22 +68,25 @@ impl QuotaEnforcer {
                         Some(true) => return Ok(guard), Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)), None => {}
                     }
                 } else if let Some(w_ns) = gcra_exact_ns_step(q.max_write_qps, cost) {
-                    let mut w_next = st.write_ns.lock(); if st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL {
-                        let now = st.now_ns(); let cand = (*w_next).max(now - ONE_SEC_NS).checked_add(w_ns);
-                        bail_if!(cand.is_none_or(|cw| cw == QPS_FP_SENTINEL || cw > now), rate_err(t, "max_write_qps", q.max_write_qps));
-                        match st.try_consume_qps_ns(q_ns) {
-                            Some(true) => { *w_next = cand.unwrap(); drop(w_next); return Ok(guard); }
-                            Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)), None => {}
+                    if st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL {
+                        match st.try_consume_write_ns(w_ns) {
+                            Some(true) => match st.try_consume_qps_ns(q_ns) {
+                                Some(true) => return Ok(guard),
+                                Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)),
+                                None => {}
+                            },
+                            Some(false) => return Err(rate_err(t, "max_write_qps", q.max_write_qps)),
+                            None => {}
                         }
                     }
-                    drop(w_next);
                 }
             }
             let w_step = is_write.then(|| gcra_step_fp(q.max_write_qps, cost).ok_or_else(|| rate_err(t, "max_write_qps", q.max_write_qps))).transpose()?;
             let q_step = gcra_step_fp(q.max_qps, cost).ok_or_else(|| rate_err(t, "max_qps", q.max_qps))?; let mut b = st.buckets.lock();
             if st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL {
-                let wg = st.write_ns.lock(); let prev = st.qps_ns.swap(QPS_FP_SENTINEL, Ordering::AcqRel);
-                when!(prev != QPS_FP_SENTINEL => (b.0, b.1) = (b.0.max((prev as u128) << 36), b.1.max((*wg as u128) << 36)));
+                let prev_w = st.write_ns.swap(QPS_FP_SENTINEL, Ordering::AcqRel);
+                let prev = st.qps_ns.swap(QPS_FP_SENTINEL, Ordering::AcqRel);
+                when!(prev != QPS_FP_SENTINEL => (b.0, b.1) = (b.0.max((prev as u128) << 36), b.1.max(((if prev_w == QPS_FP_SENTINEL { 0 } else { prev_w }) as u128) << 36)));
             }
             let now_fp = ONE_SEC_FP.saturating_add(st.epoch.elapsed().as_nanos() << 36); let min_fp = now_fp - ONE_SEC_FP;
             let next_w = w_step.map(|ws| { let nw = b.1.max(min_fp).saturating_add(ws); (nw <= now_fp).then_some(nw).ok_or_else(|| rate_err(t, "max_write_qps", q.max_write_qps)) }).transpose()?;

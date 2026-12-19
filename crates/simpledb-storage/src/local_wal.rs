@@ -147,6 +147,10 @@ impl LocalWal {
     }
     fn replace_active(&mut self) -> io::Result<()> {
         let tmp = self.root.join(".smdb_tmp_next_wal"); let next = active_opts().create(true).truncate(true).open(&tmp)?;
+        // Wave 5C.4: Preallocate ext4/xfs extents with KEEP_SIZE so fdatasync stays data-only without
+        // altering file length (`metadata().len()` remains 0 for torn-tail recovery invariants).
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fallocate(&next, rustix::fs::FallocateFlags::KEEP_SIZE, 0, WINDOW);
         next.sync_all()?; fs::rename(tmp, self.root.join("wal"))?; self.volume_lock.sync_all()?; (self.log, self.length) = (next, 0);
         self.entries.clear(); Ok(())
     }

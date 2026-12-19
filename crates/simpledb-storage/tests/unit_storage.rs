@@ -224,16 +224,22 @@ async fn audit_round4_atomic_localfs_drop_wal_sstable_corrupt_and_gc_clamp_regre
     p.compact_now(u64::MAX).await.unwrap();
     assert!(p.min_retained_gc_ts() <= lsn_live, "R4-S10: compact_now(u64::MAX) must clamp min_retained_gc_ts <= visible_lsn, got {}", p.min_retained_gc_ts());
     p.graceful_shutdown().await.unwrap();
-    // R4-S9: decode_data_block rejects u32::MAX entry count without OOM and rejects invalid entry tag
+    // R4-S9: decode_data_block rejects u32::MAX entry count without OOM and rejects invalid block kind
     let make_raw_block = |plain: &[u8]| -> Vec<u8> {
-        let mut comp = lz4_flex::compress_prepend_size(plain); comp.extend_from_slice(&crc32fast::hash(&comp).to_le_bytes()); comp
-    }; let oom_block = make_raw_block(&u32::MAX.to_le_bytes());
-    assert!(matches!(simpledb_storage::sstable::decode_data_block(&oom_block), Err(DbError::Corruption(_)))); let mut bad_tag_plain = Vec::new();
-    bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // count = 1
-    bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // klen = 1
-    bad_tag_plain.push(99u8); // invalid tag
-    bad_tag_plain.extend_from_slice(&0u32.to_le_bytes()); // vlen = 0
-    bad_tag_plain.push(b'k'); assert!(matches!(simpledb_storage::sstable::decode_data_block(&make_raw_block(&bad_tag_plain)), Err(DbError::Corruption(_))));
+        let mut framed = vec![simpledb_storage::sstable::block::CODEC_LZ4];
+        framed.extend_from_slice(&lz4_flex::compress_prepend_size(plain));
+        let crc = crc32fast::hash(&framed);
+        framed.extend_from_slice(&crc.to_le_bytes());
+        framed
+    };
+    let mut oom_plain = vec![simpledb_storage::sstable::block::BLOCK_KIND_KV];
+    oom_plain.extend_from_slice(&u32::MAX.to_le_bytes()); // count = u32::MAX
+    oom_plain.extend_from_slice(&16u16.to_le_bytes()); // restart_interval
+    oom_plain.extend_from_slice(&1u32.to_le_bytes()); // restart_count
+    assert!(matches!(simpledb_storage::sstable::decode_data_block(&make_raw_block(&oom_plain)), Err(DbError::Corruption(_))));
+    let mut bad_kind_plain = vec![99u8]; // invalid SST v4 block kind
+    bad_kind_plain.extend_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(simpledb_storage::sstable::decode_data_block(&make_raw_block(&bad_kind_plain)), Err(DbError::Corruption(_))));
 }
 
 #[tokio::test]
@@ -787,4 +793,155 @@ async fn phase0_wal_v5_single_flight_cache_and_lock_table_invariants() {
     let lsn = primary.visible_lsn(); primary.compact_now(lsn).await.unwrap();
     let k_check = encode_row_key(1, 22, &[Datum::Int64(105)]); assert!(primary.get_raw(&k_check, lsn).await.unwrap().is_some());
     assert!(primary.metrics_snapshot().cache.block_misses >= 1); primary.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn wave2_wave4_htap_overlay_pax_footer_l2_and_coalesced_multi_get() {
+    use simpledb_common::codec::{
+        MVCC_SUBTAG_ROW, decode_row_into_slice, encode_mvcc_row_logical_key,
+        encode_mvcc_write_subtag_prefix, encode_pk_suffix, encode_row_inline_datums, prefix_end,
+    };
+    use simpledb_storage::cache::TieredCache;
+    use simpledb_storage::sstable::{PaxOrRaw, ScanOpts, SstBuilder, SstReader};
+    use simpledb_storage::store::ObjectStoreClient;
+    use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage};
+
+    // 1. HTAP Delta-Overlay PAX: compacted PAX L1 SST + un-flushed active MemTable
+    //    (10 updates + 10 deletes + 10 new inserts) must take PAX fast path & match oracle!
+    let tmp = tempfile::tempdir().unwrap();
+    let l2_dir = tmp.path().join("l2");
+    let mut cfg = test_cfg(tmp.path());
+    cfg.sst_block_size_bytes = 4096;
+    cfg.sst_small_whole_read_bytes = 0;
+    cfg.local_disk_cache_dir = Some(l2_dir.to_string_lossy().into());
+    cfg.local_disk_cache_bytes = 8 << 20;
+    let primary = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let perc = PercolatorStorage::new(primary.clone());
+    let (tid, tbl) = (1u64, 55u32);
+    let mk_lk = |id: i64| encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+    let mk_val = |id: i64, v: i64| encode_row_inline_datums(&[Datum::Int64(id), Datum::Int64(v), Datum::String(format!("row-{id:04}"))]);
+    let base_muts: Vec<_> = (0..600i64)
+        .map(|i| PercolatorMutation { logical_key: mk_lk(i), kind: MutationKind::Put(mk_val(i, i * 10)) })
+        .collect();
+    let base_cts = perc.commit_1pc(tid, tbl, 10, base_muts).await.unwrap();
+    primary.flush_memtable().await.unwrap();
+    primary.compact_now(base_cts).await.unwrap();
+
+    // Write HTAP delta directly into active MemTable (NOT flushed!):
+    let mut delta_muts = Vec::new();
+    for i in 0..10i64 {
+        delta_muts.push(PercolatorMutation { logical_key: mk_lk(i * 10), kind: MutationKind::Put(mk_val(i * 10, 999_000 + i)) });
+    }
+    for i in 0..10i64 {
+        delta_muts.push(PercolatorMutation { logical_key: mk_lk(i * 10 + 5), kind: MutationKind::Delete });
+    }
+    for i in 600..610i64 {
+        delta_muts.push(PercolatorMutation { logical_key: mk_lk(i), kind: MutationKind::Put(mk_val(i, i * 100)) });
+    }
+    let delta_cts = perc.commit_1pc(tid, tbl, base_cts + 10, delta_muts).await.unwrap();
+    let read_ts = delta_cts + 1;
+    let swk = encode_mvcc_write_subtag_prefix(tid, tbl, MVCC_SUBTAG_ROW);
+    let ewk = prefix_end(&swk).unwrap();
+
+    let mut pax_blocks = 0usize;
+    let mut pax_rows = std::collections::BTreeMap::<i64, i64>::new();
+    let mut row_buf = Vec::new();
+    let mut blobs = Vec::new();
+    let pax_opts = ScanOpts { unordered: true, ..ScanOpts::default() };
+    perc.mvcc_visit_pax_or_raw_opts(tid, tbl, &swk, &ewk, read_ts, false, &pax_opts, |item| {
+        match item {
+            PaxOrRaw::Pax(pax, sel) => {
+                pax_blocks += 1;
+                let (_, _, c0_raw) = pax.fixed_col_raw(0).unwrap();
+                let (_, _, c1_raw) = pax.fixed_col_raw(1).unwrap();
+                for &r in sel {
+                    let ri = r as usize;
+                    let k = i64::from_le_bytes(c0_raw[ri * 8..ri * 8 + 8].try_into().unwrap());
+                    let v = i64::from_le_bytes(c1_raw[ri * 8..ri * 8 + 8].try_into().unwrap());
+                    assert!(pax_rows.insert(k, v).is_none(), "duplicate PK in HTAP PAX overlay!");
+                }
+            }
+            PaxOrRaw::Raw(raw) => {
+                decode_row_into_slice(raw, 3, None, &mut row_buf, &mut blobs)?;
+                let (Datum::Int64(id), Datum::Int64(v)) = (&row_buf[0], &row_buf[1]) else { panic!("bad row") };
+                assert!(pax_rows.insert(*id, *v).is_none(), "duplicate PK in HTAP overlay raw!");
+            }
+        }
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(pax_blocks > 0, "HTAP delta overlay must still hit bottom PAX blocks!");
+
+    let mut oracle_rows = std::collections::BTreeMap::<i64, i64>::new();
+    perc.mvcc_visit_raw_values_opts(tid, tbl, &swk, &ewk, read_ts, false, &ScanOpts::default(), |raw| {
+        decode_row_into_slice(raw, 3, None, &mut row_buf, &mut blobs)?;
+        let (Datum::Int64(id), Datum::Int64(v)) = (&row_buf[0], &row_buf[1]) else { panic!("bad row") };
+        oracle_rows.insert(*id, *v);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert_eq!(pax_rows.len(), 600); // 600 - 10 deleted + 10 inserted
+    assert_eq!(pax_rows, oracle_rows, "HTAP Delta-Overlay PAX must match ordered merge oracle 100%!");
+    primary.graceful_shutdown().await.unwrap();
+
+    // 2. Footer L2 persistence (0 S3 range_gets after restart) + coalesced multi_get_raw.
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let mut b = SstBuilder::new(4096, 10);
+    let mut keys = Vec::new();
+    for i in 0..400i64 {
+        let k = encode_row_key(1, 88, &[Datum::Int64(i)]);
+        let ik = simpledb_common::codec::encode_mvcc_key(&k, 10);
+        b.add(ik, simpledb_storage::memtable::EntryValue::Put(Bytes::from(format!("val-{i:04}-{}", "x".repeat(120))))).unwrap();
+        if i % 6 == 0 { keys.push(k); }
+    }
+    let built = b.finish().unwrap();
+    let meta = simpledb_storage::manifest::SstMeta {
+        id: ulid::Ulid::new().to_string(), path: "sst/l1/w4_footer_l2.sst".into(), level: 1,
+        file_size: built.bytes.len() as u64, meta_tail_offset: built.meta_tail_offset,
+        min_user_key: built.bounds.min_user_key, max_user_key: built.bounds.max_user_key,
+        min_ts: built.bounds.min_ts, max_ts: built.bounds.max_ts,
+        entry_count: built.bounds.entry_count, tenant_bytes: built.tenant_bytes,
+    };
+    store.put(&meta.path, built.bytes).await.unwrap();
+    let l2_footer_dir = tmp.path().join("l2_footer");
+    let c1 = TieredCache::open_async_with_l2_cap(4 << 20, Some(l2_footer_dir.to_string_lossy().into()), 8 << 20).await;
+    let r1 = SstReader::open(store.clone(), c1.clone(), &meta, 0).await.unwrap();
+    assert!(r1.get_latest_visible(&keys[0], 10).await.unwrap().is_some());
+    // Let background batched L2 writer flush queued footer & block to disk before reopening.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(r1);
+    drop(c1);
+    let c2 = TieredCache::open_async_with_l2_cap(4 << 20, Some(l2_footer_dir.to_string_lossy().into()), 8 << 20).await;
+    let before = store.metrics().range_gets;
+    let r2 = SstReader::open(store.clone(), c2, &meta, 0).await.unwrap();
+    assert_eq!(store.metrics().range_gets, before, "SST footer must hydrate from L2 with 0 S3 tail GETs!");
+    assert!(r2.get_latest_visible(&keys[0], 10).await.unwrap().is_some());
+    assert_eq!(store.metrics().range_gets, before, "cached block must also hydrate from L2 with 0 S3 GETs!");
+
+    // 3. Coalesced multi_get_raw across cold SST blocks.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let mut cfg3 = test_cfg(tmp3.path());
+    cfg3.sst_block_size_bytes = 4096;
+    cfg3.sst_small_whole_read_bytes = 0;
+    let p3 = PrimaryStorage::open(cfg3.clone()).await.unwrap();
+    let ops3: Vec<_> = (0..300i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 99, &[Datum::Int64(i)]), value: Bytes::from(format!("v{i:04}-{}", "y".repeat(120))) })
+        .collect();
+    let l3 = p3.commit_batch(1, ops3, Durability::Sync).await.unwrap();
+    p3.flush_memtable().await.unwrap();
+    p3.graceful_shutdown().await.unwrap();
+    let p3_cold = PrimaryStorage::open(cfg3).await.unwrap();
+    let probe_keys: Vec<_> = (0..300i64).step_by(5).map(|i| encode_row_key(1, 99, &[Datum::Int64(i)])).collect();
+    let before_rg = p3_cold.metrics_snapshot().object_store.range_gets;
+    let vals = p3_cold.multi_get_raw(&probe_keys, l3).await.unwrap();
+    let used_rg = p3_cold.metrics_snapshot().object_store.range_gets - before_rg;
+    assert_eq!(vals.len(), 60);
+    for (idx, val) in vals.iter().enumerate() {
+        let i = (idx * 5) as i64;
+        assert_eq!(val.as_deref(), Some(format!("v{i:04}-{}", "y".repeat(120)).as_bytes()));
+    }
+    assert!(used_rg <= 4, "60 cold multi_get keys should coalesce into <=4 S3 Range GETs (1 footer + 1-2 coalesced spans), got {used_rg}");
+    p3_cold.graceful_shutdown().await.unwrap();
 }

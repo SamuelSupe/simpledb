@@ -129,7 +129,11 @@ items! {
     pub struct InSetScope(Vec<u64>);
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LikePat<T> { Any, One, Lit(T) }
-    pub enum CompiledLikePat { Ascii { pat: Vec<LikePat<u8>>, ci: bool }, Unicode { pat: Vec<LikePat<char>>, ci: bool } }
+    pub enum CompiledLikePat {
+        Ascii { pat: Vec<LikePat<u8>>, ci: bool },
+        Unicode { pat: Vec<LikePat<char>>, ci: bool },
+        GeneralCi { ascii: Option<Vec<LikePat<u8>>>, general: Vec<LikePat<char>> },
+    }
     #[derive(Clone)]
     pub enum CompiledExpr {
         Col(usize), Const(Datum), Add(Box<Self>, Box<Self>), Sub(Box<Self>, Box<Self>),
@@ -336,6 +340,13 @@ impl CompiledLikePat {
                 pat: compile_like(pattern.chars(), ('_', '%', esc), |o, c|
                     iff!(ci => o.extend(c.to_lowercase().map(LP::Lit)) => o.push(LP::Lit(c)))), ci
             });
+        pub fn compile_general_ci(pattern: &str, esc: Option<char>) -> Self => {
+            let gw = crate::collations::general_weight;
+            let ascii = (pattern.is_ascii() && esc.is_none_or(|c| c.is_ascii()))
+                .then(|| compile_like(pattern.bytes(), (b'_', b'%', esc.map(|c| c as u8)), |o, b| o.push(LP::Lit(b))));
+            let general = compile_like(pattern.chars(), ('_', '%', esc), |o, c| o.push(LP::Lit(gw(c))));
+            Self::GeneralCi { ascii, general }
+        };
         #[inline] pub fn matches(&self, text: &str) -> bool => self.try_matches(text).unwrap_or(false);
         #[inline] pub fn try_matches(&self, text: &str) -> DbResult<bool> => {
             let ch = |ci| -> Vec<char> { iff!(ci => text.chars().flat_map(char::to_lowercase).collect() => text.chars().collect()) }; m! { self =>
@@ -346,6 +357,12 @@ impl CompiledLikePat {
                     let cvt = |&t: &LP<u8>| m! { t => LP::Lit(b) => LP::Lit(lo(b)), LP::Any => LP::Any, LP::One => LP::One };
                     like_loop_checked(&ch(*ci), &pat.iter().map(cvt).collect::<Vec<_>>(), |a, b| a == b)
                 }, Self::Unicode { pat, ci } => like_loop_checked(&ch(*ci), pat, |a, b| a == b),
+                Self::GeneralCi { ascii: Some(pat), .. } if text.is_ascii() =>
+                    like_loop_checked(text.as_bytes(), pat, |a, b| a.eq_ignore_ascii_case(&b)),
+                Self::GeneralCi { general, .. } => {
+                    let txt: Vec<char> = text.chars().map(crate::collations::general_weight).collect();
+                    like_loop_checked(&txt, general, |a, b| a == b)
+                }
             }
         };
     }
@@ -426,8 +443,18 @@ impl CompiledExpr {
         }
     }
     #[inline]
+    fn may_eval_i64(&self) -> bool {
+        match self {
+            Self::Const(D::Int64(_) | D::Null) | Self::Col(_) => true,
+            Self::Const(_) | Self::Div(_, _) | Self::Not(_) | Self::IsNull(_, _) | Self::Cmp { .. } | Self::And(_, _) | Self::Or(_, _) => false,
+            Self::Neg(x) => x.may_eval_i64(),
+            Self::Add(l, r) | Self::Sub(l, r) | Self::Mul(l, r) | Self::Mod(l, r) | Self::IfNull(l, r) => l.may_eval_i64() && r.may_eval_i64(),
+            Self::Coalesce(args) => args.iter().any(Self::may_eval_i64),
+        }
+    }
+    #[inline]
     pub fn eval(&self, row: &[Datum]) -> DbResult<Datum> {
-        if let Some(opt_i) = self.try_eval_i64(row) { return Ok(opt_i.map_or(D::Null, D::Int64)); }
+        if self.may_eval_i64() && let Some(opt_i) = self.try_eval_i64(row) { return Ok(opt_i.map_or(D::Null, D::Int64)); }
         match self {
             Self::Col(i) => Ok(row.get(*i).cloned().unwrap_or(D::Null)), Self::Const(d) => Ok(d.clone()),
             Self::Add(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Plus, &r.eval(row)?, Col::Utf8mb4Bin),
@@ -510,8 +537,12 @@ impl CompiledPred {
             | Expr::ILike { negated, expr: t, pattern: p, escape_char: None, .. } => {
                 let ((col, c), D::String(ps)) = (col(t)?, lit(p)?) else { return None; };
                 let ci = matches!(expr, Expr::ILike { .. }) || c.is_case_insensitive();
-                let (pat, negated) = (CompiledLikePat::compile(&ps, ci, Some('\\')), *negated);
-                (c != Col::MysqlGeneralCi).then_some(Self::ColLike { col, pat, negated })
+                let pat = if c == Col::MysqlGeneralCi {
+                    CompiledLikePat::compile_general_ci(&ps, Some('\\'))
+                } else {
+                    CompiledLikePat::compile(&ps, ci, Some('\\'))
+                };
+                Some(Self::ColLike { col, pat, negated: *negated })
             }, Expr::In { expr: t, target: InTarget::List(l), negated, .. } => {
                 let ((col, c), vs) = (col(t)?, l.iter().map(lit).collect::<Option<_>>()?); Some(mk_in(col, CompiledInSet::new(vs), *negated, c))
             }, _ => {
@@ -879,7 +910,7 @@ pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> {
 fn eval_neg(v: Datum) -> DbResult<Datum> {
     ret_if!(v.is_null()); let ov = |s| oor(format!("{s} negation overflow")); m! { v =>
         D::Int64(x) => x.checked_neg().map(D::Int64).ok_or_else(|| ov("integer")),
-        D::WideDecimal(d) => Ok(D::WideDecimal(-d)), D::Float64(f) => Ok(D::Float64(-f)),
+        D::WideDecimal(d) => Ok(D::WideDecimal(Box::new(-(*d)))), D::Float64(f) => Ok(D::Float64(-f)),
         D::UInt64(u) => Ok(D::Decimal(-Decimal::from(u))),
         D::Decimal(d) => d.checked_mul(Decimal::NEGATIVE_ONE).map(D::Decimal).ok_or_else(|| ov("decimal")),
         v => Err(typ(format!("cannot negate {v:?}"))),
@@ -978,7 +1009,7 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
     }
 }
 fns! {
-    fn eval_value(val: &Value) -> DbResult<D> => Ok(m! { val => Value::Null => D::Null, Value::Boolean(b) => D::Bool(*b),
+    pub(crate) fn eval_value(val: &Value) -> DbResult<D> => Ok(m! { val => Value::Null => D::Null, Value::Boolean(b) => D::Bool(*b),
         Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => D::String(s.clone()),
         Value::SingleQuotedByteStringLiteral(b) => {
             if !b.bytes().all(|c| c == b'0' || c == b'1') || b.len() > 64 {
@@ -994,7 +1025,7 @@ fns! {
                 "numeric literal exceeds maximum length ({MAX_WIDE_DECIMAL_DIGITS})"
             )))); ret_if!(let Ok(i) = n.parse::<i64>() => Ok(D::Int64(i))); if !n.contains(['e', 'E']) {
                 ret_if!(let Ok(d) = Decimal::from_str_exact(n) => Ok(D::Decimal(d)));
-                if let Ok(d) = n.parse::<BigDecimal>() { chk_wdec(&d, "numeric literal")?; return Ok(D::WideDecimal(d)); }
+                if let Ok(d) = n.parse::<BigDecimal>() { chk_wdec(&d, "numeric literal")?; return Ok(D::WideDecimal(Box::new(d))); }
             }
             D::Float64(n.parse().map_err(|_| syn(format!("invalid numeric literal: {n}")))?)
         }, other => return Err(unsup(format!("literal value: {other:?}"))),
@@ -1337,7 +1368,7 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         "TRIM" => unary_nn(&args, |a| Ok(D::String(d_str(a).trim().into()))), "SUBSTRING" | "SUBSTR" => req_args(&args, 2, n)
             .and_then(|()| eval_substring(&args[0], &args[1], args.get(2))),
         "ABS" => unary_nn(&args, |a| m! { a => D::Int64(i) => i.checked_abs().map(D::Int64).ok_or_else(|| oor("ABS(BIGINT) overflow")),
-            D::WideDecimal(d) => Ok(D::WideDecimal(d.abs())), D::UInt64(u) => Ok(D::UInt64(*u)),
+            D::WideDecimal(d) => Ok(D::WideDecimal(Box::new(d.abs()))), D::UInt64(u) => Ok(D::UInt64(*u)),
             D::Float64(f) => Ok(D::Float64(f.abs())), D::Decimal(d) => Ok(D::Decimal(d.abs())), _ => Err(typ("ABS expects numeric")),
         }), "ROUND" => eval_round(&args),
         "FLOOR" | "CEIL" | "CEILING" => req_args(&args, 1, n).and_then(|()| eval_floor_ceil(&args[0], n == "FLOOR", n)),

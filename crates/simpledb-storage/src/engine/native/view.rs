@@ -79,5 +79,19 @@ impl_storage_engine! {
         async fn visit_raw_puts_seek_opts(&self,s:&[u8],e:&[u8],ts:u64,opts:&crate::sstable::ScanOpts,f:VisSeekFn<'_>)->R<()>{
             self.ensure_visible(ts)?;self.core.visit_puts_seek_opts(s,e,ts,opts,f).await
         }
+        async fn try_visit_pax_or_kv_opts(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: u64,
+            opts: &crate::sstable::ScanOpts,
+            mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+            on_item: VisPaxItemFn<'_>,
+        ) -> R<bool> {
+            self.ensure_visible(ts)?;
+            self.core
+                .try_visit_pax_or_kv_opts(s, e, ts, opts, mvcc_read_ts, on_item)
+                .await
+        }
     }
 }

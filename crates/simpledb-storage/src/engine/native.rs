@@ -64,6 +64,7 @@ pub enum Action {
     Stage(gate::Barrier, Vec<WriteOp>),
     Compact(Compact),
     CompactHistory(Compact, Pruned),
+    Wave(Vec<transaction::Step>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
@@ -107,6 +108,7 @@ pub enum ResultData {
     Retired(Position),
     Witness(gate::Witness),
     Transaction(Box<transaction::Status>),
+    Wave(Vec<R<transaction::Status>>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending {
@@ -142,6 +144,9 @@ pub struct DataMachine {
     active: RwLock<Active>,
     serving_cache: bool,
     staged: SyncMutex<Option<(Position, [u8; 32], Active)>>,
+    verified_ssts: SyncMutex<std::collections::HashSet<(String, [u8; 32])>>,
+    cached_reserve_debt: AtomicU64,
+    cached_live_object_bytes: AtomicU64,
     changes: watch::Sender<u64>,
 }
 
@@ -180,6 +185,9 @@ impl DataMachine {
             }),
             serving_cache,
             staged: SyncMutex::new(None),
+            verified_ssts: Default::default(),
+            cached_reserve_debt: AtomicU64::new(0),
+            cached_live_object_bytes: AtomicU64::new(0),
             changes: watch::channel(0).0,
         }))
     }
@@ -256,13 +264,56 @@ impl DataMachine {
         self.active.read().core.state.read().2.clone()
     }
     pub async fn verify_files(&self) -> R<()> {
+        use futures::{StreamExt, TryStreamExt, stream};
         let store = self.active.read().core.store.clone();
-        for file in self.objects() {
-            let data = store
-                .get(&file.path)
-                .await?
-                .ok_or_else(|| cor("missing referenced SST"))?;
-            file.check(&data)?;
+        let files = self.objects();
+        let mut to_check = Vec::new();
+        let mut already_verified = Vec::new();
+        {
+            let verified = self.verified_ssts.lock();
+            for file in files {
+                if verified.contains(&(file.path.clone(), file.digest)) {
+                    already_verified.push(file);
+                } else {
+                    to_check.push(file);
+                }
+            }
+        }
+        // Immutable SSTs already SHA-256 verified by this DataMachine only need a cheap HEAD check.
+        stream::iter(already_verified)
+            .map(|file| {
+                let store = store.clone();
+                async move {
+                    if !store.exists(&file.path).await? {
+                        return Err(cor("missing referenced SST"));
+                    }
+                    Ok::<_, E>(())
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let newly_verified: Vec<(String, [u8; 32])> = stream::iter(to_check)
+            .map(|file| {
+                let store = store.clone();
+                async move {
+                    let data = store
+                        .get(&file.path)
+                        .await?
+                        .ok_or_else(|| cor("missing referenced SST"))?;
+                    file.check(&data)?;
+                    Ok::<_, E>((file.path, file.digest))
+                }
+            })
+            .buffer_unordered(4)
+            .try_collect()
+            .await?;
+        if !newly_verified.is_empty() {
+            let mut verified = self.verified_ssts.lock();
+            if verified.len() > 16_384 {
+                verified.clear();
+            }
+            verified.extend(newly_verified);
         }
         Ok(())
     }
@@ -284,6 +335,72 @@ impl DataMachine {
     }
     pub fn objects(&self) -> Vec<ObjectVersion> {
         self.active.read().state.objects.values().cloned().collect()
+    }
+    #[inline]
+    fn compute_live_object_bytes(state: &State) -> u64 {
+        state
+            .objects
+            .values()
+            .fold(0u64, |acc, o| acc.saturating_add(o.bytes))
+    }
+    #[inline]
+    pub fn live_object_bytes(&self) -> u64 {
+        self.cached_live_object_bytes.load(RLX)
+    }
+    #[inline]
+    fn compute_reserve_debt(state: &State) -> u64 {
+        let f = &state.cursor;
+        f.debt
+            .saturating_add(f.prewrite_bytes)
+            .saturating_add(f.staged_ddl_bytes)
+    }
+
+    #[inline]
+    pub fn reserve_debt(&self) -> u64 {
+        self.cached_reserve_debt.load(RLX)
+    }
+
+    /// 0-RTT linearizable local follower read fast path: if this replica has already applied
+    /// a Raft frontier proving `read_floor >= access.ts` with matching clock/epoch and no
+    /// pending 2PC intents or Strict publication lag at `access.ts`, return a certified local
+    /// `(applied_index, Frontier, DataView)` directly without a D-leader barrier RPC.
+    pub fn safe_follower_view(
+        &self,
+        applied_index: u64,
+        access: &gate::Access,
+    ) -> Option<(u64, Frontier, DataView)> {
+        let g = self.active.read();
+        let cur = &g.state.cursor;
+        if cur.activated.is_none()
+            || cur.protected_index == 0
+            || cur.closing.is_some()
+            || cur.timestamp < access.ts
+            || cur.read_floor < access.ts
+            || cur
+                .clock
+                .is_none_or(|c| c.exclusive < access.proof.exclusive)
+            || applied_index < cur.last_changed
+        {
+            return None;
+        }
+        let mut eff_access = access.clone();
+        eff_access.epoch = cur.epoch;
+        if g.state.gates.check(cur, &eff_access).is_err() {
+            return None;
+        }
+        if self.mode == Mode::Strict && g.state.pending.values().any(|p| p.ts <= access.ts) {
+            return None;
+        }
+        if g.state.transactions.has_pending_for(&eff_access) {
+            return None;
+        }
+        let limit = if self.mode == Mode::Strict {
+            cur.visible_ts.min(access.ts)
+        } else {
+            cur.visible_ts.max(access.ts)
+        };
+        let view = DataView::new(g.core.clone(), limit);
+        Some((applied_index, cur.clone(), view))
     }
 
     fn execute(&self, at: Position, c: Command) -> R<ResultData> {
@@ -385,6 +502,13 @@ impl DataMachine {
                 let result = self.transaction(state, core, at, *step)?;
                 return Ok(ResultData::Transaction(Box::new(result)));
             }
+            Action::Wave(steps) => {
+                let mut results = Vec::with_capacity(steps.len());
+                for step in steps {
+                    results.push(self.transaction(state, core, at, step));
+                }
+                return Ok(ResultData::Wave(results));
+            }
             Action::Stage(b, rows) => return self.fence(state, core, at, b, None, rows),
             Action::Fence(b, d) => return self.fence(state, core, at, b, d, vec![]),
             Action::Batch(b) => {
@@ -426,9 +550,7 @@ impl DataMachine {
                     return Err(reject("tenant key mismatch"));
                 }
                 let result = self.apply_batch(state, core, at, b, digest, command.len() as u64)?;
-                if self.mode == Mode::Strict {
-                    state.strict.local(at, state.cursor.lsn);
-                }
+                state.strict.local(at, state.cursor.lsn);
                 state.results.insert(result.0, result.1.clone());
                 return Ok(ResultData::Written(result.1));
             }
@@ -456,7 +578,7 @@ impl DataMachine {
                     return Err(E::ServerBusy("unresolved versions at flush".into()));
                 }
                 let mut g = core.state.write();
-                if through != cur.visible_lsn || g.0.is_empty() || !g.1.is_empty() {
+                if through != cur.visible_lsn || g.0.is_empty() || g.1.len() >= 4 {
                     return Err(reject("flush boundary changed"));
                 }
                 g.freeze_active(&core.cfg);
@@ -537,7 +659,6 @@ impl DataMachine {
         if state.pending.is_empty() {
             cur.oldest_pending_ms = b.unix_ms
         }
-        cur.pending_writes += 1;
         let held = if self.mode == Mode::Strict {
             state.transactions.hold(at.index, &seg.records[0].ops);
             Some(seg)
@@ -545,16 +666,29 @@ impl DataMachine {
             make_visible(core, cur, &seg);
             None
         };
-        state.pending.insert(
-            at.index,
-            Pending {
-                lsn,
-                ts: b.timestamp,
-                created_ms: b.unix_ms,
-                bytes,
-                held,
-            },
-        );
+        match state.pending.entry(at.index) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                cur.pending_writes += 1;
+                slot.insert(Pending {
+                    lsn,
+                    ts: b.timestamp,
+                    created_ms: b.unix_ms,
+                    bytes,
+                    held,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let p = slot.get_mut();
+                p.lsn = lsn;
+                p.ts = p.ts.max(b.timestamp);
+                p.bytes = p.bytes.saturating_add(bytes);
+                if let (Some(existing), Some(mut extra)) = (&mut p.held, held) {
+                    existing.wal_seq = lsn;
+                    existing.max_ts = existing.max_ts.max(extra.max_ts);
+                    existing.records.append(&mut extra.records);
+                }
+            }
+        }
         Ok((b.request, result))
     }
 }
@@ -582,14 +716,46 @@ fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
     state.strict.published(through);
     cur.protected_index = through;
     cur.publication = root.sequence;
+    // Deterministically prune old completed transaction/batch/gate receipts so long-running
+    // clusters stay bounded in RAM and well within the snapshot size budget across all replicas.
+    state.transactions.prune_completed(through, cur.round);
+    state.gates.prune_completed();
+    if state.results.len() > 4096 {
+        let mut eligible: Vec<(u64, Uuid)> = state
+            .results
+            .iter()
+            .filter(|(_, r)| r.applied.position.index <= through)
+            .map(|(&id, r)| (r.applied.position.index, id))
+            .collect();
+        let excess = state.results.len().saturating_sub(4096);
+        if eligible.len() > excess {
+            eligible.select_nth_unstable(excess);
+            eligible.truncate(excess);
+        }
+        for (_, id) in eligible {
+            state.results.remove(&id);
+        }
+    }
 }
 fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
-    stage_wal_lock_puts(&core.lock_table, seg);
-    let (cluster, tenants, tables) = apply_wal_ops(&core.state.read().0, seg);
+    let has_mvcc_cf = seg.records.iter().flat_map(|r| &r.ops).any(|op| {
+        let k = op.key();
+        simpledb_common::codec::is_mvcc_lock_key(k)
+            || simpledb_common::codec::is_mvcc_write_key(k)
+    });
+    if has_mvcc_cf {
+        stage_wal_lock_puts(&core.lock_table, seg);
+    }
+    let (cluster, tenants, tables, tstats) = apply_wal_ops(&core.state.read().0, seg);
     core.record_table_writes(&tables);
+    if tstats {
+        core.bump_stats_epoch();
+    }
     core.bump_meta_epochs(cluster, &tenants, false, seg.max_ts);
     core.atoms[A_VIS].fetch_max(seg.max_ts, REL);
-    replay_wal_lock_ops(&core.lock_table, seg);
+    if has_mvcc_cf {
+        replay_wal_lock_ops(&core.lock_table, seg);
+    }
     cur.visible_lsn = seg.wal_seq;
     cur.visible_ts = cur.visible_ts.max(seg.max_ts);
 }
@@ -597,18 +763,41 @@ fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
 #[async_trait]
 impl StateMachine for DataMachine {
     async fn apply(&self, at: Position, command: &[u8]) -> R<Vec<u8>> {
-        let cmd = bincode::deserialize(command).map_err(cor)?;
+        self.apply_opt(at, command, true).await
+    }
+    async fn apply_opt(&self, at: Position, command: &[u8], need_result: bool) -> R<Vec<u8>> {
+        let cmd: Command = bincode::deserialize(command).map_err(cor)?;
+        let touches_objects = matches!(
+            cmd.action,
+            Action::Install(_)
+                | Action::Compact(_)
+                | Action::CompactHistory(..)
+                | Action::Stage(..)
+                | Action::Fence(..)
+                | Action::Retire(..)
+        );
         let result = self.execute(at, cmd);
         if result.is_ok() {
+            let g = self.active.read();
+            let debt = Self::compute_reserve_debt(&g.state);
+            self.cached_reserve_debt.store(debt, RLX);
+            if touches_objects {
+                self.cached_live_object_bytes
+                    .store(Self::compute_live_object_bytes(&g.state), RLX);
+            }
+            drop(g);
             self.changes.send_replace(at.index);
+        }
+        if !need_result {
+            return Ok(Vec::new());
         }
         bincode::serialize(&result).map_err(int_err)
     }
     async fn checkpoint(&self, at: Position) -> R<Option<Vec<u8>>> {
-        self.export(at, true)
+        self.export_async(at, true).await
     }
     async fn backup(&self, at: Position) -> R<Option<Vec<u8>>> {
-        self.export(at, false)
+        self.export_async(at, false).await
     }
     async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
         let active = self.load(at, image, None, false).await?;
@@ -631,7 +820,11 @@ impl StateMachine for DataMachine {
             Some((position, digest, active)) if position == at && digest == sum(image) => active,
             _ => self.load(at, image, None, self.serving_cache).await?,
         };
+        let debt = Self::compute_reserve_debt(&active.state);
+        let live_bytes = Self::compute_live_object_bytes(&active.state);
         *self.active.write() = active;
+        self.cached_reserve_debt.store(debt, RLX);
+        self.cached_live_object_bytes.store(live_bytes, RLX);
         self.changes.send_replace(at.index);
         Ok(())
     }

@@ -208,18 +208,18 @@ fn bd_round_int<T>(d: &BigDecimal, max_d: i128, conv: impl FnOnce(&BigDecimal) -
 #[derive(Debug, Clone)]
 pub enum Datum {
     Null, Bool(bool), Int64(i64), Float64(f64), Decimal(Decimal), String(String), Bytes(Bytes), Date(i32),
-    Timestamp(i64), Jsonb(Jsonb), Enum(u16, String), UInt64(u64), WideDecimal(BigDecimal),
+    Timestamp(i64), Jsonb(Jsonb), Enum(u16, String), UInt64(u64), WideDecimal(Box<BigDecimal>),
 }
 impl Datum {
     def_fns! {
         #[inline] pub fn is_null(&self) -> bool { matches!(self, Self::Null) }
-        pub fn as_bool(&self) -> Option<bool> { match self { Self::WideDecimal(d) => Some(*d != 0), Self::UInt64(u) => Some(*u != 0), Self::Bool(b) => Some(*b), Self::Int64(i) => Some(*i != 0), Self::Float64(f) => Some(*f != 0.0), Self::Decimal(d) => Some(!d.is_zero()), _ => None } }
+        pub fn as_bool(&self) -> Option<bool> { match self { Self::WideDecimal(d) => Some(**d != 0), Self::UInt64(u) => Some(*u != 0), Self::Bool(b) => Some(*b), Self::Int64(i) => Some(*i != 0), Self::Float64(f) => Some(*f != 0.0), Self::Decimal(d) => Some(!d.is_zero()), _ => None } }
         pub fn as_i64(&self) -> Option<i64> { match self { Self::WideDecimal(d) => d.to_i64(), Self::UInt64(u) => i64::try_from(*u).ok(), Self::Int64(i) => Some(*i), Self::Bool(b) => Some(i64::from(*b)), Self::Float64(f) if f.is_finite() => Some(*f as i64), Self::Decimal(d) => d.to_i64(), Self::String(s) => s.trim().parse().ok(), _ => None } }
         pub fn as_f64(&self) -> Option<f64> { match self { Self::WideDecimal(d) => d.to_f64(), Self::UInt64(u) => Some(*u as f64), Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64), Self::Decimal(d) => d.to_f64(), Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None } }
         pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::UInt64(u) => Some(Decimal::from(*u)), Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::Bool(b) => Some(Decimal::from(i64::from(*b))), Self::WideDecimal(d) => Decimal::from_str_exact(&d.normalized().to_plain_string()).ok(), Self::String(s) => { let t = s.trim(); t.parse().ok().or_else(|| Decimal::from_scientific(t).ok()) } _ => None } }
-        fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => parse_bounded_big_decimal(s), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
+        fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.as_ref().clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => parse_bounded_big_decimal(s), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
         pub fn as_str(&self) -> Option<&str> { match self { Self::String(s) | Self::Enum(_, s) => Some(s.as_str()), _ => None } }
-        pub fn exact_decimal(d: BigDecimal) -> Self { let fr = d.fractional_digit_count(); if d.digits() <= 29 && (0..=28).contains(&fr) && bd_int_digits(&d) <= 29 && let Ok(dec) = Decimal::from_str_exact(&d.to_plain_string()) { Self::Decimal(dec) } else { Self::WideDecimal(d) } }
+        pub fn exact_decimal(d: BigDecimal) -> Self { let fr = d.fractional_digit_count(); if d.digits() <= 29 && (0..=28).contains(&fr) && bd_int_digits(&d) <= 29 && let Ok(dec) = Decimal::from_str_exact(&d.to_plain_string()) { Self::Decimal(dec) } else { Self::WideDecimal(Box::new(d)) } }
         // BUG-97: bound string-parsed BigDecimal precision/scale to prevent OOM DoS in SQL ops.
         pub fn as_big_decimal(&self) -> Option<BigDecimal> { let d = self.parse_big_decimal_raw()?; (!(matches!(self, Self::String(_)) && (d.digits() > 128 || d.fractional_digit_count().unsigned_abs() > 128))).then_some(d) }
         // BUG-101: response-side JSON decoder that NEVER interprets request-param `$smdb_*` sentinels.
@@ -273,7 +273,7 @@ impl Datum {
                     id if d == 0 || id < -i128::from(*s) => { BigDecimal::new(0.into(), i64::from(*s)) }
                     id if id > max_i => return Err(dec_oor()), _ => d.with_scale_round(i64::from(*s), bigdecimal::RoundingMode::HalfUp),
                 }; let ok = r == 0 || (bd_int_digits(&r) <= max_i && r.digits() <= u64::from(*p)); ensure!(ok => dec_oor()); match *p {
-                    30.. => Ok(Self::WideDecimal(r)),..=28 => Decimal::from_str_exact(&r.to_plain_string()).map(Self::Decimal).map_err(|_| dec_oor()),
+                    30.. => Ok(Self::WideDecimal(Box::new(r))),..=28 => Decimal::from_str_exact(&r.to_plain_string()).map(Self::Decimal).map_err(|_| dec_oor()),
                     _ => Ok(Self::exact_decimal(r)),
                 }
             }
@@ -444,7 +444,7 @@ impl Datum {
         match (self, o) {
             (Self::WideDecimal(a), Self::WideDecimal(b)) => a.cmp(b),
             (Self::WideDecimal(a), b) if matches!(b.canonical_parts(), CanonicalDatum::Num(_)) => {
-                if let Some(rhs) = b.as_big_decimal() { a.cmp(&rhs) } else if let Self::Jsonb(j) = b { self.cmp_total(&j.as_ref().to_datum()) } else if b.as_f64() == Some(f64::NEG_INFINITY) { Ordering::Greater } else { Ordering::Less }
+                if let Some(rhs) = b.as_big_decimal() { (**a).cmp(&rhs) } else if let Self::Jsonb(j) = b { self.cmp_total(&j.as_ref().to_datum()) } else if b.as_f64() == Some(f64::NEG_INFINITY) { Ordering::Greater } else { Ordering::Less }
             }
             (a, Self::WideDecimal(_)) if matches!(a.canonical_parts(), CanonicalDatum::Num(_)) => { o.cmp_total(self).reverse() }
             (Self::Int64(a), Self::Int64(b)) => a.cmp(b), (Self::String(a), Self::String(b)) => a.cmp(b),
@@ -502,7 +502,7 @@ macro_rules! def_datum_wire {
                             let ok = !e.trim().parse::<i64>().is_ok_and(|v| v.unsigned_abs() > 10_000);
                             ensure!(ok => E::custom("WideDecimal exponent out of range"));
                         }
-                        s.parse().map(Self::WideDecimal).map_err(E::custom)
+                        s.parse::<BigDecimal>().map(Box::new).map(Self::WideDecimal).map_err(E::custom)
                     }
                 }
             }

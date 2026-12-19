@@ -37,7 +37,8 @@ pub(super) struct Store {
     pub tx: TxnRouter,
     buckets: Vec<u64>,
     cells: Vec<String>,
-    catalog: tokio::sync::Mutex<Option<Arc<Catalog>>>,
+    catalog: RwLock<Option<Arc<Catalog>>>,
+    catalog_refresh: tokio::sync::Mutex<()>,
 }
 pub(super) struct Frame {
     store: Arc<Store>,
@@ -58,6 +59,8 @@ pub(super) struct Shard {
     pub view: Option<Arc<DataView>>,
     cluster: Arc<Cluster>,
     pub access: Access,
+    pub at_index: u64,
+    pub progress: Arc<simpledb_storage::engine::native::Frontier>,
     floor: u64,
     observed: u64,
 }
@@ -98,6 +101,7 @@ impl Store {
             cells,
             buckets,
             catalog: Default::default(),
+            catalog_refresh: Default::default(),
         }))
     }
     pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
@@ -108,16 +112,32 @@ impl Store {
     async fn bind_snapshot(&self, snap: Snapshot, history: Option<u64>) -> DbResult<Arc<Read>> {
         let c = &self.tx.cluster;
         let snap = Arc::new(snap);
-        let mut cached = self.catalog.lock().await;
-        if cached
+        let cat = if let Some(hit) = self
+            .catalog
+            .read()
             .as_ref()
-            .is_none_or(|m| m.version != snap.ticket.schema)
+            .filter(|m| m.version == snap.ticket.schema)
+            .cloned()
         {
-            let next = Arc::new(Catalog::load(c, snap.ticket.schema).await?);
-            *cached = Some(next);
-        }
-        let cat = cached.as_ref().unwrap().clone();
-        drop(cached);
+            hit
+        } else {
+            let _refresh = self.catalog_refresh.lock().await;
+            if let Some(hit) = self
+                .catalog
+                .read()
+                .as_ref()
+                .filter(|m| m.version == snap.ticket.schema)
+                .cloned()
+            {
+                hit
+            } else {
+                let prior = self.catalog.read().clone();
+                let next =
+                    Arc::new(Catalog::load_from(c, snap.ticket.schema, prior.as_deref()).await?);
+                *self.catalog.write() = Some(next.clone());
+                next
+            }
+        };
         let cat = match history {
             Some(ts) if ts < cat.latest => Arc::new(cat.historical(ts)?),
             _ => cat,
@@ -472,6 +492,40 @@ impl Read {
     async fn acquire_shard(&self, id: u64, key: Option<&[u8]>, wait: bool) -> DbResult<Arc<Shard>> {
         let c = &self.cluster;
         let s = &self.snap;
+        // 0-RTT linearizable local follower read fast path: if our local replica has already
+        // applied a Raft frontier proving `read_floor >= s.ts` with matching clock/epoch and
+        // no unresolved pending 2PC intents, construct the certified `DataView` directly in RAM
+        // without paying a D-leader `DataRead::Barrier` RTT!
+        if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
+            let probe_access = Access {
+                instance: s.instance,
+                ts: s.ts,
+                proof: s.ticket.guard,
+                tables: vec![],
+                schema: s.ticket.schema,
+                epoch: 0,
+            };
+            if let Some((at_index, progress, local_view)) =
+                m.safe_follower_view(p.applied_index(), &probe_access)
+            {
+                let access = Access {
+                    epoch: progress.epoch,
+                    ..probe_access
+                };
+                let floor = progress.gc;
+                let observed = m.max_read().max(s.ts);
+                return Ok(Arc::new(Shard {
+                    id,
+                    view: Some(Arc::new(local_view)),
+                    cluster: c.clone(),
+                    access,
+                    at_index,
+                    progress: Arc::new(progress),
+                    floor,
+                    observed,
+                }));
+            }
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let (at, progress, observed) = loop {
             match c
@@ -499,25 +553,28 @@ impl Read {
         };
         let mut view = None;
         if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
-            if p.status().applied < at.index {
+            if p.applied_index() < at.index {
                 let mut changed = m.subscribe();
                 let _ = tokio::time::timeout(Duration::from_millis(5), async {
-                    while p.status().applied < at.index && changed.changed().await.is_ok() {}
+                    while p.applied_index() < at.index && changed.changed().await.is_ok() {}
                 })
                 .await;
             }
-            if p.status().applied >= at.index
+            if p.applied_index() >= at.index
                 && let Ok(local) = m.certified_view(&access, &progress)
             {
                 view = Some(Arc::new(local));
             }
         }
+        let floor = progress.gc;
         Ok::<_, DbError>(Arc::new(Shard {
             id,
             view,
             cluster: c.clone(),
             access,
-            floor: progress.gc,
+            at_index: at.index,
+            progress: Arc::new(progress),
+            floor,
             observed,
         }))
     }
@@ -554,6 +611,29 @@ impl Shard {
             .await?
         {
             DataReply::Point(p) => Ok(p),
+            _ => Err(stale()),
+        }
+    }
+    pub async fn multi_point(&self, keys: &[Bytes], ts: u64) -> DbResult<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let a = self.access(ts)?;
+        if let Some(v) = &self.view {
+            return v.multi_get_raw(keys, a.ts.min(v.limit())).await;
+        }
+        match self
+            .cluster
+            .read_group(
+                self.id,
+                DataRead::MultiPoint {
+                    access: a,
+                    keys: keys.to_vec(),
+                },
+            )
+            .await?
+        {
+            DataReply::MultiPoint(vals) if vals.len() == keys.len() => Ok(vals),
             _ => Err(stale()),
         }
     }
@@ -618,6 +698,37 @@ impl Shard {
 }
 
 impl Store {
+    /// Prune range scans `[s, e)` to the exact owner shard(s) instead of fanning out
+    /// `Barrier` + `Page` to every shard in the cluster.
+    async fn shards_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<Vec<Arc<Shard>>> {
+        if s.len() >= 15
+            && s[0] == codec::NS_TENANT
+            && s[9] == codec::TENANT_NS_DATA
+            && codec::prefix_end(&s[..14]).is_some_and(|pe| e <= pe.as_ref())
+        {
+            let tid = u64::from_be_bytes(s[1..9].try_into().unwrap());
+            let tbl = u32::from_be_bytes(s[10..14].try_into().unwrap());
+            let default_group = 2 + u64::from(tbl) % self.cells.len() as u64;
+            if let Some(t) = r.cat.by_id.get(&(tid, tbl)) {
+                let single_tag = codec::prefix_end(&s[..15]).is_some_and(|pe| e <= pe.as_ref());
+                if single_tag && s[14] != codec::DATA_TAG_ROW {
+                    return Ok(vec![r.shard(default_group).await?]);
+                }
+                if let Some(part) = &t.schema.partition {
+                    let mut groups = std::collections::BTreeSet::new();
+                    if !(single_tag && s[14] == codec::DATA_TAG_ROW) {
+                        groups.insert(default_group);
+                    }
+                    for p in &part.placements {
+                        groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
+                    }
+                    return try_join_all(groups.into_iter().map(|id| r.shard(id))).await;
+                }
+            }
+            return Ok(vec![r.shard(default_group).await?]);
+        }
+        r.all().await
+    }
     async fn page(
         &self,
         s: &[u8],
@@ -636,7 +747,7 @@ impl Store {
         if metadata(s) {
             entries = r.cat.scan(s, e, ts)
         } else {
-            let shards = r.all().await?;
+            let shards = self.shards_for_range(&r, s, e).await?;
             let pages = try_join_all(
                 shards
                     .iter()
@@ -737,7 +848,7 @@ impl StorageEngine for Store {
         Some(self.catalog_meta_epoch())
     }
     fn visible_lsn(&self) -> u64 {
-        read().map_or(0, |r| r.snap.ts)
+        read().map_or_else(|_| self.tx.cluster.max_known_m_ts(), |r| r.snap.ts)
     }
     fn readable_lsn(&self) -> Option<u64> {
         read().ok().map(|r| r.snap.ts)
@@ -801,6 +912,54 @@ impl StorageEngine for Store {
             return Ok(v.row());
         }
         r.for_point(id, k).await?.point(k, ts).await
+    }
+    async fn multi_get_raw(&self, keys: &[Bytes], ts: u64) -> DbResult<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() == 1 {
+            return Ok(vec![self.get_raw(&keys[0], ts).await?]);
+        }
+        let r = read()?;
+        let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
+        let mut by_shard: BTreeMap<u64, Vec<(usize, Bytes)>> = BTreeMap::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            if sequence(k) {
+                seq_indices.push(i);
+                continue;
+            }
+            if metadata(k) || codec::is_idem_key(k) {
+                let v = r.cat.get(k, ts);
+                if metadata(k) || v.is_some() {
+                    out[i] = v.and_then(|(_, b)| b);
+                    continue;
+                }
+            }
+            let id = self.route(&r.cat, k)?;
+            by_shard.entry(id).or_default().push((i, k.clone()));
+        }
+        if !by_shard.is_empty() {
+            let shard_results = try_join_all(by_shard.into_iter().map(|(id, items)| {
+                let r = r.clone();
+                async move {
+                    let shard = r.shard(id).await?;
+                    let shard_keys: Vec<Bytes> = items.iter().map(|(_, k)| k.clone()).collect();
+                    let vals = shard.multi_point(&shard_keys, ts).await?;
+                    Ok::<_, DbError>((items, vals))
+                }
+            }))
+            .await?;
+            for (items, vals) in shard_results {
+                for ((idx, _), val) in items.into_iter().zip(vals) {
+                    out[idx] = val;
+                }
+            }
+        }
+        for i in seq_indices {
+            out[i] = self.get_raw(&keys[i], ts).await?;
+        }
+        Ok(out)
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
         let r = read()?;
@@ -919,6 +1078,9 @@ impl StorageEngine for Store {
             readable_lsn: self.visible_lsn(),
             ..Default::default()
         }
+    }
+    fn is_snapshot_catalog_fenced(&self) -> bool {
+        true
     }
     fn can_defer_insert(&self, tid: u64, key: &[u8], receipt: &str) -> bool {
         let c = &self.tx.cluster;

@@ -810,7 +810,7 @@ items! {
                                     || DbError::DataOutOfRange("aggregate AVG overflow".into()),
                                 )?)
                             }
-                            D::WideDecimal(w) => { D::exact_decimal((w / Bd::from(cnt as u64)).round(38).normalized()) }
+                            D::WideDecimal(w) => { D::exact_decimal(((*w) / Bd::from(cnt as u64)).round(38).normalized()) }
                             _ => unreachable!(),
                         }
                     }

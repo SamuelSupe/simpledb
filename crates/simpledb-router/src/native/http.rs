@@ -6,9 +6,9 @@ use super::{
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -57,11 +57,26 @@ fn bound(h: &HeaderMap, i: Identity) -> bool {
     };
     i.matches(unique(HEADER_CLUSTER), unique(HEADER_GENERATION))
 }
-fn identify(mut res: Response, id: Identity) -> Response {
+#[derive(Clone)]
+struct IdentityHeaders {
+    id: Identity,
+    cluster: HeaderValue,
+    generation: HeaderValue,
+}
+impl IdentityHeaders {
+    fn new(id: Identity) -> Self {
+        Self {
+            id,
+            cluster: id.cluster_uuid.to_string().parse().unwrap(),
+            generation: id.generation.into(),
+        }
+    }
+}
+fn identify(mut res: Response, hdrs: &IdentityHeaders) -> Response {
     let h = res.headers_mut();
-    h.insert(HEADER_CLUSTER, id.cluster_uuid.to_string().parse().unwrap());
-    h.insert(HEADER_GENERATION, id.generation.into());
-    h.insert("cache-control", "no-store".parse().unwrap());
+    h.insert(HEADER_CLUSTER, hdrs.cluster.clone());
+    h.insert(HEADER_GENERATION, hdrs.generation.clone());
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 #[derive(Deserialize)]
@@ -95,11 +110,11 @@ async fn lookup(
     .into_response())
 }
 async fn gate(
-    State((store, app)): State<(Arc<Store>, AppState)>,
+    State((store, app, hdrs)): State<(Arc<Store>, AppState, IdentityHeaders)>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let id = store.tx.cluster.spec.identity;
+    let id = hdrs.id;
     req.headers_mut()
         .remove(simpledb_server::signed_auth::HDR_SIGNED_TENANT);
     let path = req.uri().path();
@@ -107,7 +122,7 @@ async fn gate(
         let check = tokio::time::timeout(Duration::from_secs(2), store.tx.cluster.recovery()).await;
         if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && store.tx.cluster.accepts_sql() && r.active.is_some() && r.ready.is_some())
         {
-            return identify(StatusCode::SERVICE_UNAVAILABLE.into_response(), id);
+            return identify(StatusCode::SERVICE_UNAVAILABLE.into_response(), &hdrs);
         }
     }
     if req.method() == Method::OPTIONS
@@ -122,16 +137,16 @@ async fn gate(
                     | "/ui"
             ) || path.starts_with("/ui/")))
     {
-        return identify(next.run(req).await, id);
+        return identify(next.run(req).await, &hdrs);
     }
     if !allowed(path) {
-        return identify(StatusCode::NOT_FOUND.into_response(), id);
+        return identify(StatusCode::NOT_FOUND.into_response(), &hdrs);
     }
     if !bound(req.headers(), id) {
         if app.auth_cfg.auth_enabled || app.auth_cfg.admin_token.is_some() {
             let f = match store.begin().await {
                 Ok(v) => v,
-                Err(e) => return identify(ApiError(e).into_response(), id),
+                Err(e) => return identify(ApiError(e).into_response(), &hdrs),
             };
             if let Err(e) = CURRENT
                 .scope(
@@ -144,7 +159,7 @@ async fn gate(
                 )
                 .await
             {
-                return identify(e.into_response(), id);
+                return identify(e.into_response(), &hdrs);
             }
         }
         return identify(
@@ -154,7 +169,7 @@ async fn gate(
             "message":"Reconnect and bind the current cluster identity","retryable":false}})),
             )
                 .into_response(),
-            id,
+            &hdrs,
         );
     }
     if !store.tx.cluster.accepts_sql()
@@ -165,12 +180,15 @@ async fn gate(
     {
         return identify(
             ApiError(DbError::ServerBusy("node draining".into())).into_response(),
-            id,
+            &hdrs,
         );
+    }
+    if matches!(path, "/v1/metrics" | "/v1/auth/oidc/config") {
+        return identify(next.run(req).await, &hdrs);
     }
     let f = match store.begin().await {
         Ok(v) => v,
-        Err(e) => return identify(ApiError(e).into_response(), id),
+        Err(e) => return identify(ApiError(e).into_response(), &hdrs),
     };
     let dispatch = |req| {
         CURRENT.scope(
@@ -191,13 +209,16 @@ async fn gate(
         dispatch(req).await
     };
     let (head, body) = r.into_parts();
+    if body.size_hint().exact().is_some() {
+        return identify(Response::from_parts(head, body), &hdrs);
+    }
     // Streaming work can be polled after the handler has returned and on a
     // different executor thread. Keep the same snapshot pinned until EOF/drop.
     let b = futures::stream::unfold((f, body.into_data_stream()), |(f, mut stream)| async move {
         let v = CURRENT.scope(f.clone(), stream.next()).await?;
         Some((v, (f, stream)))
     });
-    identify(Response::from_parts(head, Body::from_stream(b)), id)
+    identify(Response::from_parts(head, Body::from_stream(b)), &hdrs)
 }
 async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -> DbResult<Router> {
     c.check_sql_bootstrap().await?;
@@ -222,13 +243,14 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
         .await?;
     dispatcher.bind(&app.sql())?;
     let id = c.spec.identity;
+    let hdrs = IdentityHeaders::new(id);
     let extra = Router::new()
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
         .route("/v1/identity", get(move || async move { Json(id) }));
-    Ok(server::build_router(app.clone())
+    Ok(server::build_router_no_cors(app.clone())
         .merge(extra)
-        .layer(middleware::from_fn_with_state((store, app), gate))
+        .layer(middleware::from_fn_with_state((store, app, hdrs), gate))
         .layer(
             tower_http::cors::CorsLayer::permissive().expose_headers(
                 [

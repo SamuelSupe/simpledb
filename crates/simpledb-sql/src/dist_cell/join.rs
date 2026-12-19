@@ -5,7 +5,7 @@ use crate::collated_ops::{InMemoryGroupAgg, PredStep, expand_select_aliases};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{BinaryOperator, visit_expressions};
 use std::{hash::{DefaultHasher, Hash, Hasher}, ops::ControlFlow};
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JoinScan { alias: String, columns: Vec<usize>, filters: Vec<String> }
 
 /// Pre-compiled `JoinScan` avoiding per-page SQL filter reparsing and `RowScope` rebuilds,
@@ -43,6 +43,24 @@ impl CompiledJoinScan {
         }
         row.truncate(self.columns.len());
         Ok(true)
+    }
+    /// Evaluate residual filters on a reusable scratch `row` and extract ONLY the
+    /// projected columns into a right-sized `Vec<Datum>` (avoiding full-schema-width
+    /// capacity retention and per-row scratch allocations).
+    pub fn project_out(&self, row: &mut Row) -> DbResult<Option<Row>> {
+        for (cp, pred) in &self.filters {
+            let ok = match cp {
+                Some(c) => c.eval(row)?,
+                None => eval_predicate(pred, row, &self.scope)?,
+            };
+            if !ok { return Ok(None); }
+        }
+        let mut out = Vec::with_capacity(self.columns.len());
+        for &src in &self.columns {
+            let cell = row.get_mut(src).ok_or_else(|| DbError::Corruption("short JOIN row".into()))?;
+            out.push(std::mem::replace(cell, D::Null));
+        }
+        Ok(Some(out))
     }
     pub fn apply(&self, mut rows: Vec<Row>) -> DbResult<Vec<Row>> {
         let mut n = 0;

@@ -248,6 +248,17 @@ impl Transactions {
     pub(super) fn busy(&self) -> bool {
         !self.redo.is_empty()
     }
+    pub(super) fn has_pending_for(&self, a: &Access) -> bool {
+        self.redo.keys().any(|id| match &self.records[id] {
+            Status::Prepared(p, w) => {
+                w.min_commit <= a.ts
+                    && (p.tables.is_empty()
+                        || a.tables.is_empty()
+                        || a.tables.iter().any(|k| p.tables.contains(k)))
+            }
+            _ => false,
+        })
+    }
     pub(super) fn blocks(&self, op: &Operation) -> bool {
         self.redo.keys().any(|id| {
             let p = self.records[id].plan();
@@ -268,6 +279,37 @@ impl Transactions {
     }
     pub(super) fn published(&mut self, through: u64) {
         self.private.retain(|_, i| *i > through);
+    }
+    pub(super) fn prune_completed(&mut self, through: u64, _current_round: u64) {
+        const KEEP_RECENT: usize = 4096;
+        if self.records.len() <= KEEP_RECENT {
+            return;
+        }
+        let mut eligible: Vec<(u64, Uuid)> = self
+            .records
+            .iter()
+            .filter_map(|(&id, status)| match status {
+                Status::Final {
+                    local,
+                    complete: true,
+                    ..
+                } if !self.redo.contains_key(&id)
+                    && !self.incomplete.contains(&id)
+                    && local.position.index <= through =>
+                {
+                    Some((local.position.index, id))
+                }
+                _ => None,
+            })
+            .collect();
+        let excess = self.records.len().saturating_sub(KEEP_RECENT);
+        if eligible.len() > excess {
+            eligible.select_nth_unstable(excess);
+            eligible.truncate(excess);
+        }
+        for (_, id) in eligible {
+            self.records.remove(&id);
+        }
     }
     fn check(&self, writes: &[WriteOp], tenant: Tid) -> R<()> {
         let mut distinct = BTreeSet::new();
@@ -475,7 +517,7 @@ impl DataMachine {
         {
             return Err(E::WriterFenced);
         }
-        self.validate_transaction_inner(step, Some((key, probe)))
+        self.validate_transaction_inner(step, Some((key, probe)), None)
             .await
     }
 
@@ -484,28 +526,80 @@ impl DataMachine {
         self.validate_insert(&mut step.clone(), key, None).await
     }
     pub fn has_pending_read(&self, a: &Access) -> bool {
-        let guard = self.active.read();
-        let t = &guard.state.transactions;
-        t.redo.keys().any(|id| match &t.records[id] {
-            Status::Prepared(p, w) => {
-                w.min_commit <= a.ts
-                    && (p.tables.is_empty()
-                        || a.tables.is_empty()
-                        || a.tables.iter().any(|k| p.tables.contains(k)))
+        self.active.read().state.transactions.has_pending_for(a)
+    }
+}
+
+/// Pre-lock version probe for UPDATE/DELETE/2PC `Step::Start` transactions, eliminating
+/// L1/L2/S3 validation I/O while holding the shard `slot.serial.write()` lock.
+pub struct WriteProbe {
+    core: Arc<LsmCore>,
+    visible_lsn: u64,
+    visible_ts: u64,
+    start: u64,
+    tx_id: Uuid,
+    conflict: bool,
+}
+
+impl DataMachine {
+    /// Prefetch key versions for `Step::Start` concurrently outside `slot.serial.write()`.
+    pub async fn prefetch_write(&self, step: &Step) -> Option<WriteProbe> {
+        let Step::Start { plan, writes, .. } = step else {
+            return None;
+        };
+        if writes.is_empty() || writes.len() > 64 {
+            return None;
+        }
+        let (core, visible_lsn, visible_ts) = {
+            let a = self.active.read();
+            let cur = &a.state.cursor;
+            if cur.visible_ts <= plan.start {
+                return None;
             }
-            _ => false,
+            (a.core.clone(), cur.visible_lsn, cur.visible_ts)
+        };
+        let conflict = if writes.len() == 1 {
+            core.read_entry(writes[0].key(), visible_ts)
+                .await
+                .ok()?
+                .is_some_and(|(ts, _)| ts > plan.start)
+        } else {
+            let checks = writes.iter().map(|w| core.read_entry(w.key(), visible_ts));
+            futures::future::try_join_all(checks)
+                .await
+                .ok()?
+                .into_iter()
+                .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
+        };
+        Some(WriteProbe {
+            core,
+            visible_lsn,
+            visible_ts,
+            start: plan.start,
+            tx_id: plan.id,
+            conflict,
         })
     }
+
+    pub async fn validate_transaction_with_probe(
+        &self,
+        step: &mut Step,
+        probe: Option<&WriteProbe>,
+    ) -> R<()> {
+        self.validate_transaction_inner(step, None, probe).await
+    }
+
     /// Called while the local leader's proposal sequencer is held. Only the
     /// concrete precondition and timestamp are logged, never an SST read on apply.
     pub async fn validate_transaction(&self, step: &mut Step) -> R<()> {
-        self.validate_transaction_inner(step, None).await
+        self.validate_transaction_inner(step, None, None).await
     }
 
     async fn validate_transaction_inner(
         &self,
         step: &mut Step,
         insert: Option<(&B, Option<&InsertProbe>)>,
+        write_probe: Option<&WriteProbe>,
     ) -> R<()> {
         // Close and Seal hold this same sequencer. Once every group is
         // closed, the union of pending transactions must never grow. A
@@ -607,11 +701,34 @@ impl DataMachine {
                 return Err(E::DuplicateKey("PRIMARY".into()));
             }
         } else if cur.visible_ts > plan.start {
-            for w in writes.iter() {
-                if core
-                    .read_entry(w.key(), cur.visible_ts)
-                    .await?
-                    .is_some_and(|(ts, _)| ts > plan.start)
+            if let Some(wp) = write_probe
+                && Arc::ptr_eq(&wp.core, &core)
+                && wp.visible_lsn == cur.visible_lsn
+                && wp.visible_ts == cur.visible_ts
+                && wp.start == plan.start
+                && wp.tx_id == plan.id
+            {
+                if wp.conflict {
+                    return Err(reject("key changed after transaction snapshot"));
+                }
+            } else if writes.len() <= 1 {
+                for w in writes.iter() {
+                    if core
+                        .read_entry(w.key(), cur.visible_ts)
+                        .await?
+                        .is_some_and(|(ts, _)| ts > plan.start)
+                    {
+                        return Err(reject("key changed after transaction snapshot"));
+                    }
+                }
+            } else {
+                let checks = writes
+                    .iter()
+                    .map(|w| core.read_entry(w.key(), cur.visible_ts));
+                let results = futures::future::try_join_all(checks).await?;
+                if results
+                    .into_iter()
+                    .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
                 {
                     return Err(reject("key changed after transaction snapshot"));
                 }
@@ -619,15 +736,15 @@ impl DataMachine {
         }
         Ok(())
     }
-    fn local_receipt(&self, p: &Plan, at: Position) -> R<Applied> {
-        Ok(Applied {
+    fn local_receipt_with_digest(&self, p: &Plan, at: Position, digest: [u8; 32]) -> Applied {
+        Applied {
             identity: self.identity,
             round: p.round,
             position: at,
-            digest: p.digest()?,
-        })
+            digest,
+        }
     }
-    fn apply_version(
+    fn apply_version_with_digest(
         &self,
         state: &mut State,
         core: &LsmCore,
@@ -635,6 +752,7 @@ impl DataMachine {
         p: &Plan,
         writes: Vec<WriteOp>,
         ts: u64,
+        digest: [u8; 32],
     ) -> R<u64> {
         let bytes = writes.iter().map(|w| w.approx_bytes() as u64).sum();
         let b = BatchCommand {
@@ -649,9 +767,24 @@ impl DataMachine {
             writes,
         };
         Ok(self
-            .apply_batch(state, core, at, b, p.digest()?, bytes)?
+            .apply_batch(state, core, at, b, digest, bytes)?
             .1
             .lsn)
+    }
+    fn local_receipt(&self, p: &Plan, at: Position) -> R<Applied> {
+        Ok(self.local_receipt_with_digest(p, at, p.digest()?))
+    }
+    fn apply_version(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        p: &Plan,
+        writes: Vec<WriteOp>,
+        ts: u64,
+    ) -> R<u64> {
+        let digest = p.digest()?;
+        self.apply_version_with_digest(state, core, at, p, writes, ts, digest)
     }
     pub(super) fn transaction(
         &self,
@@ -703,8 +836,11 @@ impl DataMachine {
                     cur.clock = Some(p.guard);
                 }
                 if p.protocol == Protocol::One {
-                    let local = self.local_receipt(&p, at)?;
-                    let lsn = self.apply_version(state, core, at, &p, writes, min_commit)?;
+                    let digest = p.digest()?;
+                    let local = self.local_receipt_with_digest(&p, at, digest);
+                    let lsn = self.apply_version_with_digest(
+                        state, core, at, &p, writes, min_commit, digest,
+                    )?;
                     let verdict = Verdict {
                         plan: p,
                         commit: Some(min_commit),
@@ -828,9 +964,7 @@ impl DataMachine {
         }
         state.cursor.last_changed = at.index;
         state.cursor.last_business = at.index;
-        if self.mode == Mode::Strict {
-            state.strict.record(at, state.cursor.lsn, &status);
-        }
+        state.strict.record(at, state.cursor.lsn, &status);
         state.transactions.records.insert(tx, status.clone());
         Ok(status)
     }

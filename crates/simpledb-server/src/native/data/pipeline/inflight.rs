@@ -13,6 +13,7 @@ pub(super) struct ReplyPermit {
 }
 pub(super) struct Batch {
     pub(super) replies: Vec<ReplyPermit>,
+    pub(super) cmd_counts: Vec<usize>,
     pub(super) start: Instant,
     pub(super) before: Instant,
     pub(super) term: u64,
@@ -31,7 +32,7 @@ impl Batch {
         trace: bool,
     ) -> bool {
         let width = self.replies.len() as u64;
-        let mut stable = results.len() == self.replies.len();
+        let mut stable = results.len() == self.cmd_counts.len();
         let mut stats = slot.pipeline.metrics.lock();
         stats.waves += 1;
         stats.peak_inflight_batches = stats.peak_inflight_batches.max(1);
@@ -50,18 +51,63 @@ impl Batch {
         // Never hold the metrics lock while dropping permits or waking RPCs.
         drop(stats);
         let (mut errors, mut unknown) = (0, 0);
-        for (result, p) in results.into_iter().zip(self.replies) {
-            stable &= matches!(&result, Ok(ack) if ack.position.term==self.term);
-            slot.pipeline.retain_unknown(&result, p.hold);
-            let out=result.and_then(|ack|{
-                if trace {
-                    tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
+        let mut replies_iter = self.replies.into_iter();
+        for (result, count) in results.into_iter().zip(self.cmd_counts) {
+            stable &= matches!(&result, Ok(ack) if ack.position.term == self.term);
+            if count > 1 {
+                let wave_res: DbResult<(
+                    Position,
+                    Vec<DbResult<simpledb_storage::engine::native::transaction::Status>>,
+                )> = result.as_ref().map_err(Clone::clone).and_then(|ack| {
+                    match decode::<DbResult<ResultData>>(&ack.result)?? {
+                        ResultData::Wave(statuses) if statuses.len() == count => {
+                            Ok((ack.position, statuses))
+                        }
+                        _ => Err(crate::cor_err("unexpected packed wave reply")),
+                    }
+                });
+                match wave_res {
+                    Ok((pos, statuses)) => {
+                        let raft_us = self.before.elapsed().as_micros() as u64;
+                        for status in statuses {
+                            let Some(p) = replies_iter.next() else { break };
+                            slot.pipeline.retain_unknown(&result, p.hold);
+                            if trace {
+                                tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%pos.group, term=pos.term, index=pos.index, width, raft_us,"data receipt");
+                            }
+                            let out = status
+                                .map(|s| DataReply::Applied(ResultData::Transaction(Box::new(s))));
+                            errors += u64::from(out.is_err());
+                            unknown +=
+                                u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
+                            let _ = p.reply.send(out.map(Some));
+                        }
+                    }
+                    Err(e) => {
+                        for _ in 0..count {
+                            let Some(p) = replies_iter.next() else { break };
+                            slot.pipeline.retain_unknown(&result, p.hold);
+                            errors += 1;
+                            unknown +=
+                                u64::from(matches!(e, DbError::CommitOutcomeUnknown(_)));
+                            let _ = p.reply.send(Err(e.clone()));
+                        }
+                    }
                 }
-                decode::<DbResult<ResultData>>(&ack.result)?
-            }).map(DataReply::Applied);
-            errors += u64::from(out.is_err());
-            unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
-            let _ = p.reply.send(out.map(Some));
+            } else if let Some(p) = replies_iter.next() {
+                slot.pipeline.retain_unknown(&result, p.hold);
+                let out = result
+                    .and_then(|ack| {
+                        if trace {
+                            tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
+                        }
+                        decode::<DbResult<ResultData>>(&ack.result)?
+                    })
+                    .map(DataReply::Applied);
+                errors += u64::from(out.is_err());
+                unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
+                let _ = p.reply.send(out.map(Some));
+            }
         }
         if errors != 0 {
             let mut stats = slot.pipeline.metrics.lock();
@@ -159,6 +205,8 @@ struct Candidate {
     start: Instant,
     commands: Vec<Vec<u8>>,
     holds: Vec<Reservation>,
+    keys: BTreeSet<Bytes>,
+    low: u64,
 }
 impl Worker {
     async fn successor(
@@ -183,12 +231,16 @@ impl Worker {
             }
         }
         let start = Instant::now();
+        let mut steps = Vec::new();
         let mut candidate = Candidate {
             start,
             commands: Vec::new(),
             holds: Vec::new(),
+            keys: BTreeSet::new(),
+            low: u64::MAX,
         };
         let m = &slot.machine;
+        let mut reserve_budget = data.wave_budget(&self.dr, &self.path).ok();
         for i in 0..self.width {
             if i == pending.buffer.len() {
                 let Ok(w) = pending.rx.try_recv() else { break };
@@ -211,7 +263,9 @@ impl Worker {
                 stats.conditional += 1;
                 stats.condition_us += before.elapsed().as_micros() as u64;
             } else {
-                m.validate_transaction(&mut step).await.ok()?;
+                m.validate_transaction_with_probe(&mut step, w.write_probe.as_ref())
+                    .await
+                    .ok()?;
             }
             let Step::Start {
                 writes,
@@ -223,9 +277,13 @@ impl Worker {
                 return None;
             };
             let incoming = writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
-            let hold = data
-                .reserve(slot, &self.dr, &self.path, incoming, state.bytes)
-                .ok()?;
+            let hold = if let Some(ref mut wb) = reserve_budget {
+                data.reserve_in_wave(slot, &self.dr, &self.path, wb, incoming, state.bytes)
+                    .ok()?
+            } else {
+                data.reserve(slot, &self.dr, &self.path, incoming, state.bytes)
+                    .ok()?
+            };
             *expected_lsn = state.lsn;
             *min_commit = plan
                 .guard
@@ -233,23 +291,32 @@ impl Worker {
                 .ok()?;
             state.lsn = state.lsn.checked_add(1)?;
             state.high = *min_commit;
+            candidate.low = candidate.low.min(*min_commit);
+            for op in writes.iter() {
+                candidate.keys.insert(op.key().clone());
+            }
             state.bytes = state.bytes.checked_add(incoming)?;
-            candidate
-                .commands
-                .push(encode(&m.command(w.term, Action::Transaction(Box::new(step)))).ok()?);
+            steps.push(step);
             candidate.holds.push(hold);
         }
-        let progress = self.peer.status();
-        if candidate.commands.len() < minimum
+        if steps.len() < minimum
             || slot.pipeline.waiting()
-            || !progress.is_leader()
-            || progress.term != state.base.term()
-            || progress.applied < progress.committed
-            || !self.peer.successor_capacity(
-                candidate.commands.len(),
-                candidate.commands.iter().map(Vec::len).sum(),
-            )
+            || !self.peer.is_leader_fast()
+            || self.peer.current_term() != state.base.term()
         {
+            return None;
+        }
+        let term = state.base.term();
+        let cmd = if steps.len() >= 2 {
+            m.command(term, Action::Wave(steps))
+        } else {
+            m.command(term, Action::Transaction(Box::new(steps.pop().unwrap())))
+        };
+        candidate.commands.push(encode(&cmd).ok()?);
+        if !self.peer.successor_capacity(
+            candidate.commands.len(),
+            candidate.commands.iter().map(Vec::len).sum(),
+        ) {
             return None;
         }
         Some(candidate)
@@ -268,11 +335,12 @@ impl Worker {
         seen: &mut u64,
     ) {
         let term = first.term;
-        let n = commands.len();
+        let n_cmds = commands.len();
+        let n_reqs = first.replies.len();
         let mut wave = match self.peer.submit_wave(commands, guard) {
             Ok(v) => v,
             Err(e) => {
-                first.complete(slot, vec![Err(e); n], self.opts.trace);
+                first.complete(slot, vec![Err(e); n_cmds], self.opts.trace);
                 return;
             }
         };
@@ -283,18 +351,18 @@ impl Worker {
                 // caller to retry under a fresh point barrier.
                 *seen = term;
                 let mut stats = slot.pipeline.metrics.lock();
-                stats.guard_fallbacks += n as u64;
-                stats.errors += n as u64;
+                stats.guard_fallbacks += n_reqs as u64;
+                stats.errors += n_reqs as u64;
                 drop(stats);
                 for permit in first.replies {
                     let _ = permit.reply.send(Ok(None));
                 }
                 return;
             }
-            slot.pipeline.metrics.lock().guarded += n as u64;
+            slot.pipeline.metrics.lock().guarded += n_reqs as u64;
         }
         let (tail, state) = match (admission, state) {
-            (Admission::Accepted(tail), Some(s)) if tail.follows(s.base, n) => (tail, s),
+            (Admission::Accepted(tail), Some(s)) if tail.follows(s.base, n_cmds) => (tail, s),
             _ => {
                 let results = pending
                     .collect_until(wave.finish(), self.width, self.opts.prepare, slot)
@@ -309,9 +377,13 @@ impl Worker {
         // continues to exclude all conflicting writes and lifecycle commands.
         let deadline = wave.deadline();
         let mut window = self.opts.point.then(|| {
-            slot.pipeline
-                .points
-                .open(term, state.low, state.plan.round, deadline)
+            slot.pipeline.points.open(
+                term,
+                state.low,
+                state.plan.round,
+                deadline,
+                state.keys.clone(),
+            )
         });
         let finish = wave.finish();
         tokio::pin!(finish);
@@ -327,6 +399,9 @@ impl Worker {
             };
             if let Some(b) = candidate
                 && !slot.pipeline.waiting()
+                && window
+                    .as_ref()
+                    .is_none_or(|w| w.extend_keys(&b.keys, b.low, &slot.machine))
             {
                 let before = Instant::now();
                 if let Ok(mut second) = self.peer.submit_wave(b.commands, Some(tail)) {
@@ -379,11 +454,13 @@ impl Worker {
                             .sum::<u64>();
                         stats.peak_inflight_bytes =
                             stats.peak_inflight_bytes.max(first.bytes() + bytes);
+                        let cmd_counts = vec![replies.len()];
                         next = Some((
                             Batch {
                                 start: b.start,
                                 before,
                                 replies,
+                                cmd_counts,
                                 term,
                             },
                             second,

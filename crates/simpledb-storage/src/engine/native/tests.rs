@@ -817,3 +817,91 @@ async fn collection_keeps_boundary_tombstone_and_pinned_values_after_replay() {
         assert_eq!(v.get_raw(b"last", 104).await.unwrap().unwrap(), "3");
     }
 }
+
+#[tokio::test]
+async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: act_at })
+        .await
+        .unwrap();
+    let mut steps = Vec::new();
+    for i in 0..4u64 {
+        let key = B::from(format!("wave_k{i}"));
+        let val = B::from(format!("wave_v{i}"));
+        let writes = vec![WriteOp::Put {
+            key,
+            value: val,
+        }];
+        let plan = Plan {
+            id: Uuid::new_v4(),
+            tenant: 1,
+            start: 100 + i,
+            instance: Uuid::new_v4(),
+            round: 1,
+            schema: 1,
+            tables: vec![1],
+            guard: ClockGuard {
+                identity: m.identity,
+                revision: 1,
+                exclusive: 5000,
+            },
+            protocol: Protocol::One,
+            primary: m.group.id,
+            participants: BTreeMap::from([(
+                m.group.id,
+                Participant::new(m.group.uuid, 1, &writes).unwrap(),
+            )]),
+            created_ms: 0,
+            resolve_after_ms: 60_000,
+        };
+        steps.push(Step::Start {
+            plan,
+            writes,
+            expected_lsn: i,
+            min_commit: 201 + i * 2,
+        });
+    }
+    let ResultData::Wave(results) = step(&m, 4, Action::Wave(steps)).await.unwrap() else {
+        panic!("expected Wave result")
+    };
+    assert_eq!(results.len(), 4);
+    let mut commits = Vec::new();
+    for r in results {
+        let st = r.unwrap();
+        let ts = st.verdict().unwrap().commit.unwrap();
+        commits.push(ts);
+    }
+    // Verify incremental strict_window works in Balanced mode without sealing.
+    let window = m.strict_window(3, 1).unwrap();
+    assert!(!window.is_empty());
+    assert!(!window.needs_cut);
+    m.strict_target(3, 1, pos(&m, 4), m.cursor().lsn).unwrap();
+    // Verify checkpoint + cold restore preserves all 4 keys applied in one Raft entry.
+    step(&m, 5, protect(&m, 4)).await.unwrap();
+    let at = pos(&m, 4);
+    let image = m.checkpoint(at).await.unwrap().unwrap();
+    let cold = machine(&s, store).await;
+    cold.restore(at, &image).await.unwrap();
+    for db in [&m, &cold] {
+        let v = db.view();
+        for (i, &ts) in commits.iter().enumerate() {
+            let k = format!("wave_k{i}");
+            let expected = format!("wave_v{i}");
+            assert_eq!(
+                v.get_raw(k.as_bytes(), ts).await.unwrap().unwrap(),
+                expected.as_bytes()
+            );
+            assert!(v.get_raw(k.as_bytes(), ts - 1).await.unwrap().is_none());
+        }
+    }
+}

@@ -5,11 +5,19 @@
 //! replicated, with a digest of the exact inputs (including object versions).
 use super::*;
 use crate::compaction::CompactionIoLimiter;
-use crate::sstable::{HeapMerger, SstBuilder, push_clipped_sst_sources};
+use crate::sstable::{HeapMerger, ParallelSstBuilder, SstCompression, push_clipped_sst_sources};
 use simpledb_common::codec::{cmp_internal_key, decode_mvcc_key};
 
 const MAX_FAN_IN: usize = 32;
-const RUN_FILE: usize = 8 << 20;
+
+#[inline]
+fn run_target_bytes(level: u8) -> usize {
+    match level {
+        0 => 16 << 20,
+        1 => 32 << 20,
+        _ => 64 << 20,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Compact {
@@ -69,11 +77,9 @@ impl Pruned {
             .ok_or_else(|| reject("version count overflow"))?;
         after.min_ts = after.min_ts.map(|ts| ts.min(self.min_ts));
         for (t, n) in &self.tenants {
-            // Every retired key still has at least one version in this run.
-            let v = after
-                .tenants
-                .get_mut(t)
-                .ok_or_else(|| reject("lost tenant in compaction"))?;
+            // Allow bottom-level tombstone GC to drop even the last dead entry of a tenant while
+            // strictly preserving conservation-of-bytes (`before.tenants == after.tenants`).
+            let v = after.tenants.entry(*t).or_default();
             *v = v
                 .checked_add(*n)
                 .ok_or_else(|| reject("version bytes overflow"))?;
@@ -234,15 +240,50 @@ impl DataMachine {
             )
             .await?;
         }
+        let is_bottom_level = m
+            .levels
+            .iter()
+            .skip(plan.level as usize)
+            .all(|run| run.is_empty());
+        let mut input_min_key: Option<B> = None;
+        let mut input_max_key: Option<B> = None;
+        let mut input_max_ts = 0u64;
+        for sst in m
+            .l0_ssts
+            .iter()
+            .take(plan.l0 as usize)
+            .chain(m.levels.iter().take(plan.level as usize).flatten())
+        {
+            if input_min_key.as_ref().is_none_or(|k| k > &sst.min_user_key) {
+                input_min_key = Some(sst.min_user_key.clone());
+            }
+            if input_max_key.as_ref().is_none_or(|k| k < &sst.max_user_key) {
+                input_max_key = Some(sst.max_user_key.clone());
+            }
+            input_max_ts = input_max_ts.max(sst.max_ts);
+        }
         let mut merge = HeapMerger::new(sources).await?;
-        let builder = || SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
+        let target_file_bytes = run_target_bytes(plan.level);
+        let max_single_key_buf = target_file_bytes.saturating_mul(2).max(64 << 20);
+        let builder = || {
+            ParallelSstBuilder::with_options(
+                cfg.sst_block_size_bytes,
+                cfg.bloom_bits_per_key,
+                SstCompression::Zstd(1),
+                true,
+            )
+        };
         let mut out = builder();
         let mut last: Option<B> = None;
         let mut have_floor = false;
+        let mut pending_upload: Option<tokio::task::JoinHandle<R<(Sm, ObjectVersion)>>> = None;
         loop {
             let next = merge.pop();
             if merge.3 >= 256 << 10 || next.is_none() {
                 if cancelled() {
+                    if let Some(h) = pending_upload.take() {
+                        h.abort();
+                    }
                     return Err(E::WriterFenced);
                 }
                 limiter
@@ -250,19 +291,36 @@ impl DataMachine {
                     .await;
                 tokio::task::yield_now().await;
             }
-            let new_key = match (&last, &next) {
+            let (new_key, table_changed) = match (&last, &next) {
                 (Some(prev), Some((ik, _, _))) => {
                     if !cmp_internal_key(prev, ik).is_lt() {
                         return Err(cor("unordered compaction inputs"));
                     }
-                    decode_mvcc_key(prev)?.0 != decode_mvcc_key(ik)?.0
+                    let prev_uk = decode_mvcc_key(prev)?.0;
+                    let next_uk = decode_mvcc_key(ik)?.0;
+                    let nk = prev_uk != next_uk;
+                    let tc = nk
+                        && out.estimated_compressed_bytes() >= target_file_bytes / 4
+                        && !crate::compaction::same_table_prefix(Some(prev_uk), next_uk);
+                    (nk, tc)
                 }
-                _ => true,
+                _ => (true, false),
             };
-            if !out.is_empty() && (next.is_none() || (new_key && out.approx_bytes() >= RUN_FILE)) {
+            if !out.is_empty()
+                && (next.is_none()
+                    || (new_key
+                        && (out.estimated_compressed_bytes() >= target_file_bytes
+                            || table_changed)))
+            {
+                if let Some(h) = pending_upload.take() {
+                    let uploaded = h
+                        .await
+                        .map_err(|e| int_err(format!("compaction upload task panicked: {e}")))??;
+                    plan.files.push(uploaded);
+                }
                 let full = std::mem::replace(&mut out, builder());
-                let built = blocking("raft compaction", move || full.finish()).await??;
-                let (sst, v, data) = self.make_sst("compact_", plan.level, built);
+                let (built, digest) = full.finish_with_sha256().await?;
+                let (sst, v, data) = self.make_sst_with_digest("compact_", plan.level, built, digest);
                 if cancelled() {
                     return Err(E::WriterFenced);
                 }
@@ -271,13 +329,25 @@ impl DataMachine {
                 if cancelled() {
                     return Err(E::WriterFenced);
                 }
-                flush::upload_sst(&core, &sst, &v, &data).await?;
-                plan.files.push((sst, v));
+                if next.is_some() {
+                    // Wave 5C.2: Overlap S3 SST upload with building the next compacted SST!
+                    let core_c = core.clone();
+                    pending_upload = Some(tokio::spawn(async move {
+                        flush::upload_sst(&core_c, &sst, &v, &data, false, true).await?;
+                        Ok((sst, v))
+                    }));
+                } else {
+                    flush::upload_sst(&core, &sst, &v, &data, false, true).await?;
+                    plan.files.push((sst, v));
+                }
             }
             let Some((key, value, i)) = next else {
                 break;
             };
-            if out.approx_bytes() > 32 << 20 {
+            if out.estimated_compressed_bytes() > max_single_key_buf {
+                if let Some(h) = pending_upload.take() {
+                    h.abort();
+                }
                 return Err(E::ServerBusy("one key exceeds compaction buffer".into()));
             }
             if new_key {
@@ -285,17 +355,30 @@ impl DataMachine {
             }
             let (uk, ts) = decode_mvcc_key(&key)?;
             // Internal keys are ordered newest first. Keep the boundary
-            // version even in a partial merge. A tombstone may still mask
-            // an older put in another run that is not part of this merge.
-            if ts <= pruned.through && have_floor {
+            // version unless we are on the bottom-most level where an interior
+            // tombstone strictly below `pruned.through` can be safely GC'd.
+            let can_drop_bottom_tombstone = is_bottom_level
+                && matches!(value, Ev::Delete)
+                && ts < pruned.through
+                && ts < input_max_ts
+                && input_min_key.as_deref().is_some_and(|mn| uk > mn)
+                && input_max_key.as_deref().is_some_and(|mx| uk < mx);
+            if (ts <= pruned.through && have_floor) || can_drop_bottom_tombstone {
                 pruned.record(uk, ts, &value)?;
+                have_floor = true;
                 last = Some(key);
             } else {
                 have_floor |= ts <= pruned.through;
                 last = Some(key.clone());
-                out.add(key, value)?;
+                out.add(key, value).await?;
             }
             merge.advance(i, None).await?;
+        }
+        if let Some(h) = pending_upload.take() {
+            let uploaded = h
+                .await
+                .map_err(|e| int_err(format!("compaction upload task panicked: {e}")))??;
+            plan.files.push(uploaded);
         }
         Ok(Some(if pruned.count == 0 {
             Action::Compact(plan)

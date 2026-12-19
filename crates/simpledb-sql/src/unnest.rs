@@ -168,10 +168,10 @@ fn feed_agg((c, acc): &mut (i64, Option<D>), k: Agg, mut v: D, cl: C) => {
             if matches!(a, D::Float64(_)) || matches!(v, D::Float64(_)) {
                 *a = fsum(a, v.as_f64().unwrap_or(0.0));
             } else if matches!(a, D::WideDecimal(_)) || matches!(v, D::WideDecimal(_)) {
-                *a = D::WideDecimal(bd(a) + bd(&v));
+                *a = D::WideDecimal(Box::new(bd(a) + bd(&v)));
             } else if let (D::Int64(s), D::Int64(i)) = (&mut *a, &v) && let Some(n) = s.checked_add(*i) { *s = n; }
             else if let Some(d) = v.as_decimal() {
-                let s = a.as_decimal().unwrap_or(Decimal::ZERO).checked_add(d); *a = s.map_or_else(|| D::WideDecimal(bd(a) + bd(&v)), D::Decimal);
+                let s = a.as_decimal().unwrap_or(Decimal::ZERO).checked_add(d); *a = s.map_or_else(|| D::WideDecimal(Box::new(bd(a) + bd(&v))), D::Decimal);
             } else if let Some(f) = v.as_f64() { *a = fsum(a, f); }
         }
         _ => {}
@@ -179,9 +179,9 @@ fn feed_agg((c, acc): &mut (i64, Option<D>), k: Agg, mut v: D, cl: C) => {
 };
 fn fin_agg((c, d): (i64, Option<D>), k: Agg) -> D => {
     match (k, d) {
-        (Agg::CountStar | Agg::CountExpr, _) => D::Int64(c), (Agg::Sum, Some(D::WideDecimal(w))) => D::exact_decimal(w),
+        (Agg::CountStar | Agg::CountExpr, _) => D::Int64(c), (Agg::Sum, Some(D::WideDecimal(w))) => D::exact_decimal(*w),
         (Agg::Avg, Some(D::Float64(f))) => D::Float64(f / c as f64), (Agg::Avg, Some(D::WideDecimal(w))) =>
-            D::exact_decimal((w / Bd::from(c)).round(38).normalized()),
+            D::exact_decimal(((*w) / Bd::from(c)).round(38).normalized()),
         (Agg::Avg, Some(x)) => {
             let s = x.as_decimal().unwrap_or(Decimal::ZERO); s.checked_div(Decimal::from(c))
                 .map_or_else(|| D::Float64(s.to_f64().unwrap_or(0.0) / c as f64), D::Decimal)

@@ -71,6 +71,10 @@ pub enum Command {
         done: BTreeMap<u64, Witness>,
     },
     Expose(Uuid),
+    UnpinBatch {
+        instance: Uuid,
+        readers: Vec<Uuid>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Query {
@@ -466,6 +470,17 @@ impl Admission {
                 self.readers.remove(&reader);
                 Ok(Reply::Acknowledged)
             }
+            Command::UnpinBatch { instance, readers } => {
+                for reader in &readers {
+                    if self.readers.get(reader).is_some_and(|v| v.0 != instance) {
+                        return Err(DbError::WriterFenced);
+                    }
+                }
+                for reader in readers {
+                    self.readers.remove(&reader);
+                }
+                Ok(Reply::Acknowledged)
+            }
             Command::Begin { job, change } => {
                 if let Some(existing) = self.jobs.get(&job) {
                     return if existing.change == change {
@@ -667,6 +682,27 @@ impl Admission {
                     }
                     self.current = None;
                     j.final_at = Some(at);
+                    // Prune oldest completed jobs (especially periodic GC `Collect` jobs) so
+                    // Meta-Raft state & snapshots never grow unboundedly in long-running clusters.
+                    const MAX_RETAINED_DONE_JOBS: usize = 256;
+                    if self.jobs.len() > MAX_RETAINED_DONE_JOBS + 16 {
+                        let mut done: Vec<(u64, Uuid)> = self
+                            .jobs
+                            .iter()
+                            .filter_map(|(&id, j)| {
+                                (id != job)
+                                    .then_some(j.final_at.map(|pos| (pos.index, id)))
+                                    .flatten()
+                            })
+                            .collect();
+                        if done.len() > MAX_RETAINED_DONE_JOBS {
+                            done.sort_unstable();
+                            let drop_count = done.len() - MAX_RETAINED_DONE_JOBS;
+                            for (_, old_id) in done.into_iter().take(drop_count) {
+                                self.jobs.remove(&old_id);
+                            }
+                        }
+                    }
                 }
                 self.query(dir, r, &Query::Job(Some(job)))
             }

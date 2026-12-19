@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{SemaphorePermit, oneshot};
 
-const MAX_WAITERS: usize = 64;
+const MAX_WAITERS: usize = 256;
 const MAX_WAIT: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -59,7 +59,7 @@ impl Default for ReadReplies {
             accepted: AtomicU64::new(0),
             // At most a quarter of the existing control permits may wait
             // for a remote driver. No append or snapshot permits are used.
-            outgoing: Semaphore::new(16),
+            outgoing: Semaphore::new(256),
             waiters: Mutex::default(),
         }
     }

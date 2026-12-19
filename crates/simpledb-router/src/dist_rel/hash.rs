@@ -60,10 +60,13 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
     let estimate = |r: &Run| r.bytes + 96 * r.count as u64;
     let build = usize::from(estimate(&right.run) <= estimate(&left.run));
     let size = estimate(&left.run).min(estimate(&right.run));
-    let n = size.div_ceil(TARGET_BUILD).clamp(1, 128) as usize;
+    // Keep at least 2 MiB of in-memory budget per partition to prevent premature 256 KiB disk spills.
+    let max_n = (b.qos.max_query_memory_bytes() / (2 << 20)).clamp(1, 32);
+    let n = size.div_ceil(TARGET_BUILD).clamp(1, max_n) as usize;
     let empty = right.run.count == 0;
     // Stage 1: For single-bucket joins (n == 1), skip `divide()` even for `IN`/`NOT IN`
     // membership tests — we compute `has_null` directly during the right-side scan!
+    let total_input_rows = left.run.count.saturating_add(right.run.count);
     let (ls, rs, mut has_null) = if n == 1 {
         (vec![left.run], vec![right.run], false)
     } else {
@@ -85,16 +88,24 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
             }
         } else if kept == Some(side) && !matched {
             let other = &padding[1 - side];
-            let joined = if side == 0 {
-                [&row[..], &other[..]].concat()
+            let mut joined = Vec::with_capacity(row.len() + other.len());
+            if side == 0 {
+                joined.extend(row);
+                joined.extend_from_slice(other);
             } else {
-                [&other[..], &row[..]].concat()
-            };
+                joined.extend_from_slice(other);
+                joined.extend(row);
+            }
             o.push_owned(joined)?;
         }
         Ok(())
     };
-    for (l, r) in ls.into_iter().zip(rs) {
+    let run_bucket = |l: Run,
+                      r: Run,
+                      dst: &mut Run,
+                      has_null: &mut bool,
+                      cross_counter: Option<&std::sync::atomic::AtomicUsize>|
+     -> DbResult<()> {
         let (mut small, large) = if build == 0 { (l, r) } else { (r, l) };
         // Bug B12 fix: transfer `small`'s existing in-memory `QueryQos` reservation instead of double-charging!
         let mut _mem = small.take_mem_reservation();
@@ -102,12 +113,15 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
         if need > _mem.held() {
             _mem.grow(need - _mem.held())?;
         }
-        let mut index = HashMap::<u64, usize>::with_capacity(small.count);
+        let mut index = HashMap::<u64, usize, std::hash::BuildHasherDefault<simpledb_sql::rel_plan::batch::IdU64Hasher>>::with_capacity_and_hasher(
+            small.count,
+            Default::default(),
+        );
         let mut table = Vec::with_capacity(small.count);
         small.visit(|row| {
             let h = key.hash(&row, build)?;
             if n == 1 && membership && build == 1 && h.is_none() {
-                has_null = true;
+                *has_null = true;
             }
             let next = h
                 .and_then(|k| index.insert(k, table.len()))
@@ -116,14 +130,14 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
             Ok(())
         })?;
         // SQL `x NOT IN (..., NULL)` always yields 0 rows — short-circuit when right is build side.
-        if membership && semi == Some(true) && build == 1 && has_null {
-            continue;
+        if membership && semi == Some(true) && build == 1 && *has_null {
+            return Ok(());
         }
         let probe = 1 - build;
         large.visit(|row| {
             let h = key.hash(&row, probe)?;
             if n == 1 && membership && probe == 1 && h.is_none() {
-                has_null = true;
+                *has_null = true;
             }
             let mut i = h.and_then(|k| index.get(&k).copied()).unwrap_or(END);
             let mut matched = false;
@@ -149,22 +163,75 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
                 matched = true;
                 *seen = true;
                 if semi.is_none() {
-                    out.run.push_owned([&l[..], &r[..]].concat())?;
-                    if kind == Join::Cross && out.run.count > 1_000_000 {
-                        return Err(DbError::QueryLimitExceeded(
-                            "distributed relational query exceeded row limit (1000000)".into(),
-                        ));
+                    let mut joined = Vec::with_capacity(l.len() + r.len());
+                    joined.extend_from_slice(l);
+                    joined.extend_from_slice(r);
+                    dst.push_owned(joined)?;
+                    if kind == Join::Cross {
+                        let total = cross_counter.map_or(dst.count, |c| {
+                            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                        });
+                        if total > 1_000_000 {
+                            return Err(DbError::QueryLimitExceeded(
+                                "distributed relational query exceeded row limit (1000000)".into(),
+                            ));
+                        }
                     }
                 } else if probe == 0 {
                     break;
                 }
             }
-            emit(&mut out.run, probe, row, matched, has_null)
+            emit(dst, probe, row, matched, *has_null)
         })?;
         if kept == Some(build) || (semi.is_some() && build == 0) {
             for (row, _, matched) in table {
-                emit(&mut out.run, build, row, matched, has_null)?;
+                emit(dst, build, row, matched, *has_null)?;
             }
+        }
+        Ok(())
+    };
+    // Wave 5B.2: Execute independent partitioned hash-join buckets in parallel across up to 4
+    // scoped threads when multi-bucket and large enough to amortize thread overhead.
+    if n >= 2 && total_input_rows >= 4096 {
+        let queue = parking_lot::Mutex::new(ls.into_iter().zip(rs).collect::<std::collections::VecDeque<_>>());
+        let cross_counter = std::sync::atomic::AtomicUsize::new(0);
+        let threads = n.min(
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(2)
+                .clamp(2, 4),
+        );
+        let part_runs: Vec<DbResult<Run>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let queue_ref = &queue;
+                let cross_ref = &cross_counter;
+                let run_bucket_ref = &run_bucket;
+                handles.push(s.spawn(move || -> DbResult<Run> {
+                    let mut local = Run::new(b)?;
+                    let mut local_null = has_null;
+                    while let Some((l, r)) = queue_ref.lock().pop_front() {
+                        run_bucket_ref(l, r, &mut local, &mut local_null, Some(cross_ref))?;
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| crate::int_err("parallel hash join thread panicked"))?)
+                .collect()
+        });
+        for local_res in part_runs {
+            let local = local_res?;
+            if out.run.count == 0 && local.count > 0 {
+                out.run = local;
+            } else {
+                local.visit(|row| out.run.push_owned(row))?;
+            }
+        }
+    } else {
+        for (l, r) in ls.into_iter().zip(rs) {
+            run_bucket(l, r, &mut out.run, &mut has_null, None)?;
         }
     }
     Ok(out)

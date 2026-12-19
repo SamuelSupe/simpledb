@@ -153,8 +153,7 @@ impl Recovery {
                 }
                 if m.strict.is_some() && self.active.as_ref() != Some(&p.proof) {
                     let old = self.active.as_ref().ok_or(DbError::WriterFenced)?;
-                    if dir.mode != Mode::Strict
-                        || m.base
+                    if m.base
                         || self.closing.is_some()
                         || m.round != old.round
                         || m.safe_ts != self.safe_ts

@@ -12,6 +12,13 @@ use std::collections::BTreeMap;
 
 impl Cluster {
     pub(super) async fn accept_publication(&self, publication: Publication) -> DbResult<Published> {
+        self.accept_publication_for(publication, None).await
+    }
+    pub(super) async fn accept_publication_for(
+        &self,
+        publication: Publication,
+        dirty_groups: Option<&std::collections::BTreeSet<u64>>,
+    ) -> DbResult<Published> {
         let new_seal = self.optimizations.seal_notify
             && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
             && !publication.manifest.base
@@ -20,7 +27,8 @@ impl Cluster {
             .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
             .await?;
         let proof = accepted.active.ok_or(DbError::WriterFenced)?;
-        self.protect_groups(&proof, new_seal).await?;
+        self.protect_groups_for(&proof, new_seal, dirty_groups)
+            .await?;
         Ok(proof)
     }
     /// A None result requests a normal seal (DDL, checkpoint or explicit drain).
@@ -48,12 +56,13 @@ impl Cluster {
             .buffer_unordered(16)
             .try_collect::<BTreeMap<_, _>>()
             .await?;
-        let full = force || r.fast_batches >= 128;
+        let max_fast = 512;
+        let full = force || r.fast_batches >= max_fast;
         let catalog = windows.values().any(|w| w.needs_cut);
         if !full && !catalog && windows.values().all(|w| w.is_empty()) {
             return Ok(Some(old.clone()));
         }
-        let (head, previous) = p.repo().latest().await?;
+        let (head, previous) = p.latest_cached().await?;
         let tip = head.tip.clone().ok_or(DbError::WriterFenced)?;
         if head.publisher != p.authority() || head.owner != r.owner {
             return Err(DbError::WriterFenced);
@@ -128,11 +137,14 @@ impl Cluster {
             pieces,
             strict: Some(chosen.open),
         };
-        let st = self.net.peer(META).ok_or(DbError::WriterFenced)?.status();
-        if !st.is_leader() || st.term != p.authority().grant.term {
+        let meta_peer = self.net.peer(META).ok_or(DbError::WriterFenced)?;
+        if !meta_peer.is_leader_fast() || meta_peer.current_term() != p.authority().grant.term {
             return Err(DbError::WriterFenced);
         }
+        let dirty_groups: std::collections::BTreeSet<u64> = chosen.ends.keys().copied().collect();
         let publication = p.publish(manifest, r.limits).await?;
-        self.accept_publication(publication).await.map(Some)
+        self.accept_publication_for(publication, Some(&dirty_groups))
+            .await
+            .map(Some)
     }
 }

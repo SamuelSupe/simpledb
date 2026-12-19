@@ -20,7 +20,7 @@ use std::{
 const SPILL_PAGE: usize = 256 * 1024;
 const MAX_DISK: u64 = 1 << 30;
 const MIN_MEM_RUN: u64 = 1 << 20;
-const MAX_MEM_RUN: u64 = 12 << 20;
+const MAX_MEM_RUN: u64 = 32 << 20;
 
 #[derive(Clone)]
 pub(super) struct Budget {
@@ -162,7 +162,9 @@ impl Run {
     fn flush_spill(&mut self) -> DbResult<()> {
         let Storage::Spill { file, disk, buf } = &mut self.storage else { return Ok(()) };
         if buf.is_empty() { return Ok(()); }
-        let len = buf.len() as u64;
+        // Wave 5B.4: LZ4-compress spilled run pages to cut disk I/O and temp space by 2-5x.
+        let wire = simpledb_storage::compress_rpc_lz4(buf);
+        let len = wire.len() as u64;
         let used = self.budget.disk.fetch_add(len + 8, Ordering::Relaxed) + len + 8;
         *disk += len + 8;
         if used > MAX_DISK {
@@ -175,7 +177,7 @@ impl Run {
         self.budget.qos.profile().router_run_spill_bytes.fetch_add(len + 8, Ordering::Relaxed);
         let f = file.as_mut().unwrap();
         f.write_all(&len.to_le_bytes()).map_err(sto_err)?;
-        f.write_all(buf).map_err(sto_err)?;
+        f.write_all(&wire).map_err(sto_err)?;
         buf.clear();
         Ok(())
     }
@@ -233,26 +235,35 @@ impl Run {
                 }
                 let Storage::Spill { file, disk, buf } = &mut self.storage else { unreachable!() };
                 let mut remaining = *disk;
+                let max_page = buf.capacity().max(SPILL_PAGE) + 16;
+                let mut wire_buf = Vec::new();
                 loop {
-                    if let Some(f) = file.as_mut() {
+                    if let Some(fh) = file.as_mut() {
                         if remaining == 0 { break; }
                         let mut len = [0u8; 8];
-                        f.read_exact(&mut len).map_err(sto_err)?;
+                        fh.read_exact(&mut len).map_err(sto_err)?;
                         let len = u64::from_le_bytes(len);
-                        if len > buf.capacity() as u64 || len + 8 > remaining {
+                        if len > max_page as u64 || len + 8 > remaining {
                             return Err(cor_err("invalid relational run page"));
                         }
-                        buf.resize(len as usize, 0);
-                        f.read_exact(buf).map_err(sto_err)?;
+                        wire_buf.resize(len as usize, 0);
+                        fh.read_exact(&mut wire_buf).map_err(sto_err)?;
                         self.budget.qos.profile().exchange.spill_read_bytes.fetch_add(len + 8, Ordering::Relaxed);
                         remaining -= len + 8;
+                        self.budget.qos.check_deadline()?;
+                        let dec = simpledb_storage::decompress_rpc_lz4(&wire_buf, max_page.max(64 << 20))?;
+                        let mut input = dec.as_ref();
+                        while !input.is_empty() {
+                            f(bincode::deserialize_from(&mut input).map_err(cor_err)?)?;
+                        }
+                    } else {
+                        self.budget.qos.check_deadline()?;
+                        let mut input = &buf[..];
+                        while !input.is_empty() {
+                            f(bincode::deserialize_from(&mut input).map_err(cor_err)?)?;
+                        }
+                        break;
                     }
-                    self.budget.qos.check_deadline()?;
-                    let mut input = &buf[..];
-                    while !input.is_empty() {
-                        f(bincode::deserialize_from(&mut input).map_err(cor_err)?)?;
-                    }
-                    if file.is_none() { break; }
                 }
                 Ok(())
             }

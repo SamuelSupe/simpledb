@@ -132,6 +132,7 @@ mod agg_subquery;
 mod ddl;
 mod dml;
 mod explain;
+pub(crate) mod fast_write;
 mod join;
 mod query;
 mod scan;

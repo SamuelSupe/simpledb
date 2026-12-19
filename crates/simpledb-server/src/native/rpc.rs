@@ -51,8 +51,36 @@ pub(super) enum Call {
     DataWrite(u64, simpledb_storage::engine::native::Action),
     Collect(Collect),
     Conditional(u64, Box<Step>, Bytes),
+    CertifiedCompute {
+        group: u64,
+        at_index: u64,
+        progress: Box<simpledb_storage::engine::native::Frontier>,
+        access: simpledb_storage::engine::native::gate::Access,
+        context: Bytes,
+        request: Bytes,
+        deadline_ms: u64,
+    },
 }
 impl Call {
+    fn is_heavy_olap(&self) -> bool {
+        matches!(
+            self,
+            Self::DataRead(
+                _,
+                DataRead::Compute { .. }
+                    | DataRead::Page { .. }
+                    | DataRead::Capture
+                    | DataRead::Archive { .. }
+                    | DataRead::StrictArchive { .. }
+                    | DataRead::ArchiveWitness { .. }
+                    | DataRead::StrictWindow { .. }
+            ) | Self::CertifiedCompute { .. }
+                | Self::Admin(_)
+                | Self::Collect(_)
+                | Self::Handoff { .. }
+                | Self::Retire(_)
+        )
+    }
     fn mutates(&self) -> bool {
         matches!(
             self,
@@ -128,7 +156,8 @@ pub struct Info {
 
 pub(super) struct Dispatch {
     hints: RwLock<BTreeMap<u64, u64>>,
-    permits: Semaphore,
+    oltp_permits: Semaphore,
+    olap_permits: Semaphore,
 }
 impl Dispatch {
     pub(super) fn invalidate(&self, group: u64) {
@@ -153,12 +182,21 @@ impl Dispatch {
     pub fn new() -> Self {
         Self {
             hints: Default::default(),
-            permits: Semaphore::new(256),
+            oltp_permits: Semaphore::new(1024),
+            olap_permits: Semaphore::new(64),
         }
     }
 }
 pub(super) fn encode<T: Serialize>(t: &T) -> DbResult<Vec<u8>> {
     bincode::serialize(t).map_err(crate::int_err)
+}
+pub(super) fn encode_framed<T: Serialize>(t: &T) -> DbResult<Vec<u8>> {
+    let hdr = simpledb_consensus::transport::FRAME_HEADER_LEN;
+    let sz = bincode::serialized_size(t).map_err(crate::int_err)? as usize;
+    let mut out = Vec::with_capacity(hdr + sz);
+    out.resize(hdr, 0);
+    bincode::serialize_into(&mut out, t).map_err(crate::int_err)?;
+    Ok(out)
 }
 pub(super) fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> {
     bincode::deserialize(b).map_err(crate::cor_err)
@@ -171,14 +209,25 @@ fn wrong() -> DbError {
 // application result, never replace its backpressure or retry guidance
 // with a later transport failure against a different voter.
 pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbResult<Reply>> {
-    let buf = encode(cmd)?;
-    let ttl = if matches!(cmd, Call::DataRead(_, DataRead::Compute { .. })) {
-        32
+    let buf = encode_framed(cmd)?;
+    let ttl = match cmd {
+        Call::DataRead(_, DataRead::Compute { deadline_ms, .. })
+        | Call::CertifiedCompute { deadline_ms, .. } => {
+            if *deadline_ms > 0 {
+                ((*deadline_ms + 999) / 1000).saturating_add(2).clamp(2, 32)
+            } else {
+                32
+            }
+        }
+        _ => 6,
+    };
+    let lane = if cmd.is_heavy_olap() {
+        simpledb_consensus::transport::TransportLane::Bulk
     } else {
-        6
+        simpledb_consensus::transport::TransportLane::Oltp
     };
     let reply = net
-        .call(node, RPC, &buf, Duration::from_secs(ttl))
+        .call_framed_lane(lane, node, RPC, buf, Duration::from_secs(ttl))
         .await
         .map_err(|e| {
             if cmd.mutates() {
@@ -229,12 +278,18 @@ async fn accept(
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let call: Call = decode(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result = cluster.execute(&call).await;
-    let body = match &result {
-        Ok(Reply::Info(info)) => diagnostics::encode_info(&result, info),
-        _ => encode(&result),
+    match &result {
+        Ok(Reply::Info(info)) => {
+            let body = diagnostics::encode_info(&result, info)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok(cluster.net.reply(RPC, &req, &body))
+        }
+        _ => {
+            let framed = encode_framed(&result)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok(cluster.net.reply_framed(RPC, &req, framed))
+        }
     }
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(cluster.net.reply(RPC, &req, &body))
 }
 
 impl Cluster {
@@ -253,15 +308,33 @@ impl Cluster {
         if let Some(p) = &self._meta_pool {
             bytes.insert(META, p.journal().bytes());
         }
+        static HOST_STATS_CACHE: std::sync::OnceLock<
+            parking_lot::Mutex<Option<(std::path::PathBuf, std::time::Instant, u64, u64, Option<(u64, u64)>)>>,
+        > = std::sync::OnceLock::new();
+        let (available, disk, cpu) = {
+            let mut g = HOST_STATS_CACHE.get_or_init(|| parking_lot::Mutex::new(None)).lock();
+            if let Some((ref p, at, avail, total, cpu)) = *g
+                && *p == self.volume.path
+                && at.elapsed() < Duration::from_secs(2)
+            {
+                (avail, total, cpu)
+            } else {
+                let avail = fs2::available_space(&self.volume.path).unwrap_or_default();
+                let total = fs2::total_space(&self.volume.path).unwrap_or_default();
+                let cpu = simpledb_common::cgroup::cpu_usage()
+                    .map(|(us, cores)| (us, (cores * 1000.0).round() as u64));
+                *g = Some((self.volume.path.clone(), std::time::Instant::now(), avail, total, cpu));
+                (avail, total, cpu)
+            }
+        };
         Info {
             pod: self.pod,
             native_format: simpledb_catalog::native::membership::NATIVE_FORMAT,
             store_id: self.member.store_id,
             instance: self.clock.instance(),
-            available: fs2::available_space(&self.volume.path).unwrap_or_default(),
-            disk: fs2::total_space(&self.volume.path).unwrap_or_default(),
-            cpu: simpledb_common::cgroup::cpu_usage()
-                .map(|(us, cores)| (us, (cores * 1000.0).round() as u64)),
+            available,
+            disk,
+            cpu,
             bytes,
             copy: self.net.copy_budget().stats(),
             revision: self.topology.revision(),
@@ -302,9 +375,12 @@ impl Cluster {
             .store(ready, std::sync::atomic::Ordering::Release);
     }
     async fn execute(&self, cmd: &Call) -> DbResult<Reply> {
-        let _slot = self
-            .dispatch
-            .permits
+        let permits = if cmd.is_heavy_olap() {
+            &self.dispatch.olap_permits
+        } else {
+            &self.dispatch.oltp_permits
+        };
+        let _slot = permits
             .try_acquire()
             .map_err(|_| crate::busy_err("busy group endpoint"))?;
         if matches!(cmd, Call::Info) {
@@ -319,6 +395,36 @@ impl Cluster {
                 Box::pin(self.quiesce(*job, *resume)).await?,
             ));
         }
+        if let Call::CertifiedCompute {
+            group,
+            at_index,
+            progress,
+            access,
+            context,
+            request,
+            deadline_ms,
+        } = cmd
+        {
+            let (Ok(machine), Some(peer)) = (self.local_machine(*group), self.net.peer(*group))
+            else {
+                return Err(crate::busy_err("replica not mounted for certified compute"));
+            };
+            if peer.applied_index() < *at_index {
+                let mut changed = machine.subscribe();
+                let _ = tokio::time::timeout(Duration::from_millis(5), async {
+                    while peer.applied_index() < *at_index && changed.changed().await.is_ok() {}
+                })
+                .await;
+            }
+            if peer.applied_index() < *at_index {
+                return Err(crate::busy_err("replica behind certified barrier"));
+            }
+            let view = machine.certified_view(access, progress)?;
+            let out = self
+                .compute(view, access, context, request, *deadline_ms)
+                .await?;
+            return Ok(Reply::Data(DataReply::Computed(out)));
+        }
         let id = match cmd {
             Call::Barrier(group) | Call::Handoff { group, .. } | Call::Configuration(group, _) => {
                 *group
@@ -329,24 +435,31 @@ impl Cluster {
         let Some(peer) = self.net.peer(id) else {
             return Ok(Reply::Redirect(0));
         };
-        let status = peer.status();
-        if !status.is_leader() {
-            return Ok(Reply::Redirect(
-                self.net.node(id, status.leader).unwrap_or(0),
-            ));
-        }
-        if !status.serving {
-            // Neither the outgoing leader nor a freshly elected leader that
-            // has yet to apply its term can safely accept this new request.
-            return Ok(Reply::Redirect(
-                status
-                    .transferring_to
-                    .and_then(|p| self.net.node(id, p))
-                    .unwrap_or(0),
-            ));
+        if !peer.is_serving_leader() {
+            if !peer.is_leader_fast() {
+                return Ok(Reply::Redirect(
+                    self.net.node(id, peer.leader_id()).unwrap_or(0),
+                ));
+            }
+            let status = peer.status();
+            if !status.is_leader() {
+                return Ok(Reply::Redirect(
+                    self.net.node(id, status.leader).unwrap_or(0),
+                ));
+            }
+            if !status.serving {
+                // Neither the outgoing leader nor a freshly elected leader that
+                // has yet to apply its term can safely accept this new request.
+                return Ok(Reply::Redirect(
+                    status
+                        .transferring_to
+                        .and_then(|p| self.net.node(id, p))
+                        .unwrap_or(0),
+                ));
+            }
         }
         match cmd {
-            Call::Info | Call::Confirm { .. } | Call::Quiesce { .. } => unreachable!(),
+            Call::Info | Call::Confirm { .. } | Call::Quiesce { .. } | Call::CertifiedCompute { .. } => unreachable!(),
             Call::Barrier(_) => Ok(Reply::Barrier(peer.read_index().await?)),
             Call::Admin(req) => Ok(Reply::Admin(Box::new(Box::pin(self.admin(req)).await?))),
             Call::Handoff { job, revision, .. } => Ok(Reply::Handoff(
@@ -369,7 +482,7 @@ impl Cluster {
             Call::Query(q) => {
                 let at = peer.read_index().await?;
                 let result = self.meta.query(q)?;
-                if !peer.status().is_leader() || peer.status().term != at.term {
+                if !peer.is_leader_fast() || peer.current_term() != at.term {
                     return Err(crate::busy_err("metadata leadership changed"));
                 }
                 Ok(Reply::Meta(result))
@@ -388,7 +501,7 @@ impl Cluster {
             let leader = self
                 .net
                 .peer(group)
-                .and_then(|p| self.net.node(group, p.status().leader))
+                .and_then(|p| self.net.node(group, p.leader_id()))
                 .or_else(|| self.dispatch.hints.read().get(&group).copied());
             let mut targets = self.net.targets(group);
             if group == META {
@@ -423,7 +536,9 @@ impl Cluster {
                 match reply {
                     Ok(Reply::Redirect(n)) => targets.push(n),
                     Ok(reply) => {
-                        self.dispatch.hints.write().insert(group, node);
+                        if self.dispatch.hints.read().get(&group).copied() != Some(node) {
+                            self.dispatch.hints.write().insert(group, node);
+                        }
                         return Ok(reply);
                     }
                     Err(e) => return Err(e),
@@ -452,6 +567,52 @@ impl Cluster {
             .await?
         {
             Reply::Data(DataReply::Applied(ResultData::Transaction(status))) => Ok(*status),
+            _ => Err(wrong()),
+        }
+    }
+    /// Deterministic home replica node for OLAP compute fanout so every data shard
+    /// stays pinned to one dedicated node's L1 cache and CPU cores even when Raft
+    /// leaders cluster unevenly on a subset of nodes.
+    pub fn compute_home(&self, group: u64) -> Option<u64> {
+        let mut voters = self.net.targets(group);
+        if voters.is_empty() {
+            return None;
+        }
+        voters.sort_unstable();
+        voters.dedup();
+        let idx = (group.saturating_sub(2) as usize) % voters.len();
+        Some(voters[idx])
+    }
+    /// Execute a certified OLAP compute task directly on a specific replica `node`
+    /// using the leader-certified `(at_index, progress, access)` snapshot barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn certified_compute_on(
+        &self,
+        node: u64,
+        group: u64,
+        at_index: u64,
+        progress: &simpledb_storage::engine::native::Frontier,
+        access: &simpledb_storage::engine::native::gate::Access,
+        context: Bytes,
+        request: Bytes,
+        deadline_ms: u64,
+    ) -> DbResult<Bytes> {
+        let cmd = Call::CertifiedCompute {
+            group,
+            at_index,
+            progress: Box::new(progress.clone()),
+            access: access.clone(),
+            context,
+            request,
+            deadline_ms,
+        };
+        let reply = if node == self.net.local() {
+            self.execute(&cmd).await?
+        } else {
+            remote(&self.net, node, &cmd).await??
+        };
+        match reply {
+            Reply::Data(DataReply::Computed(raw)) => Ok(raw),
             _ => Err(wrong()),
         }
     }

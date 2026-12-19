@@ -14,7 +14,7 @@ use crate::store::{ConditionalPutError as Cpe, ObjectStoreClient as Osc, ObjectS
 use crate::wal::{ReplicationEvent, TxnWalRecord, WalRingBuffer, WalSegment, WriteOp, WriteOpStream, epoch_wal_path, wal_path};
 use crate::{lock_table_id, push_budget};
 use async_trait::async_trait;
-use futures::stream::StreamExt;
+use futures::stream::{StreamExt, TryStreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use simpledb_common::codec::{
     NS_CLUSTER_META, NS_TENANT, TENANT_NS_CATALOG, decode_mvcc_key,
@@ -46,6 +46,7 @@ pub enum VisitAction { Continue, Stop, SeekTo }
 type VisFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B) -> R<bool> + Send);
 type VisLsnFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B, Lsn) -> R<bool> + Send);
 type VisSeekFn<'a> = &'a mut (dyn for<'k, 'v, 's> FnMut(&'k [u8], &'v B, &'s mut Vec<u8>) -> R<VisitAction> + Send);
+pub type VisPaxItemFn<'a> = &'a mut (dyn for<'i> FnMut(crate::sstable::PaxOrKv<'i>) -> R<bool> + Send);
 pub type ElrReleaseFn = Box<dyn FnOnce() + Send>;
 struct ElrGuard(Option<ElrReleaseFn>);
 impl ElrGuard { fn fire(&mut self) { when!(let Some(f) = self.0.take() => f()); } }
@@ -102,6 +103,7 @@ def_struct! {
         scan_amp: ScanAmpCounters,
         table_write_state: dashmap::DashMap<(Tid, u32), (u64, u64)>,
         copr_global_epoch: AtomicU64,
+        stats_epoch: AtomicU64,
         scan_amp_waker: std::sync::OnceLock<Arc<Notify>>,
     }
     struct PrimaryInner {
@@ -183,6 +185,7 @@ define_storage_engine! {
         table_write_state(_tid: Tid, _tbl: u32) -> (u64, u64, u64) = (0, 0, 0);
         record_table_write_ts(_tid: Tid, _tbl: u32, _cts: u64) -> () = ();
         bump_copr_epoch() -> () = ();
+        stats_meta_epoch() -> u64 = 0;
     }
     rest {
         /// A streaming producer executes on a separate Tokio task. Engines with
@@ -193,6 +196,7 @@ define_storage_engine! {
         fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
         fn writer_epoch(&self) -> Epoch;
         fn is_read_only(&self) -> bool;
+        fn is_snapshot_catalog_fenced(&self) -> bool { false }
         fn cluster_meta_epoch(&self) -> u64;
         fn catalog_meta_epoch(&self) -> u64;
         fn catalog_meta_lsn(&self) -> Lsn;
@@ -223,6 +227,21 @@ define_storage_engine! {
         }
         async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, _opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
             self.visit_raw_puts_seek(s, e, ts, f).await
+        }
+        /// SST v4 PAX direct columnar scan fast path. Returns `Ok(true)` if served from a single
+        /// bottom-level disjoint SST run (yielding `PaxOrKv::Pax` for `BLOCK_KIND_PAX` blocks and
+        /// `PaxOrKv::Kv` for any `BLOCK_KIND_KV` blocks), or `Ok(false)` when overlapping sources exist.
+        #[allow(clippy::too_many_arguments)]
+        async fn try_visit_pax_or_kv_opts(
+            &self,
+            _s: &[u8],
+            _e: &[u8],
+            _ts: Lsn,
+            _opts: &crate::sstable::ScanOpts,
+            _mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+            _on_item: VisPaxItemFn<'_>,
+        ) -> R<bool> {
+            Ok(false)
         }
         async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> KvVec;
         async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: usize) -> KvVec {
@@ -302,6 +321,20 @@ impl TenantScopedStorage {
         visit_puts_with_lsn(f: VisLsnFn<'_>) [false => ()] => visit_raw_puts_with_lsn : ();
         visit_puts_seek(f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek : ();
         visit_puts_seek_opts(opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek_opts : ();
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_visit_pax_or_kv_opts(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: Lsn,
+        opts: &crate::sstable::ScanOpts,
+        mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+        on_item: VisPaxItemFn<'_>,
+    ) -> R<bool> {
+        let (s, e) = self.clamp(s, e);
+        ret_if!(s >= e, Ok(true));
+        self.0.try_visit_pax_or_kv_opts(s, e, ts, opts, mvcc_read_ts, on_item).await
     }
     tenant_fwd! { commit commit_ops() => commit_batch; commit_insert_if_absent(key: B) => commit_insert_if_absent; }
     tenant_fwd! {
@@ -391,12 +424,16 @@ def_fns! {
     fn verify_tkey(k: &[u8], pfx: &[u8; 9], end: &[u8], tid: Tid) -> R<()> {
         ret_if!(k >= pfx.as_slice() && k < end, Ok(())); Err(E::Forbidden(format!("cross-tenant key access denied for tenant {tid}")))
     }
-    fn record_meta_touch(key: &[u8], is_put: bool, tc: &mut bool, tcat: &mut Vec<Tid>) {
+    fn record_meta_touch(key: &[u8], is_put: bool, tc: &mut bool, tcat: &mut Vec<Tid>, tstats: &mut bool) {
         if key.first() == Some(&NS_CLUSTER_META) { *tc = true; }
-        else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG
-            && !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !(is_put && key[10..].starts_with(b"jpath/"))
-            && let Some(tid) = extract_tenant_id(key)
-        { when!(!tcat.contains(&tid) => tcat.push(tid)); }
+        else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG {
+            // Exempt `stats/` (`ANALYZE TABLE`) from bumping tenant-wide schema epochs so
+            // table/view/trigger/jpath caches aren't flushed; track stats invalidation via `stats_epoch`.
+            if key[10..].starts_with(b"stats/") { *tstats = true; return; }
+            if !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !(is_put && key[10..].starts_with(b"jpath/"))
+                && let Some(tid) = extract_tenant_id(key)
+            { when!(!tcat.contains(&tid) => tcat.push(tid)); }
+        }
     }
     fn level_slice<'a>(lvl: &'a [Sm], dis: bool, s: &[u8], e: &[u8], inc: bool) -> &'a [Sm] {
         ret_if!(lvl.is_empty() || !dis, lvl); let lo = lvl.partition_point(|x| x.max_user_key.as_ref() < s);
@@ -465,7 +502,7 @@ def_fns! {
         }
     }
     fn replay_wal_lock_ops(locks: &CellLockTable, seg: &WalSegment) {
-        let mut lk_buf = Vec::with_capacity(64);
+        let mut lk_buf = Vec::new();
         for rec in &seg.records {
             for op in &rec.ops {
                 if is_mvcc_lock_key(op.key()) {
@@ -488,11 +525,11 @@ def_fns! {
             }
         }
     }
-    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>, Vec<(Tid, u32, u64)>) {
-        let (mut tc, mut tcat, mut tb, mut tbls) = (false, Vec::new(), Vec::<(Tid, u64)>::new(), Vec::<(Tid, u32, u64)>::new()); for rec in &seg.records {
+    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>, Vec<(Tid, u32, u64)>, bool) {
+        let (mut tc, mut tcat, mut tstats, mut tb, mut tbls) = (false, Vec::new(), false, Vec::<(Tid, u64)>::new(), Vec::<(Tid, u32, u64)>::new()); for rec in &seg.records {
             for op in &rec.ops {
                 let k = op.key(); let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value.clone())) ; (false, Ev::Delete));
-                record_meta_touch(k, put, &mut tc, &mut tcat);
+                record_meta_touch(k, put, &mut tc, &mut tcat, &mut tstats);
                 if let Some((tid, tbl, wts)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
                     let cts = wts.unwrap_or(0);
                     if let Some(ent) = tbls.iter_mut().find(|(t, b, _)| *t == tid && *b == tbl) {
@@ -507,7 +544,7 @@ def_fns! {
                 mem.insert_raw(k, rec.commit_ts, val, seg.wal_seq);
             }
         }
-        when!(!tb.is_empty() => mem.add_tenant_bytes_batch(tb)); when!(seg.commit_unix_ms > 0 => mem.record_commit_ms(seg.commit_unix_ms)); (tc, tcat, tbls)
+        when!(!tb.is_empty() => mem.add_tenant_bytes_batch(tb)); when!(seg.commit_unix_ms > 0 => mem.record_commit_ms(seg.commit_unix_ms)); (tc, tcat, tbls, tstats)
     }
 }
 impl LsmCore {
@@ -555,6 +592,12 @@ impl LsmCore {
         fn bump_copr_epoch(&self) {
             self.copr_global_epoch.fetch_add(1, AR);
             self.lock_table.bump_global_write_epoch();
+        }
+        fn bump_stats_epoch(&self) {
+            self.stats_epoch.fetch_add(1, AR);
+        }
+        fn stats_meta_epoch(&self) -> u64 {
+            self.stats_epoch.load(ACQ)
         }
         fn bump_meta_epochs(&self, tc: bool, tcat: &[Tid], all_cat: bool, max_ts: Lsn) {
             let bump = |l: usize, e: usize| { self.atoms[l].fetch_max(max_ts, AR); self.atoms[e].fetch_add(1, REL); };
@@ -627,6 +670,175 @@ impl LsmCore {
             self.visit_entries_snap_seek_opts(snap, (s, e, None, ts), opts, |uk, v, _, sb| {
                 pick!(let Ev::Put(b) = v => f(uk, b, sb) ; Ok(VisitAction::Continue))
             }).await
+        }
+        #[allow(clippy::too_many_arguments)]
+        async fn try_visit_pax_or_kv_opts(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            opts: &crate::sstable::ScanOpts,
+            mut mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+            on_item: VisPaxItemFn<'_>,
+        ) -> R<bool> {
+            const MAX_HTAP_DELTA_KEYS: u64 = 8_192;
+            ret_if!(s >= e, Ok(true));
+            let (mems, m) = self.snap_read(ts, None)?;
+            if !m.dropped_tenants.is_empty() || !m.sst_clips.is_empty() || !m.applied_split_refs.is_empty() {
+                return Ok(false);
+            }
+            let active_mems: Vec<Arc<MemTable>> = mems
+                .into_iter()
+                .filter(|mt| mt.has_any_in_range(s, e))
+                .collect();
+            let (mut eager, mut groups, total) = Self::collect_ssts(&m, s, e, None, ts);
+            if total == 0 {
+                return if active_mems.is_empty() { Ok(true) } else { Ok(false) };
+            }
+            // Identify bottom-most disjoint SST run eligible for zero-copy PAX + ZoneMap scanning.
+            let bottom_run: Vec<Sm> = if let Some((last_lvl, dis)) = groups.last()
+                && (last_lvl.len() == 1 || *dis)
+            {
+                groups.pop().unwrap().0
+            } else if groups.is_empty() && eager.len() == 1 {
+                std::mem::take(&mut eager)
+            } else {
+                return Ok(false);
+            };
+            let has_upper = !active_mems.is_empty() || !eager.is_empty() || !groups.is_empty();
+            let (shadowed, overlay_puts): (Option<std::collections::HashSet<B>>, Vec<(B, B)>) =
+                if !has_upper {
+                    (None, Vec::new())
+                } else {
+                    if !opts.unordered {
+                        return Ok(false);
+                    }
+                    let upper_est = active_mems
+                        .iter()
+                        .fold(0u64, |a, mt| a.saturating_add(mt.approx_range_entries(s, e)))
+                        .saturating_add(
+                            eager
+                                .iter()
+                                .chain(groups.iter().flat_map(|(v, _)| v.iter()))
+                                .fold(0u64, |a, sst| a.saturating_add(sst.entry_count)),
+                        );
+                    if upper_est > MAX_HTAP_DELTA_KEYS {
+                        return Ok(false);
+                    }
+                    // Build small upper-delta snapshot (upper mems + upper SSTs only) to shadow
+                    // updated/deleted keys in bottom PAX blocks without aborting PAX scanning!
+                    let mut upper_m = Mf::default();
+                    upper_m.l0_ssts = eager;
+                    upper_m.levels = groups.into_iter().map(|(v, _)| v).collect();
+                    upper_m.refresh_level_disjoint();
+                    let mut sh = std::collections::HashSet::with_capacity(
+                        (upper_est as usize).min(MAX_HTAP_DELTA_KEYS as usize),
+                    );
+                    let mut puts: Vec<(B, B)> = Vec::new();
+                    let mut bail_fallback = false;
+                    let read_ts_opt = mvcc_read_ts.as_ref().map(|(rt, _)| *rt);
+                    let mut max_fcts: Option<u64> = None;
+                    let upper_opts = crate::sstable::ScanOpts::default();
+                    self.visit_entries_snap_seek_opts(
+                        (active_mems, Arc::new(upper_m)),
+                        (s, e, None, ts),
+                        &upper_opts,
+                        |uk, ev, _kts, _sb| {
+                            if let Some(read_ts) = read_ts_opt {
+                                let Ev::Put(vb) = ev else {
+                                    bail_fallback = true;
+                                    return Ok(VisitAction::Stop);
+                                };
+                                let Some((lk_pfx, cts)) =
+                                    simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk)
+                                else {
+                                    bail_fallback = true;
+                                    return Ok(VisitAction::Stop);
+                                };
+                                if cts > read_ts {
+                                    max_fcts = Some(max_fcts.map_or(cts, |p| p.max(cts)));
+                                    return Ok(VisitAction::Continue);
+                                }
+                                if sh.contains(lk_pfx) {
+                                    return Ok(VisitAction::Continue);
+                                }
+                                match crate::mvcc_lock::MvccWrite::decode_ref(vb.as_ref())? {
+                                    crate::mvcc_lock::MvccWriteRef::Rollback
+                                    | crate::mvcc_lock::MvccWriteRef::Lock => {}
+                                    crate::mvcc_lock::MvccWriteRef::Delete => {
+                                        sh.insert(B::copy_from_slice(lk_pfx));
+                                    }
+                                    crate::mvcc_lock::MvccWriteRef::PutInline(_)
+                                    | crate::mvcc_lock::MvccWriteRef::PutDataRef(_) => {
+                                        sh.insert(B::copy_from_slice(lk_pfx));
+                                        puts.push((B::copy_from_slice(uk), vb.clone()));
+                                    }
+                                }
+                            } else {
+                                sh.insert(B::copy_from_slice(uk));
+                                if let Ev::Put(vb) = ev {
+                                    puts.push((B::copy_from_slice(uk), vb.clone()));
+                                }
+                            }
+                            if sh.len() as u64 > MAX_HTAP_DELTA_KEYS {
+                                bail_fallback = true;
+                                return Ok(VisitAction::Stop);
+                            }
+                            Ok(VisitAction::Continue)
+                        },
+                    )
+                    .await?;
+                    if bail_fallback {
+                        return Ok(false);
+                    }
+                    if let (Some(cts), Some((_, st))) = (max_fcts, mvcc_read_ts.as_mut()) {
+                        st.max_future_cts = Some(st.max_future_cts.map_or(cts, |p| p.max(cts)));
+                    }
+                    (Some(sh), puts)
+                };
+            let bypass = opts.bypass_cache;
+            let (zp, zc) = (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone());
+            let mut cur = SstCursor::concat_opts(
+                self.store.clone(),
+                self.cache.clone(),
+                self.cfg.sst_small_whole_read_bytes,
+                bottom_run,
+                Some((s, e)),
+                bypass,
+                zp,
+                zc,
+            );
+            self.scan_amp.range_scans.fetch_add(1, RLX);
+            let mut stopped = false;
+            let vk = cur
+                .visit_single_pax_or_kv(
+                    ts,
+                    s,
+                    e,
+                    mvcc_read_ts.as_mut().map(|(rt, st)| (*rt, &mut **st)),
+                    shadowed.as_ref(),
+                    |item| {
+                        let cont = on_item(item)?;
+                        if !cont {
+                            stopped = true;
+                        }
+                        Ok(cont)
+                    },
+                )
+                .await?;
+            if vk > 0 {
+                self.scan_amp.internal_keys.fetch_add(vk, RLX);
+            }
+            if !stopped && !overlay_puts.is_empty() {
+                let mut overlay_st = crate::sstable::MvccPaxState::default();
+                for (uk, vb) in &overlay_puts {
+                    let st_opt = mvcc_read_ts.is_some().then_some(&mut overlay_st);
+                    if !on_item(crate::sstable::PaxOrKv::Kv(uk.as_ref(), vb.as_ref(), st_opt))? {
+                        break;
+                    }
+                }
+            }
+            Ok(true)
         }
         fn scan_amp_snapshot(&self) -> ScanAmpMetrics {
             ScanAmpMetrics {
@@ -706,7 +918,11 @@ impl LsmCore {
                 cat_shards: std::array::from_fn(|_| RwLock::new(HashMap::new())), lock_table: Arc::new(CellLockTable::new()),
                 safe_ts_tx: watch::channel(0).0, scan_amp: ScanAmpCounters::default(),
                 table_write_state: dashmap::DashMap::new(),
-                copr_global_epoch: AtomicU64::new(1),
+                copr_global_epoch: AtomicU64::new({
+                    static NEXT_CORE_EPOCH: AtomicU64 = AtomicU64::new(1);
+                    NEXT_CORE_EPOCH.fetch_add(1, RLX).wrapping_shl(32) | 1
+                }),
+                stats_epoch: AtomicU64::new(1),
                 scan_amp_waker: std::sync::OnceLock::new(),
             }; core.hydrate_locks_from_lsm(vis).await?;
             if let Some((_, Ev::Put(b))) = core.read_entry(crate::mvcc_lock::DIST_MAX_READ_TS_FLOOR_KEY, vis).await? && b.len() == 8
@@ -805,9 +1021,196 @@ impl LsmCore {
                     }
                 }
                 ret_if!(miss.is_empty(), Ok(out)); g.2.clone()
-            }; let (lo, hi) = min_max_keys(miss.iter().map(|&(i, _)| keys[i].as_ref())).unwrap();
-            let mut l0s = Vec::with_capacity(m.l0_ssts.len()); for sst in m.l0_ssts.iter().rev().filter(|s| sst_overlaps(s, lo, hi, true, ts)) {
-                l0s.push((sst.cf_filter(), sst.max_ts, self.footer(sst).await?, m.sst_clips.get(&sst.id)));
+            };
+            let (lo, hi) = min_max_keys(miss.iter().map(|&(i, _)| keys[i].as_ref())).unwrap();
+            let l0_metas: Vec<Sm> = m.l0_ssts.iter().rev().filter(|s| sst_overlaps(s, lo, hi, true, ts)).cloned().collect();
+            let l0_footers: Vec<Arc<SstFooterMeta>> = if l0_metas.len() <= 1 {
+                let mut v = Vec::with_capacity(l0_metas.len());
+                for sst in &l0_metas { v.push(self.footer(sst).await?); }
+                v
+            } else {
+                let (st, ca, sm_sz) = (self.store.clone(), self.cache.clone(), self.cfg.sst_small_whole_read_bytes);
+                futures::stream::iter(l0_metas.iter().cloned().map(move |sst| {
+                    let (st, ca) = (st.clone(), ca.clone());
+                    async move { SstReader::load_footer(&st, &ca, &sst, sm_sz).await }
+                }))
+                .buffered(16)
+                .try_collect()
+                .await?
+            };
+            let mut l0s = Vec::with_capacity(l0_metas.len());
+            for (sst, f) in l0_metas.into_iter().zip(l0_footers) {
+                let clip = m.sst_clips.get(&sst.id);
+                l0s.push((sst.cf_filter(), sst.max_ts, f, clip));
+            }
+            // Wave 4.2: When >= 2 keys miss MemTable, load overlapping L1..Ln footers concurrently,
+            // group missing data blocks by SST, coalesce adjacent blocks (gap <= 128 KiB, span <= 2 MiB)
+            // into single S3 Range GETs, and warm L1/L2 concurrently (`concurrency = 16`) before
+            // running the exact MVCC resolution pass.
+            if miss.len() >= 2 {
+                use crate::cache::BlockCacheKey as Bck;
+                let mut cand_footers: Vec<Arc<SstFooterMeta>> = l0s.iter().map(|(_, _, f, _)| f.clone()).collect();
+                let mut seen_ssts: std::collections::HashSet<u128> = cand_footers.iter().map(|f| f.sst_id_num).collect();
+                let mut lvl_to_load: Vec<Sm> = Vec::new();
+                for &(i, ref best) in &miss {
+                    let uk = &keys[i];
+                    let cf = crate::manifest::classify_cf(uk);
+                    for (li, lvl) in m.levels.iter().enumerate() {
+                        if let Some((hit_ts, _)) = *best && m.level_max_ts(li) <= hit_ts { continue; }
+                        for sst in level_slice(lvl, m.level_is_disjoint(li), uk, uk, true) {
+                            cont_if!(!sst.matches_cf(cf) || !sst_overlaps(sst, uk, uk, true, ts) || !clip_allows(&m, &sst.id, uk));
+                            let sid = crate::cache::sst_id_key(&sst.id);
+                            if seen_ssts.insert(sid) {
+                                lvl_to_load.push(sst.clone());
+                            }
+                        }
+                    }
+                }
+                if !lvl_to_load.is_empty() {
+                    let (st, ca, sm_sz) = (self.store.clone(), self.cache.clone(), self.cfg.sst_small_whole_read_bytes);
+                    let loaded: Vec<Arc<SstFooterMeta>> = futures::stream::iter(lvl_to_load.into_iter().map(move |sst| {
+                        let (st, ca) = (st.clone(), ca.clone());
+                        async move { SstReader::load_footer(&st, &ca, &sst, sm_sz).await }
+                    }))
+                    .buffer_unordered(16)
+                    .try_collect()
+                    .await?;
+                    cand_footers.extend(loaded);
+                }
+                // Identify exact candidate block indices per SST after Bloom filter check.
+                let mut missing_by_sst: std::collections::HashMap<u128, (Arc<SstFooterMeta>, Vec<usize>)> = std::collections::HashMap::new();
+                let mut l2_jobs: Vec<(Bck, Arc<str>)> = Vec::new();
+                let mut l2_seen: std::collections::HashSet<Bck> = std::collections::HashSet::new();
+                for &(i, _) in &miss {
+                    let uk = keys[i].as_ref();
+                    let h = crate::bloom::double_hash(uk);
+                    for f in &cand_footers {
+                        if uk < f.bounds.min_user_key.as_ref()
+                            || uk > f.bounds.max_user_key.as_ref()
+                            || !f.bloom.may_contain_hashes(h)
+                            || f.index.is_empty()
+                        {
+                            continue;
+                        }
+                        let idx = f
+                            .index
+                            .partition_point(|b| !simpledb_common::codec::cmp_internal_key(&b.first_internal_key, &encode_mvcc_key(uk, ts)).is_gt())
+                            .saturating_sub(1);
+                        let bkey = Bck { sst_id: f.sst_id_num, offset: f.index[idx].offset };
+                        if self.cache.has_l1_block(bkey) {
+                            continue;
+                        }
+                        if self.cache.has_l2_block(bkey) {
+                            if l2_seen.insert(bkey) {
+                                l2_jobs.push((bkey, f.sst_id.clone()));
+                            }
+                        } else {
+                            missing_by_sst
+                                .entry(f.sst_id_num)
+                                .or_insert_with(|| (f.clone(), Vec::new()))
+                                .1
+                                .push(idx);
+                        }
+                    }
+                }
+                // Warm L2-cached blocks into L1 concurrently.
+                if !l2_jobs.is_empty() {
+                    let cache = self.cache.clone();
+                    let _: Vec<()> = futures::stream::iter(l2_jobs.into_iter().map(move |(bkey, sid)| {
+                        let ca = cache.clone();
+                        async move {
+                            if let Some(dec) = ca.get_decoded_l2(bkey, &sid).await {
+                                ca.put_decoded(bkey, &sid, dec, None);
+                            }
+                        }
+                    }))
+                    .buffer_unordered(16)
+                    .collect()
+                    .await;
+                }
+                // Coalesce cold S3 blocks per SST (gap <= 128 KiB, total span <= 2 MiB) and fetch concurrently!
+                if !missing_by_sst.is_empty() {
+                    const MAX_GAP: u64 = 128 << 10;
+                    const MAX_SPAN: u64 = 2 << 20;
+                    struct CoalescedSpan {
+                        footer: Arc<SstFooterMeta>,
+                        start_off: u64,
+                        end_off: u64,
+                        blk_indices: Vec<usize>,
+                    }
+                    let mut spans: Vec<CoalescedSpan> = Vec::new();
+                    for (_, (footer, mut idxs)) in missing_by_sst {
+                        idxs.sort_unstable();
+                        idxs.dedup();
+                        let mut i = 0;
+                        while i < idxs.len() {
+                            let first = &footer.index[idxs[i]];
+                            let span_start = first.offset;
+                            let mut span_end = first.offset.saturating_add(first.len as u64);
+                            let mut group = vec![idxs[i]];
+                            i += 1;
+                            while i < idxs.len() {
+                                let next = &footer.index[idxs[i]];
+                                let next_end = next.offset.saturating_add(next.len as u64);
+                                if next.offset <= span_end.saturating_add(MAX_GAP)
+                                    && next_end.saturating_sub(span_start) <= MAX_SPAN
+                                {
+                                    span_end = span_end.max(next_end);
+                                    group.push(idxs[i]);
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            spans.push(CoalescedSpan {
+                                footer: footer.clone(),
+                                start_off: span_start,
+                                end_off: span_end,
+                                blk_indices: group,
+                            });
+                        }
+                    }
+                    let store = self.store.clone();
+                    let cache = self.cache.clone();
+                    let _: Vec<R<()>> = futures::stream::iter(spans.into_iter().map(move |sp| {
+                        let (st, ca) = (store.clone(), cache.clone());
+                        async move {
+                            let raw_span = st.get_range(&sp.footer.sst_path, sp.start_off, sp.end_off).await?;
+                            let dec_jobs: Vec<(u64, B)> = sp
+                                .blk_indices
+                                .iter()
+                                .filter_map(|&bi| {
+                                    let b = &sp.footer.index[bi];
+                                    let rel_s = (b.offset - sp.start_off) as usize;
+                                    let rel_e = rel_s + b.len as usize;
+                                    (rel_e <= raw_span.len()).then(|| (b.offset, raw_span.slice(rel_s..rel_e)))
+                                })
+                                .collect();
+                            let decoded = blocking("multi_get decode", move || {
+                                let mut out = Vec::with_capacity(dec_jobs.len());
+                                for (off, raw) in dec_jobs {
+                                    if let Ok(dec) = crate::sstable::decode_data_block(&raw) {
+                                        out.push((off, Arc::new(dec), raw));
+                                    }
+                                }
+                                out
+                            })
+                            .await?;
+                            for (off, dec, raw) in decoded {
+                                ca.put_decoded(
+                                    Bck { sst_id: sp.footer.sst_id_num, offset: off },
+                                    &sp.footer.sst_id,
+                                    dec,
+                                    Some(raw),
+                                );
+                            }
+                            Ok(())
+                        }
+                    }))
+                    .buffer_unordered(16)
+                    .collect()
+                    .await;
+                }
             }
             let no_split = m.sst_clips.is_empty() && m.applied_split_refs.is_empty(); for (i, mut best) in miss {
                 let (uk, pt) = (&keys[i], Pt::new(&keys[i], ts)); let cf = crate::manifest::classify_cf(uk); for (scf, mts, f, clip) in &l0s {
@@ -938,13 +1341,52 @@ impl LsmCore {
             }
             let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
             let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
+            // Use an in-place zero-alloc index binary min-heap when merging >4 sources
+            // (O(log K) per key instead of O(K) linear scan across L0+L1 SSTs).
+            let mut heap: Vec<usize> = Vec::new();
+            let sift_down = |h: &mut [usize], srcs: &[MergeSource], mut i: usize| {
+                let n = h.len();
+                loop {
+                    let l = 2 * i + 1;
+                    if l >= n { break; }
+                    let r = l + 1;
+                    let mut best = l;
+                    if r < n && simpledb_common::codec::cmp_internal_key(srcs[h[r]].peek().unwrap().0, srcs[h[l]].peek().unwrap().0).is_lt() {
+                        best = r;
+                    }
+                    if simpledb_common::codec::cmp_internal_key(srcs[h[best]].peek().unwrap().0, srcs[h[i]].peek().unwrap().0).is_lt() {
+                        h.swap(i, best);
+                        i = best;
+                    } else {
+                        break;
+                    }
+                }
+            };
+            let rebuild_heap = |h: &mut Vec<usize>, srcs: &[MergeSource]| {
+                h.clear();
+                if srcs.len() > 4 {
+                    h.extend(0..srcs.len());
+                    for i in (0..h.len() / 2).rev() {
+                        sift_down(h, srcs, i);
+                    }
+                }
+            };
+            rebuild_heap(&mut heap, &srcs);
             let res: R<()> = async {
                 while !srcs.is_empty() {
-                    let mut idx = 0; if srcs.len() > 1 {
-                        let mut best = srcs[0].peek().unwrap().0; for (j, src) in srcs.iter().enumerate().skip(1) {
-                            let k = src.peek().unwrap().0; when!(simpledb_common::codec::cmp_internal_key(k, best).is_lt() => (idx, best) = (j, k));
+                    let idx = if !heap.is_empty() {
+                        heap[0]
+                    } else {
+                        let mut best_i = 0;
+                        if srcs.len() > 1 {
+                            let mut best = srcs[0].peek().unwrap().0;
+                            for (j, src) in srcs.iter().enumerate().skip(1) {
+                                let k = src.peek().unwrap().0;
+                                when!(simpledb_common::codec::cmp_internal_key(k, best).is_lt() => (best_i, best) = (j, k));
+                            }
                         }
-                    }
+                        best_i
+                    };
                     let mut act = VisitAction::Continue;
                     if let Some((ik, val)) = srcs[idx].peek() {
                         vis_keys += 1;
@@ -971,10 +1413,32 @@ impl LsmCore {
                             }
                             si += 1;
                         }
+                        rebuild_heap(&mut heap, &srcs);
                         continue;
                     }
                     let alive = match srcs[idx].try_advance_in_mem(ts, Some(&last)) { Some(r) => r?, None => srcs[idx].seek_next_visible(ts, Some(&last), false).await? };
-                    when!(!alive => _ = srcs.swap_remove(idx));
+                    if !alive {
+                        let swapped = srcs.len() - 1;
+                        srcs.swap_remove(idx);
+                        if !heap.is_empty() {
+                            if srcs.len() <= 4 {
+                                heap.clear();
+                            } else {
+                                // Remove root (which held `idx`) and remap `swapped -> idx` if swapped != idx.
+                                heap.swap_remove(0);
+                                if swapped != idx {
+                                    if let Some(slot) = heap.iter_mut().find(|s| **s == swapped) {
+                                        *slot = idx;
+                                    }
+                                }
+                                if !heap.is_empty() {
+                                    sift_down(&mut heap, &srcs, 0);
+                                }
+                            }
+                        }
+                    } else if !heap.is_empty() {
+                        sift_down(&mut heap, &srcs, 0);
+                    }
                 }
                 Ok(())
             }.await;
@@ -1037,7 +1501,7 @@ def_fns! {
         let raw = some_or!(raw_opt => { bail_if!(!allow_gap, cor(format!("missing WAL object: {}", w.object_path))); gap = true; break; });
         let seg = decode_checked_wal(&raw, w.wal_seq, w.content_digest)?; bail_if!(max_ep.is_some_and(|ep| seg.writer_epoch > ep), E::WriterFenced);
         when!(max_mid.is_some_and(|mid| seg.required_manifest_id > mid) => gap = true; break);
-        let (_, _, seg_tbls) = apply_wal_ops(active, &seg);
+        let (_, _, seg_tbls, _) = apply_wal_ops(active, &seg);
         for (tid, tbl, cts) in seg_tbls {
             if let Some(e) = tbls.iter_mut().find(|(t, b, _)| *t == tid && *b == tbl) { e.2 = e.2.max(cts); }
             else { tbls.push((tid, tbl, cts)); }
@@ -1503,7 +1967,7 @@ impl PrimaryStorage {
             let mut max_ts = mf.last_flushed_ts.max(rts).max(manifest_max_sst_ts(&mf)); loop {
                 let fseq = mseq.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?; max_ms = max_ms.max(now_unix_ms());
                 let seg = some_or!(commit_or_read_wal(&store, &*meta, &fenced, ep, &WalSegment::fence_marker_at(ep, fseq, max_ts, max_ms)).await? => { mseq = fseq; break });
-                let (_, _, seg_tbls) = apply_wal_ops(&active, &seg);
+                let (_, _, seg_tbls, _) = apply_wal_ops(&active, &seg);
                 replayed_tbls.extend(seg_tbls);
                 drops.extend_from_slice(&seg.dropped_tenants);
                 (max_ts, max_ms, mseq) = (max_ts.max(seg.max_ts), max_ms.max(seg.commit_unix_ms), fseq);
@@ -1550,10 +2014,10 @@ impl PrimaryStorage {
 }
 def_fns! {
     fn apply_memtable(inner: &PrimaryInner, seg: &WalSegment, ts: Lsn, sync: bool) -> (bool, u64) {
-        let (freeze, mid, tc, tcat, tbls) = {
+        let (freeze, mid, tc, tcat, tbls, tstats) = {
             let _al = inner.apply_lock.lock(); let (a, mid) = { let g = inner.core.state.read(); (g.0.clone(), g.2.manifest_id) };
             let before_sz = a.approx_size() as u64;
-            let (tc, tcat, tbls) = apply_wal_ops(&a, seg);
+            let (tc, tcat, tbls, tstats) = apply_wal_ops(&a, seg);
             let after_sz = a.approx_size() as u64;
             inner.track_mem_delta(after_sz.saturating_sub(before_sz));
             let lim = inner.core.cfg.memtable_size_bytes;
@@ -1562,12 +2026,13 @@ def_fns! {
             let freeze = should_freeze && {
                 let mut g = inner.core.state.write(); let ok = Arc::ptr_eq(&g.0, &a) && (g.0.approx_size() >= lim || global_press);
                 when!(ok => g.freeze_active(&inner.core.cfg)); ok
-            }; (freeze, mid, tc, tcat, tbls)
+            }; (freeze, mid, tc, tcat, tbls, tstats)
         };
         // Two-phase lock & copr-cache sync around A_VIS: stage incoming Put locks & bump per-table
         // write generations BEFORE advancing A_VIS, and apply exact WAL lock ops strictly AFTER.
         stage_wal_lock_puts(&inner.core.lock_table, seg);
         inner.core.record_table_writes(&tbls);
+        when!(tstats => inner.core.bump_stats_epoch());
         inner.record_commit_stats(tc, &tcat, ts, sync, seg.records.len() as u64);
         replay_wal_lock_ops(&inner.core.lock_table, seg); (freeze, mid)
     }
@@ -1617,7 +2082,8 @@ impl SeqCtx<'_> {
                             else { tbls.push((dtid, dtbl, cts)); }
                         }
                         let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value)) ; (false, Ev::Delete));
-                        record_meta_touch(&k, put, &mut tc, &mut tcat); let ik = encode_mvcc_key(&k, ts);
+                        let mut _tstats = false;
+                        record_meta_touch(&k, put, &mut tc, &mut tcat, &mut _tstats); let ik = encode_mvcc_key(&k, ts);
                         ap += ik.len() + val.approx_len() + 16; b.add(ik, val)?; prev = Some(k); if ap >= cap && !b.is_empty() {
                             let built = std::mem::replace(&mut b, SstBuilder::new(blk, bloom)).finish()?; ap = 0;
                             ret_if!(ctx.blocking_send(Ok(built)).is_err(), Ok((tc, tcat, lock_tbls, lock_ops, tbls)));
@@ -1978,6 +2444,7 @@ macro_rules! impl_storage_engine {
             fn table_write_state(&self, tid: Tid, tbl: u32) -> (u64, u64, u64) { self.lsm_core().table_write_state(tid, tbl) }
             fn record_table_write_ts(&self, tid: Tid, tbl: u32, cts: u64) { self.lsm_core().record_table_write_ts(tid, tbl, cts); }
             fn bump_copr_epoch(&self) { self.lsm_core().bump_copr_epoch(); }
+            fn stats_meta_epoch(&self) -> u64 { self.lsm_core().stats_meta_epoch() }
             fn advance_replica_safe_ts(&self, ts: u64, req: Lsn) -> bool {
                 ret_if!(self.lsm_core().get_a(A_VIS) < req, false); self.lsm_core().lock_table.observe_ts(ts);
                 let next = self.lsm_core().lock_table.compute_safe_ts(ts); if self.lsm_core().atoms[A_SAFE_TS].fetch_max(next, AR) < next {
@@ -2074,6 +2541,20 @@ impl_storage_engine! {
         }
         async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
             self.inner.check_unfenced()?; self.inner.core.visit_puts_seek_opts(s, e, ts, opts, f).await?; self.inner.check_unfenced()
+        }
+        async fn try_visit_pax_or_kv_opts(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            opts: &crate::sstable::ScanOpts,
+            mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+            on_item: VisPaxItemFn<'_>,
+        ) -> R<bool> {
+            self.inner.check_unfenced()?;
+            let ok = self.inner.core.try_visit_pax_or_kv_opts(s, e, ts, opts, mvcc_read_ts, on_item).await?;
+            self.inner.check_unfenced()?;
+            Ok(ok)
         }
         async fn wait_for_lsn(&self, min_lsn: Lsn, _t: Duration) -> R<Lsn> {
             self.inner.check_unfenced()?; let cur = self.visible_lsn();
@@ -2224,13 +2705,14 @@ impl ReplicaStorage {
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
             // Phase 1 (BEFORE A_VIS advances): stage any incoming lock Put ops so readers/safe_ts never skip them.
             stage_wal_lock_puts(&self.core.lock_table, seg); let active = self.core.state.read().0.clone();
-            let (tc, mut tcat, tbls) = apply_wal_ops(&active, seg);
+            let (tc, mut tcat, tbls, tstats) = apply_wal_ops(&active, seg);
             self.sync_replica_mem_budget(active.approx_size() as u64);
             if !seg.dropped_tenants.is_empty() {
                 for &(tid, _) in &seg.dropped_tenants { when!(!tcat.contains(&tid) => tcat.push(tid)); }
                 self.core.apply_wal_drops(&seg.dropped_tenants);
             }
             self.core.record_table_writes(&tbls);
+            when!(tstats => self.core.bump_stats_epoch());
             self.core.bump_meta_epochs(tc || !seg.dropped_tenants.is_empty(), &tcat, false, seg.max_ts);
             self.last_wal_seq.store(seg.wal_seq, REL); self.writer_epoch.fetch_max(seg.writer_epoch, AR);
             let vis = self.core.atoms[A_VIS].fetch_max(seg.max_ts, AR).max(seg.max_ts);
@@ -2405,6 +2887,27 @@ impl_storage_engine! {
             let mut em = false;
             match self.core.visit_puts_seek_opts(s, e, ts, opts, &mut |k, v, sb| { em = true; f(k, v, sb) }).await {
                 Err(E::Storage(_)) if !em && ts >= self.min_retained_gc_ts() => { let _ = self.sync_once().await; self.core.visit_puts_seek_opts(s, e, ts, opts, f).await }
+                o => o,
+            }
+        }
+        async fn try_visit_pax_or_kv_opts(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            opts: &crate::sstable::ScanOpts,
+            mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
+            on_item: VisPaxItemFn<'_>,
+        ) -> R<bool> {
+            let mut em = false;
+            match self.core.try_visit_pax_or_kv_opts(s, e, ts, opts, mvcc_read_ts, &mut |item| {
+                em = true;
+                on_item(item)
+            }).await {
+                Err(E::Storage(_)) if !em && ts >= self.min_retained_gc_ts() => {
+                    let _ = self.sync_once().await;
+                    Ok(false)
+                }
                 o => o,
             }
         }

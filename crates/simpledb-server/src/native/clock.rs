@@ -9,8 +9,8 @@ use simpledb_common::now_unix_ms;
 use simpledb_storage::engine::native::gate::Operation;
 use simpledb_tso::native::{Allocator, Request, Ticket};
 use std::{
-    collections::BTreeMap,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    collections::HashMap,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::AcqRel, Ordering::Relaxed, Ordering::Release},
     time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -36,14 +36,60 @@ impl Default for Demand {
     }
 }
 type Work = (Demand, Instant, oneshot::Sender<DbResult<Ticket>>);
+type RemoteWork = (u64, Option<Uuid>, oneshot::Sender<DbResult<Ticket>>);
+
+const READER_SHARDS: usize = 64;
+
+#[repr(align(64))]
 #[derive(Default)]
-struct Readers {
-    draining: bool,
+struct ReaderShard {
+    inner: Mutex<ReaderShardInner>,
+}
+#[derive(Default)]
+struct ReaderShardInner {
     commits: usize,
-    floor: u64,
-    confirmed: u64,
-    high: u64,
-    open: BTreeMap<Uuid, u64>,
+    open: HashMap<Uuid, u64>,
+}
+/// 64-shard reader/commit tracker eliminating the global `Mutex<Readers>` bottleneck on
+/// every `Snapshot` creation/drop and `CommitGuard` creation/drop.
+struct Readers {
+    draining: AtomicBool,
+    floor: AtomicU64,
+    advancing_floor: AtomicU64,
+    confirmed: AtomicU64,
+    high: AtomicU64,
+    commit_rr: AtomicUsize,
+    shards: [ReaderShard; READER_SHARDS],
+}
+impl Default for Readers {
+    fn default() -> Self {
+        Self {
+            draining: AtomicBool::new(false),
+            floor: AtomicU64::new(0),
+            advancing_floor: AtomicU64::new(0),
+            confirmed: AtomicU64::new(0),
+            high: AtomicU64::new(0),
+            commit_rr: AtomicUsize::new(0),
+            shards: std::array::from_fn(|_| ReaderShard::default()),
+        }
+    }
+}
+impl Readers {
+    #[inline]
+    fn shard_for_id(id: Uuid) -> usize {
+        (id.as_u128() as usize) & (READER_SHARDS - 1)
+    }
+    fn reset(&self) {
+        for s in &self.shards {
+            let mut g = s.inner.lock();
+            g.commits = 0;
+            g.open.clear();
+        }
+        self.floor.store(0, Release);
+        self.confirmed.store(0, Release);
+        self.high.store(0, Release);
+        self.draining.store(false, Release);
+    }
 }
 #[derive(Default)]
 struct Metrics {
@@ -79,11 +125,15 @@ pub struct ClockStats {
 pub(super) struct Sequencer {
     tx: mpsc::Sender<Work>,
     rx: Mutex<Option<mpsc::Receiver<Work>>>,
+    remote_tx: mpsc::Sender<RemoteWork>,
+    remote_rx: Mutex<Option<mpsc::Receiver<RemoteWork>>>,
+    remote_active: AtomicBool,
     releases: mpsc::UnboundedSender<Uuid>,
     unpin: Mutex<Option<mpsc::UnboundedReceiver<Uuid>>>,
     registration: tokio::sync::Mutex<()>,
-    readers: Arc<Mutex<Readers>>,
+    readers: Arc<Readers>,
     process: Mutex<Uuid>,
+    max_m_ts: AtomicU64,
     metrics: Metrics,
 }
 pub struct Snapshot {
@@ -92,21 +142,26 @@ pub struct Snapshot {
     pub ts: u64,
     pub instance: Uuid,
     id: Uuid,
-    readers: Arc<Mutex<Readers>>,
+    readers: Arc<Readers>,
     release: Option<mpsc::UnboundedSender<Uuid>>,
 }
 /// Keep primary resolution and any detached secondary finalization inside
 /// the process drain barrier, even after the originating HTTP future is gone.
-pub struct CommitGuard(Arc<Mutex<Readers>>);
+pub struct CommitGuard {
+    readers: Arc<Readers>,
+    shard: usize,
+}
 impl Drop for CommitGuard {
     fn drop(&mut self) {
-        self.0.lock().commits -= 1;
+        self.readers.shards[self.shard].inner.lock().commits -= 1;
     }
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        self.readers.lock().open.remove(&self.id);
-        if let Some(tx) = &self.release {
+        if self.release.is_none() {
+            let idx = Readers::shard_for_id(self.id);
+            self.readers.shards[idx].inner.lock().open.remove(&self.id);
+        } else if let Some(tx) = &self.release {
             let _ = tx.send(self.id);
         }
     }
@@ -128,15 +183,20 @@ impl Sequencer {
     }
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel(1024);
+        let (remote_tx, remote_rx) = mpsc::channel(1024);
         let (releases, unpin) = mpsc::unbounded_channel();
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
+            remote_tx,
+            remote_rx: Mutex::new(Some(remote_rx)),
+            remote_active: AtomicBool::new(false),
             process: Mutex::new(Uuid::new_v4()),
             releases,
             unpin: Mutex::new(Some(unpin)),
-            readers: Default::default(),
+            readers: Arc::new(Readers::default()),
             registration: Default::default(),
+            max_m_ts: AtomicU64::new(0),
             metrics: Default::default(),
         }
     }
@@ -155,12 +215,16 @@ impl Cluster {
     // A plan may carry another ingress's snapshot. Count work on the
     // executing process. D fences still check the original snapshot owner.
     pub fn track_commit(&self) -> DbResult<Arc<CommitGuard>> {
-        let mut r = self.clock.readers.lock();
-        if r.draining {
+        let shard = self.clock.readers.commit_rr.fetch_add(1, Relaxed) & (READER_SHARDS - 1);
+        let mut g = self.clock.readers.shards[shard].inner.lock();
+        if self.clock.readers.draining.load(Acquire) {
             return Err(DbError::WriterFenced);
         }
-        r.commits += 1;
-        Ok(Arc::new(CommitGuard(self.clock.readers.clone())))
+        g.commits += 1;
+        Ok(Arc::new(CommitGuard {
+            readers: self.clock.readers.clone(),
+            shard,
+        }))
     }
     pub fn clock_stats(&self) -> ClockStats {
         let m = &self.clock.metrics;
@@ -245,8 +309,43 @@ impl Cluster {
             .map_err(|_| timeout())?
     }
 
+    pub fn max_known_m_ts(&self) -> u64 {
+        self.clock
+            .max_m_ts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn note_m_ticket(&self, ticket: &Ticket) {
+        if ticket.guard.identity == self.spec.identity && ticket.count > 0 {
+            let last_even = ticket
+                .first
+                .saturating_add(u64::from(ticket.count - 1).saturating_mul(2));
+            self.clock
+                .max_m_ts
+                .fetch_max(last_even, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
     pub async fn timestamp(&self, mut d: Demand) -> DbResult<Ticket> {
         d.logged |= self.baseline.clock;
+        // Ingress TSO micro-batcher: on non-M-leader nodes, coalesce concurrent
+        // unlogged single-timestamp requests with the same process instance into a
+        // single `Call::Time(Demand { count: N, floor: max_floor })` RPC.
+        if !d.logged
+            && !self.baseline.round
+            && d.ids == 0
+            && d.count == 1
+            && self.clock.remote_active.load(Acquire)
+            && !self.net.peer(META).is_some_and(|p| p.is_leader_fast())
+        {
+            let (tx, rx) = oneshot::channel();
+            if self.clock.remote_tx.try_send((d.floor, d.instance, tx)).is_ok() {
+                if let Ok(res) = rx.await {
+                    return res;
+                }
+            }
+        }
+        self.timestamp_direct(d).await
+    }
+    async fn timestamp_direct(&self, d: Demand) -> DbResult<Ticket> {
         let started = (self.optimizations.trace
             || tracing::enabled!(target: "simpledb::scheduling", tracing::Level::DEBUG))
         .then(Instant::now);
@@ -270,9 +369,103 @@ impl Cluster {
             }
         }
         match reply? {
-            Reply::Time(ticket) => Ok(ticket),
+            Reply::Time(ticket) => {
+                self.note_m_ticket(&ticket);
+                Ok(ticket)
+            }
             _ => Err(unavailable()),
         }
+    }
+    /// Background ingress TSO coalescer for follower nodes. Never adds artificial sleep:
+    /// a lone caller dispatches immediately with `count = 1`; concurrent callers queued
+    /// while RPCs are in flight coalesce up to 64 requests and pipeline up to 4 concurrent
+    /// batches to M-leader so arriving requests never head-of-line stall behind a single RTT.
+    pub(super) async fn batch_remote_tso(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let Some(mut rx) = self.clock.remote_rx.lock().take() else {
+            return;
+        };
+        self.clock.remote_active.store(true, Release);
+        let inflight = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut stash: Option<RemoteWork> = None;
+        loop {
+            let first = if let Some(w) = stash.take() {
+                w
+            } else {
+                tokio::select! {
+                    _ = crate::tls::wait_shutdown(&mut stop) => break,
+                    w = rx.recv() => match w { Some(w) => w, None => break },
+                }
+            };
+            let inst = first.1;
+            let mut max_floor = first.0;
+            let mut batch = Vec::with_capacity(16);
+            batch.push(first.2);
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok((fl, i, reply)) if i == inst => {
+                        max_floor = max_floor.max(fl);
+                        batch.push(reply);
+                    }
+                    Ok(other) => {
+                        stash = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Ok(permit) = inflight.clone().acquire_owned().await else {
+                break;
+            };
+            // Coalesce any additional arrivals that queued while waiting for a pipeline slot.
+            while batch.len() < 64 && stash.is_none() {
+                match rx.try_recv() {
+                    Ok((fl, i, reply)) if i == inst => {
+                        max_floor = max_floor.max(fl);
+                        batch.push(reply);
+                    }
+                    Ok(other) => {
+                        stash = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let count = batch.len() as u32;
+            let demand = Demand {
+                floor: max_floor,
+                count,
+                ids: 0,
+                logged: false,
+                instance: inst,
+            };
+            let cluster = self.clone();
+            tokio::spawn(async move {
+                match cluster.timestamp_direct(demand).await {
+                    Ok(ticket) if ticket.count >= count => {
+                        for (idx, tx) in batch.into_iter().enumerate() {
+                            let mut sliced = ticket;
+                            sliced.first =
+                                ticket.first.saturating_add((idx as u64).saturating_mul(2));
+                            sliced.count = 1;
+                            sliced.first_id = 0;
+                            let _ = tx.send(Ok(sliced));
+                        }
+                    }
+                    Ok(_) => {
+                        for tx in batch {
+                            let _ = tx.send(Err(unavailable()));
+                        }
+                    }
+                    Err(e) => {
+                        for tx in batch {
+                            let _ = tx.send(Err(e.clone()));
+                        }
+                    }
+                }
+                drop(permit);
+            });
+        }
+        self.clock.remote_active.store(false, Release);
     }
     pub async fn admission_query(&self, q: Query) -> DbResult<Answer> {
         match self.read_meta(MetaQuery::Admission(q)).await? {
@@ -345,9 +538,13 @@ impl Cluster {
             }
         }
         let range = range.ok_or_else(unavailable)?;
-        let status = peer.status();
-        if !status.is_leader() || status.term != barrier.term || range.start <= s.lower {
+        if !peer.is_leader_fast() || peer.current_term() != barrier.term || range.start <= s.lower {
             return Err(DbError::WriterFenced);
+        }
+        if range.end >= 2 && s.guard.identity == self.spec.identity {
+            self.clock
+                .max_m_ts
+                .fetch_max(range.end - 2, std::sync::atomic::Ordering::AcqRel);
         }
         let mut first = range.start;
         let mut first_id = range.first_id;
@@ -384,8 +581,10 @@ impl Cluster {
             let first = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,w=queue.recv()=>match w{Some(w)=>w,None=>break}};
             let mut batch = vec![first];
             if !batch[0].0.logged && !self.baseline.round {
-                tokio::task::yield_now().await;
-                while batch.len() < 16
+                if queue.is_empty() && !self.net.peer(META).is_some_and(|p| p.has_valid_lease()) {
+                    tokio::task::yield_now().await;
+                }
+                while batch.len() < 64
                     && let Ok(w) = queue.try_recv()
                 {
                     batch.push(w)
@@ -429,14 +628,14 @@ impl Cluster {
     /// An uncertain M write might already have made the higher promise durable.
     async fn register(&self, advance: bool) -> DbResult<()> {
         let c = &self.clock;
-        if !advance && c.readers.lock().confirmed != 0 {
+        if !advance && c.readers.confirmed.load(Acquire) != 0 {
             return Ok(());
         }
         let _one = c.registration.lock().await;
-        if c.readers.lock().draining {
+        if c.readers.draining.load(Acquire) {
             return Err(DbError::WriterFenced);
         }
-        let initial = c.readers.lock().floor == 0;
+        let initial = c.readers.floor.load(Acquire) == 0;
         let base = if initial {
             self.clock_state()
                 .await?
@@ -447,23 +646,43 @@ impl Cluster {
             0
         };
         let floor = {
-            let mut s = c.readers.lock();
+            // Two-phase per-shard scan without holding all 64 shard mutexes simultaneously:
+            // announce `advancing_floor = candidate` before scanning each shard sequentially so
+            // any concurrent `snapshot()` entering a shard after we scan it sees `advancing_floor`
+            // and safely self-pins if `ts < candidate`.
+            let cur_floor = c.readers.floor.load(Acquire);
+            let mut next_floor = cur_floor.max(base);
             if advance {
-                let target = s.open.values().copied().min().unwrap_or(s.high);
-                s.floor = s.floor.max(target);
+                let candidate = c.readers.high.load(Acquire).max(next_floor);
+                if candidate > cur_floor {
+                    c.readers.advancing_floor.store(candidate, Release);
+                    let mut min_open = candidate;
+                    for shard in &c.readers.shards {
+                        let g = shard.inner.lock();
+                        if let Some(m) = g.open.values().copied().min() {
+                            min_open = min_open.min(m);
+                        }
+                    }
+                    next_floor = next_floor.max(min_open);
+                    c.readers.floor.store(next_floor, Release);
+                    c.readers.advancing_floor.store(0, Release);
+                } else {
+                    c.readers.floor.store(next_floor, Release);
+                }
+            } else {
+                c.readers.floor.store(next_floor, Release);
             }
-            s.floor = s.floor.max(base);
-            if s.floor <= s.confirmed {
+            if next_floor <= c.readers.confirmed.load(Acquire) {
                 return Ok(());
             }
-            s.floor
+            next_floor
         };
         self.admission_command(Command::Protect {
             instance: c.instance(),
             floor,
         })
         .await?;
-        c.readers.lock().confirmed = floor;
+        c.readers.confirmed.store(floor, Release);
         Ok(())
     }
     pub async fn snapshot(
@@ -487,13 +706,18 @@ impl Cluster {
             return Err(crate::sem_err("invalid historical snapshot"));
         }
         let id = Uuid::new_v4();
+        let idx = Readers::shard_for_id(id);
         let pin = {
-            let mut s = c.readers.lock();
-            if s.draining {
+            let mut s = c.readers.shards[idx].inner.lock();
+            if c.readers.draining.load(Acquire) {
                 return Err(DbError::WriterFenced);
             }
-            s.high = s.high.max(ticket.first);
-            if per_reader || self.baseline.reader || ts < s.floor {
+            if c.readers.high.load(Relaxed) < ticket.first {
+                c.readers.high.fetch_max(ticket.first, AcqRel);
+            }
+            let adv = c.readers.advancing_floor.load(Acquire);
+            let eff_floor = c.readers.floor.load(Acquire).max(adv);
+            if per_reader || self.baseline.reader || ts < eff_floor {
                 true
             } else {
                 s.open.insert(id, ts);
@@ -525,11 +749,11 @@ impl Cluster {
         let c = &self.clock;
         let _serial = c.registration.lock().await;
         {
-            let mut s = c.readers.lock();
-            if !s.open.is_empty() || s.commits != 0 {
+            let guards: Vec<_> = c.readers.shards.iter().map(|s| s.inner.lock()).collect();
+            if guards.iter().any(|g| !g.open.is_empty() || g.commits != 0) {
                 return Err(crate::busy_err("active snapshots or commits pending"));
             }
-            s.draining = true;
+            c.readers.draining.store(true, Release);
         }
         self.reap_instances().await?;
         let instance = c.instance();
@@ -543,18 +767,18 @@ impl Cluster {
             .await?;
             self.finish_change(instance, true).await?;
         }
-        c.readers.lock().confirmed = 0;
+        c.readers.confirmed.store(0, Release);
         Ok(())
     }
     pub(super) async fn resume_instance(&self) -> DbResult<()> {
         let c = &self.clock;
         // Cancellation may race a lost Drain/Revoke reply. Complete the
         // fence before a new process identity is allowed to serve requests.
-        if c.readers.lock().draining {
+        if c.readers.draining.load(Acquire) {
             self.drain_instance().await?;
         }
         let _serial = c.registration.lock().await;
-        if c.readers.lock().draining {
+        if c.readers.draining.load(Acquire) {
             if self.clock_state().await?.floors.contains_key(&c.instance()) {
                 return Err(crate::busy_err(
                     "finish old reader protection before resuming",
@@ -563,7 +787,7 @@ impl Cluster {
             let next = Uuid::new_v4();
             self.volume.rotate(c.instance(), next)?;
             *c.process.lock() = next;
-            *c.readers.lock() = Readers::default();
+            c.readers.reset();
         }
         Ok(())
     }
@@ -586,7 +810,7 @@ impl Cluster {
     }
     pub(super) async fn guard_readers(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut q = self.clock.unpin.lock().take().unwrap();
-        let mut interval = crate::skip_interval(Duration::from_secs(2));
+        let mut interval = crate::skip_interval(Duration::from_secs(15));
         let mut pending = std::collections::VecDeque::new();
         let mut sweep = tokio::time::interval(Duration::from_secs(30));
         sweep.tick().await;
@@ -594,7 +818,7 @@ impl Cluster {
             tokio::select! {
                 _=crate::tls::wait_shutdown(&mut stop)=>break,
                 _=interval.tick()=>{
-                    if self.clock.readers.lock().confirmed!=0 && let Err(e)=self.register(true).await{
+                    if self.clock.readers.confirmed.load(Acquire)!=0 && let Err(e)=self.register(true).await{
                         tracing::warn!(%e,"instance protection retained");
                     }
                 }
@@ -604,20 +828,47 @@ impl Cluster {
                         if let Err(e)=self.reap_instances().await {tracing::warn!(%e,"old reader protections retained")}
                     }
                 }
-                Some(reader)=q.recv()=>pending.push_back(reader)
-            }
-            while let Some(reader) = pending.front().copied() {
-                if self
-                    .admission_command(Command::Unpin {
-                        instance: self.clock.instance(),
-                        reader,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
+                Some(reader)=q.recv()=>{
+                    pending.push_back(reader);
+                    while pending.len() < 256 {
+                        match q.try_recv() {
+                            Ok(r) => pending.push_back(r),
+                            Err(_) => break,
+                        }
+                    }
                 }
-                pending.pop_front();
+            }
+            while !pending.is_empty() {
+                if pending.len() == 1 {
+                    let reader = *pending.front().unwrap();
+                    if self
+                        .admission_command(Command::Unpin {
+                            instance: self.clock.instance(),
+                            reader,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pending.pop_front();
+                } else {
+                    let take = pending.len().min(256);
+                    let batch: Vec<Uuid> = pending.iter().take(take).copied().collect();
+                    if self
+                        .admission_command(Command::UnpinBatch {
+                            instance: self.clock.instance(),
+                            readers: batch,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    for _ in 0..take {
+                        pending.pop_front();
+                    }
+                }
             }
         }
     }

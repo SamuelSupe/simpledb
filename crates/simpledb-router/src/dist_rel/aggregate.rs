@@ -57,13 +57,19 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
     // All contributions to a SQL group land in the same bucket. No partial
     // HAVING, DISTINCT, AVG, or ORDER BY/LIMIT is evaluated across bucket boundaries.
     let mut result = Batch::empty(group.cols().to_vec(), b)?;
+    let part_target = if input.run.is_in_memory() && b.qos.max_query_memory_bytes() >= 96 << 20 {
+        24 << 20
+    } else {
+        10 << 20
+    };
     let n = if group.grouped() {
         (input.run.bytes + input.run.count as u64 * 128)
-            .div_ceil(10 << 20)
+            .div_ceil(part_target)
             .clamp(1, 128) as usize
     } else {
         1
     };
+    let total_rows = input.run.count;
     let parts = if n == 1 {
         vec![input.run]
     } else {
@@ -79,32 +85,99 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
     let mut sorted = vec![];
     let mut mem = b.reserve(0)?;
     let prefix = group.ordered_prefix();
-    for part in parts {
-        let mut budget = CellBudget::from_qos(&b.qos);
-        part.visit(|row| {
-            if n != 1 || group.accept(&row)? {
-                group.feed(&row, &mut budget)?;
+    let needs_sort = group.needs_final_sort();
+    // Wave 5B.2: Aggregate independent hash partitions in parallel across up to 4 scoped threads.
+    if n >= 2 && total_rows >= 4096 {
+        let queue = parking_lot::Mutex::new(parts.into_iter().collect::<std::collections::VecDeque<_>>());
+        let threads = n.min(
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(2)
+                .clamp(2, 4),
+        );
+        let input_cols_ref = &input.cols;
+        let sql_ref = &sql;
+        let scalars_ref = &scalars;
+        let part_outputs: Vec<DbResult<Vec<Row>>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let queue_ref = &queue;
+                handles.push(s.spawn(move || -> DbResult<Vec<Row>> {
+                    let mut local_group = GroupStage::compile(input_cols_ref, sql_ref, scalars_ref)?
+                        .ok_or_else(|| crate::int_err("parallel GroupStage recompile failed"))?;
+                    let mut local_rows = Vec::new();
+                    while let Some(part) = queue_ref.lock().pop_front() {
+                        let mut budget = CellBudget::from_qos(&b.qos);
+                        part.visit(|row| {
+                            local_group.feed(&row, &mut budget)?;
+                            Ok(())
+                        })?;
+                        let mut rows = local_group.flush(&mut budget)?;
+                        if needs_sort {
+                            if let Some(k) = prefix {
+                                local_group.keep_prefix(&mut rows, k);
+                            }
+                            local_rows.extend(rows);
+                            if let Some(k) = prefix {
+                                local_group.keep_prefix(&mut local_rows, k);
+                            }
+                        } else {
+                            local_rows.extend(rows);
+                        }
+                        budget.release_partition();
+                    }
+                    Ok(local_rows)
+                }));
             }
-            Ok(())
-        })?;
-        let mut rows = group.flush(&mut budget)?;
-        if group.needs_final_sort() {
-            if let Some(k) = prefix {
-                group.keep_prefix(&mut rows, k);
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| crate::int_err("parallel hash agg thread panicked"))?)
+                .collect()
+        });
+        for rows_res in part_outputs {
+            let rows = rows_res?;
+            if needs_sort {
+                let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
+                mem.grow(bytes)?;
+                sorted.extend(rows);
+                if let Some(k) = prefix {
+                    group.keep_prefix(&mut sorted, k);
+                    mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
+                }
+            } else {
+                for row in rows {
+                    result.run.push_owned(row)?;
+                }
             }
-            let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
-            budget.release_partition();
-            mem.grow(bytes)?;
-            sorted.extend(rows);
-            if let Some(k) = prefix {
-                group.keep_prefix(&mut sorted, k);
-                mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
+        }
+    } else {
+        for part in parts {
+            let mut budget = CellBudget::from_qos(&b.qos);
+            part.visit(|row| {
+                if n != 1 || group.accept(&row)? {
+                    group.feed(&row, &mut budget)?;
+                }
+                Ok(())
+            })?;
+            let mut rows = group.flush(&mut budget)?;
+            if needs_sort {
+                if let Some(k) = prefix {
+                    group.keep_prefix(&mut rows, k);
+                }
+                let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
+                budget.release_partition();
+                mem.grow(bytes)?;
+                sorted.extend(rows);
+                if let Some(k) = prefix {
+                    group.keep_prefix(&mut sorted, k);
+                    mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
+                }
+            } else {
+                for row in rows {
+                    result.run.push_owned(row)?;
+                }
+                budget.release_partition();
             }
-        } else {
-            for row in rows {
-                result.run.push_owned(row)?;
-            }
-            budget.release_partition();
         }
     }
     if group.needs_final_sort() {

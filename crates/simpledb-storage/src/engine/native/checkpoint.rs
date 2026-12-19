@@ -1,5 +1,6 @@
 use super::*;
 use bincode::Options;
+use futures::TryStreamExt;
 
 const MAGIC: &[u8; 4] = b"DLS1";
 const MAX: usize = 128 << 20;
@@ -55,6 +56,20 @@ struct Image {
 impl DataMachine {
     /// Return a portable base or refuse compaction until every consumer has caught up.
     pub fn export(&self, at: Position, truncate: bool) -> R<Option<Vec<u8>>> {
+        let Some(image) = self.capture_image(at, truncate)? else {
+            return Ok(None);
+        };
+        Self::pack(image)
+    }
+    /// Capture state under a short read lock, then serialize and LZ4-compress
+    /// off the Raft driver event loop on a blocking worker thread.
+    pub async fn export_async(&self, at: Position, truncate: bool) -> R<Option<Vec<u8>>> {
+        let Some(image) = self.capture_image(at, truncate)? else {
+            return Ok(None);
+        };
+        blocking("raft checkpoint pack", move || Self::pack(image)).await?
+    }
+    fn capture_image(&self, at: Position, truncate: bool) -> R<Option<Image>> {
         let a = self.active.read();
         let cur = &a.state.cursor;
         if at.group != self.group.uuid
@@ -71,7 +86,7 @@ impl DataMachine {
         if g.all_mems().map(|m| m.approx_size()).sum::<usize>() > MAX {
             return Ok(None);
         }
-        let image = Image {
+        Ok(Some(Image {
             at,
             identity: self.identity,
             digest: self.digest,
@@ -79,10 +94,7 @@ impl DataMachine {
             state: a.state.clone(),
             active: Table::capture(&g.0),
             frozen: g.1.iter().map(|m| Table::capture(m)).collect(),
-        };
-        drop(g);
-        drop(a);
-        Self::pack(image)
+        }))
     }
     fn pack(image: Image) -> R<Option<Vec<u8>>> {
         let raw = bincode::serialize(&image).map_err(int_err)?;
@@ -154,7 +166,7 @@ impl DataMachine {
         let old = self.active.read().core.clone();
         let cfg = old.cfg.clone();
         let store = old.store.clone();
-        let mut count = 0;
+        let mut ssts_to_fetch: Vec<(Sm, ObjectVersion)> = Vec::new();
         for sst in m.l0_ssts.iter().chain(m.levels.iter().flatten()) {
             let v = image
                 .state
@@ -168,25 +180,32 @@ impl DataMachine {
             {
                 return Err(cor("invalid object reference"));
             }
-            if let Some(budget) = limit {
-                budget.charge(sst.file_size).await;
-            }
-            let bytes = store
-                .get(&sst.path)
-                .await?
-                .ok_or_else(|| cor("missing checkpoint SST"))?;
-            v.check(&bytes)?;
-            // Cold boot already fetched and verified these bytes. Keep their
-            // encoded blocks in the shared bounded cache. Offline replay and
-            // tentative installs must never evict the serving working set.
-            if warm {
-                SstReader::cache_uploaded(&old.cache, sst, &bytes).await?;
-            }
-            count += 1;
+            ssts_to_fetch.push((sst.clone(), v.clone()));
         }
-        if count != image.state.objects.len() {
+        if ssts_to_fetch.len() != image.state.objects.len() {
             return Err(cor("orphan checkpoint reference"));
         }
+        // Wave 4.2: Download, verify, and optionally warm checkpoint SSTs in parallel (8-way).
+        futures::stream::iter(ssts_to_fetch.into_iter().map(|(sst, v)| {
+            let (st, ca) = (store.clone(), old.cache.clone());
+            async move {
+                if let Some(budget) = limit {
+                    budget.charge(sst.file_size).await;
+                }
+                let bytes = st
+                    .get(&sst.path)
+                    .await?
+                    .ok_or_else(|| cor("missing checkpoint SST"))?;
+                v.check(&bytes)?;
+                if warm {
+                    SstReader::cache_uploaded(&ca, &sst, &bytes).await?;
+                }
+                Ok::<(), E>(())
+            }
+        }))
+        .buffer_unordered(8)
+        .try_collect::<Vec<_>>()
+        .await?;
         let mut frozen = VecDeque::new();
         let (mut low, mut lsn) = (m.last_flushed_ts, m.last_flushed_wal_seq);
         for f in image.frozen {
@@ -413,39 +432,51 @@ impl DataMachine {
             .iter()
             .map(|s| s.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        let mut fetched = 0u64;
-        for s in &live {
-            if old_ids.contains(s.id.as_str()) {
-                continue;
+        let mut to_fetch: Vec<(Sm, ObjectVersion)> = Vec::new();
+        {
+            let a = self.active.read();
+            for s in &live {
+                if old_ids.contains(s.id.as_str()) {
+                    continue;
+                }
+                let id = sst_id_key(&s.id);
+                if core.cache.peek_meta(id).is_some()
+                    && core.cache.has_l1_block(BlockCacheKey {
+                        sst_id: id,
+                        offset: 0,
+                    })
+                {
+                    continue;
+                }
+                if let Some(v) = a.state.objects.get(&s.path).cloned() {
+                    to_fetch.push((s.clone(), v));
+                }
             }
-            let id = sst_id_key(&s.id);
-            if core.cache.peek_meta(id).is_some()
-                && core.cache.has_l1_block(BlockCacheKey {
-                    sst_id: id,
-                    offset: 0,
-                })
-            {
-                continue;
-            }
-            if cancel() {
-                break;
-            }
-            let Some(v) = self.active.read().state.objects.get(&s.path).cloned() else {
-                continue;
-            };
-            limiter.throttle(v.bytes, cancel).await;
-            if cancel() {
-                break;
-            }
-            let bytes = core
-                .store
-                .get(&s.path)
-                .await?
-                .ok_or_else(|| cor("missing live SST"))?;
-            v.check(&bytes)?;
-            SstReader::cache_uploaded(&core.cache, s, &bytes).await?;
-            fetched += v.bytes;
         }
+        let fetched_parts: Vec<u64> = futures::stream::iter(to_fetch.into_iter().map(|(s, v)| {
+            let core = core.clone();
+            async move {
+                if cancel() {
+                    return Ok::<u64, E>(0);
+                }
+                limiter.throttle(v.bytes, cancel).await;
+                if cancel() {
+                    return Ok(0);
+                }
+                let bytes = core
+                    .store
+                    .get(&s.path)
+                    .await?
+                    .ok_or_else(|| cor("missing live SST"))?;
+                v.check(&bytes)?;
+                SstReader::cache_uploaded(&core.cache, &s, &bytes).await?;
+                Ok(v.bytes)
+            }
+        }))
+        .buffer_unordered(8)
+        .try_collect()
+        .await?;
+        let fetched: u64 = fetched_parts.into_iter().sum();
         Ok(fetched)
     }
 }

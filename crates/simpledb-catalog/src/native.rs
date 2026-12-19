@@ -434,7 +434,9 @@ impl MetaMachine {
                     .is_some_and(|s| s.recovery.retirement.is_some())
                     && !matches!(
                         cmd,
-                        admission::Command::Unpin { .. } | admission::Command::Drain(_)
+                        admission::Command::Unpin { .. }
+                            | admission::Command::UnpinBatch { .. }
+                            | admission::Command::Drain(_)
                     )
                 {
                     return Err(DbError::WriterFenced);

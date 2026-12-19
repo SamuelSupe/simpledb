@@ -15,7 +15,7 @@ use simpledb_common::{
 };
 use simpledb_storage::{StorageEngine, TenantScopedStorage, WriteOp};
 use simpledb_txn::{LockManager, LockMode, Transaction};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,14 @@ const MAX_JSON_PATHS_PER_INDEX: usize = 65_536;
 type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>;
 
 fn default_db() -> DatabaseSchema { DatabaseSchema { db_id: 1, name: DEFAULT_DATABASE.into() } }
+#[inline]
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_ascii_lowercase())
+    }
+}
 fn dec_u64(b: Option<Bytes>, def: u64) -> u64 { b.filter(|v| v.len() == 8).map_or(def, |v| u64::from_le_bytes(v.as_ref().try_into().unwrap())) }
 fn dec_u32(b: Option<Bytes>, def: u32) -> u32 { b.filter(|v| v.len() == 4).map_or(def, |v| u32::from_le_bytes(v.as_ref().try_into().unwrap())) }
 fn le_u64(v: u64) -> Bytes { Bytes::copy_from_slice(&v.to_le_bytes()) }
@@ -141,7 +149,7 @@ impl CatalogManager {
     }
     cat_fns! { self;
         fn scoped(tid: TenantId) -> TenantScopedStorage => TenantScopedStorage::new(self.engine.clone(), tid);
-        fn cache_epoch(tid: TenantId, key: &CatKey, base_ep: u64) -> u64 => { let tg = self.tenant_gen.get(&tid).map_or(0, |v| *v); let sg = match *key { CatKey::Stats(t, _, tb) => self.table_stats_gen.get(&(t, tb)).map_or(0, |v| *v), _ => 0 }; base_ep.wrapping_mul(0x9e3779b97f4a7c15) ^ tg.wrapping_mul(0xbf58476d1ce4e5b9) ^ sg.wrapping_mul(0x94d049bb133111eb) };
+        fn cache_epoch(tid: TenantId, key: &CatKey, base_ep: u64) -> u64 => { let tg = self.tenant_gen.get(&tid).map_or(0, |v| *v); let sg = match *key { CatKey::Stats(t, _, tb) => self.table_stats_gen.get(&(t, tb)).map_or(0, |v| *v).wrapping_add(self.engine.stats_meta_epoch()), _ => 0 }; base_ep.wrapping_mul(0x9e3779b97f4a7c15) ^ tg.wrapping_mul(0xbf58476d1ce4e5b9) ^ sg.wrapping_mul(0x94d049bb133111eb) };
         fn cache_st(tid: TenantId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> (u64, bool) => { let (ep, clsn) = self.engine.tenant_catalog_meta(tid); let ok = match (as_of, tx) { (Some(l), _) => l >= clsn, (None, Some(t)) => t.write_buffer.catalog_write_count() == 0 && t.effective_read_ts(&self.engine) >= clsn, (None, None) => self.engine.visible_lsn() >= clsn }; (ep, ok) };
         static fn staged_sequence(tx: &Transaction, table: TableId) -> DbResult<Option<u64>> => { if tx.write_buffer.catalog_write_count() == 0 { return Ok(None); } let Some(Some(raw)) = tx.write_buffer.get(&encode_seq_key(tx.tenant_id, table))? else { return Ok(None); }; let arr: [u8; 8] = raw.as_ref().try_into().map_err(|_| DbError::Corruption("bad sequence".into()))?; Ok(Some(u64::from_le_bytes(arr))) };
         async fn cleanup_table_meta(tid: TenantId, db_id: DatabaseId, ts: &TableSchema, tx: &mut Transaction, lm: &LockManager, vis: Lsn) -> DbResult<()> => { tx.delete_metadata_unchecked(lm, encode_table_stats_key(tid, db_id, ts.table_id)).await?; tx.delete_metadata_unchecked(lm, encode_seq_key(tid, ts.table_id)).await?; for idx in ts.indexes.iter().filter(|i| matches!(i.kind, IndexKind::Inverted(_))) { let jp = encode_jpath_prefix(tid, ts.table_id, idx.index_id); for (jk, _) in self.scan_pfx(tid, tx, &jp, vis).await? { tx.delete_metadata_unchecked(lm, jk).await?; } } Ok(()) };
@@ -152,7 +160,7 @@ impl CatalogManager {
         async fn alloc_object_id(tid: TenantId, tx: &mut Transaction, lm: &LockManager) -> DbResult<u32> => { let k = encode_next_object_id_key(tid); let cur = dec_u32(self.read_latest_in_tx(tid, &k, tx, lm).await?, 2); if cur >= 1 << 31 { return Err(DbError::DataOutOfRange("local object ID overflow".into())); } let nxt = cur.checked_add(1).ok_or_else(|| DbError::DataOutOfRange("catalog object_id overflow".into()))?; tx.put_metadata_unchecked(lm, k, le_u32(nxt)).await?; Ok(cur) };
         async fn bump_object_id_floor(tid: TenantId, used_id: u32, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> => { let k = encode_next_object_id_key(tid); let cur = dec_u32(self.read_latest_in_tx(tid, &k, tx, lm).await?, 2); let min_next = used_id.saturating_add(1); if cur < min_next { tx.put_metadata_unchecked(lm, k, le_u32(min_next)).await?; } Ok(()) };
         async fn bump_ver(tid: TenantId, tx: &mut Transaction, lm: &LockManager) -> DbResult<u64> => { let k = encode_catalog_version_key(tid); let nxt = dec_u64(self.read_latest_in_tx(tid, &k, tx, lm).await?, 1).saturating_add(1); tx.put_metadata_unchecked(lm, k, le_u64(nxt)).await?; Ok(nxt) };
-        async fn lock_db_shared(tid: TenantId, db: &str, tx: &mut Transaction, lm: &LockManager) -> DbResult<Option<DatabaseSchema>> => { let l = db.to_ascii_lowercase(); if l == DEFAULT_DATABASE { return Ok(Some(default_db())); } tx.lock_and_get_latest(&self.engine, &self.scoped(tid), lm, encode_db_key(tid, &l), LockMode::Shared).await?.map(|b| dec_json(&b)).transpose() };
+        async fn lock_db_shared(tid: TenantId, db: &str, tx: &mut Transaction, lm: &LockManager) -> DbResult<Option<DatabaseSchema>> => { let l = ascii_lower_cow(db); if l == DEFAULT_DATABASE { return Ok(Some(default_db())); } tx.lock_and_get_latest(&self.engine, &self.scoped(tid), lm, encode_db_key(tid, &l), LockMode::Shared).await?.map(|b| dec_json(&b)).transpose() };
         async fn require_db_shared(tid: TenantId, db: &str, tx: &mut Transaction, lm: &LockManager) -> DbResult<DatabaseSchema> => self.lock_db_shared(tid, db, tx, lm).await?.ok_or_else(|| DbError::DatabaseNotFound(db.into()));
         async fn stage_sequence(tid: TenantId, table: TableId, start: u64, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> => { self.auto_inc.remove(&(tid, table)); tx.put_metadata_unchecked(lm, encode_seq_key(tid, table), le_u64(start.saturating_sub(1))).await };
         async fn commit_stats(tid: TenantId, stats: TableStats) -> DbResult<Arc<TableStats>> => { let sk = encode_table_stats_key(tid, stats.db_id, stats.table_id); self.scoped(tid).commit_ops(vec![WriteOp::Put { key: sk, value: enc_json(&stats)? }], Durability::Sync).await?; self.cache.invalidate(&CatKey::Stats(tid, stats.db_id, stats.table_id)); Ok(Arc::new(stats)) };
@@ -227,7 +235,27 @@ impl CatalogManager {
     pub async fn get_table_for_dml(
         &self, tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager,
     ) -> DbResult<Option<Arc<TableSchema>>> {
-        let db_k = (!db.eq_ignore_ascii_case(DEFAULT_DATABASE)).then(|| encode_db_key(tid, &db.to_ascii_lowercase()));
+        // In native mode every autocommit statement is already pinned to an M-fenced schema
+        // version, so serve a validated cached Arc<TableSchema> without LockManager contention
+        // or cloning the raw catalog JSON on every DML statement.
+        if self.engine.is_snapshot_catalog_fenced()
+            && tx.write_buffer.catalog_write_count() == 0
+            && tx.commit_receipt_id.is_some()
+        {
+            let (ldb, ltbl) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase());
+            let (base_ep, clsn) = self.engine.tenant_catalog_meta(tid);
+            if tx.isolation == IsolationLevel::ReadCommitted || clsn <= tx.read_ts {
+                let ck = CatKey::Tbl(tid, ldb, ltbl);
+                let ep = self.cache_epoch(tid, &ck, base_ep);
+                if let Some((ce, CatVal::Tbl(arc))) = self.cache.get(&ck)
+                    && ce == ep
+                {
+                    self.table_locks.check(tid, db, tbl, true)?;
+                    return check_local(Some(arc));
+                }
+            }
+        }
+        let db_k = (!db.eq_ignore_ascii_case(DEFAULT_DATABASE)).then(|| encode_db_key(tid, &ascii_lower_cow(db)));
         let had_db = db_k.as_ref().is_some_and(|k| tx.held_locks.contains_key(k)); let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
             // BUG-62: release provisional Shared DB lock when database does not exist.
             if !had_db && let Some(ref dk) = db_k { tx.unlock_provisional(lm, dk); }

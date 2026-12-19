@@ -9,17 +9,84 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeSet, path::Path, sync::Weak, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-const MAX_WAVE: usize = 16;
+const MAX_WAVE: usize = 64;
 const MAX_QUEUED: u32 = 32 << 20;
 const UNCERTAIN: u64 = u64::MAX;
 
-pub(super) struct Reservation(Arc<parking_lot::Mutex<u64>>, u64);
+pub(super) struct Reservation(Arc<std::sync::atomic::AtomicU64>, u64);
 impl Drop for Reservation {
     fn drop(&mut self) {
-        *self.0.lock() -= self.1;
+        self.0.fetch_sub(self.1, Ordering::Release);
     }
 }
+pub(super) struct WaveReserveBudget {
+    debt: u64,
+    free: u64,
+}
 impl Data {
+    fn cached_free_space(&self, path: &Path, min_safe: u64) -> DbResult<u64> {
+        let now = Instant::now();
+        {
+            let guard = self.free_space.lock();
+            if let Some((at, free)) = *guard
+                && now.duration_since(at) < Duration::from_millis(500)
+                && free >= min_safe.saturating_add(64 << 20)
+            {
+                return Ok(free);
+            }
+        }
+        let free = fs2::available_space(path).map_err(crate::sto_err)?;
+        *self.free_space.lock() = Some((now, free));
+        Ok(free)
+    }
+    /// Snapshot cross-shard debt & disk free space ONCE per wave instead of per tx.
+    pub(super) fn wave_budget(&self, dr: &Backup, path: &Path) -> DbResult<WaveReserveBudget> {
+        let debt = self
+            .slots
+            .read()
+            .values()
+            .fold(0u64, |a, s| a.saturating_add(s.machine.reserve_debt()));
+        let cur = self.reserved.load(Ordering::Acquire);
+        let free = self.cached_free_space(path, dr.reserve_disk_bytes.saturating_add(cur))?;
+        Ok(WaveReserveBudget { debt, free })
+    }
+    pub(super) fn reserve_in_wave(
+        &self,
+        slot: &Slot,
+        dr: &Backup,
+        path: &Path,
+        budget: &mut WaveReserveBudget,
+        incoming: u64,
+        wave: u64,
+    ) -> DbResult<Reservation> {
+        if !slot.machine.accepts_writes(incoming.saturating_add(wave)) {
+            return Err(crate::busy_err(
+                "local backup, disk or flush capacity exhausted",
+            ));
+        }
+        loop {
+            let cur = self.reserved.load(Ordering::Acquire);
+            let total = cur.saturating_add(incoming);
+            let need_disk = dr.reserve_disk_bytes.saturating_add(total);
+            if budget.free < need_disk {
+                budget.free = self.cached_free_space(path, need_disk)?;
+            }
+            if total.saturating_add(budget.debt) > dr.max_unprotected_bytes
+                || budget.free < need_disk
+            {
+                return Err(crate::busy_err(
+                    "local backup, disk or flush capacity exhausted",
+                ));
+            }
+            if self
+                .reserved
+                .compare_exchange_weak(cur, total, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Reservation(self.reserved.clone(), incoming));
+            }
+        }
+    }
     pub(super) fn reserve(
         &self,
         slot: &Slot,
@@ -28,41 +95,24 @@ impl Data {
         incoming: u64,
         wave: u64,
     ) -> DbResult<Reservation> {
-        let free = fs2::available_space(path).map_err(crate::sto_err)?;
-        let mut outstanding = self.reserved.lock();
-        let debt = self.slots.read().values().fold(0u64, |a, s| {
-            let f = s.machine.cursor();
-            a.saturating_add(f.debt)
-                .saturating_add(f.prewrite_bytes)
-                .saturating_add(f.staged_ddl_bytes)
-        });
-        let total = outstanding.saturating_add(incoming);
-        if total.saturating_add(debt) > dr.max_unprotected_bytes
-            || free < dr.reserve_disk_bytes.saturating_add(total)
-            || !slot.machine.accepts_writes(incoming.saturating_add(wave))
-        {
-            return Err(crate::busy_err(
-                "local backup, disk or flush capacity exhausted",
-            ));
-        }
-        *outstanding = total;
-        Ok(Reservation(self.reserved.clone(), incoming))
+        let mut budget = self.wave_budget(dr, path)?;
+        self.reserve_in_wave(slot, dr, path, &mut budget, incoming, wave)
     }
 }
 
 impl Slot {
     pub(super) async fn enter(&self, peer: &Peer, seen: &mut u64) -> DbResult<u64> {
-        let s = peer.status();
-        if !s.is_leader() {
+        if !peer.is_leader_fast() {
             return Err(DbError::WriterFenced);
         }
-        if *seen != s.term {
+        let term = peer.current_term();
+        if *seen != term {
             let at = if *seen == UNCERTAIN {
                 peer.fence().await?
             } else {
                 peer.read_index().await?
             };
-            if at.term != s.term {
+            if at.term != term {
                 return Err(DbError::WriterFenced);
             }
             // A successful applied fence resolves every older, ambiguous
@@ -73,7 +123,7 @@ impl Slot {
             self.machine.observe(self.machine.cursor().read_floor);
             *seen = at.term;
         }
-        Ok(s.term)
+        Ok(term)
     }
     pub(super) async fn ordered(
         &self,
@@ -154,6 +204,7 @@ impl Drop for Priority<'_> {
 }
 struct Work {
     probe: Option<simpledb_storage::engine::native::transaction::InsertProbe>,
+    write_probe: Option<simpledb_storage::engine::native::transaction::WriteProbe>,
     guarded: bool,
     absent: Option<Bytes>,
     step: Step,
@@ -194,6 +245,7 @@ struct Worker {
     slot: Weak<Slot>,
     peer: Peer,
     width: usize,
+    #[allow(dead_code)]
     coalesce: bool,
     opts: Optimizations,
     dr: Backup,
@@ -287,17 +339,21 @@ impl Writer {
             .map(|s| s.clone().try_acquire_owned())
             .transpose()
             .map_err(|_| crate::busy_err("data pipeline backlog"))?;
-        let probe = if let Some(key) = &absent {
+        let (probe, write_probe) = if let Some(key) = &absent {
             let slot = self.slot.upgrade().ok_or(DbError::WriterFenced)?;
-            slot.machine.prefetch_insert(&step, key).await
+            (slot.machine.prefetch_insert(&step, key).await, None)
+        } else if matches!(step, Step::Start { .. }) {
+            let slot = self.slot.upgrade().ok_or(DbError::WriterFenced)?;
+            (None, slot.machine.prefetch_write(&step).await)
         } else {
-            None
+            (None, None)
         };
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Work {
                 queued_slot,
                 probe,
+                write_probe,
                 guarded,
                 absent,
                 step,
@@ -328,22 +384,9 @@ impl Worker {
             let (Some(slot), Some(data)) = (self.slot.upgrade(), self.data.upgrade()) else {
                 return;
             };
-            // Under sustained load gather concurrent writers before taking
-            // the sequencer. During this wait the next read cohort may still
-            // validate and raise its observed timestamp. Never delay an idle
-            // write, a conflicting carry or completion of an existing 2PC.
-            if self.coalesce
-                && !conflict
-                && !slot.pipeline.waiting()
-                && pending.rx.len() < 3
-                && matches!(&first.step, Step::Start{plan,..} if plan.protocol==Protocol::One)
-                && first.queued.elapsed() < Duration::from_millis(1)
-                && last_wave.is_some_and(|t| t.elapsed() < Duration::from_millis(4))
-            {
-                tokio::time::sleep_until((first.queued + Duration::from_micros(750)).into()).await;
-            }
+            let _ = conflict;
             let queued = Instant::now();
-            let mut seen = slot.serial.lock().await;
+            let mut seen = slot.serial.write().await;
             {
                 let mut stats = slot.pipeline.metrics.lock();
                 stats.serial_wait_us += queued.elapsed().as_micros() as u64;
@@ -370,26 +413,56 @@ impl Worker {
                     tokio::task::yield_now().await;
                 }
             }
+            let mut deferred = Vec::new();
             while batch.len() < self.width {
                 let Some(w) = pending.try_next() else { break };
-                if w.guarded != batch[0].guarded
-                    || !ids.insert(w.id())
-                    || matches!(&w.step, Step::Start {writes,..}
-                        if (finishing && slot.machine.has_write_intent(writes))
-                        || writes.iter().any(|op|!keys.insert(op.key().clone())))
-                {
+                let is_finish = !matches!(w.step, Step::Start { .. });
+                let key_conflict = match &w.step {
+                    Step::Start { writes, .. } => {
+                        let check_intent = finishing || w.guarded != batch[0].guarded;
+                        (check_intent && slot.machine.has_write_intent(writes))
+                            || writes.iter().any(|op| keys.contains(op.key()))
+                    }
+                    _ => false,
+                };
+                if ids.contains(&w.id()) || key_conflict {
                     slot.pipeline.metrics.lock().overlaps += 1;
                     pending.buffer.push_front(w);
                     break;
                 }
-                finishing |= !matches!(w.step, Step::Start { .. });
+                if w.guarded != batch[0].guarded {
+                    if deferred.len() >= self.width {
+                        pending.buffer.push_front(w);
+                        break;
+                    }
+                    ids.insert(w.id());
+                    if let Step::Start { writes, .. } = &w.step {
+                        keys.extend(writes.iter().map(|op| op.key().clone()));
+                    }
+                    finishing |= is_finish;
+                    deferred.push(w);
+                    continue;
+                }
+                ids.insert(w.id());
+                if let Step::Start { writes, .. } = &w.step {
+                    keys.extend(writes.iter().map(|op| op.key().clone()));
+                }
+                finishing |= is_finish;
                 batch.push(w);
             }
+            for w in deferred.into_iter().rev() {
+                pending.buffer.push_front(w);
+            }
             // Finish steps may advance LSN and time. Validate and order
-            // disjoint starts first, while keeping the original order within
-            // each class. No transaction or locked key crosses this boundary.
-            if finishing && batch.len() > 1 {
-                batch.sort_by_key(|w| !matches!(w.step, Step::Start { .. }));
+            // disjoint 1PC starts first (contiguous for Action::Wave packing,
+            // sorted by start_ts ascending to minimize commit_ts inflation),
+            // then 2PC starts, while keeping original order among finish steps.
+            if batch.len() > 1 {
+                batch.sort_by_key(|w| match &w.step {
+                    Step::Start { plan, .. } if plan.protocol == Protocol::One => (0u8, plan.start),
+                    Step::Start { plan, .. } => (1u8, plan.start),
+                    _ => (2u8, 0),
+                });
             }
             self.write(&slot, &data, batch, term, &mut seen, &mut pending)
                 .await;
@@ -412,30 +485,22 @@ impl Worker {
             && self.width > 1
             && self.dr.mode == simpledb_common::native::Mode::Balanced;
         let base = if guarded || pipeline {
-            let mut status = self.peer.status();
             // Apply replies can wake this worker before the driver publishes
             // its updated Status. Align a whole waiting cohort once instead of
             // splitting it into independent barrier requests and re-enqueues.
             // The driver still checks the exact tail when admitting the batch.
             if guarded
                 && batch.len() > 1
-                && status.term == term
-                && status.is_leader()
-                && status.applied < *m.subscribe().borrow()
+                && self.peer.current_term() == term
+                && self.peer.is_leader_fast()
+                && self.peer.applied_index() < *m.subscribe().borrow()
             {
                 tokio::task::yield_now().await;
-                status = self.peer.status();
-                if status.applied < *m.subscribe().borrow()
-                    && self
-                        .peer
-                        .read_index_local()
-                        .await
-                        .is_ok_and(|p| p.term == term)
-                {
-                    status = self.peer.status();
+                if self.peer.applied_index() < *m.subscribe().borrow() {
+                    let _ = self.peer.read_index_local().await;
                 }
             }
-            WaveGuard::applied(&status)
+            WaveGuard::applied_fast(&self.peer)
         } else {
             None
         };
@@ -446,9 +511,10 @@ impl Worker {
             .and_then(|b| Prefix::new(b, slot, &batch, term, &cur));
         let (mut lsn, mut high) = (cur.lsn, cur.timestamp);
         let mut low = u64::MAX;
-        let mut commands = Vec::with_capacity(batch.len());
+        let mut steps = Vec::with_capacity(batch.len());
         let mut replies = Vec::with_capacity(batch.len());
         let mut wave_bytes = 0;
+        let mut reserve_budget = data.wave_budget(&self.dr, &self.path).ok();
         {
             let mut s = slot.pipeline.metrics.lock();
             s.requests += batch.len() as u64;
@@ -513,7 +579,8 @@ impl Worker {
                     stats.condition_us += check.elapsed().as_micros() as u64;
                     result?;
                 } else {
-                    m.validate_transaction(&mut w.step).await?;
+                    m.validate_transaction_with_probe(&mut w.step, w.write_probe.as_ref())
+                        .await?;
                 }
                 let mut hold = None;
                 if let Step::Start {
@@ -525,8 +592,11 @@ impl Worker {
                     && m.transaction_status(plan.id).is_none()
                 {
                     let incoming = writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
-                    let reservation =
-                        data.reserve(slot, &self.dr, &self.path, incoming, wave_bytes)?;
+                    let reservation = if let Some(ref mut wb) = reserve_budget {
+                        data.reserve_in_wave(slot, &self.dr, &self.path, wb, incoming, wave_bytes)?
+                    } else {
+                        data.reserve(slot, &self.dr, &self.path, incoming, wave_bytes)?
+                    };
                     *expected_lsn = lsn;
                     *min_commit = plan.guard.next_commit((*min_commit - 1).max(high))?;
                     if plan.protocol == Protocol::One {
@@ -540,8 +610,7 @@ impl Worker {
                 if self.opts.trace {
                     tracing::debug!(target:"simpledb::native_perf",tx=%id,term,wait_us=w.queued.elapsed().as_micros() as u64,"data admission");
                 }
-                let cmd = m.command(term, Action::Transaction(Box::new(w.step)));
-                Ok::<_, DbError>((encode(&cmd)?, hold))
+                Ok::<_, DbError>((w.step, hold))
             }
             .await;
             match planned {
@@ -554,8 +623,8 @@ impl Worker {
                         let _ = w.reply.send(Err(e));
                     }
                 }
-                Ok((cmd, hold)) => {
-                    commands.push(cmd);
+                Ok((step, hold)) => {
+                    steps.push(step);
                     replies.push(ReplyPermit {
                         reply: w.reply,
                         hold,
@@ -566,18 +635,75 @@ impl Worker {
                 }
             }
         }
-        if commands.is_empty() {
+        if steps.is_empty() {
+            return;
+        }
+        // Pack contiguous Protocol::One Start steps (>= 2) into a single Action::Wave
+        // Raft entry even when mixed with 2PC steps (keeping each 2PC step on its own
+        // Raft index to preserve strict::Journal per-index 2PC mark invariants).
+        let mut commands = Vec::with_capacity(steps.len());
+        let mut cmd_counts = Vec::with_capacity(steps.len());
+        let mut one_phase_run: Vec<Step> = Vec::new();
+        let flush_one_phase = |run: &mut Vec<Step>,
+                               commands: &mut Vec<Vec<u8>>,
+                               cmd_counts: &mut Vec<usize>|
+         -> DbResult<()> {
+            if run.len() >= 2 {
+                let n = run.len();
+                let cmd = m.command(term, Action::Wave(std::mem::take(run)));
+                commands.push(encode(&cmd)?);
+                cmd_counts.push(n);
+            } else if let Some(step) = run.pop() {
+                let cmd = m.command(term, Action::Transaction(Box::new(step)));
+                commands.push(encode(&cmd)?);
+                cmd_counts.push(1);
+            }
+            Ok(())
+        };
+        let mut encode_err: Option<DbError> = None;
+        for step in steps {
+            if matches!(&step, Step::Start { plan, .. } if plan.protocol == Protocol::One) {
+                one_phase_run.push(step);
+            } else {
+                if let Err(e) = flush_one_phase(&mut one_phase_run, &mut commands, &mut cmd_counts) {
+                    encode_err = Some(e);
+                    break;
+                }
+                let cmd = m.command(term, Action::Transaction(Box::new(step)));
+                match encode(&cmd) {
+                    Ok(bytes) => {
+                        commands.push(bytes);
+                        cmd_counts.push(1);
+                    }
+                    Err(e) => {
+                        encode_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if encode_err.is_none()
+            && let Err(e) = flush_one_phase(&mut one_phase_run, &mut commands, &mut cmd_counts)
+        {
+            encode_err = Some(e);
+        }
+        if let Some(e) = encode_err {
+            for p in replies {
+                let _ = p.reply.send(Err(e.clone()));
+            }
             return;
         }
         let before = Instant::now();
+        let reply_count = replies.len();
         let batch = Batch {
             replies,
+            cmd_counts,
             start,
             before,
             term,
         };
         *seen = UNCERTAIN;
-        let mut prefix = prefix.filter(|s| s.len() == commands.len() && low != u64::MAX);
+        let mut prefix = prefix.filter(|s| s.len() == reply_count && low != u64::MAX);
         if let Some(state) = &mut prefix {
             state.end(lsn, high, wave_bytes, low);
         }

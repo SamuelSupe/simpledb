@@ -52,13 +52,15 @@ struct Slot {
     lsm: parking_lot::Mutex<LsmStatus>,
     pipeline: pipeline::Writer,
     machine: Arc<DataMachine>,
-    serial: Mutex<u64>,
+    serial: tokio::sync::RwLock<u64>,
     flush: Mutex<()>,
     upload: Mutex<Option<CachedUpload>>,
 }
 pub(super) struct Data {
-    reserved: Arc<parking_lot::Mutex<u64>>,
+    reserved: Arc<std::sync::atomic::AtomicU64>,
+    free_space: parking_lot::Mutex<Option<(std::time::Instant, u64)>>,
     pub(super) queries: Arc<simpledb_sql::qos::TenantMemRegistry>,
+    pub(super) copr_cache: Arc<crate::internal_dist::CellCoprCache>,
     pool: OnceCell<Pool>,
     slots: RwLock<BTreeMap<u64, Arc<Slot>>>,
     cache: TieredCache,
@@ -74,6 +76,7 @@ pub enum DataRead {
         access: Access,
         context: Bytes,
         request: Bytes,
+        deadline_ms: u64,
     },
     Capture,
     StrictWindow {
@@ -120,6 +123,10 @@ pub enum DataRead {
         through: Position,
     },
     ConcurrentPoint(Access, Bytes),
+    MultiPoint {
+        access: Access,
+        keys: Vec<Bytes>,
+    },
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
@@ -137,20 +144,58 @@ pub enum DataReply {
     Point(Option<(u64, Bytes)>),
     SmallPoint(Option<simpledb_storage::engine::native::PointVersion>),
     ArchiveWitness(simpledb_storage::backup::archive::ArchiveWitness),
+    MultiPoint(Vec<Option<Bytes>>),
 }
 impl Data {
-    pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
+    pub async fn open(
+        store: ObjectStoreClient,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> DbResult<Self> {
         let budget = simpledb_common::GlobalMemoryBudget::new(None);
         let budget_bytes = budget.block_cache_budget_bytes();
-        let cache = TieredCache::new(budget_bytes, None);
+        let explicit_cap = std::env::var("SIMPLEDB_L2_CACHE_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let l2_disabled = matches!(
+            std::env::var("SIMPLEDB_L2_CACHE").ok().as_deref(),
+            Some("0" | "false" | "off" | "none")
+        ) || explicit_cap == Some(0);
+        let (l2_dir, l2_cap) = if l2_disabled {
+            (None, 0)
+        } else if let Some(dir) = cache_dir {
+            let avail = dir
+                .parent()
+                .and_then(|p| fs2::available_space(p).ok())
+                .unwrap_or(u64::MAX);
+            let auto_cap = budget_bytes
+                .saturating_mul(4)
+                .clamp(64 << 20, 16 << 30)
+                .min(avail / 4);
+            let cap = explicit_cap.unwrap_or(auto_cap);
+            if cap >= (4 << 20) {
+                (Some(dir.to_string_lossy().into_owned()), cap)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+        let cache = TieredCache::open_async_with_l2_cap(budget_bytes, l2_dir, l2_cap).await;
+        let copr_cache = Arc::new(crate::internal_dist::CellCoprCache::new(Some(&budget)));
         Ok(Self {
             reserved: Default::default(),
+            free_space: Default::default(),
             queries: simpledb_sql::TenantMemRegistry::new_with_global_budget(Some(budget)),
+            copr_cache,
             pool: Default::default(),
             slots: Default::default(),
             cache,
             cache_bytes: budget_bytes,
-            compactions: tokio::sync::Semaphore::new(1),
+            compactions: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| (n.get() / 4).clamp(2, 4))
+                    .unwrap_or(2),
+            ),
             limiter: simpledb_storage::compaction::CompactionIoLimiter::new(
                 StorageConfig::default().compaction_io_limit_bytes_per_sec,
             ),
@@ -215,11 +260,7 @@ impl Data {
             .iter()
             .map(|(&g, s)| {
                 let f = s.machine.cursor();
-                let live = s
-                    .machine
-                    .objects()
-                    .iter()
-                    .fold(0u64, |a, o| a.saturating_add(o.bytes));
+                let live = s.machine.live_object_bytes();
                 (
                     g,
                     live.saturating_add(log)
@@ -245,8 +286,8 @@ impl Cluster {
         self.data.queries.clone()
     }
     pub fn local_machine(&self, id: u64) -> DbResult<Arc<DataMachine>> {
-        let s = self.net.peer(id).ok_or(DbError::WriterFenced)?.status();
-        if !s.voters.contains(&s.peer) || s.fault.is_some() {
+        let peer = self.net.peer(id).ok_or(DbError::WriterFenced)?;
+        if !peer.is_healthy_voter() {
             return Err(DbError::WriterFenced);
         }
         Ok(self.data.local(id)?.machine.clone())
@@ -274,7 +315,7 @@ impl Cluster {
         let slot = self.data.local(id)?;
         let access = plan.access(id)?;
         if self.optimizations.guarded && !self.baseline.write {
-            let t = peer.status().term;
+            let t = peer.current_term();
             if let Some(result) = slot
                 .pipeline
                 .submit_inner(step.clone(), t, Some(key.clone()), true)
@@ -302,10 +343,10 @@ impl Cluster {
     ) -> DbResult<DataReply> {
         let slot = self.data.local(id)?;
         if let Action::Transaction(step) = action {
-            return slot.pipeline.submit(*step, peer.status().term).await;
+            return slot.pipeline.submit(*step, peer.current_term()).await;
         }
         let waiting = slot.pipeline.priority();
-        let mut seen = slot.serial.lock().await;
+        let mut seen = slot.serial.write().await;
         drop(waiting);
         let term = slot.enter(peer, &mut seen).await?;
         if let Action::Batch(b) = &action
@@ -360,8 +401,7 @@ impl Cluster {
         ts: u64,
     ) -> DbResult<DataReply> {
         let value = view.small_point(key, ts.min(view.limit())).await?;
-        let current = peer.status();
-        if !current.is_leader() || current.term != term {
+        if !peer.is_leader_fast() || peer.current_term() != term {
             return Err(DbError::WriterFenced);
         }
         Ok(DataReply::SmallPoint(value))
@@ -391,7 +431,6 @@ impl Cluster {
         {
             let slot = self.data.local(id)?;
             let m = &slot.machine;
-            let waiting = slot.pipeline.priority();
             let before = std::time::Instant::now();
             let point = matches!(
                 q,
@@ -405,8 +444,11 @@ impl Cluster {
                 && self.optimizations.point
                 && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
                 && matches!(q, DataRead::ConcurrentPoint(..));
+            // Do not suppress write coalescing/pipelining for concurrent point reads
+            // that can bind lock-free without ever contending on slot.serial.
+            let waiting = (!concurrent).then(|| slot.pipeline.priority()).flatten();
             let queue =
-                concurrent && self.optimizations.point_queue && slot.serial.try_lock().is_err();
+                concurrent && self.optimizations.point_queue && slot.serial.try_read().is_err();
             let point_id =
                 (concurrent && self.optimizations.trace).then(|| Uuid::new_v4().as_u64_pair().0);
             let proof = async {
@@ -452,12 +494,73 @@ impl Cluster {
                     );
                 }
             }
-            let mut seen = match order {
+            let read_guard = match order {
                 pipeline::Order::Bound((view, key)) => {
                     return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
                 }
                 pipeline::Order::Turn(guard) => guard,
             };
+            // Fast concurrent shared-read path: multiple readers execute in parallel
+            // whenever leadership term is already established and read_floor covers access.ts.
+            if *read_guard == at.term && peer.is_leader_fast() && peer.current_term() == at.term {
+                let latest = *m.subscribe().borrow();
+                let prefix_ok = if latest <= at.index {
+                    true
+                } else {
+                    let applied = peer.applied_index();
+                    let committed = peer.committed_index();
+                    if peer.is_serving_leader()
+                        && peer.is_leader_fast()
+                        && peer.current_term() == at.term
+                        && peer.config_index() <= at.index
+                        && applied >= latest
+                        && committed >= applied
+                        && peer.is_healthy_fast()
+                    {
+                        at.index = applied;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if prefix_ok {
+                    let cur = m.cursor();
+                    if cur.read_floor >= access.ts
+                        && cur
+                            .clock
+                            .is_some_and(|p| p.exclusive >= access.proof.exclusive)
+                    {
+                        m.check_access(access)?;
+                        if let DataRead::PointBarrier(_, key)
+                        | DataRead::SmallPoint(_, key)
+                        | DataRead::ConcurrentPoint(_, key) = q
+                        {
+                            m.check_point_pending(access, key)?;
+                        } else if m.waiting_for_publication(access.ts) {
+                            return Err(crate::busy_err("read waiting for publication"));
+                        } else if m.has_pending_read(access) {
+                            return Err(crate::busy_err("read waiting for primary decision"));
+                        }
+                        m.observe(access.ts);
+                        if peer.current_term() != at.term || !peer.is_leader_fast() {
+                            return Err(DbError::WriterFenced);
+                        }
+                        if let DataRead::SmallPoint(_, key) | DataRead::ConcurrentPoint(_, key) = q {
+                            if cur.activated.is_none() || cur.protected_index == 0 {
+                                return Err(crate::busy_err("initial baseline not installed"));
+                            }
+                            let view = m.view();
+                            drop(read_guard);
+                            return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
+                        }
+                        return Ok(DataReply::Barrier(at, Box::new(cur), m.max_read()));
+                    }
+                }
+            }
+            drop(read_guard);
+            let waiting = slot.pipeline.priority();
+            let mut seen = slot.serial.write().await;
+            drop(waiting);
             if slot.enter(peer, &mut seen).await? != at.term {
                 return Err(DbError::WriterFenced);
             }
@@ -470,16 +573,17 @@ impl Cluster {
                 // While the sequencer is held, a later committed and applied
                 // prefix of that same leader and configuration can only
                 // strengthen the index that a local follower must await.
-                let progress = peer.status();
-                if progress.is_leader()
-                    && progress.serving
-                    && progress.term == at.term
-                    && progress.config_index <= at.index
-                    && progress.applied >= latest
-                    && progress.stable >= progress.applied
-                    && progress.committed >= progress.applied
+                let applied = peer.applied_index();
+                let committed = peer.committed_index();
+                if peer.is_serving_leader()
+                    && peer.is_leader_fast()
+                    && peer.current_term() == at.term
+                    && peer.config_index() <= at.index
+                    && applied >= latest
+                    && committed >= applied
+                    && peer.is_healthy_fast()
                 {
-                    at.index = progress.applied;
+                    at.index = applied;
                 } else {
                     at = peer.read_index().await?;
                     if *seen != at.term || *m.subscribe().borrow() > at.index {
@@ -516,7 +620,7 @@ impl Cluster {
                 at = receipt.position;
             }
             m.observe(access.ts);
-            if peer.status().term != at.term || !peer.status().is_leader() {
+            if peer.current_term() != at.term || !peer.is_leader_fast() {
                 return Err(DbError::WriterFenced);
             }
             if let DataRead::SmallPoint(_, key) | DataRead::ConcurrentPoint(_, key) = q {
@@ -548,10 +652,13 @@ impl Cluster {
                 access,
                 context,
                 request,
+                deadline_ms,
             } => {
                 machine.check_access(access)?;
                 let view = machine.view();
-                let out = self.compute(view, access, context, request).await?;
+                let out = self
+                    .compute(view, access, context, request, *deadline_ms)
+                    .await?;
                 DataReply::Computed(out)
             }
             DataRead::StrictWindow { after, round } => {
@@ -683,9 +790,14 @@ impl Cluster {
                         .await?,
                 )
             }
+            DataRead::MultiPoint { access, keys } => {
+                machine.check_access(access)?;
+                let view = machine.view();
+                let ts = access.ts.min(view.limit());
+                DataReply::MultiPoint(view.multi_get_raw(keys, ts).await?)
+            }
         };
-        let current = peer.status();
-        if !current.is_leader() || current.term != at.term {
+        if !peer.is_leader_fast() || peer.current_term() != at.term {
             return Err(DbError::WriterFenced);
         }
         Ok(reply)
@@ -774,7 +886,10 @@ impl Cluster {
             .data
             .pool
             .get_or_try_init(|| async {
-                let p = Pool::open(&self.volume.path.join("data"), &self.net, false, 2)?;
+                let workers = std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(4, 8))
+                    .unwrap_or(4);
+                let p = Pool::open(&self.volume.path.join("data"), &self.net, false, workers)?;
                 p.journal().merge_writes(!self.baseline.sync);
                 Ok::<_, DbError>(p)
             })
@@ -800,7 +915,7 @@ impl Cluster {
             Arc::new_cyclic(|slot| Slot {
                 pipeline: pipeline::Writer::new(self, slot.clone(), peer),
                 machine,
-                serial: Mutex::new(0),
+                serial: tokio::sync::RwLock::new(0),
                 flush: Mutex::new(()),
                 compact: Mutex::new(()),
                 cached: Mutex::new(None),
@@ -890,7 +1005,7 @@ impl Cluster {
         let Ok(_g) = slot.flush.try_lock() else {
             return Ok(());
         };
-        let term = peer.status().term;
+        let term = peer.current_term();
         let machine = &slot.machine;
         if !machine.has_frozen() && machine.needs_freeze() {
             self.local_write(
@@ -905,13 +1020,14 @@ impl Cluster {
         let Some(upload) = machine.plan_flush().await? else {
             return Ok(());
         };
+        let mut pin_futs = Vec::with_capacity(upload.plan.files.len());
         for (sst, v) in &upload.plan.files {
             let owner = ulid::Ulid::from_string(&sst.id).map_err(crate::cor_err)?;
-            self.pin_sst(Uuid::from_bytes(owner.to_bytes()), v.clone())
-                .await?;
+            pin_futs.push(self.pin_sst(Uuid::from_bytes(owner.to_bytes()), v.clone()));
         }
+        futures::future::try_join_all(pin_futs).await?;
         upload.upload().await?;
-        if peer.status().term != term {
+        if peer.current_term() != term || !peer.is_leader_fast() {
             return Err(DbError::WriterFenced);
         }
         self.local_write(id, peer, Action::Install(upload.plan))
@@ -977,7 +1093,7 @@ impl Cluster {
                         cluster.refresh_cache(id, &slot).await;
                     });
                 }
-                let Some(peer) = self.net.peer(id).filter(|p| p.status().is_leader()) else {
+                let Some(peer) = self.net.peer(id).filter(|p| p.is_leader_fast()) else {
                     continue;
                 };
                 if cursor.initialized.is_none() {

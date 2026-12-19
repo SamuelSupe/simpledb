@@ -199,7 +199,7 @@ impl ClockGuard {
     }
     pub fn read_reserve(self, observed: u64) -> DbResult<u64> {
         self.next_commit(observed)?;
-        let wanted = observed.saturating_add(5_000u64 << crate::timestamp::TSO_LOGICAL_BITS);
+        let wanted = observed.saturating_add(60_000u64 << crate::timestamp::TSO_LOGICAL_BITS);
         let max = (self.exclusive.saturating_sub(3)) & !1;
         let floor = wanted.min(max).max(observed);
         self.next_commit(floor)?;
@@ -370,10 +370,10 @@ impl ClusterSpec {
         if self.dr.max_unprotected_bytes == 0
             || self.dr.reserve_disk_bytes == 0
             || self.dr.interval_ms == 0
-            || self.dr.interval_ms >= 1000
+            || self.dr.interval_ms > 60_000
         {
             return Err(invalid(
-                "invalid backup budget or interval (expected 1..999 ms)",
+                "invalid backup budget or interval (expected 1..60000 ms)",
             ));
         }
         let (mut ids, mut volumes, mut hosts, mut endpoints) = (

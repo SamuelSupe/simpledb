@@ -31,7 +31,7 @@ impl SqlEngine {
                 let bad_m = "send prepared statements and transaction control separately"; ret!(err !ok_k => E::Unsupported(bad_m.into()));
                 if !params.is_empty() && plan.0.extended.is_none() {
                     let mut parsed = plan.0.clone(); for stmt in &mut parsed.statements { crate::expr::bind_params(stmt, params, &mut cursor)?; }
-                    plan = Arc::new(CachedPlan(parsed, plan.1, None));
+                    plan = Arc::new(CachedPlan(parsed, plan.1, None, None));
                 }
                 let (mut idem, mut replay) = (None, None); let rcpt = matches!(plan.1, Sk::Write | Sk::Ddl) && !is_table_lock(&plan);
                 if rcpt && opts.tx_id.is_none() && let (Some(k), Some(fp)) = (&key, fingerprint) {

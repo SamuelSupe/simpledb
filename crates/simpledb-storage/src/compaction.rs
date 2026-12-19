@@ -1,15 +1,17 @@
 use crate::cache::TieredCache as Tc;
 use crate::manifest::{ColumnFamily, MANIFEST_DELTA_CHECKPOINT_INTERVAL, Manifest as Mf, ManifestCoordinator as Mc, RetiredObject, SstMeta as Sm, classify_cf, parse_any_manifest_path, parse_epoch_manifest_path};
 use crate::memtable::{EntryValue as Ev, MemTable};
-use crate::mvcc_lock::{MvccWrite as Mw, MvccWriteKind as Wk};
+use crate::mvcc_lock::MvccWrite as Mw;
+#[cfg(test)]
+use crate::mvcc_lock::MvccWriteKind as Wk;
 use crate::prelude::*;
-use crate::sstable::{BuiltSst, ClippedSource, HeapMerger, SstBuilder, SstReader, is_level_disjoint, mvcc_bound, push_clipped_sst_sources};
+use crate::sstable::{BuiltSst, ClippedSource, HeapMerger, ParallelSstBuilder, SstBuilder, SstCompression, SstReader, is_level_disjoint, mvcc_bound, push_clipped_sst_sources};
 use crate::store::ObjectStoreClient as Osc;
 use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
 use crate::wal_archive::{PENDING_SUFFIX, pack_bounds, pack_end};
 use crate::{lock_table_id, same_logical_mvcc};
 use simpledb_common::codec::{
-    DATA_TAG_MVCC_DATA, decode_mvcc_key, encode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id, is_idem_key, is_idem_value_expired, is_mvcc_data_prefix,
+    DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_WRITE, NS_TENANT, decode_mvcc_key, encode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id, is_idem_key, is_idem_value_expired, is_mvcc_data_prefix,
     mvcc_write_key_prefix_and_ts as wk_parts, prefix_end, tenant_key_bounds_stack,
 };
 use simpledb_common::{TableId as Tbl, TenantId as Tid, config::StorageConfig as Sc, now_unix_ms, now_unix_secs};
@@ -69,31 +71,73 @@ def_struct! {
         pub on_manifest: &'a (dyn Fn(Mf) + Send + Sync), pub global_gc_safepoint: u64, pub active_watermark: &'a (dyn Fn() -> Lsn + Send + Sync),
         pub sst_refs: Option<SstRefHandle>,
     }
-    pub(crate) struct SstRoller<'a>(&'a Osc, Option<&'a Tc>, u8, &'a str, &'a str, (usize, usize), SstBuilder, usize, Option<B>, Vec<Sm>);
+    pub(crate) struct SstRoller<'a>(&'a Osc, Option<&'a Tc>, u8, &'a str, &'a str, (usize, usize), ParallelSstBuilder, usize, Option<B>, Vec<Sm>);
 }
+#[inline]
+pub(crate) fn sst_v4_level_target_bytes(lvl: u8) -> usize {
+    match lvl {
+        0 => 32 << 20,
+        1 => 64 << 20,
+        _ => 128 << 20,
+    }
+}
+
+#[inline]
+pub(crate) fn sst_v4_level_compression(lvl: u8) -> SstCompression {
+    if lvl == 0 {
+        SstCompression::Lz4
+    } else {
+        SstCompression::Zstd(1)
+    }
+}
+
+/// Returns true if `prev` and `cur` belong to the same `(tenant_id, table_id, data_tag [, mvcc_subtag])`
+/// partition, or if either key is not a tenant-data table key.
+#[inline]
+pub(crate) fn same_table_prefix(prev: Option<&[u8]>, cur: &[u8]) -> bool {
+    let Some(p) = prev else { return true; };
+    if p.len() >= 15 && cur.len() >= 15 && p[0] == NS_TENANT && cur[0] == NS_TENANT {
+        if p[14] == DATA_TAG_MVCC_WRITE && cur[14] == DATA_TAG_MVCC_WRITE && p.len() >= 16 && cur.len() >= 16 {
+            p[..16] == cur[..16]
+        } else {
+            p[..15] == cur[..15]
+        }
+    } else {
+        true
+    }
+}
+
 impl<'a> SstRoller<'a> {
     def_fns! {
         pub(crate) fn new(st: &'a Osc, ca: Option<&'a Tc>, lvl: u8, dir: &'a str, sz: (usize, usize)) -> Self {
             Self::new_prefixed(st, ca, lvl, dir, "", sz)
         }
         pub(crate) fn new_prefixed(st: &'a Osc, ca: Option<&'a Tc>, lvl: u8, dir: &'a str, name_pfx: &'a str, sz: (usize, usize)) -> Self {
-            Self(st, ca, lvl, dir, name_pfx, sz, SstBuilder::new(sz.0, sz.1), 0, None, vec![])
+            let pax = lvl >= 1 || name_pfx.is_empty() || name_pfx == "write_";
+            let comp = sst_v4_level_compression(lvl);
+            Self(st, ca, lvl, dir, name_pfx, sz, ParallelSstBuilder::with_options(sz.0, sz.1, comp, pax), 0, None, vec![])
         }
         pub(crate) async fn cleanup_uploaded(&mut self) { for m in self.9.drain(..) { let _ = self.0.delete(&m.path).await; } }
         pub(crate) async fn add(&mut self, uk: B, ik: B, val: Ev) -> R<Option<u64>> {
-            let mut flushed = None; if self.7 >= 32 << 20 && !same_logical_mvcc(self.8.as_deref(), &uk) && !self.6.is_empty() {
-                let old = std::mem::replace(&mut self.6, SstBuilder::new(self.5.0, self.5.1));
-                let m = match write_sst_prefixed(self.0, self.2, self.3, self.4, old, self.1).await {
+            let mut flushed = None;
+            let target = sst_v4_level_target_bytes(self.2);
+            let cur_est = self.6.estimated_compressed_bytes();
+            let table_changed = cur_est >= target / 4 && !same_table_prefix(self.8.as_deref(), &uk);
+            if (cur_est >= target || table_changed) && !same_logical_mvcc(self.8.as_deref(), &uk) && !self.6.is_empty() {
+                let pax = self.2 >= 1 || self.4.is_empty() || self.4 == "write_";
+                let comp = sst_v4_level_compression(self.2);
+                let old = std::mem::replace(&mut self.6, ParallelSstBuilder::with_options(self.5.0, self.5.1, comp, pax));
+                let m = match write_parallel_sst_prefixed(self.0, self.2, self.3, self.4, old, self.1).await {
                     Ok(m) => m, Err(e) => { self.cleanup_uploaded().await; return Err(e); }
                 }; (flushed, self.7) = (Some(m.file_size), 0); self.9.push(m);
             }
             (self.8, self.7) = (Some(uk), self.7 + ik.len() + val.approx_len() + 16);
-            if let Err(e) = self.6.add(ik, val) { self.cleanup_uploaded().await; return Err(e); }
+            if let Err(e) = self.6.add(ik, val).await { self.cleanup_uploaded().await; return Err(e); }
             Ok(flushed)
         }
         pub(crate) async fn finish(mut self) -> R<(Vec<Sm>, Option<u64>)> {
             let tail = if !self.6.is_empty() {
-                let m = match write_sst_prefixed(self.0, self.2, self.3, self.4, self.6, self.1).await {
+                let m = match write_parallel_sst_prefixed(self.0, self.2, self.3, self.4, self.6, self.1).await {
                     Ok(m) => m, Err(e) => { for u in self.9.drain(..) { let _ = self.0.delete(&u.path).await; } return Err(e); }
                 }; let sz = m.file_size; self.9.push(m); Some(sz)
             } else { None }; Ok((self.9, tail))
@@ -117,30 +161,101 @@ def_fns! {
         let built = pick!(b.approx_bytes() >= 256 << 10 => blocking("SST", move || b.finish()).await?? ; b.finish()?);
         write_built_sst_prefixed(st, lvl, dir, name_pfx, built, ca).await
     }
+    async fn write_parallel_sst_prefixed(st: &Osc, lvl: u8, dir: &str, name_pfx: &str, b: ParallelSstBuilder, ca: Option<&Tc>) -> R<Sm> {
+        let built = b.finish().await?;
+        write_built_sst_prefixed(st, lvl, dir, name_pfx, built, ca).await
+    }
     pub(crate) fn build_l0_cfs(mem: &MemTable, blk_sz: usize, bloom_bpk: usize) -> R<BuiltL0Cfs> {
-        let mut lt = BTreeSet::new(); let (mut lock_b, mut write_b, mut data_b) = (
-            SstBuilder::new(blk_sz, bloom_bpk), SstBuilder::new(blk_sz, bloom_bpk), SstBuilder::new(blk_sz, bloom_bpk),
-        ); for (ik, val) in mem.internal_entries() {
+        let mut lt = BTreeSet::new();
+        let mut lock_entries = Vec::new();
+        let mut write_entries = Vec::new();
+        let mut data_entries = Vec::new();
+        for (ik, val) in mem.internal_entries() {
             let cf = match decode_mvcc_key(&ik) {
-                Ok((uk, _)) => { let c = classify_cf(uk); when!(c == ColumnFamily::Lock => lt.insert(lock_table_id(uk))); c }
+                Ok((uk, _)) => {
+                    let c = classify_cf(uk);
+                    when!(c == ColumnFamily::Lock => lt.insert(lock_table_id(uk)));
+                    c
+                }
                 Err(_) => ColumnFamily::Write,
-            }; match cf {
-                ColumnFamily::Lock => lock_b.add(ik, val)?, ColumnFamily::Write => write_b.add(ik, val)?,
-                ColumnFamily::Default => data_b.add(ik, val)?,
+            };
+            match cf {
+                ColumnFamily::Lock => lock_entries.push((ik, val)),
+                ColumnFamily::Write => write_entries.push((ik, val)),
+                ColumnFamily::Default => data_entries.push((ik, val)),
             }
         }
-        let mut built = Vec::with_capacity(3); if !lock_b.is_empty() { built.push(("lock_", lock_b.finish()?)); }
-        if !write_b.is_empty() { built.push(("write_", write_b.finish()?)); }
-        if !data_b.is_empty() { built.push(("data_", data_b.finish()?)); }
+        let build_one = |pfx: &'static str, entries: Vec<(B, Ev)>, pax: bool| -> R<(&'static str, BuiltSst)> {
+            let mut b = SstBuilder::with_options(blk_sz, bloom_bpk, SstCompression::Lz4, pax);
+            for (ik, val) in entries {
+                b.add(ik, val)?;
+            }
+            Ok((pfx, b.finish()?))
+        };
+        let non_empty = usize::from(!lock_entries.is_empty())
+            + usize::from(!write_entries.is_empty())
+            + usize::from(!data_entries.is_empty());
+        let total = lock_entries.len() + write_entries.len() + data_entries.len();
+        let mut built = Vec::with_capacity(non_empty);
+        // Wave 5C.4: Build multiple non-empty L0 Column Family SSTs concurrently on large flushes!
+        if non_empty >= 2 && total >= 4096 {
+            let results: Vec<R<(&'static str, BuiltSst)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(non_empty);
+                if !lock_entries.is_empty() {
+                    handles.push(s.spawn(move || build_one("lock_", lock_entries, false)));
+                }
+                if !write_entries.is_empty() {
+                    handles.push(s.spawn(move || build_one("write_", write_entries, true)));
+                }
+                if !data_entries.is_empty() {
+                    handles.push(s.spawn(move || build_one("data_", data_entries, false)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| int_err("L0 CF build thread panicked"))?)
+                    .collect()
+            });
+            for res in results {
+                built.push(res?);
+            }
+        } else {
+            if !lock_entries.is_empty() {
+                built.push(build_one("lock_", lock_entries, false)?);
+            }
+            if !write_entries.is_empty() {
+                built.push(build_one("write_", write_entries, true)?);
+            }
+            if !data_entries.is_empty() {
+                built.push(build_one("data_", data_entries, false)?);
+            }
+        }
         Ok((built, lt.into_iter().collect()))
     }
     async fn install_l0(st: &Osc, co: &Mc, mem: &MemTable, (builts, lt): BuiltL0Cfs, ca: Option<&Tc>) -> OptM {
         ret_if!(builts.is_empty(), Ok(None));
         let (seq, ts, ms, ep) = (mem.max_wal_seq(), mem.max_ts(), mem.max_commit_ms(), co.backend().uses_epoch_paths());
-        let mut ssts = Vec::with_capacity(builts.len()); let mut paths = Vec::with_capacity(builts.len()); for (pfx, built) in builts {
-            match write_built_sst_prefixed(st, 0, "l0", pfx, built, ca).await {
-                Ok(sst) => { paths.push(sst.path.clone()); ssts.push(sst); }
-                Err(e) => { for p in paths { let _ = st.delete(&p).await; } return Err(e); }
+        let mut ssts = Vec::with_capacity(builts.len()); let mut paths = Vec::with_capacity(builts.len());
+        if builts.len() <= 1 {
+            for (pfx, built) in builts {
+                match write_built_sst_prefixed(st, 0, "l0", pfx, built, ca).await {
+                    Ok(sst) => { paths.push(sst.path.clone()); ssts.push(sst); }
+                    Err(e) => { for p in paths { let _ = st.delete(&p).await; } return Err(e); }
+                }
+            }
+        } else {
+            let results = futures::future::join_all(
+                builts.into_iter().map(|(pfx, built)| write_built_sst_prefixed(st, 0, "l0", pfx, built, ca))
+            ).await;
+            let mut first_err = None;
+            for res in results {
+                match res {
+                    Ok(sst) => { paths.push(sst.path.clone()); ssts.push(sst); }
+                    Err(e) => { if first_err.is_none() { first_err = Some(e); } }
+                }
+            }
+            if let Some(e) = first_err {
+                for p in paths { let _ = st.delete(&p).await; }
+                return Err(e);
             }
         }
         match co.update_checked(|m| { m.l0_ssts.extend(ssts); m.mvcc_lock_tables.extend(lt); m.record_flushed_wal(seq, ts, ms, ep); }).await {
@@ -226,11 +341,11 @@ impl CompactionCtx<'_> {
                         lpfx.clear(); lpfx.extend_from_slice(pfx); seen_m = false; pdel = None; kept_sts.clear();
                     }
                     if ts <= gc_wm && cts <= sp {
-                        let mw = match &val { Ev::Put(raw) => Mw::decode(raw).ok(), _ => None }; if seen_m {
-                            if let Some(mw) = mw && mw.kind == Wk::PutDataRef && pfx.len() > 15 {
-                                if is_bot && !kept_sts.contains(&mw.start_ts) {
+                        let mw = match &val { Ev::Put(raw) => Mw::decode_ref(raw).ok(), _ => None }; if seen_m {
+                            if let Some(crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts)) = mw && pfx.len() > 15 {
+                                if is_bot && !kept_sts.contains(&start_ts) {
                                     let mut dk = Vec::with_capacity(pfx.len() + 8); dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
-                                    dk.extend_from_slice(&(!mw.start_ts).to_be_bytes()); let pfx_end = prefix_end(pfx);
+                                    dk.extend_from_slice(&(!start_ts).to_be_bytes()); let pfx_end = prefix_end(pfx);
                                     let pfx_unselected = unselected.iter().any(|&(mn, mx)| pfx <= mx && pfx_end.as_deref().is_none_or(|pe| pe > mn));
                                     let dk_unselected = unselected.iter().any(|&(mn, mx)| dk.as_slice() >= mn && dk.as_slice() <= mx);
                                     let covered = !pfx_unselected && !dk_unselected && max_in_key.is_some_and(|mk| dk.as_slice() <= mk);
@@ -243,24 +358,24 @@ impl CompactionCtx<'_> {
                                     // and emit an L0 `data_gc_` Delete tombstone to purge the orphaned
                                     // 0x07 value on the next compaction covering Default CF.
                                     if !pfx_unselected && gc_wm > 0 && cross_tomb.len() + pfx_tomb.len() < 16_384 {
-                                        pfx_tomb.push((mw.start_ts, B::from(dk)));
+                                        pfx_tomb.push((start_ts, B::from(dk)));
                                         continue;
                                     }
                                 }
                             } else { continue; }
                         } else if let Some(mw) = mw {
-                            match mw.kind {
-                                Wk::Rollback | Wk::Lock => cont_if!(is_bot),
-                                Wk::Delete => { seen_m = true; when!(is_bot => pdel = Some((ik, val)); continue); }
+                            match mw {
+                                crate::mvcc_lock::MvccWriteRef::Rollback | crate::mvcc_lock::MvccWriteRef::Lock => cont_if!(is_bot),
+                                crate::mvcc_lock::MvccWriteRef::Delete => { seen_m = true; when!(is_bot => pdel = Some((ik, val)); continue); }
                                 _ => seen_m = true,
                             }
                         }
                     }
-                    if is_bot && pfx.len() > 15 && let Ev::Put(raw) = &val && let Ok(mw) = Mw::decode(raw) && mw.kind == Wk::PutDataRef
+                    if is_bot && pfx.len() > 15 && let Ev::Put(raw) = &val && let Ok(crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts)) = Mw::decode_ref(raw)
                     {
-                        kept_sts.insert(mw.start_ts); if !obs.is_empty() {
+                        kept_sts.insert(start_ts); if !obs.is_empty() {
                             let mut dk = Vec::with_capacity(pfx.len() + 8); dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
-                            dk.extend_from_slice(&(!mw.start_ts).to_be_bytes()); obs.remove(dk.as_slice());
+                            dk.extend_from_slice(&(!start_ts).to_be_bytes()); obs.remove(dk.as_slice());
                         }
                     }
                 }

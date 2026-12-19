@@ -425,7 +425,7 @@ proptest! {
                 if ascii_ci { haystack.to_ascii_lowercase().ends_with(&needle.to_ascii_lowercase()) } else { haystack.ends_with(&needle) },
             ),
             (
-                RawPredCond::StrCmp { op: RawCmpOp::Eq, val: needle.clone(), ascii_ci },
+                RawPredCond::StrCmp { op: RawCmpOp::Eq, val: needle.clone(), ascii_ci, pad_space: false },
                 if ascii_ci { haystack.eq_ignore_ascii_case(&needle) } else { haystack == needle },
             ),
         ];

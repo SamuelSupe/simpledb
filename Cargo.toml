@@ -61,6 +61,7 @@ etcd-client = { version = "0.21", features = ["tls-aws-lc"] }
 moka = { version = "0.12", features = ["future", "sync"] }
 bytes = { version = "1", features = ["serde"] }
 lz4_flex = "0.11"
+zstd = { version = "0.14", default-features = false }
 crc32fast = "1"
 
 # Concurrency & utilities

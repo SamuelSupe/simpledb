@@ -526,6 +526,152 @@ impl PercolatorStorage {
         Ok(())
     }
 
+    /// SST v4 PAX direct columnar scan for unordered analytical queries (e.g. `VecAggWorker`).
+    /// Streams `BLOCK_KIND_PAX` blocks via `PaxOrRaw::Pax(pax, visible_row_indices)` without row
+    /// reconstruction, yields `PaxOrRaw::Raw(row)` for `BLOCK_KIND_KV` blocks, and falls back
+    /// automatically to `mvcc_visit_raw_values_opts` whenever memtables or overlapping SSTs exist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mvcc_visit_pax_or_raw_opts<F>(
+        &self,
+        t: Tid,
+        b: Tbl,
+        swk: &[u8],
+        ewk: &[u8],
+        ts: u64,
+        check_locks: bool,
+        opts: &crate::ScanOpts,
+        mut on_item: F,
+    ) -> R<()>
+    where
+        F: FnMut(crate::PaxOrRaw<'_>) -> R<bool> + Send,
+    {
+        if self.0.direct_cell_rows() {
+            let (s, e) = (native_row_bound(t, b, swk)?, native_row_bound(t, b, ewk)?);
+            let snap = ts.min(self.0.visible_lsn());
+            let used_pax = self
+                .0
+                .try_visit_pax_or_kv_opts(&s, &e, snap, opts, None, &mut |item| match item {
+                    crate::PaxOrKv::Pax(pax, rows) => on_item(crate::PaxOrRaw::Pax(pax, rows)),
+                    crate::PaxOrKv::Kv(_, v, _) => on_item(crate::PaxOrRaw::Raw(v)),
+                })
+                .await?;
+            if used_pax {
+                return Ok(());
+            }
+            return self
+                .0
+                .visit_raw_puts_seek_opts(&s, &e, snap, opts, &mut |_, v, _| {
+                    Ok(if on_item(crate::PaxOrRaw::Raw(v))? {
+                        crate::VisitAction::Continue
+                    } else {
+                        crate::VisitAction::Stop
+                    })
+                })
+                .await;
+        }
+        if check_locks {
+            when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
+        }
+        let sc = self.sc(t);
+        let snap = self.0.visible_lsn();
+        let mut mvcc_st = crate::MvccPaxState::default();
+        let mut total_visible = 0u64;
+        let mut stopped = false;
+        let mut scr = Vec::with_capacity(64);
+        let mut pending_refs: Vec<(Vec<u8>, u64)> = Vec::new();
+        let used_pax = sc
+            .try_visit_pax_or_kv_opts(swk, ewk, snap, opts, Some((ts, &mut mvcc_st)), &mut |item| {
+                match item {
+                    crate::PaxOrKv::Pax(pax, rows) => {
+                        total_visible += rows.len() as u64;
+                        let cont = on_item(crate::PaxOrRaw::Pax(pax, rows))?;
+                        if !cont {
+                            stopped = true;
+                        }
+                        Ok(cont)
+                    }
+                    crate::PaxOrKv::Kv(k, v, st_opt) => {
+                        let st = st_opt.expect("mvcc state present");
+                        let (pfx, kts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
+                        if st.last_lk.as_slice() != pfx {
+                            st.last_lk.clear();
+                            st.last_lk.extend_from_slice(pfx);
+                            st.lk_done = false;
+                        }
+                        if st.lk_done {
+                            st.skipped += 1;
+                            return Ok(true);
+                        }
+                        if kts > ts {
+                            st.max_future_cts = Some(st.max_future_cts.map_or(kts, |p| p.max(kts)));
+                            st.skipped += 1;
+                            return Ok(true);
+                        }
+                        match Mw::decode_ref(v)? {
+                            crate::mvcc_lock::MvccWriteRef::Rollback
+                            | crate::mvcc_lock::MvccWriteRef::Lock => {
+                                st.skipped += 1;
+                                Ok(true)
+                            }
+                            crate::mvcc_lock::MvccWriteRef::Delete => {
+                                st.lk_done = true;
+                                total_visible += 1;
+                                Ok(true)
+                            }
+                            crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) => {
+                                st.lk_done = true;
+                                total_visible += 1;
+                                let cont = on_item(crate::PaxOrRaw::Raw(raw_val))?;
+                                if !cont {
+                                    stopped = true;
+                                }
+                                Ok(cont)
+                            }
+                            crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts) => {
+                                st.lk_done = true;
+                                total_visible += 1;
+                                dec_log(k, &mut scr)?;
+                                pending_refs.push((scr.clone(), start_ts));
+                                Ok(true)
+                            }
+                        }
+                    }
+                }
+            })
+            .await?;
+        if used_pax {
+            if let Some(cts) = mvcc_st.max_future_cts {
+                self.0.record_table_write_ts(t, b, cts);
+            }
+            if mvcc_st.skipped > 0 || total_visible > 0 {
+                self.0.record_mvcc_scan_amp(mvcc_st.skipped, total_visible);
+            }
+            if !stopped && !pending_refs.is_empty() {
+                for chunk in pending_refs.chunks(64) {
+                    let rks: Vec<_> = chunk
+                        .iter()
+                        .map(|(lk, sts)| dk_key(t, b, lk, *sts))
+                        .collect();
+                    let vals = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
+                    if vals.len() != rks.len() {
+                        return Err(cor("MVCC data batch length mismatch"));
+                    }
+                    for ((_, sts), val_opt) in chunk.iter().zip(vals) {
+                        let v = self.required_data(val_opt, ts, *sts)?;
+                        if !on_item(crate::PaxOrRaw::Raw(v.as_ref()))? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.mvcc_visit_raw_values_opts(t, b, swk, ewk, ts, false, opts, |raw| {
+            on_item(crate::PaxOrRaw::Raw(raw))
+        })
+        .await
+    }
+
     /// Check range read locks once before spawning parallel sub-range workers.
     pub fn check_range_read_locks(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64) -> R<()> {
         when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));

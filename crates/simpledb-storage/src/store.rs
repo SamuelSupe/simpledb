@@ -86,13 +86,16 @@ def_struct! {
         moka::sync::Cache<String, Arc<crate::manifest::Manifest>>,
         Operator,
         bool,
+        Operator,
     );
 }
+static SHARED_REMOTE_OPS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (Operator, Operator, Operator)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 impl ObjectStoreClient {
     def_fns! {
         pub fn new(cfg: &Ocfg) -> R<Self> { Self::open(cfg, false) }
         pub(crate) fn uses_append_wal(&self) -> bool { self.1.is_some() }
-        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone(), self.6.clone(), self.7) }
+        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone(), self.6.clone(), self.7, self.8.clone()) }
         /// A process can disappear between a successful probe PUT and DELETE.
         /// Ignore only an actual probe, never arbitrary data under the prefix.
         pub async fn is_conditional_put_probe(&self, path: &str) -> R<bool> {
@@ -134,7 +137,7 @@ impl ObjectStoreClient {
             if let Some(root) = self.2.clone() {
                 let rel = path.to_string(); return blocking("exists", move || resolve_local(&root, &rel).map(|p| p.exists())).await?;
             }
-            self.0.exists(path).await.map_err(|e| op_err("exists", path, e))
+            self.8.exists(path).await.map_err(|e| op_err("exists", path, e))
         }
         pub async fn put_if_not_exists(&self, path: &str, data: B) -> Result<(), Cpe> {
             bail_if!(self.4.load(ACQ), Cpe::Other(sto(format!("conditional put disabled '{path}'")))); self.write_obj(path, data, true).await
@@ -157,11 +160,13 @@ impl ObjectStoreClient {
                 return Err(sto("this volume requires local append WAL or offline wal-export"));
             }
             _ if append => return Err(sto("append WAL requires a private file:// volume")), _ => None,
-        }; let wrap = |r: opendal::Result<Operator>, k: &str| -> R<(Operator, Operator)> {
+        }; let wrap = |r: opendal::Result<Operator>, k: &str| -> R<(Operator, Operator, Operator)> {
             let base = r.map_err(|e| sto(format!("opendal {k} init: {e}")))?;
-            let op = base.clone().layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15))).layer(RetryLayer::new());
+            // Split timeout classes: 60s bulk (SST/multipart PUT, full GET, LIST), 5s fast-read (block Range-GET & exists), 3s bounded non-retrying DELETE/CAS.
+            let bulk_op = base.clone().layer(TimeoutLayer::new().with_timeout(Duration::from_secs(60)).with_io_timeout(Duration::from_secs(60))).layer(RetryLayer::new());
+            let fast_op = base.clone().layer(TimeoutLayer::new().with_timeout(Duration::from_secs(5)).with_io_timeout(Duration::from_secs(5))).layer(RetryLayer::new());
             let del_op = base.layer(TimeoutLayer::new().with_timeout(Duration::from_secs(3)).with_io_timeout(Duration::from_secs(3)));
-            Ok((op, del_op))
+            Ok((bulk_op, del_op, fast_op))
         };
         fn ne(o: &Option<String>) -> Option<&str> { o.as_deref().filter(|s| !s.is_empty()) }
         macro_rules! build_op {
@@ -172,35 +177,46 @@ impl ObjectStoreClient {
         }
         let mut local_root = None;
         let is_remote = !matches!(cfg, Ocfg::Memory | Ocfg::LocalFs { .. });
-        let (op, del_op) = match cfg {
-            Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?, Ocfg::LocalFs { root } => {
-                std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?; local_root = Some(Arc::new(PathBuf::from(root)));
-                wrap(Operator::new(Fs::default().root(root)), "fs")?
+        let cache_key = is_remote.then(|| serde_json::to_string(cfg).ok()).flatten();
+        let (op, del_op, fast_op) = if let Some(cached) = cache_key.as_ref().and_then(|k| SHARED_REMOTE_OPS.lock().get(k).cloned()) {
+            cached
+        } else {
+            let built = match cfg {
+                Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?, Ocfg::LocalFs { root } => {
+                    std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?; local_root = Some(Arc::new(PathBuf::from(root)));
+                    wrap(Operator::new(Fs::default().root(root)), "fs")?
+                }
+                Ocfg::S3(s) => {
+                    let mut b = S3::default().bucket(&s.bucket).region(&s.region);
+                    when!(s.enable_virtual_host_style => b = b.enable_virtual_host_style());
+                    build_op!(b, "s3", s.prefix, (endpoint, s.endpoint), (access_key_id, s.access_key_id), (secret_access_key, s.secret_access_key))
+                }
+                Ocfg::Gcs(g) => build_op!(
+                    Gcs::default().bucket(&g.bucket), "gcs", g.prefix, (endpoint, g.endpoint),
+                    (credential, g.credential), (credential_path, g.credential_path), (service_account, g.service_account), (scope, g.scope)
+                ), Ocfg::Azblob(a) => {
+                    let mut b = Azblob::default().container(&a.container); let ep = ne(&a.endpoint).map(String::from)
+                        .or_else(|| ne(&a.account_name).map(|n| format!("https://{n}.blob.core.windows.net")));
+                    when!(let Some(ep) = ep => b = b.endpoint(&ep));
+                    build_op!(b, "azblob", a.prefix, (account_name, a.account_name), (account_key, a.account_key), (sas_token, a.sas_token))
+                }
+                Ocfg::Oss(o) => build_op!(
+                    Oss::default().bucket(&o.bucket), "oss", o.prefix, (endpoint, o.endpoint),
+                    (access_key_id, o.access_key_id), (access_key_secret, o.access_key_secret), (security_token, o.security_token)
+                ), Ocfg::R2(r) => {
+                    let ep = ne(&r.endpoint).map(String::from).or_else(|| ne(&r.account_id).map(|a| format!("https://{a}.r2.cloudflarestorage.com")))
+                        .ok_or_else(|| sto("opendal r2 init: endpoint or account_id required"))?;
+                    build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
+                        r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
+                }
+            };
+            if let Some(k) = cache_key {
+                let mut pool = SHARED_REMOTE_OPS.lock();
+                if pool.len() >= 64 { pool.clear(); }
+                pool.insert(k, built.clone());
             }
-            Ocfg::S3(s) => {
-                let mut b = S3::default().bucket(&s.bucket).region(&s.region);
-                when!(s.enable_virtual_host_style => b = b.enable_virtual_host_style());
-                build_op!(b, "s3", s.prefix, (endpoint, s.endpoint), (access_key_id, s.access_key_id), (secret_access_key, s.secret_access_key))
-            }
-            Ocfg::Gcs(g) => build_op!(
-                Gcs::default().bucket(&g.bucket), "gcs", g.prefix, (endpoint, g.endpoint),
-                (credential, g.credential), (credential_path, g.credential_path), (service_account, g.service_account), (scope, g.scope)
-            ), Ocfg::Azblob(a) => {
-                let mut b = Azblob::default().container(&a.container); let ep = ne(&a.endpoint).map(String::from)
-                    .or_else(|| ne(&a.account_name).map(|n| format!("https://{n}.blob.core.windows.net")));
-                when!(let Some(ep) = ep => b = b.endpoint(&ep));
-                build_op!(b, "azblob", a.prefix, (account_name, a.account_name), (account_key, a.account_key), (sas_token, a.sas_token))
-            }
-            Ocfg::Oss(o) => build_op!(
-                Oss::default().bucket(&o.bucket), "oss", o.prefix, (endpoint, o.endpoint),
-                (access_key_id, o.access_key_id), (access_key_secret, o.access_key_secret), (security_token, o.security_token)
-            ), Ocfg::R2(r) => {
-                let ep = ne(&r.endpoint).map(String::from).or_else(|| ne(&r.account_id).map(|a| format!("https://{a}.r2.cloudflarestorage.com")))
-                    .ok_or_else(|| sto("opendal r2 init: endpoint or account_id required"))?;
-                build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
-                    r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
-            }
-        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false)), moka::sync::Cache::new(256), del_op, is_remote))
+            built
+        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false)), moka::sync::Cache::new(256), del_op, is_remote, fast_op))
     }
     pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: B) -> Result<(), Cpe> {
         let j = some_or!(self.1.clone() => return self.put_if_not_exists(&wal.object_path, data).await);
@@ -228,6 +244,8 @@ impl ObjectStoreClient {
                 Ok(_) => Ok(()), Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(Cpe::AlreadyExists),
                 Err(e) => Err(Cpe::Other(op_err("conditional put", path, e))),
             }
+        } else if self.7 && data.len() >= (16 << 20) {
+            self.0.write_with(path, data).chunk(8 << 20).concurrent(4).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("multipart put", path, e)))
         } else { self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e))) };
         when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX)); res
     }
@@ -264,14 +282,19 @@ impl ObjectStoreClient {
     }
     /// No automatic retry on ambiguous success. The publisher must compare the new HEAD.
     pub async fn replace_version(&self,path:&str,expected:Option<&str>,bytes:B)->R<bool> {
+        Ok(self.replace_version_etag(path, expected, bytes).await?.is_some())
+    }
+    /// CAS write returning `Ok(Some(new_etag))` on success or `Ok(None)` on condition mismatch,
+    /// allowing `Publisher` to cache the new ETag and skip the pre-CAS `GET HEAD` RTT.
+    pub async fn replace_version_etag(&self,path:&str,expected:Option<&str>,bytes:B)->R<Option<Option<String>>> {
         if self.4.load(ACQ) || !self.7 { return Err(E::Unsupported("remote conditional write required".into())); }
         self.3.conditional_puts.fetch_add(1,RLX);
         let len = bytes.len() as u64;
         let put=self.6.write_with(path,bytes);
         let put=match expected{Some(tag)=>put.if_match(tag), None=>put.if_not_exists(true)};
         match put.await {
-            Ok(_)=>{ self.3.bytes_written.fetch_add(len, RLX); Ok(true) },
-            Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch|ErrorKind::AlreadyExists)=>Ok(false),
+            Ok(meta)=>{ self.3.bytes_written.fetch_add(len, RLX); Ok(Some(meta.etag().map(str::to_owned))) },
+            Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch|ErrorKind::AlreadyExists)=>Ok(None),
             Err(e)=>Err(op_err("compare and swap",path,e)),
         }
     }
@@ -289,7 +312,7 @@ impl ObjectStoreClient {
             bail_if!(start > end || end > data.len() as u64, sto("invalid WAL byte range"));
             return Ok(Some(data.slice(start as usize..end as usize)));
         }
-        let b = match self.0.read_with(path).range(start..end).await {
+        let b = match self.8.read_with(path).range(start..end).await {
             Ok(buf) => buf.to_bytes(), Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(op_err("range get", path, e)),
         }; self.3.bytes_read.fetch_add(b.len() as u64, RLX); Ok(Some(b))

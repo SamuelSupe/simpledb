@@ -11,6 +11,9 @@ pub struct Publisher {
     repo: Repository,
     owner: Owner,
     grant: Authority,
+    last_head: Arc<parking_lot::Mutex<Option<Head>>>,
+    last_head_etag: Arc<parking_lot::Mutex<Option<String>>>,
+    last_manifest: Arc<parking_lot::Mutex<Option<(Blob, Manifest)>>>,
     #[cfg(test)]
     lost: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -39,6 +42,9 @@ impl Publisher {
             repo,
             owner,
             grant,
+            last_head: Default::default(),
+            last_head_etag: Default::default(),
+            last_manifest: Default::default(),
             #[cfg(test)]
             lost: Default::default(),
         };
@@ -62,12 +68,46 @@ impl Publisher {
     pub fn owner(&self) -> &Owner {
         &self.owner
     }
+    /// Return the latest published `(Head, Manifest)` from local cache when available,
+    /// falling back to S3 on first use or after any conflict/fencing.
+    pub async fn latest_cached(&self) -> R<(Head, Manifest)> {
+        {
+            let h = self.last_head.lock();
+            let m = self.last_manifest.lock();
+            if let (Some(head), Some((blob, manifest))) = (h.as_ref(), m.as_ref())
+                && head.tip.as_ref() == Some(blob)
+                && head.sequence == manifest.sequence
+                && head.publisher == self.grant
+            {
+                return Ok((head.clone(), manifest.clone()));
+            }
+        }
+        let (head, manifest) = self.repo.latest().await?;
+        if let Some(tip) = &head.tip {
+            *self.last_head.lock() = Some(head.clone());
+            *self.last_manifest.lock() = Some((tip.clone(), manifest.clone()));
+        }
+        Ok((head, manifest))
+    }
     /// Re-read after every CAS, even on timeout. Never attempt to reverse an
     /// ambiguous write. A newer publisher invalidates this handle permanently.
     async fn update(&self, acquire: bool, edit: impl Fn(&mut Head) -> R<()>) -> R<Head> {
         let mut error = None;
-        for _ in 0..8 {
-            let current = self.repo.read_head().await?;
+        for attempt_idx in 0..8 {
+            // Fast path on non-acquire Steady-State Strict publishes: reuse cached `(Head, ETag)`
+            // directly with S3 conditional `If-Match`, saving 1 full S3 `GET HEAD` RTT per batch.
+            // Any CAS mismatch or error clears the cache and falls back to `read_head()`.
+            let cached = if !acquire && attempt_idx == 0 {
+                let h = self.last_head.lock().clone();
+                let t = self.last_head_etag.lock().clone();
+                h.zip(t)
+            } else {
+                None
+            };
+            let current = match cached {
+                Some(pair) => Some(pair),
+                None => self.repo.read_head().await?,
+            };
             let (mut next, tag) = match current.as_ref() {
                 Some((old, tag)) => {
                     if old.owner != self.owner
@@ -100,6 +140,7 @@ impl Publisher {
             next.publisher = self.grant;
             edit(&mut next)?;
             if current.as_ref().is_some_and(|(old, _)| *old == next) {
+                *self.last_head.lock() = Some(next.clone());
                 return Ok(next);
             }
             if let Some((old, _)) = &current {
@@ -111,23 +152,38 @@ impl Publisher {
                 .ok_or_else(|| cor("HEAD revision exhausted"))?;
             let raw = encode(&next)?;
             let bytes = encode(&(&raw, digest(&raw)))?;
-            let attempt = self.repo.store.replace_version(HEAD, tag, bytes).await;
+            let attempt = self.repo.store.replace_version_etag(HEAD, tag, bytes).await;
             #[cfg(test)]
-            let attempt = if attempt.as_ref().is_ok_and(|b| *b)
+            let attempt = if attempt.as_ref().is_ok_and(|o| o.is_some())
                 && self.lost.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 Err(sto("injected response loss"))
             } else {
                 attempt
             };
-            if let Err(e) = attempt {
-                error = Some(e);
+            match attempt {
+                Ok(Some(new_etag)) => {
+                    *self.last_head.lock() = Some(next.clone());
+                    *self.last_head_etag.lock() = new_etag;
+                    return Ok(next);
+                }
+                Ok(None) => {
+                    *self.last_head.lock() = None;
+                    *self.last_head_etag.lock() = None;
+                }
+                Err(e) => {
+                    *self.last_head.lock() = None;
+                    *self.last_head_etag.lock() = None;
+                    error = Some(e);
+                }
             }
             if let Some((got, _)) = self.repo.read_head().await? {
                 if got == next {
+                    *self.last_head.lock() = Some(got.clone());
                     return Ok(got);
                 }
                 if got.owner != self.owner || got.publisher.grant.term > self.grant.grant.term {
+                    *self.last_head.lock() = None;
                     return Err(E::WriterFenced);
                 }
             }
@@ -146,15 +202,26 @@ impl Publisher {
         if manifest.owner != self.owner {
             return Err(E::WriterFenced);
         }
-        let blob = self.repo.put(encode(&manifest)?).await?;
-        self.repo.get_manifest(&blob, &self.owner).await?;
+        self.repo.validate_manifest(&manifest, &self.owner)?;
         if let Some(previous) = &manifest.parent {
-            let prev = self.repo.get_manifest(previous, &self.owner).await?;
+            let cached = {
+                let guard = self.last_manifest.lock();
+                guard
+                    .as_ref()
+                    .filter(|(b, _)| b == previous)
+                    .map(|(_, m)| m.clone())
+            };
+            let prev = match cached {
+                Some(m) => m,
+                None => self.repo.get_manifest(previous, &self.owner).await?,
+            };
             if !manifest.follows(&prev) {
                 return Err(cor("discontinuous or regressive cut"));
             }
         }
+        let blob = self.repo.put(encode(&manifest)?).await?;
         // Only an immutable, independently readable set may be advertised.
+        // Pieces uploaded by this process are already verified; verify remote pieces with HEAD.
         let objects = manifest
             .pieces
             .values()
@@ -164,7 +231,7 @@ impl Publisher {
         stream::iter(objects)
             .map(move |b| {
                 let repo = repo.clone();
-                async move { repo.get(&b).await.map(drop) }
+                async move { repo.ensure_present(&b).await }
             })
             .buffer_unordered(4)
             .try_collect::<Vec<_>>()
@@ -188,6 +255,7 @@ impl Publisher {
             })
             .await?;
         let proof = manifest.proof(blob.digest);
+        *self.last_manifest.lock() = Some((blob, manifest.clone()));
         // Optional audit trail at successful root CAS (including readback
         // after a lost reply), before M can activate this proof for clients.
         if tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG) {

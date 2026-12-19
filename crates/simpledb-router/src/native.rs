@@ -127,7 +127,10 @@ impl TxnRouter {
         }
         let task = tokio::spawn(async move {
             let commit_guard = ownership;
-            let (v, next) = match c.commit_statement(&p, ops, pin_next, absent).await {
+            let (v, next) = match c
+                .commit_statement_async_complete(&p, ops, pin_next, absent)
+                .await
+            {
                 Ok(v) => v,
                 Err(DbError::CommitOutcomeUnknown(_)) => {
                     // A quorum can be changing leaders while the first status

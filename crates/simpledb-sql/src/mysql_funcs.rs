@@ -1024,7 +1024,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 D::Int64(i) => i.signum(),
                 D::UInt64(u) => if *u == 0 { 0 } else { 1 },
                 D::Decimal(d) => if d.is_zero() { 0 } else if d.is_sign_negative() { -1 } else { 1 },
-                D::WideDecimal(w) => if *w == 0 { 0 } else if w.to_f64().is_some_and(|x| x < 0.0) { -1 } else { 1 },
+                D::WideDecimal(w) => if **w == 0 { 0 } else if w.to_f64().is_some_and(|x| x < 0.0) { -1 } else { 1 },
                 v => {
                     let f = v.as_f64().ok_or_else(|| typ("SIGN expects numeric"))?;
                     if f == 0.0 { 0 } else if f < 0.0 { -1 } else { 1 }

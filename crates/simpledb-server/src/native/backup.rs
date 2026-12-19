@@ -22,6 +22,7 @@ pub(super) struct Backup {
     pub(super) rebuilding: tokio::sync::Mutex<()>,
     pub(super) shadow: tokio::sync::Mutex<()>,
     pub(super) metrics: RwLock<ArchiveMetrics>,
+    pub(super) strict_wake: tokio::sync::Notify,
 }
 impl Backup {
     pub fn new(spec: Arc<ClusterSpec>, store: ObjectStoreClient) -> Self {
@@ -32,6 +33,7 @@ impl Backup {
             rebuilding: Default::default(),
             shadow: Default::default(),
             metrics: Default::default(),
+            strict_wake: tokio::sync::Notify::new(),
         }
     }
 }
@@ -75,6 +77,11 @@ impl Cluster {
     }
     pub(crate) fn publication_updates(&self) -> watch::Receiver<u64> {
         self.meta.publications()
+    }
+    pub(crate) fn wake_strict_publisher(&self) {
+        if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+            self.backup.strict_wake.notify_one();
+        }
     }
     pub async fn recovery(&self) -> DbResult<Recovery> {
         match self.read_meta(MetaQuery::Recovery).await? {
@@ -232,14 +239,27 @@ impl Cluster {
     }
 
     pub(super) async fn protect_groups(&self, proof: &Published, new_seal: bool) -> DbResult<()> {
-        let targets = self.spec.groups().skip(1).collect::<Vec<_>>();
+        self.protect_groups_for(proof, new_seal, None).await
+    }
+
+    pub(super) async fn protect_groups_for(
+        &self,
+        proof: &Published,
+        new_seal: bool,
+        dirty_groups: Option<&std::collections::BTreeSet<u64>>,
+    ) -> DbResult<()> {
+        let targets = self
+            .spec
+            .groups()
+            .skip(1)
+            .filter(|g| dirty_groups.is_none_or(|dirty| dirty.contains(&g.id)))
+            .collect::<Vec<_>>();
         stream::iter(targets)
             .map(|g| async move {
                 let through = *proof.through.get(&g.uuid).ok_or(DbError::WriterFenced)?;
-                // A newly sealed full cut advances every group. Its ordered
-                // Protect receipt already supplies the authoritative frontier.
-                // Repairs and partial deltas can leave groups unchanged.
-                if !new_seal {
+                // A newly sealed full cut advances every group, and a strict
+                // delta's dirty set only contains shards whose `through` advanced.
+                if !new_seal && dirty_groups.is_none() {
                     let DataReply::Progress(_, state) =
                         self.read_group(g.id, DataRead::Progress).await?
                     else {

@@ -15,7 +15,7 @@ use simpledb_common::jsonb::CanonicalJsonVal as JV;
 use simpledb_common::{Collation as C, ColumnMeta as CM, Datum as D, DbError, DbResult, Row};
 use sqlparser::ast::{self as a, Expr as E, OrderBy, Select, SelectItem as Si, visit_expressions};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 pub const MAX_EXACT_DEDUP_CMPS: usize = 5_000_000;
@@ -240,7 +240,7 @@ struct AggSlot {
     coll: C,
 }
 
-type GroupBuckets = HashMap<Vec<EqKey>, Vec<(Vec<D>, Vec<AccState>)>>;
+type GroupBuckets = crate::vec_batch::FastMap<Vec<EqKey>, Vec<(Vec<D>, Vec<AccState>)>>;
 pub(crate) type WindowAggOut = (RowScope, Vec<Row>, Vec<Si>, Option<OrderBy>);
 
 /// Unified streaming `GROUP BY` + `HAVING` + `ORDER BY` + `AccState` engine shared by
@@ -498,7 +498,7 @@ impl InMemoryGroupAgg {
 
         Ok((
             Self {
-                group_steps, group_colls, agg_specs, groups: HashMap::new(), group_count: 0,
+                group_steps, group_colls, agg_specs, groups: GroupBuckets::default(), group_count: 0,
                 key_scratch: Vec::new(), val_scratch: Vec::new(),
                 post_scope, proj_exprs, proj_steps, having_pred, order_exprs, order_steps,
             },
@@ -548,9 +548,15 @@ impl InMemoryGroupAgg {
         Ok(())
     }
 
-    pub(crate) fn finish_into(self, budget: &mut CellBudget, out: &mut Vec<Row>) -> DbResult<()> {
-        let mut entries: Vec<(Vec<D>, Vec<AccState>)> = Vec::with_capacity(self.group_count.max(1));
-        for (_, bucket) in self.groups { entries.extend(bucket); }
+    pub(crate) fn finish_into(mut self, budget: &mut CellBudget, out: &mut Vec<Row>) -> DbResult<()> {
+        self.finish_and_reset_into(budget, out)
+    }
+
+    pub(crate) fn finish_and_reset_into(&mut self, budget: &mut CellBudget, out: &mut Vec<Row>) -> DbResult<()> {
+        let groups = std::mem::take(&mut self.groups);
+        let group_count = std::mem::take(&mut self.group_count);
+        let mut entries: Vec<(Vec<D>, Vec<AccState>)> = Vec::with_capacity(group_count.max(1));
+        for (_, bucket) in groups { entries.extend(bucket); }
         if entries.is_empty() && self.group_steps.is_empty() {
             entries.push((Vec::new(), self.agg_specs.iter().map(|s| AccState::empty_for(&s.op)).collect()));
         }

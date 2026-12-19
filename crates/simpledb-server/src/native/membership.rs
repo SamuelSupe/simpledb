@@ -205,6 +205,11 @@ impl Cluster {
         settings.overlap_commit_hint = settings.ready_read_overlap
             && settings.piggyback_commits
             && self.optimizations.overlap_commit_hint;
+        // Commit-only HardState advances do not require fsync (Raft §5.4.1).
+        // Defer them unless ready_read_overlap or strict sync baseline is active.
+        settings.skip_commit_sync = !settings.ready_read_overlap && !self.baseline.sync;
+        // Monotonic-clock safe Leader Lease eliminates ReadIndex heartbeat RTTs on M & D.
+        settings.lease_read = !self.baseline.read && !settings.ready_read_overlap;
         let peer = pool.start(replica, created, machine, settings).await?;
         self.volume.bind(group)?;
         Ok(peer)

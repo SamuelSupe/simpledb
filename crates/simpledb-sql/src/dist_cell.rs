@@ -44,6 +44,10 @@ impl CellBudget {
         let timeout = Duration::from_millis(tenant.quota.max_query_timeout_ms.max(1_000)); let qos = QueryQos::new_with_global(tenant, timeout, tmem, global);
         Self::from_qos(&qos)
     }
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = self.deadline.min(deadline);
+        self
+    }
     /// Releases the charges owned by this partition after its rows have been consumed.
     pub fn release_partition(self) {
         if let Some(qos) = self.qos { qos.release_mem(self.mem); }
@@ -151,7 +155,7 @@ fn parse_select(sql: &str, ps: &[D]) -> DbResult<SelParts> {
     let Statement::Query(q) = parse_bound_stmt(sql, ps)? else { return Err(sem("expected SELECT")) };
     let lim = dp::extract_limit_offset(&q)?; match *q.body { SetExpr::Select(s) => Ok((s, q.order_by, lim)), _ => Err(unsup("non-SELECT body")) }
 }
-fn cmp_keys(a: &[D], b: &[D], ord: &[(usize, bool, Option<bool>)], cs: &[C]) -> Ordering {
+pub(crate) fn cmp_keys(a: &[D], b: &[D], ord: &[(usize, bool, Option<bool>)], cs: &[C]) -> Ordering {
     for &(ci, desc, nf) in ord {
         let (x, y) = (a.get(ci).unwrap_or(&D::Null), b.get(ci).unwrap_or(&D::Null)); let (xn, yn) = (x.is_null(), y.is_null());
         let o = if xn || yn { go!(iff nf.unwrap_or(!desc) => yn.cmp(&xn), xn.cmp(&yn)) }
@@ -166,7 +170,17 @@ pub fn sort_and_slice_collated(rows: &mut Vec<Row>, order_by: &[(usize, bool)], 
     let o: Vec<_> = order_by.iter().map(|&(i, d)| (i, d, None)).collect(); sort_and_slice_collated_nf(rows, &o, offset, limit, collations);
 }
 pub fn sort_and_slice_collated_nf(rows: &mut Vec<Row>, ord: &[(usize, bool, Option<bool>)], offset: usize, limit: Option<usize>, colls: &[C]) {
-    go!(do !ord.is_empty() => rows.sort_by(|a, b| cmp_keys(a, b, ord, colls))); rows.drain(..offset.min(rows.len()));
+    if !ord.is_empty() {
+        if let Some(lim) = limit {
+            let keep = offset.saturating_add(lim);
+            if keep > 0 && keep.saturating_mul(4) < rows.len() {
+                rows.select_nth_unstable_by(keep - 1, |a, b| cmp_keys(a, b, ord, colls));
+                rows.truncate(keep);
+            }
+        }
+        rows.sort_by(|a, b| cmp_keys(a, b, ord, colls));
+    }
+    rows.drain(..offset.min(rows.len()));
     rows.truncate(limit.unwrap_or(usize::MAX));
 }
 pub fn decode_row_inline(schema: &Schema, raw: &Bytes) -> DbResult<Row> { decode_row_inline_pruned(schema, raw, None) }
@@ -1141,6 +1155,76 @@ pub fn build_window_cell_scan_sql(schema: &Schema, sql: &str, params: &[D]) -> D
         None => format!("SELECT {col_list} FROM {from_clause}"),
     };
     Ok((scan_sql, col_indices))
+}
+/// Wave 5B.1: Build a pushed-down `CellTaskSpec` for `DistributedWindow` so Native shards execute
+/// PAX + ZoneMap + filter + column projection directly on the home replica instead of full KV scans.
+pub fn build_window_cell_task(
+    schema: &Schema,
+    sql: &str,
+    params: &[D],
+) -> DbResult<Option<(crate::cell_task::CellTaskSpec, Vec<usize>)>> {
+    let (sel, order_by, _) = parse_select(sql, params)?;
+    let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
+    let rel = alias.as_deref().unwrap_or(&schema.name);
+    if let Some(w) = &sel.selection {
+        let has_subq = visit_expressions(w, |e| {
+            if matches!(
+                e,
+                E::Subquery(_) | E::Exists { .. } | E::In { target: ast::InTarget::Subquery(_), .. }
+            ) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break();
+        if has_subq {
+            return Ok(None);
+        }
+    }
+    let mut wildcard = sel.projection.iter().any(|it| matches!(it, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
+    let mut needed = vec![false; schema.columns.len()];
+    let mut visit_e = |e: &E| {
+        match e {
+            E::Identifier(id) => { if let Some(ci) = schema.column_index(&id.value) { needed[ci] = true; } }
+            E::CompoundIdentifier(ids) => {
+                if let [.., tbl, col] = ids.as_slice() && tbl.value.eq_ignore_ascii_case(rel) {
+                    if let Some(ci) = schema.column_index(&col.value) { needed[ci] = true; }
+                } else if let Some(col) = ids.last() && let Some(ci) = schema.column_index(&col.value) {
+                    needed[ci] = true;
+                }
+            }
+            E::Wildcard(_) | E::QualifiedWildcard(_, _) => wildcard = true,
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = visit_expressions(sel.as_ref(), &mut visit_e);
+    if let Some(ob) = &order_by { let _ = visit_expressions(ob, &mut visit_e); }
+    let col_indices: Vec<usize> = if wildcard {
+        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
+    } else {
+        let mut v: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect();
+        if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
+        v
+    };
+    let filters = sel
+        .selection
+        .as_ref()
+        .map(|w| vec![crate::parser::format_mysql_node(w)])
+        .unwrap_or_default();
+    let spec = crate::cell_task::CellTaskSpec {
+        version: crate::cell_task::CELL_TASK_VERSION,
+        scan: crate::cell_task::CellScanSpec {
+            alias: rel.to_owned(),
+            columns: col_indices.clone(),
+            filters,
+            access: crate::cell_task::CellAccess::Full,
+            runtime_filters: Vec::new(),
+        },
+        stages: Vec::new(),
+    };
+    Ok(Some((spec, col_indices)))
 }
 /// Evaluate window functions, final projection, DISTINCT, ORDER BY, OFFSET, and LIMIT on
 /// router-collected rows reusing the exact local `crate::window::evaluate_windows` engine.

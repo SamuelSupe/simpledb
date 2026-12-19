@@ -90,7 +90,7 @@ impl Repository {
             || !self
                 .spec
                 .groups()
-                .any(|g| g.uuid == from.group && g.id == peer.status().group)
+                .any(|g| g.uuid == from.group && g.id == peer.group_id())
         {
             return Err(cor("invalid sealed interval"));
         }

@@ -191,7 +191,7 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
 #[ignore = "exclusively owns an isolated MinIO process"]
 async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
-        s.dr.interval_ms = 850;
+        s.dr.interval_ms = 5_000;
         s.dr.max_unprotected_bytes = 32 << 10;
     })
     .await;
@@ -205,6 +205,10 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     let before = leader.recovery().await.unwrap();
     let paused = Pause::suspend();
     let a = write(&router, 2, "A", "first".into()).await.unwrap();
+    let round1 = tokio::spawn({
+        let leader = leader.clone();
+        async move { leader.publish_round(true).await }
+    });
     timeout(Duration::from_secs(8), async {
         loop {
             if leader
@@ -235,6 +239,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     };
     assert!(f.debt > 0 && f.visible_lsn > f.protected_lsn);
     drop(paused);
+    round1.await.unwrap().unwrap();
     wait_round(&leader, 1).await;
     let partial = replay_archive(s.clone()).await.unwrap();
     let val = |id: u64| partial.groups[&id].view();
@@ -260,6 +265,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
         partial.groups[&3].cursor().lsn,
         partial.replay_bytes
     );
+    leader.publish_round(true).await.unwrap();
     wait_round(&leader, 2).await;
     let delta = replay_archive(s.clone()).await.unwrap();
     assert!(delta.replay_bytes > 0);
@@ -291,6 +297,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     }
     assert_eq!(baseline.through, delta.proof().unwrap().through);
     let final_ts = write(&router, 4, "C", "tail".into()).await.unwrap();
+    leader.publish_round(true).await.unwrap();
     wait_round(&leader, 3).await;
     let final_r = leader.recovery().await.unwrap();
     assert!(final_r.closing.is_none());

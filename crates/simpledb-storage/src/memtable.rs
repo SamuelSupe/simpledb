@@ -74,6 +74,10 @@ impl MemTable {
             cp.1.store(self.1.load(RLX), RLX); *cp.3.lock() = self.3.lock().clone(); for i in 0..3 { cp.4[i].store(self.4[i].load(RLX), RLX); }
             Arc::new(cp)
         }
+        pub fn has_any_in_range(&self, s: &[u8], e: &[u8]) -> bool {
+            ret_if!(s >= e || self.is_empty(), false);
+            self.0.range((Bound::Included(Ik::new(s, u64::MAX)), Bound::Excluded(Ik::new(e, u64::MAX)))).next().is_some()
+        }
         pub fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 {
             ret_if!(s >= e || self.is_empty(), 0);
             self.0.range((Bound::Included(Ik::new(s, u64::MAX)), Bound::Excluded(Ik::new(e, u64::MAX)))).take(4096).count() as u64

@@ -395,14 +395,33 @@ fn damaged_tail_rejected() {
     let file = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
-        .max_by_key(|e| e.metadata().unwrap().len())
+        .find(|e| e.file_name().to_string_lossy().ends_with(".raftlog"))
         .unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(file.path())
-        .unwrap();
-    file.write_all(&[0xff; 64]).unwrap();
-    file.sync_all().unwrap();
+    // Under TolerateTailCorruption (required for fallocate + log recycle), a torn/zeroed
+    // tail in the active last segment recovers cleanly.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap();
+        f.write_all(&[0u8; 64]).unwrap();
+        f.sync_all().unwrap();
+    }
+    {
+        let j = Journal::open(dir.path()).unwrap();
+        let _disk = j.attach(&replica(1), false).unwrap();
+    }
+    // Corrupting a non-last (closed) segment MUST still be rejected as fatal corruption.
+    let seg2 = dir.path().join("0000000000000002.raftlog");
+    std::fs::copy(file.path(), &seg2).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(file.path())
+            .unwrap();
+        f.write_all(&[0xff; 64]).unwrap();
+        f.sync_all().unwrap();
+    }
     assert!(Journal::open(dir.path()).is_err());
 }
 
@@ -794,5 +813,178 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
     pump.abort();
     for p in nodes.values() {
         p.shutdown().await
+    }
+}
+
+#[tokio::test]
+async fn skip_commit_sync_eliminates_commit_only_flushes_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+    let mut nodes = BTreeMap::new();
+    let mut states = Vec::new();
+    let mut journals = Vec::new();
+    for id in 1..=3 {
+        let mut spec = replica(id);
+        spec.group = manifest().groups().nth(1).unwrap();
+        let state = Arc::new(Prefix::default());
+        let journal = Journal::open(&dir.path().join(id.to_string())).unwrap();
+        let peer = Peer::start(
+            journal.clone(),
+            spec,
+            true,
+            state.clone(),
+            tx.clone(),
+            Settings {
+                skip_commit_sync: true,
+                piggyback_commits: true,
+                merge_ready: true,
+                ..settings()
+            },
+        )
+        .await
+        .unwrap();
+        states.push(state);
+        journals.push(journal);
+        nodes.insert(id, peer);
+    }
+    let route = nodes.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            let _ = route[&m.to].receive(m);
+        }
+    });
+    let leader = &nodes[&1];
+    leader.campaign().await.unwrap();
+    until(|| leader.status().is_leader() && leader.status().applied >= 1).await;
+    for i in 1u8..=8 {
+        let ack = leader.propose(vec![i]).await.unwrap();
+        assert_eq!(ack.result, vec![i]);
+    }
+    assert_eq!(leader.status().counters.progress_readies, 0);
+    let expected: Vec<u8> = (1..=8).collect();
+    until(|| states.iter().all(|s| *s.values.read() == expected)).await;
+    pump.abort();
+    for p in nodes.values() {
+        p.shutdown().await;
+    }
+    drop(nodes);
+    drop(journals);
+    // Reopen all 3 peers and verify full state survives shutdown and fast flock release.
+    let (tx2, mut rx2) = mpsc::channel::<Outbound>(256);
+    let mut reopened = BTreeMap::new();
+    let mut states2 = Vec::new();
+    for id in 1..=3 {
+        let mut spec = replica(id);
+        spec.group = manifest().groups().nth(1).unwrap();
+        let state = Arc::new(Prefix::default());
+        let journal = Journal::open(&dir.path().join(id.to_string())).unwrap();
+        let peer = Peer::start(
+            journal,
+            spec,
+            false,
+            state.clone(),
+            tx2.clone(),
+            Settings {
+                skip_commit_sync: true,
+                piggyback_commits: true,
+                merge_ready: true,
+                ..settings()
+            },
+        )
+        .await
+        .unwrap();
+        states2.push(state);
+        reopened.insert(id, peer);
+    }
+    let route2 = reopened.clone();
+    let pump2 = tokio::spawn(async move {
+        while let Some(packet) = rx2.recv().await {
+            let m = packet.message;
+            let _ = route2[&m.to].receive(m);
+        }
+    });
+    until(|| states2.iter().all(|s| *s.values.read() == expected)).await;
+    pump2.abort();
+    for p in reopened.values() {
+        p.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn leader_lease_serves_zero_rtt_reads_and_invalidates_on_transfer_and_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let mut spec = replica(id);
+        spec.group = manifest().groups().nth(1).unwrap();
+        let peer = Peer::start(
+            Journal::open(&dir.path().join(id.to_string())).unwrap(),
+            spec,
+            true,
+            Arc::new(Prefix::default()),
+            tx.clone(),
+            Settings {
+                tick: Duration::from_millis(30),
+                election_ticks: 10,
+                lease_read: true,
+                skip_commit_sync: true,
+                ..settings()
+            },
+        )
+        .await
+        .unwrap();
+        nodes.insert(id, peer);
+    }
+    let partition = Arc::new(AtomicBool::new(false));
+    let route = nodes.clone();
+    let part = partition.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            if part.load(Ordering::Relaxed) && (m.from == 1 || m.to == 1) {
+                continue;
+            }
+            let _ = route[&m.to].receive(m);
+        }
+    });
+    let leader = &nodes[&1];
+    leader.campaign().await.unwrap();
+    until(|| leader.status().is_leader() && leader.status().applied >= 1).await;
+    let ack = leader.propose(vec![7]).await.unwrap();
+    // Committing a proposal establishes a valid leader lease; subsequent reads need 0 extra read_rounds.
+    until(|| leader.has_valid_lease()).await;
+    let before_rounds = leader.status().counters.read_rounds;
+    for _ in 0..32 {
+        let pos = leader.read_index().await.unwrap();
+        assert_eq!(pos.index, ack.position.index);
+        let pos_local = leader.read_index_local().await.unwrap();
+        assert_eq!(pos_local.index, ack.position.index);
+    }
+    assert_eq!(leader.status().counters.read_rounds, before_rounds);
+
+    // Partitioning the leader must expire its lease before followers elect a new leader.
+    partition.store(true, Ordering::Relaxed);
+    until(|| !leader.has_valid_lease()).await;
+    assert!(leader.try_lease_read().is_none());
+    // Wait for followers 2 & 3 to elect a new leader and commit under the new term.
+    until(|| nodes[&2].status().is_leader() || nodes[&3].status().is_leader()).await;
+    let new_leader_id = if nodes[&2].status().is_leader() { 2 } else { 3 };
+    let new_leader = &nodes[&new_leader_id];
+    new_leader.propose(vec![9]).await.unwrap();
+    // Partitioned old leader still cannot serve a lease read.
+    assert!(leader.try_lease_read().is_none());
+
+    // Transferring leadership from the new leader immediately invalidates its lease.
+    let target = if new_leader_id == 2 { 3 } else { 2 };
+    until(|| new_leader.has_valid_lease()).await;
+    new_leader.transfer(target).await.unwrap();
+    assert!(!new_leader.has_valid_lease());
+    until(|| nodes[&target].status().is_leader()).await;
+
+    pump.abort();
+    for p in nodes.values() {
+        p.shutdown().await;
     }
 }

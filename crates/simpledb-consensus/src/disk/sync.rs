@@ -23,6 +23,7 @@ pub struct SyncStats {
 }
 
 struct Write {
+    journal: Journal,
     batch: LogBatch,
     queued: Instant,
     done: oneshot::Sender<DbResult<()>>,
@@ -62,11 +63,15 @@ impl Future for SyncTicket {
 struct State {
     queue: VecDeque<Write>,
     draining: bool,
+    worker_alive: bool,
+    paused: bool,
+    closed: bool,
     counters: SyncStats,
 }
 #[derive(Default)]
 pub(super) struct Lane {
     state: Mutex<State>,
+    wake: parking_lot::Condvar,
     separate: AtomicBool,
     append: Mutex<()>,
     failure: std::sync::OnceLock<DbError>,
@@ -77,6 +82,11 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    pub(super) fn close(&self) {
+        let mut s = self.state.lock();
+        s.closed = true;
+        self.wake.notify_all();
+    }
     fn healthy(&self) -> DbResult<()> {
         match self.failure.get() {
             Some(e) => Err(e.clone()),
@@ -91,6 +101,8 @@ impl Lane {
                 fault("journal completion lost, restart required")
             });
             state.draining = false;
+            state.worker_alive = false;
+            self.wake.notify_all();
             (error.clone(), std::mem::take(&mut state.queue))
         };
         for write in pending {
@@ -100,19 +112,63 @@ impl Lane {
     }
 }
 
-// A runtime may discard a blocking task before it starts. Also cover
-// unwinding outside the engine's protected I/O section.
-struct DrainWorker(Option<Journal>);
+// A worker thread must not hold a strong Arc<EngineGuard> while parked, or a
+// fast drop-and-reopen of the same directory sees EAGAIN on the raft-engine flock.
+// Keeping only Arc<Lane> lets EngineGuard drop immediately when idle while
+// DrainWorker still fences the lane on unexpected unwinding.
+struct DrainWorker(Option<Arc<Lane>>);
 impl DrainWorker {
     fn run(mut self) {
-        self.0.as_ref().unwrap().drain();
+        let lane = self.0.as_ref().unwrap().clone();
+        drain_lane(&lane);
         self.0 = None;
     }
 }
 impl Drop for DrainWorker {
     fn drop(&mut self) {
-        if let Some(j) = &self.0 {
-            j.2.lost_completion();
+        if let Some(lane) = &self.0 {
+            lane.lost_completion();
+        }
+    }
+}
+
+fn drain_lane(lane: &Arc<Lane>) {
+    const IDLE_PARK: std::time::Duration = std::time::Duration::from_secs(5);
+    loop {
+        let next_journal = {
+            let mut s = lane.state.lock();
+            if s.paused || lane.failure.get().is_some() {
+                s.worker_alive = false;
+                return;
+            }
+            if let Some(front) = s.queue.front() {
+                let journal = front.journal.clone();
+                s.draining = true;
+                Some(journal)
+            } else if s.closed {
+                s.worker_alive = false;
+                return;
+            } else {
+                let timed_out = lane.wake.wait_for(&mut s, IDLE_PARK).timed_out();
+                if s.paused || lane.failure.get().is_some() {
+                    s.worker_alive = false;
+                    return;
+                }
+                if let Some(front) = s.queue.front() {
+                    let journal = front.journal.clone();
+                    s.draining = true;
+                    Some(journal)
+                } else if timed_out || s.closed {
+                    s.worker_alive = false;
+                    return;
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(journal) = next_journal {
+            journal.drain_once();
+            drop(journal);
         }
     }
 }
@@ -146,17 +202,23 @@ impl Journal {
     }
     #[cfg(test)]
     pub(crate) fn flush_idle(&self) -> bool {
-        !self.2.state.lock().draining
+        let s = self.2.state.lock();
+        !s.draining && s.queue.is_empty()
     }
     #[cfg(test)]
     pub(crate) fn pause_flush(&self) {
         let mut state = self.2.state.lock();
         assert!(!state.draining && state.queue.is_empty());
+        state.paused = true;
         state.draining = true;
     }
     #[cfg(test)]
     pub(crate) fn resume_flush(&self) {
-        self.drain();
+        {
+            let mut state = self.2.state.lock();
+            state.paused = false;
+        }
+        self.drain_once();
     }
     pub(crate) fn healthy(&self) -> DbResult<()> {
         self.2.healthy()
@@ -237,31 +299,48 @@ impl Journal {
             return Err(fault("empty journal submission"));
         }
         let (done, rx) = oneshot::channel();
-        let start = {
+        let spawn_worker = {
             let mut s = self.2.state.lock();
             self.healthy()?;
             s.queue.push_back(Write {
+                journal: self.clone(),
                 batch,
                 queued: Instant::now(),
                 done,
                 trace,
                 lease,
             });
-            !std::mem::replace(&mut s.draining, true)
+            if s.paused {
+                false
+            } else if s.worker_alive {
+                s.draining = true;
+                self.2.wake.notify_one();
+                false
+            } else {
+                s.draining = true;
+                s.worker_alive = true;
+                true
+            }
         };
-        if start {
-            let worker = DrainWorker(Some(self.clone()));
-            tokio::task::spawn_blocking(move || worker.run());
+        if spawn_worker {
+            let worker = DrainWorker(Some(self.2.clone()));
+            std::thread::Builder::new()
+                .name("raft-sync".into())
+                .spawn(move || worker.run())
+                .map_err(fault)?;
         }
         Ok(SyncTicket {
             done: rx,
             lane: self.2.clone(),
         })
     }
-    fn drain(&self) {
+    fn drain_once(&self) {
         loop {
             let mut work = {
                 let mut s = self.2.state.lock();
+                if s.paused {
+                    return;
+                }
                 let Some(first) = s.queue.pop_front() else {
                     s.draining = false;
                     return;

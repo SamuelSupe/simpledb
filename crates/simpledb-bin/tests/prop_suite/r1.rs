@@ -474,7 +474,7 @@ proptest! {
         let mut b = SstBuilder::new(4096, 10); for (k, v) in &entries { b.add(encode_mvcc_key(k.as_bytes(), 10), EntryValue::Put(Bytes::from(v.clone()))).unwrap(); }
         let built = b.finish().unwrap(); prop_assert_eq!(built.bounds.entry_count, entries.len() as u64);
         prop_assert!(built.meta_tail_offset < built.bytes.len() as u64); let blk = decode_data_block(&built.bytes[..built.meta_tail_offset as usize]).unwrap();
-        prop_assert_eq!(blk.entries.len(), entries.len());
+        prop_assert_eq!(blk.len(), entries.len());
     }
     /// BUG-28: TenantScopedStorage::count_existing rejects cross-tenant keys hidden anywhere in an unsorted slice.
     #[test]

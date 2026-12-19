@@ -4,7 +4,7 @@ use crate::native::{Cluster, DataRead, DataReply, Demand, Snapshot};
 use futures::{StreamExt, TryStreamExt, stream};
 use simpledb_common::{
     DbError, DbResult,
-    native::{META, Mode, Published},
+    native::{Applied, META, Mode, Published},
     now_unix_ms,
 };
 use simpledb_storage::{
@@ -97,15 +97,17 @@ impl Cluster {
             return self.client_decision(v).await;
         }
         let mut published = self.publication_updates();
+        self.wake_strict_publisher();
         let wait = async {
             loop {
                 match self.client_decision(v).await {
                     Err(DbError::CommitOutcomeUnknown(_)) => {
                         // A local M apply can wake us early. Entrances without
                         // M, and those missing a wakeup during a snapshot, poll
-                        // the same quorum-backed check on the normal deadline.
+                        // the same quorum-backed check on a short deadline.
+                        self.wake_strict_publisher();
                         let _ =
-                            tokio::time::timeout(Duration::from_millis(25), published.changed())
+                            tokio::time::timeout(Duration::from_millis(5), published.changed())
                                 .await;
                     }
                     r => return r,
@@ -226,11 +228,11 @@ impl Cluster {
             _ => self.read_primary(p).await,
         }
     }
-    pub async fn complete_secondaries(&self, v: &Verdict) -> DbResult<()> {
+    async fn resolve_secondaries_proofs(&self, v: &Verdict) -> DbResult<Option<BTreeMap<u64, Applied>>> {
         v.verify()?;
         let p = &v.plan;
         if p.participants.len() == 1 {
-            return Ok(());
+            return Ok(None);
         }
         let ids = p
             .participants
@@ -248,8 +250,32 @@ impl Cluster {
             .buffer_unordered(8)
             .try_collect()
             .await?;
+        Ok(Some(proofs))
+    }
+    pub async fn complete_secondaries(&self, v: &Verdict) -> DbResult<()> {
+        let Some(proofs) = self.resolve_secondaries_proofs(v).await? else {
+            return Ok(());
+        };
+        let p = &v.plan;
         self.transaction_step(p.primary, Step::Complete { tx: p.id, proofs })
             .await?;
+        Ok(())
+    }
+    pub async fn complete_secondaries_async_primary(self: &Arc<Self>, v: &Verdict) -> DbResult<()> {
+        let Some(proofs) = self.resolve_secondaries_proofs(v).await? else {
+            return Ok(());
+        };
+        // All secondaries have durably applied the verdict; `Step::Complete` on the primary
+        // is bookkeeping-only (repaired automatically by `reconcile_transaction` on crash),
+        // so run it asynchronously to cut 1 full Raft RTT off every Protocol::Two commit.
+        let primary = v.plan.primary;
+        let tx = v.plan.id;
+        let cluster = self.clone();
+        tokio::spawn(async move {
+            let _ = cluster
+                .transaction_step(primary, Step::Complete { tx, proofs })
+                .await;
+        });
         Ok(())
     }
     async fn abort_on_error(&self, p: &Plan, error: DbError) -> DbResult<Verdict> {
@@ -285,6 +311,47 @@ impl Cluster {
     /// A deferred primary key check is part of admission. Never discard it
     /// on a route change or when falling back from an optimistic proposal.
     pub async fn commit_statement(
+        &self,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+    ) -> DbResult<(Verdict, Option<Snapshot>)> {
+        let (v, next) = self
+            .commit_statement_core(p, writes, pin_next, absent)
+            .await?;
+        if p.protocol == Protocol::Two {
+            // The durable decision outlives a failed secondary RPC. The repair
+            // worker also uses this exact branch after a coordinator shutdown.
+            if let Err(e) = self.complete_secondaries(&v).await {
+                tracing::debug!(%e,tx=%p.id,"secondary repair pending")
+            }
+        }
+        Ok((v, next))
+    }
+
+    /// Same durability contract as [`commit_statement`], but for `Protocol::Two`
+    /// resolves secondaries synchronously and offloads bookkeeping `Step::Complete`
+    /// on the primary to a background task, saving 1 Raft RTT on the commit path.
+    pub async fn commit_statement_async_complete(
+        self: &Arc<Self>,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+    ) -> DbResult<(Verdict, Option<Snapshot>)> {
+        let (v, next) = self
+            .commit_statement_core(p, writes, pin_next, absent)
+            .await?;
+        if p.protocol == Protocol::Two {
+            if let Err(e) = self.complete_secondaries_async_primary(&v).await {
+                tracing::debug!(%e,tx=%p.id,"secondary repair pending")
+            }
+        }
+        Ok((v, next))
+    }
+
+    async fn commit_statement_core(
         &self,
         p: &Plan,
         mut writes: BTreeMap<u64, Vec<WriteOp>>,
@@ -334,7 +401,7 @@ impl Cluster {
         let mut next = None;
         if let Some(ts) = v.commit
             && p.protocol == Protocol::One
-            && ts > p.start + 1
+            && ts > p.start.max(self.max_known_m_ts()) + 1
         {
             if self.optimizations.trace {
                 tracing::debug!(target:"simpledb::native_perf", tx=%p.id, start=p.start, commit=ts,
@@ -349,20 +416,15 @@ impl Cluster {
                         .await
                         .map_err(|_| unknown(p.id))?,
                 );
-            } else {
+            } else if ts > self.max_known_m_ts() + 1 {
+                // Re-check `max_known_m_ts()` before issuing a post-commit floor RPC:
+                // another concurrent transaction in the same wave may have already advanced M.
                 self.timestamp(Demand {
                     floor: ts,
                     ..Default::default()
                 })
                 .await
                 .map_err(|_| unknown(p.id))?;
-            }
-        }
-        if p.protocol == Protocol::Two {
-            // The durable decision outlives a failed secondary RPC. The repair
-            // worker also uses this exact branch after a coordinator shutdown.
-            if let Err(e) = self.complete_secondaries(&v).await {
-                tracing::debug!(%e,tx=%p.id,"secondary repair pending")
             }
         }
         Ok((v, next))

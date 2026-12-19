@@ -76,7 +76,12 @@ pub struct PreparedStmtInfo {
     pub stmt_id: String, pub database: String, pub param_count: usize, pub statement_kind: String, pub created_at_unix: u64, pub exec_count: u64,
 }
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
-pub(crate) struct CachedPlan(pub(crate) ParsedSql, pub(crate) StatementKind, Option<FastReadTemplate>);
+pub(crate) struct CachedPlan(
+    pub(crate) ParsedSql,
+    pub(crate) StatementKind,
+    Option<FastReadTemplate>,
+    Option<crate::executor::fast_write::FastWriteTemplate>,
+);
 type TlsCache = std::cell::RefCell<Vec<(u64, Arc<str>, Arc<CachedPlan>)>>;
 thread_local! { static TLS_PLAN_CACHE: TlsCache = Default::default(); }
 // (stmt_id, database, sql, plan, param_count, created_at_unix, exec_count)
@@ -104,7 +109,9 @@ helpers! {
             Some(EC::RenameIndex { .. } | EC::SplitPartition { .. })
             | Some(EC::CreateGlobalIndex { .. }) => Sk::Ddl, Some(_) => Sk::ReadOnly,
             None => p.statements.first().map_or(Sk::ReadOnly, classify_statement),
-        }; let fast = (k == Sk::ReadOnly).then(|| compile_fast_read(&p)).flatten(); Arc::new(CachedPlan(p, k, fast))
+        }; let fast = (k == Sk::ReadOnly).then(|| compile_fast_read(&p)).flatten();
+        let fast_w = (k == Sk::Write).then(|| crate::executor::fast_write::compile_fast_write(&p)).flatten();
+        Arc::new(CachedPlan(p, k, fast, fast_w))
     };
     fn pkey(t: &TenantContext, id: &str) -> (TenantId, String, String) => (t.tenant_id, t.principal.clone(), id.to_ascii_lowercase());
     fn no_prep(id: &str) -> E => E::SemanticError(format!("prepared statement '{id}' does not exist"));
@@ -333,9 +340,14 @@ impl SqlEngine {
     ) -> DbResult<ExecutionOutput> => {
         let mut opts = opts; let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, None));
         self.with_session_to(t, sid, sto, async move {
-            let plan = self.parse_cached(sql)?; match self.dispatch_prep(t, &opts.database, opts.as_of_lsn.is_some(), &plan, p)? {
+            let normalized = p.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
+            let (eff_sql, eff_params): (&str, &[Datum]) = match &normalized {
+                Some((s, ps)) => (s.as_str(), ps.as_slice()),
+                None => (sql, p),
+            };
+            let plan = self.parse_cached(eff_sql)?; match self.dispatch_prep(t, &opts.database, opts.as_of_lsn.is_some(), &plan, eff_params)? {
                 Some(None) => Ok(self.empty_ok()), Some(Some((e, b))) => Box::pin(self.execute_prepared_entry_with_idem(t, opts, e, &b, idem)).await,
-                None => Box::pin(self.execute_plan_with_idem(t, opts, plan, p, idem, sql)).await,
+                None => Box::pin(self.execute_plan_with_idem(t, opts, plan, eff_params, idem, eff_sql)).await,
             }
         }).await
     }; @f pub async fn draft_partitioned_table(t: &TenantContext, db: &str, name: &str, sql: &str) -> DbResult<TableSchema> => {
@@ -357,10 +369,18 @@ impl SqlEngine {
             catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: lsn, is_as_of: as_of, blob_inline_threshold: self.cfg.1,
             inverted_index_hint: plan.0.inverted_index_hint, dml_ignore: plan.0.dml_ignore, view_depth: 0, trigger_depth: 0,
             query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
-        }; let fut = crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
+        }; let mut tx = tx; let fut = crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
             match &plan.0.extended {
                 Some(x) => Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await,
-                None => ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await,
+                None => {
+                    if let Some(tpl) = plan.3.as_ref()
+                        && let Some(tx_mut) = tx.as_deref_mut()
+                        && let Some(out) = ex::fast_write::execute_fast_write(&ctx, tx_mut, tpl, p).await?
+                    {
+                        return Ok(out);
+                    }
+                    ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await
+                }
             }
         }))); let mut out = with_timeout(to, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; Ok(out)
     }; @f async fn change_table_locks(t: &TenantContext, db: &str, stmt: &St) -> DbResult<ExecutionOutput> => {
@@ -420,7 +440,10 @@ impl SqlEngine {
             ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into())); if is_mut { self.check_writable(t)?; }
             let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
             if let Some(dispatch) = self.distributed.get()
-                && (plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none()))
+                && (plan.0.partition_clause.is_some()
+                    || (plan.1 == Sk::ReadOnly
+                        && opts.tx_id.is_none()
+                        && (plan.2.is_none() || opts.as_of_lsn.is_some())))
             {
                 let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
                 let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
@@ -537,8 +560,12 @@ impl SqlEngine {
             let mut attempt_err = None;
             for (sql, p_orig) in &stmts {
                 if let Err(e) = qos.check_deadline() { attempt_err = Some(e); break; }
-                let mut p = p_orig.clone();
-                let mut plan = match self.parse_cached(sql) { Ok(pl) => pl, Err(e) => { attempt_err = Some(e); break; } };
+                let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
+                let (eff_sql, mut p) = match normalized {
+                    Some((s, ps)) => (std::borrow::Cow::Owned(s), ps),
+                    None => (std::borrow::Cow::Borrowed(sql.as_str()), p_orig.clone()),
+                };
+                let mut plan = match self.parse_cached(&eff_sql) { Ok(pl) => pl, Err(e) => { attempt_err = Some(e); break; } };
                 let disp = match check_single(&plan, bm) {
                     Ok(true) => match crate::dist_plan::check_parsed_not_internal_gidx(&plan.0).and_then(|_| self.dispatch_prep(t, &cur_db, false, &plan, &p)) {
                         Ok(d) => d, Err(e) => { attempt_err = Some(e); break; }
@@ -578,4 +605,273 @@ impl SqlEngine {
         }
         unreachable!()
     }; }
+}
+
+/// Conservatively parameterize plain integer and single-quoted string literals in
+/// simple single-statement OLTP queries (`SELECT ... WHERE ...`, `INSERT ... VALUES (...)`,
+/// `UPDATE ... SET/WHERE ...`, `DELETE ... WHERE ...`) so literal OLTP workloads hit
+/// `TLS_PLAN_CACHE`, Moka plan cache, and `FastReadTemplate`'s resolved schema cache.
+fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
+    if sql.is_empty() || sql.len() > 2048 {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'?' | b'$' | b';' | b'#' | b'\\' | b'"') {
+            return None;
+        }
+        if (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
+            || (b == b'/' && bytes.get(i + 1) == Some(&b'*'))
+        {
+            return None;
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Select,
+        Insert,
+        Update,
+        Delete,
+    }
+    let trimmed = sql.trim_start();
+    let kw_end = trimmed
+        .bytes()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(trimmed.len());
+    let head = &trimmed[..kw_end];
+    let mode = if head.eq_ignore_ascii_case("SELECT") {
+        Mode::Select
+    } else if head.eq_ignore_ascii_case("INSERT") {
+        Mode::Insert
+    } else if head.eq_ignore_ascii_case("UPDATE") {
+        Mode::Update
+    } else if head.eq_ignore_ascii_case("DELETE") {
+        Mode::Delete
+    } else {
+        return None;
+    };
+
+    // Scan tokens cleanly once: bail on keywords that change literal typing/semantics
+    // or require exact AST structure (e.g. GROUP/ORDER ordinals, CAST, DATE/TIMESTAMP,
+    // JSON, ON DUPLICATE KEY, subqueries/joins).
+    let mut out = String::with_capacity(sql.len());
+    let mut params = Vec::new();
+    let mut i = 0usize;
+    let mut active = false;
+    let mut stopped = false;
+    let mut can_param = false;
+    let mut prev_ident_char = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            prev_ident_char = false;
+            i += 1;
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            if prev_ident_char {
+                // Typed/prefixed literal like X'...', b'...', N'...', _utf8mb4'...'
+                return None;
+            }
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'\'' {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes.get(j + 1) == Some(&b'\'') {
+                // Unterminated or escaped '' quote: leave untouched by bailing out.
+                return None;
+            }
+            if active && !stopped && can_param {
+                out.push('?');
+                params.push(Datum::String(sql[start..j].to_owned()));
+                can_param = false;
+            } else {
+                out.push_str(&sql[i..=j]);
+                can_param = false;
+            }
+            prev_ident_char = false;
+            i = j + 1;
+            continue;
+        }
+        // Backtick-quoted identifier
+        if b == b'`' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    if bytes.get(j + 1) == Some(&b'`') {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            out.push_str(&sql[i..=j]);
+            can_param = false;
+            prev_ident_char = false;
+            i = j + 1;
+            continue;
+        }
+        // Plain integer literal (with optional leading '-') in parameterizable position
+        let neg_num = b == b'-'
+            && active
+            && !stopped
+            && can_param
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if (b.is_ascii_digit() || neg_num) && active && !stopped && can_param {
+            let mut j = if neg_num { i + 1 } else { i };
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next = bytes.get(j).copied();
+            if next.is_some_and(|c| {
+                matches!(c, b'.' | b'e' | b'E' | b'x' | b'X') || c.is_ascii_alphanumeric() || c == b'_'
+            }) {
+                // Float, scientific notation, hex, or identifier suffix: keep raw SQL.
+                return None;
+            }
+            let num_str = &sql[i..j];
+            if num_str.len() > 19 {
+                return None;
+            }
+            let val = num_str.parse::<i64>().ok()?;
+            out.push('?');
+            params.push(Datum::Int64(val));
+            can_param = false;
+            prev_ident_char = false;
+            i = j;
+            continue;
+        }
+        // Identifier or SQL keyword
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let word = &sql[start..j];
+            if word.eq_ignore_ascii_case("CAST")
+                || word.eq_ignore_ascii_case("CONVERT")
+                || word.eq_ignore_ascii_case("INTERVAL")
+                || word.eq_ignore_ascii_case("COLLATE")
+                || word.eq_ignore_ascii_case("BINARY")
+                || word.eq_ignore_ascii_case("JSON")
+                || word.eq_ignore_ascii_case("DATE")
+                || word.eq_ignore_ascii_case("TIME")
+                || word.eq_ignore_ascii_case("TIMESTAMP")
+                || word.eq_ignore_ascii_case("GROUP")
+                || word.eq_ignore_ascii_case("ORDER")
+                || word.eq_ignore_ascii_case("HAVING")
+                || word.eq_ignore_ascii_case("UNION")
+                || word.eq_ignore_ascii_case("INTERSECT")
+                || word.eq_ignore_ascii_case("EXCEPT")
+                || word.eq_ignore_ascii_case("JOIN")
+                || word.eq_ignore_ascii_case("RETURNING")
+                || word.eq_ignore_ascii_case("DUPLICATE")
+            {
+                return None;
+            }
+            if mode == Mode::Select && start > 0 && word.eq_ignore_ascii_case("SELECT") {
+                // Subquery inside SELECT: bail out.
+                return None;
+            }
+            if mode == Mode::Insert && word.eq_ignore_ascii_case("SELECT") {
+                return None;
+            }
+            match mode {
+                Mode::Select | Mode::Delete if !active && word.eq_ignore_ascii_case("WHERE") => {
+                    active = true;
+                    can_param = false;
+                }
+                Mode::Insert if !active && word.eq_ignore_ascii_case("VALUES") => {
+                    active = true;
+                    can_param = false;
+                }
+                Mode::Update if !active && word.eq_ignore_ascii_case("SET") => {
+                    active = true;
+                    can_param = false;
+                }
+                _ if active
+                    && (word.eq_ignore_ascii_case("LIMIT")
+                        || word.eq_ignore_ascii_case("OFFSET")
+                        || word.eq_ignore_ascii_case("FOR")
+                        || word.eq_ignore_ascii_case("LOCK")) =>
+                {
+                    stopped = true;
+                    can_param = false;
+                }
+                _ if active
+                    && !stopped
+                    && (word.eq_ignore_ascii_case("BETWEEN")
+                        || word.eq_ignore_ascii_case("AND")) =>
+                {
+                    can_param = true;
+                }
+                _ => {
+                    can_param = false;
+                }
+            }
+            out.push_str(word);
+            prev_ident_char = true;
+            i = j;
+            continue;
+        }
+        // Punctuation / operators
+        let ch = sql[i..].chars().next()?;
+        out.push(ch);
+        can_param = active && !stopped && matches!(b, b'=' | b'(' | b',' | b'<' | b'>');
+        prev_ident_char = false;
+        i += ch.len_utf8();
+    }
+    if params.is_empty() {
+        return None;
+    }
+    Some((out, params))
+}
+
+#[cfg(test)]
+mod literal_norm_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_oltp_point_select_insert_update_delete() {
+        let (s, p) = normalize_oltp_literals("SELECT v FROM bench_read WHERE k = 12345").unwrap();
+        assert_eq!(s, "SELECT v FROM bench_read WHERE k = ?");
+        assert_eq!(p, vec![Datum::Int64(12345)]);
+
+        let (s, p) = normalize_oltp_literals("SELECT 1, v FROM t WHERE k = -7 LIMIT 10").unwrap();
+        assert_eq!(s, "SELECT 1, v FROM t WHERE k = ? LIMIT 10");
+        assert_eq!(p, vec![Datum::Int64(-7)]);
+
+        let (s, p) =
+            normalize_oltp_literals("INSERT INTO bench_log VALUES (42, 'payload', -1)").unwrap();
+        assert_eq!(s, "INSERT INTO bench_log VALUES (?, ?, ?)");
+        assert_eq!(
+            p,
+            vec![
+                Datum::Int64(42),
+                Datum::String("payload".into()),
+                Datum::Int64(-1),
+            ]
+        );
+
+        let (s, p) =
+            normalize_oltp_literals("UPDATE t SET v = v + 1, s = 'ok' WHERE k = 99").unwrap();
+        assert_eq!(s, "UPDATE t SET v = v + 1, s = ? WHERE k = ?");
+        assert_eq!(p, vec![Datum::String("ok".into()), Datum::Int64(99)]);
+
+        // Unsafe or non-OLTP shapes must return None cleanly.
+        assert!(normalize_oltp_literals("SELECT 1 + 1").is_none());
+        assert!(normalize_oltp_literals("SELECT v FROM t WHERE k = 1 ORDER BY 1").is_none());
+        assert!(normalize_oltp_literals("SELECT v FROM t WHERE k = 1.25").is_none());
+        assert!(normalize_oltp_literals("SELECT v FROM t WHERE k = ?").is_none());
+        assert!(normalize_oltp_literals("CREATE TABLE t (id INT PRIMARY KEY)").is_none());
+    }
 }

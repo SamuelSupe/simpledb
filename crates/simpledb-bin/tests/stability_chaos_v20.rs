@@ -367,19 +367,22 @@ async fn chaos_6_adversarial_oom_stack_dos_bombs_rejected_safely() {
     }
     wal_bomb.extend_from_slice(&ieee_crc32(&lz4_4gib).to_le_bytes()); wal_bomb.extend_from_slice(&lz4_4gib);
     let err = WalSegment::decode(&wal_bomb).unwrap_err(); assert!(matches!(err, DbError::Corruption(_)), "A1 WAL 4GiB LZ4 bomb must return Corruption, got {err:?}");
-    let mut sst_blk_bomb = lz4_4gib.to_vec(); sst_blk_bomb.extend_from_slice(&ieee_crc32(&lz4_4gib).to_le_bytes());
+    let mut sst_blk_bomb = vec![simpledb_storage::sstable::block::CODEC_LZ4];
+    sst_blk_bomb.extend_from_slice(&lz4_4gib);
+    let bomb_crc = ieee_crc32(&sst_blk_bomb);
+    sst_blk_bomb.extend_from_slice(&bomb_crc.to_le_bytes());
     let err = decode_data_block(&sst_blk_bomb).unwrap_err();
     assert!(matches!(err, DbError::Corruption(_)), "A1 SSTable 4GiB LZ4 bomb must return Corruption, got {err:?}");
-    // --- A2: SSTable V2 single bit-flip in index.len() or bloom MUST fail Corruption ---
+    // --- A2: SSTable V4 single bit-flip in index or bloom MUST fail Corruption ---
     let mut b = SstBuilder::new(4096, 10); for i in 0..200u32 {
         let mut uk = b"k_".to_vec(); uk.extend_from_slice(&i.to_be_bytes());
         uk.extend_from_slice(&[b'x'; 56]); b.add(encode_mvcc_key(&uk, 100 + i as u64), EntryValue::Put(Bytes::from(vec![b'v'; 64]))).unwrap();
     }
-    let built = b.finish().unwrap(); assert_eq!(&built.bytes[built.bytes.len() - 8..], b"SMDBSST2", "A2 must write SMDBSST2");
+    let built = b.finish().unwrap(); assert_eq!(&built.bytes[built.bytes.len() - 8..], b"SMDBSST4", "A2 must write SMDBSST4");
     let dir_a2 = tempfile::tempdir().unwrap(); let osc = ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: dir_a2.path().to_string_lossy().into() })
     .unwrap(); let mut flipped = built.bytes.to_vec();
     let foot = &built.bytes[built.bytes.len() - 64..]; let idx_off = u64::from_le_bytes(foot[16..24].try_into().unwrap()) as usize;
-    flipped[idx_off] = 0; // truncate Vec<BlockIndexEntry> len -> 0!
+    flipped[idx_off] ^= 0xFF; // corrupt SST v4 framed index header!
     let sst_path = "sst/0001.sst"; osc.put(sst_path, Bytes::from(flipped.clone())).await.unwrap(); let meta = SstMeta {
         id: "0001".into(), path: sst_path.into(), level: 0, file_size: flipped.len() as u64,
         min_user_key: built.bounds.min_user_key.clone(), max_user_key: built.bounds.max_user_key.clone(), min_ts: built.bounds.min_ts, max_ts: built.bounds.max_ts,

@@ -698,7 +698,7 @@ async fn deep_audit_sql_correctness_regressions() {
             &[],
         ).await.unwrap();
     let unit = bigdecimal::BigDecimal::from(10i128.pow(29));
-    assert_eq!(rounded.rows[0], vec![Datum::Decimal(Decimal::ZERO), Datum::WideDecimal(unit.clone()), Datum::WideDecimal(-unit), Datum::Decimal(Decimal::ZERO)]);
+    assert_eq!(rounded.rows[0], vec![Datum::Decimal(Decimal::ZERO), Datum::WideDecimal(Box::new(unit.clone())), Datum::WideDecimal(Box::new(-unit)), Datum::Decimal(Decimal::ZERO)]);
     let r_big = sql.execute(&tenant, default_opts(), "SELECT ROUND(1.25, 500)", &[]).await.unwrap().rows[0][0].clone();
     assert_eq!(r_big, Datum::Decimal(Decimal::new(125, 2))); assert_eq!(
         sql.execute(&tenant, default_opts(), "SELECT FLOOR(3.7), CEIL(3.2), TRIM('  hi  '), TRIM(LEADING 'x' FROM 'xxxhi')", &[]).await.unwrap().rows,

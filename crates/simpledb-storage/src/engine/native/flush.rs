@@ -19,44 +19,71 @@ pub(super) fn owner(sst: &Sm) -> R<Uuid> {
     Ok(Uuid::from_bytes(owner.to_bytes()))
 }
 
-pub(super) async fn upload_sst(core: &LsmCore, sst: &Sm, obj: &ObjectVersion, data: &B) -> R<()> {
-    obj.check(data)?;
-    match core.store.put_if_not_exists(&obj.path, data.clone()).await {
-        Ok(()) | Err(Cpe::AlreadyExists) => {}
-        Err(Cpe::Other(e)) => return Err(e),
+pub(super) async fn upload_sst(
+    core: &LsmCore,
+    sst: &Sm,
+    obj: &ObjectVersion,
+    data: &B,
+    warm_cache: bool,
+    already_verified: bool,
+) -> R<()> {
+    if !already_verified {
+        obj.check(data)?;
     }
-    let bytes = core
-        .store
-        .get(&obj.path)
-        .await?
-        .ok_or_else(|| cor("uploaded object disappeared"))?;
-    obj.check(&bytes)?;
-    SstReader::cache_uploaded(&core.cache, sst, &bytes).await
+    match core.store.put_if_not_exists(&obj.path, data.clone()).await {
+        Ok(()) => {
+            if warm_cache {
+                SstReader::cache_uploaded(&core.cache, sst, data).await?;
+            }
+            Ok(())
+        }
+        Err(Cpe::AlreadyExists) => {
+            let bytes = core
+                .store
+                .get(&obj.path)
+                .await?
+                .ok_or_else(|| cor("uploaded object disappeared"))?;
+            obj.check(&bytes)?;
+            if warm_cache {
+                SstReader::cache_uploaded(&core.cache, sst, &bytes).await?;
+            }
+            Ok(())
+        }
+        Err(Cpe::Other(e)) => Err(e),
+    }
 }
 
 impl Upload {
     /// Pin each immutable version in M before uploading and installing in D.
     pub async fn upload(&self) -> R<()> {
-        for ((sst, obj), data) in self.plan.files.iter().zip(&self.bytes) {
-            upload_sst(&self.core, sst, obj, data).await?;
+        if self.plan.files.len() <= 1 {
+            for ((sst, obj), data) in self.plan.files.iter().zip(&self.bytes) {
+                upload_sst(&self.core, sst, obj, data, true, true).await?;
+            }
+            return Ok(());
         }
+        futures::future::try_join_all(self.plan.files.iter().zip(&self.bytes).map(
+            |((sst, obj), data)| upload_sst(&self.core, sst, obj, data, true, true),
+        ))
+        .await?;
         Ok(())
     }
 }
 
 impl DataMachine {
-    pub(super) fn make_sst(
+    pub(super) fn make_sst_with_digest(
         &self,
         prefix: &str,
         level: u8,
         file: crate::sstable::BuiltSst,
+        digest: [u8; 32],
     ) -> (Sm, ObjectVersion, B) {
         let id = ulid::Ulid::new().to_string();
         let path = format!("{}{prefix}{id}.sst", self.prefix());
         let obj = ObjectVersion {
             owner: self.group.uuid,
             path: path.clone(),
-            digest: sum(&file.bytes),
+            digest,
             bytes: file.bytes.len() as u64,
         };
         let b = file.bounds;
@@ -84,7 +111,7 @@ impl DataMachine {
     pub fn needs_freeze(&self) -> bool {
         let a = self.active.read();
         let g = a.core.state.read();
-        g.1.is_empty()
+        g.1.len() < 4
             && g.0.approx_size() >= a.core.cfg.memtable_size_bytes
             && !a.state.transactions.busy()
             && (self.mode != Mode::Strict || a.state.pending.is_empty())
@@ -104,14 +131,22 @@ impl DataMachine {
         let through = mem.max_wal_seq();
         let timestamp = mem.max_ts();
         let (bs, bp) = (core.cfg.sst_block_size_bytes, core.cfg.bloom_bits_per_key);
-        let (built, locks) = blocking("raft flush", move || {
-            crate::compaction::build_l0_cfs(&mem, bs, bp)
+        let (built_digests, locks) = blocking("raft flush", move || -> R<_> {
+            let (built, locks) = crate::compaction::build_l0_cfs(&mem, bs, bp)?;
+            let with_sum: Vec<_> = built
+                .into_iter()
+                .map(|(pfx, f)| {
+                    let d = sum(&f.bytes);
+                    (pfx, f, d)
+                })
+                .collect();
+            Ok((with_sum, locks))
         })
         .await??;
         let mut files = Vec::new();
         let mut bytes = Vec::new();
-        for (prefix, file) in built {
-            let (sst, obj, payload) = self.make_sst(prefix, 0, file);
+        for (prefix, file, digest) in built_digests {
+            let (sst, obj, payload) = self.make_sst_with_digest(prefix, 0, file, digest);
             files.push((sst, obj));
             bytes.push(payload);
         }
@@ -195,7 +230,14 @@ impl DataMachine {
         state.cursor.manifest = m.manifest_id;
         state.cursor.last_changed = at.index;
         g.2 = Arc::new(m);
-        g.1.pop_front();
+        let dropped_mem = g.1.pop_front();
+        drop(g);
+        if let Some(mem) = dropped_mem
+            && mem.approx_size() >= (64 << 10)
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            h.spawn_blocking(move || drop(mem));
+        }
         Ok(())
     }
 }

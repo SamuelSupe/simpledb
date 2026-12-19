@@ -46,7 +46,7 @@ async fn test_v18_storage_l2_cache_replace_pitr_post_manifest_gap_and_backfill()
     let tmp = tempfile::tempdir().unwrap();
     // 1. TieredCache L2 disk cache must NOT unlink live `.blk` files on concurrent/duplicate put_decoded.
     let l2_dir = tmp.path().join("l2_cache"); let cache = TieredCache::new(4 * 1024 * 1024, Some(l2_dir.to_string_lossy().into_owned()));
-    let key = BlockCacheKey { sst_id: 42, offset: 0 }; let decoded = Arc::new(DecodedBlock { entries: Vec::new(), approx_bytes: 64 });
+    let key = BlockCacheKey { sst_id: 42, offset: 0 }; let decoded = Arc::new(DecodedBlock::empty(64));
     let raw = Bytes::from_static(b"live-block-bytes-v18"); for _ in 0..8 { cache.put_decoded(key, "01TEST_SST_V18", decoded.clone(), Some(raw.clone())); }
     tokio::time::sleep(Duration::from_millis(80)).await; let got = cache.get_raw_l2("01TEST_SST_V18", 0).await;
     assert_eq!(got.as_deref(), Some(b"live-block-bytes-v18".as_slice()));

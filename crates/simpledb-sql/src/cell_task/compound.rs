@@ -51,7 +51,7 @@ pub fn build_bytes(rows: &[Row]) -> Option<u64> {
 }
 
 struct Dimension {
-    index: HashMap<[i64; 2], usize>,
+    index: crate::vec_batch::FastMap<[i64; 2], usize>,
     payload: Vec<Datum>,
     width: usize,
 }
@@ -65,7 +65,7 @@ impl Dimension {
         }
         budget.charge_mem(bytes + incoming)?;
         let width = rows[0].len() - 2;
-        let mut index = HashMap::with_capacity(rows.len());
+        let mut index = crate::vec_batch::FastMap::with_capacity_and_hasher(rows.len(), Default::default());
         let mut payload = Vec::with_capacity(width * rows.len());
         for (n, row) in rows.into_iter().enumerate() {
             budget.tick(n)?;
@@ -152,10 +152,10 @@ pub(super) async fn execute(
     let group = CompiledFusedAgg::compile(agg)?;
     let mut sink = FusedAggSink::new(&group);
     let mut matches = Vec::<Match>::new();
-    let mut heads = HashMap::<i64, usize>::new();
+    let mut heads = crate::vec_batch::FastMap::<i64, usize>::default();
     prof.broadcast_joins.fetch_add(1, Ordering::Relaxed);
     prof.colocated_joins.fetch_add(1, Ordering::Relaxed);
-    stream_scan_range(
+    stream_scan_range_opts(
         engine,
         fact,
         tid,
@@ -163,6 +163,7 @@ pub(super) async fn execute(
         scan,
         compiled,
         None,
+        true,
         true,
         0,
         budget,

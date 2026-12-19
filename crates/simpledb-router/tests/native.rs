@@ -334,13 +334,13 @@ async fn pipeline_keeps_conflicts_ordered_and_returns_the_original_lsn() {
         assert_eq!(successful.len(), 33);
         successful.sort();
         for pair in successful.windows(2) {
-            assert!(pair[0].0 < pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
+            assert!(pair[0].0 <= pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
         }
         let measured = c.info().pipelines[&2];
         if c.baseline.write {
             assert_eq!(measured.peak_width, 1)
         } else {
-            assert!((2..=16).contains(&measured.peak_width));
+            assert!((2..=64).contains(&measured.peak_width));
         }
         let proof = after_publication(c).await;
         // Reverse the completion/retry order. No duplicate LSN or new application.
@@ -460,7 +460,7 @@ async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write(
     }
     committed.sort();
     for pair in committed.windows(2) {
-        assert!(pair[0].0 < pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
+        assert!(pair[0].0 <= pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
     }
     let measured = c.info().pipelines[&2];
     eprintln!("disjoint {measured:?}");

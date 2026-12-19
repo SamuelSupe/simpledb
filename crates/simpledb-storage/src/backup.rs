@@ -119,8 +119,7 @@ impl Manifest {
             return false;
         }
         if self.strict.is_some() {
-            if self.owner.mode != Mode::Strict
-                || self.base
+            if self.base
                 || self.round != prev.round
                 || self.safe_ts != prev.safe_ts
                 || self
@@ -210,6 +209,7 @@ pub struct Repository {
     store: ObjectStoreClient,
     spec: Arc<ClusterSpec>,
     staging: Arc<archive::Staging>,
+    verified: Arc<parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>>,
 }
 pub(super) fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
@@ -232,7 +232,29 @@ impl Repository {
             spec,
             store,
             staging: Default::default(),
+            verified: Default::default(),
         }
+    }
+    fn note_verified(&self, digest: [u8; 32]) {
+        let mut set = self.verified.lock();
+        if set.len() >= 8192 {
+            set.clear();
+        }
+        set.insert(digest);
+    }
+    pub(super) fn is_verified(&self, blob: &Blob) -> bool {
+        self.verified.lock().contains(&blob.digest)
+    }
+    pub(super) async fn ensure_present(&self, blob: &Blob) -> R<()> {
+        if self.is_verified(blob) {
+            return Ok(());
+        }
+        let path = self.path(blob);
+        if self.store.exists(&path).await? {
+            self.note_verified(blob.digest);
+            return Ok(());
+        }
+        Err(cor(format!("missing backup object {path}")))
     }
     fn path(&self, blob: &Blob) -> String {
         let id = self.spec.identity;
@@ -249,16 +271,22 @@ impl Repository {
             bytes: bytes.len() as u64,
         };
         let path = self.path(&blob);
-        let write = self.store.put_if_not_exists(&path, bytes).await;
-        match self.get(&blob).await {
-            Ok(_) => Ok(blob),
-            Err(e) => {
-                if let Err(crate::store::ConditionalPutError::Other(err)) = write {
-                    Err(err)
-                } else {
-                    Err(e)
-                }
+        match self.store.put_if_not_exists(&path, bytes).await {
+            Ok(()) => {
+                self.note_verified(blob.digest);
+                Ok(blob)
             }
+            Err(crate::store::ConditionalPutError::AlreadyExists) => {
+                if self.is_verified(&blob) {
+                    return Ok(blob);
+                }
+                self.get(&blob).await?;
+                Ok(blob)
+            }
+            Err(crate::store::ConditionalPutError::Other(err)) => match self.get(&blob).await {
+                Ok(_) => Ok(blob),
+                Err(_) => Err(err),
+            },
         }
     }
     pub async fn get(&self, blob: &Blob) -> R<B> {
@@ -271,6 +299,7 @@ impl Repository {
         if data.len() as u64 != blob.bytes || digest(&data) != blob.digest {
             return Err(cor(format!("wrong backup contents {path}")));
         }
+        self.note_verified(blob.digest);
         Ok(data)
     }
     pub async fn preflight(&self) -> R<()> {
@@ -346,10 +375,9 @@ impl Repository {
         }
         Ok(Some((head, tag)))
     }
-    pub async fn get_manifest(&self, blob: &Blob, owner: &Owner) -> R<Manifest> {
-        let manifest: Manifest = decode(&self.get(blob).await?)?;
+    pub(super) fn validate_manifest(&self, manifest: &Manifest, owner: &Owner) -> R<()> {
         if manifest.owner != *owner
-            || (manifest.strict.is_some() && (manifest.base || owner.mode != Mode::Strict))
+            || (manifest.strict.is_some() && manifest.base)
             || manifest.sequence == 0
             || manifest.pieces.len() != self.spec.groups().count()
             || (manifest.sequence == 1) != (manifest.parent.is_none())
@@ -366,6 +394,11 @@ impl Repository {
         {
             return Err(cor("manifest does not cover the configured groups"));
         }
+        Ok(())
+    }
+    pub async fn get_manifest(&self, blob: &Blob, owner: &Owner) -> R<Manifest> {
+        let manifest: Manifest = decode(&self.get(blob).await?)?;
+        self.validate_manifest(&manifest, owner)?;
         Ok(manifest)
     }
     pub async fn latest(&self) -> R<(Head, Manifest)> {

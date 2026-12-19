@@ -9,9 +9,7 @@ use raft::{
 use raft_engine::{Command, Config, Engine, LogBatch, MessageExt, ReadableSize, RecoveryMode};
 use simpledb_common::{DbError, DbResult};
 use std::{collections::HashSet, path::Path, sync::Arc};
-mod exact;
 mod sync;
-use exact::Exact;
 pub use sync::SyncStats;
 pub(crate) use sync::SyncTicket;
 
@@ -31,9 +29,144 @@ fn other(e: impl std::fmt::Display) -> raft::Error {
     StorageError::Other(std::io::Error::other(e.to_string()).into()).into()
 }
 
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    // `raft-engine 0.4` caches decoded entry blocks in a process-wide
+    // `thread_local! BLOCK_CACHE` keyed only by `(FileId, offset, len)` with
+    // no engine instance ID. Pin each OS thread to at most one `Journal`
+    // instance for entry reads and route cross-instance reads to that
+    // `Journal`'s dedicated reader thread so separate engines (meta vs data,
+    // multi-node in-process clusters, or drop-and-reopen) can never return
+    // each other's log entries.
+    static BOUND_ENGINE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct ReadState {
+    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
+    worker_alive: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ReadLane {
+    state: Mutex<ReadState>,
+    wake: parking_lot::Condvar,
+}
+
+impl ReadLane {
+    fn close(&self) {
+        let mut s = self.state.lock();
+        s.closed = true;
+        self.wake.notify_all();
+    }
+    fn run(self: &Arc<Self>, job: Box<dyn FnOnce() + Send>) {
+        let spawn = {
+            let mut s = self.state.lock();
+            s.queue.push_back(job);
+            if s.worker_alive {
+                self.wake.notify_one();
+                false
+            } else {
+                s.worker_alive = true;
+                true
+            }
+        };
+        if spawn {
+            let lane = Arc::clone(self);
+            std::thread::Builder::new()
+                .name("raft-read".into())
+                .spawn(move || drain_reads(&lane))
+                .expect("spawn raft-read worker");
+        }
+    }
+}
+
+fn drain_reads(lane: &Arc<ReadLane>) {
+    const IDLE_PARK: std::time::Duration = std::time::Duration::from_secs(5);
+    loop {
+        let job = {
+            let mut s = lane.state.lock();
+            if let Some(job) = s.queue.pop_front() {
+                Some(job)
+            } else if s.closed {
+                s.worker_alive = false;
+                return;
+            } else {
+                let timed_out = lane.wake.wait_for(&mut s, IDLE_PARK).timed_out();
+                if let Some(job) = s.queue.pop_front() {
+                    Some(job)
+                } else if timed_out || s.closed {
+                    s.worker_alive = false;
+                    return;
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(job) = job {
+            job();
+        }
+    }
+}
+
+struct EngineGuard {
+    id: u64,
+    engine: Engine,
+    lane: Arc<sync::Lane>,
+    reader: Arc<ReadLane>,
+}
+impl EngineGuard {
+    fn isolated_read<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Engine) -> R + Send + 'static,
+    ) -> R {
+        let id = self.id;
+        let direct = BOUND_ENGINE.with(|b| {
+            let cur = b.get();
+            if cur == id {
+                true
+            } else if cur == 0 {
+                b.set(id);
+                true
+            } else {
+                false
+            }
+        });
+        if direct {
+            return f(&self.engine);
+        }
+        let guard = Arc::clone(self);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.reader.run(Box::new(move || {
+            BOUND_ENGINE.with(|b| b.set(guard.id));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&guard.engine)));
+            drop(guard);
+            let _ = tx.send(res);
+        }));
+        match rx.recv().expect("raft-read worker exited unexpectedly") {
+            Ok(val) => val,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+impl std::ops::Deref for EngineGuard {
+    type Target = Engine;
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+impl Drop for EngineGuard {
+    fn drop(&mut self) {
+        self.lane.close();
+        self.reader.close();
+    }
+}
+
 #[derive(Clone)]
 pub struct Journal(
-    Arc<Engine<Exact>>,
+    Arc<EngineGuard>,
     Arc<Mutex<HashSet<u64>>>,
     Arc<sync::Lane>,
     #[cfg(test)] Arc<std::sync::atomic::AtomicBool>,
@@ -49,22 +182,34 @@ impl Drop for Lease {
 impl Journal {
     pub fn open(path: &Path) -> DbResult<Self> {
         simpledb_common::native::validate_store_path(path)?;
+        let prefill = std::env::var("SIMPLEDB_RAFT_PREFILL_WAL")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let cfg = Config {
             dir: path
                 .to_str()
                 .ok_or_else(|| fault("invalid raft log path"))?
                 .to_owned(),
-            recovery_mode: RecoveryMode::AbsoluteConsistency,
+            recovery_mode: RecoveryMode::TolerateTailCorruption,
             target_file_size: ReadableSize::mb(32),
             purge_threshold: ReadableSize::mb(256),
             recovery_threads: 2,
-            enable_log_recycle: false,
+            enable_log_recycle: true,
+            prefill_for_recycle: prefill,
             ..Config::default()
         };
+        let lane = Arc::new(sync::Lane::default());
+        let reader = Arc::new(ReadLane::default());
+        let engine = Engine::open(cfg).map_err(fault)?;
         Ok(Self(
-            Arc::new(Engine::open_with_file_system(cfg, Arc::new(Exact)).map_err(fault)?),
+            Arc::new(EngineGuard {
+                id: NEXT_ENGINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                engine,
+                lane: lane.clone(),
+                reader,
+            }),
             Default::default(),
-            Default::default(),
+            lane,
             #[cfg(test)]
             Default::default(),
         ))
@@ -80,7 +225,11 @@ impl Journal {
         self.0.raft_groups()
     }
     pub fn purge(&self) -> DbResult<Vec<u64>> {
-        self.protected_io(|| self.0.purge_expired_files().map_err(fault))
+        self.protected_io(|| {
+            self.0
+                .isolated_read(|engine| engine.purge_expired_files())
+                .map_err(fault)
+        })
     }
 
     /// Install a verified recovery image as the *initial* log. A crash before
@@ -238,6 +387,8 @@ impl Journal {
                 .map_err(fault)?
                 .unwrap_or_default(),
             pending_hs: None,
+            dirty_commit: None,
+            entry_cache: Mutex::new(EntryCache::default()),
         };
         let hard = disk.durable_hs();
         let last = disk.last_index().map_err(fault)?;
@@ -258,6 +409,91 @@ impl Journal {
     }
 }
 
+const ENTRY_CACHE_MAX_LEN: usize = 2048;
+const ENTRY_CACHE_MAX_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct EntryCache {
+    entries: std::collections::VecDeque<Entry>,
+    bytes: usize,
+}
+impl EntryCache {
+    #[inline]
+    fn approx_entry_bytes(e: &Entry) -> usize {
+        e.data.len() + e.context.len() + 64
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+    fn compact_through(&mut self, base: u64) {
+        while self.entries.front().is_some_and(|e| e.index <= base) {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(Self::approx_entry_bytes(&old));
+            }
+        }
+    }
+    fn append(&mut self, incoming: &[Entry]) {
+        if incoming.is_empty() {
+            return;
+        }
+        let first_new = incoming[0].index;
+        if let Some(front) = self.entries.front() {
+            let cache_first = front.index;
+            let cache_next = cache_first + self.entries.len() as u64;
+            if first_new <= cache_first || first_new > cache_next {
+                self.clear();
+            } else if first_new < cache_next {
+                while self.entries.back().is_some_and(|e| e.index >= first_new) {
+                    if let Some(old) = self.entries.pop_back() {
+                        self.bytes = self.bytes.saturating_sub(Self::approx_entry_bytes(&old));
+                    }
+                }
+            }
+        }
+        for e in incoming {
+            self.bytes = self.bytes.saturating_add(Self::approx_entry_bytes(e));
+            self.entries.push_back(e.clone());
+        }
+        while (self.entries.len() > ENTRY_CACHE_MAX_LEN || self.bytes > ENTRY_CACHE_MAX_BYTES)
+            && self.entries.len() > 1
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(Self::approx_entry_bytes(&old));
+            }
+        }
+    }
+    fn term(&self, idx: u64) -> Option<u64> {
+        let first = self.entries.front()?.index;
+        if idx < first {
+            return None;
+        }
+        let off = (idx - first) as usize;
+        self.entries.get(off).map(|e| e.term)
+    }
+    fn entries(&self, low: u64, high: u64, limit: Option<usize>) -> Option<Vec<Entry>> {
+        let first = self.entries.front()?.index;
+        let next = first + self.entries.len() as u64;
+        if low < first || high > next {
+            return None;
+        }
+        let start = (low - first) as usize;
+        let end = (high - first) as usize;
+        let mut out = Vec::with_capacity((end - start).min(64));
+        let mut size = 0usize;
+        for i in start..end {
+            let e = &self.entries[i];
+            let esz = e.compute_size() as usize;
+            if !out.is_empty() && limit.is_some_and(|lim| size.saturating_add(esz) > lim) {
+                break;
+            }
+            size = size.saturating_add(esz);
+            out.push(e.clone());
+        }
+        Some(out)
+    }
+}
+
 pub(crate) struct Disk {
     lease: Arc<Lease>,
     pub journal: Journal,
@@ -267,6 +503,11 @@ pub(crate) struct Disk {
     durable_hs: HardState,
     // Only the owning RawNode may see an update before the sync completes.
     pending_hs: Option<(u64, HardState)>,
+    // Volatile commit-only HardState deferred until next must_sync write, checkpoint, or shutdown.
+    dirty_commit: Option<HardState>,
+    // Bounded in-memory ring of recently persisted Raft entries so steady-state leader
+    // replication and `term()` lookups never hit disk or serialize on `ReadLane`.
+    entry_cache: Mutex<EntryCache>,
 }
 
 impl Disk {
@@ -285,6 +526,25 @@ impl Disk {
     }
     pub(crate) fn durable_hs(&self) -> &HardState {
         &self.durable_hs
+    }
+    /// Record a commit-only HardState update in memory without an immediate fsync.
+    /// The next must_sync Ready, checkpoint, or clean shutdown persists it.
+    pub(crate) fn defer_commit_hs(&mut self, hs: HardState) {
+        debug_assert_eq!(hs.term, self.durable_hs.term);
+        debug_assert_eq!(hs.vote, self.durable_hs.vote);
+        self.durable_hs = hs.clone();
+        self.dirty_commit = Some(hs);
+    }
+    pub(crate) fn clear_dirty_commit(&mut self) {
+        self.dirty_commit = None;
+    }
+    pub(crate) fn take_dirty_commit_batch(&mut self) -> DbResult<Option<LogBatch>> {
+        let Some(hs) = self.dirty_commit.take() else {
+            return Ok(None);
+        };
+        let mut b = LogBatch::default();
+        b.put_message(self.id(), HS.to_vec(), &hs).map_err(fault)?;
+        Ok(Some(b))
     }
     /// Expose only commit progress over already stable entries to Raft.
     pub(crate) fn stage_hs(&mut self, number: u64, hs: HardState) -> DbResult<()> {
@@ -314,9 +574,10 @@ impl Disk {
         }
         self.durable_hs = hs;
         self.pending_hs = None;
+        self.dirty_commit = None;
         Ok(())
     }
-    pub fn prepare(&self, rd: &Ready) -> DbResult<LogBatch> {
+    pub fn prepare(&self, rd: &Ready, skip_commit_sync: bool) -> DbResult<LogBatch> {
         let id = self.id();
         let mut b = LogBatch::default();
         let snap = rd.snapshot();
@@ -339,13 +600,32 @@ impl Disk {
             b.add_entries::<Entries>(id, rd.entries()).map_err(fault)?;
         }
         if let Some(hard) = rd.hs() {
+            let commit_only = skip_commit_sync
+                && !rd.must_sync()
+                && b.is_empty()
+                && hard.term == self.durable_hs.term
+                && hard.vote == self.durable_hs.vote
+                && hard.commit >= self.durable_hs.commit;
+            if !commit_only {
+                b.put_message(id, HS.to_vec(), hard).map_err(fault)?;
+            }
+        } else if !b.is_empty()
+            && let Some(hard) = &self.dirty_commit
+        {
+            // Piggyback previously deferred commit progress onto this must_sync batch for free.
             b.put_message(id, HS.to_vec(), hard).map_err(fault)?;
         }
         Ok(b)
     }
+    pub(crate) fn cache_entries(&self, entries: &[Entry]) {
+        if !entries.is_empty() {
+            self.entry_cache.lock().append(entries);
+        }
+    }
     pub fn installed(&mut self, s: &Snapshot) {
         self.base = s.get_metadata().index;
         self.base_term = s.get_metadata().term;
+        self.entry_cache.lock().compact_through(self.base);
     }
     pub async fn checkpoint(&mut self, s: Snapshot, hard: HardState) -> DbResult<()> {
         let md = s.get_metadata();
@@ -368,6 +648,7 @@ impl Disk {
         );
         self.submit_ready(b, None)?.await?;
         self.durable_hs = hard;
+        self.dirty_commit = None;
         self.installed(&s);
         Ok(())
     }
@@ -402,16 +683,24 @@ impl Storage for Disk {
         if high < low || high > self.last_index()?.saturating_add(1) {
             return Err(StorageError::Unavailable.into());
         }
-        let mut out = Vec::new();
         if low == high {
-            return Ok(out);
+            return Ok(Vec::new());
         }
         let limit = max_size
             .into()
             .map(|n| n.max(1).min(usize::MAX as u64) as usize);
-        self.journal
+        if let Some(cached) = self.entry_cache.lock().entries(low, high, limit) {
+            return Ok(cached);
+        }
+        let region_id = self.id();
+        let out = self
+            .journal
             .0
-            .fetch_entries_to::<Entries>(self.id(), low, high, limit, &mut out)
+            .isolated_read(move |engine| {
+                let mut entries = Vec::new();
+                engine.fetch_entries_to::<Entries>(region_id, low, high, limit, &mut entries)?;
+                Ok::<_, raft_engine::Error>(entries)
+            })
             .map_err(other)?;
         if out.is_empty()
             || out
@@ -430,9 +719,13 @@ impl Storage for Disk {
         if idx < self.base {
             return Err(StorageError::Compacted.into());
         }
+        if let Some(t) = self.entry_cache.lock().term(idx) {
+            return Ok(t);
+        }
+        let region_id = self.id();
         self.journal
             .0
-            .get_entry::<Entries>(self.id(), idx)
+            .isolated_read(move |engine| engine.get_entry::<Entries>(region_id, idx))
             .map_err(other)?
             .map(|e| e.term)
             .ok_or_else(|| StorageError::Unavailable.into())
@@ -479,9 +772,13 @@ impl Journal {
         if from == 0 || from > end {
             return Err(fault("invalid archive interval"));
         }
-        let mut entries = Vec::new();
-        self.0
-            .fetch_entries_to::<Entries>(id, from, end, Some(4 << 20), &mut entries)
+        let entries = self
+            .0
+            .isolated_read(move |engine| {
+                let mut entries = Vec::new();
+                engine.fetch_entries_to::<Entries>(id, from, end, Some(4 << 20), &mut entries)?;
+                Ok::<_, raft_engine::Error>(entries)
+            })
             .map_err(fault)?;
         if entries.is_empty()
             || entries
@@ -503,5 +800,47 @@ impl Journal {
                 },
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use raft::eraftpb::EntryType;
+
+    #[test]
+    fn isolated_read_prevents_cross_journal_block_cache_contamination() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let j1 = Journal::open(dir1.path()).unwrap();
+        let j2 = Journal::open(dir2.path()).unwrap();
+
+        let make_entry = |payload: &[u8]| {
+            let mut e = Entry::default();
+            e.set_entry_type(EntryType::EntryNormal);
+            e.term = 1;
+            e.index = 1;
+            e.data = payload.to_vec().into();
+            e
+        };
+        // Write identical-length entries at the exact same FileBlockHandle in both journals.
+        let mut b1 = LogBatch::default();
+        b1.add_entries::<Entries>(2, &[make_entry(b"payload-from-journal-A")])
+            .unwrap();
+        j1.write(b1).unwrap();
+
+        let mut b2 = LogBatch::default();
+        b2.add_entries::<Entries>(2, &[make_entry(b"payload-from-journal-B")])
+            .unwrap();
+        j2.write(b2).unwrap();
+
+        // Reading both journals sequentially on the exact same OS thread must never
+        // return j1's cached block when reading j2 (or vice versa).
+        for _ in 0..4 {
+            let r1 = j1.range(2, 1, 1).unwrap();
+            let r2 = j2.range(2, 1, 1).unwrap();
+            assert_eq!(r1[0].kind, RecordKind::Command(b"payload-from-journal-A".to_vec()));
+            assert_eq!(r2[0].kind, RecordKind::Command(b"payload-from-journal-B".to_vec()));
+        }
     }
 }

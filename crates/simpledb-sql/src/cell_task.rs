@@ -10,11 +10,11 @@
 //! - `TopN` (strictly memory- and row-bounded partial sort releasing evicted row bytes)
 
 use crate::collated_ops::{EvalStep, PredStep};
-use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, join::JoinScan, sort_and_slice_collated_nf};
+use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, cmp_keys, join::JoinScan, sort_and_slice_collated_nf};
 use crate::dist_plan as dp;
 use crate::expr::{self as ex, CompiledPred, EqKey, RowScope};
 use crate::parser::format_mysql_node as fmt_sql;
-use crate::partial_agg::{AccState, GroupTable, PartialAggBatch, PartialAggItem, PartialAggState};
+use crate::partial_agg::{AccState, GroupTable, PartialAggBatch, PartialAggItem, PartialAggPlan, PartialAggState};
 use crate::qos::{QueryProfileCounters, QueryProfileSnapshot, QueryQos, approx_row_bytes};
 use crate::rel_plan::{RelCol, RelTable, batch::MatchKeys, eval_rel_select};
 use crate::row_io::{parse_single_expr, populate_generated_columns};
@@ -113,6 +113,13 @@ pub enum RuntimeFilter {
     ExactI64 { col_idx: usize, sorted_keys: Vec<i64> },
     /// Exact sorted deduplicated binary UTF-8 strings checked directly on raw SST bytes.
     ExactStrBin { col_idx: usize, sorted_keys: Vec<String> },
+    /// Exact sorted deduplicated ASCII strings checked directly on raw SST bytes under CI/PAD collations.
+    ExactStrCi {
+        col_idx: usize,
+        ascii_ci: bool,
+        pad_space: bool,
+        sorted_norm_keys: Vec<String>,
+    },
     /// Bounded 64-bit word Bloom filter over `EqKey` hash (zero false negatives for compatible domains).
     Bloom64 { col_idx: usize, coll: Collation, mask: u64, words: Vec<u64>, k: u8 },
 }
@@ -169,16 +176,40 @@ impl RuntimeFilter {
                 return dedup_capped(&mut ints).then_some(Self::ExactI64 { col_idx, sorted_keys: ints });
             }
         }
-        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) && !coll.normalizes_keys() {
-            let mut strs = Vec::with_capacity(all_keys.len().min(MAX_RUNTIME_FILTER_KEYS));
-            for d in all_keys {
-                let Datum::String(s) = d else { return None };
-                strs.push(s);
-                if strs.len() > MAX_RUNTIME_FILTER_KEYS * 2 && !dedup_capped(&mut strs) {
-                    return None;
+        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) && coll != Collation::GbkChineseCi {
+            let ascii_ci = coll.is_case_insensitive();
+            let pad_space = coll.pad_space();
+            if !ascii_ci && !pad_space {
+                let mut strs = Vec::with_capacity(all_keys.len().min(MAX_RUNTIME_FILTER_KEYS));
+                for d in all_keys {
+                    let Datum::String(s) = d else { return None };
+                    strs.push(s);
+                    if strs.len() > MAX_RUNTIME_FILTER_KEYS * 2 && !dedup_capped(&mut strs) {
+                        return None;
+                    }
+                }
+                return dedup_capped(&mut strs).then_some(Self::ExactStrBin { col_idx, sorted_keys: strs });
+            }
+            if all_keys.iter().all(|d| matches!(d, Datum::String(s) if !ascii_ci || s.is_ascii())) {
+                let mut strs = Vec::with_capacity(all_keys.len().min(MAX_RUNTIME_FILTER_KEYS));
+                for d in &all_keys {
+                    let Datum::String(s) = d else { return None };
+                    let trimmed = if pad_space { s.trim_end_matches(' ') } else { s.as_str() };
+                    let norm = if ascii_ci { trimmed.to_ascii_uppercase() } else { trimmed.to_owned() };
+                    strs.push(norm);
+                    if strs.len() > MAX_RUNTIME_FILTER_KEYS * 2 && !dedup_capped(&mut strs) {
+                        return None;
+                    }
+                }
+                if dedup_capped(&mut strs) {
+                    return Some(Self::ExactStrCi {
+                        col_idx,
+                        ascii_ci,
+                        pad_space,
+                        sorted_norm_keys: strs,
+                    });
                 }
             }
-            return dedup_capped(&mut strs).then_some(Self::ExactStrBin { col_idx, sorted_keys: strs });
         }
 
         // Domain-verified Bloom64 over EqKey hashes.
@@ -211,7 +242,10 @@ impl RuntimeFilter {
 
     pub fn col_idx(&self) -> usize {
         match self {
-            Self::ExactI64 { col_idx, .. } | Self::ExactStrBin { col_idx, .. } | Self::Bloom64 { col_idx, .. } => *col_idx,
+            Self::ExactI64 { col_idx, .. }
+            | Self::ExactStrBin { col_idx, .. }
+            | Self::ExactStrCi { col_idx, .. }
+            | Self::Bloom64 { col_idx, .. } => *col_idx,
         }
     }
 
@@ -223,7 +257,15 @@ impl RuntimeFilter {
             }),
             Self::ExactStrBin { col_idx, sorted_keys } if sorted_keys.len() <= 512 => Some(RawColPred {
                 col_idx: *col_idx,
-                cond: RawPredCond::StrIn { vals: sorted_keys.clone(), ascii_ci: false },
+                cond: RawPredCond::StrIn { vals: sorted_keys.clone(), ascii_ci: false, pad_space: false },
+            }),
+            Self::ExactStrCi { col_idx, ascii_ci, pad_space, sorted_norm_keys } if sorted_norm_keys.len() <= 512 => Some(RawColPred {
+                col_idx: *col_idx,
+                cond: RawPredCond::StrIn {
+                    vals: sorted_norm_keys.clone(),
+                    ascii_ci: *ascii_ci,
+                    pad_space: *pad_space,
+                },
             }),
             _ => None,
         }
@@ -240,6 +282,31 @@ impl RuntimeFilter {
             },
             Self::ExactStrBin { col_idx, sorted_keys } => match row.get(*col_idx) {
                 Some(Datum::String(s)) => sorted_keys.binary_search(s).is_ok(),
+                Some(Datum::Null) | None => false,
+                _ => true,
+            },
+            Self::ExactStrCi { col_idx, ascii_ci, pad_space, sorted_norm_keys } => match row.get(*col_idx) {
+                Some(Datum::String(s)) => {
+                    if *ascii_ci && !s.is_ascii() {
+                        return true;
+                    }
+                    let trimmed = if *pad_space { s.trim_end_matches(' ') } else { s.as_str() };
+                    if *ascii_ci {
+                        sorted_norm_keys
+                            .binary_search_by(|k| {
+                                for (kb, sb) in k.bytes().zip(trimmed.bytes()) {
+                                    let ord = kb.cmp(&sb.to_ascii_uppercase());
+                                    if ord != std::cmp::Ordering::Equal {
+                                        return ord;
+                                    }
+                                }
+                                k.len().cmp(&trimmed.len())
+                            })
+                            .is_ok()
+                    } else {
+                        sorted_norm_keys.binary_search_by(|k| k.as_str().cmp(trimmed)).is_ok()
+                    }
+                }
                 Some(Datum::Null) | None => false,
                 _ => true,
             },
@@ -810,7 +877,7 @@ impl<'a> FusedAggSink<'a> {
     }
 }
 
-struct CompiledCellScan {
+pub(crate) struct CompiledCellScan {
     compiled: crate::dist_cell::join::CompiledJoinScan,
     raw_rf_preds: Vec<RawColPred>,
     raw_rf_max_col: usize,
@@ -867,13 +934,261 @@ impl CompiledCellScan {
         Ok((start, end))
     }
 
-    /// Zero-`Bytes` raw filter + runtime filter + pruned slice decode + projection.
+    /// Directly decode a single typed PAX cell into a `Datum` without row reconstruction.
+    /// Returns `None` for `Generic` or invalid UTF-8 so caller falls back cleanly to exact scalar decode.
+    #[inline]
+    pub(crate) fn decode_pax_cell(pax: &simpledb_storage::PaxBlock, ci: usize, ri: usize) -> Option<Datum> {
+        use simpledb_storage::PaxColKind;
+        let m = pax.col_meta(ci)?;
+        match m.kind {
+            PaxColKind::AllNull => Some(Datum::Null),
+            PaxColKind::I64 => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Int64(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
+                }
+            }
+            PaxColKind::Date => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Date(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap())))
+                }
+            }
+            PaxColKind::Timestamp => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Timestamp(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
+                }
+            }
+            PaxColKind::Decimal16 => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Decimal(simpledb_common::Decimal::deserialize(
+                        data[ri * 16..ri * 16 + 16].try_into().unwrap(),
+                    )))
+                }
+            }
+            PaxColKind::Bool => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Bool(data[ri] != 0))
+                }
+            }
+            PaxColKind::F64 => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::Float64(f64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
+                }
+            }
+            PaxColKind::U64 => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    Some(Datum::UInt64(u64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
+                }
+            }
+            PaxColKind::Str => match pax.var_cell_at(ci, ri) {
+                None => Some(Datum::Null),
+                Some(b) => std::str::from_utf8(b).ok().map(|s| Datum::String(s.to_owned())),
+            },
+            PaxColKind::Bytes => match pax.var_cell_at(ci, ri) {
+                None => Some(Datum::Null),
+                Some(b) => Some(Datum::Bytes(Bytes::copy_from_slice(b))),
+            },
+            PaxColKind::Generic => None,
+        }
+    }
+
+    /// Evaluate conjunctive `RawColPred`s directly on contiguous `PaxBlock` column arrays.
+    /// Splits `rows` into `sel` (`ExactMatch`) and `fb` (`NeedsFallback`); returns `rejected_count`.
+    pub(crate) fn filter_pax_preds(
+        pax: &simpledb_storage::PaxBlock,
+        preds: &[RawColPred],
+        sel: &mut Vec<u32>,
+        fb: &mut Vec<u32>,
+    ) -> usize {
+        use simpledb_common::codec::cell_tags;
+        use simpledb_storage::PaxColKind;
+        let start_n = sel.len();
+        let fb_start = fb.len();
+        for pred in preds {
+            if sel.is_empty() {
+                break;
+            }
+            let ci = pred.col_idx;
+            let Some(meta) = pax.col_meta(ci) else {
+                fb.extend_from_slice(sel);
+                sel.clear();
+                break;
+            };
+            match (meta.kind, &pred.cond) {
+                (PaxColKind::AllNull, simpledb_common::codec::RawPredCond::IsNull) => {}
+                (PaxColKind::AllNull, _) => sel.clear(),
+                (PaxColKind::Date, simpledb_common::codec::RawPredCond::DateCmp(op, rhs)) => {
+                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
+                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
+                        if op.matches_ord(v.cmp(rhs)) { sel[w] = sel[i]; w += 1; }
+                    }
+                    sel.truncate(w);
+                }
+                (PaxColKind::Date, simpledb_common::codec::RawPredCond::DateBetween(lo, hi)) => {
+                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
+                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
+                        if v >= *lo && v <= *hi { sel[w] = sel[i]; w += 1; }
+                    }
+                    sel.truncate(w);
+                }
+                (PaxColKind::I64, simpledb_common::codec::RawPredCond::I64Cmp(op, rhs)) => {
+                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
+                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
+                        if op.matches_ord(v.cmp(rhs)) { sel[w] = sel[i]; w += 1; }
+                    }
+                    sel.truncate(w);
+                }
+                (PaxColKind::I64, simpledb_common::codec::RawPredCond::I64Between(lo, hi)) => {
+                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
+                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
+                        if v >= *lo && v <= *hi { sel[w] = sel[i]; w += 1; }
+                    }
+                    sel.truncate(w);
+                }
+                (
+                    PaxColKind::I64
+                    | PaxColKind::Date
+                    | PaxColKind::Timestamp
+                    | PaxColKind::Decimal16
+                    | PaxColKind::Bool
+                    | PaxColKind::F64
+                    | PaxColKind::U64,
+                    _,
+                ) => {
+                    let (kind, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                    let (tag, width) = match kind {
+                        PaxColKind::I64 => (cell_tags::INT64, 8usize),
+                        PaxColKind::Date => (cell_tags::DATE, 4usize),
+                        PaxColKind::Timestamp => (cell_tags::TIMESTAMP, 8usize),
+                        PaxColKind::Decimal16 => (cell_tags::DECIMAL, 16usize),
+                        PaxColKind::Bool => (cell_tags::BOOL, 1usize),
+                        PaxColKind::F64 => (cell_tags::FLOAT64, 8usize),
+                        PaxColKind::U64 => (cell_tags::UINT64, 8usize),
+                        _ => unreachable!(),
+                    };
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
+                        let m = if is_null {
+                            cd::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
+                        } else {
+                            cd::eval_raw_cell(tag, &data[ri * width..(ri + 1) * width], &pred.cond)
+                        };
+                        match m {
+                            cd::RawMatch::ExactMatch => { sel[w] = sel[i]; w += 1; }
+                            cd::RawMatch::Reject => {}
+                            cd::RawMatch::NeedsFallback => fb.push(sel[i]),
+                        }
+                    }
+                    sel.truncate(w);
+                }
+                (PaxColKind::Str | PaxColKind::Bytes, _) => {
+                    let (kind, bm, offs, payload) = pax.var_col_raw(ci).unwrap();
+                    let tag = if kind == PaxColKind::Str { cell_tags::STRING } else { cell_tags::BYTES };
+                    let mut w = 0usize;
+                    for i in 0..sel.len() {
+                        let ri = sel[i] as usize;
+                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
+                        let m = if is_null {
+                            cd::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
+                        } else {
+                            let s = u32::from_le_bytes(offs[ri * 4..ri * 4 + 4].try_into().unwrap()) as usize;
+                            let e = u32::from_le_bytes(offs[(ri + 1) * 4..(ri + 2) * 4].try_into().unwrap()) as usize;
+                            cd::eval_raw_cell(tag, &payload[s..e], &pred.cond)
+                        };
+                        match m {
+                            cd::RawMatch::ExactMatch => { sel[w] = sel[i]; w += 1; }
+                            cd::RawMatch::Reject => {}
+                            cd::RawMatch::NeedsFallback => fb.push(sel[i]),
+                        }
+                    }
+                    sel.truncate(w);
+                }
+                (PaxColKind::Generic, _) => {
+                    fb.extend_from_slice(sel);
+                    sel.clear();
+                }
+            }
+        }
+        start_n - sel.len() - (fb.len() - fb_start)
+    }
+
+    /// Decode ONLY projected/needed columns for row `ri` directly from a `PaxBlock` without
+    /// reconstructing full row bytes or touching unreferenced wide columns.
+    #[inline]
+    fn decode_pax_projected(
+        &self,
+        schema: &TableSchema,
+        pax: &simpledb_storage::PaxBlock,
+        ri: usize,
+        row_buf: &mut Row,
+    ) -> DbResult<Option<Option<Row>>> {
+        if self.has_virt || pax.col_count() < schema.columns.len() {
+            return Ok(None);
+        }
+        row_buf.resize(schema.columns.len(), Datum::Null);
+        for ci in 0..schema.columns.len() {
+            if self.needed_mask.as_deref().is_some_and(|m| !m[ci]) {
+                continue;
+            }
+            let Some(d) = Self::decode_pax_cell(pax, ci, ri) else {
+                return Ok(None);
+            };
+            row_buf[ci] = d;
+        }
+        for rf in &self.decoded_rfs {
+            if !rf.test_decoded_row(row_buf) {
+                return Ok(Some(None));
+            }
+        }
+        self.compiled.project_out(row_buf).map(Some)
+    }
+
+    /// Zero-`Bytes` raw filter + runtime filter + pruned slice decode into reusable scratch + right-sized projection.
     #[inline]
     fn decode_and_filter(
         &self,
         schema: &TableSchema,
         raw: &[u8],
         prof: &QueryProfileCounters,
+        row_buf: &mut Row,
         blobs: &mut Vec<(usize, cd::BlobRef)>,
     ) -> DbResult<Option<Row>> {
         prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
@@ -888,19 +1203,18 @@ impl CompiledCellScan {
             }
         }
         prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let mut row = Vec::with_capacity(schema.columns.len());
-        cd::decode_row_into_slice(raw, schema.columns.len(), self.needed_mask.as_deref(), &mut row, blobs)?;
-        row.truncate(schema.columns.len());
+        cd::decode_row_into_slice(raw, schema.columns.len(), self.needed_mask.as_deref(), row_buf, blobs)?;
+        row_buf.truncate(schema.columns.len());
         if self.has_virt {
-            populate_generated_columns(schema, &mut row)?;
+            populate_generated_columns(schema, row_buf)?;
         }
         for rf in &self.decoded_rfs {
-            if !rf.test_decoded_row(&row) {
+            if !rf.test_decoded_row(row_buf) {
                 prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
         }
-        Ok(self.compiled.project(&mut row)?.then_some(row))
+        self.compiled.project_out(row_buf)
     }
 }
 
@@ -917,12 +1231,38 @@ async fn stream_scan_range<F>(
     input_idx: usize,
     budget: &mut CellBudget,
     prof: &QueryProfileCounters,
+    on_row: F,
+) -> Result<(), InputError>
+where
+    F: FnMut(Row, &mut CellBudget) -> DbResult<bool> + Send,
+{
+    stream_scan_range_opts(
+        engine, schema, tid, read_ts, scan_spec, compiled, range, check_locks, false, input_idx, budget, prof, on_row,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_scan_range_opts<F>(
+    engine: &Arc<dyn StorageEngine>,
+    schema: &TableSchema,
+    tid: TenantId,
+    read_ts: u64,
+    scan_spec: &CellScanSpec,
+    compiled: &CompiledCellScan,
+    range: Option<(&[u8], &[u8])>,
+    check_locks: bool,
+    unordered: bool,
+    input_idx: usize,
+    budget: &mut CellBudget,
+    prof: &QueryProfileCounters,
     mut on_row: F,
 ) -> Result<(), InputError>
 where
     F: FnMut(Row, &mut CellBudget) -> DbResult<bool> + Send,
 {
     let perc = PercolatorStorage::new(engine.clone());
+    let mut row_buf = Vec::with_capacity(schema.columns.len());
     let mut blobs = Vec::new();
     match &scan_spec.access {
         CellAccess::BatchKeys(keys) => {
@@ -934,7 +1274,7 @@ where
             for (i, opt) in vals.into_iter().enumerate() {
                 budget.tick(i)?;
                 if let Some(raw) = opt
-                    && let Some(row) = compiled.decode_and_filter(schema, raw.as_ref(), prof, &mut blobs)?
+                    && let Some(row) = compiled.decode_and_filter(schema, raw.as_ref(), prof, &mut row_buf, &mut blobs)?
                     && !on_row(row, budget)?
                 {
                     break;
@@ -966,35 +1306,193 @@ where
                 bypass_cache: perc.approx_row_entries(tid, schema.table_id, sk, ek)? >= 32_768,
                 zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
                 zonemap_blocks_skipped: Some(zm_counter.clone()),
+                unordered,
             };
             let mut seen = 0usize;
             let mut vector = selection::Selection::plan(schema, scan_spec, compiled, budget);
             let mut stopped = false;
-            let result = perc.mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
-                seen += 1;
-                budget.tick(seen)?;
-                if let Some((sel, _)) = &mut vector {
-                    match sel.add(raw, compiled.compiled.raw_preds())? {
-                        cd::RawMatch::Reject => {
-                            prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
-                            prof.scan_prefilter_rejected.fetch_add(1, Ordering::Relaxed);
+            let mut pax_sel: Vec<u32> = Vec::with_capacity(512);
+            let mut pax_fb: Vec<u32> = Vec::new();
+            let mut pax_scratch: Vec<u8> = Vec::with_capacity(256);
+            let result = perc.mvcc_visit_pax_or_raw_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |item| {
+                match item {
+                    simpledb_storage::PaxOrRaw::Pax(pax, vis_rows) => {
+                        if vis_rows.is_empty() {
                             return Ok(true);
                         }
-                        cd::RawMatch::ExactMatch => {
-                            prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
-                            stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
+                        seen += vis_rows.len();
+                        budget.tick(seen)?;
+                        if compiled.has_virt {
+                            for &r in vis_rows {
+                                pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch);
+                                if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
+                                    stopped = !on_row(row, budget)?;
+                                    if stopped { return Ok(false); }
+                                }
+                            }
+                            return Ok(true);
+                        }
+                        pax_sel.clear();
+                        pax_fb.clear();
+                        pax_sel.extend_from_slice(vis_rows);
+                        let raw_rej = CompiledCellScan::filter_pax_preds(pax, compiled.compiled.raw_preds(), &mut pax_sel, &mut pax_fb);
+                        let rf_rej = if !compiled.raw_rf_preds.is_empty() && !pax_sel.is_empty() {
+                            CompiledCellScan::filter_pax_preds(pax, &compiled.raw_rf_preds, &mut pax_sel, &mut pax_fb)
+                        } else {
+                            0
+                        };
+                        prof.scan_visible_rows.fetch_add(vis_rows.len() as u64, Ordering::Relaxed);
+                        if raw_rej > 0 {
+                            prof.scan_prefilter_rejected.fetch_add(raw_rej as u64, Ordering::Relaxed);
+                        }
+                        if rf_rej > 0 {
+                            prof.runtime_filter_rejected.fetch_add(rf_rej as u64, Ordering::Relaxed);
+                        }
+                        if !unordered && !pax_fb.is_empty() {
+                            if let Some((sel, _)) = &mut vector {
+                                stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                if stopped { return Ok(false); }
+                            }
+                            pax_fb.sort_unstable();
+                            let (mut si, mut fi) = (0usize, 0usize);
+                            while si < pax_sel.len() || fi < pax_fb.len() {
+                                let take_sel = fi >= pax_fb.len() || (si < pax_sel.len() && pax_sel[si] < pax_fb[fi]);
+                                if take_sel {
+                                    let ri = pax_sel[si] as usize;
+                                    si += 1;
+                                    if let Some((sel, _)) = &mut vector {
+                                        if sel.push_pax_row(pax, ri) {
+                                            stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
+                                            if stopped { return Ok(false); }
+                                            continue;
+                                        }
+                                        stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                        if stopped { return Ok(false); }
+                                    }
+                                    prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
+                                    match compiled.decode_pax_projected(schema, pax, ri, &mut row_buf)? {
+                                        Some(Some(row)) => {
+                                            stopped = !on_row(row, budget)?;
+                                            if stopped { return Ok(false); }
+                                        }
+                                        Some(None) => {
+                                            prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        None => {
+                                            pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
+                                            cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), &mut row_buf, &mut blobs)?;
+                                            row_buf.truncate(schema.columns.len());
+                                            let mut rf_ok = true;
+                                            for rf in &compiled.decoded_rfs {
+                                                if !rf.test_decoded_row(&row_buf) {
+                                                    prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
+                                                    rf_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if rf_ok && let Some(row) = compiled.compiled.project_out(&mut row_buf)? {
+                                                stopped = !on_row(row, budget)?;
+                                                if stopped { return Ok(false); }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let ri = pax_fb[fi] as usize;
+                                    fi += 1;
+                                    if let Some((sel, _)) = &mut vector {
+                                        stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                        if stopped { return Ok(false); }
+                                    }
+                                    pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
+                                    prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
+                                    if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
+                                        stopped = !on_row(row, budget)?;
+                                        if stopped { return Ok(false); }
+                                    }
+                                }
+                            }
                             return Ok(!stopped);
                         }
-                        cd::RawMatch::NeedsFallback => {
-                            stopped = !sel.drain(prof, budget, &mut on_row)?;
-                            if stopped { return Ok(false); }
+                        for &r in &pax_sel {
+                            let ri = r as usize;
+                            if let Some((sel, _)) = &mut vector {
+                                if sel.push_pax_row(pax, ri) {
+                                    stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
+                                    if stopped { return Ok(false); }
+                                    continue;
+                                }
+                                stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                if stopped { return Ok(false); }
+                            }
+                            prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
+                            match compiled.decode_pax_projected(schema, pax, ri, &mut row_buf)? {
+                                Some(Some(row)) => {
+                                    stopped = !on_row(row, budget)?;
+                                    if stopped { return Ok(false); }
+                                }
+                                Some(None) => {
+                                    prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {
+                                    pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
+                                    cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), &mut row_buf, &mut blobs)?;
+                                    row_buf.truncate(schema.columns.len());
+                                    let mut rf_ok = true;
+                                    for rf in &compiled.decoded_rfs {
+                                        if !rf.test_decoded_row(&row_buf) {
+                                            prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
+                                            rf_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if rf_ok && let Some(row) = compiled.compiled.project_out(&mut row_buf)? {
+                                        stopped = !on_row(row, budget)?;
+                                        if stopped { return Ok(false); }
+                                    }
+                                }
+                            }
                         }
+                        for &r in &pax_fb {
+                            if let Some((sel, _)) = &mut vector {
+                                stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                if stopped { return Ok(false); }
+                            }
+                            pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch);
+                            prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
+                                stopped = !on_row(row, budget)?;
+                                if stopped { return Ok(false); }
+                            }
+                        }
+                        Ok(!stopped)
+                    }
+                    simpledb_storage::PaxOrRaw::Raw(raw) => {
+                        seen += 1;
+                        budget.tick(seen)?;
+                        if let Some((sel, _)) = &mut vector {
+                            match sel.add(raw, compiled.compiled.raw_preds())? {
+                                cd::RawMatch::Reject => {
+                                    prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
+                                    prof.scan_prefilter_rejected.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(true);
+                                }
+                                cd::RawMatch::ExactMatch => {
+                                    prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
+                                    stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
+                                    return Ok(!stopped);
+                                }
+                                cd::RawMatch::NeedsFallback => {
+                                    stopped = !sel.drain(prof, budget, &mut on_row)?;
+                                    if stopped { return Ok(false); }
+                                }
+                            }
+                        }
+                        if let Some(row) = compiled.decode_and_filter(schema, raw, prof, &mut row_buf, &mut blobs)? {
+                            stopped = !on_row(row, budget)?;
+                        }
+                        Ok(!stopped)
                     }
                 }
-                if let Some(row) = compiled.decode_and_filter(schema, raw, prof, &mut blobs)? {
-                    stopped = !on_row(row, budget)?;
-                }
-                Ok(!stopped)
             }).await.map_err(InputError::at(input_idx));
             if let Some((mut sel, reserved)) = vector {
                 let flushed = if result.is_ok() && !stopped { sel.drain(prof, budget, &mut on_row) } else { Ok(false) };
@@ -1018,14 +1516,18 @@ where
 // ---------------------------------------------------------------------------
 
 struct JoinHashTable {
-    index: HashMap<u64, usize>,
+    index: HashMap<u64, usize, std::hash::BuildHasherDefault<crate::rel_plan::batch::IdU64Hasher>>,
     next: Vec<usize>,
     rows: Vec<Row>,
 }
 
 impl JoinHashTable {
     fn with_capacity(cap: usize) -> Self {
-        Self { index: HashMap::with_capacity(cap), next: Vec::with_capacity(cap), rows: Vec::with_capacity(cap) }
+        Self {
+            index: HashMap::with_capacity_and_hasher(cap, Default::default()),
+            next: Vec::with_capacity(cap),
+            rows: Vec::with_capacity(cap),
+        }
     }
     #[inline]
     fn insert(&mut self, row: Row, hash: Option<u64>) {
@@ -1099,7 +1601,7 @@ fn probe_join_row(
             b.check_deadline()?;
         }
         let (l, r) = if probe_is_left { (&probe_row, cand) } else { (cand, &probe_row) };
-        if !mk.matches(l, r)? {
+        if !mk.matches_with_scratch(l, r, joined_buf)? {
             continue;
         }
         matched = true;
@@ -1124,6 +1626,53 @@ fn probe_join_row(
 // Main entry point: execute_cell_task
 // ---------------------------------------------------------------------------
 
+/// Convert a single-table `CellScanSpec` + `FusedAggSpec` into a `PartialAggPlan`
+/// ONLY when column identity/aliasing matches `primary` 1-to-1 and `VecAggProgram` compiles.
+fn try_fused_as_vec_partial_agg(
+    primary: &TableSchema,
+    scan: &CellScanSpec,
+    comp_scan: &CompiledCellScan,
+    agg: &FusedAggSpec,
+) -> Option<(PartialAggPlan, Arc<crate::vec_batch::VecAggProgram>)> {
+    if !matches!(scan.access, CellAccess::Full)
+        || !scan.runtime_filters.is_empty()
+        || comp_scan.has_virt
+        || agg.input_cols.len() != scan.columns.len()
+    {
+        return None;
+    }
+    for (rc, &ci) in agg.input_cols.iter().zip(&scan.columns) {
+        let col = primary.columns.get(ci)?;
+        if rc.alias.as_deref() != Some(scan.alias.as_str()) || !rc.name.eq_ignore_ascii_case(&col.name) {
+            return None;
+        }
+    }
+    let mut parts = Vec::with_capacity(scan.filters.len() + usize::from(agg.where_sql.is_some()));
+    for f in &scan.filters {
+        parts.push(format!("({f})"));
+    }
+    if let Some(w) = &agg.where_sql {
+        parts.push(format!("({w})"));
+    }
+    let where_sql = (!parts.is_empty()).then(|| parts.join(" AND "));
+    let plan = PartialAggPlan {
+        database: String::new(),
+        table: primary.name.clone(),
+        table_alias: Some(scan.alias.clone()),
+        where_sql,
+        group_by_sql: agg.group_by_sql.clone(),
+        group_out_names: agg.group_by_sql.clone(),
+        projection_order: Vec::new(),
+        agg_items: agg.agg_items.clone(),
+        having_sql: None,
+        order_by: Vec::new(),
+        nulls_first: Vec::new(),
+        limit: None,
+        offset: 0,
+    };
+    crate::vec_batch::try_compile_vec_agg(primary, &plan).map(|vp| (plan, Arc::new(vp)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_cell_task(
     engine: &Arc<dyn StorageEngine>,
@@ -1132,6 +1681,19 @@ pub async fn execute_cell_task(
     tid: TenantId,
     read_ts: u64,
     spec: CellTaskSpec,
+    budget: CellBudget,
+) -> Result<CellTaskOutput, InputError> {
+    execute_cell_task_ref(engine, primary, secondary, tid, read_ts, &spec, budget).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cell_task_ref(
+    engine: &Arc<dyn StorageEngine>,
+    primary: &TableSchema,
+    secondary: Option<&TableSchema>,
+    tid: TenantId,
+    read_ts: u64,
+    spec: &CellTaskSpec,
     mut budget: CellBudget,
 ) -> Result<CellTaskOutput, InputError> {
     if spec.version != CELL_TASK_VERSION {
@@ -1145,7 +1707,7 @@ pub async fn execute_cell_task(
     match spec.stages.as_slice() {
         [] => {
             let mut rows = Vec::new();
-            stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
+            stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, true, 0, &mut budget, &prof, |row, b| {
                 if spec.scan.runtime_filters.is_empty() { b.charge_row(&row)?; } else { charge_join_row(b, &row)?; }
                 rows.push(row);
                 Ok(true)
@@ -1153,13 +1715,71 @@ pub async fn execute_cell_task(
             .await?;
             Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() })
         }
-        // Bug B10 fix: strictly memory- & row-bounded TopN releasing evicted row bytes on every flush!
+        // Bug B10 fix + Phase 3 bounded max-heap TopN: O(cap) memory, O(1) rejection of worse rows!
         [CellStage::TopN { order_by, limit }] => {
             let cap = (*limit).min(MAX_DIST_CELL_ROWS);
             if cap == 0 {
                 return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows: Vec::new(), profile: prof.snapshot() });
             }
             let colls: Vec<Collation> = comp_scan.out_cols.iter().map(|c| c.collation).collect();
+            if cap <= 2048 && !order_by.is_empty() {
+                let mut heap: Vec<Row> = Vec::with_capacity(cap.min(256));
+                let mut seen = 0usize;
+                let sift_up = |h: &mut [Row], mut i: usize| {
+                    while i > 0 {
+                        let p = (i - 1) / 2;
+                        if cmp_keys(&h[i], &h[p], order_by, &colls) == std::cmp::Ordering::Greater {
+                            h.swap(i, p);
+                            i = p;
+                        } else {
+                            break;
+                        }
+                    }
+                };
+                let sift_down = |h: &mut [Row], mut i: usize| {
+                    let n = h.len();
+                    loop {
+                        let l = 2 * i + 1;
+                        if l >= n { break; }
+                        let r = l + 1;
+                        let mut worst = l;
+                        if r < n && cmp_keys(&h[r], &h[l], order_by, &colls) == std::cmp::Ordering::Greater {
+                            worst = r;
+                        }
+                        if cmp_keys(&h[worst], &h[i], order_by, &colls) == std::cmp::Ordering::Greater {
+                            h.swap(i, worst);
+                            i = worst;
+                        } else {
+                            break;
+                        }
+                    }
+                };
+                stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, true, 0, &mut budget, &prof, |row, b| {
+                    seen += 1;
+                    b.tick(seen)?;
+                    if heap.len() < cap {
+                        let rb = approx_row_bytes(&row);
+                        b.charge_mem(rb)?;
+                        heap.push(row);
+                        let last = heap.len() - 1;
+                        sift_up(&mut heap, last);
+                    } else if cmp_keys(&row, &heap[0], order_by, &colls) == std::cmp::Ordering::Less {
+                        let new_b = approx_row_bytes(&row);
+                        let old_b = approx_row_bytes(&heap[0]);
+                        if new_b > old_b {
+                            b.charge_mem(new_b - old_b)?;
+                        } else {
+                            b.release_mem(old_b - new_b);
+                        }
+                        heap[0] = row;
+                        sift_down(&mut heap, 0);
+                    }
+                    Ok(true)
+                })
+                .await?;
+                heap.sort_by(|a, b| cmp_keys(a, b, order_by, &colls));
+                return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows: heap, profile: prof.snapshot() });
+            }
             let flush_cap = cap.saturating_mul(4).max(1024);
             let (mut rows, mut retained_bytes, mut seen) = (Vec::with_capacity(flush_cap.min(4096)), 0u64, 0usize);
             let trim = |rows: &mut Vec<Row>, retained: &mut u64, b: &mut CellBudget| {
@@ -1168,7 +1788,7 @@ pub async fn execute_cell_task(
                 b.release_mem(retained.saturating_sub(new_bytes));
                 *retained = new_bytes;
             };
-            stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
+            stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, true, 0, &mut budget, &prof, |row, b| {
                 seen += 1;
                 b.tick(seen)?;
                 let rb = approx_row_bytes(&row);
@@ -1200,9 +1820,26 @@ pub async fn execute_cell_task(
             exec_streaming_group_agg(engine, primary, tid, read_ts, &spec.scan, &comp_scan, projected_group_cols, agg, having_post_sql.as_deref(), &mut budget, &prof).await
         }
         [CellStage::FusedPartialAgg(agg)] => {
+            if let Some((vec_plan, vec_prog)) = try_fused_as_vec_partial_agg(primary, &spec.scan, &comp_scan, agg) {
+                let bounds = comp_scan.compiled.pk_range().is_some().then(|| comp_scan.write_key_bounds(tid, primary.table_id)).transpose()?;
+                let batch = crate::partial_agg::execute_partial_agg_precompiled(
+                    engine,
+                    primary,
+                    tid,
+                    &vec_plan,
+                    read_ts,
+                    &HashMap::new(),
+                    budget,
+                    Some(vec_prog),
+                    bounds,
+                )
+                .await?;
+                prof.scan_visible_rows.fetch_add(batch.rows_scanned, Ordering::Relaxed);
+                return Ok(CellTaskOutput::PartialAgg { batch, profile: prof.snapshot() });
+            }
             let comp_agg = CompiledFusedAgg::compile(agg)?;
             let mut sink = FusedAggSink::new(&comp_agg);
-            stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
+            stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, true, 0, &mut budget, &prof, |row, b| {
                 sink.feed(&row, b)?;
                 Ok(true)
             })
@@ -1211,7 +1848,7 @@ pub async fn execute_cell_task(
         }
         [CellStage::BroadcastHashJoin { .. }, CellStage::ColocatedJoin { .. }, CellStage::FusedPartialAgg(_)] => {
             let header = secondary.ok_or_else(|| DbError::SemanticError("compound join requires secondary table".into()))?;
-            let mut stages = spec.stages;
+            let mut stages = spec.stages.clone();
             compound::execute(engine, primary, header, tid, read_ts, &spec.scan, &comp_scan, &mut stages, &mut budget, &prof).await
         }
         [CellStage::BroadcastHashJoin { .. }] | [CellStage::BroadcastHashJoin { .. }, CellStage::FusedPartialAgg(_)] => {
@@ -1373,34 +2010,47 @@ async fn exec_broadcast_hash_join(
     let (workers, _extra) = if matches!(scan_spec.access, CellAccess::Full) && sk < ek && perc.approx_row_entries(tid, primary.table_id, &sk, &ek)? >= PARALLEL_PROBE_THRESHOLD {
         scheduler::probe_workers()
     } else { (1, None) };
-    let ranges = if workers > 1 {
-        let splits = perc.split_row_ranges(tid, primary.table_id, &sk, &ek, workers).await?;
+    // Wave 5B.2: Morsel-driven work-stealing over fine-grained key slices (8x workers, up to 64)
+    // eliminates ZoneMap/skew stragglers while still merging only `workers` accumulators!
+    let morsels = if workers > 1 {
+        let target_morsels = (workers * 8).min(64);
+        let splits = perc.split_row_ranges(tid, primary.table_id, &sk, &ek, target_morsels).await?;
         if splits.len() > 1 {
             perc.check_range_read_locks(tid, primary.table_id, &sk, &ek, read_ts).map_err(InputError::at(0))?;
-            prof.scan_parallel_workers.fetch_add(splits.len() as u64, Ordering::Relaxed);
+            prof.scan_parallel_workers.fetch_add(workers.min(splits.len()) as u64, Ordering::Relaxed);
         }
         splits
     } else {
         vec![(sk, ek)]
     };
 
-    let multi = ranges.len() > 1;
-    let mut handles = Vec::with_capacity(ranges.len());
+    let n_workers = workers.min(morsels.len()).max(1);
+    let multi = n_workers > 1;
+    let morsels = Arc::new(morsels);
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(n_workers);
     let mut cancel = scheduler::CancelWorkers::default();
-    for (r_start, r_end) in ranges {
-        let (eng, sch, scan_s, cscan, mk, ht_c, cagg, pad, pr) = (
+    for _ in 0..n_workers {
+        let (eng, sch, scan_s, cscan, mk, ht_c, cagg, pad, pr, ms, cur) = (
             engine.clone(), primary.clone(), scan_spec.clone(), comp_scan.clone(), mk.clone(), ht.clone(),
-            comp_agg.clone(), null_pad.clone(), prof.clone(),
+            comp_agg.clone(), null_pad.clone(), prof.clone(), morsels.clone(), cursor.clone(),
         );
         let mut wb = budget.fork_worker(if multi { 4 } else { 1 });
         let fut = async move {
             let (mut local_rows, mut local_sink, mut joined_buf) = (Vec::new(), cagg.as_deref().map(FusedAggSink::new), Vec::new());
-            let range_opt = matches!(scan_s.access, CellAccess::Full).then_some((r_start.as_ref(), r_end.as_ref()));
-            stream_scan_range(&eng, &sch, tid, read_ts, &scan_s, &cscan, range_opt, !multi, 0, &mut wb, &pr, |probe_row, b| {
-                probe_join_row(probe_row, local_is_left, kind, membership, right_has_null, &mk, &ht_c, &pad, &mut local_sink, &mut local_rows, &mut joined_buf, b)?;
-                Ok(true)
-            })
-            .await?;
+            loop {
+                let idx = cur.fetch_add(1, Ordering::Relaxed);
+                if idx >= ms.len() {
+                    break;
+                }
+                let (ref r_start, ref r_end) = ms[idx];
+                let range_opt = matches!(scan_s.access, CellAccess::Full).then_some((r_start.as_ref(), r_end.as_ref()));
+                stream_scan_range_opts(&eng, &sch, tid, read_ts, &scan_s, &cscan, range_opt, !multi, true, 0, &mut wb, &pr, |probe_row, b| {
+                    probe_join_row(probe_row, local_is_left, kind, membership, right_has_null, &mk, &ht_c, &pad, &mut local_sink, &mut local_rows, &mut joined_buf, b)?;
+                    Ok(true)
+                })
+                .await?;
+            }
             Ok::<_, InputError>((local_rows, local_sink.map(FusedAggSink::into_batch)))
         };
         if multi {
@@ -1500,7 +2150,7 @@ async fn exec_colocated_join(
     } else {
         (right_schema, right_scan, &comp_right, 1usize, 1usize)
     };
-    stream_scan_range(engine, b_schema, tid, read_ts, b_spec, b_comp, None, true, b_idx, budget, prof, |row, b| {
+    stream_scan_range_opts(engine, b_schema, tid, read_ts, b_spec, b_comp, None, true, true, b_idx, budget, prof, |row, b| {
         charge_join_row(b, &row)?;
         let h = mk.hash(&row, b_side)?;
         if !build_left && membership && h.is_none() {
@@ -1520,7 +2170,7 @@ async fn exec_colocated_join(
         // match on the probe side must not multiply the left row.
         budget.charge_mem(ht.rows.len().div_ceil(8) as u64)?;
         let mut matched = vec![0u8; ht.rows.len().div_ceil(8)];
-        stream_scan_range(engine, right_schema, tid, read_ts, right_scan, &comp_right, None, true, 1, budget, prof, |row, b| {
+        stream_scan_range_opts(engine, right_schema, tid, read_ts, right_scan, &comp_right, None, true, true, 1, budget, prof, |row, b| {
             let mut i = mk.hash(&row, 1)?.and_then(|k| ht.index.get(&k).copied()).unwrap_or(END);
             let mut steps = 0;
             while i != END {
@@ -1560,7 +2210,7 @@ async fn exec_colocated_join(
         } else {
             (left_schema, left_scan, comp_left, 0usize)
         };
-        stream_scan_range(engine, p_schema, tid, read_ts, p_spec, p_comp, None, true, p_idx, budget, prof, |probe_row, b| {
+        stream_scan_range_opts(engine, p_schema, tid, read_ts, p_spec, p_comp, None, true, true, p_idx, budget, prof, |probe_row, b| {
             probe_join_row(probe_row, !build_left, kind, membership, right_has_null, &mk, &ht, &pad, &mut agg_sink, &mut out_rows, &mut joined_buf, b)?;
             Ok(true)
         })
@@ -1570,4 +2220,213 @@ async fn exec_colocated_join(
         Some(sink) => CellTaskOutput::PartialAgg { batch: sink.into_batch(), profile: prof.snapshot() },
         None => CellTaskOutput::Rows { cols: out_cols, rows: out_rows, profile: prof.snapshot() },
     })
+}
+
+/// Wave 5B.1: Compiled shard-pushdown plan for a single-table `DistributedSelect` query,
+/// optionally wiring `CellStage::TopN` so each shard returns at most `limit + offset` rows.
+pub struct NativeSelectPushdown {
+    pub spec: CellTaskSpec,
+    pub columns: Vec<simpledb_common::ColumnMeta>,
+    pub scan_colls: Vec<Collation>,
+    pub visible_remap: Vec<usize>,
+    pub order_by: Vec<(usize, bool, Option<bool>)>,
+    pub distinct: bool,
+    pub offset: usize,
+    pub limit: Option<usize>,
+}
+
+/// Try to compile a single-table `DistributedSelect` SQL string into a pushed-down `CellTaskSpec`
+/// (projected columns, pushed WHERE filters, and `CellStage::TopN` when `ORDER BY / LIMIT` applies).
+/// Returns `Ok(None)` for shapes that need full SQL engine expression projection or row locking.
+pub fn try_build_select_cell_task(
+    schema: &TableSchema,
+    sql: &str,
+    params: &[Datum],
+    sl: &dp::SortLimit,
+) -> DbResult<Option<NativeSelectPushdown>> {
+    if sl.lock_for_update || sl.lock_for_share || sl.hidden_pk > 0 {
+        return Ok(None);
+    }
+    let parsed = crate::parser::parse_mysql_sql(sql)?;
+    if parsed.statements.len() != 1 {
+        return Ok(None);
+    }
+    let mut stmt = parsed.statements.into_iter().next().unwrap();
+    if !params.is_empty() {
+        ex::bind_params(&mut stmt, params, &mut 0)?;
+    }
+    let Statement::Query(q) = stmt else {
+        return Ok(None);
+    };
+    if q.with.is_some() {
+        return Ok(None);
+    }
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return Ok(None);
+    };
+    if sel.from.len() != 1
+        || !sel.from[0].joins.is_empty()
+        || sel.having.is_some()
+        || sel.qualify.is_some()
+        || sel.top.is_some()
+        || !matches!(&sel.group_by, GroupByExpr::Expressions(g, m) if g.is_empty() && m.is_empty())
+        || crate::window::projection_has_window(&sel.projection)
+    {
+        return Ok(None);
+    }
+    let has_subq = visit_expressions(&q, |e| {
+        if matches!(
+            e,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { target: ast::InTarget::Subquery(_), .. }
+        ) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break();
+    if has_subq {
+        return Ok(None);
+    }
+    let ast::TableFactor::Table { alias, .. } = &sel.from[0].relation else {
+        return Ok(None);
+    };
+    let rel_alias = alias
+        .as_ref()
+        .map(|a| ex::ident_name(&a.name))
+        .unwrap_or_else(|| schema.name.clone());
+    let scope = crate::row_io::table_scope(schema, Some(&rel_alias));
+
+    let mut raw_cols: Vec<usize> = Vec::with_capacity(sel.projection.len());
+    let mut out_metas: Vec<simpledb_common::ColumnMeta> = Vec::with_capacity(sel.projection.len());
+    for item in &sel.projection {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                for (ci, col) in schema.visible_columns() {
+                    raw_cols.push(ci);
+                    out_metas.push(simpledb_common::ColumnMeta {
+                        name: col.name.clone(),
+                        data_type: col.data_type.to_string(),
+                    });
+                }
+            }
+            SelectItem::UnnamedExpr(e) => {
+                let Some(ci) = ex::try_resolve_col(e, &scope) else {
+                    return Ok(None);
+                };
+                let col = &schema.columns[ci];
+                raw_cols.push(ci);
+                out_metas.push(simpledb_common::ColumnMeta {
+                    name: col.name.clone(),
+                    data_type: col.data_type.to_string(),
+                });
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                let Some(ci) = ex::try_resolve_col(expr, &scope) else {
+                    return Ok(None);
+                };
+                let col = &schema.columns[ci];
+                raw_cols.push(ci);
+                out_metas.push(simpledb_common::ColumnMeta {
+                    name: ex::ident_name(alias),
+                    data_type: col.data_type.to_string(),
+                });
+            }
+            _ => return Ok(None),
+        }
+    }
+    if raw_cols.is_empty() || sl.hidden > raw_cols.len() {
+        return Ok(None);
+    }
+    let visible_cols = raw_cols.len() - sl.hidden;
+    let mut order_by_schema: Vec<(usize, bool, Option<bool>)> = Vec::new();
+    let mut unique_scan_cols: Vec<usize> = raw_cols.clone();
+    if let Some(ast::OrderByKind::Expressions(oes)) = q.order_by.as_ref().map(|o| &o.kind) {
+        if sl.hidden > 0 && sl.hidden == oes.len() {
+            for (i, o) in oes.iter().enumerate() {
+                let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
+                order_by_schema.push((raw_cols[visible_cols + i], desc, o.options.nulls_first));
+            }
+        } else {
+            for o in oes {
+                let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
+                let schema_ci = if let Expr::Value(v) = &o.expr
+                    && let ast::Value::Number(n, _) = &v.value
+                    && let Ok(p) = n.parse::<usize>()
+                    && p >= 1
+                    && p <= visible_cols
+                {
+                    raw_cols[p - 1]
+                } else if let Some(ci) = ex::try_resolve_col(&o.expr, &scope) {
+                    unique_scan_cols.push(ci);
+                    ci
+                } else if let Expr::Identifier(id) = &o.expr
+                    && let Some(existing) = out_metas[..visible_cols]
+                        .iter()
+                        .position(|m| m.name.eq_ignore_ascii_case(&id.value))
+                {
+                    raw_cols[existing]
+                } else {
+                    return Ok(None);
+                };
+                order_by_schema.push((schema_ci, desc, o.options.nulls_first));
+            }
+        }
+    }
+    // CellScanSpec / JoinScan strictly requires ascending unique schema column indices.
+    unique_scan_cols.sort_unstable();
+    unique_scan_cols.dedup();
+    let scan_colls: Vec<Collation> = unique_scan_cols
+        .iter()
+        .map(|&ci| schema.columns[ci].collation)
+        .collect();
+    let visible_remap: Vec<usize> = raw_cols[..visible_cols]
+        .iter()
+        .map(|ci| unique_scan_cols.binary_search(ci).unwrap())
+        .collect();
+    let order_by: Vec<(usize, bool, Option<bool>)> = order_by_schema
+        .into_iter()
+        .map(|(ci, desc, nf)| (unique_scan_cols.binary_search(&ci).unwrap(), desc, nf))
+        .collect();
+    out_metas.truncate(visible_cols);
+    let filters = sel
+        .selection
+        .as_ref()
+        .map(|w| vec![fmt_sql(w)])
+        .unwrap_or_default();
+    let stages = match sl.limit {
+        Some(lim) if !sl.distinct => {
+            let cap = lim.saturating_add(sl.offset);
+            if cap <= MAX_DIST_CELL_ROWS {
+                vec![CellStage::TopN {
+                    order_by: order_by.clone(),
+                    limit: cap,
+                }]
+            } else {
+                vec![]
+            }
+        }
+        _ => vec![],
+    };
+    let spec = CellTaskSpec {
+        version: CELL_TASK_VERSION,
+        scan: CellScanSpec {
+            alias: rel_alias,
+            columns: unique_scan_cols,
+            filters,
+            access: CellAccess::Full,
+            runtime_filters: Vec::new(),
+        },
+        stages,
+    };
+    Ok(Some(NativeSelectPushdown {
+        spec,
+        columns: out_metas,
+        scan_colls,
+        visible_remap,
+        order_by,
+        distinct: sl.distinct,
+        offset: sl.offset,
+        limit: sl.limit,
+    }))
 }

@@ -201,6 +201,22 @@ impl Gates {
         c.last_changed = at.index;
         Ok((proof, committed))
     }
+    pub(super) fn prune_completed(&mut self) {
+        const KEEP_RECENT: usize = 1024;
+        if self.completed.len() <= KEEP_RECENT {
+            return;
+        }
+        let mut entries: Vec<(u64, Uuid)> = self
+            .completed
+            .iter()
+            .map(|(&job, w)| (w.position.index, job))
+            .collect();
+        let excess = self.completed.len().saturating_sub(KEEP_RECENT);
+        entries.select_nth_unstable(excess);
+        for (_, job) in entries.into_iter().take(excess) {
+            self.completed.remove(&job);
+        }
+    }
 }
 
 impl DataMachine {
@@ -280,9 +296,7 @@ impl DataMachine {
             cur.staged_ddl_bytes = state.gates.pending.as_ref().map_or(0, |(_, ops)| {
                 ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>()
             });
-            if self.mode == Mode::Strict {
-                state.strict.catalog(at, cur.lsn);
-            }
+            state.strict.catalog(at, cur.lsn);
         }
         core.atoms[A_GC_SP].store(cur.gc, REL);
         if let Operation::Rewrite { plan, digest, .. } = &w.barrier.operation

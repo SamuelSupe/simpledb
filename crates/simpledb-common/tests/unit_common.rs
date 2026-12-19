@@ -25,7 +25,8 @@ fn memcomparable_ordering_invariants() {
     let wide = [
         "-99999999999999999999999999.999999999999", "-0.00000000000000000000000000000000000001", "0", "12345678901234567890123456.123456789012",
         "99999999999999999999999999999999999999", "10000000000000000000000000000000000000001",
-    ].map(|s| Datum::WideDecimal(s.parse().unwrap())); let keys = wide.each_ref().map(enc); assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    ].map(|s| Datum::WideDecimal(Box::new(s.parse().unwrap()))); let keys = wide.each_ref().map(enc); assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    assert!(std::mem::size_of::<Datum>() <= 40, "Datum grew to {} bytes", std::mem::size_of::<Datum>());
     for (value, key) in wide.iter().zip(&keys) { assert_eq!(decode_datum_memcomparable(key).unwrap(), (value.clone(), &[][..])); }
 }
 

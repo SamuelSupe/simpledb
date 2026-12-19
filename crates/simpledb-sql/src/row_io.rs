@@ -158,26 +158,38 @@ pub async fn write_row_and_indexes_with_epk(c: &ExecCtx<'_>, tx: &mut Tx, s: &Sc
     let epk: &[u8] = pre.unwrap_or_else(|| owned.as_deref().unwrap()); let bkey = |cid| encode_blob_key(tid, tbl, epk, cid);
     let row_key = encode_row_key_from_pk_bytes(tid, tbl, epk);
     let row_base = old.and_then(|_| tx.explicit_lock_ts(&row_key));
-    let (mut delta, mut cells) = (0i64, Vec::with_capacity(s.columns.len())); for (i, col) in s.columns.iter().enumerate() {
-        match (col.generated.as_ref().is_some_and(|g| !g.stored), &r[i]) {
-            (true, _) => cells.push(Cell::Inline(D::Null)), (false, D::Jsonb(jb)) if jb.len() > s.blob_inline_threshold_bytes => {
-                let (col_id, byte_len) = (col.col_id, jb.len() as u32); let nr = BlobRef { col_id, byte_len, fingerprint: jb.fingerprint() };
-                let same = old.is_some_and(|(or, oc)|
-                    matches!(oc.get(i), Some(Cell::BlobRef(x)) if x == &nr) && matches!(&or[i], D::Jsonb(oj) if oj.as_bytes() == jb.as_bytes()));
-                if !same { delta += jb.len() as i64; tx_pb(c, tx, bkey(col_id), jb.as_bytes().clone(), row_base).await?; }
-                cells.push(Cell::BlobRef(nr));
-            }
-            (false, val) => {
-                if let Some((_, oc)) = old && let Some(Cell::BlobRef(x)) = oc.get(i) {
-                    delta -= x.byte_len as i64; tx_db(c, tx, bkey(x.col_id), row_base).await?;
+    let can_inline_fast = r.len() == s.columns.len()
+        && !s.columns.iter().any(|col| col.generated.as_ref().is_some_and(|g| !g.stored))
+        && !r.iter().any(|d| matches!(d, D::Jsonb(jb) if jb.len() > s.blob_inline_threshold_bytes))
+        && !old.is_some_and(|(_, oc)| oc.iter().any(|c| matches!(c, Cell::BlobRef(_))));
+    let (mut delta, pay) = if can_inline_fast {
+        let change = IndexRowChange { old: old.map(|x| x.0), new: Some(r), baseline: row_base };
+        go!(for idx in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, idx, epk, change).await?);
+        (0i64, simpledb_common::codec::try_encode_row_inline_ref(r)?)
+    } else {
+        let (mut delta, mut cells) = (0i64, Vec::with_capacity(s.columns.len()));
+        for (i, col) in s.columns.iter().enumerate() {
+            match (col.generated.as_ref().is_some_and(|g| !g.stored), &r[i]) {
+                (true, _) => cells.push(Cell::Inline(D::Null)), (false, D::Jsonb(jb)) if jb.len() > s.blob_inline_threshold_bytes => {
+                    let (col_id, byte_len) = (col.col_id, jb.len() as u32); let nr = BlobRef { col_id, byte_len, fingerprint: jb.fingerprint() };
+                    let same = old.is_some_and(|(or, oc)|
+                        matches!(oc.get(i), Some(Cell::BlobRef(x)) if x == &nr) && matches!(&or[i], D::Jsonb(oj) if oj.as_bytes() == jb.as_bytes()));
+                    if !same { delta += jb.len() as i64; tx_pb(c, tx, bkey(col_id), jb.as_bytes().clone(), row_base).await?; }
+                    cells.push(Cell::BlobRef(nr));
                 }
-                cells.push(Cell::Inline(val.clone()));
+                (false, val) => {
+                    if let Some((_, oc)) = old && let Some(Cell::BlobRef(x)) = oc.get(i) {
+                        delta -= x.byte_len as i64; tx_db(c, tx, bkey(x.col_id), row_base).await?;
+                    }
+                    cells.push(Cell::Inline(val.clone()));
+                }
             }
         }
-    }
-    let change = IndexRowChange { old: old.map(|x| x.0), new: Some(r), baseline: row_base };
-    go!(for idx in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, idx, epk, change).await?);
-    let pay = try_encode_row_cells(&cells)?; delta += pay.len() as i64;
+        let change = IndexRowChange { old: old.map(|x| x.0), new: Some(r), baseline: row_base };
+        go!(for idx in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, idx, epk, change).await?);
+        (delta, try_encode_row_cells(&cells)?)
+    };
+    delta += pay.len() as i64;
     tx_pb(c, tx, row_key, pay, row_base).await?; Ok(delta)
 };
 pub async fn delete_row_and_indexes(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row, old_c: &[Cell]) -> DbResult<()> => {
@@ -248,7 +260,13 @@ pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<E>> => {
         && let Some(SelectItem::UnnamedExpr(e)) = sel.projection.into_iter().next()
     {
         let arc = Arc::new(e);
-        if expr_sql.len() <= MAX_KEY { if cache.len() >= 4_096 { cache.clear(); } cache.insert(expr_sql.to_string(), arc.clone()); }
+        if expr_sql.len() <= MAX_KEY {
+            if cache.len() >= 4_096 {
+                let drop_keys: Vec<String> = cache.iter().take(256).map(|e| e.key().clone()).collect();
+                for k in drop_keys { cache.remove(&k); }
+            }
+            cache.insert(expr_sql.to_string(), arc.clone());
+        }
         return Ok(arc);
     }
     Err(DbError::SyntaxError(format!("invalid SQL expression: {expr_sql}")))
@@ -342,7 +360,7 @@ pub(crate) fn canonicalize_functional_datum(val: D) -> D => {
             D::Int64(0)
         } else if f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0 { D::Int64(f as i64) } else {
             Decimal::try_from(f).ok().filter(|&d| CanonicalNum::from_decimal(d) == CanonicalNum::from_f64(f))
-                .map(|d| D::Decimal(d.normalize())).or_else(|| bigdecimal::BigDecimal::try_from(f).ok().map(|bd| D::WideDecimal(bd.normalized())))
+                .map(|d| D::Decimal(d.normalize())).or_else(|| bigdecimal::BigDecimal::try_from(f).ok().map(|bd| D::WideDecimal(Box::new(bd.normalized()))))
                 .unwrap_or(D::Float64(f))
         }, D::WideDecimal(d) => match D::exact_decimal(d.normalized()) { D::Decimal(n) => canonicalize_functional_datum(D::Decimal(n)), w => w },
         D::UInt64(u) => canonicalize_functional_datum(D::Decimal(u.into())), D::Decimal(d) => d.to_i64().filter(|_| d.fract().is_zero())
