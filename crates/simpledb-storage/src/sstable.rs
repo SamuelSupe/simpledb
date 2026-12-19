@@ -458,7 +458,7 @@ impl BlockZoneMap {
                     if let Some((_, ColMinMax::StrPrefix16 { min, min_len, max, max_len, max_truncated })) =
                         self.cols.iter().find(|(c, _)| c == col_idx)
                     {
-                        let (mn, mx) = (&min[..*min_len as usize], &max[..*max_len as usize]);
+                        let (mn, mx) = (&min[..(*min_len as usize).min(16)], &max[..(*max_len as usize).min(16)]);
                         if let Some((l, inc)) = lo {
                             let rej = if *max_truncated { mx < &l[..l.len().min(16)] }
                                 else if *inc { mx < l.as_slice() } else { mx <= l.as_slice() };
@@ -610,9 +610,9 @@ fn decode_index_v4(raw: &[u8]) -> R<Vec<Bie>> {
     let plain = decompress_framed(raw, crate::wal::MAX_LZ4_DECOMPRESS_BYTES)?;
     bail_if!(plain.len() < 4, cor("sst4 index truncated"));
     let count = u32_le(&plain, 0) as usize;
-    bail_if!(count > plain.len(), cor("sst4 index count overflow"));
+    bail_if!(count > (plain.len() - 4) / 4, cor("sst4 index count overflow"));
     let mut pos = 4usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(4096));
     let mut key_buf = Vec::with_capacity(64);
     let mut off = 0u64;
     for _ in 0..count {
@@ -778,14 +778,14 @@ impl SstBuilder {
         } else if let Some(tid) = extract_tenant_id(uk) {
             self.tenant_bytes.entry(tid).or_insert(0);
         }
-        let entry_sz = 9usize
+        let entry_sz = 16usize
             .saturating_add(ik.len())
             .saturating_add(val.approx_len());
         bail_if!(
-            16usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
+            64usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
             E::QueryLimitExceeded(format!(
                 "sst entry uncompressed size {} exceeds block limit {}",
-                16usize.saturating_add(entry_sz),
+                64usize.saturating_add(entry_sz),
                 crate::wal::MAX_LZ4_DECOMPRESS_BYTES
             ))
         );
@@ -806,7 +806,7 @@ impl SstBuilder {
             && (diff_tbl
                 || (self.pending_bytes >= self.blk_sz && diff_pfx)
                 || self.pending_bytes >= cap_4x
-                || 16usize
+                || 64usize
                     .saturating_add(self.pending_bytes)
                     .saturating_add(entry_sz)
                     > crate::wal::MAX_LZ4_DECOMPRESS_BYTES)
@@ -1090,6 +1090,16 @@ fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
             meta_v4.zonemaps.len() != index.len(),
             cor("sst4 zonemaps length mismatch")
         );
+        for zm in &meta_v4.zonemaps {
+            for (_, mm) in &zm.cols {
+                if let ColMinMax::StrPrefix16 { min_len, max_len, .. } = mm {
+                    bail_if!(
+                        *min_len > 16 || *max_len > 16,
+                        cor("sst4 zonemap StrPrefix16 length out of bounds")
+                    );
+                }
+            }
+        }
     }
     Ok(Sfm {
         sst_id_num: id,
@@ -1832,7 +1842,7 @@ impl Sfm {
     /// without polluting OLTP L1 RAM; compaction sets `use_l2 = false` to bypass both tiers.
     async fn read_block_bypass(&self, st: &Osc, ca: &Tc, e: &Bie, use_l2: bool) -> R<Arc<Db>> {
         let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
-        if let Some(dec) = ca.get_block_bypass(key) { return Ok(dec); }
+        if let Some(dec) = ca.get_block_bypass(key).await { return Ok(dec); }
         if use_l2 && let Some(dec) = ca.get_decoded_l2(key, &self.sst_id).await { return Ok(dec); }
         let (dec, raw) = self.fetch_and_decode_block(st, e).await?;
         if use_l2 { ca.schedule_l2_write_raw(key, &self.sst_id, raw); }
@@ -1956,18 +1966,23 @@ impl SstReader {
         )
     }
 
+    async fn parse_tail_offload(sst: &Sm, id: u128, tail: &B, off: u64) -> R<Arc<Sfm>> {
+        if tail.len() >= 16_384 {
+            let (sst_c, tail_c) = (sst.clone(), tail.clone());
+            blocking("sst parse tail", move || parse_tail(&sst_c, id, &tail_c, off).map(Arc::new))
+                .await?
+        } else {
+            parse_tail(sst, id, tail, off).map(Arc::new)
+        }
+    }
+
     // BUG-27: copy tail & blocks out of `full` (never zero-copy slice of `full`).
     async fn cache_full_sst(ca: &Tc, sst: &Sm, id: u128, full: &B) -> R<Arc<Sfm>> {
         let toff =
             usize::try_from(sst.meta_tail_offset).map_err(|_| cor("sst tail overflow"))?;
         let tail = full.get(toff..).ok_or_else(|| cor("truncated SST tail"))?;
         let tail_bytes = B::copy_from_slice(tail);
-        let f = Arc::new(parse_tail(
-            sst,
-            id,
-            &tail_bytes,
-            sst.meta_tail_offset,
-        )?);
+        let f = Self::parse_tail_offload(sst, id, &tail_bytes, sst.meta_tail_offset).await?;
         ca.schedule_l2_write_raw(
             Bck {
                 sst_id: id,
@@ -2001,9 +2016,10 @@ impl SstReader {
         let id = sst_id_key(&sst.id);
         ca.get_or_load_meta(id, || async {
             if let Some(tail) = ca.get_footer_l2(&sst.id).await
-                && let Ok(parsed) = parse_tail(sst, id, &tail, sst.meta_tail_offset)
+                && let Ok(parsed) =
+                    Self::parse_tail_offload(sst, id, &tail, sst.meta_tail_offset).await
             {
-                return Ok(Arc::new(parsed));
+                return Ok(parsed);
             }
             if sst.file_size <= sm as u64 {
                 let full = st
@@ -2015,7 +2031,7 @@ impl SstReader {
             let tail = st
                 .get_range(&sst.path, sst.meta_tail_offset, sst.file_size)
                 .await?;
-            let parsed = Arc::new(parse_tail(sst, id, &tail, sst.meta_tail_offset)?);
+            let parsed = Self::parse_tail_offload(sst, id, &tail, sst.meta_tail_offset).await?;
             ca.schedule_l2_write_raw(
                 Bck {
                     sst_id: id,
@@ -3222,5 +3238,36 @@ mod tests {
         let err = block::decode_data_block(&framed);
         assert!(err.is_err(), "corrupted LZ4 declared length must fail closed without OOM");
         assert!(!built.bytes.is_empty());
+    }
+
+    #[test]
+    fn sec_sst4_index_oom_and_strprefix16_bounds_safe() {
+        // Forged huge entry count in SST v4 index must fail without gigabyte pre-allocation.
+        let mut raw_idx = Vec::new();
+        raw_idx.extend_from_slice(&50_000_000u32.to_le_bytes());
+        raw_idx.extend_from_slice(&[0u8; 16]);
+        let framed = compress_framed(&raw_idx, SstCompression::None);
+        assert!(matches!(decode_index_v4(&framed), Err(DbError::Corruption(_))));
+        // Corrupt StrPrefix16 with out-of-range length > 16 must never panic in may_match.
+        let zm = BlockZoneMap {
+            cols: vec![(
+                0,
+                ColMinMax::StrPrefix16 {
+                    min: [b'a'; 16],
+                    min_len: 200,
+                    max: [b'z'; 16],
+                    max_len: 255,
+                    max_truncated: false,
+                },
+            )],
+            null_counts: vec![],
+            row_count: 1,
+            has_non_pure_row: false,
+        };
+        assert!(zm.may_match(&[ZoneMapPred::StrBinRange {
+            col_idx: 0,
+            lo: Some((b"b".to_vec(), true)),
+            hi: Some((b"y".to_vec(), true)),
+        }]));
     }
 }

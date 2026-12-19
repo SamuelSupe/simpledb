@@ -3,7 +3,7 @@
 The control is the original native binary, or the same binary with switches off.
 Optionally include the previous build in each round to measure both incremental
 and cumulative changes. A partial matrix reports diagnostics only. This command
-does not replace the independent A/B/C acceptance, fault and recovery suites.
+does not replace the independent Balanced/Strict acceptance, fault and recovery suites.
 """
 
 import argparse

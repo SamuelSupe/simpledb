@@ -16,7 +16,6 @@ use serde_json::json;
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, DbError, ReadPreference, TenantContext};
-use simpledb_router::start_router_node;
 use simpledb_sdk::{RetryPolicy, SimpleDbClient};
 use simpledb_server::start_primary_node;
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
@@ -170,52 +169,6 @@ async fn test_bug134_fast_read_cross_tenant_plan_and_offset_isolation() {
     }
     let err = sql.execute(&lim_ctx, qopts(), "SELECT id, v FROM t_off134 WHERE id BETWEEN 1 AND 600 LIMIT 1 OFFSET 550", &[]).await;
     assert!(matches!(err, Err(DbError::QueryLimitExceeded(_))));
-}
-/// BUG-135: Router must strip RFC 9110 §7.6.1 hop-by-hop & `Connection:`-nominated headers BEFORE
-/// resolving tenant/cell, routing, or `safe_503` idempotency — eliminating Router/upstream desync.
-#[tokio::test]
-async fn test_bug135_router_strips_connection_nominated_headers_before_routing() {
-    let cell1_hits = Arc::new(AtomicUsize::new(0)); let cell2_hits = Arc::new(AtomicUsize::new(0));
-    let cell1_saw_tenant_hdr = Arc::new(AtomicUsize::new(0)); let cell1_saw_idem_hdr = Arc::new(AtomicUsize::new(0)); let make_cell = |hits: Arc<AtomicUsize>,
-                     saw_t: Arc<AtomicUsize>, saw_i: Arc<AtomicUsize>, tag: &'static str| {
-        Router::new().route(
-                "/v1/health", get(|| async {
-                    Response::builder().status(StatusCode::OK)
-                        .header("content-type", "application/json").body(Body::from(r#"{"status":"ok","role":"primary","lsn":1}"#)).unwrap()
-                }),
-            ).route(
-                "/v1/query", post(move |headers: HeaderMap| {
-                    let h = hits.clone(); let st = saw_t.clone(); let si = saw_i.clone(); async move {
-                        h.fetch_add(1, Ordering::Relaxed); if headers.contains_key("x-db-tenant") { st.fetch_add(1, Ordering::Relaxed); }
-                        if headers.contains_key("idempotency-key") { si.fetch_add(1, Ordering::Relaxed); }
-                        Response::builder().status(StatusCode::OK).header("content-type", "application/json").body(Body::from(format!(r#"{{"cell":"{tag}"}}"#)))
-                            .unwrap()
-                    }
-                }),
-            )
-    }; let c1_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let c1_url = format!("http://{}", c1_l.local_addr().unwrap());
-    let c1_srv = tokio::spawn(axum::serve(c1_l, make_cell(cell1_hits.clone(), cell1_saw_tenant_hdr.clone(), cell1_saw_idem_hdr.clone(), "cell-1")).into_future());
-    let c2_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let c2_url = format!("http://{}", c2_l.local_addr().unwrap()); let c2_srv = tokio::spawn(
-        axum::serve(c2_l, make_cell(cell2_hits.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), "cell-2")).into_future(),
-    ); let router = start_router_node("127.0.0.1:0".parse::<SocketAddr>().unwrap(), c1_url, Vec::new()).await
-    .unwrap(); let rurl = format!("http://{}", router.addr); let cli = reqwest::Client::new();
-    // Register `cell-2` and bind `tenant_b` -> `cell-2`.
-    let reg = cli.post(format!("{rurl}/v1/router/cells")).json(&json!({"cell_id": "cell-2", "primary_url": c2_url, "replica_urls": []})).send().await.unwrap();
-    assert!(reg.status().is_success(), "register cell-2: {:?}", reg.status()); let bind = cli
-        .put(format!("{rurl}/v1/router/tenants/tenant_b/cell")).json(&json!({"cell_id": "cell-2"})).send().await.unwrap();
-    assert!(bind.status().is_success(), "bind tenant_b: {:?}", bind.status());
-    // Sanity: normal request with `x-db-tenant: tenant_b` routes to `cell-2`.
-    let norm = cli.post(format!("{rurl}/v1/query")).header("x-db-tenant", "tenant_b").body(r#"{"sql":"SELECT 1"}"#).send().await.unwrap().text().await.unwrap();
-    assert!(norm.contains("cell-2"), "normal tenant_b must hit cell-2, got {norm}"); assert_eq!(cell2_hits.load(Ordering::Relaxed), 1);
-    // Adversarial: `Connection: x-db-tenant, idempotency-key` nominates both headers as hop-by-hop.
-    // Router MUST strip them BEFORE cell resolution so the request resolves to default `cell-1`
-    // (NOT `cell-2` with stripped `x-db-tenant`!) and upstream sees neither header.
-    let adv = cli.post(format!("{rurl}/v1/query")).header("connection", "x-db-tenant, idempotency-key").header("x-db-tenant", "tenant_b")
-        .header("idempotency-key", "k-hop").body(r#"{"sql":"SELECT 1"}"#).send().await.unwrap().text().await.unwrap();
-    assert!(adv.contains("cell-1"), "BUG-135: Connection-nominated x-db-tenant must NOT route to cell-2! got {adv}");
-    assert_eq!(cell2_hits.load(Ordering::Relaxed), 1, "cell-2 must not be hit"); assert_eq!(cell1_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(cell1_saw_tenant_hdr.load(Ordering::Relaxed), 0); assert_eq!(cell1_saw_idem_hdr.load(Ordering::Relaxed), 0); router.shutdown().await; c1_srv.abort();
-    c2_srv.abort();
 }
 /// BUG-136: `/v1/query/stream` idempotency replay must patch NDJSON line-1 `StreamHeader.lsn` with
 /// the persisted committed `lsn` (matching `X-DB-LSN`), preserving causal RYW.

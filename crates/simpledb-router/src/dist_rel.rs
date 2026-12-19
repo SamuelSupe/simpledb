@@ -12,8 +12,6 @@ use crate::dist_txn::{DistributedRuntime, StagedMap};
 use crate::{int_err, sem_err};
 use parking_lot::Mutex;
 use simpledb_common::{Collation, DataType, DbResult, ReadPreference, Row, TenantContext};
-#[cfg(feature = "managed")]
-use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcReq};
 use simpledb_server::internal_dist::wire::DistRpcResp;
 use simpledb_sql::qos::approx_row_bytes;
 use simpledb_sql::rel_plan::{
@@ -90,13 +88,6 @@ impl DistributedRuntime {
                     Ok(RelTable::from_exec_output(out.columns, out.rows, meta_ref.as_deref(), out_cols.as_deref()))
                 }
                 RelPlan::UnpartTable { db, table, alias } => {
-                    #[cfg(feature = "managed")]
-                    let reply = {
-                        let base = self.directory.resolve_cell(slug).require_primary()?.url.clone();
-                        let req = DistRpcReq::PartialRead(slug.into(), db, 0, 0, DistReadOp::ScanUnpartTable(table));
-                        self.rpc_url(&base, &req).await?
-                    };
-                    #[cfg(not(feature = "managed"))]
                     let reply = self.read_unpartitioned(&db, &table, read_ts).await?;
                     match reply {
                         DistRpcResp::UnpartTable(sch, cols, rows) => {

@@ -103,7 +103,10 @@ pub fn plan_inner(
         let i = ex::try_resolve_col(parse_single_expr(a).ok()?.as_ref(), &ls)?;
         let j = ex::try_resolve_col(parse_single_expr(b).ok()?.as_ref(), &rs)?;
         let (x, y) = (&l.cols.get(i)?.data_type, &r.cols.get(j)?.data_type);
-        if !(is_signed_int(x) && is_signed_int(y) || is_unsigned_int(x) && is_unsigned_int(y)) {
+        if !(is_signed_int(x) && is_signed_int(y)
+            || is_narrow_unsigned_int(x) && is_narrow_unsigned_int(y)
+            || matches!(x, DataType::UnsignedBigInt) && matches!(y, DataType::UnsignedBigInt))
+        {
             return None;
         }
         lkeys.push(*l.scan.columns().get(i)?);
@@ -208,14 +211,15 @@ pub fn is_signed_int(d: &DataType) -> bool {
     )
 }
 
-pub fn is_unsigned_int(d: &DataType) -> bool {
+pub fn is_narrow_unsigned_int(d: &DataType) -> bool {
     matches!(
         d,
-        DataType::UnsignedTinyInt
-            | DataType::UnsignedSmallInt
-            | DataType::UnsignedInt
-            | DataType::UnsignedBigInt
+        DataType::UnsignedTinyInt | DataType::UnsignedSmallInt | DataType::UnsignedInt
     )
+}
+
+pub fn is_unsigned_int(d: &DataType) -> bool {
+    is_narrow_unsigned_int(d) || matches!(d, DataType::UnsignedBigInt)
 }
 
 /// True iff two data types + collations produce identical partition routing & memcomparable PK bytes for all equal values.
@@ -228,7 +232,11 @@ fn routing_key_compatible(
     if is_signed_int(a_dt) && is_signed_int(b_dt) {
         return true;
     }
-    if is_unsigned_int(a_dt) && is_unsigned_int(b_dt) {
+    // Narrow unsigned types store Datum::Int64 (MC_INT64), whereas UnsignedBigInt stores Datum::UInt64 (MC_UINT64).
+    if is_narrow_unsigned_int(a_dt) && is_narrow_unsigned_int(b_dt) {
+        return true;
+    }
+    if matches!(a_dt, DataType::UnsignedBigInt) && matches!(b_dt, DataType::UnsignedBigInt) {
         return true;
     }
     if matches!(a_dt, DataType::Date) && matches!(b_dt, DataType::Date) {

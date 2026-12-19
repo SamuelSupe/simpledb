@@ -273,7 +273,7 @@ fns! {
                                 }
                                 prev_live = live;
                             }
-                            crate::migration::prune_fenced_import_jobs(&state, None); rt.sql.sessions.reap_expired();
+                            rt.sql.sessions.reap_expired();
                         }
                     }
                 }

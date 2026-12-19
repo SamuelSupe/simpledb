@@ -241,7 +241,7 @@ impl ObjectStoreClient {
             let rel = path.to_string();
             blocking("local atomic", move || write_local(&root, &rel, &data, nx, sync_local_dir)).await.map_err(Cpe::Other)?
         } else if nx {
-            match self.0.write_with(path, data).if_not_exists(true).await {
+            match self.6.write_with(path, data).if_not_exists(true).await {
                 Ok(_) => Ok(()), Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(Cpe::AlreadyExists),
                 Err(e) => Err(Cpe::Other(op_err("conditional put", path, e))),
             }

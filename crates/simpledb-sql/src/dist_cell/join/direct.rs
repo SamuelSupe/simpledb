@@ -157,6 +157,7 @@ impl CompiledJoinScan {
                                     if !blobs.is_empty() {
                                         let uk = pax.user_key_at(ri)?;
                                         let epk = uk.get(15..).unwrap_or(&[]).to_vec();
+                                        charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
                                         let slot = rows.len();
                                         rows.push(Vec::new());
                                         pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
@@ -181,6 +182,7 @@ impl CompiledJoinScan {
                                         if !blobs.is_empty() {
                                             let uk = pax.user_key_at(ri)?;
                                             let epk = uk.get(15..).unwrap_or(&[]).to_vec();
+                                            charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
                                             let slot = rows.len();
                                             rows.push(Vec::new());
                                             pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
@@ -214,6 +216,7 @@ impl CompiledJoinScan {
                             row_buf.truncate(schema.columns.len());
                             if !blobs.is_empty() {
                                 let epk = key.get(15..).unwrap_or(&[]).to_vec();
+                                charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
                                 let slot = rows.len();
                                 rows.push(Vec::new());
                                 pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
@@ -252,6 +255,7 @@ impl CompiledJoinScan {
                         row_buf.truncate(schema.columns.len());
                         if !blobs.is_empty() {
                             let epk = key.get(15..).unwrap_or(&[]).to_vec();
+                            charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
                             let slot = rows.len();
                             rows.push(Vec::new());
                             pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
@@ -277,7 +281,8 @@ impl CompiledJoinScan {
         }
         if !pending_blobs.is_empty() {
             let mut drop_slots = false;
-            for (slot, epk, mut rb, row_blobs) in pending_blobs {
+            for (pbi, (slot, epk, mut rb, row_blobs)) in pending_blobs.into_iter().enumerate() {
+                charge.0.tick(pbi)?;
                 for (bi, br) in row_blobs {
                     let bk = simpledb_common::codec::encode_blob_key(tid, table, &epk, br.col_id);
                     rb[bi] = engine

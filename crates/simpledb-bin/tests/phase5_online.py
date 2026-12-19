@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from managed_local_bench import percentiles, save
+from native_bench_util import percentiles, save
 from native_cluster import Cluster
 from native_scale import Ledger, add, leader, remove, status, verify
 

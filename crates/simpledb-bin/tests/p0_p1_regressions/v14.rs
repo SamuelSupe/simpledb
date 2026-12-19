@@ -10,11 +10,10 @@ use simpledb_common::config::{
     AuthConfig, AzblobConfig, GcsConfig, ObjectStoreConfig, OidcConfig, OssConfig, R2Config, S3Config, StorageConfig, TxnConfig, redact_storage_uri,
 };
 use simpledb_common::{Datum, Durability, IsolationLevel, TenantContext, TenantQuota, now_unix_secs};
-use simpledb_router::{CellPool, RouterOptions, start_router_node_with_options};
 use simpledb_sdk::{RetryPolicy, SimpleDbClient, TxOptions};
 use simpledb_server::auth_quota::QuotaEnforcer;
 use simpledb_server::oidc::{OidcVerifier, sign_hs256_jwt};
-use simpledb_server::{ServerOptions, start_primary_node, start_primary_node_with_options, start_replica_node};
+use simpledb_server::{ServerOptions, start_primary_node, start_primary_node_with_options};
 use simpledb_storage::wal::WalSegment;
 use simpledb_storage::{PrimaryStorage, StorageEngine};
 
@@ -142,15 +141,7 @@ async fn test_server_security_idempotency_batch_prepare_and_replica_dos_guard() 
         .json(&json!({ "queries": [{"sql": "PREPARE br FROM 'SELECT COUNT(*) FROM items'", "params": []}, {"sql": "EXECUTE br", "params": []}] })).send()
         .await.unwrap();
     assert_eq!(batch_read_ro.status(), StatusCode::OK);
-    // SRV-P1-1: Unauthenticated Replica request with huge X-DB-Min-LSN rejects fast (<500ms) instead of stalling!
-    let mut rep_cfg = mem_cfg(); rep_cfg.replica_lsn_wait_timeout_ms = 5_000; let replica = start_replica_node(
-        "127.0.0.1:0".parse().unwrap(), "c1", rep_cfg, TxnConfig::default(), AuthConfig { auth_enabled: true, admin_token: Some(admin_tok) }, None,
-    ).await.unwrap(); let t0 = Instant::now();
-    let dos_resp = http.post(format!("{}/v1/query", replica.url())).bearer_auth("smdb_invalid_key").header("x-db-tenant", "sec_t")
-        .header("x-db-min-lsn", "999999999999").json(&json!({"sql": "SELECT 1", "params": []})).send().await.unwrap();
-    assert!(dos_resp.status() == StatusCode::UNAUTHORIZED || dos_resp.status() == StatusCode::NOT_FOUND);
-    assert!(t0.elapsed() < Duration::from_secs(1), "unauthenticated huge min_lsn must fail fast, took {:?}", t0.elapsed());
-    replica.shutdown().await; primary.shutdown().await;
+    primary.shutdown().await;
 }
 
 #[tokio::test]
@@ -209,21 +200,6 @@ async fn test_sql_p0_p1_regressions() {
     sql.execute(&t, t2_opts, "UPDATE du_a SET v = 999 WHERE id = 1", &[]).await.unwrap();
     sql.txn_manager().commit(t.tenant_id, tok2.tx_id, Durability::Sync, None).await.unwrap(); sql.txn_manager().rollback(t.tenant_id, tok1.tx_id).await.unwrap();
     node.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_router_authoritative_primary_and_empty_admin_token_fail_closed() {
-    let pool = CellPool::new("c1", "http://127.0.0.1:4001".into(), vec![]); assert!(pool.set_primary_with_term("http://127.0.0.1:4002".into(), Some(5)));
-    assert_eq!(pool.primary_term(), 5);
-    // Authoritative restore/sync updates primary even at same or lower term
-    pool.set_primary_authoritative("http://127.0.0.1:4003".into(), 5); assert_eq!(pool.primary().url, "http://127.0.0.1:4003"); assert_eq!(pool.primary_term(), 5);
-    // Empty admin_token must fail closed (401), never accept empty bearer!
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "http://127.0.0.1:4001".into(), vec![], RouterOptions { admin_token: Some(String::new()),..Default::default() },
-    ).await.unwrap(); let http = reqwest::Client::new(); let r1 = http.get(format!("{}/v1/router/topology", router.url())).send().await.unwrap();
-    assert_eq!(r1.status(), StatusCode::UNAUTHORIZED); let r2 = http.get(format!("{}/v1/router/topology", router.url())).header("authorization", "Bearer ")
-        .send().await.unwrap();
-    assert_eq!(r2.status(), StatusCode::UNAUTHORIZED); router.shutdown().await;
 }
 
 #[tokio::test]

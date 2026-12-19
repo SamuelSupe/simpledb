@@ -98,6 +98,8 @@ impl CellBudget {
         Ok(())
     }
     #[inline]
+    pub(crate) fn used_mem(&self) -> u64 { self.mem }
+    #[inline]
     pub(crate) fn release_mem(&mut self, bytes: u64) {
         if let Some(ref qos) = self.qos {
             qos.release_mem(bytes);
@@ -183,7 +185,11 @@ pub fn decode_row_inline(schema: &Schema, raw: &Bytes) -> DbResult<Row> { decode
 /// skipping deserialization of unreferenced wide columns (TEXT/BLOB/JSONB).
 pub fn decode_row_inline_pruned(schema: &Schema, raw: &Bytes, needed: Option<&[bool]>) -> DbResult<Row> {
     let has_v = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)); let eff = (!has_v).then_some(needed).flatten();
-    let mut r = decode_row_datums(raw, schema.columns.len(), eff)?.0; r.truncate(schema.columns.len());
+    let (mut r, blobs) = decode_row_datums(raw, schema.columns.len(), eff)?;
+    if !blobs.is_empty() {
+        return Err(DbError::Unsupported("out-of-line JSONB blob requires async blob resolution".into()));
+    }
+    r.truncate(schema.columns.len());
     go!(do has_v => rio::populate_generated_columns(schema, &mut r)?); Ok(r)
 }
 fn select_needed_mask(schema: &Schema, sel: &Select, order_by: Option<&OrderBy>, alias: Option<&str>) -> Option<Vec<bool>> {

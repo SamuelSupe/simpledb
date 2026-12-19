@@ -187,6 +187,15 @@ pub trait StateMachine: Send + Sync + 'static {
     async fn backup(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
         self.checkpoint(at).await
     }
+    /// Optional point-in-time capture split: captures immutable in-memory state synchronously
+    /// on the Raft loop at `at` before returning an off-loop encoder closure.
+    #[allow(clippy::type_complexity)]
+    fn prepare_backup(
+        &self,
+        _at: Position,
+    ) -> Option<DbResult<Option<Box<dyn FnOnce() -> DbResult<Option<Vec<u8>>> + Send>>>> {
+        None
+    }
     /// Validate and stage dependencies before an incoming image can replace the old log.
     async fn stage(&self, _at: Position, _image: &[u8]) -> DbResult<()> {
         Ok(())

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -12,11 +12,9 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, now_unix_secs};
-use simpledb_router::{CellPool, PersistedCellSpec, PersistedRouterTopology, RouterDirectory, decide_routing, router_topology_version_path};
 use simpledb_sdk::{NdjsonBuf, RetryPolicy, SimpleDbClient, TxOptions};
 use simpledb_server::oidc::sign_hs256_jwt;
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
-use simpledb_storage::ObjectStoreClient;
 use tokio::net::TcpListener;
 fn sign_es256(claims: &Value, kp: &EcdsaKeyPair, kid: &str) -> String {
     let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT", "kid": kid })).unwrap());
@@ -26,48 +24,6 @@ fn sign_es256(claims: &Value, kp: &EcdsaKeyPair, kid: &str) -> String {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
-    // Router bugs: escaped tx_id JSON, X-DB-Readonly spoofing on writes/DDL/malformed JSON,
-    // CellPool equal-term different-URL fencing, and lagging router GC catch-up past >16 revisions!
-    #[test]
-    fn prop_router_routing_peek_gc_catchup_and_term_fencing(
-        bad_sql in prop_oneof![
-            Just("INSERT INTO t VALUES (1)"), Just("UPDATE t SET a = 1"), Just("DELETE FROM t WHERE id = 1"), Just("CREATE TABLE x (id BIGINT PRIMARY KEY)"),
-            Just("EXECUTE p1"), Just("/* comment */ DROP TABLE t"),
-        ], tx_suffix in "[a-zA-Z0-9_]{1,12}", term in 1u64..1000, skip_revs in 66u64..85,
-    ) {
-        // 1. X-DB-Readonly: 1 MUST NEVER route writes, DDL, EXECUTE, tx_id, or malformed JSON to replicas!
-        let mut ro_hdrs = HeaderMap::new(); ro_hdrs.insert("x-db-readonly", HeaderValue::from_static("1"));
-        let write_body = Bytes::from(serde_json::to_vec(&json!({ "sql": bad_sql })).unwrap());
-        let (use_rep, _, _) = decide_routing("/v1/query", None, &ro_hdrs, &write_body);
-        prop_assert!(!use_rep, "X-DB-Readonly spoof routed write/DDL/EXECUTE to replica: {bad_sql}");
-        // Escaped quotes inside tx_id value still parsed and forces primary!
-        let escaped_tx = format!("tx\\\"{tx_suffix}"); let tx_body = Bytes::from(serde_json::to_vec(&json!({ "sql": "SELECT 1", "tx_id": escaped_tx })).unwrap());
-        let (use_rep_tx, _, _) = decide_routing("/v1/query", None, &ro_hdrs, &tx_body); prop_assert!(!use_rep_tx, "escaped tx_id must route to primary");
-        // Malformed JSON body must fail-safe to primary (never replica)
-        let bad_json = Bytes::from_static(b"{not-valid-json"); let (use_rep_bad, _, _) = decide_routing("/v1/query", None, &ro_hdrs, &bad_json);
-        prop_assert!(!use_rep_bad, "malformed JSON must route to primary");
-        // Plain SELECT with X-DB-Readonly: 1 CAN use replica
-        let sel_body = Bytes::from(serde_json::to_vec(&json!({ "sql": "SELECT 1" })).unwrap());
-        let (use_rep_sel, _, _) = decide_routing("/v1/query", None, &ro_hdrs, &sel_body); prop_assert!(use_rep_sel);
-        // 2. CellPool::set_primary_with_term rejects equal-term different URL (split-brain guard)
-        let pool = CellPool::new("c1", "http://127.0.0.1:1001".into(), vec![]); prop_assert!(pool.set_primary_with_term("http://127.0.0.1:1002".into(), Some(term)));
-        prop_assert!(!pool.set_primary_with_term("http://127.0.0.1:1003".into(), Some(term))); prop_assert_eq!(pool.primary().url.clone(), "http://127.0.0.1:1002");
-        prop_assert!(pool.set_primary_with_term("http://127.0.0.1:1003".into(), Some(term + 1)));
-        prop_assert_eq!(pool.primary().url.clone(), "http://127.0.0.1:1003");
-        // 3. Lagging router catches up past >16 GC'd revisions via prefix scan fallback
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(); rt.block_on(async move {
-            let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
-            let dir = RouterDirectory::new(CellPool::new("default", "http://127.0.0.1:2000".into(), vec![])); dir.set_topology_store(store.clone());
-            let latest_rev = 1 + skip_revs; let topo = PersistedRouterTopology {
-                revision: latest_rev, cells: vec![PersistedCellSpec {
-                    cell_id: "default".into(), primary_url: format!("http://127.0.0.1:{}", 3000 + skip_revs), replica_urls: vec![], primary_term: latest_rev,
-                    ha_storage: None, ha_coordinator: None,
-                }], tenant_bindings: Default::default(), write_nonce: None, prev_nonce: None, recent_nonces: Vec::new(),
-            }; store.put(&router_topology_version_path(latest_rev), Bytes::from(serde_json::to_vec(&topo).unwrap())).await.unwrap();
-            let synced = dir.sync_topology_from_store().await.unwrap(); assert!(synced, "lagging router must catch up past >16 GC'd revisions");
-            assert_eq!(dir.topology_revision(), latest_rev); assert_eq!(dir.default_cell.primary().url, format!("http://127.0.0.1:{}", 3000 + skip_revs));
-        });
-    }
     // SDK NdjsonBuf O(N) cursor framing is strictly invariant to arbitrary chunk split boundaries!
     #[test]
     fn prop_sdk_ndjson_buf_split_invariance(

@@ -54,12 +54,14 @@ impl AutoAnalyzeTracker {
         go!(ret eng.is_read_only() || rows_delta == 0 => ()); let (key, tr) = ((tid, database.to_ascii_lowercase(), sc.table_id), self.clone());
         let e = self.0.entry(key.clone()).or_insert_with(|| (0.into(), 256.into()));
         let tot = e.0.fetch_add(rows_delta, Relaxed).saturating_add(rows_delta);
-        go!(ret tot < e.1.load(Relaxed).max(256) || !self.1.insert(key.clone()) => ()); e.0.store(0, Relaxed); drop(e); tokio::spawn(async move {
+        go!(ret tot < e.1.load(Relaxed).max(256) || !self.1.insert(key.clone()) => ()); e.0.store(0, Relaxed); drop(e);
+        let bg_eng = eng.clone();
+        bg_eng.spawn_background(Box::pin(async move {
             struct Guard(Arc<AutoAnalyzeTracker>, Ak);
             impl Drop for Guard { fn drop(&mut self) { self.0.1.remove(&self.1); } }
             let _g = Guard(tr.clone(), key.clone());
             let _ = tokio::time::timeout(std::time::Duration::from_secs(60), try_auto_analyze(&tr, eng, cat, &key, sc)).await;
-        });
+        }));
     }; }
 }
 fns! {
@@ -263,16 +265,16 @@ pub(crate) fn choose_access_path_cbo_inner(
     for idx in sc.indexes.iter().filter(|i| i.state == IndexState::Ready) {
         let rc = 0.6 + f64::from(!is_cov(idx)) * 4.0; match &idx.kind {
             IndexKind::BTree => {
-                let cols = &idx.columns; if let Some((eq, low, high, hr)) = match_col_sequence_bounds(sc, rel, cols, cs)
+                let cols = &idx.columns; if let Some((eq, low, high, hr)) = match_col_sequence_bounds_pfx(sc, rel, cols, &idx.prefix_lens, cs)
                     && unique_btree_null_complete(sc, idx, eq.len() + usize::from(hr))
                 {
-                    let uq = idx.is_unique && eq.len() == cols.len() && !cols.is_empty(); let rb = hr.then_some((&low, &high));
+                    let uq = idx.is_unique && eq.len() == cols.len() && !cols.is_empty() && !idx.has_prefix(); let rb = hr.then_some((&low, &high));
                     let sr = go!(iff uq => 1.0, seq_rows(st, bf, cols, &eq, rb));
                     let p = go!(mk IndexScan => index: idx.clone(), eq_prefix: eq, low, high); consider(p, sr, 1.0, rc);
                 }
-                if let Some((p, ts)) = match_col_sequence_in_list(sc, rel, cols, cs) && unique_btree_null_complete(sc, idx, p)
+                if let Some((p, ts)) = match_col_sequence_in_list_pfx(sc, rel, cols, &idx.prefix_lens, cs) && unique_btree_null_complete(sc, idx, p)
                 {
-                    let (k, uq) = (ts.len().max(1) as f64, idx.is_unique && p == cols.len());
+                    let (k, uq) = (ts.len().max(1) as f64, idx.is_unique && p == cols.len() && !idx.has_prefix());
                     let sum = ts.iter().map(|t| seq_rows(st, bf, cols, t, None)).sum::<f64>(); let sr = go!(iff uq => k, sum.clamp(1.0, bf));
                     let p = go!(mk IndexMultiPointScan => index: idx.clone(), prefix_list: ts); consider(p, sr, k, rc);
                 }

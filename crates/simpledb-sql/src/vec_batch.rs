@@ -3,7 +3,7 @@
 //! loops, stack-inlined `InlineStr16` keys, and tiny-cardinality linear/FNV group table.
 
 use crate::collated_ops::EvalStep;
-use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, decode_row_inline};
+use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS};
 use crate::expr::{self as ex, CompiledPred, RowScope};
 use crate::partial_agg::{
     AccState, GroupTable, NumSum, PartialAggBatch, PartialAggOp, PartialAggPlan, PartialAggState,
@@ -38,7 +38,13 @@ const POW10: [i128; 29] = [
     10_000_000_000_000_000_000_000_000_000,
 ];
 
-/// Fast non-cryptographic FNV-1a hasher for internal short group keys (5x faster than SipHash).
+/// Fast per-process randomly-seeded FNV-1a hasher for internal short group keys
+/// (5x faster than SipHash while defending against offline hash-flooding DoS).
+#[inline]
+fn fnv_process_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| rand::random::<u64>() ^ 0xcbf29ce484222325)
+}
 #[derive(Default)]
 pub struct FnvHasher(u64);
 impl Hasher for FnvHasher {
@@ -46,7 +52,7 @@ impl Hasher for FnvHasher {
     fn finish(&self) -> u64 { self.0 }
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        let mut h = if self.0 == 0 { fnv_process_seed() } else { self.0 };
         for &b in bytes {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -203,8 +209,12 @@ fn try_extract_atom(expr: &Expr, schema: &TableSchema, scope: &RowScope, out: &m
                     for v in vals {
                         let Datum::String(s) = v else { return false; };
                         if ascii_ci && !s.is_ascii() { return false; }
-                        strs.push(s);
+                        let trimmed = if pad_space { s.trim_end_matches(' ') } else { s.as_str() };
+                        let norm = if ascii_ci { trimmed.to_ascii_uppercase() } else { trimmed.to_owned() };
+                        strs.push(norm);
                     }
+                    strs.sort_unstable();
+                    strs.dedup();
                     out.push(RawColPred { col_idx: ci, cond: RawPredCond::StrIn { vals: strs, ascii_ci, pad_space } });
                     true
                 }
@@ -503,6 +513,13 @@ impl ColVec {
             }
         }
     }
+    #[inline]
+    fn arena_cap_bytes(&self) -> u64 {
+        match self {
+            Self::Str { arena, .. } => arena.capacity() as u64,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -522,7 +539,6 @@ enum VecExprOp {
     Add(usize, usize),
     Sub(usize, usize),
     Mul(usize, usize),
-    Div(usize, usize),
     Neg(usize),
     CaseWhen { pred_idx: usize, then_id: usize, else_id: Option<usize> },
 }
@@ -696,10 +712,6 @@ impl<'a> DagBuilder<'a> {
                         if scale > 28 { return None; }
                         let (a, b) = if l <= r { (l, r) } else { (r, l) };
                         Some(self.intern(VecExprOp::Mul(a, b), is_dec, scale))
-                    }
-                    BO::Divide if is_dec => {
-                        let scale = ln.scale.max(rn.scale).saturating_add(4).min(18);
-                        Some(self.intern(VecExprOp::Div(l, r), true, scale))
                     }
                     _ => None,
                 }
@@ -999,10 +1011,66 @@ fn merge_num_sum(a: NumSum, b: NumSum) -> NumSum {
     match sa { PartialAggState::SumAvg { sum: Some(s), .. } => s, _ => NumSum::Int(0) }
 }
 
+struct FallbackAggExec {
+    scope: RowScope,
+    we: Option<Arc<Expr>>,
+    cw: Option<CompiledPred>,
+    gb_c: Vec<Collation>,
+    gb_steps: Vec<EvalStep>,
+    agg_c: Vec<Collation>,
+    agg_steps: Vec<Option<EvalStep>>,
+    has_virt: bool,
+    gtab: GroupTable,
+    row_buf: Vec<Datum>,
+    blob_buf: Vec<(usize, simpledb_common::codec::BlobRef)>,
+    gv_buf: Vec<Datum>,
+    gk_buf: Vec<crate::expr::EqKey>,
+}
+
+impl FallbackAggExec {
+    fn compile(schema: &TableSchema, plan: &PartialAggPlan) -> DbResult<Self> {
+        let scope = table_scope(schema, plan.table_alias.as_deref());
+        let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
+        let cw = we.as_ref().and_then(|e| CompiledPred::try_compile(e, &scope));
+        let gb_es: Vec<_> = plan.group_by_sql.iter().map(|s| parse_single_expr(s)).collect::<DbResult<_>>()?;
+        let gb_c: Vec<_> = gb_es.iter().map(|e| ex::expr_collation(e, &scope)).collect();
+        let gb_steps: Vec<_> = gb_es.iter().map(|e| EvalStep::compile(e, &scope)).collect();
+        let agg_es: Vec<_> = plan
+            .agg_items
+            .iter()
+            .map(|i| i.op.parts().map(|(_, e, _)| parse_single_expr(e)).transpose())
+            .collect::<DbResult<_>>()?;
+        let agg_c: Vec<_> = agg_es
+            .iter()
+            .map(|e| e.as_ref().map_or(Collation::Utf8mb4Bin, |x| ex::expr_collation(x, &scope)))
+            .collect();
+        let agg_steps: Vec<_> = agg_es.iter().map(|oe| oe.as_ref().map(|e| EvalStep::compile(e, &scope))).collect();
+        let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+        Ok(Self {
+            scope,
+            we,
+            cw,
+            gb_c,
+            gb_steps,
+            agg_c,
+            agg_steps,
+            has_virt,
+            gtab: GroupTable::new(),
+            row_buf: Vec::with_capacity(schema.columns.len()),
+            blob_buf: Vec::new(),
+            gv_buf: Vec::with_capacity(plan.group_by_sql.len()),
+            gk_buf: Vec::with_capacity(plan.group_by_sql.len()),
+        })
+    }
+}
+
 pub struct VecAggWorker<'a> {
     prog: &'a VecAggProgram,
+    schema: &'a TableSchema,
+    plan: &'a PartialAggPlan,
     cols: Vec<ColVec>,
     batch_len: usize,
+    arena_charged_bytes: u64,
     /// `(vals, valid, has_nulls)` per CSE node.
     node_vals: Vec<(Vec<i128>, Vec<bool>, bool)>,
     /// Reusable 3-valued predicate buffers (`0=False, 1=True, 2=Null`) per `prog.preds` entry.
@@ -1015,6 +1083,8 @@ pub struct VecAggWorker<'a> {
     groups: Vec<(Vec<Datum>, Vec<VecAcc>)>,
     row_gids: Vec<usize>,
     fallback_rows: Vec<Vec<u8>>,
+    fallback_bytes: u64,
+    fallback: Option<FallbackAggExec>,
     pax_sel: Vec<u32>,
     pax_fb: Vec<u32>,
     pax_scratch: Vec<u8>,
@@ -1024,11 +1094,14 @@ pub struct VecAggWorker<'a> {
 }
 
 impl<'a> VecAggWorker<'a> {
-    pub fn new(prog: &'a VecAggProgram) -> Self {
+    pub fn new(prog: &'a VecAggProgram, schema: &'a TableSchema, plan: &'a PartialAggPlan) -> Self {
         Self {
             prog,
+            schema,
+            plan,
             cols: prog.slot_kinds.iter().copied().map(ColVec::new).collect(),
             batch_len: 0,
+            arena_charged_bytes: 0,
             node_vals: prog.nodes.iter().map(|_| (Vec::with_capacity(VEC_BATCH_CAP), Vec::with_capacity(VEC_BATCH_CAP), false)).collect(),
             pred_bufs: prog.preds.iter().map(|_| Vec::with_capacity(VEC_BATCH_CAP)).collect(),
             global_accs: prog.agg_kinds.iter().map(|&k| VecAcc::new(k, &prog.nodes)).collect(),
@@ -1038,6 +1111,8 @@ impl<'a> VecAggWorker<'a> {
             groups: Vec::new(),
             row_gids: Vec::with_capacity(VEC_BATCH_CAP),
             fallback_rows: Vec::new(),
+            fallback_bytes: 0,
+            fallback: None,
             pax_sel: Vec::with_capacity(512),
             pax_fb: Vec::new(),
             pax_scratch: Vec::with_capacity(256),
@@ -1045,6 +1120,88 @@ impl<'a> VecAggWorker<'a> {
             rows_prefiltered: 0,
             rows_decoded: 0,
         }
+    }
+
+    #[inline]
+    fn max_arena_bytes(budget: &CellBudget) -> usize {
+        (budget.remaining_bytes() as usize / 8).clamp(256 << 10, 4 << 20)
+    }
+
+    #[inline]
+    fn sync_arena_charge(&mut self, budget: &mut CellBudget) -> DbResult<()> {
+        let cur: u64 = self.cols.iter().map(ColVec::arena_cap_bytes).sum();
+        if cur > self.arena_charged_bytes {
+            let delta = cur - self.arena_charged_bytes;
+            budget.charge_mem(delta)?;
+            self.arena_charged_bytes = cur;
+        }
+        Ok(())
+    }
+
+    fn push_fallback(&mut self, raw: &[u8], budget: &mut CellBudget) -> DbResult<()> {
+        const MAX_FALLBACK_BUF_BYTES: u64 = 2 << 20;
+        let bytes = raw.len() as u64 + 32;
+        budget.charge_mem(bytes)?;
+        self.fallback_bytes += bytes;
+        self.fallback_rows.push(raw.to_vec());
+        if self.fallback_rows.len() >= VEC_BATCH_CAP || self.fallback_bytes >= MAX_FALLBACK_BUF_BYTES {
+            self.flush_fallback(budget)?;
+        }
+        Ok(())
+    }
+
+    fn flush_fallback(&mut self, budget: &mut CellBudget) -> DbResult<()> {
+        if self.fallback_rows.is_empty() {
+            return Ok(());
+        }
+        if self.fallback.is_none() {
+            self.fallback = Some(FallbackAggExec::compile(self.schema, self.plan)?);
+        }
+        let fb = self.fallback.as_mut().unwrap();
+        let schema = self.schema;
+        let plan = self.plan;
+        let res = (|| -> DbResult<()> {
+            for (idx, raw) in self.fallback_rows.drain(..).enumerate() {
+                budget.tick(idx)?;
+                simpledb_common::codec::decode_row_into_slice(
+                    &raw,
+                    schema.columns.len(),
+                    None,
+                    &mut fb.row_buf,
+                    &mut fb.blob_buf,
+                )?;
+                if !fb.blob_buf.is_empty() {
+                    return Err(DbError::Unsupported("out-of-line JSONB blob requires async blob resolution".into()));
+                }
+                fb.row_buf.truncate(schema.columns.len());
+                if fb.has_virt {
+                    crate::row_io::populate_generated_columns(schema, &mut fb.row_buf)?;
+                }
+                let ok = fb.cw.as_ref().map_or_else(
+                    || fb.we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &fb.row_buf, &fb.scope)),
+                    |cp| cp.eval(&fb.row_buf),
+                )?;
+                if !ok {
+                    continue;
+                }
+                fb.gv_buf.clear();
+                for gs in &fb.gb_steps {
+                    fb.gv_buf.push(gs.eval(&fb.row_buf, &fb.scope)?);
+                }
+                let sts = fb.gtab.get_or_insert_items(&fb.gv_buf, &mut fb.gk_buf, &fb.gb_c, &plan.agg_items, budget)?;
+                for (st, (ae, &c)) in sts.iter_mut().zip(fb.agg_steps.iter().zip(&fb.agg_c)) {
+                    match (ae, st) {
+                        (Some(ae), st) => st.feed(&ae.eval(&fb.row_buf, &fb.scope)?, c, budget)?,
+                        (None, AccState::Wire(PartialAggState::Count(n))) => *n += 1,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.fallback_rows.clear();
+        budget.release_mem(std::mem::take(&mut self.fallback_bytes));
+        res
     }
 
     /// SST v4 PAX zero-copy columnar feed: evaluates predicates directly on contiguous typed
@@ -1198,6 +1355,7 @@ impl<'a> VecAggWorker<'a> {
                             (ColVec::Str { arena, spans, valid, ascii_ci, has_nulls, .. }, PaxColKind::Str) => {
                                 let (_, bm, offs, payload) = pax.var_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                                 let ci_flag = *ascii_ci;
+                                let max_arena = Self::max_arena_bytes(budget);
                                 for &r in chunk {
                                     let ri = r as usize;
                                     if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
@@ -1206,7 +1364,7 @@ impl<'a> VecAggWorker<'a> {
                                         let s = u32::from_le_bytes(offs[ri * 4..ri * 4 + 4].try_into().unwrap()) as usize;
                                         let e = u32::from_le_bytes(offs[(ri + 1) * 4..(ri + 2) * 4].try_into().unwrap()) as usize;
                                         let sl = &payload[s..e];
-                                        if (ci_flag && !sl.is_ascii()) || arena.len().saturating_add(sl.len()) > u32::MAX as usize {
+                                        if (ci_flag && !sl.is_ascii()) || arena.len().saturating_add(sl.len()) > max_arena {
                                             chunk_ok = false; break;
                                         }
                                         let start = arena.len() as u32;
@@ -1220,6 +1378,7 @@ impl<'a> VecAggWorker<'a> {
                     }
 
                     if chunk_ok {
+                        self.sync_arena_charge(budget)?;
                         self.rows_decoded += chunk.len() as u64;
                         self.batch_len = prev_len + chunk.len();
                         if self.batch_len >= VEC_BATCH_CAP {
@@ -1266,8 +1425,7 @@ impl<'a> VecAggWorker<'a> {
             match eval_raw_row_preds_exact(raw, &self.prog.raw_preds.preds, self.prog.raw_preds.max_col)? {
                 RawMatch::Reject => { self.rows_prefiltered += 1; return Ok(()); }
                 RawMatch::NeedsFallback => {
-                    budget.charge_mem(raw.len() as u64 + 32)?;
-                    self.fallback_rows.push(raw.to_vec());
+                    self.push_fallback(raw, budget)?;
                     return Ok(());
                 }
                 RawMatch::ExactMatch => {
@@ -1283,6 +1441,7 @@ impl<'a> VecAggWorker<'a> {
 
         // Fused single-pass raw prefilter + columnar decode (walks raw row bytes ONCE!).
         let prev_len = self.batch_len;
+        let max_arena = Self::max_arena_bytes(budget);
         let col_to_slot = &self.prog.col_to_slot;
         let cols = &mut self.cols;
         let outcome = filter_and_visit_raw_row(
@@ -1343,7 +1502,7 @@ impl<'a> VecAggWorker<'a> {
                             Ok(true)
                         }
                         cell_tags::STRING => {
-                            if (*ascii_ci && !cb.is_ascii()) || arena.len().saturating_add(cb.len()) > u32::MAX as usize {
+                            if (*ascii_ci && !cb.is_ascii()) || arena.len().saturating_add(cb.len()) > max_arena {
                                 return Ok(false);
                             }
                             let start = arena.len() as u32;
@@ -1367,11 +1526,11 @@ impl<'a> VecAggWorker<'a> {
             RawMatch::NeedsFallback => {
                 for c in &mut self.cols { c.truncate(prev_len); }
                 self.rows_decoded += 1;
-                budget.charge_mem(raw.len() as u64 + 32)?;
-                self.fallback_rows.push(raw.to_vec());
+                self.push_fallback(raw, budget)?;
                 Ok(())
             }
             RawMatch::ExactMatch => {
+                self.sync_arena_charge(budget)?;
                 self.rows_decoded += 1;
                 self.batch_len = prev_len + 1;
                 if self.batch_len >= VEC_BATCH_CAP { self.flush_batch(budget)?; }
@@ -1383,6 +1542,7 @@ impl<'a> VecAggWorker<'a> {
     pub fn flush_batch(&mut self, budget: &mut CellBudget) -> DbResult<()> {
         let n = self.batch_len;
         if n == 0 { return Ok(()); }
+        budget.check_deadline()?;
 
         // Step 0: Evaluate any compiled vectorized 3VL predicates (used by residual WHERE & CASE WHEN).
         for (pi, pred) in self.prog.preds.iter().enumerate() {
@@ -1391,7 +1551,10 @@ impl<'a> VecAggWorker<'a> {
             eval_vec_pred(pred, &self.cols, n, buf)?;
         }
 
+        let row_mask = self.prog.row_pred.map(|pi| &self.pred_bufs[pi][..n]);
+
         // Step A: Evaluate CSE DAG with branchless non-null fast paths & strict checked overflow (Bug B1 fix)!
+        // Rows filtered out by `row_mask` are skipped so fallible arithmetic never triggers on excluded rows.
         macro_rules! eval_bin {
             ($nid:expr, $a:expr, $b:expr, $step:expr) => {{
                 let (src, dst) = self.node_vals.split_at_mut($nid);
@@ -1399,12 +1562,27 @@ impl<'a> VecAggWorker<'a> {
                 let (dv, dok, dnull) = &mut dst[0];
                 dv.clear(); dok.clear(); *dnull = *anull || *bnull;
                 let step = $step;
-                if !*dnull {
-                    for i in 0..n { dv.push(step(av[i], bv[i])?); }
-                } else {
-                    for i in 0..n {
-                        if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
-                        else { dv.push(0); dok.push(false); }
+                match (row_mask, *dnull) {
+                    (None, false) => {
+                        for i in 0..n { dv.push(step(av[i], bv[i])?); }
+                    }
+                    (None, true) => {
+                        for i in 0..n {
+                            if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
+                            else { dv.push(0); dok.push(false); }
+                        }
+                    }
+                    (Some(mask), false) => {
+                        for i in 0..n {
+                            if mask[i] == 1 { dv.push(step(av[i], bv[i])?); } else { dv.push(0); }
+                        }
+                    }
+                    (Some(mask), true) => {
+                        for i in 0..n {
+                            if mask[i] == 1 && (!*anull || aok[i]) && (!*bnull || bok[i]) {
+                                dv.push(step(av[i], bv[i])?); dok.push(true);
+                            } else { dv.push(0); dok.push(false); }
+                        }
                     }
                 }
             }};
@@ -1443,10 +1621,17 @@ impl<'a> VecAggWorker<'a> {
                     let (dv, dok, dnull) = &mut dst[0];
                     dv.clear(); dok.clear(); *dnull = *snull;
                     let step = |x: i128| check_i64(node.is_dec, x.checked_neg().ok_or_else(|| DbError::DataOutOfRange("neg overflow".into()))?);
-                    if !*snull {
-                        for &x in &sv[..n] { dv.push(step(x)?); }
-                    } else {
-                        for i in 0..n { if sok[i] { dv.push(step(sv[i])?); dok.push(true); } else { dv.push(0); dok.push(false); } }
+                    match (row_mask, *snull) {
+                        (None, false) => { for &x in &sv[..n] { dv.push(step(x)?); } }
+                        (None, true) => {
+                            for i in 0..n { if sok[i] { dv.push(step(sv[i])?); dok.push(true); } else { dv.push(0); dok.push(false); } }
+                        }
+                        (Some(mask), false) => {
+                            for i in 0..n { if mask[i] == 1 { dv.push(step(sv[i])?); } else { dv.push(0); } }
+                        }
+                        (Some(mask), true) => {
+                            for i in 0..n { if mask[i] == 1 && sok[i] { dv.push(step(sv[i])?); dok.push(true); } else { dv.push(0); dok.push(false); } }
+                        }
                     }
                 }
                 VecExprOp::Add(a, b) | VecExprOp::Sub(a, b) => {
@@ -1462,19 +1647,6 @@ impl<'a> VecAggWorker<'a> {
                 VecExprOp::Mul(a, b) => eval_bin!(nid, a, b, |x: i128, y: i128| -> DbResult<i128> {
                     check_i64(node.is_dec, x.checked_mul(y).ok_or_else(|| DbError::DataOutOfRange("mul overflow".into()))?)
                 }),
-                VecExprOp::Div(a, b) => {
-                    let (sa, sb, st) = (self.prog.nodes[a].scale as u32, self.prog.nodes[b].scale as u32, node.scale as u32);
-                    eval_bin!(nid, a, b, |x: i128, y: i128| -> DbResult<i128> {
-                        if y == 0 { return Err(DbError::DataOutOfRange("div by zero fallback".into())); }
-                        let da = Decimal::try_from_i128_with_scale(x, sa).map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
-                        let db = Decimal::try_from_i128_with_scale(y, sb).map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
-                        let q = da.checked_div(db).ok_or_else(|| DbError::DataOutOfRange("div overflow".into()))?;
-                        let qs = q.scale();
-                        if qs == st { Ok(q.mantissa()) }
-                        else if qs < st { q.mantissa().checked_mul(POW10[(st - qs) as usize]).ok_or_else(|| DbError::DataOutOfRange("div rescale overflow".into())) }
-                        else { Err(DbError::DataOutOfRange("div precision fallback".into())) }
-                    });
-                }
                 VecExprOp::CaseWhen { pred_idx, then_id, else_id } => {
                     let mul_t = POW10[(node.scale - self.prog.nodes[then_id].scale) as usize];
                     let mul_e = else_id.map_or(1, |eid| POW10[(node.scale - self.prog.nodes[eid].scale) as usize]);
@@ -1489,9 +1661,13 @@ impl<'a> VecAggWorker<'a> {
                             let (ev, eok, enull) = &src[eid];
                             *dnull = *tnull || *enull;
                             if !*dnull {
-                                for i in 0..n { dv.push(if cond[i] == 1 { scale_v(tv[i], mul_t)? } else { scale_v(ev[i], mul_e)? }); }
+                                for i in 0..n {
+                                    if row_mask.is_some_and(|m| m[i] != 1) { dv.push(0); continue; }
+                                    dv.push(if cond[i] == 1 { scale_v(tv[i], mul_t)? } else { scale_v(ev[i], mul_e)? });
+                                }
                             } else {
                                 for i in 0..n {
+                                    if row_mask.is_some_and(|m| m[i] != 1) { dv.push(0); dok.push(false); continue; }
                                     let opt = if cond[i] == 1 { (!*tnull || tok[i]).then(|| scale_v(tv[i], mul_t)).transpose()? }
                                         else { (!*enull || eok[i]).then(|| scale_v(ev[i], mul_e)).transpose()? };
                                     if let Some(v) = opt { dv.push(v); dok.push(true); } else { dv.push(0); dok.push(false); }
@@ -1501,6 +1677,7 @@ impl<'a> VecAggWorker<'a> {
                         None => {
                             *dnull = true;
                             for i in 0..n {
+                                if row_mask.is_some_and(|m| m[i] != 1) { dv.push(0); dok.push(false); continue; }
                                 if cond[i] == 1 && (!*tnull || tok[i]) { dv.push(scale_v(tv[i], mul_t)?); dok.push(true); }
                                 else { dv.push(0); dok.push(false); }
                             }
@@ -1509,8 +1686,6 @@ impl<'a> VecAggWorker<'a> {
                 }
             }
         }
-
-        let row_mask = self.prog.row_pred.map(|pi| &self.pred_bufs[pi][..n]);
 
         // Step B: Fold vectors into global or grouped accumulators (column-major hoisting)!
         if self.prog.group_slots.is_empty() {
@@ -1694,8 +1869,13 @@ impl<'a> VecAggWorker<'a> {
         Ok(idx)
     }
 
-    pub fn finish(mut self, schema: &TableSchema, plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
+    pub fn finish(mut self, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
         self.flush_batch(budget)?;
+        self.flush_fallback(budget)?;
+        if self.arena_charged_bytes > 0 {
+            budget.release_mem(self.arena_charged_bytes);
+            self.arena_charged_bytes = 0;
+        }
         if let Some(prof) = budget.profile() {
             prof.scan_visible_rows.fetch_add(self.rows_scanned, Ordering::Relaxed);
             prof.scan_prefilter_rejected.fetch_add(self.rows_prefiltered, Ordering::Relaxed);
@@ -1712,9 +1892,9 @@ impl<'a> VecAggWorker<'a> {
                 rows_scanned: self.rows_scanned,
             }
         };
-        if self.fallback_rows.is_empty() { return Ok(main_batch); }
-        let fb_batch = eval_fallback_rows(schema, plan, &self.fallback_rows, budget)?;
-        merge_worker_batches(schema, plan, vec![main_batch, fb_batch], budget)
+        let Some(fb) = self.fallback else { return Ok(main_batch); };
+        let fb_batch = fb.gtab.into_batch(0);
+        merge_worker_batches(self.schema, self.plan, vec![main_batch, fb_batch], budget)
     }
 }
 
@@ -1815,35 +1995,6 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
     Ok(())
 }
 
-fn eval_fallback_rows(schema: &TableSchema, plan: &PartialAggPlan, raw_rows: &[Vec<u8>], budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
-    let scope = table_scope(schema, plan.table_alias.as_deref());
-    let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
-    let cw = we.as_ref().and_then(|e| CompiledPred::try_compile(e, &scope));
-    let gb_es: Vec<_> = plan.group_by_sql.iter().map(|s| parse_single_expr(s)).collect::<DbResult<_>>()?;
-    let gb_c: Vec<_> = gb_es.iter().map(|e| ex::expr_collation(e, &scope)).collect();
-    let gb_steps: Vec<_> = gb_es.iter().map(|e| EvalStep::compile(e, &scope)).collect();
-    let agg_es: Vec<_> = plan.agg_items.iter().map(|i| i.op.parts().map(|(_, e, _)| parse_single_expr(e)).transpose()).collect::<DbResult<_>>()?;
-    let agg_c: Vec<_> = agg_es.iter().map(|e| e.as_ref().map_or(Collation::Utf8mb4Bin, |x| ex::expr_collation(x, &scope))).collect();
-    let agg_steps: Vec<_> = agg_es.iter().map(|oe| oe.as_ref().map(|e| EvalStep::compile(e, &scope))).collect();
-    let (mut gtab, mut gv_buf, mut gk_buf) = (GroupTable::new(), Vec::with_capacity(gb_steps.len()), Vec::with_capacity(gb_steps.len()));
-    for raw in raw_rows {
-        let row = decode_row_inline(schema, &bytes::Bytes::copy_from_slice(raw))?;
-        let ok = cw.as_ref().map_or_else(|| we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row, &scope)), |cp| cp.eval(&row))?;
-        if !ok { continue; }
-        gv_buf.clear();
-        for gs in &gb_steps { gv_buf.push(gs.eval(&row, &scope)?); }
-        let sts = gtab.get_or_insert_items(&gv_buf, &mut gk_buf, &gb_c, &plan.agg_items, budget)?;
-        for (st, (ae, &c)) in sts.iter_mut().zip(agg_steps.iter().zip(&agg_c)) {
-            match (ae, st) {
-                (Some(ae), st) => st.feed(&ae.eval(&row, &scope)?, c, budget)?,
-                (None, AccState::Wire(PartialAggState::Count(n))) => *n += 1,
-                _ => {}
-            }
-        }
-    }
-    Ok(gtab.into_batch(0))
-}
-
 pub fn merge_worker_batches(schema: &TableSchema, plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
     if batches.len() == 1 { return Ok(batches.into_iter().next().unwrap()); }
     let scope = table_scope(schema, plan.table_alias.as_deref());
@@ -1855,6 +2006,40 @@ pub fn merge_worker_batches(schema: &TableSchema, plan: &PartialAggPlan, batches
     let (mut gtab, mut total_scanned) = (GroupTable::new(), 0u64);
     for b in batches { total_scanned = total_scanned.saturating_add(gtab.merge_batch(b, &gb_c, &agg_c, &plan.agg_items, budget)?); }
     Ok(gtab.into_batch(total_scanned))
+}
+
+/// Merge worker batches while immediately releasing each worker's `CellBudget` partition
+/// right after its batch is folded into `gtab`, eliminating W× double-charging.
+pub fn merge_worker_batches_releasing(
+    schema: &TableSchema,
+    plan: &PartialAggPlan,
+    mut batches: Vec<(PartialAggBatch, CellBudget)>,
+    budget: &mut CellBudget,
+) -> DbResult<PartialAggBatch> {
+    if batches.len() == 1 {
+        let (b, _wb) = batches.pop().unwrap();
+        return Ok(b);
+    }
+    let scope = table_scope(schema, plan.table_alias.as_deref());
+    let gb_c: Vec<Collation> = plan.group_by_sql.iter().map(|s| Ok(ex::expr_collation(parse_single_expr(s)?.as_ref(), &scope))).collect::<DbResult<_>>()?;
+    let agg_c: Vec<Collation> = plan.agg_items.iter().map(|i| Ok(match i.op.parts() {
+        Some((_, e, _)) => ex::expr_collation(parse_single_expr(e)?.as_ref(), &scope),
+        None => Collation::Utf8mb4Bin,
+    })).collect::<DbResult<_>>()?;
+    let (mut gtab, mut total_scanned) = (GroupTable::new(), 0u64);
+    let mut it = batches.into_iter();
+    let res = (|| -> DbResult<PartialAggBatch> {
+        for (b, wb) in it.by_ref() {
+            let r = gtab.merge_batch(b, &gb_c, &agg_c, &plan.agg_items, budget);
+            wb.release_partition();
+            total_scanned = total_scanned.saturating_add(r?);
+        }
+        Ok(gtab.into_batch(total_scanned))
+    })();
+    if res.is_err() {
+        for (_, wb) in it { wb.release_partition(); }
+    }
+    res
 }
 
 #[cfg(test)]

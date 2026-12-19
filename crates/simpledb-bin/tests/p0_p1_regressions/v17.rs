@@ -2,15 +2,14 @@ use crate::common::{mem_cfg, rows_to_json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use axum::{Router, routing::get, routing::post};
+use axum::{Router, routing::get};
 use bytes::Bytes;
 use chrono::Datelike;
 use serde_json::{Value, json};
 use simpledb_catalog::{CatalogManager, TableStats, TenantRegistry};
-use simpledb_common::config::{AuthConfig, CoordinatorConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
+use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
 use simpledb_common::json_schema::CompiledSchema;
 use simpledb_common::{DataType, Datum, DbError, Durability, IsolationLevel, TenantContext, TenantStatus};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_sdk::{SimpleDbClient, Statement};
 use simpledb_server::oidc::OidcVerifier;
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
@@ -88,7 +87,7 @@ async fn test_v17_storage_pitr_missing_wal_gc_fenced_advance_lsn_and_lease_publi
     let gc_res = run_gc(&gc_store, &mc1, 0).await; assert!(matches!(gc_res, Err(DbError::WriterFenced)), "fenced GC must return WriterFenced, got {gc_res:?}");
     // 3. ObjectStoreLeaseBackend::publish_lease refreshes claimed_at and advances lease_seq
     let lease_store = ObjectStoreConfig::LocalFs { root: tmp.path().join("lease_obj").to_string_lossy().into_owned() };
-    let backend = build_lease_backend(&CoordinatorConfig::ObjectStore, Some(&lease_store)).await.unwrap();
+    let backend = build_lease_backend(&lease_store).unwrap();
     let mut claimed = backend.try_claim_term_only("node-a".into(), "http://127.0.0.1:9999".into(), 1, 5_000).await.unwrap().expect("claim");
     // Simulate a slow startup taking 4.5s (past 80% of 5s TTL)
     claimed.claimed_at = Instant::now() - Duration::from_millis(4_500); let ok = backend.publish_lease(&mut claimed).await.unwrap();
@@ -306,14 +305,12 @@ async fn test_v17_sql_suite_2_unsupported_clauses_collation_unnest_view_spaceshi
 }
 
 #[tokio::test]
-async fn test_v17_server_router_oidc_and_sdk_typed_params() {
-    let tmp = tempfile::tempdir().unwrap(); let http = reqwest::Client::new();
+async fn test_v17_server_oidc_and_sdk_typed_params() {
+    let http = reqwest::Client::new();
     // 1. Rust SDK typed Decimal/Date/Timestamp query parameters compare properly (do NOT coerce to String & wipe table!)
     let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-v17".into()) }; let cell1 = start_primary_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "cell-v17-1", mem_cfg(), TxnConfig::default(), auth.clone(), ServerOptions::default(),
-    ).await.unwrap();
-    let cell2 = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-v17-2", mem_cfg(), TxnConfig::default(), auth, ServerOptions::default()).await
-    .unwrap(); let tenant_resp: Value = http.post(format!("{}/v1/admin/tenants", cell1.url())).bearer_auth("adm-v17").json(&json!({ "slug": "sdk_t" })).send().await
+        "127.0.0.1:0".parse().unwrap(), "cell-v17-1", mem_cfg(), TxnConfig::default(), auth, ServerOptions::default(),
+    ).await.unwrap(); let tenant_resp: Value = http.post(format!("{}/v1/admin/tenants", cell1.url())).bearer_auth("adm-v17").json(&json!({ "slug": "sdk_t" })).send().await
         .unwrap().json().await.unwrap();
     let api_key = tenant_resp["initial_api_key"].as_str().unwrap().to_string(); let sdk = SimpleDbClient::builder(cell1.url()).tenant("sdk_t").api_key(api_key)
         .build().unwrap();
@@ -329,49 +326,7 @@ async fn test_v17_server_router_oidc_and_sdk_typed_params() {
         .query("SELECT id FROM orders_t WHERE d > ?", vec![Datum::Date(chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap().num_days_from_ce() - 719_163)]).await
         .unwrap();
     assert_eq!(rows_to_json(&rem_r.rows), vec![vec![json!(2)]]);
-    // 2. Router GET /v1/router/topology immediately syncs from shared topology store
-    let topo_store = ObjectStoreConfig::LocalFs { root: tmp.path().join("router_topo").to_string_lossy().into_owned() };
-    let r_opts = RouterOptions { admin_token: Some("radm-v17".into()), auth_enabled: true, topology_storage: Some(topo_store),..RouterOptions::default() };
-    let router_a = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), cell1.url(), vec![], r_opts.clone()).await.unwrap(); let router_b =
-        start_router_node_with_options("127.0.0.1:0".parse().unwrap(), cell1.url(), vec![], r_opts).await.unwrap();
-    let add_c2 = http.post(format!("{}/v1/router/cells", router_a.url()))
-        .bearer_auth("radm-v17").json(&json!({ "cell_id": "cell-2", "primary_url": cell2.url(), "replica_urls": [] })).send().await.unwrap();
-    assert_eq!(add_c2.status(), 201); let topo_b: Value = http.get(format!("{}/v1/router/topology", router_b.url())).bearer_auth("radm-v17").send().await.unwrap()
-        .json().await.unwrap();
-    let cells_b = topo_b["cells"].as_array().unwrap();
-    assert!(cells_b.iter().any(|c| c["cell_id"] == "cell-2"), "router_b GET /v1/router/topology must sync from shared store immediately; got {topo_b}");
-    // 3. Router must NOT unsafely retry non-idempotent write returning 503 onto another cell!
-    let mock_c1_hits = Arc::new(AtomicUsize::new(0)); let mock_c2_hits = Arc::new(AtomicUsize::new(0)); let h1 = mock_c1_hits.clone(); let h2 = mock_c2_hits.clone();
-    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap(); let a1 = l1.local_addr().unwrap(); let s1 = tokio::spawn(async move {
-        let app = Router::new().route("/v1/query", post(move || {
-                let h = h1.clone();
-                async move { h.fetch_add(1, Ordering::SeqCst); (axum::http::StatusCode::SERVICE_UNAVAILABLE, "{\"error\":{\"code\":1205,\"sql_state\":\"HY000\",\"message\":\"busy\",\"retryable\":true}}") }
-            })).route("/v1/health", get(|| async { "{\"status\":\"ok\",\"visible_lsn\":1}" }));
-        let _ = axum::serve(l1, app).await;
-    }); let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap(); let a2 = l2.local_addr().unwrap(); let s2 = tokio::spawn(async move {
-        let app = Router::new().route("/v1/query", post(move || {
-                let h = h2.clone();
-                async move { h.fetch_add(1, Ordering::SeqCst); (axum::http::StatusCode::OK, "{\"columns\":[],\"rows\":[],\"rows_affected\":1,\"lsn\":1,\"node_role\":\"primary\",\"execution_ms\":0.1}") }
-            })).route("/v1/health", get(|| async { "{\"status\":\"ok\",\"visible_lsn\":1}" }));
-        let _ = axum::serve(l2, app).await;
-    }); let topo_store2 = ObjectStoreConfig::LocalFs { root: tmp.path().join("router_topo2").to_string_lossy().into_owned() };
-    let r2_opts = RouterOptions { admin_token: Some("radm-v17".into()), auth_enabled: true, topology_storage: Some(topo_store2),..RouterOptions::default() };
-    let ra = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), format!("http://{a1}"), vec![], r2_opts.clone()).await
-    .unwrap(); let rb = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), format!("http://{a1}"), vec![], r2_opts).await.unwrap(); assert_eq!(
-        http.post(format!("{}/v1/router/cells", ra.url())).bearer_auth("radm-v17")
-            .json(&json!({ "cell_id": "cell-2", "primary_url": format!("http://{a2}"), "replica_urls": [] })).send().await.unwrap().status(),
-        201
-    ); assert_eq!(
-        http.put(format!("{}/v1/router/tenants/migt/cell", ra.url())).bearer_auth("radm-v17").json(&json!({ "cell_id": "cell-2" })).send().await.unwrap().status(),
-        200
-    ); let w_resp = http.post(format!("{}/v1/query", rb.url())).header("x-db-tenant", "migt")
-        .json(&json!({ "sql": "INSERT INTO t VALUES (1)", "params": [] })).send().await.unwrap();
-    assert_eq!(w_resp.status(), 503); assert_eq!(mock_c1_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(mock_c2_hits.load(Ordering::SeqCst), 0, "non-idempotent 503 write must NOT retry across cells!"); let w_idem_resp = http
-        .post(format!("{}/v1/query", rb.url())).header("x-db-tenant", "migt")
-        .header("idempotency-key", "idem-safe-1").json(&json!({ "sql": "INSERT INTO t VALUES (1)", "params": [] })).send().await.unwrap();
-    assert_eq!(w_idem_resp.status(), 200); assert_eq!(mock_c2_hits.load(Ordering::SeqCst), 1);
-    // 4. OIDC JWKS negative caching & skip forced refresh when `kid` is already known
+    // 2. OIDC JWKS negative caching & skip forced refresh when `kid` is already known
     let jwks_hits = Arc::new(AtomicUsize::new(0)); let jh = jwks_hits.clone();
     let jl = TcpListener::bind("127.0.0.1:0").await.unwrap(); let ja = jl.local_addr().unwrap(); let js = tokio::spawn(async move {
         let app = Router::new().route(
@@ -395,6 +350,5 @@ async fn test_v17_server_router_oidc_and_sdk_typed_params() {
     }); let verifier2 = OidcVerifier::new(OidcConfig { enabled: true, jwks_uri: Some(format!("http://{jao}/jwks-ok")),..OidcConfig::default() }, http.clone());
     let fake_es256 = "eyJhbGciOiJFUzI1NiIsImtpZCI6ImstMSJ9.eyJzdWIiOiJ1MSIsImV4cCI6OTk5OTk5OTk5OX0.AAAA"; assert!(verifier2.verify_jwt(fake_es256).await.is_err());
     assert_eq!(jwks_ok_hits.load(Ordering::SeqCst), 1, "bad signature for known kid must NOT trigger a second JWKS fetch");
-    let _ = Statement::new("SELECT 1", vec![]); jso.abort(); js.abort(); s2.abort(); s1.abort(); rb.shutdown().await; ra.shutdown().await; router_b.shutdown().await;
-    router_a.shutdown().await; cell2.shutdown().await; cell1.shutdown().await;
+    let _ = Statement::new("SELECT 1", vec![]); jso.abort(); js.abort(); cell1.shutdown().await;
 }

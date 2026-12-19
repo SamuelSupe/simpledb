@@ -988,3 +988,93 @@ async fn leader_lease_serves_zero_rtt_reads_and_invalidates_on_transfer_and_part
         p.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn sec_non_contiguous_msg_append_never_panics_or_corrupts_quorum() {
+    use raft::eraftpb::{Entry, Message, MessageType};
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(256);
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let mut spec = replica(id);
+        spec.group = manifest().groups().nth(1).unwrap();
+        let peer = Peer::start(
+            Journal::open(&dir.path().join(id.to_string())).unwrap(),
+            spec,
+            true,
+            Arc::new(Prefix::default()),
+            tx.clone(),
+            settings(),
+        )
+        .await
+        .unwrap();
+        nodes.insert(id, peer);
+    }
+    let route = nodes.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            assert!(
+                crate::driver::valid_append_entries(&m),
+                "leader emitted non-contiguous MsgAppend: {m:?}"
+            );
+            let _ = route[&m.to].receive(m);
+        }
+    });
+    let leader = &nodes[&1];
+    leader.campaign().await.unwrap();
+    until(|| leader.status().is_leader() && leader.status().applied >= 1).await;
+    let ack = leader.propose(vec![11]).await.unwrap();
+    let idx = ack.position.index;
+    let term = ack.position.term;
+    until(|| nodes[&2].status().applied >= idx && nodes[&3].status().applied >= idx).await;
+
+    // 1) Leader-side coalescing test: feed commit-advancing ACK + follower reject back-to-back
+    // into leader inbox so an empty MsgAppend is queued right before a re-probing reject.
+    // Our `!has_empty_append_in_msgs()` guard must flush `ready()` before stepping the reject,
+    // ensuring `raft-0.7.0` `try_batching` never produces a non-contiguous MsgAppend!
+    let mut ack_m = Message::default();
+    ack_m.set_msg_type(MessageType::MsgAppendResponse);
+    ack_m.from = 3;
+    ack_m.to = 1;
+    ack_m.term = term;
+    ack_m.index = idx;
+    let mut rej_m = Message::default();
+    rej_m.set_msg_type(MessageType::MsgAppendResponse);
+    rej_m.from = 2;
+    rej_m.to = 1;
+    rej_m.term = term;
+    rej_m.index = idx + 1;
+    rej_m.reject = true;
+    rej_m.reject_hint = idx - 1;
+    rej_m.log_term = term;
+    leader.receive(ack_m).unwrap();
+    leader.receive(rej_m).unwrap();
+
+    // 2) Follower-side defense-in-depth: reproduce the exact malformed MsgAppend that raft-0.7.0
+    // `batch_append: true` produces when an empty MsgAppend at `idx` is merged with re-probed
+    // entries `[idx-1, idx]`: without our guard, follower 2 panics in `raft_log.rs:292`.
+    let mut bad = Message::default();
+    bad.set_msg_type(MessageType::MsgAppend);
+    bad.from = 1;
+    bad.to = 2;
+    bad.term = term;
+    bad.index = idx;
+    bad.log_term = term;
+    bad.commit = idx + 2;
+    let e1 = Entry { index: idx - 1, term, ..Default::default() };
+    let e2 = Entry { index: idx, term, ..Default::default() };
+    bad.set_entries(vec![e1, e2].into());
+    assert!(!crate::driver::valid_append_entries(&bad));
+    nodes[&2].receive(bad).unwrap();
+
+    // Follower 2 must remain alive (no Raft panic) and cleanly replicate subsequent proposals.
+    let ack2 = leader.propose(vec![22]).await.unwrap();
+    until(|| nodes[&2].status().applied >= ack2.position.index).await;
+    assert_eq!(nodes[&2].status().applied, ack2.position.index);
+
+    pump.abort();
+    for p in nodes.values() {
+        p.shutdown().await;
+    }
+}

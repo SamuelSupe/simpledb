@@ -320,21 +320,47 @@ impl Cluster {
         }
         let mut peers = self.net.peers();
         peers.sort_by_key(|p| p.status().group == META);
-        for p in &peers {
-            let s = p.status();
-            if !s.is_leader() || !s.serving || !s.outgoing.is_empty() || !s.learners.is_empty() {
-                continue;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut last_attempt: std::collections::HashMap<u64, tokio::time::Instant> =
+            std::collections::HashMap::new();
+        loop {
+            let mut any_leader = false;
+            let now = tokio::time::Instant::now();
+            for p in &peers {
+                let s = p.status();
+                if !s.is_leader() {
+                    continue;
+                }
+                any_leader = true;
+                if !s.serving || !s.outgoing.is_empty() || !s.learners.is_empty() {
+                    continue;
+                }
+                if last_attempt
+                    .get(&s.group)
+                    .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(250))
+                {
+                    continue;
+                }
+                let best = s
+                    .voters
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        id != s.peer
+                            && s.matched.get(&id).is_some_and(|i| *i >= s.committed)
+                            && s.last_ack_ms.get(&id).is_some_and(|a| *a <= 1500)
+                    })
+                    .max_by_key(|id| s.matched.get(id).copied().unwrap_or(0));
+                if let Some(id) = best {
+                    last_attempt.insert(s.group, now);
+                    if let Err(e) = p.transfer_if(id, &s).await {
+                        tracing::warn!(%e, group = s.group, "shutdown transfer interrupted");
+                    }
+                }
             }
-            if let Some(id) = s.voters.iter().find(|&&id| {
-                id != s.peer
-                    && s.matched.get(&id).is_some_and(|i| *i >= s.committed)
-                    && s.last_ack_ms.get(&id).is_some_and(|a| *a <= 1500)
-            }) && let Err(e) = p.transfer_if(*id, &s).await
-            {
-                tracing::warn!(%e,group=s.group,"shutdown transfer interrupted");
+            if !any_leader || now >= deadline {
+                break;
             }
-        }
-        while peers.iter().any(|p| p.status().is_leader()) {
             sleep(Duration::from_millis(50)).await;
         }
     }

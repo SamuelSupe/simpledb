@@ -1002,10 +1002,14 @@ fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
         }
         COL_ENC_BOOL_BITS => {
             let need_bits = n.div_ceil(8);
-            if m.kind != PaxColKind::Bool || body.len() != need_bits {
+            let out_len = bm_len.checked_add(n)?;
+            if m.kind != PaxColKind::Bool
+                || body.len() != need_bits
+                || out_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+            {
                 return None;
             }
-            let mut out = Vec::with_capacity(bm_len + n);
+            let mut out = Vec::with_capacity(out_len);
             out.extend_from_slice(bm);
             for i in 0..n {
                 out.push(u8::from((body[i >> 3] & (1u8 << (i & 7))) != 0));
@@ -1014,18 +1018,26 @@ fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
         }
         COL_ENC_RLE => {
             let w = m.kind.fixed_width()?;
-            if body.len() < 4 {
+            let out_len = n.checked_mul(w)?.checked_add(bm_len)?;
+            if body.len() < 4 || out_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES {
                 return None;
             }
             let runs = u32_le(body, 0) as usize;
+            if runs > n {
+                return None;
+            }
             let mut pos = 4usize;
-            let mut out = Vec::with_capacity(bm_len + n * w);
+            let mut out = Vec::with_capacity(out_len);
             out.extend_from_slice(bm);
             let mut filled = 0usize;
             for _ in 0..runs {
                 let rlen = get_varu32(body, &mut pos).ok()? as usize;
-                let val = body.get(pos..pos + w)?;
-                pos += w;
+                if rlen == 0 {
+                    return None;
+                }
+                let val_end = pos.checked_add(w)?;
+                let val = body.get(pos..val_end)?;
+                pos = val_end;
                 if filled.checked_add(rlen)? > n {
                     return None;
                 }
@@ -1041,10 +1053,15 @@ fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
         }
         COL_ENC_DELTA => {
             let w = m.kind.fixed_width()?;
-            if w != 4 && w != 8 || body.len() < w {
+            let out_len = n.checked_mul(w)?.checked_add(bm_len)?;
+            if (w != 4 && w != 8)
+                || n == 0
+                || body.len() < w
+                || out_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+            {
                 return None;
             }
-            let mut out = Vec::with_capacity(bm_len + n * w);
+            let mut out = Vec::with_capacity(out_len);
             out.extend_from_slice(bm);
             let mut pos = w;
             if w == 4 {
@@ -1074,8 +1091,8 @@ fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
                 return None;
             }
             let dict_len = u16::from_le_bytes([body[0], body[1]]) as usize;
-            let dict_offs_end = 2usize.checked_add((dict_len + 1).checked_mul(4)?)?;
-            if body.len() < dict_offs_end + n {
+            let dict_offs_end = 2usize.checked_add(dict_len.checked_add(1)?.checked_mul(4)?)?;
+            if body.len() < dict_offs_end.checked_add(n)? {
                 return None;
             }
             let codes_start = body.len() - n;
@@ -1101,12 +1118,20 @@ fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
                 }
                 let s = u32_le(dict_offs, ci * 4) as usize;
                 let e = u32_le(dict_offs, (ci + 1) * 4) as usize;
-                total_payload += e - s;
+                total_payload = total_payload.checked_add(e - s)?;
+                if total_payload > crate::wal::MAX_LZ4_DECOMPRESS_BYTES {
+                    return None;
+                }
             }
-            let mut out = Vec::with_capacity(bm_len + (n + 1) * 4 + total_payload);
+            let off_bytes = n.checked_add(1)?.checked_mul(4)?;
+            let out_len = bm_len.checked_add(off_bytes)?.checked_add(total_payload)?;
+            if total_payload > u32::MAX as usize || out_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES {
+                return None;
+            }
+            let mut out = Vec::with_capacity(out_len);
             out.extend_from_slice(bm);
             let off_start = out.len();
-            out.resize(off_start + (n + 1) * 4, 0);
+            out.resize(off_start + off_bytes, 0);
             let mut cur_off = 0u32;
             for (i, &c) in codes.iter().enumerate() {
                 let ci = c as usize;
@@ -1315,13 +1340,15 @@ impl PaxBlock {
         let m = self.cols.get(ci)?;
         self.col_cache[ci].get_or_init(|| decode_pax_v2_col(&self.buf, m, self.count)).as_deref()
     }
-    /// Check whether row `ri` is non-null in column `ci`.
+    /// Check whether row `ri` is non-null in column `ci`, failing closed on corrupt columns.
     #[inline]
-    pub fn is_valid(&self, ci: usize, ri: usize) -> bool {
-        let m = &self.cols[ci];
-        if m.kind == PaxColKind::AllNull { return false; }
-        if !m.has_nulls { return true; }
-        self.col_bytes(ci).is_some_and(|d| (d[ri >> 3] & (1u8 << (ri & 7))) != 0)
+    pub fn is_valid(&self, ci: usize, ri: usize) -> R<bool> {
+        let m = self.cols.get(ci).ok_or_else(|| cor("PAX column index out of bounds"))?;
+        if m.kind == PaxColKind::AllNull { return Ok(false); }
+        if !m.has_nulls { return Ok(true); }
+        let d = self.col_bytes(ci).ok_or_else(|| cor(format!("corrupt PAX v2 column {ci} stream")))?;
+        let byte = d.get(ri >> 3).ok_or_else(|| cor("PAX null bitmap out of bounds"))?;
+        Ok((*byte & (1u8 << (ri & 7))) != 0)
     }
     /// Direct typed fixed-width column slice `(optional_null_bitmap, contiguous_values_bytes)`.
     #[inline]
@@ -2021,6 +2048,7 @@ fn validate_pax_v2_block(buf: B) -> R<DecodedBlock> {
     };
 
     let mut cols = Vec::with_capacity(col_count);
+    let mut total_plain: usize = 0;
     for ci in 0..col_count {
         let dpos = dir_start + ci * 14;
         let kind = PaxColKind::from_u8(buf[dpos]).ok_or_else(|| cor("sst4.1 pax_v2 unknown column kind"))?;
@@ -2028,12 +2056,23 @@ fn validate_pax_v2_block(buf: B) -> R<DecodedBlock> {
         let (has_nulls, enc, codec) = ((flags & 1) != 0, (flags >> 1) & 0x07, (flags >> 4) & 0x03);
         let (offset, len, plain_len) = (u32_le(&buf, dpos + 2) as usize, u32_le(&buf, dpos + 6) as usize, u32_le(&buf, dpos + 10) as usize);
         let end = offset.checked_add(len).ok_or_else(|| cor("sst4.1 pax_v2 col offset overflow"))?;
-        bail_if!(offset < mvcc_end || end > buf.len() || plain_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES, cor("sst4.1 pax_v2 col out of bounds"));
+        total_plain = total_plain.checked_add(plain_len).ok_or_else(|| cor("sst4.1 pax_v2 plain size overflow"))?;
+        bail_if!(
+            offset < mvcc_end
+                || end > buf.len()
+                || plain_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+                || total_plain > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
+            cor("sst4.1 pax_v2 col out of bounds")
+        );
         cols.push(PaxColMeta { kind, has_nulls, offset, len, enc, codec, plain_len });
     }
     let col_cache: Arc<[std::sync::OnceLock<Option<B>>]> =
         Arc::from((0..col_count).map(|_| std::sync::OnceLock::new()).collect::<Vec<_>>());
-    let approx_bytes = buf.len() + key_buf.len() + col_count * size_of::<PaxColMeta>() + size_of::<DecodedBlock>();
+    let approx_bytes = buf
+        .len()
+        .saturating_add(key_buf.len())
+        .saturating_add(total_plain)
+        .saturating_add(col_count * size_of::<PaxColMeta>() + size_of::<DecodedBlock>());
     Ok(DecodedBlock {
         inner: DecodedBlockKind::Pax(PaxBlock {
             buf, key_buf, row_mode, count, col_count,

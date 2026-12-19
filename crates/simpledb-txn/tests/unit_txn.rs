@@ -285,3 +285,46 @@ async fn phase0_incremental_wait_graph_detects_cycles_and_cleans_up() {
     lm.release_all(tx(3), std::slice::from_ref(&k3)); w2.await.unwrap().unwrap(); lm.release_all(tx(2), &[k2.clone(), k3.clone()]); w1.await.unwrap().unwrap();
     lm.release_all(tx(1), &[k1, k2]);
 }
+
+#[tokio::test]
+async fn a7_default_tenant_quota_shard_leasing_and_dynamic_shrink() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let mut t = TenantContext::default_tenant();
+    t.quota.max_active_txns = 32;
+    let mut toks = Vec::new();
+    for _ in 0..32 {
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+        toks.push(tok.tx_id);
+    }
+    // 33rd transaction must be rejected with RateLimited (no over-admission across shards).
+    let err = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap_err();
+    assert!(matches!(err, simpledb_common::DbError::RateLimited(_)), "expected RateLimited, got {err:?}");
+    // Roll back half across various shards -> next 16 must succeed by reclaiming shard reserves.
+    for id in toks.drain(..16) {
+        mgr.rollback(t.tenant_id, id).await.unwrap();
+    }
+    for _ in 0..16 {
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+        toks.push(tok.tx_id);
+    }
+    assert_eq!(toks.len(), 32);
+    // Shrink quota dynamically below current active count -> new begin must fail immediately.
+    t.quota.max_active_txns = 8;
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(simpledb_common::DbError::RateLimited(_))
+    ));
+    // Roll back down to 7 -> 8th succeeds, 9th fails.
+    for id in toks.drain(..25) {
+        mgr.rollback(t.tenant_id, id).await.unwrap();
+    }
+    let (tok8, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    toks.push(tok8.tx_id);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(simpledb_common::DbError::RateLimited(_))
+    ));
+    for id in toks {
+        mgr.rollback(t.tenant_id, id).await.unwrap();
+    }
+}

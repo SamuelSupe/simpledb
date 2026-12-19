@@ -2,25 +2,27 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.1.0",
-    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, transparent distributed SQL, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
+    "version": "2.2.0",
+    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
-    { "url": "/", "description": "Current SimpleDB Server or Router" }
+    { "url": "/", "description": "Current SimpleDB Server (Standalone or Multi-Raft Node)" }
   ],
   "components": {
     "securitySchemes": {
       "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write / read_only, with optional RBAC roles & DB/table grants) or OIDC/JWT Bearer token" },
-      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster / Router administrator token or OIDC JWT with configured admin_role" }
+      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster administrator token or OIDC JWT with configured admin_role" }
     },
     "parameters": {
       "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default", "pattern": "^[a-z0-9_-]{1,64}$" } },
-      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "Primary SQL session owning named locks, table locks and session SQL mode. Use the same session on every request during a locked restore." },
+      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "SQL session owning named locks, table locks and session SQL mode. Use the same session on every request during a locked restore." },
       "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
       "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
-      "ReadPreferenceHeader": { "name": "X-DB-Read-Preference", "in": "header", "required": false, "schema": { "type": "string", "enum": ["auto", "primary", "replica", "replica_prefer"] } },
-      "ReadonlyHeader": { "name": "X-DB-Readonly", "in": "header", "required": false, "schema": { "type": "string", "enum": ["1", "true"] }, "description": "Fast-path read-only routing hint allowing Router to route to replicas without parsing the SQL payload" },
+      "ClusterUuidHeader": { "name": "X-DB-Cluster-UUID", "in": "header", "required": false, "schema": { "type": "string", "format": "uuid" }, "description": "Bound Multi-Raft cluster UUID discovered from GET /v1/identity" },
+      "GenerationHeader": { "name": "X-DB-Generation", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Bound Multi-Raft cluster generation discovered from GET /v1/identity (mismatch returns 409 GENERATION_MISMATCH)" },
+      "ClientTxIdHeader": { "name": "X-SimpleDB-Tx-Id", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Atomic transaction receipt ID resolvable via GET /v1/tx/status/{tx_id}" },
+      "ReadonlyHeader": { "name": "X-DB-Readonly", "in": "header", "required": false, "schema": { "type": "string", "enum": ["1", "true"] }, "description": "Fast-path read-only hint for SELECT queries" },
       "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
       "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
       "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
@@ -50,7 +52,7 @@
           "rows_affected": { "type": "integer" },
           "last_insert_id": { "type": ["integer", "null"], "description": "First generated ID, or the last explicit auto-increment value if the statement generated none" },
           "lsn": { "type": "integer", "description": "Actual read snapshot or write commit LSN" },
-          "node_role": { "type": "string", "enum": ["primary", "replica", "router"] },
+          "node_role": { "type": "string", "enum": ["primary"] },
           "execution_ms": { "type": "number", "description": "Elapsed time for the request" },
           "new_database": { "type": "string" },
           "results": { "type": "array", "description": "Present for multiple statements only. One result per statement in execution order. Top-level rows and columns are empty. The summary reports total rows_affected, maximum lsn and last non-null last_insert_id.", "items": { "$ref": "#/components/schemas/QueryResponse" } }
@@ -172,12 +174,69 @@
         "responses": { "200": { "description": "Authenticated identity and RBAC grants" } }
       }
     },
+    "/v1/identity": {
+      "get": {
+        "tags": ["Multi-Raft"],
+        "summary": "Discover Native Multi-Raft cluster identity (cluster_uuid and generation)",
+        "responses": {
+          "200": {
+            "description": "Cluster identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["cluster_uuid", "generation"],
+                  "properties": {
+                    "cluster_uuid": { "type": "string", "format": "uuid" },
+                    "generation": { "type": "integer", "format": "uint64" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/recovery/lookup": {
+      "post": {
+        "tags": ["Multi-Raft"],
+        "summary": "Look up a committed write or transaction receipt across failovers or cluster generations without advancing session watermarks",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["source", "scope", "key", "digest"],
+                "properties": {
+                  "source": {
+                    "type": "object",
+                    "required": ["cluster_uuid", "generation"],
+                    "properties": {
+                      "cluster_uuid": { "type": "string", "format": "uuid" },
+                      "generation": { "type": "integer", "format": "uint64" }
+                    }
+                  },
+                  "scope": { "type": "string", "enum": ["query", "tx_commit"] },
+                  "key": { "type": "string" },
+                  "digest": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Receipt lookup result (found with source_lsn and original response, or unknown)" },
+          "409": { "description": "Generation mismatch or digest conflict", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
+        }
+      }
+    },
     "/v1/tx/begin": {
       "post": {
         "tags": ["Transactions"],
         "summary": "Begin an interactive MVCC transaction (repeatable_read | read_committed | strict_snapshot)",
         "security": [{ "TenantApiKey": [] }],
-        "parameters": [{ "name": "X-DB-Distributed-Tx", "in": "header", "schema": { "type": "boolean" }, "description": "Force distributed or local scope. Omit for automatic binding." }],
         "responses": { "200": { "description": "Transaction token and snapshot LSN" } }
       }
     },
@@ -203,6 +262,17 @@
         "summary": "Execute an atomic multi-statement transaction in 1 HTTP RTT",
         "security": [{ "TenantApiKey": [] }],
         "responses": { "200": { "description": "Atomic batch results and commit LSN" } }
+      }
+    },
+    "/v1/tx/status/{tx_id}": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "Reconcile commit outcome and commit LSN for an atomic transaction receipt ID",
+        "parameters": [{ "name": "tx_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "security": [{ "TenantApiKey": [] }],
+        "responses": {
+          "200": { "description": "Transaction status (committed, aborted, or unknown)" }
+        }
       }
     },
     "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
@@ -313,41 +383,6 @@
     "/v1/admin/diagnostics/txns/{tx_id}/kill": { "post": { "tags": ["Diagnostics"], "summary": "Abort an active transaction and wake lock waiters", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Killed" } } } },
     "/v1/admin/diagnostics/audit": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent structured audit events", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Audit events" } } } },
     "/v1/admin/jobs/indexes": { "get": { "tags": ["Online DDL"], "summary": "List online CREATE INDEX backfill jobs", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Index jobs" } } } },
-    "/v1/admin/pitr/clone": { "post": { "tags": ["PITR & Migration"], "summary": "Online point-in-time clone of a tenant at an exact historical LSN", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cloned tenant" } } } },
-    "/v1/admin/migrations": { "post": { "tags": ["PITR & Migration"], "summary": "Start a tombstone-safe live multi-cell tenant migration", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job status" } } } },
-    "/v1/admin/migrations/{job_id}": { "get": { "tags": ["PITR & Migration"], "summary": "Get migration job status", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job detail" } } } },
-    "/v1/router/distributed/rebalance": {
-      "post": {
-        "tags": ["Router Control Plane"], "summary": "Preview placement changes or move one partition", "security": [{ "AdminToken": [] }],
-        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["tenant", "dry_run"], "properties": { "tenant": { "type": "string" }, "dry_run": { "type": "boolean" } } } } } },
-        "responses": { "200": { "description": "Candidate or completed moves" }, "409": { "description": "Conflicting catalog operation or pending commit" } }
-      }
-    },
-    "/v1/router/distributed/backup": {
-      "post": {
-        "tags": ["Router Control Plane"], "summary": "Archive a tenant's partitioned tables and retained MVCC history", "security": [{ "AdminToken": [] }],
-        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["tenant"], "properties": { "tenant": { "type": "string" } } } } } },
-        "responses": {
-          "200": { "description": "Streamed SDB2PIT1 archive with a SHA-256 checksum. Reserve temporary disk space for the full archive on the Router.", "headers": { "X-DB-PITR-From": { "schema": { "type": "string" } }, "X-DB-PITR-Through": { "schema": { "type": "string" } } }, "content": { "application/octet-stream": {} } },
-          "400": { "description": "Empty scope or no retained snapshot" }, "409": { "description": "Snapshot unavailable or catalog changed" }
-        }
-      }
-    },
-    "/v1/router/distributed/restore": {
-      "post": {
-        "tags": ["Router Control Plane"], "summary": "Restore partitioned tables into an empty distributed tenant", "security": [{ "AdminToken": [] }],
-        "parameters": [{ "name": "X-DB-As-Of-LSN", "in": "header", "schema": { "type": "string", "pattern": "^[0-9]+$" }, "description": "Global timestamp within the archive window. Defaults to the last timestamp." }],
-        "requestBody": { "required": true, "content": { "application/octet-stream": {} } },
-        "responses": { "200": { "description": "Restored tenant, timestamp, row count and new read floor" }, "400": { "description": "Invalid archive, checksum or timestamp" }, "409": { "description": "Nonempty tenant or name conflict" } }
-      }
-    },
-    "/v1/router/topology": { "get": { "tags": ["Router Control Plane"], "summary": "Inspect live cell topology and tenant bindings", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Router topology" } } } },
-    "/v1/router/cells": { "post": { "tags": ["Router Control Plane"], "summary": "Register or update a cell (primary + replicas) without restart", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cell registered" } } } },
-    "/v1/router/cells/{cell}/primary": { "put": { "tags": ["Router Control Plane"], "summary": "Atomically switch a cell's primary endpoint", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Primary updated" } } } },
-    "/v1/router/cells/{cell}/replicas": {
-      "post": { "tags": ["Router Control Plane"], "summary": "Hot-add a read replica to a cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Replica added" } } },
-      "delete": { "tags": ["Router Control Plane"], "summary": "Drain and remove a read replica from a cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Replica removed" } } }
-    },
-    "/v1/router/tenants/{slug}/cell": { "put": { "tags": ["Router Control Plane"], "summary": "Atomically bind a tenant to a target cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant bound" } } } }
+    "/v1/admin/pitr/clone": { "post": { "tags": ["PITR"], "summary": "Online point-in-time clone of a tenant at an exact historical LSN", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cloned tenant" } } } }
   }
 }

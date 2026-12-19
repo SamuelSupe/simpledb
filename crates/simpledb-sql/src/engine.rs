@@ -184,7 +184,7 @@ impl SqlEngine {
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
         tmem: Arc<TenantMemRegistry>, shared_plans: Option<SharedPlanCache>,
     ) -> Arc<Self> {
-        let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
+        let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone(), tmem.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
         let (prep, jobs) = (DashMap::new(), Arc::default());
@@ -209,8 +209,8 @@ impl SqlEngine {
     }; @s pub fn remove_tenant_sessions(tid: TenantId) => { self.prep.retain(|(t, _, _), _| *t != tid); self.sessions.remove_tenant(tid); };
     @s pub fn remove_tenant_state(tid: TenantId) => {
         self.cancel_tenant_index_jobs(tid); self.jobs.retain(|_, j| j.tenant_id != tid);
-        self.tmem.remove_tenant(tid); self.prep.retain(|(t, _, _), _| *t != tid);
-        self.sessions.remove_tenant(tid); self.cat.invalidate_tenant_caches(tid); self.auto.remove_tenant(tid); self.txn.remove_tenant(tid);
+        self.sessions.remove_tenant(tid); self.tmem.remove_tenant(tid); self.prep.retain(|(t, _, _), _| *t != tid);
+        self.cat.invalidate_tenant_caches(tid); self.auto.remove_tenant(tid); self.txn.remove_tenant(tid);
     }; @s pub fn list_index_jobs() -> Vec<IndexBuildJob> => self.jobs.iter().map(|e| e.value().clone()).collect();
     @s pub fn deallocate_prepared(t: &TenantContext, id: &str) -> DbResult<bool> => Ok(self.prep.remove(&pkey(t, id)).is_some());
     @s pub fn get_prepared_entry(t: &TenantContext, id: &str) -> DbResult<Arc<PreparedStmtEntry>> =>
@@ -439,15 +439,39 @@ impl SqlEngine {
                 (prepared statement changed concurrently) — retry request";
             ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into())); if is_mut { self.check_writable(t)?; }
             let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
-            if let Some(dispatch) = self.distributed.get()
-                && (plan.0.partition_clause.is_some()
-                    || (plan.1 == Sk::ReadOnly
-                        && opts.tx_id.is_none()
-                        && (plan.2.is_none() || opts.as_of_lsn.is_some())))
-            {
-                let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
-                let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
-                if let Some(output) = with_timeout(to, result).await? { return Ok(output); }
+            let mut tried_fast_read = false;
+            if let Some(dispatch) = self.distributed.get() {
+                if plan.1 == Sk::ReadOnly
+                    && opts.tx_id.is_none()
+                    && opts.as_of_lsn.is_none()
+                    && let Some(tpl) = plan.2.as_ref().filter(|tpl| tpl.is_single_col_eq())
+                {
+                    tried_fast_read = true;
+                    let rd = matches!(plan.0.statements.first(), Some(St::Query(_)))
+                        .then(|| txm.pin_readable_snapshot(opts.min_lsn))
+                        .flatten();
+                    let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot()));
+                    let lsn = snap.read_ts();
+                    let now = Instant::now();
+                    let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
+                    let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl);
+                    let ep = e.tenant_catalog_meta(tid).0;
+                    let fast = if tpl.needs_async_timeout(to, tid, db, ep) {
+                        with_timeout(to, f).await?
+                    } else {
+                        f.await?
+                    };
+                    if let Some(mut out) = fast {
+                        if is_rd { e.check_readable_snapshot()?; } else { e.ensure_external_read_durable(lsn).await?; }
+                        out.lsn = lsn;
+                        return Ok(out);
+                    }
+                }
+                if plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none()) {
+                    let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
+                    let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
+                    if let Some(output) = with_timeout(to, result).await? { return Ok(output); }
+                }
             }
             if let Some(as_of) = opts.as_of_lsn {
                 return Box::pin(async {
@@ -484,7 +508,7 @@ impl SqlEngine {
             } else if matches!(plan.1, Sk::ReadOnly | Sk::UseDatabase) {
                 let rd = matches!(first, Some(St::Query(_))).then(|| txm.pin_readable_snapshot(opts.min_lsn)).flatten();
                 let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot())); let lsn = snap.read_ts();
-                let fast = if let Some(tpl) = &plan.2 {
+                let fast = if !tried_fast_read && let Some(tpl) = &plan.2 {
                     let now = Instant::now(); let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
                     let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl); let ep = e.tenant_catalog_meta(tid).0;
                     if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout(to, f).await? } else { f.await? }
@@ -685,6 +709,14 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
                 // Unterminated or escaped '' quote: leave untouched by bailing out.
                 return None;
             }
+            // MySQL adjacent string literal concatenation (`'foo' 'bar'`): bail out so parser concatenates them.
+            let mut k = j + 1;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'\'') {
+                return None;
+            }
             if active && !stopped && can_param {
                 out.push('?');
                 params.push(Datum::String(sql[start..j].to_owned()));
@@ -763,7 +795,7 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
                 "JOIN", "RETURNING", "DUPLICATE",
             ];
             if BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
-                || (word.eq_ignore_ascii_case("SELECT") && ((mode == Mode::Select && start > 0) || mode == Mode::Insert))
+                || (word.eq_ignore_ascii_case("SELECT") && start > 0)
             {
                 return None;
             }

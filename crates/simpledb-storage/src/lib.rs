@@ -118,7 +118,6 @@ mod commit_queue;
 pub mod backup;
 pub mod compaction;
 pub mod coord;
-pub mod dr;
 pub mod engine;
 pub mod lease;
 mod local_wal;
@@ -131,13 +130,10 @@ pub mod split;
 pub mod sstable;
 pub mod store;
 pub mod wal;
-mod wal_archive;
-#[cfg(feature = "etcd")]
-pub mod wal_voter;
 pub use commit_queue::WalCommitMetrics;
 pub use coord::{
-    ClaimedLease, CoordBootstrapReport, LeaseBackend, LeaseWatchEvent, ManifestEntryRef,
-    MetadataCommitBackend, WalEntryRef, bootstrap_etcd_from_object_store, build_lease_backend, build_metadata_backend,
+    ClaimedLease, LeaseBackend, LeaseWatchEvent, ManifestEntryRef,
+    MetadataCommitBackend, WalEntryRef, build_lease_backend, build_metadata_backend,
 };
 pub use engine::{ElrReleaseFn, PrimaryStorage, ReplicaStorage, ScanAmpMetrics, ScanPage, StorageEngine, StorageMetricsSnapshot, StorageRuntimeHooks, TenantScopedStorage, VisitAction};
 pub use lease::{LeaseCoordinator, LeaseRecord};
@@ -146,7 +142,7 @@ pub use mvcc_lock::{CellLockTable, DIST_MAX_READ_TS_FLOOR_KEY, LockKind, MvccLoc
 pub use percolator::{
     MutationKind, PercolatorMutation, PercolatorStorage, PrewriteRequest, PrewriteResponse, RowVersion, SecondaryLockCheck, TxnStatusResult,
 };
-pub use pitr::{PitrReport, PitrTarget, restore_pitr, restore_pitr_with_coord};
+pub use pitr::{PitrReport, PitrTarget, restore_pitr};
 pub use split::{InMemorySstRefTracker, ObjectStoreSstRefTracker, SplitDeltaBatch, SplitSnapshotDescriptor, SstRefTracker};
 pub use sstable::block::{compress_rpc_lz4, decompress_rpc_lz4};
 pub use sstable::{

@@ -28,12 +28,9 @@ macro_rules! err_fns {
 }
 err_fns! {
     int_err => Internal, cor_err => Corruption, sem_err => SemanticError, busy_err => ServerBusy,
-    unauth_err => Unauthorized, conflict_err => WriteConflict, unsup_err => Unsupported, sto_err => Storage,
+    unauth_err => Unauthorized, unsup_err => Unsupported, sto_err => Storage,
 }
 fns! {
-    pub(crate) fn with_bearer(rb: reqwest::RequestBuilder, tok: Option<&str>) -> reqwest::RequestBuilder {
-        match tok { Some(t) => rb.header("authorization", format!("Bearer {t}")), None => rb }
-    }
     pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
         match s.char_indices().nth(max) { Some((i, _)) => format!("{}...", &s[..i]), None => s.into() }
     }
@@ -64,12 +61,8 @@ pub(crate) async fn lock_map_key<K: Eq + std::hash::Hash + Clone>(
 
 pub mod audit_sink;
 pub mod auth_quota;
-pub mod datanode;
 pub mod diagnostics;
-pub mod dist_control;
 pub mod dump;
-pub mod grpc;
-pub mod ha;
 pub mod internal_dist;
 pub mod metrics;
 pub mod migration;
@@ -80,19 +73,11 @@ pub mod otel;
 pub mod protocol;
 pub mod server;
 pub mod signed_auth;
-pub mod sse;
 pub mod tls;
 pub mod ui;
 
 pub use audit_sink::{AuditSinkHandle, compute_hmac_sha256_hex};
-pub use datanode::{
-    DataNodeOptions, DataNodeState, DataNodeStatus, GlobalMemoryArbiter, HDR_LS_ID, LogStreamHost,
-    LsMountConfig, MemoryArbiterSnapshot, RunningDataNode, attach_managed_dr_to_mounts,
-    build_managed_datanode_mounts,
-    build_single_managed_mount, start_datanode,
-};
 pub use diagnostics::{AuditEvent, DiagnosticsStore, SlowQueryRecord};
 pub use otel::{HDR_TRACE_ID, HDR_TRACEPARENT, OtelTracer, TraceContext};
 pub use server::{AppState, NodeRuntime, RunningNode, ServerOptions, build_router};
 pub use server::{start_primary_node, start_primary_node_with_options};
-pub use server::{start_replica_node, start_replica_node_with_options};

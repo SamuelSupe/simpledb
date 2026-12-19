@@ -145,7 +145,7 @@ impl Transaction {
                 (None, Some(_)) => Ordering::Greater, (Some((bk, _)), Some((dk, _))) => { if rev { dk.cmp(bk) } else { bk.cmp(dk) } }
             }; let next = if ord == Ordering::Less { let (bk, bv) = &base[bi]; bi += 1; Some((bk.clone(), bv.clone())) } else {
                 if ord == Ordering::Equal { bi += 1; }
-                let (dk, sl) = di.next().unwrap(); self.write_buffer.read_slot(sl)?.map(|v| (dk.clone(), v))
+                let (dk, sl) = di.next().unwrap(); self.write_buffer.read_slot_async(sl).await?.map(|v| (dk.clone(), v))
             }; if let Some((k, v)) = next {
                 let eb = k.len().saturating_add(v.len()).saturating_add(64);
                 if !out.is_empty() && (out.len() >= max_rows || used.saturating_add(eb) > max_bytes)
@@ -217,7 +217,7 @@ impl Transaction {
                 Some((eng, sc)) => self.acquire_and_check_inner(eng, sc, lm, k.clone(), LockMode::Exclusive, ConflictCheck::Write { baseline }).await?,
                 None => self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await?,
             }
-            self.write_buffer.insert(k, v)?;
+            self.write_buffer.insert_async(k, v).await?;
             self.sync_hints();
             Ok(())
         };
@@ -293,7 +293,7 @@ impl Transaction {
         mut pub fn unlock_provisional(lm: &LockManager, k: &Bytes) => if !self.write_buffer.contains_key(k) && self.held_locks.remove(k).is_some() { self.explicit_locks.remove(k); self.erase_lock_log(k, None); lm.release_all(self.tx_id, std::slice::from_ref(k)); self.sync_hints(); };
         pub fn into_write_ops() -> DbResult<Vec<WriteOp>> => self.write_buffer.into_write_ops();
         mut pub fn take_write_op_stream() -> WriteOpStream => std::mem::replace(&mut self.write_buffer, TxnWriteBuffer::new(self.tx_id, 16 << 20, None)).into_write_op_stream();
-        pub async fn get_at(sc: &TenantScopedStorage, k: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> => { self.observe_read_ts(ts); if let Some(b) = self.write_buffer.get(k)? { return Ok(b); } sc.get(k, ts).await };
+        pub async fn get_at(sc: &TenantScopedStorage, k: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> => { self.observe_read_ts(ts); if let Some(b) = self.write_buffer.get_async(k).await? { return Ok(b); } sc.get(k, ts).await };
         pub async fn get_snapshot(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, k: &[u8]) -> DbResult<Option<Bytes>> => self.get_at(sc, k, self.effective_read_ts(eng)).await;
         pub async fn scan_at(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> => self.scan_at_ordered(sc, s, e, ts, None, false).await;
         pub async fn scan_at_limit(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, lim: usize) -> DbResult<Vec<(Bytes, Bytes)>> => self.scan_at_ordered(sc, s, e, ts, Some(lim), false).await;
@@ -314,7 +314,7 @@ impl Transaction {
         mut pub async fn lock_and_get_latest_with_ts(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<(Option<Bytes>, Lsn)> => {
             self.acquire_and_check(eng, sc, lm, k.clone(), mode).await?;
             let read_ts = self.dml_scan_ts(eng);
-            if let Some(b) = self.write_buffer.get(&k)? { return Ok((b, read_ts)); }
+            if let Some(b) = self.write_buffer.get_async(&k).await? { return Ok((b, read_ts)); }
             Ok((sc.get(&k, read_ts).await?, read_ts))
         };
         mut pub async fn lock_and_get_latest(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<Bytes>> => Ok(self.lock_and_get_latest_with_ts(eng, sc, lm, k, mode).await?.0);
@@ -343,7 +343,7 @@ impl Transaction {
                 return Err(e);
             }
             let read_ts = self.dml_scan_ts(eng);
-            let val = if let Some(b) = self.write_buffer.get(&k)? { b } else { sc.get(&k, read_ts).await? };
+            let val = if let Some(b) = self.write_buffer.get_async(&k).await? { b } else { sc.get(&k, read_ts).await? };
             Ok(Some((val, read_ts, newly)))
         };
         mut pub async fn try_lock_and_get_latest_provisional(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<(Option<Bytes>, bool)>> => {

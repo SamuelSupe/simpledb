@@ -387,8 +387,7 @@ impl<'a> FromCtx<'a> {
                         let sc = scope_from_cols(Some(alias_name.unwrap_or(tn)), cols, colls);
                         return Ok(((rows.clone(), sc, vec![Dt::Text; cols.len()]), false, false));
                     }
-                    if let Some((ts, trows)) = crate::session::get_temp_table(&eff_db, &tn) {
-                        for (i, r) in trows.iter().enumerate() { ctx.tick(i)?; ctx.charge_row(r)?; }
+                    if let Some((ts, trows)) = crate::session::get_temp_table_qos(&eff_db, &tn, ctx.qos)? {
                         let (sc, types) = (table_scope(&ts, alias_name.as_deref()), table_col_types(&ts));
                         return Ok(((trows, sc, types), false, false));
                     }
@@ -486,96 +485,130 @@ fns! {
     }
 }
 pub(super) type JoinKey = Vec<EqKey>;
-pub(super) type SideKeys = (Vec<Option<JoinKey>>, bool, bool);
+pub(super) type SideKeys = (Vec<Option<JoinKey>>, bool, bool, bool);
 pub(super) type KeyExtract<'a> = (&'a [Row], &'a [JoinEq<'a>], bool, &'a Scope, bool);
 fns! {
     pub(super) fn cmp_join_key(a: &[EqKey], b: &[EqKey]) -> Ord {
         a.iter().zip(b).map(|(x, y)| x.cmp_key(y)).find(|&c| c != Ord::Equal).unwrap_or_else(|| a.len().cmp(&b.len()))
     }
     pub(super) fn extract_join_keys(ctx: &Ctx<'_>, k: KeyExtract<'_>) -> Res<Option<SideKeys>> {
-        let (rows, eqs, is_left, scope, has_rest) = k; let (mut keys, mut has_bytes, mut has_str) = (Vec::with_capacity(rows.len()), false, false);
+        let (rows, eqs, is_left, scope, has_rest) = k;
+        let (mut keys, mut has_bytes, mut has_str, mut has_temporal) = (Vec::with_capacity(rows.len()), false, false, false);
         for (ri, r) in rows.iter().enumerate() {
-            ctx.tick(ri)?; let (mut kv, mut has_null) = (Vec::with_capacity(eqs.len()), false); for &(ls, rs, col) in eqs {
+            ctx.tick(ri)?; let (mut kv, mut has_null, mut kb) = (Vec::with_capacity(eqs.len()), false, 0u64); for &(ls, rs, col) in eqs {
                 let val_cow = match if is_left { ls } else { rs } {
                     JoinKeySide::Col(ci) => Cow::Borrowed(&r[ci]), JoinKeySide::Expr(e) => match eval_expr(e, r, scope) {
                         Ok(v) => Cow::Owned(v), Err(_) if has_rest || eqs.len() > 1 => return Ok(None), Err(e) => return Err(e),
                     },
                 }; let v = val_cow.as_ref(); ret_if!(matches!(v, D::Jsonb(_))); has_bytes |= matches!(v, D::Bytes(_));
-                has_str |= matches!(v, D::String(_) | D::Enum(_, _)); if v.is_null() { has_null = true; break; }
+                has_str |= matches!(v, D::String(_) | D::Enum(_, _));
+                has_temporal |= matches!(v, D::Date(_) | D::Timestamp(_));
+                if v.is_null() { has_null = true; break; }
+                kb = kb.saturating_add(approx_row_bytes(std::slice::from_ref(v)));
                 kv.push(EqKey::from_datum(v, col));
             }
+            if !has_null { ctx.charge_mem(kb.saturating_add(32))?; }
             keys.push((!has_null).then_some(kv));
         }
-        Ok(Some((keys, has_bytes, has_str)))
+        Ok(Some((keys, has_bytes, has_str, has_temporal)))
     }
 }
 items! {
     pub(super) type OutRm<'a> = (&'a mut Vec<Row>, &'a mut [bool]);
     pub(super) type SideSort = (Vec<Option<JoinKey>>, bool);
-    #[derive(Clone, Copy)]
-    pub(super) struct JoinCtx<'a>(&'a Ctx<'a>, Jk, (&'a [Row], &'a [Row]), (usize, usize), &'a [&'a E], &'a Scope, OptU);
+    pub(super) struct JoinCtx<'a> {
+        ctx: &'a Ctx<'a>,
+        kind: Jk,
+        rows: (&'a [Row], &'a [Row]),
+        widths: (usize, usize),
+        preds: Vec<crate::collated_ops::PredStep>,
+        scope: &'a Scope,
+        lim: OptU,
+        scratch: Row,
+    }
 }
-impl JoinCtx<'_> {
+impl<'a> JoinCtx<'a> {
+    fn new(ctx: &'a Ctx<'a>, kind: Jk, rows: (&'a [Row], &'a [Row]), widths: (usize, usize), rest: &[&E], scope: &'a Scope, lim: OptU) -> Self {
+        let preds = rest.iter().map(|e| crate::collated_ops::PredStep::compile(e, scope)).collect();
+        Self { ctx, kind, rows, widths, preds, scope, lim, scratch: Vec::with_capacity(widths.0 + widths.1) }
+    }
     fns! {
-        fn hit_lim(self, o: &[Row]) -> bool { self.6.is_some_and(|l| o.len() >= l) }
-        fn push_pair(self, out: &mut Vec<Row>, lr: &[D], rr: &[D]) -> Res<bool> {
-            let mut c = Vec::with_capacity(self.3.0 + self.3.1); c.extend_from_slice(lr);
-            c.extend_from_slice(rr); for r in self.4 { ret_if!(!eval_predicate(r, &c, self.5)? => Ok(false)); }
-            self.0.charge_row(&c)?; out.push(c); Ok(true)
+        fn hit_lim(&self, o: &[Row]) -> bool { self.lim.is_some_and(|l| o.len() >= l) }
+        fn push_pair(&mut self, out: &mut Vec<Row>, lr: &[D], rr: &[D]) -> Res<bool> {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(lr);
+            self.scratch.extend_from_slice(rr);
+            for p in &self.preds { ret_if!(!p.eval(&self.scratch, self.scope)? => Ok(false)); }
+            self.ctx.charge_row(&self.scratch)?;
+            out.push(self.scratch.clone());
+            Ok(true)
         }
-        fn push_pad(self, out: &mut Vec<Row>, side: &[D], pad_right: bool) -> Res<()> {
-            let mut c = Vec::with_capacity(self.3.0 + self.3.1); if pad_right {
-                c.extend_from_slice(side); c.resize(self.3.0 + self.3.1, D::Null);
-            } else { c.resize(self.3.0, D::Null); c.extend_from_slice(side); }
-            self.0.charge_row(&c)?; out.push(c); Ok(())
+        fn push_pad(&self, out: &mut Vec<Row>, side: &[D], pad_right: bool) -> Res<()> {
+            let mut c = Vec::with_capacity(self.widths.0 + self.widths.1); if pad_right {
+                c.extend_from_slice(side); c.resize(self.widths.0 + self.widths.1, D::Null);
+            } else { c.resize(self.widths.0, D::Null); c.extend_from_slice(side); }
+            self.ctx.charge_row(&c)?; out.push(c); Ok(())
         }
-        fn pad_iter(self, out: &mut Vec<Row>, it: impl Iterator<Item = usize>, right: bool) -> Res<()> {
-            let rs = if right { self.2.0 } else { self.2.1 };
+        fn pad_iter(&self, out: &mut Vec<Row>, it: impl Iterator<Item = usize>, right: bool) -> Res<()> {
+            let rs = if right { self.rows.0 } else { self.rows.1 };
             for i in it { ret_if!(self.hit_lim(out) => Ok(())); self.push_pad(out, &rs[i], right)?; }
             Ok(())
         }
-        fn finish_right(self, out: &mut Vec<Row>, rm: &[bool]) -> Res<()> {
-            if self.1.preserves_right() { self.pad_iter(out, (0..self.2.1.len()).filter(|&i| !rm[i]), false)?; }
+        fn finish_right(&self, out: &mut Vec<Row>, rm: &[bool]) -> Res<()> {
+            if self.kind.preserves_right() { self.pad_iter(out, (0..self.rows.1.len()).filter(|&i| !rm[i]), false)?; }
             Ok(())
         }
-        fn probe(self, or: OutRm<'_>, lr: &[D], c: impl Iterator<Item = (usize, usize)>) -> Res<bool> {
+        fn probe(&mut self, or: OutRm<'_>, lr: &[D], c: impl Iterator<Item = (usize, usize)>) -> Res<bool> {
             let ((out, rm), mut lm) = (or, false); for (step, (ri, mslot)) in c.enumerate() {
-                self.0.tick(step)?; if self.push_pair(out, lr, &self.2.1[ri])? {
-                    lm = true; if self.1.preserves_right() { rm[mslot] = true; }
+                self.ctx.tick(step)?; if self.push_pair(out, lr, &self.rows.1[ri])? {
+                    lm = true; if self.kind.preserves_right() { rm[mslot] = true; }
                     ret_if!(self.hit_lim(out) => Ok(true));
                 }
             }
-            if !lm && self.1.preserves_left() { self.push_pad(out, lr, true)?; ret_if!(self.hit_lim(out) => Ok(true)); }
+            if !lm && self.kind.preserves_left() { self.push_pad(out, lr, true)?; ret_if!(self.hit_lim(out) => Ok(true)); }
             Ok(false)
         }
-        fn merge_join(self, (lkeys, ls): SideSort, (rkeys, rs): SideSort) -> Res<Vec<Row>> {
-            let split_sort = |ks: Vec<Option<JoinKey>>, sorted: bool| {
+        fn merge_join(&mut self, (lkeys, ls): SideSort, (rkeys, rs): SideSort) -> Res<Vec<Row>> {
+            type SplitKeys = (Vec<(JoinKey, usize)>, Vec<usize>);
+            let split_sort = |ks: Vec<Option<JoinKey>>, sorted: bool| -> Res<SplitKeys> {
                 let (mut v, mut n) = (Vec::with_capacity(ks.len()), Vec::new());
-                for (i, k) in ks.into_iter().enumerate() { match k { Some(k) => v.push((k, i)), None => n.push(i) } }
-                if !sorted || !v.is_sorted_by(|a, b| cmp_join_key(&a.0, &b.0) != Ord::Greater) { v.sort_by(|a, b| cmp_join_key(&a.0, &b.0)); }
-                (v, n)
-            }; let run_end = |v: &[(JoinKey, usize)], i: usize| {
-                let mut e = i + 1; while e < v.len() && cmp_join_key(&v[e].0, &v[i].0) == Ord::Equal { e += 1; }
-                e
-            }; let ((lv, ln), (rv, rn)) = (split_sort(lkeys, ls), split_sort(rkeys, rs));
-            self.0.charge_mem(((lv.len() + rv.len()) as u64) * 48)?; let (mut out, mut li, mut ri, mut steps) = (Vec::new(), 0usize, 0usize, 0usize);
+                for (i, k) in ks.into_iter().enumerate() {
+                    self.ctx.tick(i)?;
+                    match k { Some(k) => v.push((k, i)), None => n.push(i) }
+                }
+                if !sorted || !v.is_sorted_by(|a, b| cmp_join_key(&a.0, &b.0) != Ord::Greater) {
+                    v.sort_by(|a, b| cmp_join_key(&a.0, &b.0));
+                }
+                self.ctx.qos.check_deadline()?;
+                Ok((v, n))
+            };
+            let run_end = |v: &[(JoinKey, usize)], i: usize| -> Res<usize> {
+                let mut e = i + 1;
+                while e < v.len() && cmp_join_key(&v[e].0, &v[i].0) == Ord::Equal {
+                    if (e & 1023) == 0 { self.ctx.qos.check_deadline()?; }
+                    e += 1;
+                }
+                Ok(e)
+            };
+            let ((lv, ln), (rv, rn)) = (split_sort(lkeys, ls)?, split_sort(rkeys, rs)?);
+            self.ctx.charge_mem(((lv.len() + rv.len()) as u64) * 48)?; let (mut out, mut li, mut ri, mut steps) = (Vec::new(), 0usize, 0usize, 0usize);
             while li < lv.len() && ri < rv.len() {
-                ret_if!(self.hit_lim(&out) => Ok(out)); steps += 1; self.0.tick(steps)?; match cmp_join_key(&lv[li].0, &rv[ri].0) {
-                    Ord::Less => { if self.1.preserves_left() { self.push_pad(&mut out, &self.2.0[lv[li].1], true)?; } li += 1; }
-                    Ord::Greater => { if self.1.preserves_right() { self.push_pad(&mut out, &self.2.1[rv[ri].1], false)?; } ri += 1; }
+                ret_if!(self.hit_lim(&out) => Ok(out)); steps += 1; self.ctx.tick(steps)?; match cmp_join_key(&lv[li].0, &rv[ri].0) {
+                    Ord::Less => { if self.kind.preserves_left() { self.push_pad(&mut out, &self.rows.0[lv[li].1], true)?; } li += 1; }
+                    Ord::Greater => { if self.kind.preserves_right() { self.push_pad(&mut out, &self.rows.1[rv[ri].1], false)?; } ri += 1; }
                     Ord::Equal => {
-                        let (l_end, r_end) = (run_end(&lv, li), run_end(&rv, ri));
-                        let mut rm = vec![false; usize::from(self.1.preserves_right()) * (r_end - ri)]; for lp in li..l_end {
+                        let (l_end, r_end) = (run_end(&lv, li)?, run_end(&rv, ri)?);
+                        let mut rm = vec![false; usize::from(self.kind.preserves_right()) * (r_end - ri)]; for lp in li..l_end {
                             let cands = (0..r_end - ri).map(|o| (rv[ri + o].1, o));
-                            ret_if!(self.probe((&mut out, &mut rm), &self.2.0[lv[lp].1], cands)? => Ok(out));
+                            ret_if!(self.probe((&mut out, &mut rm), &self.rows.0[lv[lp].1], cands)? => Ok(out));
                         }
                         let unm = rm.iter().enumerate().filter_map(|(o, &m)| (!m).then_some(rv[ri + o].1)); self.pad_iter(&mut out, unm, false)?;
                         ret_if!(self.hit_lim(&out) => Ok(out)); (li, ri) = (l_end, r_end);
                     }
                 }
             }
-            if self.1.preserves_left() { self.pad_iter(&mut out, lv[li..].iter().map(|&(_, i)| i).chain(ln), true)?; }
-            if self.1.preserves_right() { self.pad_iter(&mut out, rv[ri..].iter().map(|&(_, i)| i).chain(rn), false)?; }
+            if self.kind.preserves_left() { self.pad_iter(&mut out, lv[li..].iter().map(|&(_, i)| i).chain(ln), true)?; }
+            if self.kind.preserves_right() { self.pad_iter(&mut out, rv[ri..].iter().map(|&(_, i)| i).chain(rn), false)?; }
             Ok(out)
         }
     }
@@ -590,28 +623,34 @@ fns! {
             let cn = object_name_last(u);
             let li = ls.resolve(None, &cn)?;
             let ri = rs.resolve(None, &cn)?;
-            let col = ls.bindings.iter().find(|b| b.index == li).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            let lcol = ls.bindings.iter().find(|b| b.index == li).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            let rcol = rs.bindings.iter().find(|b| b.index == ri).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            let col = crate::expr::combine_collation(lcol, rcol);
             pairs.push((li, ri, col));
             if !drop_r.contains(&ri) { drop_r.push(ri); }
+        }
+        // Check whether any USING column contains cross-domain types whose SQL equality differs from EqKey.
+        let mut col_flags = vec![0u8; pairs.len()];
+        let colls: Vec<Coll> = pairs.iter().map(|&(_, _, c)| c).collect();
+        let mut exact_scan = false;
+        let mut scratch_k: Vec<D> = Vec::with_capacity(pairs.len());
+        for (ri_idx, rr) in rrows.iter().enumerate() {
+            ctx.tick(ri_idx)?;
+            scratch_k.clear();
+            for &(_, ri, _) in &pairs { scratch_k.push(rr[ri].clone()); }
+            if update_exact_col_flags(&scratch_k, &colls, &mut col_flags) { exact_scan = true; break; }
+        }
+        if !exact_scan {
+            for (li_idx, lr) in lrows.iter().enumerate() {
+                ctx.tick(li_idx)?;
+                scratch_k.clear();
+                for &(li, _, _) in &pairs { scratch_k.push(lr[li].clone()); }
+                if update_exact_col_flags(&scratch_k, &colls, &mut col_flags) { exact_scan = true; break; }
+            }
         }
         // Build synthetic equi-join ON condition over combined scope using column indices directly
         let mut joined_rows = Vec::new();
         let mut r_matched = vec![false; usize::from(kind.preserves_right()) * rrows.len()];
-        let eq_key = |row: &[D], cols: &[(usize, Coll)]| -> Option<Vec<EqKey>> {
-            let mut ks = Vec::with_capacity(cols.len());
-            for &(idx, c) in cols {
-                if row[idx].is_null() { return None; }
-                ks.push(EqKey::from_datum(&row[idx], c));
-            }
-            Some(ks)
-        };
-        let l_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(li, _, c)| (li, c)).collect();
-        let r_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(_, ri, c)| (ri, c)).collect();
-        let mut ht: HashMap<Vec<EqKey>, Vec<usize>> = HashMap::with_capacity(rrows.len());
-        for (ri_idx, rr) in rrows.iter().enumerate() {
-            ctx.tick(ri_idx)?;
-            if let Some(k) = eq_key(rr, &r_cols) { ht.entry(k).or_default().push(ri_idx); }
-        }
         let mk_out = |lr: &[D], rr: &[D], coalesce_from_r: bool| -> Row {
             let mut row = Vec::with_capacity(lw + rtypes.len() - drop_r.len());
             row.extend_from_slice(lr);
@@ -627,28 +666,81 @@ fns! {
         };
         let null_l = vec![D::Null; lw];
         let null_r = vec![D::Null; rtypes.len()];
-        for (li_idx, lr) in lrows.iter().enumerate() {
-            ctx.tick(li_idx)?;
-            if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
-            let mut matched = false;
-            if let Some(lk) = eq_key(lr, &l_cols) && let Some(cands) = ht.get(&lk) {
-                for &ri_idx in cands {
-                    let rr = &rrows[ri_idx];
-                    let exact = pairs.iter().all(|&(li, ri, c)| !lr[li].is_null() && !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
-                    if exact {
-                        let row = mk_out(lr, rr, false);
-                        ctx.charge_row(&row)?;
-                        joined_rows.push(row);
-                        matched = true;
-                        if kind.preserves_right() { r_matched[ri_idx] = true; }
-                        if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+        if exact_scan {
+            for (li_idx, lr) in lrows.iter().enumerate() {
+                ctx.tick(li_idx)?;
+                if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                let mut matched = false;
+                let has_null = pairs.iter().any(|&(li, _, _)| lr[li].is_null());
+                if !has_null {
+                    for (ri_idx, rr) in rrows.iter().enumerate() {
+                        ctx.tick(ri_idx)?;
+                        let exact = pairs.iter().all(|&(li, ri, c)| !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
+                        if exact {
+                            let row = mk_out(lr, rr, false);
+                            ctx.charge_row(&row)?;
+                            joined_rows.push(row);
+                            matched = true;
+                            if kind.preserves_right() { r_matched[ri_idx] = true; }
+                            if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                        }
                     }
                 }
+                if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
+                    let row = mk_out(lr, &null_r, false);
+                    ctx.charge_row(&row)?;
+                    joined_rows.push(row);
+                }
             }
-            if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
-                let row = mk_out(lr, &null_r, false);
-                ctx.charge_row(&row)?;
-                joined_rows.push(row);
+        } else {
+            let eq_key = |row: &[D], cols: &[(usize, Coll)]| -> Option<Vec<EqKey>> {
+                let mut ks = Vec::with_capacity(cols.len());
+                for &(idx, c) in cols {
+                    if row[idx].is_null() { return None; }
+                    ks.push(EqKey::from_datum(&row[idx], c));
+                }
+                Some(ks)
+            };
+            let l_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(li, _, c)| (li, c)).collect();
+            let r_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(_, ri, c)| (ri, c)).collect();
+            let mut ht: HashMap<Vec<EqKey>, Vec<usize>> = HashMap::with_capacity(rrows.len().min(4096));
+            for (ri_idx, rr) in rrows.iter().enumerate() {
+                ctx.tick(ri_idx)?;
+                if let Some(k) = eq_key(rr, &r_cols) {
+                    let entry = ht.entry(k);
+                    if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+                        let kb: u64 = r_cols.iter().map(|&(idx, _)| crate::qos::approx_row_bytes(std::slice::from_ref(&rr[idx]))).sum();
+                        ctx.charge_mem(kb + 64)?;
+                    } else {
+                        ctx.charge_mem(8)?;
+                    }
+                    entry.or_default().push(ri_idx);
+                }
+            }
+            for (li_idx, lr) in lrows.iter().enumerate() {
+                ctx.tick(li_idx)?;
+                if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                let mut matched = false;
+                if let Some(lk) = eq_key(lr, &l_cols) && let Some(cands) = ht.get(&lk) {
+                    for (ci_idx, &ri_idx) in cands.iter().enumerate() {
+                        ctx.tick(ci_idx)?;
+                        let rr = &rrows[ri_idx];
+                        let exact = pairs.iter().all(|&(li, ri, c)| !lr[li].is_null() && !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
+                        if exact {
+                            let row = mk_out(lr, rr, false);
+                            ctx.charge_row(&row)?;
+                            joined_rows.push(row);
+                            matched = true;
+                            if kind.preserves_right() { r_matched[ri_idx] = true; }
+                            if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                        }
+                    }
+                }
+                if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
+                    let row = mk_out(lr, &null_r, false);
+                    ctx.charge_row(&row)?;
+                    joined_rows.push(row);
+                }
             }
         }
         if kind.preserves_right() {
@@ -684,19 +776,20 @@ fns! {
         let (w, cs) = ((ltypes.len(), rtypes.len()), combine_scopes(&ls, &rs, ltypes.len()));
         let mk_rm = || vec![false; usize::from(kind.preserves_right()) * rrows.len()]; let mut out_opt = None;
         if lim == Some(0) { out_opt = Some(Vec::new()); } else if lrows.is_empty() || rrows.is_empty() {
-            let (jc, mut out) = (JoinCtx(ctx, kind, (&lrows, &rrows), w, &[], &cs, lim), Vec::new()); if kind.preserves_left() && rrows.is_empty() {
+            let (jc, mut out) = (JoinCtx::new(ctx, kind, (&lrows, &rrows), w, &[], &cs, lim), Vec::new()); if kind.preserves_left() && rrows.is_empty() {
                 jc.pad_iter(&mut out, 0..lrows.len(), true)?;
             } else if kind.preserves_right() && lrows.is_empty() { jc.pad_iter(&mut out, 0..rrows.len(), false)?; }
             out_opt = Some(out);
         } else if let Some(on_e) = on {
             let mut sp = (Vec::new(), Vec::new()); split_join_equi(on_e, ((&ltypes, &ls), (&rtypes, &rs)), &cs, &mut sp);
-            let (eqs, rest) = sp; if !eqs.is_empty() && let Some((lkeys, lb, ls_str)) =
-                    extract_join_keys(ctx, (&lrows, &eqs, true, &ls, !rest.is_empty()))? && let Some((rkeys, rb, rs_str)) =
-                    extract_join_keys(ctx, (&rrows, &eqs, false, &rs, !rest.is_empty()))? && !((lb && rs_str) || (rb && ls_str))
+            let (eqs, rest) = sp; if !eqs.is_empty() && let Some((lkeys, lb, ls_str, lt)) =
+                    extract_join_keys(ctx, (&lrows, &eqs, true, &ls, !rest.is_empty()))? && let Some((rkeys, rb, rs_str, rt)) =
+                    extract_join_keys(ctx, (&rrows, &eqs, false, &rs, !rest.is_empty()))?
+                    && !((lb && rs_str) || (rb && ls_str) || (lt && rs_str) || (rt && ls_str))
             {
                 let is_sorted = |ks: &[Option<JoinKey>]| {
                     ks.iter().flatten().is_sorted_by(|a, b| cmp_join_key(a.as_slice(), b.as_slice()) != Ord::Greater)
-                }; let jc = JoinCtx(ctx, kind, (&lrows, &rrows), w, &rest, &cs, lim); let phys = choose_physical_join(
+                }; let mut jc = JoinCtx::new(ctx, kind, (&lrows, &rrows), w, &rest, &cs, lim); let phys = choose_physical_join(
                     true, false, false, kind == Jk::Inner,
                     lrows.len() as u64, rrows.len() as u64, lrows.len() >= 16 && is_sorted(&lkeys), rrows.len() >= 16 && is_sorted(&rkeys),
                     false, (ctx.tenant.quota.max_query_memory_bytes / 128).max(64),
@@ -726,7 +819,7 @@ fns! {
         }
         let out = match out_opt {
             Some(o) => o, None => {
-                let on_s = on.as_slice(); let (jc, mut out, mut rm) = (JoinCtx(ctx, kind, (&lrows, &rrows), w, on_s, &cs, lim), Vec::new(), mk_rm());
+                let on_s = on.as_slice(); let (mut jc, mut out, mut rm) = (JoinCtx::new(ctx, kind, (&lrows, &rrows), w, on_s, &cs, lim), Vec::new(), mk_rm());
                 for (lidx, lr) in lrows.iter().enumerate() {
                     ctx.tick(lidx)?; brk_if!(jc.probe((&mut out, &mut rm), lr, (0..rrows.len()).map(|ri| (ri, ri)))?);
                 }

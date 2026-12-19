@@ -304,7 +304,7 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
             let doc = expr::datum_to_jsonb(&doc_d)?;
             let ps = path_d.as_str().ok_or_else(|| typ("JSON_VALUE path must be a string"))?;
             let path = expr::get_compiled_json_path(ps)?;
-            let Some(val) = doc.as_ref().extract_path(&path) else { return Ok(D::Null); };
+            let Some(val) = doc.as_ref().try_extract_path(&path)? else { return Ok(D::Null); };
             if val.as_ref().object_len().is_some() || val.as_ref().array_len().is_some() {
                 return Ok(D::Null);
             }
@@ -424,17 +424,100 @@ fn compile_mysql_regex(pat: &str, match_type: Option<&str>, default_ci: bool) ->
         p.push(')');
     }
     p.push_str(pat);
-    static CACHE: OnceLock<moka::sync::Cache<String, Arc<regex::Regex>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| moka::sync::Cache::new(256));
-    if let Some(hit) = cache.get(&p) {
-        return Ok(hit);
+    const MAX_CACHED_REGEX_PAT_BYTES: usize = 8 << 10;
+    if p.len() <= MAX_CACHED_REGEX_PAT_BYTES {
+        static CACHE: OnceLock<moka::sync::Cache<String, Arc<regex::Regex>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| moka::sync::Cache::new(256));
+        if let Some(hit) = cache.get(&p) {
+            return Ok(hit);
+        }
+        let re = Arc::new(
+            regex::RegexBuilder::new(&p).size_limit(2 << 20).dfa_size_limit(2 << 20).build()
+                .map_err(|e| sem(format!("invalid regular expression: {e}")))?,
+        );
+        cache.insert(p, re.clone());
+        return Ok(re);
     }
-    let re = Arc::new(
+    Ok(Arc::new(
         regex::RegexBuilder::new(&p).size_limit(2 << 20).dfa_size_limit(2 << 20).build()
             .map_err(|e| sem(format!("invalid regular expression: {e}")))?,
-    );
-    cache.insert(p, re.clone());
-    Ok(re)
+    ))
+}
+
+fn expand_regex_repl_bounded(
+    caps: &regex::Captures<'_>,
+    repl: &str,
+    out: &mut String,
+    fn_name: &str,
+) -> DbResult<()> {
+    let bytes = repl.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'$') else {
+            let chunk = &repl[i..];
+            chk_len(out.len().saturating_add(chunk.len()), fn_name)?;
+            out.push_str(chunk);
+            break;
+        };
+        if rel > 0 {
+            let chunk = &repl[i..i + rel];
+            chk_len(out.len().saturating_add(chunk.len()), fn_name)?;
+            out.push_str(chunk);
+            i += rel;
+        }
+        let next = i + 1;
+        if next >= bytes.len() {
+            chk_len(out.len().saturating_add(1), fn_name)?;
+            out.push('$');
+            break;
+        }
+        if bytes[next] == b'$' {
+            chk_len(out.len().saturating_add(1), fn_name)?;
+            out.push('$');
+            i = next + 1;
+            continue;
+        }
+        let (cap_ref, end_idx) = if bytes[next] == b'{' {
+            if let Some(close_rel) = bytes[next + 1..].iter().position(|&b| b == b'}') {
+                let name = &repl[next + 1..next + 1 + close_rel];
+                if !name.is_empty() {
+                    (Some(name), next + 2 + close_rel)
+                } else {
+                    (None, next)
+                }
+            } else {
+                (None, next)
+            }
+        } else {
+            let mut end = next;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > next {
+                (Some(&repl[next..end]), end)
+            } else {
+                (None, next)
+            }
+        };
+        if let Some(name) = cap_ref {
+            let matched = if let Ok(num) = name.parse::<usize>() {
+                caps.get(num)
+            } else {
+                caps.name(name)
+            };
+            if let Some(m) = matched {
+                let s = m.as_str();
+                chk_len(out.len().saturating_add(s.len()), fn_name)?;
+                out.push_str(s);
+            }
+            i = end_idx;
+        } else {
+            chk_len(out.len().saturating_add(1), fn_name)?;
+            out.push('$');
+            i = next;
+        }
+    }
+    Ok(())
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -912,10 +995,10 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             let (head, tail) = s.split_at(byte_pos);
             // Stream replacements with strict `MAX_STR_BYTES` enforcement BEFORE allocation explodes (prevents OOM DoS).
             let mut out = String::with_capacity(s.len().min(MAX_STR_BYTES));
+            chk_len(head.len(), n)?;
             out.push_str(head);
             let mut last = 0usize;
             let mut cur = 0i64;
-            let mut expanded = String::new();
             for caps in re.captures_iter(tail) {
                 let m = caps.get(0).unwrap();
                 let seg = &tail[last..m.start()];
@@ -923,10 +1006,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 out.push_str(seg);
                 cur += 1;
                 if occ == 0 || cur == occ {
-                    expanded.clear();
-                    caps.expand(&repl, &mut expanded);
-                    chk_len(out.len().saturating_add(expanded.len()), n)?;
-                    out.push_str(&expanded);
+                    expand_regex_repl_bounded(&caps, &repl, &mut out, n)?;
                 } else {
                     chk_len(out.len().saturating_add(m.as_str().len()), n)?;
                     out.push_str(m.as_str());
@@ -993,11 +1073,15 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                     if d >= 0 {
                         Ok(D::Decimal(dec.trunc_with_scale((d as u32).min(28))))
                     } else {
-                        let shift = d.unsigned_abs().min(18) as u32;
-                        let p = Decimal::from(10i64.saturating_pow(shift));
-                        let q = (dec / p).trunc();
-                        let res = q.checked_mul(p).ok_or_else(|| oor("TRUNCATE overflow"))?;
-                        Ok(D::Decimal(res))
+                        let abs_d = d.unsigned_abs();
+                        if abs_d >= 29 {
+                            Ok(D::Decimal(Decimal::ZERO))
+                        } else {
+                            let p = Decimal::from_i128_with_scale(10_i128.pow(abs_d as u32), 0);
+                            let q = (dec / p).trunc();
+                            let res = q.checked_mul(p).ok_or_else(|| oor("TRUNCATE overflow"))?;
+                            Ok(D::Decimal(res))
+                        }
                     }
                 }
             }
@@ -1160,9 +1244,30 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             req(1)?;
             if args[0].is_null() { return Ok(D::Null); }
             let jb = expr::datum_to_jsonb(&args[0])?;
-            let pretty = serde_json::to_string_pretty(&jb.as_ref().to_serde_value())
-                .map_err(|e| DbError::InvalidJson(e.to_string()))?;
-            chk_len(pretty.len(), n)?;
+            struct BoundedWriter { buf: Vec<u8>, limit: usize, exceeded: bool }
+            impl std::io::Write for BoundedWriter {
+                fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                    if self.buf.len().saturating_add(data.len()) > self.limit {
+                        self.exceeded = true;
+                        return Err(std::io::Error::other("length limit exceeded"));
+                    }
+                    self.buf.extend_from_slice(data);
+                    Ok(data.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            let mut w = BoundedWriter {
+                buf: Vec::with_capacity(jb.as_bytes().len().min(4096)),
+                limit: MAX_STR_BYTES,
+                exceeded: false,
+            };
+            if let Err(e) = serde_json::to_writer_pretty(&mut w, &jb.as_ref()) {
+                if w.exceeded {
+                    return Err(lim(format!("JSON_PRETTY result exceeds max string length ({MAX_STR_BYTES} bytes)")));
+                }
+                return Err(DbError::InvalidJson(e.to_string()));
+            }
+            let pretty = String::from_utf8(w.buf).map_err(|e| DbError::InvalidJson(e.to_string()))?;
             Ok(D::String(pretty))
         }
         _ => Err(unsup(format!("unsupported SQL function '{n}'"))),

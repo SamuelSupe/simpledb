@@ -33,7 +33,7 @@ use crate::row_io::{
     decode_row_from_cells, decode_row_with_mask, decode_row_with_pruning, delete_row_and_indexes,
     encode_table_pk_suffix, find_all_unique_conflict_pks, find_unique_conflict_pk,
     generated_col_eval_order, parse_inverted_index_options, parse_single_expr,
-    populate_generated_columns, populate_generated_columns_best_effort, table_scope, write_row_and_indexes, write_row_and_indexes_with_epk,
+    populate_generated_columns, populate_generated_columns_best_effort, table_scope, write_row_and_indexes_with_epk,
 };
 use crate::triggers::{fire_triggers, validate_trigger_statements};
 use crate::unnest::{
@@ -395,6 +395,7 @@ impl<'a> ExecCtx<'a> {
         async fn base_table(&self, tx: OptTx<'_>, f: &Tf, c: &CteMap) -> Res<Option<BaseTbl>> {
             let Tf::Table { name, alias, .. } = f else { return Ok(None); }; ret_if!(is_info_schema_name(self, name).is_some());
             let (eff_db, tn) = resolve_db_and_table(self.database, name)?; ret_if!(name.0.len() == 1 && c.contains_key(&lc(&tn)));
+            ret_if!(crate::session::has_temp_table(&eff_db, &tn));
             self.priv_check(&eff_db, Some(&tn), P::Select)?; let al = alias.as_ref().map(|a| ident_name(&a.name));
             let out = self.table_arc_at(&eff_db, &tn, tx).await?; if let Some(ref s) = out && s.partition.is_some() {
                 return Err(unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
@@ -416,9 +417,9 @@ impl<'a> ExecCtx<'a> {
     }
 }
 pub(crate) fn resolve_db_and_table<'a>(default_db: &'a str, obj: &ObjectName) -> DbResult<(Cow<'a, str>, String)> {
-    let strip = |p: &sqlparser::ast::ObjectNamePart| { p.to_string().trim_matches('`').trim_matches('"').into() }; match obj.0.len() {
+    match obj.0.len() {
         0 => Err(DbError::SyntaxError("empty object name".into())), 1 => Ok((Cow::Borrowed(default_db), object_name_last(obj))),
-        2 => Ok((Cow::Owned(strip(&obj.0[0])), strip(&obj.0[1]))), _ => Err(unsup!("unsupported multi-part object name '{obj}'")),
+        2 => Ok((Cow::Owned(crate::expr::object_name_part(&obj.0[0])), crate::expr::object_name_part(&obj.0[1]))), _ => Err(unsup!("unsupported multi-part object name '{obj}'")),
     }
 }
 fn db_table_alias<'a>(db: &'a str, f: &Tf) -> Res<(Cow<'a, str>, String, Option<String>)> {
@@ -555,7 +556,7 @@ afns! {
             ExtendedCommand::ShowCreateDatabase { database } => {
                 ctx.can_see_db(&database)?; let (t, cl) = (tx.as_deref(), ctx.catalog_lsn(tx.as_deref()));
                 let d = ctx.catalog.get_database_at(ctx.tid(), &database, t, cl).await?; let d = d.ok_or(DbError::DatabaseNotFound(database))?;
-                let ddl = format!("CREATE DATABASE `{}` DEFAULT CHARACTER SET utf8mb4", d.name);
+                let ddl = format!("CREATE DATABASE `{}` DEFAULT CHARACTER SET utf8mb4", d.name.replace('`', "``"));
                 Ok(ddl_out("Database", "Create Database", d.name, ddl, lsn))
             }
             ExtendedCommand::ShowPartitions { database, table } => {

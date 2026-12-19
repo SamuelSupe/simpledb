@@ -1,4 +1,4 @@
-"""One workload generator and clock for the managed, Balanced and Strict runs.
+"""One workload generator and clock for the native Balanced and Strict runs.
 
 "prepare" creates the SF1 database. "sf1" and "overlap" use it after a cold
 restart. "oltp" can use a fresh volume. Never open two copies of one cluster
@@ -17,15 +17,44 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event
 
-from managed_local_bench import save
-from managed_tpch import keys
 from native_bench import drain, is_write, metrics, operation_stats, parse_profiles, reconcile, seed, window
-from native_cluster import Cluster
-from phase5_cluster import Managed, SharedTpch, managed_drain, managed_metrics
+from native_bench_util import save
+from native_cluster import Cluster, NativeTpch
+from native_tpch import keys, query as tpch_query
 from phase5_profile import point_coverage
-from preproduction import call
 
 SHORT = "read:0:4,write:0:3,read:0:12,write:0:12,mixed:0:16,read:4000:8,write:600:8,mixed:1000:15"
+
+
+class SharedTpch(NativeTpch):
+    def __init__(self, c, out, partitions, workers):
+        super().__init__(
+            c.port(1),
+            out,
+            c.identity,
+            streams=c.cfg["streams"],
+            partitions=partitions,
+            workers=workers,
+            chunk=500,
+        )
+        self.cluster = c
+
+    def connect(self):
+        return self.cluster.connect()
+
+    def existing_summary(self, client, sql):
+        deadline = time.monotonic() + 180
+        while True:
+            r = tpch_query(client, sql)
+            if "error" not in r:
+                return r["rows"][0]
+            if (
+                client.stale
+                or time.monotonic() >= deadline
+                or "write backpressure active" not in r["error"]
+            ):
+                raise RuntimeError((sql, r))
+            time.sleep(2)
 
 
 def lines(path):
@@ -104,10 +133,7 @@ def budgets(pids):
 def resources(c, out):
     """Sample separate process budgets without calling the SQL path."""
     pids = {f"server-{i}": p.pid for i, p in c.nodes.items()}
-    if isinstance(c, Managed):
-        pids.update({f"etcd-{i}": c.processes[p].pid for i, p in enumerate(c.etcd)})
-        pids["s3"] = c.processes[c.s3].pid
-    elif pid := os.environ.get("P5_MINIO_PID"):
+    if pid := os.environ.get("P5_MINIO_PID"):
         pids["s3"] = int(pid)
     with Path(f"/proc/{pids['server-1']}/exe").open("rb") as exe:
         fingerprint = hashlib.file_digest(exe, "sha256").hexdigest()
@@ -161,23 +187,8 @@ def table_info(c, a):
         info["status"] = query("SHOW TABLE STATUS")["rows"]
         return info
 
-    if isinstance(c, Managed):
-        # The managed distributed parser does not support SHOW INDEX. Check
-        # the actual primary of each data stream, including index cardinality.
-        result = {}
-        for port in c.cells:
-            shards = call(port, "/v1/datanode/health")[0]["shards"]
-            for name, state in shards.items():
-                if state["role"] == "primary":
-                    path = "/ls/" + name + "/v1/query"
-                    result[name] = inspect(
-                        lambda sql, p=port, route=path: call(p, route, {"sql": sql}, timeout=120)[0]
-                    )
-        if set(result) != set(c.cfg["streams"]):
-            raise AssertionError("incomplete managed catalogs")
-    else:
-        with closing(c.connect()) as client:
-            result = {"catalog": inspect(client.sql)}
+    with closing(c.connect()) as client:
+        result = {"catalog": inspect(client.sql)}
     save(a.output / "metadata.json", result)
 
 
@@ -217,13 +228,13 @@ def overlap(a, report):
 
 
 def run(c, a):
-    observed, settle = (managed_metrics, managed_drain) if isinstance(c, Managed) else (metrics, drain)
+    observed, settle = metrics, drain
     ledger = []
     # On repeated windows use disjoint keys, and reconcile the complete
     # workload history after restart, including any earlier windows.
     history = a.volume / "workloads.json"
     previous = json.loads(history.read_text()) if history.exists() else []
-    config = {"args": vars(a), "footprint": c.spec if isinstance(c, Managed) else c.cfg}
+    config = {"args": vars(a), "footprint": c.cfg}
     save(a.output / "config.json", config)
     audit = a.scenario in ("prepare", "sf1", "overlap")
     writes = a.scenario in ("oltp", "overlap", "seed")
@@ -234,27 +245,24 @@ def run(c, a):
 
     with c, resources(c, a.output):
         init = sample("initial")
-        if isinstance(c, Managed):
-            save(a.output / "initial.json", c.status())
-        else:
-            if not all(init["nodes"]) or any(
-                n["baseline"] != init["nodes"][0]["baseline"] for n in init["nodes"]
+        if not all(init["nodes"]) or any(
+            n["baseline"] != init["nodes"][0]["baseline"] for n in init["nodes"]
+        ):
+            raise AssertionError("unequal or unavailable server settings")
+        save(a.output / "baseline.json", init["nodes"][0]["baseline"])
+        options = [n.get("optimizations", {}) for n in init["nodes"]]
+        if any(o != options[0] for o in options):
+            raise AssertionError(("unequal optimization settings", options))
+        enabled = sorted(name for name, active in options[0].items() if active)
+        if a.verify_optimizations is not None:
+            expected = sorted(filter(None, a.verify_optimizations.split(",")))
+            if enabled != expected:
+                raise AssertionError(("unexpected optimization settings", expected, enabled))
+            if "ready_read_overlap" in expected and any(
+                "overlap" not in g for n in init["nodes"] for g in n["groups"] if g["group"] != 1
             ):
-                raise AssertionError("unequal or unavailable server settings")
-            save(a.output / "baseline.json", init["nodes"][0]["baseline"])
-            options = [n.get("optimizations", {}) for n in init["nodes"]]
-            if any(o != options[0] for o in options):
-                raise AssertionError(("unequal optimization settings", options))
-            enabled = sorted(name for name, active in options[0].items() if active)
-            if a.verify_optimizations is not None:
-                expected = sorted(filter(None, a.verify_optimizations.split(",")))
-                if enabled != expected:
-                    raise AssertionError(("unexpected optimization settings", expected, enabled))
-                if "ready_read_overlap" in expected and any(
-                    "overlap" not in g for n in init["nodes"] for g in n["groups"] if g["group"] != 1
-                ):
-                    raise AssertionError("missing per-replica read overlap counters")
-            save(a.output / "optimizations.json", options[0])
+                raise AssertionError("missing per-replica read overlap counters")
+        save(a.output / "optimizations.json", options[0])
         if audit:
             t = reference(c, a)
             if a.scenario == "prepare":
@@ -284,7 +292,7 @@ def run(c, a):
 
         def record(c, output, label):
             result = observed(c, output, label)
-            if a.trace and not isinstance(c, Managed):
+            if a.trace:
                 if label.endswith(("-before", "-after")) or label in ("q-start", "q-end"):
                     trace_ranges[label] = {p: p.stat().st_size for p in a.volume.glob("node-*.log")}
             return result
@@ -374,11 +382,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe")
     parser.add_argument("scenario", choices=("prepare", "sf1", "oltp", "overlap", "seed", "verify"))
-    parser.add_argument("--mode", choices=("managed", "balanced", "strict"), required=True)
+    parser.add_argument("--mode", choices=("balanced", "strict"), required=True)
     parser.add_argument("--volume", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
-    parser.add_argument("--etcd")
     parser.add_argument("--minio")
     parser.add_argument("--ordinal", type=int, default=0)
     parser.add_argument("--load-workers", type=int, default=4, help="preparation only")
@@ -398,15 +405,13 @@ def main():
     parser.add_argument(
         "--no-idempotency",
         action="store_true",
-        help="match the original unkeyed managed_local_bench HTTP workload",
+        help="omit Idempotency-Key headers on HTTP workload requests",
     )
     parser.add_argument(
         "--trace", action="store_true", help="send distinct W3C trace IDs for protection audits"
     )
     parser.add_argument("--windows", default=SHORT)
     a = parser.parse_args()
-    if a.receipts and a.mode == "managed":
-        parser.error("--receipts requires a native cluster")
     a.partitions = a.partitions or a.groups
     if (
         a.nodes < 3
@@ -427,18 +432,13 @@ def main():
     ).is_file():
         parser.error("this scenario needs an existing volume")
     a.output.mkdir(exist_ok=False, parents=True)
-    if a.mode == "managed":
-        if (a.nodes, a.groups) != (3, 3):
-            parser.error("the control requires N=G=3")
-        c = Managed(a.exe, a.volume, a.etcd, a.minio)
-    else:
-        c = Cluster(a.exe, a.volume, a.mode, n=a.nodes, groups=a.groups)
-        if (
-            c.cfg["dr"]["mode"] != a.mode
-            or len(c.cfg["streams"]) != a.groups
-            or len(c.cfg["nodes"]) != a.nodes
-        ):
-            parser.error("requested configuration does not match the volume")
+    c = Cluster(a.exe, a.volume, a.mode, n=a.nodes, groups=a.groups)
+    if (
+        c.cfg["dr"]["mode"] != a.mode
+        or len(c.cfg["streams"]) != a.groups
+        or len(c.cfg["nodes"]) != a.nodes
+    ):
+        parser.error("requested configuration does not match the volume")
     run(c, a)
 
 

@@ -110,10 +110,10 @@ pub struct Scheduling {
 impl Default for Scheduling {
     fn default() -> Self {
         Self {
-            offline_grace_ms: crate::cluster::ManagedRepairPolicy::default().offline_grace_ms,
+            offline_grace_ms: 60_000,
             recovery_bytes_per_sec: 64 << 20,
-            stable_ms: crate::cluster::ManagedBalancePolicy::default().stable_ms,
-            cooldown_ms: crate::cluster::ManagedBalancePolicy::default().cooldown_ms,
+            stable_ms: 120_000,
+            cooldown_ms: 600_000,
             min_improvement_percent: 15,
             transfer_timeout_ms: 10_000,
         }

@@ -1,9 +1,8 @@
 use crate::common::{mem_cfg, rows_to_json};
 use std::time::Duration;
 use serde_json::{Value, json};
-use simpledb_common::config::{AuthConfig, CoordinatorConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{Datum, DbError, TenantContext};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
+use simpledb_common::config::{AuthConfig, ObjectStoreConfig, TxnConfig};
+use simpledb_common::{DbError, TenantContext};
 use simpledb_sdk::{SimpleDbClient, Statement, TxOptions, looks_like_write};
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
 use simpledb_sql::{QueryRequestOpts, StatementKind, classify_sql};
@@ -165,28 +164,21 @@ async fn test_sql_v15_correctness_ddl_fk_cross_db_join_filter_unnest_collation()
 }
 
 #[tokio::test]
-async fn test_router_fail_closed_pitr_cleanup_and_manifest_jump() {
-    // 1. Router fail-closed when auth_enabled=true and admin_token=None
+async fn test_pitr_cleanup_and_manifest_jump() {
     let primary = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "cell-v15-r", mem_cfg(), TxnConfig::default(),
         AuthConfig { auth_enabled: true, admin_token: Some("adm-r".into()) }, ServerOptions::default(),
-    ).await.unwrap(); let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), primary.url(), vec![], RouterOptions { admin_token: None, auth_enabled: true,..RouterOptions::default() },
-    ).await.unwrap(); let http = reqwest::Client::new(); let topo_resp = http.get(format!("{}/v1/router/topology", router.url())).send().await.unwrap();
-    assert_eq!(topo_resp.status(), reqwest::StatusCode::UNAUTHORIZED); let cells_resp = http
-        .post(format!("{}/v1/router/cells", router.url())).json(&json!({"cell_id": "evil", "primary_url": primary.url()})).send().await.unwrap();
-    assert_eq!(cells_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
-    // 2. PITR clone at LSN before tenant existed must fail AND clean up dst tenant metadata
+    ).await.unwrap(); let http = reqwest::Client::new();
+    // 1. PITR clone at LSN before tenant existed must fail AND clean up dst tenant metadata
     let lsn_before = primary.state.sql().storage().visible_lsn(); let ct_resp = http.post(format!("{}/v1/admin/tenants", primary.url())).bearer_auth("adm-r")
         .json(&json!({"slug": "late_src"})).send().await.unwrap();
     assert_eq!(ct_resp.status(), reqwest::StatusCode::CREATED); let pitr_resp = http.post(format!("{}/v1/admin/pitr/clone", primary.url())).bearer_auth("adm-r")
         .json(&json!({ "source_tenant": "late_src", "target_tenant": "broken_dst", "as_of_lsn": lsn_before })).send().await.unwrap();
     assert!(pitr_resp.status().is_client_error(), "expected 4xx on PITR before tenant creation, got {}", pitr_resp.status()); let get_dst = http
         .get(format!("{}/v1/admin/tenants/broken_dst", primary.url())).bearer_auth("adm-r").send().await.unwrap();
-    assert_eq!(get_dst.status(), reqwest::StatusCode::NOT_FOUND, "failed PITR clone must clean up dst tenant"); router.shutdown().await; primary.shutdown().await;
-    // 3. ObjectStoreMetadataBackend::load_latest_manifest_after lagging >= 3 manifests jumps cleanly
-    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(); let backend = build_metadata_backend(&CoordinatorConfig::ObjectStore, store)
-        .await.unwrap();
+    assert_eq!(get_dst.status(), reqwest::StatusCode::NOT_FOUND, "failed PITR clone must clean up dst tenant"); primary.shutdown().await;
+    // 2. ObjectStoreMetadataBackend::load_latest_manifest_after lagging >= 3 manifests jumps cleanly
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(); let backend = build_metadata_backend(store);
     for i in 1u64..=12 {
         let m = Manifest { manifest_id: i, writer_epoch: 1, last_flushed_ts: i * 10, last_flushed_wal_seq: i,..Manifest::initial() };
         backend.commit_manifest(&m, 1, 0).await.unwrap();

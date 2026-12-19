@@ -7,6 +7,77 @@ struct Pair {
     left: EvalStep,
     right: EvalStep,
     coll: Collation,
+    hash_safe: bool,
+}
+
+#[inline]
+fn dt_hash_domain(dt: &DataType) -> u8 {
+    match dt {
+        DataType::Boolean
+        | DataType::TinyInt
+        | DataType::SmallInt
+        | DataType::Int
+        | DataType::BigInt
+        | DataType::UnsignedTinyInt
+        | DataType::UnsignedSmallInt
+        | DataType::UnsignedInt
+        | DataType::UnsignedBigInt
+        | DataType::Float
+        | DataType::Double
+        | DataType::Decimal { .. }
+        | DataType::Year
+        | DataType::Bit(_) => 0,
+        DataType::Date
+        | DataType::DateTime
+        | DataType::Timestamp
+        | DataType::DateTimeFsp(_)
+        | DataType::TimestampFsp(_)
+        | DataType::Time
+        | DataType::TimeFsp(_) => 1,
+        DataType::Varchar(_) | DataType::Text | DataType::Enum(_) => 2,
+        DataType::Blob => 3,
+        DataType::Json => 4,
+    }
+}
+
+fn expr_hash_domain(e: &E, step: &EvalStep, cols: &[RelCol]) -> Option<u8> {
+    if let EvalStep::Col(ci) = step {
+        return cols.get(*ci).map(|c| dt_hash_domain(&c.data_type));
+    }
+    match e {
+        E::Value(v) => match &v.value {
+            V::Number(..) | V::Boolean(_) => Some(0),
+            V::SingleQuotedString(_) | V::DoubleQuotedString(_) => Some(2),
+            _ => None,
+        },
+        E::Function(f) => {
+            let name = ex::object_name_last(&f.name).to_ascii_uppercase();
+            match name.as_str() {
+                "LOWER" | "UPPER" | "LCASE" | "UCASE" | "TRIM" | "LTRIM" | "RTRIM"
+                | "SUBSTR" | "SUBSTRING" | "LEFT" | "RIGHT" | "CONCAT" | "CONCAT_WS"
+                | "REPLACE" | "REVERSE" | "LPAD" | "RPAD" | "REPEAT" | "MD5" | "SHA"
+                | "SHA1" | "SHA2" | "HEX" | "TO_BASE64" => Some(2),
+                "DATE" | "DATE_ADD" | "DATE_SUB" | "ADDDATE" | "SUBDATE" | "STR_TO_DATE"
+                | "FROM_UNIXTIME" | "TIMESTAMP" | "NOW" | "CURRENT_DATE" | "CURDATE"
+                | "CURRENT_TIMESTAMP" | "UTC_DATE" | "UTC_TIMESTAMP" => Some(1),
+                _ => None,
+            }
+        }
+        E::Cast { data_type, .. } => ex::sql_type_to_data_type(data_type).ok().map(|dt| dt_hash_domain(&dt)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn domains_hash_safe(ld: Option<u8>, rd: Option<u8>, coll: Collation) -> bool {
+    match (ld, rd) {
+        (Some(0), _) | (_, Some(0)) => true,
+        (Some(1), Some(1)) | (Some(2), Some(2)) | (Some(3), Some(3)) | (Some(4), Some(4)) => true,
+        (Some(1), Some(2)) | (Some(2), Some(1)) | (Some(3), Some(4)) | (Some(4), Some(3)) => false,
+        (Some(2), Some(3)) | (Some(3), Some(2)) | (Some(2), Some(4)) | (Some(4), Some(2)) => !coll.normalizes_keys(),
+        (Some(1), Some(3 | 4)) | (Some(3 | 4), Some(1)) => true,
+        _ => false,
+    }
 }
 
 pub struct MatchKeys {
@@ -16,7 +87,13 @@ pub struct MatchKeys {
     residual: Option<(RowScope, PredStep)>,
 }
 
-/// Ultra-fast FNV-1a/FxHash hasher replacing 24-round SipHash on internal join & group-by keys.
+/// Ultra-fast per-process randomly-seeded FNV-1a/FxHash hasher replacing 24-round SipHash
+/// on internal join & group-by keys while defeating offline hash-flooding DoS.
+#[inline]
+fn fast_key_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| rand::random::<u64>() ^ 0xcbf29ce484222325)
+}
 #[derive(Default)]
 pub struct FastKeyHasher(u64);
 impl std::hash::Hasher for FastKeyHasher {
@@ -30,7 +107,7 @@ impl std::hash::Hasher for FastKeyHasher {
     }
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        let mut h = if self.0 == 0 { fast_key_seed() } else { self.0 };
         for &b in bytes {
             h ^= b as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -39,7 +116,8 @@ impl std::hash::Hasher for FastKeyHasher {
     }
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.0 = self.0.rotate_left(5).wrapping_add(i).wrapping_mul(0x517cc1b727220a95);
+        let base = if self.0 == 0 { fast_key_seed() } else { self.0 };
+        self.0 = base.rotate_left(5).wrapping_add(i).wrapping_mul(0x517cc1b727220a95);
     }
     #[inline]
     fn write_i64(&mut self, i: i64) {
@@ -82,19 +160,26 @@ impl MatchKeys {
         let scopes = [scope(left), scope(right)];
         let pair = |(l, r): &(String, String)| -> DbResult<Pair> {
             let l = parse_single_expr(l)?;
-            let (right_step, coll) = if membership {
+            let left_step = EvalStep::compile(&l, &scopes[0]);
+            let left_dom = expr_hash_domain(&l, &left_step, left);
+            let (right_step, coll, right_dom) = if membership {
                 if right.len() != 1 {
                     return Err(sem(format!("Operand should contain 1 column(s), got {}", right.len())));
                 }
-                (EvalStep::Col(0), right[0].collation)
+                (EvalStep::Col(0), right[0].collation, Some(dt_hash_domain(&right[0].data_type)))
             } else {
                 let r = parse_single_expr(r)?;
-                (EvalStep::compile(&r, &scopes[1]), expr_collation(&r, &scopes[1]))
+                let rs = EvalStep::compile(&r, &scopes[1]);
+                let rd = expr_hash_domain(&r, &rs, right);
+                (rs, expr_collation(&r, &scopes[1]), rd)
             };
+            let coll = combine_collation(expr_collation(&l, &scopes[0]), coll);
+            let hash_safe = domains_hash_safe(left_dom, right_dom, coll);
             Ok(Pair {
-                left: EvalStep::compile(&l, &scopes[0]),
+                left: left_step,
                 right: right_step,
-                coll: combine_collation(expr_collation(&l, &scopes[0]), coll),
+                coll,
+                hash_safe,
             })
         };
         let equal = keys.iter().map(pair).collect::<DbResult<_>>()?;
@@ -121,7 +206,11 @@ impl MatchKeys {
             if v.is_null() {
                 return Ok(None);
             }
-            EqKey::from_datum(&v, pair.coll).hash(&mut h);
+            if pair.hash_safe {
+                EqKey::from_datum(&v, pair.coll).hash(&mut h);
+            } else {
+                0u64.hash(&mut h);
+            }
         }
         Ok(Some(h.finish()))
     }

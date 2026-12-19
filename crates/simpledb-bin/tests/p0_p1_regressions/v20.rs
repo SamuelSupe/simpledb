@@ -8,11 +8,10 @@ use simpledb_catalog::{CatalogManager, IndexDef, IndexKind, IndexState, TenantRe
 use simpledb_common::codec::{encode_jpath_key, encode_jpath_prefix, encode_row_key, prefix_end};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, DbError, Durability, IsolationLevel, TenantContext};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_sdk::SimpleDbClient;
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
 use simpledb_sql::parser::parse_sql;
-use simpledb_sql::{QueryRequestOpts, SqlEngine};
+use simpledb_sql::SqlEngine;
 use simpledb_storage::{PrimaryStorage, ReplicaStorage, StorageEngine, WriteOp};
 use simpledb_txn::TxnManager;
 
@@ -230,19 +229,12 @@ async fn test_v20_tenant_slug_fk_triggers_unnest_window_cte_and_group_window() {
 }
 
 #[tokio::test]
-async fn test_v20_router_403_storm_debounce_and_rust_sdk_path_encoding() {
-    // 1. Bug #19: Normal RBAC 403 does NOT trigger router topology sync; suspended-tenant 403 is debounced
-    let topo_dir = std::env::temp_dir().join(format!("smdb_v20_router_topo_{}", uuid::Uuid::new_v4()));
-    let topo_cfg = ObjectStoreConfig::LocalFs { root: topo_dir.to_string_lossy().into() }; let primary = start_primary_node_with_options(
+async fn test_v20_primary_403_headers_and_rust_sdk_path_encoding() {
+    // 1. Bug #19: Primary distinguishes normal RBAC 403 vs suspended-tenant 403 via x-db-tenant-suspended header
+    let primary = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "cell-1", mem_cfg(), TxnConfig::default(),
         AuthConfig { auth_enabled: true, admin_token: Some("adm".into()) }, ServerOptions::default(),
-    ).await.unwrap(); let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), primary.url(), vec![], RouterOptions {
-            admin_token: Some("radm".into()), auth_enabled: true, topology_storage: Some(topo_cfg.clone()), default_cell_id: Some("cell-1".into()),
-            ..RouterOptions::default()
-        },
     ).await.unwrap(); let http = reqwest::Client::new();
-    // Create tenant `t_rbac` with an RO key and a suspended tenant `t_susp`
     let created: Value = http.post(format!("{}/v1/admin/tenants", primary.url())).bearer_auth("adm").json(&json!({ "slug": "t_rbac" })).send().await.unwrap().json()
         .await.unwrap();
     let _rw_key = created["initial_api_key"].as_str().unwrap().to_string(); let ro_resp: Value = http
@@ -253,25 +245,12 @@ async fn test_v20_router_403_storm_debounce_and_rust_sdk_path_encoding() {
     let susp_key = susp_c["initial_api_key"].as_str().unwrap().to_string(); let upd = http
         .patch(format!("{}/v1/admin/tenants/t_susp", primary.url())).bearer_auth("adm").json(&json!({ "status": "suspended" })).send().await.unwrap();
     assert_eq!(upd.status(), 200);
-    // Confirm primary returns 403 WITHOUT x-db-tenant-suspended for RO write, and WITH x-db-tenant-suspended for Suspended tenant
     let p_ro = http.post(format!("{}/v1/query", primary.url())).header("x-db-tenant", "t_rbac").bearer_auth(&ro_key)
         .json(&json!({ "sql": "CREATE TABLE x (id INT PRIMARY KEY)" })).send().await.unwrap();
     assert_eq!(p_ro.status(), 403); assert!(p_ro.headers().get("x-db-tenant-suspended").is_none()); let p_susp = http.post(format!("{}/v1/query", primary.url()))
         .header("x-db-tenant", "t_susp").bearer_auth(&susp_key).json(&json!({ "sql": "SELECT 1" })).send().await.unwrap();
     assert_eq!(p_susp.status(), 403); assert_eq!(p_susp.headers().get("x-db-tenant-suspended").and_then(|v| v.to_str().ok()), Some("1"));
-    // Send 10 RO-forbidden requests through router -> topology_store should NOT be synced (no reactive storm)
-    let before_ro = router.state.directory.sync_topology_if_stale(std::time::Instant::now()).await.unwrap(); assert!(!before_ro); for _ in 0..10 {
-        let r = http.post(format!("{}/v1/query", router.url())).header("x-db-tenant", "t_rbac").bearer_auth(&ro_key)
-            .json(&json!({ "sql": "CREATE TABLE x (id INT PRIMARY KEY)" })).send().await.unwrap();
-        assert_eq!(r.status(), 403);
-    }
-    // Send 10 suspended-tenant requests in a tight burst -> all return 403 fast without erroring
-    for _ in 0..10 {
-        let r = http.post(format!("{}/v1/query", router.url())).header("x-db-tenant", "t_susp").bearer_auth(&susp_key)
-            .json(&json!({ "sql": "SELECT 1" })).send().await.unwrap();
-        assert_eq!(r.status(), 403);
-    }
-    router.shutdown().await; primary.shutdown().await; let _ = std::fs::remove_dir_all(&topo_dir);
+    primary.shutdown().await;
     // 2. Bug #22: Rust SDK percent-encodes path segments in admin_get_tenant, admin_diagnostics, admin_kill_txn
     let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new())); let hit_cnt = Arc::new(AtomicUsize::new(0));
     let sp_c = seen_paths.clone(); let hc_c = hit_cnt.clone(); let app = axum::Router::new().fallback(move |req: axum::extract::Request| {

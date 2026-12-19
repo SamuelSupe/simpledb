@@ -1,6 +1,6 @@
 # SimpleDB 原生 Multi-Raft 集群
 
-[第五阶段设计](PHASE5_MULTI_RAFT_DESIGN.md)说明目标协议与放行条件。实测范围、已知限制和复现方法见[联合验收报告](PHASE5_ACCEPTANCE.md)。旧受管配置仍使用原来的校验命令，不能把旧目录直接挂到新集群。
+本文说明 SimpleDB 原生 Multi-Raft 集群的架构、编译、引导、数据组恢复、S3 备份恢复与在线运维（零外部 etcd 依赖）。
 
 生产部署与变更见[原生集群部署和受控升级](NATIVE_OPERATIONS.md)。内部 HTTPS 节点须分别设置 `peer_cert_sha256`，值为本机 mTLS 叶证书 DER 摘要的 32 个字节组成的 JSON 数组。Kubernetes 工具从已核对的公开叶证书生成。回环 HTTP 测试无需这个字段。
 
@@ -24,11 +24,11 @@ simpledb cluster validate-native --file deploy/native/cluster.example.json
 
 ## 编译、引导与原盘重启
 
-在 OrbStack Ubuntu 中执行以下命令。`--no-default-features` 选择不依赖 etcd 的原生二进制。保留默认构建可运行原有受管命令。两种构建的文件名相同，切换构建时请分开目标目录。
+在 OrbStack Ubuntu 中执行以下命令，编译统一的 `simpledb` 二进制（同时支持单机与原生 Multi-Raft，零 etcd 依赖）：
 
 ```sh
-cargo build --locked -p simpledb-bin --no-default-features --bin simpledb
-cargo tree --locked -p simpledb-bin --no-default-features -e normal
+cargo build --locked -p simpledb-bin --bin simpledb
+cargo tree --locked -p simpledb-bin -e normal
 ```
 
 各节点使用同一份清单、同一份独立生成的二进制 peer 密钥和各自的持久目录。示例中 `$NODE` 分别取 1、2、3，`$STORE` 是本节点私有的绝对路径。仓库中的示例 UUID 仅用于一次性回环测试。
@@ -52,7 +52,7 @@ simpledb cluster native-status --file "$SPEC" --node-id "$NODE" --peer-key "$KEY
 
 内部单批写入核对组、任期、租户、路由、Schema、轮次、时间戳和预期序号，重试保留原请求身份及输入。状态机复用 LSM 读路径。只有已提交的数据进入应用，Strict 的待发布变更单独留存。刷表先由 D 冻结同一段 MemTable，Leader 在事件循环外登记引用、上传和读回校验，再由全组按父版本安装 Manifest。检查点使用 Manifest 的完整编码，保存去重、MVCC 尾部和未刷表内容。未覆盖的日志会阻止截断。接收快照时先验证对象及摘要，完成后再切换状态。M 对每个对象版本串行处理 Pin、释放、撤销、各副本排空证明和删除许可，许可一经提交就不能再次引用同名文件。
 
-`cargo test --locked -p simpledb-server --no-default-features --test native_cluster` 验证四个融合实例的远程目录和 D 访问、独立切主、原请求查证、重试去重、未覆盖日志保护和原盘恢复。`cargo test --locked -p simpledb-storage --no-default-features --lib engine::native::` 验证不同可见性、刷表和损坏快照拒绝。
+`cargo test --locked -p simpledb-server --test native_cluster` 验证四个融合实例的远程目录和 D 访问、独立切主、原请求查证、重试去重、未覆盖日志保护和原盘恢复。`cargo test --locked -p simpledb-storage --lib engine::native::` 验证不同可见性、刷表和损坏快照拒绝。
 
 ## 首个 S3 恢复点
 
@@ -71,8 +71,8 @@ simpledb cluster verify-native-base --file "$SPEC"
 使用独立测试桶和 `SIMPLEDB_TEST_S3=s3://bucket/private-test-prefix` 运行以下命令。测试会在随机子前缀制造损坏对象，禁止传入业务桶。
 
 ```sh
-cargo test --locked -p simpledb-storage --no-default-features --lib backup::tests::s3 -- --ignored --nocapture
-cargo test --locked -p simpledb-server --no-default-features --test native_cluster s3_base -- --ignored
+cargo test --locked -p simpledb-storage --lib backup::tests::s3 -- --ignored --nocapture
+cargo test --locked -p simpledb-server --test native_cluster s3_base -- --ignored
 ```
 
 OrbStack 中的一组本机 MinIO 模拟试验使用 4 组、每批 64 条逻辑记录，每组每条 256 字节，发布时与上界扩展并发。五轮各 20 批，得到 24.9–35.2 批/秒，各轮中位等待 26.6–31.8 ms，样本最大等待 47.6–94.2 ms。每轮只有 20 个样本，P99 落在最大值。测量包括模拟数据生成、对象上传与校验、条件发布和回读。只用于估计发布器开销，不能推算 SQL 吞吐或完整 RPO。
@@ -147,9 +147,9 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 
 在全新目录和独占对象前缀上加 `--work "$VOLUMES" --sf1 "$RESULTS"`，使用已安装 DuckDB 1.4.3 的 Python。程序先生成 SF1 参考答案，再装载、核对输入、执行三轮未改写的 22 条 SQL，并按顺序逐值比较。`--loaded` 只适用于保留原卷、同一集群清单和 S3 数据的已装载环境。新结果目录需包含原始 DuckDB 库和参考 JSON，不能覆盖旧的 `runs.jsonl`。
 
-### 第 5.9 步的 SF1 核验
+### TPC-H SF1 正确性核验
 
-2026-12-18 UTC，OrbStack Ubuntu ARM64 内三个独立进程、三份卷、三个 LS 和单独的 MinIO。每进程限制 4 核、6 GiB、无交换。保留 30 秒、单查询 64 MiB、租户 256 MiB 和同步写。设备、网络和宿主机共享。原生 release 二进制 SHA-256 为 `b13ddaf25af1afee28364568700e9c61f1e63f1dbb4c591c9b66f393021a6a0d`。
+2026-12-18 UTC，OrbStack Ubuntu ARM64 内三个独立进程、三份卷、三个 LS 和单独的 MinIO。每进程限制 4 核、6 GiB、无交换。保留 30 秒、单查询 64 MiB、租户 256 MiB 和同步写。设备、网络和宿主机共享。独立基准回归脚本见 [native_tpch.py](../crates/simpledb-bin/tests/native_tpch.py)。
 
 - 装载曾有一批结果未知。整簇原盘恢复后逐值核对已装载尾部并补齐空缺，再继续装载。测试前后八表计数、主键首列最小值、最大值及总和一致，共 8,661,245 行。
 - 最初 Q3 触及配额。物理行键与估算键空间不一致，且跨表 SST 的首尾键让每组约 50 万行的 orders 被估算成约 250 万。估算和并行分段改为使用真实行键，内连接选择构建侧时计入精确运行时过滤。局部构建超过查询预算时丢弃整个尝试并走有界分页，独立租户限额错误继续上报。
@@ -179,7 +179,7 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 
 1. 同代切主可用原请求键重试。换代、响应身份缺失或不一致时立即停用绑定，丢弃迟到响应，停止流式输出和事务重试。显式创建新客户端，再认证并重新建立事务。旧连接的派生会话也已失效。编辑器可保留 SQL 文本，重连不会自动执行。
 2. 应用在提交前记录来源身份、租户、原主体、请求键、作用域和请求摘要。新会话用**新代请求头**及原主体凭据发送 `POST /v1/recovery/lookup`，正文为 `{"source":{"cluster_uuid":"…","generation":1},"scope":"tx_commit","key":"…","digest":"…"}`。`digest` 为服务端规范请求的 UTF-8 紧凑 JSON 的 SHA-256 十六进制串。`tx_commit` 使用带 JSON 引号的原事务 ID，普通 `query` 使用 `[sql,params,database,async_ddl]`，可参考 [HTTP 测试](../crates/simpledb-bin/tests/native_cluster.py)。
-3. `found` 带有 `source_lsn` 与原结果，不推进新水位。`unknown` 必须核账，禁止据此自动补写。摘要不符拒绝。5.10 只在模拟端点验证跨代结果，整簇恢复时的真实来源验证见 5.13。
+3. `found` 带有 `source_lsn` 与原结果，不推进新水位。`unknown` 必须核账，禁止据此自动补写。摘要不符拒绝。整簇恢复与跨代查证的完整演练见下文「整簇恢复与计划退役」。
 
 **换代测试**　从项目根目录运行 `python3 sdks/native_contract.py cargo test -p simpledb-sdk --test native_generation -- --ignored`。再用 `SIMPLEDB_TEST_RETRY=1` 复测。两种场景先检查同代 503 后重试键相同，再分别测试显式 409 和重试前发现新代。测试端点让旧查询在新客户端连接后才完成，同时检查旧流、事务回滚、结果查证和超过 2⁵³ 的水位。五套 SDK 均通过两种场景。Chrome 测试用两套独立三进程实例切换同一入口，临时代理注入提交 409 时，页面展示的待查证键与原始请求一致。
 
@@ -197,7 +197,7 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 
 每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证。无法确认提议结果时，后续验证先等待同任期屏障。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
 
-`SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制[原生读写实验路径与配对验证](MULTI_RAFT_WRITE_PERFORMANCE.md#本轮实现与验证)，默认全部关闭。三节点实验应使用相同构建和开关。`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。实验版本的内部状态 RPC 使用位置编码，整组应使用同一构建。回退时清空变量并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
+`SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制原生读写路径的流水线优化开关。未设置该环境变量时默认启用生产推荐集合（`conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify,read_reply,point_queue`）；显式设为空串 `SIMPLEDB_NATIVE_OPTIMIZATIONS=""` 可关闭全部优化。集群内各节点应使用相同构建和开关。依赖约束：`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`，`ready_read_overlap` 依赖 `ready` 与 `point`，`overlap_commit_hint` 依赖 `ready_read_overlap`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。回退到默认推荐配置时取消设置该变量，或设为空串关闭全部开关并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
 
 `SIMPLEDB_NATIVE_BASELINE` 可选逗号分隔的对照项。`write` 使用单批，`read` 使用逐次 ReadIndex，`sync` 独立刷盘，`clock` 逐次记录发号，`reader` 逐读登记，`round` 单独取得轮次，`strict` 取最小可发布闭包，`2pc` 关闭 Async Commit。`broadcast` 立即广播数据组的提交位置，`immediate` 关闭持续写入时的短暂收批等待，`separate_point` 将首个点查与单键读屏障拆开。默认均不设置。在相同流量下比较 Balanced 和 Strict 时，两边先固定 `2pc`。
 
@@ -211,9 +211,9 @@ SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py "
 - 每次使用新输出目录和专用对象前缀。窗口按操作、每秒供给量、秒数指定。零速率为闭环，`#` 后接固定请求数。默认 100 万行，闭环和定速各三窗。结果包含从计划时刻起算的 100 ms 准时率、漏发、失败、未知、分组负载、物理刷盘次数和排空时间。`metrics.jsonl` 记录节点和组的连续采样。`ledger-check.json` 记录全部节点原盘重启后按分区逐行核账的结果。`--receipts` 还校验每笔回执，`--require-all` 要求已发请求全部成功且每个 LS 都恢复出本轮写入。定速漏发需另查 `unsent`。
 - `native_cluster.py` 的 SF1 模式同样接受 `--nodes`、`--groups` 和 `--partitions`。加 `--audit` 会在查询前后逐个核对实际键范围、行数、主键分量总和以及主键组合摘要，对照 DuckDB 和真实 LS 放置，结果写入 `before-buckets.json`、`after-buckets.json`。小表分区数受实际键空间限制。
 
-### 第 5.12 步的短窗核账
+### 短窗流水线核账
 
-2026-12-18 UTC，在上文同规格的 OrbStack 三进程共享盘上分别新建八套集群。发布二进制 SHA-256 为 `ebb9d9805db8b68da5694c4e2acb6de4c9eedc1f8bc099f3cc23aeb7780ea8ee`。按上述固定请求数运行，单批对照设置 `2pc,write,read,sync`。三列吞吐依次是纯写、混合、纯读，单位为成功请求/秒。最后一列是优化组在三个窗口内所有 D 副本合计的刷盘请求数和实际同步次数。
+2026-12-18 UTC，在上文同规格的 OrbStack 三进程共享盘上分别新建八套集群。按上述固定请求数运行，单批对照设置 `2pc,write,read,sync`。三列吞吐依次是纯写、混合、纯读，单位为成功请求/秒。最后一列是优化组在三个窗口内所有 D 副本合计的刷盘请求数和实际同步次数。
 
 | 模式 | LS | 单批写 / 混合 / 读 | 流水线写 / 混合 / 读 | 请求 / 同步 |
 | --- | ---: | ---: | ---: | ---: |
@@ -282,9 +282,9 @@ python3 sdks/prepare_native_restore.py "$CLIENT_TEST_DIR"
 python3 crates/simpledb-bin/tests/native_restore.py "$BINARY" --clients "$CLIENT_TEST_DIR"
 ```
 
-### 第 5.13 步的演练记录
+### 整簇恢复与退役演练记录
 
-2026-12-18 UTC，OrbStack Ubuntu 内三个原生节点、三个 LS、独占测试 MinIO。使用调试二进制 `044aa26288b7790eb871299522a7e21c6eaf7fb9095405dd8c08ae31d36bfb05`。下表从源进程结束后计到三个新节点全部接受 SQL，包含负例检查、竞争和幂等重试。测试数据只有三行业务记录和跨组事务，耗时不能外推到生产数据量。
+2026-12-18 UTC，OrbStack Ubuntu 内三个原生节点、三个 LS、独占测试 MinIO。下表从源进程结束后计到三个新节点全部接受 SQL，包含负例检查、竞争和幂等重试。测试数据只有三行业务记录和跨组事务，耗时不能外推到生产数据量。
 
 | 模式 | 事件 | 已确认丢失 | 未确认且查证未知 | 恢复秒数 |
 | --- | --- | ---: | ---: | ---: |
@@ -335,7 +335,7 @@ simpledb cluster membership "${PEER[@]}" status --job-id "$DRAIN"
 
 调度器只允许一个在途换票。目标组 Leader 复查 M 的作业、任期、配置位置、放置和复制进度。必要时先将 Leader 交给保留成员，再显式进入并退出联合配置。最终三份投票副本均须报告新配置、稳定和应用位置。各自快照不得越过已证实的归档，未归档后缀仍可在新配置中取出。M 最后更新稳定路由、写入失效记录并释放预留。离组中的 M 通过现任多数派确认目录，避免因旧日志不再更新而永远等待。
 
-### 第 5.14 步的伸缩演练
+### 在线扩缩容演练记录
 
 在隔离的 MinIO 前缀和 OrbStack Ubuntu 上用原生调试构建运行下列测试。各进程单独持卷，但共享一台宿主机。下表仅用于核对在线操作与事务结果。两种模式注入的故障不同，耗时不能用于性能对比。
 
@@ -367,7 +367,7 @@ python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1 --mode stric
 4. 修复期间再次失效见 `health.repair_blocker`。尚未进入联合配置时，由原组提交取消围栏，回收预留并选择新目标。若换票实际已提交，则先完成联合配置。退出联合配置后又缺一票，只有 M 再次确认持续故障、两份真实稳定配置和新的读屏障一致时，才允许以 `Degraded` 结束本次尝试，并按新配置另行补票。该结果不计入 `fleet.repairs`，不签发停机证明。失去多数派时等待原票恢复，不能靠超时放行。
 5. 成功计数和最后一份成功证据在 `fleet.repairs` 和 `fleet.last_repair`。用 `status --job-id` 复核观测、见证节点、原始和目标 peer、配置位置、预留释放与失效记录。替换副本不会移除整台机器，也不代表它可以直接销毁。
 
-### 第 5.15 步的故障演练
+### 自动补副本故障演练
 
 使用 [native_repair.py](../crates/simpledb-bin/tests/native_repair.py) 和一次性 MinIO，每次新建 3 至 5 个进程及独立目录。示例使用 `python3 crates/simpledb-bin/tests/native_repair.py "$BIN" --mode strict --scenario reverify`。仅 `storage` 需要指定专用的 `SIMPLEDB_DISPOSABLE_MINIO_PID`。`default` 运行完整默认宽限期，其余场景使用 4 秒宽限和 2 MiB/s 的恢复预算以缩短演练。SQL 配额和同步提交语义不变。
 
@@ -404,7 +404,7 @@ simpledb cluster membership "${PEER[@]}" resume --kind leader --revision "$REV"
 - 清单 `scheduling.stable_ms` 默认 120 000，`cooldown_ms` 默认 600 000，`min_improvement_percent` 默认 15，`transfer_timeout_ms` 默认 10 000。相同组、目标、任期和配置下至少三个连续样本达到稳定窗口才提交，负载动作还需达到改善阈值。不同组独立冷却。共享恢复根探测超过 350 ms 或发布权未就绪会清除候选计时。`health.balance.blocked` 给出观察、冷却、滞后、共享存储或布局受限的原因。
 - 转主前刷新 M 授权、组任期和配置位置。发送成功只表示请求已交付。新 Leader 完成新任期的读屏障，且身份与目标相符，M 才增加 `transfers`。超时先清路由提示再复查，结果缺失或选出其他 Leader 计为 `Inconclusive`，进入冷却。新目录只保留仍有效的路由提示。交接中的旧主和未应用本任期日志的新主都返回重定向。仅在所有响应都明确未执行时短暂重试，绝不重放结果未知的写入。
 
-### 第 5.16 步的实测
+### 自动均衡实测记录
 
 在 OrbStack Ubuntu 中使用 [native_balance.py](../crates/simpledb-bin/tests/native_balance.py) 的独立数据卷和临时 MinIO 验证。演练将稳定窗口和冷却缩短为 1.8 秒与 8 秒，热点场景为 3.2 秒与 12 秒，改善阈值为 10%。其余场景沿用 15%。模拟物理主机及 AZ 标签的进程共享一台机器。下面是功能和短窗口结果，不能外推为独立服务器的容量。
 

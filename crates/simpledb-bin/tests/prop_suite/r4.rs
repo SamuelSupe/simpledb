@@ -3,13 +3,12 @@ use crate::common::{make_sql_env, qopts, rt};
 // (BUG-107 and BUG-109 have direct crate-internal unit tests in `simpledb-storage` covering
 // `run_gc_cycle` `.wpack` preservation and `wal_voter::journal` multi-block torn tails + v1 upgrade.)
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 use bytes::Bytes;
@@ -18,7 +17,6 @@ use serde_json::json;
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{DiagnosticsConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, DbError, Durability, IsolationLevel, NodeRole, ReadPreference, TenantContext};
-use simpledb_router::{decide_routing, start_router_node};
 use simpledb_sdk::{QueryOptions, RetryPolicy, SimpleDbClient, looks_like_write};
 use simpledb_server::auth_quota::QuotaEnforcer;
 use simpledb_server::diagnostics::DiagnosticsStore;
@@ -280,36 +278,11 @@ async fn test_bug120_parallel_group_agg_shared_scan_limit() {
     assert_eq!(total_cnt, 4200);
 }
 // ============================================================================
-// Router, SDK, Metrics & Quota: BUG-121 .. BUG-126
+// SDK, Metrics & Quota: BUG-122 .. BUG-125
 // ============================================================================
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
-    /// BUG-121: `fast_peek_query_sql` must parse strictly at JSON depth 1 and reject `\` escapes,
-    /// so nested `"sql":"SELECT 1"` inside `"params"` and `\u0074x_id` escapes NEVER misroute
-    /// writes or transactional queries to a read-only Replica.
-    #[test]
-    fn prop_bug121_router_fast_peek_depth1_and_unicode_escapes(
-        tbl in "[a-z][a-z0-9_]{1,10}", tx_hex in "[a-f0-9]{4,12}", nested_sql in prop_oneof![Just("SELECT 1"), Just("SELECT id FROM t")],
-    ) {
-        let headers = HeaderMap::new();
-        // 1) `serde_json::Map` orders `"params"` before `"sql"`: nested `"sql":"SELECT 1"` must be skipped.
-        let body_write = format!(r#"{{"params":[{{"sql":"{nested_sql}"}}],"sql":"DELETE FROM {tbl} WHERE id = 1"}}"#);
-        let (to_rep, _, _) = decide_routing("/v1/query", None, &headers, &Bytes::from(body_write));
-        prop_assert!(!to_rep, "BUG-121: DELETE with nested params.sql must route to Primary");
-        // 2) Unicode-escaped `\u0074x_id` must fall back to serde_json and route to Primary.
-        let body_tx = format!(r#"{{"\u0074x_id":"{tx_hex}","sql":"SELECT 1"}}"#);
-        let (to_rep_tx, _, _) = decide_routing("/v1/query", None, &headers, &Bytes::from(body_tx));
-        prop_assert!(!to_rep_tx, "BUG-121: unicode-escaped tx_id must route to Primary");
-        // 3) Duplicate `"sql"` key (first SELECT, second DELETE) must route to Primary.
-        let body_dup = format!(r#"{{"sql":"SELECT 1","sql":"DELETE FROM {tbl}"}}"#);
-        let (to_rep_dup, _, _) = decide_routing("/v1/query", None, &headers, &Bytes::from(body_dup));
-        prop_assert!(!to_rep_dup, "BUG-121: duplicate sql key ending in DELETE must route to Primary");
-        // 4) Genuine read-only query with nested params still routes to Replica.
-        let body_ro = format!(r#"{{"params":[{{"sql":"DELETE FROM {tbl}"}}],"sql":"SELECT id FROM {tbl} WHERE id = ?"}}"#);
-        let (to_rep_ro, _, _) = decide_routing("/v1/query", None, &headers, &Bytes::from(body_ro));
-        prop_assert!(to_rep_ro, "genuine SELECT with nested params must route to Replica");
-    }
     /// BUG-122: `simpledb_sdk::looks_like_write` must detect multi-statement SQL (`SELECT 1; ...`)
     /// while still treating trailing semicolons and quoted semicolons as read-only.
     #[test]
@@ -467,46 +440,4 @@ fn test_bug125_quota_enforcer_concurrent_fp_transition_never_overadmits() {
     let max_allowed = 20 + ((elapsed_ms as usize * 20) / 1000) + 1; let total = admitted.load(Ordering::Relaxed);
     assert!(total <= max_allowed, "BUG-125: concurrent fp_mode transition over-admitted {total} > {max_allowed} (elapsed={elapsed_ms}ms)");
     assert!(total >= 1, "at least one request must succeed");
-}
-/// BUG-126: Router must stream `/internal/events` SSE responses immediately (not hang 60s waiting
-/// for EOF in `upstream.bytes()`) and stream large (> 512 KiB) payloads without truncation.
-#[tokio::test]
-async fn test_bug126_router_streams_sse_internal_events_and_large_payloads() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let large_payload = Bytes::from(vec![b'A'; 768 * 1024]); // 768 KiB > 512 KiB cap
-    let lp = large_payload.clone();
-    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let up_url = format!("http://{}", up_listener.local_addr().unwrap());
-    let up_srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = up_listener.accept().await else { break; }; let lp_c = lp.clone(); tokio::spawn(async move {
-                let mut req_buf = vec![0u8; 4096]; let Ok(n) = sock.read(&mut req_buf).await else { return; }; if n == 0 { return; }
-                let head = String::from_utf8_lossy(&req_buf[..n]); let first_line = head.lines().next().unwrap_or(""); if first_line.starts_with("GET /v1/health ") {
-                    let body = r#"{"status":"ok","role":"primary","lsn":1}"#;
-                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                } else if first_line.starts_with("GET /internal/events ") {
-                    // Emit one SSE frame immediately and keep the stream open (simulating live SSE).
-                    let frame = b"data: hello-sse\n\n";
-                    let hdr = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n", frame.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await; let _ = sock.write_all(frame).await;
-                    let _ = sock.write_all(b"\r\n").await; let _ = sock.flush().await; tokio::time::sleep(Duration::from_secs(30)).await;
-                } else if first_line.starts_with("POST /v1/query ") {
-                    let hdr = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", lp_c.len());
-                    let _ = sock.write_all(hdr.as_bytes()).await; let _ = sock.write_all(&lp_c).await; let _ = sock.flush().await;
-                }
-            });
-        }
-    }); let router = start_router_node("127.0.0.1:0".parse::<SocketAddr>().unwrap(), up_url, Vec::new()).await
-    .unwrap(); let router_url = format!("http://{}", router.addr); let cli = reqwest::Client::new();
-    // 1) `/internal/events` MUST return headers + first SSE chunk immediately (< 3s, NOT 60s hang).
-    let mut sse_resp = tokio::time::timeout(Duration::from_secs(3), cli.get(format!("{router_url}/internal/events")).send()).await
-    .expect("BUG-126: /internal/events hung waiting for upstream EOF!").unwrap();
-    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK); let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_resp.chunk())
-        .await.expect("BUG-126: first SSE chunk timed out").unwrap().expect("SSE stream must yield initial event");
-    assert_eq!(&first_chunk[..], b"data: hello-sse\n\n"); drop(sse_resp);
-    // 2) Large 768 KiB payload streams cleanly and matches byte-for-byte.
-    let big_resp = cli.post(format!("{router_url}/v1/query")).header("x-db-read-preference", HeaderValue::from_static("primary")).body(r#"{"sql":"SELECT 1"}"#)
-        .send().await.unwrap();
-    assert_eq!(big_resp.status(), reqwest::StatusCode::OK); let got_bytes = big_resp.bytes().await.unwrap();
-    assert_eq!(got_bytes.len(), large_payload.len()); assert_eq!(got_bytes, large_payload); router.shutdown().await; up_srv.abort();
 }

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use serde_json::json;
 use simpledb_catalog::{CatalogManager, IndexKind, InvertedIndexOptions, TenantRegistry};
-use simpledb_common::config::{CoordinatorConfig, EtcdConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
+use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::jsonb::Jsonb;
 use simpledb_common::{Collation, DataType, Datum, Durability, TenantContext};
 use simpledb_sdk::QueryResult;
@@ -17,24 +17,11 @@ use simpledb_sql::expr::cmp_datum_collation;
 use simpledb_sql::parser::parse_mysql_sql;
 use simpledb_sql::planner::exact_eq_cast_for_collation;
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
-use simpledb_storage::coord::etcd::{merge_epoch_wal_history, promotion_endpoints};
-use simpledb_storage::{ClaimedLease, EpochWalRange, LeaseRecord, ObjectStoreClient, PrimaryStorage, StorageEngine, WalEntryRef, WriteOp, build_lease_backend};
+use simpledb_storage::{ClaimedLease, LeaseRecord, ObjectStoreClient, PrimaryStorage, StorageEngine, WriteOp, build_lease_backend};
 use simpledb_txn::TxnManager;
 // ============================================================================
-// Storage, Consensus & HA: BUG-89 .. BUG-96
+// Storage, Consensus & HA: BUG-90 .. BUG-96
 // ============================================================================
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
-    /// BUG-89: In `EtcdMetadataBackend::commit_manifest`, once voter index reaches
-    /// `next.last_flushed_wal_seq`, concurrently staged higher-seq writes in `g.has_pending()`
-    /// must NEVER falsely trigger `AlreadyExists` / self-fence.
-    #[test]
-    fn prop_bug89_voter_manifest_commit_predicate_never_falsely_fences(flushed_seq in 1u64..=100, indexed_seq in 0u64..=120, has_pending in any::<bool>()) {
-        let should_reject = flushed_seq > indexed_seq && (has_pending || flushed_seq > indexed_seq.saturating_add(1));
-        if flushed_seq <= indexed_seq { prop_assert!(!should_reject); } else if flushed_seq == indexed_seq + 1 && !has_pending { prop_assert!(!should_reject); } else { prop_assert!(should_reject); }
-    }
-}
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
@@ -72,7 +59,7 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
-    /// BUG-91 & BUG-92: Ambiguous errors during streaming commit or etcd manifest publication must
+    /// BUG-91 & BUG-92: Ambiguous errors during streaming commit or manifest publication must
     /// NOT eagerly delete staged SST / manifest blobs (leaving orphan cleanup strictly to `run_gc_cycle`
     /// once the current manifest is known).
     #[test]
@@ -97,7 +84,7 @@ proptest! {
         rt().block_on(async {
             let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1,..StorageConfig::default() };
             let storage = PrimaryStorage::open(cfg).await.unwrap();
-            let lease_backend = build_lease_backend(&CoordinatorConfig::default(), Some(&ObjectStoreConfig::Memory)).await.unwrap(); let claim = ClaimedLease {
+            let lease_backend = build_lease_backend(&ObjectStoreConfig::Memory).unwrap(); let claim = ClaimedLease {
                 record: LeaseRecord {
                     term: 2, lease_seq: 1, leader_id: "standby-1".into(), advertise_url: "http://127.0.0.1:8082".into(),
                     writer_epoch: storage.writer_epoch(), ttl_ms,
@@ -110,51 +97,15 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
-    /// BUG-94: `merge_epoch_wal_history` preserves disjoint per-epoch WAL spans instead of collapsing
-    /// `[e1: 1..a, e2: a+1..b, e1: b+1..c]` into a bogus overlapping span `e1: 1..c`.
-    #[test]
-    fn prop_bug94_merge_epoch_wal_history_preserves_disjoint_spans(len1 in 1u64..=5, len2 in 1u64..=5, len3 in 1u64..=5) {
-        let s1_end = len1; let s2_start = s1_end + 1; let s2_end = s1_end + len2; let s3_start = s2_end + 1; let s3_end = s2_end + len3; let base = vec![
-            EpochWalRange { writer_epoch: 1, first_wal_seq: 1, last_wal_seq: s1_end },
-            EpochWalRange { writer_epoch: 2, first_wal_seq: s2_start, last_wal_seq: s2_end },
-        ]; let refs: Vec<WalEntryRef> = (s3_start..=s3_end).map(|seq| WalEntryRef {
-                wal_seq: seq, writer_epoch: 1, max_ts: seq, commit_unix_ms: seq,
-                object_path: format!("wal/e1/{seq}.wal"), is_fence_marker: false, content_digest: None,
-            }).collect();
-        let merged = merge_epoch_wal_history(&base, &refs); prop_assert_eq!(merged.len(), 3, "disjoint spans must stay separate: {:?}", merged);
-        prop_assert_eq!(&merged[0], &EpochWalRange { writer_epoch: 1, first_wal_seq: 1, last_wal_seq: s1_end });
-        prop_assert_eq!(&merged[1], &EpochWalRange { writer_epoch: 2, first_wal_seq: s2_start, last_wal_seq: s2_end });
-        prop_assert_eq!(&merged[2], &EpochWalRange { writer_epoch: 1, first_wal_seq: s3_start, last_wal_seq: s3_end });
-    }
-}
-/// BUG-95: `promotion_endpoints` reorders responsive etcd endpoints first and NEVER drops
-/// slow or recovering endpoints from the configured set.
-#[test]
-fn prop_bug95_promotion_endpoints_preserves_all_members() {
-    rt().block_on(async {
-        let cfg = EtcdConfig { endpoints: vec!["http://127.0.0.1:1".into(), "http://127.0.0.1:2".into(), "http://127.0.0.1:3".into()],..EtcdConfig::default() };
-        if let Some(reordered) = promotion_endpoints(&cfg).await {
-            let orig: BTreeSet<_> = cfg.endpoints.iter().cloned().collect(); let got: BTreeSet<_> = reordered.endpoints.iter().cloned().collect();
-            assert_eq!(orig, got, "promotion_endpoints must never drop endpoints");
-        }
-    });
-}
-
-proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
-    /// BUG-96: High `wal_upload_concurrency` with `Drain` + `flush_memtable` (and `replicated_wal`
-    /// safety guard) never drops writes or races `publish_prefix` on recovery.
+    /// BUG-96: `flush_memtable` + `graceful_shutdown` drain preserves all committed writes on recovery.
     #[test]
-    fn prop_bug96_wal_upload_concurrency_drain_and_recovery_integrity(n_writes in 8usize..=20, concurrency in 2usize..=4) {
+    fn prop_bug96_wal_drain_and_recovery_integrity(n_writes in 8usize..=20) {
         rt().block_on(async {
-            let dir = tempfile::tempdir().unwrap(); let bad_cfg = StorageConfig {
-                object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into_owned() }, replicated_wal: true,
-                wal_upload_concurrency: concurrency,..StorageConfig::default()
-            }; assert!(PrimaryStorage::open(bad_cfg).await.is_err(), "replicated_wal must reject wal_upload_concurrency={concurrency} > 1");
+            let dir = tempfile::tempdir().unwrap();
             let cfg = StorageConfig {
                 object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into_owned() }, group_commit_interval_ms: 1,
-                wal_upload_concurrency: 1,..StorageConfig::default()
+                ..StorageConfig::default()
             }; let storage = PrimaryStorage::open(cfg.clone()).await.unwrap(); for i in 0..n_writes {
                 let k = Bytes::from(format!("conc-{i:04}")); let v = Bytes::from(format!("val-{i:04}"));
                 storage.commit_batch(0, vec![WriteOp::Put { key: k, value: v }], Durability::Sync).await.unwrap();

@@ -199,7 +199,13 @@ pub(super) fn encode_framed<T: Serialize>(t: &T) -> DbResult<Vec<u8>> {
     Ok(out)
 }
 pub(super) fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> {
-    bincode::deserialize(b).map_err(crate::cor_err)
+    use bincode::Options as _;
+    bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
+        .deserialize(b)
+        .map_err(crate::cor_err)
 }
 fn wrong() -> DbError {
     crate::cor_err("unexpected group reply")
@@ -517,6 +523,7 @@ impl Cluster {
             }
             let mut attempted = std::collections::BTreeSet::new();
             let mut unreachable = None;
+            let mut saw_redirect = false;
             while let Some(node) = targets.pop() {
                 if node == 0 || !attempted.insert(node) {
                     continue;
@@ -530,11 +537,21 @@ impl Cluster {
                             unreachable = Some(e);
                             continue;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            // Clear stale leader hint if this node failed during transport so
+                            // subsequent mutating RPCs do not stay pinned to a dead leader.
+                            if self.dispatch.hints.read().get(&group).copied() == Some(node) {
+                                self.dispatch.invalidate(group);
+                            }
+                            return Err(e);
+                        }
                     }
                 };
                 match reply {
-                    Ok(Reply::Redirect(n)) => targets.push(n),
+                    Ok(Reply::Redirect(n)) => {
+                        saw_redirect = true;
+                        targets.push(n);
+                    }
                     Ok(reply) => {
                         if self.dispatch.hints.read().get(&group).copied() != Some(node) {
                             self.dispatch.hints.write().insert(group, node);
@@ -545,10 +562,15 @@ impl Cluster {
                 }
             }
             self.dispatch.invalidate(group);
-            if let Some(e) = unreachable {
+            if !saw_redirect
+                && let Some(e) = unreachable
+            {
                 return Err(e);
             }
             let Some(delay) = retry.next() else {
+                if let Some(e) = unreachable {
+                    return Err(e);
+                }
                 return Err(crate::busy_err(format!(
                     "group {group} has no available leader"
                 )));

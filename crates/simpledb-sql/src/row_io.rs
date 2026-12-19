@@ -259,6 +259,19 @@ pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<E>> => {
     if let Some(Statement::Query(q)) = parse_sql(&format!("SELECT {expr_sql}"))?.into_iter().next() && let SetExpr::Select(sel) = *q.body
         && let Some(SelectItem::UnnamedExpr(e)) = sel.projection.into_iter().next()
     {
+        let bad = visit_expressions(&e, |sub| {
+            if let E::Function(f) = sub {
+                let ln = crate::expr::object_name_last(&f.name);
+                if ln.eq_ignore_ascii_case("__smdb_in_set")
+                    || ln.eq_ignore_ascii_case("__smdb_tuple_in_set")
+                    || ln.eq_ignore_ascii_case("__smdb_quant")
+                {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        go!(bail bad.is_break() => DbError::Forbidden("internal function cannot be invoked directly".into()));
         let arc = Arc::new(e);
         if expr_sql.len() <= MAX_KEY {
             if cache.len() >= 4_096 {
@@ -334,7 +347,7 @@ pub(crate) fn populate_generated_columns_best_effort(s: &Schema, row: &mut Row) 
 async fn finish_row(r: RdCtx<'_>, d: DecRow, k: Option<&[bool]>, m: BRM) -> DbResult<Row> => {
     let ((c, tx, s, epk), (mut row, blobs)) = (r, d); let (tid, vis) = (c.scoped.tenant_id(), c.engine.visible_lsn()); for (idx, br) in blobs {
         let bk = encode_blob_key(tid, s.table_id, epk, br.col_id); let bytes = match (m, tx) {
-            (BRM::Latest, Some(t)) => if let Some(b) = t.write_buffer.get(&bk)? { b } else { t.observe_read_ts(vis); c.scoped.get(&bk, vis).await? },
+            (BRM::Latest, Some(t)) => if let Some(b) = t.write_buffer.get_async(&bk).await? { b } else { t.observe_read_ts(vis); c.scoped.get(&bk, vis).await? },
             (BRM::At(ts), Some(t)) => { t.observe_read_ts(ts); t.get_at(c.scoped, &bk, ts).await? }
             (BRM::Snapshot, Some(t)) => t.get_snapshot(c.engine, c.scoped, &bk).await?, (BRM::Latest, None) => c.scoped.get(&bk, vis).await?,
             (BRM::At(ts), None) => c.scoped.get(&bk, ts).await?, (BRM::Snapshot, None) => c.scoped.get(&bk, c.snapshot_lsn).await?,

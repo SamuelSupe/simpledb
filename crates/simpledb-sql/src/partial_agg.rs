@@ -204,6 +204,13 @@ impl PartialAggState {
                 Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 }, Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
             },
         };
+        pub(crate) fn approx_bytes(&self) -> u64 => match self {
+            Self::Count(_) | Self::SumAvg { sum: None | Some(Ns::Int(_) | Ns::Dec(_) | Ns::F64(_)), .. } => 48,
+            Self::SumAvg { sum: Some(Ns::Wide(w)), .. } => 48 + w.len() as u64,
+            Self::Ext { val, .. } => 48 + val.as_ref().map_or(0, |d| approx_row_bytes(std::slice::from_ref(d))),
+            Self::Distinct(vs) => 48 + approx_row_bytes(vs),
+            Self::Concat(vs) => 48 + vs.iter().map(|s| s.len() as u64 + 24).sum::<u64>(),
+        };
         pub fn feed_datum(&mut self, v: &D) -> DbResult<()> => self.feed_collated(v, C::Utf8mb4Bin);
         pub fn feed_collated(&mut self, v: &D, coll: C) -> DbResult<()> => {
             let un = matches!(self, Self::SumAvg { .. }).then(|| unwrap_json_ref(v)).flatten(); let v = un.as_ref().unwrap_or(v);
@@ -252,10 +259,26 @@ impl PartialAggState {
                 let mut acc = Self::SumAvg { sum: None, count: 0 }; vs.iter().for_each(|v| { let _ = acc.feed_datum(v); }); acc.finalize(op)
             }
             (Self::Concat(mut vs), Op::GroupConcat { distinct, separator, .. }) => {
+                const MAX_GC_BYTES: usize = 16 << 20;
                 if vs.is_empty() { return D::Null; }
                 if *distinct {
                     let mut seen = HashSet::with_capacity(vs.len());
                     vs.retain(|s| seen.insert(s.clone()));
+                }
+                let mut total = 0usize;
+                for (i, s) in vs.iter().enumerate() {
+                    if i > 0 { total = total.saturating_add(separator.len()); }
+                    total = total.saturating_add(s.len());
+                }
+                if total > MAX_GC_BYTES {
+                    let mut out = String::with_capacity(MAX_GC_BYTES);
+                    for (i, s) in vs.iter().enumerate() {
+                        let need = s.len().saturating_add(if i > 0 { separator.len() } else { 0 });
+                        if out.len().saturating_add(need) > MAX_GC_BYTES { break; }
+                        if i > 0 { out.push_str(separator); }
+                        out.push_str(s);
+                    }
+                    return D::String(out);
                 }
                 D::String(vs.join(separator))
             }
@@ -269,10 +292,14 @@ pub(crate) enum AccState {
     Wire(St),
     /// `(fast_seen, values, unwrap_json_for_sum_avg, flags: bit0=bytes, bit1=enum/json, bit2=exact)`
     Distinct(HashSet<EqKey>, Vec<D>, bool, u8),
+    /// O(1) running byte-tracked `GROUP_CONCAT` state including separator length accounting.
+    Concat { vals: Vec<String>, total_bytes: usize, sep_len: usize },
 }
 impl AccState {
     pub(crate) fn empty_for(op: &Op) -> Self {
-        if !matches!(op, Op::GroupConcat { .. }) && matches!(op.parts(), Some((_, _, true))) {
+        if let Op::GroupConcat { separator, .. } = op {
+            Self::Concat { vals: Vec::new(), total_bytes: 0, sep_len: separator.len() }
+        } else if matches!(op.parts(), Some((_, _, true))) {
             Self::Distinct(HashSet::new(), Vec::new(), matches!(op, Op::Sum {.. } | Op::Avg {.. }), 0)
         } else { Self::Wire(St::empty_for(op)) }
     }
@@ -291,12 +318,23 @@ impl AccState {
                 }
                 Ok(())
             }
-            Self::Wire(st) => {
-                if matches!(st, St::Concat(_)) && !v.is_null() {
-                    b.charge_mem(approx_row_bytes(std::slice::from_ref(v)) + 24)?;
+            Self::Concat { vals, total_bytes, sep_len } => {
+                go!(ret v.is_null() => Ok(()));
+                const MAX_GC_BYTES: usize = 16 << 20;
+                let s = v.to_string_lossy().unwrap_or_default();
+                let sep_add = if !vals.is_empty() { *sep_len } else { 0 };
+                let next_total = total_bytes.saturating_add(sep_add).saturating_add(s.len());
+                if next_total > MAX_GC_BYTES {
+                    return Err(DbError::QueryLimitExceeded(format!(
+                        "GROUP_CONCAT result exceeds max length ({MAX_GC_BYTES} bytes)"
+                    )));
                 }
-                st.feed_collated(v, coll)
+                b.charge_mem(s.len() as u64 + 24)?;
+                *total_bytes = next_total;
+                vals.push(s);
+                Ok(())
             }
+            Self::Wire(st) => st.feed_collated(v, coll),
         }
     }
     pub(crate) fn merge_wire_pub(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {
@@ -308,13 +346,74 @@ impl AccState {
                 for (i, v) in ovs.iter().enumerate() { b.tick(i)?; me.feed(v, coll, b)?; }
                 Ok(())
             }
+            (Self::Concat { vals, total_bytes, sep_len }, St::Concat(ovs)) => {
+                const MAX_GC_BYTES: usize = 16 << 20;
+                for (i, s) in ovs.into_iter().enumerate() {
+                    b.tick(i)?;
+                    let sep_add = if !vals.is_empty() { *sep_len } else { 0 };
+                    let next_total = total_bytes.saturating_add(sep_add).saturating_add(s.len());
+                    if next_total > MAX_GC_BYTES {
+                        return Err(DbError::QueryLimitExceeded(format!(
+                            "GROUP_CONCAT result exceeds max length ({MAX_GC_BYTES} bytes)"
+                        )));
+                    }
+                    b.charge_mem(s.len() as u64 + 24)?;
+                    *total_bytes = next_total;
+                    vals.push(s);
+                }
+                Ok(())
+            }
             (Self::Wire(a), o) => { a.merge_collated(o, coll); Ok(()) }
             _ => Ok(()),
         }
     }
-    pub(crate) fn into_wire(self) -> St { match self { Self::Wire(s) => s, Self::Distinct(_, vs, _, _) => St::Distinct(vs) } }
+    pub(crate) fn into_wire(self) -> St {
+        match self {
+            Self::Wire(s) => s,
+            Self::Distinct(_, vs, _, _) => St::Distinct(vs),
+            Self::Concat { vals, .. } => St::Concat(vals),
+        }
+    }
     pub(crate) fn finalize(self, op: &Op, coll: C) -> D {
         self.finalize_inner(op, coll, false)
+    }
+    pub(crate) fn try_finalize_inner(self, op: &Op, coll: C, sum_int_as_decimal: bool) -> DbResult<D> {
+        let concat_vals = match &self {
+            Self::Concat { vals, .. } => Some(vals.as_slice()),
+            Self::Wire(St::Concat(vs)) => Some(vs.as_slice()),
+            _ => None,
+        };
+        if let (Some(vs), Op::GroupConcat { distinct, separator, .. }) = (concat_vals, op) && !vs.is_empty() {
+            const MAX_GC_BYTES: usize = 16 << 20;
+            let mut total = 0usize;
+            if *distinct {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(vs.len());
+                let mut count = 0usize;
+                for s in vs {
+                    if seen.insert(s.as_str()) {
+                        if count > 0 { total = total.saturating_add(separator.len()); }
+                        total = total.saturating_add(s.len());
+                        count += 1;
+                        if total > MAX_GC_BYTES {
+                            return Err(DbError::QueryLimitExceeded(format!(
+                                "GROUP_CONCAT result exceeds max length ({MAX_GC_BYTES} bytes)"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                for (i, s) in vs.iter().enumerate() {
+                    if i > 0 { total = total.saturating_add(separator.len()); }
+                    total = total.saturating_add(s.len());
+                    if total > MAX_GC_BYTES {
+                        return Err(DbError::QueryLimitExceeded(format!(
+                            "GROUP_CONCAT result exceeds max length ({MAX_GC_BYTES} bytes)"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(self.finalize_inner(op, coll, sum_int_as_decimal))
     }
     pub(crate) fn finalize_inner(self, op: &Op, coll: C, sum_int_as_decimal: bool) -> D {
         match (self, op) {
@@ -322,6 +421,7 @@ impl AccState {
             (Self::Distinct(_, vs, _, _), Op::Sum { .. } | Op::Avg { .. }) => {
                 let mut acc = St::SumAvg { sum: None, count: 0 }; vs.iter().for_each(|v| { let _ = acc.feed_datum(v); }); acc.finalize_collated_inner(op, coll, sum_int_as_decimal)
             }
+            (Self::Concat { vals, .. }, _) => St::Concat(vals).finalize_collated_inner(op, coll, sum_int_as_decimal),
             (Self::Wire(s), _) => s.finalize_collated_inner(op, coll, sum_int_as_decimal), _ => D::Null,
         }
     }
@@ -369,13 +469,19 @@ pub struct PartialAggMerger<'a> {
 }
 impl<'a> PartialAggMerger<'a> {
     pub fn new(plan: &'a PartialAggPlan, schema: Option<&Schema>) -> DbResult<Self> {
+        Self::new_with_budget(plan, schema, CellBudget::new())
+    }
+    pub fn new_with_qos(plan: &'a PartialAggPlan, schema: Option<&Schema>, qos: &crate::qos::QueryQos) -> DbResult<Self> {
+        Self::new_with_budget(plan, schema, CellBudget::from_qos(qos))
+    }
+    fn new_with_budget(plan: &'a PartialAggPlan, schema: Option<&Schema>, budget: CellBudget) -> DbResult<Self> {
         let scope = schema.map(|s| table_scope(s, plan.table_alias.as_deref())).unwrap_or_default();
         let (_, g_c, _, a_c) = compile_exprs(plan, &scope)?; let (mut o_c, mut cols) = (Vec::with_capacity(plan.projection_order.len()), Vec::new());
         for (g, i, n) in &plan.projection_order {
             o_c.push(*(if *g { &g_c } else { &a_c }).get(*i).unwrap_or(&C::Utf8mb4Bin));
             cols.push(ColumnMeta { name: n.clone(), data_type: "ANY".into() });
         }
-        Ok(Self { plan, g_c, a_c, o_c, cols, merged: GroupTable::new(), budget: CellBudget::new(), seen_groups: 0 })
+        Ok(Self { plan, g_c, a_c, o_c, cols, merged: GroupTable::new(), budget, seen_groups: 0 })
     }
     pub fn push_batch(&mut self, batch: PartialAggBatch) -> DbResult<()> {
         let mut gk = Vec::with_capacity(self.g_c.len());
@@ -453,7 +559,7 @@ impl<'a> PartialAggMerger<'a> {
             let all_c = o_c.iter().chain(&a_c).copied().chain(ex_i.iter().map(|&gi| g_c.get(gi).copied().unwrap_or(C::Utf8mb4Bin)));
             hsc.bindings.iter_mut().zip(all_c).for_each(|(b, c)| b.collation = c); Ok((he, hsc, ex_i))
         }).transpose()?; let mut rows = Vec::with_capacity(merged.entries.len()); for (ri, (gv, sts)) in merged.entries.into_iter().enumerate() {
-            budget.tick(ri)?; let aggs: Vec<_> = sts.into_iter().zip(&plan.agg_items).zip(&a_c).map(|((s, it), &c)| s.finalize_inner(&it.op, c, sum_int_as_decimal)).collect();
+            budget.tick(ri)?; let aggs: Vec<_> = sts.into_iter().zip(&plan.agg_items).zip(&a_c).map(|((s, it), &c)| s.try_finalize_inner(&it.op, c, sum_int_as_decimal)).collect::<DbResult<_>>()?;
             let get = |g, i| (if g { &gv } else { &aggs }).get(i).cloned().unwrap_or(D::Null);
             let out: Row = plan.projection_order.iter().map(|&(g, i, _)| get(g, i)).collect(); if let Some((ref he, ref hsc, ref ex_i)) = having {
                 let hr: Row = out.iter().chain(&aggs).cloned().chain(ex_i.iter().map(|&gi| get(true, gi))).collect();
@@ -532,9 +638,22 @@ fns! {
                     prof.scan_parallel_workers
                         .fetch_add(n_workers as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                struct CancelPartialWorkers(Vec<tokio::task::AbortHandle>);
+                impl Drop for CancelPartialWorkers {
+                    fn drop(&mut self) {
+                        for h in &self.0 { h.abort(); }
+                    }
+                }
+                struct ReleaseBudgetOnDrop(Option<CellBudget>);
+                impl Drop for ReleaseBudgetOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(wb) = self.0.take() { wb.release_partition(); }
+                    }
+                }
                 let morsels = Arc::new(morsels);
                 let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let mut handles = Vec::with_capacity(n_workers);
+                let mut cancel = CancelPartialWorkers(Vec::with_capacity(n_workers));
                 for _ in 0..n_workers {
                     let eng = engine.clone();
                     let sch = schema.clone();
@@ -542,17 +661,48 @@ fns! {
                     let vp = vec_prog.clone();
                     let ms = morsels.clone();
                     let cur = cursor.clone();
-                    let mut wb = budget.fork_worker(n_workers);
-                    handles.push(tokio::spawn(async move {
-                        exec_partial_agg_morsels(&eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), &mut wb).await
-                    }));
+                    let wb = budget.fork_worker(n_workers);
+                    let h = tokio::spawn(async move {
+                        let mut guard = ReleaseBudgetOnDrop(Some(wb));
+                        let batch = exec_partial_agg_morsels(
+                            &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), guard.0.as_mut().unwrap(),
+                        )
+                        .await?;
+                        Ok::<_, DbError>((batch, guard.0.take().unwrap()))
+                    });
+                    cancel.0.push(h.abort_handle());
+                    handles.push(h);
                 }
                 let mut worker_batches = Vec::with_capacity(n_workers);
+                let mut first_err: Option<DbError> = None;
                 for h in handles {
-                    let res = h.await.map_err(|e| DbError::Internal(format!("parallel partial_agg worker panicked: {e}")))?;
-                    worker_batches.push(res?);
+                    match h.await {
+                        Ok(Ok(item)) => {
+                            if first_err.is_some() {
+                                item.1.release_partition();
+                            } else {
+                                worker_batches.push(item);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                                for ah in &cancel.0 { ah.abort(); }
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(DbError::Internal(format!("parallel partial_agg worker panicked: {e}")));
+                                for ah in &cancel.0 { ah.abort(); }
+                            }
+                        }
+                    }
                 }
-                return crate::vec_batch::merge_worker_batches(schema, plan, worker_batches, &mut budget);
+                if let Some(e) = first_err {
+                    for (_, wb) in worker_batches { wb.release_partition(); }
+                    return Err(e);
+                }
+                return crate::vec_batch::merge_worker_batches_releasing(schema, plan, worker_batches, &mut budget);
             }
 
             // Single-range fast path (no spawn overhead): still gets zero-copy MVCC, raw prefilter, and ColumnBatch!
@@ -599,6 +749,7 @@ fns! {
             cd::decode_row_into(raw, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
             row_buf.truncate(schema.columns.len());
             if !blob_buf.is_empty() {
+                budget.charge_mem(approx_row_bytes(&row_buf) + 64)?;
                 pending_blobs.push((row_buf.clone(), std::mem::take(&mut blob_buf)));
                 return Ok(true);
             }
@@ -608,7 +759,8 @@ fns! {
             feed_decoded(&row_buf, &mut gmap, &mut gv_buf, &mut gk_buf, &mut budget)
         }; perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |k, raw| { if ov.contains_key(k) { Ok(true) } else { feed(raw) } }).await?;
         ov.iter().filter_map(|(k, v)| v.as_ref().filter(|_| k.first() == Some(&MVCC_SUBTAG_ROW))).try_for_each(|raw| feed(raw).map(|_| ()))?;
-        for (mut rb, rblobs) in pending_blobs {
+        for (pbi, (mut rb, rblobs)) in pending_blobs.into_iter().enumerate() {
+            budget.tick(pbi)?;
             let epk = crate::row_io::encode_table_pk_suffix(schema, &rb);
             for (bi, br) in rblobs {
                 let bk = cd::encode_blob_key(tid, schema.table_id, &epk, br.col_id);
@@ -684,7 +836,7 @@ async fn try_run_vec_agg_morsels(
         unordered: true,
     };
     let mut vb = budget.fork_worker(1);
-    let mut worker = crate::vec_batch::VecAggWorker::new(prog);
+    let mut worker = crate::vec_batch::VecAggWorker::new(prog, schema, plan);
     let mut claimed = Vec::with_capacity(if cursor.is_some() { 16 } else { 1 });
     let mut overflowed = false;
     loop {
@@ -711,7 +863,7 @@ async fn try_run_vec_agg_morsels(
         }
     }
     if !overflowed {
-        match worker.finish(schema, plan, &mut vb) {
+        match worker.finish(&mut vb) {
             Ok(batch) => {
                 if let Some(prof) = budget.profile() {
                     let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -885,6 +1037,7 @@ async fn exec_partial_agg_subrange(
             cd::decode_row_into_slice(raw, schema.columns.len(), needed_mask.as_deref(), row_buf, blob_buf)?;
             row_buf.truncate(schema.columns.len());
             if !blob_buf.is_empty() {
+                budget.charge_mem(approx_row_bytes(row_buf) + 64)?;
                 pending_blobs.push((row_buf.clone(), std::mem::take(blob_buf)));
                 return Ok(());
             }
@@ -965,6 +1118,7 @@ async fn exec_partial_agg_subrange(
                         cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
                         row_buf.truncate(schema.columns.len());
                         if !blob_buf.is_empty() {
+                            budget.charge_mem(approx_row_bytes(&row_buf) + 64)?;
                             pending_blobs.push((row_buf.clone(), std::mem::take(&mut blob_buf)));
                             continue;
                         }
@@ -994,7 +1148,8 @@ async fn exec_partial_agg_subrange(
         Ok(true)
     })
     .await?;
-    for (mut rb, rblobs) in pending_blobs {
+    for (pbi, (mut rb, rblobs)) in pending_blobs.into_iter().enumerate() {
+        budget.tick(pbi)?;
         let epk = crate::row_io::encode_table_pk_suffix(schema, &rb);
         for (bi, br) in rblobs {
             let bk = cd::encode_blob_key(tid, schema.table_id, &epk, br.col_id);

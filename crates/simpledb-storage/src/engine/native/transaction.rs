@@ -79,6 +79,7 @@ impl Plan {
         if self.guard.identity != identity
             || self.id.is_nil()
             || self.start == 0
+            || self.start & 1 != 0
             || self.instance.is_nil()
             || self.round == 0
             || self.resolve_after_ms < self.created_ms
@@ -240,8 +241,20 @@ pub(super) struct Transactions {
     locks: BTreeMap<B, Uuid>,
     incomplete: BTreeSet<Uuid>,
     private: BTreeMap<B, u64>,
+    #[serde(default)]
+    pruned_through_round: u64,
+    #[serde(skip)]
+    completed_one: BTreeSet<(u64, Uuid)>,
+    #[serde(skip)]
+    completed_two: BTreeSet<(u64, u64, Uuid)>,
+    #[serde(skip)]
+    completed_indexed: bool,
 }
 impl Transactions {
+    #[cfg(test)]
+    pub(super) fn record_count(&self) -> usize {
+        self.records.len()
+    }
     pub(super) fn unresolved(&self) -> bool {
         !self.incomplete.is_empty()
     }
@@ -280,35 +293,90 @@ impl Transactions {
     pub(super) fn published(&mut self, through: u64) {
         self.private.retain(|_, i| *i > through);
     }
-    pub(super) fn prune_completed(&mut self, through: u64, _current_round: u64) {
+    fn ensure_completed_index(&mut self) {
+        if self.completed_indexed {
+            return;
+        }
+        self.completed_one.clear();
+        self.completed_two.clear();
+        for (&id, status) in &self.records {
+            if let Status::Final {
+                verdict,
+                local,
+                complete: true,
+                ..
+            } = status
+                && !self.redo.contains_key(&id)
+                && !self.incomplete.contains(&id)
+            {
+                if verdict.plan.protocol == Protocol::One {
+                    self.completed_one.insert((local.position.index, id));
+                } else {
+                    self.completed_two
+                        .insert((verdict.plan.round, local.position.index, id));
+                }
+            }
+        }
+        self.completed_indexed = true;
+    }
+    pub(super) fn note_record(&mut self, id: Uuid, status: Status) {
+        if self.completed_indexed
+            && let Status::Final {
+                verdict,
+                local,
+                complete: true,
+                ..
+            } = &status
+            && !self.redo.contains_key(&id)
+            && !self.incomplete.contains(&id)
+        {
+            if verdict.plan.protocol == Protocol::One {
+                self.completed_one.insert((local.position.index, id));
+            } else {
+                self.completed_two
+                    .insert((verdict.plan.round, local.position.index, id));
+            }
+        }
+        self.records.insert(id, status);
+    }
+    pub(super) fn prune_completed(
+        &mut self,
+        one_through: u64,
+        two_through: u64,
+        current_round: u64,
+    ) {
         const KEEP_RECENT: usize = 4096;
         if self.records.len() <= KEEP_RECENT {
             return;
         }
-        let mut eligible: Vec<(u64, Uuid)> = self
-            .records
-            .iter()
-            .filter_map(|(&id, status)| match status {
-                Status::Final {
-                    local,
-                    complete: true,
-                    ..
-                } if !self.redo.contains_key(&id)
-                    && !self.incomplete.contains(&id)
-                    && local.position.index <= through =>
-                {
-                    Some((local.position.index, id))
-                }
-                _ => None,
-            })
-            .collect();
-        let excess = self.records.len().saturating_sub(KEEP_RECENT);
-        if eligible.len() > excess {
-            eligible.select_nth_unstable(excess);
-            eligible.truncate(excess);
+        self.ensure_completed_index();
+        while self.records.len() > KEEP_RECENT {
+            let Some(&(idx, id)) = self.completed_one.first() else {
+                break;
+            };
+            if idx > one_through {
+                break;
+            }
+            self.completed_one.pop_first();
+            if !self.redo.contains_key(&id) && !self.incomplete.contains(&id) {
+                self.records.remove(&id);
+            }
         }
-        for (_, id) in eligible {
-            self.records.remove(&id);
+        if current_round == 0 {
+            return;
+        }
+        while self.records.len() > KEEP_RECENT {
+            let Some(&(round, idx, id)) = self.completed_two.first() else {
+                break;
+            };
+            if round >= current_round || idx > two_through {
+                break;
+            }
+            self.completed_two.pop_first();
+            if !self.redo.contains_key(&id) && !self.incomplete.contains(&id) {
+                self.records.remove(&id);
+                self.pruned_through_round = self.pruned_through_round.max(round);
+            }
         }
     }
     fn check(&self, writes: &[WriteOp], tenant: Tid) -> R<()> {
@@ -378,6 +446,9 @@ impl DataMachine {
             .records
             .get(&id)
             .cloned()
+    }
+    pub fn pruned_through_round(&self) -> u64 {
+        self.active.read().state.transactions.pruned_through_round
     }
     /// Only immutable final decisions may satisfy an identical retry without
     /// another log entry. Prepared votes always follow the normal sequencer.
@@ -895,6 +966,8 @@ impl DataMachine {
                             Err(reject("primary already decided"))
                         };
                     }
+                } else if p.round <= state.transactions.pruned_through_round {
+                    return Err(reject("transaction round already pruned"));
                 }
                 if commit.is_some() && p.protocol == Protocol::One {
                     return Err(reject("one phase commit requires atomic writes"));
@@ -912,10 +985,12 @@ impl DataMachine {
                 if v.plan.primary == id {
                     return Err(E::WriterFenced);
                 }
-                if let Some(old) = state.transactions.records.get(&v.plan.id)
-                    && old.verdict() == Some(&v)
-                {
-                    return Ok(old.clone());
+                if let Some(old) = state.transactions.records.get(&v.plan.id) {
+                    if old.verdict() == Some(&v) {
+                        return Ok(old.clone());
+                    }
+                } else if v.plan.round <= state.transactions.pruned_through_round {
+                    return Err(reject("transaction round already pruned"));
                 }
                 self.apply_verdict(state, core, at, v)?
             }
@@ -966,7 +1041,7 @@ impl DataMachine {
         state.cursor.last_changed = at.index;
         state.cursor.last_business = at.index;
         state.strict.record(at, state.cursor.lsn, &status);
-        state.transactions.records.insert(tx, status.clone());
+        state.transactions.note_record(tx, status.clone());
         Ok(status)
     }
     fn apply_verdict(
@@ -1110,15 +1185,11 @@ pub fn audit_archive(
                         .keys()
                         .filter(|&&i| i != gid && (gid == p.primary || i == p.primary))
                     {
-                        if groups
-                            .get(other)
-                            .ok_or(E::WriterFenced)?
-                            .transaction_status(id)
-                            .as_ref()
-                            .and_then(Status::verdict)
-                            != Some(verdict)
-                        {
-                            return Err(cor("missing or conflicting archived participant"));
+                        let other_m = groups.get(other).ok_or(E::WriterFenced)?;
+                        match other_m.transaction_status(id) {
+                            Some(s) if s.verdict() == Some(verdict) => {}
+                            None if p.round <= other_m.pruned_through_round() => {}
+                            _ => return Err(cor("missing or conflicting archived participant")),
                         }
                     }
                 }

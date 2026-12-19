@@ -206,45 +206,14 @@ async fn test_v19_triggers_unique_inv_mv_intx_ddl_isolation_and_drop_cleanup() {
 }
 
 #[tokio::test]
-async fn test_v19_server_migration_fencing_stream_qos_and_rust_sdk_nan() {
+async fn test_v19_server_stream_qos_and_rust_sdk_nan() {
     let tmp = tempfile::tempdir().unwrap(); let cfg = StorageConfig {
         object_store: ObjectStoreConfig::LocalFs { root: tmp.path().join("srv").to_string_lossy().into_owned() }, group_commit_interval_ms: 1,
         ..StorageConfig::default()
     }; let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-v19".into()) };
     let node = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "c1", cfg, TxnConfig::default(), auth, ServerOptions::default()).await
     .unwrap(); let base = node.url(); let http = reqwest::Client::new();
-    // 1. Target migration fencing: reset=false without active job is rejected; PATCH Suspended & DELETE fence prior job_id!
-    let t_meta = simpledb_catalog::TenantMeta {
-        tenant_id: 99, slug: "mig_t".into(), status: simpledb_common::TenantStatus::Active, quota: TenantQuota::default(),
-        api_keys: Vec::new(), created_at_unix: 1, rbac_roles: Vec::new(),
-    };
-    // reset=false with unknown job_id MUST be rejected (503 ServerBusy)
-    let r_untracked = http.post(format!("{base}/internal/tenant/import")).bearer_auth("adm-v19")
-        .json(&json!({ "meta": t_meta, "source_tenant_id": t_meta.tenant_id, "changes": [], "activate": true, "reset": false, "job_id": "job-ghost" }))
-        .send().await.unwrap();
-    assert_eq!(r_untracked.status(), 503);
-    // Start job-1 with reset=true
-    let r_reset = http.post(format!("{base}/internal/tenant/import")).bearer_auth("adm-v19")
-        .json(&json!({ "meta": t_meta, "source_tenant_id": t_meta.tenant_id, "changes": [], "activate": false, "reset": true, "job_id": "job-1" }))
-        .send().await.unwrap();
-    assert!(r_reset.status().is_success());
-    // Admin suspends Target tenant (simulating Source aborting cutover) -> MUST fence job-1 activation!
-    let r_susp = http.patch(format!("{base}/v1/admin/tenants/mig_t")).bearer_auth("adm-v19").json(&json!({ "status": "suspended" })).send().await.unwrap();
-    assert!(r_susp.status().is_success()); let r_late_act = http.post(format!("{base}/internal/tenant/import")).bearer_auth("adm-v19")
-        .json(&json!({ "meta": t_meta, "source_tenant_id": t_meta.tenant_id, "changes": [], "activate": true, "reset": false, "job_id": "job-1" }))
-        .send().await.unwrap();
-    assert_eq!(r_late_act.status(), 503, "suspended target must fence delayed job-1 activation");
-    // Start job-2 with reset=true, then DELETE tenant -> subsequent reset=false chunk for job-2 MUST be fenced!
-    let r_reset2 = http.post(format!("{base}/internal/tenant/import")).bearer_auth("adm-v19")
-        .json(&json!({ "meta": t_meta, "source_tenant_id": t_meta.tenant_id, "changes": [], "activate": false, "reset": true, "job_id": "job-2" }))
-        .send().await.unwrap();
-    assert!(r_reset2.status().is_success()); let r_del = http.delete(format!("{base}/v1/admin/tenants/mig_t")).bearer_auth("adm-v19").send().await.unwrap();
-    assert!(r_del.status().is_success()); let r_after_del = http.post(format!("{base}/internal/tenant/import")).bearer_auth("adm-v19")
-        .json(&json!({ "meta": t_meta, "source_tenant_id": t_meta.tenant_id, "changes": [], "activate": true, "reset": false, "job_id": "job-2" }))
-        .send().await.unwrap();
-    assert_eq!(r_after_del.status(), 503, "deleted target must fence remaining job-2 chunks");
-    assert!(node.state.sql().tenants().get_tenant("mig_t").await.unwrap().is_none());
-    // 2. /v1/query/stream accounts working-memory QoS while open and rejects concurrent over-quota streams
+    // 1. /v1/query/stream accounts working-memory QoS while open and rejects concurrent over-quota streams
     let tight_quota = TenantQuota { max_query_memory_bytes: 8 * 1024 * 1024, max_tenant_memory_bytes: 10 * 1024 * 1024,..TenantQuota::default() };
     let qt_resp: Value = http.post(format!("{base}/v1/admin/tenants")).bearer_auth("adm-v19").json(&json!({ "slug": "qos_t", "quota": tight_quota }))
         .send().await.unwrap().json().await.unwrap();

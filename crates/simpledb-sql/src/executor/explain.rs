@@ -232,8 +232,11 @@ afns! {
             ExplainFmt::Tree | ExplainFmt::Analyze => {
                 let actual = if matches!(fmt, ExplainFmt::Analyze) {
                     let Stmt::Query(q) = stmt else {
-                        return Err(unsup!("EXPLAIN ANALYZE only supports SELECT queries"));
+                        return Err(unsup!("EXPLAIN ANALYZE only supports read-only SELECT queries"));
                     };
+                    if crate::parser::classify_statement(&Stmt::Query(q.clone())) != crate::parser::StatementKind::ReadOnly {
+                        return Err(unsup!("EXPLAIN ANALYZE only supports read-only SELECT queries"));
+                    }
                     let t0 = std::time::Instant::now();
                     let qout = Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?;
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;

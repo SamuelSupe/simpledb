@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = ["managed"]
-managed = ["simpledb-catalog/etcd", "simpledb-storage/etcd", "simpledb-tso/etcd"]
-
 [dependencies]
 aws-lc-rs.workspace = true
 axum.workspace = true
@@ -32,7 +28,6 @@ sha2.workspace = true
 simpledb-catalog.workspace = true
 simpledb-common.workspace = true
 simpledb-consensus.workspace = true
-simpledb-proto.workspace = true
 simpledb-sql.workspace = true
 simpledb-storage.workspace = true
 simpledb-txn.workspace = true
@@ -40,8 +35,6 @@ simpledb-tso.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

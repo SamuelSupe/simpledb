@@ -11,7 +11,7 @@
 1. 在 Linux 构建原生二进制。镜像上下文使用单独的空目录，仅放下列文件。对象存储客户端需要系统信任根。SQL、内部通信和 S3 的 CA 可各自独立。私有 S3 CA 也要包含在镜像的根包内。
 
 ```bash
-cargo build --release --locked -p simpledb-bin --no-default-features --bin simpledb
+cargo build --release --locked -p simpledb-bin --bin simpledb
 ctx=$(mktemp -d)
 cp "${CARGO_TARGET_DIR:-target}/release/simpledb" "$ctx/"
 cp deploy/native/k8s/{Dockerfile,native-start} "$ctx/"

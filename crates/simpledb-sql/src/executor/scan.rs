@@ -125,30 +125,13 @@ fns! {
             Ap::PkRangeScan { eq_prefix, low, high } => { let p = ctx.row_pfx(schema.table_id); Some((p.clone(), vec![rng(&p, eq_prefix, low, high)], None)) }
             Ap::IndexScan { index, eq_prefix, low, high } => {
                 let p = ipfx(index);
-                let trunc = |v: &D, slot: usize| match (index.col_prefix_len(slot), v) {
-                    (Some(n), D::String(s)) => D::String(s.chars().take(n as usize).collect()),
-                    (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
-                    (_, d) => d.clone(),
-                };
-                let eq_t: Vec<D> = eq_prefix.iter().enumerate().map(|(i, d)| trunc(d, i)).collect();
-                let (lo_t, hi_t) = if index.col_prefix_len(eq_t.len()).is_some() {
-                    let t_rb = |rb: &Rb<D>| match rb {
-                        Rb::Unbounded => Rb::Unbounded,
-                        Rb::Included(d) | Rb::Excluded(d) => Rb::Included(trunc(d, eq_t.len())),
-                    };
-                    (t_rb(low), t_rb(high))
-                } else { (low.clone(), high.clone()) };
-                Some((p.clone(), vec![prefixed_range_bounds_ordered(&p, &eq_t, &lo_t, &hi_t, &index.col_desc)], Some((index, nc(index)))))
+                // Prefix truncation is performed before collation normalization in planner.rs.
+                Some((p.clone(), vec![prefixed_range_bounds_ordered(&p, eq_prefix, low, high, &index.col_desc)], Some((index, nc(index)))))
             }
             Ap::IndexMultiPointScan { index, prefix_list } => {
                 let (p, u) = (ipfx(index), &Rb::Unbounded);
                 let rs = prefix_list.iter().map(|ep| {
-                    let eq_t: Vec<D> = ep.iter().enumerate().map(|(i, d)| match (index.col_prefix_len(i), d) {
-                        (Some(n), D::String(s)) => D::String(s.chars().take(n as usize).collect()),
-                        (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
-                        (_, v) => v.clone(),
-                    }).collect();
-                    prefixed_range_bounds_ordered(&p, &eq_t, u, u, &index.col_desc)
+                    prefixed_range_bounds_ordered(&p, ep, u, u, &index.col_desc)
                 }).collect();
                 Some((p, rs, Some((index, nc(index)))))
             }

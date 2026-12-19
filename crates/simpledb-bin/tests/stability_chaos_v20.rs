@@ -4,16 +4,14 @@
 //! cancellations, crash/corruption fuzzing, 3-cell distributed 2PC chaos, multi-tenant
 //! churn, and adversarial SQL/expression/JSONB workloads to surface live runtime issues.
 mod common;
-use common::{DistCluster, DistClusterOpts, local_cfg, post_sql, post_sql_ok};
+use common::{local_cfg, post_sql, post_sql_ok};
 use bytes::Bytes;
 use reqwest::Client;
 use serde_json::{Value, json};
 use simpledb_common::Durability;
 use simpledb_common::codec::encode_mvcc_key;
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_server::internal_dist::INTERNAL_DIST_RPC_PATH;
-use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
-use simpledb_server::{start_primary_node, start_replica_node};
+use simpledb_server::start_primary_node;
 use simpledb_storage::memtable::EntryValue;
 use simpledb_storage::sstable::{SstBuilder, decode_data_block};
 use simpledb_storage::wal::{TxnWalRecord, WalSegment, WriteOp};
@@ -93,75 +91,6 @@ async fn chaos_1_concurrent_ddl_dml_online_index_cancel_storm() {
     tokio::time::timeout(Duration::from_secs(5), node.shutdown()).await.expect("chaos_1 shutdown timed out");
 }
 // ===========================================================================
-// CHAOS 2: 3-Cell Distributed 2PC Bank Conservation + Abort/Cancel + Replica Read Storm
-// ===========================================================================
-async fn run_3cell_2pc_storm(async_commit: bool) {
-    let cl = DistCluster::start_with(DistClusterOpts { with_replicas: true, async_commit, lock_ttl_ms: 1_500, settle_ms: 80, ..Default::default() }).await;
-    let (base, client, primaries) = (cl.url(), cl.client.clone(), &cl.primaries);
-    post_sql_ok(
-        &client, &base,
-        "CREATE TABLE accounts (id INT PRIMARY KEY, bal INT NOT NULL, tag VARCHAR(32)) \
-         PARTITION BY HASH(id) PARTITIONS 6",
-    ).await; post_sql_ok(&client, &base, "CREATE GLOBAL UNIQUE INDEX g_uq_tag ON accounts (tag)").await;
-    const N_ACCTS: i64 = 18;
-    const INIT_BAL: i64 = 1_000;
-    for id in 1..=N_ACCTS { post_sql_ok(&client, &base, &format!("INSERT INTO accounts VALUES ({id}, {INIT_BAL}, 'acct_{id}')")).await; }
-    let expected_total = N_ACCTS * INIT_BAL; let mut handles = Vec::new();
-    // 8 cross-shard 2PC transfer workers (with deliberate conflicts, aborts & mid-flight drops)
-    for w in 0..8usize {
-        let c = client.clone(); let b = base.clone(); handles.push(tokio::spawn(async move {
-            for step in 0..20usize {
-                let from = ((w * 7 + step * 3) as i64 % N_ACCTS) + 1; let mut to = ((w * 11 + step * 5 + 1) as i64 % N_ACCTS) + 1;
-                if to == from { to = (from % N_ACCTS) + 1; }
-                let amt = ((step % 5) + 1) as i64 * 10; let req = c.post(format!("{b}/v1/tx/batch")).json(&json!({
-                    "statements": [
-                        {"sql": format!("UPDATE accounts SET bal = bal - {amt} WHERE id = {from}"), "params": []},
-                        {"sql": format!("UPDATE accounts SET bal = bal + {amt} WHERE id = {to}"), "params": []}
-                    ]
-                })); if step % 9 == 0 {
-                    // Cancel mid-flight!
-                    let _ = tokio::time::timeout(Duration::from_millis(2), req.send()).await;
-                } else { let _ = req.send().await; }
-            }
-        }));
-    }
-    // 2 global aggregate consistency checkers running concurrently with transfers
-    let bad_sum = Arc::new(AtomicU64::new(0)); for _ in 0..2 {
-        let c = client.clone(); let b = base.clone(); let bs = bad_sum.clone(); handles.push(tokio::spawn(async move {
-            for _ in 0..25 {
-                let (st, v) = post_sql(&c, &b, "SELECT SUM(bal), COUNT(*) FROM accounts").await; if st == 200 {
-                    let sum = v["rows"][0][0].as_i64().or_else(|| v["rows"][0][0].as_str().and_then(|s| s.parse().ok())).unwrap_or(-1);
-                    let cnt = v["rows"][0][1].as_i64().unwrap_or(-1); if sum != expected_total || cnt != N_ACCTS { bs.fetch_add(1, Ordering::Relaxed); }
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }));
-    }
-    tokio::time::timeout(Duration::from_secs(40), async { for h in handles { h.await.expect("2pc chaos worker panicked"); } }).await
-    .expect("chaos_2 2PC storm timed out / deadlocked!"); assert_eq!(
-        bad_sum.load(Ordering::Relaxed), 0,
-        "observed broken cross-shard snapshot isolation (SUM(bal) != {expected_total}) during 2PC storm (async_commit={async_commit})!"
-    );
-    // Final exact conservation check
-    let fin = post_sql_ok(&client, &base, "SELECT SUM(bal), COUNT(*) FROM accounts").await; let fin_sum = fin["rows"][0][0]
-        .as_i64().or_else(|| fin["rows"][0][0].as_str().and_then(|s| s.parse().ok())).unwrap();
-    assert_eq!(fin_sum, expected_total, "final SUM(bal) mismatch (async_commit={async_commit})"); assert_eq!(fin["rows"][0][1].as_i64(), Some(N_ACCTS));
-    // Wait past lock TTL and verify all 3 cells have 0 stuck locks
-    tokio::time::sleep(Duration::from_millis(1800)).await;
-    // Trigger one global read to ensure GC / lock resolution has settled
-    let _ = post_sql_ok(&client, &base, "SELECT SUM(bal) FROM accounts").await; for (idx, p) in primaries.iter().enumerate() {
-        let body = bincode::serialize(&DistRpcReq::InspectLocks).unwrap(); let resp = client.post(format!("{}{}", p.url(), INTERNAL_DIST_RPC_PATH)).body(body)
-            .send().await.unwrap();
-        assert_eq!(resp.status().as_u16(), 200); let raw = resp.bytes().await.unwrap();
-        let decoded: simpledb_common::DbResult<DistRpcResp> = bincode::deserialize(&raw).unwrap(); if let Ok(DistRpcResp::Locks(_min_ts, locks)) = decoded {
-            assert!(locks.is_empty(), "cell-{} leaked {} stuck Percolator locks (async_commit={async_commit}): {locks:?}", idx + 1, locks.len());
-        }
-    }
-    tokio::time::timeout(Duration::from_secs(8), cl.shutdown()).await.expect("chaos_2 cluster shutdown timed out!");
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chaos_2_distributed_3cell_2pc_bank_and_fault_storm() { run_3cell_2pc_storm(true).await; run_3cell_2pc_storm(false).await; }
-// ===========================================================================
 // CHAOS 3: Storage Truncation/Bit-Flip Fuzz + Concurrent Flush/Compact/Snapshot/Drop Storm
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -227,10 +156,9 @@ async fn chaos_3_storage_corruption_fuzz_and_concurrent_flush_compact_drop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chaos_4_http_streaming_abrupt_disconnect_dump_churn_and_shutdown() {
     let dir = tempfile::tempdir().unwrap(); let cfg = open_cfg(&dir);
-    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "chaos-c4", cfg.clone(), TxnConfig::default(), AuthConfig::default()).await
-    .unwrap(); let replica = start_replica_node("127.0.0.1:0".parse().unwrap(), "chaos-c4", cfg, TxnConfig::default(), AuthConfig::default(), Some(primary.url()))
-    .await.unwrap(); let client = Client::builder().no_gzip().no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
-    let pbase = primary.url(); let rbase = replica.url(); post_sql_ok(&client, &pbase, "CREATE TABLE big (id INT PRIMARY KEY, body VARCHAR(512))").await;
+    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "chaos-c4", cfg, TxnConfig::default(), AuthConfig::default()).await
+    .unwrap(); let client = Client::builder().no_gzip().no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let pbase = primary.url(); post_sql_ok(&client, &pbase, "CREATE TABLE big (id INT PRIMARY KEY, body VARCHAR(512))").await;
     for i in 0..200 { post_sql_ok(&client, &pbase, &format!("INSERT INTO big VALUES ({i}, '{}')", "a".repeat(200))).await; }
     // 1. Abrupt raw TCP resets mid-request and mid-NDJSON-stream (20 bursts)
     let addr = primary.addr; for i in 0..20 {
@@ -252,7 +180,7 @@ async fn chaos_4_http_streaming_abrupt_disconnect_dump_churn_and_shutdown() {
         let resp = client.post(format!("{pbase}/v1/query")).header("content-type", "application/json").body(bad.to_vec()).send().await.unwrap();
         assert!(resp.status().is_client_error(), "malformed payload `{bad:?}` returned {}", resp.status());
     }
-    // 3. Rapid multi-tenant create -> primary+replica query -> delete churn (25 cycles)
+    // 3. Rapid multi-tenant create -> query -> delete churn (25 cycles)
     for i in 0..25 {
         let slug = format!("churn_{i}"); let r = client.post(format!("{pbase}/v1/admin/tenants")).json(&json!({ "slug": slug, "name": slug })).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 201); let q = client.post(format!("{pbase}/v1/query")).header("x-db-tenant", &slug)
@@ -260,11 +188,9 @@ async fn chaos_4_http_streaming_abrupt_disconnect_dump_churn_and_shutdown() {
         assert_eq!(q.status().as_u16(), 200); let del = client.delete(format!("{pbase}/v1/admin/tenants/{slug}")).send().await.unwrap();
         assert_eq!(del.status().as_u16(), 200);
     }
-    // Verify both primary & replica are still crisp and healthy
+    // Verify primary is still crisp and healthy
     let p_ok = post_sql_ok(&client, &pbase, "SELECT COUNT(*) FROM big").await; assert_eq!(p_ok["rows"][0][0].as_i64(), Some(200));
-    tokio::time::sleep(Duration::from_millis(80)).await; let r_ok = post_sql_ok(&client, &rbase, "SELECT COUNT(*) FROM big").await;
-    assert_eq!(r_ok["rows"][0][0].as_i64(), Some(200));
-    tokio::time::timeout(Duration::from_secs(5), async { replica.shutdown().await; primary.shutdown().await; }).await.expect("chaos_4 shutdown timed out!");
+    tokio::time::timeout(Duration::from_secs(5), primary.shutdown()).await.expect("chaos_4 shutdown timed out!");
     // 4. Rapid start -> write -> shutdown cycles (4x)
     for cycle in 0..4 {
         let d = tempfile::tempdir().unwrap();
@@ -473,15 +399,10 @@ async fn chaos_6_adversarial_oom_stack_dos_bombs_rejected_safely() {
     node.shutdown().await;
 }
 // ===========================================================================
-// CHAOS 7: Compressed Wire Bomb (413), Pre-Auth Guards, Orphan Lock Recovery & HA Fence
-// Covers D1, C4, C2/C3/D6, D3/D4/A8
+// CHAOS 7: Compressed Wire Bomb (413) & Pre-Auth Params Guard (D1)
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chaos_7_http_compressed_wire_limit_preauth_and_2pc_orphan_lock_recovery() {
-    use simpledb_common::codec::{encode_mvcc_row_logical_key, encode_pk_suffix};
-    use simpledb_server::internal_dist::wire::{DistWriteOp, ExecPrewriteReq, TableTarget};
-    use simpledb_storage::{MutationKind, PercolatorMutation};
-    // --- D1: Outer raw wire limit rejects >16MiB zstd skippable frames + pre-auth params & RPC ---
+async fn chaos_7_http_compressed_wire_limit_and_preauth_guards() {
     let dir = tempfile::tempdir().unwrap(); let auth = AuthConfig { admin_token: Some("secret-admin-tok".into()),..AuthConfig::default() };
     let node = start_primary_node("127.0.0.1:0".parse().unwrap(), "chaos-c7", open_cfg(&dir), TxnConfig::default(), auth).await.unwrap(); let base = node.url();
     let client = Client::builder().no_gzip().no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
@@ -499,39 +420,7 @@ async fn chaos_7_http_compressed_wire_limit_preauth_and_2pc_orphan_lock_recovery
     for i in 0..70_000 { if i > 0 { big_params.push(','); } big_params.push('0'); }
     big_params.push_str("]}"); let resp = client.post(format!("{base}/v1/query")).header("content-type", "application/json").body(big_params).send().await.unwrap();
     assert!(matches!(resp.status().as_u16(), 400 | 422), "D1 >65536 params array must be rejected with 400/422, got {}", resp.status());
-    // 3. Unauthenticated /internal/dist/rpc rejected with 401/Ok(Err(Unauthorized))
-    let resp = client.post(format!("{base}{INTERNAL_DIST_RPC_PATH}")).body(vec![0u8; 64]).send().await.unwrap();
-    let raw = resp.bytes().await.unwrap(); let rpc_res: simpledb_common::DbResult<DistRpcResp> = bincode::deserialize(&raw).unwrap();
-    assert!(matches!(rpc_res, Err(simpledb_common::DbError::Unauthorized(_))), "D1 unauthenticated internal RPC must return Unauthorized");
-    // 4. D4: Open /internal/events SSE stream terminates promptly when primary is fenced!
-    let mut sse_resp = client.get(format!("{base}/internal/events")).header("authorization", "Bearer secret-admin-tok").send().await.unwrap();
-    assert_eq!(sse_resp.status().as_u16(), 200); node.state.current_runtime().primary_storage.as_ref().unwrap().mark_fenced();
-    let closed = tokio::time::timeout(Duration::from_secs(3), async {
-        loop { match sse_resp.chunk().await { Ok(Some(_)) => continue, Ok(None) | Err(_) => break true } }
-    }).await; assert_eq!(closed, Ok(true), "D4 fenced primary must close open /internal/events SSE stream promptly!"); node.shutdown().await;
-    // --- C3: Orphan secondary lock whose primary NEVER arrived is resolved immediately after TTL ---
-    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 100, settle_ms: 60, ..Default::default() }).await;
-    let (router, primaries, rbase) = (&cl.router, &cl.primaries, cl.url());
-    post_sql_ok(&client, &rbase, "CREATE TABLE orph (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&client, &rbase, "INSERT INTO orph VALUES (1, 10), (2, 20)").await;
-    // Locate which cell holds id=1 vs id=2, and prewrite an orphan secondary lock on cell B
-    // whose primary key lives on cell A (where NO primary lock was ever written!).
-    let meta = router.state.dist.as_ref().unwrap().catalog.get_cached("default", "default", "orph").unwrap();
-    let spec = meta.schema.partition.as_ref().unwrap(); let p_a = spec
-        .route_row(&meta.schema, &[simpledb_common::Datum::Int64(1), simpledb_common::Datum::Int64(10)]).unwrap();
-    let p_b = spec.route_row(&meta.schema, &[simpledb_common::Datum::Int64(2), simpledb_common::Datum::Int64(20)]).unwrap();
-    let cell_b_id = spec.placement_for(p_b).unwrap().cell_id.clone(); let cell_b_url = primaries.iter().find(|p| p.state.cell_id == cell_b_id).unwrap().url();
-    let pk_a = encode_mvcc_row_logical_key(&encode_pk_suffix(&[simpledb_common::Datum::Int64(1)]));
-    let lk_b = encode_mvcc_row_logical_key(&encode_pk_suffix(&[simpledb_common::Datum::Int64(2)])); let pw_req = DistRpcReq::ExecPrewrite(ExecPrewriteReq {
-        target: TableTarget::new("default", "default", "orph"), expected_epoch: meta.partition_epoch, start_ts: 555, primary_key: pk_a,
-        primary_partition: p_a, ttl_ms: 40, use_async_commit: false, secondaries: vec![], min_commit_ts: 556, is_1pc: false,
-        op: DistWriteOp::RawMutations(vec![PercolatorMutation { logical_key: lk_b, kind: MutationKind::Put(Bytes::from_static(b"orphan")) }]),
-    }); let resp = client.post(format!("{cell_b_url}{INTERNAL_DIST_RPC_PATH}")).body(bincode::serialize(&pw_req).unwrap()).send().await.unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
-    // Wait just past the 40ms lock TTL (well before 7.5s GC tick!) and query via Router:
-    tokio::time::sleep(Duration::from_millis(65)).await; let res = post_sql_ok(&client, &rbase, "SELECT id, v FROM orph WHERE id = 2").await;
-    assert_eq!(res["rows"][0][1].as_i64(), Some(20), "C3 reader must clear expired orphan secondary lock immediately!");
-    cl.shutdown().await;
+    node.shutdown().await;
 }
 // ===========================================================================
 // R5-1: Non-Bottommost Percolator Rollback Compaction Survival (S1)
@@ -656,142 +545,6 @@ async fn r5_2_sql_correctness_indexes_unnest_and_show_partitions_rbac() {
     assert_eq!(ru["rows"], json!([[1]]), "Q7: unnest must preserve inner-LHS collation precedence (PAD SPACE)"); node.shutdown().await;
 }
 // ===========================================================================
-// R5-3: Distributed SQL Correctness (Q1, Q4, Q5, Q6, Q8, Q9, Q10a/b/c)
-// ===========================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_3_distributed_sql_gidx_enum_check_agg_nulls_join_and_schema() {
-    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, lock_ttl_ms: 2_000, settle_ms: 60, ..Default::default() }).await;
-    let (base, cli) = (cl.url(), cl.client.clone());
-    // Q1: Global index on ENUM and NO-PAD VARCHAR with trailing spaces
-    post_sql_ok(&cli, &base, "CREATE TABLE t_enum (id INT PRIMARY KEY, status ENUM('open', 'closed')) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, "CREATE GLOBAL INDEX idx_status ON t_enum (status)").await;
-    post_sql_ok(&cli, &base, "INSERT INTO t_enum VALUES (1, 'open'), (2, 'closed'), (3, 'open')").await;
-    let re = post_sql_ok(&cli, &base, "SELECT id FROM t_enum WHERE status = 'open' ORDER BY id").await;
-    assert_eq!(re["rows"], json!([[1], [3]]), "Q1 ENUM global index read failed"); post_sql_ok(&cli, &base, "DELETE FROM t_enum WHERE id = 1").await;
-    let re2 = post_sql_ok(&cli, &base, "SELECT id FROM t_enum WHERE status = 'open' ORDER BY id").await;
-    assert_eq!(re2["rows"], json!([[3]]), "Q1 ENUM global index delete failed");
-    post_sql_ok(&cli, &base, "CREATE TABLE t_str (id INT PRIMARY KEY, k VARCHAR(20)) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, "CREATE GLOBAL UNIQUE INDEX idx_k ON t_str (k)").await; post_sql_ok(&cli, &base, "INSERT INTO t_str VALUES (1, 'a ')").await;
-    let rs = post_sql_ok(&cli, &base, "SELECT id FROM t_str WHERE k = 'a '").await;
-    assert_eq!(rs["rows"], json!([[1]]), "Q1 NO-PAD VARCHAR trailing space lookup failed"); post_sql_ok(&cli, &base, "DELETE FROM t_str WHERE id = 1").await;
-    post_sql_ok(&cli, &base, "INSERT INTO t_str VALUES (2, 'a')").await;
-    // Q4: PARTITION BY RANGE over ENUM uses ordinal order
-    post_sql_ok(
-        &cli, &base,
-        "CREATE TABLE tasks (id INT, prio ENUM('high', 'medium', 'low'), PRIMARY KEY (prio, id)) \
-         PARTITION BY RANGE (prio) (PARTITION p0 VALUES LESS THAN ('medium'), PARTITION p1 VALUES LESS THAN MAXVALUE)",
-    ).await; post_sql_ok(&cli, &base, "INSERT INTO tasks VALUES (1, 'high'), (2, 'medium'), (3, 'low')").await;
-    let r_enum_lt = post_sql_ok(&cli, &base, "SELECT id, prio FROM tasks WHERE prio < 'medium' ORDER BY id").await;
-    assert_eq!(r_enum_lt["rows"], json!([[1, "high"], [3, "low"]]), "Q4 ENUM RANGE partition pruning must not drop 'low' on lexical prio < 'medium'");
-    let r_enum_eq = post_sql_ok(&cli, &base, "SELECT id, prio FROM tasks WHERE prio = 'low'").await; assert_eq!(r_enum_eq["rows"], json!([[3, "low"]]));
-    let r_enum_ord = post_sql_ok(&cli, &base, "SELECT id, prio FROM tasks ORDER BY prio").await;
-    assert_eq!(r_enum_ord["rows"], json!([[1, "high"], [2, "medium"], [3, "low"]]), "Q4 ORDER BY prio must preserve ordinal order");
-    // Q5: Partitioned table CHECK constraint rejects DECIMAL(0.00) & FLOAT(0.0)
-    post_sql_ok(
-        &cli, &base,
-        "CREATE TABLE t_chk (id INT PRIMARY KEY, bal DECIMAL(10, 2), f DOUBLE, CONSTRAINT chk_b CHECK (bal), CONSTRAINT chk_f CHECK (f)) \
-         PARTITION BY HASH(id) PARTITIONS 2",
-    ).await;
-    let (st_dec0, _) = post_sql(&cli, &base, "INSERT INTO t_chk VALUES (1, 0.00, 1.0)").await; assert_eq!(st_dec0, 400, "Q5 DECIMAL(0.00) must violate CHECK");
-    let (st_f0, _) = post_sql(&cli, &base, "INSERT INTO t_chk VALUES (2, 1.00, 0.0)").await; assert_eq!(st_f0, 400, "Q5 FLOAT(0.0) must violate CHECK");
-    post_sql_ok(&cli, &base, "INSERT INTO t_chk VALUES (3, 1.50, 2.5)").await;
-    // Q6: Distributed SUM/AVG unwraps JSONB scalars/nulls and keeps full DECIMAL(12,6) precision
-    post_sql_ok(&cli, &base, "CREATE TABLE t_agg (id INT PRIMARY KEY, doc JSON, rate DECIMAL(12, 6)) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, r#"INSERT INTO t_agg VALUES (1, '{"a": 10}', 0.000010), (2, '{"a": null}', 0.000020)"#).await;
-    let r_agg = post_sql_ok(&cli, &base, "SELECT SUM(doc->'$.a'), AVG(doc->'$.a'), AVG(rate) FROM t_agg").await; let row = &r_agg["rows"][0]; let s_a: f64 = row[0]
-        .as_f64().or_else(|| row[0].as_str().and_then(|s| s.parse().ok())).unwrap();
-    let avg_a: f64 = row[1].as_f64().or_else(|| row[1].as_str().and_then(|s| s.parse().ok())).unwrap();
-    let avg_rate: f64 = row[2].as_f64().or_else(|| row[2].as_str().and_then(|s| s.parse().ok())).unwrap();
-    assert!((s_a - 10.0).abs() < 1e-6, "Q6 SUM(doc->'$.a') got {s_a}"); assert!((avg_a - 10.0).abs() < 1e-6, "Q6 AVG(doc->'$.a') got {avg_a}");
-    assert!((avg_rate - 0.000015).abs() < 1e-9, "Q6 AVG(rate) truncated to 4dp? got {avg_rate}");
-    // Q8: Distributed ORDER BY ... NULLS FIRST / NULLS LAST
-    post_sql_ok(&cli, &base, "CREATE TABLE t_nf (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, "INSERT INTO t_nf VALUES (1, NULL), (2, 10), (3, 20)").await;
-    let r_nl = post_sql_ok(&cli, &base, "SELECT id, v FROM t_nf ORDER BY v ASC NULLS LAST LIMIT 1").await;
-    assert_eq!(r_nl["rows"], json!([[2, 10]]), "Q8 ASC NULLS LAST failed");
-    let r_nf = post_sql_ok(&cli, &base, "SELECT id, v FROM t_nf ORDER BY v DESC NULLS FIRST LIMIT 1").await;
-    assert_eq!(r_nf["rows"], json!([[1, null]]), "Q8 DESC NULLS FIRST failed");
-    // Q9: Distributed hash join on JSON-vs-scalar and BLOB-vs-CI-VARCHAR
-    post_sql_ok(&cli, &base, "CREATE TABLE tj1 (id INT PRIMARY KEY, doc JSON, b BLOB) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, "CREATE TABLE tj2 (id INT PRIMARY KEY, x INT, s VARCHAR(20) COLLATE utf8mb4_general_ci) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &base, "INSERT INTO tj1 VALUES (1, 'true', CAST('abc' AS BINARY))").await;
-    post_sql_ok(&cli, &base, "INSERT INTO tj2 VALUES (1, 1, 'abc')").await; let r_j1 = post_sql_ok(&cli, &base, "SELECT tj1.id FROM tj1 JOIN tj2 ON tj1.doc = tj2.x")
-    .await; assert_eq!(r_j1["rows"], json!([[1]]), "Q9 JSON-vs-INT join failed");
-    let r_j2 = post_sql_ok(&cli, &base, "SELECT tj1.id FROM tj1 JOIN tj2 ON tj1.b = tj2.s").await;
-    assert_eq!(r_j2["rows"], json!([[1]]), "Q9 BLOB-vs-CI-VARCHAR join failed");
-    // Q10a/b/c: Pruned-empty projection schema, agg join ORDER BY 1, HAVING COUNT(t.*)
-    let r_empty = post_sql_ok(&cli, &base, "SELECT v AS x FROM t_nf WHERE id = 1 AND id = 2").await;
-    assert_eq!(r_empty["columns"].as_array().unwrap().len(), 1); assert_eq!(r_empty["columns"][0]["name"], json!("x"), "Q10a pruned-empty alias mismatch");
-    let r_ord1 = post_sql_ok(&cli, &base, "SELECT COUNT(*) FROM tj1 JOIN tj2 ON tj1.id = tj2.id ORDER BY 1").await;
-    assert_eq!(r_ord1["rows"], json!([[1]]), "Q10b agg join ORDER BY 1 failed");
-    let r_hav = post_sql_ok(&cli, &base, "SELECT v, COUNT(t_nf.*) FROM t_nf GROUP BY v HAVING COUNT(t_nf.*) > 0").await;
-    assert_eq!(r_hav["rows"].as_array().unwrap().len(), 3, "Q10c HAVING COUNT(t.*) failed"); cl.shutdown().await;
-}
-// ===========================================================================
-// R5-4: Divergent Tenant IDs (D2), Unhealthy Cell Rebalance Guard (D4),
-//       Mixed-Tenant Local Commit Replay (D5), Dist Commit Auth/RO (D6)
-// ===========================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_4_distributed_control_plane_divergent_tid_unhealthy_rebalance_replay_and_auth() {
-    let mut cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 1_500, auth_enabled: true, admin_token: Some("adm-r5-4".into()), settle_ms: 60, ..Default::default() }).await;
-    let (rbase, cli) = (cl.url(), cl.client.clone());
-    let (router, primaries) = (&cl.router, &mut cl.primaries);
-    // D2: Force divergent tenant_id across cell-1 (alpha=2) and cell-2 (dummy=2, alpha=3)!
-    let _ = cli.post(format!("{}/v1/admin/tenants", primaries[1].url())).bearer_auth("adm-r5-4").json(&json!({ "slug": "dummy", "name": "dummy" }))
-        .send().await.unwrap();
-    let alpha1: Value = cli.post(format!("{}/v1/admin/tenants", primaries[0].url())).bearer_auth("adm-r5-4").json(&json!({ "slug": "alpha", "name": "alpha" }))
-        .send().await.unwrap().json().await.unwrap();
-    let _ = cli.post(format!("{}/v1/admin/tenants", primaries[1].url())).bearer_auth("adm-r5-4").json(&json!({ "slug": "alpha", "name": "alpha" }))
-        .send().await.unwrap();
-    let rw_key = alpha1["initial_api_key"].as_str().unwrap().to_string(); let ro_resp: Value = cli
-        .post(format!("{}/v1/admin/tenants/alpha/keys", primaries[0].url())).bearer_auth("adm-r5-4").json(&json!({ "role": "read_only" })).send()
-        .await.unwrap().json().await.unwrap();
-    let ro_key = ro_resp["api_key"].as_str().unwrap().to_string();
-    // Create 1 partitioned table + 1 local table under `alpha`
-    for sql in [
-        "CREATE TABLE pt (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2", "CREATE TABLE lt (id INT PRIMARY KEY, v INT)",
-        "INSERT INTO pt VALUES (1, 10), (2, 20)",
-    ] {
-        let r = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha").bearer_auth(&rw_key)
-            .json(&json!({ "sql": sql, "params": [] })).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 200, "D2 `{sql}` failed: {}", r.text().await.unwrap());
-    }
-    // D2: Split / DDL under divergent tenant_ids must drain_prewrites cleanly & keep rows intact
-    let r_sum = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha").bearer_auth(&rw_key)
-        .json(&json!({ "sql": "SELECT SUM(v) FROM pt", "params": [] })).send().await.unwrap().json::<Value>().await.unwrap();
-    assert_eq!(r_sum["rows"][0][0].as_i64(), Some(30));
-    // D5: Mixed tenant auto-scoped local tx commit with Idempotency-Key replays 200 OK (NOT 404!)
-    let b_resp: Value = cli.post(format!("{rbase}/v1/tx/begin")).header("x-db-tenant", "alpha").bearer_auth(&rw_key).json(&json!({})).send().await.unwrap()
-        .json().await.unwrap();
-    let local_gtx = b_resp["tx_id"].as_str().unwrap().to_string(); let q_loc = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key).json(&json!({ "sql": "INSERT INTO lt VALUES (1, 100)", "params": [], "tx_id": local_gtx })).send().await.unwrap();
-    assert_eq!(q_loc.status().as_u16(), 200); let c1 = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key).header("idempotency-key", "idem-local-replay-1").json(&json!({ "tx_id": local_gtx })).send().await.unwrap();
-    assert_eq!(c1.status().as_u16(), 200); let c2 = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key).header("idempotency-key", "idem-local-replay-1").json(&json!({ "tx_id": local_gtx })).send().await.unwrap();
-    assert_eq!(c2.status().as_u16(), 200, "D5: retried local-scoped /v1/tx/commit with Idempotency-Key must replay 200 OK, not 404!");
-    // D6: ReadOnly principal attempting /v1/tx/commit on RW distributed tx must fail 403!
-    let d_resp: Value = cli.post(format!("{rbase}/v1/tx/begin")).header("x-db-tenant", "alpha").bearer_auth(&rw_key)
-        .header("x-db-distributed-tx", "true").json(&json!({})).send().await.unwrap().json().await.unwrap();
-    let dist_tx = d_resp["tx_id"].as_str().unwrap().to_string(); let q_d = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key).json(&json!({ "sql": "INSERT INTO pt VALUES (3, 30)", "params": [], "tx_id": dist_tx })).send().await.unwrap();
-    assert_eq!(q_d.status().as_u16(), 200); let ro_commit = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha")
-        .bearer_auth(&ro_key).json(&json!({ "tx_id": dist_tx })).send().await.unwrap();
-    assert_eq!(ro_commit.status().as_u16(), 403, "D6: ReadOnly / non-owner principal must NOT commit distributed RW tx!"); let _ = cli
-        .post(format!("{rbase}/v1/tx/rollback")).header("x-db-tenant", "alpha").bearer_auth(&rw_key).json(&json!({ "tx_id": dist_tx })).send().await.unwrap();
-    // D4: Mark cell-2 unhealthy & shut it down; rebalance must fail cleanly WITHOUT wedging cluster!
-    let p2 = primaries.pop().unwrap(); p2.shutdown().await; router.state.dist.as_ref().unwrap().cell_pool("cell-2")
-        .unwrap().primary().healthy.store(false, Ordering::Release);
-    let reb = cli.post(format!("{rbase}/v1/router/distributed/rebalance")).bearer_auth("adm-r5-4").json(&json!({ "tenant": "alpha", "dry_run": false }))
-        .send().await.unwrap();
-    assert!(reb.status().as_u16() == 200 || reb.status().as_u16() == 503, "D4 unexpected rebalance status {}", reb.status());
-    // Cluster MUST NOT be wedged by a stuck DdlJob: queries on healthy cell-1 local table still return 200!
-    let ok_after = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha").bearer_auth(&rw_key)
-        .json(&json!({ "sql": "SELECT COUNT(*) FROM lt", "params": [] })).send().await.unwrap();
-    assert_eq!(ok_after.status().as_u16(), 200, "D4 cluster was wedged after rebalance with unhealthy cell-2!");
-    cl.shutdown().await;
-}
-// ===========================================================================
 // R6-1: Percolator GC Safepoint Guard (ST1), Split Source Shared SST Pin (ST2),
 //       Non-Finite Float64 Dump Round-Trip (ST3), PutDataRef Compaction Safety (ST4)
 // ===========================================================================
@@ -905,72 +658,6 @@ async fn r6_2_sql_desc_dml_update_from_eqkey_collation_gidx_and_multi_recursive_
     post_sql_ok(&cli, &base, "CREATE TABLE r (n INT PRIMARY KEY)").await; post_sql_ok(&cli, &base, "INSERT INTO r VALUES (999)").await; let r_cte = post_sql_ok(
         &cli, &base, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 10 FROM r WHERE n < 15) SELECT n FROM r ORDER BY n",
     ).await; assert_eq!(r_cte["rows"], json!([[1], [2], [11], [12], [21], [22]]), "SQ8 3-branch WITH RECURSIVE read shadowed base table `r`"); node.shutdown().await;
-}
-// ===========================================================================
-// R6-3: Mixed $N/? Point Update (SQ5), Wildcard ORDER BY Ordinal (SQ6),
-//       Local Replay tx_id & Principal Isolation (RT1), ENUM Range Split (RT3),
-//       Idempotent Query Replay (RT4)
-// ===========================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r6_3_distributed_point_ph_wildcard_ord_enum_split_and_replay_isolation() {
-    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 1_500, auth_enabled: true, admin_token: Some("adm-r6-3".into()), settle_ms: 60, ..Default::default() }).await;
-    let (primaries, rbase, cli) = (&cl.primaries, cl.url(), cl.client.clone());
-    // Provision tenant `alpha` on both cells with two distinct RW principals
-    let alpha1: Value = cli.post(format!("{}/v1/admin/tenants", primaries[0].url())).bearer_auth("adm-r6-3").json(&json!({ "slug": "alpha", "name": "alpha" }))
-        .send().await.unwrap().json().await.unwrap();
-    let _ = cli.post(format!("{}/v1/admin/tenants", primaries[1].url())).bearer_auth("adm-r6-3").json(&json!({ "slug": "alpha", "name": "alpha" }))
-        .send().await.unwrap();
-    let rw_key1 = alpha1["initial_api_key"].as_str().unwrap().to_string(); let rw2_resp: Value = cli
-        .post(format!("{}/v1/admin/tenants/alpha/keys", primaries[0].url())).bearer_auth("adm-r6-3").json(&json!({ "role": "read_write" })).send()
-        .await.unwrap().json().await.unwrap();
-    let rw_key2 = rw2_resp["api_key"].as_str().unwrap().to_string(); let q_p = |sql: &str, params: Value| {
-        let c = cli.clone(); let b = rbase.clone(); let k = rw_key1.clone(); let s = sql.to_string(); async move {
-            let r = c.post(format!("{b}/v1/query")).header("x-db-tenant", "alpha").bearer_auth(&k)
-                .json(&json!({ "sql": s, "params": params })).send().await.unwrap();
-            let st = r.status().as_u16(); let txt = r.text().await.unwrap_or_default();
-            let val: Value = serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt })); assert_eq!(st, 200, "SQL `{s}` failed ({st}): {val}"); val
-        }
-    };
-    // SQ5: Mixed `$N` before `?` in distributed point UPDATE
-    q_p("CREATE TABLE tp (id INT PRIMARY KEY, a INT, b INT) PARTITION BY HASH(id) PARTITIONS 2", json!([])).await;
-    q_p("INSERT INTO tp VALUES (1, 10, 1), (2, 20, 2)", json!([])).await; q_p("UPDATE tp SET a = $2, b = 99 WHERE id = ?", json!([2, 200])).await;
-    let r_tp = q_p("SELECT id, a, b FROM tp ORDER BY id", json!([])).await;
-    assert_eq!(r_tp["rows"], json!([[1, 10, 1], [2, 200, 99]]), "SQ5 mixed $2 and ? misindexed placeholder");
-    // SQ6: Distributed `SELECT *, id ORDER BY 2 DESC` and backtick qualified wildcard
-    let r_w = q_p("SELECT *, id FROM tp ORDER BY 2 DESC", json!([])).await;
-    assert_eq!(r_w["rows"], json!([[2, 200, 99, 2], [1, 10, 1, 1]]), "SQ6 SELECT *, id ORDER BY 2 DESC sorted wrong column");
-    let r_qw = q_p("SELECT `tp`.* FROM tp ORDER BY id", json!([])).await;
-    assert_eq!(r_qw["rows"], json!([[1, 10, 1], [2, 200, 99]]), "SQ6 qualified backtick wildcard failed");
-    // RT3: ENUM RANGE partition split preserves ordinal Datum::Enum routing
-    q_p(
-        "CREATE TABLE te (k ENUM('z', 'a', 'm') PRIMARY KEY, v INT) PARTITION BY RANGE(k) (PARTITION p0 VALUES LESS THAN ('a'), PARTITION p1 VALUES LESS THAN MAXVALUE)",
-        json!([]),
-    ).await; q_p("INSERT INTO te VALUES ('z', 1), ('a', 2), ('m', 3)", json!([])).await;
-    q_p("ALTER TABLE te SPLIT PARTITION p1 AT ('m') INTO (PARTITION p1a, PARTITION p1b ON CELL 'cell-2')", json!([])).await;
-    let r_te_all = q_p("SELECT k, v FROM te ORDER BY v", json!([])).await;
-    assert_eq!(r_te_all["rows"], json!([["z", 1], ["a", 2], ["m", 3]]), "RT3 ENUM RANGE split lost or misrouted rows");
-    let r_te_pt = q_p("SELECT v FROM te WHERE k = 'm'", json!([])).await; assert_eq!(r_te_pt["rows"], json!([[3]]), "RT3 ENUM point lookup after split failed");
-    // RT1: local_commit_replays requires exact tx_id match & principal isolation
-    q_p("CREATE TABLE lt_r6 (id INT PRIMARY KEY, v INT)", json!([])).await; let b1: Value = cli.post(format!("{rbase}/v1/tx/begin")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key1).json(&json!({})).send().await.unwrap().json().await.unwrap();
-    let gtx1 = b1["tx_id"].as_str().unwrap().to_string(); let i1 = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key1).json(&json!({ "sql": "INSERT INTO lt_r6 VALUES (1, 10)", "params": [], "tx_id": gtx1 })).send().await.unwrap();
-    assert_eq!(i1.status().as_u16(), 200); let c1 = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha")
-        .bearer_auth(&rw_key1).header("idempotency-key", "idem-rt1-k").json(&json!({ "tx_id": gtx1 })).send().await.unwrap();
-    assert_eq!(c1.status().as_u16(), 200);
-    // Same principal + same tx_id + same key -> replays 200
-    let c_same = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha").bearer_auth(&rw_key1)
-        .header("idempotency-key", "idem-rt1-k").json(&json!({ "tx_id": gtx1 })).send().await.unwrap();
-    assert_eq!(c_same.status().as_u16(), 200, "RT1 same-tx replay failed");
-    // Different tx_id + same key MUST NOT return 200!
-    let c_wrong_tx = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha").bearer_auth(&rw_key1)
-        .header("idempotency-key", "idem-rt1-k").json(&json!({ "tx_id": "gtx:00000000-0000-0000-0000-000000000000" })).send().await.unwrap();
-    assert_ne!(c_wrong_tx.status().as_u16(), 200, "RT1 cross-tx_id replay bypass must NOT return 200!");
-    // Different principal + same tx_id + same key MUST NOT reuse rw_key1's replay!
-    let c_other_p = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha").bearer_auth(&rw_key2)
-        .header("idempotency-key", "idem-rt1-k").json(&json!({ "tx_id": gtx1 })).send().await.unwrap();
-    assert_ne!(c_other_p.status().as_u16(), 200, "RT1 cross-principal replay leakage must NOT return 200!");
-    cl.shutdown().await;
 }
 // ===========================================================================
 // R7-1: Async-Commit Immutable min_commit_ts on Retry + Mismatched commit_ts Reject (R7-3)
@@ -1098,54 +785,6 @@ async fn r7_2_online_index_delete_lock_tables_timeout_and_pitr_clone_no_locks() 
     node.shutdown().await;
 }
 // ===========================================================================
-// R7-3: Distributed DDL No Writer-Starvation Under Live OLTP Load (R7-1)
-//       & Distributed ENUM PK Under gbk_chinese_ci + Default Collation Fused 2PC (R7-11)
-// ===========================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r7_3_distributed_ddl_no_starvation_and_enum_pk_gbk_fused_2pc() {
-    use std::sync::atomic::AtomicBool;
-    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, lock_ttl_ms: 1_500, settle_ms: 60, ..Default::default() }).await;
-    let (rbase, cli) = (cl.url(), cl.client.clone());
-    // --- R7-1: SPLIT PARTITION must succeed on FIRST try under continuous 8-worker OLTP traffic ---
-    post_sql_ok(
-        &cli, &rbase,
-        "CREATE TABLE t_starve (id INT PRIMARY KEY, v INT) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN MAXVALUE)",
-    ).await; let vals = (0..200).map(|i| format!("({i}, {i})")).collect::<Vec<_>>().join(",");
-    post_sql_ok(&cli, &rbase, &format!("INSERT INTO t_starve VALUES {vals}")).await; let stop = Arc::new(AtomicBool::new(false)); let mut workers = Vec::new();
-    for w in 0..8usize {
-        let c = cli.clone(); let b = rbase.clone(); let s = stop.clone(); workers.push(tokio::spawn(async move {
-            let mut k = w; while !s.load(Ordering::Relaxed) {
-                let id = (k * 17) % 200; let _ = c.post(format!("{b}/v1/query")).json(&json!({
-                        "sql": if k % 2 == 0 { "UPDATE t_starve SET v = v + 1 WHERE id = ?" } else { "SELECT v FROM t_starve WHERE id = ?" }, "params": [id]
-                    })).send().await;
-                k += 1;
-            }
-        }));
-    }
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let (st_sp, v_sp) = post_sql(&cli, &rbase, "ALTER TABLE t_starve SPLIT PARTITION p1 AT (150) INTO (PARTITION p1a, PARTITION p1b ON CELL 'cell-2')").await;
-    stop.store(true, Ordering::Relaxed); for w in workers { let _ = w.await; }
-    assert_eq!(st_sp, 200, "R7-1: SPLIT PARTITION starved under concurrent OLTP load ({st_sp}): {v_sp}");
-    let cnt = post_sql_ok(&cli, &rbase, "SELECT COUNT(*) FROM t_starve").await; assert_eq!(cnt["rows"], json!([[200]]), "R7-1 row count lost on split");
-    // --- R7-11: Distributed ENUM PK under gbk_chinese_ci AND default utf8mb4_general_ci ---
-    post_sql_ok(&cli, &rbase, "CREATE TABLE te_gbk (k ENUM('open', 'closed') COLLATE gbk_chinese_ci PRIMARY KEY, v INT) PARTITION BY HASH(k) PARTITIONS 2").await;
-    post_sql_ok(&cli, &rbase, "INSERT INTO te_gbk VALUES ('open', 1), ('closed', 2)").await; let u_gbk = cli.post(format!("{rbase}/v1/query"))
-        .json(&json!({ "sql": "UPDATE te_gbk SET v = 10 WHERE k = ?", "params": ["open"] })).send().await.unwrap();
-    assert_eq!(u_gbk.status().as_u16(), 200, "R7-11 gbk_chinese_ci ENUM PK UPDATE failed: {}", u_gbk.text().await.unwrap_or_default());
-    let r_gbk = post_sql_ok(&cli, &rbase, "SELECT k, v FROM te_gbk ORDER BY v").await; assert_eq!(r_gbk["rows"], json!([["closed", 2], ["open", 10]]));
-    let d_gbk = cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "DELETE FROM te_gbk WHERE k = ?", "params": ["closed"] })).send().await.unwrap();
-    assert_eq!(d_gbk.status().as_u16(), 200, "R7-11 gbk ENUM DELETE failed");
-    post_sql_ok(&cli, &rbase, "CREATE TABLE te_ci (k ENUM('open', 'closed') PRIMARY KEY, v INT) PARTITION BY HASH(k) PARTITIONS 2").await;
-    post_sql_ok(&cli, &rbase, "INSERT INTO te_ci VALUES ('open', 1), ('closed', 2)").await; let batch_r = cli.post(format!("{rbase}/v1/tx/batch")).json(&json!({
-            "statements": [
-                { "sql": "UPDATE te_ci SET v = 100 WHERE k = ?", "params": ["open"] }, { "sql": "UPDATE te_ci SET v = 200 WHERE k = ?", "params": ["closed"] }
-            ]
-        })).send().await.unwrap();
-    assert_eq!(batch_r.status().as_u16(), 200, "R7-11 default-collation ENUM PK fused /v1/tx/batch failed: {}", batch_r.text().await.unwrap_or_default());
-    let r_ci = post_sql_ok(&cli, &rbase, "SELECT k, v FROM te_ci ORDER BY v").await; assert_eq!(r_ci["rows"], json!([["open", 100], ["closed", 200]]));
-    cl.shutdown().await;
-}
-// ===========================================================================
 // R8-1: CellLockTable Synchronous WAL Sync, Failed Pessimistic Upgrade Restore,
 //       and check_txn_status Zombie-Lock Self-Healing (R8-1 [P0])
 // ===========================================================================
@@ -1259,39 +898,7 @@ async fn r8_2_lock_tables_atomic_compiled_eval_isolation_and_functional_index_eq
     assert_eq!(r_js["rows"], json!([[1]]), "R8-8 functional index JSON_MERGE_PATCH(doc, '1') = 1 returned 0 rows"); node.shutdown().await;
 }
 // ===========================================================================
-// R8-3: Distributed read_preference=replica Without as_of_lsn (R8-2),
-//       Local RENAME Guard on Partitioned Table (R8-4), SHOW TABLE STATUS (R8-6)
-// ===========================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r8_3_distributed_replica_read_show_table_status_and_rename_guard() {
-    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, with_replicas: true, async_commit: false, settle_ms: 80, ..Default::default() }).await;
-    let (primaries, rbase, cli) = (&cl.primaries, cl.url(), cl.client.clone());
-    post_sql_ok(&cli, &rbase, "CREATE TABLE tp_r8 (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2").await;
-    post_sql_ok(&cli, &rbase, "CREATE GLOBAL UNIQUE INDEX uq_v ON tp_r8(v)").await; post_sql_ok(&cli, &rbase, "INSERT INTO tp_r8 VALUES (1, 10), (2, 20)").await;
-    // R8-2: Distributed read_preference=replica WITHOUT as_of_lsn must succeed cleanly!
-    tokio::time::sleep(Duration::from_millis(450)).await; let rep_r = cli.post(format!("{rbase}/v1/query")).header("x-db-read-preference", "replica")
-        .json(&json!({ "sql": "SELECT COUNT(*) FROM tp_r8", "params": [] })).send().await.unwrap();
-    assert_eq!(rep_r.status().as_u16(), 200, "R8-2 read_preference=replica without as_of_lsn failed: {}", rep_r.text().await.unwrap_or_default());
-    let rep_v: Value = rep_r.json().await.unwrap(); assert_eq!(rep_v["rows"], json!([[2]]));
-    // Causal RYW with read_preference=replica + x-db-min-lsn after a fresh write!
-    let ins_r = cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "INSERT INTO tp_r8 VALUES (3, 30)", "params": [] })).send().await.unwrap();
-    assert_eq!(ins_r.status().as_u16(), 200); let gts = ins_r.headers().get("x-db-global-ts").unwrap().to_str().unwrap().to_string();
-    let ryw_r = cli.post(format!("{rbase}/v1/query")).header("x-db-read-preference", "replica").header("x-db-min-lsn", &gts)
-        .json(&json!({ "sql": "SELECT COUNT(*) FROM tp_r8", "params": [] })).send().await.unwrap();
-    assert_eq!(ryw_r.status().as_u16(), 200, "R8-2 causal RYW read_preference=replica failed: {}", ryw_r.text().await.unwrap_or_default());
-    let ryw_v: Value = ryw_r.json().await.unwrap(); assert_eq!(ryw_v["rows"], json!([[3]]));
-    // R8-6: SHOW TABLE STATUS on database with populated partitioned table & __gidx_* must return 200 (no Corruption!)
-    let sts = post_sql_ok(&cli, &rbase, "SHOW TABLE STATUS").await; let names: Vec<String> = sts["rows"].as_array().unwrap()
-        .iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect();
-    assert!(!names.iter().any(|n| n.starts_with("__gidx_")), "R8-6 SHOW TABLE STATUS leaked internal __gidx_* table: {names:?}");
-    // R8-4: Direct local RENAME TABLE on partitioned table on cell-1 MUST be rejected!
-    let (st_rn, v_rn) = post_sql(&cli, &primaries[0].url(), "RENAME TABLE tp_r8 TO tp_evil").await;
-    assert!(st_rn >= 400, "R8-4 local RENAME TABLE on partitioned table must be rejected, got {st_rn}: {v_rn}");
-    let still_ok = post_sql_ok(&cli, &rbase, "SELECT COUNT(*) FROM tp_r8").await; assert_eq!(still_ok["rows"], json!([[3]]));
-    cl.shutdown().await;
-}
-// ===========================================================================
-// ROUND 9 REGRESSION TESTS — ALL 11 VERIFIED P0/P1 STABILITY & SECURITY FIXES
+// ROUND 9 REGRESSION TESTS — ALL VERIFIED SINGLE-NODE STABILITY & SECURITY FIXES
 // ===========================================================================
 
 #[tokio::test]
@@ -1393,10 +1000,9 @@ async fn test_r9_1_sql_lock_upgrade_session_oom_ddl_priv_trigger_and_quota() {
 }
 
 #[tokio::test]
-async fn test_r9_2_split_sst_tenant_bytes_clipping_and_dist_control_lease_barrier() {
-    use simpledb_server::dist_control::Control;
+async fn test_r9_2_split_sst_tenant_bytes_clipping() {
     use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage};
-    // 1. R9-3: Unclipped tenant_bytes on zero-copy split SST install
+    // R9-3: Unclipped tenant_bytes on zero-copy split SST install
     let d1 = tempfile::tempdir().unwrap(); let d2 = tempfile::tempdir().unwrap();
     let c1 = PrimaryStorage::open(open_cfg(&d1)).await.unwrap(); let c2 = PrimaryStorage::open(open_cfg(&d2)).await.unwrap();
     let p1 = PercolatorStorage::new(c1.clone());
@@ -1410,124 +1016,4 @@ async fn test_r9_2_split_sst_tenant_bytes_clipping_and_dist_control_lease_barrie
     assert_eq!(c2.tenant_storage_bytes(3), 0, "R9-3: unrelated Tenant 3 bytes must be strictly clipped out on destination Cell 2");
     assert_eq!(c2.all_tenant_storage_bytes().get(&3).copied().unwrap_or(0), 0, "R9-3: all_tenant_storage_bytes must NOT leak unrelated Tenant 3 on Cell 2");
     c1.graceful_shutdown().await.unwrap(); c2.graceful_shutdown().await.unwrap();
-    // 2. R9-2: Bootstrap CellControl.leases durable lease barrier across crash/restart
-    let d3 = tempfile::tempdir().unwrap();
-    let n1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "r9-boot", open_cfg(&d3), TxnConfig::default(), AuthConfig::default()).await
-    .unwrap(); let cli = Client::builder().no_gzip().no_zstd().build().unwrap(); let rpc = |url: &str, req: DistRpcReq| {
-        let body = bincode::serialize(&req).unwrap(); let fut = cli.post(format!("{url}{INTERNAL_DIST_RPC_PATH}")).body(body).send();
-        async move { let bytes = fut.await.unwrap().bytes().await.unwrap(); bincode::deserialize::<simpledb_common::DbResult<DistRpcResp>>(&bytes).unwrap() }
-    };
-    // Pin an active interactive tx at ts=500 and DO NOT call Leave before shutting down n1
-    // (clear_idle_barrier sees active pin -> preserves LEASE_BARRIER on disk just like a crash!)
-    assert!(rpc(&n1.url(), DistRpcReq::Control(Control::Pin("tx_live".into(), 500))).await.is_ok()); n1.shutdown().await;
-    let n2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "r9-boot", open_cfg(&d3), TxnConfig::default(), AuthConfig::default()).await.unwrap();
-    // GC(1000) MUST NOT advance FLOOR past pre-restart pinned ts 500!
-    let gc_resp = rpc(&n2.url(), DistRpcReq::Control(Control::Gc(1000))).await.unwrap();
-    let DistRpcResp::Ok(new_floor, _) = gc_resp else { panic!("expected Ok from Control::Gc, got {gc_resp:?}"); };
-    assert!(new_floor < 500, "R9-2: GC floor {new_floor} advanced past pre-restart pinned tx ts=500!");
-    // Exclusive DDL Enter MUST be rejected while restored pre-restart lease barrier is active!
-    let excl = rpc(&n2.url(), DistRpcReq::Control(Control::Enter { key: "ddl_after_crash".into(), snapshot: None, exclusive: true })).await;
-    assert!(excl.is_err(), "R9-2: exclusive DDL Enter must be fenced during restored lease barrier, got {excl:?}");
-    // Non-exclusive normal read/write Enter MUST still succeed immediately!
-    assert!(
-        rpc(&n2.url(), DistRpcReq::Control(Control::Enter { key: "rw_after_crash".into(), snapshot: None, exclusive: false })).await
-        .is_ok(), "R9-2: non-exclusive requests must remain unblocked after restart"
-    ); n2.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_r9_3_distributed_rc_multistmt_fused_batch_gidx_split_and_dist_quota() {
-    use simpledb_server::internal_dist::wire::TableTarget;
-    let cl = DistCluster::start_3cell().await;
-    let (router, primaries, rbase, cli) = (&cl.router, &cl.primaries, cl.url(), cl.client.clone());
-    // 1. R9-7: Multi-statement READ COMMITTED interactive distributed txn (no spurious WriteConflict + same-key lost-update protection)
-    post_sql_ok(&cli, &rbase, "CREATE TABLE t_rc (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
-    post_sql_ok(&cli, &rbase, "INSERT INTO t_rc VALUES (1, 10), (2, 20)").await; let beg1: Value = cli.post(format!("{rbase}/v1/tx/begin"))
-        .json(&json!({ "isolation": "read_committed" })).send().await.unwrap().json().await.unwrap();
-    let tx1 = beg1["tx_id"].as_str().unwrap().to_string();
-    // Stmt 1 updates id=1
-    let r1 = cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "UPDATE t_rc SET v = 11 WHERE id = 1", "tx_id": tx1 })).send().await.unwrap();
-    assert_eq!(r1.status().as_u16(), 200);
-    // Concurrent txn updates id=2 to 200!
-    post_sql_ok(&cli, &rbase, "UPDATE t_rc SET v = 200 WHERE id = 2").await;
-    // Stmt 2 in tx1 reads id=2 (200) and updates it to 205
-    let r2 = cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "UPDATE t_rc SET v = v + 5 WHERE id = 2", "tx_id": tx1 })).send().await.unwrap();
-    assert_eq!(r2.status().as_u16(), 200); let cm1 = cli.post(format!("{rbase}/v1/tx/commit")).json(&json!({ "tx_id": tx1 })).send().await.unwrap(); assert_eq!(
-        cm1.status().as_u16(), 200,
-        "R9-7: multi-statement READ COMMITTED distributed txn must commit without spurious WriteConflict: {}", cm1.text().await.unwrap_or_default()
-    ); assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id, v FROM t_rc ORDER BY id").await["rows"], json!([[1, 11], [2, 205]]));
-    // Same-key lost-update protection under READ COMMITTED: Stmt 1 & Stmt 2 both touch id=1
-    let beg2: Value = cli.post(format!("{rbase}/v1/tx/begin")).json(&json!({ "isolation": "read_committed" })).send().await.unwrap().json().await.unwrap();
-    let tx2 = beg2["tx_id"].as_str().unwrap().to_string(); assert_eq!(
-        cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "UPDATE t_rc SET v = v + 1 WHERE id = 1", "tx_id": tx2 })).send().await
-            .unwrap().status().as_u16(),
-        200
-    ); post_sql_ok(&cli, &rbase, "UPDATE t_rc SET v = 999 WHERE id = 1").await; assert_eq!(
-        cli.post(format!("{rbase}/v1/query")).json(&json!({ "sql": "UPDATE t_rc SET v = v + 2 WHERE id = 1", "tx_id": tx2 })).send().await
-            .unwrap().status().as_u16(),
-        200
-    ); let cm2 = cli.post(format!("{rbase}/v1/tx/commit")).json(&json!({ "tx_id": tx2 })).send().await.unwrap();
-    assert_eq!(cm2.status().as_u16(), 409, "R9-7: same-key concurrent update must still trigger 409 WriteConflict");
-    assert_eq!(post_sql_ok(&cli, &rbase, "SELECT v FROM t_rc WHERE id = 1").await["rows"], json!([[999]]));
-    // 2. R9-5: resolve_tbl returns StalePartitionEpoch (not masked by WriteConflict) after SPLIT PARTITION,
-    //    and fused batch works cleanly across concurrent SPLIT + CREATE GLOBAL UNIQUE INDEX!
-    post_sql_ok(
-        &cli, &rbase,
-        "CREATE TABLE t_fb (id BIGINT PRIMARY KEY, email VARCHAR(32) NOT NULL, bal BIGINT NOT NULL) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE)",
-    ).await; post_sql_ok(&cli, &rbase, "INSERT INTO t_fb VALUES (100, 'a@x', 0), (700, 'b@x', 0)").await;
-    let dist = router.state.dist.as_ref().unwrap().clone(); let old_meta = dist.catalog.get_cached("default", "default", "t_fb").unwrap();
-    let old_stamp = (old_meta.schema.table_id, old_meta.schema.schema_version, old_meta.partition_epoch);
-    post_sql_ok(&cli, &rbase, "ALTER TABLE t_fb SPLIT PARTITION p0 AT (500) INTO (PARTITION p0_a, PARTITION p0_b ON CELL 'cell-3')").await;
-    // Direct stale-stamp RPC to cell-1 MUST return StalePartitionEpoch (NOT WriteConflict)!
-    let stale_tgt = TableTarget { tenant: "default".into(), db: "default".into(), table: "t_fb".into(), stamp: Some(old_stamp) }; let stale_res = dist.rpc_cell(
-            "cell-1", &DistRpcReq::PartialRead(
-                "default".into(), "default".into(), dist.tso.allocate().await.unwrap().as_u64(), 0,
-                simpledb_server::internal_dist::wire::DistReadOp::ScanAllRows(stale_tgt),
-            ),
-        ).await;
-    assert!(
-        matches!(stale_res, Err(simpledb_common::DbError::StalePartitionEpoch {.. })),
-        "R9-5: resolve_tbl must return StalePartitionEpoch before schema_version check, got {stale_res:?}"
-    );
-    // Concurrent fused /v1/tx/batch during CREATE GLOBAL UNIQUE INDEX must keep base & index 100% consistent
-    let (cli_bg, rbase_bg) = (cli.clone(), rbase.clone()); let writer = tokio::spawn(async move {
-        let mut ok_n = 0i64; for _ in 0..20 {
-            let r = cli_bg.post(format!("{rbase_bg}/v1/tx/batch")).json(&json!({
-                    "statements": [{ "sql": "UPDATE t_fb SET bal = bal + 1 WHERE id = 100" }, { "sql": "UPDATE t_fb SET bal = bal + 1 WHERE id = 700" }]
-                })).send().await.unwrap();
-            if r.status().as_u16() == 200 {
-                let v: Value = r.json().await.unwrap(); assert_eq!(v["results"][0]["rows_affected"], 1, "R9-5: silent lost update on id=100: {v}");
-                assert_eq!(v["results"][1]["rows_affected"], 1, "R9-5: silent lost update on id=700: {v}"); ok_n += 1;
-            }
-        }
-        ok_n
-    }); tokio::time::sleep(Duration::from_millis(5)).await; post_sql_ok(&cli, &rbase, "CREATE GLOBAL UNIQUE INDEX uq_fb_em ON t_fb(email)").await;
-    let ok_n = writer.await.unwrap(); assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id, bal FROM t_fb ORDER BY id").await["rows"], json!([[100, ok_n], [700, ok_n]]));
-    // Update email via fused-eligible-looking batch now hits global index path cleanly!
-    let r_em = cli.post(format!("{rbase}/v1/tx/batch"))
-        .json(&json!({ "statements": [{ "sql": "UPDATE t_fb SET email = 'a2@x' WHERE id = 100" }, { "sql": "UPDATE t_fb SET email = 'b2@x' WHERE id = 700" }] }))
-        .send().await.unwrap();
-    assert_eq!(r_em.status().as_u16(), 200); assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'a2@x'").await["rows"], json!([[100]]));
-    assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'b2@x'").await["rows"], json!([[700]]));
-    // 3. R9-11b: Distributed tenant storage quota enforced on partitioned INSERT/UPDATE (DELETE allowed)
-    let mut t_key = String::new(); for p in primaries {
-        let v: Value = cli.post(format!("{}/v1/admin/tenants", p.url())).json(&json!({
-                "slug": "r9_dist_q", "quota": {
-                    "max_qps": 1000, "max_write_qps": 1000, "max_concurrent_queries": 16, "max_active_txns": 16, "max_storage_bytes": 512, "max_scan_rows": 10000,
-                    "max_query_timeout_ms": 5000
-                }
-            })).send().await.unwrap().json().await.unwrap();
-        if t_key.is_empty() { t_key = v["initial_api_key"].as_str().unwrap().to_string(); }
-    }
-    let dq = |sql: &str| {
-        let r = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "r9_dist_q").json(&json!({ "sql": sql, "params": [] }));
-        async move { let resp = r.send().await.unwrap(); (resp.status().as_u16(), resp.json::<Value>().await.unwrap()) }
-    }; assert_eq!(dq("CREATE TABLE tdq (id BIGINT PRIMARY KEY, pad TEXT) PARTITION BY HASH(id) PARTITIONS 3").await.0, 200);
-    let big = "Z".repeat(700); let mut hit_507 = false;
-    for i in 1..=10 { let (st, _) = dq(&format!("INSERT INTO tdq VALUES ({i}, '{big}')")).await; if st == 507 { hit_507 = true; break; } }
-    assert!(hit_507, "R9-11b: distributed partitioned INSERT must hit 507 StorageQuotaExceeded");
-    let (upd_st, upd_v) = dq("UPDATE tdq SET pad = 'still_blocked' WHERE id = 1").await;
-    assert_eq!(upd_st, 507, "R9-11b: distributed UPDATE over quota must return 507: {upd_v}"); let (del_st, del_v) = dq("DELETE FROM tdq WHERE id = 1").await;
-    assert_eq!(del_st, 200, "R9-11b: distributed DELETE must still succeed when over quota: {del_v}");
-    cl.shutdown().await;
 }

@@ -28,6 +28,13 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Verify Zero etcd Dependencies
+        run: |
+          cargo tree --locked --workspace -e normal,build,features > workspace-tree
+          if grep -iE 'etcd|simpledb-proto' workspace-tree || grep -ri etcd deploy/native; then
+            echo "Found forbidden etcd or simpledb-proto dependency!"
+            exit 1
+          fi
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace Tests
@@ -35,26 +42,15 @@ jobs:
           cargo build --locked --bin simpledb-cli
           cargo test --locked --workspace --no-fail-fast
 
-  live-etcd-and-minio-e2e:
-    name: Live etcd v3 & MinIO S3 E2E
+  live-minio-s3-and-raft-e2e:
+    name: Live MinIO S3 & Multi-Raft E2E
     runs-on: ubuntu-latest
-    services:
-      etcd:
-        image: quay.io/coreos/etcd:v3.5.17
-        ports:
-          - 2379:2379
-        env:
-          ETCD_NAME: simpledb-ci
-          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
-          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Wait for etcd from the runner
-        run: curl -fsS --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:2379/health | grep -q '"health":"true"'
       - name: Start live MinIO S3 container & create test bucket
         run: |
           docker run -d --name simpledb-minio -p 19000:9000 \
@@ -68,22 +64,15 @@ jobs:
           done
           docker exec simpledb-minio mc stat local/simpledb-ci-test
           curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:19000/minio/health/live
-      - name: Run live etcd v3 HA + PITR + Distributed E2E
-        env:
-          SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
-        run: |
-          cargo test -p simpledb-storage -- --ignored --nocapture --skip backup::tests::
-          cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
-          cargo test -p simpledb-bin --test distributed_v20_e2e -- --ignored --nocapture
-      - name: Run live MinIO S3 storage + compaction + recovery E2E
+      - name: Run live MinIO S3 single-node storage + compaction + recovery E2E
         env:
           SIMPLEDB_TEST_S3_ENDPOINT: http://127.0.0.1:19000
           SIMPLEDB_TEST_S3_BUCKET: simpledb-ci-test
           SIMPLEDB_TEST_S3_ACCESS_KEY: minioadmin
           SIMPLEDB_TEST_S3_SECRET_KEY: minioadmin
           SIMPLEDB_TEST_S3_REGION: us-east-1
-        run: cargo test -p simpledb-bin --test s3_minio_live_e2e -- --ignored --nocapture
-      - name: Check native dependency graph and Raft recovery on a private S3 prefix
+        run: cargo test --locked -p simpledb-bin --test s3_minio_live_e2e -- --ignored --nocapture
+      - name: Run Multi-Raft cluster & S3 archive recovery E2E
         env:
           SIMPLEDB_TEST_S3: s3://simpledb-ci-test/native
           AWS_ENDPOINT_URL: http://127.0.0.1:19000
@@ -91,16 +80,12 @@ jobs:
           AWS_SECRET_ACCESS_KEY: minioadmin
           AWS_REGION: us-east-1
         run: |
-          cargo tree --locked -p simpledb-bin --no-default-features -e normal,build,features > native-tree
-          if grep -i etcd native-tree || grep -ri etcd deploy/native; then exit 1; fi
-          cargo build --locked -p simpledb-bin --no-default-features --bin simpledb
-          # Each test owns its Tokio runtimes. Keep MinIO connections from
-          # being reused while a different test tears down its runtime.
-          cargo test --locked -p simpledb-storage --no-default-features --lib backup::tests:: -- --ignored --test-threads=1
-          cargo test --locked -p simpledb-server --no-default-features --test native_cluster -- --include-ignored --test-threads=1
-          cargo test --locked -p simpledb-router --no-default-features --test native -- --ignored --test-threads=1
+          cargo build --locked -p simpledb-bin --bin simpledb
+          cargo test --locked -p simpledb-storage --lib backup::tests:: -- --ignored --test-threads=1
+          cargo test --locked -p simpledb-server --test native_cluster -- --include-ignored --test-threads=1
+          cargo test --locked -p simpledb-router --test native -- --ignored --test-threads=1
           # These two fault drills require their own MinIO process to suspend.
-          cargo test --locked -p simpledb-router --no-default-features --test native_archive -- --ignored --test-threads=1 \
+          cargo test --locked -p simpledb-router --test native_archive -- --ignored --test-threads=1 \
             --skip ordered_cut_stall_bounded_debt_and_diskless_replay \
             --skip strict_open_prepare_then_independent_write_and_private_decision
       - name: Stop MinIO container
@@ -130,21 +115,20 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Build simpledb binary
-        run: cargo build --bin simpledb
-      - name: Start SimpleDB Standalone cluster (1 Primary + 2 Replicas + Router)
+        run: cargo build --locked --bin simpledb
+      - name: Start SimpleDB Standalone server
         run: |
           rm -rf /tmp/simpledb-ci-sdk
           mkdir -p /tmp/simpledb-ci-sdk
           ./target/debug/simpledb standalone \
             --listen 127.0.0.1:18000 \
             --storage file:///tmp/simpledb-ci-sdk \
-            --replicas 2 \
             --group-commit-ms 2 \
             --admin-token adm-secret > /tmp/simpledb-ci-sdk.log 2>&1 &
           echo $! > /tmp/simpledb-ci-sdk.pid
           for i in $(seq 1 40); do
-            if curl -sf http://127.0.0.1:18000/v1/health | grep -q '"healthy_replicas":2'; then
-              echo "Standalone cluster ready!"
+            if curl -sf http://127.0.0.1:18000/v1/health | grep -q '"status":"ok"'; then
+              echo "Standalone server ready!"
               break
             fi
             sleep 0.5
@@ -174,7 +158,7 @@ jobs:
           mkdir -p build
           javac -d build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
           java -cp build io.simpledb.sdk.SimpleDbClientTest
-      - name: Stop SimpleDB Standalone cluster
+      - name: Stop SimpleDB Standalone server
         if: always()
         run: |
           if [ -f /tmp/simpledb-ci-sdk.pid ]; then

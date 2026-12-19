@@ -117,6 +117,10 @@ pub enum DataRead {
         key: Bytes,
         ts: Option<u64>,
     },
+    PointAccess {
+        access: Access,
+        key: Bytes,
+    },
     SmallPoint(Access, Bytes),
     ArchiveWitness {
         from: Position,
@@ -284,6 +288,17 @@ impl Data {
 impl Cluster {
     pub fn query_memory(&self) -> Arc<simpledb_sql::TenantMemRegistry> {
         self.data.queries.clone()
+    }
+    pub fn copr_cache(&self) -> Arc<crate::internal_dist::CellCoprCache> {
+        self.data.copr_cache.clone()
+    }
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn try_acquire_complete_slot(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        self.complete_slots.clone().try_acquire_owned()
     }
     pub fn local_machine(&self, id: u64) -> DbResult<Arc<DataMachine>> {
         let peer = self.net.peer(id).ok_or(DbError::WriterFenced)?;
@@ -760,6 +775,14 @@ impl Cluster {
                 let view = machine.view();
                 DataReply::Point(
                     view.get_raw_with_ts(key, ts.unwrap_or(view.limit()).min(view.limit()))
+                        .await?,
+                )
+            }
+            DataRead::PointAccess { access, key } => {
+                machine.check_access(access)?;
+                let view = machine.view();
+                DataReply::Point(
+                    view.get_raw_with_ts(key, access.ts.min(view.limit()))
                         .await?,
                 )
             }

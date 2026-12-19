@@ -111,14 +111,6 @@ impl WalSegment {
                 record_count: u32::try_from(s.records.len()).unwrap_or(u32::MAX), is_fence_marker: s.is_fence_marker,
             })
         }
-        /// Fast header read when the caller already verified CRC32 on an async worker task.
-        #[cfg(feature = "etcd")]
-        pub(crate) fn peek_header_verified(data: &[u8]) -> R<WalHeader> {
-            if data.len() >= 12 + WAL_V5_HEADER_LEN && &data[0..8] == MAGICS[4] && (data[12 + 36] & !1) == 0 {
-                return Ok(Self::parse_v5_header(&data[12..12 + WAL_V5_HEADER_LEN]));
-            }
-            Self::peek_header(data)
-        }
         pub fn decode(data: &[u8]) -> R<Self> {
         bail_if!(data.len() < 12, cor("truncated wal header")); let m: &[u8; 8] = data[0..8].try_into().unwrap();
         let ver = MAGICS.iter().position(|x| *x == m).ok_or_else(|| cor("invalid wal header"))?;

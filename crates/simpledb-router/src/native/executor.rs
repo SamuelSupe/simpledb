@@ -48,13 +48,43 @@ impl DistributedQuery for NativeQueries {
             return Ok(None);
         }
         let f = frame()?;
+        *f.draft.lock() = None;
         if let Some(spec) = &parsed.partition_clause {
             if opts.as_of_lsn.is_some() {
                 return Err(DbError::ReadOnly);
             }
+            let [sqlparser::ast::Statement::CreateTable(ct)] = parsed.statements.as_slice() else {
+                return Err(DbError::SemanticError(
+                    "PARTITION BY is only supported on single CREATE TABLE statements".into(),
+                ));
+            };
+            if ct.temporary {
+                return Err(DbError::Unsupported(
+                    "PARTITION BY is not supported on TEMPORARY tables".into(),
+                ));
+            }
+            let part_name = |p: &sqlparser::ast::ObjectNamePart| match p {
+                sqlparser::ast::ObjectNamePart::Identifier(id) => id.value.clone(),
+                other => other.to_string().trim_matches('`').to_owned(),
+            };
+            let (eff_db, table) = match ct.name.0.as_slice() {
+                [tbl] => (opts.database.to_ascii_lowercase(), part_name(tbl).to_ascii_lowercase()),
+                [db, tbl] => (
+                    part_name(db).to_ascii_lowercase(),
+                    part_name(tbl).to_ascii_lowercase(),
+                ),
+                _ => {
+                    return Err(DbError::SyntaxError(format!(
+                        "unsupported multi-part object name '{}'",
+                        ct.name
+                    )));
+                }
+            };
             *f.draft.lock() = Some(Draft {
                 slug: t.tenant_slug.clone(),
-                db: opts.database.clone(),
+                tenant_id: t.tenant_id,
+                db: eff_db,
+                table,
                 spec: spec.clone(),
             });
             return Ok(None);
@@ -659,9 +689,10 @@ impl DistributedRuntime {
                 targets,
                 partial_plan,
             } => {
-                let mut merged = simpledb_sql::partial_agg::PartialAggMerger::new(
+                let mut merged = simpledb_sql::partial_agg::PartialAggMerger::new_with_qos(
                     &partial_plan,
                     Some(&meta.schema),
+                    &self.qos,
                 )?;
                 let op = Arc::new(DistReadOp::PartialAgg(
                     meta_target(&meta),
@@ -741,7 +772,7 @@ impl Input {
             // Schedule independent replicas, keeping a shared credit window
             // and aborting every child if the consumer or a sibling fails.
             let mut workers = tokio::task::JoinSet::new();
-            for (id, cid) in cells {
+            for (_id, cid) in cells {
                 if workers.len() == parallelism {
                     workers
                         .join_next()
@@ -755,39 +786,23 @@ impl Input {
                 let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
                 workers.spawn(async move {
                     let meta = &meta;
-                    let shard = rt.state.shard(id).await?;
-                    let compiled = scan.compile(&meta.schema)?;
                     let mut after = None;
                     while !tx.is_closed() {
                         tx.qos.check_deadline()?;
-                        let is_local_home = rt.state.cluster.compute_home(id)
-                            == Some(rt.state.cluster.net.local());
-                        let (rows, next) = if is_local_home
-                            && let Some(view) = &shard.view
-                        {
-                            compiled
-                                .direct_page(
-                                    view.as_ref(),
-                                    &meta.schema,
-                                    meta.tenant_id,
-                                    ts.min(view.limit()),
-                                    after.as_ref(),
-                                    simpledb_sql::dist_cell::CellBudget::from_qos(&tx.qos),
-                                )
-                                .await?
-                        } else {
-                            let op = DistReadOp::JoinPage(
-                                meta_target(meta),
-                                after.clone(),
-                                scan.clone(),
-                            );
-                            let DistRpcResp::RowPage(rows, next) = rt
-                                .partial_read_retry(meta, None, &cid, ts, pref, Arc::new(op))
-                                .await?
-                            else {
-                                return Err(DbError::WriterFenced);
-                            };
-                            (rows, next)
+                        // Always route through `partial_read_retry` so local-home shards run via
+                        // `Cluster::execute_native_compute` (isolated `olap_runtime()`, bounded
+                        // `olap_compute_semaphore()`, and cached `JOIN_SCAN_CACHE`) without
+                        // starving Raft/OLTP workers or recompiling `JoinScan` per shard.
+                        let op = DistReadOp::JoinPage(
+                            meta_target(meta),
+                            after.clone(),
+                            scan.clone(),
+                        );
+                        let DistRpcResp::RowPage(rows, next) = rt
+                            .partial_read_retry(meta, None, &cid, ts, pref, Arc::new(op))
+                            .await?
+                        else {
+                            return Err(DbError::WriterFenced);
                         };
                         if !rows.is_empty() && !tx.push(rows).await? {
                             return Ok(());

@@ -202,3 +202,63 @@ fn deep_audit_common_regressions() {
     let ms = CompiledSchema::compile(&serde_json::json!({"multipleOf": big_u64})); assert!(ms.validate_value(&serde_json::json!(big_u64)).is_ok());
     assert!(ms.validate_value(&serde_json::json!(big_u64 + 1)).is_err());
 }
+
+#[test]
+fn sec_json_path_double_star_dos_bomb_bounded() {
+    use simpledb_common::DbError;
+    // Consecutive `**` collapses cleanly into one.
+    let collapsed = JsonPath::parse("$**.**.**.a").unwrap();
+    assert_eq!(collapsed.segments.len(), 2);
+    // Too many non-adjacent `**` wildcards rejected at parse time.
+    let too_many = JsonPath::parse("$**[*]**[*]**[*]**[*]**[*].a");
+    assert!(matches!(too_many, Err(DbError::QueryLimitExceeded(_))));
+    // Even with 4 non-adjacent `**` wildcards on a deep nested tree, traversal step cap stops it fast!
+    let mut nested = serde_json::json!([1, 2, 3, 4]);
+    for _ in 0..64 {
+        nested = serde_json::json!({"a": nested, "b": 1});
+    }
+    let jb = Jsonb::try_from_serde_value(&nested).unwrap();
+    let bomb = JsonPath::parse("$**.a**.a**.a**.a").unwrap();
+    let res = jb.as_ref().try_extract_path(&bomb);
+    assert!(matches!(res, Err(DbError::QueryLimitExceeded(_))), "expected step/match cap");
+}
+
+#[test]
+fn sec_debug_redaction_time_parse_and_json_depth() {
+    use simpledb_common::config::{AuditSinkConfig, OidcConfig, S3Config};
+    use simpledb_common::types::parse_time_str_us;
+
+    // 1. Secret & URL redaction in Debug output
+    let oidc = OidcConfig {
+        static_jwks: Some(serde_json::json!({"keys": [{"kty": "oct", "k": "SUPER_SECRET_KEY"}]})),
+        ..Default::default()
+    };
+    let oidc_dbg = format!("{oidc:?}");
+    assert!(!oidc_dbg.contains("SUPER_SECRET_KEY"), "static_jwks leaked: {oidc_dbg}");
+    let audit = AuditSinkConfig {
+        webhook_url: Some("https://user:pass_secret@hooks.example.com/in?token=tok_secret".into()),
+        otlp_logs_endpoint: Some("https://u:p_secret@otel.example.com/v1/logs?key=secret_k_999".into()),
+        ..Default::default()
+    };
+    let audit_dbg = format!("{audit:?}");
+    assert!(!audit_dbg.contains("pass_secret") && !audit_dbg.contains("tok_secret") && !audit_dbg.contains("p_secret") && !audit_dbg.contains("secret_k_999"), "audit URLs leaked: {audit_dbg}");
+    let s3 = S3Config {
+        endpoint: Some("https://ak:sk_secret@s3.example.com?sig=sig_secret".into()),
+        ..Default::default()
+    };
+    let s3_dbg = format!("{s3:?}");
+    assert!(!s3_dbg.contains("sk_secret") && !s3_dbg.contains("sig_secret"), "S3 endpoint leaked: {s3_dbg}");
+
+    // 2. parse_time_str_us rejects negative fractional digits, trailing garbage, and empty fraction
+    assert!(parse_time_str_us("01:02:03.-5").is_err());
+    assert!(parse_time_str_us("01:02:03.123456xyz").is_err());
+    assert!(parse_time_str_us("01:02:03.").is_err());
+    assert_eq!(parse_time_str_us("01:02:03.25").unwrap(), (3723 * 1_000_000) + 250_000);
+
+    // 3. Datum::from_json_param enforces MAX_JSONB_DEPTH even on fallback
+    let mut deep = serde_json::json!(1);
+    for _ in 0..160 {
+        deep = serde_json::json!({"a": deep});
+    }
+    assert_eq!(Datum::from_json_param(&deep), Datum::Null);
+}

@@ -211,7 +211,7 @@ impl Cluster {
         // Monotonic-clock safe Leader Lease eliminates ReadIndex heartbeat RTTs on M & D.
         settings.lease_read = !self.baseline.read && !settings.ready_read_overlap;
         let peer = pool.start(replica, created, machine, settings).await?;
-        self.volume.bind(group)?;
+        self.volume.bind_async(group).await?;
         Ok(peer)
     }
     async fn mount_meta(&self, peer_id: u64) -> DbResult<()> {
@@ -329,7 +329,7 @@ impl Cluster {
             {
                 return Err(DbError::WriterFenced);
             }
-            self.volume.remember(&next)?;
+            self.volume.remember_async(next.clone()).await?;
             install(&self.net, &next)?;
             self.dispatch
                 .refresh(self.topology.load().as_deref(), &next);

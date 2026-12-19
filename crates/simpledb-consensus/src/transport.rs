@@ -18,15 +18,25 @@ use simpledb_common::{
     native::{ClusterSpec, Group, Node},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 mod read_replies;
 use read_replies::{Probe, ReadReplies};
-const FRAME: usize = 32 + 8 + 8 + 16;
+// Frame layout: [mac(32) | from(8) | to(8) | nonce(16) | sent_ms(8) | payload...]
+const HDR_PLAIN: usize = 8 + 8 + 16 + 8;
+const FRAME: usize = 32 + HDR_PLAIN;
+const MAX_FRAME_SKEW_MS: u64 = 60_000;
+const REPLAY_TTL_MS: u64 = MAX_FRAME_SKEW_MS + 5_000;
+const REPLAY_SHARDS: usize = 16;
+const MAX_REPLAY_ENTRIES: usize = 524_288;
+const MAX_REPLAY_ENTRIES_PER_SHARD: usize = MAX_REPLAY_ENTRIES / REPLAY_SHARDS;
 const LIMIT: usize = 64 << 20;
 const PATH: &str = "/internal/v1/raft";
 const BATCH_PATH: &str = "/internal/v1/raft/batch";
@@ -88,18 +98,81 @@ impl EndpointEntry {
     }
 }
 
+#[derive(Default)]
+struct ReplayCache {
+    seen: HashMap<(u64, Uuid), u64>,
+    order: VecDeque<(u64, u64, u64, Uuid)>,
+    // Per-sender `(watermark_sent_ms, expires_at_now_ms)` for capacity-evicted frames.
+    evicted_watermark: HashMap<u64, (u64, u64)>,
+}
+impl ReplayCache {
+    fn check_and_insert(&mut self, from: u64, nonce: Uuid, sent_ms: u64, now_ms: u64) -> DbResult<()> {
+        let cutoff = now_ms.saturating_sub(REPLAY_TTL_MS);
+        while let Some(&(seen_ms, _orig_sent, f, n)) = self.order.front() {
+            if seen_ms >= cutoff {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&(f, n)) == Some(&seen_ms) {
+                self.seen.remove(&(f, n));
+            }
+        }
+        if let Some(&(wm_sent, expires_at)) = self.evicted_watermark.get(&from) {
+            if now_ms > expires_at {
+                self.evicted_watermark.remove(&from);
+            } else if sent_ms <= wm_sent {
+                return Err(fault("replayed internal frame"));
+            }
+        }
+        if self.seen.contains_key(&(from, nonce)) {
+            return Err(fault("replayed internal frame"));
+        }
+        while self.seen.len() >= MAX_REPLAY_ENTRIES_PER_SHARD {
+            let Some((seen_ms, orig_sent, f, n)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&(f, n)) == Some(&seen_ms) {
+                self.seen.remove(&(f, n));
+                let expires_at = orig_sent
+                    .saturating_add(MAX_FRAME_SKEW_MS)
+                    .saturating_add(5_000);
+                if now_ms <= expires_at {
+                    let entry = self.evicted_watermark.entry(f).or_insert((0, 0));
+                    if orig_sent >= entry.0 {
+                        *entry = (orig_sent, expires_at.max(entry.1));
+                    }
+                }
+            }
+        }
+        self.seen.insert((from, nonce), now_ms);
+        self.order.push_back((now_ms, sent_ms, from, nonce));
+        Ok(())
+    }
+}
+
+type ClientFactory = Arc<dyn Fn(Option<[u8; 32]>) -> DbResult<reqwest::ClientBuilder> + Send + Sync>;
+
+enum CallError {
+    NotFound,
+    Other(simpledb_common::DbError),
+}
+
 #[derive(Clone)]
 pub struct Network(Arc<Inner>);
 struct Inner {
     local: u64,
     mac_base: Hmac<Sha256>,
     directory: RwLock<BTreeMap<u64, Arc<EndpointEntry>>>,
+    directory_gen: AtomicU64,
     routes: RwLock<BTreeMap<(u64, u64), u64>>,
     groups: BTreeMap<u64, Uuid>,
     peers: RwLock<BTreeMap<u64, Peer>>,
     control_client: reqwest::Client,
     oltp_client: reqwest::Client,
     bulk_client: reqwest::Client,
+    client_factory: ClientFactory,
+    pinned_clients: RwLock<HashMap<[u8; 32], Arc<[reqwest::Client; 3]>>>,
+    replay: [parking_lot::Mutex<ReplayCache>; REPLAY_SHARDS],
     budget: crate::CopyBudget,
     learner: RwLock<Option<(u64, u64)>>,
     replies: ReadReplies,
@@ -147,20 +220,23 @@ impl Network {
         b.build().map_err(fault)
     }
     pub fn new(spec: &ClusterSpec, local: u64, key: &[u8]) -> DbResult<Self> {
-        Self::with_client_factory(spec, local, key, || Ok(reqwest::Client::builder()))
+        Self::with_client_factory(spec, local, key, |_| Ok(reqwest::Client::builder()))
     }
     /// Build three physically isolated HTTP/2 connection pools (Control/Raft, OLTP, Bulk/OLAP)
     /// so heavy OLAP responses and Raft snapshots never head-of-line block heartbeats or OLTP.
+    /// Peers configured with `peer_cert_sha256` receive per-pin TLS verifiers enforcing leaf
+    /// certificate pinning during the TLS handshake before any request payload is transmitted.
     pub fn with_client_factory(
         spec: &ClusterSpec,
         local: u64,
         key: &[u8],
-        mut make_builder: impl FnMut() -> DbResult<reqwest::ClientBuilder>,
+        make_builder: impl Fn(Option<[u8; 32]>) -> DbResult<reqwest::ClientBuilder> + Send + Sync + 'static,
     ) -> DbResult<Self> {
-        let control_client = Self::build_lane_client(make_builder()?, TransportLane::Control)?;
-        let oltp_client = Self::build_lane_client(make_builder()?, TransportLane::Oltp)?;
-        let bulk_client = Self::build_lane_client(make_builder()?, TransportLane::Bulk)?;
-        Self::from_clients(spec, local, key, control_client, oltp_client, bulk_client)
+        let factory: ClientFactory = Arc::new(make_builder);
+        let control_client = Self::build_lane_client(factory(None)?, TransportLane::Control)?;
+        let oltp_client = Self::build_lane_client(factory(None)?, TransportLane::Oltp)?;
+        let bulk_client = Self::build_lane_client(factory(None)?, TransportLane::Bulk)?;
+        Self::from_clients(spec, local, key, control_client, oltp_client, bulk_client, factory)
     }
     fn from_clients(
         spec: &ClusterSpec,
@@ -169,6 +245,7 @@ impl Network {
         control_client: reqwest::Client,
         oltp_client: reqwest::Client,
         bulk_client: reqwest::Client,
+        client_factory: ClientFactory,
     ) -> DbResult<Self> {
         spec.validate()?;
         if local == 0 || key.len() < 32 {
@@ -194,17 +271,47 @@ impl Network {
             local,
             mac_base,
             directory: RwLock::new(directory),
+            directory_gen: AtomicU64::new(1),
             peers: Default::default(),
             routes: RwLock::new(routes),
             groups: spec.groups().map(|g| (g.id, g.uuid)).collect(),
             control_client,
             oltp_client,
             bulk_client,
+            client_factory,
+            pinned_clients: Default::default(),
+            replay: Default::default(),
             budget: crate::CopyBudget::new(spec.scheduling.recovery_bytes_per_sec),
             learner: Default::default(),
             replies: ReadReplies::default(),
             no_batch: Default::default(),
         })))
+    }
+    fn client_for(&self, pin: Option<[u8; 32]>, lane: TransportLane) -> DbResult<reqwest::Client> {
+        let idx = match lane {
+            TransportLane::Control => 0,
+            TransportLane::Oltp => 1,
+            TransportLane::Bulk => 2,
+        };
+        let Some(pin) = pin else {
+            return Ok(match lane {
+                TransportLane::Control => self.0.control_client.clone(),
+                TransportLane::Oltp => self.0.oltp_client.clone(),
+                TransportLane::Bulk => self.0.bulk_client.clone(),
+            });
+        };
+        if let Some(lanes) = self.0.pinned_clients.read().get(&pin) {
+            return Ok(lanes[idx].clone());
+        }
+        let f = &self.0.client_factory;
+        let built = Arc::new([
+            Self::build_lane_client(f(Some(pin))?, TransportLane::Control)?,
+            Self::build_lane_client(f(Some(pin))?, TransportLane::Oltp)?,
+            Self::build_lane_client(f(Some(pin))?, TransportLane::Bulk)?,
+        ]);
+        let mut cache = self.0.pinned_clients.write();
+        let entry = cache.entry(pin).or_insert(built);
+        Ok(entry[idx].clone())
     }
     /// Return Raft's actual ReadIndex heartbeat response over the authenticated
     /// request when both peers support it. Does not itself grant a read proof.
@@ -227,11 +334,15 @@ impl Network {
     /// Publish the complete set. In particular old peer IDs must stop routing
     /// as soon as removal is applied, even if a host remains in other groups.
     pub fn install(&self, nodes: BTreeMap<u64, Node>, routes: BTreeMap<(u64, u64), u64>) {
+        let active_pins: BTreeSet<[u8; 32]> =
+            nodes.values().filter_map(|n| n.peer_cert_sha256).collect();
         *self.0.directory.write() = nodes
             .into_iter()
             .map(|(id, n)| (id, Arc::new(EndpointEntry::new(n))))
             .collect();
         *self.0.routes.write() = routes;
+        self.0.pinned_clients.write().retain(|pin, _| active_pins.contains(pin));
+        self.0.directory_gen.fetch_add(1, Ordering::Release);
     }
     pub fn targets(&self, group: u64) -> Vec<u64> {
         self.0
@@ -249,6 +360,7 @@ impl Network {
             .directory
             .write()
             .insert(node.id, Arc::new(EndpointEntry::new(node)));
+        self.0.directory_gen.fetch_add(1, Ordering::Release);
     }
     pub fn node(&self, group: u64, peer: u64) -> Option<u64> {
         self.0.routes.read().get(&(group, peer)).copied()
@@ -286,8 +398,8 @@ impl Network {
             // Under mTLS, TLS AEAD (AES-GCM/ChaCha20-Poly1305) already protects the body;
             // authenticate header fields + payload length with cluster key to skip 4x full-body SHA256.
             mac.update(&[1u8]);
-            mac.update(&data[..32]);
-            mac.update(&((data.len() - 32) as u64).to_be_bytes());
+            mac.update(&data[..HDR_PLAIN]);
+            mac.update(&((data.len() - HDR_PLAIN) as u64).to_be_bytes());
         } else {
             mac.update(data);
         }
@@ -307,6 +419,7 @@ impl Network {
         out.extend(self.local().to_be_bytes());
         out.extend(to.to_be_bytes());
         out.extend(nonce.as_bytes());
+        out.extend(simpledb_common::now_unix_ms().to_be_bytes());
         out.extend(payload);
         let tag = self
             .mac(path, response, mtls, &out[32..])
@@ -327,13 +440,14 @@ impl Network {
         buf[32..40].copy_from_slice(&self.local().to_be_bytes());
         buf[40..48].copy_from_slice(&to.to_be_bytes());
         buf[48..64].copy_from_slice(nonce.as_bytes());
+        buf[64..72].copy_from_slice(&simpledb_common::now_unix_ms().to_be_bytes());
         let tag = self
             .mac(path, response, mtls, &buf[32..])
             .finalize()
             .into_bytes();
         buf[..32].copy_from_slice(&tag);
     }
-    fn open(&self, path: &str, response: bool, mtls: bool, frame: Bytes) -> DbResult<Request> {
+    fn open(&self, path: &str, response: bool, mtls: bool, frame: Bytes) -> DbResult<(Request, u64)> {
         if !(FRAME..=LIMIT + FRAME).contains(&frame.len()) {
             return Err(fault("unauthenticated frame"));
         }
@@ -365,15 +479,19 @@ impl Network {
         let from = u64::from_be_bytes(frame[32..40].try_into().unwrap());
         let to = u64::from_be_bytes(frame[40..48].try_into().unwrap());
         let nonce = Uuid::from_slice(&frame[48..64]).map_err(fault)?;
+        let sent_ms = u64::from_be_bytes(frame[64..72].try_into().unwrap());
         if to != self.local() {
             return Err(fault("invalid peer"));
         }
-        Ok(Request {
-            from,
-            nonce,
-            header_mac,
-            body: frame.slice(FRAME..),
-        })
+        Ok((
+            Request {
+                from,
+                nonce,
+                header_mac,
+                body: frame.slice(FRAME..),
+            },
+            sent_ms,
+        ))
     }
     pub fn verify(
         &self,
@@ -382,7 +500,7 @@ impl Network {
         leaf: Option<Extension<[u8; 32]>>,
     ) -> DbResult<Request> {
         let mtls = leaf.is_some();
-        let req = self.open(path, false, mtls, bytes)?;
+        let (req, sent_ms) = self.open(path, false, mtls, bytes)?;
         let leaf_hash = leaf.map(|v| v.0);
         if self
             .0
@@ -393,6 +511,13 @@ impl Network {
         {
             return Err(fault("peer TLS identity does not match sender"));
         }
+        let now_ms = simpledb_common::now_unix_ms();
+        if now_ms.abs_diff(sent_ms) > MAX_FRAME_SKEW_MS {
+            return Err(fault("stale or future internal frame"));
+        }
+        self.0.replay[(req.from as usize) & (REPLAY_SHARDS - 1)]
+            .lock()
+            .check_and_insert(req.from, req.nonce, sent_ms, now_ms)?;
         Ok(req)
     }
     pub fn reply(&self, path: &str, req: &Request, body: &[u8]) -> Vec<u8> {
@@ -419,12 +544,26 @@ impl Network {
         &self,
         lane: TransportLane,
         node: u64,
+        path: &str,
+        framed: Vec<u8>,
+        timeout: Duration,
+    ) -> DbResult<Bytes> {
+        match self.call_framed_raw(lane, node, path, framed, timeout).await {
+            Ok(b) => Ok(b),
+            Err(CallError::NotFound) => Err(fault("HTTP 404 Not Found")),
+            Err(CallError::Other(e)) => Err(e),
+        }
+    }
+    async fn call_framed_raw(
+        &self,
+        lane: TransportLane,
+        node: u64,
         mut path: &str,
         mut framed: Vec<u8>,
         timeout: Duration,
-    ) -> DbResult<Bytes> {
+    ) -> Result<Bytes, CallError> {
         if framed.len() < FRAME || framed.len() - FRAME > LIMIT {
-            return Err(fault("internal message too large"));
+            return Err(CallError::Other(fault("internal message too large")));
         }
         let endpoint = self
             .0
@@ -432,25 +571,22 @@ impl Network {
             .read()
             .get(&node)
             .cloned()
-            .ok_or_else(|| fault("unknown target"))?;
-        let mtls = endpoint.node.peer_cert_sha256.is_some();
-        let client = match lane {
-            TransportLane::Control => &self.0.control_client,
-            TransportLane::Oltp => &self.0.oltp_client,
-            TransportLane::Bulk => &self.0.bulk_client,
-        };
+            .ok_or_else(|| CallError::Other(fault("unknown target")))?;
+        let pin = endpoint.node.peer_cert_sha256;
+        let mtls = pin.is_some();
+        let client = self.client_for(pin, lane).map_err(CallError::Other)?;
         let reply_limit = if path == READ_PATH { READ_LIMIT } else { LIMIT };
         let (nonce, mut res) = loop {
             let nonce = Uuid::new_v4();
             self.sign_in_place(path, node, nonce, false, mtls, &mut framed);
             let retry_buf = (path == READ_PATH).then(|| framed.clone());
             let res = client
-                .post(endpoint.url(path)?)
+                .post(endpoint.url(path).map_err(CallError::Other)?)
                 .timeout(timeout)
                 .body(framed)
                 .send()
                 .await
-                .map_err(fault)?;
+                .map_err(|e| CallError::Other(fault(e)))?;
             // An older server has no read endpoint. Re-sign just this
             // heartbeat for the legacy endpoint, which replies out of band.
             if path == READ_PATH && res.status() == StatusCode::NOT_FOUND {
@@ -458,15 +594,24 @@ impl Network {
                 framed = retry_buf.unwrap();
                 continue;
             }
-            break (nonce, res.error_for_status().map_err(fault)?);
+            if res.status() == StatusCode::NOT_FOUND {
+                return Err(CallError::NotFound);
+            }
+            break (
+                nonce,
+                res.error_for_status()
+                    .map_err(|e| CallError::Other(fault(e)))?,
+            );
         };
-        if let Some(expected) = endpoint.node.peer_cert_sha256 {
+        if let Some(expected) = pin {
             let Some(der) = res
                 .extensions()
                 .get::<reqwest::tls::TlsInfo>()
                 .and_then(|tls| tls.peer_certificate())
             else {
-                return Err(fault("peer TLS identity does not match recipient"));
+                return Err(CallError::Other(fault(
+                    "peer TLS identity does not match recipient",
+                )));
             };
             let matched = if let Some(cached) = endpoint.verified_der.get() {
                 cached.as_slice() == der
@@ -475,7 +620,9 @@ impl Network {
             };
             if !matched {
                 if <[u8; 32]>::from(Sha256::digest(der)) != expected {
-                    return Err(fault("peer TLS identity does not match recipient"));
+                    return Err(CallError::Other(fault(
+                        "peer TLS identity does not match recipient",
+                    )));
                 }
                 let _ = endpoint.verified_der.set(der.to_vec());
             }
@@ -485,32 +632,38 @@ impl Network {
             .and_then(|tls| tls.peer_certificate())
             .is_some()
         {
-            return Err(fault("peer TLS identity does not match recipient"));
+            return Err(CallError::Other(fault(
+                "peer TLS identity does not match recipient",
+            )));
         }
-        let body_bytes = match res.chunk().await.map_err(fault)? {
+        let body_bytes = match res.chunk().await.map_err(|e| CallError::Other(fault(e)))? {
             None => Bytes::new(),
             Some(first) => {
                 if first.len() > reply_limit + FRAME {
-                    return Err(fault("oversized response"));
+                    return Err(CallError::Other(fault("oversized response")));
                 }
-                match res.chunk().await.map_err(fault)? {
+                match res.chunk().await.map_err(|e| CallError::Other(fault(e)))? {
                     None => first,
                     Some(second) => {
                         if first.len() + second.len() > reply_limit + FRAME {
-                            return Err(fault("oversized response"));
+                            return Err(CallError::Other(fault("oversized response")));
                         }
+                        // Cap pre-auth Vec capacity hint to prevent Content-Length heap amplification.
+                        const MAX_PREAUTH_HINT: usize = 64 << 10;
                         let cap = res
                             .content_length()
                             .map_or(first.len() + second.len(), |n| {
-                                (n as usize).min(reply_limit + FRAME)
+                                (n as usize).min(MAX_PREAUTH_HINT)
                             })
                             .max(first.len() + second.len());
                         let mut buf = Vec::with_capacity(cap);
                         buf.extend_from_slice(&first);
                         buf.extend_from_slice(&second);
-                        while let Some(chunk) = res.chunk().await.map_err(fault)? {
+                        while let Some(chunk) =
+                            res.chunk().await.map_err(|e| CallError::Other(fault(e)))?
+                        {
                             if buf.len() + chunk.len() > reply_limit + FRAME {
-                                return Err(fault("oversized response"));
+                                return Err(CallError::Other(fault("oversized response")));
                             }
                             buf.extend_from_slice(&chunk);
                         }
@@ -519,9 +672,11 @@ impl Network {
                 }
             }
         };
-        let reply = self.open(path, true, mtls, body_bytes)?;
+        let (reply, _) = self
+            .open(path, true, mtls, body_bytes)
+            .map_err(CallError::Other)?;
         if (reply.from, reply.nonce) != (node, nonce) {
-            return Err(fault("mismatched reply"));
+            return Err(CallError::Other(fault("mismatched reply")));
         }
         Ok(reply.body)
     }
@@ -582,6 +737,8 @@ impl Network {
             .map_err(|_| StatusCode::FORBIDDEN)?;
         let mut cur = &req.body[..];
         let mut count = 0usize;
+        let mut statuses = Vec::new();
+        let mut any_failed = false;
         while !cur.is_empty() {
             if cur.len() < 4 || count >= MAX_BATCH_MSGS {
                 return Err(StatusCode::BAD_REQUEST);
@@ -595,13 +752,16 @@ impl Network {
             cur = &cur[len..];
             count += 1;
             let id = u64::from_be_bytes(frame[..8].try_into().unwrap());
-            if self
+            let group_ok = self
                 .0
                 .groups
                 .get(&id)
-                .is_none_or(|g| g.as_bytes() != &frame[8..24])
-            {
-                return Err(StatusCode::CONFLICT);
+                .is_some_and(|g| g.as_bytes() == &frame[8..24]);
+            if !group_ok {
+                // Isolate group mismatch per item so healthy groups in the same batch still deliver.
+                statuses.push(0u8);
+                any_failed = true;
+                continue;
             }
             let msg =
                 Message::parse_from_bytes(&frame[24..]).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -617,16 +777,27 @@ impl Network {
                     | MsgTimeoutNow
                     | MsgRequestPreVote
                     | MsgRequestPreVoteResponse
-            ) || self.node(id, msg.from) != Some(req.from)
-                || self.node(id, msg.to) != Some(self.local())
-            {
+            ) {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if let Some(peer) = self.peer(id) {
-                let _ = peer.receive(msg);
+            if self.node(id, msg.from) != Some(req.from)
+                || self.node(id, msg.to) != Some(self.local())
+            {
+                // Isolate transient peer-route skew per item so unrelated healthy groups
+                // in the same HTTP batch are not dropped or marked unreachable.
+                statuses.push(0u8);
+                any_failed = true;
+                continue;
             }
+            if !crate::driver::valid_append_entries(&msg) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let delivered = self.peer(id).is_some_and(|peer| peer.receive(msg).is_ok());
+            statuses.push(u8::from(delivered));
+            any_failed |= !delivered;
         }
-        Ok(self.reply(BATCH_PATH, &req, &[]))
+        let reply_body = if any_failed { statuses.as_slice() } else { &[] };
+        Ok(self.reply(BATCH_PATH, &req, reply_body))
     }
     async fn receive(
         &self,
@@ -670,6 +841,9 @@ impl Network {
             || self.node(id, msg.to) != Some(self.local())
         {
             return Err(StatusCode::FORBIDDEN);
+        }
+        if !crate::driver::valid_append_entries(&msg) {
+            return Err(StatusCode::BAD_REQUEST);
         }
         let waiter = if path == READ_PATH {
             let probe = Probe::request(id, &msg).ok_or(StatusCode::BAD_REQUEST)?;
@@ -759,15 +933,16 @@ impl Network {
         Ok(())
     }
 
-    async fn send_batch(&self, target: u64, packets: &[Outbound]) -> DbResult<()> {
+    async fn send_batch(&self, target: u64, packets: &[Outbound]) -> DbResult<Vec<bool>> {
         if packets.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if packets.len() == 1 || self.0.no_batch.read().contains(&target) {
+            let mut results = Vec::with_capacity(packets.len());
             for p in packets {
-                self.send(p, false).await?;
+                results.push(self.send(p, false).await.is_ok());
             }
-            return Ok(());
+            return Ok(results);
         }
         let mut total = FRAME;
         for p in packets {
@@ -792,7 +967,7 @@ impl Network {
             p.message.write_to_vec(&mut framed).map_err(fault)?;
         }
         match self
-            .call_framed(
+            .call_framed_raw(
                 TransportLane::Control,
                 target,
                 BATCH_PATH,
@@ -801,15 +976,20 @@ impl Network {
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.to_string().contains("404") => {
-                self.0.no_batch.write().insert(target);
-                for p in packets {
-                    self.send(p, false).await?;
-                }
-                Ok(())
+            Ok(body) if body.is_empty() => Ok(vec![true; packets.len()]),
+            Ok(body) if body.len() == packets.len() => {
+                Ok(body.iter().map(|&b| b != 0).collect())
             }
-            Err(e) => Err(e),
+            Ok(_) => Err(fault("mismatched batch reply length")),
+            Err(CallError::NotFound) => {
+                self.0.no_batch.write().insert(target);
+                let mut results = Vec::with_capacity(packets.len());
+                for p in packets {
+                    results.push(self.send(p, false).await.is_ok());
+                }
+                Ok(results)
+            }
+            Err(CallError::Other(e)) => Err(e),
         }
     }
 
@@ -825,8 +1005,15 @@ impl Network {
         let copy = Arc::new(Semaphore::new(8));
         tokio::spawn(async move {
             let mut peer_lanes: HashMap<u64, mpsc::Sender<Outbound>> = HashMap::new();
+            let mut seen_dir_gen = 0u64;
             while let Some(packet) = rx.recv().await {
                 let Some(inner_arc) = inner.upgrade() else { break };
+                let cur_dir_gen = inner_arc.directory_gen.load(Ordering::Acquire);
+                if cur_dir_gen != seen_dir_gen {
+                    seen_dir_gen = cur_dir_gen;
+                    let dir = inner_arc.directory.read();
+                    peer_lanes.retain(|id, _| dir.contains_key(id));
+                }
                 let typ = packet.message.get_msg_type();
                 let packet = if typ == MessageType::MsgHeartbeatResponse && inner_arc.replies.enabled()
                 {
@@ -893,51 +1080,59 @@ impl Network {
                                     let Some(in_arc) = w_inner.upgrade() else { break };
                                     let net = Network(in_arc);
                                     let res = net.send_batch(target, &batch).await;
-                                    let ok = res.is_ok();
-                                    if let Err(e) = &res {
-                                        tracing::debug!(%e, target, count = batch.len(), "raft batch send failed");
-                                    }
-                                    for p in batch {
-                                        p.source.feedback(p.message.to, false, ok);
+                                    match res {
+                                        Ok(outcomes) => {
+                                            for (p, ok) in batch.into_iter().zip(outcomes) {
+                                                p.source.feedback(p.message.to, false, ok);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(%e, target, count = batch.len(), "raft batch send failed");
+                                            for p in batch {
+                                                p.source.feedback(p.message.to, false, false);
+                                            }
+                                        }
                                     }
                                 }
                             });
                             worker_txs.push(wtx);
                         }
-                        let mut rr = 0usize;
                         while let Some(first) = prx.recv().await {
                             if weak_inner.strong_count() == 0 {
                                 break;
                             }
-                            let mut batch = Vec::with_capacity(8);
+                            // Shard batches by `group % PEER_SEND_WORKERS` to preserve strict
+                            // per-(target, group) FIFO order (preventing `MsgAppend` reordering
+                            // that demotes pipelined `Replicate` back to `Probe`) while keeping
+                            // 4x parallel HTTP/2 concurrency across distinct Raft groups.
+                            let mut buckets: [Vec<Outbound>; PEER_SEND_WORKERS] =
+                                std::array::from_fn(|_| Vec::new());
+                            let mut total = 1usize;
                             let mut bytes = 28 + first.message.compute_size() as usize;
-                            batch.push(first);
-                            while batch.len() < MAX_BATCH_MSGS && bytes < MAX_BATCH_BYTES {
+                            buckets[(first.group as usize) % PEER_SEND_WORKERS].push(first);
+                            while total < MAX_BATCH_MSGS && bytes < MAX_BATCH_BYTES {
                                 match prx.try_recv() {
                                     Ok(next) => {
                                         bytes += 28 + next.message.compute_size() as usize;
-                                        batch.push(next);
+                                        total += 1;
+                                        buckets[(next.group as usize) % PEER_SEND_WORKERS]
+                                            .push(next);
                                     }
                                     Err(_) => break,
                                 }
                             }
-                            // Pick the worker with highest free queue capacity (round-robin tiebreak).
-                            let mut chosen = rr % PEER_SEND_WORKERS;
-                            let mut best_cap = worker_txs[chosen].capacity();
-                            for offset in 1..PEER_SEND_WORKERS {
-                                let idx = (rr + offset) % PEER_SEND_WORKERS;
-                                let cap = worker_txs[idx].capacity();
-                                if cap > best_cap {
-                                    best_cap = cap;
-                                    chosen = idx;
+                            for (idx, batch) in buckets.into_iter().enumerate() {
+                                if batch.is_empty() {
+                                    continue;
                                 }
-                            }
-                            rr = rr.wrapping_add(1);
-                            if let Err(mpsc::error::TrySendError::Full(batch) | mpsc::error::TrySendError::Closed(batch)) =
-                                worker_txs[chosen].try_send(batch)
-                            {
-                                for p in batch {
-                                    p.source.feedback(p.message.to, false, false);
+                                if let Err(
+                                    mpsc::error::TrySendError::Full(batch)
+                                    | mpsc::error::TrySendError::Closed(batch),
+                                ) = worker_txs[idx].try_send(batch)
+                                {
+                                    for p in batch {
+                                        p.source.feedback(p.message.to, false, false);
+                                    }
                                 }
                             }
                         }
@@ -1070,6 +1265,8 @@ mod tests {
         let req = b.verify(PATH, frame.clone(), None).unwrap();
         assert_eq!(req.from, 1);
         assert_eq!(req.body.as_ref(), b"payload");
+        // Replaying the same authenticated frame must be rejected.
+        assert!(b.verify(PATH, frame.clone(), None).is_err());
         assert!(b.verify(SNAP_PATH, frame.clone(), None).is_err());
         assert!(a.verify(PATH, frame.clone(), None).is_err());
         assert!(b.open(PATH, true, false, frame.clone()).is_err());
@@ -1083,18 +1280,40 @@ mod tests {
         let mut source = spec.nodes[0].clone();
         source.peer_cert_sha256 = Some([5; 32]);
         b.set_node(source);
+        let frame2: Bytes = a
+            .frame(PATH, 2, Uuid::new_v4(), false, true, b"payload")
+            .into();
         assert!(
-            b.verify(PATH, frame.clone(), Some(Extension([5; 32])))
+            b.verify(PATH, frame2.clone(), Some(Extension([5; 32])))
                 .is_ok()
         );
+        // Replay of mTLS frame must also be rejected.
         assert!(
-            b.verify(PATH, frame.clone(), Some(Extension([9; 32])))
+            b.verify(PATH, frame2.clone(), Some(Extension([5; 32])))
                 .is_err()
         );
-        assert!(b.verify(PATH, frame.clone(), None).is_err());
-        let mut tamper = frame.to_vec();
+        let frame3: Bytes = a
+            .frame(PATH, 2, Uuid::new_v4(), false, true, b"payload")
+            .into();
+        assert!(
+            b.verify(PATH, frame3.clone(), Some(Extension([9; 32])))
+                .is_err()
+        );
+        assert!(b.verify(PATH, frame3.clone(), None).is_err());
+        let mut tamper = frame3.to_vec();
         tamper[FRAME] ^= 1;
         assert!(b.verify(PATH, tamper.into(), None).is_err());
+
+        // Stale or far-future timestamps must be rejected even with a valid MAC.
+        let mut stale = a.frame(PATH, 2, Uuid::new_v4(), false, true, b"old");
+        let old_ms = simpledb_common::now_unix_ms().saturating_sub(MAX_FRAME_SKEW_MS + 10_000);
+        stale[64..72].copy_from_slice(&old_ms.to_be_bytes());
+        let stale_tag = a.mac(PATH, false, true, &stale[32..]).finalize().into_bytes();
+        stale[..32].copy_from_slice(&stale_tag);
+        assert!(
+            b.verify(PATH, stale.into(), Some(Extension([5; 32])))
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -1220,6 +1439,89 @@ mod tests {
                 p.shutdown().await;
             }
             task.abort();
+        }
+    }
+
+    #[test]
+    fn a6_replay_cache_evicted_watermark_expires_after_skew_window() {
+        let mut cache = ReplayCache::default();
+        let now0 = 1_000_000u64;
+        // Fill shard past MAX_REPLAY_ENTRIES_PER_SHARD to trigger eviction watermark.
+        for i in 0..=(MAX_REPLAY_ENTRIES_PER_SHARD as u64) {
+            cache
+                .check_and_insert(7, Uuid::new_v4(), now0 + i, now0 + i)
+                .unwrap();
+        }
+        // Old timestamp at or below evicted watermark is rejected while watermark is live.
+        assert!(cache.check_and_insert(7, Uuid::new_v4(), now0, now0 + 100).is_err());
+        // Once now advances past watermark expiration (orig_sent + MAX_FRAME_SKEW_MS + 5_000),
+        // watermark is cleared and does not permanently block sender 7.
+        let after_exp = now0 + MAX_FRAME_SKEW_MS + 10_000;
+        assert!(cache.check_and_insert(7, Uuid::new_v4(), now0, after_exp).is_ok());
+        assert!(!cache.evicted_watermark.contains_key(&7));
+    }
+
+    #[tokio::test]
+    async fn a4_receive_batch_isolates_single_peer_route_mismatch() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = ClusterSpec::parse(include_bytes!(
+            "../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let g1 = spec.groups().nth(1).unwrap();
+        let g2 = spec.groups().nth(2).unwrap();
+        let net2 = Network::new(&spec, 2, &[7; 32]).unwrap();
+        let mut peers = Vec::new();
+        for group in [&g1, &g2] {
+            let replica = Replica {
+                peer: 2,
+                group: group.clone(),
+                identity: spec.identity,
+                learner: false,
+            };
+            let peer = Peer::start(
+                Journal::open(&root.path().join(format!("n2_g{}", group.id))).unwrap(),
+                replica,
+                true,
+                Arc::new(Echo),
+                net2.dispatcher(128),
+                Settings::default(),
+            )
+            .await
+            .unwrap();
+            net2.attach(group, peer.clone()).unwrap();
+            peers.push(peer);
+        }
+        let net1 = Network::new(&spec, 1, &[7; 32]).unwrap();
+        // Item 0: mismatched route (msg.from = 99 != req.from = 1); Item 1: valid MsgHeartbeat on g2.
+        let mut bad_msg = Message::default();
+        bad_msg.set_msg_type(MessageType::MsgHeartbeat);
+        bad_msg.from = 99;
+        bad_msg.to = 2;
+        let mut ok_msg = Message::default();
+        ok_msg.set_msg_type(MessageType::MsgHeartbeat);
+        ok_msg.from = 1;
+        ok_msg.to = 2;
+        let mut payload = Vec::new();
+        for (g, msg) in [(&g1, &bad_msg), (&g2, &ok_msg)] {
+            let mut item = Vec::new();
+            item.extend_from_slice(&g.id.to_be_bytes());
+            item.extend_from_slice(g.uuid.as_bytes());
+            msg.write_to_vec(&mut item).unwrap();
+            payload.extend_from_slice(&(item.len() as u32).to_be_bytes());
+            payload.extend_from_slice(&item);
+        }
+        let nonce = Uuid::new_v4();
+        let framed = net1.frame(BATCH_PATH, 2, nonce, false, false, &payload);
+        let reply_bytes = net2.receive_batch(Bytes::from(framed), None).await.unwrap();
+        let (reply, _) = net1.open(BATCH_PATH, true, false, Bytes::from(reply_bytes)).unwrap();
+        assert_eq!(
+            reply.body.as_ref(),
+            &[0u8, 1u8],
+            "mismatched route item must fail individually without 403-aborting healthy items"
+        );
+        for p in peers {
+            p.shutdown().await;
         }
     }
 }

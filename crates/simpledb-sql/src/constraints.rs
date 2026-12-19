@@ -172,7 +172,7 @@ fns! {
     // BUG-32: Require exact collation equality whenever the parent/required collation is CI.
     fn match_btree_idx<'a>(schema: &'a Schema, cols: &[String], req_colls: &[C]) -> Option<(&'a Idx, Vec<usize>)> => {
         'outer: for idx in &schema.indexes {
-            go!(cont idx.state != IndexState::Ready || !matches!(idx.kind, IndexKind::BTree) || idx.columns.len() < cols.len());
+            go!(cont idx.state != IndexState::Ready || !matches!(idx.kind, IndexKind::BTree) || idx.columns.len() < cols.len() || idx.has_desc() || idx.has_prefix());
             go!(cont idx.is_unique && idx.columns[cols.len()..].iter()
                 .any(|ic| schema.column_index(ic).is_none_or(|ci| schema.columns[ci].nullable)));
             let mut perm = Vec::with_capacity(cols.len()); for ic in &idx.columns[..cols.len()] {

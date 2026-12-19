@@ -1,11 +1,7 @@
 //! Native transaction routing. Membership changes never rehash existing keys.
-#[cfg(not(feature = "managed"))]
 mod catalog;
-#[cfg(not(feature = "managed"))]
 pub(crate) mod executor;
-#[cfg(not(feature = "managed"))]
 pub mod http;
-#[cfg(not(feature = "managed"))]
 mod store;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -72,7 +68,6 @@ impl TxnRouter {
             Protocol::One
         } else if spec.dr.mode == Mode::Balanced
             && !self.cluster.baseline.two_phase
-            && !c.dr_strict
             && c.async_commit
             && keys <= c.async_commit_max_keys
             && secondary_bytes <= c.async_commit_max_secondary_bytes
@@ -259,9 +254,16 @@ impl Replay {
         if router.cluster.spec.dr.mode == Mode::Strict && f.protected_lsn < f.lsn {
             return Err(DbError::ServerBusy("replay publication pending".into()));
         }
-        let q = DataRead::Point {
+        let q = DataRead::PointAccess {
+            access: simpledb_storage::engine::native::gate::Access {
+                instance: snap.instance,
+                ts: snap.ts.min(f.visible_ts),
+                proof: snap.ticket.guard,
+                tables: vec![],
+                schema: snap.ticket.schema,
+                epoch: f.epoch,
+            },
             key: self.key.clone(),
-            ts: Some(snap.ts.min(f.visible_ts)),
         };
         match router.cluster.read_group(owner, q).await? {
             DataReply::Point(Some((ts, raw))) => {

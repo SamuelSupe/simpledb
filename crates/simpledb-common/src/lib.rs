@@ -17,13 +17,9 @@ macro_rules! const_u8 { ($v:vis $($n:ident = $x:expr),* $(,)?) => { $($v const $
 macro_rules! ensure { ($c:expr => $e:expr) => { if !$c { return Err($e); } }; ($c:expr, $e:expr) => { if !$c { return Err($e); } }; }
 pub(crate) use impl_ord_by;
 pub mod cgroup;
-pub mod cluster;
 pub mod codec;
 pub mod config;
-pub mod dr;
 pub mod error;
-#[cfg(feature = "etcd")]
-pub mod etcd;
 pub mod isolation;
 pub mod json_schema;
 pub mod jsonb;

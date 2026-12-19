@@ -6,7 +6,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use simpledb_common::config::{AuditSinkConfig, AuthConfig, ObjectStoreConfig, OtelConfig, StorageConfig, TxnConfig};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::{ServerOptions, compute_hmac_sha256_hex, start_primary_node_with_options};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -46,24 +45,16 @@ async fn test_audit_sinks_otel_tracing_and_openapi_e2e() {
             }), otel: Some(OtelConfig { otlp_traces_endpoint: Some(collector_url.clone()), service_name: "simpledb-primary".into(), flush_interval_ms: 100 }),
             ..ServerOptions::default()
         },
-    ).await.unwrap(); let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), primary.url(), vec![], RouterOptions {
-            admin_token: Some("adm-tok".into()),
-            otel: Some(OtelConfig { otlp_traces_endpoint: Some(collector_url.clone()), service_name: "simpledb-router".into(), flush_interval_ms: 100 }),
-            ..RouterOptions::default()
-        },
     ).await.unwrap(); let http = reqwest::Client::new();
-    // 3. Verify OpenAPI 3.1.0 & Interactive Docs on BOTH Router and Primary
-    for base in [router.url(), primary.url()] {
-        let spec_resp = http.get(format!("{base}/v1/openapi.json")).send().await.unwrap();
-        assert_eq!(spec_resp.status(), 200); let spec: serde_json::Value = spec_resp.json().await.unwrap();
-        assert_eq!(spec["openapi"], "3.1.0"); assert!(spec["paths"]["/v1/query"].is_object()); assert!(spec["paths"]["/v1/router/topology"].is_object());
-        let docs_resp = http.get(format!("{base}/v1/docs")).send().await.unwrap(); assert_eq!(docs_resp.status(), 200);
-        let html = docs_resp.text().await.unwrap(); assert!(html.contains("/v1/openapi.json"));
-    }
-    // 4. Execute DDL + SELECT via Router with explicit W3C traceparent
+    // 3. Verify OpenAPI 3.1.0 & Interactive Docs
+    let spec_resp = http.get(format!("{}/v1/openapi.json", primary.url())).send().await.unwrap();
+    assert_eq!(spec_resp.status(), 200); let spec: serde_json::Value = spec_resp.json().await.unwrap();
+    assert_eq!(spec["openapi"], "3.1.0"); assert!(spec["paths"]["/v1/query"].is_object());
+    let docs_resp = http.get(format!("{}/v1/docs", primary.url())).send().await.unwrap(); assert_eq!(docs_resp.status(), 200);
+    let html = docs_resp.text().await.unwrap(); assert!(html.contains("/v1/openapi.json"));
+    // 4. Execute DDL + SELECT with explicit W3C traceparent
     let incoming_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"; let incoming_parent_span = "00f067aa0ba902b7";
-    let tp = format!("00-{incoming_trace_id}-{incoming_parent_span}-01"); let ddl_resp = http.post(format!("{}/v1/query", router.url()))
+    let tp = format!("00-{incoming_trace_id}-{incoming_parent_span}-01"); let ddl_resp = http.post(format!("{}/v1/query", primary.url()))
         .header("traceparent", &tp).json(&serde_json::json!({ "sql": "CREATE TABLE obs_t (id INT PRIMARY KEY, v VARCHAR(32))" })).send().await.unwrap();
     assert_eq!(ddl_resp.status(), 200);
     assert_eq!(ddl_resp.headers().get("x-db-trace-id").and_then(|v| v.to_str().ok()), Some(incoming_trace_id), "response must echo W3C trace id");
@@ -91,23 +82,21 @@ async fn test_audit_sinks_otel_tracing_and_openapi_e2e() {
     let otlp_logs = collector.otlp_logs.lock().await; assert!(!otlp_logs.is_empty(), "expected OTLP /v1/logs audit payload");
     let all_log_records: usize = otlp_logs.iter().filter_map(|p| { p["resourceLogs"][0]["scopeLogs"][0]["logRecords"].as_array().map(Vec::len) }).sum();
     assert!(all_log_records >= 2, "expected >=2 OTLP log records, got {all_log_records}");
-    // 8. Verify Cross-Node OTLP Distributed Trace Linkage (Router -> Primary)
-    let otlp_traces = collector.otlp_traces.lock().await; let mut router_span: Option<serde_json::Value> = None;
+    // 8. Verify OTLP Trace Linkage to incoming client traceparent
+    let otlp_traces = collector.otlp_traces.lock().await;
     let mut primary_span: Option<serde_json::Value> = None; for batch in otlp_traces.iter() {
         if let Some(spans) = batch["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array() {
             for sp in spans {
-                if sp["traceId"] == incoming_trace_id {
-                    if sp["name"] == "router.forward" { router_span = Some(sp.clone()); }
-                    if sp["name"] == "simpledb.query" { primary_span = Some(sp.clone()); }
+                if sp["traceId"] == incoming_trace_id && sp["name"] == "simpledb.query" {
+                    primary_span = Some(sp.clone());
                 }
             }
         }
     }
-    let r_sp = router_span.expect("expected router.forward OTLP span"); let p_sp = primary_span.expect("expected simpledb.query OTLP span");
-    assert_eq!(r_sp["parentSpanId"], incoming_parent_span, "router span must link to client traceparent");
-    assert_eq!(p_sp["parentSpanId"], r_sp["spanId"], "primary span must be direct child of router span");
+    let p_sp = primary_span.expect("expected simpledb.query OTLP span");
+    assert_eq!(p_sp["parentSpanId"], incoming_parent_span, "primary span must link to client traceparent");
     // 9. Verify Prometheus audit export metrics
     let metrics_text = http.get(format!("{}/v1/metrics", primary.url())).send().await.unwrap().text().await.unwrap();
     assert!(metrics_text.contains("simpledb_audit_exported_total")); assert!(metrics_text.contains("simpledb_audit_dropped_total{role=\"primary\"} 0"));
-    router.shutdown().await; primary.shutdown().await; collector_task.abort();
+    primary.shutdown().await; collector_task.abort();
 }

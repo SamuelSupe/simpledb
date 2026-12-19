@@ -504,15 +504,33 @@ impl Cluster {
             count: batch.iter().map(|w| w.0.count).sum(),
             ids: batch.iter().map(|w| w.0.ids).sum(),
             floor: batch.iter().map(|w| w.0.floor).max().unwrap().max(s.lower),
-            logged: batch.iter().any(|w| w.0.logged || w.0.ids != 0),
+            logged: batch.iter().any(|w| w.0.logged),
         };
         let mut range = alloc.take(&req, barrier, s.latest, self.spec.identity)?;
         if range.is_none() {
             alloc.invalidate();
             self.clock.metrics.proposals.fetch_add(1, Relaxed);
-            let ack = peer
-                .propose(encode(&MetaCommand::Admission(Command::Reserve(req)))?)
-                .await?;
+            // Pre-reserve a volatile ID chunk on unlogged ID requests so subsequent ID
+            // allocations stay in-memory and do not repeatedly burn 30s TSO windows.
+            let mut prop_req = req;
+            if !prop_req.logged && prop_req.ids > 0 {
+                prop_req.ids = prop_req.ids.max(256);
+            }
+            let ack = match peer
+                .propose(encode(&MetaCommand::Admission(Command::Reserve(prop_req)))?)
+                .await
+            {
+                Ok(ack) => ack,
+                Err(DbError::ServerBusy(_)) if prop_req.ids > req.ids => {
+                    prop_req = Request {
+                        batch: Uuid::new_v4(),
+                        ..req
+                    };
+                    peer.propose(encode(&MetaCommand::Admission(Command::Reserve(prop_req)))?)
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             let MetaReply::Admission(v) = decode::<DbResult<MetaReply>>(&ack.result)?? else {
                 return Err(unavailable());
             };
@@ -524,12 +542,12 @@ impl Cluster {
             if s.retiring
                 || s.latest != Some(w)
                 || w.position != barrier
-                || w.request.batch != req.batch
+                || w.request.batch != prop_req.batch
                 || w.request.term != barrier.term
             {
                 return Err(DbError::WriterFenced);
             }
-            if req.logged {
+            if prop_req.logged {
                 range = Some(w)
             } else {
                 alloc.install(w);
@@ -785,7 +803,7 @@ impl Cluster {
                 ));
             }
             let next = Uuid::new_v4();
-            self.volume.rotate(c.instance(), next)?;
+            self.volume.rotate_async(c.instance(), next).await?;
             *c.process.lock() = next;
             c.readers.reset();
         }
@@ -804,7 +822,7 @@ impl Cluster {
                 .await?;
                 self.finish_change(prior, true).await?;
             }
-            self.volume.forget(prior)?;
+            self.volume.forget_async(prior).await?;
         }
         Ok(())
     }

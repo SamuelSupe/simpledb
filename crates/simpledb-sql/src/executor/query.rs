@@ -297,7 +297,8 @@ impl<'a> QEnv<'a> {
                 check_scan_limit(1, max_scan)?; let (pfx, s, e) = if pk0 == Some(ci) {
                     let p = self.0.row_pfx(schema.table_id); let end = pend(&p); (p.clone(), p, end)
                 } else if let Some(idx) = schema.indexes.iter().find(|i| {
-                    i.state == Is::Ready && matches!(i.kind, Ik::BTree) && unique_btree_null_complete(&schema, i, 1)
+                    i.state == Is::Ready && matches!(i.kind, Ik::BTree) && !i.has_desc() && !i.has_prefix()
+                        && unique_btree_null_complete(&schema, i, 1)
                         && i.columns.first().and_then(|c| schema.column_index(c)) == Some(ci)
                 }) {
                     let p = encode_index_prefix(self.0.tid(), schema.table_id, idx.index_id);
@@ -346,43 +347,56 @@ impl<'a> QEnv<'a> {
             if let Some(t) = self.1 { t.observe_read_ts(scan_ts); }
             let max_scan = self.0.max_scan();
             let mut budget = crate::dist_cell::CellBudget::from_qos(self.0.qos);
-            let mut worker = crate::vec_batch::VecAggWorker::new(&vec_prog);
-            if sk < ek {
-                let zps = crate::vec_batch::raw_preds_to_zone_preds(&vec_prog.raw_preds.preds);
-                let approx = self.0.engine.approx_range_entries(&sk, &ek);
-                let zm_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let scan_opts = simpledb_storage::ScanOpts {
-                    bypass_cache: approx >= 32_768,
-                    zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
-                    zonemap_blocks_skipped: Some(zm_cnt.clone()),
-                    unordered: true,
-                };
-                let used_pax = self.0.engine.try_visit_pax_or_kv_opts(&sk, &ek, scan_ts, &scan_opts, None, &mut |item| {
-                    match item {
-                        simpledb_storage::PaxOrKv::Pax(pax, vis_rows) => {
-                            worker.feed_pax_block(pax, vis_rows, &mut budget)?;
+            let mut worker = crate::vec_batch::VecAggWorker::new(&vec_prog, &schema, &plan);
+            let scan_res: Res<crate::partial_agg::PartialAggBatch> = async {
+                if sk < ek {
+                    let zps = crate::vec_batch::raw_preds_to_zone_preds(&vec_prog.raw_preds.preds);
+                    let approx = self.0.engine.approx_range_entries(&sk, &ek);
+                    let zm_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let scan_opts = simpledb_storage::ScanOpts {
+                        bypass_cache: approx >= 32_768,
+                        zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
+                        zonemap_blocks_skipped: Some(zm_cnt.clone()),
+                        unordered: true,
+                    };
+                    let used_pax = self.0.engine.try_visit_pax_or_kv_opts(&sk, &ek, scan_ts, &scan_opts, None, &mut |item| {
+                        match item {
+                            simpledb_storage::PaxOrKv::Pax(pax, vis_rows) => {
+                                worker.feed_pax_block(pax, vis_rows, &mut budget)?;
+                            }
+                            simpledb_storage::PaxOrKv::Kv(_uk, val_bytes, _) => {
+                                worker.feed_raw(val_bytes, &mut budget)?;
+                            }
                         }
-                        simpledb_storage::PaxOrKv::Kv(_uk, val_bytes, _) => {
-                            worker.feed_raw(val_bytes, &mut budget)?;
-                        }
-                    }
-                    check_scan_limit(worker.rows_scanned as usize, max_scan)?;
-                    Ok(true)
-                }).await?;
-                if !used_pax {
-                    self.0.scoped.visit_puts(&sk, &ek, scan_ts, &mut |_k, v| {
-                        worker.feed_raw(v, &mut budget)?;
                         check_scan_limit(worker.rows_scanned as usize, max_scan)?;
                         Ok(true)
                     }).await?;
+                    if !used_pax {
+                        self.0.scoped.visit_puts(&sk, &ek, scan_ts, &mut |_k, v| {
+                            worker.feed_raw(v, &mut budget)?;
+                            check_scan_limit(worker.rows_scanned as usize, max_scan)?;
+                            Ok(true)
+                        }).await?;
+                    }
+                    let skp = zm_cnt.load(std::sync::atomic::Ordering::Relaxed);
+                    if skp > 0 {
+                        self.0.qos.profile().scan_blocks_skipped_zonemap.fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-                let skp = zm_cnt.load(std::sync::atomic::Ordering::Relaxed);
-                if skp > 0 {
-                    self.0.qos.profile().scan_blocks_skipped_zonemap.fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+                worker.finish(&mut budget)
+            }.await;
+            let batch = match scan_res {
+                Ok(b) => b,
+                Err(DbError::DataOutOfRange(_)) => {
+                    budget.release_partition();
+                    return Ok(None);
                 }
-            }
-            let batch = worker.finish(&schema, &plan, &mut budget)?;
-            let mut merger = crate::partial_agg::PartialAggMerger::new(&plan, Some(&schema))?;
+                Err(e) => {
+                    budget.release_partition();
+                    return Err(e);
+                }
+            };
+            let mut merger = crate::partial_agg::PartialAggMerger::new_with_qos(&plan, Some(&schema), self.0.qos)?;
             merger.push_batch(batch)?;
             let out = merger.finish_local_sql(self.0.lsn(self.1))?;
             let mut colls = Vec::with_capacity(sel.projection.len());
@@ -667,37 +681,65 @@ fns! {
     }
     fn resolve_named_windows(sel: &mut Select, ob: Option<&mut OrderBy>) -> Res<()> {
         use sqlparser::ast::{NamedWindowExpr as Nwe, WindowSpec as Ws, WindowType as Wt};
-        let mut raw: HashMap<String, Nwe> = HashMap::new();
+        const MAX_NAMED_WINDOWS: usize = 256;
+        const MAX_WINDOW_CHAIN_DEPTH: usize = 64;
+        ensure!(
+            sel.named_window.len() <= MAX_NAMED_WINDOWS,
+            DbError::QueryLimitExceeded(format!("query exceeds maximum named WINDOW definitions ({MAX_NAMED_WINDOWS})"))
+        );
+        let mut raw: HashMap<String, Nwe> = HashMap::with_capacity(sel.named_window.len());
         for def in &sel.named_window {
             let k = lc(&ident_name(&def.0));
             ensure!(!raw.contains_key(&k), sem_err!("duplicate window name '{}'", def.0));
             raw.insert(k, def.1.clone());
         }
-        fn resolve_one(name: &str, raw: &HashMap<String, Nwe>, out: &mut HashMap<String, Ws>, visiting: &mut HashSet<String>) -> Res<Ws> {
-            if let Some(s) = out.get(name) { return Ok(s.clone()); }
-            ensure!(visiting.insert(name.to_string()), sem_err!("cyclic window definition '{name}'"));
-            let spec = match raw.get(name).cloned().ok_or_else(|| sem_err!("unknown window '{name}'"))? {
-                Nwe::NamedWindow(base) => resolve_one(&lc(&ident_name(&base)), raw, out, visiting)?,
-                Nwe::WindowSpec(mut ws) => {
-                    if let Some(base_id) = ws.window_name.take() {
-                        let base = resolve_one(&lc(&ident_name(&base_id)), raw, out, visiting)?;
-                        ensure!(ws.partition_by.is_empty() || base.partition_by.is_empty(), sem_err!("window cannot override PARTITION BY"));
-                        ensure!(base.window_frame.is_none(), sem_err!("cannot inherit from window with frame specification"));
-                        if ws.partition_by.is_empty() { ws.partition_by = base.partition_by; }
-                        if ws.order_by.is_empty() { ws.order_by = base.order_by; }
+        let mut resolved: HashMap<String, (Ws, usize)> = HashMap::with_capacity(raw.len());
+        let keys: Vec<String> = raw.keys().cloned().collect();
+        for start in &keys {
+            if resolved.contains_key(start) { continue; }
+            let mut chain: Vec<(String, Option<Ws>)> = Vec::new();
+            let mut visiting: HashSet<String> = HashSet::new();
+            let mut cur = start.clone();
+            let (mut base_spec, mut cur_depth) = loop {
+                if let Some((s, d)) = resolved.get(&cur) { break (s.clone(), *d); }
+                ensure!(visiting.insert(cur.clone()), sem_err!("cyclic window definition '{cur}'"));
+                ensure!(
+                    chain.len() < MAX_WINDOW_CHAIN_DEPTH,
+                    DbError::QueryLimitExceeded(format!("WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"))
+                );
+                match raw.get(&cur).cloned().ok_or_else(|| sem_err!("unknown window '{cur}'"))? {
+                    Nwe::NamedWindow(base) => {
+                        let next = lc(&ident_name(&base));
+                        chain.push((cur, None));
+                        cur = next;
                     }
-                    ws
+                    Nwe::WindowSpec(mut ws) => {
+                        if let Some(base_id) = ws.window_name.take() {
+                            let next = lc(&ident_name(&base_id));
+                            chain.push((cur, Some(ws)));
+                            cur = next;
+                        } else {
+                            resolved.insert(cur, (ws.clone(), 0));
+                            break (ws, 0);
+                        }
+                    }
                 }
             };
-            visiting.remove(name);
-            out.insert(name.to_string(), spec.clone());
-            Ok(spec)
-        }
-        let mut resolved: HashMap<String, Ws> = HashMap::new();
-        let keys: Vec<String> = raw.keys().cloned().collect();
-        for k in &keys {
-            let mut vis = HashSet::new();
-            resolve_one(k, &raw, &mut resolved, &mut vis)?;
+            while let Some((name, opt_ws)) = chain.pop() {
+                cur_depth += 1;
+                ensure!(
+                    cur_depth <= MAX_WINDOW_CHAIN_DEPTH,
+                    DbError::QueryLimitExceeded(format!("WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"))
+                );
+                if let Some(mut ws) = opt_ws {
+                    ensure!(ws.partition_by.is_empty() || base_spec.partition_by.is_empty(), sem_err!("window cannot override PARTITION BY"));
+                    ensure!(base_spec.window_frame.is_none(), sem_err!("cannot inherit from window with frame specification"));
+                    if ws.partition_by.is_empty() { ws.partition_by = base_spec.partition_by; }
+                    if ws.order_by.is_empty() { ws.order_by = base_spec.order_by; }
+                    base_spec = ws;
+                }
+                resolved.insert(name, (base_spec.clone(), cur_depth));
+            }
         }
         let patch = |expr: &mut E| -> Res<()> {
             expr_visit_no_subquery_mut(expr, &mut |sub| {
@@ -705,13 +747,17 @@ fns! {
                     match over {
                         Wt::NamedWindow(id) => {
                             let k = lc(&ident_name(id));
-                            let ws = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{id}'"))?;
+                            let (ws, _) = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{id}'"))?;
                             *over = Wt::WindowSpec(ws);
                         }
                         Wt::WindowSpec(ws) => {
                             if let Some(base_id) = ws.window_name.take() {
                                 let k = lc(&ident_name(&base_id));
-                                let base = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{base_id}'"))?;
+                                let (base, base_depth) = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{base_id}'"))?;
+                                ensure!(
+                                    base_depth < MAX_WINDOW_CHAIN_DEPTH,
+                                    DbError::QueryLimitExceeded(format!("WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"))
+                                );
                                 ensure!(ws.partition_by.is_empty() || base.partition_by.is_empty(), sem_err!("window cannot override PARTITION BY"));
                                 ensure!(base.window_frame.is_none(), sem_err!("cannot inherit from window with frame specification"));
                                 if ws.partition_by.is_empty() { ws.partition_by = base.partition_by; }

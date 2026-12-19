@@ -47,7 +47,14 @@ impl ObjectStoreMetadataBackend {
         pub fn new(store: Osc) -> Self { Self(store) }
         async fn idem(&self, r: Result<(), Cpe>, p: &str, enc: &B) -> Result<(), Cpe> {
             match r {
-                Ok(()) => Ok(()), Err(Cpe::AlreadyExists) if matches!(self.0.get(p).await, Ok(Some(ex)) if ex == *enc) => Ok(()), Err(e) => Err(e),
+                Ok(()) => Ok(()),
+                Err(Cpe::AlreadyExists) => match self.0.get(p).await {
+                    Ok(Some(ex)) if ex == *enc => Ok(()),
+                    Ok(Some(_)) => Err(Cpe::AlreadyExists),
+                    Ok(None) => Err(Cpe::Other(sto(format!("conditional put returned AlreadyExists but '{p}' is missing on readback")))),
+                    Err(e) => Err(Cpe::Other(e)),
+                },
+                Err(e) => Err(e),
             }
         }
     }

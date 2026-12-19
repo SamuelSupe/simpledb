@@ -2,7 +2,7 @@
 
 **中文版** | [English](USER_GUIDE_EN.md)
 
-> **SimpleDB v2.0** 是一款基于 Rust（Edition 2024）构建的云原生多租户分布式 OLTP SQL 数据库，底层以对象存储（S3 / GCS / Azure / OSS / R2 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久层，原生支持**水平分区表（HASH / KEY / RANGE）、跨 Cell Percolator 2PC 与 1-RTT Async Commit 强一致事务、全局二级/唯一索引、透明分布式 SQL 聚合与 Join**，以及读写分离、毫秒级 etcd v3 / 对象存储 Lease 自动选主、JSONB 倒排索引、时间点恢复（PITR）、在线租户迁移与多语言零依赖 SDK。
+> **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 与 JSONB 数据库，零外部协调器（无 etcd），同一二进制支持**单机模式（`standalone` / `primary`）**与**原生 Multi-Raft 分布式集群模式（`server` / `cluster`）**。底层以对象存储（S3 / GCS / Azure / OSS / R2 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久与灾备层，原生支持水平分区表（`HASH` / `KEY` / `RANGE`）、跨分片 Percolator 2PC 与 Async Commit 强一致事务、全局二级/唯一索引、透明分布式 SQL、JSONB 倒排索引、时间点恢复（PITR）与多语言零依赖 SDK。
 
 ---
 
@@ -11,51 +11,49 @@
 1. [系统架构与核心概念](#1-系统架构与核心概念)
 2. [环境准备与编译构建](#2-环境准备与编译构建)
 3. [快速上手（30 秒本地体验）](#3-快速上手30-秒本地体验)
-4. [集群部署与高可用（HA / etcd / mTLS）](#4-集群部署与高可用ha--etcd--mtls)
+4. [单机与 Multi-Raft 集群部署（TLS / mTLS / Kubernetes）](#4-单机与-multi-raft-集群部署tls--mtls--kubernetes)
 5. [SQL 功能与高级特性指南](#5-sql-功能与高级特性指南)
 6. [HTTP/JSON 协议与完整 API 参考](#6-httpjson-协议与完整-api-参考)
-7. [命令行工具与备份恢复（CLI / PITR / 迁移）](#7-命令行工具与备份恢复cli--pitr--迁移)
+7. [命令行工具与备份恢复（CLI / PITR / Multi-Raft 灾备）](#7-命令行工具与备份恢复cli--pitr--multi-raft-灾备)
 8. [多语言 SDK 与 ORM Adapter](#8-多语言-sdk-与-orm-adapter)
 9. [可观测性、安全运维与性能基准](#9-可观测性安全运维与性能基准)
-10. [分布式分区表、跨分片 2PC 事务与全局 SQL（v2.0）](#10-分布式分区表跨分片-2pc-事务与全局-sqlv20)
+10. [Multi-Raft 分布式分区表、跨分片 2PC 事务与全局 SQL](#10-multi-raft-分布式分区表跨分片-2pc-事务与全局-sql)
 
 ---
 
 ## 1. 系统架构与核心概念
 
+SimpleDB 通过统一的 `simpledb` 二进制提供两种部署形态，均不依赖 etcd 或独立路由/时钟服务：
+
 ```mermaid
 flowchart LR
-    Client["App / SDK / simpledb-cli"] -->|HTTP/1.1 & HTTP/2 + TLS/mTLS| Router["simpledb router\n读写分离 / RYW / 多 Cell 路由"]
-    Router -->|写流量 & 事务| Primary["simpledb primary\nMVCC / WAL / Compaction"]
-    Router -->|只读流量 + Min-LSN| Replica1["simpledb replica 1\n只读节点 + L1/L2 缓存"]
-    Router -->|只读流量 + Min-LSN| Replica2["simpledb replica 2\n只读节点 + L1/L2 缓存"]
-    Primary -->|SSE 实时 WAL 流| Replica1
-    Primary -->|SSE 实时 WAL 流| Replica2
-    Primary -->|WAL / SSTable / Manifest| S3["Object Storage\n(S3 / file:// / memory://)"]
-    Replica1 -->|SSTable / WAL 回源| S3
-    Replica2 -->|SSTable / WAL 回源| S3
-    Primary <-->|Lease / Epoch / Manifest CAS| Coord["协调器\n(ObjectStore 或 etcd v3)"]
-    Replica1 -.->|Watch 选主 & 热升主| Coord
-    Router -.->|Watch 拓扑切换| Coord
+    Client["App / SDK / simpledb-cli / Studio"] -->|HTTP/2 + TLS/mTLS| Single["单机模式\nsimpledb standalone / primary\nSQL · MVCC · LSM"]
+    Client -->|HTTP/2 + TLS/mTLS| Raft["Multi-Raft 集群\nsimpledb server × N\nMeta Raft + Data Raft + 2PC"]
+    Single -->|WAL / SST v4.1 PAX / Manifest| S3["Object Storage / LocalFS\n(S3 / GCS / Azure / OSS / R2 / file:// / memory://)"]
+    Raft -->|SST v4.1 PAX / S3 恢复根 & 增量归档| S3
 ```
 
 ### 核心组件角色
 
-| 组件 | 职责 |
+| 命令 / 组件 | 职责 |
 |---|---|
-| **`simpledb primary`** | 负责写入、MVCC 事务、行锁/死锁检测、Group Commit、WAL 落盘、MemTable 刷盘、Compaction 与 SSE 复制流推送。 |
-| **`simpledb replica`** | 只读副本节点，通过 SSE 实时接收 Primary 的已持久化 WAL 并按需回源对象存储 SSTable；开启 `--auto-promote` 时可在 Primary 宕机后自动抢占租约热升主。 |
-| **`simpledb router`** | 无状态代理层，提供动态热加载拓扑、基于 SQL 语义与 `X-DB-Min-LSN` / `X-DB-As-Of-LSN` 的因果读写分离、以及多 Cell 租户路由。 |
-| **`simpledb standalone`** | 单进程开发/测试模式，内置 1 Primary + N Replicas + 1 Router，一条命令即可启动完整读写分离集群。 |
-| **协调器（Coordinator）** | 支持零外部依赖的 `object-store` 模式，也支持 `etcd`（`full` 全量元数据+租约 / `lease-only` 仅租约）实现毫秒级 Watch 选主与严格线性一致围栏。 |
+| **`simpledb standalone`** | 单进程开箱即用模式，直接基于 `memory://`、`file://` 或云对象存储提供完整 SQL、MVCC 事务、RBAC/OIDC 与嵌入式 Studio UI (`/ui`)。 |
+| **`simpledb primary`** | 生产级单机服务，支持完整 `--config simpledb.json` 配置、二级磁盘缓存、外部审计外送、OpenTelemetry 追踪与 TLS/mTLS。 |
+| **`simpledb server`** | 原生 Multi-Raft 融合节点进程，内嵌 SQL 引擎、分布式规划与 Percolator 2PC 协调器、Meta Raft 组（目录/TSO/路由/GC/成员调度）与多个 Data Raft 组（本地 Raft Engine 持久化 + S3 备份）。 |
+| **`simpledb cluster`** | Multi-Raft 集群运维工具，涵盖清单校验（`validate-native`）、状态观测（`native-status`）、成员变更（`membership`）、历史水位管理（`gc-native`）、归档检查（`inspect-archive`）、退役（`retire-native`）与全簇 S3 重建（`restore-native`）。 |
+| **`simpledb pitr` / `wal-export`** | 单机对象存储卷的离线流式时间点恢复（按 LSN 或 RFC 3339 时间戳）与本地追加 WAL 导出工具。 |
 
 ### 存储 URI 规范（`--storage`）
 
 | URI 格式 | 说明 | 相关环境变量 |
 |---|---|---|
 | `memory://` | 纯内存存储（适用于开发与基准测试） | 无 |
-| `file:///path/to/dir` | 本地文件系统模拟对象存储，需支持文件与目录的 `fsync`。原子写入后若父目录同步失败，即使文件已可见也会返回存储错误。 | 无 |
+| `file:///path/to/dir` | 本地文件系统对象存储，需支持文件与目录的 `fsync`。原子写入后若父目录同步失败，即使文件已可见也会返回存储错误。 | 无 |
 | `s3://bucket/prefix` | AWS S3 或兼容 S3 协议对象存储（如 MinIO / R2） | `AWS_REGION`（默认 `us-east-1`）、`AWS_ENDPOINT_URL`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`S3_VIRTUAL_HOST_STYLE=1` |
+| `gs://bucket/prefix`（或 `gcs://`） | Google Cloud Storage | `GOOGLE_APPLICATION_CREDENTIALS`、`GCS_CREDENTIAL_PATH`、`GCS_ENDPOINT`、`STORAGE_EMULATOR_HOST` |
+| `azblob://container/prefix` | Azure Blob Storage | `AZURE_STORAGE_ACCOUNT_NAME`、`AZURE_STORAGE_ACCOUNT_KEY`、`AZURE_STORAGE_SAS_TOKEN`、`AZURE_STORAGE_ENDPOINT` |
+| `oss://bucket/prefix` | 阿里云 OSS | `OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_SECURITY_TOKEN` |
+| `r2://bucket/prefix` | Cloudflare R2 | `CLOUDFLARE_ACCOUNT_ID`（或 `R2_ACCOUNT_ID`）、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_ENDPOINT` |
 
 ---
 
@@ -63,8 +61,8 @@ flowchart LR
 
 ### 依赖要求
 
-- **Rust 工具链**：支持 Rust Edition 2024（建议使用最新 stable toolchain）
-- **Protocol Buffers 编译器（`protoc`）**：默认启用 `etcd` 特性时，`etcd-client` 编译期需要 `protoc`（macOS 可执行 `brew install protobuf`，Ubuntu/Debian 可执行 `apt install protobuf-compiler`）
+- **Rust 工具链**：支持 Rust Edition 2024（`rustc >= 1.85`，建议使用最新 stable toolchain）。
+- **构建工具**：需安装 `protobuf-compiler`、`libprotobuf-dev`、`cmake` 与标准 C 编译工具链（用于编译 `raft-proto` 与 `aws-lc-rs`）。运行时**无需**部署 etcd 或任何外部协调服务。
 
 ### 编译发布版本
 
@@ -72,35 +70,26 @@ flowchart LR
 git clone https://github.com/SamuelSupe/simpledb.git
 cd simpledb
 
-# 编译服务端 (simpledb) 与客户端工具 (simpledb-cli)
-cargo build --release --bin simpledb --bin simpledb-cli
+# 编译统一服务端 (simpledb) 与客户端工具 (simpledb-cli)
+cargo build --release --locked --bin simpledb --bin simpledb-cli
 
 # 查看生成的可执行文件
 ls -lh target/release/simpledb target/release/simpledb-cli
-```
-
-如果仅需对象存储模式、无需 etcd 依赖，可按如下方式验证存储层纯对象存储构建：
-
-```bash
-cargo check -p simpledb-storage --no-default-features
 ```
 
 ---
 
 ## 3. 快速上手（30 秒本地体验）
 
-### 第一步：启动内置读写分离集群（`standalone`）
+### 第一步：启动单机实例（`standalone`）
 
 ```bash
 ./target/release/simpledb standalone \
   --listen 127.0.0.1:8000 \
-  --storage file:///tmp/simpledb-demo \
-  --replicas 2
+  --storage file:///tmp/simpledb-demo
 ```
 
-该命令会在单进程内拉起 1 个 Primary、2 个 Replicas 和 1 个监听在 `127.0.0.1:8000` 的 Router。
-
-> 注意：若使用 `--storage memory://` 运行 `standalone`，必须显式传入 `--replicas 0`（内存存储无法在多节点间共享）；需要多副本体验请使用 `file:///...` 或 `s3://...` 等共享存储 URI。使用 `--config` 搭配 `--ha-enabled` / `--auto-promote` / `--lease-ttl-ms` 时，CLI 参数会按字段合并覆盖配置文件中的 `ha` 段，不会丢弃其它字段。
+该命令会在单进程内直接拉起监听 `127.0.0.1:8000` 的完整 SQL 服务、Studio Web 控制台（`http://127.0.0.1:8000/ui`）与交互式 OpenAPI 3.1 文档（`http://127.0.0.1:8000/v1/docs`）。若只需纯内存体验，将 `--storage` 设为 `memory://`。
 
 ### 第二步：使用交互式 CLI 连接与查询
 
@@ -125,7 +114,7 @@ INSERT INTO users (name, profile) VALUES
   ('Alice', '{"city":"Shanghai","tier":"vip","tags":["rust","oltp"]}'),
   ('Bob',   '{"city":"Tokyo","tier":"pro","tags":["go","cloud"]}');
 
--- 写入后自动携带 X-DB-Min-LSN 因果路由到已追平的 Replica
+-- 写入后自动携带 X-DB-Min-LSN 保证因果读
 SELECT id, name, profile->>'$.city' AS city
 FROM users
 WHERE profile->>'$.city' = 'Shanghai';
@@ -143,146 +132,72 @@ WHERE profile->>'$.city' = 'Shanghai';
 
 ---
 
-## 4. 集群部署与高可用（HA / etcd / mTLS）
+## 4. 单机与 Multi-Raft 集群部署（TLS / mTLS / Kubernetes）
 
-### 4.1 独立多节点部署（Primary + Replicas + Router）
+### 4.1 生产单机部署（`simpledb primary`）
 
 ```bash
-# 1. 启动 Primary（监听 8080）
 ./target/release/simpledb primary \
   --listen 127.0.0.1:8080 \
-  --cell-id cell-1 \
-  --storage file:///tmp/simpledb-cluster \
-  --cache-dir /tmp/simpledb-cache-p \
+  --cell-id node-1 \
+  --storage file:///var/lib/simpledb/data \
+  --cache-dir /var/cache/simpledb/l2 \
   --group-commit-ms 5 \
   --auth-enabled \
   --admin-token my-secret-admin-token
-
-# 2. 启动 Replica 1（监听 8081）
-./target/release/simpledb replica \
-  --listen 127.0.0.1:8081 \
-  --cell-id cell-1 \
-  --storage file:///tmp/simpledb-cluster \
-  --cache-dir /tmp/simpledb-cache-r1 \
-  --primary-url http://127.0.0.1:8080 \
-  --auth-enabled \
-  --admin-token my-secret-admin-token
-
-# 3. 启动 Router（监听 8000，对外统一入口）
-./target/release/simpledb router \
-  --listen 127.0.0.1:8000 \
-  --cell-id cell-1 \
-  --primary http://127.0.0.1:8080 \
-  --replicas http://127.0.0.1:8081 \
-  --admin-token my-secret-admin-token
 ```
 
-> **S3 存储示例**：将 `--storage` 替换为 `s3://my-bucket/simpledb/cell-1`，并导出 `AWS_REGION`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`（使用 MinIO/R2 时额外设置 `AWS_ENDPOINT_URL`）。
+> **S3 存储示例**：将 `--storage` 替换为 `s3://my-bucket/simpledb/node-1`，并导出 `AWS_REGION`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`（使用 MinIO/R2 时额外设置 `AWS_ENDPOINT_URL`）。也支持 `--config simpledb.json` 加载完整配置文件并由 CLI 参数按字段覆盖。
 
-### 4.2 自动选主与故障切换（HA）
+### 4.2 原生 Multi-Raft 分布式集群部署（3+ 节点）
 
-SimpleDB 提供两种高可用协调后端：
-
-#### 模式 A：基于 etcd v3 的毫秒级 Watch HA（推荐生产使用）
-
-支持 `--etcd-mode full`（Manifest、WAL 索引、Epoch 围栏与租约全由 etcd 线性化管理）与 `--etcd-mode lease-only`（仅租约与选主走 etcd，元数据保留在对象存储）。
-
-下例沿用同步对象持久化。如需让多数派持久化后即可确认小批次写入，请先查阅[三副本 WAL 原型](#三副本-wal-原型)的部署条件和恢复限制。
+高可用与水平扩展统一由原生 Multi-Raft 集群提供（每组 3 个持久化投票副本，零外部 etcd 依赖）：
 
 ```bash
-# 1. 启动 Primary（开启 HA + etcd full 模式）
-./target/release/simpledb primary \
-  --listen 127.0.0.1:8080 \
-  --cell-id cell-1 \
-  --storage s3://my-bucket/cell-1 \
-  --coord-backend etcd \
-  --etcd-endpoints http://127.0.0.1:2379 \
-  --etcd-prefix /simpledb \
-  --etcd-mode full \
-  --ha-enabled \
-  --node-id node-a \
-  --advertise-url http://127.0.0.1:8080 \
-  --lease-ttl-ms 3000 \
-  --router-url http://127.0.0.1:8000 \
-  --router-admin-token my-secret-admin-token \
-  --admin-token my-secret-admin-token
+# 1. 离线校验集群配置清单（参考 deploy/native/cluster.example.json）
+./target/release/simpledb cluster validate-native --file deploy/native/cluster.example.json
 
-# 2. 启动 Standby Replica（开启 --auto-promote 自动热升主）
-./target/release/simpledb replica \
-  --listen 127.0.0.1:8081 \
-  --cell-id cell-1 \
-  --storage s3://my-bucket/cell-1 \
-  --primary-url http://127.0.0.1:8080 \
-  --coord-backend etcd \
-  --etcd-endpoints http://127.0.0.1:2379 \
-  --etcd-prefix /simpledb \
-  --etcd-mode full \
-  --ha-enabled \
-  --auto-promote \
-  --node-id node-b \
-  --advertise-url http://127.0.0.1:8081 \
-  --lease-ttl-ms 3000 \
-  --router-url http://127.0.0.1:8000 \
-  --router-admin-token my-secret-admin-token \
-  --admin-token my-secret-admin-token
+# 2. 生成 32 字节集群内部 HMAC 密钥
+head -c 32 /dev/urandom > /etc/simpledb/peer.key
 
-# 3. 启动 Router（同步接入 etcd Watch 自动感知新主切换）
-./target/release/simpledb router \
-  --listen 127.0.0.1:8000 \
-  --cell-id cell-1 \
-  --primary http://127.0.0.1:8080 \
-  --replicas http://127.0.0.1:8081 \
-  --coord-backend etcd \
-  --etcd-endpoints http://127.0.0.1:2379 \
-  --etcd-prefix /simpledb \
-  --admin-token my-secret-admin-token
+# 3. 首次建群在各节点分别执行（带上 --bootstrap；后续重启请去掉 --bootstrap）
+./target/release/simpledb server \
+  --file /etc/simpledb/cluster.json \
+  --node-id 1 \
+  --store /var/lib/simpledb/node-1 \
+  --peer-key /etc/simpledb/peer.key \
+  --bootstrap
+
+# 4. 查询各 Raft 组实时任期、Leader、应用进度与 S3 保护水位
+./target/release/simpledb cluster native-status \
+  --file /etc/simpledb/cluster.json \
+  --node-id 1 \
+  --peer-key /etc/simpledb/peer.key
 ```
 
-etcd 鉴权与 TLS 参数（均支持 CLI 与环境变量）：
-- `--etcd-endpoints`（环境变量 `SIMPLEDB_ETCD_ENDPOINTS`，逗号分隔多节点）
-- `--etcd-username`、`--etcd-password`（环境变量 `SIMPLEDB_ETCD_PASSWORD`）
-- `--etcd-ca-cert`、`--etcd-client-cert`、`--etcd-client-key`
+Multi-Raft 集群支持两种 S3 灾备模式（在集群清单 `dr.mode` 中指定）：
+- **`balanced`**（默认）：多数派 Raft 日志同步持久化后立即确认写入，后台异步归档至 S3；
+- **`strict`**：等待 S3 恢复根持久化确认后再对外应答，全量本地盘损毁时实现 RPO=0。
 
-#### 模式 B：零外部协调器 ObjectStore Lease HA
+完整建群、恢复边界、成员变更、滚动升级与全毁重建说明见 [原生 Multi-Raft 集群指南](NATIVE_CLUSTER.md)。
 
-无需部署 etcd，只需保持默认 `--coord-backend object-store`，为 Primary 与 Replica 开启 `--ha-enabled`（Standby 附加 `--auto-promote`），并为 Router 指定 `--ha-storage <同源 storage URI>` 即可基于对象存储条件写实现时钟漂移安全选主。
+### 4.3 TLS 1.3 与 mTLS 双向认证
 
-### 4.3 从 ObjectStore 无损迁移至 etcd（`coord-bootstrap`）
+单机与 Multi-Raft 节点均原生支持 `rustls` TLS 1.3 与客户端证书校验（mTLS）：
 
-已运行在纯对象存储模式的集群，可在停写窗口执行元数据引导命令，**零对象拷贝**将现有 Manifest、WAL 历史与 HA Term 批量注册进 etcd：
-
-```bash
-./target/release/simpledb coord-bootstrap \
-  --storage s3://my-bucket/cell-1 \
-  --cell-id cell-1 \
-  --coord-backend etcd \
-  --etcd-endpoints http://127.0.0.1:2379 \
-  --etcd-prefix /simpledb
-```
-
-若需覆盖重建已有 etcd 前缀，附加 `--force`（会先安全清空目标前缀再执行幂等批量导入）。
-
-### 4.4 TLS 1.3 与 mTLS 双向认证
-
-所有节点均原生支持 `rustls` TLS 1.3 与客户端证书校验（mTLS）：
-
-- **服务端监听证书**（`primary` / `replica` / `router` / `standalone`）：
+- **单机 SQL 监听证书**（`standalone` / `primary`）：
   - `--tls-cert /path/to/server.crt`
   - `--tls-key /path/to/server.key`
   - `--tls-client-ca /path/to/ca.crt`（提供该参数即强制校验客户端证书）
-- **集群内部上游通信证书**（`replica` 连 Primary、`router` 连上游节点、`simpledb-cli` 连 Router）：
-  - `--tls-ca /path/to/ca.crt`
-  - `--tls-client-cert /path/to/client.crt`
-  - `--tls-client-key /path/to/client.key`
+- **Multi-Raft 节点证书**（`server` / `cluster`）：
+  - `--sql-tls /run/secrets/sql-tls.json`（对外 SQL HTTPS/mTLS 配置）
+  - `--peer-tls /run/secrets/peer.json`（集群内部 Raft 与 RPC 双向 mTLS，生产非回环地址强制要求）
+- **客户端 CLI 证书**（`simpledb-cli`）：
+  - `--tls-ca /path/to/ca.crt`、`--tls-client-cert /path/to/client.crt`、`--tls-client-key /path/to/client.key`
 
-### 4.5 Kubernetes 部署（纯 S3 / S3 + etcd 双方案）
+### 4.4 Kubernetes 部署（原生 Multi-Raft）
 
-仓库根目录提供了多阶段 [Dockerfile](../Dockerfile)，并在 [deploy/k8s/](../deploy/k8s/README.md) 中提供基于 Kustomize 的两套生产级 K8s 部署方案：
-
-- **纯 S3 方案（零外部协调器）**：`kubectl apply -k deploy/k8s/overlays/s3-only`
-- **S3 + etcd v3 方案（毫秒级 Watch HA，推荐生产）**：`kubectl apply -k deploy/k8s/overlays/s3-etcd`
-
-完整选型对比、AWS EKS IRSA / MinIO 接入、滚动升级与无损迁移步骤请参见 [deploy/k8s/README.md](../deploy/k8s/README.md)。
+仓库根目录提供了多阶段 [Dockerfile](../Dockerfile)，并在 [deploy/native/k8s/](../deploy/native/k8s/) 中提供基于 StatefulSet 的生产级 Multi-Raft K8s 编排模板与自动化运维工具 `native_ops.py`。完整宿主机台账、证书 Secret 配置、扩缩容与受控滚动升级步骤请参见 [原生集群部署和受控升级手册](NATIVE_OPERATIONS.md)。
 
 ---
 
@@ -387,7 +302,7 @@ SELECT JSON_SCHEMA_VALIDATION_REPORT('{"type":"object","required":["id"]}', '{}'
 
 ### 5.3 在线非阻塞 `CREATE INDEX`
 
-普通 `CREATE INDEX` 默认三阶段并发回填（`WriteOnly` 双写 → 分批 `Shared` 锁回填 → `Ready` 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 `X-DB-Async-DDL: true`，并通过 `GET /v1/admin/jobs/indexes` 查询回填进度。
+普通单机非分区表的 `CREATE INDEX` 默认三阶段并发回填（`WriteOnly` 双写 → 分批 `Shared` 锁回填 → `Ready` 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 `X-DB-Async-DDL: true`，并通过 `GET /v1/admin/jobs/indexes` 查询回填进度。Multi-Raft 分区表需使用同步 DDL 或 `CREATE GLOBAL [UNIQUE] INDEX`（不走单机异步在线回填路径）。
 
 ### 5.4 复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 `EXPLAIN`）
 
@@ -462,7 +377,7 @@ simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --
 - `_utf8mb4` 以严格 UTF-8 解码，非法字节报错。还支持 `_utf8`、`_utf8mb3`、`_ascii`。`_binary` 和无前缀十六进制值保留原始字节。空串和 SQL NULL 分开处理。
 - CLI 会在锁语句前提交当前批次，以同一 SQL 会话执行锁语句与后续批次，结束或出错时关闭会话。错误会中止导入，已提交的批次仍保留。建议在独立目标库恢复并核验后再切换业务。
 - 自行通过 HTTP 恢复时，同一会话用独立的 `/v1/query` 请求执行 `LOCK TABLES` 和 `UNLOCK TABLES`，两者均放在交互事务和 `/v1/tx/batch` 之外。每次请求都带 `X-DB-Session-ID`，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。
-- 锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前主节点，新主节点和副本不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一主节点。
+- 锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前服务节点，节点切换或重启后不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一节点。
 
 `SHOW TABLE STATUS [LIKE 'logs']` 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 `max_scan_rows` 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。
 
@@ -475,7 +390,7 @@ simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --
 
 总大小为 `Data_length + Index_length`，指标为 NULL 时总大小也应记为未知。
 
-### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法（v1.3）
+### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法
 
 ```sql
 -- 1. 收集表/列直方图、NDV 与 MCV 统计信息（同时后台在累计写入后自动触发采样）
@@ -522,20 +437,20 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 
 | Header | 方向 | 说明 |
 |---|---|---|
-| `Authorization: Bearer <token>` | 请求 | 数据面传租户 API Key；`/v1/admin/*` 与 `/v1/router/*` 传 `--admin-token`。 |
+| `Authorization: Bearer <token>` | 请求 | 数据面传租户 API Key；`/v1/admin/*` 传 `--admin-token`。 |
 | `X-DB-Tenant` | 请求 | 租户 Slug（默认 `default`；仅允许小写 ASCII 字母、数字、`_`、`-`，最长 64 字符）。 |
 | `X-DB-Database` | 请求 | 目标数据库名（默认 `default`）。 |
-| `X-Tx-Id` | 请求 | 交互式事务 ID（存在时强制路由至 Primary）。 |
+| `X-Tx-Id` | 请求 | 交互式事务 ID。 |
 | `Idempotency-Key` | 请求 | 写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 `409`。 |
-| `X-DB-Min-LSN` | 请求 | 因果一致性水位（Read-Your-Writes）；Router 仅将读请求分流至已追平的 Replica，否则回退 Primary。 |
+| `X-DB-Min-LSN` | 请求 | 因果一致性水位（Read-Your-Writes）。 |
 | `X-DB-As-Of-LSN` | 请求 | 历史时间旅行快照 LSN（支持历史 Schema 一致性读取）。 |
-| `X-DB-Read-Preference` | 请求 | 读路由策略：`auto`（默认）、`primary`、`replica`（无健康副本返回 `503`）。 |
-| `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
+| `X-DB-Cluster-UUID` / `X-DB-Generation` | 请求/响应 | Multi-Raft 集群身份与代际绑定头（通过 `GET /v1/identity` 发现，代际不匹配返回 `409 GENERATION_MISMATCH`）。 |
+| `X-SimpleDB-Tx-Id` | 请求/响应 | 写事务回执标识，可通过 `GET /v1/tx/status/{tx_id}` 对结果未知的提交做原子查证。 |
+| `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL/Raft 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
 | `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
 | `X-DB-Timeout-Ms` | 请求 | 整个查询请求的超时（毫秒），也可通过请求体 `timeout_ms` 指定。可用 `/*+ MAX_EXECUTION_TIME(N) */` 缩短单条语句的限时。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
-| `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
-| `X-DB-Tenant-Suspended` | 响应 | 当租户处于暂停/迁移切流状态返回 `403` 时附带 `1`，供多 Cell Router 精准触发跨 Cell 拓扑同步与重定向（普通 RBAC/ReadOnly `403` 不附带此头）。 |
+| `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、节点角色与耗时（ms）。 |
 
 没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，`SELECT n FROM slots WHERE id=1` 和 `SELECT n FROM slots WHERE id=22` 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。
 
@@ -555,217 +470,33 @@ Primary 上的普通自动提交 `SELECT` 可以在最新的可读快照上完�
 
 Primary 在为事务分配提交 LSN 前检查 WAL 队列。默认最多允许 1,024 笔待写事务、全局约 64 MiB 和每租户约 32 MiB 的待处理写入。最老待写入超过 1 秒时暂停接纳新事务并返回可重试的 `503`。可以通过 `storage.wal_max_pending_transactions`、`wal_max_pending_bytes`、`wal_max_pending_tenant_bytes` 和 `wal_max_pending_age_ms` 调整，年龄设为 `0` 时跳过年龄检查。单笔大型事务可以占用整个相关字节预算并维持原子性。异步确认后预算仍保留到持久化结束。自适应合批从上一次同步批次发出时开始计时，空闲后的首笔写入可以立即发出。有前一批仍在落盘时，等待其完成的时间由 `group_commit_interval_ms` 限制，最多 5 ms。`storage.adaptive_group_commit=false` 恢复固定的同步合批等待。
 
-分布式 Cell 在预写、提交、回滚、解锁或装载数据前，如果最老 WAL 请求已等候达到年龄上限的一半，会先在表结构锁和本次 RPC 的行锁之外等待队列推进。等待预算为年龄上限和 1 秒中的较小值。此时不占用新的 WAL 名额，不重新执行 SQL。等待结束后仍检查主节点身份和全部准入阈值。持续过载时仍可能返回 503。关闭年龄限制也会关闭这段等待。分布式读取可能需要确认事务状态并清理遗留锁。如果这一步暂时繁忙，Router 会在现有读重试预算内使用原快照再读，最多因此额外尝试两次。持续繁忙仍会返回 503。
+在原生 Multi-Raft 集群中，每个数据组分别维护待处理请求与编码体积准入上限，并在切主、S3 恢复或锁冲突时返回可重试错误或通过 `POST /v1/recovery/lookup` / `GET /v1/tx/status/{tx_id}` 核对结果。持续过载时仍会返回 `503`。
 
 指标 `simpledb_wal_admission_rejected_oldest_age_total` 统计笔数、全局字节和租户字节均有余量，但因最老待写事务达到时限而被拒绝的请求。它是 `simpledb_wal_admission_rejected_total` 的子集。在待写事务数量很少时，连续多个慢同步批次也可能让最老事务的累计等待超过时限。可同时观察 `simpledb_wal_oldest_pending_us`、`simpledb_wal_pending_transactions` 和 `simpledb_durable_lsn` 来定位这种停顿。
 
-### 私有本地卷上的追加 WAL 原型
+### 私有本地卷上的追加 WAL 模式（单机）
 
-停写后把完整数据卷复制到独立的本地卷，仅挂载给一个 Primary。在节点 JSON 中设置 `{"storage":{"local_append_wal":true}}`，用 `simpledb primary --config node.json --storage file:///data` 启动。首次打开会转换该副本的 WAL 目录。原型要求对象存储协调模式和独占卷，不可在同一卷并行运行旧二进制、Replica 或 HA 节点。
+停写后把完整数据卷复制到独立的本地卷，仅挂载给一个单机 Primary。在节点 JSON 中设置 `{"storage":{"local_append_wal":true}}`，用 `simpledb primary --config node.json --storage file:///data` 启动。首次打开会转换该副本的 WAL 目录，要求独占本地卷。
 
 每个同步批次追加一帧，包含原有 WAL 段、序号、任期、校验和及完成标记。活动日志的数据同步成功后，提交器才确认该批次。活动日志达到 2,048 帧或 8 MiB 时，下一次追加先把原文件封存，完成封存目录同步，再原子替换活动文件并同步卷目录。单个大事务可以完整跨过软上限。Linux 使用数据同步方式打开活动文件，通过向量写一次提交帧头、负载和完成标记；只有完整帧写入成功后才应答。其余平台对完整帧显式执行数据同步。正常写入时无需为每帧创建旧格式文件。回收整个封存文件时可直接删除，部分回收和离线导出会先转换为旧格式段。
 
-在私有本地追加模式下，自适应提交器在上一批同步期间接收的事务会赶上下一批。等待结束后先取出就绪事务。小批可以等到配置的收集期限，已有 8 笔就绪时立即发出，避免继续等待定时器。
+重启校验封存文件和活动日志，重新建立每帧的位置索引。只有活动日志末尾未完成的帧可截除。完整帧损坏、封存文件截断或与另一份有效历史内容冲突会使恢复失败。停止 Primary 后可直接执行离线 PITR，或通过 `simpledb wal-export --storage file:///data` 将其导出为标准对象存储 WAL 文件。
 
-重启校验封存文件和活动日志，重新建立每帧的位置索引。只有活动日志末尾未完成的帧可截除。完整帧损坏、封存文件截断或与另一份有效历史内容冲突会使恢复失败。启动扫描时间和内存索引大小随保留历史增长。带 etcd 任期索引的本地卷不适用于此模式。
-
-停止 Primary 后可直接执行离线 PITR。切回旧写入路径或 v1.8.0 前，在同一私有挂载上用新二进制执行 `simpledb wal-export --storage file:///data`。命令成功退出后才把卷交给旧版。转换可在中断后重试。
-
-
-`/v1/metrics` 导出可读 LSN、WAL 待处理笔数和字节、最老待写入年龄，以及合批排队、编码、持久化和可见性等待累计时间。累计时间字段以 `_us_total` 结尾，单位为微秒。
-
-### 三副本 WAL 原型
-
-`storage.replicated_wal` 默认为 `false`。默认模式在共享对象写入和索引提交完成后才确认同步事务。实验模式可复用 etcd 的 Raft 日志，或单独部署[独立日志副本](#独立日志副本)。以下先介绍复用 etcd 的方式。三台数据库仍为一主两备，三个 etcd 投票成员各自需要可靠的持久卷。启用前应升级所有读写节点、PITR 和引导工具，配置 etcd full，把下列配置应用到所有数据库节点。主库启动和升主时会检查三个成员均为投票成员。实验期间不要改变成员配置。
-
-```json
-{
-  "storage": {
-    "replicated_wal": true,
-    "local_append_wal": false,
-    "wal_upload_concurrency": 1,
-    "group_commit_interval_ms": 2
-  }
-}
-```
-
-小批次在同一笔 etcd 事务中校验写入代次、保存 WAL 内容、提交索引并更新头指针。事务成功后按序发布持久化位置并唤醒同步写入者。超过 64 KiB 的批次、隔离标记和归档落后至少 2,048 个序号时的新批次使用同步共享对象路径。这个上限约束当前待归档的有效载荷，etcd 的历史版本、索引和存储碎片还会占用额外空间。需要监控 etcd 的存储配额、压缩、磁盘同步延迟和可用多数派。
-
-三副本模式为当前主库单独启动一个 WAL 线程，负责首次连接首选日志成员、收批、顺序提交和确认。普通 SQL、后台归档和租约保活仍由原运行时处理。新主会在写入前重新检查投票成员。线程创建失败或成员检查失败会阻止主库打开。
-
-在已配置的 etcd 端点中，主库会尝试选出一个自报为当前集群 Raft 主成员的端点，优先向它提交小批次。探测最多等待 400 ms，直连 RPC 超时设为 500 ms。探测不成功或直连报错时使用原端点池。此后由归档任务间隔至少 2 秒尝试恢复直连，前台提交不用等待探测。重试仍检查写入代次、序号及内容摘要，响应丢失不会重复提交。切换期间，端点池在原请求期限内可以重发两次相同的条件事务，每次等待 300 ms 后才尝试下一次。若提议迟迟未返回，从发起后约 40、150、350 ms 起尝试用独立的线性一致读查验代次和原索引。只有写入代次、序号、最大时间戳与内容摘要都匹配，且本地主租约仍有效时，才能按确认顺序回复。读不到记录或读请求失败时仍需等待原提议或安全重试。
-
-自适应收批以 32 笔为目标。若前一批仍在提交，先等它完成，最多等十个收批间隔且不超过 20 ms。这段时间与前批的持久化重叠。如果前批提前完成，立即重新检查队列。当上个同步批次的笔数与当前可用请求数合计达到 24 时，允许再等一个收批间隔，上限 2 ms。等待前一批完成后已有至少两笔请求且批次未满时，比较额外等待期间与此前从上次派发起的请求到达速率。新增笔数受剩余目标数和前一批笔数限制，等待时间按实测值计。速率比按 2 倍封顶，指数移动平均每次赋予新样本 25% 权重。平均比值低于 0.75 时跳过七次符合条件的额外等待，达到 0.75 但低于 1 时跳过三次，随后重新采样。合计不足 24 笔时，如果等待前一批完成时已攒到至少两笔，或上批不超过一笔且收批间隔已过，就直接处理现有队列。否则额外等待上限为 400 微秒。定时器精度和调度可能拉长实际等待。批次字节数、租户限制和确认顺序保持不变。
-
-归档任务在低负载下间隔 150 ms。一次归档达到 12 批时，下一次通常等待 750 ms 以减少小文件。若已知仍有积压，或刚完成的非空归档已耗时至少 750 ms，立即复查，以便发现上传过程中新增的批次。每个 `.wpack` 对象最多容纳 240 个同代连续批次、总计不超过 4 MiB。上传成功后，每次用一笔带代次和版本条件的事务切换最多 60 批索引并移除对应的待归档内容。任务中断时，后续页面仍可从多数派日志取回。归档间隔不保证恢复时间或最大积压时长。归档未完成时，接管、追赶和带协调器的 PITR 可以直接读取已提交的 etcd 内容。仅从对象存储恢复时，只能依赖已有检查点和连续的已归档记录。如果所有日志卷同时丢失，最新确认的事务可能丢失。旧版工具无法解析归档包。
-
-在 etcd full 模式下，备库分别监听 WAL 和 Manifest 的最新位置，避免接收批量归档和回收产生的历史索引变更。断线后会重新同步。启用三副本日志后，若 WAL 推送持续推进，轮询间隔不超过 50 ms 时可合并本周期的监听通知。更长的轮询间隔下，一次推进只合并一次通知。轮询发现仅 WAL 落后且推送刚有进展时，等待推送追至已读的序号，4 ms 超时后回源检查。定时轮询仍按原有间隔核对最新位置。在优先使用推送的配置下，后台轮询在应用锁外一次读取两个进度值，若本地进度已追平则跳过重复拉取。显式同步请求仍执行完整检查。若清单仅更新文件布局或快照固定信息而刷盘位置未变，备库沿用现有内存表。启用三副本日志时，备库将较大内存表的裁剪及旧表释放交给阻塞线程。切换期间仍串行应用 WAL，已刷盘位置之后的版本和删除标记保留。
-
-该模式下，每张内存表另有一个按键过滤器，最多占 128 KiB。它仅跳过确定不存在的键，匹配时仍按原有的多版本规则查找。
-
-主库将冻结内存表的构建和释放、合并文件的收尾工作交给阻塞线程池。缓存命中的合并也会定期让出执行时间。刷盘和合并成功上传 SST 后，会将文件中的压缩块放入现有的一级缓存。首次命中时再校验和解压，未命中仍从持久存储读取。压缩块和解压后的块共用 `storage.block_cache_bytes` 预算。对 16 至 4,096 条且估算大小不超过 512 KiB 的解压块，首次缓存点查时会按需建立块内定位表，预算中每条记录为槽位预留不超过 4 字节。定位后仍校验完整键和快照时间。哈希冲突、较旧快照等情况沿用有序查找。定位表不写入 SST。合并结果发布成功后，主库会按输入文件的块索引清理旧的一级缓存，仍在读取旧版本的查询可按需回读原文件。此缓存不参与提交确认或恢复判断。
-
-启动、升主和备库追赶时，同一归档包中最多 60 个连续日志帧合并为一次范围读取。每帧仍单独校验内容摘要及 WAL 序号。
-
-回收仍受检查点和宽限期约束。每次删除不超过 1,024 个 etcd 日志索引键，每次都检查写入代次。后台按每组最多 8 个对象、组间启动间隔至少 500 ms 的节奏删除已回收的归档。手动回收不受此限速影响。
-
-在 `RUST_LOG=simpledb_wal_timing=debug` 下，`wal_raft_leader` 记录优先端点的成员 ID，`wal_replicated_txn` 记录多数派提交尝试（`direct` 表示收到优先端点响应，`reconciled=true` 表示由线性一致读确认），`wal_archived` 记录归档范围、扫描时剩余条数、读取和组包（`read_us`）、对象上传（`put_us`）、索引发布（`publish_us`）的耗时。`wal_receivers_gone` 表示持久化完成时已有等待者离开，`dropped` 是无法投递通知的数量。需结合客户端记录判断实际确认数。使用 etcd 键前缀 `<prefix>/<cell_id>/replicated/pending/` 可核对待归档条数。未配置 `wal_voters` 时，如需切回默认模式，先停写，等该前缀为空，停止旧主并在所有节点关闭开关。新版主库会在取得新代次后补归档遗留数据，失败则拒绝带未归档尾部进入默认模式。保留支持 `.wpack` 的二进制文件。
-
-#### 独立日志副本
-
-要把每批写入的 etcd 提交移出前台，给同一 cell 增加三个专用的 `wal-voter` 进程，在所有数据库节点配置 `storage.wal_voters`。本原型要求启用 HA 租约和 etcd full，保留三个 etcd 投票成员。etcd 负责选主、分配写入代次及保存索引。每组数据库、etcd 和日志副本应位于一个故障域内，三组分开部署。
-
-在三个日志节点分别运行下例命令，每个进程独占支持文件锁、同步写和原子重命名的持久目录。服务端证书的 SAN 应包含该节点的实际地址。使用私有网络和双向 TLS，客户端 CA 只为此 cell 的可信数据库签发证书。下方 JSON 是数据库配置片段，需合并到已有的 HA 和对象存储配置中。
-
-```sh
-simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
-  --tls-cert /pki/server.crt --tls-key /pki/server.key --tls-client-ca /pki/client-ca.crt
-```
-
-```json
-{
-  "storage": {
-    "replicated_wal": true,
-    "local_append_wal": false,
-    "wal_upload_concurrency": 1,
-    "wal_voters": {
-      "endpoints": ["w1:7273", "w2:7273", "w3:7273"],
-      "tls": {
-        "ca_cert_path": "/pki/server-ca.crt",
-        "client_cert_path": "/pki/db.crt",
-        "client_key_path": "/pki/db.key"
-      }
-    }
-  }
-}
-```
-
-首次启用时停止旧版写入者，先启动三个日志进程，再启动数据库。首次打开要验证三份不同的卷身份，此后按端点顺序固定。禁止颠倒端点、复制日志卷、用空目录替换旧卷或将旧快照接回投票。该原型不提供在线成员替换。再次升主时，至少两份原卷要能持久记录新代次，并返回旧代次中尚未索引的连续日志。新主补齐索引后才能写入。多次接管中断也要保留这些卷。
-
-小批次并行发往三个日志副本。每个副本确认前先同步落盘。主库按序确认至少两份副本都已持久化的连续前缀，并检查租约有效性。日志队列最多保留 256 个未索引批次，满时等待索引发布。超过 64 KiB 的批次、控制记录及达到归档积压保护线的写入仍走同步对象路径。超时或断线的请求可能在恢复后可见。用事务标识核对结果或使用幂等写入，不要把超时当作回滚。
-
-启用自适应收批后，专用日志副本模式在存在未确认批次时继续收集新写入。最近发出的批次达到持久水位就结束这一轮等待，无在途批次时直接发送已就绪的写入。仅有一批在途、上批和本批均为单笔且队列为空时，从上次发送起最多等一个间隔，上限 2 ms。其余收批预算为十个间隔，上限 20 ms，新增请求不会重置截止时间。满 256 笔、达到字节或租户限制、遇到控制操作时可提前结束。等待到期只允许发出下一批，事务仍须通过原有持久化检查才能同步确认。
-
-独立日志端口使用双向 TLS。双方协商到 `simpledb-wal/2` 后，主库在每个连接上最多保留 4 个未确认的追加请求，合计最多 256 条 WAL，每条不超过 64 KiB。投票者收到第一组后立即落盘，后续已到达的连续帧可共用一次同步，成功后只返回该组最后一个持久序号。选主承诺单独落盘。断线后主库重新核对代次和卷身份，只从已确认或已建索引的位置之后补发。升级已有独立日志集群时，建议先逐台升级投票者。任一端只支持原协议时仍使用一问一答。日志文件格式和客户端 HTTP 接口保持不变。
-
-在 Linux 上，日志投票者成功预留磁盘空间后，首次写过已初始化区域时会把本次记录补零到 256 KiB 边界，范围不超过已预留空间。后续追加覆盖零尾，文件大小可能大于逻辑记录末尾。每次追加仍要同步落盘。重启时校验记录、裁去允许的断尾或全零后缀；完整记录校验失败会拒绝打开。预留失败或平台不支持时沿用逐次追加。
-
-主库 `/v1/metrics` 的 `simpledb_wal_voter_collect_total` 和 `simpledb_wal_voter_collect_us_total` 统计在前批未完成时收批的次数和累计微秒数。该时间会和上一批的持久化重叠。用同一时段 `simpledb_group_commit_txns_total` 及 `simpledb_group_commit_batches_total` 的增量求每批事务数。投票者可能合并多个帧，物理同步次数应在投票进程上另行测量。
-
-后台发布器在持久序号前进 120 批或约 250 ms 的 PITR 屏障到期时处理已确认的连续前缀。归档包上传成功后直接向 etcd 分页发布最终索引。上传失败、60 ms 内未获成功响应或超出本包容量的部分走原有待归档路径。强制排空、日志队列已满和接管恢复仍可直接将日志及索引写入 etcd，不必等待这次上传。
-
-有新索引时，最后一页成功发布的 etcd 事务可以同时更新 PITR 屏障。没有新记录、并发排空或通过回读确认最后一页时，仍单独以写入代次为条件发布屏障。归档游标已越过同一代次的已索引水位时可跳过空扫描。新写入与游标相差达到 2,048 个序号时，仍触发同步对象写入保护。
-
-评估积压时要同时比较 `meta/wal/head` 的 `max_ts` 和主库持久 LSN，并检查 `replicated/pending/`。接入 etcd 的 PITR 会等待主库发布覆盖恢复请求时点的索引或完成接管，等待超时会报错。只用对象存储恢复可能缺少新近确认的写入，尤其是同时丢失所有日志卷时。
-
-多条索引可共享同一个 etcd 修订号。归档只有在当前头指针仍精确指向该页末尾的待归档记录时才会替换它。若旧版本曾把头指针退到归档分页边界，新主会检查同一创建修订号内的连续索引和写入代次，在取得多数派承诺后恢复正确位置。遇到缺口、跨创建修订号或身份不一致时停止接管。不要手动删除日志索引或改写头指针。
-
-切回默认模式时停写，停止原有数据库进程，保留三个日志进程和 `wal_voters` 配置，把 `replicated_wal` 改为 `false`。先启动一个支持本格式的新主，确认恢复成功、`replicated/active` 已消失且 `replicated/pending/` 为空，再移除 `wal_voters` 并停用日志进程。存在活动记录时，未配置该组副本的新版主库会拒绝接管。旧二进制无法执行此检查，禁止直接降级。
-
-#### 多 Cell 共享日志（可选）
-
-同一故障域内的多个 Cell 可以共用一个投票进程和持久目录。仅将属于同一信任域、可共用客户端 CA 的 Cell 放在一起。在三个独立故障域各启动一个进程，每个 Cell 固定使用一个端口。
-
-```sh
-simpledb wal-voter --shared-wal \
-  --listen 0.0.0.0:7271,0.0.0.0:7272,0.0.0.0:7273 \
-  --directory /data/wal-shared \
-  --tls-cert /pki/server.crt --tls-key /pki/server.key --tls-client-ca /pki/client-ca.crt
-```
-
-Cell 1 配置三个端点 `w1:7271`、`w2:7271`、`w3:7271`，其他 Cell 分别使用 7272 和 7273。每条流保留自己的卷身份、写主代次、日志序号和连续持久前缀。同一共享进程会拒绝让两个端口给同一个 Cell 投票。一个进程或设备失效会同时影响所承载的每个 Cell 的一票。仍需为每个 Cell 配置跨三个故障域的投票者。
-
-写入线程合并已到达的不同流，空闲时不等其他流。一次同步成功后分别通知各流，主库按原规则独立等候两票。共享写入或同步失败时，整组不返回成功，投票进程退出。设置 `RUST_LOG=simpledb_storage::wal_voter=info` 后，每秒输出累计 `syncs`、`streams` 和 `merged`。分别统计成功持久化的批次数、这些批次覆盖的流数之和、涉及多条流的批次数，包含 Prepare 和轮换。按同一时段增量计算合并比例。
-
-共享格式 `SMDBVOT3` 要求独立的新目录，持久保存 1 至 32 个不同的非零端口。重启时可调整监听顺序，必须保留原端口集合和 Cell 对应关系。旧单流目录与共享目录不能互开。更换格式前，按前节切回默认模式的步骤对每个 Cell 停写、恢复并排空，确认已退出原投票组，再以全新三卷启动新组。不要删除活动卷或直接更换投票者，回切时同样执行退出和重新加入流程。
-
-#### 2.0 分区表的请求与恢复约定
-
-开启 Router 的 `--distributed` 后，所有 Router 必须指向同一默认 Cell，使用一致的 Cell 路由、目录和时钟配置。未配置 etcd 时，默认 Cell 通过同步 WAL 持久化目录、分布式表 ID 和时钟窗口。使用 etcd 时，目录订阅、内嵌 TSO 选主、请求租约、活跃快照与 GC 下界由 etcd 管理。租约返回的目录版本用于校验缓存，订阅中断后会重新同步。已运行的 Router 可以在默认 Cell 停机时继续访问其他正常分区，前提是请求不需要该 Cell 提供认证、幂等决议或数据。启动绑定校验、跨 Cell DDL 和 GC 仍可能等待默认 Cell。未配置 etcd 时，默认 Cell 还负责快照与 DDL 协调。
-
-| 场景 | 客户端行为 |
-|---|---|
-| 读取分区表 | 用 `POST /v1/query`。响应头 `X-DB-Global-Ts` 是全局时间戳，后续读取可用 `X-DB-Min-Global-Ts` 指定下限。用十进制整数或字符串保存完整精度。无法满足下限时返回 503，快照已回收时返回 409。 |
-| 普通表和 DDL | 普通表继续使用 Cell LSN。分布式 DDL 的版本见 `X-DB-Catalog-Version`。为兼容旧协议，分布式响应保留原数值字段。收到全局时间戳或目录版本时，请勿将该数值写入普通表的 `X-DB-Min-LSN`。 |
-| 交互事务 | `gtx:` 会话由发起 Router 托管。事务内不能混用普通表和分区表。相关表被拆分或新建全局索引后，旧事务返回 409，需从开始处重试。未提交会话随 Router 退出而丢失。 |
-| 写请求重试 | 对自动提交 DML、`/v1/tx/batch` 和 `/v1/tx/commit` 设置 `Idempotency-Key`。同一租户和主体重试时，保持路径、数据库、事务 ID 和请求体字节一致。重放返回原提交时间和影响行数，并带 `X-Idempotency-Replayed: true`。同键不同请求返回 409。决议未明时保留原键重试。分布式幂等记录目前没有自动过期机制。 |
-| 尚未支持的入口 | 分区表暂不支持 `/v1/query/batch`、`/v1/query/stream`、预编译执行、`UNION ALL` 和单 Cell 逻辑导出。相关请求返回 400。导出范围内包含可见分区表时，创建导出会话即失败。 |
-
-**提交与恢复**　Async Commit 仍对符合条件的同表事务生效。正常路径完成预写并推进全局时间后即可返回。协调者和锁恢复流程都先在主锁所在 Cell 确认持久决议，再处理其他 Cell。主锁结果未知时保留次锁等待后续恢复。客户端收到 503 时不要推断已回滚。
-
-Router 重启后，跨 Cell 批次在所需路由登记齐全前返回可重试的 503。恢复期间，GC 会保留未决事务需要的主锁决议。读请求在同一快照上逐笔处理已提交事务遗留的次锁。长时间争用仍可能返回 408。
-
-**热点批量写入**　对于按主键更新多个 Cell 的批次，Router 对带幂等键的请求先查持久化决议。命中时校验请求内容并返回原结果。未命中或遇到在途决议时，由批次中按固定顺序选出的一行所在的 Cell 排队。轮到该请求后，Router 用新快照再次核实决议再写入。带键写将决议和数据放在同一事务内。跨 Cell 时，满足条件的带键批次也可使用 Async Commit。关闭异步提交或启用严格灾备时使用经典 2PC。符合 Async Commit 条件的无键批次仅在检测到争用后排队。排队只影响执行顺序，节点重启、等待超限或占用到期时仍由 MVCC 和原提交协议处理冲突。批次只在一处排队，其他行上的冲突仍可能返回 409。
-
-**幂等记录放置**　新建目录用主体与幂等键的哈希选择 4,096 个桶之一。桶首次分配时优先选择首个写入目标 Cell，归属持久保存。换 Router、拆分或同键换请求体都不会改变归属。桶与数据分处不同 Cell 时仍需 2PC。归属 Cell 下线时需先恢复该 Cell，不能直接改派。旧目录保留默认 Cell 的既有决议位置，避免升级后重复执行。
-
-**访问登记与去 etcd 热路径（Schema Lease + Dekker 独占屏障）**　普通表独立语句核对本地 Schema Lease（或目录版本）后直接转发。启用 etcd 分布式模式时，每个 Router 通过统一前缀 Watch 实时增量同步目录与路由表，并维护本地 `SchemaLeaseTracker`（默认租约 15 秒，心跳周期 3 秒，同时通过 `nodes/{node_id}` 上报 `loaded_schema_version`、`min_active_tx_ts` 与 `acked_barrier_rev`）。常规读写在租约有效、已注册节点租约且无全局独占/目标表 F1 DDL 冲突时直接命中零 etcd RTT 的 `lease_fast` 路径；任意独占操作（如跨表 DDL、Rebalance、PITR 备份/恢复）在 etcd 写入 `access/request/w/` 后，通过 Dekker 内存序屏障等待全部存活 Router 排空在途 `lease_fast` 请求并确认 `acked_barrier_rev` 后再放行，确保并发独占操作与无锁热路径之间严格线性互斥。对于单表建表（`CREATE TABLE ... PARTITION BY`）与无全局索引的单表删表（`DROP TABLE`），启用 etcd 时优先走 Google F1 表级在线 DDL 路径（仅锁定目标表与目标落点 Cell，不阻塞无关表的 `lease_fast` 读写与不健康无关 Cell）。
-
-为避免同一 Router 上高并发单行自动提交点写（无幂等键、无全局索引、单目标分片）集中产生 Percolator 锁风暴，Router 在分配事务时间戳前按 `(tenant_id, table_id, pk)` 维度本地排队（`HotKeyGuard`），同时 1PC 自动提交重试具备有界抖动退避与超时预算（最多 64 次 / 5 秒）；跨 Router 并发仍由 MVCC 与 Percolator 锁协议保证。
-
-**内部 HTTP/2 gRPC 复用与 Multi-LS DataNode**　Router 与 Cell / DataNode 之间复用单端口 HTTP/2 gRPC（`DistDataService::{Unary, ScanStream, LoadStream}`、`TsoService::StreamTso`、`ReplicationService::SubscribeWal`），通过 `x-db-ls-id` 元数据头路由 Multi-LS DataNode 内的目标 LogStream（多 LS 节点缺失该头时 fail-closed 拒绝，防止静默路由到默认 LS），并通过 `x-db-wire-ver` 校验内部协议大版本；不可用时自动降级回 HTTP `/internal/dist/rpc`。`simpledb datanode` 支持单进程承载多 LogStream（`--shards`），对 `file://` 与 `s3://`/`gs://`/`azblob://`/`oss://`/`r2://` 统一按 `<ls_id>` 自动隔离存储子前缀并禁止同存储根重复挂载多个 Primary；支持共享全局内存预算（`--memory-limit-bytes`，联动 MemTable 写背压/早冻结与 SQL QoS）、共享 NVMe Slab L2 缓存（`--cache-dir` / `--l2-cache-bytes`）、独立前台/后台 Tokio 运行时（`--worker-threads` / `--bg-threads`）及单端口 Multi-LS WAL Voter 客户端协议（`--wal-voters` / `--replicated-wal`）。Router 支持通过 `--auto-split-bytes` 开启后台零拷贝自动分裂巡检，持久化存储默认使用对象存储持久 SST 引用钉（`sst_refs/{sst}/{holder}.pin`），支持跨进程与重启安全的共享 SST 引用计数 GC。
-
-Router 的 `/v1/metrics` 暴露分布式可观测指标：`simpledb_dist_schema_lease_valid`、`simpledb_dist_schema_lease_version`、`simpledb_dist_schema_lease_fast_path_total`、`simpledb_dist_schema_watch_events_total`、`simpledb_dist_grpc_unary_total`、`simpledb_dist_grpc_scan_stream_total`、`simpledb_dist_grpc_load_stream_total`、`simpledb_dist_grpc_http_fallback_total`、`simpledb_dist_auth_cache_{hits,misses,invalidations}_total`，以及事务与调度指标 `simpledb_dist_tx_{1pc,2pc_async,2pc_classic,retries}_total`、`simpledb_dist_locks_resolved_total`、`simpledb_dist_partial_agg_total`、`simpledb_dist_splits_total`。
-
-**升级注意事项**　Router 与 Cell 的内部 RPC 格式已变化，请配套升级。先升级所有 Cell，再统一切换 Router。使用大目录恢复前确认所有 Router 均已更新。旧版本遗留的分区表如果没有目录绑定，启动会拒绝自动接管。请先核对所有 Cell 的表名、表 ID 和分区映射，排查同一 ID 对应多张表的情况，完成数据迁移后再启用新目录。新代码不会自动拆分历史上已混写的数据。
-
-**事务作用域与 SQL**　`POST /v1/tx/begin` 可用 `X-DB-Distributed-Tx: true` 固定分布式事务，用 `false` 固定本地事务。省略时，如果租户有分区表，首条查询或写入确定作用域。分布式 `repeatable_read` 和 `strict_snapshot` 使用 BEGIN 的全局时间，`read_committed` 逐语句刷新，均叠加事务自己的写集。自动绑定普通表时，本地快照从首次访问普通表开始。分布式写集最多 20 万个逻辑键，键和值总计不超过 64 MiB。幂等记录与数据同 Cell 时一次同步 WAL 提交，跨 Cell 继续用 2PC。
-
-`EXPLAIN DISTRIBUTED` 可查看本地和全局 B-tree 等值查找。全局索引按原快照回表并复核谓词。旧快照、事务覆盖和不完整索引条件可回退到扫描。投影、过滤、部分聚合和局部 Top-K 在 Cell 侧执行，Router 负责全局归并与 OFFSET。分区表拒绝带 ORDER BY 或 LIMIT 的 UPDATE、DELETE，拒绝 REPLACE、ON DUPLICATE KEY UPDATE 和含分区表的 DROP DATABASE / SCHEMA。普通表与分区表的 JOIN 仅支持当前读，两侧使用各自的读取时间，禁止指定全局历史时间。字符型主键和路由按列排序规则生成比较键。升级前先按新规则查重，重建旧的非二进制排序主键和相关分区、索引。
-
-**分区表 JOIN**　两张表按连接键共置且计划允许时，Cell 本地执行连接。其他等值连接可使用广播、批量主键查找或 Router 哈希连接。Cell 只返回所需列，并可提前执行限定到单表的简单比较。LEFT JOIN 的右表过滤条件保留到补齐 NULL 之后。有事务写集覆盖的 Cell 先在 Router 合并写集，再过滤和投影。
-
-多表查询中，未融合聚合的共置连接、广播连接和带运行时过滤的扫描可能产生大量中间行。对共置内连接，Cell 根据过滤后的实际构建行数和两侧扫描规模估算输出。预计超过剩余查询内存时，可以在扫描探测侧前要求分页。实际构建和输出按行申请共享配额，超过查询内存或中间行数上限时也会要求分页。只要一个 Cell 发出该信号，Router 就丢弃本次下推的整批结果，按原快照分页读取所需输入并分桶连接，必要时写入临时文件。查询沿用原截止时间和内存配额。超时、租户或节点内存不足等错误仍会返回给调用方。
-
-对按单个有符号整数列关联的标量聚合，若外层连接结果可驻留内存且键集较小，Router 可把去重后的键下推到各 Cell，合并各分片的部分聚合后再关联。这样可以保留重复的外层行，缺失分组返回 NULL。AVG 使用全局总和与非空计数计算。
-
-在同一语句快照内，若唯一键连接已保留完整的明细分组，Router 可以直接用小批次计算关联聚合，也可以把 HAVING 已计算的精确 SUM 带入后续连接。对复合主键关联，只有外层比较能排除缺失分组时，才允许先用唯一键集合筛选分组输入，再查找匹配的主键。满足条件的多表内连接可以先传递筛选键并缩窄中间结果，或在共置 Cell 上直接连接和聚合。有事务写集时跳过这些改写。
-
-对同一明细表上的一对 EXISTS 和 NOT EXISTS，若关联键是主键首列且独立决定分区，Cell 可按键顺序一次读取整组。它先检查组内其他成员，再过滤目标成员，并按匹配的明细行数保留重复行。此路径要求关联键和成员键都是非空有符号整数，外层与反连接的明细条件相同。滚动升级时先升级所有 Cell，再启用能发送 `PeerGroups` 任务的 Router。
-
-长顺序扫描可以将同一 SST 内相邻的冷块合并为一次范围读取，预取窗口最多 8 块，每次合并最多 512 KiB。缓存命中、可跳过的块和扫描上界会截断合并。消费各块时仍独立校验 CRC 和解压。点查和反向扫描沿用单块读取。大批量 MVCC 点查可在一次锁检查和同一快照下并发查找最多 8 条写记录，结果按输入键顺序返回。
-
-独立的双表 `RouterHashShuffleJoin` 在内存中为右表建立哈希表，逐页匹配左表。右表投影后估算超过 8 MiB 时，Router 改用本地临时文件，按连接键将两侧分成 16 个桶，逐桶连接。请为 Router 临时目录预留空间。每条查询的临时文件合计上限为 1 GiB，右表单桶估算上限为 64 MiB。键分布过于集中时，即使其他桶为空，查询也可能超限。连接结果和 DISTINCT 状态仍受内存限制。
-
-#### 分区运维与全局时间点恢复
-
-下面三个 POST 接口使用 Router 管理凭证。使用独立的空目标集群演练恢复，并在集群之外保存归档。恢复会保留原租户名，需要目标已配置该租户和归档涉及的 Cell ID。
-
-| 路径 | 请求与结果 |
-|---|---|
-| `/v1/router/distributed/rebalance` | `{"tenant":"default","dry_run":true}` 预览每表候选。设为 `false` 时，每轮最多移动一个分区。 |
-| `/v1/router/distributed/backup` | `{"tenant":"default"}` 导出该租户所有数据库的分区表、全局索引和保留的已提交版本。响应为含 SHA-256 校验的二进制归档，响应头 `X-DB-PITR-From` 与 `X-DB-PITR-Through` 给出可恢复的闭区间。 |
-| `/v1/router/distributed/restore` | 上传归档原始字节。用 `X-DB-As-Of-LSN` 指定区间内的十进制全局时间戳，省略时恢复至区间末端。目标租户必须没有分区表，普通表同名也会拒绝。恢复会重新分配表 ID、重建本地索引，再一次发布目录。 |
-
-```sh
-curl -fsS -D snapshot.headers -o snapshot.sdb -H "Authorization: Bearer $ROUTER_ADMIN" -H 'Content-Type: application/json' -d '{"tenant":"default"}' "$ROUTER/v1/router/distributed/backup"
-curl -fsS -X POST -H "Authorization: Bearer $TARGET_ADMIN" -H 'Content-Type: application/octet-stream' -H "X-DB-As-Of-LSN: $GLOBAL_TS" --upload-file snapshot.sdb "$TARGET_ROUTER/v1/router/distributed/restore"
-```
-
-- 在所有 Router 上统一配置 `--pitr-retention-secs`。默认 0 沿用原 GC 周期，不保证保留历史时长。时间窗口从最后一次目录变更和 GC 下界中较晚的位置开始，旧目录缺少时间记录时仅支持归档末端。普通表、账号、幂等决议、拓扑和未提交事务不随归档迁移。恢复后使用新集群返回的时间戳。
-- 备份在独占目录租约下确定快照上界，这一准备阶段超时为 90 秒。随后 Router 在共享租约下按页收集历史，允许并发读写。若切换租约时目录版本发生变化或快照已被回收，请重新备份。恢复先校验完整归档和目标时间戳，再持独占租约分批装载，最后一次性发布所有表。使用 etcd 时，大目录会按批暂存元数据，切换目录版本后所有表才对外可见。
-- 归档沿用 `SDB2PIT1` 格式与 SHA-256 校验，兼容旧归档。新版 Router 可处理超过 64 MiB、超过 100 张表的归档，单条记录与单次内部 RPC 仍须满足 64 MiB 限制。备份和恢复时，Router 都需要在临时目录为每个并发任务预留至少一份完整归档的磁盘空间。大归档还需预留收集、校验和上传时间，按需调整客户端或代理超时。仅导入可信来源的备份，校验和用于发现损坏。
-- `--rebalance-interval-secs` 默认为 0，设为正数后周期执行均衡。按表统计各分区编码后行字节，只有能降低 Cell 间负载方差时才移动，跳过显式分区组。预览只汇总各分区字节数。拆分与均衡按页重建整表和本地索引，原地保留的行在所属 Cell 内复制，只有移动的行经过 Router。均衡还会按复制快照复核移动收益。切换目录后仅回收上一代键前缀。早于切换点的历史查询返回 409。
-
-#### 分布式 DDL 中断恢复
-
-建表、删表、全局索引回填、拆分、均衡和归档恢复共享一份持久化任务记录。未发布的写入使用独立物理 ID。目录版本与 PITR 下界一起提交，随后各 Cell 按目录更新本地表定义并清理淘汰的数据。
-
-- 拆分、均衡和全局索引回填复制数据时，普通非事务查询仍可读取原表，无关表可继续读写。写入迁移中的表或全局索引、在交互事务中访问相关表，可能返回 409。批量写入和已暂存写入的事务提交同样检查写集。切换目录前暂停接入并等待已获租约的请求结束。此时历史查询和其他 DDL 可能需要重试。若复制期间已有请求获准进入，默认 Cell 重启后可能需要等原请求租约过期才能接管。
-- 任务登记后，持有者每 3 秒续约，租约为 12 秒。存活 Router 每 2 秒检查未完成任务，请求进入时也会检查。接管需要独占租约。目录未提交时清理暂存数据并保留原表，已提交时补齐所有目标 Cell。全部确认后才放行访问。未登记任务的请求仍使用原访问租约，长操作和不可用节点会延长恢复时间。
-- 超时或断开连接后，先读取目录并核对实际表、分区与索引，再决定是否重试。若迟迟未恢复，请检查 etcd 多数派、默认 Cell、任务涉及的所有 Cell ID 与路由。恢复原有拓扑后 Router 会重试。不要手工清除任务、租约或数据前缀。升级前中断的旧任务缺少记录，需要人工核对。
-- 使用多个 etcd 成员时，Router 依据线性一致读选择可用成员。失去多数派时分布式请求可能返回 503。恢复后对结果未知的 DML 沿用原幂等键重试。Cell 的 `/v1/metrics` 提供未决分布式锁数 `simpledb_dist_pending_locks` 和 GC 下界 `simpledb_dist_gc_safepoint`。故障注入和压力验证见[预生产演练](PREPRODUCTION.md)。
+`/v1/metrics` 导出可读 LSN、WAL 待处理笔数和字节、最老待写入年龄，以及合批排队、编码、持久化和可见性等待累计时间（`_us_total`，单位微秒）。
 
 ### 6.2 数据面端点
 
 | 方法与路径 | 说明 |
 |---|---|
 | `POST /v1/query` | 执行单条参数化 SQL 或以分号分隔的多条 SQL，按顺序返回结果 |
-| `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
+| `POST /v1/query/batch` | 1-RTT 管线化批量查询：`{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
-| `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | 固定持久化快照的分批逻辑导出会话：复用 `pin_snapshot` 防 Compaction 回收，按主键/隐式 `_rowid` 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照（Router 自动路由至 Primary） |
-| `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | 服务端 Prepared Statement 缓存注册、列出与释放（Router 自动路由至 Primary） |
+| `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | 固定持久化快照的分批逻辑导出会话：复用 `pin_snapshot` 防 Compaction 回收，按主键/隐式 `_rowid` 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照 |
+| `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | 服务端 Prepared Statement 缓存注册、列出与释放 |
 | `POST /v1/execute` | 按 `stmt_id` 与 `params` 执行已缓存的 Prepared Statement |
+| `GET /v1/identity` | 查询 Multi-Raft 集群身份（`cluster_uuid`、`generation`） |
+| `POST /v1/recovery/lookup` | 跨切主或跨代际按原身份、作用域、幂等键与请求摘要查证已提交结果（不推进当前会话水位） |
+| `GET /v1/tx/status/{tx_id}` | 按事务回执 ID 查证提交状态与 `commit_lsn` |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | 获取 OIDC Discovery 公开配置（供 Studio UI PKCE 登录）与查询当前认证主体/RBAC 角色 |
 | `POST /v1/tx/begin` | 开启交互式事务：`{"isolation": "repeatable_read", "read_only": false}` → 返回 `tx_id` |
 | `POST /v1/tx/commit` | 提交交互式事务：`{"tx_id": "..."}`（支持 `Idempotency-Key`） |
@@ -777,9 +508,7 @@ curl -fsS -X POST -H "Authorization: Bearer $TARGET_ADMIN" -H 'Content-Type: app
 
 #### 一次提交多条 SQL
 
-启用 2.0 分布式路由时，单次脚本只支持本地表。包含分区表操作的脚本会在执行首条语句前被拒绝。请单独提交分区表语句，或用 `/v1/tx/batch` 提交支持的分布式 DML。
-
-从 v1.9.3 起，可将多条语句放在同一个 `sql` 字符串里。请先升级数据库节点、路由和客户端 SDK。下面的示例在空库中调用三次 `POST /v1/query`，依次建表并写入数据、替换索引、查询分页和总数。字符串、带引号的标识符和注释中的分号不会分隔语句。
+在 Multi-Raft 分布式集群中，包含分区表操作的多语句脚本需单独提交，或使用 `/v1/tx/batch` 提交原子分布式 DML；单机非分区表可在同一个 `sql` 字符串中提交多条分号分隔的语句。下面的示例在空库中调用三次 `POST /v1/query`，依次建表并写入数据、替换索引、查询分页和总数。字符串、带引号的标识符和注释中的分号不会分隔语句。
 
 ```python
 from simpledb_sdk import SimpleDbClient
@@ -852,19 +581,9 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 | `GET /v1/admin/diagnostics/audit` | 查询结构化安全与管控审计日志 |
 | `GET /v1/admin/jobs/indexes` | 查看在线 `CREATE INDEX` 异步回填任务状态 |
 
-#### Router 动态热加载拓扑（向 Router 端口发起）
-
-| 方法与路径 | 请求体与说明 |
-|---|---|
-| `GET /v1/router/topology` | 查看全部 Cell、主从健康状态与租户绑定表 |
-| `POST /v1/router/cells` | 注册或更新 Cell：`{"cell_id":"cell-2","primary_url":"http://...","replica_urls":["http://..."]}` |
-| `PUT /v1/router/cells/{cell_id}/primary` | 热切换主节点（支持单调 `term` 防旧主覆盖）：`{"primary_url":"http://...","term":2}` |
-| `POST / DELETE /v1/router/cells/{cell_id}/replicas` | 零重启增删只读副本：`{"url":"http://127.0.0.1:8082"}` |
-| `PUT /v1/router/tenants/{slug}/cell` | 将租户路由原子切换至目标 Cell：`{"cell_id":"cell-2"}` |
-
 ---
 
-## 7. 命令行工具与备份恢复（CLI / PITR / 迁移）
+## 7. 命令行工具与备份恢复（CLI / PITR / Multi-Raft 灾备）
 
 ### 7.1 `simpledb-cli` 逻辑快照导出与幂等导入
 
@@ -899,28 +618,27 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
   --batch-size 100
 ```
 
-### 7.2 离线时间点恢复（PITR）
+### 7.2 离线时间点恢复（单机 PITR）
 
-非破坏性恢复至全新目标存储路径，支持按精确 LSN 或 RFC 3339 时间戳恢复（同样支持 etcd 模式及无 etcd 时的纯 S3 离线恢复）：
+非破坏性恢复至全新目标存储路径，支持按精确 LSN 或 RFC 3339 时间戳恢复（纯对象存储 / 本地文件离线流式恢复）：
 
 ```bash
 # 按时间戳恢复
 ./target/release/simpledb pitr \
-  --source s3://my-bucket/cell-1 \
-  --target s3://my-bucket/cell-1-restored \
-  --cell-id cell-1 \
+  --source s3://my-bucket/node-1 \
+  --target s3://my-bucket/node-1-restored \
   --to-time 2026-12-07T10:30:00Z
 
-# 按 LSN 恢复（连接 etcd 协调器时附加 --coord-backend etcd --etcd-endpoints ...）
+# 按 LSN 恢复
 ./target/release/simpledb pitr \
-  --source file:///tmp/simpledb-cluster \
+  --source file:///tmp/simpledb-data \
   --target file:///tmp/simpledb-restored \
   --to-lsn 1250
 ```
 
 ### 7.3 在线租户时间点克隆（`POST /v1/admin/pitr/clone`）
 
-在运行中集群内直接将某租户在指定历史 `as_of_lsn` 的一致状态安全克隆为新租户（自动 Pin 快照防 GC 并返回新租户 API Key）：
+在运行中实例内直接将某租户在指定历史 `as_of_lsn` 的一致状态安全克隆为新租户（自动 Pin 快照防 GC 并返回新租户 API Key）：
 
 ```bash
 curl -sS -X POST http://127.0.0.1:8080/v1/admin/pitr/clone \
@@ -929,27 +647,23 @@ curl -sS -X POST http://127.0.0.1:8080/v1/admin/pitr/clone \
   -d '{"source_tenant":"acme","target_tenant":"acme-staging","as_of_lsn":1200}'
 ```
 
-### 7.4 多 Cell 租户在线迁移（`POST /v1/admin/migrations`）
+### 7.4 Multi-Raft 集群 S3 校验、退役与重建
 
-在保持极短切流停写的前提下，将租户快照 + 增量 Tombstone 同步至目标 Cell 并原子更新 Router 路由（失败自动回滚源租户）：
+Multi-Raft 集群的灾备基线检查、历史水位推进与全簇重建均通过 `simpledb cluster` 子命令完成（详见 [NATIVE_CLUSTER.md](NATIVE_CLUSTER.md)）：
 
 ```bash
-# 发起迁移
-curl -sS -X POST http://127.0.0.1:8080/v1/admin/migrations \
-  -H 'Authorization: Bearer my-secret-admin-token' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "tenant_slug": "acme",
-    "target_cell_id": "cell-2",
-    "target_primary_url": "http://127.0.0.1:9080",
-    "router_url": "http://127.0.0.1:8000",
-    "target_admin_token": "target-admin-token",
-    "router_admin_token": "my-secret-admin-token"
-  }'
+# 离线校验 S3 恢复基线完整性
+./target/release/simpledb cluster verify-native-base --file cluster.json
 
-# 查询迁移进度
-curl -sS http://127.0.0.1:8080/v1/admin/migrations/<job_id> \
-  -H 'Authorization: Bearer my-secret-admin-token'
+# 检查归档对象链与历史水位（无需旧节点在线，直接传入源 S3 前缀）
+./target/release/simpledb cluster inspect-archive --source s3://my-bucket/native-cluster
+
+# 从已隔离的源 S3 归档独立重建全新一代 Multi-Raft 集群（零本地卷依赖）
+./target/release/simpledb cluster restore-native \
+  --source s3://my-bucket/native-cluster \
+  --target new-cluster.json \
+  --job-id "$(uuidgen)" \
+  --isolation isolation.json
 ```
 
 ---
@@ -970,7 +684,7 @@ let db = SimpleDbClient::builder("http://127.0.0.1:8000")
     .build()?;
 
 db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", &[Datum::Int64(1), Datum::Int64(500)]).await?;
-// 自动携带 X-DB-Min-LSN 因果路由到已追平 Replica
+// 自动携带 X-DB-Min-LSN 保证因果读（Read-Your-Writes）
 let res = db.query("SELECT * FROM orders WHERE id = ?", &[Datum::Int64(1)]).await?;
 
 // 闭包事务（遇死锁/冲突自动重试，未提交 Drop 自动回滚）
@@ -1061,12 +775,12 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 
 ### 9.1 审计外送与 OpenTelemetry 分布式追踪
 
-启动 `primary` / `replica` 时可同时启用三路非阻塞审计导出与 OTLP 链路追踪（`router` 同样支持 `--otlp-traces-endpoint`）：
+启动 `primary` 时可同时启用三路非阻塞审计导出与 OTLP 链路追踪：
 
 ```bash
 ./target/release/simpledb primary \
   --listen 127.0.0.1:8080 \
-  --storage s3://my-bucket/cell-1 \
+  --storage s3://my-bucket/node-1 \
   --slow-query-ms 50 \
   --audit-storage s3://my-bucket/audit-logs \
   --audit-webhook https://siem.example.com/hook \
@@ -1076,27 +790,9 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 ```
 
 - Webhook 外送自动携带 `X-SimpleDB-Signature`（RFC 2104 HMAC-SHA256 签名）。
-- 客户端携带 W3C `traceparent` 请求头时，Router 与 Primary/Replica 自动串联父子 Span 并在响应头回传 `X-DB-Trace-Id`。
+- 客户端携带 W3C `traceparent` 请求头时，服务端自动串联父子 Span 并在响应头回传 `X-DB-Trace-Id`。
 
 ### 9.2 Prometheus 监控指标
-
-#### 共享对象与协调器计时
-
-在 etcd full 模式下，升主、备节点追赶和恢复按同一 etcd revision 分页读取 WAL 与 manifest 索引。读取遇到端点暂时不可用时，在同一页上有限重试；若 revision 已压缩，则从头重新扫描一次。
-
-在 etcd full 模式下，`storage.wal_upload_concurrency` 默认为 1。设为 2 至 4 时，主库等待前批索引提交的同时可以继续上传后续 WAL 对象。在途 PUT 数受该参数限制。索引按 WAL 序号连续提交，随后推进持久化水位并确认同步事务。控制请求等待前序批次。并发上传且开启自适应收批时，若至少两批正在等待持久化，新批次可等待前批完成，最多等待两个收批间隔且不超过 5 ms，再收取已到达的请求。备库使用相同并发配置时，收到 etcd 通知后会给推送留出 4 ms，定时轮询仍会补齐缺失数据。
-
-后台 GC 与刷盘分开运行。etcd full 模式每次 WAL 扫描只列举一次对象目录，下一次扫描至少间隔 `gc_grace_period_secs` 指定的时间（调度间隔限制在 30 至 300 秒，删除宽限期保持原值）。手动 GC 仍立即扫描。当前 epoch 中尚未发布的尾部对象可能仍在上传，GC 在索引覆盖该序号或 epoch 结束后回收可确认的孤立对象。仅凭对象清单无法判定哪些在途 PUT 已经发布，恢复活动尾部应使用 etcd full 索引，纯对象存储离线 PITR 可使用已核实的提交 LSN。
-
-对象后端支持批量删除时，GC 会在索引裁剪成功后按每组最多 64 个对象回收旧 WAL。失败时逐个重试。`simpledb_wal_timing=debug` 下的 `gc_wal_list`、`gc_wal_delete` 和 `gc_cycle` 分别记录 WAL 列举、删除和整个后台回收周期的毫秒数。
-
-启用 `simpledb_lease_timing=debug` 可分别观察主节点续租的调度延迟、剩余期限、RPC 耗时与结果（`lease_renewal`），以及 etcd 保活耗时和返回的 TTL（`lease_keepalive`）。使用默认 3 秒 TTL 时，etcd 主节点每 250 ms 调度一次续租，保活定时间隔最多 300 ms。本地围栏仍取上次成功续租和保活各自安全期限的较早者。保活在期限后返回时不再延长该期限。
-
-保活请求发出 350 ms 后仍未收到应答时，客户端并行重连，保留先返回的有效流。打开新流时，客户端库已校验首次应答的租约 ID 和正 TTL，但没有暴露 TTL 数值。此时仅按 1 秒的下界计算，并在 50 ms 后再次请求完整 TTL。若主节点续租事务在 350 ms 内未返回，保留原请求并在相同的安全期限内重试（`lease_retry`）。最多同时等待两个请求，采用先到的事务结果。重试不会推迟隔离时限，仍以首次发送时间计算新期限。每次更新都校验所有权、任期和上一版租约。迟到的请求不能回退租约序号，失去多数派后仍按原期限隔离。
-
-使用 etcd 租约的主节点在开始提交 WAL 及收到持久化响应时都核对保活和主节点续租的安全期限。存储层绑定当前租约的实时期限，普通读写可以直接读取两个单调时钟期限。停止保活、撤销或替换该租约会使已绑定的期限永久失效。流式大事务在提交时间戳标记时也会检查期限，删除租户需要在清单写入返回后再检查一次。即使后台定时器调度延迟，过期响应也不能确认事务或让失效的主节点继续写。已发往多数派的请求仍可能成功，客户端遇到超时或隔离错误后应按业务 ID 对账或使用幂等重试。
-
-设置 `RUST_LOG=simpledb_wal_timing=debug` 可按 `wal_seq` 关联普通同步批次的收批、入队至排序、编码、内存应用、持久化线程排队、对象 PUT、etcd 索引提交与服务端唤醒时间（微秒）。收批包含在最老请求的排序等待内，对象 PUT 与索引耗时包含在持久化耗时内。重试会产生额外的尝试记录，客户端往返时间需在客户端测量。
 
 访问任意节点的 `GET /v1/metrics`，重点关注：
 - `simpledb_tenant_queries_total` / `simpledb_tenant_writes_total` / `simpledb_tenant_rate_limited_total` / `simpledb_tenant_approx_storage_bytes` / `simpledb_tenant_memory_bytes_in_use`
@@ -1105,14 +801,14 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 - `simpledb_block_cache_hits_l1_total` / `simpledb_block_cache_hits_l2_total` / `simpledb_block_cache_misses_total`
 - `simpledb_audit_exported_total` / `simpledb_audit_dropped_total`
 
-### 9.3 多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO（v1.3）
+### 9.3 多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO
 
 #### 1. 多云对象存储 URI（Apache OpenDAL 0.59）
-除 `memory://`、`file:///path`、`s3://bucket/prefix` 外，v1.3.0 原生支持：
-- **Google Cloud Storage**：`gs://my-bucket/cell-1`（支持 `GOOGLE_APPLICATION_CREDENTIALS` / `GCS_ENDPOINT` / `?credential_path=...`）
-- **Azure Blob Storage**：`azblob://my-container/cell-1`（支持 `AZURE_STORAGE_ACCOUNT_NAME` / `AZURE_STORAGE_ACCOUNT_KEY` / `AZURE_STORAGE_SAS_TOKEN`）
-- **阿里云 OSS**：`oss://my-bucket/cell-1?endpoint=https://oss-cn-hangzhou.aliyuncs.com`（支持 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`）
-- **Cloudflare R2**：`r2://my-bucket/cell-1?account_id=<id>`（支持 `CLOUDFLARE_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`）
+除 `memory://`、`file:///path`、`s3://bucket/prefix` 外，SimpleDB 原生支持：
+- **Google Cloud Storage**：`gs://my-bucket/node-1`（支持 `GOOGLE_APPLICATION_CREDENTIALS` / `GCS_ENDPOINT` / `?credential_path=...`）
+- **Azure Blob Storage**：`azblob://my-container/node-1`（支持 `AZURE_STORAGE_ACCOUNT_NAME` / `AZURE_STORAGE_ACCOUNT_KEY` / `AZURE_STORAGE_SAS_TOKEN`）
+- **阿里云 OSS**：`oss://my-bucket/node-1?endpoint=https://oss-cn-hangzhou.aliyuncs.com`（支持 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`）
+- **Cloudflare R2**：`r2://my-bucket/node-1?account_id=<id>`（支持 `CLOUDFLARE_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`）
 
 #### 2. 多租户 QoS 与 Compaction I/O 限速
 - **内存与超时配额**：创建/更新租户时可在 `quota` 中设置 `max_query_memory_bytes`（默认 64 MiB）、`max_tenant_memory_bytes`（默认 256 MiB）、`max_query_timeout_ms`（默认 30s），防止单条大查询拖垮集群。
@@ -1155,59 +851,50 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 
 | 现象 | 排查建议 |
 |---|---|
-| 编译时报 `Could not find protoc` | 安装 `protobuf`（macOS：`brew install protobuf`；Linux：`apt install protobuf-compiler`）并确保 `protoc` 在 `PATH` 中，或通过 `PROTOC=/path/to/protoc` 指定路径。 |
-| 写请求返回 `503 WriterFenced` / 健康检查 `503` | 当前节点因租约过期或更高 `term`/`writer_epoch` 节点升主已被安全围栏，检查 Router 拓扑（`GET /v1/router/topology`）并将写流量指向新 Primary。 |
+| 写请求返回 `503 WriterFenced` / 健康检查 `503` | 当前节点已被安全围栏或所在 Raft 组暂未选出 Leader；使用 `simpledb cluster native-status` 检查各组任期、Leader 与 `fault` 字段，并通过 `GET /v1/tx/status/{tx_id}` 核对结果未知的提交。 |
 | 开启 `--auth-enabled` 后请求报 `401` | 数据面需通过 `POST /v1/admin/tenants` 创建租户获取 API Key（`Authorization: Bearer <key>`），管理接口需传入与 `--admin-token` 一致的 Bearer Token。 |
-| `X-DB-Read-Preference: replica` 报 `503` | 当前 Cell 没有健康且追平至 `X-DB-Min-LSN` 的 Replica，可改用默认 `auto`（自动安全回退 Primary）或检查副本复制状态。 |
+| Multi-Raft 请求返回 `409 GENERATION_MISMATCH` | 集群已发生 S3 恢复或代际切换；重新调用 `GET /v1/identity` 获取新的 `cluster_uuid` 与 `generation` 后建立新连接。 |
 
 ---
 
-## 10. 分布式分区表、跨分片 2PC 事务与全局 SQL（v2.0）
+## 10. Multi-Raft 分布式分区表、跨分片 2PC 事务与全局 SQL
 
-SimpleDB v2.0 在完全兼容原有单 Cell 非分区表的基础上，通过 **`simpledb router --distributed`** 与 **`simpledb-tso`** 全局时钟服务，原生支持跨多 Cell 的单表水平扩展、强原子跨分片 2PC 事务与透明全局 SQL。
+SimpleDB 原生 Multi-Raft 集群（`simpledb server`）在每个融合节点内直接提供水平分区表、跨分片 Percolator 2PC / Async Commit 强一致事务与透明全局 SQL，客户端可连接集群中任意就绪节点的 SQL 端口。
 
-### 10.1 启动分布式多 Cell 集群
+### 10.1 启动 3 节点原生 Multi-Raft 集群
 
-1. 依次启动 3 个独立 Cell 的 Primary（生产建议搭配 etcd v3 协调器与自动升主 Replica）：
+1. 校验集群清单并生成共享 peer 密钥：
+
+```bash
+./target/release/simpledb cluster validate-native --file deploy/native/cluster.example.json
+head -c 32 /dev/urandom > /tmp/peer.key
+```
+
+2. 在 3 个独立持久卷上分别启动节点（`--bootstrap` 仅在首次建群时指定）：
 
 ```bash
 for i in 1 2 3; do
-  ./target/release/simpledb primary \
-    --listen 127.0.0.1:$((8080 + i)) \
-    --cell-id cell-$i \
-    --storage file:///tmp/smdb-dist/cell-$i \
-    --admin-token dist-secret &
+  ./target/release/simpledb server \
+    --file deploy/native/cluster.example.json \
+    --node-id $i \
+    --store /tmp/smdb-raft/node-$i \
+    --peer-key /tmp/peer.key \
+    --bootstrap &
 done
 ```
 
-2. 启动开启分布式模式的无状态 Router（可选启用 `--async-commit`、`--rebalance-interval-secs`、`--pitr-retention-secs` 或独立 `--tso-endpoint`）：
+3. 验证各组选举与 S3 首个恢复点就绪：
 
 ```bash
-./target/release/simpledb router \
-  --listen 127.0.0.1:8000 \
-  --cell-id cell-1 \
-  --primary http://127.0.0.1:8081 \
-  --admin-token dist-secret \
-  --distributed \
-  --async-commit \
-  --pitr-retention-secs 300
+./target/release/simpledb cluster native-status \
+  --file deploy/native/cluster.example.json \
+  --node-id 1 \
+  --peer-key /tmp/peer.key
 ```
 
-3. 动态注册其余 Cell 到 Router 拓扑（无需重启）：
+更多关于 S3 `balanced`/`strict` 模式、mTLS、扩缩容、成员变更与灾备恢复的内容见 [NATIVE_CLUSTER.md](NATIVE_CLUSTER.md) 与 [NATIVE_OPERATIONS.md](NATIVE_OPERATIONS.md)。
 
-```bash
-curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
-  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
-  -d '{"cell_id":"cell-2","primary_url":"http://127.0.0.1:8082","replica_urls":[]}'
-
-curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
-  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
-  -d '{"cell_id":"cell-3","primary_url":"http://127.0.0.1:8083","replica_urls":[]}'
-```
-
-> 生产高可用推荐搭配 3 节点 etcd v3（`--coord-backend etcd --etcd-endpoints ...`）并部署至少 2 个无状态 Router；也可通过 `simpledb tso --listen ...` 独立部署高可用 TSO 服务。完整多进程故障演练流程见 [预生产演练文档](PREPRODUCTION.md)。
-
-### 10.2 分区表 DDL、在线分裂与全局唯一索引
+### 10.2 分区表 DDL 与全局唯一索引
 
 ```sql
 -- 1. HASH / RANGE 分区建表（支持 PARTITION GROUP 共置以加速同构 Join）
@@ -1232,21 +919,12 @@ CREATE GLOBAL UNIQUE INDEX uq_accounts_email ON accounts (email);
 -- 3. 查看分区分布与分布式执行计划
 SHOW PARTITIONS FROM accounts;
 EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region ORDER BY SUM(amount) DESC LIMIT 10;
-
--- 4. 在线分区分裂（自动迁移新代数据，支持零拷贝 SST 裁剪）
-ALTER TABLE orders SPLIT PARTITION p0 AT (500000)
-  INTO (PARTITION p0_left, PARTITION p0_right ON CELL 'cell-3');
 ```
 
 ### 10.3 跨分片强原子 2PC / Async Commit 与透明全局 SQL
 
-用 `EXPLAIN DISTRIBUTED` 检查多表计划。对于逗号分隔的内连接，规划器能从 WHERE 中提取列间等值条件并选择连接顺序。对于按等值键关联的单一 `MIN`、`AVG` 或 `SUM` 标量子查询，规划器可先分组再左连接。关联 `EXISTS` 和 `NOT EXISTS` 可以在等值键之外增加两侧列的 `<>` 比较。
-
-通用关系计划分批接收 Cell 过滤和裁列后的数据。Router 可将连接和分组的中间数据写入本地临时文件，执行时需为临时目录预留空间。单个分区执行上下文的临时文件总量上限为 1 GiB。数据严重偏斜或最终排序结果过大时，查询仍可能触发内存配额。
-
-- **原子批量事务（`/v1/tx/batch`）**：单 Cell 自动走 **1PC 快速路径**；跨 Cell 自动走 **1-RTT Async Commit** 或 **经典 2PC**，并支持跨 Router `Idempotency-Key` 幂等重放与异常崩溃后的锁自动恢复。
-- **交互式分布式事务（`POST /v1/tx/begin` → `gtx:`）**：支持 `repeatable_read`、`strict_snapshot` 与 `read_committed`（多语句 `READ COMMITTED` 按键记录首个 `conflict_ts`，既避免跨 key 误冲突又保留同 key 丢失更新检测）。
-- **因果分布式副本读**：写响应返回 `X-DB-Global-Ts`，后续读请求携带 `X-DB-Min-LSN` 与 `X-DB-Read-Preference: replica|replica_prefer` 即可在副本 SafeTs 追平后无锁服务。
-- **自动/手动均衡与全局 PITR**：
-  - 分区均衡预览与执行：`POST /v1/router/distributed/rebalance`（`{"tenant":"default","dry_run":true|false}`）；
-  - 全局多 Cell 快照归档与按全局时间戳恢复：`POST /v1/router/distributed/backup` 与 `POST /v1/router/distributed/restore`（配合 `X-DB-As-Of-LSN`）。
+- **统一隔离级别语义**：单机与分布式路径统一支持 `ReadCommitted`、`RepeatableRead`（默认）与 `StrictSnapshot`，均保证读取自身写入、一致的锁定读行为与逐 Key 并发写冲突保护。
+- **原子批量事务（`/v1/tx/batch`）**：单分片自动走 **1PC 快速路径**；跨分片自动走 **Percolator 2PC / Async Commit**，自动附带 `X-SimpleDB-Tx-Id` 原子回执并支持 `Idempotency-Key` 幂等重放与崩溃锁恢复。
+- **交互式分布式事务（`POST /v1/tx/begin`）**：支持 `repeatable_read`、`strict_snapshot` 与 `read_committed`。
+- **分布式关系执行与防 OOM 溢写**：支持共置 Join、广播 Join、批量主键查与分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。
+- **历史版本与 S3 灾备**：历史 MVCC 水位通过 `simpledb cluster gc-native` 管理，全簇备份校验与恢复通过 `verify-native-base` / `inspect-archive` / `restore-native` 执行。

@@ -1,8 +1,8 @@
-"""Prepare reusable cold images or run the ordered three-way Phase 5 matrix.
+"""Prepare reusable cold images or run the ordered native Balanced/Strict Phase 5 matrix.
 
 Use only dedicated, stopped test images on the same host. Copy the database
 and its corresponding disposable S3 directory together, never a running group.
-See docs/PHASE5_ACCEPTANCE.md for prerequisites and resource limits.
+See docs/NATIVE_CLUSTER.md for prerequisites and resource limits.
 """
 
 import argparse
@@ -13,16 +13,16 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from managed_tpch import Tpch
+from native_tpch import Tpch
 
 HERE = Path(__file__).resolve().parent
-MODES = {"A": "managed", "B": "balanced", "C": "strict"}
+MODES = {"B": "balanced", "C": "strict"}
 SCENARIOS = ("oltp", "sf1", "overlap")
-ORDERS = ("ABC", "BCA", "CAB")
+ORDERS = ("BC", "CB")
 
 
-def clone(source, target, kind):
-    for suffix in ["", "-s3"] if kind != "A" else [""]:
+def clone(source, target, _kind=None):
+    for suffix in ["", "-s3"]:
         src = source.with_name(source.name + suffix).resolve(strict=True)
         dst = target.with_name(target.name + suffix)
         if suffix and not (src / ".phase5-test").is_file():
@@ -36,7 +36,7 @@ def execute(a, kind, scenario, volume, output, *, binary=None, switches=None, ex
     cmd = [
         sys.executable,
         HERE / "phase5_matrix.py",
-        binary or (a.control if kind == "A" else a.native),
+        binary or a.native,
         scenario,
         "--mode",
         MODES[kind],
@@ -57,13 +57,8 @@ def execute(a, kind, scenario, volume, output, *, binary=None, switches=None, ex
         )
     if scenario in ("oltp", "overlap"):
         cmd.append("--no-idempotency")
-    if kind == "A":
-        cmd.extend(["--etcd", a.etcd, "--minio", a.minio])
-        if scenario == "prepare":
-            cmd.extend(["--load-workers", "2"])
-    else:
-        env["P5_S3_DIR"] = str(volume) + "-s3"
-        cmd = [sys.executable, HERE / "phase5_s3.py", *cmd]
+    env["P5_S3_DIR"] = str(volume) + "-s3"
+    cmd = [sys.executable, HERE / "phase5_s3.py", *cmd]
     print(datetime.now(UTC).isoformat(), "starting", output.name, flush=True)
     with output.with_suffix(".log").open("x") as log:
         subprocess.run(cmd, check=True, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -114,14 +109,14 @@ def run(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("prepare", "run"))
-    for name in ("control", "native", "minio", "etcd", "base"):
+    for name in ("native", "minio", "base"):
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--rounds", type=int, default=3)
     a = p.parse_args()
     if a.rounds < 3 or (a.action == "run") != bool(a.output):
         p.error("supply --output for run only, and at least three rounds")
-    for name in ("control", "native", "minio", "etcd"):
+    for name in ("native", "minio"):
         setattr(a, name, getattr(a, name).resolve(strict=True))
     prefix = os.environ["SIMPLEDB_TEST_CGROUP"]
     if a.action == "prepare":

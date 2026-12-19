@@ -145,8 +145,15 @@ impl Volume {
         if data.len() < 32 || Sha256::digest(&data[32..])[..] != data[..32] {
             return Err(bad("damaged membership hint"));
         }
-        let d: simpledb_catalog::native::Directory =
-            bincode::deserialize(&data[32..]).map_err(bad)?;
+        let d: simpledb_catalog::native::Directory = {
+            use bincode::Options as _;
+            bincode::options()
+                .with_fixint_encoding()
+                .allow_trailing_bytes()
+                .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
+                .deserialize(&data[32..])
+                .map_err(bad)?
+        };
         d.validate(spec)?;
         Ok(Some(d))
     }
@@ -210,6 +217,43 @@ impl Volume {
             }
         }
         Ok(())
+    }
+    pub async fn remember_async(
+        self: &std::sync::Arc<Self>,
+        d: simpledb_catalog::native::Directory,
+    ) -> DbResult<()> {
+        let v = self.clone();
+        tokio::task::spawn_blocking(move || v.remember(&d))
+            .await
+            .map_err(bad)?
+    }
+    pub async fn track_async(self: &std::sync::Arc<Self>, id: Uuid) -> DbResult<()> {
+        let v = self.clone();
+        tokio::task::spawn_blocking(move || v.track(id))
+            .await
+            .map_err(bad)?
+    }
+    pub async fn forget_async(self: &std::sync::Arc<Self>, id: Uuid) -> DbResult<()> {
+        let v = self.clone();
+        tokio::task::spawn_blocking(move || v.forget(id))
+            .await
+            .map_err(bad)?
+    }
+    pub async fn rotate_async(
+        self: &std::sync::Arc<Self>,
+        old: Uuid,
+        next: Uuid,
+    ) -> DbResult<()> {
+        let v = self.clone();
+        tokio::task::spawn_blocking(move || v.rotate(old, next))
+            .await
+            .map_err(bad)?
+    }
+    pub async fn bind_async(self: &std::sync::Arc<Self>, id: u64) -> DbResult<()> {
+        let v = self.clone();
+        tokio::task::spawn_blocking(move || v.bind(id))
+            .await
+            .map_err(bad)?
     }
 }
 

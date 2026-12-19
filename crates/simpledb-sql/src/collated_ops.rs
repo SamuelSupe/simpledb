@@ -71,8 +71,8 @@ pub fn dedup_rows_collated(
         }
         Ok(kept)
     } else {
-        let mut seen: HashSet<Vec<EqKey>> = HashSet::with_capacity(rows.len());
-        let mut out = Vec::with_capacity(rows.len());
+        let mut seen: HashSet<Vec<EqKey>> = HashSet::with_capacity(rows.len().min(4096));
+        let mut out = Vec::with_capacity(rows.len().min(4096));
         for (idx, row) in rows.into_iter().enumerate() {
             if (idx & 255) == 0 && let Some(q) = qos { q.check_deadline()?; }
             let key: Vec<EqKey> = row[..vis]
@@ -80,7 +80,10 @@ pub fn dedup_rows_collated(
                 .enumerate()
                 .map(|(i, v)| EqKey::from_datum(v, colls.get(i).copied().unwrap_or(C::Utf8mb4Bin)))
                 .collect();
-            if seen.insert(key) { out.push(row); }
+            if seen.insert(key) {
+                if let Some(q) = qos { q.try_alloc(approx_row_bytes(&row[..vis]) + 64)?; }
+                out.push(row);
+            }
         }
         Ok(out)
     }
@@ -255,6 +258,7 @@ pub(crate) struct InMemoryGroupAgg {
     agg_specs: Vec<AggSlot>,
     groups: GroupBuckets,
     group_count: usize,
+    rows_fed: usize,
     key_scratch: Vec<EqKey>,
     val_scratch: Vec<D>,
     post_scope: RowScope,
@@ -499,7 +503,7 @@ impl InMemoryGroupAgg {
         Ok((
             Self {
                 group_steps, group_colls, agg_specs, groups: GroupBuckets::default(), group_count: 0,
-                key_scratch: Vec::new(), val_scratch: Vec::new(),
+                rows_fed: 0, key_scratch: Vec::new(), val_scratch: Vec::new(),
                 post_scope, proj_exprs, proj_steps, having_pred, order_exprs, order_steps,
             },
             cols, colls, hidden_order,
@@ -507,6 +511,8 @@ impl InMemoryGroupAgg {
     }
 
     pub(crate) fn feed_row(&mut self, row: &[D], scope: &RowScope, budget: &mut CellBudget) -> DbResult<()> {
+        self.rows_fed = self.rows_fed.wrapping_add(1);
+        budget.tick(self.rows_fed)?;
         self.val_scratch.clear();
         self.key_scratch.clear();
         for (gs, &gc) in self.group_steps.iter().zip(&self.group_colls) {

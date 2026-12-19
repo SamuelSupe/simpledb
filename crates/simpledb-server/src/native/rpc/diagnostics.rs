@@ -25,7 +25,12 @@ pub(super) fn encode_info(result: &DbResult<Reply>, info: &Info) -> DbResult<Vec
 }
 
 pub(super) fn decode_info(mut bytes: &[u8]) -> DbResult<DbResult<Reply>> {
-    let mut result = bincode::deserialize_from(&mut bytes).map_err(crate::cor_err)?;
+    let mut result = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
+        .deserialize_from(&mut bytes)
+        .map_err(crate::cor_err)?;
     if bytes.is_empty() {
         return Ok(result);
     }
@@ -39,6 +44,7 @@ pub(super) fn decode_info(mut bytes: &[u8]) -> DbResult<DbResult<Reply>> {
     } = bincode::options()
         .with_fixint_encoding()
         .reject_trailing_bytes()
+        .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
         .deserialize(bytes)
         .map_err(crate::cor_err)?;
     info.optimizations.ready_read_overlap = ready_read_overlap;

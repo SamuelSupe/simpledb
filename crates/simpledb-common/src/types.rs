@@ -224,7 +224,7 @@ impl Datum {
         pub fn as_big_decimal(&self) -> Option<BigDecimal> { let d = self.parse_big_decimal_raw()?; (!(matches!(self, Self::String(_)) && (d.digits() > 128 || d.fractional_digit_count().unsigned_abs() > 128))).then_some(d) }
         // BUG-101: response-side JSON decoder that NEVER interprets request-param `$smdb_*` sentinels.
         pub fn try_from_response_json(val: &serde_json::Value) -> DbResult<Self> { match val { serde_json::Value::Null => Ok(Self::Null), serde_json::Value::Bool(b) => Ok(Self::Bool(*b)), serde_json::Value::Number(n) => Ok(n.as_i64().map(Self::Int64).or_else(|| n.as_u64().map(Self::UInt64)).unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0)))), serde_json::Value::String(s) => Ok(Self::String(s.clone())), _ => Jsonb::try_from_serde_value(val).map(Self::Jsonb) } }
-        pub fn from_json_param(val: &serde_json::Value) -> Self { Self::try_from_json_param(val).unwrap_or_else(|_| Self::Jsonb(Jsonb::from_serde_value(val))) }
+        pub fn from_json_param(val: &serde_json::Value) -> Self { Self::try_from_json_param(val).unwrap_or_else(|_| Jsonb::try_from_serde_value(val).map_or(Self::Null, Self::Jsonb)) }
         pub fn to_http_json(&self) -> serde_json::Value { serde_json::to_value(self).unwrap_or(serde_json::Value::Null) }
         // BUG-105: unify SQL BOOL with numeric domain in SQL comparisons/sorting.
         #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { match (self.canonical_parts(), o.canonical_parts()) { (CanonicalDatum::Bool(b), CanonicalDatum::Num(_) | CanonicalDatum::Wide(_)) => Self::Int64(i64::from(b)).cmp_total(o), (CanonicalDatum::Num(_) | CanonicalDatum::Wide(_), CanonicalDatum::Bool(b)) => self.cmp_total(&Self::Int64(i64::from(b))), _ => self.cmp_total(o) } }
@@ -549,6 +549,7 @@ pub fn parse_time_str_us(s: &str) -> DbResult<i64> {
     let m: i64 = parts[1].parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
     let (sec, frac_us) = if parts.len() == 3 {
         if let Some((sp, fp)) = parts[2].split_once('.') {
+            ensure!(!fp.is_empty() && fp.bytes().all(|b| b.is_ascii_digit()) => DbError::TypeError(format!("invalid TIME '{s}'")));
             let sv: i64 = sp.parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
             let mut f: String = fp.chars().take(6).collect();
             while f.len() < 6 { f.push('0'); }

@@ -2,27 +2,18 @@ use std::time::Duration;
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_router::{RunningRouter, start_router_node};
-use simpledb_server::{RunningNode, start_primary_node, start_replica_node};
+use simpledb_server::{RunningNode, start_primary_node};
 use tempfile::TempDir;
-struct TestCluster { _dir: TempDir, storage_cfg: StorageConfig, primary: Option<RunningNode>, replicas: Vec<RunningNode>, router: RunningRouter, client: Client }
+struct TestCluster { _dir: TempDir, storage_cfg: StorageConfig, primary: Option<RunningNode>, client: Client }
 impl TestCluster {
-    async fn start(auth_cfg: AuthConfig, num_replicas: usize) -> Self {
+    async fn start(auth_cfg: AuthConfig, _num_replicas: usize) -> Self {
         let dir = tempfile::tempdir().unwrap(); let storage_cfg = StorageConfig {
             object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().to_string() }, group_commit_interval_ms: 2,
-            gc_grace_period_secs: 0, replica_poll_interval_ms: 25, replica_lsn_wait_timeout_ms: 500, blob_inline_threshold_bytes: 256,..StorageConfig::default()
-        }; let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "cell-test", storage_cfg.clone(), TxnConfig::default(), auth_cfg.clone()).await.unwrap();
-        let mut replicas = Vec::with_capacity(num_replicas); let mut replica_urls = Vec::with_capacity(num_replicas); for _ in 0..num_replicas {
-            let r = start_replica_node(
-                "127.0.0.1:0".parse().unwrap(), "cell-test", storage_cfg.clone(), TxnConfig::default(),
-                AuthConfig { auth_enabled: auth_cfg.auth_enabled, admin_token: auth_cfg.admin_token.clone() }, Some(primary.url()),
-            ).await.unwrap(); replica_urls.push(r.url()); replicas.push(r);
-        }
-        let router = start_router_node("127.0.0.1:0".parse().unwrap(), primary.url(), replica_urls).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        Self { _dir: dir, storage_cfg, primary: Some(primary), replicas, router, client: Client::builder().no_gzip().no_zstd().build().unwrap() }
+            gc_grace_period_secs: 0, blob_inline_threshold_bytes: 256,..StorageConfig::default()
+        }; let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "cell-test", storage_cfg.clone(), TxnConfig::default(), auth_cfg).await.unwrap();
+        Self { _dir: dir, storage_cfg, primary: Some(primary), client: Client::builder().no_gzip().no_zstd().build().unwrap() }
     }
-    fn url(&self) -> String { self.router.url() }
+    fn url(&self) -> String { self.primary.as_ref().unwrap().url() }
     async fn post(&self, path: &str, hdrs: &[(&str, &str)], body: &Value) -> Response {
         let mut r = self.client.post(format!("{}{path}", self.url())).json(body); for &(k, v) in hdrs { r = r.header(k, v); }
         r.send().await.unwrap()
@@ -31,7 +22,6 @@ impl TestCluster {
         let r = self.post("/v1/query", hdrs, body).await; assert_eq!(r.status(), 200); r.json().await.unwrap()
     }
     async fn shutdown(mut self) {
-        self.router.shutdown().await; for r in self.replicas { r.shutdown().await; }
         if let Some(p) = self.primary.take() { p.shutdown().await; }
     }
 }
@@ -127,23 +117,21 @@ async fn mysql_script_routing_bindings_and_request_boundaries() {
 }
 
 #[tokio::test]
-async fn test_cluster_read_write_splitting_and_causal_ryw() {
-    let c = TestCluster::start(AuthConfig::default(), 2).await;
+async fn test_single_node_causal_ryw_and_query_batch() {
+    let c = TestCluster::start(AuthConfig::default(), 0).await;
     let r_ddl = c.post("/v1/query", &[], &json!({"sql": "CREATE TABLE items (id BIGINT PRIMARY KEY, val VARCHAR(64), ver BIGINT)"})).await;
     assert_eq!((r_ddl.status().as_u16(), hdr_str(&r_ddl, "x-db-node-role")), (200, "primary".into())); let r_ins = c
         .post("/v1/query", &[], &json!({"sql": "INSERT INTO items (id, val, ver) VALUES (1, 'v0', 0)"})).await;
-    assert_eq!(r_ins.status(), 200); let mut replica_served = 0usize; for ver in 1..=15i64 {
+    assert_eq!(r_ins.status(), 200); for ver in 1..=15i64 {
         let w = c.post("/v1/query", &[], &json!({"sql": "UPDATE items SET val = ?, ver = ? WHERE id = 1", "params": [format!("v{ver}"), ver]})).await;
         assert_eq!((w.status().as_u16(), hdr_str(&w, "x-db-node-role")), (200, "primary".into())); let lsn = hdr_str(&w, "x-db-lsn");
         let r = c.post("/v1/query", &[("x-db-min-lsn", &lsn)], &json!({"sql": "SELECT val, ver FROM items WHERE id = 1"})).await;
-        assert_eq!(r.status(), 200); if hdr_str(&r, "x-db-node-role") == "replica" { replica_served += 1; }
+        assert_eq!(r.status(), 200);
         let body: Value = r.json().await.unwrap(); assert_eq!(body["rows"][0], json!([format!("v{ver}"), ver]));
     }
-    assert!(replica_served >= 10, "expected majority RYW reads on replicas, got {replica_served}/15");
-    // Verify pipelined read-only `/v1/query/batch` routes to Replicas!
     let br = c.post("/v1/query/batch", &[], &json!({"queries": [{"sql": "SELECT val FROM items WHERE id = 1"}, {"sql": "SELECT ver FROM items WHERE id = 1"}]}))
         .await;
-    assert_eq!((br.status().as_u16(), hdr_str(&br, "x-db-node-role")), (200, "replica".into())); let bb: Value = br.json().await.unwrap();
+    assert_eq!((br.status().as_u16(), hdr_str(&br, "x-db-node-role")), (200, "primary".into())); let bb: Value = br.json().await.unwrap();
     assert_eq!(bb["results"][0]["rows"], json!([["v15"]])); assert_eq!(bb["results"][1]["rows"], json!([[15]])); c.shutdown().await;
 }
 

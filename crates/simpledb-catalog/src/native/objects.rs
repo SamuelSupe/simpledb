@@ -42,14 +42,45 @@ pub struct ObjectState {
     pub permit: Option<Position>,
     pub deleted: bool,
 }
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
-pub struct Objects(BTreeMap<String, ObjectState>);
+#[derive(Default, Clone, Debug)]
+pub struct Objects {
+    entries: BTreeMap<String, ObjectState>,
+    deleted_order: BTreeSet<((u64, u64), String)>,
+    deleted_indexed: bool,
+}
+impl Serialize for Objects {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Objects {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            entries: BTreeMap::deserialize(deserializer)?,
+            deleted_order: BTreeSet::new(),
+            deleted_indexed: false,
+        })
+    }
+}
 fn reject() -> DbError {
     DbError::WriteConflict("object version, pin or ownership conflict".into())
 }
 impl Objects {
     pub fn get(&self, path: &str) -> Option<&ObjectState> {
-        self.0.get(path)
+        self.entries.get(path)
+    }
+    fn ensure_deleted_index(&mut self) {
+        if self.deleted_indexed {
+            return;
+        }
+        self.deleted_order.clear();
+        for (k, s) in &self.entries {
+            if s.deleted {
+                let p = s.permit.map_or((0, 0), |pos| (pos.term, pos.index));
+                self.deleted_order.insert((p, k.clone()));
+            }
+        }
+        self.deleted_indexed = true;
     }
     pub fn apply(
         &mut self,
@@ -148,9 +179,23 @@ impl Objects {
                     return Err(reject());
                 }
                 state.deleted = true;
+                state.pins.clear();
+                state.released.clear();
             }
         }
-        self.0.insert(v.path.clone(), state.clone());
+        self.entries.insert(v.path.clone(), state.clone());
+        if state.deleted {
+            const MAX_DELETED_OBJECTS: usize = 4_096;
+            self.ensure_deleted_index();
+            let p = state.permit.map_or((0, 0), |pos| (pos.term, pos.index));
+            self.deleted_order.insert((p, v.path.clone()));
+            while self.deleted_order.len() > MAX_DELETED_OBJECTS {
+                let Some((_, k)) = self.deleted_order.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&k);
+            }
+        }
         Ok(state)
     }
 }

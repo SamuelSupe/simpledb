@@ -1,4 +1,4 @@
-"""Native process harness. Requires a private S3 prefix and the no-default-features binary."""
+"""Native Multi-Raft process harness. Requires a private S3 prefix and the unified simpledb binary."""
 
 import contextlib
 import hashlib
@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from managed_tpch import Tpch, keys, query as tpch_query
+from native_tpch import Tpch, keys, query as tpch_query
 
 
 def ports(n):

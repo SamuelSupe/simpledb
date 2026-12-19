@@ -29,6 +29,22 @@ impl Table {
                 .collect(),
         }
     }
+    fn capture_up_to(m: &MemTable, max_ts: u64, seq: u64, ms: u64) -> R<Self> {
+        let mut rows = Vec::new();
+        for (k, v) in m.internal_entries() {
+            let (_, ts) = decode_mvcc_key(&k)?;
+            if ts <= max_ts {
+                rows.push((
+                    k,
+                    match v {
+                        Ev::Put(v) => Some(v),
+                        Ev::Delete => None,
+                    },
+                ));
+            }
+        }
+        Ok(Self { seq, ms, rows })
+    }
     fn restore(self, cfg: &StorageConfig, low: u64, high: u64) -> R<Arc<MemTable>> {
         let m = Arc::new(MemTable::for_storage(cfg));
         for (ik, value) in self.rows {
@@ -43,7 +59,7 @@ impl Table {
     }
 }
 #[derive(Serialize, Deserialize)]
-struct Image {
+pub(super) struct Image {
     at: Position,
     identity: Identity,
     digest: [u8; 32],
@@ -52,24 +68,42 @@ struct Image {
     active: Table,
     frozen: Vec<Table>,
 }
+enum ActiveCapture {
+    Immediate(Table),
+    Deferred {
+        mem: Arc<MemTable>,
+        max_ts: u64,
+        seq: u64,
+        ms: u64,
+    },
+}
+pub(super) struct PendingImage {
+    at: Position,
+    identity: Identity,
+    digest: [u8; 32],
+    manifest: Arc<Mf>,
+    state: State,
+    active: ActiveCapture,
+    frozen: Vec<Arc<MemTable>>,
+}
 
 impl DataMachine {
     /// Return a portable base or refuse compaction until every consumer has caught up.
     pub fn export(&self, at: Position, truncate: bool) -> R<Option<Vec<u8>>> {
-        let Some(image) = self.capture_image(at, truncate)? else {
+        let Some(pending) = self.capture_image(at, truncate)? else {
             return Ok(None);
         };
-        Self::pack(image)
+        Self::pack(pending)
     }
     /// Capture state under a short read lock, then serialize and LZ4-compress
     /// off the Raft driver event loop on a blocking worker thread.
     pub async fn export_async(&self, at: Position, truncate: bool) -> R<Option<Vec<u8>>> {
-        let Some(image) = self.capture_image(at, truncate)? else {
+        let Some(pending) = self.capture_image(at, truncate)? else {
             return Ok(None);
         };
-        blocking("raft checkpoint pack", move || Self::pack(image)).await?
+        blocking("raft checkpoint pack", move || Self::pack(pending)).await?
     }
-    fn capture_image(&self, at: Position, truncate: bool) -> R<Option<Image>> {
+    pub(super) fn capture_image(&self, at: Position, truncate: bool) -> R<Option<PendingImage>> {
         let a = self.active.read();
         let cur = &a.state.cursor;
         if at.group != self.group.uuid
@@ -86,17 +120,55 @@ impl DataMachine {
         if g.all_mems().map(|m| m.approx_size()).sum::<usize>() > MAX {
             return Ok(None);
         }
-        Ok(Some(Image {
+        // When no unresolved 2PC prewrites, Strict pending batches, or staged DDL exist,
+        // every subsequent write is guaranteed to have `ts > cur.visible_ts`, so active
+        // memtable capture can safely run off-lock in `pack()` via a cheap `Arc` clone.
+        let active = if !a.state.transactions.busy()
+            && a.state.pending.is_empty()
+            && cur.staged_ddl_bytes == 0
+        {
+            ActiveCapture::Deferred {
+                mem: Arc::clone(&g.0),
+                max_ts: cur.visible_ts,
+                seq: g.0.max_wal_seq(),
+                ms: g.0.max_commit_ms(),
+            }
+        } else {
+            ActiveCapture::Immediate(Table::capture(&g.0))
+        };
+        Ok(Some(PendingImage {
             at,
             identity: self.identity,
             digest: self.digest,
-            manifest: g.2.encode()?,
+            manifest: Arc::clone(&g.2),
             state: a.state.clone(),
-            active: Table::capture(&g.0),
-            frozen: g.1.iter().map(|m| Table::capture(m)).collect(),
+            active,
+            frozen: g.1.iter().cloned().collect(),
         }))
     }
-    fn pack(image: Image) -> R<Option<Vec<u8>>> {
+    pub(super) fn pack(pending: PendingImage) -> R<Option<Vec<u8>>> {
+        let active = match pending.active {
+            ActiveCapture::Immediate(t) => t,
+            ActiveCapture::Deferred {
+                mem,
+                max_ts,
+                seq,
+                ms,
+            } => Table::capture_up_to(&mem, max_ts, seq, ms)?,
+        };
+        let image = Image {
+            at: pending.at,
+            identity: pending.identity,
+            digest: pending.digest,
+            manifest: pending.manifest.encode()?,
+            state: pending.state,
+            active,
+            frozen: pending.frozen.iter().map(|m| Table::capture(m)).collect(),
+        };
+        Self::pack_image(image)
+    }
+
+    fn pack_image(image: Image) -> R<Option<Vec<u8>>> {
         let raw = bincode::serialize(&image).map_err(int_err)?;
         if raw.len() > MAX {
             return Ok(None);
@@ -121,19 +193,26 @@ impl DataMachine {
     ) -> R<Active> {
         if bytes.len() < 40
             || &bytes[..4] != MAGIC
-            || sum(&bytes[36..]) != bytes[4..36]
             || u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize > MAX
         {
             return Err(cor("damaged LS image"));
         }
-        let raw = lz4_flex::decompress_size_prepended(&bytes[36..]).map_err(cor)?;
-        let image: Image = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .with_limit(MAX as u64)
-            .deserialize(&raw)
-            .map_err(cor)?;
+        let owned = bytes.to_vec();
+        let (image, m) = blocking("raft snapshot decode", move || -> R<(Image, Mf)> {
+            if sum(&owned[36..]) != owned[4..36] {
+                return Err(cor("damaged LS image"));
+            }
+            let raw = lz4_flex::decompress_size_prepended(&owned[36..]).map_err(cor)?;
+            let image: Image = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_limit(MAX as u64)
+                .deserialize(&raw)
+                .map_err(cor)?;
+            let m = Mf::decode(&image.manifest)?;
+            Ok((image, m))
+        })
+        .await??;
         let cur = &image.state.cursor;
-        let m = Mf::decode(&image.manifest)?;
         if image.at != at
             || at.group != self.group.uuid
             || image.identity != self.identity
@@ -196,7 +275,14 @@ impl DataMachine {
                     .get(&sst.path)
                     .await?
                     .ok_or_else(|| cor("missing checkpoint SST"))?;
-                v.check(&bytes)?;
+                if bytes.len() >= 64 << 10 {
+                    let check_bytes = bytes.clone();
+                    let check_v = v.clone();
+                    blocking("verify checkpoint sst", move || check_v.check(&check_bytes))
+                        .await??;
+                } else {
+                    v.check(&bytes)?;
+                }
                 if warm {
                     SstReader::cache_uploaded(&ca, &sst, &bytes).await?;
                 }
@@ -206,37 +292,50 @@ impl DataMachine {
         .buffer_unordered(8)
         .try_collect::<Vec<_>>()
         .await?;
-        let mut frozen = VecDeque::new();
-        let (mut low, mut lsn) = (m.last_flushed_ts, m.last_flushed_wal_seq);
-        for f in image.frozen {
-            let table = f.restore(&cfg, low, cur.visible_ts)?;
-            if table.is_empty() || table.max_wal_seq() <= lsn {
-                return Err(cor("invalid frozen sequence"));
-            }
-            low = table.max_ts();
-            lsn = table.max_wal_seq();
-            frozen.push_back(table);
-        }
-        let mem = image.active.restore(&cfg, low, cur.visible_ts)?;
-        if mem.max_ts().max(low) != cur.visible_ts || mem.max_wal_seq().max(lsn) != cur.visible_lsn
-        {
-            return Err(cor("incomplete snapshot tail"));
-        }
+        let visible_ts = cur.visible_ts;
+        let visible_lsn = cur.visible_lsn;
+        let read_floor = cur.read_floor;
+        let gc = cur.gc;
+        let (last_flushed_ts, last_flushed_wal_seq) = (m.last_flushed_ts, m.last_flushed_wal_seq);
+        let frozen_tables = image.frozen;
+        let active_table = image.active;
+        let state = image.state;
+        let restore_cfg = cfg.clone();
+        let (frozen, mem) = blocking(
+            "raft memtable restore",
+            move || -> R<(VecDeque<Arc<MemTable>>, Arc<MemTable>)> {
+                let mut frozen = VecDeque::new();
+                let (mut low, mut lsn) = (last_flushed_ts, last_flushed_wal_seq);
+                for f in frozen_tables {
+                    let table = f.restore(&restore_cfg, low, visible_ts)?;
+                    if table.is_empty() || table.max_wal_seq() <= lsn {
+                        return Err(cor("invalid frozen sequence"));
+                    }
+                    low = table.max_ts();
+                    lsn = table.max_wal_seq();
+                    frozen.push_back(table);
+                }
+                let mem = active_table.restore(&restore_cfg, low, visible_ts)?;
+                if mem.max_ts().max(low) != visible_ts || mem.max_wal_seq().max(lsn) != visible_lsn
+                {
+                    return Err(cor("incomplete snapshot tail"));
+                }
+                Ok((frozen, mem))
+            },
+        )
+        .await??;
         let core = Arc::new(
-            LsmCore::open_with_cache(cfg, store, mem, m, cur.visible_ts, Some(old.cache.clone()))
+            LsmCore::open_with_cache(cfg, store, mem, m, visible_ts, Some(old.cache.clone()))
                 .await?,
         );
-        core.lock_table.set_persisted_read_ts_floor(cur.read_floor);
-        core.lock_table.observe_ts(cur.read_floor);
-        core.atoms[A_GC_SP].store(cur.gc, REL);
+        core.lock_table.set_persisted_read_ts_floor(read_floor);
+        core.lock_table.observe_ts(read_floor);
+        core.atoms[A_GC_SP].store(gc, REL);
         if !frozen.is_empty() {
             core.state.write().1 = frozen;
-            core.hydrate_locks_from_lsm(cur.visible_ts).await?;
+            core.hydrate_locks_from_lsm(visible_ts).await?;
         }
-        Ok(Active {
-            core,
-            state: image.state,
-        })
+        Ok(Active { core, state })
     }
 }
 
@@ -365,7 +464,7 @@ impl DataMachine {
         }
         image.manifest = mf.encode()?;
         let bytes =
-            Self::pack(image)?.ok_or_else(|| cor("restore seed exceeds snapshot budget"))?;
+            Self::pack_image(image)?.ok_or_else(|| cor("restore seed exceeds snapshot budget"))?;
         target.restore(at, &bytes).await?;
         Ok(bytes)
     }
@@ -468,7 +567,13 @@ impl DataMachine {
                     .get(&s.path)
                     .await?
                     .ok_or_else(|| cor("missing live SST"))?;
-                v.check(&bytes)?;
+                if bytes.len() >= 64 << 10 {
+                    let check_bytes = bytes.clone();
+                    let check_v = v.clone();
+                    blocking("verify refresh sst", move || check_v.check(&check_bytes)).await??;
+                } else {
+                    v.check(&bytes)?;
+                }
                 SstReader::cache_uploaded(&core.cache, &s, &bytes).await?;
                 Ok(v.bytes)
             }

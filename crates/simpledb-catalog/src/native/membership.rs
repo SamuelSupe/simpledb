@@ -677,6 +677,21 @@ impl Image {
                 }
             }
             self.history.insert(id, job);
+            const MAX_HISTORY_JOBS: usize = 512;
+            while self.history.len() > MAX_HISTORY_JOBS {
+                let Some(oldest_id) = self
+                    .history
+                    .iter()
+                    .min_by_key(|(k, j)| {
+                        let pos = j.finished.unwrap_or(j.accepted);
+                        (pos.term, pos.index, **k)
+                    })
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.history.remove(&oldest_id);
+            }
         }
         self.layout = d;
         self.query(&MetaQuery::Job(id))

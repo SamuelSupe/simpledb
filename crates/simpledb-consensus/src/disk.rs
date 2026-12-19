@@ -61,9 +61,12 @@ impl ReadLane {
         s.closed = true;
         self.wake.notify_all();
     }
-    fn run(self: &Arc<Self>, job: Box<dyn FnOnce() + Send>) {
+    fn run(self: &Arc<Self>, job: Box<dyn FnOnce() + Send>) -> DbResult<()> {
         let spawn = {
             let mut s = self.state.lock();
+            if s.closed {
+                return Err(fault("raft-read lane closed"));
+            }
             s.queue.push_back(job);
             if s.worker_alive {
                 self.wake.notify_one();
@@ -75,31 +78,46 @@ impl ReadLane {
         };
         if spawn {
             let lane = Arc::clone(self);
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("raft-read".into())
                 .spawn(move || drain_reads(&lane))
-                .expect("spawn raft-read worker");
+            {
+                let mut s = self.state.lock();
+                s.worker_alive = false;
+                s.queue.clear();
+                return Err(fault(format!("spawn raft-read worker: {e}")));
+            }
         }
+        Ok(())
+    }
+}
+
+struct ReadWorkerGuard<'a>(&'a ReadLane);
+impl Drop for ReadWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock();
+        s.worker_alive = false;
+        // Drop any remaining queued closures so waiting callers observe RecvError instead of deadlocking.
+        s.queue.clear();
     }
 }
 
 fn drain_reads(lane: &Arc<ReadLane>) {
     const IDLE_PARK: std::time::Duration = std::time::Duration::from_secs(5);
+    let guard = ReadWorkerGuard(lane);
     loop {
         let job = {
             let mut s = lane.state.lock();
             if let Some(job) = s.queue.pop_front() {
                 Some(job)
             } else if s.closed {
-                s.worker_alive = false;
-                return;
+                break;
             } else {
                 let timed_out = lane.wake.wait_for(&mut s, IDLE_PARK).timed_out();
                 if let Some(job) = s.queue.pop_front() {
                     Some(job)
                 } else if timed_out || s.closed {
-                    s.worker_alive = false;
-                    return;
+                    break;
                 } else {
                     None
                 }
@@ -109,6 +127,7 @@ fn drain_reads(lane: &Arc<ReadLane>) {
             job();
         }
     }
+    drop(guard);
 }
 
 struct EngineGuard {
@@ -121,7 +140,7 @@ impl EngineGuard {
     fn isolated_read<R: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&Engine) -> R + Send + 'static,
-    ) -> R {
+    ) -> DbResult<R> {
         let id = self.id;
         let direct = BOUND_ENGINE.with(|b| {
             let cur = b.get();
@@ -135,7 +154,7 @@ impl EngineGuard {
             }
         });
         if direct {
-            return f(&self.engine);
+            return Ok(f(&self.engine));
         }
         let guard = Arc::clone(self);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -144,10 +163,11 @@ impl EngineGuard {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&guard.engine)));
             drop(guard);
             let _ = tx.send(res);
-        }));
-        match rx.recv().expect("raft-read worker exited unexpectedly") {
-            Ok(val) => val,
-            Err(payload) => std::panic::resume_unwind(payload),
+        }))?;
+        match rx.recv() {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => Err(fault("raft-read worker exited unexpectedly")),
         }
     }
 }
@@ -227,7 +247,7 @@ impl Journal {
     pub fn purge(&self) -> DbResult<Vec<u64>> {
         self.protected_io(|| {
             self.0
-                .isolated_read(|engine| engine.purge_expired_files())
+                .isolated_read(|engine| engine.purge_expired_files())?
                 .map_err(fault)
         })
     }
@@ -337,10 +357,18 @@ impl Journal {
     }
 
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
+        use bincode::Options as _;
         self.healthy()?;
         self.0
             .get(id, BIND)
-            .map(|b| bincode::deserialize(&b).map_err(fault))
+            .map(|b| {
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .reject_trailing_bytes()
+                    .with_limit(b.len() as u64)
+                    .deserialize(&b)
+                    .map_err(fault)
+            })
             .transpose()
     }
 
@@ -389,6 +417,7 @@ impl Journal {
             pending_hs: None,
             dirty_commit: None,
             entry_cache: Mutex::new(EntryCache::default()),
+            snap_cache: Arc::new(Mutex::new(SnapCache::Empty)),
         };
         let hard = disk.durable_hs();
         let last = disk.last_index().map_err(fault)?;
@@ -493,6 +522,18 @@ impl EntryCache {
     }
 }
 
+#[derive(Default)]
+enum SnapCache {
+    #[default]
+    Empty,
+    Loading(u64),
+    Loaded {
+        base: u64,
+        snap: Snapshot,
+        loaded_at: std::time::Instant,
+    },
+}
+
 pub(crate) struct Disk {
     lease: Arc<Lease>,
     pub journal: Journal,
@@ -507,6 +548,8 @@ pub(crate) struct Disk {
     // Bounded in-memory ring of recently persisted Raft entries so steady-state leader
     // replication and `term()` lookups never hit disk or serialize on `ReadLane`.
     entry_cache: Mutex<EntryCache>,
+    // Async-loaded snapshot cache so up-to-60 MiB protobuf parses never block Raft Tokio workers.
+    snap_cache: Arc<Mutex<SnapCache>>,
 }
 
 impl Disk {
@@ -621,12 +664,30 @@ impl Disk {
             self.entry_cache.lock().append(entries);
         }
     }
+    pub(crate) fn load_snapshot_sync(&self) -> raft::Result<Snapshot> {
+        let raw = self
+            .journal
+            .0
+            .get(self.id(), SNAP)
+            .ok_or(StorageError::Unavailable)?;
+        Snapshot::parse_from_bytes(&raw).map_err(other)
+    }
+    pub(crate) fn evict_stale_snapshot(&self) {
+        const SNAP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        let mut g = self.snap_cache.lock();
+        if let SnapCache::Loaded { loaded_at, .. } = &*g
+            && loaded_at.elapsed() >= SNAP_CACHE_TTL
+        {
+            *g = SnapCache::Empty;
+        }
+    }
     pub fn installed(&mut self, s: &Snapshot) {
         self.base = s.get_metadata().index;
         self.base_term = s.get_metadata().term;
         // Snapshot installation emits `Command::Clean`, wiping any uncommitted divergent
         // suffix > `base` on disk; clear the entire cache so stale suffix entries never survive.
         self.entry_cache.lock().clear();
+        *self.snap_cache.lock() = SnapCache::Empty;
     }
     pub async fn checkpoint(&mut self, s: Snapshot, hard: HardState) -> DbResult<()> {
         let md = s.get_metadata();
@@ -653,6 +714,7 @@ impl Disk {
         self.base = md.index;
         self.base_term = md.term;
         self.entry_cache.lock().compact_through(self.base);
+        *self.snap_cache.lock() = SnapCache::Empty;
         Ok(())
     }
 }
@@ -665,7 +727,7 @@ impl Storage for Disk {
             .as_ref()
             .map_or(&self.durable_hs, |(_, hs)| hs);
         let cs = if self.base > 0 {
-            self.snapshot(0, 0)?.get_metadata().get_conf_state().clone()
+            self.load_snapshot_sync()?.get_metadata().get_conf_state().clone()
         } else {
             // A new learner starts outside the bootstrap voters. It may replay from
             // index one or install a later snapshot with its actual membership.
@@ -704,6 +766,7 @@ impl Storage for Disk {
                 engine.fetch_entries_to::<Entries>(region_id, low, high, limit, &mut entries)?;
                 Ok::<_, raft_engine::Error>(entries)
             })
+            .map_err(other)?
             .map_err(other)?;
         if out.is_empty()
             || out
@@ -733,6 +796,7 @@ impl Storage for Disk {
             .0
             .isolated_read(move |engine| engine.get_entry::<Entries>(region_id, idx))
             .map_err(other)?
+            .map_err(other)?
             .map(|e| e.term)
             .ok_or_else(|| StorageError::Unavailable.into())
     }
@@ -746,12 +810,52 @@ impl Storage for Disk {
         if self.base == 0 || request_index > self.base {
             return Err(StorageError::SnapshotTemporarilyUnavailable.into());
         }
-        let raw = self
-            .journal
-            .0
-            .get(self.id(), SNAP)
-            .ok_or(StorageError::Unavailable)?;
-        Snapshot::parse_from_bytes(&raw).map_err(other)
+        let target_base = self.base;
+        {
+            let mut g = self.snap_cache.lock();
+            match &mut *g {
+                SnapCache::Loaded {
+                    base,
+                    snap,
+                    loaded_at,
+                } if *base == target_base => {
+                    *loaded_at = std::time::Instant::now();
+                    return Ok(snap.clone());
+                }
+                SnapCache::Loading(base) if *base == target_base => {
+                    return Err(StorageError::SnapshotTemporarilyUnavailable.into());
+                }
+                _ => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        *g = SnapCache::Loading(target_base);
+                        let cache = Arc::clone(&self.snap_cache);
+                        let journal = self.journal.clone();
+                        let id = self.id();
+                        handle.spawn_blocking(move || {
+                            let parsed = journal
+                                .0
+                                .get(id, SNAP)
+                                .and_then(|raw| Snapshot::parse_from_bytes(&raw).ok());
+                            let mut g = cache.lock();
+                            if matches!(*g, SnapCache::Loading(b) if b == target_base) {
+                                *g = match parsed {
+                                    Some(snap) if snap.get_metadata().index == target_base => {
+                                        SnapCache::Loaded {
+                                            base: target_base,
+                                            snap,
+                                            loaded_at: std::time::Instant::now(),
+                                        }
+                                    }
+                                    _ => SnapCache::Empty,
+                                };
+                            }
+                        });
+                        return Err(StorageError::SnapshotTemporarilyUnavailable.into());
+                    }
+                }
+            }
+        }
+        self.load_snapshot_sync()
     }
 }
 
@@ -784,7 +888,7 @@ impl Journal {
                 let mut entries = Vec::new();
                 engine.fetch_entries_to::<Entries>(id, from, end, Some(4 << 20), &mut entries)?;
                 Ok::<_, raft_engine::Error>(entries)
-            })
+            })?
             .map_err(fault)?;
         if entries.is_empty()
             || entries
@@ -876,6 +980,7 @@ mod isolation_tests {
             pending_hs: None,
             dirty_commit: None,
             entry_cache: Mutex::new(EntryCache::default()),
+            snap_cache: Arc::new(Mutex::new(SnapCache::Empty)),
         };
         let mut entries = Vec::new();
         for idx in 1..=10 {
@@ -906,5 +1011,20 @@ mod isolation_tests {
             disk.term(8),
             Err(raft::Error::Store(StorageError::Unavailable))
         ));
+    }
+
+    #[test]
+    fn corrupt_binding_bounded_and_closed_read_lane_returns_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let mut bomb = vec![0u8; 40];
+        bomb[32..40].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+        let mut batch = LogBatch::default();
+        batch.put(99, BIND.to_vec(), bomb).unwrap();
+        journal.write(batch).unwrap();
+        assert!(journal.binding(99).is_err(), "corrupt binding must fail cleanly");
+        let lane = Arc::new(ReadLane::default());
+        lane.close();
+        assert!(lane.run(Box::new(|| {})).is_err());
     }
 }

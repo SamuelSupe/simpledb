@@ -9,8 +9,8 @@ use std::future::Future;
 use std::hash::Hash;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::{OnceLock, Weak, atomic::AtomicU64};
-use tokio::sync::Mutex as AsyncMutex;
+use std::sync::{Weak, atomic::AtomicU64};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell as AsyncOnceCell};
 use ulid::Ulid;
 
 const SLAB_MAGIC: &[u8; 4] = b"SLB1";
@@ -466,10 +466,23 @@ impl SlabL2Cache {
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let old_keys = std::mem::take(&mut *seg.keys.lock());
                         let seq = w.next_seq;
-                        w.next_seq = w.next_seq.saturating_add(1);
                         if !Self::write_seg_hdr(&seg.file, seq) {
+                            drop(_wg);
+                            drop(w);
+                            let mut freed = 0u64;
+                            for (k, _, _) in old_keys {
+                                if let Some((_, loc)) = self.index.remove_if(&k, |_, loc| {
+                                    loc.seg_idx == next_seg as u32 && loc.seg_gen <= old_gen
+                                }) {
+                                    freed += loc.payload_len as u64;
+                                }
+                            }
+                            if freed > 0 {
+                                self.resident_bytes.fetch_sub(freed, RLX);
+                            }
                             return;
                         }
+                        w.next_seq = w.next_seq.saturating_add(1);
                         (w.active_seg, w.write_pos, evicted_seg) = (
                             next_seg,
                             SLAB_SEG_HDR_LEN,
@@ -544,6 +557,14 @@ impl SlabL2Cache {
                     added += *payload_len as u64;
                 }
                 self.resident_bytes.fetch_add(added, RLX);
+            } else {
+                // Roll back `write_pos` if the segment is still active and untouched since our reservation.
+                let mut w = self.writer.lock();
+                if w.active_seg == seg_idx as usize
+                    && w.write_pos == base_off.saturating_add(buf.len() as u64)
+                {
+                    w.write_pos = base_off;
+                }
             }
         }
     }
@@ -596,8 +617,19 @@ def_struct! {
 /// or a flat zero-copy `DecodedBlock` (no per-entry Vec or hash-hint allocation overhead).
 #[derive(Clone)]
 enum CachedBlock {
-    Encoded(B, Arc<OnceLock<Option<Arc<Db>>>>),
+    Encoded(B, Arc<AsyncOnceCell<Option<Arc<Db>>>>),
     Decoded(Arc<Db>),
+}
+
+async fn decode_cached_block(d: B) -> Option<Arc<Db>> {
+    if d.len() >= 8192 {
+        crate::blocking("l1 block decode", move || decode_data_block(&d).ok().map(Arc::new))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        decode_data_block(&d).ok().map(Arc::new)
+    }
 }
 
 def_struct! {
@@ -629,7 +661,7 @@ impl TieredCache {
             self.1.insert(id, meta);
         }
         pub(crate) fn put_encoded(&self, key: BlockCacheKey, data: B) {
-            self.0.insert(key, CachedBlock::Encoded(data, Arc::new(OnceLock::new())));
+            self.0.insert(key, CachedBlock::Encoded(data, Arc::new(AsyncOnceCell::new())));
         }
         #[inline]
         pub(crate) fn has_l1_block(&self, key: BlockCacheKey) -> bool {
@@ -645,12 +677,13 @@ impl TieredCache {
         pub fn l2_segment_count(&self) -> usize {
             self.2.as_ref().map_or(0, |s| s.segment_count())
         }
-        pub(crate) fn get_block(&self, k: BlockCacheKey) -> Option<Arc<Db>> {
+        pub(crate) async fn get_block(&self, k: BlockCacheKey) -> Option<Arc<Db>> {
             let blk = match self.0.get(&k)? {
                 CachedBlock::Decoded(b) => b,
                 CachedBlock::Encoded(d, cell) => {
                     let b = cell
-                        .get_or_init(|| decode_data_block(&d).ok().map(Arc::new))
+                        .get_or_init(|| async move { decode_cached_block(d).await })
+                        .await
                         .clone()?;
                     self.0.insert(k, CachedBlock::Decoded(b.clone()));
                     b
@@ -662,7 +695,7 @@ impl TieredCache {
         /// Cache-bypassing L1 lookup for bulk OLAP/compaction scans: returns already-decoded
         /// blocks directly, promotes `Encoded -> Decoded` ONLY while L1 has ample headroom (<70%),
         /// and otherwise decodes `Encoded` on the fly without evicting compressed blocks to S3.
-        pub(crate) fn get_block_bypass(&self, k: BlockCacheKey) -> Option<Arc<Db>> {
+        pub(crate) async fn get_block_bypass(&self, k: BlockCacheKey) -> Option<Arc<Db>> {
             let dec = match self.0.get(&k)? {
                 CachedBlock::Decoded(b) => b,
                 CachedBlock::Encoded(d, cell) => {
@@ -671,12 +704,13 @@ impl TieredCache {
                     }
                     if self.0.weighted_size() < (self.7 / 10).saturating_mul(7) {
                         let b = cell
-                            .get_or_init(|| decode_data_block(&d).ok().map(Arc::new))
+                            .get_or_init(|| async move { decode_cached_block(d).await })
+                            .await
                             .clone()?;
                         self.0.insert(k, CachedBlock::Decoded(b.clone()));
                         b
                     } else {
-                        Arc::new(decode_data_block(&d).ok()?)
+                        decode_cached_block(d).await?
                     }
                 }
             };
@@ -876,10 +910,10 @@ impl TieredCache {
         id: &str,
         load: impl FnOnce() -> F,
     ) -> R<Arc<Db>> {
-        when!(let Some(hit) = self.get_block(key) => return Ok(hit));
+        when!(let Some(hit) = self.get_block(key).await => return Ok(hit));
         self.5
             .run(key, async {
-                when!(let Some(hit) = self.get_block(key) => return Ok(hit));
+                when!(let Some(hit) = self.get_block(key).await => return Ok(hit));
                 if let Some(dec) = self.get_decoded_l2(key, id).await {
                     return Ok(self.insert_decoded(key, dec));
                 }

@@ -11,7 +11,7 @@
 //! - STAB-V20-1: `check_txn_status` concurrent `commit_2pc` race — zero ghost locks & linearizability
 //! - STAB-V20-5: Malformed `PartitionSpec` zero-panic & `PartialAgg` `Decimal`/`i128` overflow safety
 mod common;
-use common::{DistCluster, DistClusterOpts, local_cfg};
+use common::local_cfg;
 use bytes::Bytes;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -20,12 +20,11 @@ use simpledb_common::codec::{
     NS_CLUSTER_META, encode_mvcc_data_table_prefix, encode_mvcc_lock_key, encode_mvcc_row_logical_key, encode_mvcc_write_key_prefix, encode_mvcc_write_table_prefix,
     encode_pk_suffix, encode_row_key, prefix_end,
 };
-use simpledb_common::config::{CoordinatorConfig, DistributedConfig, EtcdConfig, StorageConfig, TsoMode};
+use simpledb_common::config::{DistributedConfig, StorageConfig};
 use simpledb_common::timestamp::{GlobalTs, TSO_MAX_PHYSICAL_MS};
 use simpledb_common::{Collation, DataType, Datum, DbError, Durability, TableId, TenantId};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
-use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
-use simpledb_server::internal_dist::{INTERNAL_DIST_RPC_PATH, bincode_decode_rpc};
+use simpledb_server::internal_dist::wire::DistReadOp;
+use simpledb_server::internal_dist::bincode_decode_rpc;
 use simpledb_sql::parser::{extract_partition_clause, parse_mysql_sql};
 use simpledb_sql::partial_agg::NumSum;
 use simpledb_sql::{PartialAggOp, PartialAggState, plan_distributed_sql};
@@ -40,122 +39,6 @@ use std::sync::Arc;
 use tempfile::TempDir;
 fn open_storage_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
 fn rt() -> tokio::runtime::Runtime { tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap() }
-struct SecCluster;
-impl SecCluster {
-    async fn start(auth_enabled: bool, admin_token: Option<String>) -> DistCluster {
-        DistCluster::start_with(DistClusterOpts { auth_enabled, admin_token, lock_ttl_ms: 2_000, settle_ms: 30, ..Default::default() }).await
-    }
-}
-// ===========================================================================
-// SEC-V20-1: Distributed AuthN enforcement & authenticated ShuffleJoin
-// ===========================================================================
-#[tokio::test]
-async fn test_sec_v20_1_distributed_auth_enforcement_and_authenticated_join() {
-    let admin = "sec-admin-token-v20"; let c = SecCluster::start(true, Some(admin.into())).await; let acme_key = c.create_tenant_on_all("acme", admin).await;
-    // 1. Unauthenticated distributed DDL/query/tx MUST be rejected with 401!
-    for (path, body) in [
-        ("/v1/query", json!({"sql": "CREATE TABLE p_sec (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3"})),
-        ("/v1/tx/batch", json!({"statements": [{"sql": "SELECT 1"}]})), ("/v1/tx/begin", json!({})),
-    ] {
-        let r_no = c.client.post(format!("{}{path}", c.router.url())).header("x-db-tenant", "acme").json(&body).send().await.unwrap();
-        assert_eq!(r_no.status().as_u16(), 401, "unauth {path} allowed!"); let r_bad = c.client
-            .post(format!("{}{path}", c.router.url())).header("x-db-tenant", "acme").bearer_auth("wrong-key-12345").json(&body).send().await.unwrap();
-        assert_eq!(r_bad.status().as_u16(), 401, "wrong-key {path} allowed!");
-    }
-    // 2. Valid tenant API key succeeds on partitioned table + unpartitioned ShuffleJoin!
-    let q_ok = |sql: &str| {
-        let cli = c.client.clone(); let url = format!("{}/v1/query", c.router.url()); let key = acme_key.clone(); let sql = sql.to_string(); async move {
-            let r = cli.post(&url).header("x-db-tenant", "acme").bearer_auth(&key).json(&json!({"sql": sql})).send().await.unwrap();
-            let st = r.status().as_u16(); let txt = r.text().await.unwrap();
-            assert_eq!(st, 200, "authorized `{sql}` failed ({st}): {txt}"); serde_json::from_str::<Value>(&txt).unwrap()
-        }
-    }; q_ok("CREATE TABLE p_sec (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
-    q_ok("INSERT INTO p_sec VALUES (1, 100), (2, 200)").await; q_ok("CREATE TABLE dim_unpart (id BIGINT PRIMARY KEY, lbl VARCHAR(32) NOT NULL)").await;
-    q_ok("INSERT INTO dim_unpart VALUES (1, 'alpha'), (2, 'beta')").await;
-    // Unauthenticated SELECT on existing partitioned table MUST still return 401!
-    let r_unauth_sel = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "acme")
-        .json(&json!({"sql": "SELECT * FROM p_sec WHERE id = 1"})).send().await.unwrap();
-    assert_eq!(r_unauth_sel.status().as_u16(), 401);
-    // Read-only API key can SELECT on partitioned table, but MUST get 403 on write/DDL/batch!
-    let acme_ro_key = c.create_ro_key("acme", admin).await; let r_ro_sel = c.client.post(format!("{}/v1/query", c.router.url()))
-        .header("x-db-tenant", "acme").bearer_auth(&acme_ro_key).json(&json!({"sql": "SELECT v FROM p_sec WHERE id = 1"})).send().await.unwrap();
-    assert_eq!(r_ro_sel.status().as_u16(), 200); let r_ro_upd = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "acme")
-        .bearer_auth(&acme_ro_key).json(&json!({"sql": "UPDATE p_sec SET v = 999 WHERE id = 1"})).send().await.unwrap();
-    assert_eq!(r_ro_upd.status().as_u16(), 403, "read-only key allowed distributed UPDATE!"); let r_ro_batch = c.client
-        .post(format!("{}/v1/tx/batch", c.router.url())).header("x-db-tenant", "acme")
-        .bearer_auth(&acme_ro_key).json(&json!({"statements": [{"sql": "UPDATE p_sec SET v = 999 WHERE id = 1"}]})).send().await.unwrap();
-    assert_eq!(r_ro_batch.status().as_u16(), 403, "read-only key allowed /v1/tx/batch!");
-    // ShuffleJoin against unpartitioned dim_unpart works cleanly under auth_enabled=true!
-    let j = q_ok("SELECT p.id, d.lbl FROM p_sec p JOIN dim_unpart d ON p.id = d.id ORDER BY p.id ASC").await;
-    assert_eq!(j["rows"].as_array().unwrap().len(), 2); assert_eq!(j["rows"][0][1].as_str().unwrap(), "alpha");
-    assert_eq!(j["rows"][1][1].as_str().unwrap(), "beta"); c.shutdown().await;
-}
-// ===========================================================================
-// SEC-V20-2: Cross-tenant `gtx:` interactive transaction hijacking blocked
-// ===========================================================================
-#[tokio::test]
-async fn test_sec_v20_2_cross_tenant_gtx_hijack_blocked() {
-    let admin = "sec-admin-gtx"; let c = SecCluster::start(true, Some(admin.into())).await;
-    let key_a = c.create_tenant_on_all("tenant_a", admin).await; let key_b = c.create_tenant_on_all("tenant_b", admin).await; let r_ct = c.client
-        .post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_a")
-        .bearer_auth(&key_a).json(&json!({"sql": "CREATE TABLE acct (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3"})).send().await
-        .unwrap();
-    assert_eq!(r_ct.status().as_u16(), 200); let r_ins = c.client.post(format!("{}/v1/query", c.router.url()))
-        .header("x-db-tenant", "tenant_a").bearer_auth(&key_a).json(&json!({"sql": "INSERT INTO acct VALUES (1, 500)"})).send().await.unwrap();
-    assert_eq!(r_ins.status().as_u16(), 200);
-    // Tenant A starts gtx: and stages UPDATE
-    let beg: Value = c.client.post(format!("{}/v1/tx/begin", c.router.url())).header("x-db-tenant", "tenant_a").bearer_auth(&key_a).json(&json!({})).send().await
-        .unwrap().json().await.unwrap();
-    let tx_id = beg["tx_id"].as_str().unwrap().to_string(); assert!(tx_id.starts_with("gtx:")); let stg = c.client
-        .post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_a")
-        .bearer_auth(&key_a).json(&json!({"sql": "UPDATE acct SET bal = 999 WHERE id = 1", "tx_id": tx_id})).send().await.unwrap();
-    assert_eq!(stg.status().as_u16(), 200);
-    // Tenant B attempts to query, commit, AND rollback Tenant A's gtx: -> ALL MUST return 403!
-    let b_q = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_b")
-        .bearer_auth(&key_b).json(&json!({"sql": "SELECT 1", "tx_id": tx_id})).send().await.unwrap();
-    // Note: tenant_b has no partitioned table for SELECT 1, so create one to reach gtx: session check
-    let _ = b_q; let r_ct_b = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_b").bearer_auth(&key_b)
-        .json(&json!({"sql": "CREATE TABLE acct_b (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3"})).send().await.unwrap();
-    assert_eq!(r_ct_b.status().as_u16(), 200); let b_sel = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_b")
-        .bearer_auth(&key_b).json(&json!({"sql": "SELECT * FROM acct_b", "tx_id": tx_id})).send().await.unwrap();
-    assert_eq!(b_sel.status().as_u16(), 403, "cross-tenant gtx query allowed!"); let b_com = c.client
-        .post(format!("{}/v1/tx/commit", c.router.url())).header("x-db-tenant", "tenant_b").bearer_auth(&key_b).json(&json!({"tx_id": tx_id})).send().await.unwrap();
-    assert_eq!(b_com.status().as_u16(), 403, "cross-tenant gtx commit allowed!"); let b_rb = c.client
-        .post(format!("{}/v1/tx/rollback", c.router.url())).header("x-db-tenant", "tenant_b").bearer_auth(&key_b).json(&json!({"tx_id": tx_id}))
-        .send().await.unwrap();
-    assert_eq!(b_rb.status().as_u16(), 403, "cross-tenant gtx rollback allowed!");
-    // Tenant A's session MUST still be intact and commit cleanly!
-    let a_com = c.client.post(format!("{}/v1/tx/commit", c.router.url())).header("x-db-tenant", "tenant_a")
-        .bearer_auth(&key_a).json(&json!({"tx_id": tx_id})).send().await.unwrap();
-    assert_eq!(a_com.status().as_u16(), 200, "legitimate owner commit failed after hijack attempt"); let a_chk: Value = c.client
-        .post(format!("{}/v1/query", c.router.url())).header("x-db-tenant", "tenant_a")
-        .bearer_auth(&key_a).json(&json!({"sql": "SELECT bal FROM acct WHERE id = 1"})).send().await.unwrap().json().await.unwrap();
-    assert_eq!(a_chk["rows"][0][0].as_i64().unwrap(), 999); c.shutdown().await;
-}
-// ===========================================================================
-// SEC-V20-3: Public Router blocks `/internal/dist/*` + fail-closed internal auth
-// ===========================================================================
-#[tokio::test]
-async fn test_sec_v20_3_router_blocks_internal_dist_and_fail_closed_auth() {
-    // 1. Public Router must NEVER proxy `/internal/dist/rpc` to backend Cells (403).
-    let c = SecCluster::start(false, None).await; let body = bincode::serialize(&DistRpcReq::SafeTs(0, 0, 0)).unwrap(); let r = c.client
-        .post(format!("{}{INTERNAL_DIST_RPC_PATH}", c.router.url())).body(body.clone()).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 403, "router exposed /internal/dist/rpc!"); c.shutdown().await;
-    // 2. Fail-closed: `auth_enabled = true` with `admin_token = None` MUST reject internal RPC & TSO!
-    let c_no_tok = SecCluster::start(true, None).await; let r_tso = c_no_tok.client.post(format!("{}/internal/tso/alloc", c_no_tok.router.url()))
-        .json(&json!({"count": 1})).send().await.unwrap();
-    assert_eq!(r_tso.status().as_u16(), 401, "TSO failed open with auth_enabled=true, token=None"); let r_rpc = c_no_tok.client
-        .post(format!("{}{INTERNAL_DIST_RPC_PATH}", c_no_tok.primaries[0].url())).body(body.clone()).send().await.unwrap();
-    let rpc_res: Result<DistRpcResp, DbError> = bincode_decode_rpc(&r_rpc.bytes().await.unwrap()).unwrap();
-    assert!(matches!(rpc_res, Err(DbError::Unauthorized(_))), "Cell RPC failed open: {rpc_res:?}"); c_no_tok.shutdown().await;
-    // 3. Fail-closed: empty string `admin_token = Some("")` MUST also reject!
-    let c_empty = SecCluster::start(false, Some(String::new())).await; let r_tso_e = c_empty.client.post(format!("{}/internal/tso/alloc", c_empty.router.url()))
-        .json(&json!({"count": 1})).send().await.unwrap();
-    assert_eq!(r_tso_e.status().as_u16(), 401, "TSO failed open with empty token"); let r_rpc_e = c_empty.client
-        .post(format!("{}{INTERNAL_DIST_RPC_PATH}", c_empty.primaries[0].url())).body(body).send().await.unwrap();
-    let rpc_res_e: Result<DistRpcResp, DbError> = bincode_decode_rpc(&r_rpc_e.bytes().await.unwrap()).unwrap();
-    assert!(matches!(rpc_res_e, Err(DbError::Unauthorized(_))), "Cell RPC failed open on empty token: {rpc_res_e:?}"); c_empty.shutdown().await;
-}
 // ===========================================================================
 // SEC-V20-4: Bounded bincode decoder rejects crafted OOM bombs cleanly
 // ===========================================================================
@@ -166,7 +49,7 @@ proptest! {
         // Craft tiny 16-byte bincode payload declaring a giant Vec/String length prefix
         let mut bomb = Vec::with_capacity(20); bomb.extend_from_slice(&variant.to_le_bytes());
         bomb.extend_from_slice(&fake_len.to_le_bytes()); bomb.extend_from_slice(&fake_len.to_le_bytes());
-        prop_assert!(bincode_decode_rpc::<DistRpcReq>(&bomb).is_err()); prop_assert!(MvccLock::decode(&bomb).is_err());
+        prop_assert!(bincode_decode_rpc::<DistReadOp>(&bomb).is_err()); prop_assert!(MvccLock::decode(&bomb).is_err());
         prop_assert!(MvccWrite::decode(&bomb).is_err());
     }
 }
@@ -323,69 +206,6 @@ proptest! {
     }
 }
 // ===========================================================================
-// R2-SEC-1 & R2-STAB-3: Fine-grained RBAC grants & batch size cap on distributed SQL
-// ===========================================================================
-#[tokio::test]
-async fn test_r2_sec_1_fine_grained_rbac_and_batch_cap_enforced() {
-    let admin = "r2-rbac-admin-token"; let c = SecCluster::start(true, Some(admin.into())).await; let full_key = c.create_tenant_on_all("rbac_t", admin).await;
-    let exec_as = |key: &str, sql: &str| {
-        let cli = c.client.clone(); let url = format!("{}/v1/query", c.router.url()); let key = key.to_string(); let sql = sql.to_string();
-        async move { cli.post(&url).header("x-db-tenant", "rbac_t").bearer_auth(&key).json(&json!({"sql": sql})).send().await.unwrap() }
-    };
-    // Setup two partitioned tables with full owner key
-    for sql in [
-        "CREATE TABLE pub_t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3",
-        "CREATE TABLE priv_t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3", "INSERT INTO pub_t VALUES (1, 10), (2, 20)",
-        "INSERT INTO priv_t VALUES (1, 999), (2, 888)",
-    ] { let r = exec_as(&full_key, sql).await; assert_eq!(r.status().as_u16(), 200, "setup `{sql}` failed"); }
-    // Issue a ReadWrite API key restricted via custom RBAC grant ONLY to `SELECT` on `default.pub_t`!
-    // (Notice role="read_write", so `is_read_only()` is FALSE — Round-1 checks alone would be bypassed!)
-    let scoped_resp = c.client.post(format!("{}/v1/admin/tenants/rbac_t/keys", c.primaries[0].url())).bearer_auth(admin)
-        .json(&json!({ "role": "read_write", "grants": [{"database": "default", "table": "pub_t", "privileges": ["select"]}] })).send().await.unwrap();
-    assert!(scoped_resp.status().is_success()); let scoped_key = scoped_resp.json::<Value>().await.unwrap()["api_key"].as_str().unwrap().to_string();
-    // Allowed: SELECT & EXPLAIN DISTRIBUTED on pub_t
-    assert_eq!(exec_as(&scoped_key, "SELECT v FROM pub_t WHERE id = 1").await.status().as_u16(), 200);
-    assert_eq!(exec_as(&scoped_key, "EXPLAIN DISTRIBUTED SELECT v FROM pub_t WHERE id = 1").await.status().as_u16(), 200);
-    // Forbidden (403): writes/DDL on pub_t, ANY access/join/EXPLAIN on priv_t!
-    for forbidden_sql in [
-        "INSERT INTO pub_t VALUES (9, 90)", "UPDATE pub_t SET v = 777 WHERE id = 1", "DELETE FROM pub_t WHERE id = 1", "DROP TABLE pub_t",
-        "SELECT * FROM priv_t", "SELECT COUNT(*) FROM priv_t",
-        "SELECT a.id, b.v FROM pub_t a JOIN priv_t b ON a.id = b.id", "EXPLAIN DISTRIBUTED SELECT * FROM priv_t",
-        "DROP TABLE priv_t", "CREATE TABLE new_part (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2",
-    ] { let r = exec_as(&scoped_key, forbidden_sql).await; assert_eq!(r.status().as_u16(), 403, "RBAC bypass! `{forbidden_sql}` returned {}", r.status()); }
-    // Forbidden (403): /v1/tx/batch with scoped read_write key lacking UPDATE grant!
-    let r_batch_rbac = c.client.post(format!("{}/v1/tx/batch", c.router.url())).header("x-db-tenant", "rbac_t")
-        .bearer_auth(&scoped_key).json(&json!({ "statements": [{"sql": "UPDATE pub_t SET v = 555 WHERE id = 1"}] })).send().await.unwrap();
-    assert_eq!(r_batch_rbac.status().as_u16(), 403, "RBAC bypass in /v1/tx/batch!");
-    // R2-STAB-3: Oversized /v1/tx/batch (>4096 statements) rejected with 408 QueryLimitExceeded!
-    let big_stmts: Vec<Value> = (0..4_100).map(|i| json!({"sql": format!("UPDATE pub_t SET v = {i} WHERE id = 1")})).collect();
-    let r_big = c.client.post(format!("{}/v1/tx/batch", c.router.url())).header("x-db-tenant", "rbac_t")
-        .bearer_auth(&full_key).json(&json!({ "statements": big_stmts })).send().await.unwrap();
-    assert_eq!(r_big.status().as_u16(), 408, "oversized batch was not capped: {}", r_big.status()); c.shutdown().await;
-}
-// ===========================================================================
-// R2-SEC-2: Direct user SQL access/tampering on internal `__gidx_*` tables blocked
-// ===========================================================================
-#[tokio::test]
-async fn test_r2_sec_2_direct_user_access_to_internal_gidx_blocked() {
-    let c = SecCluster::start(false, None).await; let q = |sql: &str| {
-        let cli = c.client.clone(); let url = format!("{}/v1/query", c.router.url());
-        let sql = sql.to_string(); async move { cli.post(&url).json(&json!({"sql": sql})).send().await.unwrap() }
-    }; assert_eq!(q("CREATE TABLE users_g (id BIGINT PRIMARY KEY, email VARCHAR(64) NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await.status().as_u16(), 200);
-    assert_eq!(q("CREATE GLOBAL UNIQUE INDEX uq_email ON users_g (email)").await.status().as_u16(), 200);
-    assert_eq!(q("INSERT INTO users_g VALUES (1, 'alice@example.com')").await.status().as_u16(), 200);
-    // Every direct user SQL statement touching `__gidx_*` MUST return 403 Forbidden!
-    for sql in [
-        "SELECT * FROM __gidx_users_g_uq_email", "DELETE FROM __gidx_users_g_uq_email",
-        "UPDATE __gidx_users_g_uq_email SET _pk = 'hijack'", "DROP TABLE __gidx_users_g_uq_email",
-        "SHOW PARTITIONS FROM __gidx_users_g_uq_email", "CREATE TABLE __gidx_squat (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 2",
-        "CREATE GLOBAL INDEX bad_idx ON __gidx_users_g_uq_email (_pk)",
-    ] { let r = q(sql).await; assert_eq!(r.status().as_u16(), 403, "direct __gidx access `{sql}` returned {}", r.status()); }
-    // Global unique constraint MUST still be intact (duplicate email rejected with 409)
-    let dup = q("INSERT INTO users_g VALUES (2, 'alice@example.com')").await; assert_eq!(dup.status().as_u16(), 409, "GIDX unique constraint broken!");
-    c.shutdown().await;
-}
-// ===========================================================================
 // R2-SEC-3 & R2-SEC-4: Nested EXPLAIN DISTRIBUTED depth guard + UTF-8 parser safety
 // ===========================================================================
 proptest! {
@@ -403,22 +223,15 @@ proptest! {
     }
 }
 // ===========================================================================
-// R2-SEC-5: DistributedConfig token Debug redaction + fail-closed Etcd coordinator
+// R2-SEC-5: DistributedConfig token Debug redaction
 // ===========================================================================
-#[tokio::test]
-async fn test_r2_sec_5_config_token_redacted_and_etcd_fail_closed() {
+#[test]
+fn test_r2_sec_5_config_token_redacted() {
     let secret = "super-secret-internal-token-987654";
-    let cfg = DistributedConfig { enabled: true, internal_auth_token: Some(secret.into()),..DistributedConfig::default() }; let dbg_str = format!("{cfg:?}");
+    let cfg = DistributedConfig { enabled: true, internal_auth_token: Some(secret.into()), ..DistributedConfig::default() };
+    let dbg_str = format!("{cfg:?}");
     assert!(!dbg_str.contains(secret), "DistributedConfig Debug leaked internal_auth_token: {dbg_str}");
     assert!(dbg_str.contains("[REDACTED]"), "DistributedConfig Debug missing [REDACTED]: {dbg_str}");
-    // Explicitly configured CoordinatorConfig::Etcd pointing to an unreachable port MUST fail closed!
-    let dcfg = DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded,..DistributedConfig::default() };
-    let unreachable_etcd = CoordinatorConfig::Etcd(EtcdConfig {
-        endpoints: vec!["http://127.0.0.1:1".into()], connect_timeout_ms: 150, request_timeout_ms: 150,..EtcdConfig::default()
-    }); let res = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "http://127.0.0.1:1".into(),
-        vec![], RouterOptions { default_cell_id: Some("cell-1".into()), distributed: Some(dcfg), ha_coordinator: Some(unreachable_etcd),..RouterOptions::default() },
-    ).await; assert!(res.is_err(), "Router silently fell back to in-memory catalog/TSO when Etcd was unreachable!");
 }
 // ===========================================================================
 // R2-SEC-6: Split SST clip strictly isolates sibling tables & other tenants (inline + MVCC_DATA)
@@ -534,22 +347,112 @@ proptest! {
     }
 }
 // ===========================================================================
-// R2-STAB-4: Distributed point-UPDATE preserves GENERATED columns (no fast-path bypass)
+// R3-SEC/STAB: Deep Security & Stability Hardening Regressions
 // ===========================================================================
 #[tokio::test]
-async fn test_r2_stab_4_distributed_point_update_recomputes_generated_columns() {
-    let c = SecCluster::start(false, None).await; let q = |sql: &str, params: Value| {
-        let cli = c.client.clone(); let url = format!("{}/v1/query", c.router.url()); let sql = sql.to_string(); async move {
-            let r = cli.post(&url).json(&json!({"sql": sql, "params": params})).send().await.unwrap();
-            let st = r.status().as_u16(); let txt = r.text().await.unwrap();
-            assert_eq!(st, 200, "`{sql}` failed ({st}): {txt}"); serde_json::from_str::<Value>(&txt).unwrap()
+async fn test_r3_sec_sql_dos_bombs_window_rollup_temp_shadow_and_internal_fns() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = open_storage_cfg(&dir);
+    let node = simpledb_server::start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "c-sec",
+        cfg,
+        simpledb_common::config::TxnConfig::default(),
+        simpledb_common::config::AuthConfig::default(),
+    ).await.unwrap();
+    let cli = reqwest::Client::new();
+    let q_raw = |sql: &str, sess: Option<&str>| {
+        let cli = cli.clone();
+        let url = format!("{}/v1/query", node.url());
+        let sql = sql.to_string();
+        let sess = sess.map(str::to_string);
+        async move {
+            let mut rb = cli.post(&url).json(&json!({"sql": sql}));
+            if let Some(sid) = sess { rb = rb.header("x-db-session-id", sid); }
+            let r = rb.send().await.unwrap();
+            let st = r.status().as_u16();
+            let txt = r.text().await.unwrap();
+            (st, txt)
         }
-    }; q(
-        "CREATE TABLE gen_part (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, doubled BIGINT GENERATED ALWAYS AS (v * 2) STORED) PARTITION BY HASH(id) PARTITIONS 3",
-        json!([]),
-    ).await; q("INSERT INTO gen_part (id, v) VALUES (1, 10), (2, 25)", json!([])).await;
-    // Parameterized point-UPDATE that previously hit `fast_set` and skipped generated column recomputation!
-    q("UPDATE gen_part SET v = ? WHERE id = ?", json!([42, 1])).await;
-    let res = q("SELECT v, doubled FROM gen_part WHERE id = 1", json!([])).await; assert_eq!(res["rows"][0][0].as_i64().unwrap(), 42);
-    assert_eq!(res["rows"][0][1].as_i64().unwrap(), 84, "GENERATED STORED column became stale after distributed point-UPDATE!"); c.shutdown().await;
+    };
+    // 1. REGEXP_REPLACE expansion OOM bomb rejected cleanly (408 QueryLimitExceeded) without OOM!
+    let (st, _) = q_raw("SELECT REGEXP_REPLACE(REPEAT('a', 100000), 'a+', REPEAT('$0', 500))", None).await;
+    assert_eq!(st, 408, "REGEXP_REPLACE OOM bomb must be rejected with 408");
+    // 2. JSON_PRETTY expansion OOM bomb rejected cleanly before allocation explodes (~24 MiB > 16 MiB cap)!
+    let (st, _) = q_raw("SELECT JSON_PRETTY(CONCAT(REPEAT('[', 120), REPEAT('1,', 100000), '1', REPEAT(']', 120)))", None).await;
+    assert_eq!(st, 408, "oversized JSON_PRETTY must fail cleanly with 408, got {st}");
+    // 3. Named WINDOW deep inheritance chain (> 64) rejected cleanly without stack overflow!
+    let mut win_defs = vec!["w0 AS (ORDER BY id)".to_string()];
+    for i in 1..=70 { win_defs.push(format!("w{i} AS (w{})", i - 1)); }
+    let (st, _) = q_raw("CREATE TABLE wt (id BIGINT PRIMARY KEY, v BIGINT)", None).await;
+    assert_eq!(st, 200);
+    let win_sql = format!("SELECT SUM(v) OVER w70 FROM wt WINDOW {}", win_defs.join(", "));
+    let (st, _) = q_raw(&win_sql, None).await;
+    assert_eq!(st, 408, "deep named WINDOW chain must be rejected with 408");
+    // 4. GROUP BY ... WITH ROLLUP > 64 keys rejected cleanly!
+    let rollup_keys: Vec<String> = (0..66).map(|i| format!("id + {i}")).collect();
+    let rollup_sql = format!("SELECT COUNT(*) FROM wt GROUP BY {} WITH ROLLUP", rollup_keys.join(", "));
+    let (st, _) = q_raw("INSERT INTO wt VALUES (1, 10)", None).await;
+    assert_eq!(st, 200);
+    let (st, _) = q_raw(&rollup_sql, None).await;
+    assert_eq!(st, 408, "WITH ROLLUP > 64 keys must be rejected with 408");
+    // 5. Complete __smdb_* internal function blocklist (including __smdb_tuple_in_set, __smdb_col_ci, __smdb_jsonb)
+    for bad_fn in [
+        "SELECT __smdb_in_set(1, 0, false)",
+        "SELECT __smdb_tuple_in_set(1, 0, false)",
+        "SELECT __smdb_quant(1, 0, 0, 0)",
+        "SELECT __smdb_col_ci(1)",
+        "SELECT __smdb_jsonb(X'00')",
+    ] {
+        let (st, _) = q_raw(bad_fn, None).await;
+        assert_eq!(st, 403, "internal function `{bad_fn}` must be forbidden (403), got {st}");
+    }
+    // 6. SHOW CREATE DATABASE properly escapes backticks in database name!
+    let (st, _) = q_raw("CREATE DATABASE `evil``db`", None).await;
+    assert_eq!(st, 200);
+    let (st, body) = q_raw("SHOW CREATE DATABASE `evil``db`", None).await;
+    assert_eq!(st, 200, "SHOW CREATE DATABASE failed: {body}");
+    assert!(body.contains("CREATE DATABASE `evil``db`"), "backtick not escaped: {body}");
+    // 7. fast_vec_group_agg DataOutOfRange falls back cleanly to exact scalar BigDecimal/Decimal evaluation!
+    let (st, _) = q_raw("CREATE TABLE big_arith (k BIGINT PRIMARY KEY, a DECIMAL(18, 0), b DECIMAL(18, 0))", None).await;
+    assert_eq!(st, 200);
+    let (st, _) = q_raw("INSERT INTO big_arith VALUES (1, 999999999999999999, 999999999999999999)", None).await;
+    assert_eq!(st, 200);
+    let (st, body) = q_raw("SELECT SUM(a * b) FROM big_arith", None).await;
+    assert_eq!(st, 200, "fast_vec_group_agg must fall back cleanly on overflow: {body}");
+    assert!(body.contains("999999999999999998000000000000000001"), "unexpected SUM(a*b): {body}");
+    // 8. window.rs SUM(...) OVER (...) handles i128 prefix difference overflow accurately without panic/wrap!
+    // Mix scale-18 Decimal (max_scale=18) with +/-9e18 Int64: ps[11] = -9e37+1, ps[31] = +9e37+1 (both fit i128),
+    // so ps[31] - ps[11] = +1.8e38 > i128::MAX -> triggers exact BigDecimal fallback = 180000000000000000000!
+    let (st, _) = q_raw("CREATE TABLE win_i128 (id BIGINT PRIMARY KEY)", None).await;
+    assert_eq!(st, 200);
+    let vals = (1..=31).map(|i| format!("({i})")).collect::<Vec<_>>().join(",");
+    let (st, _) = q_raw(&format!("INSERT INTO win_i128 VALUES {vals}"), None).await;
+    assert_eq!(st, 200);
+    let (st, body) = q_raw(
+        "SELECT id, SUM(CASE WHEN id = 1 THEN CAST('0.000000000000000001' AS DECIMAL(28, 18)) WHEN id <= 11 THEN -9000000000000000000 ELSE 9000000000000000000 END) OVER (ORDER BY id ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) FROM win_i128 ORDER BY id",
+        None,
+    ).await;
+    assert_eq!(st, 200, "window SUM i128 prefix diff overflow failed: {body}");
+    assert!(body.contains("180000000000000000000"), "window SUM must compute exact 1.8e20 without wrap: {body}");
+    // 9. FastRead must respect session TEMPORARY TABLE shadowing (never read persistent table instead)!
+    let (st, _) = q_raw("CREATE TABLE shadow_t (id BIGINT PRIMARY KEY, v VARCHAR(32))", None).await;
+    assert_eq!(st, 200);
+    let (st, _) = q_raw("INSERT INTO shadow_t VALUES (1, 'persistent')", None).await;
+    assert_eq!(st, 200);
+    // Warm FastRead template cache on persistent table
+    let (st, body) = q_raw("SELECT v FROM shadow_t WHERE id = 1", None).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("persistent"), "expected persistent row: {body}");
+    // Open session, create temporary table with same name, and run identical point-lookup SQL!
+    let sresp: Value = cli.post(format!("{}/v1/sessions", node.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let sid = sresp["session_id"].as_str().unwrap();
+    let (st, _) = q_raw("CREATE TEMPORARY TABLE shadow_t (id BIGINT PRIMARY KEY, v VARCHAR(32))", Some(sid)).await;
+    assert_eq!(st, 200);
+    let (st, _) = q_raw("INSERT INTO shadow_t VALUES (1, 'temporary')", Some(sid)).await;
+    assert_eq!(st, 200);
+    let (st, body) = q_raw("SELECT v FROM shadow_t WHERE id = 1", Some(sid)).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("temporary"), "FastRead bypassed TEMPORARY TABLE shadow! got: {body}");
+    node.shutdown().await;
 }

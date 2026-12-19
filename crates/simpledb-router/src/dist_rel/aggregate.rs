@@ -113,14 +113,15 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
         let input_cols_ref = &input.cols;
         let sql_ref = &sql;
         let scalars_ref = &scalars;
-        let part_outputs: Vec<DbResult<Vec<Row>>> = std::thread::scope(|s| {
+        let part_outputs: Vec<DbResult<(Vec<Row>, super::spool::Reservation)>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
                 let queue_ref = &queue;
-                handles.push(s.spawn(move || -> DbResult<Vec<Row>> {
+                handles.push(s.spawn(move || -> DbResult<(Vec<Row>, super::spool::Reservation)> {
                     let mut local_group = GroupStage::compile(input_cols_ref, sql_ref, scalars_ref)?
                         .ok_or_else(|| crate::int_err("parallel GroupStage recompile failed"))?;
                     let mut local_rows = Vec::new();
+                    let mut local_mem = b.reserve(0)?;
                     while let Some(part) = queue_ref.lock().pop_front() {
                         let mut budget = CellBudget::from_qos(&b.qos);
                         part.visit(|row| {
@@ -132,16 +133,21 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
                             if let Some(k) = prefix {
                                 local_group.keep_prefix(&mut rows, k);
                             }
+                            let kept_bytes: u64 = rows.iter().map(|r| approx_row_bytes(r)).sum();
+                            local_mem.grow(kept_bytes)?;
                             local_rows.extend(rows);
                             if let Some(k) = prefix {
                                 local_group.keep_prefix(&mut local_rows, k);
+                                local_mem.shrink_to(local_rows.iter().map(|r| approx_row_bytes(r)).sum());
                             }
                         } else {
+                            let kept_bytes: u64 = rows.iter().map(|r| approx_row_bytes(r)).sum();
+                            local_mem.grow(kept_bytes)?;
                             local_rows.extend(rows);
                         }
                         budget.release_partition();
                     }
-                    Ok(local_rows)
+                    Ok((local_rows, local_mem))
                 }));
             }
             handles
@@ -150,7 +156,9 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
                 .collect()
         });
         for rows_res in part_outputs {
-            emit_rows(&group, rows_res?)?;
+            let (rows, local_mem) = rows_res?;
+            drop(local_mem);
+            emit_rows(&group, rows)?;
         }
     } else {
         for part in parts {

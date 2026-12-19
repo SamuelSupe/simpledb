@@ -4,9 +4,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use simpledb_catalog::{CatalogManager, TenantRegistry};
-use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{Datum, DbError, IsolationLevel, TenantContext, TenantStatus};
-use simpledb_router::{CellPool, RouterOptions, start_router_node_with_options};
+use simpledb_common::config::{AuthConfig, TxnConfig};
+use simpledb_common::{Datum, DbError, IsolationLevel, TenantContext};
 use simpledb_sdk::{QueryOptions, SimpleDbClient, Statement, TxOptions, looks_like_write};
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
@@ -14,16 +13,10 @@ use simpledb_storage::{PrimaryStorage, StorageEngine, TenantScopedStorage};
 use simpledb_txn::{LockMode, TxnManager};
 
 #[test]
-fn test_v16_sdk_write_classifier_and_router_demoted_replica_health() {
-    // 1. SDK write classifier edge cases (`/*!50000*/ INSERT ...`, unknown punctuation fail-safe)
+fn test_v16_sdk_write_classifier() {
+    // SDK write classifier edge cases (`/*!50000*/ INSERT ...`, unknown punctuation fail-safe)
     assert!(looks_like_write("/*!50000*/ INSERT INTO t VALUES (1)")); assert!(!looks_like_write("/*!50000 */ SELECT 1"));
     assert!(looks_like_write("@@@ unknown")); assert!(!looks_like_write("   /* comment only */ "));
-    // 2. Demoted old-primary replica via sync_replicas_marking_demoted starts unhealthy until probed
-    let pool = CellPool::new("c1", "http://127.0.0.1:1111".into(), vec!["http://127.0.0.1:2222".into()]);
-    pool.set_primary_authoritative("http://127.0.0.1:2222".into(), 2);
-    pool.sync_replicas_marking_demoted(&["http://127.0.0.1:1111".into()], Some("http://127.0.0.1:1111")); let view = pool.view();
-    assert_eq!(view.primary.url, "http://127.0.0.1:2222"); assert_eq!(view.replicas.len(), 1);
-    assert_eq!(view.replicas[0].url, "http://127.0.0.1:1111"); assert!(!view.replicas[0].healthy, "demoted old primary must start unhealthy until probed");
 }
 
 #[tokio::test]
@@ -240,30 +233,10 @@ async fn test_v16_sql_dml_ddl_fk_indexes_triggers_and_locking() {
 }
 
 #[tokio::test]
-async fn test_v16_server_router_migration_and_cross_cell_idempotency() {
-    let topo_dir = tempfile::tempdir().unwrap(); let topo_cfg = ObjectStoreConfig::LocalFs { root: topo_dir.path().to_string_lossy().into() };
+async fn test_v16_server_min_lsn_idempotency_pitr_cleanup_and_schema() {
     let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-v16".into()) };
-    let cell1 = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-1", mem_cfg(), TxnConfig::default(), auth.clone(), ServerOptions::default())
-    .await.unwrap();
-    let cell2 = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-2", mem_cfg(), TxnConfig::default(), auth.clone(), ServerOptions::default())
-    .await.unwrap();
-    // Two routers sharing object-store topology: router_a performs cutover, router_b has stale cache!
-    let router_a = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), cell1.url(), vec![], RouterOptions {
-            admin_token: Some("radm-v16".into()), auth_enabled: true, topology_storage: Some(topo_cfg.clone()), default_cell_id: Some("cell-1".into()),
-            ..Default::default()
-        },
-    ).await.unwrap(); let http = reqwest::Client::new();
-    // Register cell-2 on router_a BEFORE router_b starts, so both routers start knowing cell-1 & cell-2
-    let add_c2 = http.post(format!("{}/v1/router/cells", router_a.url()))
-        .bearer_auth("radm-v16").json(&json!({ "cell_id": "cell-2", "primary_url": cell2.url(), "replica_urls": [] })).send().await.unwrap();
-    assert_eq!(add_c2.status(), 201); let router_b = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), cell1.url(), vec![], RouterOptions {
-            admin_token: Some("radm-v16".into()), auth_enabled: true, topology_storage: Some(topo_cfg.clone()), default_cell_id: Some("cell-1".into()),
-            ..Default::default()
-        },
-    ).await.unwrap();
-    // Create tenant on cell-1
+    let cell1 = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-1", mem_cfg(), TxnConfig::default(), auth, ServerOptions::default())
+    .await.unwrap(); let http = reqwest::Client::new();
     let ct: Value = http.post(format!("{}/v1/admin/tenants", cell1.url())).bearer_auth("adm-v16").json(&json!({ "slug": "acme" })).send().await.unwrap().json()
         .await.unwrap();
     let api_key = ct["initial_api_key"].as_str().unwrap().to_string();
@@ -282,55 +255,19 @@ async fn test_v16_server_router_migration_and_cross_cell_idempotency() {
     let tx_id = beg["tx_id"].as_str().unwrap().to_string(); let q_tx = http.post(format!("{}/v1/query", cell1.url())).header("x-db-tenant", "acme")
         .bearer_auth(&api_key).json(&json!({ "sql": "INSERT INTO items VALUES (1, 100)", "tx_id": tx_id })).send().await.unwrap();
     assert_eq!(q_tx.status(), 200); let c1_resp = http.post(format!("{}/v1/tx/commit", cell1.url())).header("x-db-tenant", "acme")
-        .header("idempotency-key", "cross-cell-idem-1").bearer_auth(&api_key).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
+        .header("idempotency-key", "single-cell-idem-1").bearer_auth(&api_key).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
     assert_eq!(c1_resp.status(), 200); assert!(cell1.state.idem_locks.is_empty(), "idem_locks must be empty after commit completes");
-    // 3. Live migrate `acme` from cell-1 -> cell-2 via router_a
-    let mig_resp = http.post(format!("{}/v1/admin/migrations", cell1.url())).bearer_auth("adm-v16").json(&json!({
-            "tenant_slug": "acme", "target_cell_id": "cell-2", "target_primary_url": cell2.url(), "router_url": router_a.url(),
-            "target_admin_token": "adm-v16", "router_admin_token": "radm-v16"
-        })).send().await.unwrap();
-    assert_eq!(mig_resp.status(), 200);
-    // 4. Stale router_b immediately recovers on cell-1's 403 TenantSuspended and succeeds on cell-2 on the VERY FIRST request!
-    let rb_cli = SimpleDbClient::builder(router_b.url()).tenant("acme").api_key(api_key.clone()).build().unwrap();
-    let rb_q = rb_cli.query("SELECT id, v FROM items", vec![]).await.unwrap(); assert_eq!(rows_to_json(&rb_q.rows), vec![vec![json!(1), json!(100)]]);
-    // 5. Cross-cell /v1/tx/commit idempotency replay: replay cell-1's tx_id + Idempotency-Key directly against cell-2!
-    let c2_replay = http.post(format!("{}/v1/tx/commit", cell2.url())).header("x-db-tenant", "acme").header("idempotency-key", "cross-cell-idem-1")
+    let c1_replay = http.post(format!("{}/v1/tx/commit", cell1.url())).header("x-db-tenant", "acme").header("idempotency-key", "single-cell-idem-1")
         .bearer_auth(&api_key).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
-    assert_eq!(c2_replay.status(), 200, "cross-cell tx/commit idempotency replay must succeed");
-    assert_eq!(c2_replay.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
-    // 6. Live migration rejects Suspended source tenant (acme is now Suspended on cell-1)
-    let mig_suspended = http.post(format!("{}/v1/admin/migrations", cell1.url())).bearer_auth("adm-v16").json(&json!({
-            "tenant_slug": "acme", "target_cell_id": "cell-2", "target_primary_url": cell2.url(), "router_url": router_a.url(),
-            "target_admin_token": "adm-v16", "router_admin_token": "radm-v16"
-        })).send().await.unwrap();
-    assert_eq!(mig_suspended.status(), 400, "live migration of Suspended tenant must be rejected");
-    // 7. Ambiguous cutover failure (unreachable router) must keep Source in MigratingReadOnly (no active-active split-brain!)
-    let ct2: Value = http.post(format!("{}/v1/admin/tenants", cell1.url())).bearer_auth("adm-v16").json(&json!({ "slug": "beta" })).send().await.unwrap().json()
-        .await.unwrap();
-    let beta_key = ct2["initial_api_key"].as_str().unwrap().to_string(); let beta_cli = SimpleDbClient::builder(cell1.url()).tenant("beta").api_key(beta_key)
-        .build().unwrap();
-    beta_cli.query("CREATE TABLE bt (id INT PRIMARY KEY)", vec![]).await.unwrap();
-    let mig_ambig = http.post(format!("{}/v1/admin/migrations", cell1.url())).bearer_auth("adm-v16").json(&json!({
-            "tenant_slug": "beta", "target_cell_id": "cell-2", "target_primary_url": cell2.url(), "router_url": "http://127.0.0.1:1", "target_admin_token": "adm-v16"
-        })).send().await.unwrap();
-    assert!(!mig_ambig.status().is_success()); let beta_src = cell1.state.sql().tenants().get_tenant("beta").await.unwrap().unwrap(); assert_eq!(
-        beta_src.status, TenantStatus::MigratingReadOnly, "ambiguous cutover failure must keep Source in MigratingReadOnly instead of blindly reverting to Active"
-    );
-    // 8. Stale migration job_id fencing token on /internal/tenant/import is rejected
-    let beta_meta = cell2.state.sql().tenants().get_tenant("beta").await.unwrap().unwrap();
-    let stale_imp = http.post(format!("{}/internal/tenant/import", cell2.url())).bearer_auth("adm-v16")
-        .json(&json!({ "meta": beta_meta, "source_tenant_id": beta_meta.tenant_id, "changes": [], "activate": false, "reset": false, "job_id": "stale-old-job-id" }))
-        .send().await.unwrap();
-    assert_eq!(stale_imp.status(), 503, "stale import job_id must be fenced with 503 ServerBusy");
-    // 9. PITR clone cleans up cleanly on empty as_of_lsn=0 failure (no leaked Suspended tenant)
-    let bad_clone = http.post(format!("{}/v1/admin/pitr/clone", cell2.url()))
+    assert_eq!(c1_replay.status(), 200); assert_eq!(c1_replay.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
+    // 3. PITR clone cleans up cleanly on empty as_of_lsn=0 failure (no leaked Suspended tenant)
+    let bad_clone = http.post(format!("{}/v1/admin/pitr/clone", cell1.url()))
         .bearer_auth("adm-v16").json(&json!({ "source_tenant": "acme", "target_tenant": "acme_ghost", "as_of_lsn": 0 })).send().await.unwrap();
-    assert!(!bad_clone.status().is_success()); assert!(cell2.state.sql().tenants().get_tenant("acme_ghost").await.unwrap().is_none());
-    // 10. Verify /v1/schema pinned snapshot & tx_batch with valid X-DB-Min-LSN succeed
-    let _ = rb_cli.tx_batch(vec![Statement::new("INSERT INTO items VALUES (2, 200)", vec![])], TxOptions::default()).await.unwrap();
-    let schema_resp = http.get(format!("{}/v1/schema", router_b.url())).header("x-db-tenant", "acme").bearer_auth(&api_key).send().await.unwrap();
+    assert!(!bad_clone.status().is_success()); assert!(cell1.state.sql().tenants().get_tenant("acme_ghost").await.unwrap().is_none());
+    // 4. Verify /v1/schema pinned snapshot & tx_batch with valid X-DB-Min-LSN succeed
+    let _ = cli1.tx_batch(vec![Statement::new("INSERT INTO items VALUES (2, 200)", vec![])], TxOptions::default()).await.unwrap();
+    let schema_resp = http.get(format!("{}/v1/schema", cell1.url())).header("x-db-tenant", "acme").bearer_auth(&api_key).send().await.unwrap();
     assert_eq!(schema_resp.status(), 200); let schema_json: Value = schema_resp.json().await.unwrap();
     assert_eq!(schema_json["tables"].as_array().unwrap().len(), 1);
-    // Keep Duration imported cleanly if needed
-    let _ = Duration::from_millis(1); router_b.shutdown().await; router_a.shutdown().await; cell2.shutdown().await; cell1.shutdown().await;
+    let _ = Duration::from_millis(1); cell1.shutdown().await;
 }

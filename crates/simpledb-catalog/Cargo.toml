@@ -4,16 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = ["etcd"]
-etcd = ["dep:etcd-client", "simpledb-common/etcd", "simpledb-storage/etcd"]
-
 [dependencies]
 async-trait.workspace = true
 bincode.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
-etcd-client = { workspace = true, optional = true }
 hex.workspace = true
 moka.workspace = true
 parking_lot.workspace = true

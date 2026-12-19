@@ -1,6 +1,6 @@
 use crate::cache::TieredCache;
 use crate::compaction::SstRoller;
-use crate::coord::{MetadataCommitBackend as Mcb, build_metadata_backend, read_wal};
+use crate::coord::{MetadataCommitBackend as Mcb, read_wal};
 use crate::manifest::{
     Manifest as Mf, decode_manifest_with_store, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id,
 };
@@ -12,30 +12,30 @@ use crate::wal::{WalSegment, WriteOp, parse_any_wal_path, parse_wal_seq};
 use crate::{load_parallel, lock_table_id};
 use serde::Serialize;
 use simpledb_common::codec::{decode_mvcc_key, extract_tenant_id, is_mvcc_lock_key};
-use simpledb_common::config::{CoordinatorConfig as Ccfg, EtcdCoordMode, ObjectStoreConfig as Ocfg};
+use simpledb_common::config::ObjectStoreConfig as Ocfg;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 def_enum! { #[derive(Debug, Clone, Copy)] pub enum PitrTarget { Lsn(Lsn), TimestampMs(u64) } }
 def_struct! {
     #[derive(Debug, Clone, Serialize)]
     pub struct PitrReport { pub resolved_target_lsn: Lsn, pub keys_restored: u64, pub sst_bytes: u64, pub manifest_id: u64 }
-    struct Loader<'a>(&'a Osc, Option<&'a dyn Mcb>, &'a [(u64, String)], &'a [(u64, String)], HashMap<usize, Mf>, HashMap<usize, WalSegment>);
+    struct Loader<'a>(&'a Osc, &'a [(u64, String)], &'a [(u64, String)], HashMap<usize, Mf>, HashMap<usize, WalSegment>);
 }
 impl<'a> Loader<'a> {
     def_fns! {
         async fn wal(&mut self, i: usize) -> R<&WalSegment> {
-            if !self.5.contains_key(&i) {
-                let (seq, path) = &self.3[i];
-                let raw = read_wal(self.0, self.1, *seq, path).await?.ok_or_else(|| sto(format!("PITR missing WAL: {path}")))?;
-                let seg = WalSegment::decode(&raw)?; bail_if!(seg.wal_seq != *seq, cor("PITR WAL sequence mismatch")); self.5.insert(i, seg);
-            }
-            Ok(&self.5[&i])
-        }
-        async fn mf(&mut self, i: usize) -> R<&Mf> {
             if !self.4.contains_key(&i) {
-                let raw = self.0.get(&self.2[i].1).await?.ok_or_else(|| sto("missing manifest"))?;
-                self.4.insert(i, decode_manifest_with_store(self.0, &raw).await?);
+                let (seq, path) = &self.2[i];
+                let raw = read_wal(self.0, path).await?.ok_or_else(|| sto(format!("PITR missing WAL: {path}")))?;
+                let seg = WalSegment::decode(&raw)?; bail_if!(seg.wal_seq != *seq, cor("PITR WAL sequence mismatch")); self.4.insert(i, seg);
             }
             Ok(&self.4[&i])
+        }
+        async fn mf(&mut self, i: usize) -> R<&Mf> {
+            if !self.3.contains_key(&i) {
+                let raw = self.0.get(&self.1[i].1).await?.ok_or_else(|| sto("missing manifest"))?;
+                self.3.insert(i, decode_manifest_with_store(self.0, &raw).await?);
+            }
+            Ok(&self.3[&i])
         }
     }
 }
@@ -46,13 +46,9 @@ macro_rules! bsearch_async {
     }};
 }
 def_fns! {
-    pub async fn restore_pitr(src: &Ocfg, dst: &Ocfg, target: PitrTarget) -> R<PitrReport> {
-        restore_pitr_with_coord(src, &Ccfg::ObjectStore, dst, target).await
-    }
-    pub async fn restore_pitr_with_coord(src_cfg: &Ocfg, coord: &Ccfg, dst_cfg: &Ocfg, target: PitrTarget) -> R<PitrReport> {
+    pub async fn restore_pitr(src_cfg: &Ocfg, dst_cfg: &Ocfg, target: PitrTarget) -> R<PitrReport> {
         let (src, dst) = (Osc::offline_source(src_cfg)?, Osc::new(dst_cfg)?);
-        let meta = match coord { Ccfg::Etcd(ec) if ec.mode == EtcdCoordMode::Full => Some(build_metadata_backend(coord, src.clone()).await?), _ => None };
-        restore_pitr_with_backends(src, meta, dst, target).await
+        restore_pitr_with_backends(src, None, dst, target).await
     }
     pub(crate) async fn discover_offline_history(src: &Osc) -> R<(Vec<(u64, String)>, Vec<(u64, String)>)> {
         let raw_ms = src.list_prefix("manifest/").await?;
@@ -63,16 +59,7 @@ def_fns! {
     }
     pub(crate) async fn discover_offline_epoch_history(src: &Osc, all_ms: &[String]) -> R<(Vec<(u64, String)>, Vec<(u64, String)>)> {
     let (mut wals, mut weps) = (BTreeMap::<u64, Vec<(Option<Epoch>, String)>>::new(), HashSet::new()); for p in src.list_prefix("wal/").await? {
-        if let Some((ep, _)) = crate::wal_archive::pack_end(&p) {
-            if let Some(raw) = src.get(&p).await? {
-                // R2.3: Fail closed on corrupt `.wpack` archives instead of silently skipping
-                // and dropping committed tail transactions during offline PITR / DR bootstrap.
-                let es = crate::wal_archive::pack_entries(&p, &raw)
-                    .map_err(|e| cor(format!("corrupt WAL archive '{p}': {e}")))?;
-                weps.insert(ep);
-                for (s, q) in es { wals.entry(s).or_default().push((Some(ep), q)); }
-            }
-        } else if let Some((ep, seq)) = parse_any_wal_path(&p) {
+        if let Some((ep, seq)) = parse_any_wal_path(&p) {
             when!(let Some(e) = ep => weps.insert(e)); wals.entry(seq).or_default().push((ep, p));
         }
     }
@@ -115,11 +102,11 @@ def_fns! {
     let dirty = !dst.list_prefix("manifest/").await?.is_empty() || !dst.list_prefix("wal/").await?.is_empty();
     bail_if!(dirty, sto("PITR target storage must be empty")); let cache = TieredCache::new(16 << 20, None);
     let (ms, ws) = if let Some(ref mb) = meta && mb.uses_epoch_paths() {
-        mb.pitr_barrier().await?; let mut ms: Vec<_> = mb.list_manifest_refs().await?.into_iter().map(|r| (r.manifest_id, r.object_path)).collect();
+        let mut ms: Vec<_> = mb.list_manifest_refs().await?.into_iter().map(|r| (r.manifest_id, r.object_path)).collect();
         let mut ws: Vec<_> = mb.list_wal_refs_after(0).await?.into_iter().map(|r| (r.wal_seq, r.object_path)).collect();
         ms.sort_by_key(|x| x.0); ws.sort_by_key(|x| x.0); (ms, ws)
     } else { discover_offline_history(&src).await? }; bail_if!(ms.is_empty(), sto("source storage has no manifest to restore"));
-    let mut ld = Loader(&src, meta.as_deref(), &ms, &ws, HashMap::new(), HashMap::new()); let latest = ld.mf(ms.len() - 1).await?.clone();
+    let mut ld = Loader(&src, &ms, &ws, HashMap::new(), HashMap::new()); let latest = ld.mf(ms.len() - 1).await?.clone();
     let t_lsn = match target {
         PitrTarget::Lsn(l) => l, PitrTarget::TimestampMs(tms) => {
             let lo = bsearch_async!(ws.len(), |i| ld.wal(i).await?.commit_unix_ms <= tms); let mut best = None::<Lsn>; if lo > 0 {

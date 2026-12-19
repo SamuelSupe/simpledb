@@ -6,13 +6,15 @@ pub struct Publication {
     pub manifest: Manifest,
     pub proof: Published,
 }
+type CachedHead = Arc<parking_lot::Mutex<Option<(Head, Option<String>)>>>;
+
 #[derive(Clone)]
 pub struct Publisher {
     repo: Repository,
     owner: Owner,
     grant: Authority,
-    last_head: Arc<parking_lot::Mutex<Option<Head>>>,
-    last_head_etag: Arc<parking_lot::Mutex<Option<String>>>,
+    update_lock: Arc<tokio::sync::Mutex<()>>,
+    last_head: CachedHead,
     last_manifest: Arc<parking_lot::Mutex<Option<(Blob, Manifest)>>>,
     #[cfg(test)]
     lost: Arc<std::sync::atomic::AtomicBool>,
@@ -42,8 +44,8 @@ impl Publisher {
             repo,
             owner,
             grant,
+            update_lock: Default::default(),
             last_head: Default::default(),
-            last_head_etag: Default::default(),
             last_manifest: Default::default(),
             #[cfg(test)]
             lost: Default::default(),
@@ -74,7 +76,7 @@ impl Publisher {
         {
             let h = self.last_head.lock();
             let m = self.last_manifest.lock();
-            if let (Some(head), Some((blob, manifest))) = (h.as_ref(), m.as_ref())
+            if let (Some((head, _)), Some((blob, manifest))) = (h.as_ref(), m.as_ref())
                 && head.tip.as_ref() == Some(blob)
                 && head.sequence == manifest.sequence
                 && head.publisher == self.grant
@@ -84,7 +86,12 @@ impl Publisher {
         }
         let (head, manifest) = self.repo.latest().await?;
         if let Some(tip) = &head.tip {
-            *self.last_head.lock() = Some(head.clone());
+            {
+                let mut h = self.last_head.lock();
+                if h.as_ref().is_none_or(|(cur, _)| head.revision > cur.revision) {
+                    *h = Some((head.clone(), None));
+                }
+            }
             *self.last_manifest.lock() = Some((tip.clone(), manifest.clone()));
         }
         Ok((head, manifest))
@@ -92,15 +99,17 @@ impl Publisher {
     /// Re-read after every CAS, even on timeout. Never attempt to reverse an
     /// ambiguous write. A newer publisher invalidates this handle permanently.
     async fn update(&self, acquire: bool, edit: impl Fn(&mut Head) -> R<()>) -> R<Head> {
+        let _serialize = self.update_lock.lock().await;
         let mut error = None;
         for attempt_idx in 0..8 {
             // Fast path on non-acquire Steady-State Strict publishes: reuse cached `(Head, ETag)`
             // directly with S3 conditional `If-Match`, saving 1 full S3 `GET HEAD` RTT per batch.
             // Any CAS mismatch or error clears the cache and falls back to `read_head()`.
             let cached = if !acquire && attempt_idx == 0 {
-                let h = self.last_head.lock().clone();
-                let t = self.last_head_etag.lock().clone();
-                h.zip(t)
+                self.last_head
+                    .lock()
+                    .clone()
+                    .and_then(|(h, etag)| etag.map(|t| (h, t)))
             } else {
                 None
             };
@@ -139,8 +148,8 @@ impl Publisher {
             };
             next.publisher = self.grant;
             edit(&mut next)?;
-            if current.as_ref().is_some_and(|(old, _)| *old == next) {
-                *self.last_head.lock() = Some(next.clone());
+            if let Some((old, old_tag)) = &current && *old == next {
+                *self.last_head.lock() = Some((next.clone(), Some(old_tag.clone())));
                 return Ok(next);
             }
             if let Some((old, _)) = &current {
@@ -163,23 +172,20 @@ impl Publisher {
             };
             match attempt {
                 Ok(Some(new_etag)) => {
-                    *self.last_head.lock() = Some(next.clone());
-                    *self.last_head_etag.lock() = new_etag;
+                    *self.last_head.lock() = Some((next.clone(), new_etag));
                     return Ok(next);
                 }
                 Ok(None) => {
                     *self.last_head.lock() = None;
-                    *self.last_head_etag.lock() = None;
                 }
                 Err(e) => {
                     *self.last_head.lock() = None;
-                    *self.last_head_etag.lock() = None;
                     error = Some(e);
                 }
             }
-            if let Some((got, _)) = self.repo.read_head().await? {
+            if let Some((got, got_tag)) = self.repo.read_head().await? {
                 if got == next {
-                    *self.last_head.lock() = Some(got.clone());
+                    *self.last_head.lock() = Some((got.clone(), Some(got_tag)));
                     return Ok(got);
                 }
                 if got.owner != self.owner || got.publisher.grant.term > self.grant.grant.term {

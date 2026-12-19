@@ -3,9 +3,8 @@ use std::process::Command;
 use std::time::Duration;
 use serde_json::{Value, json};
 use simpledb_common::config::{AuthConfig, ClientTlsConfig, DiagnosticsConfig, ObjectStoreConfig, StorageConfig, TlsConfig, TxnConfig};
-use simpledb_router::start_router_node_with_tls;
 use simpledb_server::tls::build_http_client;
-use simpledb_server::{ServerOptions, start_primary_node, start_primary_node_with_options, start_replica_node_with_options};
+use simpledb_server::{ServerOptions, start_primary_node, start_primary_node_with_options};
 fn run_openssl(args: &[&str]) {
     let out = Command::new("openssl").args(args).output().expect("openssl binary must be available for TLS tests");
     assert!(out.status.success(), "openssl {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
@@ -46,37 +45,32 @@ async fn test_full_cluster_tls_and_mtls_enforcement() {
     let cli_tls = ClientTlsConfig {
         ca_cert_path: Some(certs.ca_cert.clone()), client_cert_path: Some(certs.client_cert.clone()), client_key_path: Some(certs.client_key.clone()),
     }; let primary = start_primary_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "tls-cell", scfg.clone(), TxnConfig::default(),
-        AuthConfig::default(), ServerOptions { tls: Some(srv_tls.clone()),..ServerOptions::default() },
-    ).await.unwrap(); assert!(primary.url().starts_with("https://")); let replica = start_replica_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "tls-cell", scfg.clone(), TxnConfig::default(),
-        AuthConfig::default(), Some(primary.url()), ServerOptions { tls: Some(srv_tls.clone()), client_tls: Some(cli_tls.clone()),..ServerOptions::default() },
-    ).await.unwrap(); assert!(replica.url().starts_with("https://"));
-    let router = start_router_node_with_tls("127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()], Some(srv_tls), Some(cli_tls.clone())).await
-    .unwrap(); assert!(router.url().starts_with("https://")); tokio::time::sleep(Duration::from_millis(120)).await;
-    // 1. Authorized mTLS client succeeds end-to-end (DDL -> INSERT -> Replica SELECT over HTTPS/mTLS!)
-    let good_client = build_http_client(Some(&cli_tls), 8, 3).unwrap(); let health: Value = good_client.get(format!("{}/v1/health", router.url())).send()
+        "127.0.0.1:0".parse().unwrap(), "tls-cell", scfg, TxnConfig::default(),
+        AuthConfig::default(), ServerOptions { tls: Some(srv_tls),..ServerOptions::default() },
+    ).await.unwrap(); assert!(primary.url().starts_with("https://"));
+    // 1. Authorized mTLS client succeeds end-to-end (DDL -> INSERT -> SELECT over HTTPS/mTLS!)
+    let good_client = build_http_client(Some(&cli_tls), 8, 3).unwrap(); let health: Value = good_client.get(format!("{}/v1/health", primary.url())).send()
         .await.unwrap().json().await.unwrap();
-    assert_eq!(health["status"], "ok"); assert_eq!(health["primary_healthy"], true); assert_eq!(health["healthy_replicas"], 1);
-    let r1 = good_client.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "CREATE TABLE secrets (id BIGINT PRIMARY KEY, val VARCHAR(64))"})).send()
+    assert_eq!(health["status"], "ok");
+    let r1 = good_client.post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "CREATE TABLE secrets (id BIGINT PRIMARY KEY, val VARCHAR(64))"})).send()
         .await.unwrap();
     assert_eq!(r1.status(), 200); let r2 = good_client
-        .post(format!("{}/v1/query", router.url())).json(&json!({"sql": "INSERT INTO secrets (id, val) VALUES (1, 'top-secret')"})).send().await.unwrap();
+        .post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "INSERT INTO secrets (id, val) VALUES (1, 'top-secret')"})).send().await.unwrap();
     assert_eq!(r2.status(), 200); let lsn = r2.headers().get("x-db-lsn").unwrap().to_str().unwrap().to_string();
-    let r3 = good_client.post(format!("{}/v1/query", router.url())).header("x-db-min-lsn", &lsn).json(&json!({"sql": "SELECT val FROM secrets WHERE id = 1"}))
+    let r3 = good_client.post(format!("{}/v1/query", primary.url())).header("x-db-min-lsn", &lsn).json(&json!({"sql": "SELECT val FROM secrets WHERE id = 1"}))
         .send().await.unwrap();
-    assert_eq!(r3.status(), 200); assert_eq!(r3.headers().get("x-db-node-role").unwrap().to_str().unwrap(), "replica");
+    assert_eq!(r3.status(), 200);
     let body: Value = r3.json().await.unwrap(); assert_eq!(body["rows"], json!([["top-secret"]]));
     // 2. HTTPS client WITHOUT client cert is rejected at TLS handshake!
     let no_cert_client = build_http_client(Some(&ClientTlsConfig { ca_cert_path: Some(certs.ca_cert.clone()), client_cert_path: None, client_key_path: None }), 4, 2)
-    .unwrap(); assert!(no_cert_client.get(format!("{}/v1/health", router.url())).send().await.is_err());
+    .unwrap(); assert!(no_cert_client.get(format!("{}/v1/health", primary.url())).send().await.is_err());
     // 3. HTTPS client with ROGUE untrusted client cert is rejected at TLS handshake!
     let rogue_client = build_http_client(
         Some(&ClientTlsConfig { ca_cert_path: Some(certs.ca_cert.clone()), client_cert_path: Some(certs.rogue_cert), client_key_path: Some(certs.rogue_key) }), 4, 2,
-    ).unwrap(); assert!(rogue_client.get(format!("{}/v1/health", router.url())).send().await.is_err());
+    ).unwrap(); assert!(rogue_client.get(format!("{}/v1/health", primary.url())).send().await.is_err());
     // 4. Plain HTTP client against HTTPS port is rejected!
-    let plain_url = router.url().replacen("https://", "http://", 1); let plain_client = build_http_client(None, 4, 2).unwrap();
-    assert!(plain_client.get(format!("{plain_url}/v1/health")).send().await.is_err()); router.shutdown().await; replica.shutdown().await; primary.shutdown().await;
+    let plain_url = primary.url().replacen("https://", "http://", 1); let plain_client = build_http_client(None, 4, 2).unwrap();
+    assert!(plain_client.get(format!("{plain_url}/v1/health")).send().await.is_err()); primary.shutdown().await;
 }
 
 #[tokio::test]

@@ -4,11 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = ["etcd", "tls-voter"]
-tls-voter = ["dep:tokio-rustls", "dep:rustls-pki-types"]
-etcd = ["simpledb-common/etcd", "dep:etcd-client", "tls-voter"]
-
 [dependencies]
 async-trait.workspace = true
 bincode.workspace = true
@@ -16,7 +11,6 @@ bytes.workspace = true
 crc32fast.workspace = true
 crossbeam-skiplist.workspace = true
 dashmap.workspace = true
-etcd-client = { workspace = true, optional = true }
 futures.workspace = true
 hex.workspace = true
 lz4_flex.workspace = true
@@ -30,8 +24,6 @@ sha2.workspace = true
 simpledb-common.workspace = true
 simpledb-consensus.workspace = true
 tokio.workspace = true
-tokio-rustls = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
 tracing.workspace = true
 ulid.workspace = true
 uuid.workspace = true

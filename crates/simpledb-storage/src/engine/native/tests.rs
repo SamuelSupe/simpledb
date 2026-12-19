@@ -845,7 +845,7 @@ async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window
         let plan = Plan {
             id: Uuid::new_v4(),
             tenant: 1,
-            start: 100 + i,
+            start: 100 + i * 2,
             instance: Uuid::new_v4(),
             round: 1,
             schema: 1,
@@ -903,5 +903,168 @@ async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window
             );
             assert!(v.get_raw(k.as_bytes(), ts - 1).await.unwrap().is_none());
         }
+    }
+}
+
+#[tokio::test]
+async fn odd_start_ts_rejected_and_corrupt_bincode_command_bounded() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store).await;
+    init(&s, &m).await;
+    let act_at = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: act_at })
+        .await
+        .unwrap();
+    // 1. Odd start_ts in Plan::verify must be rejected with WriterFenced.
+    let writes = vec![WriteOp::Put {
+        key: B::from_static(b"k"),
+        value: B::from_static(b"v"),
+    }];
+    let bad_plan = Plan {
+        id: Uuid::new_v4(),
+        tenant: 1,
+        start: 101, // odd!
+        instance: Uuid::new_v4(),
+        round: 1,
+        schema: 1,
+        tables: vec![1],
+        guard: ClockGuard {
+            identity: m.identity,
+            revision: 1,
+            exclusive: 5000,
+        },
+        protocol: Protocol::One,
+        primary: m.group.id,
+        participants: BTreeMap::from([(
+            m.group.id,
+            Participant::new(m.group.uuid, 1, &writes).unwrap(),
+        )]),
+        created_ms: 0,
+        resolve_after_ms: 60_000,
+    };
+    let err = step(
+        &m,
+        4,
+        Action::Wave(vec![Step::Start {
+            plan: bad_plan,
+            writes,
+            expected_lsn: 0,
+            min_commit: 201,
+        }]),
+    )
+    .await;
+    assert!(
+        matches!(err, Ok(ResultData::Wave(ref v)) if matches!(v.as_slice(), [Err(E::WriterFenced)])),
+        "odd start_ts must fail with WriterFenced, got {err:?}"
+    );
+    // 2. Crafted short Raft command with huge u64 length prefix must return Corruption (never OOM).
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(&0u32.to_le_bytes()); // version / enum variant
+    bomb.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+    let dec_err = m.apply(pos(&m, 5), &bomb).await;
+    assert!(matches!(dec_err, Err(E::Corruption(_))), "corrupt command must return Corruption, got {dec_err:?}");
+    // 3. Deterministic retired map pruning on expose() caps state.retired to <= 4096.
+    {
+        let mut g = m.active.write();
+        for i in 0..4200u64 {
+            let p = format!("{}sst/ret_{i:06}.sst", m.prefix());
+            g.state.retired.insert(
+                p.clone(),
+                (
+                    ObjectVersion {
+                        owner: m.group.uuid,
+                        path: p,
+                        bytes: 128,
+                        digest: [1; 32],
+                    },
+                    pos(&m, 2),
+                ),
+            );
+        }
+    }
+    step(&m, 5, protect(&m, 4)).await.unwrap();
+    assert!(m.active.read().state.retired.len() <= 4096, "retired map must be pruned on expose");
+}
+
+#[tokio::test]
+async fn a1_a2_transactions_pruned_in_round_and_on_seal_with_deferred_checkpoint() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    // Apply 4100 Protocol::One steps in round 1 (in batches of 500 -> 9 Wave calls)
+    // to exceed KEEP_RECENT (4096) and verify in-round pruning on expose().
+    let mut idx = 3u64;
+    let mut lsn_seq = 0u64;
+    let mut last_ts = 0u64;
+    let total = 4100u64;
+    for chunk_start in (0..total).step_by(500) {
+        let chunk_end = (chunk_start + 500).min(total);
+        let mut wave = Vec::with_capacity((chunk_end - chunk_start) as usize);
+        for i in chunk_start..chunk_end {
+            let writes = vec![WriteOp::Put {
+                key: B::from(format!("a1_k{}", i % 16)),
+                value: B::from(format!("a1_v{i}")),
+            }];
+            let plan = Plan {
+                id: Uuid::new_v4(),
+                tenant: 1,
+                start: 100 + i * 2,
+                instance: Uuid::new_v4(),
+                round: 1,
+                schema: 1,
+                tables: vec![1],
+                guard: ClockGuard { identity: m.identity, revision: 1, exclusive: 100_000 },
+                protocol: Protocol::One,
+                primary: m.group.id,
+                participants: BTreeMap::from([(m.group.id, Participant::new(m.group.uuid, 1, &writes).unwrap())]),
+                created_ms: 0,
+                resolve_after_ms: 60_000,
+            };
+            wave.push(Step::Start {
+                plan,
+                writes,
+                expected_lsn: lsn_seq,
+                min_commit: 20_001 + i * 2,
+            });
+            lsn_seq += 1;
+        }
+        idx += 1;
+        let ResultData::Wave(rs) = step(&m, idx, Action::Wave(wave)).await.unwrap() else {
+            panic!("expected Wave")
+        };
+        last_ts = rs.last().unwrap().as_ref().unwrap().verdict().unwrap().commit.unwrap();
+    }
+    assert_eq!(m.active.read().state.transactions.record_count(), total as usize);
+    // Exposing through idx must prune completed Protocol::One records down to KEEP_RECENT (4096) INSIDE round 1!
+    let protect_through = idx;
+    idx += 1;
+    step(&m, idx, protect(&m, protect_through)).await.unwrap();
+    assert_eq!(
+        m.active.read().state.transactions.record_count(),
+        4096,
+        "A1: completed Protocol::One records must be pruned to KEEP_RECENT on expose() within the active round"
+    );
+    // Checkpoint when idle uses deferred ActiveCapture and cold-restores latest committed keys.
+    let at = pos(&m, protect_through);
+    let image = m.checkpoint(at).await.unwrap().unwrap();
+    let cold = machine(&s, store).await;
+    cold.restore(at, &image).await.unwrap();
+    let v = cold.view();
+    for i in (total - 16)..total {
+        let k = format!("a1_k{}", i % 16);
+        let expected = format!("a1_v{i}");
+        assert_eq!(v.get_raw(k.as_bytes(), last_ts).await.unwrap().unwrap(), expected.as_bytes());
     }
 }

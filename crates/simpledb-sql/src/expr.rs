@@ -101,7 +101,7 @@ fns! {
         Expr::CompoundIdentifier(v) if single => v.last().map(|i| (None, i.value.as_str())), _ => None,
     };
     fn make_fn_expr(name: &str, args: Vec<Expr>) -> Expr => {
-        let init = || iff!(let Expr::Function(f) = crate::row_io::parse_single_expr("__smdb_col_ci(0)").unwrap().as_ref()
+        let init = || iff!(let Expr::Function(f) = crate::row_io::parse_single_expr("f(0)").unwrap().as_ref()
             => f.clone() => unreachable!());
         let mut f = FN_TEMPLATE.get_or_init(init).clone(); f.name = ObjectName(vec![ONP::Identifier(Ident::new(name))]);
         if let FunctionArguments::List(l) = &mut f.args {
@@ -179,6 +179,7 @@ items! {
 impl EqKey {
     fns! {
         #[inline] pub fn from_datum(d: &Datum, col: Collation) -> Self => m! { d => D::Bool(b) => Self::Val(D::Int64(i64::from(*b))),
+            D::Date(days) => Self::Val(D::Timestamp(i64::from(*days).saturating_mul(86_400_000_000))),
             D::Jsonb(j) if matches!(j.as_ref().tag(), 1 | 2) => Self::Val(D::Int64(i64::from(j.as_ref().tag() == 2))),
             D::Bytes(b) if !col.normalizes_keys() => Self::Val(std::str::from_utf8(b).map_or_else(|_| D::Bytes(b.clone()), |s| D::String(s.into()))),
             _ if col == Col::GbkChineseCi && d.as_str().is_some() => Self::Gbk(crate::collations::gbk_key(d.as_str().unwrap())),
@@ -280,35 +281,38 @@ impl CompiledInSet {
                 _ => false,
             };
             if total_ordered {
-                let (ord_lo, ord_hi) = if self.homo == InSetHomo::Str && col.normalizes_keys() {
+                let endpoints = if self.homo == InSetHomo::Str && col.normalizes_keys() {
                     let (cc, ci) = self.ci_set.get_or_init(|| {
                         let mut vs: Vec<_> = self.vals.iter().map(|d| norm_d(d, col)).collect(); vs.sort_unstable(); vs.dedup(); (col, vs)
                     });
                     if *cc == col && !ci.is_empty() {
                         let nt = norm_d(tv, col);
-                        (nt.cmp(&ci[0]), nt.cmp(&ci[ci.len() - 1]))
+                        Some((nt.cmp(&ci[0]), nt.cmp(&ci[ci.len() - 1])))
                     } else {
-                        (cmp_d(tv, &self.vals[0], col), cmp_d(tv, &self.vals[self.vals.len() - 1], col))
+                        // Collation mismatch with cached `ci_set`: fall through to exact linear scan.
+                        None
                     }
                 } else {
-                    (cmp_d(tv, &self.vals[0], col), cmp_d(tv, &self.vals[self.vals.len() - 1], col))
+                    Some((cmp_d(tv, &self.vals[0], col), cmp_d(tv, &self.vals[self.vals.len() - 1], col)))
                 };
-                let ok = match (op, is_all) {
-                    (BO::Eq, true) => ord_lo == O::Equal && ord_hi == O::Equal,
-                    (BO::NotEq, false) => ord_lo != O::Equal || ord_hi != O::Equal,
-                    (BO::Lt, false) => ord_hi == O::Less,
-                    (BO::LtEq, false) => ord_hi != O::Greater,
-                    (BO::Gt, false) => ord_lo == O::Greater,
-                    (BO::GtEq, false) => ord_lo != O::Less,
-                    (BO::Lt, true) => ord_lo == O::Less,
-                    (BO::LtEq, true) => ord_lo != O::Greater,
-                    (BO::Gt, true) => ord_hi == O::Greater,
-                    (BO::GtEq, true) => ord_hi != O::Less,
-                    _ => unreachable!(),
-                };
-                return Ok(if is_all {
-                    if !ok { D::Bool(false) } else if self.has_null { D::Null } else { D::Bool(true) }
-                } else if ok { D::Bool(true) } else if self.has_null { D::Null } else { D::Bool(false) });
+                if let Some((ord_lo, ord_hi)) = endpoints {
+                    let ok = match (op, is_all) {
+                        (BO::Eq, true) => ord_lo == O::Equal && ord_hi == O::Equal,
+                        (BO::NotEq, false) => ord_lo != O::Equal || ord_hi != O::Equal,
+                        (BO::Lt, false) => ord_hi == O::Less,
+                        (BO::LtEq, false) => ord_hi != O::Greater,
+                        (BO::Gt, false) => ord_lo == O::Greater,
+                        (BO::GtEq, false) => ord_lo != O::Less,
+                        (BO::Lt, true) => ord_lo == O::Less,
+                        (BO::LtEq, true) => ord_lo != O::Greater,
+                        (BO::Gt, true) => ord_hi == O::Greater,
+                        (BO::GtEq, true) => ord_hi != O::Less,
+                        _ => unreachable!(),
+                    };
+                    return Ok(if is_all {
+                        if !ok { D::Bool(false) } else if self.has_null { D::Null } else { D::Bool(true) }
+                    } else if ok { D::Bool(true) } else if self.has_null { D::Null } else { D::Bool(false) });
+                }
             }
             let mut saw_null = self.has_null;
             for v in &self.vals {
@@ -999,9 +1003,11 @@ fns! {
         if flags.len() < row.len() { flags.resize(row.len(), 0); }
         let mut hit = false; for (i, d) in row.iter().enumerate() {
             match d {
-                D::Bytes(_) => flags[i] |= 1, D::Enum(..) => flags[i] |= 2, D::Jsonb(_) => flags[i] |= 4, D::String(_) => flags[i] |= 8, _ => {}
+                D::Bytes(_) => flags[i] |= 1, D::Enum(..) => flags[i] |= 2, D::Jsonb(_) => flags[i] |= 4,
+                D::String(_) => flags[i] |= 8, D::Date(_) => flags[i] |= 16, D::Timestamp(_) => flags[i] |= 32, _ => {}
             }
             let m = flags[i]; let c = cols.get(i).copied().unwrap_or(Col::Utf8mb4Bin); if ((m & 1) != 0 && (m & (2 | 4)) != 0)
+                || ((m & (16 | 32)) != 0 && (m & 8) != 0)
                 || (c.normalizes_keys() && (((m & 1) != 0 && (m & 8) != 0) || ((m & 4) != 0 && (m & (2 | 8)) != 0)))
             { hit = true; }
         }
@@ -1010,8 +1016,12 @@ fns! {
     pub(crate) fn mysql_locate(args: &[D], ci: bool) -> DbResult<D> => mysql::locate(args, ci);
     #[inline] pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation => expr_ci(expr, scope).0;
     pub fn bind_params_in_expr(e: &mut Expr, p: &[Datum], cur: &mut usize) -> DbResult<()> => bind_params(e, p, cur);
+    pub fn object_name_part(p: &ONP) -> String => match p {
+        ONP::Identifier(id) => id.value.clone(),
+        other => other.to_string().trim_matches('`').trim_matches('"').into(),
+    };
     pub fn object_name_last(name: &ObjectName) -> String => name.0.last()
-        .map_or_else(String::new, |p| p.to_string().trim_matches('`').trim_matches('"').into());
+        .map_or_else(String::new, object_name_part);
     pub fn ident_name(ident: &Ident) -> String => ident.value.clone();
     pub fn fn_arg_exprs(args: &FunctionArguments) -> Vec<&Expr> => {
         let FunctionArguments::List(l) = args else { return Vec::new(); }; l.args.iter().filter_map(|a| m! { a =>
@@ -1385,18 +1395,58 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             ret_if!(ov => Err(oor("DECIMAL precision limit exceeded"))); Ok(D::exact_decimal(out))
         }, (D::Decimal(_), _) | (_, D::Decimal(_)) => {
             let dec = |d: &D| d.as_decimal().ok_or_else(|| typ("non-numeric operand")); let (a, b) = (dec(lv)?, dec(rv)?);
-            ret_if!(b.is_zero() && is_dm => div0()); let div = || a.checked_div(b).map(D::Decimal)
-                .ok_or_else(|| oor("DECIMAL division overflow"));
-            chk_arith!(a, b, op, Decimal, "DECIMAL", div())
+            ret_if!(b.is_zero() && is_dm => div0());
+            let fast = match op {
+                BO::Plus => a.checked_add(b), BO::Minus => a.checked_sub(b),
+                BO::Multiply => a.checked_mul(b), BO::Divide => a.checked_div(b), BO::Modulo => a.checked_rem(b),
+                _ => return Err(unsup(op.to_string())),
+            };
+            if let Some(v) = fast { return Ok(D::Decimal(v)); }
+            // Promote 96-bit Decimal overflow cleanly to i128-bounded WideDecimal (matching vec_batch.rs 38-digit decimal domain).
+            const MAX_W: u64 = 100;
+            let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required"));
+            let (ba, bb) = (bd(lv)?, bd(rv)?);
+            chk_wdec(&ba, "DECIMAL")?; chk_wdec(&bb, "DECIMAL")?;
+            let (fa, fb) = (ba.fractional_digit_count(), bb.fractional_digit_count());
+            let mul_ov = ba.digits().saturating_add(bb.digits()) > MAX_W || (i128::from(fa) + i128::from(fb)).unsigned_abs() > u128::from(MAX_W);
+            ret_if!(matches!(op, BO::Multiply) && mul_ov => Err(oor("DECIMAL multiplication precision limit exceeded")));
+            ret_if!(matches!(op, BO::Plus | BO::Minus | BO::Modulo) && fa.abs_diff(fb) > MAX_W => Err(oor("DECIMAL scale limit exceeded")));
+            let out = m! { op => BO::Plus => ba + bb, BO::Minus => ba - bb, BO::Multiply => ba * bb,
+                BO::Divide => (ba / bb).round(38).normalized(), BO::Modulo => ba % bb, _ => return Err(unsup(op.to_string())),
+            };
+            let norm = if out.fractional_digit_count() < 0 { out.with_scale(0) } else { out };
+            let (mant, exp) = norm.as_bigint_and_exponent();
+            let fits_i128 = mant.to_i128().is_some() && (0..=28).contains(&exp);
+            ret_if!(!fits_i128 => Err(oor("DECIMAL arithmetic overflow")));
+            Ok(D::exact_decimal(norm))
         }, _ => fop(as_f(lv)?, as_f(rv)?),
     }
 }
 fns! {
     fn eval_json_arrow(doc: &D, path_d: &D, unq: bool) -> DbResult<D> => {
         ret_if!(doc.is_null() || path_d.is_null()); let (jb, path) = (as_jsonb(doc)?, datum_json_path(path_d)?);
-        let r = (*jb).as_ref(); Ok(iff!(!path.has_wildcard => r.get_by_simple_path(&path).map_or(D::Null, |n|
-            iff!(unq => D::String(n.unquote()) => D::Jsonb(n.to_owned_jsonb())))
-        => r.try_extract_path(&path)?.map_or(D::Null, |j| iff!(unq => D::String(j.as_ref().unquote()) => D::Jsonb(j)))))
+        let r = (*jb).as_ref();
+        if !path.has_wildcard {
+            let Some(n) = r.get_by_simple_path(&path) else { return Ok(D::Null); };
+            return if unq {
+                let s = n.unquote();
+                chk_str_len(s.len(), "JSON_EXTRACT")?;
+                Ok(D::String(s))
+            } else {
+                let owned = n.to_owned_jsonb();
+                chk_json_len(owned.as_bytes().len(), "JSON_EXTRACT")?;
+                Ok(D::Jsonb(owned))
+            };
+        }
+        let Some(j) = r.try_extract_path(&path)? else { return Ok(D::Null); };
+        chk_json_len(j.as_bytes().len(), "JSON_EXTRACT")?;
+        if unq {
+            let s = j.as_ref().unquote();
+            chk_str_len(s.len(), "JSON_EXTRACT")?;
+            Ok(D::String(s))
+        } else {
+            Ok(D::Jsonb(j))
+        }
     };
     fn json_sub_opt(args: &[D], name: &str) -> DbResult<Option<Jsonb>> => {
         let a = args.first().ok_or_else(|| sem(format!("{name} requires doc")))?; ret_if!(a.is_null() => Ok(None));
@@ -1503,12 +1553,12 @@ fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
         }, "JSON_CONTAINS" => bin_nn(args, n, |t, c| {
             let (cand, tgt) = (as_jsonb(c)?, as_jsonb(t)?); let (cr, tr) = ((*cand).as_ref(), (*tgt).as_ref());
             Ok(D::Int64(i64::from(m! { args.get(2) => Some(p) if p.is_null() => return Ok(D::Null), None => tr.contains(&cr),
-                Some(p) => tr.extract_path(&*datum_json_path(p)?).is_some_and(|s| s.as_ref().contains(&cr)),
+                Some(p) => tr.try_extract_path(&*datum_json_path(p)?)?.is_some_and(|s| s.as_ref().contains(&cr)),
             })))
         }), "JSON_CONTAINS_PATH" => {
             req_args(args, 3, n)?; ret_if!(args.iter().any(D::is_null)); let (doc, one) = (as_jsonb(&args[0])?, parse_one_all(&args[1])
                 .ok_or_else(|| inv_json("JSON_CONTAINS_PATH mode must be 'one' or 'all'"))?);
-            let h: Vec<bool> = args[2..].iter().map(|p| Ok((*doc).as_ref().extract_path(&*datum_json_path(p)?).is_some())).collect::<DbResult<_>>()?;
+            let h: Vec<bool> = args[2..].iter().map(|p| Ok((*doc).as_ref().try_extract_path(&*datum_json_path(p)?)?.is_some())).collect::<DbResult<_>>()?;
             Ok(D::Int64(i64::from(iff!(!one => h.iter().all(|&b| b) => h.iter().any(|&b| b)))))
         }, "JSON_OVERLAPS" => bin_nn(args, n, |a, b| Ok(D::Bool((*as_jsonb(a)?).as_ref().overlaps(&(*as_jsonb(b)?).as_ref())))),
         "__JSON_MEMBER_OF" => bin_nn(args, n, |a, b| {

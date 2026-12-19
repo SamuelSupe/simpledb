@@ -40,7 +40,13 @@ type CachedCtx = Arc<(TenantContext, Arc<TableSchema>, Option<Arc<TableSchema>>)
 static CTX_DECODE_CACHE: std::sync::OnceLock<
     parking_lot::Mutex<std::collections::HashMap<u64, (Bytes, CachedCtx)>>,
 > = std::sync::OnceLock::new();
-type JoinScanCacheKey = (u32, u64, simpledb_sql::dist_cell::join::JoinScan);
+type JoinScanCacheKey = (
+    simpledb_common::TenantId,
+    u32,
+    u32,
+    u64,
+    simpledb_sql::dist_cell::join::JoinScan,
+);
 type JoinScanCacheMap = std::collections::HashMap<JoinScanCacheKey, Arc<simpledb_sql::dist_cell::join::CompiledJoinScan>>;
 static JOIN_SCAN_CACHE: std::sync::OnceLock<parking_lot::Mutex<JoinScanCacheMap>> = std::sync::OnceLock::new();
 
@@ -104,11 +110,12 @@ fn decode_cached_context(context: &Bytes) -> DbResult<CachedCtx> {
 }
 
 fn compile_cached_join_scan(
+    tid: simpledb_common::TenantId,
     primary: &TableSchema,
     scan: &simpledb_sql::dist_cell::join::JoinScan,
 ) -> DbResult<Arc<simpledb_sql::dist_cell::join::CompiledJoinScan>> {
     let cache = JOIN_SCAN_CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-    let key = (primary.table_id, primary.schema_version, scan.clone());
+    let key = (tid, primary.db_id, primary.table_id, primary.schema_version, scan.clone());
     if let Some(hit) = cache.lock().get(&key).cloned() {
         return Ok(hit);
     }
@@ -175,7 +182,7 @@ async fn run_olap_op(
             Ok(DistRpcResp::CellTask(rows))
         }
         DistReadOp::JoinPage(_, after, scan) => {
-            let compiled = compile_cached_join_scan(&primary, &scan)?;
+            let compiled = compile_cached_join_scan(tid, &primary, &scan)?;
             let (rows, next) = olap_runtime()
                 .spawn(async move {
                     compiled
@@ -186,7 +193,6 @@ async fn run_olap_op(
                 .map_err(|e| crate::cor_err(format!("olap join_page join: {e}")))??;
             Ok(DistRpcResp::RowPage(rows, next))
         }
-        _ => Err(DbError::Unsupported("invalid native read task".into())),
     }
 }
 

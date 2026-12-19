@@ -2,7 +2,7 @@
 //! snapshot and schema. A local follower can answer only after applying the
 //! leader's quorum barrier. Non-hosts page the same snapshot through that leader.
 use super::{
-    catalog::{Catalog, Draft, metadata, sequence},
+    catalog::{Catalog, Draft, jpath, metadata, sequence},
     *,
 };
 use async_trait::async_trait;
@@ -39,6 +39,7 @@ pub(super) struct Store {
     cells: Vec<String>,
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_refresh: tokio::sync::Mutex<()>,
+    self_arc: std::sync::OnceLock<std::sync::Weak<Store>>,
 }
 pub(super) struct Frame {
     store: Arc<Store>,
@@ -96,13 +97,16 @@ impl Store {
         {
             return Err(stale());
         }
-        Ok(Arc::new(Self {
+        let arc = Arc::new(Self {
             tx: TxnRouter::new(cluster),
             cells,
             buckets,
             catalog: Default::default(),
             catalog_refresh: Default::default(),
-        }))
+            self_arc: std::sync::OnceLock::new(),
+        });
+        let _ = arc.self_arc.set(Arc::downgrade(&arc));
+        Ok(arc)
     }
     pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
         let c = &self.tx.cluster;
@@ -614,9 +618,9 @@ impl Shard {
             .cluster
             .read_group(
                 self.id,
-                DataRead::Point {
+                DataRead::PointAccess {
+                    access: a,
                     key: Bytes::copy_from_slice(k),
-                    ts: Some(a.ts),
                 },
             )
             .await?
@@ -684,11 +688,23 @@ impl Shard {
         if let Some(v) = &self.view {
             let ts = a.ts.min(v.limit());
             if reverse {
-                let mut entries = v
+                let raw = v
                     .scan_raw_ordered(s, e, ts, Some(rows.saturating_add(1)), true)
                     .await?;
-                let has_more = entries.len() > rows;
-                entries.truncate(rows);
+                let mut entries = Vec::with_capacity(raw.len().min(rows));
+                let mut used = 0usize;
+                let mut has_more = false;
+                for (k, val) in raw {
+                    let eb = k.len().saturating_add(val.len());
+                    if !entries.is_empty()
+                        && (entries.len() >= rows || used.saturating_add(eb) > bytes)
+                    {
+                        has_more = true;
+                        break;
+                    }
+                    used = used.saturating_add(eb);
+                    entries.push((k, val));
+                }
                 return Ok(ScanPage { entries, has_more });
             }
             return v.scan_raw_budgeted(s, e, ts, rows, bytes).await;
@@ -712,6 +728,10 @@ impl Store {
     /// Prune range scans `[s, e)` to the exact owner shard(s) instead of fanning out
     /// `Barrier` + `Page` to every shard in the cluster.
     async fn shards_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<Vec<Arc<Shard>>> {
+        if sequence(s) || jpath(s) {
+            let def = group_id(&self.tx.cluster.spec, &self.tx.cluster.spec.default_cell)?;
+            return Ok(vec![r.shard(def).await?]);
+        }
         if s.len() >= 15
             && s[0] == codec::NS_TENANT
             && s[9] == codec::TENANT_NS_DATA
@@ -752,12 +772,20 @@ impl Store {
         if s >= e || n == 0 {
             return Ok(ScanPage::default());
         }
-        let r = read()?;
         let mut entries = Vec::new();
         let mut more = false;
         if metadata(s) {
-            entries = r.cat.scan(s, e, ts)
+            entries = match read() {
+                Ok(r) => r.cat.scan(s, e, ts),
+                Err(_) => self
+                    .catalog
+                    .read()
+                    .as_ref()
+                    .map(|c| c.scan(s, e, ts))
+                    .ok_or_else(stale)?,
+            };
         } else {
+            let r = read()?;
             let shards = self.shards_for_range(&r, s, e).await?;
             let pages = try_join_all(
                 shards
@@ -783,6 +811,21 @@ impl Store {
                     more = true;
                 }
                 entries.extend(p.entries);
+            }
+            if jpath(s)
+                && let Some(def_shard) = shards.first()
+            {
+                let mut filtered = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    if let Some((cat_ts, None)) = r.cat.get(&k, ts) {
+                        let data_ts = def_shard.latest(&k, ts).await?.unwrap_or(0);
+                        if data_ts <= cat_ts {
+                            continue;
+                        }
+                    }
+                    filtered.push((k, v));
+                }
+                entries = filtered;
             }
             // A shard can end its page early on its byte budget. Emitting keys
             // beyond that shard's last key would silently skip rows on resume.
@@ -819,6 +862,81 @@ impl Store {
         lim: usize,
         reverse: bool,
     ) -> DbResult<Pairs> {
+        if s >= e || lim == 0 {
+            return Ok(Vec::new());
+        }
+        if !metadata(s) && !jpath(s) {
+            let r = read()?;
+            let shards = self.shards_for_range(&r, s, e).await?;
+            if shards.len() > 1 {
+                // Streaming k-way merge across per-shard buffered cursors eliminates O(S)
+                // scan/network amplification from discarding `(S - 1) * PAGE` rows per page.
+                let page_rows = lim.min(PAGE);
+                struct ShardCur {
+                    shard: Arc<Shard>,
+                    buf: std::collections::VecDeque<(Bytes, Bytes)>,
+                    start: Vec<u8>,
+                    end: Vec<u8>,
+                    exhausted: bool,
+                }
+                async fn refill(
+                    c: &mut ShardCur,
+                    ts: u64,
+                    page_rows: usize,
+                    rev: bool,
+                ) -> DbResult<()> {
+                    if c.exhausted || c.start >= c.end {
+                        c.exhausted = true;
+                        return Ok(());
+                    }
+                    let p = c
+                        .shard
+                        .page(&c.start, &c.end, ts, page_rows, BYTES, rev)
+                        .await?;
+                    if !p.has_more || p.entries.is_empty() {
+                        c.exhausted = true;
+                    } else if let Some((last, _)) = p.entries.last() {
+                        if rev {
+                            c.end = last.to_vec();
+                        } else {
+                            c.start = last.to_vec();
+                            c.start.push(0);
+                        }
+                    }
+                    c.buf.extend(p.entries);
+                    Ok(())
+                }
+                let mut cursors: Vec<ShardCur> = try_join_all(shards.into_iter().map(|shard| async move {
+                    let mut c = ShardCur {
+                        shard,
+                        buf: std::collections::VecDeque::new(),
+                        start: s.to_vec(),
+                        end: e.to_vec(),
+                        exhausted: false,
+                    };
+                    refill(&mut c, ts, page_rows, reverse).await?;
+                    Ok::<_, DbError>(c)
+                }))
+                .await?;
+                let mut out = Vec::new();
+                while out.len() < lim {
+                    let best = cursors
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| c.buf.front().map(|(k, _)| (i, k)))
+                        .min_by(|(_, ka), (_, kb)| if reverse { kb.cmp(ka) } else { ka.cmp(kb) })
+                        .map(|(i, _)| i);
+                    let Some(idx) = best else { break };
+                    let item = cursors[idx].buf.pop_front().unwrap();
+                    out.push(item);
+                    if out.len() < lim && cursors[idx].buf.is_empty() && !cursors[idx].exhausted {
+                        let rem = (lim - out.len()).min(PAGE);
+                        refill(&mut cursors[idx], ts, rem, reverse).await?;
+                    }
+                }
+                return Ok(out);
+            }
+        }
         let (mut start, mut end, mut out) = (s.to_vec(), e.to_vec(), vec![]);
         while out.len() < lim {
             let page = self
@@ -852,6 +970,30 @@ impl StorageEngine for Store {
         }
         Ok(tokio::spawn(CURRENT.scope(owner, reader)))
     }
+    fn spawn_background(
+        &self,
+        task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.self_arc.get().and_then(std::sync::Weak::upgrade);
+        tokio::spawn(async move {
+            let Some(store) = store else {
+                return;
+            };
+            let Ok(frame) = store.begin().await else {
+                return;
+            };
+            CURRENT.scope(frame, task).await;
+        })
+    }
+    fn is_table_partitioned(&self, tid: u64, tbl: u32) -> bool {
+        if let Ok(r) = read() {
+            return r.cat.by_id.contains_key(&(tid, tbl));
+        }
+        self.catalog
+            .read()
+            .as_ref()
+            .is_some_and(|c| c.by_id.contains_key(&(tid, tbl)))
+    }
     fn transaction_pin(&self) -> Option<TransactionPin> {
         read().ok().map(|r| TransactionPin(r.snap.clone()))
     }
@@ -873,8 +1015,15 @@ impl StorageEngine for Store {
     fn is_read_only(&self) -> bool {
         false
     }
+    fn supports_drop_tenant(&self) -> bool {
+        false
+    }
     fn cluster_meta_epoch(&self) -> u64 {
-        read().map_or(0, |r| r.cat.version)
+        read()
+            .ok()
+            .map(|r| r.cat.version)
+            .or_else(|| self.catalog.read().as_ref().map(|c| c.version))
+            .unwrap_or(0)
     }
     fn catalog_meta_epoch(&self) -> u64 {
         self.cluster_meta_epoch()
@@ -883,7 +1032,11 @@ impl StorageEngine for Store {
         self.catalog_meta_lsn()
     }
     fn catalog_meta_lsn(&self) -> u64 {
-        read().map_or(0, |r| r.cat.latest)
+        read()
+            .ok()
+            .map(|r| r.cat.latest)
+            .or_else(|| self.catalog.read().as_ref().map(|c| c.latest))
+            .unwrap_or(0)
     }
     async fn wait_for_lsn(&self, min: u64, _timeout: Duration) -> DbResult<u64> {
         let local = read()?.snap.ts;
@@ -897,9 +1050,9 @@ impl StorageEngine for Store {
     }
     async fn get_raw_with_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
         let r = read()?;
-        if sequence(k) {
-            // DDL seeds and resets the sequence atomically in M. Subsequent
-            // exclusive block allocations use the ordinary D conflict check.
+        if sequence(k) || jpath(k) {
+            // DDL seeds/resets sequences and cleans jpath/ tombstones in M; normal runtime
+            // allocations commit to D without triggering cluster-wide Meta-Raft DDL barriers.
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
                 .await?
@@ -936,7 +1089,7 @@ impl StorageEngine for Store {
         let mut by_shard: BTreeMap<u64, Vec<(usize, Bytes)>> = BTreeMap::new();
         let mut seq_indices: Vec<usize> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            if sequence(k) {
+            if sequence(k) || jpath(k) {
                 seq_indices.push(i);
                 continue;
             }
@@ -974,7 +1127,7 @@ impl StorageEngine for Store {
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
         let r = read()?;
-        if sequence(k) {
+        if sequence(k) || jpath(k) {
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
                 .await?
@@ -1037,6 +1190,106 @@ impl StorageEngine for Store {
         ts: u64,
         f: SeekVisitor<'_>,
     ) -> DbResult<()> {
+        if s >= e {
+            return Ok(());
+        }
+        if !metadata(s) && !jpath(s) {
+            let r = read()?;
+            let shards = self.shards_for_range(&r, s, e).await?;
+            if shards.len() > 1 {
+                struct SeekCur {
+                    shard: Arc<Shard>,
+                    buf: std::collections::VecDeque<(Bytes, Bytes)>,
+                    start: Vec<u8>,
+                    exhausted: bool,
+                }
+                async fn refill(c: &mut SeekCur, end: &[u8], ts: u64) -> DbResult<()> {
+                    if c.exhausted || c.start.as_slice() >= end {
+                        c.exhausted = true;
+                        return Ok(());
+                    }
+                    let p = c.shard.page(&c.start, end, ts, PAGE, BYTES, false).await?;
+                    if !p.has_more || p.entries.is_empty() {
+                        c.exhausted = true;
+                    } else if let Some((last, _)) = p.entries.last() {
+                        c.start = last.to_vec();
+                        c.start.push(0);
+                    }
+                    c.buf.extend(p.entries);
+                    Ok(())
+                }
+                let mut cursors: Vec<SeekCur> = try_join_all(shards.into_iter().map(|shard| async move {
+                    let mut c = SeekCur {
+                        shard,
+                        buf: std::collections::VecDeque::new(),
+                        start: s.to_vec(),
+                        exhausted: false,
+                    };
+                    refill(&mut c, e, ts).await?;
+                    Ok::<_, DbError>(c)
+                }))
+                .await?;
+                let mut seek = Vec::new();
+                loop {
+                    let best = cursors
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| c.buf.front().map(|(k, _)| (i, k)))
+                        .min_by(|(_, ka), (_, kb)| ka.cmp(kb))
+                        .map(|(i, _)| i);
+                    let Some(idx) = best else { break };
+                    let (k, v) = cursors[idx].buf.pop_front().unwrap();
+                    match f(&k, &v, &mut seek)? {
+                        VisitAction::Stop => return Ok(()),
+                        VisitAction::SeekTo if seek.as_slice() > k.as_ref() => {
+                            let target = seek.as_slice();
+                            let mut need_refill = Vec::new();
+                            for (ci, c) in cursors.iter_mut().enumerate() {
+                                while c.buf.front().is_some_and(|(bk, _)| bk.as_ref() < target) {
+                                    c.buf.pop_front();
+                                }
+                                if c.buf.is_empty() && !c.exhausted {
+                                    if c.start.as_slice() < target {
+                                        c.start.clone_from(&seek);
+                                    }
+                                    need_refill.push(ci);
+                                }
+                            }
+                            if !need_refill.is_empty() {
+                                let fetched = try_join_all(need_refill.into_iter().map(|ci| {
+                                    let sh = cursors[ci].shard.clone();
+                                    let st = cursors[ci].start.clone();
+                                    async move {
+                                        if st.as_slice() >= e {
+                                            return Ok::<_, DbError>((ci, ScanPage::default()));
+                                        }
+                                        let p = sh.page(&st, e, ts, PAGE, BYTES, false).await?;
+                                        Ok((ci, p))
+                                    }
+                                }))
+                                .await?;
+                                for (ci, p) in fetched {
+                                    let c = &mut cursors[ci];
+                                    if !p.has_more || p.entries.is_empty() {
+                                        c.exhausted = true;
+                                    } else if let Some((last, _)) = p.entries.last() {
+                                        c.start = last.to_vec();
+                                        c.start.push(0);
+                                    }
+                                    c.buf.extend(p.entries);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if cursors[idx].buf.is_empty() && !cursors[idx].exhausted {
+                        refill(&mut cursors[idx], e, ts).await?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         let mut start = s.to_vec();
         let mut seek = Vec::new();
         'pages: while start.as_slice() < e {

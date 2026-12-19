@@ -367,11 +367,17 @@ impl Manifest {
                 (self.last_flushed_wal_seq, self.last_flushed_ts, self.last_flushed_unix_ms, self.epoch_wal_history) = (*flushed_wal_seq, *flushed_ts, *flushed_unix_ms, epoch_wal_history.clone());
             }
             ManifestDelta::Compact { removed_l0_ids, removed_level_ids, added_levels, new_level_count, added_retired, min_retained_gc_ts, removed_clips, removed_split_refs } => {
+                const MAX_LSM_LEVELS: usize = 64;
+                bail_if!(*new_level_count > MAX_LSM_LEVELS, cor(format!("manifest delta new_level_count {} exceeds max {MAX_LSM_LEVELS}", *new_level_count)));
                 let rm_l0: HashSet<&str> = removed_l0_ids.iter().map(String::as_str).collect();
                 self.l0_ssts.retain(|s| !rm_l0.contains(s.id.as_str()));
                 if self.levels.len() < *new_level_count { self.levels.resize_with(*new_level_count, Vec::new); }
                 for (lvl, id) in removed_level_ids { if let Some(l) = self.levels.get_mut(*lvl as usize) { l.retain(|s| s.id != *id); } }
-                for (lvl, idx, sst) in added_levels { let l = &mut self.levels[*lvl as usize]; let pos = (*idx).min(l.len()); l.insert(pos, sst.clone()); }
+                for (lvl, idx, sst) in added_levels {
+                    let l = self.levels.get_mut(*lvl as usize).ok_or_else(|| cor(format!("manifest delta level {} out of bounds", *lvl)))?;
+                    let pos = (*idx).min(l.len());
+                    l.insert(pos, sst.clone());
+                }
                 self.retired_objects.extend(added_retired.iter().cloned()); self.min_retained_gc_ts = *min_retained_gc_ts;
                 for k in removed_clips { self.sst_clips.remove(k); }
                 for sr in removed_split_refs { self.applied_split_refs.remove(sr); }
@@ -527,5 +533,50 @@ mod tests {
         let raw_ckpt = store.get(&manifest_path(66)).await.unwrap().unwrap(); assert!(raw_ckpt.starts_with(MNF2) || raw_ckpt.starts_with(MNF3));
         let loaded = load_latest_manifest(&store).await.unwrap().unwrap();
         assert_eq!((loaded.manifest_id, loaded.l0_ssts, loaded.pinned_snapshots, loaded.last_flushed_wal_seq), (last.manifest_id, last.l0_ssts, last.pinned_snapshots, last.last_flushed_wal_seq));
+    }
+    #[test]
+    fn sec_manifest_apply_delta_rejects_oom_level_count_and_oob_level() {
+        let mut m = Manifest::initial();
+        let oom_frame = ManifestDeltaFrame {
+            manifest_id: 2,
+            prev_manifest_path: manifest_path(1),
+            writer_epoch: 1,
+            compactor_epoch: 0,
+            lease_term: 0,
+            chain_depth: 1,
+            delta: ManifestDelta::Compact {
+                removed_l0_ids: vec![],
+                removed_level_ids: vec![],
+                added_levels: vec![],
+                new_level_count: 100_000,
+                added_retired: vec![],
+                min_retained_gc_ts: 0,
+                removed_clips: vec![],
+                removed_split_refs: vec![],
+            },
+        };
+        assert!(matches!(m.apply_delta(&oom_frame), Err(DbError::Corruption(_))));
+        let oob_frame = ManifestDeltaFrame {
+            delta: ManifestDelta::Compact {
+                removed_l0_ids: vec![],
+                removed_level_ids: vec![],
+                added_levels: vec![(
+                    12,
+                    0,
+                    SstMeta {
+                        id: "x".into(), path: "sst/x.sst".into(), level: 12, file_size: 1, meta_tail_offset: 0,
+                        min_user_key: Bytes::new(), max_user_key: Bytes::new(), min_ts: 1, max_ts: 1, entry_count: 1,
+                        tenant_bytes: BTreeMap::new(),
+                    },
+                )],
+                new_level_count: 2,
+                added_retired: vec![],
+                min_retained_gc_ts: 0,
+                removed_clips: vec![],
+                removed_split_refs: vec![],
+            },
+            ..oom_frame
+        };
+        assert!(matches!(m.apply_delta(&oob_frame), Err(DbError::Corruption(_))));
     }
 }

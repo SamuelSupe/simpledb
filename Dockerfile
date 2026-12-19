@@ -18,8 +18,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY docs/openapi.json docs/docs.html ./docs/
 
-ARG CARGO_BUILD_FLAGS=""
-RUN cargo build --release --locked --bin simpledb --bin simpledb-cli ${CARGO_BUILD_FLAGS} \
+RUN cargo build --release --locked --bin simpledb --bin simpledb-cli \
     && strip target/release/simpledb target/release/simpledb-cli
 
 FROM debian:bookworm-slim AS runtime

@@ -1,40 +1,34 @@
 use std::time::Duration;
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, IsolationLevel, NodeRole};
-use simpledb_router::start_router_node;
 use simpledb_sdk::{QueryOptions, RetryPolicy, SimpleDbClient, Statement, TxOptions};
-use simpledb_server::{start_primary_node, start_replica_node};
+use simpledb_server::start_primary_node;
 
 #[tokio::test]
 async fn rust_sdk_full_oltp_causal_ryw_batch_stream_and_raii_rollback() {
     let dir = tempfile::tempdir().unwrap(); let scfg = StorageConfig {
         object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() }, group_commit_interval_ms: 2,
-        replica_poll_interval_ms: 20, replica_lsn_wait_timeout_ms: 500,..StorageConfig::default()
+        ..StorageConfig::default()
     }; let primary = start_primary_node(
-        "127.0.0.1:0".parse().unwrap(), "sdk-cell", scfg.clone(), TxnConfig::default(), AuthConfig { auth_enabled: false, admin_token: Some("adm".into()) },
-    ).await.unwrap();
-    let rep1 = start_replica_node("127.0.0.1:0".parse().unwrap(), "sdk-cell", scfg.clone(), TxnConfig::default(), AuthConfig::default(), Some(primary.url())).await
-    .unwrap(); let rep2 = start_replica_node("127.0.0.1:0".parse().unwrap(), "sdk-cell", scfg, TxnConfig::default(), AuthConfig::default(), Some(primary.url()))
-    .await.unwrap(); let router = start_router_node("127.0.0.1:0".parse().unwrap(), primary.url(), vec![rep1.url(), rep2.url()]).await
-    .unwrap(); tokio::time::sleep(Duration::from_millis(80)).await; let client = SimpleDbClient::builder(router.url()).admin_token("adm")
+        "127.0.0.1:0".parse().unwrap(), "sdk-cell", scfg, TxnConfig::default(), AuthConfig { auth_enabled: false, admin_token: Some("adm".into()) },
+    ).await.unwrap(); let client = SimpleDbClient::builder(primary.url()).admin_token("adm")
         .retry_policy(RetryPolicy { max_retries: 3, base_backoff: Duration::from_millis(10), max_backoff: Duration::from_millis(200) }).build().unwrap();
-    // 1. DDL + Auto causal X-DB-Min-LSN Read-Your-Writes across Replicas!
+    // 1. DDL + Auto causal X-DB-Min-LSN Read-Your-Writes!
     client.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, user_name VARCHAR(64), amount BIGINT)", vec![]).await.unwrap();
-    let mut replica_hits = 0usize; for i in 1..=10i64 {
+    for i in 1..=10i64 {
         let w = client
             .query("INSERT INTO orders (id, user_name, amount) VALUES (?, ?, ?)", vec![Datum::Int64(i), Datum::String(format!("u{i}")), Datum::Int64(i * 100)]).await
             .unwrap();
         assert_eq!(w.node_role, NodeRole::Primary); assert!(client.last_lsn() >= w.lsn);
         let r = client.query("SELECT user_name, amount FROM orders WHERE id = ?", vec![Datum::Int64(i)]).await.unwrap();
-        assert_eq!(r.rows, vec![vec![Datum::String(format!("u{i}")), Datum::Int64(i * 100)]]); if r.node_role == NodeRole::Replica { replica_hits += 1; }
+        assert_eq!(r.rows, vec![vec![Datum::String(format!("u{i}")), Datum::Int64(i * 100)]]);
     }
-    assert!(replica_hits >= 5, "expected causal RYW reads routed to replicas, got {replica_hits}/10");
-    // 2. Pipelined query_batch routed to Replicas
+    // 2. Pipelined query_batch
     let batch = client.query_batch(vec![
             Statement::new("SELECT amount FROM orders WHERE id = ?", vec![Datum::Int64(1)]),
             Statement::new("SELECT amount FROM orders WHERE id = ?", vec![Datum::Int64(10)]),
         ]).await.unwrap();
-    assert_eq!(batch.node_role, NodeRole::Replica); assert_eq!(batch.results[0].rows[0][0], Datum::Int64(100));
+    assert_eq!(batch.node_role, NodeRole::Primary); assert_eq!(batch.results[0].rows[0][0], Datum::Int64(100));
     assert_eq!(batch.results[1].rows[0][0], Datum::Int64(1000));
     // 3. Atomic 1-RTT tx_batch
     let tx_b = client.tx_batch(
@@ -70,5 +64,5 @@ async fn rust_sdk_full_oltp_causal_ryw_batch_stream_and_raii_rollback() {
         .query_with_opts("UPDATE orders SET amount = amount + 10 WHERE id = 5", vec![], opts.clone()).await.unwrap();
     client.query_with_opts("UPDATE orders SET amount = amount + 10 WHERE id = 5", vec![], opts).await.unwrap();
     let after_idem = client.query("SELECT amount FROM orders WHERE id = 5", vec![]).await.unwrap();
-    assert_eq!(after_idem.rows[0][0], Datum::Int64(510)); router.shutdown().await; rep2.shutdown().await; rep1.shutdown().await; primary.shutdown().await;
+    assert_eq!(after_idem.rows[0][0], Datum::Int64(510)); primary.shutdown().await;
 }

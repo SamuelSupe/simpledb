@@ -1,21 +1,17 @@
-use std::time::Duration;
 use reqwest::Client;
 use serde_json::{Value, json};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_router::start_router_node;
-use simpledb_server::{start_primary_node, start_replica_node};
+use simpledb_server::start_primary_node;
 
 #[tokio::test]
 async fn test_embedded_ui_and_structured_schema_e2e() {
     let dir = tempfile::tempdir().unwrap(); let scfg = StorageConfig {
         object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().to_string() }, group_commit_interval_ms: 2,
-        gc_grace_period_secs: 60, replica_poll_interval_ms: 25, replica_lsn_wait_timeout_ms: 1000,..StorageConfig::default()
-    }; let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "ui-cell", scfg.clone(), TxnConfig::default(), AuthConfig::default()).await.unwrap();
-    let replica = start_replica_node("127.0.0.1:0".parse().unwrap(), "ui-cell", scfg.clone(), TxnConfig::default(), AuthConfig::default(), Some(primary.url())).await
-    .unwrap(); let router = start_router_node("127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await; let http = Client::builder().no_gzip().no_zstd().build().unwrap();
-    // 1. Embedded UI static hosting on Primary, Replica, and Router
-    for base in [primary.url(), replica.url(), router.url()] {
+        gc_grace_period_secs: 60,..StorageConfig::default()
+    }; let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "ui-cell", scfg, TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let http = Client::builder().no_gzip().no_zstd().build().unwrap();
+    // 1. Embedded UI static hosting on single-node server
+    for base in [primary.url()] {
         for path in ["/ui", "/ui/", "/ui/workbench"] {
             let resp = http.get(format!("{base}{path}")).send().await.unwrap(); assert_eq!(resp.status(), 200, "expected 200 for {base}{path}");
             assert!(resp.headers().get("content-type").unwrap().to_str().unwrap().contains("text/html"));
@@ -44,7 +40,7 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
     }
     // 2. Build rich schema objects and inspect via GET /v1/schema
     let exec = |sql: &str, db: Option<&str>| {
-        let http = http.clone(); let url = format!("{}/v1/query", router.url()); let sql_owned = sql.to_string(); let body = json!({ "sql": sql, "database": db });
+        let http = http.clone(); let url = format!("{}/v1/query", primary.url()); let sql_owned = sql.to_string(); let body = json!({ "sql": sql, "database": db });
         async move {
             let r = http.post(url).json(&body).send().await.unwrap(); assert_eq!(r.status(), 200, "SQL failed: {sql_owned}"); r.json::<Value>().await.unwrap()
         }
@@ -65,7 +61,7 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
     exec("CREATE VIEW v_items AS SELECT id, parent_id, total FROM items", Some("app_db")).await;
     exec("CREATE TABLE trig_log (id BIGINT PRIMARY KEY AUTO_INCREMENT, msg VARCHAR(64))", Some("app_db")).await;
     let last = exec("CREATE TRIGGER trg_items_ins AFTER INSERT ON items FOR EACH ROW INSERT INTO trig_log (msg) VALUES ('ins')", Some("app_db")).await;
-    let lsn_v1 = last["lsn"].as_u64().unwrap(); let schema_resp = http.get(format!("{}/v1/schema?database=app_db&min_lsn={lsn_v1}", router.url()))
+    let lsn_v1 = last["lsn"].as_u64().unwrap(); let schema_resp = http.get(format!("{}/v1/schema?database=app_db&min_lsn={lsn_v1}", primary.url()))
         .send().await.unwrap();
     assert_eq!(schema_resp.status(), 200); let schema_v1: Value = schema_resp.json().await.unwrap();
     assert_eq!(schema_v1["current_database"], "app_db"); let dbs: Vec<&str> = schema_v1["databases"].as_array().unwrap()
@@ -82,19 +78,19 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
     // 3. Time travel schema introspection (as_of_lsn)
     let after_new = exec("CREATE TABLE future_tbl (id INT PRIMARY KEY)", Some("app_db")).await;
     let lsn_v2 = after_new["lsn"].as_u64().unwrap(); assert!(lsn_v2 > lsn_v1);
-    let past_schema: Value = http.get(format!("{}/v1/schema?database=app_db&as_of_lsn={lsn_v1}", router.url())).send().await.unwrap().json().await.unwrap();
+    let past_schema: Value = http.get(format!("{}/v1/schema?database=app_db&as_of_lsn={lsn_v1}", primary.url())).send().await.unwrap().json().await.unwrap();
     assert!(!past_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "future_tbl"));
-    let cur_schema: Value = http.get(format!("{}/v1/schema?database=app_db&min_lsn={lsn_v2}", router.url())).send().await.unwrap().json().await.unwrap();
+    let cur_schema: Value = http.get(format!("{}/v1/schema?database=app_db&min_lsn={lsn_v2}", primary.url())).send().await.unwrap().json().await.unwrap();
     assert!(cur_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "future_tbl"));
     // 4. Implicit DDL commit visibility on GET /v1/schema
-    let begin: Value = http.post(format!("{}/v1/tx/begin", router.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
-    let tx_id = begin["tx_id"].as_str().unwrap(); let tx_ddl = http.post(format!("{}/v1/query", router.url())).header("x-tx-id", tx_id)
+    let begin: Value = http.post(format!("{}/v1/tx/begin", primary.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx_id = begin["tx_id"].as_str().unwrap(); let tx_ddl = http.post(format!("{}/v1/query", primary.url())).header("x-tx-id", tx_id)
         .json(&json!({ "sql": "CREATE TABLE tx_temp_tbl (id INT PRIMARY KEY)", "database": "app_db" })).send().await.unwrap();
-    assert_eq!(tx_ddl.status(), 200); let outside_tx_schema: Value = http.get(format!("{}/v1/schema?database=app_db", router.url())).send().await.unwrap().json()
+    assert_eq!(tx_ddl.status(), 200); let outside_tx_schema: Value = http.get(format!("{}/v1/schema?database=app_db", primary.url())).send().await.unwrap().json()
         .await.unwrap();
     assert!(outside_tx_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "tx_temp_tbl"));
-    let rb = http.post(format!("{}/v1/tx/rollback", router.url())).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
-    assert!(!rb.status().is_success()); router.shutdown().await; replica.shutdown().await; primary.shutdown().await;
+    let rb = http.post(format!("{}/v1/tx/rollback", primary.url())).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
+    assert!(!rb.status().is_success()); primary.shutdown().await;
 }
 
 #[tokio::test]

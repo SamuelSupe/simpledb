@@ -106,11 +106,12 @@ pub struct Cluster {
     pub net: Network,
     _meta_pool: Option<Pool>,
     meta: Arc<MetaMachine>,
-    volume: Volume,
+    volume: Arc<Volume>,
     data: Arc<data::Data>,
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
+    complete_slots: Arc<tokio::sync::Semaphore>,
     sql_ready: std::sync::atomic::AtomicBool,
     stopping: std::sync::atomic::AtomicBool,
     pod: Option<simpledb_catalog::native::membership::Pod>,
@@ -137,8 +138,8 @@ pub fn network(
         Some(_) => return Err(crate::sem_err("peer TLS requires a client CA")),
         None => None,
     };
-    let net = Network::with_client_factory(spec, node, key, || {
-        crate::tls::apply_client_tls(reqwest::Client::builder(), client.as_ref())
+    let net = Network::with_client_factory(spec, node, key, move |pin| {
+        crate::tls::apply_client_tls_pinned(reqwest::Client::builder(), client.as_ref(), pin)
     })?;
     add_contacts(&net, &spec.nodes, tls.is_some())?;
     Ok(net)
@@ -208,7 +209,8 @@ impl Cluster {
             .transpose()?;
         let data = Arc::new(data::Data::open(store, Some(volume.path.join("sst_cache"))).await?);
         let clock = clock::Sequencer::new();
-        volume.track(clock.instance())?;
+        let volume = Arc::new(volume);
+        volume.track_async(clock.instance()).await?;
         let cluster = Arc::new(Self {
             member,
             initial_leaders: membership::initial_leaders(&spec),
@@ -224,6 +226,7 @@ impl Cluster {
             volume,
             dispatch: rpc::Dispatch::new(),
             clock,
+            complete_slots: Arc::new(tokio::sync::Semaphore::new(256)),
             sql_ready: Default::default(),
             stopping: Default::default(),
             pod,

@@ -168,14 +168,22 @@ items! {
                 }
             }
             let eval_groups: Vec<(Vec<&Row>, usize)> = if with_rollup && !ge.is_empty() && !groups_rows.is_empty() {
+                const MAX_ROLLUP_KEYS: usize = 64;
                 let k = ge.len();
+                ensure!(
+                    k <= MAX_ROLLUP_KEYS,
+                    DbError::QueryLimitExceeded(format!("GROUP BY WITH ROLLUP exceeds max grouping keys ({MAX_ROLLUP_KEYS})"))
+                );
                 let mut pairs: Vec<(Vec<D>, Vec<&Row>)> = group_keys.into_iter().zip(groups_rows).collect();
                 let asc_dirs = vec![(true, None); k];
                 pairs.sort_by(|a, b| cmp_key_vecs(&a.0, &b.0, &asc_dirs, &gcols));
-                let mut out_g: Vec<(Vec<&Row>, usize)> = Vec::with_capacity(pairs.len() * 2);
+                let mut out_g: Vec<(Vec<&Row>, usize)> = Vec::with_capacity(pairs.len().min(4096).saturating_mul(2));
                 let mut prefix_acc: Vec<Vec<&Row>> = vec![Vec::new(); k];
                 let n = pairs.len();
                 for i in 0..n {
+                    self.0.tick(i)?;
+                    let row_refs = pairs[i].1.len() as u64;
+                    self.0.charge_mem(row_refs.saturating_mul(k as u64).saturating_mul(8).saturating_add(64))?;
                     for acc in &mut prefix_acc { acc.extend_from_slice(&pairs[i].1); }
                     let diff = if i + 1 < n {
                         (0..k).find(|&j| cmp_datum_collation(&pairs[i].0[j], &pairs[i + 1].0[j], gcols[j]) != Ord::Equal)
@@ -185,11 +193,13 @@ items! {
                     match diff {
                         Some(d) => {
                             for p in (d + 1..k).rev() {
+                                self.0.charge_mem(32)?;
                                 out_g.push((std::mem::take(&mut prefix_acc[p]), p));
                             }
                         }
                         None => {
                             for p in (0..k).rev() {
+                                self.0.charge_mem(32)?;
                                 out_g.push((std::mem::take(&mut prefix_acc[p]), p));
                             }
                         }
@@ -658,10 +668,14 @@ items! {
                         piece.push_str(&d_to_str(&v));
                     }
                     cont_if!(any_null);
-                    if distinct && !seen.insert(piece.clone()) { continue; }
+                    if distinct {
+                        if !seen.insert(piece.clone()) { continue; }
+                        self.0.0.charge_mem(piece.len() as u64 + 32)?;
+                    }
                     let mut ok_vals = Vec::with_capacity(ob_exprs.len());
                     for o in &ob_exprs { ok_vals.push(self.0.eval_mat(&o.expr, r, self.2).await?); }
-                    self.0.0.charge_mem(piece.len() as u64 + 64)?;
+                    let ok_bytes = if ok_vals.is_empty() { 0 } else { approx_row_bytes(&ok_vals) };
+                    self.0.0.charge_mem(piece.len() as u64 + ok_bytes + 64)?;
                     entries.push((piece, ok_vals));
                 }
                 ret_if!(entries.is_empty() => Ok(D::Null));
@@ -670,9 +684,11 @@ items! {
                 }
                 let mut res = String::new();
                 for (i, (s, _)) in entries.into_iter().enumerate() {
+                    let add_len = (if i > 0 { sep.len() } else { 0 }).saturating_add(s.len());
+                    ensure!(res.len().saturating_add(add_len) <= 16 * 1024 * 1024, DbError::QueryLimitExceeded("GROUP_CONCAT exceeded 16 MiB limit".into()));
+                    self.0.0.charge_mem(add_len as u64)?;
                     if i > 0 { res.push_str(&sep); }
                     res.push_str(&s);
-                    ensure!(res.len() <= 16 * 1024 * 1024, DbError::QueryLimitExceeded("GROUP_CONCAT exceeded 16 MiB limit".into()));
                 }
                 return Ok(D::String(res));
             }
@@ -709,44 +725,74 @@ items! {
             ); ensure!(!is_multi_cd || arg_exprs.len() == raw_len, DbError::SyntaxError("invalid argument in COUNT(DISTINCT ...)".into()));
             let arg = arg_exprs.first().copied();
             if matches!(fname.as_str(), "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP") {
-                let mut vals = Vec::<f64>::new();
+                let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+                let mut seen_bits: Option<HashSet<u64>> = distinct.then(HashSet::new);
                 for (idx, r) in self.1.iter().enumerate() {
                     self.0.0.tick(idx)?;
                     if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
                     let v = self.0.eval_mat(arg.unwrap(), r, self.2).await?;
                     cont_if!(v.is_null());
-                    if let Some(x) = v.as_f64() { vals.push(x); }
+                    if let Some(x) = v.as_f64() {
+                        if let Some(ref mut sb) = seen_bits {
+                            let norm = if x == 0.0 { 0.0f64 } else { x };
+                            let bits = if norm.is_nan() { f64::NAN.to_bits() } else { norm.to_bits() };
+                            if !sb.insert(bits) { continue; }
+                            self.0.0.charge_mem(24)?;
+                        }
+                        n += 1;
+                        let delta = x - mean;
+                        mean += delta / (n as f64);
+                        let delta2 = x - mean;
+                        m2 += delta * delta2;
+                    }
                 }
                 let is_samp = matches!(fname.as_str(), "STDDEV_SAMP" | "VAR_SAMP");
                 let is_std = matches!(fname.as_str(), "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP");
-                if vals.is_empty() || (is_samp && vals.len() < 2) { return Ok(D::Null); }
-                let n = vals.len() as f64;
-                let mean = vals.iter().sum::<f64>() / n;
-                let ss = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
-                let var = ss / if is_samp { n - 1.0 } else { n };
+                if n == 0 || (is_samp && n < 2) { return Ok(D::Null); }
+                let raw_var = m2 / if is_samp { (n - 1) as f64 } else { n as f64 };
+                let var = if raw_var < 0.0 { 0.0 } else { raw_var };
                 return Ok(D::Float64(if is_std { var.sqrt() } else { var }));
             }
             ret_if!(is_cstar && filter.is_none() => Ok(D::Int64(self.1.len() as i64))); if is_multi_cd {
                 let arg_cols: Vec<Coll> = arg_exprs.iter().map(|a| expr_collation(a, self.2)).collect();
-                let (mut cnt, mut seen, mut seen_exact, mut exact) = (0usize, HashSet::<Vec<EqKey>>::new(), Vec::<Row>::new(), false);
+                let det = arg_exprs.iter().all(|e| is_deterministic_expr(e));
+                let (mut cnt, mut seen, mut seen_exact, mut seen_idx, mut exact) =
+                    (0usize, HashSet::<Vec<EqKey>>::new(), Vec::<Row>::new(), Vec::<usize>::new(), false);
                 let mut col_flags = vec![0u8; arg_cols.len()]; for (idx, r) in self.1.iter().enumerate() {
                     self.0.0.tick(idx)?; if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
                     let mut vals = Vec::with_capacity(arg_exprs.len()); let mut has_null = false;
-                    let mut hit_exact = false; for (ci, e) in arg_exprs.iter().enumerate() {
+                    for e in &arg_exprs {
                         let v = self.0.eval_mat(e, r, self.2).await?; if v.is_null() { has_null = true; break; }
-                        if arg_cols[ci].normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_)) { hit_exact = true; }
-                        match v { D::Bytes(_) => col_flags[ci] |= 1, D::Enum(..) | D::Jsonb(_) => col_flags[ci] |= 2, _ => {} }
-                        if col_flags[ci] == 3 { hit_exact = true; }
                         vals.push(v);
                     }
-                    cont_if!(has_null); if !exact && hit_exact { exact = true; seen.clear(); }
+                    cont_if!(has_null);
+                    let hit_exact = update_exact_col_flags(&vals, &arg_cols, &mut col_flags);
+                    if !exact && hit_exact {
+                        exact = true; seen.clear();
+                        if det && !seen_idx.is_empty() {
+                            seen_exact.reserve(seen_idx.len());
+                            for (si, ri) in seen_idx.drain(..).enumerate() {
+                                if (si & 255) == 0 { self.0.0.qos.check_deadline()?; }
+                                let mut prev = Vec::with_capacity(arg_exprs.len());
+                                for e in &arg_exprs { prev.push(self.0.eval_mat(e, self.1[ri], self.2).await?); }
+                                seen_exact.push(prev);
+                            }
+                        }
+                    }
                     let is_new = if exact {
-                        let dup = seen_exact.iter().any(|o| rows_eq_col(o, &vals, &arg_cols));
+                        let mut dup = false;
+                        for (si, o) in seen_exact.iter().enumerate() {
+                            if (si & 1023) == 0 { self.0.0.qos.check_deadline()?; }
+                            if rows_eq_col(o, &vals, &arg_cols) { dup = true; break; }
+                        }
                         if !dup { self.0.0.charge_mem(approx_row_bytes(&vals) + 32)?; seen_exact.push(vals); }
                         !dup
                     } else {
                         let k = normalize_row_key(&vals, &arg_cols); let ins = seen.insert(k);
-                        if ins { self.0.0.charge_mem(approx_row_bytes(&vals) + 32)?; seen_exact.push(vals); }
+                        if ins {
+                            self.0.0.charge_mem(approx_row_bytes(&vals) + 32)?;
+                            if det { seen_idx.push(idx); } else { seen_exact.push(vals); }
+                        }
                         ins
                     }; if is_new { cnt += 1; }
                 }
@@ -755,7 +801,9 @@ items! {
             enum Sum { I(i128), W(Bd), F(f64) }
             let to_f = |s: &Sum| match s { Sum::I(i) => *i as f64, Sum::W(w) => w.to_f64().unwrap_or(0.0), Sum::F(f) => *f };
             let (arg_col, mut cnt, mut sum, mut best) = (arg.map_or(Coll::Utf8mb4Bin, |a| expr_collation(a, self.2)), 0usize, Sum::I(0), None::<D>);
-            let (mut arr, mut seen, mut seen_exact, mut dflags) = (Vec::new(), None::<HashSet<EqKey>>, Vec::<D>::new(), 0u8);
+            let det_single = arg.is_some_and(is_deterministic_expr);
+            let (mut arr, mut seen, mut seen_exact, mut seen_idx, mut dflags, mut exact_single) =
+                (Vec::new(), None::<HashSet<EqKey>>, Vec::<D>::new(), Vec::<usize>::new(), vec![0u8; 1], false);
             for (idx, r) in self.1.iter().enumerate() {
                 self.0.0.tick(idx)?; if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
                 if is_cstar { cnt += 1; continue; }
@@ -763,15 +811,34 @@ items! {
                     && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none()
                 { v = j.as_ref().to_datum(); }
                 cont_if!(v.is_null()); if distinct && !matches!(fname.as_str(), "MIN" | "MAX") {
-                    match v { D::Bytes(_) => dflags |= 1, D::Enum(..) | D::Jsonb(_) => dflags |= 2, _ => {} }
-                    if (dflags & 4) == 0 && ((dflags & 3) == 3 || (arg_col.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                    { dflags |= 4; seen = None; }
-                    let is_new = if (dflags & 4) != 0 {
-                        let dup = seen_exact.iter().any(|o| cmp_datum_collation(o, &v, arg_col) == Ord::Equal);
+                    let hit_exact = update_exact_col_flags(std::slice::from_ref(&v), &[arg_col], &mut dflags);
+                    if !exact_single && hit_exact {
+                        exact_single = true; seen = None;
+                        if det_single && !seen_idx.is_empty() {
+                            seen_exact.reserve(seen_idx.len());
+                            for (si, ri) in seen_idx.drain(..).enumerate() {
+                                if (si & 255) == 0 { self.0.0.qos.check_deadline()?; }
+                                let mut pv = self.0.eval_mat(arg.unwrap(), self.1[ri], self.2).await?;
+                                if matches!(fname.as_str(), "SUM" | "AVG") && let D::Jsonb(ref j) = pv
+                                    && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none()
+                                { pv = j.as_ref().to_datum(); }
+                                seen_exact.push(pv);
+                            }
+                        }
+                    }
+                    let is_new = if exact_single {
+                        let mut dup = false;
+                        for (si, o) in seen_exact.iter().enumerate() {
+                            if (si & 1023) == 0 { self.0.0.qos.check_deadline()?; }
+                            if cmp_datum_collation(o, &v, arg_col) == Ord::Equal { dup = true; break; }
+                        }
                         if !dup { seen_exact.push(v.clone()); }
                         !dup
                     } else {
-                        let ins = seen.get_or_insert_with(HashSet::new).insert(EqKey::from_datum(&v, arg_col)); if ins { seen_exact.push(v.clone()); }
+                        let ins = seen.get_or_insert_with(HashSet::new).insert(EqKey::from_datum(&v, arg_col));
+                        if ins {
+                            if det_single { seen_idx.push(idx); } else { seen_exact.push(v.clone()); }
+                        }
                         ins
                     }; cont_if!(!is_new); self.0.0.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 32)?;
                 }
@@ -1022,7 +1089,17 @@ fns! {
     pub(super) fn collect_select_ref_exprs<'a>(sel: &'a Select, ob: Option<&'a OrderBy>) -> (bool, Vec<&'a E>) {
         let (mut star, mut exprs) = (false, Vec::new());
         for it in &sel.projection { if let Some(e) = select_item_expr(it) { exprs.push(e); } else { star = true; } }
-        exprs.extend(sel.from.iter().flat_map(|t| &t.joins).filter_map(|j| join_kind_and_on(&j.join_operator).1));
+        for t in &sel.from {
+            if matches!(t.relation, Tf::NestedJoin { .. }) { star = true; }
+            for j in &t.joins {
+                if matches!(j.relation, Tf::NestedJoin { .. }) || join_using_cols(&j.join_operator).is_some() {
+                    star = true;
+                }
+                if let Some(on_e) = join_kind_and_on(&j.join_operator).1 {
+                    exprs.push(on_e);
+                }
+            }
+        }
         exprs.extend(sel.selection.as_ref()); if let GroupByExpr::Expressions(ge, _) = &sel.group_by { exprs.extend(ge); }
         exprs.extend(sel.having.as_ref()); exprs.extend(order_by_exprs(ob).into_iter().flatten().map(|o| &o.expr)); (star, exprs)
     }

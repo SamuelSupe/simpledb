@@ -26,7 +26,7 @@ db = SimpleDbClient(
 )
 
 db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", [1, 500])
-res = db.query("SELECT * FROM orders WHERE id = ?", [1])  # causal RYW on Replica!
+res = db.query("SELECT * FROM orders WHERE id = ?", [1])  # automatic causal RYW via X-DB-Min-LSN
 
 with db.transaction() as tx:
     tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1])

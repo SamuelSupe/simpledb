@@ -1,8 +1,8 @@
 """Validate and reduce a set of phase5_matrix.py outputs without cluster secrets.
 
-Input directories in chronological order. With --gate, supply complete triples
-per scenario (A/B/C, B/C/A, C/A/B), including their warmups. The JSON includes
-all samples and the regression decision. A failed budget is exit status 2.
+Input directories in chronological order. With --gate, supply complete Balanced/Strict
+pairs per scenario (B/C, C/B), including their warmups. The JSON includes
+all samples and the comparison summary. A failed budget is exit status 2.
 """
 
 import argparse
@@ -14,7 +14,7 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import median
 
-MODES = {"managed": "A", "balanced": "B", "strict": "C"}
+MODES = {"balanced": "B", "strict": "C"}
 TYPES = ("oltp", "sf1", "overlap")
 GIB = 1 << 30
 
@@ -49,12 +49,7 @@ def resources(d, args):
         amount, period = map(int, b["cpu"].split())
         require(amount == 4 * period and int(b["memory"]) == 6 * GIB, d, name, b)
     require(len({doc["before"][name]["path"] for name in names}) == len(names), d, "shared CPU budget")
-    require(
-        "s3" in keys
-        and sum(k.startswith("etcd-") for k in keys) == (3 if args["mode"] == "managed" else 0),
-        d,
-        "missing process monitoring",
-    )
+    require("s3" in keys, d, "missing process monitoring")
     rows = list(records(d, "resources.jsonl"))
     require(
         len(rows) >= 2 and all(r["processes"].keys() == doc["before"].keys() for r in rows),
@@ -70,7 +65,7 @@ def utilization(rows):
     names = [k for k in keys if k.startswith("server-")]
     seconds = rows[-1]["at"] - rows[0]["at"]
     output = {"sample_seconds": round(seconds, 4)}
-    for group in ["all", "server", "s3", "etcd", *names]:
+    for group in ["all", "server", "s3", *names]:
         subset = [k for k in keys if group == "all" or k == group or k.startswith(group + "-")]
         if subset:
 
@@ -404,19 +399,18 @@ def observations(d, args, profiles):
                 topology[key].append(v)
         if sample["label"] == "final":
             require(
-                len(actual) == args["groups"] + (args["mode"] != "managed"),
+                len(actual) == args["groups"] + 1,
                 d,
                 "missing final leader or backlog sample",
             )
         snapshots[sample["label"]] = (pipeline, high)
         if "nodes" in sample and len(actual) == args["groups"] + 1:
             debt[sample["label"]].append(high["debt"] + high["prewrite_bytes"] + high["staged_ddl_bytes"])
-    require(len(topology) == args["groups"] + (args["mode"] != "managed"), d, "not all groups observed")
+    require(len(topology) == args["groups"] + 1, d, "not all groups observed")
     for r in profiles:
-        if args["mode"] != "managed":
-            label = r["label"]
-            window = [s for s in rows if s["label"] in (label + "-before", label, label + "-after")]
-            r["ready"] = ready_costs(window, args["groups"])
+        label = r["label"]
+        window = [s for s in rows if s["label"] in (label + "-before", label, label + "-after")]
+        r["ready"] = ready_costs(window, args["groups"])
         old, _ = snapshots[r["label"] + "-before"]
         new, after = snapshots[r["label"] + "-after"]
         result = new - old
@@ -437,7 +431,7 @@ def observations(d, args, profiles):
         "changes": sum(len(v) - 1 for v in topology.values()),
         "final": dict(snapshots["final"][1]),
     }
-    if args["mode"] != "managed" and args["scenario"] == "sf1":
+    if args["scenario"] == "sf1":
         query = [s for s in rows if s["label"] in ("q-start", "q-end")]
         report["query_ready"] = ready_costs(query, args["groups"])
     return report
@@ -472,10 +466,9 @@ def collect(d):
             )
         },
     }
-    if row["kind"] != "A":
-        row["baseline"] = [name for name, b in read(d, "baseline.json").items() if b]
-        if (d / "optimizations.json").is_file():
-            row["optimizations"] = sorted(k for k, v in read(d, "optimizations.json").items() if v)
+    row["baseline"] = [name for name, b in read(d, "baseline.json").items() if b]
+    if (d / "optimizations.json").is_file():
+        row["optimizations"] = sorted(k for k, v in read(d, "optimizations.json").items() if v)
     if scenario == "oltp" and "split:" in args["windows"]:
         row["settings"].update(read_clients=args["read_clients"], read_rate=args["read_rate"])
     if scenario != "oltp":
@@ -658,12 +651,7 @@ def gate(runs):
         index[row["scenario"]].append(row)
     for key in ["server_sha256", "index_digest", "bucket_digest", "placement"]:
         if key == "server_sha256":
-            for native in (False, True):
-                require(
-                    len({r[key] for r in runs if (r["kind"] != "A") == native}) == 1,
-                    "mixed binaries",
-                    native,
-                )
+            require(len({r[key] for r in runs}) == 1, "mixed binaries")
         else:
             section = "ledger" if key == "placement" else "sf1"
             require(len({r[section][key] for r in runs if section in r}) == 1, "different inputs", key)
@@ -678,12 +666,12 @@ def gate(runs):
         )
     for scenario in TYPES:
         rows = index[scenario]
-        require(len(rows) >= 9 and len(rows) % 3 == 0, scenario, "need at least three matched triples")
+        require(len(rows) >= 6 and len(rows) % 2 == 0, scenario, "need at least three matched B/C pairs")
         require(len({digest(r["settings"]) for r in rows}) == 1, scenario, "different settings")
-        for start in range(0, len(rows), 3):
-            block = rows[start : start + 3]
+        for start in range(0, len(rows), 2):
+            block = rows[start : start + 2]
             require(
-                "".join(r["kind"] for r in block) == ("ABC", "BCA", "CAB")[(start // 3) % 3],
+                "".join(r["kind"] for r in block) == ("BC", "CB")[(start // 2) % 2],
                 scenario,
                 "run order",
             )
@@ -786,9 +774,8 @@ def gate(runs):
                 window("overlap_busy", row["overlap"])
     checks = {}
     for key, measurements in values.items():
-        rule = rules[key]
         require(
-            set(measurements) == set("ABC") and len({len(v) for v in measurements.values()}) == 1,
+            set(measurements) == set("BC") and len({len(v) for v in measurements.values()}) == 1,
             "missing matched observations",
             key,
         )
@@ -798,23 +785,13 @@ def gate(runs):
         def change(a, b, delta=delta):
             return b - a if delta else (b / a - 1) * 100
 
-        pairs = [change(a, b) for a, b in zip(measurements["A"], measurements["B"], strict=True)]
-        diff = change(med["A"], med["B"])
+        pairs = [change(b, c) for b, c in zip(measurements["B"], measurements["C"], strict=True)]
+        diff = change(med["B"], med["C"])
         verdict = {
             "medians": med,
-            "B_vs_A_pp" if delta else "B_vs_A_pct": round(diff, 3),
+            "C_vs_B_pp" if delta else "C_vs_B_pct": round(diff, 3),
             "pair_deltas": [round(p, 3) for p in pairs],
         }
-        if rule != "report":
-            passed = {
-                "sf1": diff <= 5 + 1e-8,
-                "latency": diff <= 10 + 1e-8,
-                "throughput": diff >= -5 - 1e-8,
-                "timely": diff >= -1 - 1e-8,
-            }[rule]
-            verdict.update(pass_budget=passed, mixed_direction=min(pairs) < 0 < max(pairs))
-            if not passed or verdict["mixed_direction"]:
-                failures.append([key, "budget" if not passed else "mixed direction"])
         checks[key] = verdict
     return {"checks": checks, "blocked_by": failures, "passed": not failures}
 

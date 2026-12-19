@@ -180,7 +180,14 @@ fn classify_single(sql: &str) -> StatementKind => {
     use StatementKind as K;
     let mut w = SqlLexer(sql, 0, 1); let (_, _, first, _, _) = g!(s w.next_word() => K::ReadOnly); match first.to_ascii_uppercase().as_str() {
         "SELECT" | "WITH" => [K::ReadOnly, K::Write][usize::from(query_requires_writer(w, first.len() == 4))],
-        "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => K::ReadOnly, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "SAVEPOINT" | "RELEASE" => K::Write,
+        "EXPLAIN" => {
+            if w.next_word().is_some_and(|(_, _, kw, _, _)| kw.eq_ignore_ascii_case("ANALYZE")) {
+                parse_sql(sql).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(K::Write)
+            } else {
+                K::ReadOnly
+            }
+        }
+        "SHOW" | "DESCRIBE" | "DESC" => K::ReadOnly, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "SAVEPOINT" | "RELEASE" => K::Write,
         "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "ANALYZE" | "RENAME" => K::Ddl, "PREPARE" | "DEALLOCATE" | "EXECUTE" | "EXEC" => K::Prepared,
         "BEGIN" | "START" => g!(m K::TxBegin => read_only: has_kw(sql, &["READ", "ONLY"])), "COMMIT" => K::TxCommit,
         "ROLLBACK" => [K::TxRollback, K::Write][usize::from(has_kw(sql, &["TO"]))], "USE" => K::UseDatabase,
@@ -449,6 +456,15 @@ fn parse_partition_by(tail: &str) -> DbResult<ParsedPartitionKind> => {
         _ => Err(DbError::Unsupported(format!("unsupported PARTITION BY strategy '{ks}' (expected HASH, KEY, or RANGE)"))),
     }
 };
+pub fn reject_internal_fn_in_expr(expr: &E) -> DbResult<()> => {
+    let bad = visit_expressions(expr, |e| {
+        if let E::Function(f) = e {
+            let ln = last_name(&f.name);
+            g!(r ln.len() >= 7 && ln[..7].eq_ignore_ascii_case("__smdb_") => Break(()));
+        }
+        Continue(())
+    }); g!(e bad.is_break() => DbError::Forbidden("internal function cannot be invoked directly".into())); Ok(())
+};
 fn norm_stmt(stmt: &mut S) -> DbResult<()> => {
     let bad = visit_expressions_mut(stmt, |e| {
         let ph = |s: &str| s.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -456,7 +472,7 @@ fn norm_stmt(stmt: &mut S) -> DbResult<()> => {
             *e = E::Value(V::Placeholder(id.value.clone()).into());
         } else if let E::Function(f) = e {
             let ln = last_name(&f.name);
-            g!(r ln.eq_ignore_ascii_case("__smdb_in_set") || ln.eq_ignore_ascii_case("__smdb_quant") => Break(()));
+            g!(r ln.len() >= 7 && ln[..7].eq_ignore_ascii_case("__smdb_") => Break(()));
         }
         Continue(())
     }); g!(e bad.is_break() => DbError::Forbidden("internal function cannot be invoked directly".into())); Ok(())
@@ -501,6 +517,7 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
             let body_dml = matches!(&*q.body, Se::Insert(_) | Se::Update(_) | Se::Delete(_));
             [K::ReadOnly, K::Write][usize::from(body_dml || query_has_locks(q) || any_expr(q, wf))]
         }
+        Explain { analyze: true, statement, .. } => classify_statement(statement),
         Explain { .. } | ExplainTable { .. } | ShowTables { .. } | ShowViews { .. } => K::ReadOnly,
         ShowDatabases { .. } | ShowSchemas { .. } | ShowCreate { .. } => K::ReadOnly,
         ShowColumns { .. } | ShowVariables { .. } | ShowVariable { .. } => K::ReadOnly,

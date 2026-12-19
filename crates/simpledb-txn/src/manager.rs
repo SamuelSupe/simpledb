@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use uuid::Uuid;
 const SNAP_SHARDS: usize = 64;
-const SLOW_QUOTA_BIT: usize = SNAP_SHARDS;
+const BYPASS_QUOTA_BIT: usize = SNAP_SHARDS;
+const DEFAULT_QUOTA_LEASE_CHUNK: u32 = 16;
 type ActiveTxEntry = (TenantId, Arc<ActiveTxnMeta>, Arc<Mutex<Transaction>>);
 static NEXT_SNAP_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static TLS_SNAP_SHARD: usize = NEXT_SNAP_SHARD.fetch_add(1, Ordering::Relaxed) & (SNAP_SHARDS - 1); }
@@ -48,7 +49,13 @@ impl SnapBucket {
 struct ShardSnaps { ro: SnapBucket, rw: SnapBucket, default_rw: SnapBucket, tenant_rw: HashMap<TenantId, SnapBucket> }
 #[repr(align(64))]
 #[derive(Default)]
-struct SnapShard { gate: SyncRwLock<()>, snaps: SyncMutex<ShardSnaps>, default_tx_cnt: AtomicU32, default_rw_tx_cnt: AtomicU32 }
+struct SnapShard {
+    gate: SyncRwLock<()>,
+    snaps: SyncMutex<ShardSnaps>,
+    default_tx_cnt: AtomicU32,
+    default_tx_reserve: AtomicU32,
+    default_rw_tx_cnt: AtomicU32,
+}
 #[derive(Clone, Copy)]
 pub(crate) struct TxTrack(pub TenantId, pub TxId, pub Lsn, pub bool, pub bool, pub usize);
 #[derive(Debug, Clone, Serialize)]
@@ -60,7 +67,7 @@ pub(crate) struct TxnManagerInner {
     cell_id: String, cfg: TxnConfig, engine: Arc<dyn StorageEngine>, lock_mgr: Arc<LockManager>,
     active_txns: DashMap<TxId, ActiveTxEntry>, tenant_tx_counts: DashMap<TenantId, AtomicU32>,
     tenant_rw_tx_counts: DashMap<TenantId, AtomicU32>, tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
-    default_quota_mu: SyncMutex<()>, default_slow_active: AtomicU32, snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
+    default_tx_leased: AtomicU32, default_quota_seen: AtomicU32, snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
     ephemeral_prefix: u64, ephemeral_seq: AtomicU64,
 }
 macro_rules! mgr_fns {
@@ -82,64 +89,121 @@ impl TxnManagerInner {
         pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() { self.lock_mgr.release_all(t.1, held); } self.release_tracking(t); };
         fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
         fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
-        pub(crate) fn release_tracking(t: TxTrack) => { let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t; let (sh, slow) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & SLOW_QUOTA_BIT != 0); if !inter || self.active_txns.remove(&tx_id).is_some() { self.mod_snap(tid, rts, !ro, false, sh); if tid == DEFAULT_TENANT_ID { dec_atomic(&self.snap_shards[sh].default_tx_cnt); if slow { self.default_slow_active.fetch_sub(1, Ordering::Release); } if !ro { dec_atomic(&self.snap_shards[sh].default_rw_tx_cnt); } } else { if let Some(c) = self.tenant_tx_counts.get(&tid) { dec_atomic(&c); } if !ro && let Some(c) = self.tenant_rw_tx_counts.get(&tid) { dec_atomic(&c); } } } };
+        pub(crate) fn release_tracking(t: TxTrack) => { let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t; let (sh, bypass) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & BYPASS_QUOTA_BIT != 0); if !inter || self.active_txns.remove(&tx_id).is_some() { self.mod_snap(tid, rts, !ro, false, sh); if tid == DEFAULT_TENANT_ID { let shard = &self.snap_shards[sh]; dec_atomic(&shard.default_tx_cnt); if !bypass { let can_park = self.default_tx_leased.load(Ordering::Acquire) <= self.default_quota_seen.load(Ordering::Acquire); if !can_park || shard.default_tx_reserve.try_update(Ordering::AcqRel, Ordering::Acquire, |r| (r < DEFAULT_QUOTA_LEASE_CHUNK).then_some(r + 1)).is_err() { dec_atomic(&self.default_tx_leased); } } if !ro { dec_atomic(&shard.default_rw_tx_cnt); } } else { if let Some(c) = self.tenant_tx_counts.get(&tid) { dec_atomic(&c); } if !ro && let Some(c) = self.tenant_rw_tx_counts.get(&tid) { dec_atomic(&c); } } } };
     }
-    fn inc_quota(&self, t: &TenantContext, ro: bool, bypass: bool, shard: usize) -> DbResult<bool> {
+    fn reclaim_default_reserves(&self) {
+        let mut reclaimed = 0u32;
+        for s in &self.snap_shards {
+            let r = s.default_tx_reserve.swap(0, Ordering::AcqRel);
+            reclaimed = reclaimed.saturating_add(r);
+        }
+        if reclaimed > 0 {
+            let _ = self.default_tx_leased.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(reclaimed))
+            });
+        }
+    }
+    fn inc_quota(&self, t: &TenantContext, ro: bool, bypass: bool, shard: usize) -> DbResult<()> {
         let (tid, quota) = (t.tenant_id, t.quota.max_active_txns);
         let over = || { DbError::RateLimited(format!("tenant '{}' active transaction limit ({quota}) exceeded", t.tenant_slug)) };
         let inc_cap = |c: &AtomicU32, cap: u32| {
             if bypass { c.fetch_add(1, Ordering::AcqRel); true } else {
                 c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| { (v < cap).then_some(v + 1) }).is_ok()
             }
-        }; let mut slow = false; if tid == DEFAULT_TENANT_ID {
-            let sh = &self.snap_shards[shard]; if bypass { sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel); } else {
-                let fast = quota / (SNAP_SHARDS as u32); let fast_ok = fast > 0 && {
-                    let _g = sh.gate.read(); self.default_slow_active.load(Ordering::Acquire) == 0 && inc_cap(&sh.default_tx_cnt, fast)
-                }; if !fast_ok {
-                    let _qg = self.default_quota_mu.lock();
-                    if self.default_slow_active.fetch_add(1, Ordering::AcqRel) == 0 { for s in &self.snap_shards { drop(s.gate.write()); } }
-                    if self.tenant_count(tid, false) >= quota { self.default_slow_active.fetch_sub(1, Ordering::Release); return Err(over()); }
-                    sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel); slow = true;
+        };
+        if tid == DEFAULT_TENANT_ID {
+            let sh = &self.snap_shards[shard];
+            if bypass {
+                sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let seen = self.default_quota_seen.load(Ordering::Acquire);
+                let shrunk = quota < seen;
+                if shrunk {
+                    self.default_quota_seen.store(quota, Ordering::Release);
+                    self.reclaim_default_reserves();
+                } else if quota > seen {
+                    self.default_quota_seen.fetch_max(quota, Ordering::AcqRel);
                 }
+                let local_ok = !shrunk
+                    && quota > 0
+                    && self.default_tx_leased.load(Ordering::Acquire) <= quota
+                    && sh
+                        .default_tx_reserve
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
+                        .is_ok();
+                if !local_ok {
+                    let chunk = (quota / (SNAP_SHARDS as u32)).clamp(1, DEFAULT_QUOTA_LEASE_CHUNK);
+                    let borrow = |take_chunk: u32| {
+                        self.default_tx_leased.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            let avail = quota.saturating_sub(cur);
+                            (avail > 0).then(|| cur + avail.min(take_chunk))
+                        })
+                    };
+                    let (prev, req_chunk) = match borrow(chunk) {
+                        Ok(prev) => (prev, chunk),
+                        Err(_) => {
+                            self.reclaim_default_reserves();
+                            (borrow(1).map_err(|_| over())?, 1)
+                        }
+                    };
+                    let taken = quota.saturating_sub(prev).min(req_chunk);
+                    if taken > 1 {
+                        sh.default_tx_reserve.fetch_add(taken - 1, Ordering::AcqRel);
+                    }
+                }
+                sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
             }
             if !ro { sh.default_rw_tx_cnt.fetch_add(1, Ordering::AcqRel); }
         } else {
             if !with_cnt(&self.tenant_tx_counts, tid, |c| inc_cap(c, quota)) { return Err(over()); }
             if !ro { with_cnt(&self.tenant_rw_tx_counts, tid, |c| { c.fetch_add(1, Ordering::AcqRel) }); }
         }
-        Ok(slow)
+        Ok(())
     }
-    fn prepare_commit(
+    async fn prepare_commit(
         self: &Arc<Self>, tx: &mut Transaction, interactive: bool, commit: Option<(Durability, Option<(String, Bytes)>)>,
     ) -> (TxTrack, Lsn, LockGuard, TrackGuard, CommitOpt) {
         let (t, max_rts) = (tx.track(interactive), tx.max_observed_read_ts().max(tx.read_ts));
         let lg = LockGuard(self.lock_mgr.clone(), t.1, tx.drain_held_locks()); let tg = TrackGuard(self.clone(), t);
         let receipt = tx.commit_receipt_id.take();
         let absent = tx.insert_absent.take();
-        let pres = commit.map(|(dur, idem)| {
-            let has_w = !tx.write_buffer.is_empty(); let eff = (!t.4 && (has_w || !self.engine.is_read_only())).then_some(idem).flatten();
-            let eff_receipt = (!t.4 && has_w).then_some(receipt).flatten();
-            if absent.is_some() && (interactive || eff.is_some() || eff_receipt.is_none()) {
-                return (dur, Err(DbError::WriterFenced));
-            }
-            let p = if has_w && tx.write_buffer.is_spilled() && absent.is_none() {
-                let mut stg = eff.map(|(ik, body)| { let (k, v) = self.encode_idem_op(t.0, &ik, &body); tx.write_buffer.insert(k, Some(v)) });
-                if stg.as_ref().is_none_or(Result::is_ok) && let Some(rid) = eff_receipt {
-                    let (k, v) = self.encode_tx_receipt_op(t.0, &rid); stg = Some(tx.write_buffer.insert(k, Some(v)));
+        let pres = match commit {
+            None => None,
+            Some((dur, idem)) => {
+                let has_w = !tx.write_buffer.is_empty(); let eff = (!t.4 && (has_w || !self.engine.is_read_only())).then_some(idem).flatten();
+                let eff_receipt = (!t.4 && has_w).then_some(receipt).flatten();
+                if absent.is_some() && (interactive || eff.is_some() || eff_receipt.is_none()) {
+                    Some((dur, Err(DbError::WriterFenced)))
+                } else {
+                    let p = if has_w && tx.write_buffer.is_spilled() && absent.is_none() {
+                        let mut stg = match eff {
+                            Some((ik, body)) => {
+                                let (k, v) = self.encode_idem_op(t.0, &ik, &body);
+                                Some(tx.write_buffer.insert_async(k, Some(v)).await)
+                            }
+                            None => None,
+                        };
+                        if stg.as_ref().is_none_or(Result::is_ok) && let Some(rid) = eff_receipt {
+                            let (k, v) = self.encode_tx_receipt_op(t.0, &rid);
+                            stg = Some(tx.write_buffer.insert_async(k, Some(v)).await);
+                        }
+                        stg.transpose().map(|_| TxCommitPayload::Stream(tx.take_write_op_stream()))
+                    } else {
+                        tx.write_buffer.into_write_ops_async().await.map(|mut ops| {
+                            if let Some(rid) = eff_receipt {
+                                let (key, value) = self.encode_tx_receipt_op(t.0, &rid); ops.push(WriteOp::Put { key, value });
+                            }
+                            match absent {
+                                Some(key) => TxCommitPayload::InsertIfAbsent(ops, key),
+                                None => TxCommitPayload::Batch(ops, eff),
+                            }
+                        })
+                    };
+                    Some((dur, p))
                 }
-                stg.transpose().map(|_| TxCommitPayload::Stream(tx.take_write_op_stream()))
-            } else {
-                tx.into_write_ops().map(|mut ops| {
-                    if let Some(rid) = eff_receipt {
-                        let (key, value) = self.encode_tx_receipt_op(t.0, &rid); ops.push(WriteOp::Put { key, value });
-                    }
-                    match absent {
-                        Some(key) => TxCommitPayload::InsertIfAbsent(ops, key),
-                        None => TxCommitPayload::Batch(ops, eff),
-                    }
-                })
-            }; (dur, p)
-        }); (t, max_rts, lg, tg, pres)
+            }
+        };
+        (t, max_rts, lg, tg, pres)
     }
     // BUG-59c: ELR releases locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
     async fn execute_payload(
@@ -171,7 +235,7 @@ impl TxnManager {
         let inner = Arc::new(TxnManagerInner {
             cell_id: cell_id.into(), cfg: cfg.clone(), engine: engine.clone(), lock_mgr: Arc::new(LockManager::new()),
             active_txns: DashMap::new(), tenant_tx_counts: DashMap::new(), tenant_rw_tx_counts: DashMap::new(), tenant_write_gates: DashMap::new(),
-            default_quota_mu: SyncMutex::new(()), default_slow_active: AtomicU32::new(0),
+            default_tx_leased: AtomicU32::new(0), default_quota_seen: AtomicU32::new(0),
             snap_gate: SyncRwLock::new(()), snap_shards: std::array::from_fn(|_| SnapShard::default()),
             ephemeral_prefix: Uuid::new_v4().as_u64_pair().0, ephemeral_seq: AtomicU64::new(1),
         }); let mgr = Arc::new(Self { inner });
@@ -190,11 +254,27 @@ impl TxnManager {
         fn wgate(tid: TenantId) -> Arc<RwLock<()>> => self.inner.tenant_write_gates.entry(tid).or_insert_with(|| Arc::new(RwLock::new(()))).clone();
         fn next_eph_id() -> TxId => Uuid::from_u64_pair(self.inner.ephemeral_prefix, self.inner.ephemeral_seq.fetch_add(1, Ordering::Relaxed));
         fn signal_kill(tx_id: TxId, meta: &ActiveTxnMeta) => { meta.kill_requested.store(true, Ordering::SeqCst); self.inner.lock_mgr.abort_waiters(tx_id); };
-        fn min_over_shards(f: impl Fn(&ShardSnaps) -> Option<Lsn>) -> Lsn => { let _sg = self.inner.snap_gate.write(); let _gs: Vec<_> = self.inner.snap_shards.iter().map(|s| s.gate.write()).collect(); let vis = self.inner.engine.visible_lsn(); let fb = self.inner.engine.readable_lsn().map_or(vis, |rd| vis.min(rd)); self.inner.snap_shards.iter().filter_map(|s| f(&s.snaps.lock())).min().unwrap_or(fb).min(fb) };
+        fn min_over_shards(include_ro: bool, f: impl Fn(&ShardSnaps) -> Option<Lsn>) -> Lsn => {
+            let vis = self.inner.engine.visible_lsn();
+            let fb = if include_ro {
+                let dur = self.inner.engine.durable_lsn();
+                self.inner.engine.readable_lsn().map_or(vis.min(dur), |rd| vis.min(rd).min(dur))
+            } else {
+                vis
+            };
+            let mut min_ts = fb;
+            for s in &self.inner.snap_shards {
+                let _g = s.gate.write();
+                if let Some(ts) = f(&s.snaps.lock()) {
+                    min_ts = min_ts.min(ts);
+                }
+            }
+            min_ts
+        };
         fn pin_ro_with(f: impl FnOnce(&dyn StorageEngine) -> Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = f(&*self.inner.engine)?; s.snaps.lock().ro.upd(read_ts, true); Some(ReadSnapshotGuard { mgr: self, read_ts, shard }) };
         fn lookup_active_tx(tid: TenantId, tx_id: TxId, chk_kill: bool) -> DbResult<Arc<Mutex<Transaction>>> => { let (etid, meta, arc) = self.inner.active_txns.get(&tx_id).ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string()))?.value().clone(); if etid != tid { return Err(DbError::Forbidden("cannot access transaction belonging to another tenant".into())); } if chk_kill && meta.kill_requested.load(Ordering::Acquire) { return Err(DbError::TransactionNotFound(tx_id.to_string())); } Ok(arc) };
         async fn finish_tx(tid: TenantId, tx_id: TxId, commit: Option<(Durability, Option<(String, Bytes)>)>) -> DbResult<Lsn> => { let arc = self.lookup_active_tx(tid, tx_id, false)?; Self::terminate_tx_inner(&self.inner, arc, Some(tid), commit).await?.ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string())) };
-        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, ro: bool, bypass: bool, eph: bool) -> DbResult<Transaction> => { if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); } let (sh, tid) = (tls_snap_shard(), t.tenant_id); let slow = self.inner.inc_quota(t, ro, bypass, sh)?; let rts = { let _sg = self.inner.snap_shards[sh].gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(tid, ts, !ro, true, sh); ts }; let mut tx = Transaction::new_internal(id, tid, t.principal.clone(), rts, iso, ro, Duration::from_millis(self.inner.cfg.lock_wait_timeout_ms), self.inner.cfg.write_buffer_spill_threshold_bytes, self.inner.cfg.spill_dir.as_ref().map(std::path::PathBuf::from), !eph, sh | if slow { SLOW_QUOTA_BIT } else { 0 }); if eph { tx.auto_cleanup = Some(EphemeralCleanup { inner: self.inner.clone() }); } else { tx.start_pin = self.inner.engine.transaction_pin(); } Ok(tx) };
+        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, ro: bool, bypass: bool, eph: bool) -> DbResult<Transaction> => { if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); } let (sh, tid) = (tls_snap_shard(), t.tenant_id); self.inner.inc_quota(t, ro, bypass, sh)?; let rts = { let _sg = self.inner.snap_shards[sh].gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(tid, ts, !ro, true, sh); ts }; let mut tx = Transaction::new_internal(id, tid, t.principal.clone(), rts, iso, ro, Duration::from_millis(self.inner.cfg.lock_wait_timeout_ms), self.inner.cfg.write_buffer_spill_threshold_bytes, self.inner.cfg.spill_dir.as_ref().map(std::path::PathBuf::from), !eph, sh | if bypass { BYPASS_QUOTA_BIT } else { 0 }); if eph { tx.auto_cleanup = Some(EphemeralCleanup { inner: self.inner.clone() }); } else { tx.start_pin = self.inner.engine.transaction_pin(); } Ok(tx) };
         pub fn engine() -> &Arc<dyn StorageEngine> => &self.inner.engine;
         pub fn lock_manager() -> &Arc<LockManager> => &self.inner.lock_mgr;
         pub fn scoped_storage(tid: TenantId) -> TenantScopedStorage => self.inner.scoped_storage(tid);
@@ -204,9 +284,9 @@ impl TxnManager {
         pub async fn acquire_tenant_write_gate(tid: TenantId) -> OwnedRwLockReadGuard<()> => self.wgate(tid).read_owned().await;
         pub fn try_acquire_tenant_write_gate(tid: TenantId) -> Option<OwnedRwLockReadGuard<()>> => self.wgate(tid).try_read_owned().ok();
         pub async fn freeze_tenant_writes(tid: TenantId) -> OwnedRwLockWriteGuard<()> => self.wgate(tid).write_owned().await;
-        pub fn min_active_snapshot_lsn() -> Lsn => self.min_over_shards(|s| min_opt(s.ro.min_ts(), s.rw.min_ts()));
-        pub fn min_active_rw_snapshot_lsn() -> Lsn => self.min_over_shards(|s| s.rw.min_ts());
-        pub fn min_active_rw_snapshot_lsn_for_tenant(tid: TenantId) -> Lsn => self.min_over_shards(|s| if tid == DEFAULT_TENANT_ID { s.default_rw.min_ts() } else { s.tenant_rw.get(&tid).and_then(SnapBucket::min_ts) });
+        pub fn min_active_snapshot_lsn() -> Lsn => self.min_over_shards(true, |s| min_opt(s.ro.min_ts(), s.rw.min_ts()));
+        pub fn min_active_rw_snapshot_lsn() -> Lsn => self.min_over_shards(false, |s| s.rw.min_ts());
+        pub fn min_active_rw_snapshot_lsn_for_tenant(tid: TenantId) -> Lsn => self.min_over_shards(false, |s| if tid == DEFAULT_TENANT_ID { s.default_rw.min_ts() } else { s.tenant_rw.get(&tid).and_then(SnapBucket::min_ts) });
         pub fn pin_read_snapshot() -> ReadSnapshotGuard<'_> => self.pin_ro_with(|e| Some(e.visible_lsn())).unwrap();
         pub fn pin_read_snapshot_owned() -> OwnedReadSnapshotGuard => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = self.inner.engine.visible_lsn(); s.snaps.lock().ro.upd(read_ts, true); OwnedReadSnapshotGuard { inner: self.inner.clone(), read_ts, shard } };
         pub fn pin_readable_snapshot(min_lsn: Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => self.pin_ro_with(|e| e.readable_lsn().filter(|&ts| min_lsn.is_none_or(|m| ts >= m)));
@@ -216,7 +296,7 @@ impl TxnManager {
         pub fn begin_ephemeral_internal(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, ro, true, true);
         // BUG-59a: serialize interactive tx registration against abort_tenant_txns under snap_gate.
         pub fn begin(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<(TxToken, Lsn)> => { if !ro && self.inner.engine.is_read_only() { return Err(DbError::ReadOnly); } let _sg = self.inner.snap_gate.read(); let tx = self.init_tx(t, Uuid::new_v4(), iso, ro, false, false)?; let (id, tid, rts, meta) = (tx.tx_id, tx.tenant_id, tx.read_ts, tx.meta.clone().unwrap()); self.inner.active_txns.insert(id, (tid, meta, Arc::new(Mutex::new(tx)))); Ok((TxToken::new(self.inner.cell_id.clone(), self.inner.engine.writer_epoch(), id), rts)) };
-        pub fn verify_tx_owner(tenant_id: TenantId, tx_id: TxId, principal: &str) -> DbResult<()> => { let Some(e) = self.inner.active_txns.get(&tx_id) else { return Ok(()); }; let (etid, meta, _) = e.value(); if *etid != tenant_id || (!meta.owner_principal.is_empty() && !principal.is_empty() && meta.owner_principal != principal) { return Err(DbError::Forbidden("cannot access transaction owned by another principal".into())); } Ok(()) };
+        pub fn verify_tx_owner(tenant_id: TenantId, tx_id: TxId, principal: &str) -> DbResult<()> => { let Some(e) = self.inner.active_txns.get(&tx_id) else { return Ok(()); }; let (etid, meta, _) = e.value(); if *etid != tenant_id || meta.owner_principal != principal { return Err(DbError::Forbidden("cannot access transaction owned by another principal".into())); } Ok(()) };
         pub async fn lock_tx(tid: TenantId, tx_id: TxId) -> DbResult<OwnedMutexGuard<Transaction>> => { let mut tx = self.lookup_active_tx(tid, tx_id, true)?.lock_owned().await; Self::check_live(&mut tx, tx_id)?; Ok(tx) };
         pub async fn get_tx(tid: TenantId, tx_id: TxId) -> DbResult<Arc<Mutex<Transaction>>> => { let arc = self.lookup_active_tx(tid, tx_id, true)?; Self::check_live(&mut *arc.lock().await, tx_id)?; Ok(arc) };
         pub async fn is_tx_read_only(tid: TenantId, tx_id: TxId) -> DbResult<bool> => Ok(self.lock_tx(tid, tx_id).await?.read_only);
@@ -237,7 +317,7 @@ impl TxnManager {
         };
         pub async fn set_tx_receipt(tid: TenantId, tx_id: TxId, receipt_id: String) -> DbResult<()> => { let mut tx = self.lock_tx(tid, tx_id).await?; tx.set_commit_receipt(receipt_id); Ok(()) };
         pub async fn store_idempotency_receipt(tid: TenantId, key: &str, body: Bytes) -> DbResult<Lsn> => { let (key, value) = self.inner.encode_idem_op(tid, key, &body); self.scoped_storage(tid).commit_ops(vec![WriteOp::Put { key, value }], Durability::Sync).await };
-        pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => { let mut tx = tx; tx.auto_cleanup = None; let (t, mr, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))); drop(tx); self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, lg, tg).await };
+        pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => { let mut tx = tx; tx.auto_cleanup = None; let (t, mr, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))).await; drop(tx); self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, lg, tg).await };
         pub fn rollback_ephemeral(tx: Transaction) => { let mut tx = tx; tx.auto_cleanup = None; let held = tx.drain_held_locks(); self.inner.release_res(tx.track(false), &held); };
         pub async fn commit(tid: TenantId, tx_id: TxId, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => self.finish_tx(tid, tx_id, Some((dur, idem))).await;
         pub async fn rollback(tid: TenantId, tx_id: TxId) -> DbResult<()> => self.finish_tx(tid, tx_id, None).await.map(|_| ());
@@ -267,7 +347,7 @@ impl TxnManager {
         let mut tx = arc.lock().await; if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
         if exp_tid.is_some_and(|et| tx.tenant_id != et) { return Err(DbError::Forbidden("tenant mismatch".into())); }
         let pin = tx.start_pin.take();
-        tx.mark_terminated(); let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit); tx.write_buffer.clear(); drop(tx);
+        tx.mark_terminated(); let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit).await; tx.write_buffer.clear_async().await; drop(tx);
         match pres {
             Some((dur, Ok(p))) => {
                 let f = inner.execute_payload(t.0, max_rts, dur, p, lg, tg);

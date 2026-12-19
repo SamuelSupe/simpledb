@@ -8,6 +8,7 @@ use tokio::sync::watch;
 pub struct SessionBinding {
     identity: Option<ClusterIdentity>,
     closed: Arc<watch::Sender<bool>>,
+    verified_targets: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 impl SessionBinding {
@@ -15,6 +16,7 @@ impl SessionBinding {
         Self {
             identity: None,
             closed: Arc::new(watch::channel(false).0),
+            verified_targets: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
         }
     }
     pub fn identity(&self) -> Option<ClusterIdentity> {
@@ -123,16 +125,29 @@ impl SessionBinding {
     ) -> SdkResult<()> {
         self.ensure_current(key)?;
         if self.identity.is_some() {
+            if self
+                .verified_targets
+                .read()
+                .map(|g| g.contains(base))
+                .unwrap_or(false)
+            {
+                return self.ensure_current(key);
+            }
             match Self::discover(http, base, true).await {
-                Ok(peer) if peer.identity == self.identity => {}
-                Err(e @ SdkError::Transport(_)) => return Err(e),
+                Ok(peer) if peer.identity == self.identity => {
+                    if let Ok(mut g) = self.verified_targets.write() {
+                        g.insert(base.to_owned());
+                    }
+                }
+                Ok(_) => self.retire(),
                 Err(
-                    e @ SdkError::Server {
-                        http_status: 429 | 502..=504,
+                    SdkError::GenerationMismatch { .. }
+                    | SdkError::Server {
+                        http_status: 404 | 405 | 409,
                         ..
                     },
-                ) => return Err(e),
-                _ => self.retire(),
+                ) => self.retire(),
+                Err(e) => return Err(e),
             }
         }
         self.ensure_current(key)

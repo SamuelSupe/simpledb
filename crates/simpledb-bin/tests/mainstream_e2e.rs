@@ -8,10 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, now_unix_secs};
-use simpledb_router::start_router_node;
 use simpledb_sdk::{SimpleDbClient, Statement, TxOptions};
 use simpledb_server::oidc::sign_hs256_jwt;
-use simpledb_server::{ServerOptions, start_primary_node_with_options, start_replica_node_with_options};
+use simpledb_server::{ServerOptions, start_primary_node_with_options};
 use simpledb_storage::StorageEngine;
 #[allow(clippy::too_many_arguments)]
 async fn req_json(
@@ -99,20 +98,12 @@ async fn test_full_mainstream_production_e2e_over_router_cluster() {
         default_role: "readonly".into(), admin_role: Some("platform_admin".into()),..OidcConfig::default()
     }; let srv_opts = ServerOptions { oidc: Some(oidc),..ServerOptions::default() };
     let primary = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "prod-cell", scfg.clone(), TxnConfig::default(), auth.clone(), srv_opts.clone())
-    .await.unwrap(); let replica = start_replica_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), "prod-cell", scfg.clone(), TxnConfig::default(), auth.clone(), Some(primary.url()), srv_opts.clone(),
-    ).await.unwrap(); let router = start_router_node("127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()])
-    .await.unwrap(); let rurl = router.url(); let http = reqwest::Client::new();
-    // Wait for router to probe primary & replica healthy
-    for _ in 0..30 {
-        let (st, h, _) = req_json(&http, reqwest::Method::GET, &format!("{rurl}/v1/health"), None, None, None, &[], None).await;
-        if st == 200 && h["primary_healthy"] == json!(true) && h["healthy_replicas"].as_u64().unwrap_or(0) >= 1
-        { break; }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // 1. Control plane: UI, OpenAPI, Docs, Metrics, OIDC public config via Router
+    .await.unwrap(); let rurl = primary.url(); let http = reqwest::Client::new();
+    let (st, h, _) = req_json(&http, reqwest::Method::GET, &format!("{rurl}/v1/health"), None, None, None, &[], None).await;
+    assert_eq!(st, 200); assert_eq!(h["status"], json!("ok"));
+    // 1. Control plane: UI, OpenAPI, Docs, Metrics, OIDC public config
     for (path, expected_substr) in [
-        ("/ui", "<html"), ("/ui/", "<html"), ("/v1/docs", "Swagger"), ("/v1/openapi.json", "\"openapi\""), ("/v1/metrics", "simpledb_router_"),
+        ("/ui", "<html"), ("/ui/", "<html"), ("/v1/docs", "Swagger"), ("/v1/openapi.json", "\"openapi\""), ("/v1/metrics", "simpledb_"),
     ] {
         let resp = http.get(format!("{rurl}{path}")).send().await.unwrap(); assert_eq!(resp.status(), 200, "GET {path} failed");
         let body = resp.text().await.unwrap(); assert!(body.contains(expected_substr), "GET {path} missing {expected_substr}");
@@ -238,7 +229,7 @@ async fn test_full_mainstream_production_e2e_over_router_cluster() {
     let (st, diag, _) = req_json(&http, reqwest::Method::GET, &format!("{rurl}/v1/admin/diagnostics/audit"), Some(admin_tok), None, None, &[], None).await;
     assert_eq!(st, 200); assert!(diag["events"].as_array().is_some());
     // 10. Clean shutdown & Cold Restart Recovery (RPO=0)
-    router.shutdown().await; replica.shutdown().await; primary.shutdown().await;
+    primary.shutdown().await;
     let recovered = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "prod-cell", scfg, TxnConfig::default(), auth, srv_opts).await
     .unwrap(); let rec_sdk = SimpleDbClient::builder(recovered.url()).tenant("acme").api_key(&acme_key).database("commerce").build().unwrap();
     let rec_cnt = rec_sdk.query("SELECT COUNT(*) FROM orders", vec![]).await.unwrap();

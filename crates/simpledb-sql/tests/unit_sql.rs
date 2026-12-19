@@ -1031,7 +1031,11 @@ async fn mysql_backend_restore_lock_scope_and_cleanup() {
     ] { assert_eq!(q(None, stmt).await.unwrap_err().mysql_errno(), 1205, "{stmt}"); }
     q(Some(b), "LOCK TABLES tags READ").await.unwrap(); q(Some(b), "SELECT * FROM tags").await.unwrap();
     q(Some(b), "UNLOCK TABLES").await.unwrap(); assert_eq!(q(Some(b), "LOCK TABLES items WRITE").await.unwrap_err().mysql_errno(), 1205);
-    assert_eq!(q(Some(a), "INSERT INTO items VALUES (1)").await.unwrap_err().mysql_errno(), 1062); q(Some(b), "INSERT INTO tags VALUES (1)").await.unwrap();
+    assert_eq!(q(Some(a), "INSERT INTO items VALUES (1)").await.unwrap_err().mysql_errno(), 1062);
+    // Statement errors must NOT silently drop LOCK TABLES locks; session b remains blocked until UNLOCK TABLES.
+    assert_eq!(q(Some(b), "INSERT INTO tags VALUES (1)").await.unwrap_err().mysql_errno(), 1205);
+    q(Some(a), "UNLOCK TABLES").await.unwrap();
+    q(Some(b), "INSERT INTO tags VALUES (1)").await.unwrap();
     q(Some(b), "LOCK TABLES items WRITE").await.unwrap(); q(Some(b), "UNLOCK TABLES").await.unwrap();
     assert!(q(Some(a), "LOCK TABLES items WRITE, missing WRITE").await.is_err()); q(None, point).await.unwrap();
     q(Some(a), "LOCK TABLES items READ").await.unwrap(); assert!(q(Some(a), "DELETE FROM items").await.is_err());

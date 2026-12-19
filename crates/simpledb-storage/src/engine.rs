@@ -103,6 +103,7 @@ def_struct! {
         scan_amp: ScanAmpCounters,
         table_write_state: dashmap::DashMap<(Tid, u32), (u64, u64)>,
         copr_global_epoch: AtomicU64,
+        instance_id: u64,
         stats_epoch: AtomicU64,
         scan_amp_waker: std::sync::OnceLock<Arc<Notify>>,
     }
@@ -172,6 +173,9 @@ define_storage_engine! {
         transaction_pin() -> Option<TransactionPin> = None;
         sequence_epoch() -> Option<u64> = None;
         direct_cell_rows() -> bool = false;
+        supports_drop_tenant() -> bool = true;
+        storage_instance_id() -> u64 = 0;
+        is_table_partitioned(_tid: Tid, _tbl: u32) -> bool = false;
         readable_lsn() -> Option<Lsn> = None; check_readable_snapshot() -> R<()> = Ok(());
         cluster_meta_lsn() -> Lsn = 0; min_retained_gc_ts() -> Lsn = 0;
         set_snapshot_watermark(_provider: WatermarkFn) -> () = (); try_count_memtable_sorted(_keys: &[&[u8]], _ts: Lsn) -> Option<u64> = None;
@@ -192,6 +196,9 @@ define_storage_engine! {
         /// a request-bound snapshot must propagate its lifetime to that task.
         async fn spawn_reader(&self, _ts: Lsn, reader: std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>>)
             -> R<tokio::task::JoinHandle<()>> { Ok(tokio::spawn(reader)) }
+        /// Spawn a background maintenance/backfill task with its own fresh storage frame.
+        fn spawn_background(&self, task: std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>>)
+            -> tokio::task::JoinHandle<()> { tokio::spawn(task) }
         fn visible_lsn(&self) -> Lsn;
         fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
         fn writer_epoch(&self) -> Epoch;
@@ -384,6 +391,7 @@ impl Batch {
         }
         // Overlap collection with the previous durable frontier. A barrier,
         // a full batch or a deferred request always ends collection first.
+        #[cfg(test)]
         async fn collect_pending(
             &mut self, rx: &mut mpsc::UnboundedReceiver<CommitItem>, def: &mut VecDeque<CommitReq>, ctrl: &mut CtrlBuf,
             confirmed: impl std::future::Future<Output = bool>, target: usize,
@@ -476,10 +484,6 @@ def_fns! {
         deeper_level_can_beat(m, 0, uk, hit_ts)
     }
     async fn drop_large_mem(m: Arc<MemTable>) -> R<()> { ret_if!(m.approx_size() < 1 << 20, Ok(())); blocking("reclaim mem", move || drop(m)).await }
-    // BUG-64: pin & enable Notified BEFORE checking condition.
-    async fn wait_notify(n: &Notify, mut done: impl FnMut() -> R<bool>) -> R<()> {
-        loop { let fut = n.notified(); tokio::pin!(fut); fut.as_mut().enable(); ret_if!(done()?, Ok(())); fut.await; }
-    }
     fn wal_path_for(meta: &dyn Mcb, ep: Epoch, seq: u64) -> String { pick!(meta.uses_epoch_paths() => epoch_wal_path(ep, seq) ; wal_path(seq)) }
     fn wal_ref_for(meta: &dyn Mcb, seg: &WalSegment) -> Wref {
         Wref::new(seg.wal_seq, seg.writer_epoch, seg.max_ts, seg.commit_unix_ms, wal_path_for(meta, seg.writer_epoch, seg.wal_seq), seg.is_fence_marker, None)
@@ -946,6 +950,10 @@ impl LsmCore {
                     static NEXT_CORE_EPOCH: AtomicU64 = AtomicU64::new(1);
                     NEXT_CORE_EPOCH.fetch_add(1, RLX).wrapping_shl(32) | 1
                 }),
+                instance_id: {
+                    static NEXT_CORE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+                    NEXT_CORE_INSTANCE_ID.fetch_add(1, RLX)
+                },
                 stats_epoch: AtomicU64::new(1),
                 scan_amp_waker: std::sync::OnceLock::new(),
             }; core.hydrate_locks_from_lsm(vis).await?;
@@ -1118,7 +1126,14 @@ impl LsmCore {
                         }
                         let idx = f
                             .index
-                            .partition_point(|b| !simpledb_common::codec::cmp_internal_key(&b.first_internal_key, &encode_mvcc_key(uk, ts)).is_gt())
+                            .partition_point(|b| {
+                                !simpledb_common::codec::cmp_internal_key_parts(
+                                    &b.first_internal_key,
+                                    uk,
+                                    ts,
+                                )
+                                .is_gt()
+                            })
                             .saturating_sub(1);
                         let bkey = Bck { sst_id: f.sst_id_num, offset: f.index[idx].offset };
                         if self.cache.has_l1_block(bkey) {
@@ -1196,30 +1211,32 @@ impl LsmCore {
                     }
                     let store = self.store.clone();
                     let cache = self.cache.clone();
-                    let _: Vec<R<()>> = futures::stream::iter(spans.into_iter().map(move |sp| {
+                    let _: Vec<()> = futures::stream::iter(spans.into_iter().map(move |sp| {
                         let (st, ca) = (store.clone(), cache.clone());
                         async move {
                             let raw_span = st.get_range(&sp.footer.sst_path, sp.start_off, sp.end_off).await?;
                             let dec_jobs: Vec<(u64, B)> = sp
                                 .blk_indices
                                 .iter()
-                                .filter_map(|&bi| {
+                                .map(|&bi| {
                                     let b = &sp.footer.index[bi];
                                     let rel_s = (b.offset - sp.start_off) as usize;
                                     let rel_e = rel_s + b.len as usize;
-                                    (rel_e <= raw_span.len()).then(|| (b.offset, raw_span.slice(rel_s..rel_e)))
+                                    if rel_e > raw_span.len() {
+                                        return Err(cor("coalesced SST span shorter than indexed block"));
+                                    }
+                                    Ok((b.offset, raw_span.slice(rel_s..rel_e)))
                                 })
-                                .collect();
-                            let decoded = blocking("multi_get decode", move || {
+                                .collect::<R<_>>()?;
+                            let decoded = blocking("multi_get decode", move || -> R<Vec<_>> {
                                 let mut out = Vec::with_capacity(dec_jobs.len());
                                 for (off, raw) in dec_jobs {
-                                    if let Ok(dec) = crate::sstable::decode_data_block(&raw) {
-                                        out.push((off, Arc::new(dec), raw));
-                                    }
+                                    let dec = crate::sstable::decode_data_block(&raw)?;
+                                    out.push((off, Arc::new(dec), raw));
                                 }
-                                out
+                                Ok(out)
                             })
-                            .await?;
+                            .await??;
                             for (off, dec, raw) in decoded {
                                 ca.put_decoded(
                                     Bck { sst_id: sp.footer.sst_id_num, offset: off },
@@ -1228,12 +1245,12 @@ impl LsmCore {
                                     Some(raw),
                                 );
                             }
-                            Ok(())
+                            Ok::<(), E>(())
                         }
                     }))
                     .buffer_unordered(16)
-                    .collect()
-                    .await;
+                    .try_collect()
+                    .await?;
                 }
             }
             let no_split = m.sst_clips.is_empty() && m.applied_split_refs.is_empty(); for (i, mut best) in miss {
@@ -1507,7 +1524,7 @@ def_fns! {
         match meta.commit_wal_segment(&wal_ref_for(meta, seg), seg.encode()?, ep).await {
             Ok(()) => Ok(None), Err(Cpe::AlreadyExists) => {
                 if let Some(ex) = meta.get_wal_ref(seg.wal_seq).await? && ex.writer_epoch <= ep {
-                    let raw = read_wal(st, Some(meta), ex.wal_seq, &ex.object_path).await?.ok_or_else(|| cor(format!("missing WAL object: {}", ex.object_path)))?;
+                    let raw = read_wal(st, &ex.object_path).await?.ok_or_else(|| cor(format!("missing WAL object: {}", ex.object_path)))?;
                     let ex_seg = WalSegment::decode(&raw)?; ret_if!(ex_seg.writer_epoch <= ep, Ok(Some(ex_seg)));
                 }
                 fenced.store(true, REL); Err(E::WriterFenced)
@@ -1515,11 +1532,14 @@ def_fns! {
             Err(Cpe::Other(e)) => Err(e),
         }
     }
+    fn ordered_wal_reads<'a>(st: &'a Osc, refs: &'a [Wref]) -> impl futures::Stream<Item = R<(&'a Wref, Option<B>)>> + 'a {
+        futures::stream::iter(refs.iter().map(move |w| async move { Ok((w, read_wal(st, &w.object_path).await?)) })).buffered(8)
+    }
     async fn replay_wals_after(
     st: &Osc, meta: &dyn Mcb, active: &MemTable, (after, max_ep, max_mid, allow_gap): (u64, Option<Epoch>, Option<u64>, bool),
 ) -> R<ReplayOut> {
     let (contig, mut gap) = collect_contig_wal_refs(meta, after, max_ep, allow_gap).await?;
-    let mut fetched = crate::wal_archive::ordered_reads(st, meta, &contig);
+    let mut fetched = ordered_wal_reads(st, &contig);
     let (mut mseq, mut mts, mut min_ms, mut max_ms, mut drops, mut tbls) = (after, 0, u64::MAX, 0u64, vec![], Vec::<(Tid, u32, u64)>::new()); while let Some(res) = fetched.next().await {
         let (w, raw_opt) = res?;
         let raw = some_or!(raw_opt => { bail_if!(!allow_gap, cor(format!("missing WAL object: {}", w.object_path))); gap = true; break; });
@@ -1717,21 +1737,6 @@ impl PrimaryInner {
                 )));
             }
             when!(l0 >= self.core.cfg.l0_slowdown_trigger => tokio::time::sleep(ms(5)).await);
-            // Recheck after a possible memory/backpressure wait.
-            if self.core.cfg.replicated_wal && self.core.cfg.wal_voters.is_none() {
-                // A stalled upload can leave a large unpublished suffix. Yield once before
-                // admission, without holding a WAL slot or waiting behind a background permit.
-                if let simpledb_common::config::CoordinatorConfig::Etcd(ec) = &self.core.cfg.coordinator
-                    && let Some(session) = ec.managed.as_ref().filter(|s| s.isolate_wal_io)
-                    && let Some(b) = self.meta_backend.replicated_backend()
-                    && b.archive_backlog().0.saturating_mul(4) >= session.max_pending_batches.saturating_mul(3)
-                {
-                    self.commit_queue.record_archive_wait();
-                    tokio::time::sleep(ms(5)).await;
-                }
-                self.check_writable()?;
-                self.wait_for_lease_margin().await?;
-            }
             self.commit_queue.admit(tid, approx)
         }
         async fn run_compaction(&self, hint: Lsn, lvl: Option<(usize, u64)>, force: bool) -> R<bool> {
@@ -1894,11 +1899,9 @@ impl PrimaryStorage {
             Self::open_with_hooks(cfg, term, lid, StorageRuntimeHooks { shared_cache, ..Default::default() }).await
         }
         pub async fn open_with_hooks(cfg: StorageConfig, term: u64, lid: Option<i64>, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
-            let obj = matches!(cfg.coordinator, simpledb_common::config::CoordinatorConfig::ObjectStore);
-            bail_if!(cfg.local_append_wal && (term != 0 || lid.is_some() || !obj), sto("local append WAL requires a private primary without HA or etcd"));
+            bail_if!(cfg.local_append_wal && (term != 0 || lid.is_some()), sto("local append WAL requires a private primary without lease fencing"));
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
-            let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            attach_dr_committer(&cfg, &meta)?;
+            let meta = build_metadata_backend(store.clone());
             Self::open_with_backends_and_hooks(cfg, store, meta, term, lid, hooks, None).await
         }
         /// Expose the underlying `TieredCache` so sibling shards or warm demotion can share L1/L2 cache.
@@ -1943,20 +1946,10 @@ impl PrimaryStorage {
             cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64,
             lid: Option<i64>, hooks: StorageRuntimeHooks, warm_standby: Option<(Arc<MemTable>, u64, u64, Lsn, Vec<(Tid, Lsn)>)>,
         ) -> R<Arc<Self>> {
-            if let Some(voters) = &cfg.wal_voters {
-                bail_if!(lid.is_none() || cfg.local_append_wal || cfg.wal_upload_concurrency != 1, sto("dedicated WAL voters require HA lease, ordered WAL and etcd full"));
-                meta.replicated_backend().ok_or_else(|| sto("WAL voters require etcd full"))?.configure_voters(voters, cfg.replicated_wal)?;
-            }
-            let wal_worker = if cfg.replicated_wal {
-                bail_if!(cfg.wal_upload_concurrency != 1 || cfg.local_append_wal, sto("replicated WAL requires wal_upload_concurrency=1 and no append WAL"));
-                Some(wal_persist::prepare_worker(meta.clone()).await?)
-            } else { None };
-            bail_if!(!(1..=4).contains(&cfg.wal_upload_concurrency) || (cfg.wal_upload_concurrency > 1 && meta.wal_upload_backend().is_none()), sto("wal_upload_concurrency must be 1..=4; parallel PUT requires etcd"));
             bail_if!(cfg.local_append_wal != store.uses_append_wal() || (cfg.local_append_wal && (term != 0 || lid.is_some() || meta.uses_epoch_paths())), sto("append WAL requires matching private local storage and object coord"));
             let fenced = Arc::new(AtomicBool::new(false));
             let mc = Arc::new(ManifestCoordinator::open_with_backend(meta.clone(), fenced.clone(), term, lid).await?);
             let mut mf = mc.current().await; let (ep, fl_seq) = (mf.writer_epoch, mf.last_flushed_wal_seq);
-            if !cfg.replicated_wal && let Some(b) = meta.replicated_backend() { while b.archive(ep).await?.archived > 0 {} }
             // Warm Standby fast path: if replica's MemTable is already aligned with `fl_seq` and
             // has applied up to `warm_seq >= fl_seq`, keep the warm MemTable and replay ONLY the
             // incremental delta tail after `warm_seq`!
@@ -1964,23 +1957,17 @@ impl PrimaryStorage {
                 Some((warm_mem, warm_seq, warm_fl_seq, warm_ts, wdrops)) if warm_fl_seq == fl_seq && warm_seq >= fl_seq => {
                     tracing::info!(
                         writer_epoch = ep, warm_wal_seq = warm_seq,
-                        flushed_wal_seq = fl_seq, "Phase 2.2 warm in-place promotion: reusing hot MemTable & incremental WAL tail"
+                        flushed_wal_seq = fl_seq, "warm in-place promotion: reusing hot MemTable & incremental WAL tail"
                     ); (warm_mem, warm_seq, warm_ts, wdrops)
                 }
                 _ => (Arc::new(MemTable::for_storage(&cfg)), fl_seq, 0, Vec::new()),
             };
-            let replay_start = Instant::now();
             let (mut mseq, rts, min_ms, mut max_ms, _, mut drops, mut replayed_tbls) = replay_wals_after(&store, &*meta, &active, (replay_after, Some(ep), None, false)).await
                 .inspect_err(|e| when!(matches!(e, E::WriterFenced) => fenced.store(true, REL)))?;
-            if matches!(&cfg.coordinator, simpledb_common::config::CoordinatorConfig::Etcd(ec) if ec.managed.is_some()) {
-                bail_if!(meta.metadata_heads().await? != Some((mf.manifest_id, mseq)), cor("managed recovery did not reach the fenced WAL head"));
-                tracing::info!(term, epoch=ep, replay_after, end_seq=mseq, replay_ms=replay_start.elapsed().as_millis() as u64,
-                    "HA verified WAL replay");
-            }
             drops.extend(warm_drops); let rts = rts.max(warm_rts);
             max_ms = max_ms.max(mf.last_flushed_unix_ms); if max_ms == 0 && fl_seq > 0 && let Ok(Some(w)) = meta.get_wal_ref(fl_seq).await {
                 if w.commit_unix_ms > 0 { max_ms = max_ms.max(w.commit_unix_ms); }
-                else if let Ok(Some(raw)) = read_wal(&store, Some(&*meta), w.wal_seq, &w.object_path).await && let Ok(seg) = WalSegment::decode(&raw) { max_ms = max_ms.max(seg.commit_unix_ms); }
+                else if let Ok(Some(raw)) = read_wal(&store, &w.object_path).await && let Ok(seg) = WalSegment::decode(&raw) { max_ms = max_ms.max(seg.commit_unix_ms); }
             }
             let mut backfilled = None; if fl_seq > 0 && meta.get_wal_ref(fl_seq).await?.is_none() {
                 // BUG-71: clamp backfilled timestamp <= min_ms for TimestampMs PITR monotonicity.
@@ -2024,11 +2011,7 @@ impl PrimaryStorage {
             });
             let _ = inner.core.scan_amp_waker.set(cnf.clone());
             let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
-            if let Some(w) = wal_worker {
-                w.send(Box::pin(commits)).map_err(|_| int_err("WAL worker stopped during open"))?;
-                when!(inner.core.cfg.wal_voters.is_some() => _ = bg_rt.spawn(wal_persist::run_indexer(wk.clone())));
-                bg_rt.spawn(wal_persist::run_archiver(wk.clone()));
-            } else { tokio::spawn(commits); }
+            tokio::spawn(commits);
             // BUG-29a + Phase B1: Spawn background GC, Flush, and Compaction on `bg_rt` so
             // heavy LZ4/IO compaction never starves foreground OLTP workers.
             bg_rt.spawn(run_background_gc(wk.clone())); bg_rt.spawn(run_background_flush(wk.clone(), fnf));
@@ -2209,125 +2192,42 @@ def_fns! {
     async fn run_group_commit_loop(inner: Arc<PrimaryInner>, wal_seq: u64, last_ms: u64, mut rx: mpsc::UnboundedReceiver<CommitItem>) {
         let mut fg = FenceGuard::new(inner.clone()); let (mut deferred, mut ctrl, cfg) = (VecDeque::new(), CtrlBuf::default(), &inner.core.cfg);
         let (fwin, us, tnow) = (ms(cfg.group_commit_interval_ms.max(1)), Duration::from_micros, tokio::time::Instant::now);
-        let policy = std::env::var("SIMPLEDB_PENDING_COALESCE");
-        let pending = cfg.replicated_wal && cfg.wal_voters.is_none() && cfg.adaptive_group_commit;
-        let legacy = matches!(policy.as_deref(), Ok("legacy" | "off" | "0"));
-        let collect_pending = pending && !matches!(policy.as_deref(), Ok("off" | "0"));
-        let (mut last_sync_at, mut last_sync_n, mut rel_rate, mut skip_linger) = (None, 0, 2.0f64, 0u8); let (ptx, prx) = mpsc::channel(4096);
+        let mut last_sync_at = None; let (ptx, prx) = mpsc::channel(4096);
         let (phandle, mut sc) = (tokio::spawn(wal_persist::run(inner.clone(), prx)), SeqCtx(&inner, &ptx, wal_seq, last_ms)); loop {
             when!(deferred.is_empty() && !ctrl.is_empty() => sc.run_ctrl_wal(&mut ctrl).await); let first = some_or!(deferred.pop_front() => {
                 let it = ok_or!(rx.try_recv() => some_or!(rx.recv().await => break)); some_or!(ctrl.route(it) => continue)
-            }); let (started, mut prev_us, mut ready_n, mut sample_n) = (Instant::now(), 0u64, 0, 0);
+            });
             let mut b = Batch::new(cfg.group_commit_max_bytes, cfg.group_commit_tenant_max_bytes);
             let local_sync = cfg.local_append_wal && cfg.adaptive_group_commit;
             when!(local_sync && first.0.1 == Durability::Sync && deferred.is_empty() && ctrl.is_empty() && inner.p(P_DUR_WAL) < sc.2 =>
                 _ = inner.wait_wal_timeout(sc.2, fwin.min(ms(5))).await);
             b.push(first, &mut deferred); b.drain(&mut rx, &mut deferred, &mut ctrl);
-            const MAX_PIPELINED_WAL_BATCHES: u64 = 2;
-            const VOTER_PIPELINE_BATCH_TRIGGER: usize = 8;
-            const VOTER_MICRO_COLLECT_TARGET: usize = 16;
-            let voter_b = cfg.replicated_wal && cfg.adaptive_group_commit && cfg.wal_voters.is_some();
-            let target = pick!(local_sync => 8 ; pick!(cfg.replicated_wal && cfg.adaptive_group_commit && !voter_b => 32 ; 256));
+            let target = pick!(local_sync => 8 ; 256);
             let eligible = inner.check_writable().is_ok() && b.0.len() < target && b.1 < b.3
                 && deferred.is_empty() && ctrl.is_empty() && b.0.iter().any(|r| r.0.1 != Durability::Async);
-            if eligible && pending && !legacy {
-                if inner.p(P_DUR_WAL) < sc.2 {
-                    let before = b.0.len();
-                    let wait = inner.wait_wal_timeout(sc.2, (fwin * 10).min(ms(20)));
-                    let began = Instant::now();
-                    b.collect_pending(&mut rx, &mut deferred, &mut ctrl, wait, target).await;
-                    inner.commit_queue.record_overlap(began.elapsed(), b.0.len() - before);
-                }
-            } else if eligible {
-                let (now, mut drain_after, mut voter_wait, mut micro_collect) = (tnow(), false, false, false);
+            if eligible {
+                let (now, mut drain_after) = (tnow(), false);
                 let out_now = sc.2.saturating_sub(inner.p(P_DUR_WAL));
-                let mut wait_seq = sc.2;
-                let mut collect_goal = target;
-                let (mut dl, linger) = if cfg.adaptive_group_commit {
-                    let (iv, out) = (fwin.min(ms(5)), out_now);
-                    let mut dl = last_sync_at.map_or(now, |l: tokio::time::Instant| l + iv); if voter_b {
-                        (drain_after, dl) = (true, now);
-                        // W3: Bounded 2-batch pipelined WAL pre-staging.
-                        // - `out == 0`: flush immediately (0us single-client overhead).
-                        // - `out == 1`: if >= 8 txns (or half max batch bytes) are already queued,
-                        //   seal & stage batch N+1 immediately so Multi-LS voters coalesce [N, N+1]
-                        //   into fewer fdatasyncs; otherwise collect behind N (breaking early if
-                        //   arrivals reach >= 12 txns).
-                        // - `out >= 2`: wait for N-1 to confirm so at most 2 batches are in flight.
-                        if out >= MAX_PIPELINED_WAL_BATCHES {
-                            wait_seq = sc.2.saturating_sub(MAX_PIPELINED_WAL_BATCHES - 1);
-                            dl = now + (iv * 10).min(ms(20));
-                            voter_wait = dl > now;
-                        } else if out > 0 && b.0.len() < VOTER_PIPELINE_BATCH_TRIGGER && b.1 < b.3 / 2 {
-                            dl = if out == 1 && last_sync_n <= 1 && b.0.len() == 1 && rx.is_empty() {
-                                last_sync_at.map_or(now, |last| last + iv.min(ms(2)))
-                            } else { now + (iv * 10).min(ms(20)) }; voter_wait = dl > now;
-                        }
-                    } else if cfg.replicated_wal {
-                        drain_after = true;
-                        if out > 0 { let s = Instant::now(); inner.wait_wal_timeout(sc.2, (iv * 10).min(ms(20))).await; prev_us = s.elapsed().as_micros() as u64; }
-                        ready_n = b.0.len() + rx.len();
-                        let (burst, coal, idle) = (last_sync_n + ready_n >= target * 3 / 4, out > 0 && ready_n > 1 && inner.p(P_DUR_WAL) >= sc.2, out == 0 && last_sync_n <= 1 && dl <= now);
-                        let lg = if burst && coal && ready_n < target && skip_linger > 0 { skip_linger -= 1; Duration::ZERO }
-                        else if burst { when!(coal => sample_n = last_sync_n.min(target.saturating_sub(ready_n))); iv.min(ms(2)) }
-                        else if collect_pending && coal && prev_us >= 1_200 && last_sync_n >= 2 && ready_n < 6 {
-                            // One RPC per insert removes the Stage barrier that used to align
-                            // arrivals. Collect only behind an active, slow quorum. Stop after
-                            // one or two additional arrivals and skip unproductive windows.
-                            if skip_linger > 0 { skip_linger -= 1; Duration::ZERO }
-                            else {
-                                sample_n = last_sync_n;
-                                collect_goal = ready_n + (last_sync_n / 2).clamp(1, 2);
-                                iv.min(us((prev_us / 4).min(850)))
-                            }
-                        } else { pick!(coal || idle => Duration::ZERO ; us(400)) }; dl = tnow() + lg;
-                    } else if !local_sync && out > 0 {
+                let (dl, linger) = if cfg.adaptive_group_commit {
+                    let iv = fwin.min(ms(5));
+                    let mut dl = last_sync_at.map_or(now, |l: tokio::time::Instant| l + iv);
+                    if !local_sync && out_now > 0 {
                         drain_after = inner.meta_backend.uses_epoch_paths();
-                        let bud = pick!(cfg.wal_upload_concurrency > 1 && out > 1 => (iv * 2).min(ms(5)) ; iv);
-                        when!(inner.wait_wal_timeout(sc.2, bud).await => dl = dl.max(tnow() + us(350)));
+                        when!(inner.wait_wal_timeout(sc.2, iv).await => dl = dl.max(tnow() + us(350)));
                     }
                     (dl, iv)
                 } else { (now + fwin.min(us(1200)), us(180)) };
-                // Keep one waiter and one absolute deadline across arrivals.
-                let deadline = dl; let had_voter_wait = voter_wait;
-                let collecting = tnow();
-                let wait = async { tokio::time::timeout_at(deadline, inner.wait_atomic_ge(P_DUR_WAL, wait_seq, false)).await };
-                tokio::pin!(wait); while b.0.len() < collect_goal && b.1 < b.3 {
-                    let now = tnow(); let item = if voter_wait && now < dl {
-                        tokio::select! { biased; _ = &mut wait => {
-                            voter_wait = false;
-                            // W2: Adaptive post-confirm micro-collection (120..250us) only under
-                            // active multi-writer concurrency (`last_sync_n >= 4`, batch < 16).
-                            if voter_b && b.0.len() < VOTER_MICRO_COLLECT_TARGET && last_sync_n >= 4 && deferred.is_empty() && ctrl.is_empty() {
-                                let micro_us = (120 + (VOTER_MICRO_COLLECT_TARGET - b.0.len()) as u64 * 8).min(250);
-                                dl = tnow() + us(micro_us);
-                                micro_collect = true;
-                                match rx.try_recv() { Ok(it) => Some(it), Err(_) => continue }
-                            } else {
-                                dl = tnow();
-                                rx.try_recv().ok()
-                            }
-                        } it = rx.recv() => it }
-                    } else if now < dl {
-                        let step_lim = if micro_collect { us(250) } else { linger };
-                        tokio::time::timeout((dl - now).min(step_lim), rx.recv()).await.ok().flatten()
-                    } else { pick!(drain_after => rx.try_recv().ok() ; None) }; let req = some_or!(item.and_then(|it| ctrl.route(it)) => break);
+                while b.0.len() < target && b.1 < b.3 {
+                    let now = tnow();
+                    let item = if now < dl {
+                        tokio::time::timeout((dl - now).min(linger), rx.recv()).await.ok().flatten()
+                    } else { pick!(drain_after => rx.try_recv().ok() ; None) };
+                    let req = some_or!(item.and_then(|it| ctrl.route(it)) => break);
                     brk_if!(!b.push(req, &mut deferred)); b.drain(&mut rx, &mut deferred, &mut ctrl);
                     brk_if!(!deferred.is_empty() || !ctrl.is_empty());
-                    if micro_collect && b.0.len() >= VOTER_MICRO_COLLECT_TARGET { break; }
-                    if voter_wait && out_now == 1 && b.0.len() >= 12 { break; }
                 }
-                if cfg.replicated_wal && cfg.wal_voters.is_none() && cfg.adaptive_group_commit {
-                    inner.commit_queue.record_collect(prev_us, deadline.saturating_duration_since(collecting), collecting.elapsed(), b.0.len().saturating_sub(ready_n));
-                }
-                when!(had_voter_wait => inner.commit_queue.record_voter_collect(now.elapsed()));
             }
             when!(inner.check_writable().is_err() => b.0.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(E::WriterFenced))); continue);
-            if sample_n > 0 && let Some(sent) = last_sync_at {
-                let extra = (started.elapsed().as_micros() as u64).saturating_sub(prev_us).max(1);
-                let ratio = (b.0.len().saturating_sub(ready_n).min(sample_n) as f64 * sent.elapsed().as_micros().saturating_sub(extra as u128) as f64) / (ready_n as f64 * extra as f64);
-                rel_rate += (ratio.min(2.0) - rel_rate) * 0.25; skip_linger = pick!(rel_rate < 0.75 => 7 ; pick!(rel_rate < 1.0 => 3 ; skip_linger));
-            }
             let mut live = Vec::with_capacity(b.0.len());
             b.0.into_iter().for_each(|r| pick!(r.0.3.is_closed() => fail_hdr(r.0, None) ; live.push(r))); cont_if!(live.is_empty());
             let (base_ts, n) = (inner.core.get_a(A_VIS), live.len()); if base_ts.checked_add(n as u64).is_none() {
@@ -2346,21 +2246,34 @@ def_fns! {
             (seg.writer_epoch, seg.wal_seq, seg.min_ts, seg.max_ts, seg.commit_unix_ms, seg.records) = (inner.writer_epoch, sc.2, base_ts + 1, cur_ts, sc.3, recs);
             let sb = inner.split_barrier_mid.swap(0, AR);
             if sb > 0 { seg.required_manifest_id = sb; }
-            let (wref, has_sync) = (wal_ref_for(&*inner.meta_backend, &seg), !sync_w.is_empty()); let encode_now = has_sync
-                || b.1.saturating_mul(2).saturating_add(n.saturating_mul(32)).saturating_add(256)
-                    >= crate::wal::MAX_LZ4_DECOMPRESS_BYTES;
-            let enc = if encode_now {
-                let (s, res) = (Instant::now(), seg.encode()); inner.commit_queue.record_encode(s);
-                Some(ok_or!(res => |e| { sc.2 -= 1; drop(cbs); fail_waiters(sync_w.into_iter().chain(async_w), &e); continue }))
-            } else { None }; let (freeze, mid) = apply_memtable(&inner, &seg, cur_ts, has_sync); drop(cbs); if has_sync {
+            let est_bytes = b.1.saturating_mul(2).saturating_add(n.saturating_mul(32)).saturating_add(256);
+            let (wref, has_sync) = (wal_ref_for(&*inner.meta_backend, &seg), !sync_w.is_empty());
+            let encode_now = has_sync || est_bytes >= crate::wal::MAX_LZ4_DECOMPRESS_BYTES;
+            let (seg, enc) = if encode_now {
+                let s = Instant::now();
+                let (seg, res) = if est_bytes >= 64 << 10 {
+                    match blocking("wal encode", move || { let r = seg.encode(); (seg, r) }).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if sb > 0 { inner.split_barrier_mid.fetch_max(sb, AR); }
+                            sc.2 -= 1; drop(cbs); fail_waiters(sync_w.into_iter().chain(async_w), &e); continue
+                        }
+                    }
+                } else {
+                    let r = seg.encode();
+                    (seg, r)
+                };
+                inner.commit_queue.record_encode(s);
+                let encoded = ok_or!(res => |e| {
+                    if sb > 0 { inner.split_barrier_mid.fetch_max(sb, AR); }
+                    sc.2 -= 1; drop(cbs); fail_waiters(sync_w.into_iter().chain(async_w), &e); continue
+                });
+                (seg, Some(encoded))
+            } else { (seg, None) }; let (freeze, mid) = apply_memtable(&inner, &seg, cur_ts, has_sync); drop(cbs); if has_sync {
                 if sc.2.saturating_sub(inner.p(P_DUR_WAL)) > 1 {
                     inner.commit_queue.record_pipelined_batch();
                 }
-                (last_sync_n, last_sync_at) = (seg.records.len(), Some(tnow()));
-                if cfg.replicated_wal && cfg.wal_voters.is_some() && inner.check_unfenced().is_ok() && let Some(log) = inner.meta_backend.replicated_backend() {
-                    let staged = log.stage(&wref, enc.as_ref().unwrap().clone(), inner.writer_epoch);
-                    inner.commit_queue.record_prestage(staged);
-                }
+                last_sync_at = Some(tnow());
             }
             let job = (wref, (!encode_now).then(|| Box::new(seg)), enc, mid, sync_w, None, permits);
             when!(let Err(mpsc::error::SendError(PersistJob::Wal(p))) = ptx.send(PersistJob::Wal(job)).await =>
@@ -2381,7 +2294,7 @@ def_fns! {
             tokio::time::sleep(Duration::from_secs(30)).await; let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => return);
             let _g = ok_or!(inner.locks[L_GC].try_lock() => continue);
             let scan = !inner.meta_backend.uses_epoch_paths() || Instant::now() >= next_wal;
-            let mode = pick!(!scan => WalGc::Skip ; pick!(inner.core.cfg.replicated_wal => WalGc::Paced ; WalGc::Full));
+            let mode = pick!(!scan => WalGc::Skip ; WalGc::Full);
             let secs = inner.core.cfg.gc_grace_period_secs.clamp(30, 300);
             when!(inner.run_gc(mode).await.is_ok() && scan => next_wal = Instant::now() + Duration::from_secs(secs));
         }
@@ -2468,6 +2381,7 @@ macro_rules! impl_storage_engine {
             fn table_write_state(&self, tid: Tid, tbl: u32) -> (u64, u64, u64) { self.lsm_core().table_write_state(tid, tbl) }
             fn record_table_write_ts(&self, tid: Tid, tbl: u32, cts: u64) { self.lsm_core().record_table_write_ts(tid, tbl, cts); }
             fn bump_copr_epoch(&self) { self.lsm_core().bump_copr_epoch(); }
+            fn storage_instance_id(&self) -> u64 { self.lsm_core().instance_id }
             fn stats_meta_epoch(&self) -> u64 { self.lsm_core().stats_meta_epoch() }
             fn advance_replica_safe_ts(&self, ts: u64, req: Lsn) -> bool {
                 ret_if!(self.lsm_core().get_a(A_VIS) < req, false); self.lsm_core().lock_table.observe_ts(ts);
@@ -2656,7 +2570,6 @@ impl_storage_engine! {
             let mut wc = self.inner.commit_queue.snapshot();
             wc.io_throttle_active_total = self.inner.io_limiter.throttle_active_total();
             wc.compaction_io_pct = u64::from(self.inner.io_limiter.pressure_pct());
-            if let Some(b) = self.inner.meta_backend.replicated_backend() { b.record_metrics(&mut wc); }
             (m.readable_lsn, m.wal_commit) = (self.inner.p(P_READ_LSN), wc);
             m
         }
@@ -2680,8 +2593,7 @@ impl ReplicaStorage {
         }
         pub async fn open_with_hooks(cfg: StorageConfig, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
             bail_if!(cfg.local_append_wal, sto("local append WAL requires a private primary")); let store = Osc::new(&cfg.object_store)?;
-            let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            attach_dr_committer(&cfg, &meta)?;
+            let meta = build_metadata_backend(store.clone());
             Self::open_with_backends_and_hooks(cfg, store, meta, hooks).await
         }
         pub fn tiered_cache(&self) -> Tc { self.core.cache.clone() }
@@ -2693,8 +2605,7 @@ impl ReplicaStorage {
         }
         pub async fn promote_in_place_with_hooks(&self, cfg: StorageConfig, term: u64, lid: Option<i64>, hooks: StorageRuntimeHooks) -> R<Arc<PrimaryStorage>> {
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
-            let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            attach_dr_committer(&cfg, &meta)?;
+            let meta = build_metadata_backend(store.clone());
             self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, hooks).await
         }
         pub fn stop_background_sync(&self) { let _ = self.shutdown_tx.send(true); }
@@ -2762,7 +2673,6 @@ impl ReplicaStorage {
             Self::open_with_backends_and_hooks(cfg, store, meta, StorageRuntimeHooks::default()).await
         }
         pub(crate) async fn open_with_backends_and_hooks(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
-            bail_if!(cfg.replicated_wal && (meta.replicated_backend().is_none() || cfg.wal_upload_concurrency != 1), sto("replicated WAL requires etcd full with wal_upload_concurrency=1"));
             let (mut m, mut active, mut lseq, mut rts, mut replayed_tbls) = (Mf::empty_replica(), Arc::new(MemTable::for_storage(&cfg)), 0u64, 0u64, Vec::new());
             for attempt in 0..3 {
                 (m, active) = (meta.load_latest_manifest().await?.unwrap_or_else(Mf::empty_replica), Arc::new(MemTable::for_storage(&cfg)));
@@ -2781,26 +2691,16 @@ impl ReplicaStorage {
                 pending_safe_ts: SyncMutex::new((0, 0)), shutdown_tx,
                 mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes),
             });
-            let (push_pref, bg) = ((replica.core.cfg.replicated_wal || replica.core.cfg.wal_upload_concurrency > 1) && replica.meta_backend.uses_epoch_paths(), Arc::downgrade(&replica));
+            let bg = Arc::downgrade(&replica);
             bg_rt.spawn(async move {
-                let (mut t, mut obs) = (tokio::time::interval_at(tokio::time::Instant::now() + ms(poll_ms), ms(poll_ms)), 0); t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut t = tokio::time::interval_at(tokio::time::Instant::now() + ms(poll_ms), ms(poll_ms)); t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     let wait_w = async { match wrx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }; tokio::select! {
-                        res = srx.changed() => brk_if!(res.is_err() || *srx.borrow()), ev = wait_w => {
-                            when!(ev.is_none() => wrx = None; continue); if push_pref {
-                                let r = some_or!(bg.upgrade() => break); let (p, bef) = (r.pushed_wal_applied.load(RLX), r.last_wal_seq.load(ACQ));
-                                let skip = (r.core.cfg.replicated_wal && p != obs) || { tokio::time::sleep(ms(4)).await; r.last_wal_seq.load(ACQ) > bef };
-                                if skip { when!(poll_ms > 50 => obs = r.pushed_wal_applied.load(RLX)); continue; }
-                            }
-                        }
+                        res = srx.changed() => brk_if!(res.is_err() || *srx.borrow()),
+                        ev = wait_w => { when!(ev.is_none() => wrx = None; continue); }
                         _ = t.tick() => {}
                     }
-                    let r = some_or!(bg.upgrade() => break); let pushed = r.pushed_wal_applied.load(RLX);
-                    let streaming = r.core.cfg.replicated_wal && pushed != obs; obs = pushed;
-                    if push_pref && let Ok(Some((mid, seq))) = r.meta_backend.metadata_heads().await && mid <= r.core.state.read().2.manifest_id {
-                        let caught = seq <= r.last_wal_seq.load(ACQ) || (streaming && tokio::time::timeout(ms(4), wait_notify(&r.lsn_notify, || Ok(r.last_wal_seq.load(ACQ) >= seq))).await.is_ok());
-                        cont_if!(caught);
-                    }
+                    let r = some_or!(bg.upgrade() => break);
                     let _ = r.sync_once().await;
                 }
             }); Ok(replica)
@@ -2861,7 +2761,7 @@ impl ReplicaStorage {
                 }; if self.meta_backend.uses_epoch_paths() {
                     let (contig, gap) = collect_contig_wal_refs(&*self.meta_backend, cur, None, true).await?;
                     cont_if!(contig.is_empty() && gap && attempt < 2);
-                    let mut fetched = crate::wal_archive::ordered_reads(&self.core.store, &*self.meta_backend, &contig);
+                    let mut fetched = ordered_wal_reads(&self.core.store, &contig);
                     while let Some(next) = fetched.next().await {
                         let (w, Some(raw)) = next? else { break }; brk_if!(!apply_raw(&raw, w.wal_seq, w.content_digest)?);
                     }
@@ -2941,24 +2841,9 @@ impl_storage_engine! {
             }
         }
         fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
-            let mut m = self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)));
-            if let Some(b) = self.meta_backend.replicated_backend() { b.record_metrics(&mut m.wal_commit); }
-            m
+            self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)))
         }
     }
-}
-
-fn attach_dr_committer(cfg: &StorageConfig, meta: &Arc<dyn Mcb>) -> R<()> {
-    let Some(ref dr) = cfg.dr else { return Ok(()); };
-    if dr.mode == simpledb_common::dr::DrMode::Off { return Ok(()); }
-    let dr_store = Osc::new(&dr.recovery_root)?;
-    meta.configure_dr(crate::dr::DrStreamCommitter::new(
-        dr_store,
-        dr.ls_id.clone(),
-        dr.ls_uuid,
-        dr.generation,
-        dr.mode,
-    ))
 }
 
 #[cfg(test)]

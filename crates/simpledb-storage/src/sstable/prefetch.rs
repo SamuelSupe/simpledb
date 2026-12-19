@@ -178,16 +178,26 @@ impl CursorPrefetch {
             sst_id: r.0.sst_id_num,
             offset: r.0.index[i].offset,
         };
+        let decode_offload = |buf: B| async move {
+            if buf.len() >= 8192 {
+                crate::blocking("sst prefetch decode", move || decode_data_block(&buf).map(Arc::new))
+                    .await?
+            } else {
+                decode_data_block(&buf).map(Arc::new)
+            }
+        };
         let dec = if self.bypass_cache {
-            let dec = Arc::new(decode_data_block(&raw)?);
-            if self.use_l2 {
-                r.2.schedule_l2_write_raw(key, &r.0.sst_id, raw);
+            let raw_for_l2 = self.use_l2.then(|| raw.clone());
+            let dec = decode_offload(raw).await?;
+            if let Some(raw_l2) = raw_for_l2 {
+                r.2.schedule_l2_write_raw(key, &r.0.sst_id, raw_l2);
             }
             dec
         } else {
             let raw_for_l2 = self.use_l2.then(|| raw.clone());
             r.2.get_or_load_block(key, &r.0.sst_id, || async {
-                Ok((Arc::new(decode_data_block(&raw)?), raw_for_l2))
+                let dec = decode_offload(raw).await?;
+                Ok((dec, raw_for_l2))
             })
             .await?
         };

@@ -88,31 +88,56 @@ pub(crate) fn explicit_collation_conflicts(e: &E, cc: C) -> bool {
 }
 fn no_conflict(es: &[&E], cc: C) -> bool { !es.iter().any(|e| explicit_collation_conflicts(e, cc)) }
 fn unwrap_nested(mut e: &E) -> &E { while let E::Nested(i) = e { e = i; } e }
-fn norm_eq(v: &D, ty: &DT, cc: C) -> Option<D> { exact_eq_cast_for_collation(v, ty, cc).map(|d| normalize_datum_for_collation(&d, cc)) }
+fn trunc_raw(d: &D, pfx_len: Option<u32>) -> D {
+    match (pfx_len, d) {
+        (Some(n), D::String(s)) => D::String(s.chars().take(n as usize).collect()),
+        (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
+        (_, v) => v.clone(),
+    }
+}
+fn norm_eq_pfx(v: &D, ty: &DT, cc: C, pfx_len: Option<u32>) -> Option<D> {
+    exact_eq_cast_for_collation(v, ty, cc)
+        .map(|d| normalize_datum_for_collation(&trunc_raw(&d, pfx_len), cc))
+}
+fn norm_eq(v: &D, ty: &DT, cc: C) -> Option<D> { norm_eq_pfx(v, ty, cc, None) }
 pub(crate) fn comparison_key(c: &Col, v: &D) -> Option<D> { norm_eq(v, &c.data_type, c.collation) }
 pub fn choose_access_path(s: &Schema, f: Option<&E>) -> AccessPath { choose_access_path_for(s, None, f) }
 pub fn choose_access_path_for(s: &Schema, r: Option<&str>, f: Option<&E>) -> AccessPath { LogicalScan::bind(s, r, f).access_path() }
 pub(crate) fn eval_const(e: &E) -> Option<D> { is_deterministic_expr(e).then(|| eval_expr(e, &[], &RowScope::default()).ok())? }
 pub(crate) fn find_col_eq_for(c: &[&E], r: Option<&str>, k: &str, cc: C) -> Option<D> { find_eq(c, |e| is_col_ref_for(e, r, k), Some(cc)) }
 pub(crate) fn exact_eq_cast(d: &D, ty: &DT) -> Option<D> { exact_eq_cast_for_collation(d, ty, C::Utf8mb4Bin) }
-fn eq_pfx<'a>(s: &'a Schema, r: Option<&str>, k: &[String], c: &[&E], g: bool) -> EqPfx<'a> {
-    let mut pfx = Vec::new(); for cn in k {
+fn eq_pfx<'a>(s: &'a Schema, r: Option<&str>, k: &[String], pfxs: &[Option<u32>], c: &[&E], g: bool) -> EqPfx<'a> {
+    let mut pfx = Vec::new(); for (slot, cn) in k.iter().enumerate() {
+        let pfx_len = pfxs.get(slot).copied().flatten();
         let col = &s.columns[s.column_index(cn)?]; let eq = find_col_eq_for(c, r, cn, col.collation).or_else(|| {
+            if pfx_len.is_some() { return None; }
             let gd = g.then_some(col.generated.as_ref())??; let ec = parse_single_expr(&gd.expr_sql).ok()
                 .map(|e| expr_collation(&e, &table_scope(s, r)));
             (!ec.is_some_and(|x| x.normalizes_keys() && x != col.collation)).then(|| find_expr_sql_eq(c, &gd.expr_sql, s))?
-        }); let v = go!(some eq.and_then(|v| comparison_key(col, &v)) => return Some((pfx, Some(col)))); pfx.push(v);
+        });
+        let v = go!(some eq.and_then(|v| norm_eq_pfx(&v, &col.data_type, col.collation, pfx_len)) => return Some((pfx, Some(col))));
+        pfx.push(v);
     }
     Some((pfx, None))
 }
 pub(crate) fn match_col_sequence_bounds(s: &Schema, r: Option<&str>, cols: &[String], cs: &[&E]) -> Option<SeqBounds> {
-    let (pfx, tail) = eq_pfx(s, r, cols, cs, true)?; if let Some(c) = tail
-        && let Some((l, h)) = find_col_range_for(cs, r, &c.name, &c.data_type, c.collation)
+    match_col_sequence_bounds_pfx(s, r, cols, &[], cs)
+}
+pub(crate) fn match_col_sequence_bounds_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Option<u32>], cs: &[&E]) -> Option<SeqBounds> {
+    let (pfx, tail) = eq_pfx(s, r, cols, pfxs, cs, true)?;
+    let tail_pfx = pfxs.get(pfx.len()).copied().flatten();
+    if let Some(c) = tail
+        && let Some((l, h)) = find_col_range_for_pfx(cs, r, &c.name, &c.data_type, c.collation, tail_pfx)
     { return Some((pfx, l, h, true)); }
     (!pfx.is_empty()).then_some((pfx, Unbounded, Unbounded, false))
 }
 pub(crate) fn match_col_sequence_in_list(s: &Schema, r: Option<&str>, cols: &[String], cs: &[&E]) -> Option<(usize, Vec<Vec<D>>)> {
-    let (pfx, c) = eq_pfx(s, r, cols, cs, false)?; let c = c?; let vs = find_col_in_list_for(cs, r, &c.name, &c.data_type, c.collation)?;
+    match_col_sequence_in_list_pfx(s, r, cols, &[], cs)
+}
+pub(crate) fn match_col_sequence_in_list_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Option<u32>], cs: &[&E]) -> Option<(usize, Vec<Vec<D>>)> {
+    let (pfx, c) = eq_pfx(s, r, cols, pfxs, cs, false)?; let c = c?;
+    let tail_pfx = pfxs.get(pfx.len()).copied().flatten();
+    let vs = find_col_in_list_for_pfx(cs, r, &c.name, &c.data_type, c.collation, tail_pfx)?;
     let mut ts: Vec<_> = vs.into_iter().map(|v| [pfx.as_slice(), &[v]].concat()).collect(); ts.sort(); ts.dedup(); Some((pfx.len() + 1, ts))
 }
 pub fn collect_referenced_col_ids(s: &Schema, es: &[&E], star: bool) -> Option<HashSet<u16>> {
@@ -144,12 +169,12 @@ pub(crate) fn is_col_ref_for(expr: &E, rel: Option<&str>, col: &str) -> bool {
         _ => false,
     }
 }
-fn or_eq_vals(e: &E, k: &ColKey<'_>, out: &mut Vec<D>) -> bool {
+fn or_eq_vals(e: &E, k: &ColKey<'_>, pfx_len: Option<u32>, out: &mut Vec<D>) -> bool {
     let &(rel, col, ty, cc) = k; go!(ret out.len() > MAX_MULTI_POINT_KEYS => false); let push = |x: &E, out: &mut Vec<D>| -> bool {
         let ok = !explicit_collation_conflicts(x, cc); let v = go!(some ok.then(|| eval_const(x)).flatten() => return false);
-        go!(ret matches!(v, D::Jsonb(_)) => false); out.extend(norm_eq(&v, ty, cc)); true
+        go!(ret matches!(v, D::Jsonb(_)) => false); out.extend(norm_eq_pfx(&v, ty, cc, pfx_len)); true
     }; match unwrap_nested(e) {
-        E::BinaryOp { left: l, op: Op::Or, right: r } => or_eq_vals(l, k, out) && or_eq_vals(r, k, out),
+        E::BinaryOp { left: l, op: Op::Or, right: r } => or_eq_vals(l, k, pfx_len, out) && or_eq_vals(r, k, pfx_len, out),
         b @ E::BinaryOp { op: Op::Eq, .. } => mbin(b, Some(cc), |x| is_col_ref_for(x, rel, col).then_some(())).is_some_and(|(_, _, r)| push(r, out)),
         E::In { expr: t, target: InTarget::List(ls), negated: false, .. }
             if is_col_ref_for(t, rel, col) && !explicit_collation_conflicts(t, cc)
@@ -158,14 +183,17 @@ fn or_eq_vals(e: &E, k: &ColKey<'_>, out: &mut Vec<D>) -> bool {
     }
 }
 pub(crate) fn find_col_in_list_for(cs: &[&E], rel: Option<&str>, col: &str, ty: &DT, cc: C) -> Option<Vec<D>> {
+    find_col_in_list_for_pfx(cs, rel, col, ty, cc, None)
+}
+pub(crate) fn find_col_in_list_for_pfx(cs: &[&E], rel: Option<&str>, col: &str, ty: &DT, cc: C, pfx_len: Option<u32>) -> Option<Vec<D>> {
     go!(req !matches!(ty, DT::Enum(_) | DT::Json)); let k = (rel, col, ty, cc); cs.iter().find_map(|&c| {
         if let Some((t, set, false)) = parse_in_set_call(c) && !set.needs_sql_comparison
             && is_col_ref_for(t, rel, col) && !explicit_collation_conflicts(t, cc)
             && !(set.coercibility == Coercibility::Explicit && set.collation != cc) && (!set.collation.normalizes_keys() || set.collation == cc)
             && set.vals.len() <= MAX_MULTI_POINT_KEYS
-        { return Some(set.vals.iter().filter_map(|v| norm_eq(v, ty, cc)).collect()); }
+        { return Some(set.vals.iter().filter_map(|v| norm_eq_pfx(v, ty, cc, pfx_len)).collect()); }
         let ok = matches!(c, E::In { negated: false, target: InTarget::List(_),.. } | E::BinaryOp { op: Op::Or,.. } | E::Nested(_));
-        let mut out = Vec::new(); (ok && or_eq_vals(c, &k, &mut out) && out.len() <= MAX_MULTI_POINT_KEYS).then_some(out)
+        let mut out = Vec::new(); (ok && or_eq_vals(c, &k, pfx_len, &mut out) && out.len() <= MAX_MULTI_POINT_KEYS).then_some(out)
     })
 }
 fn normalize_expr_key(s: &str) -> String {
@@ -222,9 +250,14 @@ pub fn exact_eq_cast_for_collation(d: &D, ty: &DT, col: C) -> Option<D> {
     { return Some(D::Enum((i + 1) as u16, m.clone())); }
     let c = d.cast_to(ty).ok()?; (cmp_datum_collation(&c, d, col) == Equal).then_some(c)
 }
-fn cast_bound(d: &D, ty: &DT, lo: bool, inc: bool, cc: C) -> Option<Rb<D>> {
+fn cast_bound(d: &D, ty: &DT, lo: bool, inc: bool, cc: C, pfx_len: Option<u32>) -> Option<Rb<D>> {
     go!(req !d.is_null());
-    let wrap = |c: D, fi: bool| { let n = normalize_datum_for_collation(&c, cc); go!(iff inc || fi => Included(n), Excluded(n)) }; match (ty, d) {
+    let wrap = |c: D, fi: bool| {
+        let tr = trunc_raw(&c, pfx_len);
+        let n = normalize_datum_for_collation(&tr, cc);
+        // Prefix truncation maps distinct full values onto the same prefix, so strict bounds must widen to Included.
+        go!(iff inc || fi || pfx_len.is_some() => Included(n), Excluded(n))
+    }; match (ty, d) {
         (DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt, _) => {
             let (iv, f) = match d {
                 D::Int64(i) => (*i, false),
@@ -276,7 +309,10 @@ fn tighten(dst: &mut Rb<D>, cand: Rb<D>, lo: bool, ok: &mut bool) {
     }; go!(do rep => *dst = cand);
 }
 pub(crate) fn find_col_range_for(cs: &[&E], rel: Option<&str>, col: &str, ty: &DT, cc: C) -> Option<(Rb<D>, Rb<D>)> {
-    let (mut lo, mut hi, mut ok) = (Unbounded, Unbounded, false); let cb = |e: &E, l, i| eval_const(e).and_then(|d| cast_bound(&d, ty, l, i, cc));
+    find_col_range_for_pfx(cs, rel, col, ty, cc, None)
+}
+pub(crate) fn find_col_range_for_pfx(cs: &[&E], rel: Option<&str>, col: &str, ty: &DT, cc: C, pfx_len: Option<u32>) -> Option<(Rb<D>, Rb<D>)> {
+    let (mut lo, mut hi, mut ok) = (Unbounded, Unbounded, false); let cb = |e: &E, l, i| eval_const(e).and_then(|d| cast_bound(&d, ty, l, i, cc, pfx_len));
     for &c in cs {
         let pair = if let Some(((), op, ve)) = mbin(c, Some(cc), |e| is_col_ref_for(e, rel, col).then_some(()))
         {
@@ -291,11 +327,17 @@ pub(crate) fn find_col_range_for(cs: &[&E], rel: Option<&str>, col: &str, ty: &D
             && is_col_ref_for(t, rel, col) && matches!(ty, DT::Varchar(_) | DT::Text) && no_conflict(&[&**t, &**p], cc)
             && let Some(D::String(pat)) = eval_const(p) && !pat.contains('\\')
         {
-            let raw = &pat[..pat.find(['%', '_']).unwrap_or(pat.len())]; let lit = go!(iff cc.pad_space() => raw.trim_end_matches(' '), raw);
+            let raw_full = &pat[..pat.find(['%', '_']).unwrap_or(pat.len())];
+            let (raw_owned, truncated) = match pfx_len {
+                Some(n) if raw_full.chars().count() >= n as usize => (raw_full.chars().take(n as usize).collect::<String>(), true),
+                _ => (raw_full.to_string(), false),
+            };
+            let lit = go!(iff cc.pad_space() => raw_owned.trim_end_matches(' '), raw_owned.as_str());
             let good = !lit.is_empty() && cc != C::GbkChineseCi && (!cc.is_case_insensitive() || lit.is_ascii());
             go!(cont !good); let s = match cc { C::MysqlGeneralCi => lit.to_ascii_uppercase(),
                 x if x.is_case_insensitive() => lit.to_ascii_lowercase(), _ => lit.to_string() };
-            let hb = next_utf8_prefix(&s).map_or(Unbounded, |h| Excluded(D::String(h))); (Included(D::String(s)), hb)
+            let hb = if truncated { Included(D::String(s.clone())) } else { next_utf8_prefix(&s).map_or(Unbounded, |h| Excluded(D::String(h))) };
+            (Included(D::String(s)), hb)
         } else { continue }; tighten(&mut lo, pair.0, true, &mut ok); tighten(&mut hi, pair.1, false, &mut ok);
     }
     ok.then_some((lo, hi))

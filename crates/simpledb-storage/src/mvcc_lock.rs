@@ -166,18 +166,50 @@ impl PessimisticWaitState {
         self.queues.entry(key.clone()).or_default().push_back((wid, waiter_ts, n.clone()));
         self.wait_for.entry(waiter_ts).or_default().push((wid, holder_ts)); Ok((wid, n))
     }
-    fn unregister(&mut self, key: &[u8], waiter_ts: u64, wid: u64) {
-        if let Some(e) = self.wait_for.get_mut(&waiter_ts) { e.retain(|&(id, _)| id != wid); if e.is_empty() { self.wait_for.remove(&waiter_ts); } }
-        if let Some(q) = self.queues.get_mut(key) { q.retain(|&(id, _, _)| id != wid); if q.is_empty() { self.queues.remove(key); } }
+    fn unregister(&mut self, key: &[u8], waiter_ts: u64, wid: u64, hand_off: bool) {
+        if let Some(e) = self.wait_for.get_mut(&waiter_ts) {
+            e.retain(|&(id, _)| id != wid);
+            if e.is_empty() {
+                self.wait_for.remove(&waiter_ts);
+            }
+        }
+        if let Some(q) = self.queues.get_mut(key) {
+            let was_front = q.front().is_some_and(|&(id, _, _)| id == wid);
+            q.retain(|&(id, _, _)| id != wid);
+            if q.is_empty() {
+                self.queues.remove(key);
+            } else if hand_off && was_front && let Some((_, _, next)) = q.front() {
+                next.notify_one();
+            }
+        }
     }
-    fn wake_key(&mut self, key: &[u8]) { if let Some(q) = self.queues.get(key) { for (_, _, n) in q { n.notify_one(); } } }
-    fn wake_all(&mut self) { for q in self.queues.values() { for (_, _, n) in q { n.notify_one(); } } }
+    fn wake_key(&mut self, key: &[u8]) {
+        if let Some((_, _, n)) = self.queues.get(key).and_then(|q| q.front()) {
+            n.notify_one();
+        }
+    }
+    fn wake_all(&mut self) {
+        for q in self.queues.values() {
+            if let Some((_, _, n)) = q.front() {
+                n.notify_one();
+            }
+        }
+    }
 }
 
-struct PessimisticWaitGuard<'a> { state: &'a parking_lot::Mutex<PessimisticWaitState>, waiters: &'a AtomicUsize, key: &'a [u8], waiter_ts: u64, wid: u64 }
+struct PessimisticWaitGuard<'a> {
+    state: &'a parking_lot::Mutex<PessimisticWaitState>,
+    waiters: &'a AtomicUsize,
+    key: &'a [u8],
+    waiter_ts: u64,
+    wid: u64,
+    hand_off_on_drop: bool,
+}
 impl Drop for PessimisticWaitGuard<'_> {
     fn drop(&mut self) {
-        self.state.lock().unregister(self.key, self.waiter_ts, self.wid);
+        self.state
+            .lock()
+            .unregister(self.key, self.waiter_ts, self.wid, self.hand_off_on_drop);
         self.waiters.fetch_sub(1, SC);
     }
 }
@@ -254,20 +286,35 @@ impl CellLockTable {
                             }
                             let rem = dl.saturating_duration_since(Instant::now());
                             if rem.is_zero() { return Err(if cur.lock_type == LockKind::Pessimistic { E::LockWaitTimeout } else { cur.key_locked_err(now) }); }
+                            let holder_rem_ms = cur
+                                .created_unix_ms
+                                .saturating_add(u64::from(cur.ttl_ms))
+                                .saturating_sub(now)
+                                .max(1);
+                            let sleep_dur = rem.min(ms(holder_rem_ms));
                             let (wid, notify) = self.4.lock().register(&k, lock.start_ts, cur.start_ts)?;
                             self.5.fetch_add(1, SC);
-                            (wid, notify, rem)
+                            (wid, notify, sleep_dur)
                         }
                     }
                 };
                 // Release key latch BEFORE sleeping so the lock owner can commit/rollback cleanly.
                 drop(latch);
-                let (wid, notify, rem) = wait_info;
-                let _wait_guard = PessimisticWaitGuard { state: &self.4, waiters: &self.5, key: &k, waiter_ts: lock.start_ts, wid };
+                let (wid, notify, sleep_dur) = wait_info;
+                let mut wait_guard = PessimisticWaitGuard {
+                    state: &self.4,
+                    waiters: &self.5,
+                    key: &k,
+                    waiter_ts: lock.start_ts,
+                    wid,
+                    hand_off_on_drop: true,
+                };
                 let fut = notify.notified(); tokio::pin!(fut);
                 fut.as_mut().enable(); if shard.0.read().locks.get(&k).is_some_and(|(cur, _)| cur.start_ts != lock.start_ts) {
-                    let _ = tokio::time::timeout(rem.min(ms(50)), fut).await;
+                    let _ = tokio::time::timeout(sleep_dur, fut).await;
                 }
+                // Continuing loop to try acquiring; only hand off wake to next FIFO waiter if cancelled mid-await.
+                wait_guard.hand_off_on_drop = false;
             }
         }
         pub fn release_in_memory_pessimistic_locks(&self, sts: u64, ks: &[B]) -> usize {

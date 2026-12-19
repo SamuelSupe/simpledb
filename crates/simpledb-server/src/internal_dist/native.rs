@@ -267,14 +267,24 @@ impl Cluster {
         };
         // All secondaries have durably applied the verdict; `Step::Complete` on the primary
         // is bookkeeping-only (repaired automatically by `reconcile_transaction` on crash),
-        // so run it asynchronously to cut 1 full Raft RTT off every Protocol::Two commit.
+        // so run it asynchronously under a bounded concurrency permit to cut 1 full Raft RTT
+        // off every Protocol::Two commit without allowing unbounded background task growth.
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let Ok(permit) = self.try_acquire_complete_slot() else {
+            return Ok(());
+        };
         let primary = v.plan.primary;
         let tx = v.plan.id;
         let cluster = self.clone();
         tokio::spawn(async move {
-            let _ = cluster
-                .transaction_step(primary, Step::Complete { tx, proofs })
-                .await;
+            let _permit = permit;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                cluster.transaction_step(primary, Step::Complete { tx, proofs }),
+            )
+            .await;
         });
         Ok(())
     }

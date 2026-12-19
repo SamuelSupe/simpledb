@@ -432,15 +432,13 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
 #[tokio::test]
 async fn deep_audit_object_store_idempotent_retry_and_catalog_drop_compaction() {
     use simpledb_common::codec::encode_db_key;
-    use simpledb_common::config::CoordinatorConfig;
     use simpledb_storage::coord::{WalEntryRef, build_metadata_backend};
     use simpledb_storage::manifest::Manifest;
     use simpledb_storage::store::{ConditionalPutError, ObjectStoreClient};
     let tmp = tempfile::tempdir().unwrap(); let cfg = StorageConfig {
         object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }, group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,..StorageConfig::default()
-    }; let store = ObjectStoreClient::new(&cfg.object_store).unwrap(); let backend = build_metadata_backend(&CoordinatorConfig::ObjectStore, store.clone()).await
-        .unwrap();
+    }; let store = ObjectStoreClient::new(&cfg.object_store).unwrap(); let backend = build_metadata_backend(store.clone());
     // 1. Idempotent retry on AlreadyExists succeeds when bytes match, fences when bytes differ!
     let wref = WalEntryRef {
         wal_seq: 1, writer_epoch: 1, max_ts: 1, commit_unix_ms: 1000,

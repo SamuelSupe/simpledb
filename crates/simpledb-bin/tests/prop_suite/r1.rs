@@ -21,14 +21,11 @@ use simpledb_common::{
     ApiKeyRole, Datum, DbError, Durability, IsolationLevel, Privilege, RbacGrant, RbacRole,
     TenantContext, TenantQuota, TenantStatus, TxToken, cmp_str_ci, rbac_pattern_matches,
 };
-use simpledb_router::pool::CellPool;
-use simpledb_router::proxy::is_safe_proxy_path;
 use simpledb_sdk::{SdkError, WireDatum, looks_like_write};
 use simpledb_server::auth_quota::{QuotaEnforcer, gcra_step_fp};
 use simpledb_server::dump::DumpDatum;
 use simpledb_server::migration::remap_tenant_key;
 use simpledb_server::oidc::parse_numeric_date;
-use simpledb_server::sse::SseFramer;
 use simpledb_sql::{QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
 use simpledb_storage::manifest::{EpochWalRange, Manifest, manifest_path, parse_any_manifest_path};
 use simpledb_storage::memtable::{EntryValue, MemTable};
@@ -431,14 +428,14 @@ proptest! {
     /// BUG-24: Manifest path parsing & orphan filter never deletes manifest with id > max_indexed_mid.
     #[test]
     fn prop_bug24_manifest_epoch_path_ordering_and_orphan_safety(
-        ids in proptest::collection::vec(1u64..100, 1..10), live_in_etcd in proptest::collection::vec(1u64..100, 1..5),
+        ids in proptest::collection::vec(1u64..100, 1..10), live_indexed in proptest::collection::vec(1u64..100, 1..5),
     ) {
-        let s3_set: HashSet<u64> = ids.into_iter().collect(); let etcd_set: HashSet<u64> = live_in_etcd.into_iter().collect();
-        let max_idx = *etcd_set.iter().max().unwrap();
+        let s3_set: HashSet<u64> = ids.into_iter().collect(); let idx_set: HashSet<u64> = live_indexed.into_iter().collect();
+        let max_idx = *idx_set.iter().max().unwrap();
         for &id in &s3_set { let p = manifest_path(id); prop_assert_eq!(parse_any_manifest_path(&p), Some((None, id))); }
-        // Post-fix BUG-24 delete candidates: in s3, NOT in etcd, AND id <= max_idx
-        let to_del: Vec<u64> = s3_set.iter().copied().filter(|&id| !etcd_set.contains(&id) && id <= max_idx).collect();
-        for id in to_del { prop_assert!(!etcd_set.contains(&id)); prop_assert!(id <= max_idx); }
+        // Post-fix BUG-24 delete candidates: in s3, NOT indexed, AND id <= max_idx
+        let to_del: Vec<u64> = s3_set.iter().copied().filter(|&id| !idx_set.contains(&id) && id <= max_idx).collect();
+        for id in to_del { prop_assert!(!idx_set.contains(&id)); prop_assert!(id <= max_idx); }
     }
     /// BUG-25: PrimaryStorage commits produce strictly monotonic LSNs & exact MVCC visibility.
     #[test]
@@ -705,25 +702,6 @@ proptest! {
         prop_assert_eq!(&mapped[..9], exp_pfx.as_ref()); prop_assert_eq!(&mapped[9..], suffix.as_slice());
         let mut bad = vec![bad_prefix]; bad.extend_from_slice(&[0u8; 10]); prop_assert!(remap_tenant_key(&bad, dst_tid).is_err());
     }
-    /// BUG-44: CellPool HA leader term monotonicity rejects stale leader terms.
-    #[test]
-    fn prop_bug44_object_store_ha_lease_term_monotonicity(t1 in 2u64..50, t_low in 1u64..50) {
-        let pool = CellPool::new("c1", "http://127.0.0.1:9001".into(), vec!["http://127.0.0.1:9002".into()]);
-        prop_assert!(pool.set_primary_with_term("http://127.0.0.1:9002".into(), Some(t1))); if t_low < t1 {
-            prop_assert!(!pool.set_primary_with_term("http://127.0.0.1:9001".into(), Some(t_low))); let cur_url = pool.primary().url.clone();
-            prop_assert_eq!(cur_url.as_str(), "http://127.0.0.1:9002");
-        }
-    }
-    /// BUG-45: Router proxy path SSRF guard rejects protocol-relative, relative & control-char paths.
-    #[test]
-    fn prop_bug45_proxy_path_ssrf_guard_and_cas_noop_skip(seg in "[a-zA-Z0-9._~-]{1,16}", host in "[a-z]{2,8}", ctrl in 0u8..0x20) {
-        prop_assume!(seg != "." && seg != "..");
-        let p_ok = format!("/v1/{seg}?k=1"); let p_proto = format!("//{host}.evil/v1");
-        let p_abs = format!("http://{host}.evil/v1"); let p_at = format!("@{host}.evil/v1");
-        let p_ctrl = format!("/v1/{}{seg}", ctrl as char); prop_assert!(is_safe_proxy_path(&p_ok));
-        prop_assert!(!is_safe_proxy_path(&p_proto)); prop_assert!(!is_safe_proxy_path(&p_abs));
-        prop_assert!(!is_safe_proxy_path(&p_at)); prop_assert!(!is_safe_proxy_path(&p_ctrl)); prop_assert!(!is_safe_proxy_path(""));
-    }
     /// BUG-46: SDK WireDatum WideDecimal encoding, strict retry allowlist {409,429}, and looks_like_write classifier.
     #[test]
     fn prop_bug46_sdk_wire_datum_wide_decimal_retry_allowlist_and_write_classifier(
@@ -737,25 +715,9 @@ proptest! {
         let q4 = format!("{cmt}SELECT 1"); prop_assert!(looks_like_write(&q1)); prop_assert!(looks_like_write(&q2)); prop_assert!(looks_like_write(&q3));
         prop_assert!(!looks_like_write(&q4));
     }
-    /// BUG-47: SseFramer UTF-8 chunk-boundary homomorphism & OIDC parse_numeric_date >= 2^64 rejection.
+    /// BUG-47: OIDC parse_numeric_date accepts valid u64 and rejects >= 2^64 & negative numbers.
     #[test]
-    fn prop_bug47_sse_framer_utf8_chunk_homomorphism_and_oidc_numeric_date(
-        frames in proptest::collection::vec("[a-zA-Z0-9 你好🚀]{1,12}", 1..6), use_crlf in proptest::collection::vec(any::<bool>(), 1..6),
-        cuts in proptest::collection::vec(0usize..128, 1..12), ok_ts in 1u64..10_000_000_000,
-    ) {
-        let mut raw = Vec::new(); for (i, f) in frames.iter().enumerate() {
-            raw.extend_from_slice(b"data: "); raw.extend_from_slice(f.as_bytes());
-            if *use_crlf.get(i).unwrap_or(&false) { raw.extend_from_slice(b"\r\n\r\n"); } else { raw.extend_from_slice(b"\n\n"); }
-        }
-        let mut sorted_cuts: Vec<usize> = cuts.into_iter().map(|c| c % (raw.len() + 1)).collect(); sorted_cuts.sort_unstable();
-        sorted_cuts.dedup(); let mut framer = SseFramer::default(); let mut got = Vec::new(); let mut prev = 0;
-        for c in sorted_cuts.into_iter().chain(std::iter::once(raw.len())) {
-            framer.push(&raw[prev..c]); while let Some(fr) = framer.next_frame() { got.push(fr); }
-            prev = c;
-        }
-        let expected: Vec<String> = frames.into_iter().map(|f| format!("data: {f}")).collect(); prop_assert_eq!(got, expected);
-        prop_assert_eq!(framer.buffered_len(), 0);
-        // BUG-47b: parse_numeric_date accepts valid u64 and rejects >= 2^64 & negative numbers
+    fn prop_bug47_oidc_numeric_date(ok_ts in 1u64..10_000_000_000) {
         prop_assert_eq!(parse_numeric_date(&json!(ok_ts)), Some(ok_ts)); prop_assert_eq!(parse_numeric_date(&json!(u64::MAX as f64)), None);
         prop_assert_eq!(parse_numeric_date(&json!(1e20)), None); prop_assert_eq!(parse_numeric_date(&json!(-1.0)), None);
     }

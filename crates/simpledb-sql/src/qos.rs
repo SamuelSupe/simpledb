@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use simpledb_common::{Datum, DbError, DbResult, GlobalMemoryBudget, TenantContext, TenantId};
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
 
@@ -65,60 +65,103 @@ impl TenantMemRegistry {
             |e| e.value().clone(),
         );
         pub fn in_use_bytes(t: TenantId) -> u64 => self.0.get(&t).map_or(0, |e| e.value().load(Relaxed));
+        pub fn try_reserve_tenant(tid: TenantId, tenant_limit: u64, bytes: u64) -> DbResult<()> => {
+            if bytes == 0 { return Ok(()); }
+            let cap = tenant_limit.max(64u64 << 10);
+            let ctr = self.counter_for(tid);
+            ctr.try_update(AcqRel, Relaxed, |c| (c.saturating_add(bytes) <= cap).then(|| c + bytes))
+                .map_err(|c| DbError::QueryLimitExceeded(format!(
+                    "tenant working memory quota exceeded ({} > {cap} bytes)",
+                    c.saturating_add(bytes)
+                )))?;
+            if let Some(ref gb) = self.1 && !gb.try_reserve_sql(bytes) {
+                ctr.fetch_sub(bytes, AcqRel);
+                return Err(DbError::QueryLimitExceeded(format!(
+                    "node global SQL memory budget exceeded ({} + {bytes} > {} bytes)",
+                    gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
+                )));
+            }
+            Ok(())
+        };
+        pub fn release_tenant(tid: TenantId, bytes: u64) => {
+            if bytes == 0 { return; }
+            if let Some(e) = self.0.get(&tid) {
+                let _ = e.value().try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(bytes)));
+            }
+            if let Some(ref gb) = self.1 { gb.release_sql(bytes); }
+        };
         pub fn remove_tenant(tid: TenantId) => drop(self.0.remove(&tid));
     }
 }
-pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String, Option<Arc<GlobalMemoryBudget>>, AtomicU64);
+pub struct QosMemTracker(
+    u64,
+    u64,
+    AtomicU64,
+    AtomicU64,
+    Arc<AtomicU64>,
+    String,
+    Option<Arc<GlobalMemoryBudget>>,
+    AtomicU64,
+    parking_lot::Mutex<()>,
+);
 impl QosMemTracker {
     qos_fns! { self;
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.alloc_with_limit_reason(bytes, None);
         // Test the shared query limit with the reservation itself. Parallel scan
         // workers must not make admission decisions from a stale used_bytes().
         #[inline] fn alloc_with_limit_reason(bytes: u64, reason: Option<&'static str>) -> DbResult<()> => {
-            let next = (bytes > 0).then(|| self.2.fetch_add(bytes, Relaxed).saturating_add(bytes));
+            let next = (bytes > 0).then(|| self.2.fetch_add(bytes, AcqRel).saturating_add(bytes));
             next.filter(|&n| n > self.0 || n > self.3.load(Acquire)).map_or(Ok(()), |n| self.slow_alloc(bytes, n, reason))
         };
-        pub fn used_bytes() -> u64 => self.2.load(Relaxed);
+        pub fn used_bytes() -> u64 => self.2.load(Acquire);
         pub fn release(bytes: u64) => {
             if bytes > 0 {
                 let _ = self.2.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(bytes)));
                 const CHUNK: u64 = 64 << 10;
-                let mut cur_res = self.3.load(Acquire);
-                loop {
-                    let keep = self.2.load(Acquire).saturating_add(CHUNK);
-                    let excess = cur_res.saturating_sub(keep);
-                    if excess < CHUNK { break; }
+                if self.3.load(Acquire).saturating_sub(self.2.load(Acquire).saturating_add(CHUNK)) < CHUNK {
+                    return;
+                }
+                let _g = self.8.lock();
+                let cur_res = self.3.load(Acquire);
+                let keep = self.2.load(Acquire).saturating_add(CHUNK);
+                let excess = cur_res.saturating_sub(keep);
+                if excess >= CHUNK {
                     let drop_bytes = excess - (excess % CHUNK);
-                    match self.3.compare_exchange_weak(cur_res, cur_res - drop_bytes, AcqRel, Acquire) {
-                        Ok(_) => {
-                            let _ = self.4.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(drop_bytes)));
-                            if let Some(ref gb) = self.6 { gb.release_sql(drop_bytes); }
-                            break;
-                        }
-                        Err(next) => cur_res = next,
-                    }
+                    self.3.store(cur_res - drop_bytes, Release);
+                    let _ = self.4.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(drop_bytes)));
+                    if let Some(ref gb) = self.6 { gb.release_sql(drop_bytes); }
                 }
             }
         };
         #[cold] fn slow_alloc(bytes: u64, next: u64, reason: Option<&'static str>) -> DbResult<()> => {
-            let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |msg: String| {
-                let _ = self.2.try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(bytes)));
+            let (q, t, s) = (self.0, self.1, &self.5);
+            let fail = |msg: String| {
+                let _ = self.2.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(bytes)));
                 Err(DbError::QueryLimitExceeded(msg))
-            }; if next > q { return fail(reason.map_or_else(|| format!("query memory quota exceeded ({next} > {q} bytes)"), str::to_owned)); }
-            while next > res {
-                let (nd, cap) = (next - res, (64u64 << 10).min(q.saturating_sub(res))); let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });
+            };
+            if next > q {
+                return fail(reason.map_or_else(|| format!("query memory quota exceeded ({next} > {q} bytes)"), str::to_owned));
+            }
+            let _g = self.8.lock();
+            let mut res = self.3.load(Acquire);
+            let target = self.2.load(Acquire).min(q);
+            while target > res {
+                let (nd, cap) = (target - res, (64u64 << 10).min(q.saturating_sub(res)));
+                let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });
                 let add = |c: u64| [nd, want][usize::from(c.saturating_add(want) <= t)];
-                let upd = |c: u64| (c.saturating_add(add(c)) <= t).then(|| c + add(c)); match self.4.try_update(AcqRel, Relaxed, upd) {
+                let upd = |c: u64| (c.saturating_add(add(c)) <= t).then(|| c + add(c));
+                match self.4.try_update(AcqRel, Relaxed, upd) {
                     Ok(c) => {
                         let chunk = add(c);
                         if let Some(ref gb) = self.6 && !gb.try_reserve_sql(chunk) {
-                            self.4.fetch_sub(chunk, AcqRel);
+                            let _ = self.4.try_update(AcqRel, Relaxed, |v| Some(v.saturating_sub(chunk)));
                             return fail(format!(
                                 "node global SQL memory budget exceeded ({} + {chunk} > {} bytes)",
                                 gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
                             ));
                         }
-                        res = self.3.fetch_add(chunk, AcqRel).saturating_add(chunk);
+                        res = res.saturating_add(chunk);
+                        self.3.store(res, Release);
                         self.7.fetch_max(res, Relaxed);
                     }
                     Err(c) => return fail(format!("tenant '{s}' working memory quota exceeded ({} > {t} bytes)", c.saturating_add(nd))),
@@ -132,7 +175,7 @@ impl Drop for QosMemTracker {
     fn drop(&mut self) {
         let r = *self.3.get_mut();
         if r > 0 {
-            self.4.fetch_sub(r, AcqRel);
+            let _ = self.4.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(r)));
             if let Some(ref gb) = self.6 { gb.release_sql(r); }
         }
     }
@@ -147,7 +190,7 @@ impl QueryQos {
         @a pub fn new_with_global(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>, global: Option<Arc<GlobalMemoryBudget>>) -> Self => {
             let (q, f, s) = (&tenant.quota, 64u64 << 10, tenant.tenant_slug.clone());
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
-            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global, 0u64.into())); let now = Instant::now();
+            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global, 0u64.into(), parking_lot::Mutex::new(()))); let now = Instant::now();
             let capped = timeout.min(Duration::from_secs(86_400)); let deadline = now.checked_add(capped).unwrap_or(now);
             let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem, profile: Arc::new(QueryProfileCounters::default()) }
         };

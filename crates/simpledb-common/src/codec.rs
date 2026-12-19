@@ -809,6 +809,21 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                     return Fb;
                 }
                 let a = trim_pad_spaces(cell_bytes, *pad_space);
+                if vals.len() > 8 {
+                    let hit = if *ascii_ci {
+                        vals.binary_search_by(|v| {
+                            let vb = trim_pad_spaces(v.as_bytes(), *pad_space);
+                            vb.iter()
+                                .map(u8::to_ascii_uppercase)
+                                .cmp(a.iter().map(u8::to_ascii_uppercase))
+                        })
+                        .is_ok()
+                    } else {
+                        vals.binary_search_by(|v| trim_pad_spaces(v.as_bytes(), *pad_space).cmp(a))
+                            .is_ok()
+                    };
+                    return b2m(hit);
+                }
                 for v in vals {
                     let vb = trim_pad_spaces(v.as_bytes(), *pad_space);
                     if *ascii_ci {

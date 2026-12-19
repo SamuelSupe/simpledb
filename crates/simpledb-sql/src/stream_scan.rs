@@ -20,30 +20,62 @@ const STREAM_BATCH_ROWS: usize = 64;
 const STREAM_SCAN_PAGE: usize = 4096;
 const STREAM_CHANNEL_CAP: usize = 4;
 
-struct StreamBatchMemGuard { counter: Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>, bytes: u64 }
+struct StreamBatchMemGuard {
+    query_used: Arc<AtomicU64>,
+    counter: Arc<AtomicU64>,
+    global: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
+    bytes: u64,
+}
 impl Drop for StreamBatchMemGuard {
     fn drop(&mut self) {
         if self.bytes > 0 {
+            self.query_used.fetch_sub(self.bytes, Ordering::AcqRel);
             self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
             if let Some(ref gb) = self.global { gb.release_sql(self.bytes); }
         }
     }
 }
 
-fn reserve_batch_mem(counter: &Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>, tenant_slug: &str, max_query_bytes: u64, max_tenant_bytes: u64, bytes: u64) -> DbResult<StreamBatchMemGuard> {
-    if bytes > max_query_bytes { return Err(DbError::QueryLimitExceeded(format!("query memory quota exceeded ({bytes} > {max_query_bytes} bytes)"))); }
+fn reserve_batch_mem(
+    query_used: &Arc<AtomicU64>,
+    counter: &Arc<AtomicU64>,
+    global: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
+    tenant_slug: &str,
+    max_query_bytes: u64,
+    max_tenant_bytes: u64,
+    bytes: u64,
+) -> DbResult<StreamBatchMemGuard> {
+    if bytes == 0 {
+        return Ok(StreamBatchMemGuard { query_used: query_used.clone(), counter: counter.clone(), global, bytes: 0 });
+    }
+    if let Err(cur) = query_used.try_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
+        let n = c.saturating_add(bytes);
+        (n <= max_query_bytes).then_some(n)
+    }) {
+        return Err(DbError::QueryLimitExceeded(format!(
+            "query memory quota exceeded ({} > {max_query_bytes} bytes)",
+            cur.saturating_add(bytes)
+        )));
+    }
     match counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |c| { let n = c.saturating_add(bytes); (n <= max_tenant_bytes).then_some(n) }) {
         Ok(_) => {
             if let Some(ref gb) = global && !gb.try_reserve_sql(bytes) {
                 counter.fetch_sub(bytes, Ordering::AcqRel);
+                query_used.fetch_sub(bytes, Ordering::AcqRel);
                 return Err(DbError::QueryLimitExceeded(format!(
                     "node global SQL memory budget exceeded ({} + {bytes} > {} bytes)",
                     gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
                 )));
             }
-            Ok(StreamBatchMemGuard { counter: counter.clone(), global, bytes })
+            Ok(StreamBatchMemGuard { query_used: query_used.clone(), counter: counter.clone(), global, bytes })
         }
-        Err(cur) => Err(DbError::QueryLimitExceeded(format!("tenant '{tenant_slug}' working memory quota exceeded ({} > {max_tenant_bytes} bytes)", cur.saturating_add(bytes)))),
+        Err(cur) => {
+            query_used.fetch_sub(bytes, Ordering::AcqRel);
+            Err(DbError::QueryLimitExceeded(format!(
+                "tenant '{tenant_slug}' working memory quota exceeded ({} > {max_tenant_bytes} bytes)",
+                cur.saturating_add(bytes)
+            )))
+        }
     }
 }
 
@@ -178,9 +210,10 @@ pub(crate) async fn try_start_stream_select(
         let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
         let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
         let global_budget = tmem_c.global_budget();
+        let query_used = Arc::new(AtomicU64::new(0));
         let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), global_budget.clone()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
-            Ok(StreamBatch { rows, _mem: reserve_batch_mem(&tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
+            Ok(StreamBatch { rows, _mem: reserve_batch_mem(&query_used, &tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
         }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {
             if limit == Some(0) { return Ok(()); }
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
@@ -193,10 +226,13 @@ pub(crate) async fn try_start_stream_select(
                 None
             };
             let (mut scanned, mut skipped, mut emitted) = (0u64, 0usize, 0usize);
-            let (mut batch, mut row_buf, mut blob_buf, ncols) = (Vec::with_capacity(STREAM_BATCH_ROWS), Vec::with_capacity(schema.columns.len()), Vec::new(), schema.columns.len());
+            let batch_byte_cap = (max_q_mem / 16).min(max_t_mem / 16).clamp(16 << 10, 512 << 10);
+            let (mut batch, mut batch_bytes, mut row_buf, mut blob_buf, ncols) =
+                (Vec::with_capacity(STREAM_BATCH_ROWS), 0u64, Vec::with_capacity(schema.columns.len()), Vec::new(), schema.columns.len());
             macro_rules! process_kv {
                 ($rk:expr, $rv:expr) => {{
                     scanned += 1;
+                    if (scanned & 255) == 0 { qos.check_deadline()?; }
                     if tenant_c.quota.max_scan_rows > 0 && scanned > tenant_c.quota.max_scan_rows {
                         return Err(DbError::QueryLimitExceeded(format!("scan row limit exceeded ({scanned} > {})", tenant_c.quota.max_scan_rows)));
                     }
@@ -212,8 +248,8 @@ pub(crate) async fn try_start_stream_select(
                     }
                     if !fast_ok {
                         row_buf = match needed_mask.as_deref() {
-                            Some(m) => decode_row_with_mask(&ctx, None, &schema, &$rk[prefix.len()..], $rv, m, true).await?,
-                            None => decode_row_with_pruning(&ctx, None, &schema, &$rk[prefix.len()..], $rv, None, true).await?,
+                            Some(m) => decode_row_with_mask(&ctx, None, &schema, &$rk[prefix.len()..], $rv, m, false).await?,
+                            None => decode_row_with_pruning(&ctx, None, &schema, &$rk[prefix.len()..], $rv, None, false).await?,
                         };
                     }
                     let row_ref = &row_buf[..];
@@ -229,10 +265,12 @@ pub(crate) async fn try_start_stream_select(
                             StreamProj::Expr(e) => out_row.push(eval_expr(e, row_ref, &scope)?),
                         }
                     }
+                    batch_bytes = batch_bytes.saturating_add(approx_row_bytes(&out_row));
                     batch.push(out_row);
                     emitted += 1;
-                    if batch.len() >= STREAM_BATCH_ROWS {
+                    if batch.len() >= STREAM_BATCH_ROWS || batch_bytes >= batch_byte_cap {
                         let send_b = std::mem::replace(&mut batch, Vec::with_capacity(STREAM_BATCH_ROWS));
+                        batch_bytes = 0;
                         if tx.send(Ok(pack_batch(send_b)?)).await.is_err() { return Ok(()); }
                     }
                     if limit.is_some_and(|l| emitted >= l) {
@@ -278,13 +316,24 @@ pub(crate) async fn try_start_stream_select(
                                 let g = eng_c.min_retained_gc_ts();
                                 if snap_lsn < g { return Err(DbError::Storage(format!("as_of_lsn {snap_lsn} precedes compacted GC watermark {g}"))); }
                             }
-                            let (mut raw_page, mut has_more) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE), false);
+                            let page_byte_cap = ((max_q_mem / 4).min(max_t_mem / 4) as usize).clamp(64 << 10, 2 << 20);
+                            let (mut raw_page, mut has_more, mut page_bytes) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE.min(512)), false, 0usize);
                             scoped.visit_puts(&cursor, &r_end, snap_lsn, &mut |k, v| {
+                                let eb = k.len().saturating_add(v.len()).saturating_add(48);
+                                if !raw_page.is_empty() && page_bytes.saturating_add(eb) > page_byte_cap {
+                                    has_more = true;
+                                    return Ok(false);
+                                }
+                                page_bytes = page_bytes.saturating_add(eb);
                                 raw_page.push((k.to_vec(), v.clone()));
-                                if raw_page.len() >= STREAM_SCAN_PAGE { has_more = true; return Ok(false); }
+                                if raw_page.len() >= STREAM_SCAN_PAGE || page_bytes >= page_byte_cap {
+                                    has_more = true;
+                                    return Ok(false);
+                                }
                                 Ok(true)
                             }).await?;
                             if raw_page.is_empty() { break; }
+                            let _page_mem = reserve_batch_mem(&query_used, &tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, page_bytes as u64)?;
                             let last_key = raw_page.last().unwrap().0.clone();
                             if let Some((idx, nc)) = idx_info {
                                 let mut row_keys = Vec::with_capacity(raw_page.len());

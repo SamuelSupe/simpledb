@@ -311,12 +311,12 @@ fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
     g!(r crate::rel_plan::expr_contains_any_subquery_pub(stmt.as_ref()) => None);
     count_valid_phs(stmt.as_ref())?; let mut cur = 0usize; let (name, alias, we, op) = match stmt.as_ref() {
         St::Update(u) => {
-            let (name, alias) = tbl_ref(&u.table.relation)?; let tname = name.0.last()?.to_string().trim_matches('`').to_string();
+            let (name, alias) = tbl_ref(&u.table.relation)?; let tname = ex::object_name_part(name.0.last()?);
             let rel = alias.unwrap_or(&tname); let fs = match u.assignments.as_slice() {
                 [asg] => {
                     let obj = g!(p &asg.target, a::AssignmentTarget::ColumnName(o) => o; None); let sc = match obj.0.as_slice() {
-                        [c] => c.to_string().trim_matches('`').to_string(), [q, c] if ieq(q.to_string().trim_matches('`'), rel) =>
-                            c.to_string().trim_matches('`').to_string(),
+                        [c] => ex::object_name_part(c), [q, c] if ieq(&ex::object_name_part(q), rel) =>
+                            ex::object_name_part(c),
                         _ => return None,
                     };
                     // SQL-P0-2: exact `?`/`$N` indexing + `is_deterministic_expr` guard on Const.
@@ -339,14 +339,14 @@ fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
                 || !first.joins.is_empty() || sel.from.len() != 1 || query_has_agg(sel)
                 || crate::window::projection_has_window(&sel.projection)
                 || sel.having.is_some() || has_unsup_sel_clause(q, sel) => None);
-            let (name, alias) = tbl_ref(&first.relation)?; let tname = name.0.last()?.to_string().trim_matches('`').to_string();
+            let (name, alias) = tbl_ref(&first.relation)?; let tname = ex::object_name_part(name.0.last()?);
             let rel = alias.unwrap_or(&tname); cur = sel.projection.iter().filter_map(proj_expr).filter_map(count_valid_phs).map(|x| x.0).sum();
             let (limit, offset) = extract_limit_offset(q).ok()?; let proj = (cur == 0).then(|| sel.projection.iter().map(|it| match it {
                 Si::Wildcard(_) => Some(None), Si::UnnamedExpr(e) => Some(Some(col_match_rel(e, rel)?)), _ => None,
             }).collect::<Option<Vec<_>>>()).flatten(); (name, alias, sel.selection.as_ref(), g!(m PointOp::Select => proj, limit, offset))
         }
         _ => return None,
-    }; let p = |i: usize| name.0[i].to_string().trim_matches('`').to_string();
+    }; let p = |i: usize| ex::object_name_part(&name.0[i]);
     let (db, table) = match name.0.len() { 1 => (None, p(0)), 2 => (Some(p(0)), p(1)), _ => return None }; let (l, r) = eq_bin(we?)?;
     Some(g!(m CompiledPointSql => db, col: col_match_rel(l, alias.unwrap_or(&table))?, table, param_idx: ph_idx(r, &mut cur)?, op))
 };

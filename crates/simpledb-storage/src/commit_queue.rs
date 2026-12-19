@@ -82,37 +82,13 @@ impl CommitQueue {
                 });
             }
         }
-        pub(crate) fn record_overlap(&self, elapsed: Duration, extra: usize) {
-            self.inc(18, elapsed.as_micros() as u64);
-            self.inc(26, 1);
-            self.inc(27, extra as u64);
-        }
-        pub(crate) fn record_collect(&self, prior_us: u64, budget: Duration, spent: Duration, extra: usize) {
-            self.inc(18, prior_us);
-            if budget.is_zero() { return; }
-            self.inc(19, budget.as_micros() as u64);
-            self.inc(20, spent.as_micros() as u64);
-            self.inc(21, 1);
-            self.inc(22, extra as u64);
-            self.inc(23, u64::from(extra == 0));
-            self.inc(24, spent.saturating_sub(budget).as_micros() as u64);
-        }
-        pub(crate) fn record_prestage(&self, hit: bool) { self.inc(if hit { 10 } else { 11 }, 1); }
         pub(crate) fn record_post_quorum_publish(&self, s: Instant) { self.inc(15, s.elapsed().as_micros() as u64); }
         pub(crate) fn record_pipelined_batch(&self) { self.inc(16, 1); }
-        pub(crate) fn record_lease_wait(&self) { self.inc(17, 1); }
-        pub(crate) fn record_archive_wait(&self) { self.inc(29, 1); }
-        pub(crate) fn lease_budget(&self) -> Duration {
-            let avg = self.quorum_confirm_ewma_us().saturating_mul(2);
-            let tail = self.6[28].load(RLX).saturating_add(self.oldest_pending_us());
-            Duration::from_micros(avg.max(tail).clamp(20_000, 150_000))
-        }
         pub(crate) fn quorum_confirm_ewma_us(&self) -> u64 { self.6[14].load(RLX) }
         pub(crate) fn oldest_pending_us(&self) -> u64 {
             self.4.lock().4.first_key_value().map_or(0, |(t, _)| t.elapsed().as_micros() as u64)
         }
         pub(crate) fn record_sync_confirmed(&self, n: usize) { self.inc(5, n as u64); }
-        pub(crate) fn record_voter_collect(&self, elapsed: Duration) { self.inc(8, 1); self.inc(9, elapsed.as_micros() as u64); }
         pub(crate) fn record_durability_wait(&self, s: Instant) { self.inc(6, 1); self.inc(7, s.elapsed().as_micros() as u64); }
         pub(crate) fn snapshot(&self) -> WalCommitMetrics {
             let (p, g) = (self.4.lock(), |i: usize| self.6[i].load(RLX)); WalCommitMetrics {

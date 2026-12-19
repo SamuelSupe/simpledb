@@ -195,7 +195,7 @@ pub struct Join {
     lsn: Lsn, hidden_order: usize, pub(super) budget: CellBudget,
 }
 
-pub struct JoinIndex<'a> { rows: &'a [Row], index: HashMap<EqKey, Vec<usize>>, slow: bool, has_enum: bool, has_bytes: bool, index_bytes: u64 }
+pub struct JoinIndex<'a> { rows: &'a [Row], index: HashMap<EqKey, Vec<usize>>, slow: bool, has_enum: bool, has_bytes: bool, has_temporal: bool, has_str: bool, index_bytes: u64 }
 
 impl Join {
     /// Validate grouped/aggregated JOIN query semantics at plan time so `EXPLAIN DISTRIBUTED`
@@ -232,14 +232,25 @@ impl Join {
         left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM], l_ki: usize,
         ra: &str, rc: &[CM], r_ki: usize, is_left: bool, sql: &str, params: &[D], lsn: Lsn, project_order: bool,
     ) -> DbResult<Self> {
-        let (mut scope, mut slow, mut bytes, mut has_enum, mut collation) = (RowScope::default(), false, false, false, C::Utf8mb4Bin);
+        let (mut scope, mut slow, mut bytes, mut has_enum, mut has_temporal, mut has_str, mut collation) =
+            (RowScope::default(), false, false, false, false, false, C::Utf8mb4Bin);
         for (side, (s, alias, cols, idx)) in [(Some(left), la, lc, l_ki), (right, ra, rc, r_ki)].into_iter().enumerate() {
             if idx >= cols.len() { return Err(sem("invalid JOIN key")); }
             for (i, c) in cols.iter().enumerate() {
                 let col = s.and_then(|s| s.column_index(&c.name).and_then(|k| s.columns.get(k))); let cc = col.map_or(C::Utf8mb4Bin, |c| c.collation);
-                if i == idx && let Some(col) = col {
-                    collation = if side == 0 { cc } else { combine_collation(collation, cc) }; slow |= matches!(col.data_type, DT::Json);
-                    bytes |= matches!(col.data_type, DT::Blob); has_enum |= matches!(col.data_type, DT::Enum(_));
+                if i == idx {
+                    if let Some(col) = col {
+                        collation = if side == 0 { cc } else { combine_collation(collation, cc) }; slow |= matches!(col.data_type, DT::Json);
+                        bytes |= matches!(col.data_type, DT::Blob); has_enum |= matches!(col.data_type, DT::Enum(_));
+                        has_temporal |= matches!(col.data_type, DT::Date | DT::DateTime | DT::Timestamp | DT::DateTimeFsp(_) | DT::TimestampFsp(_));
+                        has_str |= matches!(col.data_type, DT::Varchar(_) | DT::Text);
+                    } else {
+                        let dt_u = c.data_type.to_ascii_uppercase();
+                        if dt_u.starts_with("DATE") || dt_u.starts_with("TIMESTAMP") { has_temporal = true; }
+                        else if dt_u == "ANY" { has_temporal = true; has_str = true; }
+                        else if dt_u.starts_with("VARCHAR") || dt_u == "TEXT" { has_str = true; }
+                        else if dt_u == "JSON" { slow = true; }
+                    }
                 }
                 scope.bindings.push(ColumnBinding { table_alias: Some(alias.into()), col_name: c.name.clone(), index: scope.bindings.len(), collation: cc });
             }
@@ -268,9 +279,13 @@ impl Join {
         let filter = sel.selection.as_ref().map(|e| PredStep::compile(e, &scope));
         let cap = (order.is_none() && sel.distinct.is_none() && grouped.is_none()).then(|| limit.map(|k| k.saturating_add(offset))).flatten(); Ok(Self {
             keys: [l_ki, r_ki], collation, outer: is_left,
-            slow: slow || (bytes && (collation.normalizes_keys() || has_enum || right.is_none())) || (has_enum && right.is_none()),
+            slow: slow || (has_temporal && has_str) || (bytes && (collation.normalizes_keys() || has_enum || right.is_none())) || (has_enum && right.is_none()),
             scope, filter, null_right: vec![D::Null; rc.len()], scratch_row: Vec::with_capacity(lc.len() + rc.len()), projection, grouped, out: Vec::new(), cap, ordered_cap: None, lsn, hidden_order, budget: CellBudget::new(),
         })
+    }
+    pub fn with_qos(mut self, qos: &crate::qos::QueryQos) -> Self {
+        self.budget = CellBudget::from_qos(qos);
+        self
     }
     pub fn hidden_order_cols(&self) -> usize { self.hidden_order }
     pub fn check_deadline(&self) -> DbResult<()> { self.budget.check_deadline() }
@@ -286,11 +301,19 @@ impl Join {
         let mut h = DefaultHasher::new(); EqKey::from_datum(key, self.collation).hash(&mut h); Ok(h.finish())
     }
     pub fn build<'a>(&self, rows: &'a [Row]) -> DbResult<JoinIndex<'a>> {
-        let (mut index, mut temp, mut has_enum, mut has_bytes, mut has_json) = (HashMap::<EqKey, Vec<usize>>::new(), CellBudget::new(), false, false, false);
+        let (mut index, mut temp, mut has_enum, mut has_bytes, mut has_json, mut has_temporal, mut has_str) =
+            (HashMap::<EqKey, Vec<usize>>::new(), self.budget.fork_worker(1), false, false, false, false, false);
         for r in rows {
-            match r.get(self.keys[1]) { Some(D::Enum(..)) => has_enum = true, Some(D::Bytes(_)) => has_bytes = true, Some(D::Jsonb(_)) => has_json = true, _ => {} }
+            match r.get(self.keys[1]) {
+                Some(D::Enum(..)) => has_enum = true,
+                Some(D::Bytes(_)) => has_bytes = true,
+                Some(D::Jsonb(_)) => has_json = true,
+                Some(D::Date(_) | D::Timestamp(_)) => has_temporal = true,
+                Some(D::String(_)) => has_str = true,
+                _ => {}
+            }
         }
-        let slow = self.slow || has_json || (self.collation.normalizes_keys() && has_bytes) || (has_bytes && has_enum); if !slow {
+        let slow = self.slow || has_json || (has_temporal && has_str) || (self.collation.normalizes_keys() && has_bytes) || (has_bytes && has_enum); if !slow {
             for (i, row) in rows.iter().enumerate() {
                 self.budget.tick(i)?; if let Some(k) = row.get(self.keys[1]).filter(|d| !d.is_null()) {
                     let ek = EqKey::from_datum(k, self.collation);
@@ -299,7 +322,7 @@ impl Join {
                 }
             }
         }
-        Ok(JoinIndex { rows, index, slow, has_enum, has_bytes, index_bytes: temp.mem })
+        Ok(JoinIndex { rows, index, slow, has_enum, has_bytes, has_temporal, has_str, index_bytes: temp.mem })
     }
     pub fn probe(&mut self, build: &JoinIndex<'_>, rows: &[Row]) -> DbResult<()> {
         self.budget.charge_mem(build.index_bytes)?;
@@ -307,7 +330,7 @@ impl Join {
             for (i, left) in rows.iter().enumerate() {
                 if self.done() { break; }
                 self.budget.tick(i)?; let mut any = false; if let Some(k) = left.get(self.keys[0]).filter(|v| !v.is_null()) {
-                    if build.slow || matches!(k, D::Jsonb(_)) || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_))) || (build.has_enum && matches!(k, D::Bytes(_))) || (build.has_bytes && matches!(k, D::Enum(..))) {
+                    if build.slow || matches!(k, D::Jsonb(_)) || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_))) || (build.has_enum && matches!(k, D::Bytes(_))) || (build.has_bytes && matches!(k, D::Enum(..))) || (build.has_temporal && matches!(k, D::String(_))) || (build.has_str && matches!(k, D::Date(_) | D::Timestamp(_))) {
                         for (j, right) in build.rows.iter().enumerate() {
                             self.budget.tick(j)?;
                             if right.get(self.keys[1]).is_some_and(|r| !r.is_null() && cmp_datum_collation(k, r, self.collation) == Ordering::Equal) {

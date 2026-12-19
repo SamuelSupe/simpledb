@@ -84,9 +84,9 @@ afns! {
         let on_dup = match ins.on { Some(OnInsert::DuplicateKeyUpdate(a)) => Some(a), _ => None }; for (on, p) in [
             (true, P::Insert), (replace_into || on_dup.is_some(), P::Update), (replace_into, P::Delete), (returning.is_some(), P::Select),
         ] { if on { ctx.priv_check(ctx.database, Some(&tname), p)?; } }
-        let temp_opt = crate::session::get_temp_table(ctx.database, &tname);
+        let temp_opt = crate::session::get_temp_table_schema(ctx.database, &tname);
         let schema = match &temp_opt {
-            Some((ts, _)) => Arc::new(ts.clone()),
+            Some(ts) => Arc::new(ts.clone()),
             None => { let s = ctx.need_tbl_dml(ctx.database, &tname, tx).await?; ctx.check_storage_quota(0)?; s }
         };
         let (targets, raw_rows): (Vec<usize>, Vec<Vec<D>>) = if !ins.assignments.is_empty() && ins.source.is_none() {
@@ -150,55 +150,79 @@ afns! {
         if temp_opt.is_some() {
             let ncols = schema.columns.len();
             let mut prov_tmpl = vec![false; ncols]; for &ci in &targets { prov_tmpl[ci] = true; }
-            let res = crate::session::with_temp_table_mut(ctx.database, &tname, |ts, store| {
-                let (mut aff, mut first_gen, mut ret_rows) = (0u64, None::<u64>, Vec::new());
-                let mut next_ai: u64 = store.iter().filter_map(|r| {
-                    ts.columns.iter().enumerate().find(|(_, c)| c.auto_increment).and_then(|(i, _)| r[i].as_decimal().and_then(|d| d.to_u64()))
-                }).max().unwrap_or(0) + 1;
-                let mut pk_index: HashMap<Bytes, usize> = HashMap::with_capacity(store.len() + raw_rows.len());
-                for (pos, existing) in store.iter().enumerate() {
-                    pk_index.insert(encode_table_pk_suffix(ts, existing), pos);
-                }
-                for in_row in raw_rows {
-                    let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
-                    let mut row = vec![D::Null; ncols];
-                    for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &ts.columns[ci])?; }
-                    for (i, col) in ts.columns.iter().enumerate() {
-                        if col.generated.is_none() && !col.auto_increment && !prov_tmpl[i] { row[i] = default_column_value(col)?; }
+            let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
+            let res = crate::session::with_temp_table_budgeted(ctx.database, &tname, tmp_lim, |ts, store, mem| {
+                let orig_len = store.len();
+                let mut replaced: Vec<(usize, Row)> = Vec::new();
+                let body = (|| -> DbResult<_> {
+                    let (mut aff, mut first_gen, mut ret_rows) = (0u64, None::<u64>, Vec::new());
+                    let mut next_ai: u64 = store.iter().filter_map(|r| {
+                        ts.columns.iter().enumerate().find(|(_, c)| c.auto_increment).and_then(|(i, _)| r[i].as_decimal().and_then(|d| d.to_u64()))
+                    }).max().unwrap_or(0) + 1;
+                    let mut pk_index: HashMap<Bytes, usize> = HashMap::with_capacity(store.len() + raw_rows.len());
+                    for (pos, existing) in store.iter().enumerate() {
+                        pk_index.insert(encode_table_pk_suffix(ts, existing), pos);
                     }
-                    for (i, col) in ts.columns.iter().enumerate() {
-                        if col.generated.is_none() && col.auto_increment {
-                            if row[i].is_null() {
-                                row[i] = D::UInt64(next_ai).cast_to(&col.data_type)?;
-                                first_gen.get_or_insert(next_ai);
-                                next_ai += 1;
-                            } else if let Some(exp) = row[i].as_decimal().and_then(|d| d.to_u64()) {
-                                next_ai = next_ai.max(exp + 1);
+                    for (row_idx, in_row) in raw_rows.into_iter().enumerate() {
+                        if (row_idx & 255) == 0 { ctx.check_timeout()?; }
+                        let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
+                        let mut row = vec![D::Null; ncols];
+                        for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &ts.columns[ci])?; }
+                        for (i, col) in ts.columns.iter().enumerate() {
+                            if col.generated.is_none() && !col.auto_increment && !prov_tmpl[i] { row[i] = default_column_value(col)?; }
+                        }
+                        for (i, col) in ts.columns.iter().enumerate() {
+                            if col.generated.is_none() && col.auto_increment {
+                                if row[i].is_null() {
+                                    row[i] = D::UInt64(next_ai).cast_to(&col.data_type)?;
+                                    first_gen.get_or_insert(next_ai);
+                                    next_ai += 1;
+                                } else if let Some(exp) = row[i].as_decimal().and_then(|d| d.to_u64()) {
+                                    next_ai = next_ai.max(exp + 1);
+                                }
                             }
                         }
-                    }
-                    populate_generated_columns(ts, &mut row)?;
-                    if let Err(e) = validate_row(ts, &row) {
-                        if ignore_errs { continue; } else { return Err(e); }
-                    }
-                    let new_pk = encode_table_pk_suffix(ts, &row);
-                    if let Some(&pos) = pk_index.get(&new_pk) {
-                        if replace_into {
-                            store[pos] = row.clone(); aff += 2;
-                            if returning.is_some() { ret_rows.push(row); }
-                        } else if ignore_errs {
-                            continue;
-                        } else {
-                            return Err(DbError::DuplicateKey("PRIMARY".into()));
+                        populate_generated_columns(ts, &mut row)?;
+                        if let Err(e) = validate_row(ts, &row) {
+                            if ignore_errs { continue; } else { return Err(e); }
                         }
-                    } else {
-                        if returning.is_some() { ret_rows.push(row.clone()); }
-                        let pos = store.len();
-                        pk_index.insert(new_pk, pos);
-                        store.push(row); aff += 1;
+                        let row_bytes = crate::qos::approx_row_bytes(&row);
+                        let new_pk = encode_table_pk_suffix(ts, &row);
+                        if let Some(&pos) = pk_index.get(&new_pk) {
+                            if replace_into {
+                                let old_bytes = crate::qos::approx_row_bytes(&store[pos]);
+                                let next_total = mem.cur_total().saturating_sub(old_bytes).saturating_add(row_bytes);
+                                mem.set_total(next_total)?;
+                                if pos < orig_len {
+                                    replaced.push((pos, std::mem::replace(&mut store[pos], row.clone())));
+                                } else {
+                                    store[pos] = row.clone();
+                                }
+                                aff += 2;
+                                if returning.is_some() { ctx.charge_row(&row)?; ret_rows.push(row); }
+                            } else if ignore_errs {
+                                continue;
+                            } else {
+                                return Err(DbError::DuplicateKey("PRIMARY".into()));
+                            }
+                        } else {
+                            let next_total = mem.cur_total().saturating_add(row_bytes);
+                            mem.set_total(next_total)?;
+                            if returning.is_some() { ctx.charge_row(&row)?; ret_rows.push(row.clone()); }
+                            let pos = store.len();
+                            pk_index.insert(new_pk, pos);
+                            store.push(row); aff += 1;
+                        }
+                    }
+                    Ok((ret_rows, aff, first_gen))
+                })();
+                if body.is_err() {
+                    store.truncate(orig_len);
+                    for (pos, old_row) in replaced.into_iter().rev() {
+                        store[pos] = old_row;
                     }
                 }
-                Ok((ret_rows, aff, first_gen))
+                body
             }).ok_or_else(|| DbError::TableNotFound(tname.clone()))??;
             return finish_dml(ctx, tx, &schema, (None, returning, res)).await;
         }
@@ -407,7 +431,7 @@ afns! {
         let lctx = ctx.with_db(&eff_db); let ctx = &lctx;
         let is_upd = matches!(op, DmlOp::Update(_)); ctx.priv_check(ctx.database, Some(&tname), if is_upd { P::Update } else { P::Delete })?;
         if returning.is_some() { ctx.priv_check(ctx.database, Some(&tname), P::Select)?; }
-        if let Some((ts, trows)) = crate::session::get_temp_table(ctx.database, &tname) {
+        if let Some((ts, trows)) = crate::session::get_temp_table_qos(ctx.database, &tname, ctx.qos)? {
             let schema = Arc::new(ts);
             let (eff_rel, scope) = (alias.as_deref().unwrap_or(&schema.name), table_scope(&schema, alias.as_deref()));
             let limit_n = limit.as_ref().map(|e| eval_strict_limit(e, "LIMIT")).transpose()?;
@@ -418,6 +442,7 @@ afns! {
             let selection = match selection { Some(we) => Some(qe.hoist_uncorr(we, &oa, &mut isets).await?), None => None };
             let mut matched: Vec<usize> = Vec::new();
             for (i, r) in trows.iter().enumerate() {
+                if (i & 255) == 0 { ctx.check_timeout()?; }
                 if let Some(ref we) = selection && !orig_ctx.eval_pred(Some(tx), we, r, &scope, ctes).await? {
                     continue;
                 }
@@ -436,7 +461,8 @@ afns! {
             let mut updated_map: HashMap<usize, Row> = HashMap::new();
             let mut ret_rows = Vec::new();
             if let DmlOp::Update(ref assigns) = op {
-                for &idx in &matched {
+                for (mi, &idx) in matched.iter().enumerate() {
+                    if (mi & 255) == 0 { ctx.check_timeout()?; }
                     let mut nr = trows[idx].clone();
                     for a in assigns {
                         let cn = assignment_col(&a.target, Some(eff_rel))?;
@@ -447,16 +473,33 @@ afns! {
                     }
                     populate_generated_columns(&schema, &mut nr)?;
                     validate_row(&schema, &nr)?;
+                    ctx.charge_row(&nr)?;
                     if returning.is_some() { ret_rows.push(nr.clone()); }
                     updated_map.insert(idx, nr);
                 }
             } else if returning.is_some() {
-                for &idx in &matched { ret_rows.push(trows[idx].clone()); }
+                for &idx in &matched { ctx.charge_row(&trows[idx])?; ret_rows.push(trows[idx].clone()); }
             }
             let aff = matched.len() as u64;
             let del_set: HashSet<usize> = matched.into_iter().collect();
-            crate::session::with_temp_table_mut(ctx.database, &tname, |_, store| {
+            let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
+            crate::session::with_temp_table_budgeted(ctx.database, &tname, tmp_lim, |sc, store, mem| {
                 if is_upd {
+                    let mut seen_pks: HashSet<Bytes> = HashSet::with_capacity(store.len());
+                    for (i, existing) in store.iter().enumerate() {
+                        let candidate = updated_map.get(&i).unwrap_or(existing);
+                        let epk = encode_table_pk_suffix(sc, candidate);
+                        ensure!(seen_pks.insert(epk), DbError::DuplicateKey("PRIMARY".into()));
+                    }
+                    let mut delta_total = mem.cur_total();
+                    for (&idx, nr) in &updated_map {
+                        if idx < store.len() {
+                            let old_b = crate::qos::approx_row_bytes(&store[idx]);
+                            let new_b = crate::qos::approx_row_bytes(nr);
+                            delta_total = delta_total.saturating_sub(old_b).saturating_add(new_b);
+                            mem.set_total(delta_total)?;
+                        }
+                    }
                     for (idx, nr) in updated_map { if idx < store.len() { store[idx] = nr; } }
                 } else {
                     let mut keep = Vec::with_capacity(store.len());

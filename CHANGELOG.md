@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.2.0] - 2026-12-20
+
+### Architecture Simplification — Complete etcd & Legacy Managed Removal
+
+- **Zero External Coordinators (`simpledb-bin`, `simpledb-storage`, `simpledb-catalog`, `simpledb-tso`, `simpledb-server`, `simpledb-router`, `simpledb-common`)**:
+  - Completely removed `etcd-client`, the `simpledb-proto` crate, legacy managed HA / S3-etcd / multi-LS / read-replica / standalone-router / standalone-tso / replicated-WAL-voter code paths, legacy `deploy/k8s/` overlays, and superseded design docs (~39,500 net LOC deleted).
+  - Standardized the unified `simpledb` binary on two clean deployment architectures: **Single-Node (`standalone` / `primary`)** and **Native Multi-Raft (`server` / `cluster`)**, enforced continuously by the CI `Verify Zero etcd Dependencies` gate.
+
+### Deep Security, Stability & Performance Hardening
+
+- **Consensus, Multi-Raft & TSO Hardening (`simpledb-consensus`, `simpledb-tso`, `simpledb-server`, `simpledb-router`, `simpledb-catalog`)**:
+  - Hardened Raft WAL persistence, snapshot installation, leader lease fencing, and peer RPC transport framing, payload bounds, and authentication.
+  - Hardened TSO monotonicity, window reservation, lease renewal, and recovery boundaries across leadership transitions.
+  - Fixed Native Multi-Raft maintenance, membership transitions, cut publication, checkpoint verification, S3 backup/restore boundaries, and bounded retry/memory enforcement on HTTP ingress and internal compute RPCs.
+- **Storage, Transaction & Catalog Integrity (`simpledb-storage`, `simpledb-txn`, `simpledb-catalog`)**:
+  - Hardened SST v4.1 PAX block decoding, L1/L2 cache bounds, compaction & tombstone GC accounting, WAL persistence/fsync error propagation, and offline PITR validation.
+  - Fixed Percolator lock resolution, 2PC/Async Commit edge-case races, bounded transaction undo/write-buffer disk spilling, deadlock/timeout cleanup, and tenant/catalog isolation.
+- **SQL Engine, Server, CLI & SDK Reliability (`simpledb-sql`, `simpledb-server`, `simpledb-cli`, `simpledb-sdk`)**:
+  - Hardened expression evaluation, joins, aggregations, window functions, correlated subqueries, vectorized `vec_batch` / `partial_agg`, and compiled `fast_read` / `fast_write` paths against edge-case panics, overflow, and memory-quota bypasses.
+  - Enforced strict HTTP body/header/session/dump bounds, RBAC/OIDC/TLS validation, and rejected unsupported online `CREATE INDEX` on Multi-Raft partitioned tables; added targeted unit & integration regression tests across crates.
+
+### Benchmarks & Documentation Overhaul
+
+- **TPC-H Native Multi-Raft Harness**: Added `crates/simpledb-bin/tests/native_tpch.py` and `crates/simpledb-bin/tests/native_bench_util.py` for end-to-end 3-node TPC-H benchmarking.
+- **Documentation & OpenAPI 3.1 Sync**: Removed outdated historical design documents (including `docs/RAFT_PERSISTENCE_READ_INDEX_DESIGN.md`), synced [`docs/openapi.json`](docs/openapi.json) (`v2.2.0`, adding `/v1/identity`, `/v1/recovery/lookup`, `/v1/tx/status/{tx_id}` and removing obsolete replica/distributed-tx headers), updated [`docs/docs.html`](docs/docs.html), fixed CLI/prerequisite/default-flag inaccuracies in [`README.md`](README.md), [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md), [`docs/USER_GUIDE_EN.md`](docs/USER_GUIDE_EN.md), [`docs/NATIVE_CLUSTER.md`](docs/NATIVE_CLUSTER.md), and SDK READMEs, and eliminated all broken markdown links.
+
+---
+
 ## [2.1.0] - 2026-12-19
 
 ### Native Multi-Raft Consensus & S3 Archival Durability
@@ -71,7 +99,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 - Upgrade all Cell nodes, Routers, and client SDKs/CLI to `v2.0.0` before enabling `--distributed` (`SIMPLEDB_DISTRIBUTED=true`).
 - Existing single-cell, non-partitioned databases upgrade in place with zero schema migration and retain existing HTTP/JSON API, SQL, and backup/restore compatibility.
-- See the [English Distributed Guide](docs/USER_GUIDE_EN.md#10-distributed-partitioning-cross-shard-2pc--global-sql-v20), [中文分布式指南](docs/USER_GUIDE.md#10-分布式分区表跨分片-2pc-事务与全局-sqlv20), and [Preproduction Chaos Drill Guide](docs/PREPRODUCTION.md).
+- See the [English Distributed Guide](docs/USER_GUIDE_EN.md#10-multi-raft-distributed-partitioning-cross-shard-2pc--global-sql) and [中文分布式指南](docs/USER_GUIDE.md#10-multi-raft-分布式分区表跨分片-2pc-事务与全局-sql) (`docs/PREPRODUCTION.md` was removed in `v2.2.0` along with the legacy managed mode).
 
 ## [1.9.3] - 2026-12-14
 
@@ -142,7 +170,7 @@ Upgrade both the server and CLI before restoring backups with table locks. Route
 
 ### Upgrade and rollback
 
-Upgrade all nodes and recovery tools before enabling replicated WAL. For existing dedicated voters, upgrade voters one at a time before database nodes. Drain replicated WAL with a compatible primary before removing voters. For private append volumes, stop the primary and run `simpledb wal-export` before returning to v1.8.0. See the [English guide](docs/USER_GUIDE_EN.md#three-voter-wal-prototype) or [Chinese guide](docs/USER_GUIDE.md) for the full procedure.
+Upgrade all nodes and recovery tools before enabling replicated WAL. For existing dedicated voters, upgrade voters one at a time before database nodes. Drain replicated WAL with a compatible primary before removing voters. For private append volumes, stop the primary and run `simpledb wal-export` before returning to v1.8.0. See the [English guide](docs/USER_GUIDE_EN.md) or [Chinese guide](docs/USER_GUIDE.md) for current deployment procedures (dedicated replicated-WAL voters were superseded by Native Multi-Raft and removed in `v2.2.0`).
 
 ---
 
@@ -324,9 +352,9 @@ Upgrade all nodes and recovery tools before enabling replicated WAL. For existin
 - **Multi-Stage Container Image**: Added production [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) shipping `simpledb` (with embedded SimpleDB Studio UI & OpenAPI docs) and `simpledb-cli` on `debian:bookworm-slim` running as non-root UID `10001`.
 - **Two Kustomize Production Overlays (`deploy/k8s/`)**:
   - **Solution 1 (`deploy/k8s/overlays/s3-only`)**: Pure S3 / ObjectStore Lease HA with zero external coordinator dependencies.
-  - **Solution 2 (`deploy/k8s/overlays/s3-etcd`)**: S3 persistence + bundled 3-node etcd v3.5 StatefulSet (with 10Gi PVC per member, PDB, and external etcd support) plus an optional one-off [`coord-bootstrap-job.yaml`](deploy/k8s/overlays/s3-etcd/coord-bootstrap-job.yaml) for lossless migration from `s3-only` to `s3-etcd`.
+  - **Solution 2 (`deploy/k8s/overlays/s3-etcd`)**: S3 persistence + bundled 3-node etcd v3.5 StatefulSet (with 10Gi PVC per member, PDB, and external etcd support) plus an optional one-off `coord-bootstrap-job.yaml` for lossless migration from `s3-only` to `s3-etcd` *(legacy `deploy/k8s/` overlays were superseded by `deploy/native/k8s/` and removed in `v2.2.0`)*.
   - **Symmetric HA `StatefulSet` + Stateless `Router` Deployment**: 3-replica `simpledb-node` StatefulSet with Headless Service (`publishNotReadyAddresses: true`), `emptyDir` L2 cache & spill storage, `readOnlyRootFilesystem: true`, `startupProbe`/`readinessProbe`/`livenessProbe`, `preStop` drain, PodAntiAffinity, and PodDisruptionBudgets.
-  - **Optional Add-ons & Guide**: Added [`deploy/k8s/addons/minio-dev.yaml`](deploy/k8s/addons/minio-dev.yaml) (local evaluation MinIO with auto bucket init), [`deploy/k8s/addons/servicemonitor.yaml`](deploy/k8s/addons/servicemonitor.yaml) (Prometheus Operator scraping), and [`deploy/k8s/README.md`](deploy/k8s/README.md).
+  - **Optional Add-ons & Guide**: Added `deploy/k8s/addons/minio-dev.yaml` (local evaluation MinIO with auto bucket init), `deploy/k8s/addons/servicemonitor.yaml` (Prometheus Operator scraping), and `deploy/k8s/README.md` *(removed in `v2.2.0`)*.
 - **Kubernetes Runtime Hardening**:
   - Added `SIGTERM` + `SIGINT` graceful shutdown signal handling (`shutdown_signal()`) and configurable `SIMPLEDB_SHUTDOWN_DRAIN_MS` HTTP drain timeout across all node roles.
   - Added `SIMPLEDB_*` environment variable bindings for CLI flags (`SIMPLEDB_COORD_BACKEND`, `SIMPLEDB_NODE_ID`, `SIMPLEDB_ADVERTISE_URL`, `SIMPLEDB_STORAGE`, `SIMPLEDB_HA_STORAGE`, `SIMPLEDB_TOPOLOGY_STORAGE`, `SIMPLEDB_ADMIN_TOKEN`, `SIMPLEDB_ROUTER_ADMIN_TOKEN`, `SIMPLEDB_CELL_ID`, `SIMPLEDB_ETCD_PREFIX`, `SIMPLEDB_ETCD_MODE`, `SIMPLEDB_ETCD_USERNAME`, `SIMPLEDB_AUDIT_WEBHOOK_SECRET`).

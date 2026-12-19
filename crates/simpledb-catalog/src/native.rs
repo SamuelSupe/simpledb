@@ -174,6 +174,7 @@ impl Image {
 pub struct MetaMachine {
     spec: Arc<ClusterSpec>,
     image: RwLock<Option<Image>>,
+    last_applied_index: std::sync::atomic::AtomicU64,
     publications: tokio::sync::watch::Sender<u64>,
     sealed_for: tokio::sync::watch::Sender<u64>,
 }
@@ -185,6 +186,8 @@ impl MetaMachine {
     /// Called only after stopping the old local peer and its apply loop.
     pub fn unmount(&self) {
         *self.image.write() = None;
+        self.last_applied_index
+            .store(0, std::sync::atomic::Ordering::Release);
         self.publications.send_replace(0);
         self.sealed_for.send_replace(0);
     }
@@ -202,6 +205,7 @@ impl MetaMachine {
         Self {
             spec,
             image: RwLock::new(None),
+            last_applied_index: std::sync::atomic::AtomicU64::new(0),
             publications: tokio::sync::watch::channel(0).0,
             sealed_for: tokio::sync::watch::channel(0).0,
         }
@@ -491,7 +495,10 @@ impl StateMachine for MetaMachine {
             return Err(bad("wrong Meta group"));
         }
         let cmd = bincode::deserialize(command).map_err(bad)?;
-        bincode::serialize(&self.execute(at, cmd)).map_err(bad)
+        let out = bincode::serialize(&self.execute(at, cmd)).map_err(bad)?;
+        self.last_applied_index
+            .fetch_max(at.index, std::sync::atomic::Ordering::AcqRel);
+        Ok(out)
     }
     async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
         if self.image.read().as_ref().is_some_and(|s| {
@@ -507,10 +514,34 @@ impl StateMachine for MetaMachine {
     }
     async fn backup(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
         let image = self.image.read();
-        if image.is_none() {
+        if image.is_none()
+            || self
+                .last_applied_index
+                .load(std::sync::atomic::Ordering::Acquire)
+                > at.index
+        {
             return Ok(None);
         }
         Ok(Some(bincode::serialize(&(at, &*image)).map_err(bad)?))
+    }
+    fn prepare_backup(
+        &self,
+        at: Position,
+    ) -> Option<DbResult<Option<Box<dyn FnOnce() -> DbResult<Option<Vec<u8>>> + Send>>>> {
+        let image = self.image.read();
+        if image.is_none()
+            || self
+                .last_applied_index
+                .load(std::sync::atomic::Ordering::Acquire)
+                > at.index
+        {
+            return Some(Ok(None));
+        }
+        let snapshot = image.clone();
+        drop(image);
+        Some(Ok(Some(Box::new(move || {
+            Ok(Some(bincode::serialize(&(at, snapshot)).map_err(bad)?))
+        }))))
     }
     async fn stage(&self, at: Position, bytes: &[u8]) -> DbResult<()> {
         self.checked_image(at, bytes).map(drop)
@@ -524,6 +555,8 @@ impl StateMachine for MetaMachine {
             .is_some_and(|c| c.seals.is_empty());
         let ready = image.admission.round.saturating_sub(u64::from(sealing));
         *self.image.write() = Some(image);
+        self.last_applied_index
+            .store(at.index, std::sync::atomic::Ordering::Release);
         self.sealed_for.send_replace(ready);
         Ok(())
     }

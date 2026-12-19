@@ -19,6 +19,18 @@ mod adjacent;
 mod overlap;
 use overlap::{Inbox, ProofFence};
 
+/// Validate that any `MsgAppend` carries strictly contiguous entry indices starting at
+/// `msg.index + 1` (defense in depth against malformed peers and upstream raft-0.7.0 bugs).
+#[inline]
+pub(crate) fn valid_append_entries(msg: &Message) -> bool {
+    msg.get_msg_type() != MessageType::MsgAppend
+        || msg
+            .get_entries()
+            .iter()
+            .enumerate()
+            .all(|(i, e)| msg.index.checked_add(i as u64 + 1) == Some(e.index))
+}
+
 type Reply = oneshot::Sender<DbResult<Receipt>>;
 enum Action {
     Fence,
@@ -333,7 +345,7 @@ impl Peer {
         let applied = disk.base;
         let applied_term = disk.term(applied).map_err(fault)?;
         if applied != 0 {
-            let snapshot = disk.snapshot(applied, spec.peer).map_err(fault)?;
+            let snapshot = disk.load_snapshot_sync().map_err(fault)?;
             machine
                 .restore(
                     Position {
@@ -365,6 +377,10 @@ impl Peer {
             max_inflight_msgs: 64,
             max_uncommitted_size: settings.max_bytes as u64,
             max_committed_size_per_ready: 8 << 20,
+            // Kept enabled for single-RPC `propose_many` batching; coalescing in the driver loop
+            // flushes `ready()` before stepping again whenever `raft.msgs` holds an empty
+            // `MsgAppend`, avoiding upstream raft-0.7.0 `util::is_continuous_ents` merging
+            // non-contiguous re-probed entries onto an empty `MsgAppend`.
             batch_append: true,
             // Keep the full synchronous Ready path. raft-rs still broadcasts
             // for pending membership changes and ReadIndex heartbeats.
@@ -821,7 +837,7 @@ impl Peer {
             return false;
         }
         let until = self.0.lease_until_ns.load(Ordering::Acquire);
-        until != 0 && mono_now_ns() < until && self.is_serving_leader()
+        until != 0 && mono_now_ns() < until && self.is_serving_leader() && !self.has_outgoing()
     }
     /// Lock-free linearizable read proof while this leader holds a valid
     /// monotonic-clock quorum lease and has applied through its committed index.
@@ -831,7 +847,8 @@ impl Peer {
             return None;
         }
         let until = self.0.lease_until_ns.load(Ordering::Acquire);
-        if until == 0 || mono_now_ns() >= until || !self.is_serving_leader() {
+        if until == 0 || mono_now_ns() >= until || !self.is_serving_leader() || self.has_outgoing()
+        {
             return None;
         }
         let term = self.0.lease_term.load(Ordering::Acquire);
@@ -848,6 +865,7 @@ impl Peer {
             || mono_now_ns() >= until2
             || self.current_term() != term
             || !self.is_serving_leader()
+            || self.has_outgoing()
         {
             return None;
         }
@@ -1093,7 +1111,7 @@ impl Driver {
             && self.applied_term == r.term
             && r.lead_transferee.is_none()
             && !r.has_pending_conf()
-            && self.cached_conf.1.is_empty()
+            && r.prs().conf().to_conf_state().voters_outgoing.is_empty()
     }
     fn invalidate_lease(&mut self) {
         self.lease_until = None;
@@ -1162,8 +1180,28 @@ impl Driver {
         }
         self.waiting = 0;
     }
+    #[inline]
+    fn has_empty_append_in_msgs(&self) -> bool {
+        self.node
+            .raft
+            .msgs
+            .iter()
+            .any(|m| m.get_msg_type() == MessageType::MsgAppend && m.entries.is_empty())
+    }
     fn dispatch(&self, messages: Vec<Message>, failed: &mut Vec<(u64, bool)>) {
         for m in messages {
+            if !valid_append_entries(&m) {
+                debug_assert!(false, "refusing to send non-contiguous MsgAppend: {m:?}");
+                tracing::error!(
+                    group = self.spec.group.id,
+                    peer = self.spec.peer,
+                    to = m.to,
+                    index = m.index,
+                    entries = m.entries.len(),
+                    "dropped outbound non-contiguous MsgAppend"
+                );
+                continue;
+            }
             let Some(source) = self.endpoint.upgrade() else {
                 return;
             };
@@ -1209,7 +1247,7 @@ impl Driver {
         self.applied_term = done.term;
         self.node.advance_apply_to(done.index);
         if let Some(ep) = self.endpoint.upgrade() {
-            ep.applied.store(done.index, Ordering::Release);
+            ep.applied.fetch_max(done.index, Ordering::AcqRel);
             ep.committed
                 .store(self.node.raft.raft_log.committed, Ordering::Release);
         }
@@ -1266,17 +1304,22 @@ impl Driver {
             }
         };
         if e.get_entry_type() != EntryType::EntryNormal {
+            self.invalidate_lease();
             self.last_ack
                 .retain(|id, _| self.node.raft.prs().get(*id).is_some());
-            self.configs
-                .insert(e.index, self.node.raft.prs().conf().to_conf_state());
+            let cs = self.node.raft.prs().conf().to_conf_state();
+            if let Some(ep) = self.endpoint.upgrade() {
+                ep.has_outgoing
+                    .store(!cs.voters_outgoing.is_empty(), Ordering::Release);
+            }
+            self.configs.insert(e.index, cs);
         }
         self.applied = e.index;
         self.dispatched_apply = e.index;
         self.applied_term = e.term;
         self.node.advance_apply_to(e.index);
         if let Some(ep) = self.endpoint.upgrade() {
-            ep.applied.store(e.index, Ordering::Release);
+            ep.applied.fetch_max(e.index, Ordering::AcqRel);
             ep.committed
                 .store(self.node.raft.raft_log.committed, Ordering::Release);
         }
@@ -1694,20 +1737,40 @@ impl Driver {
             Action::Capture => {
                 self.drain_apply().await?;
                 let mut receipt = self.receipt();
-                let machine = self.machine.clone();
-                // Run backup/capture off the Raft event loop so heartbeats & proposals never pause.
-                tokio::spawn(async move {
-                    let res = match machine.backup(receipt.position).await {
+                if let Some(prepared) = self.machine.prepare_backup(receipt.position) {
+                    match prepared {
+                        Ok(Some(encode_fn)) => {
+                            // Snapshot is already captured atomically at `receipt.position`;
+                            // only serialization & compression run off the Raft loop.
+                            tokio::spawn(async move {
+                                let res = match tokio::task::spawn_blocking(encode_fn).await {
+                                    Ok(Ok(Some(image))) => {
+                                        receipt.result = image;
+                                        Ok(receipt)
+                                    }
+                                    Ok(Ok(None)) => Err(busy("group not ready to capture a base")),
+                                    Ok(Err(e)) => Err(e),
+                                    Err(e) => Err(fault(format!("backup capture task panicked: {e}"))),
+                                };
+                                let _ = reply.send(res);
+                            });
+                            return Ok(());
+                        }
+                        Ok(None) => Err(busy("group not ready to capture a base")),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    // Fallback for state machines without synchronous snapshot split:
+                    // complete capture before returning to the Raft loop so entries N+1.. cannot race.
+                    match self.machine.backup(receipt.position).await {
                         Ok(Some(image)) => {
                             receipt.result = image;
                             Ok(receipt)
                         }
                         Ok(None) => Err(busy("group not ready to capture a base")),
                         Err(e) => Err(e),
-                    };
-                    let _ = reply.send(res);
-                });
-                return Ok(());
+                    }
+                }
             }
             Action::Transfer(_, Some(seen)) | Action::Change(_, Some(seen))
                 if seen != (self.node.raft.term, self.last_config) =>
@@ -1852,6 +1915,7 @@ impl Driver {
                         if self.spec.group.id == simpledb_common::native::META {
                             tracing::debug!(target: "simpledb::scheduling", "native-meta-late-us {}", scheduled.elapsed().as_micros());
                         }
+                        self.node.mut_store().evict_stale_snapshot();
                         self.node.tick();
                         if !self.can_hold_lease() {
                             self.invalidate_lease();
@@ -2033,6 +2097,17 @@ impl Driver {
                         }
                     }
                     Event::Received(msg, _bytes, arrival) => {
+                        if !valid_append_entries(&msg) {
+                            tracing::warn!(
+                                group = self.spec.group.id,
+                                peer = self.spec.peer,
+                                from = msg.from,
+                                index = msg.index,
+                                entries = msg.entries.len(),
+                                "dropped malformed non-contiguous MsgAppend"
+                            );
+                            continue;
+                        }
                         let adjacent = check_next.then(|| self.adjacent_start(&msg)).flatten();
                         if let Some(at) = arrival {
                             self.record_arrival(&msg, at);
@@ -2062,6 +2137,7 @@ impl Driver {
                             advanced = matches!(&adjacent, Some(adjacent::First::Leader { committed, .. })
                                 if self.node.raft.raft_log.committed > *committed);
                             if let Some(first) = adjacent
+                                && !self.has_empty_append_in_msgs()
                                 && let Some(next) = inbox.try_next()
                             {
                                 if self.adjacent_end(first, &next) {
@@ -2074,8 +2150,13 @@ impl Driver {
                             }
                             // Coalesce bursts of already-queued peer Raft messages into a single
                             // `ready()` + `fsync` cycle when not awaiting an overlap read proof.
+                            // Never coalesce across an already-queued empty `MsgAppend` because
+                            // raft-0.7.0 `try_batching` / `is_continuous_ents` returns `true` for
+                            // empty `msg.entries`, which would merge re-probed entries with
+                            // `ents[0].index != msg.index + 1` onto the stale empty `MsgAppend`.
                             if event.is_none()
                                 && !advanced
+                                && !self.has_empty_append_in_msgs()
                                 && drained_recv < 16
                                 && let Some(next) = inbox.try_next()
                             {

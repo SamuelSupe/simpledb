@@ -657,7 +657,7 @@ async fn r6_s3_lease_claim_publish_error_and_cancel_stops_keeper() {
         }
         fn stop_keeper_sync(&self, _c: &ClaimedLease) { self.stopped.fetch_add(1, Ordering::AcqRel); self.alive.store(false, Ordering::Release); }
         async fn publish_lease(&self, _c: &mut ClaimedLease) -> simpledb_common::DbResult<bool> {
-            self.entered_publish.notify_one(); if self.fail_publish { return Err(DbError::Storage("transient etcd error".into())); }
+            self.entered_publish.notify_one(); if self.fail_publish { return Err(DbError::Storage("transient coordinator error".into())); }
             self.block_publish.notified().await; Ok(true)
         }
         async fn renew_lease(&self, _c: &mut ClaimedLease, _ep: Epoch) -> simpledb_common::DbResult<bool> { Ok(false) }

@@ -3,13 +3,69 @@ use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
 use hyper_util::service::TowerToHyperService;
-use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::{RootCertStore, ServerConfig, client::WebPkiServerVerifier, server::WebPkiClientVerifier};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use simpledb_common::{DbResult, config::{ClientTlsConfig, TlsConfig}};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::{Semaphore, watch}};
 use tokio_rustls::TlsAcceptor;
+#[derive(Debug)]
+struct PinnedServerCertVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    expected_sha256: [u8; 32],
+}
+impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let digest: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
+        if digest != self.expected_sha256 {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "peer TLS leaf certificate SHA-256 mismatch",
+                    ),
+                ))),
+            ));
+        }
+        Ok(verified)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 fns! {
     pub fn ensure_crypto_provider() { let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); }
     fn load_certs(lbl: &str, path: &str) -> DbResult<Vec<CertificateDer<'static>>> {
@@ -27,6 +83,55 @@ fns! {
         let mut scfg = builder.with_single_cert(chain, key).map_err(|e| int_err(format!("configure TLS cert: {e}")))?;
         scfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()]; Ok(TlsAcceptor::from(Arc::new(scfg)))
     }
+    pub(crate) fn apply_client_tls_pinned(
+        b: reqwest::ClientBuilder,
+        ctls: Option<&ClientTlsConfig>,
+        expected_leaf_sha256: Option<[u8; 32]>,
+    ) -> DbResult<reqwest::ClientBuilder> {
+        let Some(pin) = expected_leaf_sha256 else {
+            return apply_client_tls(b, ctls);
+        };
+        let Some(ct) = ctls else {
+            return apply_client_tls(b, None);
+        };
+        ensure_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        if let Some(ca_path) = ct.ca_cert_path.as_deref() {
+            for c in load_certs("client CA", ca_path)? {
+                roots.add(c).map_err(|e| int_err(format!("add client CA: {e}")))?;
+            }
+        }
+        bail_if!(roots.is_empty(), int_err("pinned peer TLS requires a client CA"));
+        let webpki = WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| int_err(format!("build WebPkiServerVerifier: {e}")))?;
+        let verifier = Arc::new(PinnedServerCertVerifier {
+            inner: webpki,
+            expected_sha256: pin,
+        });
+        let cfg_builder = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        let mut client_cfg = match (&ct.client_cert_path, &ct.client_key_path) {
+            (Some(cp), Some(kp)) => {
+                let chain = load_certs("client cert", cp)?;
+                let key = PrivateKeyDer::from_pem_file(kp)
+                    .map_err(|e| int_err(format!("parse client key '{kp}': {e}")))?;
+                cfg_builder
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| int_err(format!("configure pinned client mTLS: {e}")))?
+            }
+            (None, None) => cfg_builder.with_no_client_auth(),
+            _ => {
+                return Err(crate::sem_err(
+                    "both client_cert_path and client_key_path must be specified together",
+                ));
+            }
+        };
+        client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(b.use_preconfigured_tls(client_cfg))
+    }
+
     pub(crate) fn apply_client_tls(mut b: reqwest::ClientBuilder, ctls: Option<&ClientTlsConfig>) -> DbResult<reqwest::ClientBuilder> {
         if let Some(ct) = ctls {
             let (ca, id) = ct.load_pem_parts()?; if let Some(pem) = ca {
@@ -59,10 +164,7 @@ fns! {
 }
 afns! {
     pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) { while !*rx.borrow() && rx.changed().await.is_ok() {} }
-    pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, sd: watch::Receiver<bool>) {
-        serve_axum_and_grpc_with_optional_tls(listener, router, None, tls, sd).await;
-    }
-    pub async fn serve_axum_and_grpc_with_optional_tls(listener: TcpListener, router: Router, grpc_router: Option<Router>, tls: Option<TlsAcceptor>, mut sd: watch::Receiver<bool>) {
+    pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, mut sd: watch::Receiver<bool>) {
         const MAX_CONNS: u32 = 4096;
         let sem = Arc::new(Semaphore::new(MAX_CONNS as usize)); loop {
             let permit = tokio::select! { _ = wait_shutdown(&mut sd) => break, p = sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break } };
@@ -71,7 +173,7 @@ afns! {
                 Ok(p) => p,
                 Err(e) => { drop(permit); tracing::warn!("HTTP listener accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; continue; }
             }; let _ = tcp.set_nodelay(true);
-            let (tls_opt, app, gapp, mut csd) = (tls.clone(), router.clone(), grpc_router.clone(), sd.clone()); tokio::spawn(async move {
+            let (tls_opt, app, mut csd) = (tls.clone(), router.clone(), sd.clone()); tokio::spawn(async move {
                 let _p = permit; match tls_opt {
                     Some(acc) => {
                         let hs = tokio::select! {
@@ -87,13 +189,13 @@ afns! {
                                     }
                                     None => app,
                                 };
-                                serve_io(s, app, gapp, csd, "TLS", peer).await;
+                                serve_io(s, app, csd, "TLS", peer).await;
                             }
                             Ok(Err(e)) => tracing::debug!("TLS handshake rejected {peer}: {e}"),
                             Err(_) => tracing::debug!("TLS handshake timed out {peer}"),
                         }
                     }
-                    None => serve_io(tcp, app, gapp, csd, "HTTP", peer).await,
+                    None => serve_io(tcp, app, csd, "HTTP", peer).await,
                 }
             });
         }
@@ -135,35 +237,14 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteTimeoutIo<
     }
     fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> { std::pin::Pin::new(&mut self.inner).poll_shutdown(cx) }
 }
-#[derive(Clone)]
-struct HybridHttpGrpcService { http: Router, grpc: Option<Router> }
-
-impl tower::Service<axum::http::Request<hyper::body::Incoming>> for HybridHttpGrpcService {
-    type Response = axum::response::Response;
-    type Error = std::convert::Infallible;
-    type Future = axum::routing::future::RouteFuture<std::convert::Infallible>;
-    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-        type Req = axum::http::Request<hyper::body::Incoming>;
-        let _ = <Router as tower::Service<Req>>::poll_ready(&mut self.http, cx);
-        if let Some(g) = self.grpc.as_mut() { let _ = <Router as tower::Service<Req>>::poll_ready(g, cx); }
-        std::task::Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, req: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
-        type Req = axum::http::Request<hyper::body::Incoming>;
-        let is_grpc = self.grpc.is_some() && req.headers().get(axum::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.starts_with("application/grpc"));
-        if is_grpc && let Some(g) = self.grpc.as_mut() { <Router as tower::Service<Req>>::call(g, req) } else { <Router as tower::Service<Req>>::call(&mut self.http, req) }
-    }
-}
 
 async fn serve_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
-    io: S, app: Router, grpc_app: Option<Router>, mut sd: watch::Receiver<bool>, lbl: &str, peer: std::net::SocketAddr,
+    io: S, app: Router, mut sd: watch::Receiver<bool>, lbl: &str, peer: std::net::SocketAddr,
 ) {
     let mut b = HyperAutoBuilder::new(TokioExecutor::new()); b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
     b.http2().timer(TokioTimer::new()).adaptive_window(true).keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10)).max_concurrent_streams(1024);
-    let svc = HybridHttpGrpcService { http: app, grpc: grpc_app };
-    let mut conn = std::pin::pin!(b.serve_connection(TokioIo::new(WriteTimeoutIo::new(io)), TowerToHyperService::new(svc))); tokio::select! {
+    let mut conn = std::pin::pin!(b.serve_connection(TokioIo::new(WriteTimeoutIo::new(io)), TowerToHyperService::new(app))); tokio::select! {
         r = conn.as_mut() => { if let Err(e) = r { tracing::debug!("{lbl} conn error {peer}: {e}"); } }
         _ = wait_shutdown(&mut sd) => { conn.as_mut().graceful_shutdown(); let _ = tokio::time::timeout(Duration::from_secs(2), conn).await; }
     }

@@ -1340,21 +1340,47 @@ pub fn eval_rel_set_op(
         }
         RelSetOpKind::Intersect | RelSetOpKind::Except => {
             let right_dedup = dedup_rows_collated(right.rows, vis, &colls, Some(qos))?;
-            let mut rset: HashMap<Vec<EqKey>, Vec<Row>> = HashMap::with_capacity(right_dedup.len());
-            for r in right_dedup {
-                let k: Vec<EqKey> = r.iter().zip(&colls).map(|(v, &c)| EqKey::from_datum(v, c)).collect();
-                rset.entry(k).or_default().push(r);
-            }
             let left_dedup = dedup_rows_collated(left.rows, vis, &colls, Some(qos))?;
+            let mut flags = vec![0u8; vis];
+            let mut exact = false;
+            for (idx, r) in right_dedup.iter().enumerate() {
+                if (idx & 255) == 0 { qos.check_deadline()?; }
+                if ex::update_exact_col_flags(r, &colls, &mut flags) { exact = true; break; }
+            }
+            if !exact {
+                for (idx, r) in left_dedup.iter().enumerate() {
+                    if (idx & 255) == 0 { qos.check_deadline()?; }
+                    if ex::update_exact_col_flags(r, &colls, &mut flags) { exact = true; break; }
+                }
+            }
             let want_match = op == RelSetOpKind::Intersect;
             let mut out = Vec::new();
-            let mut kbuf = Vec::with_capacity(vis);
-            for (idx, r) in left_dedup.into_iter().enumerate() {
-                if (idx & 255) == 0 { qos.check_deadline()?; }
-                kbuf.clear();
-                kbuf.extend(r.iter().zip(&colls).map(|(v, &c)| EqKey::from_datum(v, c)));
-                let found = rset.get(&kbuf).is_some_and(|b| b.iter().any(|er| datums_eq_collated(er, &r, &colls)));
-                if found == want_match { out.push(r); }
+            if exact {
+                for (li, r) in left_dedup.into_iter().enumerate() {
+                    if (li & 63) == 0 { qos.check_deadline()?; }
+                    let mut found = false;
+                    for (ri, er) in right_dedup.iter().enumerate() {
+                        if (ri & 1023) == 0 { qos.check_deadline()?; }
+                        if datums_eq_collated(er, &r, &colls) { found = true; break; }
+                    }
+                    if found == want_match { out.push(r); }
+                }
+            } else {
+                let mut rset: HashMap<Vec<EqKey>, Vec<Row>> = HashMap::with_capacity(right_dedup.len().min(4096));
+                for (idx, r) in right_dedup.into_iter().enumerate() {
+                    if (idx & 255) == 0 { qos.check_deadline()?; }
+                    qos.try_alloc(approx_row_bytes(&r) + 64)?;
+                    let k: Vec<EqKey> = r.iter().zip(&colls).map(|(v, &c)| EqKey::from_datum(v, c)).collect();
+                    rset.entry(k).or_default().push(r);
+                }
+                let mut kbuf = Vec::with_capacity(vis);
+                for (idx, r) in left_dedup.into_iter().enumerate() {
+                    if (idx & 255) == 0 { qos.check_deadline()?; }
+                    kbuf.clear();
+                    kbuf.extend(r.iter().zip(&colls).map(|(v, &c)| EqKey::from_datum(v, c)));
+                    let found = rset.get(&kbuf).is_some_and(|b| b.iter().any(|er| datums_eq_collated(er, &r, &colls)));
+                    if found == want_match { out.push(r); }
+                }
             }
             out
         }

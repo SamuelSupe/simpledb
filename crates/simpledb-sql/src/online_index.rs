@@ -165,7 +165,8 @@ pub async fn start_online_create_index(
     let env = Env((eng, tm, cat, ten), jobs.clone(), bi); let (tid, jid) = (tenant.tenant_id, short_id("idxjob", 12));
     let tn = object_name_last(&ci.table_name); let (tbl, table_id, ini, idx, lsn) = {
         let (_g, mut tx) = env.begin_tx(&tenant, false).await?; let nf = || E::TableNotFound(tn.clone());
-        let mut sc = env.upd(tid, &db, &tn, &mut tx).await?.ok_or_else(nf)?; if sc.partition.is_some() {
+        let mut sc = env.upd(tid, &db, &tn, &mut tx).await?.ok_or_else(nf)?;
+        if sc.partition.is_some() || env.0.0.is_table_partitioned(tid, sc.table_id) {
             return Err(E::Unsupported(format!("partitioned table '{}' must be modified through a distributed Router", sc.name)));
         }
         let def = || format!("idx_{}", sc.next_index_id); let name = ci.name.as_ref().map_or_else(def, object_name_last);
@@ -183,9 +184,10 @@ pub async fn start_online_create_index(
         r.iter().for_each(|k| drop(jobs.remove(k)));
     }
     let fi = idem.take().map(|(k, f)| { let mut r = ini.clone(); (r.state = "ready".into(), (k, f(&r, lsn))).1 }); let cancel = ini.cancel.clone();
+    let bg_eng = env.0.0.clone();
     let job = Job(env, tenant, (db, tbl, table_id), idx, jid.clone(), tmem, cancel.clone()); let (tx_o, rx_o) = tokio::sync::oneshot::channel();
     let (jg_reg, jg_id) = (jobs.clone(), jid.clone());
-    tokio::spawn(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = tx_o.send(job.run(lsn, fi).await); }); if async_mode { return Ok(ini); }
+    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = tx_o.send(job.run(lsn, fi).await); })); if async_mode { return Ok(ini); }
     struct SyncGuard(Arc<AtomicBool>, bool);
     impl Drop for SyncGuard { fn drop(&mut self) { if !self.1 { self.0.store(true, Ordering::Release); } } }
     let mut sg = SyncGuard(cancel, false); let ab = |_| E::Internal("online index build task aborted".into());
@@ -213,9 +215,10 @@ pub async fn recover_orphan_write_only_indexes(
                     }) { continue; }
                     let (id, d, t, n) = (short_id("idxrec", 12), &db.name, &tbl.name, &idx.name);
                     let j = mk_job(&id, tc.tenant_id, d, t, n, "backfilling"); let meta = (d.clone(), t.clone(), tbl.table_id);
+                    let bg_eng = env.0.0.clone();
                     let job = Job(env.clone(), tc.clone(), meta, idx.clone(), id.clone(), tmem.counter_for(tc.tenant_id), j.cancel.clone());
                     let (jg_reg, jg_id) = (jobs.clone(), id.clone()); let _ = (jobs.insert(id, j), recovered += 1);
-                    tokio::spawn(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = job.run(lsn, None).await; });
+                    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = job.run(lsn, None).await; }));
                 }
             }
         }

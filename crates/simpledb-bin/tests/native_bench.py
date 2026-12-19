@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 import time
 
-from managed_local_bench import HEADERS, PAYLOAD, STRIDE, percentiles, save
+from native_bench_util import HEADERS, PAYLOAD, STRIDE, percentiles, save
 from native_cluster import Cluster, load_chunk
 
 

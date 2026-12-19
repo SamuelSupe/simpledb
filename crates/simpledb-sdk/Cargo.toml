@@ -19,6 +19,5 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-simpledb-router.workspace = true
 simpledb-server.workspace = true
 tempfile.workspace = true

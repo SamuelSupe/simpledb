@@ -1,23 +1,22 @@
-use crate::common::{default_opts, mem_cfg, setup_sql};
+use crate::common::{default_opts, setup_sql};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use axum::{Router, routing::post};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use simpledb_catalog::{CatalogManager, IndexDef, IndexKind, IndexState, TableStats, TenantRegistry};
+use simpledb_catalog::{IndexDef, IndexKind, IndexState, TableStats};
 use simpledb_common::codec::{encode_canonical_json_val, skip_canonical_json_val};
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::jsonb::{CanonicalJsonVal, Jsonb};
-use simpledb_common::{Datum, DbError, Durability, IsolationLevel, TenantContext};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
+use simpledb_common::{Datum, DbError, Durability, IsolationLevel};
 use simpledb_sdk::{SimpleDbClient, Statement, TxOptions};
 use simpledb_server::{ServerOptions, start_primary_node_with_options};
-use simpledb_sql::{QueryRequestOpts, SqlEngine};
+use simpledb_sql::QueryRequestOpts;
 use simpledb_storage::cache::{BlockCacheKey, TieredCache};
 use simpledb_storage::sstable::DecodedBlock;
 use simpledb_storage::{ObjectStoreClient, PitrTarget, PrimaryStorage, StorageEngine, WriteOp, restore_pitr};
-use simpledb_txn::{LockManager, LockMode, TxnManager};
+use simpledb_txn::{LockManager, LockMode};
 use tokio::net::TcpListener;
 
 #[test]
@@ -314,10 +313,9 @@ async fn test_v18_server_batch_limits_idem_and_router_stream_timeout_and_sdk_rol
     .await.unwrap(); assert_eq!(min_lsn_seen.load(Ordering::SeqCst), 77, "tx_batch must forward causal X-DB-Min-LSN");
     let tx_err = sdk.transaction(TxOptions::default(), |_tx| async { Err::<(_, ()), _>(simpledb_sdk::SdkError::Protocol("fatal app error".into())) }).await;
     assert!(tx_err.is_err()); assert_eq!(rb_seen.load(Ordering::SeqCst), 1, "Rust SDK transaction() must explicitly await rollback on fatal error");
-    // 5. Router starts cleanly & forwards streaming queries to Primary
-    let router_handle = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), base.clone(), vec![], RouterOptions::default()).await
-    .unwrap(); let r_stream = http.post(format!("{}/v1/query/stream", router_handle.url())).json(&json!({"sql": "SELECT id FROM s_t ORDER BY id"}))
+    // 5. Primary serves streaming queries cleanly
+    let r_stream = http.post(format!("{base}/v1/query/stream")).json(&json!({"sql": "SELECT id FROM s_t ORDER BY id"}))
         .send().await.unwrap();
     assert!(r_stream.status().is_success()); let body = r_stream.text().await.unwrap(); assert!(body.contains("[1]") && body.contains("[2]"));
-    mock_srv.abort(); router_handle.shutdown().await; handle.shutdown().await;
+    mock_srv.abort(); handle.shutdown().await;
 }

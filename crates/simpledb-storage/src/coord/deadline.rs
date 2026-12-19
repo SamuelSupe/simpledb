@@ -4,6 +4,7 @@ pub struct LeaseDeadline(Instant, AtomicU64, tokio::sync::Notify);
 impl LeaseDeadline {
     pub(crate) fn new(until: Instant) -> Self { let origin = Instant::now(); Self(origin, AtomicU64::new(Self::offset(origin, until)), tokio::sync::Notify::new()) }
     fn offset(o: Instant, u: Instant) -> u64 { u.saturating_duration_since(o).as_nanos().min(u64::MAX as u128) as u64 }
+    #[cfg(test)]
     pub(crate) fn changed(&self) -> tokio::sync::futures::Notified<'_> { self.2.notified() }
     pub fn get(&self) -> Instant { self.0 + Duration::from_nanos(self.1.load(Ordering::Acquire)) }
     pub(crate) fn refresh(&self, next: Instant, extend_only: bool) -> bool {
@@ -13,10 +14,10 @@ impl LeaseDeadline {
             { Ok(_) => { self.2.notify_waiters(); return true; }, Err(c) => old = c }
         }
     }
-    #[cfg(feature = "etcd")]
+    #[cfg(test)]
     pub(crate) fn expire(&self) { self.1.store(0, Ordering::Release); self.2.notify_waiters(); }
 }
-#[cfg(all(test, feature = "etcd"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[tokio::test]

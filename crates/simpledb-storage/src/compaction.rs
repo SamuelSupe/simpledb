@@ -8,14 +8,13 @@ use crate::prelude::*;
 use crate::sstable::{BuiltSst, ClippedSource, HeapMerger, ParallelSstBuilder, SstBuilder, SstCompression, SstReader, is_level_disjoint, mvcc_bound, push_clipped_sst_sources};
 use crate::store::ObjectStoreClient as Osc;
 use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
-use crate::wal_archive::{PENDING_SUFFIX, pack_bounds, pack_end};
 use crate::{lock_table_id, same_logical_mvcc};
 use simpledb_common::codec::{
     DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_WRITE, NS_TENANT, decode_mvcc_key, encode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id, is_idem_key, is_idem_value_expired, is_mvcc_data_prefix,
     mvcc_write_key_prefix_and_ts as wk_parts, prefix_end, tenant_key_bounds_stack,
 };
 use simpledb_common::{TableId as Tbl, TenantId as Tid, config::StorageConfig as Sc, now_unix_ms, now_unix_secs};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use ulid::Ulid;
 pub(crate) type OptM = R<Option<Mf>>;
 type SstGroups<'a> = &'a [(&'a [Sm], bool)];
@@ -59,7 +58,7 @@ impl CompactionIoLimiter {
     }
 }
 pub const ORPHAN_SST_GRACE_SECS: u64 = 24 * 3600;
-/// Number of historical manifest versions retained before S3 `manifest/` object & etcd index GC.
+/// Number of historical manifest versions retained before S3 `manifest/` object GC.
 /// Must be `>= 2 * MANIFEST_DELTA_CHECKPOINT_INTERVAL` (128) so active `SMDBMNF4` delta chains
 /// never lose their base full checkpoint.
 const MANIFEST_OBJECT_RETAIN_COUNT: u64 = 128;
@@ -587,18 +586,12 @@ def_fns! {
         sst_refs: Option<&Arc<dyn crate::split::SstRefTracker>>, on_manifest: &(dyn Fn(Mf) + Send + Sync), wal_gc: WalGc,
     ) -> R<usize> {
     bail_if!(coord.is_fenced(), E::WriterFenced); let (mut m, bk, now) = (coord.current().await, coord.backend(), now_unix_secs());
-    let dr_pin = match bk.dr_committer() {
-        Some(dr) => crate::dr::DrPinGuard::load_for_stream(&dr.dr_store, &dr.ls_id).await,
-        None => crate::dr::DrPinGuard::default(),
-    };
-    ret_if!(dr_pin.fail_closed, Ok(0));
     when!(has_newer_ep(coord, &m).await? => coord.mark_fenced(); return Err(E::WriterFenced));
     let is_old = |mt: Option<u64>| mt.map_or(grace == 0, |t| now.saturating_sub(t) >= grace); let (mut del, mut exp) = (0usize, BTreeSet::new());
-    let dr_manifest_pinned = dr_pin.min_manifest_id.is_some_and(|min_m| min_m <= m.manifest_id);
-    if m.pinned_snapshots.is_empty() && !dr_manifest_pinned {
+    if m.pinned_snapshots.is_empty() {
         for obj in &m.retired_objects {
             bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
-            if !old || dr_pin.is_path_protected(&obj.path) { continue; }
+            if !old { continue; }
             // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
             if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
                 continue;
@@ -615,14 +608,10 @@ def_fns! {
     bail_if!(coord.is_fenced(), E::WriterFenced); let need_w = wal_gc != WalGc::Skip && (m.last_flushed_wal_seq > 16 || bk.uses_epoch_paths());
     let wal_objs = pick!(need_w => store.list_prefix_with_meta("wal/").await.ok() ; None); let mut pruned = 0u64;
     if m.pinned_snapshots.is_empty() && m.last_flushed_wal_seq > 16 && let Some(es) = &wal_objs {
-        let mut cut = m.last_flushed_wal_seq - 16;
-        if let Some(min_w) = dr_pin.min_wal_seq { cut = cut.min(min_w.saturating_sub(1)); }
+        let cut = m.last_flushed_wal_seq - 16;
         let (mut by_s, mut contig) = (BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new(), cut);
         for (p, mt) in es {
-            if let Some((_, f, end)) = pack_bounds(p) {
-                when!(!is_old(*mt) && f <= cut => contig = contig.min(f.saturating_sub(1)));
-                when!(end <= cut => by_s.entry(end).or_default().push((p, *mt)));
-            } else if let Some((_, s)) = parse_any_wal_path(p) && s <= cut { by_s.entry(s).or_default().push((p, *mt)); }
+            if let Some((_, s)) = parse_any_wal_path(p) && s <= cut { by_s.entry(s).or_default().push((p, *mt)); }
         }
         for (&s, objs) in &by_s { when!(!objs.iter().all(|(_, mt)| is_old(*mt)) => contig = contig.min(s.saturating_sub(1)); break); }
         if contig > 0 {
@@ -679,12 +668,11 @@ def_fns! {
     {
         let m_fresh = coord.current().await; let has_untracked_shared = sst_refs.is_none()
             && (!m_fresh.applied_split_refs.is_empty() || m_fresh.sst_clips.values().any(|c| c.shared_ref_id.is_some()));
-        let dr_fresh_manifest_pinned = dr_pin.min_manifest_id.is_some_and(|min_m| min_m <= m_fresh.manifest_id);
-        if m_fresh.pinned_snapshots.is_empty() && !dr_fresh_manifest_pinned && !coord.is_fenced() && !has_untracked_shared && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true)
+        if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_untracked_shared && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true)
         {
             let mut live_ssts: HashSet<String> = m_fresh.l0_ssts.iter().chain(m_fresh.levels.iter().flatten()).map(|s| s.path.clone()).collect();
             live_ssts.extend(m_fresh.retired_objects.iter().map(|o| o.path.clone())); for (path, mtime) in sst_objs {
-                bail_if!(coord.is_fenced(), E::WriterFenced); if !path.ends_with(".sst") || live_ssts.contains(&path) || dr_pin.is_path_protected(&path) { continue; }
+                bail_if!(coord.is_fenced(), E::WriterFenced); if !path.ends_with(".sst") || live_ssts.contains(&path) { continue; }
                 let old_enough = mtime.map_or(orphan_sst_grace_secs == 0, |t| { now.saturating_sub(t) >= orphan_sst_grace_secs });
                 if !old_enough { continue; }
                 if let Some(tr) = sst_refs && tr.has_active_ref(&path).await.unwrap_or(true)
@@ -706,8 +694,7 @@ def_fns! {
         if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true) {
             let safe_retain = MANIFEST_OBJECT_RETAIN_COUNT
                 .max(u64::from(m_fresh.delta_chain_depth) + u64::from(MANIFEST_DELTA_CHECKPOINT_INTERVAL));
-            let mut cand_cut = m_fresh.manifest_id.saturating_sub(safe_retain);
-            if let Some(min_m) = dr_pin.min_manifest_id { cand_cut = cand_cut.min(min_m.saturating_sub(1)); }
+            let cand_cut = m_fresh.manifest_id.saturating_sub(safe_retain);
             let mut aligned_cut = 0u64;
             if cand_cut > 0 && let Ok(cm) = bk.list_manifest_refs().await {
                 let max_probe = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8;
@@ -746,24 +733,18 @@ def_fns! {
     }
     let stop = !bk.uses_epoch_paths() || coord.is_fenced() || newer_ep; ret_if!(stop, Ok(del));
     let ep = m.writer_epoch; let is_orph = |e: u64, id: u64, lo: u64, hi: u64| id > lo && (e < ep || (e == ep && id <= hi));
-    let parse_w = |p: &str| parse_epoch_wal_path(p).or_else(|| pack_end(p)); if let Some(es) = wal_objs
-        && es.iter().any(|(p, mt)| is_old(*mt) && parse_w(p).is_some_and(|(e, s)| e <= ep && s > pruned))
+    if let Some(es) = wal_objs
+        && es.iter().any(|(p, mt)| is_old(*mt) && parse_epoch_wal_path(p).is_some_and(|(e, s)| e <= ep && s > pruned))
         && let Ok(cw) = bk.list_wal_refs_after(0).await
     {
         let min_w = cw.first().map_or(pruned, |r| r.wal_seq.saturating_sub(1)).max(pruned);
         let max_w = cw.last().map_or(m.last_flushed_wal_seq, |r| r.wal_seq).max(m.last_flushed_wal_seq);
-        let (mut canon, mut np) = (HashSet::with_capacity(cw.len()), HashMap::with_capacity(cw.len())); for r in cw {
-            let base = r.object_path.split('#').next().unwrap_or(&r.object_path).to_string();
-            when!(!base.ends_with(PENDING_SUFFIX) => np.insert(r.wal_seq, base.clone())); canon.insert(base);
-        }
+        let canon: HashSet<String> = cw.into_iter().map(|r| r.object_path).collect();
         del += sweep_orphans(store, coord, es, &canon, is_old, |p| {
-            if let Some((e, f, end)) = pack_bounds(p) {
-                // BUG-71 & BUG-107: preserve in-flight `.wpack` while any covered seq is pending.
-                let lo = f.max(min_w.saturating_add(1)); end > min_w && e <= ep && (lo..=end).all(|s| np.get(&s).is_some_and(|c| c != p))
-            } else { parse_epoch_wal_path(p).is_some_and(|(e, s)| is_orph(e, s, min_w, max_w)) }
+            parse_epoch_wal_path(p).is_some_and(|(e, s)| is_orph(e, s, min_w, max_w))
         }).await?;
     }
-    // BUG-24: list S3 BEFORE etcd manifest refs (reuse `cached_manifest_objs` if already listed above).
+    // BUG-24: list S3 BEFORE metadata manifest refs (reuse `cached_manifest_objs` if already listed above).
     let manifest_objs = match cached_manifest_objs {
         Some(es) => Ok(es),
         None => store.list_prefix_with_meta("manifest/").await,
@@ -792,7 +773,7 @@ def_fns! {
     }
 }
 #[cfg(test)]
-use { B as Bytes, Ev as EntryValue, Mc as ManifestCoordinator, Mf as Manifest, Osc as ObjectStoreClient, R as DbResult, Tc as TieredCache };
+use { B as Bytes, Ev as EntryValue, Mc as ManifestCoordinator, Osc as ObjectStoreClient, Tc as TieredCache };
 #[tokio::test]
 async fn uploaded_blocks_serve_the_same_mvcc_versions_as_cold_storage_without_readback() {
     use simpledb_common::{codec::encode_mvcc_key, config::ObjectStoreConfig};
@@ -817,56 +798,6 @@ async fn uploaded_blocks_serve_the_same_mvcc_versions_as_cold_storage_without_re
         }
     }
 }
-#[tokio::test]
-async fn test_bug107_wpack_gc_preserves_inflight_archive_while_pending_exists() {
-    use crate::coord::{ManifestEntryRef, MetadataCommitBackend, WalEntryRef};
-    use crate::store::ConditionalPutError;
-    use simpledb_common::config::ObjectStoreConfig;
-    use std::sync::Arc;
-    struct MockEpochBackend { manifest: parking_lot::Mutex<Manifest>, wal_refs: parking_lot::Mutex<Vec<WalEntryRef>> }
-    #[async_trait::async_trait]
-    impl MetadataCommitBackend for MockEpochBackend {
-        fn uses_epoch_paths(&self) -> bool { true }
-        async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> { Ok(Some(self.manifest.lock().clone())) }
-        async fn open_and_fence_manifest(&self, _lease_term: u64, _ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> { Ok((self.manifest.lock().clone(), 1)) }
-        async fn commit_manifest(&self, next: &Manifest, _expected_epoch: u64, expected_rev: u64) -> Result<u64, ConditionalPutError> { *self.manifest.lock() = next.clone(); Ok(expected_rev + 1) }
-        async fn load_latest_manifest_after(&self, _after_id: u64) -> DbResult<Option<Manifest>> { Ok(None) }
-        async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> { Ok(Vec::new()) }
-        async fn commit_wal_segment(&self, _seg_meta: &WalEntryRef, _encoded_bytes: Bytes, _expected_epoch: u64) -> Result<(), ConditionalPutError> { Ok(()) }
-        async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
-            Ok(self.wal_refs.lock().iter().filter(|r| r.wal_seq > after_seq).cloned().collect())
-        }
-        async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> { Ok(self.wal_refs.lock().iter().find(|r| r.wal_seq == seq).cloned()) }
-        async fn prune_wal_index_le(&self, _max_wal_seq: u64, _expected_epoch: u64) -> DbResult<()> { Ok(()) }
-    }
-    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
-    let inflight_pack = format!("wal/e{:010}_s{:020}_f{:020}_{}.wpack", 1, 5, 1, Ulid::new());
-    let winning_pack = format!("wal/e{:010}_s{:020}_f{:020}_{}.wpack", 1, 6, 1, Ulid::new());
-    assert_eq!(crate::wal_archive::pack_bounds(&inflight_pack), Some((1, 1, 5)));
-    assert_eq!(crate::wal_archive::pack_bounds(&winning_pack), Some((1, 1, 6))); store
-        .put(&inflight_pack, Bytes::from_static(b"inflight-wpack")).await.unwrap();
-    store.put(&winning_pack, Bytes::from_static(b"winning-wpack")).await.unwrap();
-    let mut manifest = Manifest::initial(); manifest.manifest_id = 1; manifest.writer_epoch = 1; manifest.last_flushed_wal_seq = 0;
-    // Case 1: All seqs 1..=5 are still `*_pending.wal` (in-flight archive uploaded pack before etcd txn).
-    let pending_refs: Vec<WalEntryRef> = (1..=5).map(|seq| WalEntryRef {
-            wal_seq: seq, writer_epoch: 1, max_ts: seq, commit_unix_ms: 1,
-            object_path: format!("wal/e0000000001_s{seq:020}_pending.wal"), is_fence_marker: false, content_digest: None,
-        }).collect();
-    let backend = Arc::new(MockEpochBackend { manifest: parking_lot::Mutex::new(manifest), wal_refs: parking_lot::Mutex::new(pending_refs) });
-    let coord = ManifestCoordinator::open_with_backend(backend.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), 1, None).await
-    .unwrap(); let _ = run_gc(&store, &coord, 0).await.unwrap();
-    assert!(store.get(&inflight_pack).await.unwrap().is_some(), "BUG-107: in-flight .wpack MUST NOT be deleted while seqs 1..=5 are *_pending.wal");
-    // Case 2: Partial publish (1..=3 published to winning_pack, 4..=5 still *_pending.wal) -> MUST preserve.
-    { let mut refs = backend.wal_refs.lock(); for r in refs.iter_mut() { if r.wal_seq <= 3 { r.object_path = format!("{winning_pack}#0:10"); } } }
-    let _ = run_gc(&store, &coord, 0).await.unwrap();
-    assert!(store.get(&inflight_pack).await.unwrap().is_some(), "BUG-107: .wpack MUST NOT be deleted while any covered seq is still *_pending.wal");
-    // Case 3: All seqs 1..=5 published to a distinct non-pending canonical archive -> orphan deleted cleanly.
-    { let mut refs = backend.wal_refs.lock(); for r in refs.iter_mut() { r.object_path = format!("{winning_pack}#0:10"); } }
-    let _ = run_gc(&store, &coord, 0).await.unwrap(); assert!(
-        store.get(&inflight_pack).await.unwrap().is_none(), "superseded orphan .wpack must be garbage-collected once all seqs are published elsewhere"
-    ); assert!(store.get(&winning_pack).await.unwrap().is_some(), "canonical winning .wpack must remain intact");
-}
-
 #[tokio::test]
 async fn step1b_cross_sst_large_mvcc_data_gc_and_historical_manifest_gc() {
     use crate::manifest::load_latest_manifest;

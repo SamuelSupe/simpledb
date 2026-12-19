@@ -445,29 +445,6 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
 }
 
 #[tokio::test]
-async fn test_dump_via_router_routes_to_primary_and_restores() {
-    let (node, _data_dir) = start_test_primary(4096).await; let router = simpledb_router::start_router_node("127.0.0.1:0".parse().unwrap(), node.url(), vec![]).await
-            .unwrap();
-    let work_dir = tempfile::tempdir().unwrap(); let rurl = router.url();
-    exec_sql(&node, "default", "CREATE TABLE routed_t (k BIGINT PRIMARY KEY, v TEXT NOT NULL)").await;
-    for i in 1..=50i64 { exec_sql(&node, "default", &format!("INSERT INTO routed_t (k, v) VALUES ({i}, 'val-{i}')")).await; }
-    let out_jsonl = work_dir.path().join("routed.jsonl"); let out_str = out_jsonl.to_string_lossy().to_string(); let dump_out = tokio::task::spawn_blocking({
-        let rurl = rurl.clone(); let out_str = out_str.clone();
-        move || { run_cli(&["dump", "--url", &rurl, "--format", "jsonl", "--output", &out_str], &[("SIMPLEDB_DUMP_BATCH_ROWS", "15")]) }
-    }).await.unwrap(); assert!(
-        dump_out.status.success(), "router-proxied CLI dump failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&dump_out.stdout), String::from_utf8_lossy(&dump_out.stderr)
-    ); assert!(
-        !node.state.current_runtime().sql.storage().pinned_snapshots().iter().any(|(n, _)| n.starts_with("dump_")),
-        "dump pin must be released after router-proxied dump"
-    ); exec_sql(&node, "default", "CREATE DATABASE routed_restored").await; let load_out = tokio::task::spawn_blocking({
-        let rurl = rurl.clone(); let out_str = out_str.clone();
-        move || { run_cli(&["load", "--url", &rurl, "--database", "routed_restored", "--input", &out_str], &[]) }
-    }).await.unwrap(); assert!(load_out.status.success()); let rows = exec_sql(&node, "routed_restored", "SELECT k, v FROM routed_t ORDER BY k").await;
-    assert_eq!(rows.rows.len(), 50); assert_eq!(rows.rows[49][1], Datum::String("val-50".into())); router.shutdown().await; node.shutdown().await;
-}
-
-#[tokio::test]
 async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table_fk_validation() {
     let (node, _data_dir) = start_test_primary(4096).await; let work_dir = tempfile::tempdir().unwrap(); let url = node.url(); let http = reqwest::Client::new();
     // 1. Self-referencing FK (child id=1 references parent id=100, so child precedes parent in PK order!)

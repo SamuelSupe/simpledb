@@ -44,6 +44,9 @@ impl FastReadTemplate {
             |e: &&Arc<ResolvedCacheEntry>| e.0 == tid && e.2 == ep && e.1.eq_ignore_ascii_case(db);
         g.iter().find(ok).cloned()
     }
+    pub(crate) fn is_single_col_eq(&self) -> bool {
+        matches!(self.spec.2, FastKind::SingleColEq(..))
+    }
     pub(crate) fn needs_async_timeout(&self, timeout: Duration, tid: TenantId, database: &str, catalog_epoch: u64) -> bool {
         g!(if timeout < Duration::from_secs(10) => true); let eff_db = self.spec.0.as_deref().unwrap_or(database);
         let hit = self.cached(tid, catalog_epoch, eff_db); let pk = matches!(self.spec.2, FastKind::SingleColEq(..))
@@ -136,7 +139,12 @@ fns! {
         let p = s.pk_col_indices(); (!p.is_empty() && p.iter().all(|&i| is_lossless(&s.columns[i]))).then_some(p)
     };
     fn find_idx<'a>(s: &'a TableSchema, c: &str, f: impl Fn(&IndexKind) -> bool) -> Option<&'a IndexDef> => s.indexes.iter().find(|ix| {
-            ix.state == IndexState::Ready && f(&ix.kind) && ix.columns.len() == 1 && ix.columns[0].eq_ignore_ascii_case(c)
+            ix.state == IndexState::Ready
+                && f(&ix.kind)
+                && ix.columns.len() == 1
+                && ix.columns[0].eq_ignore_ascii_case(c)
+                && !ix.has_desc()
+                && !ix.has_prefix()
         });
     fn rows_out(columns: &[ColumnMeta], rows: Vec<Vec<Datum>>, lsn: Lsn) -> ExecutionOutput => {
         let mut out = ExecutionOutput::empty_ok(lsn); (out.columns, out.rows) = (columns.to_vec(), rows); out
@@ -176,7 +184,10 @@ fns! {
     #[inline] fn eval_typed(a: &FastArg, p: &[Datum], dt: &DataType) -> Option<Datum> => match dt {
         DataType::Varchar(_) | DataType::Text => eval_str(a, p).map(|s| Datum::String(s.into())),
         dt if is_plain_int(dt) => eval_int(a, p, dt).map(Datum::Int64),
-        dt if is_plain_uint(dt) => eval_uint(a, p, dt).map(Datum::UInt64),
+        DataType::UnsignedTinyInt | DataType::UnsignedSmallInt | DataType::UnsignedInt => {
+            eval_uint(a, p, dt).map(|u| Datum::Int64(u as i64))
+        }
+        DataType::UnsignedBigInt => eval_uint(a, p, dt).map(Datum::UInt64),
         _ => None,
     };
     fn decode_pks(rem: &[u8], pk_len: usize) -> DbResult<Vec<Datum>> => {
@@ -354,13 +365,17 @@ afns! {
     ) -> DbResult<Option<ExecutionOutput>> => {
         let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec; let (off, lim) = (*off, *lim);
         g!(if params.len() != *min_p => Ok(None)); let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
-        g!(if eff_db.eq_ignore_ascii_case("information_schema") => Ok(None)); catalog.table_locks.check(tid, eff_db, t_nm, false)?;
+        g!(if eff_db.eq_ignore_ascii_case("information_schema") || crate::session::has_temp_table(eff_db, t_nm) => Ok(None)); catalog.table_locks.check(tid, eff_db, t_nm, false)?;
         let max_scan = tenant.quota.max_scan_rows as usize; let (ep, clsn) = engine.tenant_catalog_meta(tid);
         g!(if max_scan == 0 || snap_lsn < clsn => Ok(None)); let entry = match tpl.cached(tid, ep, eff_db) {
             Some(e) => e, None => {
                 let vw = catalog.get_view_at(tid, eff_db, t_nm, None, Some(snap_lsn)).await?; g!(if vw.is_some() => Ok(None));
-                let s = catalog.get_local_table_arc_at(tid, eff_db, t_nm, None, Some(snap_lsn)); let s = g!(some s.await? => Ok(None));
-                let plan = resolve_plan(tpl, &s).unwrap_or(ResolvedPlan::Unsupported);
+                let s = catalog.get_table_arc_at(tid, eff_db, t_nm, None, Some(snap_lsn)); let s = g!(some s.await? => Ok(None));
+                let plan = if s.partition.is_some() {
+                    ResolvedPlan::Unsupported
+                } else {
+                    resolve_plan(tpl, &s).unwrap_or(ResolvedPlan::Unsupported)
+                };
                 let e = Arc::new(ResolvedCacheEntry(tid, eff_db.to_ascii_lowercase(), ep, plan));
                 let mut g = tpl.cache.write().unwrap_or_else(|e| e.into_inner()); g.retain(|x| !(x.0 == tid && x.1 == e.1));
                 if g.len() >= 16 { g.remove(0); }
@@ -393,10 +408,54 @@ afns! {
                 let lv = g!(some eval_typed(lo, params, &ts.2) => Ok(None)); let hv = g!(some eval_typed(hi, params, &ts.2) => Ok(None));
                 let (sk, hk) = (rk(ts.1, &lv), rk(ts.1, &hv));
                 g!(if sk > hk || lim == Some(0) => empty(&ts.7)); let ek = g!(some cd::prefix_end(&hk) => Ok(None));
-                let lcap = max_scan.saturating_add(1); let cap = lim.map_or(lcap, |l| off.saturating_add(l).min(lcap));
-                let kvs = scoped.scan_ordered(&sk, &ek, snap_lsn, Some(cap), *rev).await?;
-                let raw_b: u64 = kvs.iter().map(|(k, v)| (k.len() + v.len() + 32) as u64).sum(); let it = kvs.iter().skip(off).map(|(_, v)| Some(v));
-                let ro = (0, lim, max_scan, deadline, snap_lsn); finish_table_rows(ts, it, (kvs.len(), raw_b), ro, &mut mem)
+                let mut rows = Vec::with_capacity(lim.unwrap_or(16).min(1024));
+                let (mut seen, mut fb) = (0usize, false);
+                if !*rev {
+                    scoped.visit_puts(&sk, &ek, snap_lsn, &mut |_k, v| {
+                        seen += 1;
+                        g!(if seen & 63 == 0 && Instant::now() >= deadline => Err(to_err()));
+                        g!(if seen > max_scan => Err(scan_err(max_scan)));
+                        g!(if seen <= off => Ok(true));
+                        let Some(row) = cd::decode_projected_row(v, ts.3, &ts.4, &ts.5, ts.6)? else {
+                            fb = true;
+                            return Ok(false);
+                        };
+                        mem.charge(approx_row_bytes(&row))?;
+                        rows.push(row);
+                        Ok(lim.is_none_or(|l| rows.len() < l))
+                    }).await?;
+                } else {
+                    const PAGE_ROWS: usize = 512;
+                    let mut cur_end = ek;
+                    while lim.is_none_or(|l| rows.len() < l) {
+                        g!(if Instant::now() >= deadline => Err(to_err()));
+                        let rem_scan = max_scan.saturating_add(1).saturating_sub(seen);
+                        g!(if rem_scan == 0 => Err(scan_err(max_scan)));
+                        let want = lim.map_or(rem_scan, |l| off.saturating_add(l).saturating_sub(seen).min(rem_scan));
+                        let chunk = want.min(PAGE_ROWS);
+                        if chunk == 0 { break; }
+                        let kvs = scoped.scan_ordered(&sk, &cur_end, snap_lsn, Some(chunk), true).await?;
+                        if kvs.is_empty() { break; }
+                        let got = kvs.len();
+                        let next_end = kvs.last().unwrap().0.clone();
+                        for (i, (_, v)) in kvs.iter().enumerate() {
+                            seen += 1;
+                            g!(if i & 63 == 0 && Instant::now() >= deadline => Err(to_err()));
+                            g!(if seen > max_scan => Err(scan_err(max_scan)));
+                            if seen <= off { continue; }
+                            let Some(row) = cd::decode_projected_row(v, ts.3, &ts.4, &ts.5, ts.6)? else {
+                                fb = true;
+                                break;
+                            };
+                            mem.charge(approx_row_bytes(&row))?;
+                            rows.push(row);
+                            if lim.is_some_and(|l| rows.len() >= l) { break; }
+                        }
+                        if fb || got < chunk || next_end <= sk { break; }
+                        cur_end = next_end;
+                    }
+                }
+                Ok((!fb).then(|| rows_out(&ts.7, rows, snap_lsn)))
             }
             (ResolvedPlan::CoveringInvEq(m, np, cpid), FastKind::CoveringInvEq(.., arg)) => {
                 let eq_s = g!(some eval_str(arg, params) => Ok(None)); let tr = eq_s.trim();

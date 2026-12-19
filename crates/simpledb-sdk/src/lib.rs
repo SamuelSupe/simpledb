@@ -85,7 +85,7 @@ def_structs! {
     #[derive(Debug, Clone, Deserialize)]
     pub struct StreamHeader { pub columns: Vec<ColumnMeta>, pub lsn: Lsn, pub node_role: NodeRole, pub rows_affected: u64 }
     pub struct QueryStream { pub header: StreamHeader, rows: Pin<Box<dyn Stream<Item = SdkResult<Vec<Datum>>> + Send>> }
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     struct ClientCfg { base_url: String, tenant: String, database: String, api_key: Option<String>, admin_token: Option<String>, durability: Durability, read_preference: ReadPreference, retry: RetryPolicy, request_timeout: Duration }
     #[derive(Debug, Clone)]
     pub struct SimpleDbClientBuilder { cfg: ClientCfg, replica_urls: Vec<String>, connect_timeout: Duration, replica_cooldown: Duration, pool_max_idle: usize, tls: Option<ClientTlsConfig> }
@@ -99,6 +99,21 @@ def_structs! {
     struct ErrorEnv { error: ErrorDetail }
     #[derive(Deserialize)]
     struct ErrorDetail { code: u16, sql_state: String, message: String, retryable: bool, statement_index: Option<usize> }
+}
+impl std::fmt::Debug for ClientCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientCfg")
+            .field("base_url", &self.base_url)
+            .field("tenant", &self.tenant)
+            .field("database", &self.database)
+            .field("api_key", &if self.api_key.is_some() { "[REDACTED]" } else { "None" })
+            .field("admin_token", &if self.admin_token.is_some() { "[REDACTED]" } else { "None" })
+            .field("durability", &self.durability)
+            .field("read_preference", &self.read_preference)
+            .field("retry", &self.retry)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 /// BUG-138: Shared across `for_tenant()` handles via `Arc`. (epoch, cooldown_ms, urls, unhealthy, rr)
 struct ReplicaPoolState(Instant, u64, Vec<String>, Vec<AtomicU64>, AtomicUsize);

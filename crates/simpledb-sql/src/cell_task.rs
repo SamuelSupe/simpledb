@@ -319,9 +319,11 @@ impl RuntimeFilter {
                 EqKey::from_datum(d, *coll).hash(&mut h);
                 let hash = h.finish();
                 let (h1, h2) = (hash, hash.rotate_right(32) | 1);
-                (0..*k as u64).all(|i| {
+                (0..(*k).min(16) as u64).all(|i| {
                     let bit = h1.wrapping_add(i.wrapping_mul(h2)) & *mask;
-                    (words[(bit >> 6) as usize] & (1u64 << (bit & 63))) != 0
+                    words
+                        .get((bit >> 6) as usize)
+                        .is_some_and(|w| (*w & (1u64 << (bit & 63))) != 0)
                 })
             }
         }
@@ -575,7 +577,9 @@ pub fn try_plan_fused_agg(
     let SetExpr::Select(post_sel) = post_query.body.as_mut() else { unreachable!() };
     let where_sql = post_sel.selection.take().map(|e| fmt_sql(&e));
     // Track alias -> rewritten expression (Option::None marks ambiguous duplicate aliases) for HAVING expansion (Bug B8).
+    // Track explicit `AS alias` names separately so `ORDER BY <alias>` does not rewrite to a shadowed input column.
     let mut alias_exprs: HashMap<String, Option<Expr>> = HashMap::new();
+    let mut explicit_aliases: HashSet<String> = HashSet::new();
     for item in &mut post_sel.projection {
         match item {
             SelectItem::UnnamedExpr(e) => {
@@ -592,6 +596,7 @@ pub fn try_plan_fused_agg(
             SelectItem::ExprWithAlias { expr, alias } => {
                 rewrite_expr(expr);
                 let low = alias.value.to_ascii_lowercase();
+                explicit_aliases.insert(low.clone());
                 alias_exprs.entry(low).and_modify(|v| *v = None).or_insert_with(|| Some(expr.clone()));
             }
             _ => return Ok(None),
@@ -615,7 +620,15 @@ pub fn try_plan_fused_agg(
     }
     post_sel.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
     if let Some(ref mut ob) = post_query.order_by && let ast::OrderByKind::Expressions(es) = &mut ob.kind {
-        for o in es { rewrite_expr(&mut o.expr); }
+        for o in es {
+            if let Expr::Identifier(id) = &o.expr {
+                let low = id.value.to_ascii_lowercase();
+                if explicit_aliases.contains(&low) && alias_exprs.get(&low).is_some_and(Option::is_some) {
+                    continue;
+                }
+            }
+            rewrite_expr(&mut o.expr);
+        }
     }
 
     // 3. Safety check: SELECT & moved HAVING (WHERE) may ONLY reference synthetic `{pfx}grp_*`/`{pfx}agg_*`!
@@ -894,6 +907,11 @@ impl CompiledCellScan {
         let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
         let (mut raw_rf_preds, mut decoded_rfs) = (Vec::new(), Vec::new());
         for rf in &spec.runtime_filters {
+            if let RuntimeFilter::Bloom64 { mask, words, k, .. } = rf
+                && (*k == 0 || *k > 16 || words.is_empty() || ((*mask >> 6) as usize) >= words.len())
+            {
+                return Err(DbError::Corruption("invalid runtime bloom64 filter parameters".into()));
+            }
             if !has_virt && let Some(rp) = rf.to_raw_pred() {
                 raw_rf_preds.push(rp);
             } else {
@@ -964,7 +982,20 @@ impl CompiledCellScan {
             PaxColKind::I64 => dec_fixed!(8, |s: &[u8]| Datum::Int64(i64::from_le_bytes(s.try_into().unwrap()))),
             PaxColKind::Date => dec_fixed!(4, |s: &[u8]| Datum::Date(i32::from_le_bytes(s.try_into().unwrap()))),
             PaxColKind::Timestamp => dec_fixed!(8, |s: &[u8]| Datum::Timestamp(i64::from_le_bytes(s.try_into().unwrap()))),
-            PaxColKind::Decimal16 => dec_fixed!(16, |s: &[u8]| Datum::Decimal(simpledb_common::Decimal::deserialize(s.try_into().unwrap()))),
+            PaxColKind::Decimal16 => {
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
+                    Some(Datum::Null)
+                } else {
+                    let s = &data[ri * 16..(ri + 1) * 16];
+                    if s[0] != 0 || s[1] != 0 || s[2] > 28 || (s[3] & 0x7f) != 0 {
+                        return None;
+                    }
+                    Some(Datum::Decimal(simpledb_common::Decimal::deserialize(
+                        s.try_into().unwrap(),
+                    )))
+                }
+            }
             PaxColKind::Bool => dec_fixed!(1, |s: &[u8]| Datum::Bool(s[0] != 0)),
             PaxColKind::F64 => dec_fixed!(8, |s: &[u8]| Datum::Float64(f64::from_le_bytes(s.try_into().unwrap()))),
             PaxColKind::U64 => dec_fixed!(8, |s: &[u8]| Datum::UInt64(u64::from_le_bytes(s.try_into().unwrap()))),
@@ -1278,7 +1309,38 @@ where
             let mut pax_sel: Vec<u32> = Vec::with_capacity(512);
             let mut pax_fb: Vec<u32> = Vec::new();
             let mut pax_scratch: Vec<u8> = Vec::with_capacity(256);
-            let mut pending_blobs: Vec<(Row, Vec<(usize, cd::BlobRef)>)> = Vec::new();
+            enum DeferredItem {
+                Ready(Row),
+                Blob(Row, Vec<(usize, cd::BlobRef)>),
+            }
+            let mut deferred: Vec<DeferredItem> = Vec::new();
+            let mut defer_ordered = false;
+            let emit_row_or_defer = |row: Row,
+                                     defer_ordered: bool,
+                                     deferred: &mut Vec<DeferredItem>,
+                                     budget: &mut CellBudget,
+                                     on_row: &mut F| -> DbResult<bool> {
+                if defer_ordered {
+                    budget.charge_mem(approx_row_bytes(&row) + 32)?;
+                    deferred.push(DeferredItem::Ready(row));
+                    Ok(true)
+                } else {
+                    on_row(row, budget)
+                }
+            };
+            let push_blob = |row_buf: &Row,
+                             blobs: &mut Vec<(usize, cd::BlobRef)>,
+                             unordered: bool,
+                             defer_ordered: &mut bool,
+                             deferred: &mut Vec<DeferredItem>,
+                             budget: &mut CellBudget| -> DbResult<()> {
+                budget.charge_mem(approx_row_bytes(row_buf) + 64)?;
+                if !unordered {
+                    *defer_ordered = true;
+                }
+                deferred.push(DeferredItem::Blob(row_buf.clone(), std::mem::take(blobs)));
+                Ok(())
+            };
             let result = perc.mvcc_visit_pax_or_raw_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |item| {
                 match item {
                     simpledb_storage::PaxOrRaw::Pax(pax, vis_rows) => {
@@ -1291,10 +1353,10 @@ where
                             for &r in vis_rows {
                                 pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch)?;
                                 if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
-                                    stopped = !on_row(row, budget)?;
+                                    stopped = !emit_row_or_defer(row, defer_ordered, &mut deferred, budget, &mut on_row)?;
                                     if stopped { return Ok(false); }
                                 } else if !blobs.is_empty() {
-                                    pending_blobs.push((row_buf.clone(), std::mem::take(&mut blobs)));
+                                    push_blob(&row_buf, &mut blobs, unordered, &mut defer_ordered, &mut deferred, budget)?;
                                 }
                             }
                             return Ok(true);
@@ -1320,10 +1382,11 @@ where
                                             row_buf: &mut Row,
                                             blobs: &mut Vec<(usize, cd::BlobRef)>,
                                             pax_scratch: &mut Vec<u8>,
-                                            pending_blobs: &mut Vec<(Row, Vec<(usize, cd::BlobRef)>)>,
+                                            defer_ordered: &mut bool,
+                                            deferred: &mut Vec<DeferredItem>,
                                             budget: &mut CellBudget,
                                             on_row: &mut F| -> DbResult<bool> {
-                            if let Some((sel, _)) = vector {
+                            if !*defer_ordered && let Some((sel, _)) = vector {
                                 if sel.push_pax_row(pax, ri) {
                                     return Ok(!sel.full() || sel.drain(prof, budget, on_row)?);
                                 }
@@ -1331,17 +1394,17 @@ where
                             }
                             prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
                             match compiled.decode_pax_projected(schema, pax, ri, row_buf)? {
-                                Some(Some(row)) => on_row(row, budget),
+                                Some(Some(row)) => emit_row_or_defer(row, *defer_ordered, deferred, budget, on_row),
                                 Some(None) => { prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed); Ok(true) }
                                 None => {
                                     pax.reconstruct_raw_row_into(ri, pax_scratch)?;
                                     cd::decode_row_into_slice(pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), row_buf, blobs)?;
                                     row_buf.truncate(schema.columns.len());
                                     if !blobs.is_empty() {
-                                        pending_blobs.push((row_buf.clone(), std::mem::take(blobs)));
+                                        push_blob(row_buf, blobs, unordered, defer_ordered, deferred, budget)?;
                                         Ok(true)
                                     } else if let Some(row) = compiled.finish_decoded_row(schema, prof, row_buf)? {
-                                        on_row(row, budget)
+                                        emit_row_or_defer(row, *defer_ordered, deferred, budget, on_row)
                                     } else { Ok(true) }
                                 }
                             }
@@ -1351,21 +1414,22 @@ where
                                            row_buf: &mut Row,
                                            blobs: &mut Vec<(usize, cd::BlobRef)>,
                                            pax_scratch: &mut Vec<u8>,
-                                           pending_blobs: &mut Vec<(Row, Vec<(usize, cd::BlobRef)>)>,
+                                           defer_ordered: &mut bool,
+                                           deferred: &mut Vec<DeferredItem>,
                                            budget: &mut CellBudget,
                                            on_row: &mut F| -> DbResult<bool> {
-                            if let Some((sel, _)) = vector && !sel.drain(prof, budget, on_row)? { return Ok(false); }
+                            if !*defer_ordered && let Some((sel, _)) = vector && !sel.drain(prof, budget, on_row)? { return Ok(false); }
                             pax.reconstruct_raw_row_into(ri, pax_scratch)?;
                             prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
                             if let Some(row) = compiled.decode_and_filter(schema, pax_scratch, prof, row_buf, blobs)? {
-                                on_row(row, budget)
+                                emit_row_or_defer(row, *defer_ordered, deferred, budget, on_row)
                             } else {
-                                if !blobs.is_empty() { pending_blobs.push((row_buf.clone(), std::mem::take(blobs))); }
+                                if !blobs.is_empty() { push_blob(row_buf, blobs, unordered, defer_ordered, deferred, budget)?; }
                                 Ok(true)
                             }
                         };
                         if !unordered && !pax_fb.is_empty() {
-                            if let Some((sel, _)) = &mut vector {
+                            if !defer_ordered && let Some((sel, _)) = &mut vector {
                                 stopped = !sel.drain(prof, budget, &mut on_row)?;
                                 if stopped { return Ok(false); }
                             }
@@ -1374,22 +1438,22 @@ where
                             while si < pax_sel.len() || fi < pax_fb.len() {
                                 let cont = if fi >= pax_fb.len() || (si < pax_sel.len() && pax_sel[si] < pax_fb[fi]) {
                                     let ri = pax_sel[si] as usize; si += 1;
-                                    emit_sel(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)?
+                                    emit_sel(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut defer_ordered, &mut deferred, budget, &mut on_row)?
                                 } else {
                                     let ri = pax_fb[fi] as usize; fi += 1;
-                                    emit_fb(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)?
+                                    emit_fb(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut defer_ordered, &mut deferred, budget, &mut on_row)?
                                 };
                                 if !cont { stopped = true; return Ok(false); }
                             }
                             return Ok(true);
                         }
                         for &r in &pax_sel {
-                            if !emit_sel(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)? {
+                            if !emit_sel(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut defer_ordered, &mut deferred, budget, &mut on_row)? {
                                 stopped = true; return Ok(false);
                             }
                         }
                         for &r in &pax_fb {
-                            if !emit_fb(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)? {
+                            if !emit_fb(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut defer_ordered, &mut deferred, budget, &mut on_row)? {
                                 stopped = true; return Ok(false);
                             }
                         }
@@ -1398,7 +1462,7 @@ where
                     simpledb_storage::PaxOrRaw::Raw(raw) => {
                         seen += 1;
                         budget.tick(seen)?;
-                        if let Some((sel, _)) = &mut vector {
+                        if !defer_ordered && let Some((sel, _)) = &mut vector {
                             match sel.add(raw, compiled.compiled.raw_preds())? {
                                 cd::RawMatch::Reject => {
                                     prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
@@ -1417,9 +1481,9 @@ where
                             }
                         }
                         if let Some(row) = compiled.decode_and_filter(schema, raw, prof, &mut row_buf, &mut blobs)? {
-                            stopped = !on_row(row, budget)?;
+                            stopped = !emit_row_or_defer(row, defer_ordered, &mut deferred, budget, &mut on_row)?;
                         } else if !blobs.is_empty() {
-                            pending_blobs.push((row_buf.clone(), std::mem::take(&mut blobs)));
+                            push_blob(&row_buf, &mut blobs, unordered, &mut defer_ordered, &mut deferred, budget)?;
                         }
                         Ok(!stopped)
                     }
@@ -1433,14 +1497,19 @@ where
                 tracing::debug!(read_ts, table = schema.table_id, seen, reserved, "column comparison batch scan");
             }
             result?;
-            if !stopped && !pending_blobs.is_empty() {
-                for (mut rb, mut row_blobs) in pending_blobs {
-                    resolve_row_blobs(engine, schema, tid, read_ts, &mut rb, &mut row_blobs)
-                        .await
-                        .map_err(InputError::at(input_idx))?;
-                    if let Some(row) = compiled.finish_decoded_row(schema, prof, &mut rb)?
-                        && !on_row(row, budget)?
-                    {
+            if !stopped && !deferred.is_empty() {
+                for (di, item) in deferred.into_iter().enumerate() {
+                    budget.tick(di)?;
+                    let row_opt = match item {
+                        DeferredItem::Ready(row) => Some(row),
+                        DeferredItem::Blob(mut rb, mut row_blobs) => {
+                            resolve_row_blobs(engine, schema, tid, read_ts, &mut rb, &mut row_blobs)
+                                .await
+                                .map_err(InputError::at(input_idx))?;
+                            compiled.finish_decoded_row(schema, prof, &mut rb)?
+                        }
+                    };
+                    if let Some(row) = row_opt && !on_row(row, budget)? {
                         break;
                     }
                 }
@@ -1847,9 +1916,16 @@ async fn exec_streaming_group_agg(
         None
     };
 
-    let (mut emitted, mut cur_key, mut cur_accs, mut rows_scanned) = (Vec::new(), None::<Vec<Datum>>, Vec::new(), 0u64);
-    let flush_cur = |cur_key: &mut Option<Vec<Datum>>, cur_accs: &mut Vec<AccState>, out: &mut Vec<(Vec<Datum>, Vec<PartialAggState>)>, b: &mut CellBudget| -> DbResult<()> {
+    let (mut emitted, mut cur_key, mut cur_accs, mut rows_scanned, mut group_start_mem) =
+        (Vec::new(), None::<Vec<Datum>>, Vec::new(), 0u64, budget.used_mem());
+    let flush_cur = |cur_key: &mut Option<Vec<Datum>>,
+                     cur_accs: &mut Vec<AccState>,
+                     group_start_mem: &mut u64,
+                     out: &mut Vec<(Vec<Datum>, Vec<PartialAggState>)>,
+                     b: &mut CellBudget|
+     -> DbResult<()> {
         let Some(gv) = cur_key.take() else { return Ok(()) };
+        let group_mem = b.used_mem().saturating_sub(*group_start_mem);
         let wire: Vec<PartialAggState> = std::mem::take(cur_accs).into_iter().map(AccState::into_wire).collect();
         if let Some((ref hsc, ref hp)) = having_eval {
             let mut hrow = Vec::with_capacity(gv.len() + wire.len());
@@ -1858,13 +1934,19 @@ async fn exec_streaming_group_agg(
                 hrow.push(st.clone().finalize_collated(&it.op, c));
             }
             if !hp.eval(&hrow, hsc)? {
+                b.release_mem(group_mem);
+                *group_start_mem = b.used_mem();
                 return Ok(());
             }
         }
         if out.len() >= MAX_DIST_CELL_ROWS {
+            b.release_mem(group_mem);
             return Err(DbError::QueryLimitExceeded(format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")));
         }
-        b.charge_mem(approx_row_bytes(&gv) + 96)?;
+        let wire_bytes: u64 = wire.iter().map(PartialAggState::approx_bytes).sum();
+        b.release_mem(group_mem);
+        b.charge_mem(approx_row_bytes(&gv).saturating_add(wire_bytes).saturating_add(96))?;
+        *group_start_mem = b.used_mem();
         out.push((gv, wire));
         Ok(())
     };
@@ -1882,7 +1964,8 @@ async fn exec_streaming_group_agg(
                 })
         });
         if !same {
-            flush_cur(&mut cur_key, &mut cur_accs, &mut emitted, b)?;
+            flush_cur(&mut cur_key, &mut cur_accs, &mut group_start_mem, &mut emitted, b)?;
+            group_start_mem = b.used_mem();
             cur_key = Some(projected_group_cols.iter().map(|&ci| row.get(ci).cloned().unwrap_or(Datum::Null)).collect());
             cur_accs = comp_agg.spec.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect();
         }
@@ -1890,7 +1973,7 @@ async fn exec_streaming_group_agg(
         Ok(true)
     })
     .await?;
-    flush_cur(&mut cur_key, &mut cur_accs, &mut emitted, budget)?;
+    flush_cur(&mut cur_key, &mut cur_accs, &mut group_start_mem, &mut emitted, budget)?;
     Ok(CellTaskOutput::PartialAgg { batch: PartialAggBatch { groups: emitted, rows_scanned }, profile: prof.snapshot() })
 }
 
@@ -1971,6 +2054,12 @@ async fn exec_broadcast_hash_join(
     let multi = n_workers > 1;
     let morsels = Arc::new(morsels);
     let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct ReleaseBudgetOnDrop(Option<CellBudget>);
+    impl Drop for ReleaseBudgetOnDrop {
+        fn drop(&mut self) {
+            if let Some(wb) = self.0.take() { wb.release_partition(); }
+        }
+    }
     let mut handles = Vec::with_capacity(n_workers);
     let mut cancel = scheduler::CancelWorkers::default();
     for _ in 0..n_workers {
@@ -1978,8 +2067,9 @@ async fn exec_broadcast_hash_join(
             engine.clone(), primary.clone(), scan_spec.clone(), comp_scan.clone(), mk.clone(), ht.clone(),
             comp_agg.clone(), null_pad.clone(), prof.clone(), morsels.clone(), cursor.clone(),
         );
-        let mut wb = budget.fork_worker(if multi { 4 } else { 1 });
+        let wb = budget.fork_worker(if multi { 4 } else { 1 });
         let fut = async move {
+            let mut wb_guard = ReleaseBudgetOnDrop(Some(wb));
             let (mut local_rows, mut local_sink, mut joined_buf) = (Vec::new(), cagg.as_deref().map(FusedAggSink::new), Vec::new());
             loop {
                 let idx = cur.fetch_add(1, Ordering::Relaxed);
@@ -1988,20 +2078,20 @@ async fn exec_broadcast_hash_join(
                 }
                 let (ref r_start, ref r_end) = ms[idx];
                 let range_opt = matches!(scan_s.access, CellAccess::Full).then_some((r_start.as_ref(), r_end.as_ref()));
-                stream_scan_range_opts(&eng, &sch, tid, read_ts, &scan_s, &cscan, range_opt, !multi, true, 0, &mut wb, &pr, |probe_row, b| {
+                stream_scan_range_opts(&eng, &sch, tid, read_ts, &scan_s, &cscan, range_opt, !multi, true, 0, wb_guard.0.as_mut().unwrap(), &pr, |probe_row, b| {
                     probe_join_row(probe_row, local_is_left, kind, membership, right_has_null, &mk, &ht_c, &pad, &mut local_sink, &mut local_rows, &mut joined_buf, b)?;
                     Ok(true)
                 })
                 .await?;
             }
-            Ok::<_, InputError>((local_rows, local_sink.map(FusedAggSink::into_batch)))
+            Ok::<_, InputError>((local_rows, local_sink.map(FusedAggSink::into_batch), wb_guard.0.take().unwrap()))
         };
         if multi {
             let worker = tokio::spawn(fut);
             cancel.0.push(worker.abort_handle());
             handles.push(worker);
         } else {
-            let (rows, batch_opt) = fut.await?;
+            let (rows, batch_opt, _wb) = fut.await?;
             return Ok(match batch_opt {
                 Some(batch) => CellTaskOutput::PartialAgg { batch, profile: prof.snapshot() },
                 None => CellTaskOutput::Rows { cols: out_cols, rows, profile: prof.snapshot() },
@@ -2009,30 +2099,54 @@ async fn exec_broadcast_hash_join(
         }
     }
 
-    let (mut all_rows, mut all_batches) = (Vec::new(), Vec::with_capacity(handles.len()));
-    // Drain even after a refusal so detached workers cannot compete with the paged scan.
-    let mut failure = None;
+    let (mut all_rows, mut all_batches, mut row_wbs) = (Vec::new(), Vec::with_capacity(handles.len()), Vec::with_capacity(handles.len()));
+    // Abort siblings immediately on first refusal and drain so detached workers cannot compete with the paged scan.
+    let mut failure: Option<InputError> = None;
     for h in handles {
-        let (rows, batch_opt) = match h.await {
+        let (rows, batch_opt, wb) = match h.await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => {
                 if failure.is_none() || !needs_paged_join(&e.error) { failure = Some(e); }
+                for ah in &cancel.0 { ah.abort(); }
                 continue;
             }
             Err(e) => {
-                failure = Some(DbError::Internal(format!("parallel BroadcastHashJoin worker panicked: {e}")).into());
+                if failure.is_none() {
+                    failure = Some(DbError::Internal(format!("parallel BroadcastHashJoin worker panicked: {e}")).into());
+                    for ah in &cancel.0 { ah.abort(); }
+                }
                 continue;
             }
         };
-        if let Some(b) = batch_opt { all_batches.push(b); } else { all_rows.extend(rows); }
+        if failure.is_some() {
+            wb.release_partition();
+        } else if let Some(b) = batch_opt {
+            all_batches.push((b, wb));
+        } else {
+            all_rows.extend(rows);
+            row_wbs.push(wb);
+        }
     }
-    if let Some(e) = failure { return Err(e); }
+    if let Some(e) = failure {
+        for (_, wb) in all_batches { wb.release_partition(); }
+        for wb in row_wbs { wb.release_partition(); }
+        return Err(e);
+    }
     if let Some(ref cagg) = comp_agg {
         let (mut gtab, mut scanned) = (GroupTable::new(), 0u64);
-        for b in all_batches {
-            scanned = scanned.saturating_add(gtab.merge_batch(b, &cagg.gb_colls, &cagg.agg_colls, &cagg.spec.agg_items, budget)?);
+        let mut it = all_batches.into_iter();
+        let res = (|| -> DbResult<CellTaskOutput> {
+            for (b, wb) in it.by_ref() {
+                let r = gtab.merge_batch(b, &cagg.gb_colls, &cagg.agg_colls, &cagg.spec.agg_items, budget);
+                wb.release_partition();
+                scanned = scanned.saturating_add(r?);
+            }
+            Ok(CellTaskOutput::PartialAgg { batch: gtab.into_batch(scanned), profile: prof.snapshot() })
+        })();
+        if res.is_err() {
+            for (_, wb) in it { wb.release_partition(); }
         }
-        return Ok(CellTaskOutput::PartialAgg { batch: gtab.into_batch(scanned), profile: prof.snapshot() });
+        return res.map_err(Into::into);
     }
     Ok(CellTaskOutput::Rows { cols: out_cols, rows: all_rows, profile: prof.snapshot() })
 }

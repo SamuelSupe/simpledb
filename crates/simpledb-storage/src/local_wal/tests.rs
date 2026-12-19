@@ -45,9 +45,9 @@ fn interrupted_conversion_resumes_but_missing_journal_fails_closed() {
 #[test]
 fn import_rejects_epoch_indexed_history_before_changing_the_volume() {
     let dir = tempdir().unwrap(); let root = dir.path(); fs::create_dir(root.join("wal")).unwrap(); fs::create_dir(root.join("manifest")).unwrap();
-    let m = root.join(crate::manifest::epoch_manifest_path(1, 1)); fs::write(&m, b"etcd history").unwrap();
+    let m = root.join(crate::manifest::epoch_manifest_path(1, 1)); fs::write(&m, b"epoch history").unwrap();
     assert!(LocalWal::open(root).is_err()); assert!(root.join("wal").is_dir());
-    assert!(!LocalWal::marked(root).unwrap()); assert_eq!(fs::read(m).unwrap(), b"etcd history");
+    assert!(!LocalWal::marked(root).unwrap()); assert_eq!(fs::read(m).unwrap(), b"epoch history");
 }
 #[test]
 fn corrupted_synced_tail_cannot_fall_back_to_its_copy() {

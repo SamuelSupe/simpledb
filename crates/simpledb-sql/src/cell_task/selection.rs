@@ -78,7 +78,7 @@ impl Lane {
             }
             Self::Decimal(v) => match tag {
                 tags::NULL => v.push(None),
-                tags::DECIMAL if b.len() == 16 => {
+                tags::DECIMAL if b.len() == 16 && b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 => {
                     v.push(Some(rust_decimal::Decimal::deserialize(b.try_into().unwrap())));
                 }
                 tags::INT64 if b.len() == 8 => {
@@ -339,8 +339,22 @@ impl Selection {
                 (Lane::Number(c), PaxColKind::Timestamp) if c.kind == NumKind::Timestamp =>
                     push_fixed!(col, 8, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i64::from_le_bytes(s.try_into().unwrap())); c.valid.push(1); }),
                 (Lane::Decimal(v), PaxColKind::AllNull) => { v.push(None); true }
-                (Lane::Decimal(v), PaxColKind::Decimal16) =>
-                    push_fixed!(col, 16, v.push(None), |s: &[u8]| v.push(Some(rust_decimal::Decimal::deserialize(s.try_into().unwrap())))),
+                (Lane::Decimal(v), PaxColKind::Decimal16) => match pax.fixed_col_raw(col) {
+                    Some((_, bm, _data)) if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) => {
+                        v.push(None);
+                        true
+                    }
+                    Some((_, _, data)) => {
+                        let s = &data[ri * 16..(ri + 1) * 16];
+                        if s[0] == 0 && s[1] == 0 && s[2] <= 28 && (s[3] & 0x7f) == 0 {
+                            v.push(Some(rust_decimal::Decimal::deserialize(s.try_into().unwrap())));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                },
                 (Lane::Decimal(v), PaxColKind::I64) =>
                     push_fixed!(col, 8, v.push(None), |s: &[u8]| v.push(Some(rust_decimal::Decimal::from(i64::from_le_bytes(s.try_into().unwrap()))))),
                 (Lane::Bool(v), PaxColKind::AllNull) => { v.push(None); true }

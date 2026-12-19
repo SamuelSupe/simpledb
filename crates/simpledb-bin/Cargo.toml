@@ -6,11 +6,7 @@ license.workspace = true
 
 [[bin]]
 name = "simpledb"
-path = "src/entry.rs"
-
-[features]
-default = ["managed"]
-managed = ["simpledb-router/managed", "simpledb-server/managed"]
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -20,11 +16,10 @@ clap.workspace = true
 serde_json.workspace = true
 simpledb-catalog.workspace = true
 simpledb-common.workspace = true
-simpledb-router = { path = "../simpledb-router", default-features = false }
+simpledb-router.workspace = true
 simpledb-server.workspace = true
 simpledb-sql.workspace = true
 simpledb-storage.workspace = true
-simpledb-tso.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -40,9 +35,7 @@ hex.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
-simpledb-proto.workspace = true
 simpledb-sdk.workspace = true
+simpledb-tso.workspace = true
 simpledb-txn.workspace = true
 tempfile.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true

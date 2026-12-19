@@ -162,6 +162,9 @@ impl Run {
     fn flush_spill(&mut self) -> DbResult<()> {
         let Storage::Spill { file, disk, buf } = &mut self.storage else { return Ok(()) };
         if buf.is_empty() { return Ok(()); }
+        if self.bytes > MAX_DISK.saturating_mul(2) {
+            return Err(DbError::QueryLimitExceeded("relational temporary uncompressed spill limit exceeded".into()));
+        }
         // Wave 5B.4: LZ4-compress spilled run pages to cut disk I/O and temp space by 2-5x.
         let wire = simpledb_storage::compress_rpc_lz4(buf);
         let len = wire.len() as u64;
@@ -288,9 +291,9 @@ impl Run {
             Storage::Spill { file, disk, buf } => {
                 self.storage = Storage::Spill { file, disk, buf };
                 let (bytes, count, qos) = (self.bytes, self.count, self.budget.qos.clone());
+                qos.try_alloc(bytes)?;
                 let mut rows = Vec::with_capacity(count);
                 self.visit(|r| { rows.push(r); Ok(()) })?;
-                qos.try_alloc(bytes)?;
                 Ok(rows)
             }
         }

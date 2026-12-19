@@ -82,6 +82,26 @@ enum FastWriteKind {
 pub(crate) struct FastWriteTemplate {
     kind: FastWriteKind,
     min_params: usize,
+    /// Negative eligibility cache `(tenant_id, lower_db, catalog_epoch)` for tables whose
+    /// schema structurally disqualifies this template (triggers, FKs, UNIQUE, generated, etc.).
+    unsupported: std::sync::RwLock<Vec<(TenantId, String, u64)>>,
+}
+
+impl FastWriteTemplate {
+    fn new(kind: FastWriteKind, min_params: usize) -> Self {
+        Self { kind, min_params, unsupported: std::sync::RwLock::new(Vec::new()) }
+    }
+    fn is_unsupported(&self, tid: TenantId, db: &str, ep: u64) -> bool {
+        let g = self.unsupported.read().unwrap_or_else(|e| e.into_inner());
+        g.iter().any(|(t, d, e)| *t == tid && *e == ep && d.eq_ignore_ascii_case(db))
+    }
+    fn mark_unsupported(&self, tid: TenantId, db: &str, ep: u64) {
+        let low = db.to_ascii_lowercase();
+        let mut g = self.unsupported.write().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(t, d, _)| !(*t == tid && *d == low));
+        if g.len() >= 16 { g.remove(0); }
+        g.push((tid, low, ep));
+    }
 }
 
 fn split_obj_name(obj: &ObjectName) -> Option<(Option<String>, String)> {
@@ -177,15 +197,15 @@ pub(crate) fn compile_fast_write(parsed: &ParsedSql) -> Option<FastWriteTemplate
                 min_params = min_params.max(val_min_param(&fv));
                 values.push(fv);
             }
-            Some(FastWriteTemplate {
-                kind: FastWriteKind::Insert {
+            Some(FastWriteTemplate::new(
+                FastWriteKind::Insert {
                     db,
                     table,
                     columns,
                     values,
                 },
                 min_params,
-            })
+            ))
         }
         Stmt::Update(u) => {
             if !u.table.joins.is_empty()
@@ -214,8 +234,8 @@ pub(crate) fn compile_fast_write(parsed: &ParsedSql) -> Option<FastWriteTemplate
             }
             let (where_col, pk_val) = extract_pk_eq(u.selection.as_ref()?, &table, al.as_deref(), &mut nq)?;
             min_params = min_params.max(val_min_param(&pk_val));
-            Some(FastWriteTemplate {
-                kind: FastWriteKind::UpdatePk {
+            Some(FastWriteTemplate::new(
+                FastWriteKind::UpdatePk {
                     db,
                     table,
                     assigns,
@@ -223,7 +243,7 @@ pub(crate) fn compile_fast_write(parsed: &ParsedSql) -> Option<FastWriteTemplate
                     pk_val,
                 },
                 min_params,
-            })
+            ))
         }
         Stmt::Delete(d) => {
             if d.returning.is_some()
@@ -247,15 +267,15 @@ pub(crate) fn compile_fast_write(parsed: &ParsedSql) -> Option<FastWriteTemplate
             let al = alias.as_ref().map(|a| ident_name(&a.name));
             let (where_col, pk_val) = extract_pk_eq(d.selection.as_ref()?, &table, al.as_deref(), &mut nq)?;
             let min_params = val_min_param(&pk_val);
-            Some(FastWriteTemplate {
-                kind: FastWriteKind::DeletePk {
+            Some(FastWriteTemplate::new(
+                FastWriteKind::DeletePk {
                     db,
                     table,
                     where_col,
                     pk_val,
                 },
                 min_params,
-            })
+            ))
         }
         _ => None,
     }
@@ -336,7 +356,13 @@ pub(crate) async fn execute_fast_write(
             values,
         } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
-            if crate::session::get_temp_table(eff_db, table).is_some() {
+            if crate::session::has_temp_table(eff_db, table) {
+                return Ok(None);
+            }
+            let tid = ctx.tenant.tenant_id;
+            let (ep, _) = ctx.engine.tenant_catalog_meta(tid);
+            let cache_ok = tx.write_buffer.catalog_write_count() == 0;
+            if cache_ok && tpl.is_unsupported(tid, eff_db, ep) {
                 return Ok(None);
             }
             let lctx = ctx.with_db(eff_db);
@@ -344,6 +370,7 @@ pub(crate) async fn execute_fast_write(
             ctx.priv_check(ctx.database, Some(table), P::Insert)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
             if !schema_is_fast_write_safe(&schema, true) {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
             let targets: Vec<usize> = if columns.is_empty() {
@@ -356,9 +383,11 @@ pub(crate) async fn execute_fast_write(
                 let mut out = Vec::with_capacity(columns.len());
                 for cn in columns {
                     let Some(ci) = schema.column_index(cn) else {
+                        if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                         return Ok(None);
                     };
                     if out.contains(&ci) {
+                        if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                         return Ok(None);
                     }
                     out.push(ci);
@@ -366,6 +395,7 @@ pub(crate) async fn execute_fast_write(
                 out
             };
             if targets.len() != values.len() {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
             // Fall back if any omitted column has a non-trivial SQL default expression.
@@ -379,6 +409,7 @@ pub(crate) async fn execute_fast_write(
                 .enumerate()
                 .any(|(i, c)| !provided[i] && c.default_expr_sql.is_some())
             {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
             ctx.check_storage_quota(0)?;
@@ -429,30 +460,52 @@ pub(crate) async fn execute_fast_write(
         }
         FastWriteKind::UpdatePk { db, table, assigns, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
-            if crate::session::get_temp_table(eff_db, table).is_some() { return Ok(None); }
+            if crate::session::has_temp_table(eff_db, table) { return Ok(None); }
+            let tid = ctx.tenant.tenant_id;
+            let (ep, _) = ctx.engine.tenant_catalog_meta(tid);
+            let cache_ok = tx.write_buffer.catalog_write_count() == 0;
+            if cache_ok && tpl.is_unsupported(tid, eff_db, ep) { return Ok(None); }
             let lctx = ctx.with_db(eff_db);
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Update)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            let Some((pk_ci, pk_cast)) = resolve_fast_pk(&schema, true, where_col, pk_val, params) else {
-                return Ok(if pk_val.eval(params).is_some_and(D::is_null) && schema_is_fast_write_safe(&schema, true)
-                    && schema.primary_key.len() == 1 && schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
-                    && is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
-                { Some(Out::affected(0, None, tx.read_ts)) } else { None });
-            };
+            if !schema_is_fast_write_safe(&schema, true)
+                || schema.primary_key.len() != 1
+                || !schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
+                || !is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
+            {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
+                return Ok(None);
+            }
+            let pk_ci = schema.pk_col_indices()[0];
+            // Validate all assignment target columns BEFORE any `pk IS NULL` / 0-row early return.
             let mut resolved_assigns = Vec::with_capacity(assigns.len());
             for (cn, fv) in assigns {
-                let Some(ci) = schema.column_index(cn) else { return Ok(None); };
-                if ci == pk_ci { return Ok(None); }
+                let Some(ci) = schema.column_index(cn) else {
+                    if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
+                    return Ok(None);
+                };
+                if ci == pk_ci || schema.columns[ci].generated.is_some() {
+                    if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
+                    return Ok(None);
+                }
                 let Some(rv) = fv.eval(params) else { return Ok(None); };
-                resolved_assigns.push((ci, cast_column(rv, &schema.columns[ci])?));
+                resolved_assigns.push((ci, rv));
             }
+            let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
+            if raw_pk.is_null() {
+                return Ok(Some(Out::affected(0, None, tx.read_ts)));
+            }
+            let Some(pk_cast) = coerce_exact_pk_write(raw_pk, &schema.columns[pk_ci]) else {
+                return Ok(None);
+            };
             ctx.check_storage_quota(0)?;
             let Some((epk, oc, or)) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
             };
+            // Cast assignment values ONLY once a matching row is locked so 0-row UPDATEs match standard SQL.
             let mut nr = or.clone();
-            for (ci, val) in resolved_assigns { nr[ci] = val; }
+            for (ci, rv) in resolved_assigns { nr[ci] = cast_column(rv, &schema.columns[ci])?; }
             validate_row(&schema, &nr)?;
             let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
             if d > 0 { ctx.check_storage_quota(d)?; }
@@ -461,16 +514,30 @@ pub(crate) async fn execute_fast_write(
         }
         FastWriteKind::DeletePk { db, table, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
-            if crate::session::get_temp_table(eff_db, table).is_some() { return Ok(None); }
+            if crate::session::has_temp_table(eff_db, table) { return Ok(None); }
+            let tid = ctx.tenant.tenant_id;
+            let (ep, _) = ctx.engine.tenant_catalog_meta(tid);
+            let cache_ok = tx.write_buffer.catalog_write_count() == 0;
+            if cache_ok && tpl.is_unsupported(tid, eff_db, ep) { return Ok(None); }
             let lctx = ctx.with_db(eff_db);
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Delete)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            let Some((_, pk_cast)) = resolve_fast_pk(&schema, false, where_col, pk_val, params) else {
-                return Ok(if pk_val.eval(params).is_some_and(D::is_null) && schema_is_fast_write_safe(&schema, false)
-                    && schema.primary_key.len() == 1 && schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
-                    && is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
-                { Some(Out::affected(0, None, tx.read_ts)) } else { None });
+            if !schema_is_fast_write_safe(&schema, false)
+                || schema.primary_key.len() != 1
+                || !schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
+                || !is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
+            {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
+                return Ok(None);
+            }
+            let pk_ci = schema.pk_col_indices()[0];
+            let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
+            if raw_pk.is_null() {
+                return Ok(Some(Out::affected(0, None, tx.read_ts)));
+            }
+            let Some(pk_cast) = coerce_exact_pk_write(raw_pk, &schema.columns[pk_ci]) else {
+                return Ok(None);
             };
             let Some((_, oc, or)) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
@@ -480,16 +547,6 @@ pub(crate) async fn execute_fast_write(
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
     }
-}
-
-fn resolve_fast_pk(schema: &Schema, check_unique: bool, where_col: &str, pk_val: &FastVal, params: &[D]) -> Option<(usize, D)> {
-    if !schema_is_fast_write_safe(schema, check_unique) || schema.primary_key.len() != 1 { return None; }
-    let pk_ci = schema.pk_col_indices()[0];
-    let pk_col = &schema.columns[pk_ci];
-    if !pk_col.name.eq_ignore_ascii_case(where_col) || !is_fast_pk_col_write(pk_col) { return None; }
-    let raw_pk = pk_val.eval(params)?;
-    if raw_pk.is_null() { return None; }
-    Some((pk_ci, coerce_exact_pk_write(raw_pk, pk_col)?))
 }
 
 async fn lock_and_decode_pk(

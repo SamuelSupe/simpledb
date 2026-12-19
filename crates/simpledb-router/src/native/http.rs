@@ -90,17 +90,29 @@ struct Lookup {
 async fn lookup(
     State((app, id)): State<(AppState, Identity)>,
     h: HeaderMap,
-    Json(q): Json<Lookup>,
-) -> Result<Response, ApiError> {
+    body: Body,
+) -> Result<Response, Response> {
+    server::native_authenticate(&app, &h, false)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let raw = server::read_body_limited(body, 64 << 10)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let q: Lookup = Json::<Lookup>::from_bytes(&raw)
+        .map(|j| j.0)
+        .map_err(IntoResponse::into_response)?;
     if q.source.cluster_uuid != id.cluster_uuid
         || q.source.generation == 0
         || q.source.generation > id.generation
     {
         return Err(ApiError(DbError::SemanticError(
             "unrecognized receipt source".into(),
-        )));
+        ))
+        .into_response());
     }
-    let found = server::native_receipt(q.source, &app, &h, &q.scope, &q.key, &q.digest).await?;
+    let found = server::native_receipt(q.source, &app, &h, &q.scope, &q.key, &q.digest)
+        .await
+        .map_err(IntoResponse::into_response)?;
     Ok(Json(match found {
         Some((lsn, body)) => {
             json!({"source":q.source,"state":"found","source_lsn":lsn,"result":body})
@@ -144,6 +156,10 @@ async fn gate(
     }
     if !bound(req.headers(), id) {
         if app.auth_cfg.auth_enabled || app.auth_cfg.admin_token.is_some() {
+            let is_admin = path.starts_with("/v1/admin/");
+            if let Err(e) = server::native_precheck_auth(&app, req.headers(), is_admin) {
+                return identify(e.into_response(), &hdrs);
+            }
             let f = match store.begin().await {
                 Ok(v) => v,
                 Err(e) => return identify(ApiError(e).into_response(), &hdrs),
@@ -151,11 +167,7 @@ async fn gate(
             if let Err(e) = CURRENT
                 .scope(
                     f,
-                    server::native_authenticate(
-                        &app,
-                        req.headers(),
-                        path.starts_with("/v1/admin/"),
-                    ),
+                    server::native_authenticate(&app, req.headers(), is_admin),
                 )
                 .await
             {
@@ -185,6 +197,10 @@ async fn gate(
     }
     if matches!(path, "/v1/metrics" | "/v1/auth/oidc/config") {
         return identify(next.run(req).await, &hdrs);
+    }
+    if let Err(e) = server::native_precheck_auth(&app, req.headers(), path.starts_with("/v1/admin/"))
+    {
+        return identify(e.into_response(), &hdrs);
     }
     let f = match store.begin().await {
         Ok(v) => v,
@@ -237,6 +253,7 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
                 auth,
                 dispatcher.clone(),
                 c.query_memory(),
+                c.copr_cache(),
                 stop,
             ),
         )
@@ -248,8 +265,7 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
         .route("/v1/identity", get(move || async move { Json(id) }));
-    Ok(server::build_router_no_cors(app.clone())
-        .merge(extra)
+    Ok(server::build_router_no_cors_with_extra(app.clone(), extra)
         .layer(middleware::from_fn_with_state((store, app, hdrs), gate))
         .layer(
             tower_http::cors::CorsLayer::permissive().expose_headers(

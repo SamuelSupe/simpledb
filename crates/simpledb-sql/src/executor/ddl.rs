@@ -224,6 +224,9 @@ afns! {
             schema.primary_key = vec!["_rowid".into()];
             schema.has_implicit_rowid = true;
             for (idx, r) in all_rows.iter_mut().enumerate() { r.push(D::Int64(idx as i64 + 1)); }
+            if !all_rows.is_empty() {
+                alloc_auto_inc(ctx, tx, schema.table_id, Some(all_rows.len() as u64)).await?;
+            }
         }
         let mut seen_pks = HashSet::with_capacity(all_rows.len());
         for mut row in all_rows {
@@ -362,12 +365,15 @@ afns! {
         if ct.temporary {
             let mut tmp_schema = schema;
             tmp_schema.table_id = u32::MAX - 1;
-            crate::session::create_temp_table(ctx.database, tmp_schema, ct.if_not_exists)?;
-            if let Some(rows_in) = ctas_rows {
+            let created_new = crate::session::create_temp_table(ctx.database, tmp_schema, ct.if_not_exists)?;
+            if created_new && let Some(rows_in) = ctas_rows {
                 let mut next_id = ai_start.unwrap_or(1);
-                crate::session::with_temp_table_mut(ctx.database, &table_name, |sc, store| {
+                let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
+                let fill = crate::session::with_temp_table_budgeted(ctx.database, &table_name, tmp_lim, |sc, store, mem| {
                     let vis_idxs: Vec<usize> = sc.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect();
-                    for raw in rows_in {
+                    let mut seen_pks: HashSet<Bytes> = HashSet::with_capacity(rows_in.len());
+                    for (ri, raw) in rows_in.into_iter().enumerate() {
+                        if (ri & 255) == 0 { ctx.check_timeout()?; }
                         ensure!(raw.len() == vis_idxs.len(), sem_err!("column count ({}) != value count ({})", vis_idxs.len(), raw.len()));
                         let mut row = vec![D::Null; sc.columns.len()];
                         for (&ci, val) in vis_idxs.iter().zip(raw) { row[ci] = cast_column(&val, &sc.columns[ci])?; }
@@ -375,29 +381,45 @@ afns! {
                             if c.auto_increment && row[i].is_null() { row[i] = D::UInt64(next_id).cast_to(&c.data_type)?; next_id += 1; }
                         }
                         populate_generated_columns(sc, &mut row)?; validate_row(sc, &row)?;
+                        let epk = encode_table_pk_suffix(sc, &row);
+                        ensure!(seen_pks.insert(epk), DbError::DuplicateKey("PRIMARY".into()));
+                        let next_total = mem.cur_total().saturating_add(crate::qos::approx_row_bytes(&row));
+                        mem.set_total(next_total)?;
                         store.push(row);
                     }
                     Ok(())
-                }).transpose()?;
+                }).transpose();
+                if let Err(e) = fill {
+                    crate::session::drop_temp_table(ctx.database, &table_name);
+                    return Err(e);
+                }
             }
             return Ok(Out::empty_ok(tx.read_ts));
         }
         ctx.catalog.create_table_with_auto_increment(ctx.tid(), ctx.database, schema, ct.if_not_exists, ai_start, tx, ctx.lock_mgr).await?;
         if let Some(rows_in) = ctas_rows {
             let created = ctx.need_tbl_dml(ctx.database, &table_name, tx).await?;
+            ctx.check_storage_quota(0)?;
             let vis_idxs: Vec<usize> = created.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect();
-            for raw in rows_in {
+            let mut seen_pks: HashSet<Bytes> = HashSet::with_capacity(rows_in.len());
+            let mut wb = 0u64;
+            for (ri, raw) in rows_in.into_iter().enumerate() {
+                if (ri & 255) == 0 { ctx.check_timeout()?; }
                 ensure!(raw.len() == vis_idxs.len(), sem_err!("column count ({}) != value count ({})", vis_idxs.len(), raw.len()));
                 let mut row = vec![D::Null; created.columns.len()];
                 for (&ci, val) in vis_idxs.iter().zip(raw) { row[ci] = cast_column(&val, &created.columns[ci])?; }
                 for (i, c) in created.columns.iter().enumerate() {
                     if c.generated.is_none() && c.auto_increment && row[i].is_null() {
-                        let next = ctx.catalog.next_auto_increment(ctx.tid(), created.table_id, None).await?;
+                        let next = alloc_auto_inc(ctx, tx, created.table_id, None).await?;
                         row[i] = D::UInt64(next).cast_to(&c.data_type)?;
                     }
                 }
                 populate_generated_columns(&created, &mut row)?; validate_row(&created, &row)?;
-                write_row_and_indexes(ctx, tx, &created, &row, None).await?;
+                let epk = encode_table_pk_suffix(&created, &row);
+                ensure!(seen_pks.insert(epk.clone()), DbError::DuplicateKey("PRIMARY".into()));
+                validate_child_foreign_keys(ctx, tx, &created, &row).await?;
+                let d = write_row_and_indexes_with_epk(ctx, tx, &created, &row, None, Some(&epk)).await?.max(0) as u64;
+                ctx.add_quota(&mut wb, d)?;
             }
         }
         Ok(Out::empty_ok(tx.read_ts))
@@ -715,6 +737,9 @@ afns! {
                                 if let StoredCell::BlobRef(r) = &cell { wb = wb.saturating_add(r.byte_len as u64); } cells.push(cell);
                                 let enc = try_encode_row_cells(&cells)?; ctx.add_quota(&mut wb, enc.len() as u64)?; ctx.put(tx, rk, enc).await?;
                             }
+                        }
+                        if col.auto_increment && next_ai > 1 {
+                            alloc_auto_inc(ctx, tx, schema.table_id, Some(next_ai - 1)).await?;
                         }
                     }
                     schema.columns.push(col); schema.next_col_id = next_cid; reposition_col(ctx, tx, &mut schema, &cname, column_position).await?;

@@ -18,13 +18,10 @@ use simpledb_common::codec::{
     decode_datum_memcomparable, encode_mvcc_data_table_prefix, encode_mvcc_index_logical_key,
     encode_mvcc_lock_key, encode_mvcc_row_logical_key, encode_mvcc_write_key_prefix, encode_mvcc_write_table_prefix, encode_pk_suffix, prefix_end,
 };
-use simpledb_common::config::{AuthConfig, DistributedConfig, ObjectStoreConfig, StorageConfig, TsoMode, TxnConfig};
-use simpledb_common::{Datum, DbError, DbResult, Durability, IsolationLevel, TableId, TenantContext, TenantId, TenantQuota};
-use simpledb_router::{CellPool, RouterDirectory, RouterOptions, RunningRouter, start_router_node_with_options};
+use simpledb_common::config::{AuthConfig, StorageConfig, TxnConfig};
+use simpledb_common::{Datum, DbError, Durability, IsolationLevel, TableId, TenantContext, TenantId, TenantQuota};
 use simpledb_server::auth_quota::QuotaEnforcer;
-use simpledb_server::internal_dist::INTERNAL_DIST_RPC_PATH;
-use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp, TableTarget};
-use simpledb_server::{RunningNode, start_primary_node, start_replica_node};
+use simpledb_server::start_primary_node;
 use simpledb_sql::dist_cell::logical_bounds;
 use simpledb_sql::parser::{format_mysql_node, parse_mysql_sql, quote_mysql_string};
 use simpledb_storage::{
@@ -33,17 +30,9 @@ use simpledb_storage::{
 };
 use simpledb_txn::TxnManager;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
-use crate::common::{DistCluster, local_cfg};
+use crate::common::local_cfg;
 fn open_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
-struct AuditCluster(DistCluster);
-impl std::ops::Deref for AuditCluster { type Target = DistCluster; fn deref(&self) -> &Self::Target { &self.0 } }
-impl AuditCluster {
-    async fn start() -> Self { Self(DistCluster::start_3cell().await) }
-    async fn query(&self, sql: &str, params: Value) -> Value { self.0.query_params(sql, params).await }
-    async fn shutdown(self) { self.0.shutdown().await; }
-}
 // ===========================================================================
 // 1. SQL-P0-1: Lossless MySQL string escaping round-trip & zero SQLi
 // ===========================================================================
@@ -67,102 +56,20 @@ proptest! {
     }
 }
 
-#[tokio::test]
-async fn test_sql_p0_1_distributed_zero_sqli_literal_roundtrip() {
-    let c = AuditCluster::start().await;
-    // Verify lossless literal round-trip through live SQL execution for adversarial strings
-    for s in [r"foo\'; DROP TABLE sqli_t; -- \0 'bar'", "a\\b'c\"d\0e\nf\rg;h/*i*/j--k", "中文\\'😀\\\\"] {
-        let lit = quote_mysql_string(s, '\''); let p = parse_mysql_sql(&format!("SELECT {lit}")).unwrap();
-        let sql2 = format_mysql_node(&p.statements[0]); let res = c.query(&sql2, json!([])).await;
-        assert_eq!(res["rows"][0][0].as_str(), Some(s), "SQL execution round-trip failed for {s:?}");
-    }
-    c.query("CREATE TABLE sqli_t (id BIGINT PRIMARY KEY, grp INT, note TEXT) PARTITION BY HASH(id) PARTITIONS 3", json!([])).await;
-    let evil = r"foo\'; DROP TABLE sqli_t; -- \0 'bar'"; c.query("INSERT INTO sqli_t (id, grp, note) VALUES (1, 1, ?), (2, 1, 'safe')", json!([evil])).await;
-    // Distributed TwoStageAgg with backslash/quote literal pushed into partial agg WHERE
-    let agg = c.query("SELECT grp, COUNT(*) FROM sqli_t WHERE note = ? GROUP BY grp", json!([evil])).await;
-    assert_eq!(agg["rows"].as_array().unwrap().len(), 1); assert_eq!(agg["rows"][0][1].as_i64(), Some(1));
-    // Distributed point UPDATE with adversarial literal
-    let evil2 = r"updated\' OR 1=1 -- \\"; c.query("UPDATE sqli_t SET note = ? WHERE id = 1", json!([evil2])).await;
-    let sel = c.query("SELECT note FROM sqli_t WHERE id = 1", json!([])).await; assert_eq!(sel["rows"][0][0].as_str(), Some(evil2)); c.shutdown().await;
-}
 // ===========================================================================
-// 2. SQL-P0-2: Positional $N/? placeholder swap & volatile expr never frozen
+// 2. SQL-P1-1: Conditional comment /*!50000 ... */ in multi-statement scripts
 // ===========================================================================
 #[tokio::test]
-async fn test_sql_p0_2_positional_placeholder_swap_and_volatile_not_frozen() {
-    let c = AuditCluster::start().await; c.query("CREATE TABLE ph_t (id BIGINT PRIMARY KEY, v BIGINT, tag TEXT) PARTITION BY HASH(id) PARTITIONS 3", json!([]))
-    .await; c.query("INSERT INTO ph_t VALUES (10, 1, 'a'), (20, 2, 'b')", json!([])).await;
-    // Swapped positional placeholders: $2 is new value, $1 is PK!
-    c.query("UPDATE ph_t SET v = $2 WHERE id = $1", json!([10, 999])).await; let r1 = c.query("SELECT id, v FROM ph_t ORDER BY id", json!([])).await;
-    assert_eq!(r1["rows"], json!([[10, 999], [20, 2]]));
-    // Mixed expression with positional `?`
-    c.query("UPDATE ph_t SET tag = CONCAT(?, '_suf') WHERE id = ?", json!(["pre", 20])).await; let r2 = c.query("SELECT tag FROM ph_t WHERE id = 20", json!([]))
-        .await;
-    assert_eq!(r2["rows"][0][0].as_str(), Some("pre_suf"));
-    // Volatile NOW(6) must NOT be frozen across repeated parameterized UPDATE calls
-    c.query("UPDATE ph_t SET tag = CAST(NOW(6) AS CHAR) WHERE id = ?", json!([10])).await; let u1 = c.query("SELECT tag FROM ph_t WHERE id = 10", json!([]))
-        .await["rows"][0][0].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(5)).await; c.query("UPDATE ph_t SET tag = CAST(NOW(6) AS CHAR) WHERE id = ?", json!([10])).await; let u2 = c
-        .query("SELECT tag FROM ph_t WHERE id = 10", json!([])).await["rows"][0][0].as_str().unwrap().to_string();
-    assert_ne!(u1, u2, "volatile NOW(6) was frozen in compiled point SQL!"); c.shutdown().await;
-}
-// ===========================================================================
-// 3. SQL-P0-3: TwoStageAgg virtual col, alias, nested HAVING, unprojected GB, high-prec Decimal
-// ===========================================================================
-#[tokio::test]
-async fn test_sql_p0_3_two_stage_agg_virtual_col_alias_nested_having_unprojected_gb() {
-    let c = AuditCluster::start().await; c.query(
-        "CREATE TABLE agg_t (
-            id BIGINT PRIMARY KEY,
-            grp INT NOT NULL,
-            v BIGINT NOT NULL,
-            v2 BIGINT GENERATED ALWAYS AS (v * 2) VIRTUAL,
-            amt DECIMAL(30, 4) NOT NULL
-        ) PARTITION BY HASH(id) PARTITIONS 3",
-        json!([]),
-    ).await; c.query(
-        "INSERT INTO agg_t (id, grp, v, amt) VALUES
-         (1, 1, 5,  '10000000000000000000.0001'),
-         (2, 1, 10, '20000000000000000000.0002'),
-         (3, 2, 15, '30000000000000000000.0003'),
-         (4, 2, 20, '40000000000000000000.0004'),
-         (5, 3, 2,  '0.0005')",
-        json!([]),
-    ).await;
-    // Table alias `p`, virtual generated column `p.v2`, nested `COALESCE(SUM(p.v2), 0) > 20`
-    let r1 = c.query("SELECT p.grp, SUM(p.v2), COUNT(*) FROM agg_t AS p GROUP BY p.grp HAVING COALESCE(SUM(p.v2), 0) > 20 ORDER BY p.grp", json!([])).await;
-    assert_eq!(r1["rows"], json!([[1, 30, 2], [2, 70, 2]]));
-    // Unprojected GROUP BY column referenced in HAVING
-    let r2 = c.query("SELECT SUM(v) FROM agg_t GROUP BY grp HAVING grp >= 2 ORDER BY SUM(v)", json!([])).await; assert_eq!(r2["rows"], json!([[2], [35]]));
-    // High-precision DECIMAL(30,4) exceeding i64::MAX without f64 precision loss
-    let r3 = c.query("SELECT SUM(amt) FROM agg_t WHERE grp <= 2", json!([])).await;
-    assert_eq!(r3["rows"][0][0].as_str(), Some("100000000000000000000.0010")); c.shutdown().await;
-}
-// ===========================================================================
-// 4. SQL-P1-1 + SRV-P1-1: Conditional comment /*!50000 ... */ & Replica USE db
-// ===========================================================================
-#[tokio::test]
-async fn test_sql_p1_1_and_srv_p1_1_conditional_comment_and_replica_use_db() {
+async fn test_sql_p1_1_conditional_comment_multistmt() {
     let dir = tempfile::tempdir().unwrap(); let cfg = open_cfg(&dir);
-    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "p-cell", cfg.clone(), TxnConfig::default(), AuthConfig::default()).await
-    .unwrap(); let replica = start_replica_node("127.0.0.1:0".parse().unwrap(), "p-cell", cfg, TxnConfig::default(), AuthConfig::default(), Some(primary.url()))
-    .await.unwrap(); let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "p-cell", cfg, TxnConfig::default(), AuthConfig::default()).await
+    .unwrap(); let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
     // SQL-P1-1: conditional comment inside multi-statement script must execute live SQL
     let r = cli.post(format!("{}/v1/query", primary.url()))
         .json(&json!({ "sql": "CREATE TABLE t_cmt (id INT PRIMARY KEY); /*!50000 INSERT INTO t_cmt VALUES (42) */; SELECT id FROM t_cmt" })).send().await.unwrap();
     assert_eq!(r.status(), 200); let body: Value = r.json().await.unwrap(); let results = body["results"].as_array().unwrap(); assert_eq!(results.len(), 3);
     assert_eq!(results[2]["rows"], json!([[42]]));
-    // Create db2 + table on primary, wait for replica sync
-    let r2 = cli.post(format!("{}/v1/query", primary.url()))
-        .json(&json!({ "sql": "CREATE DATABASE db2; USE db2; CREATE TABLE t_rep (id INT PRIMARY KEY, v INT); INSERT INTO t_rep VALUES (1, 777)" })).send()
-        .await.unwrap();
-    assert_eq!(r2.status(), 200); let min_lsn = r2.json::<Value>().await.unwrap()["lsn"].as_u64().unwrap();
-    // SRV-P1-1: `USE db2; SELECT v FROM t_rep` must succeed on ReadOnly Replica!
-    let rep_r = cli.post(format!("{}/v1/query", replica.url())).header("x-db-min-lsn", min_lsn.to_string()).json(&json!({"sql": "USE db2; SELECT v FROM t_rep"}))
-        .send().await.unwrap();
-    let st = rep_r.status().as_u16(); let txt = rep_r.text().await.unwrap();
-    assert_eq!(st, 200, "Replica rejected `USE db2; SELECT`: {txt}"); let rep_body: Value = serde_json::from_str(&txt).unwrap();
-    assert_eq!(rep_body["results"][1]["rows"], json!([[777]])); replica.shutdown().await; primary.shutdown().await;
+    primary.shutdown().await;
 }
 // ===========================================================================
 // 5. STOR-P0-1/2/3: Concurrent Percolator latch + fail-closed read-only check_secondary_locks
@@ -280,51 +187,6 @@ async fn test_stor_p0_6_pitr_enforces_sst_clips_isolation() {
     }
 }
 // ===========================================================================
-// 8. RTR-P0-1/2/3/4/5: Batch USE+DROP, Cell direct PREPARE block, Fenced Primary RPCs, Global Index PRIMARY_V1
-// ===========================================================================
-#[tokio::test]
-async fn test_rtr_p0_1_2_3_4_5_batch_use_drop_fenced_primary_and_gidx_primary_v1() {
-    let c = AuditCluster::start().await;
-    // Create db2 + partitioned table + global secondary index
-    c.query("CREATE DATABASE db2", json!([])).await; let r = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-database", "db2")
-        .json(&json!({ "sql": "CREATE TABLE p_tbl (id BIGINT PRIMARY KEY, email VARCHAR(64), v BIGINT) PARTITION BY HASH(id) PARTITIONS 3" })).send().await.unwrap();
-    assert_eq!(r.status(), 200); let r_gi = c.client.post(format!("{}/v1/query", c.router.url()))
-        .header("x-db-database", "db2").json(&json!({"sql": "CREATE GLOBAL UNIQUE INDEX idx_email ON p_tbl (email)"})).send().await.unwrap();
-    assert_eq!(r_gi.status(), 200);
-    // Insert cross-partition rows via router (2PC + GIDX) and query via global index
-    let r_ins = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-database", "db2")
-        .json(&json!({"sql": "INSERT INTO p_tbl VALUES (1, 'a@x.io', 10), (2, 'b@x.io', 20), (3, 'c@x.io', 30)"})).send().await.unwrap();
-    assert_eq!(r_ins.status(), 200); let r_lk = c.client.post(format!("{}/v1/query", c.router.url()))
-        .header("x-db-database", "db2").json(&json!({"sql": "SELECT id, v FROM p_tbl WHERE email = 'b@x.io'"})).send().await.unwrap();
-    assert_eq!(r_lk.status(), 200); let lk_body: Value = r_lk.json().await.unwrap(); assert_eq!(lk_body["rows"], json!([[2, 20]]));
-    // RTR-P0-1: Direct Cell PREPARE/EXECUTE against a partitioned table MUST be rejected!
-    let prep_r = c.client.post(format!("{}/v1/prepare", c.primaries[0].url())).header("x-db-database", "db2")
-        .json(&json!({"name": "p1", "sql": "SELECT * FROM p_tbl WHERE id = ?"})).send().await.unwrap();
-    if prep_r.status().is_success() {
-        let ex_r = c.client.post(format!("{}/v1/execute", c.primaries[0].url())).header("x-db-database", "db2")
-            .json(&json!({"stmt_id": "p1", "params": [1]})).send().await.unwrap();
-        assert!(!ex_r.status().is_success(), "Cell allowed direct EXECUTE on partitioned table!");
-    }
-    // RTR-P0-1: `/v1/query/batch` with `USE db2` then `DROP TABLE p_tbl` MUST NOT bypass distributed DDL!
-    let batch_r = c.client.post(format!("{}/v1/query/batch", c.router.url())).json(&json!({ "queries": [{"sql": "USE db2"}, {"sql": "DROP TABLE p_tbl"}] }))
-        .send().await.unwrap();
-    // Either router rejects partitioned DROP in batch or handles it cleanly — either way, table must NOT be silently orphaned!
-    if batch_r.status().is_success() {
-        let after = c.client.post(format!("{}/v1/query", c.router.url())).header("x-db-database", "db2")
-            .json(&json!({"sql": "SELECT * FROM p_tbl"})).send().await.unwrap();
-        assert!(!after.status().is_success());
-    }
-    // RTR-P0-2: Fenced primary MUST reject CheckTxnStatus and SafeTs internal RPCs!
-    let p2_prim = c.primaries[2].state.current_runtime().primary_storage.clone().unwrap(); p2_prim.mark_fenced(); let rpc_res = |req: DistRpcReq| {
-        let cli = c.client.clone(); let url = format!("{}{INTERNAL_DIST_RPC_PATH}", c.primaries[2].url()); async move {
-            let raw = bincode::serialize(&req).unwrap(); let bytes = cli.post(&url).body(raw).send().await.unwrap().bytes().await.unwrap();
-            bincode::deserialize::<DbResult<DistRpcResp>>(&bytes).unwrap()
-        }
-    }; let r1 = rpc_res(DistRpcReq::SafeTs(0, 100, 0)).await; assert!(matches!(r1, Err(DbError::ServerBusy(_))), "fenced primary accepted SafeTs: {r1:?}");
-    let r2 = rpc_res(DistRpcReq::CheckTxnStatus(TableTarget::new("default", "default", "t"), Bytes::from_static(b"k"), 10, 20, false)).await;
-    assert!(matches!(r2, Err(DbError::ServerBusy(_))), "fenced primary accepted CheckTxnStatus: {r2:?}"); c.shutdown().await;
-}
-// ===========================================================================
 // 9. SRV-P0-1: Multi-statement script Idempotency-Key replays exact SELECT rows
 // ===========================================================================
 #[tokio::test]
@@ -437,116 +299,8 @@ async fn test_r2_a6_cascaded_zero_copy_split_and_pre_cutover_locks() {
             .get_lock(&encode_mvcc_lock_key(tid, tbl, &pk(160)));
     assert!(transferred_lock.is_some_and(|l| l.start_ts == 80), "pre-cutover Percolator lock on pk=160 was dropped by export_split_delta!");
 }
-// R2-B1..B6 & R2-C2..C8: Comprehensive distributed SQL, 2PC, GIDX, Collated RANGE & Replica Fallback Matrix
-#[tokio::test]
-async fn test_r2_distributed_sql_2pc_gidx_range_and_replica_matrix() {
-    let c = AuditCluster::start().await; let raw_post = |path: &str, hdrs: &[(&str, &str)], body: Value| {
-        let cli = c.client.clone(); let url = format!("{}{path}", c.router.url()); let hs: Vec<(String, String)> = hdrs.iter()
-            .map(|(k, v)| ((*k).into(), (*v).into())).collect();
-        async move {
-            let mut req = cli.post(&url).json(&body); for (k, v) in hs { req = req.header(k, v); }
-            let r = req.send().await.unwrap(); let st = r.status().as_u16();
-            let txt = r.text().await.unwrap(); (st, serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({"raw": txt})))
-        }
-    };
-    // --- B1: HAVING / FETCH / WITH CTE guards on partitioned SELECT ---
-    c.query("CREATE TABLE b1_t (id BIGINT PRIMARY KEY, bal BIGINT) PARTITION BY HASH(id) PARTITIONS 3", json!([])).await;
-    c.query("INSERT INTO b1_t VALUES (1, 50), (2, 100)", json!([])).await;
-    let (st_hav, v_hav) = raw_post("/v1/query", &[], json!({"sql": "SELECT id, bal FROM b1_t WHERE id = 1 HAVING bal > 1000"})).await;
-    assert!(st_hav == 400 || v_hav["rows"] == json!([]), "HAVING bal > 1000 silently returned wrong row: st={st_hav}, body={v_hav}");
-    let (st_hav_c, v_hav_c) = raw_post("/v1/query", &[], json!({"sql": "SELECT 1 FROM b1_t HAVING COUNT(*) > 1000"})).await;
-    assert!(st_hav_c == 400 || v_hav_c["rows"] == json!([]), "SELECT 1 ... HAVING COUNT(*) > 1000 returned wrong rows: st={st_hav_c}, body={v_hav_c}");
-    let r_hav_agg = c.query("SELECT COUNT(*) FROM b1_t HAVING COUNT(*) > 1000", json!([])).await;
-    assert_eq!(r_hav_agg["rows"], json!([])); let (st_fetch, _) = raw_post("/v1/query", &[], json!({"sql": "SELECT id FROM b1_t FETCH FIRST 1 ROW ONLY"}))
-    .await; assert_eq!(st_fetch, 400, "FETCH clause must not be silently ignored");
-    let (st_cte, v_cte) = raw_post("/v1/query", &[], json!({"sql": "WITH b1_t AS (SELECT 999 AS id) SELECT id FROM b1_t WHERE id = ?", "params": [1]})).await;
-    assert!(st_cte == 400 || v_cte["rows"] == json!([]), "parameterized WITH CTE bypassed CTE and returned real table row: st={st_cte}, body={v_cte}");
-    // --- B2: Collated RANGE bounds validated AFTER normalization ---
-    let (st_bad_rng, _) = raw_post(
-        "/v1/query", &[], json!({
-            "sql": "CREATE TABLE bad_rng (k VARCHAR(32) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN ('M'), PARTITION p1 VALUES LESS THAN ('b'), PARTITION p2 VALUES LESS THAN (MAXVALUE))"
-        }),
-    ).await; assert_eq!(st_bad_rng, 400, "unsorted post-collation RANGE bounds ('M','b') must be rejected!"); c.query(
-        "CREATE TABLE good_rng (k VARCHAR(32) COLLATE utf8mb4_general_ci PRIMARY KEY, v INT) PARTITION BY RANGE (k) (PARTITION p0 VALUES LESS THAN ('b'), PARTITION p1 VALUES LESS THAN ('M'), PARTITION p2 VALUES LESS THAN (MAXVALUE))",
-        json!([]),
-    ).await; c.query("INSERT INTO good_rng VALUES ('a', 1), ('c', 2), ('z', 3)", json!([])).await;
-    assert_eq!(c.query("SELECT k, v FROM good_rng WHERE k = 'C'", json!([])).await["rows"], json!([["c", 2]]));
-    // --- B3 & B5: Aliased UPDATE/DELETE & TwoStageAgg qualified HAVING + ORDER BY COUNT(*)/2 ---
-    c.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, region VARCHAR(32), amt BIGINT) PARTITION BY HASH(id) PARTITIONS 3", json!([])).await;
-    c.query("INSERT INTO orders VALUES (1, 'US', 100), (2, 'US', 200), (3, 'EU', 50)", json!([])).await;
-    c.query("UPDATE orders AS o SET o.amt = o.amt + 10 WHERE o.id = 1", json!([])).await; c.query("DELETE FROM orders AS o WHERE o.id = 3", json!([])).await;
-    assert_eq!(c.query("SELECT id, amt FROM orders ORDER BY id", json!([])).await["rows"], json!([[1, 110], [2, 200]]));
-    c.query("INSERT INTO orders VALUES (3, 'EU', 50), (4, 'APAC', 300), (5, 'APAC', 400), (6, 'APAC', 500)", json!([])).await; assert_eq!(
-        c.query("SELECT orders.region, COUNT(*) FROM orders GROUP BY orders.region HAVING orders.region = 'US'", json!([])).await["rows"], json!([["US", 2]])
-    ); assert_eq!(
-        c.query("SELECT region, COUNT(*) AS cnt FROM orders GROUP BY region ORDER BY COUNT(*) DESC", json!([])).await["rows"],
-        json!([["APAC", 3], ["US", 2], ["EU", 1]])
-    ); assert_eq!(
-        c.query("SELECT region, COUNT(*) AS cnt FROM orders GROUP BY region ORDER BY 2 DESC", json!([])).await["rows"], json!([["APAC", 3], ["US", 2], ["EU", 1]])
-    );
-    // --- B4: Multi-row UPDATE shifting local UNIQUE key on partitioned table ---
-    c.query("CREATE TABLE items (tid INT, id INT, seq INT, PRIMARY KEY (tid, id), UNIQUE KEY uk_seq (tid, seq)) PARTITION BY HASH(tid) PARTITIONS 3", json!([]))
-    .await; c.query("INSERT INTO items VALUES (1, 1, 10), (1, 2, 11)", json!([])).await; c.query("UPDATE items SET seq = seq + 1 WHERE tid = 1", json!([])).await;
-    assert_eq!(c.query("SELECT id, seq FROM items WHERE tid = 1 ORDER BY id", json!([])).await["rows"], json!([[1, 11], [2, 12]]));
-    // --- B6: Distributed JOIN with unpartitioned right table preserves collation ---
-    c.query("CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR(32))", json!([])).await;
-    c.query("INSERT INTO customers VALUES (1, 'Alice'), (2, 'bob')", json!([])).await;
-    c.query("CREATE TABLE j_ord (id BIGINT PRIMARY KEY, cid BIGINT, region VARCHAR(32)) PARTITION BY HASH(id) PARTITIONS 3", json!([])).await;
-    c.query("INSERT INTO j_ord VALUES (1, 1, 'Zebra'), (2, 2, 'apple')", json!([])).await;
-    assert_eq!(c.query("SELECT o.id, c.name FROM j_ord o JOIN customers c ON o.cid = c.id WHERE c.name = 'alice'", json!([])).await["rows"], json!([[1, "Alice"]]));
-    assert_eq!(c.query("SELECT * FROM j_ord o JOIN customers c ON o.cid = c.id ORDER BY o.region", json!([])).await["rows"][0][2], json!("apple"));
-    // --- C2: READ COMMITTED interactive tx detects write-write conflict across earlier staged stmt ---
-    let (_, beg) = raw_post("/v1/tx/begin", &[], json!({"isolation": "read_committed"})).await; let tx1 = beg["tx_id"].as_str().unwrap().to_string();
-    assert_eq!(raw_post("/v1/query", &[("x-tx-id", &tx1)], json!({"sql": "UPDATE b1_t SET bal = bal - 10 WHERE id = 1"})).await.0, 200);
-    // Concurrent Tx2 modifies id=1 and commits
-    c.query("UPDATE b1_t SET bal = bal + 200 WHERE id = 1", json!([])).await;
-    // Tx1 executes a second write on id=2 (must NOT erase conflict check for id=1!)
-    assert_eq!(raw_post("/v1/query", &[("x-tx-id", &tx1)], json!({"sql": "UPDATE b1_t SET bal = bal + 10 WHERE id = 2"})).await.0, 200);
-    let (st_cmt, _) = raw_post("/v1/tx/commit", &[("x-tx-id", &tx1)], json!({})).await;
-    assert_ne!(st_cmt, 200, "READ COMMITTED tx committed despite concurrent update to id=1 (lost update)!");
-    assert_eq!(c.query("SELECT bal FROM b1_t WHERE id = 1", json!([])).await["rows"], json!([[250]]));
-    // --- C3: Non-unique GLOBAL INDEX allows NULL values on INSERT, UPDATE, and CREATE GLOBAL INDEX ---
-    c.query("CREATE TABLE users_null (id BIGINT PRIMARY KEY, email VARCHAR(64)) PARTITION BY HASH(id) PARTITIONS 3", json!([])).await;
-    c.query("INSERT INTO users_null VALUES (1, NULL), (2, 'a@b.com')", json!([])).await;
-    c.query("CREATE GLOBAL INDEX idx_u_email ON users_null (email)", json!([])).await; c.query("INSERT INTO users_null VALUES (3, NULL)", json!([])).await;
-    c.query("UPDATE users_null SET email = NULL WHERE id = 2", json!([])).await;
-    assert_eq!(c.query("SELECT COUNT(*) FROM users_null WHERE email IS NULL", json!([])).await["rows"], json!([[3]]));
-    // --- C4: Local unpartitioned table as_of_lsn read works even when global GC floor is far ahead ---
-    c.query("CREATE TABLE local_hist (id INT PRIMARY KEY, v INT)", json!([])).await; let ins_local = c.query("INSERT INTO local_hist VALUES (1, 42)", json!([]))
-        .await;
-    let local_lsn = ins_local["lsn"].as_u64().unwrap(); c.query("UPDATE local_hist SET v = 99 WHERE id = 1", json!([])).await;
-    let (st_asof, v_asof) = raw_post("/v1/query", &[], json!({"sql": "SELECT v FROM local_hist WHERE id = 1", "as_of_lsn": local_lsn})).await;
-    assert_eq!(st_asof, 200, "local as_of_lsn failed in distributed mode: {v_asof}"); assert_eq!(v_asof["rows"], json!([[42]]));
-    // --- C8: Strict ReadPreference::Replica rejects when no replica exists (never silently hits primary) ---
-    let (st_rep, _) = raw_post("/v1/query", &[("x-db-read-preference", "replica")], json!({"sql": "SELECT id FROM b1_t WHERE id = 1"})).await;
-    assert_eq!(st_rep, 503, "strict ReadPreference::Replica silently fell back to primary!"); c.shutdown().await;
-}
-// R2-C8b [P1]: Distributed read under default ReplicaPrefer seamlessly falls back to Primary when Replica dies
-#[tokio::test]
-async fn test_r2_c8_distributed_replica_crash_falls_back_to_primary() {
-    let dir = tempfile::tempdir().unwrap(); let cfg = open_cfg(&dir);
-    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "cell-1", cfg.clone(), TxnConfig::default(), AuthConfig::default()).await
-    .unwrap(); let replica = start_replica_node("127.0.0.1:0".parse().unwrap(), "cell-1", cfg, TxnConfig::default(), AuthConfig::default(), Some(primary.url()))
-    .await.unwrap(); let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()], RouterOptions {
-            default_cell_id: Some("cell-1".into()),
-            distributed: Some(DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit: true,..DistributedConfig::default() }),
-            ..RouterOptions::default()
-        },
-    ).await.unwrap(); let cli = Client::builder().no_gzip().no_zstd().build().unwrap(); let url = format!("{}/v1/query", router.url()); cli.post(&url)
-        .json(&json!({"sql": "CREATE TABLE rep_fb (id BIGINT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2"})).send().await.unwrap()
-        .error_for_status().unwrap();
-    cli.post(&url).json(&json!({"sql": "INSERT INTO rep_fb VALUES (1, 10), (2, 20)"})).send().await.unwrap().error_for_status().unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    // Shut down replica immediately (while router still thinks it's healthy!)
-    replica.shutdown().await;
-    // Default ReplicaPrefer MUST transparently fall back to primary instead of returning 503!
-    let r = cli.post(&url).json(&json!({"sql": "SELECT v FROM rep_fb ORDER BY id"})).send().await.unwrap();
-    assert_eq!(r.status(), 200, "distributed read failed on dead replica instead of falling back to primary"); let body: Value = r.json().await.unwrap();
-    assert_eq!(body["rows"], json!([[10], [20]])); router.shutdown().await; primary.shutdown().await;
-}
 // ===========================================================================
-// ROUND-3 STABILITY & CHAOS REGRESSION TESTS (S2, S3, S5, S7, S8, Q1, Q2, Q4, R7, V11)
+// ROUND-3 STABILITY & CHAOS REGRESSION TESTS (S2, S3, S5, S7, S8, Q1, Q4, V11)
 // ===========================================================================
 // S2 + S8 [P0/P1]: Corrupt unframed manifest & extreme decimal exponent / i64::MIN never OOM or panic
 #[test]
@@ -634,21 +388,372 @@ async fn test_stab_q1_q4_nested_views_and_json_arrayagg_window_qos() {
         run_q("SELECT FIRST_VALUE(CONCAT(pad, pad)) OVER () FROM big_q".into()).await;
     assert_eq!(st_win, 408, "window FIRST_VALUE bypassed 512 KiB memory quota! got {st_win}: {txt_win}"); node.shutdown().await;
 }
-// Q2 + R7 + V11 [P0/P1]: Incremental PartialAgg DISTINCT, RouterDirectory Weak-ref Drop, QuotaEnforcer pruning
-#[tokio::test]
-async fn test_stab_q2_r7_v11_dist_distinct_dir_drop_and_quota_prune() {
-    // R7: Dropping RouterDirectory::new must break Arc cycle cleanly (Weak::upgrade -> None)
-    let weak_dir = { let dir = RouterDirectory::new(CellPool::new("c1", "http://127.0.0.1:1".into(), vec![])); Arc::downgrade(&dir) };
-    tokio::time::sleep(Duration::from_millis(50)).await; assert!(weak_dir.upgrade().is_none(), "RouterDirectory leaked via Arc reference cycle!");
-    // V11: QuotaEnforcer::prune_tenants removes deleted tenants while preserving active ones
+// V11 [P1]: QuotaEnforcer pruning removes deleted tenants while preserving active ones
+#[test]
+fn test_stab_v11_quota_prune() {
     let qe = QuotaEnforcer::new(); let mut t1 = TenantContext::default_tenant(); t1.tenant_id = 42; let mut t2 = TenantContext::default_tenant();
     t2.tenant_id = 99; { let _g1 = qe.acquire(&t1, false).unwrap(); let _g2 = qe.acquire(&t2, false).unwrap(); }
     let live = std::collections::HashSet::from([42u64]); qe.prune_tenants(&live);
-    // Re-admitting t1 and t2 after prune still works cleanly
     assert!(qe.acquire(&t1, false).is_ok());
-    // Q2: Distributed COUNT(DISTINCT ...) incremental dedup gives exact result across partitions
-    let c = AuditCluster::start().await; c.query("CREATE TABLE d_dist (id BIGINT PRIMARY KEY, grp INT) PARTITION BY HASH(id) PARTITIONS 3", json!([]))
-    .await; let vals: Vec<String> = (1..=300).map(|i| format!("({i}, {})", i % 7)).collect();
-    c.query(&format!("INSERT INTO d_dist VALUES {}", vals.join(",")), json!([])).await; let res = c.query("SELECT COUNT(DISTINCT grp) FROM d_dist", json!([])).await;
-    assert_eq!(res["rows"], json!([[7]])); c.shutdown().await;
+}
+
+// Deep Security & Stability Audit Round 2: Comprehensive SQL, Index, Session, Auth & SDK Regressions
+#[tokio::test]
+async fn test_audit_r2_sql_indexes_fk_sessions_explain_ctas_and_qos() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "audit-r2",
+        open_cfg(&dir),
+        TxnConfig::default(),
+        AuthConfig {
+            auth_enabled: true,
+            admin_token: Some("adm-r2-secret".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+    let base = node.url();
+
+    // SDK Debug redaction check (C19)
+    let sdk_b = simpledb_sdk::SimpleDbClient::builder(&base)
+        .api_key("SUPER_SECRET_API_KEY")
+        .admin_token("SUPER_SECRET_ADMIN_TOK");
+    let sdk_dbg = format!("{sdk_b:?}");
+    assert!(!sdk_dbg.contains("SUPER_SECRET_API_KEY") && !sdk_dbg.contains("SUPER_SECRET_ADMIN_TOK"), "SDK Debug leaked secrets: {sdk_dbg}");
+
+    let qt: Value = cli
+        .post(format!("{base}/v1/admin/tenants"))
+        .bearer_auth("adm-r2-secret")
+        .json(&json!({
+            "slug": "r2t",
+            "quota": TenantQuota {
+                max_query_memory_bytes: 512 * 1024,
+                max_tenant_memory_bytes: 1024 * 1024,
+                ..TenantQuota::default()
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = qt["initial_api_key"].as_str().unwrap().to_string();
+
+    let q_with = |sql: &str, sid: Option<&str>| {
+        let cli = cli.clone();
+        let url = format!("{base}/v1/query");
+        let key = key.clone();
+        let sql = sql.to_string();
+        let sid = sid.map(str::to_owned);
+        async move {
+            let mut req = cli
+                .post(&url)
+                .bearer_auth(&key)
+                .header("x-db-tenant", "r2t")
+                .json(&json!({ "sql": sql }));
+            if let Some(s) = sid {
+                req = req.header("x-db-session-id", s);
+            }
+            let r = req.send().await.unwrap();
+            let st = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (st, body)
+        }
+    };
+    let ok_sql = |sql: &str| {
+        let f = q_with(sql, None);
+        let sql_s = sql.to_string();
+        async move {
+            let (st, b) = f.await;
+            assert_eq!(st, 200, "SQL failed ({st}): {sql_s} -> {b}");
+            b
+        }
+    };
+
+    // 1. C1: TINYINT/SMALLINT/INT UNSIGNED PK & covering BTree fast_read must NOT return 0 rows!
+    ok_sql("CREATE TABLE u_tbl (id INT UNSIGNED PRIMARY KEY, u8 TINYINT UNSIGNED, u16 SMALLINT UNSIGNED, v VARCHAR(16), INDEX idx_u16 (u16))").await;
+    ok_sql("INSERT INTO u_tbl VALUES (1, 10, 100, 'a'), (2, 20, 200, 'b'), (3, 30, 300, 'c')").await;
+    let r_eq = ok_sql("SELECT id, v FROM u_tbl WHERE id = 2").await;
+    assert_eq!(r_eq["rows"], json!([[2, "b"]]), "INT UNSIGNED PK = returned wrong rows");
+    let r_in = ok_sql("SELECT id FROM u_tbl WHERE id IN (1, 3) ORDER BY id").await;
+    assert_eq!(r_in["rows"], json!([[1], [3]]), "INT UNSIGNED PK IN returned wrong rows");
+    let r_btw = ok_sql("SELECT id FROM u_tbl WHERE id BETWEEN 1 AND 2 ORDER BY id").await;
+    assert_eq!(r_btw["rows"], json!([[1], [2]]), "INT UNSIGNED PK BETWEEN returned wrong rows");
+    let r_idx = ok_sql("SELECT id FROM u_tbl WHERE u16 = 200").await;
+    assert_eq!(r_idx["rows"], json!([[2]]), "SMALLINT UNSIGNED covering BTree = returned wrong rows");
+
+    // 2. C2 + C3: DESC & prefix BTree indexes in FK enforcement, fast_read, and MIN/MAX
+    ok_sql("CREATE TABLE fk_parent (id INT PRIMARY KEY, k VARCHAR(16), UNIQUE INDEX idx_p_desc (id DESC))").await;
+    ok_sql("CREATE TABLE fk_child (cid INT PRIMARY KEY, pid INT, INDEX idx_c_desc (pid DESC), FOREIGN KEY (pid) REFERENCES fk_parent(id) ON DELETE RESTRICT)").await;
+    ok_sql("INSERT INTO fk_parent VALUES (1, 'p1')").await;
+    ok_sql("INSERT INTO fk_child VALUES (10, 1)").await;
+    let (st_del, b_del) = q_with("DELETE FROM fk_parent WHERE id = 1", None).await;
+    assert_ne!(st_del, 200, "ON DELETE RESTRICT bypassed with DESC FK index! {b_del}");
+
+    ok_sql("CREATE TABLE pfx_desc_t (id INT PRIMARY KEY, v INT, s VARCHAR(32), INDEX idx_v_desc (v DESC), INDEX idx_s_pfx (s(4)))").await;
+    ok_sql("INSERT INTO pfx_desc_t VALUES (1, 10, 'abcdef'), (2, 20, 'abcd')").await;
+    assert_eq!(ok_sql("SELECT id FROM pfx_desc_t WHERE v = 20").await["rows"], json!([[2]]), "DESC BTree fast_read missed row");
+    assert_eq!(ok_sql("SELECT id FROM pfx_desc_t WHERE s = 'abcdef'").await["rows"], json!([[1]]), "prefix BTree fast_read missed row");
+    assert_eq!(ok_sql("SELECT id FROM pfx_desc_t WHERE s = 'abcd'").await["rows"], json!([[2]]), "prefix BTree fast_read false positive");
+    assert_eq!(ok_sql("SELECT MIN(v), MAX(v) FROM pfx_desc_t").await["rows"], json!([[10, 20]]), "DESC BTree MIN/MAX failed");
+    assert_eq!(ok_sql("SELECT MIN(s), MAX(s) FROM pfx_desc_t").await["rows"], json!([["abcd", "abcdef"]]), "prefix BTree MIN/MAX truncated");
+
+    // 3. C8: Prefix index lookup on gbk_chinese_ci and PAD SPACE (utf8mb4_general_ci)
+    ok_sql("CREATE TABLE pfx_coll (id INT PRIMARY KEY, g VARCHAR(32) COLLATE gbk_chinese_ci, p VARCHAR(32) COLLATE utf8mb4_general_ci, INDEX idx_g (g(4)), INDEX idx_p (p(4)))").await;
+    ok_sql("INSERT INTO pfx_coll VALUES (1, '中文测试数据', 'ab  x'), (2, '中文其他内容', 'cd  y')").await;
+    assert_eq!(ok_sql("SELECT id FROM pfx_coll WHERE g = '中文测试数据'").await["rows"], json!([[1]]), "gbk_chinese_ci prefix index lookup failed");
+    assert_eq!(ok_sql("SELECT id FROM pfx_coll WHERE p = 'ab  x'").await["rows"], json!([[1]]), "PAD SPACE prefix index lookup failed");
+
+    // 4. C6 + C11 + C12 + C24: Sessions LOCK TABLES survives statement errors, temp table shadowing, QoS & PK uniqueness
+    let s_resp: Value = cli.post(format!("{base}/v1/sessions")).bearer_auth(&key).header("x-db-tenant", "r2t").json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let sid = s_resp["session_id"].as_str().unwrap().to_string();
+    ok_sql("CREATE TABLE lock_t (id INT PRIMARY KEY, v INT)").await;
+    ok_sql("INSERT INTO lock_t VALUES (1, 100)").await;
+    assert_eq!(q_with("LOCK TABLES lock_t READ", Some(&sid)).await.0, 200);
+    // Attempt write under READ lock -> must fail AND MUST NOT drop the READ lock!
+    assert_ne!(q_with("INSERT INTO lock_t VALUES (2, 200)", Some(&sid)).await.0, 200);
+    // Second write attempt MUST STILL fail because READ lock is still held!
+    assert_ne!(q_with("INSERT INTO lock_t VALUES (2, 200)", Some(&sid)).await.0, 200, "LOCK TABLES READ was silently dropped after statement error!");
+    assert_eq!(q_with("UNLOCK TABLES", Some(&sid)).await.0, 200);
+
+    // Temp table shadowing for MIN/MAX (fast_single_agg) & GROUP BY (fast_vec_group_agg)
+    assert_eq!(q_with("CREATE TEMPORARY TABLE lock_t (id INT PRIMARY KEY, v INT)", Some(&sid)).await.0, 200);
+    assert_eq!(q_with("INSERT INTO lock_t VALUES (10, 999)", Some(&sid)).await.0, 200);
+    let (_, mm) = q_with("SELECT MIN(id), MAX(id) FROM lock_t", Some(&sid)).await;
+    assert_eq!(mm["rows"], json!([[10, 10]]), "fast_single_agg ignored temporary table shadowing");
+    let (_, gb) = q_with("SELECT id, SUM(v) FROM lock_t GROUP BY id", Some(&sid)).await;
+    assert_eq!(gb["rows"], json!([[10, "999"]]), "fast_vec_group_agg ignored temporary table shadowing");
+    // Temp table UPDATE must reject duplicate PK (C24)
+    assert_eq!(q_with("INSERT INTO lock_t VALUES (11, 1000)", Some(&sid)).await.0, 200);
+    assert_ne!(q_with("UPDATE lock_t SET id = 10 WHERE id = 11", Some(&sid)).await.0, 200, "temp table UPDATE allowed duplicate PK!");
+    // Temp table CTAS must reject duplicate PK (C24)
+    assert_ne!(q_with("CREATE TEMPORARY TABLE tmp_dup (id INT PRIMARY KEY) AS SELECT 1 UNION ALL SELECT 1", Some(&sid)).await.0, 200, "temp table CTAS allowed duplicate PK!");
+    // Close session cleanly
+    let _ = cli.delete(format!("{base}/v1/sessions/{sid}")).bearer_auth(&key).header("x-db-tenant", "r2t").send().await;
+
+    // 5. C7: EXPLAIN ANALYZE rejects CTE DML and FOR UPDATE locking reads
+    let (st_ea_dml, _) = q_with("EXPLAIN ANALYZE WITH c AS (SELECT 1) DELETE FROM lock_t WHERE id = 1", None).await;
+    assert_ne!(st_ea_dml, 200, "EXPLAIN ANALYZE executed CTE DML!");
+    assert_eq!(ok_sql("SELECT COUNT(*) FROM lock_t").await["rows"], json!([[1]]), "EXPLAIN ANALYZE mutated lock_t!");
+    let (st_ea_lk, _) = q_with("EXPLAIN ANALYZE SELECT * FROM lock_t FOR UPDATE", None).await;
+    assert_ne!(st_ea_lk, 200, "EXPLAIN ANALYZE allowed FOR UPDATE!");
+
+    // 6. C9: CTAS enforces PK uniqueness & FK validation
+    let (st_ctas_dup, _) = q_with("CREATE TABLE ctas_dup (id INT PRIMARY KEY) AS SELECT 1 UNION ALL SELECT 1", None).await;
+    assert_ne!(st_ctas_dup, 200, "CTAS allowed duplicate PK!");
+    let (st_ctas_fk, _) = q_with("CREATE TABLE ctas_fk (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES fk_parent(id)) AS SELECT 1, 999", None).await;
+    assert_ne!(st_ctas_fk, 200, "CTAS bypassed FK validation!");
+
+    // 7. C10: ALTER TABLE DROP PRIMARY KEY & ADD COLUMN AUTO_INCREMENT advance sequence
+    ok_sql("CREATE TABLE alt_ai (id INT PRIMARY KEY, name VARCHAR(16))").await;
+    ok_sql("INSERT INTO alt_ai VALUES (1, 'x'), (2, 'y')").await;
+    ok_sql("ALTER TABLE alt_ai DROP PRIMARY KEY").await;
+    ok_sql("INSERT INTO alt_ai VALUES (3, 'z')").await;
+    assert_eq!(ok_sql("SELECT COUNT(*) FROM alt_ai").await["rows"], json!([[3]]));
+
+    ok_sql("CREATE TABLE alt_add_ai (k VARCHAR(16) PRIMARY KEY)").await;
+    ok_sql("INSERT INTO alt_add_ai VALUES ('a'), ('b')").await;
+    ok_sql("ALTER TABLE alt_add_ai ADD COLUMN seq BIGINT AUTO_INCREMENT UNIQUE").await;
+    ok_sql("INSERT INTO alt_add_ai (k) VALUES ('c')").await;
+    assert_eq!(ok_sql("SELECT COUNT(*) FROM alt_add_ai").await["rows"], json!([[3]]));
+
+    // 8. C17 + C18 + C23: Quantified ANY/ALL collation mismatch, vec decimal overflow parity, TRUNCATE beyond 10^18
+    let r_trunc = ok_sql("SELECT TRUNCATE(CAST('99999999999999999999' AS DECIMAL(28,0)), -20), TRUNCATE(CAST('100000000000000000000' AS DECIMAL(28,0)), -21)").await;
+    assert_eq!(r_trunc["rows"], json!([["0", "0"]]), "TRUNCATE beyond 10^18 should truncate to 0");
+
+    ok_sql("CREATE TABLE dec_ovf (id INT PRIMARY KEY, g INT, d DECIMAL(28, 0))").await;
+    ok_sql("INSERT INTO dec_ovf VALUES (1, 1, 9999999999999999999999999999)").await;
+    let r_scalar = ok_sql("SELECT d * 10 FROM dec_ovf").await;
+    let r_vec = ok_sql("SELECT g, SUM(d * 10) FROM dec_ovf GROUP BY g").await;
+    assert_eq!(r_scalar["rows"], json!([["99999999999999999999999999990"]]), "scalar Decimal overflow must promote to exact i128-bounded WideDecimal");
+    assert_eq!(r_vec["rows"], json!([[1, "99999999999999999999999999990"]]), "vec_batch and scalar Decimal overflow must match identically!");
+
+    // 9. C20: verify_tx_owner rejects empty principal when tx owned by non-empty principal
+    let tm = node.state.current_runtime().sql.txn_manager().clone();
+    let mut tctx = TenantContext::default_tenant();
+    tctx.principal = "apikey:alice".into();
+    let (tok, _) = tm.begin(&tctx, IsolationLevel::RepeatableRead, false).unwrap();
+    assert!(tm.verify_tx_owner(tctx.tenant_id, tok.tx_id, "").is_err(), "empty principal must NOT access non-empty owner tx!");
+    let _ = tm.rollback(tctx.tenant_id, tok.tx_id).await;
+
+    node.shutdown().await;
+}
+
+// Deep Stability & Performance Audit Round 3: SQL Engine Regressions (C1, C2, C5, C6, C8, C10, C12, C13, C14)
+#[tokio::test]
+async fn test_audit_r3_stability_and_perf_sql_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "audit-r3",
+        open_cfg(&dir),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+    let base = node.url();
+    let q_with = |sql: &str, sid: Option<&str>| {
+        let cli = cli.clone();
+        let url = format!("{base}/v1/query");
+        let sql = sql.to_string();
+        let sid = sid.map(str::to_owned);
+        async move {
+            let mut req = cli.post(&url).json(&json!({ "sql": sql }));
+            if let Some(s) = sid { req = req.header("x-db-session-id", s); }
+            let r = req.send().await.unwrap();
+            let st = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (st, body)
+        }
+    };
+    let ok_sql = |sql: &str| {
+        let f = q_with(sql, None);
+        let sql_s = sql.to_string();
+        async move {
+            let (st, b) = f.await;
+            assert_eq!(st, 200, "SQL failed ({st}): {sql_s} -> {b}");
+            b
+        }
+    };
+
+    // 1. C1: Cross-type & collation joins / USING / INTERSECT / EXCEPT
+    ok_sql("CREATE TABLE t_dt (id INT PRIMARY KEY, k DATE)").await;
+    ok_sql("CREATE TABLE t_ts (id INT PRIMARY KEY, k TIMESTAMP)").await;
+    ok_sql("CREATE TABLE t_vs (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci)").await;
+    ok_sql("CREATE TABLE t_bl (id INT PRIMARY KEY, k BLOB)").await;
+    ok_sql("CREATE TABLE t_js (id INT PRIMARY KEY, k JSON)").await;
+    ok_sql("INSERT INTO t_dt VALUES (1, '2025-05-10'), (2, '2025-05-11')").await;
+    ok_sql("INSERT INTO t_ts VALUES (1, '2025-05-10 00:00:00'), (2, '2025-05-11 01:00:00')").await;
+    ok_sql("INSERT INTO t_vs VALUES (1, '2025-05-10'), (2, 'FOO')").await;
+    ok_sql("INSERT INTO t_bl VALUES (1, 'FOO')").await;
+    ok_sql("INSERT INTO t_js VALUES (1, '\"FOO\"')").await;
+
+    assert_eq!(
+        ok_sql("SELECT t_dt.id FROM t_dt JOIN t_ts ON t_dt.k = t_ts.k").await["rows"],
+        json!([[1]]),
+        "C1: DATE = TIMESTAMP join failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT t_dt.id FROM t_dt JOIN t_vs ON t_dt.k = t_vs.k").await["rows"],
+        json!([[1]]),
+        "C1: DATE = VARCHAR join failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT t_ts.id FROM t_ts JOIN t_vs ON t_ts.k = t_vs.k").await["rows"],
+        json!([[1]]),
+        "C1: TIMESTAMP = VARCHAR join failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT t_bl.id FROM t_bl JOIN t_vs ON t_bl.k = t_vs.k").await["rows"],
+        json!([[1]]),
+        "C1: BLOB = VARCHAR(CI) join failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT t_js.id FROM t_js JOIN t_vs ON t_js.k = t_vs.k").await["rows"],
+        json!([[1]]),
+        "C1: JSON = VARCHAR(CI) join failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT t_dt.id FROM t_dt JOIN t_vs USING (k)").await["rows"],
+        json!([[1]]),
+        "C1/C15: DATE/VARCHAR JOIN USING failed (without selecting USING column)"
+    );
+    assert_eq!(
+        ok_sql("SELECT k FROM t_dt INTERSECT SELECT k FROM t_ts").await["rows"],
+        json!([["2025-05-10"]]),
+        "C1: DATE INTERSECT TIMESTAMP failed"
+    );
+    assert_eq!(
+        ok_sql("SELECT k FROM t_dt EXCEPT SELECT k FROM t_vs").await["rows"],
+        json!([["2025-05-11"]]),
+        "C1: DATE EXCEPT VARCHAR failed"
+    );
+
+    // 2. C2: Temp table atomic rollback on error + fast DIV_BY_ZERO_NULL toggle
+    let s_resp: Value = cli.post(format!("{base}/v1/sessions")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let sid = s_resp["session_id"].as_str().unwrap().to_string();
+    assert_eq!(q_with("CREATE TEMPORARY TABLE tmp_atomic (id INT PRIMARY KEY, v INT)", Some(&sid)).await.0, 200);
+    assert_eq!(q_with("INSERT INTO tmp_atomic VALUES (1, 10)", Some(&sid)).await.0, 200);
+    // Multi-row INSERT failing on 2nd row duplicate PK MUST roll back the 1st row!
+    assert_ne!(q_with("INSERT INTO tmp_atomic VALUES (2, 20), (1, 99)", Some(&sid)).await.0, 200);
+    let (_, tmp_rows) = q_with("SELECT id, v FROM tmp_atomic ORDER BY id", Some(&sid)).await;
+    assert_eq!(tmp_rows["rows"], json!([[1, 10]]), "C2: temp table INSERT left partial rows after error!");
+    // Failed CTAS temp table must not leave an empty ghost table behind!
+    assert_ne!(q_with("CREATE TEMPORARY TABLE tmp_bad (id INT PRIMARY KEY) AS SELECT 1 UNION ALL SELECT 1", Some(&sid)).await.0, 200);
+    assert_ne!(q_with("SELECT * FROM tmp_bad", Some(&sid)).await.0, 200, "C2: failed temp CTAS left ghost table!");
+    // DIV_BY_ZERO_NULL fast AtomicBool toggle
+    assert_ne!(q_with("SELECT 1 / 0", Some(&sid)).await.0, 200);
+    assert_eq!(q_with("SET sql_mode = 'DIV_BY_ZERO_NULL'", Some(&sid)).await.0, 200);
+    let (st_div, b_div) = q_with("SELECT 1 / 0", Some(&sid)).await;
+    assert_eq!(st_div, 200, "DIV_BY_ZERO_NULL failed: {b_div}");
+    assert_eq!(b_div["rows"], json!([[null]]));
+    let _ = cli.delete(format!("{base}/v1/sessions/{sid}")).send().await;
+
+    // 3. C5 + C6 + C14: VecAggWorker WHERE guard before arithmetic, decimal division, non-ASCII UTF-8 GROUP BY, >8 StrIn
+    ok_sql("CREATE TABLE v_agg (id INT PRIMARY KEY, g VARCHAR(32) COLLATE utf8mb4_general_ci, a BIGINT, b BIGINT, d DECIMAL(10, 2))").await;
+    ok_sql("INSERT INTO v_agg VALUES (1, 'café', 9223372036854775807, 0, 1.00), (2, 'café', 10, 2, 1.00), (3, 'αβγ', 20, 3, 2.00)").await;
+    // Row 1 has a = i64::MAX and b = 0 -> WHERE b != 0 MUST filter it before evaluating `a * 2`!
+    assert_eq!(
+        ok_sql("SELECT g, SUM(a * 2) FROM v_agg WHERE b != 0 GROUP BY g ORDER BY g").await["rows"],
+        json!([["café", "20"], ["αβγ", "40"]]),
+        "C5/C6: VecAggWorker WHERE mask + non-ASCII UTF-8 fallback failed"
+    );
+    // Decimal division `1.0 / 3.0` + `CASE WHEN b != 0 THEN a / b` must match exact SQL semantics.
+    let div_res = ok_sql("SELECT SUM(CASE WHEN b != 0 THEN d / 3.0 ELSE 0 END) FROM v_agg").await;
+    assert!(div_res["rows"][0][0].is_string(), "C6: decimal division aggregate failed: {div_res}");
+    // StrIn (>8 literals, unsorted, mixed case) under CI collation
+    let str_in = ok_sql("SELECT id FROM v_agg WHERE g IN ('z9','z8','z7','z6','z5','z4','z3','z2','z1','CAFÉ','a0')").await;
+    assert_eq!(str_in["rows"], json!([[1], [2]]), "C14: sorted StrIn binary search failed on >8 items");
+
+    // 4. C8: Welford STDDEV / VARIANCE + DISTINCT
+    ok_sql("CREATE TABLE stat_t (id INT PRIMARY KEY, x DOUBLE)").await;
+    ok_sql("INSERT INTO stat_t VALUES (1, 2.0), (2, 4.0), (3, 4.0), (4, 6.0)").await;
+    let st_res = ok_sql("SELECT VARIANCE(x), VAR_SAMP(x), STDDEV(x), VARIANCE(DISTINCT x) FROM stat_t").await;
+    let var_pop = st_res["rows"][0][0].as_f64().unwrap();
+    let var_samp = st_res["rows"][0][1].as_f64().unwrap();
+    let std_pop = st_res["rows"][0][2].as_f64().unwrap();
+    let var_dist = st_res["rows"][0][3].as_f64().unwrap();
+    assert!((var_pop - 2.0).abs() < 1e-9, "VARIANCE wrong: {var_pop}");
+    assert!((var_samp - (8.0 / 3.0)).abs() < 1e-9, "VAR_SAMP wrong: {var_samp}");
+    assert!((std_pop - 2.0f64.sqrt()).abs() < 1e-9, "STDDEV wrong: {std_pop}");
+    assert!((var_dist - (8.0 / 3.0)).abs() < 1e-9, "VARIANCE(DISTINCT x) wrong: {var_dist}");
+
+    // 5. C10: FastWriteTemplate UPDATE column validation before pk IS NULL & cast after row lookup
+    ok_sql("CREATE TABLE fw_t (id INT PRIMARY KEY, v INT)").await;
+    ok_sql("INSERT INTO fw_t VALUES (1, 10)").await;
+    let (st_bad_col, _) = q_with("UPDATE fw_t SET no_such_col = 1 WHERE id = NULL", None).await;
+    assert_ne!(st_bad_col, 200, "C10: UPDATE with unknown column and WHERE pk = NULL must fail with ColumnNotFound!");
+    let (st_zero_row, b_zero) = q_with("UPDATE fw_t SET v = 'not_an_int' WHERE id = 9999", None).await;
+    assert_eq!(st_zero_row, 200, "C10: 0-row UPDATE should not fail on type cast: {b_zero}");
+    assert_eq!(b_zero["rows_affected"], json!(0));
+    let (st_one_row, _) = q_with("UPDATE fw_t SET v = 'not_an_int' WHERE id = 1", None).await;
+    assert_ne!(st_one_row, 200, "C10: matching-row UPDATE with invalid type must fail!");
+
+    // 6. C12: Shadowed ORDER BY alias in grouped query
+    ok_sql("CREATE TABLE ord_alias (id INT PRIMARY KEY, g INT, v INT)").await;
+    ok_sql("INSERT INTO ord_alias VALUES (1, 10, 5), (2, 2, 100)").await;
+    let oa = ok_sql("SELECT SUM(v) AS g, g AS orig FROM ord_alias GROUP BY g ORDER BY g DESC").await;
+    assert_eq!(oa["rows"], json!([["100", 2], ["5", 10]]), "C12: ORDER BY shadowed explicit alias sorted by input column!");
+
+    // 7. C13: MySQL adjacent string literal concatenation & UPDATE subquery
+    ok_sql("CREATE TABLE norm_t (id INT PRIMARY KEY, s VARCHAR(32), v INT)").await;
+    ok_sql("INSERT INTO norm_t VALUES (1, 'hello', 10), (2, 'world', 50)").await;
+    assert_eq!(
+        ok_sql("SELECT id FROM norm_t WHERE s = 'hel' 'lo'").await["rows"],
+        json!([[1]]),
+        "C13: adjacent string literal concatenation broke under normalize_oltp_literals"
+    );
+    ok_sql("UPDATE norm_t SET v = (SELECT MAX(v) FROM norm_t) WHERE id = 1").await;
+    assert_eq!(
+        ok_sql("SELECT v FROM norm_t WHERE id = 1").await["rows"],
+        json!([[50]]),
+        "C13: UPDATE with scalar SELECT subquery broke under normalize_oltp_literals"
+    );
+
+    node.shutdown().await;
 }

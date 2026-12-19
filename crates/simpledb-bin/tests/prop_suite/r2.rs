@@ -5,7 +5,6 @@ use crate::common::{make_sql_env, qopts_async as qopts, rt};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -15,14 +14,11 @@ use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, Storage
 use simpledb_common::json_schema::CompiledSchema;
 use simpledb_common::jsonb::{JsonPath, Jsonb};
 use simpledb_common::{Collation, DataType, Datum, DbError, Durability, IsolationLevel, TenantContext, TenantQuota, TenantStatus, const_time_eq};
-use simpledb_router::pool::{CellPool, PersistedCellSpec, PersistedRouterTopology, RouterDirectory, router_topology_version_path};
-use simpledb_router::proxy::{connection_nominated_headers, is_hop_by_hop_header};
 use simpledb_sdk::{MAX_NDJSON_BUF_BYTES, NdjsonBuf, QueryOptions, SdkError, SimpleDbClient, SimpleDbClientBuilder, WireDatum};
 use simpledb_server::auth_quota::QuotaEnforcer;
 use simpledb_server::dump::{DumpDatum, format_trigger_ddl};
 use simpledb_server::oidc::OidcVerifier;
 use simpledb_server::otel::spawn_batch_worker;
-use simpledb_server::sse::SseFramer;
 use simpledb_server::start_primary_node;
 use simpledb_sql::parser::{StatementKind, classify_sql, parse_mysql_sql};
 use simpledb_sql::planner::exact_eq_cast_for_collation;
@@ -603,36 +599,6 @@ proptest! {
         }; let ddl = format_trigger_ddl(&tr); let expected_lit = format!("'{body_phrase}'"); prop_assert!(ddl.contains("AFTER DELETE ON"));
         prop_assert!(ddl.contains(&expected_lit)); prop_assert!(ddl.contains("`My Update Trigger`"));
     }
-    /// BUG-82: `RouterDirectory` discovers revisions across deleted gaps via `list_prefix` and
-    /// tracks `recent_nonces` so superseded CAS mutations are never re-applied after pruning.
-    #[test]
-    fn prop_bug82_router_cas_linearizability_across_pruning_and_gaps(gap_rev in 2u64..=6) {
-        rt().block_on(async {
-            let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(); let cell = CellPool::new("c1", "http://127.0.0.1:9001".into(), vec![]);
-            let dir = RouterDirectory::new(cell); dir.set_topology_store(store.clone()); let t1 = PersistedRouterTopology {
-                revision: 1, write_nonce: Some("n1".into()), prev_nonce: None, recent_nonces: vec!["n1".into()], cells: vec![PersistedCellSpec {
-                    cell_id: "c1".into(), primary_url: "http://127.0.0.1:9001".into(), primary_term: 1, replica_urls: vec![], ha_storage: None, ha_coordinator: None,
-                }], tenant_bindings: BTreeMap::new(),
-            }; let mut t_hi = t1.clone(); t_hi.revision = gap_rev + 1; t_hi.write_nonce = Some("n_hi".into());
-            t_hi.prev_nonce = Some("n1".into()); t_hi.recent_nonces = vec!["n1".into(), "n_hi".into()];
-            t_hi.tenant_bindings.insert("acme".into(), "c1".into()); store.put(&router_topology_version_path(1), Bytes::from(serde_json::to_vec(&t1).unwrap())).await
-                .unwrap();
-            store.put(&router_topology_version_path(gap_rev + 1), Bytes::from(serde_json::to_vec(&t_hi).unwrap())).await.unwrap();
-            dir.sync_topology_from_store().await.unwrap(); assert_eq!(dir.topology_revision(), gap_rev + 1); assert_eq!(dir.resolve_cell("acme").cell_id, "c1");
-        });
-    }
-    /// BUG-83: RFC 9110 §7.6.1 hop-by-hop header filter strips all standard hop-by-hop headers
-    /// plus arbitrary headers nominated in `Connection:` while keeping end-to-end headers.
-    #[test]
-    fn prop_bug83_rfc9110_hop_by_hop_and_connection_nominated_headers(custom1 in "x-[a-z]{3,10}", custom2 in "x-[a-z]{3,10}", keep_hdr in "x-keep-[a-z]{3,8}") {
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(HeaderName::from_static("connection"), HeaderValue::from_str(&format!("keep-alive, {custom1} , {custom2}")).unwrap());
-        let nom = connection_nominated_headers(hdrs.iter().map(|(k, v)| (k.as_str(), v.as_bytes())));
-        for std_h in ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"] { prop_assert!(is_hop_by_hop_header(std_h, &nom)); }
-        prop_assert!(is_hop_by_hop_header(&custom1, &nom)); prop_assert!(is_hop_by_hop_header(&custom2, &nom));
-        prop_assert!(!is_hop_by_hop_header(&keep_hdr, &nom)); prop_assert!(!is_hop_by_hop_header("authorization", &nom));
-        prop_assert!(!is_hop_by_hop_header("x-db-tenant", &nom));
-    }
     /// BUG-84: Read-only sessions can open & close under write quota exhaustion, and
     /// `SqlEngine::remove_tenant_state` reclaims sessions & named locks on tenant delete.
     #[test]
@@ -674,20 +640,9 @@ proptest! {
         let verifier = OidcVerifier::new(cfg, reqwest::Client::new()); let res = rt().block_on(verifier.verify_jwt("eyJhbGciOiJSUzI1NiJ9.e30.sig"));
         prop_assert!(res.is_err());
     }
-    /// BUG-86 + R2-01: `SseFramer` cursor scan is invariant across arbitrary chunk cuts of
-    /// `\n\n` and `\r\n\r\n`, and `otel::spawn_batch_worker` chunks shutdown drain to `<= batch_size`.
+    /// BUG-86 + R2-01: `otel::spawn_batch_worker` chunks shutdown drain to `<= batch_size`.
     #[test]
-    fn prop_bug86_sse_framer_cursor_and_batch_worker_chunked_shutdown(
-        payloads in proptest::collection::vec("[a-z0-9]{1,24}", 1..8), crlf_flags in proptest::collection::vec(any::<bool>(), 1..8),
-        chunk_sz in 1usize..=7, total_items in 5usize..=35, batch_sz in 1usize..=6,
-    ) {
-        let mut raw = Vec::new(); for (i, p) in payloads.iter().enumerate() {
-            raw.extend_from_slice(b"data: "); raw.extend_from_slice(p.as_bytes());
-            if *crlf_flags.get(i).unwrap_or(&false) { raw.extend_from_slice(b"\r\n\r\n"); } else { raw.extend_from_slice(b"\n\n"); }
-        }
-        let mut fr = SseFramer::default(); let mut got = Vec::new();
-        for ch in raw.chunks(chunk_sz) { fr.push(ch); while let Some(f) = fr.next_frame() { got.push(f); } }
-        let exp: Vec<String> = payloads.into_iter().map(|p| format!("data: {p}")).collect(); prop_assert_eq!(got, exp);
+    fn prop_bug86_batch_worker_chunked_shutdown(total_items in 5usize..=35, batch_sz in 1usize..=6) {
         let (max_seen, collected) = rt().block_on(async {
             let (sd_tx, sd_rx) = tokio::sync::watch::channel(false); let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
             let seen_c = seen.clone(); let (tx, handle) = spawn_batch_worker(total_items + 8, batch_sz, 60_000, sd_rx, move |b: Vec<usize>| {

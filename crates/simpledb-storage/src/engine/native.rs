@@ -301,7 +301,12 @@ impl DataMachine {
                         .get(&file.path)
                         .await?
                         .ok_or_else(|| cor("missing referenced SST"))?;
-                    file.check(&data)?;
+                    if data.len() >= 64 << 10 {
+                        let check_file = file.clone();
+                        blocking("verify sst checksum", move || check_file.check(&data)).await??;
+                    } else {
+                        file.check(&data)?;
+                    }
                     Ok::<_, E>((file.path, file.digest))
                 }
             })
@@ -497,6 +502,11 @@ impl DataMachine {
                 });
                 cur.closing = None;
                 cur.last_changed = at.index;
+                // Deterministically prune completed prior-round 2PC records (and published 1PC
+                // records) immediately on Seal before `roll_base()` captures a backup image.
+                state
+                    .transactions
+                    .prune_completed(cur.protected_index, at.index, cur.round);
             }
             Action::Transaction(step) => {
                 let result = self.transaction(state, core, at, *step)?;
@@ -718,7 +728,9 @@ fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
     cur.publication = root.sequence;
     // Deterministically prune old completed transaction/batch/gate receipts so long-running
     // clusters stay bounded in RAM and well within the snapshot size budget across all replicas.
-    state.transactions.prune_completed(through, cur.round);
+    state
+        .transactions
+        .prune_completed(through, through, cur.round);
     state.gates.prune_completed();
     if state.results.len() > 4096 {
         let mut eligible: Vec<(u64, Uuid)> = state
@@ -734,6 +746,22 @@ fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
         }
         for (_, id) in eligible {
             state.results.remove(&id);
+        }
+    }
+    if state.retired.len() > 4096 {
+        let mut eligible: Vec<(u64, String)> = state
+            .retired
+            .iter()
+            .filter(|(_, (_, pos))| pos.index <= through)
+            .map(|(path, (_, pos))| (pos.index, path.clone()))
+            .collect();
+        let excess = state.retired.len().saturating_sub(4096);
+        if eligible.len() > excess {
+            eligible.select_nth_unstable(excess);
+            eligible.truncate(excess);
+        }
+        for (_, path) in eligible {
+            state.retired.remove(&path);
         }
     }
 }
@@ -766,7 +794,13 @@ impl StateMachine for DataMachine {
         self.apply_opt(at, command, true).await
     }
     async fn apply_opt(&self, at: Position, command: &[u8], need_result: bool) -> R<Vec<u8>> {
-        let cmd: Command = bincode::deserialize(command).map_err(cor)?;
+        use bincode::Options as _;
+        let cmd: Command = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(command.len() as u64)
+            .deserialize(command)
+            .map_err(cor)?;
         let touches_objects = matches!(
             cmd.action,
             Action::Install(_)
@@ -798,6 +832,16 @@ impl StateMachine for DataMachine {
     }
     async fn backup(&self, at: Position) -> R<Option<Vec<u8>>> {
         self.export_async(at, false).await
+    }
+    fn prepare_backup(
+        &self,
+        at: Position,
+    ) -> Option<R<Option<Box<dyn FnOnce() -> R<Option<Vec<u8>>> + Send>>>> {
+        match self.capture_image(at, false) {
+            Ok(Some(pending)) => Some(Ok(Some(Box::new(move || Self::pack(pending))))),
+            Ok(None) => Some(Ok(None)),
+            Err(e) => Some(Err(e)),
+        }
     }
     async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
         let active = self.load(at, image, None, false).await?;
