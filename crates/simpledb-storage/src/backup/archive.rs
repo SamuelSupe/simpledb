@@ -2,6 +2,9 @@
 //! no-ops and membership records. No Raft voting state is imported by replay.
 use super::*;
 use simpledb_consensus::{Peer, Record, RecordKind, StateMachine};
+mod staging;
+pub use staging::ArchiveMetrics;
+pub(super) use staging::Staging;
 const MAGIC: [u8; 4] = *b"SDA1";
 const MAX_BLOCK: usize = 48 << 20;
 
@@ -36,6 +39,34 @@ fn unpack(buf: B) -> R<Block> {
     decode(&lz4_flex::decompress_size_prepended(&buf).map_err(cor)?)
 }
 impl Repository {
+    async fn append_block(
+        &self,
+        peer: &Peer,
+        from: Position,
+        through: u64,
+        previous: Blob,
+    ) -> R<(Position, Blob)> {
+        let entries = peer.log_range(from.index + 1, through).await?;
+        let mut at = from;
+        for e in &entries {
+            if e.term < at.term || e.index != at.index + 1 || e.index > through {
+                return Err(cor("non-contiguous local archive"));
+            }
+            at.index = e.index;
+            at.term = e.term;
+        }
+        let bytes = tokio::task::spawn_blocking(move || {
+            pack(Block {
+                group: from.group,
+                previous,
+                entries,
+            })
+        })
+        .await
+        .map_err(int_err)??;
+        Ok((at, self.put(bytes).await?))
+    }
+
     pub async fn archive(
         &self,
         peer: &Peer,
@@ -68,31 +99,18 @@ impl Repository {
             lsn,
             chunks: Vec::new(),
         };
-        let mut index = from.index;
-        let mut term = from.term;
-        let mut previous = prev.content.clone();
-        while index < through.index {
-            let entries = peer.log_range(index + 1, through.index).await?;
-            for e in &entries {
-                if e.term < term || e.index != index + 1 {
-                    return Err(cor("non-contiguous local archive"));
-                }
-                index = e.index;
-                term = e.term;
-            }
-            let bytes = tokio::task::spawn_blocking(move || {
-                pack(Block {
-                    group: through.group,
-                    previous,
-                    entries,
-                })
-            })
-            .await
-            .map_err(int_err)??;
-            previous = self.put(bytes).await?;
-            delta.chunks.push(previous.clone());
+        let mut at = from;
+        if let Some((end, chunks)) = self.take_staged(peer, &delta).await {
+            at = end;
+            delta.chunks = chunks;
         }
-        if term != through.term {
+        while at.index < through.index {
+            let previous = delta.chunks.last().unwrap_or(&delta.prior).clone();
+            let (end, blob) = self.append_block(peer, at, through.index, previous).await?;
+            at = end;
+            delta.chunks.push(blob);
+        }
+        if at != through {
             return Err(cor("sealed term changed"));
         }
         let content = self.put(encode(&delta)?).await?;

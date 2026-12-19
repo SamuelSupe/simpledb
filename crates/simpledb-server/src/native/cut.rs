@@ -8,7 +8,7 @@ use simpledb_storage::{
     backup::{Manifest, Publication, Publisher, Seal},
     engine::native::{Action, Frontier, ResultData},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 fn waiting() -> DbError {
     crate::busy_err("global archive cut incomplete")
@@ -238,10 +238,12 @@ impl Cluster {
                 return Ok(proof);
             }
         }
+        let started = Instant::now();
         let Some(c) = self.close_round(&r, force || strict, status.term).await? else {
             return Ok(active);
         };
         let closed = self.fence_groups(&c).await?;
+        let sealed = Instant::now();
         let p = self
             .backup
             .publisher
@@ -250,14 +252,92 @@ impl Cluster {
             .filter(|p| p.authority().grant.term == status.term)
             .ok_or_else(waiting)?;
         let publication = self.upload_cut(&p, &r, &closed).await?;
+        let uploaded = Instant::now();
         let head = publication.head.clone();
         let proof = self.accept_publication(publication).await?;
+        {
+            let mut m = self.backup.metrics.write();
+            m.sealed_rounds += 1;
+            m.seal_us += (sealed - started).as_micros() as u64;
+            m.upload_us += (uploaded - sealed).as_micros() as u64;
+            m.publish_us += uploaded.elapsed().as_micros() as u64;
+        }
         if let Some(job) = r.retirement {
             self.backup.repo.retire(&head, job, &proof).await?;
         }
         Ok(proof)
     }
-    pub(super) async fn archive_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    pub(super) async fn archive_worker(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        tokio::join!(
+            self.publish_worker(stop.clone()),
+            self.preupload_worker(stop)
+        );
+    }
+
+    // Run where Archive will execute: the leader of each individual group.
+    // Neither the publisher mutex nor a Raft read barrier is needed for a hint.
+    async fn preupload_worker(&self, mut stop: watch::Receiver<bool>) {
+        if !self.optimizations.preupload || self.spec.dr.mode != Mode::Balanced {
+            return;
+        }
+        let interval = Duration::from_millis((self.spec.dr.interval_ms / 3).clamp(25, 1000));
+        let work = async {
+            let mut delay = interval;
+            loop {
+                tokio::time::sleep(delay).await;
+                let mut failed = false;
+                for peer in self.net.peers() {
+                    let st = peer.status();
+                    if !st.is_leader() || !st.serving {
+                        continue;
+                    }
+                    let (round, publication) = if st.group == META {
+                        let Ok(MetaReply::Recovery(r)) = self.meta.query(&MetaQuery::Recovery)
+                        else {
+                            continue;
+                        };
+                        let Some(p) = r.active.as_ref() else { continue };
+                        if r.closing.is_some() || r.retirement.is_some() {
+                            continue;
+                        }
+                        (p.round.saturating_add(1), p.sequence)
+                    } else {
+                        let Ok(local) = self.local_machine(st.group) else {
+                            continue;
+                        };
+                        let f = local.cursor();
+                        if f.closing.is_some()
+                            || f.activated.is_none()
+                            || f.last_business <= f.protected_index
+                        {
+                            continue;
+                        }
+                        (f.round, f.publication)
+                    };
+                    let start = Instant::now();
+                    let result = self.backup.repo.preupload(&peer, round, publication).await;
+                    self.backup.metrics.write().preupload_us += start.elapsed().as_micros() as u64;
+                    match result {
+                        Ok(bytes) => self.net.copy_budget().charge(bytes).await,
+                        Err(e) => {
+                            self.backup.metrics.write().preupload_errors += 1;
+                            tracing::debug!(group=st.group,%e,"deferring speculative backup");
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                delay = if failed {
+                    (delay * 2).min(Duration::from_secs(3))
+                } else {
+                    interval
+                };
+            }
+        };
+        tokio::select! { _=crate::tls::wait_shutdown(&mut stop)=>{}, _=work=>{} }
+    }
+
+    async fn publish_worker(&self, mut stop: watch::Receiver<bool>) {
         let interval = if self.spec.dr.mode == Mode::Strict {
             self.spec.dr.interval_ms.min(15)
         } else {

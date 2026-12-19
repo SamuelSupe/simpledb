@@ -8,7 +8,9 @@ use simpledb_common::{
 };
 use simpledb_storage::{
     ObjectStoreClient,
-    backup::{Limits, Manifest, Piece, Publication, Publisher, Repository},
+    backup::{
+        Limits, Manifest, Piece, Publication, Publisher, Repository, archive::ArchiveMetrics,
+    },
     engine::native::Action,
 };
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ pub(super) struct Backup {
     pub(super) publisher: RwLock<Option<Publisher>>,
     pub(super) serial: tokio::sync::Mutex<()>,
     pub(super) rebuilding: tokio::sync::Mutex<()>,
+    pub(super) metrics: RwLock<ArchiveMetrics>,
 }
 impl Backup {
     pub fn new(spec: Arc<ClusterSpec>, store: ObjectStoreClient) -> Self {
@@ -26,6 +29,7 @@ impl Backup {
             publisher: Default::default(),
             serial: Default::default(),
             rebuilding: Default::default(),
+            metrics: Default::default(),
         }
     }
 }
@@ -33,6 +37,18 @@ fn not_ready() -> DbError {
     crate::busy_err("waiting for initial replicas and protected baseline")
 }
 impl Cluster {
+    pub fn archive_metrics(&self) -> ArchiveMetrics {
+        let repo = self.backup.repo.archive_metrics();
+        ArchiveMetrics {
+            staged_blocks: repo.staged_blocks,
+            staged_bytes: repo.staged_bytes,
+            staged_through: repo.staged_through,
+            reused_blocks: repo.reused_blocks,
+            fallback_groups: repo.fallback_groups,
+            ..self.backup.metrics.read().clone()
+        }
+    }
+
     /// A positive retirement/seal is permanent. A transient store outage on a
     /// previously active, original-volume cluster does not constitute a fence.
     /// Source isolation must be established out of band before forced DR.

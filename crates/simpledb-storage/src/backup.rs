@@ -209,6 +209,7 @@ pub struct Head {
 pub struct Repository {
     store: ObjectStoreClient,
     spec: Arc<ClusterSpec>,
+    staging: Arc<archive::Staging>,
 }
 pub(super) fn digest(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
@@ -227,7 +228,11 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> R<T> {
 
 impl Repository {
     pub fn new(spec: Arc<ClusterSpec>, store: ObjectStoreClient) -> Self {
-        Self { spec, store }
+        Self {
+            spec,
+            store,
+            staging: Default::default(),
+        }
     }
     fn path(&self, blob: &Blob) -> String {
         let id = self.spec.identity;
