@@ -540,6 +540,7 @@ impl Worker {
                         let mut stats = slot.pipeline.metrics.lock();
                         stats.guard_fallbacks += width;
                         stats.errors += width;
+                        drop(stats);
                         for permit in batch.replies {
                             let _ = permit.reply.send(Ok(None));
                         }

@@ -46,6 +46,10 @@ impl Batch {
         stats.peak_width = stats.peak_width.max(width);
         stats.validate_us += self.before.duration_since(self.start).as_micros() as u64;
         stats.raft_us += self.before.elapsed().as_micros() as u64;
+        // Releasing a reservation takes the cross-group capacity lock.
+        // Never hold the metrics lock while dropping permits or waking RPCs.
+        drop(stats);
+        let (mut errors, mut unknown) = (0, 0);
         for (result, p) in results.into_iter().zip(self.replies) {
             stable &= matches!(&result, Ok(ack) if ack.position.term==self.term);
             let out=result.and_then(|ack|{
@@ -54,9 +58,14 @@ impl Batch {
                 }
                 decode::<DbResult<ResultData>>(&ack.result)?
             }).map(DataReply::Applied);
-            stats.errors += u64::from(out.is_err());
-            stats.unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
+            errors += u64::from(out.is_err());
+            unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
             let _ = p.reply.send(out.map(Some));
+        }
+        if errors != 0 {
+            let mut stats = slot.pipeline.metrics.lock();
+            stats.errors += errors;
+            stats.unknown += unknown;
         }
         stable
     }
@@ -256,8 +265,12 @@ impl Worker {
         // continues to exclude all conflicting writes and lifecycle commands.
         let contiguous =
             matches!(admission, Admission::Accepted(tail) if tail.follows(state.base,n));
-        let _window = (self.opts.point && contiguous)
-            .then(|| slot.pipeline.points.open(term, state.low, state.plan.round));
+        let deadline = wave.deadline();
+        let mut window = (self.opts.point && contiguous).then(|| {
+            slot.pipeline
+                .points
+                .open(term, state.low, state.plan.round, deadline)
+        });
         let finish = wave.finish();
         tokio::pin!(finish);
         let mut next = None;
@@ -279,7 +292,11 @@ impl Worker {
             {
                 let before = Instant::now();
                 if let Ok(mut second) = self.peer.submit_wave(b.commands, Some(tail)) {
-                    if matches!(second.admission().await, Admission::Stale) {
+                    let admitted = second.admission().await;
+                    if matches!(admitted, Admission::Uncertain) {
+                        window.take();
+                    }
+                    if matches!(admitted, Admission::Stale) {
                         slot.pipeline.metrics.lock().prefix_fallbacks += 1;
                     } else {
                         // Even a partial append owns its requests until their
@@ -334,7 +351,7 @@ impl Worker {
             .await;
         let mut ok = first.complete(slot, first_results, self.opts.trace);
         if !ok {
-            drop(_window);
+            window.take();
         }
         if let Some((batch, second)) = next {
             let result = pending

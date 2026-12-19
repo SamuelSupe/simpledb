@@ -87,6 +87,7 @@ pub(super) struct Sequencer {
     metrics: Metrics,
 }
 pub struct Snapshot {
+    pub(super) historical: bool,
     pub ticket: Ticket,
     pub ts: u64,
     pub instance: Uuid,
@@ -500,6 +501,7 @@ impl Cluster {
             }
         };
         let snap = Snapshot {
+            historical: history.is_some(),
             ticket,
             ts,
             instance,

@@ -176,6 +176,9 @@ pub struct PendingWave {
     deadline: Instant,
 }
 impl PendingWave {
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
     pub async fn admission(&mut self) -> Admission {
         tokio::time::timeout_at(self.deadline, &mut self.admission)
             .await

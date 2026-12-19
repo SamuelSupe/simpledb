@@ -4,6 +4,7 @@
 use super::*;
 use simpledb_storage::engine::native::DataView;
 struct Bound {
+    deadline: tokio::time::Instant,
     term: u64,
     min_commit: u64,
     round: u64,
@@ -17,8 +18,15 @@ impl Drop for Window<'_> {
     }
 }
 impl Points {
-    pub(super) fn open(&self, term: u64, min_commit: u64, round: u64) -> Window<'_> {
+    pub(super) fn open(
+        &self,
+        term: u64,
+        min_commit: u64,
+        round: u64,
+        deadline: tokio::time::Instant,
+    ) -> Window<'_> {
         *self.0.lock() = Some(Bound {
+            deadline,
             term,
             min_commit,
             round,
@@ -28,7 +36,8 @@ impl Points {
 }
 impl Bound {
     fn covers(&self, at: Position, progress: &simpledb_consensus::Status, latest: u64) -> bool {
-        self.term == at.term
+        tokio::time::Instant::now() < self.deadline
+            && self.term == at.term
             && progress.term == at.term
             && progress.serving
             && progress.is_leader()
@@ -94,7 +103,8 @@ mod tests {
     use super::*;
     #[test]
     fn a_proof_cannot_cross_configuration_or_application() {
-        let bound = Bound {
+        let mut bound = Bound {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             term: 7,
             min_commit: 19,
             round: 2,
@@ -121,6 +131,9 @@ mod tests {
         assert!(!bound.covers(at, &s, 22));
         s.config_index = 21;
         s.term = 8;
+        assert!(!bound.covers(at, &s, 22));
+        s.term = 7;
+        bound.deadline = tokio::time::Instant::now();
         assert!(!bound.covers(at, &s, 22));
     }
 }

@@ -119,6 +119,7 @@ pub enum DataRead {
         from: Position,
         through: Position,
     },
+    ConcurrentPoint(Access, Bytes),
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
@@ -167,10 +168,10 @@ impl Data {
             .ok_or_else(|| crate::busy_err("stream not hosted"))
     }
     pub fn pipelines(&self) -> BTreeMap<u64, Measurements> {
-        self.slots
-            .read()
-            .iter()
-            .map(|(&id, s)| (id, s.pipeline.metrics()))
+        let slots = self.slots.read().clone();
+        slots
+            .into_iter()
+            .map(|(id, s)| (id, s.pipeline.metrics()))
             .collect()
     }
     pub fn lsm(&self) -> BTreeMap<u64, LsmStatus> {
@@ -371,7 +372,8 @@ impl Cluster {
     ) -> DbResult<DataReply> {
         if let DataRead::Barrier(access)
         | DataRead::PointBarrier(access, _)
-        | DataRead::SmallPoint(access, _) = q
+        | DataRead::SmallPoint(access, _)
+        | DataRead::ConcurrentPoint(access, _) = q
         {
             let slot = self.data.local(id)?;
             let m = &slot.machine;
@@ -380,7 +382,7 @@ impl Cluster {
             let mut at = peer.read_index().await?;
             let locked = std::time::Instant::now();
             if self.optimizations.point
-                && let DataRead::SmallPoint(_, key) = q
+                && let DataRead::ConcurrentPoint(_, key) = q
                 && let Some(view) = slot.pipeline.bind_point(m, peer, at, access, key)
             {
                 drop(waiting);
@@ -390,7 +392,12 @@ impl Cluster {
             }
             let mut seen = slot.serial.lock().await;
             drop(waiting);
-            if matches!(q, DataRead::PointBarrier(..) | DataRead::SmallPoint(..)) {
+            if matches!(
+                q,
+                DataRead::PointBarrier(..)
+                    | DataRead::SmallPoint(..)
+                    | DataRead::ConcurrentPoint(..)
+            ) {
                 slot.pipeline
                     .record_read(locked.duration_since(before), locked.elapsed());
             }
@@ -425,7 +432,10 @@ impl Cluster {
             }
             let cur = m.cursor();
             m.check_access(access)?;
-            if let DataRead::PointBarrier(_, key) | DataRead::SmallPoint(_, key) = q {
+            if let DataRead::PointBarrier(_, key)
+            | DataRead::SmallPoint(_, key)
+            | DataRead::ConcurrentPoint(_, key) = q
+            {
                 m.check_point_pending(access, key)?;
             } else if m.waiting_for_publication(access.ts) {
                 return Err(crate::busy_err("read waiting for publication"));
@@ -452,7 +462,7 @@ impl Cluster {
             if peer.status().term != at.term || !peer.status().is_leader() {
                 return Err(DbError::WriterFenced);
             }
-            if let DataRead::SmallPoint(_, key) = q {
+            if let DataRead::SmallPoint(_, key) | DataRead::ConcurrentPoint(_, key) = q {
                 let bound = m.cursor();
                 if bound.activated.is_none() || bound.protected_index == 0 {
                     return Err(crate::busy_err("initial baseline not installed"));
@@ -545,7 +555,10 @@ impl Cluster {
                     lsn: cursor.lsn,
                 })
             }
-            DataRead::Barrier(_) | DataRead::PointBarrier(_, _) | DataRead::SmallPoint(_, _) => {
+            DataRead::Barrier(_)
+            | DataRead::PointBarrier(_, _)
+            | DataRead::SmallPoint(_, _)
+            | DataRead::ConcurrentPoint(..) => {
                 unreachable!()
             }
             DataRead::Progress => DataReply::Progress(at, Box::new(machine.cursor())),
@@ -636,7 +649,16 @@ impl Cluster {
         key: Bytes,
     ) -> DbResult<Option<simpledb_storage::engine::native::PointVersion>> {
         let a = Self::access(snap, vec![]);
-        match self.read_group(id, DataRead::SmallPoint(a, key)).await? {
+        let point = if self.optimizations.point
+            && !snap.historical
+            && snap.ts == snap.ticket.first
+            && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
+        {
+            DataRead::ConcurrentPoint(a, key)
+        } else {
+            DataRead::SmallPoint(a, key)
+        };
+        match self.read_group(id, point).await? {
             DataReply::SmallPoint(point) => Ok(point),
             _ => Err(crate::cor_err("invalid point response")),
         }
