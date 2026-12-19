@@ -1,0 +1,81 @@
+# Independent stateless MySQL v10 protocol proxy addon for SimpleDB v2.0+.
+# Works with both `deploy/k8s/overlays/s3-etcd` and `deploy/k8s/overlays/multi-ls-ha`
+# (pointing `--upstream` at the `simpledb-router` Service; readiness probes `/ready`
+# which tracks Router `/v1/ready` including TSO & Multi-LS cell leader readiness).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: simpledb-mysql-proxy
+  namespace: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+    app.kubernetes.io/part-of: simpledb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb-mysql-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: simpledb-mysql-proxy
+        app.kubernetes.io/part-of: simpledb
+    spec:
+      serviceAccountName: simpledb
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: mysql-proxy
+          image: ghcr.io/samuelsupe/simpledb:v2.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/simpledb-mysql-proxy"]
+          args:
+            - "--listen=0.0.0.0:3306"
+            - "--admin-listen=0.0.0.0:9306"
+            - "--upstream=http://simpledb-router.simpledb.svc.cluster.local:8000"
+          ports:
+            - name: mysql
+              containerPort: 3306
+            - name: metrics
+              containerPort: 9306
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "128Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: simpledb-mysql-proxy
+  namespace: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+    app.kubernetes.io/part-of: simpledb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+    - name: metrics
+      port: 9306
+      targetPort: metrics

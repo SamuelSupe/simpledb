@@ -9,6 +9,7 @@ use simpledb_common::config::{
     ObjectStoreConfig as Osc, OtelConfig, StorageConfig, TlsConfig, TsoMode, TxnConfig,
 };
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
+use simpledb_mysql_proxy::cli::{MysqlProxyArgs, run_mysql_proxy_cli};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::{
     DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, attach_managed_dr_to_mounts,
@@ -118,6 +119,8 @@ def_enums! {
         Router(RouterArgs), Tso(TsoArgs), Standalone(StandaloneArgs), Pitr(PitrArgs), WalExport { #[arg(long)] storage: String },
         CoordBootstrap { #[arg(long)] storage: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long, default_value_t = false)] force: bool, #[command(flatten)] coord: CoordArgs },
         BenchInproc { #[arg(long, default_value = "memory://")] storage: String, #[arg(long, default_value_t = 500)] rows: usize, #[arg(long, default_value_t = 20_000)] iters: usize },
+        /// Run the independent MySQL wire-protocol v10 proxy layer in front of SimpleDB.
+        MysqlProxy(MysqlProxyArgs),
     }
 }
 def_args! {
@@ -294,6 +297,7 @@ async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Res
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Command::BenchInproc { storage, rows, iters } => { run_inproc_bench(&storage, rows, iters).await?; }
+        Command::MysqlProxy(args) => run_mysql_proxy_cli(args).await?,
     }
     Ok(())
 }
@@ -864,5 +868,18 @@ mod tests {
             "--directory", "/tmp/v", "--tls-cert", "c", "--tls-key", "k", "--tls-client-ca", "ca",
         ]).unwrap();
         assert!(matches!(wv.command, Command::WalVoter { restore_quarantine: true, multi_ls: true, .. }));
+    }
+    #[test]
+    fn test_mysql_proxy_cli_subcommand_parsing() {
+        let cli = Cli::try_parse_from([
+            "simpledb", "mysql-proxy", "--listen", "127.0.0.1:13306", "--admin-listen", "127.0.0.1:19306",
+            "--upstream", "http://127.0.0.1:8000", "--default-tenant", "acme", "--require-tls",
+        ]).unwrap();
+        let Command::MysqlProxy(args) = cli.command else { panic!("expected MysqlProxy subcommand") };
+        assert_eq!(args.listen, Some("127.0.0.1:13306".parse().unwrap()));
+        assert_eq!(args.admin_listen, Some("127.0.0.1:19306".parse().unwrap()));
+        assert_eq!(args.upstream.as_deref(), Some("http://127.0.0.1:8000"));
+        assert_eq!(args.default_tenant.as_deref(), Some("acme"));
+        assert!(args.require_tls);
     }
 }

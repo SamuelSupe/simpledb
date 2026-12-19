@@ -1,0 +1,45 @@
+[package]
+name = "simpledb-mysql-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Independent MySQL wire-protocol v10 proxy layer for SimpleDB"
+
+[lib]
+name = "simpledb_mysql_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simpledb-mysql-proxy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+axum.workspace = true
+base64.workspace = true
+bigdecimal.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+simpledb-router.workspace = true
+simpledb-server.workspace = true
+simpledb-storage.workspace = true
+tempfile.workspace = true

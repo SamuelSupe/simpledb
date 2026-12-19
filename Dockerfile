@@ -19,8 +19,8 @@ COPY crates ./crates
 COPY docs/openapi.json docs/docs.html ./docs/
 
 ARG CARGO_BUILD_FLAGS=""
-RUN cargo build --release --locked --bin simpledb --bin simpledb-cli ${CARGO_BUILD_FLAGS} \
-    && strip target/release/simpledb target/release/simpledb-cli
+RUN cargo build --release --locked --bin simpledb --bin simpledb-cli --bin simpledb-mysql-proxy ${CARGO_BUILD_FLAGS} \
+    && strip target/release/simpledb target/release/simpledb-cli target/release/simpledb-mysql-proxy
 
 FROM debian:bookworm-slim AS runtime
 
@@ -34,10 +34,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/target/release/simpledb /usr/local/bin/simpledb
 COPY --from=builder /src/target/release/simpledb-cli /usr/local/bin/simpledb-cli
+COPY --from=builder /src/target/release/simpledb-mysql-proxy /usr/local/bin/simpledb-mysql-proxy
 
 USER 10001:10001
 WORKDIR /var/lib/simpledb
 
-EXPOSE 8000 8080
+EXPOSE 3306 8000 8080 9306
 
 ENTRYPOINT ["/usr/local/bin/simpledb"]

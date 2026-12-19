@@ -1,0 +1,1616 @@
+use axum::{
+    Json, Router,
+    routing::{delete, get, post},
+};
+use bytes::{BufMut, BytesMut};
+use rustls::ClientConfig;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::pem::PemObject;
+use serde_json::json;
+use simpledb_common::config::{AuthConfig, StorageConfig, TlsConfig, TxnConfig};
+use simpledb_common::{ColumnMeta, Datum};
+use simpledb_mysql_proxy::auth::{
+    AUTH_PLUGIN_CACHING_SHA2, AUTH_PLUGIN_CLEARTEXT, AUTH_PLUGIN_NATIVE, unmask_rsa_password,
+};
+use simpledb_mysql_proxy::interceptor::{
+    ProxyAction, UP_COMMIT, UP_RO, UP_SESS, classify_statement, parse_use, split_sql_statements,
+};
+use simpledb_mysql_proxy::protocol::packet::{
+    PacketIo, put_lenenc_bytes, read_lenenc_bytes, read_lenenc_int,
+};
+use simpledb_mysql_proxy::protocol::resultset::{
+    decode_binary_params, write_binary_resultset, write_text_resultset,
+};
+use simpledb_mysql_proxy::protocol::{
+    CHARSET_UTF8MB4_GENERAL_CI, CLIENT_DEPRECATE_EOF, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD,
+    CLIENT_MULTI_RESULTS, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH,
+    CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
+    CLIENT_SSL, CLIENT_TRANSACTIONS, COM_FIELD_LIST, COM_INIT_DB, COM_QUERY, COM_QUIT,
+    COM_RESET_CONNECTION, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_SEND_LONG_DATA,
+    MAX_FRAME_PAYLOAD, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NEWDECIMAL, MYSQL_TYPE_VAR_STRING,
+    SERVER_MORE_RESULTS_EXISTS, SERVER_STATUS_IN_TRANS, UNSIGNED_FLAG, col_ty_from_simpledb,
+};
+use simpledb_mysql_proxy::{MysqlProxyConfig, StaticUserEntry, start_mysql_proxy};
+use simpledb_server::start_primary_node;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+
+struct RawClient {
+    io: TcpStream,
+    seq: u8,
+}
+
+impl RawClient {
+    async fn connect(
+        addr: SocketAddr,
+        user: &str,
+        plugin: &str,
+        auth: &[u8],
+    ) -> Result<Self, (u16, String, String)> {
+        Self::connect_caps(addr, user, plugin, auth, 0).await
+    }
+
+    async fn connect_caps(
+        addr: SocketAddr,
+        user: &str,
+        plugin: &str,
+        auth: &[u8],
+        extra_caps: u32,
+    ) -> Result<Self, (u16, String, String)> {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut c = Self { io: tcp, seq: 0 };
+        let init = c.read_pkt().await.unwrap();
+        assert_eq!(init[0], 10);
+        let caps = CLIENT_LONG_PASSWORD
+            | CLIENT_LONG_FLAG
+            | CLIENT_PROTOCOL_41
+            | CLIENT_TRANSACTIONS
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_MULTI_RESULTS
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | CLIENT_DEPRECATE_EOF
+            | extra_caps;
+        let mut r = BytesMut::new();
+        r.put_u32_le(caps);
+        r.put_u32_le(64 * 1024 * 1024);
+        r.put_u8(CHARSET_UTF8MB4_GENERAL_CI as u8);
+        r.put_slice(&[0; 23]);
+        r.put_slice(user.as_bytes());
+        r.put_u8(0);
+        put_lenenc_bytes(&mut r, auth);
+        r.put_slice(plugin.as_bytes());
+        r.put_u8(0);
+        c.write_pkt(&r).await;
+        let rep = c.read_pkt().await.unwrap();
+        match rep[0] {
+            0x00 => Ok(c),
+            0xFF => Err(parse_err(&rep)),
+            other => panic!("unexpected auth reply 0x{other:02x}"),
+        }
+    }
+
+    async fn read_pkt(&mut self) -> Option<Vec<u8>> {
+        let mut h = [0u8; 4];
+        match self.io.read_exact(&mut h).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+            Err(e) => panic!("read hdr: {e}"),
+        }
+        let len = (h[0] as usize) | ((h[1] as usize) << 8) | ((h[2] as usize) << 16);
+        self.seq = h[3].wrapping_add(1);
+        let mut body = vec![0u8; len];
+        self.io.read_exact(&mut body).await.unwrap();
+        Some(body)
+    }
+
+    async fn write_pkt(&mut self, p: &[u8]) {
+        let n = p.len();
+        let mut f = BytesMut::with_capacity(4 + n);
+        f.put_slice(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, self.seq]);
+        self.seq = self.seq.wrapping_add(1);
+        f.put_slice(p);
+        self.io.write_all(&f).await.unwrap();
+    }
+
+    async fn query(
+        &mut self,
+        sql: &str,
+    ) -> Result<(u16, Vec<String>, Vec<Vec<Option<String>>>), (u16, String, String)> {
+        self.seq = 0;
+        let mut b = Vec::with_capacity(1 + sql.len());
+        b.push(COM_QUERY);
+        b.extend_from_slice(sql.as_bytes());
+        self.write_pkt(&b).await;
+        let first = self.read_pkt().await.unwrap();
+        match first[0] {
+            0x00 => {
+                let mut p = 1;
+                let _ = read_lenenc_int(&first, &mut p).unwrap();
+                let _ = read_lenenc_int(&first, &mut p).unwrap();
+                let fl = u16::from_le_bytes([first[p], first[p + 1]]);
+                Ok((fl, vec![], vec![]))
+            }
+            0xFF => Err(parse_err(&first)),
+            _ => {
+                let mut p = 0;
+                let n = read_lenenc_int(&first, &mut p).unwrap() as usize;
+                let mut cols = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let cd = self.read_pkt().await.unwrap();
+                    let mut q = 0;
+                    for _ in 0..4 {
+                        let _ = read_lenenc_bytes(&cd, &mut q).unwrap();
+                    }
+                    let name = String::from_utf8(read_lenenc_bytes(&cd, &mut q).unwrap().to_vec())
+                        .unwrap();
+                    cols.push(name);
+                }
+                let mut rows = Vec::new();
+                let fl = loop {
+                    let pkt = self.read_pkt().await.unwrap();
+                    if pkt[0] == 0xFE && pkt.len() < 9 {
+                        break u16::from_le_bytes([pkt[3], pkt[4]]);
+                    }
+                    let mut q = 0;
+                    let mut row = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        if pkt[q] == 0xFB {
+                            q += 1;
+                            row.push(None);
+                        } else {
+                            let v = read_lenenc_bytes(&pkt, &mut q).unwrap();
+                            row.push(Some(String::from_utf8(v.to_vec()).unwrap()));
+                        }
+                    }
+                    rows.push(row);
+                };
+                Ok((fl, cols, rows))
+            }
+        }
+    }
+
+    async fn query_multi(&mut self, sql: &str) -> Result<usize, (u16, String, String)> {
+        self.seq = 0;
+        let mut b = Vec::with_capacity(1 + sql.len());
+        b.push(COM_QUERY);
+        b.extend_from_slice(sql.as_bytes());
+        self.write_pkt(&b).await;
+        let mut count = 0usize;
+        loop {
+            let first = self.read_pkt().await.unwrap();
+            count += 1;
+            match first[0] {
+                0x00 => {
+                    let mut p = 1;
+                    let _ = read_lenenc_int(&first, &mut p).unwrap();
+                    let _ = read_lenenc_int(&first, &mut p).unwrap();
+                    let fl = u16::from_le_bytes([first[p], first[p + 1]]);
+                    if fl & SERVER_MORE_RESULTS_EXISTS == 0 {
+                        return Ok(count);
+                    }
+                }
+                0xFF => return Err(parse_err(&first)),
+                _ => {
+                    let mut p = 0;
+                    let n = read_lenenc_int(&first, &mut p).unwrap() as usize;
+                    for _ in 0..n {
+                        let _ = self.read_pkt().await.unwrap();
+                    }
+                    let fl = loop {
+                        let pkt = self.read_pkt().await.unwrap();
+                        if pkt[0] == 0xFE && pkt.len() < 9 {
+                            break u16::from_le_bytes([pkt[3], pkt[4]]);
+                        }
+                    };
+                    if fl & SERVER_MORE_RESULTS_EXISTS == 0 {
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn quit(mut self) {
+        self.seq = 0;
+        self.write_pkt(&[COM_QUIT]).await;
+    }
+}
+
+fn parse_err(pkt: &[u8]) -> (u16, String, String) {
+    let code = u16::from_le_bytes([pkt[1], pkt[2]]);
+    let st = String::from_utf8_lossy(&pkt[4..9]).to_string();
+    let msg = String::from_utf8_lossy(&pkt[9..]).to_string();
+    (code, st, msg)
+}
+
+async fn start_env(
+    cfg_fn: impl FnOnce(&mut MysqlProxyConfig),
+) -> (
+    simpledb_server::RunningNode,
+    simpledb_mysql_proxy::RunningMysqlProxy,
+) {
+    let primary = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "default",
+        StorageConfig::default(),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    let mut cfg = MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: primary.url(),
+        ..MysqlProxyConfig::default()
+    };
+    cfg_fn(&mut cfg);
+    let proxy = start_mysql_proxy(cfg).await.unwrap();
+    (primary, proxy)
+}
+
+/// BUG-01: Oversize packet returns fatal 1153 and closes TCP connection (no stream desync);
+/// out-of-order continuation frame returns fatal 1156.
+#[tokio::test]
+async fn bug01_oversize_packet_and_out_of_order_continuation_are_fatal() {
+    let (primary, proxy) = start_env(|c| c.max_allowed_packet = 2048).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    // Send a 4096-byte packet (> 2048 max_allowed_packet)
+    let mut oversized = vec![b'a'; 4096];
+    oversized[0] = COM_QUERY;
+    c.seq = 0;
+    c.write_pkt(&oversized).await;
+    let err_pkt = c.read_pkt().await.expect("expected 1153 ERR packet");
+    assert_eq!(err_pkt[0], 0xFF);
+    let (code, st, _) = parse_err(&err_pkt);
+    assert_eq!(code, 1153);
+    assert_eq!(st, "08S01");
+    // Connection must be closed by server immediately (EOF, no residual garbage bytes).
+    assert!(
+        c.read_pkt().await.is_none(),
+        "server must close connection after fatal 1153"
+    );
+
+    // Out-of-order continuation sequence_id on multi-frame packet must return fatal 1156.
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let writer = tokio::spawn(async move {
+        // Frame 1: full MAX_FRAME_PAYLOAD header with seq=0
+        let n = MAX_FRAME_PAYLOAD;
+        let h1 = [n as u8, (n >> 8) as u8, (n >> 16) as u8, 0];
+        let _ = client_io.write_all(&h1).await;
+        let zeros = vec![0u8; 64 * 1024];
+        let mut rem = n;
+        while rem > 0 {
+            let chunk = rem.min(zeros.len());
+            if client_io.write_all(&zeros[..chunk]).await.is_err() {
+                return;
+            }
+            rem -= chunk;
+        }
+        // Frame 2: wrong seq=2 (should be 1)
+        let _ = client_io.write_all(&[1, 0, 0, 2, b'x']).await;
+    });
+    let mut pio = PacketIo::new(server_io);
+    let err = pio.read_packet(MAX_FRAME_PAYLOAD + 1024).await.unwrap_err();
+    assert!(err.is_fatal());
+    assert_eq!(err.to_mysql_err().0, 1156);
+    drop(pio);
+    let _ = writer.await;
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-02: `BIGINT(20) UNSIGNED` preserves `UNSIGNED_FLAG` and `u64::MAX` in binary protocol.
+#[tokio::test]
+async fn bug02_bigint_width_unsigned_preserves_u64_max_in_binary_protocol() {
+    let (ft, fl, _, _) = col_ty_from_simpledb("BIGINT(20) UNSIGNED", &[], 0);
+    assert_eq!(ft, MYSQL_TYPE_LONGLONG);
+    assert_ne!(fl & UNSIGNED_FLAG, 0);
+
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("CREATE TABLE u64_t (id INT PRIMARY KEY, v BIGINT UNSIGNED)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO u64_t VALUES (1, 18446744073709551615)")
+        .await
+        .unwrap();
+
+    // Prepare + binary execute
+    c.seq = 0;
+    let mut prep = vec![COM_STMT_PREPARE];
+    prep.extend_from_slice(b"SELECT v FROM u64_t WHERE id = ?");
+    c.write_pkt(&prep).await;
+    let ok = c.read_pkt().await.unwrap();
+    assert_eq!(ok[0], 0x00);
+    let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let _param_def = c.read_pkt().await.unwrap();
+
+    c.seq = 0;
+    let mut ex = BytesMut::new();
+    ex.put_u8(COM_STMT_EXECUTE);
+    ex.put_u32_le(stmt_id);
+    ex.put_u8(0);
+    ex.put_u32_le(1);
+    ex.put_u8(0);
+    ex.put_u8(1);
+    ex.put_u8(MYSQL_TYPE_LONGLONG);
+    ex.put_u8(0);
+    ex.put_i64_le(1);
+    c.write_pkt(&ex).await;
+
+    let col_cnt = c.read_pkt().await.unwrap();
+    assert_eq!(col_cnt[0], 1);
+    let col_def = c.read_pkt().await.unwrap();
+    // Parse column type & flags at end of ColumnDefinition41
+    let mut p = 0;
+    for _ in 0..6 {
+        let _ = read_lenenc_bytes(&col_def, &mut p).unwrap();
+    }
+    let ftype = col_def[p + 1 + 2 + 4];
+    let fflags = u16::from_le_bytes([col_def[p + 8], col_def[p + 9]]);
+    assert_eq!(ftype, MYSQL_TYPE_LONGLONG);
+    assert_ne!(
+        fflags & UNSIGNED_FLAG,
+        0,
+        "BIGINT UNSIGNED must set UNSIGNED_FLAG"
+    );
+
+    let row_pkt = c.read_pkt().await.unwrap();
+    // Binary row: [0x00, null_bitmap (1 byte), 8-byte u64 LE]
+    assert_eq!(row_pkt[0], 0x00);
+    assert_eq!(row_pkt[1], 0x00);
+    let val = u64::from_le_bytes(row_pkt[2..10].try_into().unwrap());
+    assert_eq!(val, u64::MAX);
+    let eof = c.read_pkt().await.unwrap();
+    assert_eq!(eof[0], 0xFE);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-03: `SET sysvar = @user_var` evaluates user variable and failed multi-SET is atomic.
+#[tokio::test]
+async fn bug03_set_from_user_var_and_atomic_multi_set() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    c.query("SET @OLD_SQL_MODE = @@SQL_MODE").await.unwrap();
+    c.query("SET sql_mode = ''").await.unwrap();
+    let (_, _, rows) = c.query("SELECT @@sql_mode").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some(""));
+
+    c.query("SET sql_mode = @OLD_SQL_MODE").await.unwrap();
+    let (_, _, rows) = c.query("SELECT @@sql_mode").await.unwrap();
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION")
+    );
+
+    // Failed multi-SET must not partially mutate autocommit.
+    let err = c
+        .query("SET autocommit = 0, transaction_isolation = 'INVALID_ISO'")
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 1231);
+    let (_, _, rows) = c.query("SELECT @@autocommit").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-04: String literal `'GET_LOCK('` doesn't pin session; `GET_LOCK ('k', 0)` with space does.
+#[tokio::test]
+async fn bug04_get_lock_scanner_quotes_and_whitespace() {
+    let lit = classify_statement("SELECT 'GET_LOCK('").unwrap();
+    assert!(matches!(lit, ProxyAction::Upstream { f } if f & UP_SESS == 0));
+    let sp = classify_statement("SELECT GET_LOCK ('k', 0)").unwrap();
+    assert!(matches!(sp, ProxyAction::Upstream { f } if f & UP_SESS != 0));
+    let cm = classify_statement("SELECT /* c */ RELEASE_LOCK ('k')").unwrap();
+    assert!(matches!(cm, ProxyAction::Upstream { f } if f & UP_SESS != 0));
+
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c1 = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    let mut c2 = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    let (_, _, r) = c1.query("SELECT 'GET_LOCK('").await.unwrap();
+    assert_eq!(r[0][0].as_deref(), Some("GET_LOCK("));
+
+    let (_, _, r1) = c1.query("SELECT GET_LOCK ('bug04_key', 0)").await.unwrap();
+    assert_eq!(r1[0][0].as_deref(), Some("1"));
+    let (_, _, r2) = c2.query("SELECT GET_LOCK ('bug04_key', 0)").await.unwrap();
+    assert_eq!(r2[0][0].as_deref(), Some("0"));
+    let (_, _, rel) = c1.query("SELECT RELEASE_LOCK ('bug04_key')").await.unwrap();
+    assert_eq!(rel[0][0].as_deref(), Some("1"));
+    let (_, _, r2b) = c2.query("SELECT GET_LOCK ('bug04_key', 0)").await.unwrap();
+    assert_eq!(r2b[0][0].as_deref(), Some("1"));
+    let _ = c2.query("SELECT RELEASE_LOCK ('bug04_key')").await.unwrap();
+
+    c1.quit().await;
+    c2.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-05: `LOCK TABLES` implicitly commits active tx; `SHOW`/`DESCRIBE`/`EXPLAIN` do not open tx.
+#[tokio::test]
+async fn bug05_lock_tables_implicit_commit_and_show_describe_no_tx() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c1 = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    let mut c2 = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    c1.query("CREATE TABLE t5 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c1.query("SET autocommit = 0").await.unwrap();
+
+    let (fl, _, _) = c1.query("SHOW TABLES").await.unwrap();
+    assert_eq!(
+        fl & SERVER_STATUS_IN_TRANS,
+        0,
+        "SHOW TABLES must not start tx"
+    );
+    let (fl, _, _) = c1.query("DESCRIBE t5").await.unwrap();
+    assert_eq!(fl & SERVER_STATUS_IN_TRANS, 0, "DESCRIBE must not start tx");
+    let (fl, _, _) = c1.query("EXPLAIN SELECT * FROM t5").await.unwrap();
+    assert_eq!(fl & SERVER_STATUS_IN_TRANS, 0, "EXPLAIN must not start tx");
+
+    let (fl, _, _) = c1.query("INSERT INTO t5 VALUES (1, 99)").await.unwrap();
+    assert_ne!(fl & SERVER_STATUS_IN_TRANS, 0);
+    assert_eq!(proxy.metrics.active_transactions.load(Ordering::Relaxed), 1);
+
+    // LOCK TABLES must implicitly commit active tx before running LOCK TABLES.
+    c1.query("LOCK TABLES t5 WRITE").await.unwrap();
+    assert_eq!(proxy.metrics.active_transactions.load(Ordering::Relaxed), 0);
+    c1.query("UNLOCK TABLES").await.unwrap();
+
+    let (_, _, rows) = c2.query("SELECT v FROM t5 WHERE id = 1").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("99"));
+
+    c1.quit().await;
+    c2.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-06: Failed `/v1/tx/commit` sends best-effort `/v1/tx/rollback` so row locks don't leak.
+#[tokio::test]
+async fn bug06_failed_commit_triggers_best_effort_rollback() {
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    let rb_flag = rolled_back.clone();
+    let app = Router::new()
+        .route("/v1/auth/me", get(|| async { Json(json!({"principal": "root", "role": "admin"})) }))
+        .route("/v1/tx/begin", post(|| async { Json(json!({"tx_id": "tx-bug06", "read_lsn": 1})) }))
+        .route("/v1/query", post(|| async { Json(json!({"columns": [], "rows": [], "rows_affected": 1, "lsn": 2})) }))
+        .route("/v1/tx/commit", post(|| async {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"code": 1105, "sql_state": "HY000", "message": "injected commit failure"}})))
+        }))
+        .route("/v1/tx/rollback", post(move || {
+            let f = rb_flag.clone();
+            async move {
+                f.store(true, Ordering::SeqCst);
+                Json(json!({"status": "rolled_back"}))
+            }
+        }));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{mock_addr}"),
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("BEGIN").await.unwrap();
+    c.query("UPDATE t SET v = 1").await.unwrap();
+    let err = c.query("COMMIT").await.unwrap_err();
+    assert_eq!(err.0, 1105);
+    assert!(
+        rolled_back.load(Ordering::SeqCst),
+        "failed commit must trigger rollback"
+    );
+    assert_eq!(proxy.metrics.active_transactions.load(Ordering::Relaxed), 0);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    srv.abort();
+}
+
+/// BUG-07: `COM_STMT_PREPARE` rejects invalid SQL, binary EXECUTE binds `?` in SET/LocalSelect,
+/// and failed `decode_binary_params` clears stale `long_data`.
+#[tokio::test]
+async fn bug07_prepare_validation_local_params_and_long_data_cleanup() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    // 1. Invalid SQL rejected at prepare time with 1064
+    c.seq = 0;
+    let mut bad = vec![COM_STMT_PREPARE];
+    bad.extend_from_slice(b"SELECT FROM WHERE ???");
+    c.write_pkt(&bad).await;
+    let rep = c.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    assert_eq!(parse_err(&rep).0, 1064);
+
+    // 2. Binary EXECUTE binds `?` in SET @v = ?
+    c.seq = 0;
+    let mut p1 = vec![COM_STMT_PREPARE];
+    p1.extend_from_slice(b"SET @b7 = ?");
+    c.write_pkt(&p1).await;
+    let ok = c.read_pkt().await.unwrap();
+    assert_eq!(ok[0], 0x00);
+    let sid1 = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let _ = c.read_pkt().await.unwrap();
+
+    c.seq = 0;
+    let mut ex = BytesMut::new();
+    ex.put_u8(COM_STMT_EXECUTE);
+    ex.put_u32_le(sid1);
+    ex.put_u8(0);
+    ex.put_u32_le(1);
+    ex.put_u8(0);
+    ex.put_u8(1);
+    ex.put_u8(MYSQL_TYPE_LONGLONG);
+    ex.put_u8(0);
+    ex.put_i64_le(42);
+    c.write_pkt(&ex).await;
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0x00);
+    let (_, _, rows) = c.query("SELECT @b7").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("42"));
+
+    // 3. Binary EXECUTE binds `?` in LocalSelect (`SELECT ?, DATABASE()`)
+    c.seq = 0;
+    let mut p2 = vec![COM_STMT_PREPARE];
+    p2.extend_from_slice(b"SELECT ?, DATABASE()");
+    c.write_pkt(&p2).await;
+    let ok2 = c.read_pkt().await.unwrap();
+    assert_eq!(ok2[0], 0x00);
+    let sid2 = u32::from_le_bytes(ok2[1..5].try_into().unwrap());
+    let _ = c.read_pkt().await.unwrap();
+
+    // Send invalid UTF-8 long_data, trigger decode_binary_params error (1366), then verify stale long_data is cleared!
+    c.seq = 0;
+    let mut ld = BytesMut::new();
+    ld.put_u8(COM_STMT_SEND_LONG_DATA);
+    ld.put_u32_le(sid2);
+    ld.put_u16_le(0);
+    ld.put_slice(&[0xFF, 0xFE]);
+    c.write_pkt(&ld).await;
+
+    c.seq = 0;
+    let mut ex_bad = BytesMut::new();
+    ex_bad.put_u8(COM_STMT_EXECUTE);
+    ex_bad.put_u32_le(sid2);
+    ex_bad.put_u8(0);
+    ex_bad.put_u32_le(1);
+    ex_bad.put_u8(0);
+    ex_bad.put_u8(1);
+    ex_bad.put_u8(MYSQL_TYPE_VAR_STRING);
+    ex_bad.put_u8(0);
+    c.write_pkt(&ex_bad).await;
+    let err_rep = c.read_pkt().await.unwrap();
+    assert_eq!(err_rep[0], 0xFF);
+    assert_eq!(parse_err(&err_rep).0, 1366);
+
+    // Re-execute with valid string "fresh" -> must NOT see stale long_data!
+    c.seq = 0;
+    let mut ex_ok = BytesMut::new();
+    ex_ok.put_u8(COM_STMT_EXECUTE);
+    ex_ok.put_u32_le(sid2);
+    ex_ok.put_u8(0);
+    ex_ok.put_u32_le(1);
+    ex_ok.put_u8(0);
+    ex_ok.put_u8(1);
+    ex_ok.put_u8(MYSQL_TYPE_VAR_STRING);
+    ex_ok.put_u8(0);
+    put_lenenc_bytes(&mut ex_ok, b"fresh");
+    c.write_pkt(&ex_ok).await;
+
+    assert_eq!(c.read_pkt().await.unwrap()[0], 2);
+    let _c1 = c.read_pkt().await.unwrap();
+    let _c2 = c.read_pkt().await.unwrap();
+    let row = c.read_pkt().await.unwrap();
+    let mut q = 2; // 0x00 header + 1-byte null bitmap
+    assert_eq!(read_lenenc_bytes(&row, &mut q).unwrap(), b"fresh");
+    assert_eq!(read_lenenc_bytes(&row, &mut q).unwrap(), b"default");
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0xFE);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-08: `USE` unescapes doubled backticks cleanly.
+#[test]
+fn bug08_use_unescapes_doubled_backticks() {
+    assert_eq!(parse_use("USE `my``db`").unwrap(), "my`db");
+    assert_eq!(parse_use("USE DATABASE `a``b``c`").unwrap(), "a`b`c");
+    assert!(parse_use("USE `unterminated").is_err());
+}
+
+/// BUG-09: `mysql_native_password` accepts `[0x00]` for empty password; RSA unmask rejects missing NUL.
+#[tokio::test]
+async fn bug09_native_empty_password_nul_and_rsa_missing_nul() {
+    let nonce = [0x41u8; 20];
+    // Payload without NUL terminator after XOR must be rejected.
+    let no_nul: Vec<u8> = b"secret"
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ nonce[i % 20])
+        .collect();
+    assert!(unmask_rsa_password(&no_nul, &nonce).is_err());
+    // Payload with trailing NUL must succeed.
+    let mut with_nul = no_nul;
+    with_nul.push(nonce[6]); // 0x00 ^ nonce[6]
+    assert_eq!(unmask_rsa_password(&with_nul, &nonce).unwrap(), "secret");
+
+    let (primary, proxy) = start_env(|c| {
+        c.static_users = vec![StaticUserEntry {
+            username: "empty_user".into(),
+            password: String::new(),
+            tenant: "default".into(),
+            ..Default::default()
+        }];
+    })
+    .await;
+    let mut c = RawClient::connect(proxy.addr, "empty_user", AUTH_PLUGIN_NATIVE, &[0x00])
+        .await
+        .expect("empty password with [0x00] must succeed for mysql_native_password");
+    let (_, _, rows) = c.query("SELECT 1").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-10: `SHOW COUNT(*) WARNINGS/ERRORS` supported and `COM_RESET_CONNECTION` propagates
+/// `eager_sql_session` errors instead of silently ignoring them.
+#[tokio::test]
+async fn bug10_show_count_and_eager_session_reset() {
+    let (primary, proxy) = start_env(|c| c.eager_sql_session = true).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    let (_, cols, rows) = c.query("SHOW COUNT(*) WARNINGS").await.unwrap();
+    assert_eq!(cols, vec!["@@session.warning_count"]);
+    assert_eq!(rows[0][0].as_deref(), Some("0"));
+    let (_, cols, rows) = c.query("SHOW COUNT(*) ERRORS").await.unwrap();
+    assert_eq!(cols, vec!["@@session.error_count"]);
+    assert_eq!(rows[0][0].as_deref(), Some("0"));
+
+    // Reset connection succeeds when upstream sessions are healthy.
+    c.seq = 0;
+    c.write_pkt(&[COM_RESET_CONNECTION]).await;
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0x00);
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+
+    // Verify COM_RESET_CONNECTION propagates error when /v1/sessions fails on reset.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c2 = calls.clone();
+    let app = Router::new()
+        .route("/v1/auth/me", get(|| async { Json(json!({"principal": "root", "role": "admin"})) }))
+        .route("/v1/sessions", post(move || {
+            let n = c2.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    (axum::http::StatusCode::OK, Json(json!({"session_id": "00000000-0000-0000-0000-000000000001"})))
+                } else {
+                    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"code": 1105, "sql_state": "HY000", "message": "session create failed"}})))
+                }
+            }
+        }))
+        .route("/v1/sessions/{id}", delete(|| async { Json(json!({"deleted": true})) }));
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{mock_addr}"),
+        eager_sql_session: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.seq = 0;
+    c.write_pkt(&[COM_RESET_CONNECTION]).await;
+    let rep = c.read_pkt().await.unwrap();
+    assert_eq!(
+        rep[0], 0xFF,
+        "COM_RESET_CONNECTION must propagate eager_sql_session error"
+    );
+    assert_eq!(parse_err(&rep).0, 1105);
+    proxy.shutdown().await;
+    srv.abort();
+}
+
+/// Wrapper stream that prepends framed SSLRequest into the very first TLS ClientHello write
+/// so both arrive in a single TCP segment (BUG-11).
+struct PipelinedSslStream {
+    tcp: TcpStream,
+    prefix: Vec<u8>,
+}
+impl AsyncRead for PipelinedSslStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for PipelinedSslStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if !self.prefix.is_empty() {
+            let mut combined = Vec::with_capacity(self.prefix.len() + buf.len());
+            combined.extend_from_slice(&self.prefix);
+            combined.extend_from_slice(buf);
+            match Pin::new(&mut self.tcp).poll_write(cx, &combined) {
+                Poll::Ready(Ok(written)) => {
+                    let plen = self.prefix.len();
+                    if written >= plen {
+                        self.prefix.clear();
+                        return Poll::Ready(Ok(written - plen));
+                    }
+                    self.prefix.drain(..written);
+                    return Poll::Ready(Ok(0));
+                }
+                other => return other,
+            }
+        }
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+/// BUG-11: Pipelined `SSLRequest` + TLS `ClientHello` in a single TCP segment must succeed.
+#[tokio::test]
+async fn bug11_pipelined_ssl_request_and_tls_client_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ca_key, ca_crt) = (dir.path().join("ca.key"), dir.path().join("ca.crt"));
+    let (srv_key, srv_csr, srv_crt, ext) = (
+        dir.path().join("srv.key"),
+        dir.path().join("srv.csr"),
+        dir.path().join("srv.crt"),
+        dir.path().join("srv.ext"),
+    );
+    let run_ssl = |args: &[&str]| {
+        let out = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("openssl");
+        assert!(
+            out.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_ssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Bug11 Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_crt.to_str().unwrap(),
+    ]);
+    run_ssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=localhost",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+    ]);
+    std::fs::write(
+        &ext,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    run_ssl(&[
+        "x509",
+        "-req",
+        "-days",
+        "1",
+        "-CAcreateserial",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_crt.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-extfile",
+        ext.to_str().unwrap(),
+        "-out",
+        srv_crt.to_str().unwrap(),
+    ]);
+
+    let (primary, proxy) = start_env(|c| {
+        c.tls = Some(TlsConfig {
+            cert_path: srv_crt.to_str().unwrap().into(),
+            key_path: srv_key.to_str().unwrap().into(),
+            client_ca_path: None,
+        });
+        c.require_tls = true;
+    })
+    .await;
+
+    let mut tcp = TcpStream::connect(proxy.addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    // Read Initial Handshake v10
+    let mut h = [0u8; 4];
+    tcp.read_exact(&mut h).await.unwrap();
+    let len = (h[0] as usize) | ((h[1] as usize) << 8) | ((h[2] as usize) << 16);
+    let mut init = vec![0u8; len];
+    tcp.read_exact(&mut init).await.unwrap();
+    assert_eq!(init[0], 10);
+
+    // Build framed SSLRequest (seq=1) to coalesce with TLS ClientHello in ONE write!
+    let caps = CLIENT_LONG_PASSWORD
+        | CLIENT_LONG_FLAG
+        | CLIENT_PROTOCOL_41
+        | CLIENT_SSL
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+        | CLIENT_DEPRECATE_EOF;
+    let mut ssl_frame = BytesMut::with_capacity(36);
+    ssl_frame.put_slice(&[32, 0, 0, 1]);
+    ssl_frame.put_u32_le(caps);
+    ssl_frame.put_u32_le(64 * 1024 * 1024);
+    ssl_frame.put_u8(CHARSET_UTF8MB4_GENERAL_CI as u8);
+    ssl_frame.put_slice(&[0; 23]);
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(&ca_crt).unwrap() {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let tls_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let piped = PipelinedSslStream {
+        tcp,
+        prefix: ssl_frame.to_vec(),
+    };
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), piped)
+        .await
+        .expect("pipelined SSLRequest + TLS ClientHello must succeed");
+
+    // Send HandshakeResponse41 (seq=2) over TLS and verify login OK!
+    let mut resp = BytesMut::new();
+    resp.put_u32_le(caps);
+    resp.put_u32_le(64 * 1024 * 1024);
+    resp.put_u8(CHARSET_UTF8MB4_GENERAL_CI as u8);
+    resp.put_slice(&[0; 23]);
+    resp.put_slice(b"root\0");
+    put_lenenc_bytes(&mut resp, &[]);
+    resp.put_slice(AUTH_PLUGIN_CACHING_SHA2.as_bytes());
+    resp.put_u8(0);
+    let n = resp.len();
+    let mut frame = BytesMut::with_capacity(4 + n);
+    frame.put_slice(&[n as u8, (n >> 8) as u8, (n >> 16) as u8, 2]);
+    frame.put_slice(&resp);
+    tls.write_all(&frame).await.unwrap();
+    tls.flush().await.unwrap();
+
+    let mut rh = [0u8; 4];
+    tls.read_exact(&mut rh).await.unwrap();
+    let rlen = (rh[0] as usize) | ((rh[1] as usize) << 8) | ((rh[2] as usize) << 16);
+    let mut ok = vec![0u8; rlen];
+    tls.read_exact(&mut ok).await.unwrap();
+    assert_eq!(
+        ok[0], 0x00,
+        "TLS login after pipelined SSLRequest must succeed"
+    );
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-12: Pre-auth handshake packets are capped at 64 KiB (rejecting 4-byte 16 MiB OOM headers
+/// immediately without allocating) and `DECIMAL` params reject runaway exponents.
+#[tokio::test]
+async fn bug12_pre_auth_oversize_dos_and_decimal_exponent_oom_guard() {
+    let (primary, proxy) = start_env(|_| {}).await;
+
+    // Send only a 4-byte header claiming 16 MiB - 1 before auth -> immediate fatal 1153 + close.
+    let mut tcp = TcpStream::connect(proxy.addr).await.unwrap();
+    let mut h = [0u8; 4];
+    tcp.read_exact(&mut h).await.unwrap();
+    let len = (h[0] as usize) | ((h[1] as usize) << 8) | ((h[2] as usize) << 16);
+    let mut init = vec![0u8; len];
+    tcp.read_exact(&mut init).await.unwrap();
+
+    tcp.write_all(&[0xFF, 0xFF, 0xFF, 0x01]).await.unwrap();
+    let mut eh = [0u8; 4];
+    tcp.read_exact(&mut eh).await.unwrap();
+    let elen = (eh[0] as usize) | ((eh[1] as usize) << 8) | ((eh[2] as usize) << 16);
+    let mut err = vec![0u8; elen];
+    tcp.read_exact(&mut err).await.unwrap();
+    assert_eq!(err[0], 0xFF);
+    assert_eq!(parse_err(&err).0, 1153, "pre-auth oversize must fail 1153");
+    let mut eof = [0u8; 1];
+    assert_eq!(tcp.read(&mut eof).await.unwrap(), 0, "TCP must close");
+
+    // Binary DECIMAL parameter with huge exponent (e.g. 1e99999999) must be rejected (no OOM).
+    let mut payload = BytesMut::new();
+    payload.put_u8(0); // null bitmap
+    payload.put_u8(1); // new_params_bound_flag = 1
+    payload.put_u8(MYSQL_TYPE_NEWDECIMAL);
+    payload.put_u8(0);
+    put_lenenc_bytes(&mut payload, b"1e99999999");
+    let mut pos = 0;
+    let mut cached = vec![];
+    let err = decode_binary_params(&payload, &mut pos, 1, &mut cached, &Default::default())
+        .expect_err("runaway decimal exponent must be rejected");
+    assert_eq!(err.to_mysql_err().0, 1366);
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-13: `/v1/tx/batch` must never double-execute on error/timeout, must respect
+/// `SET TRANSACTION READ ONLY`, and must not collapse `SAVEPOINT` blocks into `/v1/tx/batch`.
+#[tokio::test]
+async fn bug13_tx_batch_no_double_exec_and_read_only_and_savepoint() {
+    // Part A: Mock upstream where /v1/tx/batch returns 504 timeout -> /v1/tx/begin must NOT run!
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let begin_calls = Arc::new(AtomicUsize::new(0));
+    let (bc1, bg1) = (batch_calls.clone(), begin_calls.clone());
+    let app = Router::new()
+        .route(
+            "/v1/auth/me",
+            get(|| async { Json(json!({"principal": "root", "role": "admin"})) }),
+        )
+        .route(
+            "/v1/tx/batch",
+            post(move || {
+                bc1.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        axum::http::StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({"error": {"code": 1205, "sql_state": "HY000", "message": "timeout"}})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tx/begin",
+            post(move || {
+                bg1.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"tx_id": "tx-dup", "read_lsn": 1})) }
+            }),
+        );
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+    let mock_proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{mock_addr}"),
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut mc = RawClient::connect_caps(
+        mock_proxy.addr,
+        "root",
+        AUTH_PLUGIN_CACHING_SHA2,
+        &[],
+        CLIENT_MULTI_STATEMENTS,
+    )
+    .await
+    .unwrap();
+    let err = mc
+        .query_multi("BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); COMMIT;")
+        .await
+        .expect_err("tx_batch timeout must propagate error");
+    assert_eq!(err.0, 1205);
+    assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        begin_calls.load(Ordering::SeqCst),
+        0,
+        "failed tx_batch must NEVER silently retry via /v1/tx/begin"
+    );
+    assert_eq!(
+        mock_proxy
+            .metrics
+            .active_transactions
+            .load(Ordering::Relaxed),
+        0
+    );
+    mc.quit().await;
+    mock_proxy.shutdown().await;
+    srv.abort();
+
+    // Part B: Real SimpleDB — SET TRANSACTION READ ONLY + SAVEPOINT inside multi-stmt tx.
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect_caps(
+        proxy.addr,
+        "root",
+        AUTH_PLUGIN_CACHING_SHA2,
+        &[],
+        CLIENT_MULTI_STATEMENTS,
+    )
+    .await
+    .unwrap();
+    c.query("CREATE TABLE b13 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    c.query("SET TRANSACTION READ ONLY").await.unwrap();
+    let err = c
+        .query_multi("BEGIN; INSERT INTO b13 VALUES (1); COMMIT;")
+        .await
+        .expect_err("SET TRANSACTION READ ONLY must block write in BEGIN..COMMIT multi-stmt");
+    assert_eq!(err.0, 1290);
+    // Clean up open interactive tx after error inside multi-stmt
+    c.query("ROLLBACK").await.unwrap();
+
+    // SAVEPOINT + ROLLBACK TO SAVEPOINT inside multi-stmt BEGIN..COMMIT must work cleanly.
+    let nres = c
+        .query_multi(
+            "BEGIN; INSERT INTO b13 VALUES (10); SAVEPOINT sp1; INSERT INTO b13 VALUES (20); ROLLBACK TO SAVEPOINT sp1; COMMIT;",
+        )
+        .await
+        .unwrap();
+    assert_eq!(nres, 6);
+    let (_, _, rows) = c.query("SELECT id FROM b13 ORDER BY id").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("10".into())]]);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-14: `SET autocommit = 1` when already 1 inside an explicit `BEGIN` tx must NOT commit;
+/// `SET LOCAL transaction_isolation` must behave as `SESSION` (not next-tx-only).
+#[tokio::test]
+async fn bug14_set_autocommit_1_noop_in_explicit_tx_and_set_local_session() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("CREATE TABLE b14 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    // autocommit starts ON (1). Explicit BEGIN + INSERT + SET autocommit=1 + ROLLBACK.
+    c.query("BEGIN").await.unwrap();
+    c.query("INSERT INTO b14 VALUES (1)").await.unwrap();
+    let (fl, _, _) = c.query("SET autocommit = 1").await.unwrap();
+    assert_ne!(
+        fl & SERVER_STATUS_IN_TRANS,
+        0,
+        "no-op SET autocommit=1 must keep explicit tx open"
+    );
+    c.query("ROLLBACK").await.unwrap();
+    let (_, _, rows) = c.query("SELECT id FROM b14").await.unwrap();
+    assert!(
+        rows.is_empty(),
+        "row inserted before no-op SET autocommit=1 must be rolled back, got {rows:?}"
+    );
+
+    // SET LOCAL is a synonym for SET SESSION in MySQL.
+    c.query("SET LOCAL transaction_isolation = 'READ-COMMITTED'")
+        .await
+        .unwrap();
+    let (_, _, rows) = c.query("SELECT @@transaction_isolation").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("READ-COMMITTED"));
+    c.query("BEGIN").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+    let (_, _, rows) = c.query("SELECT @@transaction_isolation").await.unwrap();
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("READ-COMMITTED"),
+        "SET LOCAL must persist beyond one tx"
+    );
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-15: Leading, inline, and trailing SQL comments (`/* trace_id=... */`) must not break
+/// `COMMIT`, `ROLLBACK`, `START TRANSACTION READ ONLY`, `SET`, `USE`, `SELECT @@...`, or `/*!...*/`.
+#[tokio::test]
+async fn bug15_trailing_and_inline_sql_comments_and_leading_cond_comment() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("CREATE TABLE b15 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    // COMMIT with trailing comment must commit proxy tx (not leak!).
+    c.query("BEGIN /* trace=1 */").await.unwrap();
+    c.query("INSERT INTO b15 VALUES (1)").await.unwrap();
+    let (fl, _, _) = c.query("COMMIT /* trace=2 */").await.unwrap();
+    assert_eq!(fl & SERVER_STATUS_IN_TRANS, 0);
+    assert_eq!(proxy.metrics.active_transactions.load(Ordering::Relaxed), 0);
+
+    // ROLLBACK with trailing comment must roll back proxy tx.
+    c.query("BEGIN").await.unwrap();
+    c.query("INSERT INTO b15 VALUES (2)").await.unwrap();
+    let (fl, _, _) = c.query("ROLLBACK /* trace=3 */").await.unwrap();
+    assert_eq!(fl & SERVER_STATUS_IN_TRANS, 0);
+    let (_, _, rows) = c.query("SELECT id FROM b15").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+
+    // Inline + trailing comments on START TRANSACTION READ ONLY must preserve READ ONLY.
+    c.query("START /* c */ TRANSACTION READ /* d */ ONLY /* trace=4 */")
+        .await
+        .unwrap();
+    let err = c
+        .query("INSERT INTO b15 VALUES (3)")
+        .await
+        .expect_err("READ ONLY must be preserved with inline/trailing comments");
+    assert_eq!(err.0, 1290);
+    c.query("ROLLBACK /* done */").await.unwrap();
+
+    // SET, USE, SELECT @@..., and leading comment before /*!40101 ... */
+    c.query("SET /* c */ autocommit = 0 /* trace=5 */")
+        .await
+        .unwrap();
+    let (_, _, rows) = c.query("SELECT @@autocommit /* trace=6 */").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("0"));
+    c.query("SET autocommit = 1 /* trace=7 */").await.unwrap();
+    c.query("USE `default` /* trace=8 */").await.unwrap();
+    c.query("/* lead */ /*!40101 SET NAMES utf8mb4 */ /* tail */")
+        .await
+        .unwrap();
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-16: Binary protocol must encode mixed `UInt64`/`Float64`, `Date`/`Timestamp` in VARCHAR
+/// columns, RFC3339 TZ datetime text formatting, and reject BCE year wrap cleanly.
+#[tokio::test]
+async fn bug16_binary_protocol_mixed_uint64_float_date_in_varchar_and_tz_format() {
+    struct MemIo(Vec<u8>);
+    impl AsyncRead for MemIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for MemIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    fn split_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+        let (mut out, mut p) = (vec![], 0);
+        while p < raw.len() {
+            let n =
+                (raw[p] as usize) | ((raw[p + 1] as usize) << 8) | ((raw[p + 2] as usize) << 16);
+            out.push(raw[p + 4..p + 4 + n].to_vec());
+            p += 4 + n;
+        }
+        out
+    }
+
+    // 1. Mixed UInt64 + Float64 in "ANY" column (promoted to MYSQL_TYPE_DOUBLE) in binary protocol.
+    let mut io = PacketIo::new(MemIo(vec![]));
+    let cols = [ColumnMeta {
+        name: "v".into(),
+        data_type: "ANY".into(),
+    }];
+    let rows = vec![vec![Datum::UInt64(u64::MAX)], vec![Datum::Float64(1.5)]];
+    write_binary_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &cols, &rows, 2, 0)
+        .await
+        .unwrap();
+    io.flush().await.unwrap();
+    let pkts = split_frames(&io.into_inner().0);
+    // [col_count, col_def, row0, row1, eof]
+    assert_eq!(
+        pkts[2].len(),
+        2 + 8,
+        "row0 UInt64 in DOUBLE col must be 8-byte f64"
+    );
+    assert_eq!(
+        f64::from_le_bytes(pkts[2][2..10].try_into().unwrap()),
+        u64::MAX as f64
+    );
+    assert_eq!(pkts[3].len(), 2 + 8);
+    assert_eq!(f64::from_le_bytes(pkts[3][2..10].try_into().unwrap()), 1.5);
+
+    // 2. Date + String in "ANY" column (MYSQL_TYPE_VAR_STRING) must encode Date as UTF-8 lenenc str.
+    let mut io = PacketIo::new(MemIo(vec![]));
+    let rows = vec![vec![Datum::Date(20_103)], vec![Datum::String("abc".into())]];
+    write_binary_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &cols, &rows, 2, 0)
+        .await
+        .unwrap();
+    io.flush().await.unwrap();
+    let pkts = split_frames(&io.into_inner().0);
+    let mut q = 2;
+    let s = std::str::from_utf8(read_lenenc_bytes(&pkts[2], &mut q).unwrap()).unwrap();
+    assert_eq!(s, "2025-01-15");
+    assert_eq!(q, pkts[2].len());
+
+    // 3. Text DATETIME(6) with RFC3339 trailing 'Z' must strip 'Z' before zero-padding.
+    let mut io = PacketIo::new(MemIo(vec![]));
+    let dt_cols = [ColumnMeta {
+        name: "ts".into(),
+        data_type: "DATETIME(6)".into(),
+    }];
+    let dt_rows = vec![vec![Datum::String("2025-01-15 12:34:56.5Z".into())]];
+    write_text_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &dt_cols, &dt_rows, 2, 0)
+        .await
+        .unwrap();
+    io.flush().await.unwrap();
+    let pkts = split_frames(&io.into_inner().0);
+    let mut q = 0;
+    let formatted = std::str::from_utf8(read_lenenc_bytes(&pkts[2], &mut q).unwrap()).unwrap();
+    assert_eq!(formatted, "2025-01-15 12:34:56.500000");
+
+    // 4. Negative BCE timestamp must fail cleanly with 1292 (not wrap year to 65535).
+    let mut io = PacketIo::new(MemIo(vec![]));
+    let bce = vec![vec![Datum::Timestamp(-62_200_000_000_000_000)]];
+    let err = write_binary_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &dt_cols, &bce, 2, 0)
+        .await
+        .expect_err("BCE year must error instead of wrapping u16");
+    assert_eq!(err.to_mysql_err().0, 1292);
+}
+
+/// BUG-17: Writable CTEs (`WITH ... UPDATE/DELETE/INSERT`), `EXPLAIN ANALYZE`, and
+/// `CREATE/DROP TEMPORARY TABLE` must be classified accurately.
+#[test]
+fn bug17_writable_cte_explain_analyze_and_temporary_table_classification() {
+    for sql in [
+        "WITH c AS (SELECT 1) UPDATE t SET v = 2",
+        "WITH c AS (SELECT 1) DELETE FROM t WHERE id = 1",
+        "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+        "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+    ] {
+        match classify_statement(sql).unwrap() {
+            ProxyAction::Upstream { f } => {
+                assert_eq!(f & UP_RO, 0, "mutating '{sql}' must NOT have UP_RO");
+            }
+            other => panic!("unexpected action for '{sql}': {other:?}"),
+        }
+    }
+    match classify_statement("EXPLAIN SELECT * FROM t").unwrap() {
+        ProxyAction::Upstream { f } => assert_ne!(f & UP_RO, 0),
+        other => panic!("unexpected: {other:?}"),
+    }
+    for sql in [
+        "CREATE TEMPORARY TABLE tmp (id INT)",
+        "DROP TEMPORARY TABLE IF EXISTS tmp",
+    ] {
+        match classify_statement(sql).unwrap() {
+            ProxyAction::Upstream { f } => {
+                assert_eq!(f & UP_COMMIT, 0, "TEMPORARY DDL must not set UP_COMMIT");
+                assert_ne!(f & UP_SESS, 0, "TEMPORARY DDL must pin session");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+/// BUG-18: `COM_STMT_SEND_LONG_DATA` bounds `param_id` & total statement bytes; invalid
+/// `new_params_bound_flag` rejected; `COM_FIELD_LIST` trims trailing NUL; prepared `SHOW VARIABLES LIKE ?` works.
+#[tokio::test]
+async fn bug18_long_data_oob_param_id_bad_bound_flag_field_list_nul_and_prep_show_vars() {
+    let (primary, proxy) = start_env(|c| c.max_allowed_packet = 2048).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("CREATE TABLE b18 (id INT PRIMARY KEY, name VARCHAR(32))")
+        .await
+        .unwrap();
+
+    // 1. COM_FIELD_LIST with NUL-terminated wildcard `b18\0id\0` must return column `id`.
+    c.seq = 0;
+    c.write_pkt(&[&[COM_FIELD_LIST][..], b"b18\0id\0"].concat())
+        .await;
+    let col = c.read_pkt().await.unwrap();
+    assert_ne!(col[0], 0xFE, "NUL-terminated wildcard must match `id`");
+    let eof = c.read_pkt().await.unwrap();
+    assert_eq!(eof[0], 0xFE);
+
+    // 2. Prepared `SHOW VARIABLES LIKE ?` binds parameter properly.
+    c.seq = 0;
+    c.write_pkt(&[&[COM_STMT_PREPARE][..], b"SHOW VARIABLES LIKE ?"].concat())
+        .await;
+    let ok = c.read_pkt().await.unwrap();
+    let sv_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let _pdef = c.read_pkt().await.unwrap();
+    c.seq = 0;
+    let mut ex = BytesMut::new();
+    ex.put_u8(COM_STMT_EXECUTE);
+    ex.put_u32_le(sv_id);
+    ex.put_u8(0);
+    ex.put_u32_le(1);
+    ex.put_u8(0);
+    ex.put_u8(1);
+    ex.put_u8(MYSQL_TYPE_VAR_STRING);
+    ex.put_u8(0);
+    put_lenenc_bytes(&mut ex, b"autocommit");
+    c.write_pkt(&ex).await;
+    assert_eq!(c.read_pkt().await.unwrap()[0], 2);
+    let _c1 = c.read_pkt().await.unwrap();
+    let _c2 = c.read_pkt().await.unwrap();
+    let row = c.read_pkt().await.unwrap();
+    let mut q = 2;
+    assert_eq!(read_lenenc_bytes(&row, &mut q).unwrap(), b"autocommit");
+    assert_eq!(read_lenenc_bytes(&row, &mut q).unwrap(), b"ON");
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0xFE);
+
+    // 3. Invalid new_params_bound_flag = 2 must be rejected.
+    c.seq = 0;
+    let mut bad_f = BytesMut::new();
+    bad_f.put_u8(COM_STMT_EXECUTE);
+    bad_f.put_u32_le(sv_id);
+    bad_f.put_u8(0);
+    bad_f.put_u32_le(1);
+    bad_f.put_u8(0);
+    bad_f.put_u8(2); // invalid flag!
+    c.write_pkt(&bad_f).await;
+    let rep = c.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    assert_eq!(parse_err(&rep).0, 1047);
+
+    // 4. Total COM_STMT_SEND_LONG_DATA across multiple params > max_allowed_packet -> fatal 1153.
+    let mut c2 = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c2.seq = 0;
+    c2.write_pkt(&[&[COM_STMT_PREPARE][..], b"SELECT ?, ?"].concat())
+        .await;
+    let ok = c2.read_pkt().await.unwrap();
+    let s2 = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let _p1 = c2.read_pkt().await.unwrap();
+    let _p2 = c2.read_pkt().await.unwrap();
+    // Out-of-range param_id=999 must be ignored (no memory allocated).
+    let mut ld = BytesMut::new();
+    ld.put_u8(COM_STMT_SEND_LONG_DATA);
+    ld.put_u32_le(s2);
+    ld.put_u16_le(999);
+    ld.put_slice(&[b'x'; 1500]);
+    c2.seq = 0;
+    c2.write_pkt(&ld).await;
+    // Now send 1500B to param 0 and 1500B to param 1 (total 3000 > 2048) -> fatal 1153.
+    for pid in [0u16, 1u16] {
+        let mut p = BytesMut::new();
+        p.put_u8(COM_STMT_SEND_LONG_DATA);
+        p.put_u32_le(s2);
+        p.put_u16_le(pid);
+        p.put_slice(&[b'a'; 1500]);
+        c2.seq = 0;
+        c2.write_pkt(&p).await;
+    }
+    let rep = c2.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    assert_eq!(parse_err(&rep).0, 1153);
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-19: `split_sql_statements` must split statements after `CREATE TRIGGER ... END;`;
+/// `eval_local_select` must handle `LIMIT n OFFSET m` and not return spurious `1193` on `@@var = 1`.
+#[tokio::test]
+async fn bug19_trigger_splitter_following_stmt_and_local_select_exprs_and_offset() {
+    let stmts = split_sql_statements(
+        "CREATE TRIGGER tr AFTER INSERT ON a FOR EACH ROW BEGIN INSERT INTO b VALUES (1); INSERT INTO b VALUES (2); END; SELECT 1;",
+    );
+    assert_eq!(
+        stmts.len(),
+        2,
+        "must not swallow SELECT 1 after trigger END;"
+    );
+    assert!(stmts[0].starts_with("CREATE TRIGGER"));
+    assert_eq!(stmts[1], "SELECT 1");
+
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    // LIMIT 1 OFFSET 1 returns 0 rows; LIMIT 1 OFFSET 0 returns 1 row.
+    let (_, _, rows) = c.query("SELECT @@version LIMIT 1 OFFSET 1").await.unwrap();
+    assert!(rows.is_empty());
+    let (_, _, rows) = c.query("SELECT @@version LIMIT 1 OFFSET 0").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    // `SELECT @@autocommit = 1` must NOT fail with bogus 1193 `Unknown system variable 'autocommit ='`.
+    if let Err((code, _, msg)) = c.query("SELECT @@autocommit = 1").await {
+        assert_ne!(code, 1193, "must not raise spurious 1193: {msg}");
+    }
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-20: `caching_sha2_password` empty auth for non-empty password rejects immediately (no 0x01 0x04);
+/// `mysql_clear_password` enforces TLS even for empty-password accounts; UTF-8 database names work.
+#[tokio::test]
+async fn bug20_auth_empty_pw_no_challenge_cleartext_oracle_and_utf8_database() {
+    let (primary, proxy) = start_env(|c| {
+        c.static_users = vec![
+            StaticUserEntry {
+                username: "locked_user".into(),
+                password: "secret".into(),
+                tenant: "default".into(),
+                ..Default::default()
+            },
+            StaticUserEntry {
+                username: "empty_user".into(),
+                password: String::new(),
+                tenant: "default".into(),
+                ..Default::default()
+            },
+        ];
+    })
+    .await;
+
+    // 1. Empty password for non-empty static user must return immediate 1045 (NOT 0x01 0x04).
+    let err = RawClient::connect(proxy.addr, "locked_user", AUTH_PLUGIN_CACHING_SHA2, &[0x00])
+        .await
+        .err()
+        .expect("empty password for locked_user must be rejected directly");
+    assert_eq!(err.0, 1045);
+
+    // 2. Cleartext plugin without TLS must fail with TLS error even for empty-password user.
+    let err = RawClient::connect(proxy.addr, "empty_user", AUTH_PLUGIN_CLEARTEXT, &[0x00])
+        .await
+        .err()
+        .expect("cleartext without TLS must fail even for empty password");
+    assert_eq!(err.0, 1045);
+    assert!(err.2.contains("TLS"), "got: {}", err.2);
+
+    // 3. UTF-8 database name (`测试库`) must work across CREATE DATABASE, USE, BEGIN, INSERT, SELECT.
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("CREATE DATABASE `测试库`").await.unwrap();
+    c.query("USE `测试库`").await.unwrap();
+    c.query("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("BEGIN").await.unwrap();
+    c.query("INSERT INTO t VALUES (42)").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+    let (_, _, rows) = c.query("SELECT id FROM t").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("42".into())]]);
+
+    // Control characters in COM_INIT_DB / USE must be rejected with 1049.
+    assert!(parse_use("USE `bad\r\ndb`").is_err());
+    c.seq = 0;
+    c.write_pkt(&[&[COM_INIT_DB][..], b"bad\r\ndb"].concat())
+        .await;
+    let rep = c.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    assert_eq!(parse_err(&rep).0, 1049);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-21: Multi-statement `exec_batch` must separate batched statements with `\n;\n` so a
+/// trailing `--` or `#` single-line comment does not swallow subsequent statements.
+#[tokio::test]
+async fn bug21_exec_batch_single_line_comment_does_not_swallow_next_stmt() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect_caps(
+        proxy.addr,
+        "root",
+        AUTH_PLUGIN_CACHING_SHA2,
+        &[],
+        CLIENT_MULTI_STATEMENTS,
+    )
+    .await
+    .unwrap();
+    c.query("CREATE TABLE b21 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+
+    let n = c
+        .query_multi(
+            "INSERT INTO b21 VALUES (1) -- first\n; INSERT INTO b21 VALUES (2) # second\n; INSERT INTO b21 VALUES (3);",
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 3, "all 3 statements must execute and emit OK packets");
+    let (_, _, rows) = c.query("SELECT id FROM b21 ORDER BY id").await.unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into())],
+            vec![Some("2".into())],
+            vec![Some("3".into())],
+        ]
+    );
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
