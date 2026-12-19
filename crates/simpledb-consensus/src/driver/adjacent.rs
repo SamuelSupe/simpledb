@@ -34,6 +34,42 @@ fn ordinary(m: &Message, leader: u64, term: u64, tail: u64) -> Option<u64> {
     }
 }
 impl Driver {
+    pub(super) fn local_read_index(&mut self, token: &[u8]) {
+        let begin = self.node.raft.msgs.len();
+        self.node.read_index(token.to_vec());
+        let r = &mut self.node.raft;
+        if self.spec.group.id == simpledb_common::native::META
+            || r.state != StateRole::Leader
+            || r.lead_transferee.is_some()
+            || r.has_pending_conf()
+            || self.applied_term != r.term
+            || self.applied != r.raft_log.committed
+            || self.configs.last_key_value().is_none_or(|(_, conf)| {
+                !conf.voters_outgoing.is_empty() || !conf.learners.is_empty()
+            })
+        {
+            return;
+        }
+        // Safe ReadIndex records the leader's commit before issuing the proof.
+        // A voter can attest to this term without syncing a newer commit index.
+        // Only limit the hint on these fresh probes. Ticks can reuse a pending
+        // context and must still propagate the full commit, as do all appends.
+        for i in begin..r.msgs.len() {
+            let m = &r.msgs[i];
+            if m.get_msg_type() == MessageType::MsgHeartbeat
+                && m.get_context() == token
+                && m.term == r.term
+                && let Some(p) = r.prs().get(m.to)
+                && p.matched >= m.commit
+                && p.committed_index >= self.last_config
+                && p.committed_index < m.commit
+            {
+                let known = p.committed_index;
+                r.msgs[i].commit = known;
+                self.counters.deferred_read_commits += 1;
+            }
+        }
+    }
     fn plain_replication(&self) -> bool {
         let r = &self.node.raft;
         self.reads.is_empty()
@@ -78,6 +114,18 @@ impl Driver {
             }
             _ => None,
         }
+    }
+    pub(super) fn predecessor_ack(&self, prior: WaveGuard, next: &Event) -> bool {
+        let Event::Received(m, _) = next else {
+            return false;
+        };
+        m.index <= prior.tail
+            && m.term == prior.term
+            && m.to == self.spec.peer
+            && m.from != self.spec.peer
+            && !m.has_snapshot()
+            && m.get_entries().is_empty()
+            && matches!(self.adjacent_start(m), Some(First::Leader { .. }))
     }
     pub(super) fn adjacent_end(&self, first: First, next: &Event) -> bool {
         let r = &self.node.raft;

@@ -19,7 +19,7 @@ enum Action {
     Fence,
     Propose(Vec<u8>),
     Change(ConfChangeV2, Option<(u64, u64)>),
-    Read,
+    Read { local: bool },
     Transfer(u64, Option<(u64, u64)>),
     Checkpoint,
     Archived(Position, Vec<u8>),
@@ -515,7 +515,15 @@ impl Peer {
         self.call(Action::Fence).await.map(|r| r.position)
     }
     pub async fn read_index(&self) -> DbResult<Position> {
-        self.call(Action::Read).await.map(|r| r.position)
+        self.call(Action::Read { local: false })
+            .await
+            .map(|r| r.position)
+    }
+    /// Safe ReadIndex for data consumed on this leader. Callers that wait
+    /// for another replica to apply the result must use `read_index` instead.
+    pub async fn read_index_local(&self) -> DbResult<Position> {
+        let local = self.0.settings.merge_ready && self.0.settings.piggyback_commits;
+        self.call(Action::Read { local }).await.map(|r| r.position)
     }
     /// Return the exact historical membership matching an archived state image.
     /// A Raft snapshot for that index predates a new learner and cannot simply
@@ -1007,12 +1015,16 @@ impl Driver {
                     Err(busy("transfer target not ready"))
                 }
             }
-            Action::Read if self.waiting < max => {
+            Action::Read { local } if self.waiting < max => {
                 let token = if let Some(token) = &self.read_batch {
                     token.clone()
                 } else {
                     let token = Uuid::new_v4().as_bytes().to_vec();
-                    self.node.read_index(token.clone());
+                    if local {
+                        self.local_read_index(&token);
+                    } else {
+                        self.node.read_index(token.clone());
+                    }
                     self.counters.read_rounds += 1;
                     self.read_batch = Some(token.clone());
                     self.reads.insert(
@@ -1041,7 +1053,7 @@ impl Driver {
                     self.counters.peak_read_batch.max(r.waiters.len() as u64);
                 return Ok(());
             }
-            Action::Read => Err(busy("too many pending raft reads")),
+            Action::Read { .. } => Err(busy("too many pending raft reads")),
             _ if self.pending.len() >= max => Err(busy("too many pending raft proposals")),
             Action::Change(..) if self.node.raft.has_pending_conf() => {
                 Err(busy("membership transition pending"))
@@ -1106,7 +1118,8 @@ impl Driver {
             // after the proof starts must not consume the earlier proof.
             let merge = match &event {
                 Some(Event::Request {
-                    cmd: Action::Read, ..
+                    cmd: Action::Read { .. },
+                    ..
                 }) if settings.batch_reads => Some(true),
                 Some(Event::Request {
                     cmd: Action::Propose(_),
@@ -1125,7 +1138,7 @@ impl Driver {
                             if matches!(
                                 e,
                                 Event::Request {
-                                    cmd: Action::Read,
+                                    cmd: Action::Read { .. },
                                     ..
                                 }
                             ) && read =>
@@ -1150,6 +1163,18 @@ impl Driver {
                         Err(_) => break,
                     }
                 }
+                // Any reader waiting on a follower requires the original
+                // commit hint, even if a local reader arrived first.
+                let full = read
+                    && cohort.iter().any(|e| {
+                        matches!(
+                            e,
+                            Event::Request {
+                                cmd: Action::Read { local: false },
+                                ..
+                            }
+                        )
+                    });
                 for e in cohort {
                     if let Event::Request {
                         cmd,
@@ -1162,6 +1187,11 @@ impl Driver {
                             .deadline
                             .saturating_sub(deadline.saturating_duration_since(Instant::now()))
                             .as_micros() as u64;
+                        let cmd = if full {
+                            Action::Read { local: false }
+                        } else {
+                            cmd
+                        };
                         self.request(cmd, deadline, reply, bytes, settings.queue)
                             .await?
                     }
@@ -1183,6 +1213,7 @@ impl Driver {
                             .saturating_sub(deadline.saturating_duration_since(Instant::now()))
                             .as_micros() as u64;
                         self.counters.queue_us += queued * batch.len() as u64;
+                        let width = batch.len() as u64;
                         let stale = guard.is_some_and(|g| !g.allows(self));
                         let mut rejected = stale
                             || self.pending.len().saturating_add(batch.len()) > settings.queue;
@@ -1218,6 +1249,25 @@ impl Driver {
                                 })
                             };
                             let _ = tx.send(answer);
+                        }
+                        // A successor may have queued while the previous append
+                        // was syncing, just ahead of its quorum response. Let
+                        // RawNode emit one Ready for both, in arrival order.
+                        if check_next
+                            && !rejected
+                            && let Some(g) = guard
+                            && !g.require_applied
+                            && g.tail.checked_add(width)
+                                == Some(self.node.raft.raft_log.last_index())
+                            && let Ok(next) = rx.try_recv()
+                        {
+                            if self.predecessor_ack(g, &next) {
+                                self.counters.adjacent_pairs += 1;
+                                event = Some(next);
+                                check_next = false;
+                            } else {
+                                carry = Some(next);
+                            }
                         }
                     }
                     Event::Received(msg, _bytes) => {

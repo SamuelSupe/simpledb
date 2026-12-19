@@ -569,6 +569,96 @@ async fn durable_three_process_cluster() {
 }
 
 #[tokio::test]
+async fn leader_read_needs_fresh_quorum_but_only_mixed_probe_advances_followers() {
+    use raft::eraftpb::MessageType;
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        let mut spec = replica(id);
+        spec.group = manifest().groups().nth(1).unwrap();
+        let peer = Peer::start(
+            Journal::open(&dir.path().join(id.to_string())).unwrap(),
+            spec,
+            true,
+            Arc::new(Prefix::default()),
+            tx.clone(),
+            Settings {
+                // No periodic heartbeat may race the two explicit probes.
+                tick: Duration::from_secs(60),
+                piggyback_commits: true,
+                merge_ready: true,
+                ..settings()
+            },
+        )
+        .await
+        .unwrap();
+        nodes.insert(id, peer);
+    }
+    let (hold, mut replies) = mpsc::channel(8);
+    let route = nodes.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            if m.get_msg_type() == MessageType::MsgHeartbeatResponse && !m.get_context().is_empty()
+            {
+                hold.send(m).await.unwrap();
+            } else {
+                route[&m.to].receive(m).unwrap();
+            }
+        }
+    });
+    let leader = &nodes[&1];
+    leader.campaign().await.unwrap();
+    until(|| {
+        let status = leader.status();
+        status.serving && (2..=3).all(|id| status.matched[&id] == status.applied)
+    })
+    .await;
+    let at = leader.propose(vec![7]).await.unwrap().position;
+    until(|| (2..=3).all(|id| leader.status().matched[&id] == at.index)).await;
+    let local = leader.read_index_local();
+    tokio::pin!(local);
+    let (ack, late) = tokio::select! {
+        r = &mut local => panic!("read completed without a quorum response: {r:?}"),
+        pair = async { (replies.recv().await.unwrap(), replies.recv().await.unwrap()) } => pair,
+    };
+    assert_eq!(ack.get_context(), late.get_context());
+    assert!(ack.commit < at.index && late.commit < at.index);
+    leader.receive(ack).unwrap();
+    assert_eq!(local.await.unwrap(), at);
+    assert!((2..=3).all(|id| nodes[&id].status().applied < at.index));
+
+    // The first reader is local, but the cohort also has a follower consumer.
+    // Replaying the other response to the first probe cannot certify this one.
+    let mixed = async { tokio::join!(biased; leader.read_index_local(), leader.read_index()) };
+    tokio::pin!(mixed);
+    let fresh = tokio::select! {
+        r = &mut mixed => panic!("read completed without a quorum response: {r:?}"),
+        m = replies.recv() => m.unwrap(),
+    };
+    assert_ne!(fresh.get_context(), late.get_context());
+    assert_eq!(fresh.commit, at.index);
+    leader.receive(late).unwrap();
+    let _ = leader.configuration_at(at).await.unwrap();
+    tokio::select! {
+        biased;
+        r = &mut mixed => panic!("late response certified a new read: {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    leader.receive(fresh).unwrap();
+    let (a, b) = mixed.await;
+    assert_eq!(a.unwrap(), at);
+    assert_eq!(b.unwrap(), at);
+    until(|| (2..=3).all(|id| nodes[&id].status().applied == at.index)).await;
+    assert_eq!(leader.status().counters.read_rounds, 2);
+    pump.abort();
+    for peer in nodes.values() {
+        peer.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn batched_proposals_out_of_order_ack_and_late_reader() {
     use raft::eraftpb::MessageType;
     let dir = tempfile::tempdir().unwrap();

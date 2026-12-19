@@ -284,7 +284,7 @@ impl Cluster {
             }
         }
         let DataReply::Barrier(at, ..) = self
-            .local_read(id, peer, &DataRead::PointBarrier(access, key.clone()))
+            .local_read_inner(id, peer, &DataRead::PointBarrier(access, key.clone()), true)
             .await?
         else {
             return Err(DbError::WriterFenced);
@@ -372,6 +372,18 @@ impl Cluster {
         peer: &Peer,
         q: &DataRead,
     ) -> DbResult<DataReply> {
+        let leader_only = matches!(q, DataRead::SmallPoint(..) | DataRead::ConcurrentPoint(..));
+        self.local_read_inner(id, peer, q, leader_only).await
+    }
+    // A routed PointBarrier may be used to bind a follower view. Only the
+    // conditional insert above consumes that barrier entirely on this leader.
+    async fn local_read_inner(
+        &self,
+        id: u64,
+        peer: &Peer,
+        q: &DataRead,
+        leader_only: bool,
+    ) -> DbResult<DataReply> {
         if let DataRead::Barrier(access)
         | DataRead::PointBarrier(access, _)
         | DataRead::SmallPoint(access, _)
@@ -381,7 +393,11 @@ impl Cluster {
             let m = &slot.machine;
             let waiting = slot.pipeline.priority();
             let before = std::time::Instant::now();
-            let mut at = peer.read_index().await?;
+            let mut at = if leader_only {
+                peer.read_index_local().await?
+            } else {
+                peer.read_index().await?
+            };
             let locked = std::time::Instant::now();
             if self.optimizations.point
                 && let DataRead::ConcurrentPoint(_, key) = q
@@ -478,7 +494,16 @@ impl Cluster {
             return Ok(DataReply::Barrier(at, Box::new(m.cursor()), m.max_read()));
         }
         let machine = self.local_machine(id)?;
-        let at = peer.read_index().await?;
+        // These requests return a complete result from this leader and
+        // never ask an ingress replica to serve a view at the proof index.
+        let at = match q {
+            DataRead::Unfinished
+            | DataRead::Archive { .. }
+            | DataRead::Transaction(_)
+            | DataRead::StrictWindow { .. }
+            | DataRead::StrictArchive { .. } => peer.read_index_local().await?,
+            _ => peer.read_index().await?,
+        };
         let reply = match q {
             DataRead::Compute {
                 access,

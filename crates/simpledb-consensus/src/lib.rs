@@ -56,6 +56,9 @@ pub struct PipelineStats {
     pub read_queue_us: u64,
     pub progress_with_backlog: u64,
     pub adjacent_pairs: u64,
+    /// Fresh ReadIndex probes advertising only the receiver's known commit.
+    #[serde(default)]
+    pub deferred_read_commits: u64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
