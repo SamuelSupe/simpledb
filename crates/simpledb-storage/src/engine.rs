@@ -157,11 +157,13 @@ tokio::task_local! { pub static COMMIT_PIN: TransactionPin; }
 define_storage_engine! {
     ro {
         commit_batch(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability) -> Lsn; advance_lsn_at_least(_min: Lsn) -> Lsn;
+        commit_insert_if_absent(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability, _key: B) -> Lsn;
         drop_tenant(_tid: Tid) -> (); pin_snapshot(_name: String, _lsn: Lsn) -> ();
         unpin_snapshot(_name: &str) -> (); clear_orphan_pins(_prefixes: &[&str]) -> usize;
         flush_memtable() -> (); compact_now(_safe_gc_ts: Lsn) -> ();
     }
     sync_def {
+        can_defer_insert(_tid: Tid, _key: &[u8], _receipt: &str) -> bool = false;
         transaction_pin() -> Option<TransactionPin> = None;
         sequence_epoch() -> Option<u64> = None;
         direct_cell_rows() -> bool = false;
@@ -298,7 +300,7 @@ impl TenantScopedStorage {
         visit_puts_seek(f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek : ();
         visit_puts_seek_opts(opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek_opts : ();
     }
-    tenant_fwd! { commit commit_ops() => commit_batch; }
+    tenant_fwd! { commit commit_ops() => commit_batch; commit_insert_if_absent(key: B) => commit_insert_if_absent; }
     tenant_fwd! {
         sync_range try_visit_memtable_puts(ts: Lsn, f: &mut dyn FnMut(&[u8], &B) -> R<bool>) [Some(Ok(()))] => try_visit_memtable_puts : Option<R<()>>;
         approx_range_entries() [0] => approx_range_entries : u64;

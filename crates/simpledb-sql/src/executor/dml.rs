@@ -75,6 +75,11 @@ afns! {
     pub(super) async fn execute_insert_with_ctes(ctx: &Ctx<'_>, tx: &mut Tx, ins: Insert, ctes: &CteMap) -> Res<Out> {
         let orig_ctx = ctx; let TableObject::TableName(ref tn_obj) = ins.table else { return Err(unsup!("INSERT target {}", ins.table)); };
         let (eff_db, tname) = resolve_db_and_table(ctx.database, tn_obj)?;
+        // A literal row cannot issue nested reads or have a side effect when
+        // the conflict check is moved to the participant's admission point.
+        let plain_insert = ctx.trigger_depth == 0 && ctes.is_empty() && ins.on.is_none() && !ins.ignore && !ins.replace_into
+            && ins.returning.is_none() && ins.assignments.is_empty() && ins.source.as_ref().is_some_and(|s|
+                matches!(&*s.body, Se::Values(v) if v.rows.len() == 1 && v.rows[0].content.iter().all(|e| matches!(e, E::Value(_)))));
         let (lctx, replace_into, ignore_errs, returning, insert_alias) = (ctx.with_db(&eff_db), ins.replace_into, ins.ignore, ins.returning, ins.insert_alias); let ctx = &lctx;
         let on_dup = match ins.on { Some(OnInsert::DuplicateKeyUpdate(a)) => Some(a), _ => None }; for (on, p) in [
             (true, P::Insert), (replace_into || on_dup.is_some(), P::Update), (replace_into, P::Delete), (returning.is_some(), P::Select),
@@ -183,6 +188,10 @@ afns! {
             return finish_dml(ctx, tx, &schema, (None, returning, res)).await;
         }
         let (rm, want_ret, sp) = (RowMut(ctx, &schema), returning.is_some(), tx.savepoint());
+        let conditional = plain_insert && targets.len() == schema.columns.len() && !schema.has_implicit_rowid
+            && !schema.primary_key.is_empty() && schema.indexes.is_empty() && schema.foreign_keys.is_empty()
+            && !schema.has_inbound_fks && !schema.has_triggers && schema.check_constraints.is_empty()
+            && schema.columns.iter().all(|c| c.generated.is_none() && !c.auto_increment);
         // S6: Hoist deterministic column DEFAULT expressions & missing-column list out of multi-row INSERT loop.
         let ncols = schema.columns.len(); let mut prov_tmpl = vec![false; ncols]; for &ci in &targets { prov_tmpl[ci] = true; }
         let mut missing_defaults: Vec<(usize, Option<D>)> = Vec::new(); for (i, col) in schema.columns.iter().enumerate() {
@@ -228,7 +237,11 @@ afns! {
                         for upk in find_all_unique_conflict_pks(ctx, tx, &schema, &row).await? { if !cpks.contains(&upk) { cpks.push(upk); } }
                         for cpk in cpks { if let Some(old) = rm.reload(tx, &cpk).await? && rm.delete(tx, &cpk, old).await? { row_aff += 1; } }
                     } else if let Some((cpk, old_raw)) = match pre_dup {
-                        Some(p) => Some(p), None => rm.conflict(tx, &row, on_dup.is_some()).await?,
+                        Some(p) => Some(p),
+                        None if conditional && row.iter().all(|v| !v.is_null() && !matches!(v, D::Jsonb(_)))
+                            && tx.defer_insert_if_supported(ctx.engine, ctx.lock_mgr,
+                                ctx.row_key(schema.table_id, &encode_table_pk_suffix(&schema, &row))).await? => None,
+                        None => rm.conflict(tx, &row, on_dup.is_some()).await?,
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
                         let (oc, or) = ctx.dec_cells(Some(tx), &schema, &cpk, &old_raw).await?;

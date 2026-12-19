@@ -276,15 +276,45 @@ impl Cluster {
     pub async fn commit_and_advance(
         &self,
         p: &Plan,
-        mut writes: BTreeMap<u64, Vec<WriteOp>>,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
         pin_next: bool,
     ) -> DbResult<(Verdict, Option<Snapshot>)> {
-        if !p.participants.keys().eq(writes.keys()) {
+        self.commit_statement(p, writes, pin_next, None).await
+    }
+
+    /// A deferred primary key check is part of admission. Never discard it
+    /// on a route change or when falling back from an optimistic proposal.
+    pub async fn commit_statement(
+        &self,
+        p: &Plan,
+        mut writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+    ) -> DbResult<(Verdict, Option<Snapshot>)> {
+        if !p.participants.keys().eq(writes.keys())
+            || (absent.is_some()
+                && (p.protocol != Protocol::One || self.spec.dr.mode != Mode::Balanced))
+        {
             return Err(DbError::WriterFenced);
         }
         let v = if p.protocol == Protocol::One {
             let ops = writes.remove(&p.primary).ok_or(DbError::WriterFenced)?;
-            match self.start_participant(p.primary, p, ops).await {
+            let start = if let Some(key) = absent {
+                self.conditional_start(
+                    p.primary,
+                    Step::Start {
+                        plan: p.clone(),
+                        writes: ops,
+                        expected_lsn: 0,
+                        min_commit: 0,
+                    },
+                    key,
+                )
+                .await
+            } else {
+                self.start_participant(p.primary, p, ops).await
+            };
+            match start {
                 Ok(Status::Final { verdict, .. }) => verdict,
                 Err(DbError::CommitOutcomeUnknown(_)) => self.read_primary(p).await?,
                 Err(e) => return Err(e),

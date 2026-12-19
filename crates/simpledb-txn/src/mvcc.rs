@@ -56,6 +56,8 @@ pub struct Transaction {
     pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
     pub created_at: Instant, pub last_active: Instant, pub terminated: bool, lock_wait_timeout: Duration,
     pub commit_receipt_id: Option<String>,
+    allow_conditional_insert: bool,
+    pub(crate) insert_absent: Option<Bytes>,
     pub(crate) snap_shard: usize, pub(crate) meta: Option<Arc<ActiveTxnMeta>>, pub(crate) auto_cleanup: Option<EphemeralCleanup>,
 }
 
@@ -81,12 +83,28 @@ impl Transaction {
             })
         }); Self {
             tx_id, tenant_id, owner_principal, read_ts, start_pin: None,
+            allow_conditional_insert: false, insert_absent: None,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
             held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
             created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
         }
     }
     pub fn set_commit_receipt(&mut self, tx_id: String) { self.commit_receipt_id = Some(tx_id); }
+    /// Only the top-level autocommit executor may opt in. Keep schema locks
+    /// and acquire the same exclusive row lock as a locking duplicate probe.
+    pub fn allow_conditional_insert(&mut self) { self.allow_conditional_insert = true; }
+    pub async fn defer_insert_if_supported(
+        &mut self, eng: &Arc<dyn StorageEngine>, lm: &LockManager, key: Bytes,
+    ) -> DbResult<bool> {
+        if !self.allow_conditional_insert || self.auto_cleanup.is_none() || self.read_only
+            || self.isolation != IsolationLevel::RepeatableRead || self.insert_absent.is_some()
+            || !self.write_buffer.is_empty() || self.held_locks.contains_key(&key)
+            || self.commit_receipt_id.as_deref().is_none_or(|id| !eng.can_defer_insert(self.tenant_id, &key, id))
+        { return Ok(false); }
+        self.acquire_lock(lm, key.clone(), LockMode::Exclusive).await?;
+        self.insert_absent = Some(key);
+        Ok(true)
+    }
     fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
         if k.is_empty() || self.write_buffer.contains_key(&k) { return; }
         match prev {
@@ -194,6 +212,8 @@ impl Transaction {
         mut async fn stage(chk: Option<(&Arc<dyn StorageEngine>, &TenantScopedStorage)>, lm: &LockManager, k: Bytes, v: Option<Bytes>, baseline: Option<Lsn>) -> DbResult<()> => {
             if self.read_only { return Err(DbError::ReadOnly); }
             match chk {
+                Some(_) if self.insert_absent.as_ref() == Some(&k) && baseline.is_none() && v.is_some() =>
+                    self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await?,
                 Some((eng, sc)) => self.acquire_and_check_inner(eng, sc, lm, k.clone(), LockMode::Exclusive, ConflictCheck::Write { baseline }).await?,
                 None => self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await?,
             }

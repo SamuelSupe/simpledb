@@ -172,6 +172,7 @@ impl Store {
         ctx: &Read,
         tid: u64,
         ops: Vec<WriteOp>,
+        absent: Option<Bytes>,
     ) -> DbResult<(u64, Option<Snapshot>)> {
         let start = COMMIT_PIN
             .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
@@ -183,6 +184,14 @@ impl Store {
         let mut owner = None;
         let generated = simpledb_server::native::receipt::current();
         let original = generated.as_ref().map(|r| r.original_key(tid));
+        // The SQL executor has already deferred its probe. Never silently
+        // downgrade to an unconditional write if routing or the payload changed.
+        if let Some(key) = &absent
+            && !matches!(ops.as_slice(), [WriteOp::Put { key: row, .. }, WriteOp::Put { key: receipt, .. }]
+                if row == key && original.as_ref() == Some(receipt))
+        {
+            return Err(stale());
+        }
         let mut automatic = None;
         for op in ops {
             if Some(op.key()) == original.as_ref() && matches!(op, WriteOp::Put { .. }) {
@@ -208,6 +217,9 @@ impl Store {
                 .push(WriteOp::Put { key, value });
             // A real idempotency record always retains primary ownership.
             owner.get_or_insert(id);
+        }
+        if absent.is_some() && groups.len() != 1 {
+            return Err(stale());
         }
         let primary = owner
             .or_else(|| groups.keys().next().copied())
@@ -244,7 +256,7 @@ impl Store {
             }
             match self
                 .tx
-                .commit_for_statement(&plan, groups.clone(), budget, true)
+                .commit_for_statement(&plan, groups.clone(), budget, true, absent.clone())
                 .await
             {
                 Ok((r, next)) => return Ok((r.verdict.commit.ok_or_else(stale)?, next)),
@@ -915,16 +927,61 @@ impl StorageEngine for Store {
             ..Default::default()
         }
     }
+    fn can_defer_insert(&self, tid: u64, key: &[u8], receipt: &str) -> bool {
+        let c = &self.tx.cluster;
+        if !c.optimizations.conditional
+            || c.spec.dr.mode != Mode::Balanced
+            || COMMIT_PIN.try_with(|_| ()).is_ok()
+        {
+            return false;
+        }
+        let (Some(generated), Ok(ctx)) = (simpledb_server::native::receipt::current(), read())
+        else {
+            return false;
+        };
+        if generated.original_key(tid)
+            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt))
+        {
+            return false;
+        }
+        let Ok(group) = self.route(&ctx.cat, key) else {
+            return false;
+        };
+        let placed = generated.place(tid, |k| self.receipt_group(k) == group);
+        self.receipt_group(&placed) == group
+    }
+    async fn commit_insert_if_absent(
+        &self,
+        tid: u64,
+        ops: Vec<WriteOp>,
+        _dur: Durability,
+        key: Bytes,
+    ) -> DbResult<u64> {
+        self.commit_ops(tid, ops, Some(key)).await
+    }
     async fn commit_batch(&self, tid: u64, ops: Vec<WriteOp>, _dur: Durability) -> DbResult<u64> {
+        self.commit_ops(tid, ops, None).await
+    }
+}
+impl Store {
+    async fn commit_ops(
+        &self,
+        tid: u64,
+        ops: Vec<WriteOp>,
+        absent: Option<Bytes>,
+    ) -> DbResult<u64> {
         let f = frame()?;
         let ctx = f.read()?;
+        if absent.is_some() && (ops.is_empty() || ops.iter().any(|op| metadata(op.key()))) {
+            return Err(stale());
+        }
         if ops.is_empty() {
             return Ok(ctx.snap.ts);
         }
         let (ts, next) = if ops.iter().any(|op| metadata(op.key())) {
             (self.commit_catalog(&f, &ctx, tid, ops).await?, None)
         } else {
-            self.commit_data(&ctx, tid, ops).await?
+            self.commit_data(&ctx, tid, ops, absent).await?
         };
         // A later statement in a script must see its own commit. Losing the
         // following read barrier cannot revoke the already durable result.

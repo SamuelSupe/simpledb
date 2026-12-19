@@ -11,6 +11,10 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use simpledb_catalog::native::{Directory, MetaCommand, MetaQuery, MetaReply};
 use simpledb_consensus::Status;
+use simpledb_storage::engine::native::{
+    ResultData,
+    transaction::{Status as TransactionStatus, Step},
+};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -44,6 +48,7 @@ pub(super) enum Call {
     DataRead(u64, DataRead),
     DataWrite(u64, simpledb_storage::engine::native::Action),
     Collect(Collect),
+    Conditional(u64, Box<Step>, Bytes),
 }
 impl Call {
     fn mutates(&self) -> bool {
@@ -51,6 +56,7 @@ impl Call {
             self,
             Self::Change(_)
                 | Self::DataWrite(..)
+                | Self::Conditional(..)
                 | Self::Retire(_)
                 | Self::Collect(Collect { apply: true, .. })
                 | Self::Admin(
@@ -98,6 +104,10 @@ pub struct Info {
     pub identity: simpledb_common::native::Identity,
     pub groups: Vec<Status>,
     pub baseline: Baseline,
+    #[serde(default)]
+    pub optimizations: super::Optimizations,
+    #[serde(default)]
+    pub archive: simpledb_storage::backup::archive::ArchiveMetrics,
     pub meta_sync: Option<simpledb_consensus::SyncStats>,
     pub data_sync: Option<simpledb_consensus::SyncStats>,
     pub clock: ClockStats,
@@ -250,6 +260,8 @@ impl Cluster {
             identity: self.spec.identity,
             groups,
             baseline: self.baseline,
+            optimizations: self.optimizations,
+            archive: self.archive_metrics(),
             meta_sync: self._meta_pool.as_ref().map(|p| p.journal().sync_stats()),
             data_sync: self.data.sync_stats(),
             pipelines: self.data.pipelines(),
@@ -297,7 +309,7 @@ impl Cluster {
             Call::Barrier(group) | Call::Handoff { group, .. } | Call::Configuration(group, _) => {
                 *group
             }
-            Call::DataRead(id, _) | Call::DataWrite(id, _) => *id,
+            Call::DataRead(id, _) | Call::DataWrite(id, _) | Call::Conditional(id, ..) => *id,
             _ => META,
         };
         let Some(peer) = self.net.peer(id) else {
@@ -332,6 +344,10 @@ impl Cluster {
             Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
             Call::DataWrite(_, action) => Ok(Reply::Data(
                 self.local_write(id, &peer, action.clone()).await?,
+            )),
+            Call::Conditional(_, step, key) => Ok(Reply::Data(
+                self.local_conditional(id, &peer, *step.clone(), key.clone())
+                    .await?,
             )),
             Call::Configuration(_, at) => {
                 Ok(Reply::Configuration(peer.configuration_at(*at).await?))
@@ -409,6 +425,20 @@ impl Cluster {
                 )));
             };
             tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+    pub(crate) async fn conditional_start(
+        &self,
+        group: u64,
+        step: Step,
+        key: Bytes,
+    ) -> DbResult<TransactionStatus> {
+        match self
+            .route(group, &Call::Conditional(group, Box::new(step), key))
+            .await?
+        {
+            Reply::Data(DataReply::Applied(ResultData::Transaction(status))) => Ok(*status),
+            _ => Err(wrong()),
         }
     }
     pub async fn read_meta(&self, q: MetaQuery) -> DbResult<MetaReply> {

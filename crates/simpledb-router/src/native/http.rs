@@ -178,7 +178,8 @@ async fn gate(
             simpledb_server::native::receipt::scope(next.run(req)),
         )
     };
-    let r = if tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG)
+    let r = if (store.tx.cluster.optimizations.trace
+        || tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG))
         && let Some((trace, _, _)) = req
             .headers()
             .get("traceparent")

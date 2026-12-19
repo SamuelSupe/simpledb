@@ -368,6 +368,54 @@ impl DataMachine {
         }
         Ok(())
     }
+    /// Leader admission only. The sequencer must bind this read and
+    /// validate_transaction to the same applied prefix before proposing Start.
+    pub async fn check_insert_absent(&self, step: &Step, key: &B) -> R<()> {
+        use simpledb_common::codec;
+        let Step::Start { plan, writes, .. } = step else {
+            return Err(E::WriterFenced);
+        };
+        let [
+            WriteOp::Put { key: row, .. },
+            WriteOp::Put { key: receipt, .. },
+        ] = writes.as_slice()
+        else {
+            return Err(E::WriterFenced);
+        };
+        let receipt_prefix = codec::encode_idem_key(plan.tenant, codec::TX_RECEIPT_KEY_PREFIX);
+        if self.mode != Mode::Balanced
+            || plan.protocol != Protocol::One
+            || plan.primary != self.group.id
+            || plan.participants.len() != 1
+            || row != key
+            || row.len() <= 15
+            || row[14] != codec::DATA_TAG_ROW
+            || !matches!(codec::extract_data_table_and_write_ts(row), Some((tenant, _, None)) if tenant == plan.tenant)
+            || !receipt.starts_with(&receipt_prefix)
+            || receipt.len() != receipt_prefix.len() + 32
+            || !receipt[receipt_prefix.len()..]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+        {
+            return Err(E::WriterFenced);
+        }
+        let access = plan.access(self.group.id)?;
+        if plan.participants[&self.group.id]
+            != Participant::new(self.group.uuid, access.epoch, writes)?
+        {
+            return Err(E::WriterFenced);
+        }
+        self.check_access(&access)?;
+        self.check_point_pending(&access, key)?;
+        let (core, ts) = {
+            let a = self.active.read();
+            (a.core.clone(), a.state.cursor.visible_ts.min(plan.start))
+        };
+        if matches!(core.read_entry(key, ts).await?, Some((_, Ev::Put(_)))) {
+            return Err(E::DuplicateKey("PRIMARY".into()));
+        }
+        Ok(())
+    }
     pub fn has_pending_read(&self, a: &Access) -> bool {
         let guard = self.active.read();
         let t = &guard.state.transactions;

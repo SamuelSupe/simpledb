@@ -477,7 +477,12 @@ impl SqlEngine {
                 for att in 1..=attempts {
                     let remaining = remaining_time(deadline)?;
                     let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
-                    if let Some(ref rid) = opts.tx_receipt_id { tx.set_commit_receipt(rid.clone()); }
+                    if let Some(ref rid) = opts.tx_receipt_id {
+                        tx.set_commit_receipt(rid.clone());
+                        if idem.is_none() && opts.idempotency_key.is_none() && !plan.0.dml_ignore
+                            && plan.0.extended.is_none() && matches!(&plan.0.statements[..], [St::Insert(_)])
+                        { tx.allow_conditional_insert(); }
+                    }
                     match self.run_tx(t, db, &mut tx, &plan, p, remaining).await {
                         Ok(mut out) => {
                             let idm = idem.take().map(|(k, f)| (k, f(&out))); out.lsn = tx.commit(opts.durability, idm).await?; return Ok(out);

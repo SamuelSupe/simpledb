@@ -123,6 +123,106 @@ async fn strict_waits_for_proof_and_rejects_stale_writers() {
     );
 }
 #[tokio::test]
+async fn conditional_insert_binds_snapshot_row_and_receipt_before_apply() {
+    use simpledb_common::{codec, native::ClockGuard};
+    use transaction::{Participant, Plan, Protocol, Step};
+    let s = spec(Mode::Balanced);
+    let m = machine(
+        &s,
+        Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap(),
+    )
+    .await;
+    init(&s, &m).await;
+    let decision = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision }).await.unwrap();
+    let key = codec::encode_row_key_from_pk_bytes(1, 7, b"pk");
+    let insert = |start| {
+        let id = Uuid::new_v4();
+        let writes = vec![
+            WriteOp::Put {
+                key: key.clone(),
+                value: B::from_static(b"first"),
+            },
+            WriteOp::Put {
+                key: codec::encode_idem_key(
+                    1,
+                    &codec::tx_receipt_idem_key(&id.simple().to_string()),
+                ),
+                value: codec::encode_idem_value(12345, b"OK"),
+            },
+        ];
+        Step::Start {
+            plan: Plan {
+                id,
+                start,
+                tenant: 1,
+                instance: Uuid::new_v4(),
+                round: 1,
+                schema: 1,
+                tables: vec![],
+                guard: ClockGuard {
+                    identity: m.identity,
+                    revision: 1,
+                    exclusive: 5000,
+                },
+                protocol: Protocol::One,
+                primary: m.group.id,
+                participants: BTreeMap::from([(
+                    m.group.id,
+                    Participant::new(m.group.uuid, 1, &writes).unwrap(),
+                )]),
+                created_ms: 1,
+                resolve_after_ms: 60_000,
+            },
+            writes,
+            expected_lsn: 0,
+            min_commit: 0,
+        }
+    };
+    let mut first = insert(100);
+    m.validate_transaction(&mut first).await.unwrap();
+    m.check_insert_absent(&first, &key).await.unwrap();
+    assert!(
+        m.check_insert_absent(&first, &B::from_static(b"other"))
+            .await
+            .is_err()
+    );
+    let mut tampered = first.clone();
+    if let Step::Start { writes, .. } = &mut tampered {
+        writes[0] = WriteOp::Put {
+            key: key.clone(),
+            value: B::from_static(b"replacement"),
+        };
+    }
+    assert!(m.check_insert_absent(&tampered, &key).await.is_err());
+    step(&m, 4, Action::Transaction(Box::new(first.clone())))
+        .await
+        .unwrap();
+    assert!(m.completed_step(&first).is_some());
+    assert!(m.completed_step(&tampered).is_none());
+    assert!(matches!(
+        m.validate_transaction(&mut insert(100)).await,
+        Err(E::WriteConflict(_))
+    ));
+    let mut duplicate = insert(102);
+    m.validate_transaction(&mut duplicate).await.unwrap();
+    assert!(matches!(
+        m.check_insert_absent(&duplicate, &key).await,
+        Err(E::DuplicateKey(_))
+    ));
+    let mut delete = batch(2);
+    delete.timestamp = 103;
+    delete.writes = vec![WriteOp::Delete { key: key.clone() }];
+    step(&m, 5, Action::Batch(delete)).await.unwrap();
+    let mut reinsert = insert(104);
+    m.validate_transaction(&mut reinsert).await.unwrap();
+    m.check_insert_absent(&reinsert, &key).await.unwrap();
+}
+#[tokio::test]
 async fn point_result_distinguishes_tombstones_and_never_caches_large_values() {
     let s = spec(Mode::Balanced);
     let m = machine(

@@ -99,7 +99,7 @@ impl TxnRouter {
         })
     }
     pub async fn commit(&self, p: &Plan, ops: Changes, budget: Duration) -> DbResult<Resolved> {
-        self.commit_for_statement(p, ops, budget, false)
+        self.commit_for_statement(p, ops, budget, false, None)
             .await
             .map(|(r, _)| r)
     }
@@ -109,6 +109,7 @@ impl TxnRouter {
         ops: Changes,
         budget: Duration,
         pin_next: bool,
+        absent: Option<Bytes>,
     ) -> DbResult<(Resolved, Option<Snapshot>)> {
         let c = self.cluster.clone();
         let p = p.clone();
@@ -119,9 +120,14 @@ impl TxnRouter {
         let trace = tracing::enabled!(target: "simpledb::protection", tracing::Level::DEBUG)
             .then(|| TRACE_ID.try_with(Clone::clone).ok())
             .flatten();
+        if c.optimizations.trace {
+            let trace_id = TRACE_ID.try_with(Clone::clone).unwrap_or_default();
+            tracing::debug!(target: "simpledb::native_perf", %trace_id, tx=%id, group=p.primary,
+                conditional=absent.is_some(), pin_next, "commit dispatch");
+        }
         let task = tokio::spawn(async move {
             let commit_guard = ownership;
-            let (v, next) = match c.commit_and_advance(&p, ops, pin_next).await {
+            let (v, next) = match c.commit_statement(&p, ops, pin_next, absent).await {
                 Ok(v) => v,
                 Err(DbError::CommitOutcomeUnknown(_)) => {
                     // A quorum can be changing leaders while the first status
