@@ -125,6 +125,7 @@ pub struct Measurements {
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
+    slot: Weak<Slot>,
     budget: Arc<Semaphore>,
     staged: Option<Arc<Semaphore>>,
     metrics: parking_lot::Mutex<Measurements>,
@@ -137,6 +138,7 @@ impl Drop for Priority<'_> {
     }
 }
 struct Work {
+    probe: Option<simpledb_storage::engine::native::transaction::InsertProbe>,
     guarded: bool,
     absent: Option<Bytes>,
     step: Step,
@@ -183,7 +185,7 @@ impl Writer {
     pub(super) fn new(c: &Cluster, slot: Weak<Slot>, peer: Peer) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let worker = Worker {
-            slot,
+            slot: slot.clone(),
             data: Arc::downgrade(&c.data),
             peer,
             width: if c.baseline.write { 1 } else { MAX_WAVE },
@@ -194,10 +196,9 @@ impl Writer {
         };
         tokio::spawn(worker.run(rx));
         Self {
+            slot,
             tx,
-            staged: c
-                .optimizations
-                .prepare
+            staged: (c.optimizations.prepare || c.optimizations.conditional)
                 .then(|| Arc::new(Semaphore::new(128))),
             budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
             metrics: Default::default(),
@@ -234,15 +235,23 @@ impl Writer {
             .clone()
             .try_acquire_many_owned(size)
             .map_err(|_| crate::busy_err("data pipeline byte limit"))?;
+        let queued_slot = self
+            .staged
+            .as_ref()
+            .map(|s| s.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| crate::busy_err("data pipeline backlog"))?;
+        let probe = if let Some(key) = &absent {
+            let slot = self.slot.upgrade().ok_or(DbError::WriterFenced)?;
+            slot.machine.prefetch_insert(&step, key).await
+        } else {
+            None
+        };
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Work {
-                queued_slot: self
-                    .staged
-                    .as_ref()
-                    .map(|s| s.clone().try_acquire_owned())
-                    .transpose()
-                    .map_err(|_| crate::busy_err("data pipeline backlog"))?,
+                queued_slot,
+                probe,
                 guarded,
                 absent,
                 step,
@@ -421,20 +430,27 @@ impl Worker {
                     return Err(crate::busy_err("expired before data admission"));
                 }
                 if guarded {
-                    let Step::Start{plan,..}=&w.step else {return Err(DbError::WriterFenced)};
-                    if guard.is_none_or(|g|g.term()!=term) || cur.read_floor<plan.start ||
-                        cur.clock!=Some(plan.guard) || cur.protected_index==0 || m.transaction_status(plan.id).is_some() {
+                    let Step::Start { plan, .. } = &w.step else {
+                        return Err(DbError::WriterFenced);
+                    };
+                    if guard.is_none_or(|g| g.term() != term)
+                        || cur.read_floor < plan.start
+                        || cur.clock != Some(plan.guard)
+                        || cur.protected_index == 0
+                        || m.transaction_status(plan.id).is_some()
+                    {
                         return Err(DbError::WriterFenced);
                     }
                 }
-                m.validate_transaction(&mut w.step).await?;
                 if let Some(key) = &w.absent {
-                    let check=Instant::now();
-                    let result=m.check_insert_absent(&w.step,key).await;
-                    let mut stats=slot.pipeline.metrics.lock();
-                    stats.conditional+=1;
-                    stats.condition_us+=check.elapsed().as_micros() as u64;
+                    let check = Instant::now();
+                    let result = m.validate_insert(&mut w.step, key, w.probe.as_ref()).await;
+                    let mut stats = slot.pipeline.metrics.lock();
+                    stats.conditional += 1;
+                    stats.condition_us += check.elapsed().as_micros() as u64;
                     result?;
+                } else {
+                    m.validate_transaction(&mut w.step).await?;
                 }
                 let mut hold = None;
                 if let Step::Start {

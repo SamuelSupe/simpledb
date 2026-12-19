@@ -41,7 +41,7 @@ impl Batch {
             stable &= matches!(&result, Ok(ack) if ack.position.term==self.term);
             let out=result.and_then(|ack|{
                 if trace {
-                    tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
+                    tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
                 }
                 decode::<DbResult<ResultData>>(&ack.result)?
             }).map(DataReply::Applied);
@@ -169,13 +169,16 @@ impl Worker {
                 break;
             }
             let mut step = w.step.clone();
-            m.validate_transaction(&mut step).await.ok()?;
             if let Some(key) = &w.absent {
                 let before = Instant::now();
-                m.check_insert_absent(&step, key).await.ok()?;
+                m.validate_insert(&mut step, key, w.probe.as_ref())
+                    .await
+                    .ok()?;
                 let mut stats = slot.pipeline.metrics.lock();
                 stats.conditional += 1;
                 stats.condition_us += before.elapsed().as_micros() as u64;
+            } else {
+                m.validate_transaction(&mut step).await.ok()?;
             }
             let Step::Start {
                 writes,
