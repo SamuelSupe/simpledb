@@ -197,6 +197,8 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 
 每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证。无法确认提议结果时，后续验证先等待同任期屏障。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
 
+`SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制[原生读写实验路径与配对验证](MULTI_RAFT_WRITE_PERFORMANCE.md#本轮实现与验证)，默认全部关闭。三节点实验应使用相同构建和开关。`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。实验版本的内部状态 RPC 使用位置编码，整组应使用同一构建。回退时清空变量并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
+
 `SIMPLEDB_NATIVE_BASELINE` 可选逗号分隔的对照项。`write` 使用单批，`read` 使用逐次 ReadIndex，`sync` 独立刷盘，`clock` 逐次记录发号，`reader` 逐读登记，`round` 单独取得轮次，`strict` 取最小可发布闭包，`2pc` 关闭 Async Commit。`broadcast` 立即广播数据组的提交位置，`immediate` 关闭持续写入时的短暂收批等待，`separate_point` 将首个点查与单键读屏障拆开。默认均不设置。在相同流量下比较 Balanced 和 Strict 时，两边先固定 `2pc`。
 
 ```sh
