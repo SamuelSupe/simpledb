@@ -8,6 +8,7 @@ pub(super) struct ReplyPermit {
     pub(super) reply: oneshot::Sender<DbResult<Option<DataReply>>>,
     pub(super) _hold: Option<Reservation>,
     pub(super) _bytes: OwnedSemaphorePermit,
+    pub(super) _slot: Option<OwnedSemaphorePermit>,
     pub(super) id: Uuid,
 }
 pub(super) struct Batch {
@@ -17,6 +18,12 @@ pub(super) struct Batch {
     pub(super) term: u64,
 }
 impl Batch {
+    fn bytes(&self) -> u64 {
+        self.replies
+            .iter()
+            .map(|p| p._bytes.num_permits() as u64)
+            .sum()
+    }
     pub(super) fn complete(
         self,
         slot: &Slot,
@@ -27,6 +34,8 @@ impl Batch {
         let mut stable = results.len() == self.replies.len();
         let mut stats = slot.pipeline.metrics.lock();
         stats.waves += 1;
+        stats.peak_inflight_batches = stats.peak_inflight_batches.max(1);
+        stats.peak_inflight_bytes = stats.peak_inflight_bytes.max(self.bytes());
         match width {
             1 => stats.width_1 += 1,
             2 => stats.width_2 += 1,
@@ -290,8 +299,16 @@ impl Worker {
                                 reply: w.reply,
                                 _hold: Some(hold),
                                 _bytes: w._permit,
+                                _slot: w.queued_slot,
                             });
                         }
+                        stats.peak_inflight_batches = 2;
+                        let bytes = replies
+                            .iter()
+                            .map(|p| p._bytes.num_permits() as u64)
+                            .sum::<u64>();
+                        stats.peak_inflight_bytes =
+                            stats.peak_inflight_bytes.max(first.bytes() + bytes);
                         next = Some((
                             Batch {
                                 start: b.start,

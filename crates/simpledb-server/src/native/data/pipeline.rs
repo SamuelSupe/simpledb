@@ -120,6 +120,8 @@ pub struct Measurements {
     pub prepared_bytes: u64,
     pub successors: u64,
     pub successor_entries: u64,
+    pub peak_inflight_batches: u64,
+    pub peak_inflight_bytes: u64,
     pub priority_yields: u64,
     pub prefix_fallbacks: u64,
     pub concurrent_points: u64,
@@ -350,9 +352,6 @@ impl Worker {
             if finishing && batch.len() > 1 {
                 batch.sort_by_key(|w| !matches!(w.step, Step::Start { .. }));
             }
-            for item in &mut batch {
-                item.queued_slot.take();
-            }
             self.write(&slot, &data, batch, term, &mut seen, &mut pending)
                 .await;
             last_wave = Some(Instant::now());
@@ -482,7 +481,7 @@ impl Worker {
                     hold = Some(reservation);
                 }
                 if self.opts.trace {
-                    tracing::debug!(target:"simpledb::native_perf",tx=%w.id(),term,wait_us=w.queued.elapsed().as_micros() as u64,"data admission");
+                    tracing::debug!(target:"simpledb::native_perf",tx=%id,term,wait_us=w.queued.elapsed().as_micros() as u64,"data admission");
                 }
                 let cmd = m.command(term, Action::Transaction(Box::new(w.step)));
                 Ok::<_, DbError>((encode(&cmd)?, hold))
@@ -504,6 +503,7 @@ impl Worker {
                         reply: w.reply,
                         _hold: hold,
                         _bytes: w._permit,
+                        _slot: w.queued_slot,
                         id,
                     });
                 }
