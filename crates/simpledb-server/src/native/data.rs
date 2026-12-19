@@ -39,6 +39,12 @@ pub struct LsmStatus {
     pub retired_bytes: u64,
 }
 
+struct CachedUpload {
+    prior: simpledb_storage::backup::Piece,
+    owner: simpledb_storage::backup::Owner,
+    seal: simpledb_storage::backup::Seal,
+    piece: simpledb_storage::backup::Piece,
+}
 struct Slot {
     compact: Mutex<()>,
     cached: Mutex<Option<Arc<simpledb_storage::Manifest>>>,
@@ -48,7 +54,7 @@ struct Slot {
     machine: Arc<DataMachine>,
     serial: Mutex<u64>,
     flush: Mutex<()>,
-    upload: Mutex<Option<simpledb_storage::backup::Piece>>,
+    upload: Mutex<Option<CachedUpload>>,
 }
 pub(super) struct Data {
     reserved: Arc<parking_lot::Mutex<u64>>,
@@ -109,6 +115,10 @@ pub enum DataRead {
         ts: Option<u64>,
     },
     SmallPoint(Access, Bytes),
+    ArchiveWitness {
+        from: Position,
+        through: Position,
+    },
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
@@ -125,6 +135,7 @@ pub enum DataReply {
     Page(Vec<(Bytes, Bytes)>, bool),
     Point(Option<(u64, Bytes)>),
     SmallPoint(Option<simpledb_storage::engine::native::PointVersion>),
+    ArchiveWitness(simpledb_storage::backup::archive::ArchiveWitness),
 }
 impl Data {
     pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
@@ -250,8 +261,9 @@ impl Cluster {
         let Step::Start { plan, .. } = &step else {
             return Err(DbError::WriterFenced);
         };
-        if !self.optimizations.conditional
-            || self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+        // A peer rolling back the fast path may still receive a typed request.
+        // Keep enforcing the condition with a fresh point barrier.
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
             || plan.protocol != Protocol::One
             || plan.primary != id
             || plan.participants.len() != 1
@@ -465,6 +477,9 @@ impl Cluster {
                     .await?;
                 DataReply::Captured(p)
             }
+            DataRead::ArchiveWitness { from, through } => {
+                DataReply::ArchiveWitness(self.archive_witness(peer, *from, *through).await?)
+            }
             DataRead::Archive { prior, owner, seal } => {
                 if machine.cursor().sealed.as_ref() != Some(seal)
                     || owner.identity != self.spec.identity
@@ -475,16 +490,21 @@ impl Cluster {
                 let mut cache = slot.upload.lock().await;
                 let piece = if let Some(p) = cache
                     .as_ref()
-                    .filter(|p| p.position == seal.at && p.first == prior.position.index + 1)
+                    .filter(|p| &p.seal == seal && &p.prior == prior && &p.owner == owner)
                 {
-                    p.clone()
+                    p.piece.clone()
                 } else {
                     let piece = self
                         .backup
                         .repo
                         .archive(peer, owner, seal.round, prior, seal.at, seal.lsn)
                         .await?;
-                    *cache = Some(piece.clone());
+                    *cache = Some(CachedUpload {
+                        prior: prior.clone(),
+                        owner: owner.clone(),
+                        seal: seal.clone(),
+                        piece: piece.clone(),
+                    });
                     piece
                 };
                 DataReply::Captured(piece)
