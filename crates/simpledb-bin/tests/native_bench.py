@@ -1,7 +1,7 @@
 """Native HTTP workload, independent N/G/partition counts, and cold ledger verification."""
 
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -119,7 +119,9 @@ def costs(before, after):
         v = Counter()
         for row in sample["nodes"]:
             if row and row.get(source):
-                v.update(row[source])
+                # Per-group archive positions are gauges, retained only in
+                # metrics.jsonl. Never sum them into a per-window delta.
+                v.update({k: n for k, n in row[source].items() if k != "staged_through"})
         return v
 
     def sum_group(sample, meta):
@@ -131,7 +133,7 @@ def costs(before, after):
                         v.update(g["counters"])
         return v
     report = {source: sum_node(after, source)-sum_node(before, source)
-              for source in ("data_sync", "meta_sync", "clock", "objects")}
+              for source in ("data_sync", "meta_sync", "clock", "objects", "archive")}
     for source, meta in (("meta", True), ("data", False)):
         report[source] = sum_group(after, meta)-sum_group(before, meta)
     for counters in report.values():
@@ -147,13 +149,16 @@ def costs(before, after):
     return report
 
 
+def is_write(i, kind, clients):
+    return kind == "write" or (kind == "mixed" and (i//clients+i%clients) % 2 == 1)
+
+
 def statement(i, kind, args):
     # Independent of node and partition count. All logical write keys are
     # unique across the run. Adjacent keys in the permutation are far apart.
     if 2*i+1 >= STRIDE:
         raise ValueError("logical key range exhausted")
-    write = kind == "write" or (kind == "mixed" and (i//args.clients+i%args.clients) % 2)
-    if not write:
+    if not is_write(i, kind, args.clients):
         key = ((i*2654435761 + args.seed) & 0xffffffff)*args.rows >> 32
         return "read", [key], f"SELECT v,padding FROM bench_read WHERE id={key}"
     count = 2 if args.cross_every and i % args.cross_every == 0 else 1
@@ -192,23 +197,83 @@ def stream_key(placement, op, k):
     return placement["layout"][table][bisect_right(placement["edges"][table], k)]
 
 
+def operation_stats(results, planned_writes, total, elapsed):
+    """Keep unsent slots in each operation's deadline denominator."""
+    stats = {}
+    for op, count in (("read", total-planned_writes), ("write", planned_writes)):
+        sent = [r for r in results if r["op"] == op]
+        rows = [r for r in sent if r["state"] == "ok"]
+        if len(sent) > count or elapsed <= 0:
+            raise AssertionError((op, len(sent), count, elapsed))
+        timely = sum(r["end"]-r["due"] <= .1 for r in rows)
+        stats[op] = dict(planned=count, attempted=len(sent), unsent=count-len(sent),
+                         success=len(rows), failed=len(sent)-len(rows),
+                         unknown=sum(r["state"] == "unknown" for r in sent),
+                         timely_pct=100*timely/count if count else None, qps=len(rows)/elapsed,
+                         latency=percentiles([round((r["end"]-r["sent"])*1e6) for r in rows]),
+                         scheduled=percentiles([round((r["end"]-r["due"])*1e6) for r in rows]))
+    return stats
+
+
+def write_stalls(ok, placed):
+    """Internal gaps between successful completions, independent of client order."""
+    writes = [r for r in ok if r["op"] == "write"]
+    ends = sorted(r["end"] for r in writes)
+    gaps = [(a,b) for a,b in zip(ends, ends[1:]) if b-a > .05]
+    midpoints = [(a+b)/2 for a,b in gaps]
+    active = [set() for _ in gaps]
+    slow = spanning = 0
+    for r in writes:
+        lo = bisect_left(midpoints, r["sent"])
+        hi = bisect_left(midpoints, r["end"])
+        # A successful write cannot finish inside a gap. It can still
+        # arrive during the first gap whose midpoint it crossed.
+        for i in range(lo, hi):
+            active[i].update(stream_key(placed, "write", k) for k in r["keys"])
+        if r["end"] - r["sent"] > .1:
+            slow += 1
+            spanning += lo < hi and r["sent"] <= gaps[hi-1][0]
+    streams = set(placed["layout"]["bench_log"])
+    return dict(count=len(gaps), seconds=sum(b-a for a,b in gaps),
+                longest_ms=1000*max((b-a for a,b in gaps), default=0),
+                all_streams_busy=sum(s == streams for s in active),
+                slow_writes=slow, slow_across_gap=spanning)
+
+
 def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, settle=drain, on_start=None):
-    """profile is (workload, rate or 0 for closed-loop, seconds or '#request-count')."""
+    """For split:write_rate:seconds keep the read lane's rate, keys and targets fixed."""
     kind, rate, duration = profile
     fixed = int(duration[1:]) if duration.startswith("#") else None
-    if fixed is not None and rate:
+    split = kind == "split"
+    if fixed is not None and (rate or split):
         raise ValueError("fixed counts require closed-loop")
     seconds = float(duration) if fixed is None else None
     n = args.clients
+    if split:
+        readers = args.read_clients if args.read_clients is not None else n//2
+        if not 0 < readers < n or args.read_rate < 1 or seconds <= 0:
+            raise ValueError("split needs positive read rate, duration and two nonempty client pools")
+        read_slots = math.ceil(seconds*args.read_rate)
+        write_slots = math.ceil(seconds*rate)
+        if read_slots+write_slots > 1_000_000:
+            raise ValueError("split window would exceed its key range")
     ready = threading.Barrier(n+1, timeout=60)
     start = None
     def worker(i):
+        slot, stride, rps, work, base = i, n, rate, kind, offset
+        if split:
+            if i < readers:
+                stride, rps, work = readers, args.read_rate, "read"
+            else:
+                slot, stride, work, base = i-readers, n-readers, "write", offset+read_slots
         with ExitStack() as stack:
             conns = [stack.enter_context(closing(c.connect(node))) for node in list(c.nodes)]
             log = stack.enter_context((args.output/f"client-{i}.jsonl").open("a", buffering=128*1024))
             ready.wait()
             ready.wait()
-            slot, records = i, []
+            records = []
+            if split and not rps:
+                return records
             while True:
                 now = time.monotonic()
                 if fixed is not None:
@@ -216,19 +281,22 @@ def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, 
                         break
                 elif now >= start+seconds:
                     break
-                due = start+slot/rate if rate else max(start, now)
-                if rate and due >= start+seconds:
+                due = start+slot/rps if rps else max(start, now)
+                if rps and due >= start+seconds:
                     break
                 if due > now:
                     time.sleep(due-now)
-                elif rate and now-due >= n/rate:
-                    slot += int((now-due)*rate/n)*n
+                elif rps and now-due >= stride/rps:
+                    slot += int((now-due)*rps/stride)*stride
                     continue
                 if seconds and time.monotonic() >= start+seconds:
                     break
-                idx = offset+slot
-                op, keys, sql = statement(idx, kind, args)
-                target = (idx*17+idx//n+args.seed) % len(conns)
+                idx = base+slot
+                # IDs remain disjoint across the staircase even though each
+                # read lane replays the same keys on the same ingress nodes.
+                logical = slot if split and work == "read" else idx
+                op, keys, sql = statement(logical, work, args)
+                target = (logical*17+logical//n+args.seed) % len(conns)
                 token = (f"bench-{idx}" if op=="write"
                          and not getattr(args, "no_idempotency", False) else None)
                 trace = f"{idx+1:032x}" if getattr(args,"trace",False) else None
@@ -248,7 +316,7 @@ def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, 
                         [sql, [], "default", False], separators=(",",":")).encode()).hexdigest()
                 log.write(json.dumps(entry, separators=(",",":"))+"\n")
                 records.append(entry)
-                slot += n
+                slot += stride
             return records
 
     snapshots = []
@@ -270,7 +338,16 @@ def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, 
     after = observe(c, args.output, label+"-after")
     last = max(r["end"] for r in results)
     elapsed = max(seconds or 0, last-start)
-    planned = math.ceil(seconds*rate) if rate else (fixed or len(results))
+    if split:
+        planned = read_slots + write_slots
+        planned_writes = write_slots
+        rate += args.read_rate
+    else:
+        planned = math.ceil(seconds*rate) if rate else (fixed or len(results))
+        if rate or fixed:
+            planned_writes = sum(is_write(i, kind, n) for i in range(offset, offset+planned))
+        else:
+            planned_writes = sum(r["op"] == "write" for r in results)
     stats = dict(label=label, start=start, last=last, rate=rate, seconds=elapsed, planned=planned,
                  unsent=planned-len(results), attempted=len(results), cpu=after["cpu"]-before["cpu"],
                  peak_rss=max(s["rss"] for s in [before, *snapshots, after]),
@@ -288,10 +365,12 @@ def window(c, args, placed, label, profile, offset, ledger, *, observe=metrics, 
             if r["state"]=="ok":
                 group["success"] += 1
     ok = [r for r in results if r["state"]=="ok"]
-    for op in ("read","write"):
-        rows = [r for r in ok if r["op"]==op]
-        stats[op] = dict(success=len(rows), latency=percentiles([round((r["end"]-r["sent"])*1e6) for r in rows]),
-                         scheduled=percentiles([round((r["end"]-r["due"])*1e6) for r in rows]))
+    stats.update(operation_stats(results, planned_writes, planned, elapsed))
+    if planned_writes:
+        stats["write_stalls"] = write_stalls(ok, placed)
+    if split:
+        stats["split"] = dict(read_clients=readers, write_clients=n-readers,
+                              read_rate=args.read_rate, write_rate=rate-args.read_rate)
     stats.update(success=len(ok), failed=len(results)-len(ok), qps=round(len(ok)/elapsed,2),
                  unknown=sum(r["state"]=="unknown" for r in results),
                  timely_pct=round(100*sum(r["end"]-r["due"] <= .1 for r in ok)/planned,3))
@@ -362,7 +441,7 @@ def reconcile(c, args, placed, ledger):
 def parse_profiles(text):
     for stage in text.split(","):
         kind, rate, duration = stage.split(":")
-        if kind not in ("read","write","mixed") or int(rate)<0:
+        if kind not in ("read","write","mixed","split") or int(rate)<0:
             raise ValueError(stage)
         yield kind, int(rate), duration
 
@@ -377,6 +456,8 @@ def main():
     p.add_argument("--partitions",type=int)
     p.add_argument("--rows",type=int,default=1_000_000)
     p.add_argument("--clients",type=int,default=16)
+    p.add_argument("--read-clients",type=int,help="read workers for split windows (default: half)")
+    p.add_argument("--read-rate",type=int,default=500,help="fixed read offer in split:write_rate:seconds")
     p.add_argument("--seed",type=int,default=1729)
     p.add_argument("--cross-every",type=int,default=0)
     p.add_argument("--sample",type=float,default=1)

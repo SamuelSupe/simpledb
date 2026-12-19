@@ -176,15 +176,27 @@ def profile(row):
             "rate",
             "cross",
             "streams",
+            "split",
+            "write_stalls",
         )
         if k in row
     }
     for k in ["read", "write"]:
-        result[k] = {
-            "success": row[k]["success"],
-            "p99": row[k]["latency"].get("p99"),
-            "scheduled_p99": row[k]["scheduled"].get("p99"),
-        }
+        op = row[k]
+        if "planned" in op:
+            require(
+                op["success"] + op["failed"] == op["attempted"] == op["planned"] - op["unsent"],
+                "operation accounting",
+                row.get("label"),
+                k,
+            )
+        result[k] = {name: v for name, v in op.items() if name not in ("latency", "scheduled")}
+        for p in ("p50", "p95", "p99"):
+            result[k][p] = op["latency"].get(p)
+            result[k]["scheduled_" + p] = op["scheduled"].get(p)
+    if "planned" in result["read"]:
+        for k in ("planned", "unsent", "attempted", "success", "failed", "unknown"):
+            require(result["read"][k] + result["write"][k] == row[k], "operation total", row.get("label"), k)
     if costs := row.get("costs"):
         result["costs"] = {k: v for k, v in costs.items() if k != "replicas" and v}
     return result
@@ -222,6 +234,7 @@ def observations(d, args, profiles):
     topology = defaultdict(list)
     peaks = defaultdict(Counter)
     snapshots = {}
+    debt = defaultdict(list)
     for sample in rows:
         actual = {}
         high = Counter()
@@ -302,6 +315,8 @@ def observations(d, args, profiles):
                 "missing final leader or backlog sample",
             )
         snapshots[sample["label"]] = (pipeline, high)
+        if "nodes" in sample and len(actual) == args["groups"] + 1:
+            debt[sample["label"]].append(high["debt"] + high["prewrite_bytes"] + high["staged_ddl_bytes"])
     require(len(topology) == args["groups"] + (args["mode"] != "managed"), d, "not all groups observed")
     for r in profiles:
         old, _ = snapshots[r["label"] + "-before"]
@@ -310,6 +325,15 @@ def observations(d, args, profiles):
         result.pop("peak_width", None)
         r["pipeline"] = dict(result)
         r["backlog_at_stop"] = dict(after)
+        if "split" in r:
+            samples = debt[r["label"]]
+            r["debt_samples"] = samples
+            # Short resets in the archive pipeline can interrupt a rising
+            # backlog. Compare equally sized tails and endpoints.
+            span = len(samples) // 3
+            r["growing_debt"] = bool(
+                span and median(samples[-span:]) > median(samples[:span]) and samples[-1] > samples[0]
+            )
     return {
         "topology": dict(topology),
         "peaks": dict(peaks),
@@ -349,6 +373,8 @@ def collect(d):
     }
     if row["kind"] != "A":
         row["baseline"] = [name for name, b in read(d, "baseline.json").items() if b]
+        if (d / "optimizations.json").is_file():
+            row["optimizations"] = sorted(k for k, v in read(d, "optimizations.json").items() if v)
     if scenario != "oltp":
         row["sf1"] = sf1(d, args)
     if scenario != "sf1":
@@ -358,6 +384,151 @@ def collect(d):
         row["overlap"] = profile(read(d, "overlap.json"))
     row.update(observations(d, args, row.get("profiles", [])))
     return row
+
+
+def read_measures(p):
+    """Larger is better only for read throughput and deadline hit rate."""
+    r = p["read"]
+    require(r["success"] > 0 and r["planned"] > 0, p.get("label"), "read starvation")
+    fields = ["qps", "timely_pct", "unsent", "p50", "p95", "p99"]
+    fields.extend(["scheduled_p50", "scheduled_p95", "scheduled_p99"])
+    return {k: r[k] for k in fields}
+
+
+def paired_gate(pairs):
+    """Compare one workload and mode to its immediate or cumulative control.
+
+    An unserved write cannot be exchanged for a lower observed read latency.
+    Always report the individual paired ratios, even for diagnostic short runs.
+    """
+    changes = defaultdict(list)
+    failures = []
+    staircase = defaultdict(list)
+    valid_layout = True
+
+    def measure(name, left, right, rule):
+        require(left is not None and right is not None, name, "missing metric")
+        changes[name].append((left, right, rule))
+
+    def compare_reads(name, left, right):
+        a, b = read_measures(left), read_measures(right)
+        require(a.keys() == b.keys(), name, "unmatched read metrics")
+        for k, old in a.items():
+            rule = "min" if k in ("qps", "timely_pct") else "max"
+            measure(f"{name}.read.{k}", old, b[k], rule)
+
+    for old, new in pairs:
+        require(old["kind"] == new["kind"] and old["scenario"] == new["scenario"], "mismatched pair")
+        require(old["settings"] == new["settings"], "different profiles")
+        for section, key in [("ledger", "placement"), ("sf1", "bucket_digest"), ("sf1", "index_digest")]:
+            require(old.get(section, {}).get(key) == new.get(section, {}).get(key), key, "different input")
+        for row in (old, new):
+            require(row["baseline"] == ["two_phase"], row["name"], "different protocol")
+            if row["changes"] or any(
+                row["final"].get(k)
+                for k in ("debt", "pending_writes", "prewrite_bytes", "staged_ddl_bytes", "unprotected_lsn")
+            ):
+                failures.append([row["name"], "leadership change or incomplete drain"])
+                valid_layout = False
+            if "ledger" in row:
+                require(
+                    row["ledger"]["confirmed"] == sum(p["write"]["success"] for p in row["profiles"])
+                    and all(not p["failed"] and not p["unknown"] for p in row["profiles"]),
+                    row["name"],
+                    "unreconciled operations",
+                )
+
+        # Compare elected hosts and voting membership, not term numbers.
+        def layout(row):
+            return {g: (state[0][0], sorted(state[0][2])) for g, state in row["topology"].items()}
+
+        if layout(old) != layout(new):
+            failures.append([new["name"], "different leader or voter placement"])
+            valid_layout = False
+        if "sf1" in old:
+            a, b = old["sf1"], new["sf1"]
+            measure("sf1.seconds", a["seconds"], b["seconds"], "max")
+            for i, (x, y) in enumerate(zip(a["ms"], b["ms"], strict=True), 1):
+                measure(f"Q{i:02}.ms", x, y, "max")
+        if "overlap" in old:
+            compare_reads("overlap_busy", old["overlap"], new["overlap"])
+            for op in ("read", "write"):
+                # Different SF1 execution times produce different slot counts.
+                def missed(row):
+                    p = row["overlap"][op]
+                    require(p["planned"], "empty overlap", op)
+                    return 100 * p["unsent"] / p["planned"]
+
+                measure(f"overlap_busy.{op}.missed_pct", missed(old), missed(new), "max")
+        windows = zip(old.get("profiles", []), new.get("profiles", []), strict=True)
+        for a, b in windows:
+            label = a["label"]
+            require(label == b["label"] and a.get("split") == b.get("split"), "unmatched windows")
+            if a["rate"]:
+                for op in ("read", "write"):
+                    require(a[op]["planned"] == b[op]["planned"], label, op, "unequal offered load")
+            if label in old.get("warmups", ()):
+                continue
+            if a["read"]["planned"] or b["read"]["planned"]:
+                compare_reads(label, a, b)
+            if a["write"]["planned"] or b["write"]["planned"]:
+                for p in (a, b):
+                    require(p["write"]["success"] > 0, label, "write starvation")
+                for key in ("qps", "p99", "unsent", "timely_pct"):
+                    measure(f"{label}.write.{key}", a["write"][key], b["write"][key], "report")
+                if a["rate"] and b["write"]["unsent"] > a["write"]["unsent"]:
+                    failures.append([new["name"], label + " more missed write slots"])
+                if not a["rate"]:
+                    measure(label + ".write_gain", a["write"]["qps"], b["write"]["qps"], "gain")
+            if "split" in a:
+                first = old["profiles"][0]
+                if a is not first:
+                    compare_reads(label + ".reference", first, b)
+                measure(label + ".drain_s", a["drain_s"], b["drain_s"], "max")
+                staircase[label].append((a, b))
+    checks = {}
+    for name, values in changes.items():
+        require(len(values) == len(pairs), name, "incomplete comparison")
+        rule = values[0][2]
+        absolute = name.endswith((".unsent", ".timely_pct")) or any(x == 0 for x, _, _ in values)
+        deltas = [y - x if absolute else 100 * (y / x - 1) for x, y, _ in values]
+        delta = median(deltas)
+        mixed = min(deltas) < 0 < max(deltas)
+        check = {
+            "control": median(x for x, _, _ in values),
+            "candidate": median(y for _, y, _ in values),
+            "pair_changes": deltas,
+            "median_change": delta,
+            "unit": "absolute" if absolute else "percent",
+            "mixed_direction": mixed,
+            "rule": rule,
+        }
+        if rule != "report":
+            passed = {"gain": delta > 0, "min": delta >= 0, "max": delta <= 0}[rule]
+            check["passed"] = passed and not mixed
+            if not check["passed"]:
+                failures.append([name, "mixed direction" if mixed else "budget"])
+        checks[name] = check
+    capacity = []
+    for label, steps in staircase.items():
+        if not valid_layout or not steps[0][0]["split"]["write_rate"]:
+            continue
+        if all(c.get("passed", True) for name, c in checks.items() if name.startswith(label + ".")) and all(
+            b["unsent"] == 0
+            and len(b["debt_samples"]) >= 3
+            and not b["growing_debt"]
+            and b["drain_s"] <= a["drain_s"]
+            for a, b in steps
+        ):
+            capacity.append(median(b["write"]["qps"] for _, b in steps))
+    if staircase and not capacity:
+        failures.append(["split", "no step met read, supply and drain budgets"])
+    return {
+        "checks": checks,
+        "blocked_by": failures,
+        "passed": not failures,
+        "max_qualified_write_qps": max(capacity, default=None),
+    }
 
 
 def gate(runs):
@@ -379,6 +550,12 @@ def gate(runs):
     values = defaultdict(lambda: defaultdict(list))
     rules = {}
     failures = []
+    for mode in ("B", "C"):
+        require(
+            len({tuple(r.get("optimizations", [])) for r in runs if r["kind"] == mode}) <= 1,
+            mode,
+            "different switches between runs",
+        )
     for scenario in TYPES:
         rows = index[scenario]
         require(len(rows) >= 9 and len(rows) % 3 == 0, scenario, "need at least three matched triples")

@@ -31,12 +31,12 @@ def clone(source, target, kind):
         subprocess.run(["cp", "-a", "--reflink=auto", str(src) + "/.", dst], check=True)
 
 
-def execute(a, kind, scenario, volume, output):
+def execute(a, kind, scenario, volume, output, *, binary=None, switches=None, extra=()):
     env = dict(os.environ, MINIO=str(a.minio), SIMPLEDB_NATIVE_BASELINE="2pc", RUST_LOG="warn")
     cmd = [
         sys.executable,
         HERE / "phase5_matrix.py",
-        a.control if kind == "A" else a.native,
+        binary or (a.control if kind == "A" else a.native),
         scenario,
         "--mode",
         MODES[kind],
@@ -46,7 +46,15 @@ def execute(a, kind, scenario, volume, output):
         output,
         "--reference",
         a.base / "reference",
+        *extra,
     ]
+    if switches is not None:
+        env["SIMPLEDB_NATIVE_OPTIMIZATIONS"] = switches
+        cmd.extend(["--verify-optimizations", switches])
+    if "--trace" in extra:
+        env["RUST_LOG"] = (
+            "warn,simpledb::native_perf=debug,simpledb::protection=debug,simpledb::scheduling=debug"
+        )
     if scenario in ("oltp", "overlap"):
         cmd.append("--no-idempotency")
     if kind == "A":

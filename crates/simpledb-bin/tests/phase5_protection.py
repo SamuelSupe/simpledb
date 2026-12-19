@@ -98,7 +98,9 @@ def verify(out, put, get):
     begin = min(r["ack_wall_us"] - round((r["end"] - r["sent"]) * 1e6) for r in events)
     end = max(r["ack_wall_us"] for r in events)
     identity = cfg["footprint"]["identity"]
-    decisions, roots, clocks, ticks = traces(Path(cfg["args"]["volume"]), identity, begin, end)
+    # A paired run can retain only the node logs and release its working images.
+    volume = Path(cfg["args"]["volume"])
+    decisions, roots, clocks, ticks = traces(volume if volume.exists() else out, identity, begin, end)
     protocols, publication, seen = Counter(), Counter(), set()
     unprotected, lead, join = [], [], []
     for request in writes:

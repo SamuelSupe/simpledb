@@ -17,9 +17,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event
 
-from managed_local_bench import percentiles, save
+from managed_local_bench import save
 from managed_tpch import keys
-from native_bench import drain, metrics, parse_profiles, reconcile, seed, window
+from native_bench import drain, is_write, metrics, operation_stats, parse_profiles, reconcile, seed, window
 from native_cluster import Cluster
 from phase5_cluster import Managed, SharedTpch, managed_drain, managed_metrics
 from preproduction import call
@@ -202,13 +202,8 @@ def overlap(a, report):
         "unknown": sum(r["state"] == "unknown" for r in sent),
         "timely_pct": 100 * sum(r["end"] - r["due"] <= 0.1 for r in ok) / len(slots),
     }
-    for kind in ("read", "write"):
-        rows = [r for r in ok if r["op"] == kind]
-        doc[kind] = {
-            "success": len(rows),
-            "latency": percentiles([round((r["end"] - r["sent"]) * 1e6) for r in rows]),
-            "scheduled": percentiles([round((r["end"] - r["due"]) * 1e6) for r in rows]),
-        }
+    writes = sum(is_write(a.ordinal * 10_000_000 + slot, "mixed", a.clients) for slot in slots)
+    doc.update(operation_stats(sent, writes, len(slots), doc["seconds"]))
     doc["qps"] = len(ok) / doc["seconds"]
     save(a.output / "overlap.json", doc)
     print("actual overlap", doc, flush=True)
@@ -240,6 +235,15 @@ def run(c, a):
             ):
                 raise AssertionError("unequal or unavailable server settings")
             save(a.output / "baseline.json", init["nodes"][0]["baseline"])
+            options = [n.get("optimizations", {}) for n in init["nodes"]]
+            if any(o != options[0] for o in options):
+                raise AssertionError(("unequal optimization settings", options))
+            enabled = sorted(name for name, active in options[0].items() if active)
+            if a.verify_optimizations is not None:
+                expected = sorted(filter(None, a.verify_optimizations.split(",")))
+                if enabled != expected:
+                    raise AssertionError(("unexpected optimization settings", expected, enabled))
+            save(a.output / "optimizations.json", options[0])
         if audit:
             t = reference(c, a)
             if a.scenario == "prepare":
@@ -354,6 +358,9 @@ def main():
     parser.add_argument("--partitions", type=int)
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--clients", type=int, default=16)
+    parser.add_argument("--read-clients", type=int, help="read workers for split windows (default half)")
+    parser.add_argument("--read-rate", type=int, default=500, help="fixed read offer for split windows")
+    parser.add_argument("--verify-optimizations", help="require these exact enabled native switches")
     parser.add_argument("--seed", type=int, default=20261218)
     parser.add_argument("--cross-every", type=int, default=0)
     parser.add_argument("--sample", type=float, default=1)
