@@ -303,7 +303,9 @@ impl Cluster {
         if let Action::Transaction(step) = action {
             return slot.pipeline.submit(*step, peer.status().term).await;
         }
+        let waiting = slot.pipeline.priority();
         let mut seen = slot.serial.lock().await;
+        drop(waiting);
         let term = slot.enter(peer, &mut seen).await?;
         if let Action::Batch(b) = &action
             && slot.machine.receipt(b.request).is_none()
@@ -359,10 +361,12 @@ impl Cluster {
         {
             let slot = self.data.local(id)?;
             let m = &slot.machine;
+            let waiting = slot.pipeline.priority();
             let before = std::time::Instant::now();
             let mut at = peer.read_index().await?;
             let locked = std::time::Instant::now();
             let mut seen = slot.serial.lock().await;
+            drop(waiting);
             if matches!(q, DataRead::PointBarrier(..) | DataRead::SmallPoint(..)) {
                 slot.pipeline
                     .record_read(locked.duration_since(before), locked.elapsed());

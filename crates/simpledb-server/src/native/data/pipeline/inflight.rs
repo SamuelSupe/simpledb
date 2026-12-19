@@ -1,0 +1,312 @@
+//! At most one speculative successor. Keep its inputs in the FIFO until the
+//! driver accepts it. If the first receipt wins the race, planning is safely
+//! cancellable: no request, allocation or response has changed ownership.
+use super::*;
+use simpledb_storage::engine::native::transaction::Plan;
+
+pub(super) struct ReplyPermit {
+    pub(super) reply: oneshot::Sender<DbResult<Option<DataReply>>>,
+    pub(super) _hold: Option<Reservation>,
+    pub(super) _bytes: OwnedSemaphorePermit,
+    pub(super) id: Uuid,
+}
+pub(super) struct Batch {
+    pub(super) replies: Vec<ReplyPermit>,
+    pub(super) start: Instant,
+    pub(super) before: Instant,
+    pub(super) term: u64,
+}
+impl Batch {
+    pub(super) fn complete(
+        self,
+        slot: &Slot,
+        results: Vec<DbResult<Receipt>>,
+        trace: bool,
+    ) -> bool {
+        let width = self.replies.len() as u64;
+        let mut stable = results.len() == self.replies.len();
+        let mut stats = slot.pipeline.metrics.lock();
+        stats.waves += 1;
+        match width {
+            1 => stats.width_1 += 1,
+            2 => stats.width_2 += 1,
+            3..=4 => stats.width_3_4 += 1,
+            5..=8 => stats.width_5_8 += 1,
+            _ => stats.width_9_16 += 1,
+        }
+        stats.peak_width = stats.peak_width.max(width);
+        stats.validate_us += self.before.duration_since(self.start).as_micros() as u64;
+        stats.raft_us += self.before.elapsed().as_micros() as u64;
+        for (result, p) in results.into_iter().zip(self.replies) {
+            stable &= matches!(&result, Ok(ack) if ack.position.term==self.term);
+            let out=result.and_then(|ack|{
+                if trace {
+                    tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
+                }
+                decode::<DbResult<ResultData>>(&ack.result)?
+            }).map(DataReply::Applied);
+            stats.errors += u64::from(out.is_err());
+            stats.unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
+            let _ = p.reply.send(out.map(Some));
+        }
+        stable
+    }
+}
+
+pub(super) struct Prefix {
+    base: WaveGuard,
+    plan: Plan,
+    ids: BTreeSet<Uuid>,
+    keys: BTreeSet<Bytes>,
+    lsn: u64,
+    high: u64,
+    bytes: u64,
+    low: u64,
+}
+impl Prefix {
+    pub(super) fn new(
+        peer: &Peer,
+        slot: &Slot,
+        batch: &[Work],
+        term: u64,
+        cur: &Frontier,
+    ) -> Option<Self> {
+        let base = WaveGuard::applied(&peer.status())?;
+        let Step::Start { plan, .. } = &batch.first()?.step else {
+            return None;
+        };
+        if base.term() != term
+            || cur.round != plan.round
+            || cur.closing.is_some()
+            || cur.schema != plan.schema
+            || cur.activated.is_none()
+            || cur.protected_index == 0
+            || plan.participants.get(&plan.primary)?.epoch != cur.epoch
+        {
+            return None;
+        }
+        let mut state = Self {
+            base,
+            plan: plan.clone(),
+            ids: BTreeSet::new(),
+            keys: BTreeSet::new(),
+            lsn: cur.lsn,
+            high: cur.timestamp,
+            bytes: 0,
+            low: u64::MAX,
+        };
+        batch.iter().all(|w| state.add(slot, w)).then_some(state)
+    }
+    fn add(&mut self, slot: &Slot, w: &Work) -> bool {
+        let Step::Start { plan, writes, .. } = &w.step else {
+            return false;
+        };
+        let a = &self.plan;
+        !w.guarded
+            && w.term == self.base.term()
+            && !w.reply.is_closed()
+            && plan.protocol == Protocol::One
+            && plan.guard == a.guard
+            && plan.primary == a.primary
+            && plan.round == a.round
+            && plan.schema == a.schema
+            && plan.instance == a.instance
+            && plan
+                .participants
+                .get(&a.primary)
+                .zip(a.participants.get(&a.primary))
+                .is_some_and(|(b, a)| b.group == a.group && b.epoch == a.epoch)
+            && self.ids.insert(plan.id)
+            && slot.machine.transaction_status(plan.id).is_none()
+            && !slot.machine.has_write_intent(writes)
+            && writes.iter().all(|op| self.keys.insert(op.key().clone()))
+    }
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub(super) fn end(&mut self, lsn: u64, high: u64, bytes: u64, low: u64) {
+        self.lsn = lsn;
+        self.high = high;
+        self.bytes = bytes;
+        self.low = low;
+    }
+}
+
+struct Candidate {
+    start: Instant,
+    commands: Vec<Vec<u8>>,
+    holds: Vec<Reservation>,
+}
+impl Worker {
+    async fn successor(
+        &self,
+        slot: &Slot,
+        data: &Data,
+        pending: &mut Collector,
+        mut state: Prefix,
+    ) -> Option<Candidate> {
+        if slot.pipeline.waiting() {
+            return None;
+        }
+        if pending.buffer.is_empty() {
+            let w = pending.rx.recv().await?;
+            pending.buffer.push_back(w);
+        }
+        let start = Instant::now();
+        let mut candidate = Candidate {
+            start,
+            commands: Vec::new(),
+            holds: Vec::new(),
+        };
+        let m = &slot.machine;
+        for i in 0..self.width {
+            if i == pending.buffer.len() {
+                let Ok(w) = pending.rx.try_recv() else { break };
+                pending.buffer.push_back(w);
+            }
+            let w = &pending.buffer[i];
+            if !state.add(slot, w) || w.queued.elapsed() > Duration::from_secs(5) {
+                break;
+            }
+            let mut step = w.step.clone();
+            m.validate_transaction(&mut step).await.ok()?;
+            if let Some(key) = &w.absent {
+                let before = Instant::now();
+                m.check_insert_absent(&step, key).await.ok()?;
+                let mut stats = slot.pipeline.metrics.lock();
+                stats.conditional += 1;
+                stats.condition_us += before.elapsed().as_micros() as u64;
+            }
+            let Step::Start {
+                writes,
+                plan,
+                expected_lsn,
+                min_commit,
+            } = &mut step
+            else {
+                return None;
+            };
+            let incoming = writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
+            let hold = data
+                .reserve(slot, &self.dr, &self.path, incoming, state.bytes)
+                .ok()?;
+            *expected_lsn = state.lsn;
+            *min_commit = plan
+                .guard
+                .next_commit((*min_commit - 1).max(state.high).max(m.max_read()))
+                .ok()?;
+            state.lsn = state.lsn.checked_add(1)?;
+            state.high = *min_commit;
+            state.bytes = state.bytes.checked_add(incoming)?;
+            candidate
+                .commands
+                .push(encode(&m.command(w.term, Action::Transaction(Box::new(step)))).ok()?);
+            candidate.holds.push(hold);
+        }
+        let progress = self.peer.status();
+        if candidate.commands.is_empty()
+            || slot.pipeline.waiting()
+            || !progress.is_leader()
+            || progress.term != state.base.term()
+            || progress.applied < progress.committed
+            || !self.peer.successor_capacity(
+                candidate.commands.len(),
+                candidate.commands.iter().map(Vec::len).sum(),
+            )
+        {
+            return None;
+        }
+        Some(candidate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn drain(
+        &self,
+        slot: &Slot,
+        data: &Data,
+        pending: &mut Collector,
+        first: Batch,
+        commands: Vec<Vec<u8>>,
+        state: Prefix,
+        seen: &mut u64,
+    ) {
+        let term = first.term;
+        let n = commands.len();
+        let mut wave = match self.peer.submit_wave(commands, None) {
+            Ok(v) => v,
+            Err(e) => {
+                first.complete(slot, vec![Err(e); n], self.opts.trace);
+                return;
+            }
+        };
+        let admission = wave.admission().await;
+        let finish = wave.finish();
+        tokio::pin!(finish);
+        let mut next = None;
+        if let Admission::Accepted(tail) = admission
+            && tail.follows(state.base, n)
+            && self.opts.double
+            && !slot.pipeline.waiting()
+        {
+            let candidate = tokio::select! {
+                biased;
+                results=&mut finish=>{
+                    if first.complete(slot,results,self.opts.trace){*seen=term}
+                    return;
+                },
+                b=self.successor(slot,data,pending,state)=>b,
+            };
+            if let Some(b) = candidate
+                && !slot.pipeline.waiting()
+            {
+                let before = Instant::now();
+                if let Ok(mut second) = self.peer.submit_wave(b.commands, Some(tail)) {
+                    if matches!(second.admission().await, Admission::Stale) {
+                        slot.pipeline.metrics.lock().prefix_fallbacks += 1;
+                    } else {
+                        // Even a partial append owns its requests until their
+                        // individual outcomes arrive. Never resubmit this FIFO.
+                        let mut replies = Vec::with_capacity(b.holds.len());
+                        let mut stats = slot.pipeline.metrics.lock();
+                        stats.successors += 1;
+                        for hold in b.holds {
+                            let w = pending.buffer.pop_front().expect("retained candidate");
+                            stats.successor_entries += 1;
+                            stats.requests += 1;
+                            stats.starts += 1;
+                            stats.queue_us +=
+                                before.saturating_duration_since(w.queued).as_micros() as u64;
+                            replies.push(ReplyPermit {
+                                id: w.id(),
+                                reply: w.reply,
+                                _hold: Some(hold),
+                                _bytes: w._permit,
+                            });
+                        }
+                        next = Some((
+                            Batch {
+                                start: b.start,
+                                before,
+                                replies,
+                                term,
+                            },
+                            second,
+                        ));
+                    }
+                }
+            }
+        } else if slot.pipeline.waiting() {
+            slot.pipeline.metrics.lock().priority_yields += 1;
+        }
+        let mut ok = first.complete(slot, finish.await, self.opts.trace);
+        if let Some((batch, second)) = next {
+            let result = pending
+                .collect_until(second.finish(), self.width, self.opts.prepare, slot)
+                .await;
+            ok &= batch.complete(slot, result, self.opts.trace);
+        }
+        if ok {
+            *seen = term
+        }
+    }
+}

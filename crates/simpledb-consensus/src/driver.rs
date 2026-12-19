@@ -129,6 +129,16 @@ impl WaveGuard {
                 require_applied: true,
             })
     }
+    /// Only a complete contiguous append on the sampled driver can seed a successor.
+    pub fn follows(&self, base: Self, count: usize) -> bool {
+        !self.require_applied
+            && base.require_applied
+            && self.group == base.group
+            && self.peer == base.peer
+            && self.term == base.term
+            && self.config == base.config
+            && base.tail.checked_add(count as u64) == Some(self.tail)
+    }
     pub fn term(&self) -> u64 {
         self.term
     }
@@ -394,6 +404,13 @@ impl Peer {
     }
     async fn call(&self, cmd: Action) -> DbResult<Receipt> {
         self.enqueue(cmd)?.finish().await
+    }
+    /// Optional successors yield to foreground and protocol work well before
+    /// the existing bounded admission queues are exhausted.
+    pub fn successor_capacity(&self, entries: usize, bytes: usize) -> bool {
+        self.0.tx.capacity().saturating_sub(entries) >= self.0.settings.queue / 4
+            && self.0.budget.available_permits().saturating_sub(bytes)
+                >= self.0.settings.max_bytes / 4
     }
     /// Enqueue atomically with respect to other driver events. A successful
     /// enqueue is not a successful append, and neither proves application.

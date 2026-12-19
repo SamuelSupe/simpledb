@@ -3,7 +3,9 @@
 //! receipts escape the wave. No speculative version enters the read path.
 use super::*;
 use simpledb_common::native::Backup;
+use simpledb_consensus::{Admission, Receipt, WaveGuard};
 use simpledb_storage::engine::native::transaction::{Protocol, Step};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeSet, path::Path, sync::Weak, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -116,12 +118,23 @@ pub struct Measurements {
     pub between_waves_us: u64,
     pub prepared: u64,
     pub prepared_bytes: u64,
+    pub successors: u64,
+    pub successor_entries: u64,
+    pub priority_yields: u64,
+    pub prefix_fallbacks: u64,
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
     budget: Arc<Semaphore>,
     staged: Option<Arc<Semaphore>>,
     metrics: parking_lot::Mutex<Measurements>,
+    waiters: Option<AtomicUsize>,
+}
+pub(super) struct Priority<'a>(&'a AtomicUsize);
+impl Drop for Priority<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 struct Work {
     guarded: bool,
@@ -156,6 +169,17 @@ fn unknown() -> DbError {
     DbError::CommitOutcomeUnknown("data group changed during proposal, check primary".into())
 }
 impl Writer {
+    pub(super) fn priority(&self) -> Option<Priority<'_>> {
+        self.waiters.as_ref().map(|n| {
+            n.fetch_add(1, Ordering::AcqRel);
+            Priority(n)
+        })
+    }
+    fn waiting(&self) -> bool {
+        self.waiters
+            .as_ref()
+            .is_some_and(|n| n.load(Ordering::Acquire) > 0)
+    }
     pub(super) fn new(c: &Cluster, slot: Weak<Slot>, peer: Peer) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let worker = Worker {
@@ -177,6 +201,7 @@ impl Writer {
                 .then(|| Arc::new(Semaphore::new(128))),
             budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
             metrics: Default::default(),
+            waiters: c.optimizations.double.then(AtomicUsize::default),
         }
     }
     pub(super) fn record_read(&self, barrier: Duration, serial: Duration) {
@@ -231,7 +256,9 @@ impl Writer {
     }
 }
 mod collect;
+mod inflight;
 use collect::Collector;
+use inflight::{Batch, Prefix, ReplyPermit};
 impl Worker {
     async fn run(self, rx: mpsc::Receiver<Work>) {
         let mut pending = Collector::new(rx);
@@ -250,6 +277,7 @@ impl Worker {
             // write, a conflicting carry or completion of an existing 2PC.
             if self.coalesce
                 && !conflict
+                && !slot.pipeline.waiting()
                 && pending.rx.len() < 3
                 && matches!(&first.step, Step::Start{plan,..} if plan.protocol==Protocol::One)
                 && first.queued.elapsed() < Duration::from_millis(1)
@@ -330,7 +358,17 @@ impl Worker {
             .then(|| simpledb_consensus::WaveGuard::applied(&self.peer.status()))
             .flatten();
         let cur = m.cursor();
+        let mut prefix = if self.opts.double
+            && self.width > 1
+            && !guarded
+            && self.dr.mode == simpledb_common::native::Mode::Balanced
+        {
+            Prefix::new(&self.peer, slot, &batch, term, &cur)
+        } else {
+            None
+        };
         let (mut lsn, mut high) = (cur.lsn, cur.timestamp);
+        let mut low = u64::MAX;
         let mut commands = Vec::with_capacity(batch.len());
         let mut replies = Vec::with_capacity(batch.len());
         let mut wave_bytes = 0;
@@ -374,6 +412,7 @@ impl Worker {
                     Step::Complete { .. } => stats.completions += 1,
                 }
             }
+            let id = w.id();
             let planned = async {
                 if w.term != term {
                     return Err(DbError::WriterFenced);
@@ -414,6 +453,7 @@ impl Worker {
                     if plan.protocol == Protocol::One {
                         lsn = lsn.checked_add(1).ok_or(DbError::WriterFenced)?;
                         high = *min_commit;
+                        low = low.min(high);
                     }
                     wave_bytes += incoming;
                     hold = Some(reservation);
@@ -437,7 +477,12 @@ impl Worker {
                 }
                 Ok((cmd, hold)) => {
                     commands.push(cmd);
-                    replies.push((w.reply, hold, w._permit));
+                    replies.push(ReplyPermit {
+                        reply: w.reply,
+                        _hold: hold,
+                        _bytes: w._permit,
+                        id,
+                    });
                 }
             }
         }
@@ -446,7 +491,22 @@ impl Worker {
         }
         let width = commands.len() as u64;
         let before = Instant::now();
+        let batch = Batch {
+            replies,
+            start,
+            before,
+            term,
+        };
         *seen = UNCERTAIN;
+        if let Some(mut state) = prefix.take()
+            && state.len() == commands.len()
+            && low != u64::MAX
+        {
+            state.end(lsn, high, wave_bytes, low);
+            self.drain(slot, data, pending, batch, commands, state, seen)
+                .await;
+            return;
+        }
         let results = if let Some(prefix) = guard {
             match self.peer.submit_wave(commands, Some(prefix)) {
                 Err(e) => vec![Err(e); width as usize],
@@ -457,8 +517,8 @@ impl Worker {
                         let mut stats = slot.pipeline.metrics.lock();
                         stats.guard_fallbacks += width;
                         stats.errors += width;
-                        for (reply, _, _) in replies {
-                            let _ = reply.send(Ok(None));
+                        for permit in batch.replies {
+                            let _ = permit.reply.send(Ok(None));
                         }
                         return;
                     }
@@ -478,31 +538,8 @@ impl Worker {
                 )
                 .await
         };
-        let mut stats = slot.pipeline.metrics.lock();
-        stats.waves += 1;
-        match width {
-            1 => stats.width_1 += 1,
-            2 => stats.width_2 += 1,
-            3..=4 => stats.width_3_4 += 1,
-            5..=8 => stats.width_5_8 += 1,
-            _ => stats.width_9_16 += 1,
-        }
-        stats.peak_width = stats.peak_width.max(width);
-        stats.validate_us += before.duration_since(start).as_micros() as u64;
-        stats.raft_us += before.elapsed().as_micros() as u64;
-        if results
-            .iter()
-            .all(|r| matches!(r,Ok(ack) if ack.position.term==term))
-        {
-            *seen = term
-        }
-        for (result, (reply, _reservation, _bytes)) in results.into_iter().zip(replies) {
-            let out = result
-                .and_then(|r| decode::<DbResult<ResultData>>(&r.result)?)
-                .map(DataReply::Applied);
-            stats.errors += u64::from(out.is_err());
-            stats.unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
-            let _ = reply.send(out.map(Some));
+        if batch.complete(slot, results, self.opts.trace) {
+            *seen = term;
         }
     }
 }
