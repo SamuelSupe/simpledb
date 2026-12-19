@@ -57,7 +57,7 @@ spec:
                 - ALL
       containers:
         - name: cluster-apply
-          image: simpledb:v2.0.0
+          image: simpledb:v2.1.0
           imagePullPolicy: IfNotPresent
           args:
             - cluster

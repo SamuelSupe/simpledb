@@ -20,7 +20,7 @@ resources:
 images:
   - name: simpledb
     newName: simpledb
-    newTag: v2.0.0
+    newTag: v2.1.0
 
 configMapGenerator:
   - name: simpledb-env
@@ -52,7 +52,7 @@ patches:
         path: /spec/template/spec/initContainers/0
         value:
           name: wait-for-managed-spec
-          image: simpledb:v2.0.0
+          image: simpledb:v2.1.0
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

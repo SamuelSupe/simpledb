@@ -6,17 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## Unreleased
+## [2.1.0] - 2026-12-19
 
-- Reduced repeat prewrites on contended multi-Cell point batches. Routers now check durable replays before queuing, take a fresh snapshot after admission and avoid advancing a remote primary's commit time when inspecting a secondary.
-- Fixed a cross-Cell Async Commit race between coordinator rollback and expired-lock recovery. The primary decision now gates secondary cleanup and commit, including after a lost prewrite response.
-- Protected primary decisions during GC when a writer finishes prewriting mid-scan. A Router missing a required Cell now returns a retryable 503 before the batch starts prewriting.
-- Kept snapshot reads progressing across independent locks, preserved blocking locks on rejected WAL writes, and allowed accepted local batches to finish after Router cancellation.
-- Bound distributed HAVING aggregates by expression. Added paged, filtered partition reads and disk-backed hash partitions for non-colocated joins.
-- Paged split, rebalancing and global index backfill. Unrelated tables remain writable during copying. Fixed DDL takeover after a bootstrap restart.
-- Streamed distributed PITR archives through temporary storage with bounded history pages, retaining SDB2PIT1 compatibility. Large etcd catalogs publish in one visible version.
-- Local statements skip distributed access registration after a catalog version check. Current requests can share a short etcd registration. New catalogs place idempotency decisions in fixed buckets.
-- LocalFs now reports parent directory sync failures on object publication and retry. Upgrade Cells and Routers together.
+### Native Multi-Raft Consensus & S3 Archival Durability
+
+- **Native Multi-Raft Cluster (`simpledb-consensus`, `simpledb-catalog`, `simpledb-storage`, `simpledb-server`, `simpledb-router`)**:
+  - Introduced the etcd-free Native Multi-Raft control & data plane (`--no-default-features`) with Raft group replication, zero-copy batched async Apply Worker, restored Raft WAL `fallocate` with `TolerateTailCorruption`, lock-free Endpoint status atomics, mTLS header-only MAC, and authenticated ReadIndex heartbeat replies.
+  - Added conditional & guarded multi-ingress pipelining, bounded disjoint successors, 0-RTT leader/follower views gated by active lease & health proofs, strict S3 publication durability (`--mode strict`), preuploaded sealed-compatible journal prefixes, and offline logical shadow cut verification (`phase5_cuts.py`, `confirmed_lost: 0` across all 6 publication boundaries).
+  - Unified local and remote native OLAP compute into `Cluster::execute_native_compute` with isolated `OLAP_RUNTIME`, `CTX_DECODE_CACHE`, `JOIN_SCAN_CACHE`, and Native `DistributedSelect` / `DistributedWindow` / parameterized `DistributedJoin` pushdown.
+
+### SST v4 / v4.1 PAX Columnar Storage & IO Pipeline
+
+- **SST v4.1 PAX Columnar Format (`simpledb-storage`)**:
+  - Upgraded SSTable data blocks to PAX v2 (`BLOCK_KIND_PAX_V2`) with per-column independent compression and lightweight encodings (`BoolBits`, `RLE`, `Delta`, `Dict`), `F64`/`U64` native columns, lazy per-column decompression, and extended `BlockZoneMap` (`StrPrefix16`/`F64`/`U64`/null counts); removed superseded PAX v1 decoder and `BlockCursor`.
+  - Added L2 SFTR segment footer & SLB2 header-only CRC, $O(1)$-amortized cursor prefetch, shared S3 HTTP pool with split timeouts & multipart upload, parallel L0 CF build, Linux `fallocate` Local WAL, Native interior tombstone GC & pipelined upload, and scoped HTAP PAX shadow guards (`MAX_HTAP_DELTA_KEYS = 65_536`).
+
+### 100×+ SQL, Vectorized Compute & Streaming Acceleration
+
+- **Vectorized & Algorithmic Fast Paths (`simpledb-sql`, `simpledb-catalog`, `simpledb-router`)**:
+  - Added local comma-join equi-predicate lifting (`3,000 × 3,000` OOM → `1.79 ms`; `500 × 500` **33×** faster), `CompiledInSet` / `CompiledTupleInSet` and $O(1)$ `ANY`/`ALL` min/max evaluation (`DATE IN` **72×**, `> ALL` **124×**, tuple `IN` **141×** faster).
+  - Added local single-table `GROUP BY`/aggregate PAX + ZoneMap + `VecAggWorker` direct scan (**128.8×** with ZoneMap pruning; **7.8×** full 200K scan) plus Morsel work-stealing and parallel Router Hash Join/Agg with LZ4 spill.
+  - Added `/v1/query/stream` PK & BTree index access paths + 4096 page size + raw-byte prefilter (**269×** faster on 200K-row PK range), $O(1)$ HashMap temp-table `INSERT` (**98.9×** faster on 10K rows), Moka-cached DML inbound FK lookups (**3.5×** faster on 150-table parent PK updates), and fixed-scale `Decimal` `i128` window prefix sums + per-query `PartCacheKey` sharing.
+  - Pruned ~3,070 net lines (4,936 gross deletions) of dead and duplicated code across storage, SQL, server, and router crates.
+
+### Critical Bug Fixes & Managed Distributed Hardening
+
+- **12 Critical/High Fixes**: Fixed Native compaction tenant byte accounting on final tombstone GC; lossless PK coercion in `FastWriteTemplate`; Native 0-RTT leader health & lease fencing; immediate Raft lease invalidation & monotonic `fetch_max`; Raft `entry_cache` clear on snapshot install & `term` bounds; timestamp-exact HTAP PAX shadow map; out-of-line JSON `BlobRef` co-location & async resolution across PAX/distributed scans; `ExtDec::add_slice` first-element overflow/scale check; rejecting constant non-`COUNT(*)` aggs in `try_compile_vec_agg`; LZ4/PAX fail-closed reconstruction & bounds checks; `ORDER BY` explicit alias shadowing in `PartialAggPlan`; and `JoinPage` `MAX_SCANNED` empty-page cursor contract.
+- **Managed Distributed Hardening**: Reduced repeat prewrites on contended multi-Cell point batches; fixed cross-Cell Async Commit coordinator rollback vs expired-lock recovery race; protected primary decisions during GC; added paged/filtered partition reads, disk-backed hash joins, paged split/rebalance/backfill, streamed distributed PITR archives, and LocalFs parent-dir sync error reporting.
 
 ## [2.0.0] - 2026-12-15
 
