@@ -30,6 +30,13 @@ struct Report {
     image_sha256: BTreeMap<u64, String>,
 }
 
+#[derive(PartialEq, Eq)]
+struct Audit {
+    transactions: u64,
+    images: BTreeMap<u64, String>,
+    tables: BTreeMap<u64, BTreeMap<String, (u64, String)>>,
+}
+
 fn bounds(m: &Manifest, prior: &Manifest, limits: Limits) -> DbResult<()> {
     // Strict prefixes explicitly carry the old time. A base has no independent
     // interval to compare. Neither is a candidate for advancing this observer.
@@ -168,35 +175,30 @@ impl Rebuild {
         Ok(())
     }
 
-    async fn compare_shadow(&self, official: &Self) -> DbResult<BTreeMap<u64, String>> {
+    async fn shadow_audit(&self) -> DbResult<Audit> {
+        let (transactions, pending) = audit_archive(&self.groups, None)?;
+        if pending != 0 {
+            return Err(hold());
+        }
         let mut images = BTreeMap::new();
+        let mut tables = BTreeMap::new();
         for (&id, piece) in &self.manifest.pieces {
-            if id != META
-                && self.groups[&id].audit_view().await? != official.groups[&id].audit_view().await?
-            {
-                return Err(crate::cor_err(format!(
-                    "shadow values differ in group {id}"
-                )));
+            if id != META {
+                tables.insert(id, self.groups[&id].audit_view().await?);
             }
-            let left = self
+            let image = self
                 .machine(id)?
                 .backup(piece.position)
                 .await?
                 .ok_or_else(hold)?;
-            let right = official
-                .machine(id)?
-                .backup(piece.position)
-                .await?
-                .ok_or_else(hold)?;
-            if left != right {
-                return Err(crate::cor_err(format!(
-                    "shadow state or receipt mismatch in group {id}"
-                )));
-            }
-            images.insert(id, hex::encode(Sha256::digest(&left)));
+            images.insert(id, hex::encode(Sha256::digest(image)));
             tokio::task::yield_now().await;
         }
-        Ok(images)
+        Ok(Audit {
+            transactions,
+            images,
+            tables,
+        })
     }
 }
 
@@ -298,15 +300,16 @@ impl Cluster {
         }
         let cut = candidate.shadow_boundary(&self.spec, &prior, &witnesses)?;
         candidate.expose_candidate(&cut).await?;
-        let audited = audit_archive(&candidate.groups, None)?;
+        let audited = candidate.shadow_audit().await?;
+        // Never hold two complete databases or two portable images in memory
+        // at once. Only the bounded per-table and per-group digests survive.
+        drop(candidate);
         let official = replay_from(self.spec.clone(), head, true, repo.storage()).await?;
-        if official.proof()? != proof
-            || audited != audit_archive(&official.groups, None)?
-            || audited.1 != 0
-        {
-            return Err(crate::cor_err("shadow transaction closure changed"));
+        if official.proof()? != proof || audited != official.shadow_audit().await? {
+            return Err(crate::cor_err(
+                "shadow state, values or transaction closure changed",
+            ));
         }
-        let image_sha256 = candidate.compare_shadow(&official).await?;
         let progress = witnesses
             .iter()
             .map(|(&id, w)| {
@@ -327,10 +330,10 @@ impl Cluster {
         Ok(Report {
             proof,
             safe_ts: cut.timestamp,
-            transactions: audited.0,
+            transactions: audited.transactions,
             progress,
             witnesses,
-            image_sha256,
+            image_sha256: audited.images,
         })
     }
 

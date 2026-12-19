@@ -14,6 +14,7 @@ const MAX_CHUNKS: usize = 8;
 pub struct ArchiveMetrics {
     pub staged_blocks: u64,
     pub staged_bytes: u64,
+    pub staged_log_bytes: u64,
     pub staged_through: BTreeMap<u64, u64>,
     pub reused_blocks: u64,
     pub fallback_groups: u64,
@@ -45,6 +46,7 @@ pub(in crate::backup) struct Staging {
     groups: Mutex<BTreeMap<u64, Prefix>>,
     staged_blocks: AtomicU64,
     staged_bytes: AtomicU64,
+    staged_log_bytes: AtomicU64,
     reused_blocks: AtomicU64,
     fallback_groups: AtomicU64,
 }
@@ -105,6 +107,7 @@ impl Repository {
         ArchiveMetrics {
             staged_blocks: s.staged_blocks.load(Relaxed),
             staged_bytes: s.staged_bytes.load(Relaxed),
+            staged_log_bytes: s.staged_log_bytes.load(Relaxed),
             staged_through: s
                 .groups
                 .lock()
@@ -120,6 +123,7 @@ impl Repository {
 
     /// At most one bounded Raft log read per call. A volatile prefix is never
     /// reported as published, even when it reaches the current applied index.
+    /// Return a pacing charge for the uncompressed log plus S3 PUT/readback.
     pub async fn preupload(&self, peer: &Peer, round: u64, publication: u64) -> R<u64> {
         let st = peer.status();
         if !eligible(&st) || self.spec.dr.mode != Mode::Balanced {
@@ -177,7 +181,7 @@ impl Repository {
             .last()
             .unwrap_or(&prefix.prior.content)
             .clone();
-        let (at, blob) = self
+        let (at, blob, raw) = self
             .append_block(peer, prefix.at, st.applied, previous)
             .await?;
         let bytes = blob.bytes;
@@ -185,10 +189,11 @@ impl Repository {
         prefix.at = at;
         self.staging.staged_blocks.fetch_add(1, Relaxed);
         self.staging.staged_bytes.fetch_add(bytes, Relaxed);
+        self.staging.staged_log_bytes.fetch_add(raw, Relaxed);
         if prefix.current(&peer.status()) {
             self.staging.groups.lock().insert(st.group, prefix);
         }
-        Ok(bytes)
+        Ok(raw + 2 * bytes)
     }
 
     // Revalidate the root and the readable bytes before converting volatile

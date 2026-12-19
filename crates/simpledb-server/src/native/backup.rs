@@ -44,6 +44,7 @@ impl Cluster {
         ArchiveMetrics {
             staged_blocks: repo.staged_blocks,
             staged_bytes: repo.staged_bytes,
+            staged_log_bytes: repo.staged_log_bytes,
             staged_through: repo.staged_through,
             reused_blocks: repo.reused_blocks,
             fallback_groups: repo.fallback_groups,

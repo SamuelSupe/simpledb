@@ -27,12 +27,15 @@ struct Block {
     previous: Blob,
     entries: Vec<Record>,
 }
-fn pack(block: Block) -> R<B> {
+fn pack(block: Block) -> R<(B, u64)> {
     let raw = encode(&block)?;
     if raw.len() > MAX_BLOCK {
         return Err(cor("archive block above maximum"));
     }
-    Ok(lz4_flex::compress_prepend_size(&raw).into())
+    Ok((
+        lz4_flex::compress_prepend_size(&raw).into(),
+        raw.len() as u64,
+    ))
 }
 fn unpack(buf: B) -> R<Block> {
     if buf.len() < 4 || u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize > MAX_BLOCK {
@@ -47,7 +50,7 @@ impl Repository {
         from: Position,
         through: u64,
         previous: Blob,
-    ) -> R<(Position, Blob)> {
+    ) -> R<(Position, Blob, u64)> {
         let entries = peer.log_range(from.index + 1, through).await?;
         let mut at = from;
         for e in &entries {
@@ -57,7 +60,7 @@ impl Repository {
             at.index = e.index;
             at.term = e.term;
         }
-        let bytes = tokio::task::spawn_blocking(move || {
+        let (bytes, raw) = tokio::task::spawn_blocking(move || {
             pack(Block {
                 group: from.group,
                 previous,
@@ -66,7 +69,7 @@ impl Repository {
         })
         .await
         .map_err(int_err)??;
-        Ok((at, self.put(bytes).await?))
+        Ok((at, self.put(bytes).await?, raw))
     }
 
     pub async fn archive(
@@ -108,7 +111,7 @@ impl Repository {
         }
         while at.index < through.index {
             let previous = delta.chunks.last().unwrap_or(&delta.prior).clone();
-            let (end, blob) = self.append_block(peer, at, through.index, previous).await?;
+            let (end, blob, _) = self.append_block(peer, at, through.index, previous).await?;
             at = end;
             delta.chunks.push(blob);
         }
