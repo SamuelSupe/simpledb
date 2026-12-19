@@ -24,6 +24,7 @@ struct Write {
     batch: LogBatch,
     queued: Instant,
     done: oneshot::Sender<DbResult<()>>,
+    trace: Option<(u64, u64)>,
 }
 #[derive(Default)]
 struct State {
@@ -110,6 +111,13 @@ impl Journal {
         self.2.state.lock().counters
     }
     pub(crate) async fn sync(&self, batch: LogBatch) -> DbResult<()> {
+        self.sync_ready(batch, None).await
+    }
+    pub(crate) async fn sync_ready(
+        &self,
+        batch: LogBatch,
+        trace: Option<(u64, u64)>,
+    ) -> DbResult<()> {
         if batch.is_empty() {
             return self.healthy();
         }
@@ -121,6 +129,7 @@ impl Journal {
                 batch,
                 queued: Instant::now(),
                 done,
+                trace,
             });
             !std::mem::replace(&mut s.draining, true)
         };
@@ -181,7 +190,14 @@ impl Journal {
                     s.draining = false;
                 }
             }
+            let flush = work
+                .iter()
+                .any(|w| w.trace.is_some())
+                .then(|| self.2.state.lock().counters.flushes);
             for w in work {
+                if let (Some((group, ready)), Some(flush)) = (w.trace, flush) {
+                    tracing::debug!(target:"simpledb::native_perf",group,ready,flush,merged=n,queue_us=start.duration_since(w.queued).as_micros() as u64, service_us=start.elapsed().as_micros() as u64,ok=result.is_ok(),"journal");
+                }
                 let _ = w.done.send(result.clone());
             }
             if result.is_err() {

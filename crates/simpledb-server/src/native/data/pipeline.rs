@@ -100,6 +100,16 @@ pub struct Measurements {
     pub raft_us: u64,
     pub errors: u64,
     pub unknown: u64,
+    pub width_1: u64,
+    pub width_2: u64,
+    pub width_3_4: u64,
+    pub width_5_8: u64,
+    pub width_9_16: u64,
+    pub read_barrier_us: u64,
+    pub read_serial_us: u64,
+    pub read_points: u64,
+    pub serial_wait_us: u64,
+    pub between_waves_us: u64,
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
@@ -129,6 +139,7 @@ struct Worker {
     peer: Peer,
     width: usize,
     coalesce: bool,
+    opts: Optimizations,
     dr: Backup,
     path: PathBuf,
 }
@@ -144,6 +155,7 @@ impl Writer {
             data: Arc::downgrade(&c.data),
             peer,
             width: if c.baseline.write { 1 } else { MAX_WAVE },
+            opts: c.optimizations,
             coalesce: !c.baseline.immediate && !c.baseline.write,
             dr: c.spec.dr.clone(),
             path: c.volume.path.clone(),
@@ -154,6 +166,12 @@ impl Writer {
             budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
             metrics: Default::default(),
         }
+    }
+    pub(super) fn record_read(&self, barrier: Duration, serial: Duration) {
+        let mut stats = self.metrics.lock();
+        stats.read_points += 1;
+        stats.read_barrier_us += barrier.as_micros() as u64;
+        stats.read_serial_us += serial.as_micros() as u64;
     }
     pub(super) fn metrics(&self) -> Measurements {
         *self.metrics.lock()
@@ -208,7 +226,15 @@ impl Worker {
             {
                 tokio::time::sleep_until((first.queued + Duration::from_micros(750)).into()).await;
             }
+            let queued = Instant::now();
             let mut seen = slot.serial.lock().await;
+            {
+                let mut stats = slot.pipeline.metrics.lock();
+                stats.serial_wait_us += queued.elapsed().as_micros() as u64;
+                if let Some(last) = last_wave {
+                    stats.between_waves_us += last.elapsed().as_micros() as u64;
+                }
+            }
             let term = match slot.enter(&self.peer, &mut seen).await {
                 Ok(t) => t,
                 Err(e) => {
@@ -324,6 +350,9 @@ impl Worker {
                     wave_bytes += incoming;
                     hold = Some(reservation);
                 }
+                if self.opts.trace {
+                    tracing::debug!(target:"simpledb::native_perf",tx=%w.id(),term,wait_us=w.queued.elapsed().as_micros() as u64,"data admission");
+                }
                 let cmd = m.command(term, Action::Transaction(Box::new(w.step)));
                 Ok::<_, DbError>((encode(&cmd)?, hold))
             }
@@ -348,6 +377,13 @@ impl Worker {
         let results = self.peer.propose_many(commands).await;
         let mut stats = slot.pipeline.metrics.lock();
         stats.waves += 1;
+        match width {
+            1 => stats.width_1 += 1,
+            2 => stats.width_2 += 1,
+            3..=4 => stats.width_3_4 += 1,
+            5..=8 => stats.width_5_8 += 1,
+            _ => stats.width_9_16 += 1,
+        }
         stats.peak_width = stats.peak_width.max(width);
         stats.validate_us += before.duration_since(start).as_micros() as u64;
         stats.raft_us += before.elapsed().as_micros() as u64;

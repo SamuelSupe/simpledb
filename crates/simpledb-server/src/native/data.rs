@@ -305,8 +305,14 @@ impl Cluster {
         {
             let slot = self.data.local(id)?;
             let m = &slot.machine;
+            let before = std::time::Instant::now();
             let mut at = peer.read_index().await?;
+            let locked = std::time::Instant::now();
             let mut seen = slot.serial.lock().await;
+            if matches!(q, DataRead::PointBarrier(..) | DataRead::SmallPoint(..)) {
+                slot.pipeline
+                    .record_read(locked.duration_since(before), locked.elapsed());
+            }
             if slot.enter(peer, &mut seen).await? != at.term {
                 return Err(DbError::WriterFenced);
             }

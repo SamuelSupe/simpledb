@@ -1,4 +1,6 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
+mod optimizations;
+pub use optimizations::Optimizations;
 mod backup;
 mod clock;
 mod compute;
@@ -96,6 +98,7 @@ impl Baseline {
 }
 pub struct Cluster {
     pub baseline: Baseline,
+    pub optimizations: Optimizations,
     initial_leaders: std::collections::BTreeMap<u64, u64>,
     pub spec: Arc<ClusterSpec>,
     pub member: simpledb_common::native::Node,
@@ -175,6 +178,9 @@ impl Cluster {
     ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
         let baseline = Baseline::from_env()?;
+        let optimizations = Optimizations::parse(
+            &std::env::var("SIMPLEDB_NATIVE_OPTIMIZATIONS").unwrap_or_default(),
+        )?;
         let pod = membership::pod_identity()?;
         let volume = Volume::open_as(
             &spec,
@@ -203,6 +209,7 @@ impl Cluster {
             initial_leaders: membership::initial_leaders(&spec),
             topology: membership::Topology::new(known),
             baseline,
+            optimizations,
             backup,
             data,
             net,

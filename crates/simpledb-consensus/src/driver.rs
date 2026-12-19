@@ -86,6 +86,8 @@ struct Driver {
     applied: u64,
     applied_term: u64,
     last_config: u64,
+    trace_ready: bool,
+    last_quorum: u64,
     configs: BTreeMap<u64, raft::eraftpb::ConfState>,
 }
 
@@ -212,6 +214,8 @@ impl Peer {
             applied,
             applied_term,
             last_config: applied,
+            trace_ready: settings.trace_ready,
+            last_quorum: applied,
         };
         driver.ready().await?;
         driver.publish();
@@ -622,6 +626,18 @@ impl Driver {
     async fn ready(&mut self) -> DbResult<()> {
         self.node.store().journal.healthy()?;
         while self.node.has_ready() {
+            let commit = self.node.raft.raft_log.committed;
+            if commit > self.last_quorum {
+                for (&index, prop) in self.pending.range((self.last_quorum + 1)..=commit) {
+                    let us = prop.sent.elapsed().as_micros() as u64;
+                    self.counters.quorum_samples += 1;
+                    self.counters.quorum_advance_us += us;
+                    if self.trace_ready {
+                        tracing::debug!(target:"simpledb::native_perf",group=self.spec.group.id,index,term=self.node.raft.term,quorum_us=us,"commit observed");
+                    }
+                }
+                self.last_quorum = commit;
+            }
             let mut rd = self.node.ready();
             if !rd.snapshot().is_empty() {
                 let snap = rd.snapshot();
@@ -638,7 +654,19 @@ impl Driver {
             self.dispatch(rd.take_messages(), &mut failed);
             if !batch.is_empty() {
                 let before = Instant::now();
-                self.node.store().journal.sync(batch).await?;
+                let trace = self.trace_ready.then(|| (self.spec.group.id, rd.number()));
+                if let Some((group, ready)) = trace {
+                    tracing::debug!(target:"simpledb::native_perf",group,ready,peer=self.spec.peer,leader=self.node.raft.leader_id,term=self.node.raft.term,config=self.last_config,first=rd.entries().first().map(|e|e.index),last=rd.entries().last().map(|e|e.index),commit=rd.hs().map(|h|h.commit),must_sync=rd.must_sync(),"ready");
+                }
+                if !rd.must_sync()
+                    && self
+                        .endpoint
+                        .upgrade()
+                        .is_some_and(|e| e.tx.capacity() < e.settings.queue)
+                {
+                    self.counters.progress_with_backlog += 1;
+                }
+                self.node.store().journal.sync_ready(batch, trace).await?;
                 let elapsed = before.elapsed().as_micros() as u64;
                 self.counters.ready_sync_us += elapsed;
                 // Account for commit-only progress separately. Both paths
@@ -891,6 +919,13 @@ impl Driver {
                 r.waiters.push((deadline, reply));
                 self.waiting += 1;
                 self.counters.read_requests += 1;
+                if let Some(peer) = self.endpoint.upgrade() {
+                    self.counters.read_queue_us += peer
+                        .settings
+                        .deadline
+                        .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                        .as_micros() as u64;
+                }
                 self.counters.peak_read_batch =
                     self.counters.peak_read_batch.max(r.waiters.len() as u64);
                 return Ok(());

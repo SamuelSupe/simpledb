@@ -51,6 +51,10 @@ pub struct PipelineStats {
     pub apply_us: u64,
     pub applied_commands: u64,
     pub barrier_us: u64,
+    pub quorum_advance_us: u64,
+    pub quorum_samples: u64,
+    pub read_queue_us: u64,
+    pub progress_with_backlog: u64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
@@ -97,6 +101,7 @@ pub struct Settings {
     /// Permit the library to piggyback an empty commit notification on the
     /// next append or heartbeat. This changes no local sync or quorum rule.
     pub piggyback_commits: bool,
+    pub trace_ready: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +116,7 @@ impl Default for Settings {
             batch_reads: true,
             batch_proposals: true,
             piggyback_commits: false,
+            trace_ready: false,
         }
     }
 }
