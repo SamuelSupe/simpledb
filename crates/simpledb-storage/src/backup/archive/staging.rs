@@ -23,6 +23,21 @@ pub struct ArchiveMetrics {
     pub seal_us: u64,
     pub upload_us: u64,
     pub publish_us: u64,
+    pub shadow_verified: u64,
+    pub shadow_deferred: u64,
+    pub shadow_sequence: u64,
+    pub shadow_safe_ts: u64,
+    pub shadow_transactions: u64,
+    pub shadow_groups: BTreeMap<u64, ShadowProgress>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShadowProgress {
+    pub applied: u64,
+    pub uploaded: u64,
+    pub protected: u64,
+    pub safe_ts: u64,
+    pub config_index: u64,
 }
 
 #[derive(Default)]

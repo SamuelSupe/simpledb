@@ -118,10 +118,8 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        replay_archive(s.clone()).await.unwrap().proof().unwrap(),
-        before
-    );
+    let anchor = replay_archive(s.clone()).await.unwrap();
+    assert_eq!(anchor.proof().unwrap(), before);
     let last = write(&router, 2, "staged", "last".into()).await.unwrap();
     let published = meta.publish_round(true).await.unwrap();
     assert!(published.sequence > before.sequence);
@@ -132,6 +130,57 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     for (ts, value) in [(first, "first"), (last, "last")] {
         assert_eq!(view.get_raw(b"staged", ts).await.unwrap().unwrap(), value);
     }
+    assert!(meta.optimizations.shadow_cut);
+    // A local D follower may still be installing Protect. Wait for its
+    // replicated progress before asking the M node to attest the cut.
+    timeout(Duration::from_secs(5), async {
+        while (2..=4)
+            .any(|id| meta.local_machine(id).unwrap().cursor().publication < published.sequence)
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before_shadow = meta.recovery().await.unwrap();
+    let from = anchor.manifest.pieces[&2].position;
+    let through = restored.manifest.pieces[&2].position;
+    let caller = nodes
+        .values()
+        .find(|n| !n.cluster.net.peer(2).unwrap().status().is_leader())
+        .unwrap();
+    let DataReply::ArchiveWitness(w) = caller
+        .cluster
+        .read_group(2, DataRead::ArchiveWitness { from, through })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a remote range witness")
+    };
+    assert_eq!((w.from, w.through), (from, through));
+    assert!(w.protected >= through.index);
+    assert_eq!(meta.verify_shadow_cut().await.unwrap(), published.sequence);
+    let metrics = meta.archive_metrics();
+    assert_eq!(metrics.shadow_safe_ts, restored.manifest.safe_ts);
+    assert_eq!(metrics.shadow_groups.len(), published.through.len());
+    assert!(metrics.shadow_transactions >= 3);
+    for (&id, piece) in &restored.manifest.pieces {
+        let f = &metrics.shadow_groups[&id];
+        assert_eq!(f.uploaded, piece.position.index);
+        assert!(f.applied >= f.uploaded && f.protected >= f.uploaded);
+        assert_eq!(f.safe_ts, restored.manifest.safe_ts);
+    }
+    let after_shadow = meta.recovery().await.unwrap();
+    assert_eq!(before_shadow.active, after_shadow.active);
+    assert_eq!(before_shadow.safe_ts, after_shadow.safe_ts);
+    assert_eq!(before_shadow.baseline, after_shadow.baseline);
+    assert_eq!(replay_archive(s.clone()).await.unwrap().head, restored.head);
+    // A base rollover has no independent interval to verify. Keep the last
+    // proven frontier even though the official sequence is now higher.
+    let base = meta.roll_base().await.unwrap();
+    assert!(base.sequence > published.sequence);
+    assert!(meta.verify_shadow_cut().await.is_err());
+    assert_eq!(meta.archive_metrics().shadow_sequence, published.sequence);
     drop(router);
     drop(data);
     drop(meta);

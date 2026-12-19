@@ -20,6 +20,7 @@ pub(super) struct Backup {
     pub(super) publisher: RwLock<Option<Publisher>>,
     pub(super) serial: tokio::sync::Mutex<()>,
     pub(super) rebuilding: tokio::sync::Mutex<()>,
+    pub(super) shadow: tokio::sync::Mutex<()>,
     pub(super) metrics: RwLock<ArchiveMetrics>,
 }
 impl Backup {
@@ -29,6 +30,7 @@ impl Backup {
             publisher: Default::default(),
             serial: Default::default(),
             rebuilding: Default::default(),
+            shadow: Default::default(),
             metrics: Default::default(),
         }
     }

@@ -14,6 +14,7 @@ use simpledb_storage::{
     engine::native::DataMachine,
 };
 use std::collections::BTreeMap;
+mod shadow;
 
 #[derive(Serialize)]
 pub struct VerifiedBase {

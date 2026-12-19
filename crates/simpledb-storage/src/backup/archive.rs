@@ -3,8 +3,10 @@
 use super::*;
 use simpledb_consensus::{Peer, Record, RecordKind, StateMachine};
 mod staging;
-pub use staging::ArchiveMetrics;
+mod witness;
 pub(super) use staging::Staging;
+pub use staging::{ArchiveMetrics, ShadowProgress};
+pub use witness::ArchiveWitness;
 const MAGIC: [u8; 4] = *b"SDA1";
 const MAX_BLOCK: usize = 48 << 20;
 
@@ -131,6 +133,19 @@ impl Repository {
         piece: &Piece,
         machine: &dyn StateMachine,
     ) -> R<u64> {
+        self.replay_inner(owner, round, prev, piece, machine, None)
+            .await
+    }
+
+    async fn replay_inner(
+        &self,
+        owner: &Owner,
+        round: u64,
+        prev: &Piece,
+        piece: &Piece,
+        machine: &dyn StateMachine,
+        mut journal: Option<&mut Sha256>,
+    ) -> R<u64> {
         let d: Delta = decode(&self.get(&piece.content).await?)?;
         if d.magic != MAGIC
             || d.owner != *owner
@@ -159,6 +174,9 @@ impl Repository {
                 return Err(cor("broken block chain"));
             }
             for e in block.entries {
+                if let Some(hasher) = &mut journal {
+                    witness::observe(hasher, &e)?;
+                }
                 if at.index.checked_add(1) != Some(e.index)
                     || e.term < at.term
                     || e.index > d.through.index

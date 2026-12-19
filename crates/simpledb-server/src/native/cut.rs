@@ -268,10 +268,22 @@ impl Cluster {
         Ok(proof)
     }
     pub(super) async fn archive_worker(self: Arc<Self>, stop: watch::Receiver<bool>) {
+        // Keep CPU-bound offline recovery off the publication future. A
+        // diagnostic failure must never stop the normal cut loop.
+        let observer =
+            (self.optimizations.shadow_cut && self.spec.dr.mode == Mode::Balanced).then(|| {
+                let (node, end) = (self.clone(), stop.clone());
+                tokio::spawn(async move { node.shadow_worker(end).await })
+            });
         tokio::join!(
             self.publish_worker(stop.clone()),
             self.preupload_worker(stop)
         );
+        if let Some(task) = observer
+            && let Err(e) = task.await
+        {
+            tracing::warn!(%e,"shadow verifier exited");
+        }
     }
 
     // Run where Archive will execute: the leader of each individual group.
