@@ -16,6 +16,7 @@ clap.workspace = true
 serde_json.workspace = true
 simpledb-catalog.workspace = true
 simpledb-common.workspace = true
+simpledb-mysql-proxy.workspace = true
 simpledb-router.workspace = true
 simpledb-server.workspace = true
 simpledb-sql.workspace = true

@@ -1,0 +1,1109 @@
+use crate::config::{ProxyError as E, ProxyResult as Res, ensure, normalize_sql_state};
+use crate::upstream::UpstreamQueryResult as UpRes;
+use bigdecimal::BigDecimal;
+use bytes::{BufMut, Bytes, BytesMut};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use simpledb_common::{ColumnMeta as Meta, Datum as D, types::parse_timestamp_str};
+use std::{collections::HashMap, fmt::Write as _, io::ErrorKind, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub mod packet {
+    pub use super::{
+        PacketIo, put_lenenc_bytes, put_lenenc_int, put_lenenc_str, read_lenenc_bytes,
+        read_lenenc_int, read_nul_bytes,
+    };
+}
+pub mod resultset {
+    pub use super::{WireOpts, decode_binary_params, write_binary_resultset, write_text_resultset};
+}
+
+pub const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+pub const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+pub const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+pub const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+pub const CLIENT_SSL: u32 = 0x0000_0800;
+pub const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+pub const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+pub const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+pub const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+pub const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+pub const CLIENT_CONNECT_ATTRS: u32 = 0x0010_0000;
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+pub const CLIENT_SESSION_TRACK: u32 = 0x0080_0000;
+pub const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+
+pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
+pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
+pub const SERVER_SESSION_STATE_CHANGED: u16 = 0x4000;
+pub const SESSION_TRACK_SCHEMA: u8 = 0x01;
+
+pub const COM_QUIT: u8 = 0x01;
+pub const COM_INIT_DB: u8 = 0x02;
+pub const COM_QUERY: u8 = 0x03;
+pub const COM_FIELD_LIST: u8 = 0x04;
+pub const COM_STATISTICS: u8 = 0x09;
+pub const COM_PING: u8 = 0x0E;
+pub const COM_STMT_PREPARE: u8 = 0x16;
+pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+pub const COM_STMT_CLOSE: u8 = 0x19;
+pub const COM_STMT_RESET: u8 = 0x1A;
+pub const COM_SET_OPTION: u8 = 0x1B;
+pub const COM_RESET_CONNECTION: u8 = 0x1F;
+
+pub const CHARSET_UTF8MB4_GENERAL_CI: u16 = 45;
+pub const CHARSET_BINARY: u16 = 63;
+
+pub const MYSQL_TYPE_TINY: u8 = 0x01;
+pub const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub const MYSQL_TYPE_LONG: u8 = 0x03;
+pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub const MYSQL_TYPE_NULL: u8 = 0x06;
+pub const MYSQL_TYPE_TIMESTAMP: u8 = 0x07;
+pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub const MYSQL_TYPE_INT24: u8 = 0x09;
+pub const MYSQL_TYPE_DATE: u8 = 0x0A;
+pub const MYSQL_TYPE_TIME: u8 = 0x0B;
+pub const MYSQL_TYPE_DATETIME: u8 = 0x0C;
+pub const MYSQL_TYPE_YEAR: u8 = 0x0D;
+pub const MYSQL_TYPE_BIT: u8 = 0x10;
+pub const MYSQL_TYPE_JSON: u8 = 0xF5;
+pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xF6;
+pub const MYSQL_TYPE_BLOB: u8 = 0xFC;
+pub const MYSQL_TYPE_VAR_STRING: u8 = 0xFD;
+
+pub const BLOB_FLAG: u16 = 0x0010;
+pub const UNSIGNED_FLAG: u16 = 0x0020;
+pub const BINARY_FLAG: u16 = 0x0080;
+pub const NUM_FLAG: u16 = 0x8000;
+pub const MAX_FRAME_PAYLOAD: usize = 0x00FF_FFFF;
+
+pub type ColTy = (u8, u16, u32, u8);
+type Row = Vec<D>;
+pub type UpOut = (u64, Option<u64>, Option<String>, i64);
+#[derive(Clone, Copy)]
+pub struct WireOpts(pub u32, pub u16, pub bool, pub bool);
+impl WireOpts {
+    pub fn eff(self) -> u16 {
+        self.1 | (u16::from(self.3) * SERVER_MORE_RESULTS_EXISTS)
+    }
+}
+
+pub struct WireBuf {
+    pub buf: BytesMut,
+    pub seq: u8,
+    sc: String,
+    hex: Vec<u8>,
+    defs: Vec<ColTy>,
+}
+impl Default for WireBuf {
+    fn default() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(16_384),
+            seq: 0,
+            sc: String::new(),
+            hex: Vec::new(),
+            defs: Vec::new(),
+        }
+    }
+}
+impl WireBuf {
+    pub fn frame(&mut self, p: &[u8]) {
+        let mut off = 0;
+        loop {
+            let n = (p.len() - off).min(MAX_FRAME_PAYLOAD);
+            self.buf.reserve(4 + n);
+            let h = [n as u8, (n >> 8) as u8, (n >> 16) as u8, self.seq];
+            self.buf.put_slice(&h);
+            self.seq = self.seq.wrapping_add(1);
+            self.buf.put_slice(&p[off..off + n]);
+            off += n;
+            if n < MAX_FRAME_PAYLOAD {
+                break;
+            }
+        }
+    }
+    fn finish(&mut self, hdr: usize) {
+        let n = self.buf.len() - hdr - 4;
+        if n < MAX_FRAME_PAYLOAD {
+            let h = [n as u8, (n >> 8) as u8, (n >> 16) as u8, self.seq];
+            self.buf[hdr..hdr + 4].copy_from_slice(&h);
+            self.seq = self.seq.wrapping_add(1);
+        } else {
+            let body = self.buf.split_off(hdr + 4);
+            self.buf.truncate(hdr);
+            self.frame(&body);
+        }
+    }
+    fn shrink_scratch(&mut self) {
+        if self.buf.capacity() > 262_144 {
+            self.buf = BytesMut::with_capacity(16_384);
+        }
+        if self.hex.capacity() > 65_536 {
+            self.hex = Vec::new();
+        } else {
+            self.hex.clear();
+        }
+        if self.sc.capacity() > 65_536 {
+            self.sc = String::new();
+        } else {
+            self.sc.clear();
+        }
+        if self.defs.capacity() > 256 {
+            self.defs = Vec::new();
+        } else {
+            self.defs.clear();
+        }
+    }
+    pub fn ok(&mut self, caps: u32, aff: u64, lid: u64, mut fl: u16, db: Option<&str>) {
+        let track = db.filter(|_| caps & CLIENT_SESSION_TRACK != 0);
+        fl |= u16::from(track.is_some()) * SERVER_SESSION_STATE_CHANGED;
+        let hdr = self.buf.len();
+        self.buf.put_slice(&[0; 5]);
+        put_lenenc_int(&mut self.buf, aff);
+        put_lenenc_int(&mut self.buf, lid);
+        self.buf.put_u16_le(fl);
+        self.buf.put_u16_le(0);
+        if let Some(s) = track {
+            let mut inner = BytesMut::with_capacity(s.len() + 9);
+            put_lenenc_str(&mut inner, s);
+            let mut ch = BytesMut::with_capacity(inner.len() + 10);
+            ch.put_u8(SESSION_TRACK_SCHEMA);
+            put_lenenc_bytes(&mut ch, &inner);
+            self.buf.put_u8(0);
+            put_lenenc_bytes(&mut self.buf, &ch);
+        }
+        self.finish(hdr);
+    }
+    pub fn eof_if(&mut self, caps: u32, fl: u16) {
+        if caps & CLIENT_DEPRECATE_EOF == 0 {
+            let s = fl.to_le_bytes();
+            self.frame(&[0xFE, 0, 0, s[0], s[1]]);
+        }
+    }
+    pub fn rowset_eof(&mut self, caps: u32, fl: u16) {
+        let s = fl.to_le_bytes();
+        let n = 5 + usize::from(caps & CLIENT_DEPRECATE_EOF != 0) * 2;
+        self.frame(&[0xFE, 0, 0, s[0], s[1], 0, 0][..n]);
+    }
+    pub fn col(&mut self, nm: (&str, &str, &str), ty: ColTy, def: Option<Option<&str>>) {
+        let (ft, fl, len, dec) = ty;
+        let utf = matches!(ft, 0xFD | 0xF5) || (ft == 0xFC && fl & BINARY_FLAG == 0);
+        let cs: u16 = if utf { 45 } else { 63 };
+        let hdr = self.buf.len();
+        self.buf.put_slice(&[0; 4]);
+        for s in ["def", nm.0, nm.1, nm.1, nm.2, nm.2] {
+            put_lenenc_str(&mut self.buf, s);
+        }
+        let (c, l, f) = (cs.to_le_bytes(), len.to_le_bytes(), fl.to_le_bytes());
+        let t = [
+            12, c[0], c[1], l[0], l[1], l[2], l[3], ft, f[0], f[1], dec, 0, 0,
+        ];
+        self.buf.put_slice(&t);
+        match def {
+            Some(Some(v)) => put_lenenc_str(&mut self.buf, v),
+            Some(None) => self.buf.put_u8(0xFB),
+            None => {}
+        }
+        self.finish(hdr);
+    }
+    fn write_rs_header(&mut self, db: &str, o: WireOpts, cols: &[Meta], rows: &[Row]) -> usize {
+        self.defs.clear();
+        self.defs.reserve(cols.len());
+        for (i, c) in cols.iter().enumerate() {
+            self.defs.push(col_ty_from_simpledb(&c.data_type, rows, i));
+        }
+        let eff = o.eff();
+        let mut h = [0u8; 9];
+        let hn = encode_lenenc_int_arr(self.defs.len() as u64, &mut h);
+        self.frame(&h[..hn]);
+        for (i, c) in cols.iter().enumerate() {
+            let ty = self.defs[i];
+            self.col((db, "", &c.name), ty, None);
+        }
+        self.eof_if(o.0, eff);
+        (self.defs.len() + 2).div_ceil(8)
+    }
+    fn write_rs_row(&mut self, bin: bool, blen: usize, row: &[D]) -> Res<()> {
+        let hdr = self.buf.len();
+        self.buf.put_slice(&[0; 4]);
+        if bin {
+            self.buf.put_u8(0);
+            self.buf.resize(self.buf.len() + blen, 0);
+        }
+        let ncols = self.defs.len();
+        for i in 0..ncols {
+            let ty = self.defs[i];
+            let v = row.get(i).unwrap_or(&D::Null);
+            if v.is_null() {
+                if bin {
+                    self.buf[hdr + 5 + (i + 2) / 8] |= 1 << ((i + 2) % 8);
+                } else {
+                    self.buf.put_u8(0xFB);
+                }
+            } else if let Err(e) = self.write_cell(bin, ty, v) {
+                self.buf.truncate(hdr);
+                return Err(e);
+            }
+        }
+        self.finish(hdr);
+        Ok(())
+    }
+    pub fn datum_rs(&mut self, db: &str, o: WireOpts, cols: &[Meta], rows: &[Row]) -> Res<()> {
+        let (rs_start, rs_seq) = (self.buf.len(), self.seq);
+        let blen = self.write_rs_header(db, o, cols, rows);
+        let eff = o.eff();
+        for row in rows {
+            if let Err(e) = self.write_rs_row(o.2, blen, row) {
+                self.buf.truncate(rs_start);
+                self.seq = rs_seq;
+                return Err(e);
+            }
+        }
+        self.rowset_eof(o.0, eff);
+        Ok(())
+    }
+    pub fn upstream_res(&mut self, db: &str, o: WireOpts, r: &UpRes) -> Res<UpOut> {
+        let mut lsn = r.lsn.max(r.commit_lsn);
+        if !r.results.is_empty() {
+            let (mut lid, mut ndb, mut aff) = (None, None, 0);
+            for (i, sub) in r.results.iter().enumerate() {
+                let so = WireOpts(o.0, o.1, o.2, o.3 || i + 1 < r.results.len());
+                let (sl, slid, sndb, saff) = self.upstream_res(db, so, sub)?;
+                (lsn, lid, ndb, aff) = (lsn.max(sl), slid.or(lid), sndb.or(ndb), saff);
+            }
+            return Ok((lsn, lid, ndb, aff));
+        }
+        let aff = if r.columns.is_empty() {
+            let (lid, ndb) = (r.last_insert_id.unwrap_or(0), r.new_database.as_deref());
+            self.ok(o.0, r.rows_affected, lid, o.eff(), ndb);
+            r.rows_affected as i64
+        } else {
+            self.datum_rs(db, o, &r.columns, &r.rows)?;
+            -1
+        };
+        Ok((lsn, r.last_insert_id, r.new_database.clone(), aff))
+    }
+    fn put_u64_text(&mut self, mut v: u64) {
+        if v == 0 {
+            put_lenenc_bytes(&mut self.buf, b"0");
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        while v > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        put_lenenc_bytes(&mut self.buf, &tmp[i..]);
+    }
+    fn put_i64_text(&mut self, v: i64) {
+        if v >= 0 {
+            self.put_u64_text(v as u64);
+            return;
+        }
+        let mut tmp = [0u8; 21];
+        let mut i = tmp.len();
+        let mut mag = v.unsigned_abs();
+        while mag > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        i -= 1;
+        tmp[i] = b'-';
+        put_lenenc_bytes(&mut self.buf, &tmp[i..]);
+    }
+    fn put_disp(&mut self, v: impl std::fmt::Display) {
+        self.sc.clear();
+        let _ = write!(self.sc, "{v}");
+        put_lenenc_str(&mut self.buf, &self.sc);
+    }
+    fn write_cell(&mut self, bin: bool, ty: ColTy, v: &D) -> Res<()> {
+        let (ft, bi) = (ty.0, bin && ty.0 != MYSQL_TYPE_JSON);
+        let is_bin_temporal = bi && matches!(ft, 0x0A | 0x0B | 0x0C | 0x07);
+        match v {
+            D::Bool(b) if ft == MYSQL_TYPE_BIT => put_bit(&mut self.buf, ty.2, u64::from(*b)),
+            D::Int64(n) if ft == MYSQL_TYPE_BIT => put_bit(&mut self.buf, ty.2, *n as u64),
+            D::UInt64(n) if ft == MYSQL_TYPE_BIT => put_bit(&mut self.buf, ty.2, *n),
+            D::Bool(b) if bi && put_bin_int(&mut self.buf, ft, u64::from(*b)) => {}
+            D::Bool(b) if bi && ft == 0x05 => self.buf.put_f64_le(f64::from(*b)),
+            D::Bool(b) if bi && ft == 0x04 => self.buf.put_f32_le(f32::from(*b)),
+            D::Bool(_) | D::Int64(_) | D::UInt64(_) | D::Float64(_) if is_bin_temporal => {
+                return Err(E::mysql(1292, "22007", "invalid binary temporal value"));
+            }
+            D::Bool(b) => {
+                const B: [[&[u8]; 2]; 2] = [[b"0", b"1"], [b"false", b"true"]];
+                put_lenenc_bytes(&mut self.buf, B[usize::from(ft == 0xF5)][usize::from(*b)]);
+            }
+            D::Int64(n) if bi && put_bin_int(&mut self.buf, ft, *n as u64) => {}
+            D::Int64(n) if bi && ft == 0x05 => self.buf.put_f64_le(*n as f64),
+            D::Int64(n) if bi && ft == 0x04 => self.buf.put_f32_le(*n as f32),
+            D::UInt64(n) if bi && put_bin_int(&mut self.buf, ft, *n) => {}
+            D::UInt64(n) if bi && ft == 0x05 => self.buf.put_f64_le(*n as f64),
+            D::UInt64(n) if bi && ft == 0x04 => self.buf.put_f32_le(*n as f32),
+            D::Float64(f) if bi && ft == 0x05 => self.buf.put_f64_le(*f),
+            D::Float64(f) if bi && ft == 0x04 => self.buf.put_f32_le(*f as f32),
+            D::Float64(f)
+                if bi
+                    && put_bin_int(
+                        &mut self.buf,
+                        ft,
+                        if ty.1 & UNSIGNED_FLAG != 0 {
+                            *f as u64
+                        } else {
+                            (*f as i64) as u64
+                        },
+                    ) => {}
+            D::Int64(0) | D::UInt64(0) if !bi && ft == MYSQL_TYPE_YEAR => {
+                put_lenenc_bytes(&mut self.buf, b"0000")
+            }
+            D::Int64(n) => self.put_i64_text(*n),
+            D::UInt64(n) => self.put_u64_text(*n),
+            D::Float64(f) => self.put_disp(f),
+            D::Bytes(b) => put_lenenc_bytes(&mut self.buf, b),
+            D::Date(d) if bi && matches!(ft, 0x0A | 0x0C | 0x07) => {
+                let us = i64::from(*d)
+                    .checked_mul(86_400_000_000)
+                    .ok_or_else(|| E::mysql(1292, "22007", "date out of range"))?;
+                put_bin_dt(&mut self.buf, ts_parts(us)?);
+            }
+            D::Timestamp(us) if bi && matches!(ft, 0x0A | 0x0C | 0x07) => {
+                let mut p = ts_parts(*us)?;
+                if ft == 0x0A {
+                    p = (p.0, p.1, p.2, 0, 0, 0, 0);
+                }
+                put_bin_dt(&mut self.buf, p);
+            }
+            D::Jsonb(j) => put_lenenc_str(&mut self.buf, &j.as_ref().to_json_string()),
+            D::String(s) | D::Enum(_, s) => self.cell_str(bin, ty, s)?,
+            x => self.cell_str(bin, ty, &x.to_string_lossy().unwrap_or_default())?,
+        }
+        Ok(())
+    }
+    fn cell_str(&mut self, bin: bool, (ft, fl, _, dec): ColTy, s: &str) -> Res<()> {
+        let is_hex = ft == MYSQL_TYPE_BLOB && fl & BINARY_FLAG != 0 && s.len().is_multiple_of(2);
+        if ft == MYSQL_TYPE_JSON {
+            self.hex.clear();
+            let _ = serde_json::to_writer(&mut self.hex, s);
+            put_lenenc_bytes(&mut self.buf, &self.hex);
+        } else if is_hex && {
+            self.hex.resize(s.len() / 2, 0);
+            hex::decode_to_slice(s, &mut self.hex).is_ok()
+        } {
+            put_lenenc_bytes(&mut self.buf, &self.hex);
+        } else if !bin {
+            if matches!(ft, 0x0C | 0x07)
+                && let Some((b, f)) = s.split_once('.')
+            {
+                let fd = &f[..f.bytes().take_while(u8::is_ascii_digit).count()];
+                let t = usize::from(dec.min(6));
+                if t > 0 {
+                    self.sc.clear();
+                    let _ = write!(self.sc, "{b}.{fd:0<t$}");
+                    put_lenenc_bytes(&mut self.buf, &self.sc.as_bytes()[..b.len() + 1 + t]);
+                } else {
+                    let o = if fd.bytes().all(|x| x == b'0') {
+                        b
+                    } else {
+                        &s[..b.len() + 1 + fd.len()]
+                    };
+                    put_lenenc_str(&mut self.buf, o);
+                }
+            } else {
+                put_lenenc_str(&mut self.buf, s);
+            }
+        } else if matches!(ft, 0x0A | 0x0C | 0x07) {
+            let mut p = dt_parts(s)?;
+            if ft == 0x0A {
+                p = (p.0, p.1, p.2, 0, 0, 0, 0);
+            }
+            put_bin_dt(&mut self.buf, p);
+        } else if ft == MYSQL_TYPE_TIME {
+            put_bin_time(&mut self.buf, s)?;
+        } else {
+            let t = s.trim();
+            match ft {
+                0x01 | 0x02 | 0x0D | 0x03 | 0x09 | 0x08 => {
+                    let u = fl & UNSIGNED_FLAG != 0;
+                    let b = if u {
+                        t.parse()
+                    } else {
+                        t.parse::<i64>().map(|x| x as u64)
+                    };
+                    put_bin_int(&mut self.buf, ft, b.map_err(E::proto)?);
+                }
+                0x04 => self.buf.put_f32_le(t.parse().map_err(E::proto)?),
+                0x05 => self.buf.put_f64_le(t.parse().map_err(E::proto)?),
+                _ => put_lenenc_str(&mut self.buf, s),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct PacketIo<S> {
+    pub(crate) io: S,
+    rd: BytesMut,
+    pub(crate) w: WireBuf,
+    net_read_timeout: Duration,
+    net_write_timeout: Duration,
+}
+impl<S: AsyncRead + AsyncWrite + Unpin> PacketIo<S> {
+    pub fn new(io: S) -> Self {
+        Self::with_timeouts(io, Duration::from_secs(30), Duration::from_secs(60))
+    }
+    pub fn with_timeouts(io: S, net_read_timeout: Duration, net_write_timeout: Duration) -> Self {
+        Self {
+            io,
+            rd: BytesMut::with_capacity(16_384),
+            w: WireBuf::default(),
+            net_read_timeout,
+            net_write_timeout,
+        }
+    }
+    pub fn into_inner(self) -> S {
+        self.io
+    }
+    async fn fill(&mut self, n: usize) -> Res<()> {
+        while self.rd.len() < n {
+            self.rd.reserve((n - self.rd.len()).min(65_536));
+            let got = self.io.read_buf(&mut self.rd).await?;
+            ensure!(got != 0, E::ConnectionClosed);
+        }
+        Ok(())
+    }
+    async fn fill_timed(&mut self, n: usize) -> Res<()> {
+        if self.rd.len() >= n {
+            return Ok(());
+        }
+        tokio::time::timeout(self.net_read_timeout, self.fill(n))
+            .await
+            .map_err(|_| {
+                E::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "net_read_timeout exceeded",
+                ))
+            })?
+    }
+    /// Unbuffered read for initial handshake so pipelined TLS ClientHello stays intact (BUG-11/12).
+    pub async fn read_packet_unbuffered(&mut self, max: usize) -> Res<Bytes> {
+        let mut h = [0u8; 4];
+        if let Err(e) = self.io.read_exact(&mut h).await {
+            return Err(if e.kind() == ErrorKind::UnexpectedEof {
+                E::ConnectionClosed
+            } else {
+                e.into()
+            });
+        }
+        let len = u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize;
+        self.w.seq = h[3].wrapping_add(1);
+        ensure!(len <= max, E::too_large(max));
+        let (mut buf, mut rem, mut tmp) = (Vec::with_capacity(len.min(4096)), len, [0u8; 4096]);
+        while rem > 0 {
+            let n = self.io.read(&mut tmp[..rem.min(4096)]).await?;
+            ensure!(n != 0, E::ConnectionClosed);
+            buf.extend_from_slice(&tmp[..n]);
+            rem -= n;
+        }
+        Ok(buf.into())
+    }
+    /// Buffered read with continuation sequence check, per-frame net_read_timeout, and fatal 1153 on oversize.
+    pub async fn read_packet(&mut self, max: usize) -> Res<Bytes> {
+        let (mut body, mut prev) = (BytesMut::new(), None::<u8>);
+        loop {
+            if prev.is_none() {
+                self.fill(4).await?;
+            } else {
+                self.fill_timed(4).await?;
+            }
+            let h = self.rd.split_to(4);
+            let (len, s) = (u32::from_le_bytes([h[0], h[1], h[2], 0]) as usize, h[3]);
+            self.w.seq = s.wrapping_add(1);
+            let seq_ok = prev.is_none_or(|p| s == p.wrapping_add(1));
+            ensure!(seq_ok, E::fatal(1156, "08S01", "packets out of order"));
+            ensure!(body.len().saturating_add(len) <= max, E::too_large(max));
+            self.fill_timed(len).await?;
+            let chunk = self.rd.split_to(len);
+            if len < MAX_FRAME_PAYLOAD {
+                if prev.is_none() {
+                    return Ok(chunk.freeze());
+                }
+                body.extend_from_slice(&chunk);
+                return Ok(body.freeze());
+            }
+            body.extend_from_slice(&chunk);
+            prev = Some(s);
+        }
+    }
+    pub async fn write_packet(&mut self, p: &[u8]) -> Res<()> {
+        self.w.frame(p);
+        if self.w.buf.len() >= 65_536 {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+    /// Stream a resultset with incremental 64 KiB flushing and safe rollback on mid-rowset errors.
+    pub async fn write_datum_rs(
+        &mut self,
+        db: &str,
+        o: WireOpts,
+        cols: &[Meta],
+        rows: &[Row],
+    ) -> Res<()> {
+        let (rs_start, rs_seq) = (self.w.buf.len(), self.w.seq);
+        let mut flushed_any = false;
+        let blen = self.w.write_rs_header(db, o, cols, rows);
+        let eff = o.eff();
+        for row in rows {
+            if self.w.buf.len() >= 65_536 {
+                self.flush_buf_only().await?;
+                flushed_any = true;
+            }
+            if let Err(e) = self.w.write_rs_row(o.2, blen, row) {
+                if !flushed_any {
+                    self.w.buf.truncate(rs_start);
+                    self.w.seq = rs_seq;
+                }
+                // If earlier rows were already flushed, `write_rs_row` truncated the failed row back
+                // to `hdr`, so the caller's `send_err` cleanly emits a valid MySQL ERR packet in
+                // place of the next row packet without desyncing the TCP stream.
+                return Err(e);
+            }
+        }
+        self.w.rowset_eof(o.0, eff);
+        if self.w.buf.len() >= 65_536 {
+            self.flush_buf_only().await?;
+        }
+        Ok(())
+    }
+    pub async fn write_upstream_res(&mut self, db: &str, o: WireOpts, r: &UpRes) -> Res<UpOut> {
+        let mut lsn = r.lsn.max(r.commit_lsn);
+        if !r.results.is_empty() {
+            let (mut lid, mut ndb, mut aff) = (None, None, 0);
+            for (i, sub) in r.results.iter().enumerate() {
+                let so = WireOpts(o.0, o.1, o.2, o.3 || i + 1 < r.results.len());
+                let (sl, slid, sndb, saff) = Box::pin(self.write_upstream_res(db, so, sub)).await?;
+                (lsn, lid, ndb, aff) = (lsn.max(sl), slid.or(lid), sndb.or(ndb), saff);
+            }
+            return Ok((lsn, lid, ndb, aff));
+        }
+        let aff = if r.columns.is_empty() {
+            let (lid, ndb) = (r.last_insert_id.unwrap_or(0), r.new_database.as_deref());
+            self.w.ok(o.0, r.rows_affected, lid, o.eff(), ndb);
+            r.rows_affected as i64
+        } else {
+            self.write_datum_rs(db, o, &r.columns, &r.rows).await?;
+            -1
+        };
+        Ok((lsn, r.last_insert_id, r.new_database.clone(), aff))
+    }
+    async fn flush_buf_only(&mut self) -> Res<()> {
+        if !self.w.buf.is_empty() {
+            tokio::time::timeout(self.net_write_timeout, self.io.write_all(&self.w.buf))
+                .await
+                .map_err(|_| {
+                    E::Io(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "net_write_timeout exceeded",
+                    ))
+                })??;
+            self.w.buf.clear();
+        }
+        Ok(())
+    }
+    pub async fn flush(&mut self) -> Res<()> {
+        tokio::time::timeout(self.net_write_timeout, async {
+            if !self.w.buf.is_empty() {
+                self.io.write_all(&self.w.buf).await?;
+                self.w.buf.clear();
+            }
+            self.io.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| {
+            E::Io(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "net_write_timeout exceeded",
+            ))
+        })??;
+        self.w.shrink_scratch();
+        Ok(())
+    }
+    pub async fn send_ok(&mut self, caps: u32, fl: u16, db: Option<&str>) -> Res<()> {
+        self.w.ok(caps, 0, 0, fl, db);
+        self.flush().await
+    }
+    pub async fn send_err(&mut self, err: &E) -> Res<()> {
+        let (c, st, msg) = err.to_mysql_err();
+        let m = &msg[..msg.floor_char_boundary(msg.len().min(2048))];
+        let hdr = self.w.buf.len();
+        self.w
+            .buf
+            .put_slice(&[0, 0, 0, 0, 0xFF, c as u8, (c >> 8) as u8, b'#']);
+        self.w.buf.put_slice(normalize_sql_state(&st).as_bytes());
+        self.w.buf.put_slice(m.as_bytes());
+        self.w.finish(hdr);
+        self.flush().await
+    }
+}
+
+#[inline]
+fn encode_lenenc_int_arr(v: u64, dst: &mut [u8; 9]) -> usize {
+    if v < 251 {
+        dst[0] = v as u8;
+        1
+    } else if v < 65_536 {
+        dst[0] = 0xFC;
+        dst[1..3].copy_from_slice(&(v as u16).to_le_bytes());
+        3
+    } else if v < (1 << 24) {
+        dst[0] = 0xFD;
+        dst[1] = v as u8;
+        dst[2] = (v >> 8) as u8;
+        dst[3] = (v >> 16) as u8;
+        4
+    } else {
+        dst[0] = 0xFE;
+        dst[1..9].copy_from_slice(&v.to_le_bytes());
+        9
+    }
+}
+
+#[inline]
+pub fn put_lenenc_int(b: &mut BytesMut, v: u64) {
+    if v < 251 {
+        b.put_u8(v as u8);
+    } else if v < 65_536 {
+        b.put_u8(0xFC);
+        b.put_u16_le(v as u16);
+    } else if v < (1 << 24) {
+        b.put_slice(&[0xFD, v as u8, (v >> 8) as u8, (v >> 16) as u8]);
+    } else {
+        b.put_u8(0xFE);
+        b.put_u64_le(v);
+    }
+}
+pub fn put_lenenc_bytes(b: &mut BytesMut, d: &[u8]) {
+    put_lenenc_int(b, d.len() as u64);
+    b.put_slice(d);
+}
+pub fn put_lenenc_str(b: &mut BytesMut, s: &str) {
+    put_lenenc_bytes(b, s.as_bytes());
+}
+
+fn take<'a>(d: &'a [u8], p: &mut usize, n: usize) -> Res<&'a [u8]> {
+    let end = p.checked_add(n).ok_or_else(|| E::proto("overflow"))?;
+    let s = d.get(*p..end).ok_or_else(|| E::proto("truncated"))?;
+    *p = end;
+    Ok(s)
+}
+pub fn read_lenenc_int(d: &[u8], p: &mut usize) -> Res<u64> {
+    let (f, mut a) = (take(d, p, 1)?[0], [0u8; 8]);
+    let n = match f {
+        0..=250 => return Ok(u64::from(f)),
+        0xFC => 2,
+        0xFD => 3,
+        0xFE => 8,
+        _ => return Err(E::proto("lenenc")),
+    };
+    a[..n].copy_from_slice(take(d, p, n)?);
+    Ok(u64::from_le_bytes(a))
+}
+pub fn read_lenenc_bytes<'a>(d: &'a [u8], p: &mut usize) -> Res<&'a [u8]> {
+    let n = usize::try_from(read_lenenc_int(d, p)?).map_err(|_| E::proto("overflow"))?;
+    take(d, p, n)
+}
+pub fn read_nul_bytes<'a>(d: &'a [u8], p: &mut usize) -> Res<&'a [u8]> {
+    let rest = d.get(*p..).ok_or_else(|| E::proto("EOF NUL"))?;
+    let rel = rest.iter().position(|&b| b == 0);
+    let rel = rel.ok_or_else(|| E::proto("missing NUL"))?;
+    *p += rel + 1;
+    Ok(&rest[..rel])
+}
+
+#[inline]
+fn contains_ascii_ci(hay: &str, needle: &[u8]) -> bool {
+    hay.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= suffix.len() && b[b.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Zero-allocation mapping from SimpleDB column type string to MySQL wire `(type, flags, len, decimals)`.
+pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy {
+    let trimmed = data_type.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ANY") {
+        let mut cur: Option<ColTy> = None;
+        for r in rows {
+            let n = match r.get(idx) {
+                None | Some(D::Null) => continue,
+                Some(D::Bool(_)) => (0x01, NUM_FLAG, 1, 0),
+                Some(D::Int64(_)) => (0x08, NUM_FLAG, 20, 0),
+                Some(D::UInt64(_)) => (0x08, NUM_FLAG | UNSIGNED_FLAG, 20, 0),
+                Some(D::Float64(_)) => (0x05, NUM_FLAG, 22, 31),
+                Some(D::Decimal(_) | D::WideDecimal(_)) => (0xF6, NUM_FLAG, 40, 6),
+                Some(D::Bytes(_)) => (0xFC, BLOB_FLAG | BINARY_FLAG, 65_535, 0),
+                Some(D::Date(_)) => (0x0A, BINARY_FLAG, 10, 0),
+                Some(D::Timestamp(_)) => (0x0C, BINARY_FLAG, 26, 6),
+                Some(D::Jsonb(_)) => (0xF5, BLOB_FLAG, u32::MAX, 0),
+                _ => (0xFD, 0, 1020, 0),
+            };
+            cur = match cur {
+                None => Some(n),
+                Some(p) if (p.0, p.1) == (n.0, n.1) => Some(p),
+                Some((0x08, ..)) if n.0 == 0x05 => Some(n),
+                Some(p @ (0x05, ..)) if n.0 == 0x08 => Some(p),
+                _ => return (0xFD, 0, 1020, 0),
+            };
+        }
+        return cur.unwrap_or((0x06, 0, 0, 0));
+    }
+    let u = contains_ascii_ci(trimmed, b"UNSIGNED");
+    let (head, rest) = trimmed.split_once('(').unwrap_or((trimmed, ""));
+    let base = head.split_whitespace().next().unwrap_or("");
+    let arg = rest.split_once(')').map_or("", |x| x.0);
+    let mut ns = arg.split(',').map(|x| x.trim().parse::<u32>().ok());
+    let (n1, n2) = (ns.next().flatten(), ns.next().flatten());
+    let (uf, du) = (u16::from(u) * UNSIGNED_FLAG, u32::from(u));
+    if base.eq_ignore_ascii_case("BOOLEAN") || base.eq_ignore_ascii_case("BOOL") {
+        (0x01, NUM_FLAG, 1, 0)
+    } else if base.eq_ignore_ascii_case("TINYINT") {
+        (0x01, NUM_FLAG | uf, 4 - du, 0)
+    } else if base.eq_ignore_ascii_case("SMALLINT") {
+        (0x02, NUM_FLAG | uf, 6 - du, 0)
+    } else if base.eq_ignore_ascii_case("MEDIUMINT") {
+        (MYSQL_TYPE_INT24, NUM_FLAG | uf, 9 - du, 0)
+    } else if base.eq_ignore_ascii_case("INT") || base.eq_ignore_ascii_case("INTEGER") {
+        (0x03, NUM_FLAG | uf, 11 - du, 0)
+    } else if base.eq_ignore_ascii_case("BIGINT") {
+        (0x08, NUM_FLAG | uf, 20, 0)
+    } else if base.eq_ignore_ascii_case("FLOAT") {
+        (0x04, NUM_FLAG | uf, 12, 31)
+    } else if base.eq_ignore_ascii_case("DOUBLE") || base.eq_ignore_ascii_case("REAL") {
+        (0x05, NUM_FLAG | uf, 22, 31)
+    } else if base.eq_ignore_ascii_case("DATE") {
+        (0x0A, BINARY_FLAG, 10, 0)
+    } else if base.eq_ignore_ascii_case("TIME") {
+        let f = n1.unwrap_or(0).min(6) as u8;
+        (
+            MYSQL_TYPE_TIME,
+            BINARY_FLAG,
+            10 + u32::from(f > 0) * (1 + u32::from(f)),
+            f,
+        )
+    } else if base.eq_ignore_ascii_case("YEAR") {
+        (MYSQL_TYPE_YEAR, NUM_FLAG | UNSIGNED_FLAG, 4, 0)
+    } else if base.eq_ignore_ascii_case("BIT") {
+        (
+            MYSQL_TYPE_BIT,
+            UNSIGNED_FLAG,
+            n1.unwrap_or(1).clamp(1, 64),
+            0,
+        )
+    } else if base.eq_ignore_ascii_case("JSON") {
+        (0xF5, BLOB_FLAG, u32::MAX, 0)
+    } else if base.eq_ignore_ascii_case("DECIMAL") || base.eq_ignore_ascii_case("NUMERIC") {
+        (
+            0xF6,
+            NUM_FLAG | uf,
+            n1.unwrap_or(10).saturating_add(2),
+            n2.unwrap_or(0).min(30) as u8,
+        )
+    } else if base.eq_ignore_ascii_case("DATETIME") || base.eq_ignore_ascii_case("TIMESTAMP") {
+        let f = n1.unwrap_or(0).min(6) as u8;
+        let ft = if base.eq_ignore_ascii_case("DATETIME") {
+            0x0C
+        } else {
+            0x07
+        };
+        (
+            ft,
+            BINARY_FLAG,
+            19 + u32::from(f > 0) * (1 + u32::from(f)),
+            f,
+        )
+    } else if ends_with_ascii_ci(base, b"BLOB") || ends_with_ascii_ci(base, b"BINARY") {
+        (0xFC, BLOB_FLAG | BINARY_FLAG, n1.unwrap_or(65_535), 0)
+    } else if ends_with_ascii_ci(base, b"TEXT") {
+        (0xFC, BLOB_FLAG, 262_140, 0)
+    } else {
+        (0xFD, 0, n1.unwrap_or(255).saturating_mul(4), 0)
+    }
+}
+
+fn put_bit(wr: &mut BytesMut, bits: u32, v: u64) {
+    let n = (bits.div_ceil(8) as usize).clamp(1, 8);
+    put_lenenc_bytes(wr, &v.to_be_bytes()[8 - n..]);
+}
+fn put_bin_time(wr: &mut BytesMut, s: &str) -> Res<()> {
+    let t = s.trim();
+    let (neg, rest) = t.strip_prefix('-').map_or((0u8, t), |r| (1u8, r));
+    let (hms, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let mut it = hms.split(':');
+    let h: u32 = it
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| E::proto("TIME"))?;
+    let m: u8 = it
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| E::proto("TIME"))?;
+    let sec: u8 = it
+        .next()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| E::proto("TIME"))?;
+    let fb = frac.as_bytes();
+    ensure!(
+        it.next().is_none() && m < 60 && sec < 60 && fb.iter().all(u8::is_ascii_digit),
+        E::proto("TIME")
+    );
+    let dig = |i: usize| u32::from(fb.get(i).copied().unwrap_or(b'0') - b'0');
+    let us = if fb.is_empty() {
+        0
+    } else {
+        (0..6).fold(0u32, |v, i| v * 10 + dig(i))
+    };
+    let (days, hh) = (h / 24, (h % 24) as u8);
+    if days == 0 && hh == 0 && m == 0 && sec == 0 && us == 0 {
+        wr.put_u8(0);
+    } else {
+        wr.put_u8(if us > 0 { 12 } else { 8 });
+        wr.put_u8(neg);
+        wr.put_u32_le(days);
+        wr.put_slice(&[hh, m, sec]);
+        if us > 0 {
+            wr.put_u32_le(us);
+        }
+    }
+    Ok(())
+}
+fn put_bin_int(wr: &mut BytesMut, ft: u8, bits: u64) -> bool {
+    match ft {
+        0x01 => wr.put_u8(bits as u8),
+        0x02 | 0x0D => wr.put_u16_le(bits as u16),
+        0x03 | 0x09 => wr.put_u32_le(bits as u32),
+        0x08 => wr.put_u64_le(bits),
+        _ => return false,
+    }
+    true
+}
+fn put_bin_dt(wr: &mut BytesMut, (y, m, d, hh, mm, ss, us): (u16, u8, u8, u8, u8, u8, u32)) {
+    let t = u8::from((hh | mm | ss) > 0) * 3;
+    let len = if us > 0 { 11 } else { 4 + t };
+    let b = [len, y as u8, (y >> 8) as u8, m, d, hh, mm, ss];
+    wr.put_slice(&b[..if us > 0 { 8 } else { len as usize + 1 }]);
+    if us > 0 {
+        wr.put_u32_le(us);
+    }
+}
+fn dt_parts(s: &str) -> Res<(u16, u8, u8, u8, u8, u8, u32)> {
+    let b = s.as_bytes();
+    let d2 = |i: usize| {
+        let (a, c) = (
+            b.get(i)?.checked_sub(b'0')?,
+            b.get(i + 1)?.checked_sub(b'0')?,
+        );
+        (a < 10 && c < 10).then_some(a * 10 + c)
+    };
+    let fast = || {
+        (b.len() >= 10 && b[4] == b'-' && b[7] == b'-').then_some(())?;
+        let (y, m, d) = (u16::from(d2(0)?) * 100 + u16::from(d2(2)?), d2(5)?, d2(8)?);
+        ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some(())?;
+        if b.len() == 10 {
+            return Some((y, m, d, 0, 0, 0, 0));
+        }
+        let ts = b.len() >= 19 && matches!(b[10], b' ' | b'T') && b[13] == b':' && b[16] == b':';
+        ts.then_some(())?;
+        let (hh, mm, ss) = (d2(11)?, d2(14)?, d2(17)?);
+        (hh < 24 && mm < 60 && ss < 60).then_some(())?;
+        if b.len() == 19 {
+            return Some((y, m, d, hh, mm, ss, 0));
+        }
+        (b[19] == b'.' && b[20..].iter().all(u8::is_ascii_digit)).then_some(())?;
+        let dig = |i: usize| u32::from(b.get(20 + i).copied().unwrap_or(b'0') - b'0');
+        Some((y, m, d, hh, mm, ss, (0..6).fold(0, |v, i| v * 10 + dig(i))))
+    };
+    match fast() {
+        Some(p) => Ok(p),
+        None => ts_parts(parse_timestamp_str(s).map_err(E::proto)?),
+    }
+}
+fn ts_parts(us: i64) -> Res<(u16, u8, u8, u8, u8, u8, u32)> {
+    let t = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| E::proto("TS"))?;
+    let y = u16::try_from(t.year())
+        .ok()
+        .filter(|&v| v <= 9999)
+        .ok_or_else(|| E::mysql(1292, "22007", "date out of range"))?;
+    Ok((
+        y,
+        t.month() as u8,
+        t.day() as u8,
+        t.hour() as u8,
+        t.minute() as u8,
+        t.second() as u8,
+        t.timestamp_subsec_micros(),
+    ))
+}
+
+pub async fn write_text_resultset<S>(
+    io: &mut PacketIo<S>,
+    c: u32,
+    db: &str,
+    cols: &[Meta],
+    rows: &[Row],
+    st: u16,
+    _: u16,
+) -> Res<()> {
+    io.w.datum_rs(db, WireOpts(c, st, false, false), cols, rows)
+}
+pub async fn write_binary_resultset<S>(
+    io: &mut PacketIo<S>,
+    c: u32,
+    db: &str,
+    cols: &[Meta],
+    rows: &[Row],
+    st: u16,
+    _: u16,
+) -> Res<()> {
+    io.w.datum_rs(db, WireOpts(c, st, true, false), cols, rows)
+}
+
+pub fn decode_binary_params(
+    d: &[u8],
+    pos: &mut usize,
+    n: usize,
+    cached: &mut Vec<(u8, u8)>,
+    long: &HashMap<u16, Vec<u8>>,
+) -> Res<Vec<D>> {
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let bm = take(d, pos, n.div_ceil(8))?;
+    match take(d, pos, 1)?[0] {
+        1 => {
+            let raw = take(d, pos, n * 2)?;
+            cached.clear();
+            cached.extend(raw.as_chunks::<2>().0.iter().map(|&[a, b]| (a, b)));
+        }
+        0 => ensure!(cached.len() == n, E::proto("missing param types")),
+        _ => return Err(E::proto("bad new_params_bound_flag")),
+    }
+    let mut out = Vec::with_capacity(n);
+    for (i, &(fty, uf)) in cached.iter().enumerate() {
+        out.push(if let Some(raw) = long.get(&(i as u16)) {
+            if matches!(fty, 0xF9..=0xFC | 0x10) {
+                D::Bytes(Bytes::copy_from_slice(raw))
+            } else {
+                let s = String::from_utf8(raw.clone());
+                D::String(s.map_err(|_| E::mysql(1366, "HY000", "UTF-8"))?)
+            }
+        } else if (bm[i / 8] & (1 << (i % 8))) != 0 || fty == 0x06 {
+            D::Null
+        } else {
+            decode_param(d, pos, fty, uf & 0x80 != 0)?
+        });
+    }
+    Ok(out)
+}
+
+fn decode_param(d: &[u8], p: &mut usize, fty: u8, u: bool) -> Res<D> {
+    let e_dt = || E::mysql(1292, "22007", "bad datetime");
+    let rd_str = |p: &mut usize| -> Res<&str> {
+        std::str::from_utf8(read_lenenc_bytes(d, p)?).map_err(|_| E::mysql(1366, "HY000", "UTF-8"))
+    };
+    let u32_ = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    Ok(match fty {
+        0x01 | 0x02 | 0x0D | 0x03 | 0x09 | 0x08 => {
+            let n = [0, 1, 2, 4, 0, 0, 0, 0, 8, 4, 0, 0, 0, 2][fty as usize];
+            let mut a = [0u8; 8];
+            a[..n].copy_from_slice(take(d, p, n)?);
+            let (v, sh) = (u64::from_le_bytes(a), 64 - n * 8);
+            match (u, n) {
+                (true, 8) => D::UInt64(v),
+                (true, _) => D::Int64(v as i64),
+                _ => D::Int64(((v as i64) << sh) >> sh),
+            }
+        }
+        0x04 => {
+            let v = f64::from(f32::from_le_bytes(take(d, p, 4)?.try_into().unwrap()));
+            ensure!(v.is_finite(), E::mysql(1264, "22003", "non-finite float"));
+            D::Float64(v)
+        }
+        0x05 => {
+            let v = f64::from_le_bytes(take(d, p, 8)?.try_into().unwrap());
+            ensure!(v.is_finite(), E::mysql(1264, "22003", "non-finite float"));
+            D::Float64(v)
+        }
+        0x0A | 0x0C | 0x07 => {
+            let len = take(d, p, 1)?[0] as usize;
+            let r = take(d, p, len)?;
+            ensure!(matches!(len, 4 | 7 | 11), e_dt());
+            let y_u16 = u16::from_le_bytes([r[0], r[1]]);
+            ensure!(y_u16 <= 9999, e_dt());
+            let nd = NaiveDate::from_ymd_opt(i32::from(y_u16), r[2] as u32, r[3] as u32)
+                .ok_or_else(e_dt)?;
+            if fty == 0x0A {
+                D::Date(nd.num_days_from_ce() - 719_163)
+            } else {
+                let g = |i| r.get(i).copied().unwrap_or(0) as u32;
+                let us = if len == 11 { u32_(&r[7..]) } else { 0 };
+                D::Timestamp(
+                    nd.and_hms_micro_opt(g(4), g(5), g(6), us)
+                        .ok_or_else(e_dt)?
+                        .and_utc()
+                        .timestamp_micros(),
+                )
+            }
+        }
+        0x0B => {
+            let len = take(d, p, 1)?[0] as usize;
+            let r = take(d, p, len)?;
+            if len == 0 {
+                return Ok(D::String("00:00:00".into()));
+            }
+            ensure!(matches!(len, 8 | 12), E::proto("invalid TIME"));
+            ensure!(
+                r[5] < 24 && r[6] < 60 && r[7] < 60,
+                E::mysql(1292, "22007", "invalid TIME")
+            );
+            let us = if len == 12 { u32_(&r[8..]) } else { 0 };
+            ensure!(us < 1_000_000, E::mysql(1292, "22007", "invalid TIME"));
+            let h = u32_(&r[1..]).saturating_mul(24).saturating_add(r[5] as u32);
+            let sgn = if r[0] != 0 { "-" } else { "" };
+            let mut out = format!("{sgn}{h:02}:{:02}:{:02}", r[6], r[7]);
+            if len == 12 {
+                let _ = write!(out, ".{us:06}");
+            }
+            D::String(out)
+        }
+        0x00 | 0xF6 => {
+            let s = rd_str(p)?.trim();
+            // Reject overly long decimal payloads BEFORE BigDecimal::from_str to prevent BigInt O(N^2) DoS,
+            // and enforce <= 65 digits/scale matching simpledb-common so values never fall through to Jsonb.
+            ensure!(
+                !s.is_empty() && s.len() <= 256,
+                E::mysql(1366, "22003", "DECIMAL out of range")
+            );
+            let bd = s
+                .parse::<BigDecimal>()
+                .map_err(|_| E::mysql(1366, "22003", "DECIMAL"))?;
+            ensure!(
+                bd.digits() <= 65 && bd.fractional_digit_count().unsigned_abs() <= 65,
+                E::mysql(1366, "22003", "DECIMAL out of range")
+            );
+            D::exact_decimal(bd)
+        }
+        0xF9..=0xFC | 0x10 => D::Bytes(Bytes::copy_from_slice(read_lenenc_bytes(d, p)?)),
+        0x0F | 0xF5 | 0xF7 | 0xF8 | 0xFD | 0xFE => D::String(rd_str(p)?.into()),
+        o => return Err(E::mysql(1235, "42000", format!("bad param 0x{o:02x}"))),
+    })
+}

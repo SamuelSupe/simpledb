@@ -1,0 +1,85 @@
+# Independent stateless MySQL v10 protocol proxy for SimpleDB Single-Node & Native Multi-Raft.
+# Points `--upstream` at the Native Multi-Raft `simpledb-sql` Service (HTTPS :8080) or a single-node
+# server; readiness probes `/ready` which tracks upstream `/v1/ready`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: simpledb-mysql-proxy
+  labels:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+    app.kubernetes.io/part-of: simpledb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb-mysql-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: simpledb-mysql-proxy
+        app.kubernetes.io/part-of: simpledb
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mysql-proxy
+          image: ghcr.io/samuelsupe/simpledb:v2.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/simpledb-mysql-proxy"]
+          args:
+            - "--listen=0.0.0.0:3306"
+            - "--admin-listen=127.0.0.1:9306"
+            - "--upstream=https://simpledb-sql:8080"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: mysql
+              containerPort: 3306
+            - name: metrics
+              containerPort: 9306
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "128Mi"
+            limits:
+              cpu: "2"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: simpledb-mysql-proxy
+  labels:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+    app.kubernetes.io/part-of: simpledb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: simpledb-mysql-proxy
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+    - name: metrics
+      port: 9306
+      targetPort: metrics

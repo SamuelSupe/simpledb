@@ -1,0 +1,953 @@
+use crate::ServerCtx;
+use crate::auth::{AuthenticatedIdentity, MysqlStream, perform_handshake};
+use crate::config::{ProxyError as E, ProxyResult as Res, ensure};
+use crate::interceptor::{
+    ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_RO, UP_SESS, UP_TX, classify_statement,
+    count_placeholders, is_select_write, parse_show_vars_like, parse_tx_begin, parse_use,
+    split_sql_statements, sql_like_ci, validate_prepared_sql,
+};
+use crate::protocol::*;
+use crate::upstream::{
+    BeginTxResp, CommitTxResp, QueryReq, RespMeta, SessionResp, UpstreamClient,
+    UpstreamQueryResult as UpRes, dur_s,
+};
+use reqwest::Method;
+use serde::Serialize;
+use simpledb_common::{
+    ColumnMeta, Datum as D, Durability as Dur, IsolationLevel as Iso, Lsn, ReadPreference,
+};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpStream, sync::watch};
+use uuid::Uuid;
+
+const MAX_BATCH: usize = 512;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn u32_le(b: &[u8]) -> Res<u32> {
+    let s = b.get(0..4).ok_or_else(|| E::proto("truncated"))?;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+}
+fn utf8(b: &[u8]) -> Res<&str> {
+    std::str::from_utf8(b).map_err(|_| E::syntax("invalid UTF-8"))
+}
+
+/// Escape a string for safe interpolation inside a MySQL single-quoted literal (handles `\`, `'`, NUL, CR, LF).
+pub(crate) fn escape_mysql_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\0' => out.push_str("\\0"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_valid_sql_mode(s: &str) -> bool {
+    s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',' | b' ' | b'\t'))
+}
+
+struct ConnActiveGuard(Arc<ServerCtx>);
+impl Drop for ConnActiveGuard {
+    fn drop(&mut self) {
+        self.0.metrics.sub(1, 1);
+    }
+}
+
+struct PreparedStmt(
+    Arc<(String, A)>,
+    usize,
+    Vec<(u8, u8)>,
+    HashMap<u16, Vec<u8>>,
+);
+struct ConnState {
+    io: PacketIo<MysqlStream>,
+    ctx: Arc<ServerCtx>,
+    up: UpstreamClient,
+    id: AuthenticatedIdentity,
+    caps: u32,
+    multi: bool,
+    vars: SessionVars,
+    lsn: Lsn,
+    global_ts: u64,
+    sid: Option<Uuid>,
+    tx: Option<(String, bool, Iso)>,
+    next_stmt: u32,
+    stmts: HashMap<u32, PreparedStmt>,
+    prep_sql_bytes: usize,
+    long_data_bytes: usize,
+}
+
+/// Safety-net Drop guard: guarantees metrics never drift and open tx/sessions are torn down even on panic/abort.
+impl Drop for ConnState {
+    fn drop(&mut self) {
+        let tx = self.tx.take();
+        let sid = self.sid.take();
+        if tx.is_some() {
+            self.ctx.metrics.dec_active_tx();
+        }
+        let n = self.stmts.len() as u64;
+        if n > 0 {
+            self.stmts.clear();
+            self.ctx.metrics.sub(7, n);
+        }
+        if (tx.is_some() || sid.is_some())
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            let up = self.up.clone();
+            rt.spawn(async move {
+                if let Some((tx_id, _, _)) = tx {
+                    let _ = rollback_tx_with_timeout(&up, &tx_id, Some(CLEANUP_TIMEOUT)).await;
+                }
+                if let Some(s) = sid {
+                    let p = format!("/v1/sessions/{s}");
+                    let _ = up
+                        .rpc_timeout(Method::DELETE, &p, &[], None, Some(CLEANUP_TIMEOUT))
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TxBeginBody {
+    isolation: Iso,
+    read_only: bool,
+}
+#[derive(Serialize)]
+struct TxCommitBody<'a> {
+    tx_id: &'a str,
+    durability: Dur,
+}
+#[derive(Serialize)]
+struct TxRollbackBody<'a> {
+    tx_id: &'a str,
+}
+
+async fn rollback_tx_with_timeout(
+    up: &UpstreamClient,
+    id: &str,
+    timeout: Option<Duration>,
+) -> Res<()> {
+    let body = TxRollbackBody { tx_id: id };
+    match up
+        .post_typed::<_, serde_json::Value>(
+            "/v1/tx/rollback",
+            &[("x-tx-id", id)],
+            Some(&body),
+            timeout,
+        )
+        .await
+    {
+        Ok(_) | Err(E::Mysql(1305, ..)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+type Sd = watch::Receiver<bool>;
+type Ctx = Arc<ServerCtx>;
+pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx: Ctx, mut sd: Sd) {
+    ctx.metrics.add(0, 1);
+    ctx.metrics.add(1, 1);
+    let _active_guard = ConnActiveGuard(ctx.clone());
+    let mut up = ctx.upstream.clone();
+    let hs = perform_handshake(MysqlStream::Plain(t), cid, &ctx, &mut up);
+    let hs_res = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(15), hs) => r,
+        _ = sd.changed() => return,
+    };
+    let Ok(Ok((io, id, caps, db))) = hs_res else {
+        ctx.metrics.add(2, 1);
+        return;
+    };
+    let c = &ctx.cfg;
+    let vars = SessionVars {
+        conn_id: cid,
+        user_host: format!("{}@{}", id.0, p.ip()),
+        ver: c.server_version.clone(),
+        max_pkt: c.max_allowed_packet,
+        database: db,
+        idle: c.idle_timeout_secs,
+        autocommit: true,
+        ro_user: id.3,
+        ..Default::default()
+    };
+    let idle = Duration::from_secs(c.idle_timeout_secs.max(1));
+    let max = c.max_allowed_packet;
+    let mut st = ConnState {
+        io,
+        ctx: ctx.clone(),
+        up,
+        id,
+        caps,
+        multi: caps & CLIENT_MULTI_STATEMENTS != 0,
+        vars,
+        lsn: 0,
+        global_ts: 0,
+        sid: None,
+        tx: None,
+        next_stmt: 1,
+        stmts: HashMap::new(),
+        prep_sql_bytes: 0,
+        long_data_bytes: 0,
+    };
+    if c.eager_sql_session
+        && let Err(e) = st.ensure_session().await
+    {
+        tracing::warn!(cid, error = %e, "eager_sql_session failed");
+    }
+    // Reuse a single pinned Sleep timer across commands instead of allocating per packet.
+    let idle_sleep = tokio::time::sleep(idle);
+    tokio::pin!(idle_sleep);
+    loop {
+        st.io.w.seq = 0;
+        idle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + idle);
+        let pkt = tokio::select! {
+            r = st.io.read_packet(max) => match r {
+                Ok(p) => p,
+                Err(E::ConnectionClosed) => break,
+                Err(e) => {
+                    if st.io.send_err(&e).await.is_err() || e.is_fatal() {
+                        break;
+                    }
+                    continue;
+                }
+            },
+            _ = &mut idle_sleep => break,
+            ch = sd.changed() => { if ch.is_err() || *sd.borrow() { break; } continue; }
+        };
+        let res = match pkt.split_first() {
+            Some((&cmd, body)) => st.dispatch(cmd, body).await,
+            None => Err(E::mysql(1047, "08S01", "empty command")),
+        };
+        match res {
+            Ok(true) => {}
+            Ok(false) | Err(E::ConnectionClosed | E::Io(_)) => break,
+            Err(e) => {
+                if st.io.send_err(&e).await.is_err() || e.is_fatal() {
+                    break;
+                }
+            }
+        }
+    }
+    st.cleanup_best_effort().await;
+}
+
+impl ConnState {
+    fn qreq<'a>(&'a self, sql: &'a str, params: &'a [D], ro: bool, dur: Dur) -> QueryReq<'a> {
+        QueryReq {
+            database: &self.vars.database,
+            session_id: self.sid,
+            tx_id: self.tx.as_ref().map(|t| t.0.as_str()),
+            min_lsn: self.lsn,
+            min_global_ts: self.global_ts,
+            durability: dur,
+            read_pref: self.id.2.unwrap_or(self.ctx.cfg.read_preference),
+            timeout_ms: self.vars.max_exec_ms(),
+            sql,
+            params,
+            is_read_only: ro,
+        }
+    }
+    fn observe(&mut self, m: RespMeta, body_lsn: u64) {
+        if self.up.is_native() {
+            return;
+        }
+        if m.global_ts > 0 {
+            self.global_ts = self.global_ts.max(m.global_ts);
+        } else if !m.is_cat {
+            self.lsn = self.lsn.max(m.local_lsn).max(body_lsn);
+        }
+    }
+    fn flags(&self, more: bool) -> u16 {
+        (u16::from(self.tx.is_some()) * SERVER_STATUS_IN_TRANS)
+            | (u16::from(self.vars.autocommit) * SERVER_STATUS_AUTOCOMMIT)
+            | (u16::from(more) * SERVER_MORE_RESULTS_EXISTS)
+    }
+    fn opts(&self, bin: bool, more: bool) -> WireOpts {
+        WireOpts(self.caps, self.flags(false), bin, more)
+    }
+    fn push_ok(&mut self, more: bool, db: Option<&str>) {
+        let f = self.flags(more);
+        self.io.w.ok(self.caps, 0, 0, f, db);
+    }
+    async fn rs(&mut self, cols: &[ColumnMeta], rows: &[Vec<D>], bin: bool, more: bool) -> Res<()> {
+        self.vars.last_affected = -1;
+        let o = self.opts(bin, more);
+        self.io.write_datum_rs("", o, cols, rows).await
+    }
+    async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
+        match self.up.query(&self.qreq(sql, params, ro, dur)).await {
+            Ok(r) => {
+                self.observe(r.meta, r.lsn);
+                Ok(r)
+            }
+            Err(e) => {
+                let gone = matches!(&e, E::Mysql(1305, s, ..) if s == "25000")
+                    || matches!(&e, E::Mysql(1205, s, m, _) if s == "40001" && m.to_ascii_lowercase().contains("transaction aborted"));
+                if gone {
+                    let _ = self.drop_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+    fn drop_tx(&mut self) -> Option<(String, bool, Iso)> {
+        self.tx.take().inspect(|_| {
+            self.ctx.metrics.dec_active_tx();
+        })
+    }
+    async fn rollback_id(&self, id: &str, timeout: Option<Duration>) -> Res<()> {
+        rollback_tx_with_timeout(&self.up, id, timeout).await
+    }
+    fn clear_stmts(&mut self) {
+        let n = self.stmts.len() as u64;
+        if n > 0 {
+            self.stmts.clear();
+            self.ctx.metrics.sub(7, n);
+        }
+        self.prep_sql_bytes = 0;
+        self.long_data_bytes = 0;
+    }
+    async fn cleanup_best_effort(&mut self) {
+        if let Some((id, _, _)) = self.drop_tx() {
+            let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
+        }
+        if let Some(s) = self.sid.take() {
+            let p = format!("/v1/sessions/{s}");
+            let _ = self
+                .up
+                .rpc_timeout(Method::DELETE, &p, &[], None, Some(CLEANUP_TIMEOUT))
+                .await;
+        }
+        self.clear_stmts();
+    }
+    async fn cleanup_strict(&mut self) -> Res<()> {
+        if let Some((ref id, _, _)) = self.tx {
+            let id = id.clone();
+            self.rollback_id(&id, None).await?;
+            let _ = self.drop_tx();
+        }
+        if let Some(s) = self.sid {
+            let p = format!("/v1/sessions/{s}");
+            match self
+                .up
+                .rpc_timeout(Method::DELETE, &p, &[], None, None)
+                .await
+            {
+                Ok(_) | Err(E::Mysql(1049, ..)) => {
+                    self.sid = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.clear_stmts();
+        Ok(())
+    }
+    async fn ensure_session(&mut self) -> Res<Uuid> {
+        if let Some(s) = self.sid {
+            return Ok(s);
+        }
+        let (v, _) = self
+            .up
+            .post_typed::<(), SessionResp>(
+                "/v1/sessions",
+                &[("x-db-durability", "sync")],
+                None,
+                None,
+            )
+            .await?;
+        let s = v.session_id.parse().map_err(|_| E::proto("sid"))?;
+        self.sid = Some(s);
+        Ok(s)
+    }
+    async fn begin_tx(&mut self, iso_ov: Option<Iso>, ro_ov: Option<bool>) -> Res<()> {
+        if self.tx.is_some() {
+            self.end_tx(true).await?;
+        }
+        let iso = iso_ov
+            .or(self.vars.next_iso.take())
+            .unwrap_or(self.vars.iso);
+        let ro = ro_ov
+            .or(self.vars.next_ro.take())
+            .unwrap_or(self.vars.tx_ro || self.id.3);
+        let (ls, gs) = (self.lsn.to_string(), self.global_ts.to_string());
+        let mut ex = vec![("x-db-durability", dur_s(self.ctx.cfg.durability))];
+        if !self.vars.database.is_empty()
+            && self
+                .vars
+                .database
+                .bytes()
+                .all(|b| (0x20..=0x7E).contains(&b))
+        {
+            ex.push(("x-db-database", &self.vars.database));
+        }
+        if !self.up.is_native() {
+            if self.lsn > 0 {
+                ex.push(("x-db-min-lsn", &ls));
+            }
+            if self.global_ts > 0 {
+                ex.push(("x-db-min-global-ts", &gs));
+            }
+        }
+        let b = TxBeginBody {
+            isolation: iso,
+            read_only: ro,
+        };
+        let (v, meta) = self
+            .up
+            .post_typed::<_, BeginTxResp>("/v1/tx/begin", &ex, Some(&b), None)
+            .await?;
+        self.observe(meta, v.read_lsn);
+        self.tx = Some((v.tx_id, ro, iso));
+        self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    async fn end_tx(&mut self, commit: bool) -> Res<()> {
+        if !commit {
+            let Some((ref id, _, _)) = self.tx else {
+                return Ok(());
+            };
+            let id = id.clone();
+            // Do NOT clear `self.tx` before confirming rollback succeeded (or 1305 TransactionNotFound),
+            // so transient network failures never orphan upstream locks silently.
+            self.rollback_id(&id, None).await?;
+            let _ = self.drop_tx();
+            return Ok(());
+        }
+        let Some((id, _, _)) = self.drop_tx() else {
+            return Ok(());
+        };
+        let (dur, ik) = (self.ctx.cfg.durability, Uuid::new_v4().to_string());
+        let ex = [
+            ("x-tx-id", &*id),
+            ("x-db-durability", dur_s(dur)),
+            ("idempotency-key", &ik),
+        ];
+        let b = TxCommitBody {
+            tx_id: &id,
+            durability: dur,
+        };
+        match self
+            .up
+            .post_typed::<_, CommitTxResp>("/v1/tx/commit", &ex, Some(&b), None)
+            .await
+        {
+            Ok((v, meta)) => {
+                self.observe(meta, v.commit_lsn);
+                Ok(())
+            }
+            Err(e) => {
+                if !e.is_fatal() && !matches!(e, E::Mysql(1305 | 1180 | 2013, ..)) {
+                    let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn dispatch(&mut self, cmd: u8, body: &[u8]) -> Res<bool> {
+        let (caps, fl) = (self.caps, self.flags(false));
+        match cmd {
+            COM_QUIT => return Ok(false),
+            COM_PING => {
+                let up = self.up.health().await;
+                ensure!(up, E::mysql(2013, "08S01", "upstream unreachable"));
+                self.io.send_ok(caps, fl, None).await?;
+            }
+            COM_STATISTICS => {
+                let s = self.ctx.metrics.render_mysql_statistics();
+                self.io.w.frame(s.as_bytes());
+                self.io.flush().await?;
+            }
+            COM_INIT_DB => {
+                self.use_db(utf8(body)?.trim()).await?;
+                let d = self.vars.database.clone();
+                self.io.send_ok(caps, self.flags(false), Some(&d)).await?;
+            }
+            COM_QUERY => self.handle_query(utf8(body)?).await?,
+            COM_FIELD_LIST => self.handle_field_list(body).await?,
+            COM_STMT_PREPARE => self.handle_prepare(utf8(body)?).await?,
+            COM_STMT_SEND_LONG_DATA => {
+                ensure!(body.len() >= 6, E::proto("truncated LONG_DATA"));
+                let (sid, pid) = (u32_le(body)?, u16::from_le_bytes([body[4], body[5]]));
+                let max = self.ctx.cfg.max_allowed_packet;
+                let add = body.len() - 6;
+                if let Some(st) = self.stmts.get_mut(&sid)
+                    && usize::from(pid) < st.1
+                {
+                    let ok = self.long_data_bytes.saturating_add(add) <= max;
+                    ensure!(ok, E::too_large(max));
+                    st.3.entry(pid).or_default().extend_from_slice(&body[6..]);
+                    self.long_data_bytes = self.long_data_bytes.saturating_add(add);
+                }
+            }
+            COM_STMT_EXECUTE => self.handle_execute(body).await?,
+            COM_STMT_RESET => {
+                let id = u32_le(body)?;
+                let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
+                let st = self.stmts.get_mut(&id).ok_or_else(e)?;
+                let freed: usize = st.3.values().map(Vec::len).sum();
+                st.3.clear();
+                self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
+                self.io.send_ok(caps, fl, None).await?;
+            }
+            COM_STMT_CLOSE => {
+                if let Ok(id) = u32_le(body)
+                    && let Some(st) = self.stmts.remove(&id)
+                {
+                    let freed_ld: usize = st.3.values().map(Vec::len).sum();
+                    self.prep_sql_bytes = self.prep_sql_bytes.saturating_sub(st.0.0.len());
+                    self.long_data_bytes = self.long_data_bytes.saturating_sub(freed_ld);
+                    self.ctx.metrics.sub(7, 1);
+                }
+            }
+            COM_SET_OPTION => {
+                ensure!(body.len() >= 2, E::proto("SET_OPTION"));
+                match u16::from_le_bytes([body[0], body[1]]) {
+                    0 => self.multi = true,
+                    1 => self.multi = false,
+                    o => return Err(E::mysql(1235, "42000", format!("unknown option {o}"))),
+                }
+                self.io.w.rowset_eof(caps, fl);
+                self.io.flush().await?;
+            }
+            COM_RESET_CONNECTION => {
+                // Propagate cleanup failures so connection pools never inherit leaked locks/sessions;
+                // preserve current schema per MySQL 8.x spec and reset multi-statement option.
+                self.cleanup_strict().await?;
+                let cur_db = self.vars.database.clone();
+                self.vars.reset(&cur_db);
+                self.multi = self.caps & CLIENT_MULTI_STATEMENTS != 0;
+                if self.ctx.cfg.eager_sql_session {
+                    self.ensure_session().await?;
+                }
+                self.io.send_ok(caps, self.flags(false), None).await?;
+            }
+            o => return Err(E::mysql(1047, "08S01", format!("Unknown cmd 0x{o:02x}"))),
+        }
+        Ok(true)
+    }
+
+    async fn use_db(&mut self, db: &str) -> Res<()> {
+        let ok = !db.is_empty() && !db.bytes().any(|b| b < 0x20 || b == 0x7F);
+        ensure!(ok, E::mysql(1049, "42000", "Unknown database ''"));
+        let sql = format!("USE `{}`", db.replace('`', "``"));
+        let r = self
+            .run_q(&sql, &[], false, self.ctx.cfg.durability)
+            .await?;
+        self.vars.database = r.new_database.unwrap_or_else(|| db.into());
+        Ok(())
+    }
+
+    async fn handle_query(&mut self, raw_sql: &str) -> Res<()> {
+        let (start, t) = (Instant::now(), raw_sql.trim());
+        let res = async {
+            ensure!(!t.is_empty(), E::mysql(1065, "42000", "Query was empty"));
+            let semi = t.as_bytes().iter().position(|&b| b == b';');
+            if semi.is_none() || semi == Some(t.len() - 1) {
+                let s = t.strip_suffix(';').unwrap_or(t).trim();
+                if s.is_empty() {
+                    self.push_ok(false, None);
+                } else {
+                    self.exec_action(s, classify_statement(s)?, &[], false, false)
+                        .await?;
+                }
+            } else {
+                let stmts = split_sql_statements(raw_sql);
+                ensure!(stmts.len() <= 1 || self.multi, E::syntax("multi-stmt off"));
+                ensure!(
+                    stmts.len() <= self.ctx.cfg.max_multi_statements,
+                    E::syntax(format!(
+                        "too many statements (max {})",
+                        self.ctx.cfg.max_multi_statements
+                    ))
+                );
+                if stmts.is_empty() {
+                    self.push_ok(false, None);
+                } else {
+                    self.exec_multi(&stmts).await?;
+                }
+            }
+            self.io.flush().await
+        }
+        .await;
+        let us = start.elapsed().as_micros() as u64;
+        self.ctx.metrics.record_query(false, res.is_ok(), us);
+        res
+    }
+
+    async fn exec_multi(&mut self, stmts: &[&str]) -> Res<()> {
+        let mut acts = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            acts.push(classify_statement(s)?);
+        }
+        let mut i = 0;
+        while i < stmts.len() {
+            if self.tx.is_none()
+                && acts[i] == A::TxBegin
+                && let Some(end) = find_tx_batch_end(&acts, i)
+            {
+                let (iso_ov, ro_ov) = parse_tx_begin(stmts[i])?;
+                let ro = ro_ov
+                    .or(self.vars.next_ro)
+                    .unwrap_or(self.vars.tx_ro || self.id.3);
+                let iso = iso_ov.or(self.vars.next_iso).unwrap_or(self.vars.iso);
+                if !ro {
+                    (self.vars.next_iso, self.vars.next_ro) = (None, None);
+                    self.run_tx_batch(&stmts[i + 1..end], iso, end + 1 < stmts.len())
+                        .await?;
+                    i = end + 1;
+                    continue;
+                }
+            }
+            let (lim, mut end) = ((i + MAX_BATCH).min(stmts.len()), i);
+            while end < lim && is_batchable(acts[end]) {
+                end += 1;
+            }
+            if end - i >= 2 {
+                self.exec_batch(&stmts[i..end], &acts[i..end], end < stmts.len())
+                    .await?;
+                i = end;
+            } else {
+                self.exec_action(stmts[i], acts[i], &[], false, i + 1 < stmts.len())
+                    .await?;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_tx_batch(&mut self, sqls: &[&str], iso: Iso, more: bool) -> Res<()> {
+        let req = self.qreq("", &[], false, self.ctx.cfg.durability);
+        let res = self.up.tx_batch(&req, iso, sqls).await?;
+        let st =
+            SERVER_STATUS_IN_TRANS | (u16::from(self.vars.autocommit) * SERVER_STATUS_AUTOCOMMIT);
+        let o = WireOpts(self.caps, st, false, true);
+        self.io.w.ok(o.0, 0, 0, o.eff(), None);
+        self.apply_res(&res, o).await?;
+        self.vars.last_affected = 0;
+        self.push_ok(more, None);
+        Ok(())
+    }
+
+    async fn exec_part(&mut self, part: &[&str], acts: &[A], ro: bool, d: Dur, m: bool) -> Res<()> {
+        if part.len() == 1 {
+            let o = self.opts(false, m);
+            return self.exec_up(part[0], &[], ro, d, o).await;
+        }
+        let o = self.opts(false, m);
+        match self.exec_up(&part.join("\n;\n"), &[], ro, d, o).await {
+            Ok(()) => return Ok(()),
+            Err(E::Mysql(1235, _, ref msg, _)) if msg.contains("one SQL statement per request") => {
+            }
+            Err(e) => return Err(e),
+        }
+        for (idx, (&s, &a)) in part.iter().zip(acts).enumerate() {
+            let s_ro = matches!(a, A::Upstream { f } if f & UP_RO != 0);
+            let o = self.opts(false, m || idx + 1 < part.len());
+            self.exec_up(s, &[], s_ro, d, o).await?;
+        }
+        Ok(())
+    }
+
+    async fn exec_batch(&mut self, sqls: &[&str], acts: &[A], more: bool) -> Res<()> {
+        let dur = self.ctx.cfg.durability;
+        let need = acts
+            .iter()
+            .any(|a| matches!(a, A::Upstream { f } if f & UP_TX != 0));
+        if !self.vars.autocommit && self.tx.is_none() && need {
+            self.begin_tx(None, None).await?;
+        }
+        let all_ro = acts
+            .iter()
+            .all(|a| matches!(a, A::Upstream { f } if f & UP_RO != 0));
+        // Always preserve configured `dur` (never silently downgrade Sync writes to Async);
+        // send contiguous batch in one `/v1/query` round-trip.
+        self.exec_part(sqls, acts, all_ro, dur, more).await
+    }
+
+    async fn apply_res(&mut self, res: &UpRes, o: WireOpts) -> Res<()> {
+        let (lsn, lid, ndb, aff) = self
+            .io
+            .write_upstream_res(&self.vars.database, o, res)
+            .await?;
+        self.observe(res.meta, lsn);
+        if let Some(d) = ndb {
+            self.vars.database = d;
+        }
+        if let Some(l) = lid {
+            self.vars.last_insert_id = l;
+        }
+        self.vars.last_affected = aff;
+        Ok(())
+    }
+
+    async fn exec_up(&mut self, sql: &str, ps: &[D], ro: bool, d: Dur, o: WireOpts) -> Res<()> {
+        let r = self.run_q(sql, ps, ro, d).await?;
+        self.apply_res(&r, o).await
+    }
+
+    async fn exec_action(&mut self, sql: &str, act: A, ps: &[D], bin: bool, more: bool) -> Res<()> {
+        let (dur, mut ok_db) = (self.ctx.cfg.durability, None::<Option<String>>);
+        match act {
+            A::Empty => self.push_ok(more, None),
+            A::TxBegin => {
+                let (iso, ro) = parse_tx_begin(sql)?;
+                self.begin_tx(iso, ro).await?;
+                ok_db = Some(None);
+            }
+            A::TxEnd(commit, chain) => {
+                let prev = self.tx.as_ref().map(|t| (t.1, t.2));
+                self.end_tx(commit).await?;
+                if chain && let Some((ro, iso)) = prev {
+                    self.begin_tx(Some(iso), Some(ro)).await?;
+                }
+                ok_db = Some(None);
+            }
+            A::UseDb => {
+                self.use_db(&parse_use(sql)?).await?;
+                ok_db = Some(Some(self.vars.database.clone()));
+            }
+            A::Set => {
+                let staged = self.vars.stage_set(
+                    sql,
+                    ps,
+                    self.ctx.cfg.max_user_vars,
+                    self.ctx.cfg.max_user_vars_bytes,
+                )?;
+                let mode_changed = staged.sql_mode.as_ref().is_some_and(|m| {
+                    !m.trim()
+                        .eq_ignore_ascii_case(self.vars.effective_sql_mode())
+                });
+                if let Some(ref mode) = staged.sql_mode
+                    && mode_changed
+                {
+                    ensure!(
+                        is_valid_sql_mode(mode),
+                        E::mysql(
+                            1231,
+                            "42000",
+                            "Variable 'sql_mode' can't be set to that value"
+                        )
+                    );
+                }
+                if staged.commit_tx && self.tx.is_some() {
+                    self.end_tx(true).await?;
+                }
+                if let Some(ref mode) = staged.sql_mode
+                    && mode_changed
+                {
+                    self.ensure_session().await?;
+                    let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(mode));
+                    let mut req = self.qreq(&ssql, &[], false, dur);
+                    (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+                    self.up.query(&req).await?;
+                }
+                self.vars.apply_staged(staged);
+                ok_db = Some(None);
+            }
+            A::LocalSelect => match self.vars.eval_local_select(sql, ps)? {
+                Some((m, rows)) => {
+                    self.vars.last_affected = -1;
+                    self.rs(&m, &rows, bin, more).await?;
+                }
+                None => {
+                    let ro = !is_select_write(sql);
+                    if !self.vars.autocommit && self.tx.is_none() {
+                        self.begin_tx(None, None).await?;
+                    }
+                    let o = self.opts(bin, more);
+                    self.exec_up(sql, ps, ro, dur, o).await?;
+                }
+            },
+            A::ShowWarnings => {
+                let cols: Vec<_> = "Level:VARCHAR|Code:INT UNSIGNED|Message:VARCHAR"
+                    .split('|')
+                    .map(|p| {
+                        let (n, t) = p.split_once(':').unwrap();
+                        ColumnMeta {
+                            name: n.into(),
+                            data_type: t.into(),
+                        }
+                    })
+                    .collect();
+                self.rs(&cols, &[], bin, more).await?;
+            }
+            A::ShowCount(err) => {
+                let n = if err {
+                    "@@session.error_count"
+                } else {
+                    "@@session.warning_count"
+                };
+                let c = [ColumnMeta {
+                    name: n.into(),
+                    data_type: "".into(),
+                }];
+                self.rs(&c, &[vec![D::UInt64(0)]], bin, more).await?;
+            }
+            A::ShowVars(has_where) => {
+                let like = parse_show_vars_like(sql, ps);
+                let sub = (!ps.is_empty())
+                    .then(|| {
+                        like.as_ref()
+                            .map(|p| format!("SHOW VARIABLES LIKE '{}'", escape_mysql_str(p)))
+                    })
+                    .flatten();
+                let fwd_ps = if sub.is_some() { &[][..] } else { ps };
+                let mut res = self
+                    .run_q(sub.as_deref().unwrap_or(sql), fwd_ps, true, dur)
+                    .await?;
+                self.vars
+                    .overlay_show_variables(&mut res.rows, like.as_deref(), has_where);
+                self.rs(&res.columns, &res.rows, bin, more).await?;
+            }
+            A::Upstream { f } => {
+                if f & UP_SESS != 0 {
+                    self.ensure_session().await?;
+                }
+                let need = !self.vars.autocommit && self.tx.is_none() && f & UP_TX != 0;
+                if f & UP_COMMIT != 0 && self.tx.is_some() {
+                    self.end_tx(true).await?;
+                } else if need && f & UP_DDL == 0 {
+                    self.begin_tx(None, None).await?;
+                }
+                let o = self.opts(bin, more);
+                self.exec_up(sql, ps, f & UP_RO != 0, dur, o).await?;
+            }
+        }
+        if let Some(db) = ok_db {
+            self.vars.last_affected = 0;
+            self.push_ok(more, db.as_deref());
+        }
+        Ok(())
+    }
+
+    async fn handle_field_list(&mut self, body: &[u8]) -> Res<()> {
+        let mut pos = 0;
+        let tbl = utf8(read_nul_bytes(body, &mut pos)?)?;
+        let wc = std::str::from_utf8(body.get(pos..).unwrap_or(&[]))
+            .unwrap_or("%")
+            .trim_end_matches('\0');
+        let pat = if wc.is_empty() { "%" } else { wc };
+        let sql = format!("SHOW FULL COLUMNS FROM `{}`", tbl.replace('`', "``"));
+        let res = self.run_q(&sql, &[], true, self.ctx.cfg.durability).await?;
+        let col_idx = |target: &str, fallback: usize| {
+            res.columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(target))
+                .unwrap_or(fallback)
+        };
+        let (i_field, i_type, i_def) = (
+            col_idx("Field", 0),
+            col_idx("Type", 1),
+            col_idx("Default", 4),
+        );
+        let (f, schema) = (self.flags(false), self.vars.database.clone());
+        for row in &res.rows {
+            let cn = row.get(i_field).and_then(D::as_str).unwrap_or("");
+            if !sql_like_ci(cn, pat) {
+                continue;
+            }
+            let ct = row.get(i_type).and_then(D::as_str).unwrap_or("VARCHAR");
+            let def = row
+                .get(i_def)
+                .filter(|d| !d.is_null())
+                .and_then(D::to_string_lossy);
+            let ty = col_ty_from_simpledb(ct, &[], 0);
+            self.io.w.col((&schema, tbl, cn), ty, Some(def.as_deref()));
+        }
+        self.io.w.rowset_eof(self.caps, f);
+        self.io.flush().await
+    }
+
+    async fn handle_prepare(&mut self, sql: &str) -> Res<()> {
+        let ok = self.stmts.len() < self.ctx.cfg.max_prepared_stmts_per_conn;
+        ensure!(ok, E::mysql(1461, "42000", "max_prepared_stmt_count"));
+        let stmts = split_sql_statements(sql);
+        ensure!(stmts.len() == 1, E::syntax("PREPARE expects 1 stmt"));
+        let single = stmts[0].to_string();
+        let sql_budget = self.ctx.cfg.max_allowed_packet.min(16 * 1024 * 1024);
+        ensure!(
+            self.prep_sql_bytes.saturating_add(single.len()) <= sql_budget,
+            E::mysql(
+                1461,
+                "42000",
+                "prepared statement SQL memory limit exceeded"
+            )
+        );
+        let (plan, np) = (validate_prepared_sql(&single)?, count_placeholders(&single));
+        let ok = np <= u16::MAX as usize;
+        ensure!(ok, E::mysql(1390, "HY000", "too many ?"));
+        let mut id = self.next_stmt.max(1);
+        while self.stmts.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_stmt = id.wrapping_add(1).max(1);
+        self.prep_sql_bytes = self.prep_sql_bytes.saturating_add(single.len());
+        let ps = PreparedStmt(Arc::new((single, plan)), np, vec![], HashMap::new());
+        self.stmts.insert(id, ps);
+        self.ctx.metrics.add(7, 1);
+        let (i, p) = (id.to_le_bytes(), (np as u16).to_le_bytes());
+        let f = [0, i[0], i[1], i[2], i[3], 0, 0, p[0], p[1], 0, 0, 0];
+        self.io.w.frame(&f);
+        if np > 0 {
+            let (ty, f) = ((MYSQL_TYPE_VAR_STRING, 0, 1020, 0), self.flags(false));
+            for _ in 0..np {
+                self.io.w.col(("", "", "?"), ty, None);
+            }
+            self.io.w.eof_if(self.caps, f);
+        }
+        self.io.flush().await
+    }
+
+    async fn handle_execute(&mut self, body: &[u8]) -> Res<()> {
+        let start = Instant::now();
+        let res = async {
+            ensure!(body.len() >= 9, E::proto("truncated EXECUTE"));
+            let id = u32_le(body)?;
+            let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
+            let st = self.stmts.get_mut(&id).ok_or_else(e)?;
+            let (compiled, long) = (Arc::clone(&st.0), std::mem::take(&mut st.3));
+            let freed: usize = long.values().map(Vec::len).sum();
+            self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
+            let params = decode_binary_params(body, &mut 9, st.1, &mut st.2, &long)?;
+            self.exec_action(&compiled.0, compiled.1, &params, true, false)
+                .await?;
+            self.io.flush().await
+        }
+        .await;
+        let us = start.elapsed().as_micros() as u64;
+        self.ctx.metrics.record_query(true, res.is_ok(), us);
+        res
+    }
+}
+
+fn is_batchable(a: A) -> bool {
+    matches!(a, A::Upstream { f } if f != 0 && f & (UP_DDL | UP_COMMIT | UP_SESS) == 0)
+}
+fn find_tx_batch_end(acts: &[A], begin: usize) -> Option<usize> {
+    let lim = (begin + 1 + MAX_BATCH).min(acts.len());
+    for (j, &a) in acts.iter().enumerate().take(lim).skip(begin + 1) {
+        match a {
+            A::TxEnd(true, false) if j > begin + 1 => return Some(j),
+            x if is_batchable(x) => {}
+            _ => return None,
+        }
+    }
+    None
+}

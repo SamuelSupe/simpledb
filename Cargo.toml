@@ -13,6 +13,7 @@ members = [
     "crates/simpledb-bin",
     "crates/simpledb-cli",
     "crates/simpledb-sdk",
+    "crates/simpledb-mysql-proxy",
 ]
 
 [workspace.package]
@@ -32,6 +33,7 @@ simpledb-sql = { path = "crates/simpledb-sql" }
 simpledb-server = { path = "crates/simpledb-server" }
 simpledb-router = { path = "crates/simpledb-router" }
 simpledb-sdk = { path = "crates/simpledb-sdk" }
+simpledb-mysql-proxy = { path = "crates/simpledb-mysql-proxy" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }

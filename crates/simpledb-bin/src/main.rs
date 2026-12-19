@@ -9,6 +9,7 @@ use simpledb_common::config::{
 };
 use simpledb_common::native::ClusterSpec;
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
+use simpledb_mysql_proxy::cli::{MysqlProxyArgs, run_mysql_proxy_cli};
 use simpledb_server::native::{
     self,
     membership::{Administration, administer},
@@ -38,7 +39,6 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-
 #[derive(Subcommand)]
 enum Command {
     /// Run a Multi-Raft cluster node (consensus + SQL + S3 backup/archive).
@@ -97,6 +97,8 @@ enum Command {
         #[arg(long, default_value_t = 20_000)]
         iters: usize,
     },
+    /// Run the independent MySQL wire-protocol v10 proxy layer in front of SimpleDB.
+    MysqlProxy(MysqlProxyArgs),
 }
 
 #[derive(Args)]
@@ -625,6 +627,7 @@ async fn run() -> Result<()> {
             rows,
             iters,
         } => run_inproc_bench(&storage, rows, iters).await?,
+        Command::MysqlProxy(args) => run_mysql_proxy_cli(args).await?,
     }
     Ok(())
 }
@@ -990,5 +993,18 @@ mod tests {
                 "legacy subcommand '{removed}' must be removed"
             );
         }
+    }
+    #[test]
+    fn test_mysql_proxy_cli_subcommand_parsing() {
+        let cli = Cli::try_parse_from([
+            "simpledb", "mysql-proxy", "--listen", "127.0.0.1:13306", "--admin-listen", "127.0.0.1:19306",
+            "--upstream", "http://127.0.0.1:8000", "--default-tenant", "acme", "--require-tls",
+        ]).unwrap();
+        let Command::MysqlProxy(args) = cli.command else { panic!("expected MysqlProxy subcommand") };
+        assert_eq!(args.listen, Some("127.0.0.1:13306".parse().unwrap()));
+        assert_eq!(args.admin_listen, Some("127.0.0.1:19306".parse().unwrap()));
+        assert_eq!(args.upstream.as_deref(), Some("http://127.0.0.1:8000"));
+        assert_eq!(args.default_tenant.as_deref(), Some("acme"));
+        assert!(args.require_tls);
     }
 }

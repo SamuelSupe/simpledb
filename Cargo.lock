@@ -3470,6 +3470,7 @@ dependencies = [
  "serde_json",
  "simpledb-catalog",
  "simpledb-common",
+ "simpledb-mysql-proxy",
  "simpledb-router",
  "simpledb-sdk",
  "simpledb-server",
@@ -3567,6 +3568,37 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "simpledb-mysql-proxy"
+version = "2.2.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bigdecimal",
+ "bytes",
+ "chrono",
+ "clap",
+ "hex",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "simpledb-common",
+ "simpledb-server",
+ "sqlparser",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
