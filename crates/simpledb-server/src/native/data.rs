@@ -325,7 +325,7 @@ impl Cluster {
             Action::Stage(b, writes) if !slot.machine.has_barrier(b.job) => Some(writes),
             _ => None,
         };
-        let _reservation = if let Some(ops) = incoming {
+        let reservation = if let Some(ops) = incoming {
             let bytes = ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
             Some(
                 self.data
@@ -336,7 +336,9 @@ impl Cluster {
         };
         let quiet = matches!(action, Action::Seal(_) | Action::Protect(_));
         let cmd = slot.machine.command(term, action);
-        let receipt = slot.ordered(peer, encode(&cmd)?, &mut seen).await?;
+        let outcome = slot.ordered(peer, encode(&cmd)?, &mut seen).await;
+        slot.pipeline.retain_unknown(&outcome, reservation);
+        let receipt = outcome?;
         let result = decode::<DbResult<ResultData>>(&receipt.result)??;
         if quiet && slot.machine.needs_freeze() && !slot.machine.waiting_for_publication(u64::MAX) {
             // The next round is not admitted yet. Freeze at this naturally

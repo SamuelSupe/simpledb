@@ -372,3 +372,103 @@ async fn pipeline_keeps_conflicts_ordered_and_returns_the_original_lsn() {
         teardown(root, nodes).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires private SIMPLEDB_TEST_S3 and prepare,double,point"]
+async fn disjoint_successors_preserve_pinned_points_and_remote_read_after_write() {
+    use simpledb_storage::engine::native::PointVersion;
+    let (root, _, nodes) = support::configured(Mode::Balanced, |s| s.dr.interval_ms = 950).await;
+    let id = nodes[&1].cluster.net.peer(2).unwrap().status().leader;
+    let c = &nodes[&id].cluster;
+    let other = &nodes[&(id % 3 + 1)].cluster;
+    assert!(c.optimizations.double && c.optimizations.point && !c.baseline.write);
+    let router = TxnRouter::new(c.clone());
+    let snapshot = after_publication(c).await;
+    let key = bytes::Bytes::from_static(b"ordered-0");
+    assert_eq!(
+        c.small_point(2, &snapshot, key.clone()).await.unwrap(),
+        Some(PointVersion::Missing)
+    );
+    let mut requests = Vec::new();
+    for i in 0..96 {
+        let writes = vec![WriteOp::Put {
+            key: format!("ordered-{i}").into(),
+            value: format!("v-{i}").into(),
+        }];
+        let plan = router
+            .plan(
+                &snapshot,
+                1,
+                2,
+                vec![1],
+                &BTreeMap::from([(2, writes.clone())]),
+            )
+            .unwrap();
+        requests.push((plan, writes));
+    }
+    // Submit the burst directly to one D leader to avoid depending on the
+    // SQL client's receipt placement and on clock windows lining up by chance.
+    let writes = futures::future::join_all(
+        requests
+            .iter()
+            .map(|(p, w)| c.start_participant(2, p, w.clone())),
+    );
+    let pinned = async {
+        // Let the writer admit at least one successor before taking read priority.
+        let _ = timeout(Duration::from_millis(400), async {
+            while c.info().pipelines[&2].successors == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        for _ in 0..4 {
+            assert_eq!(
+                c.small_point(2, &snapshot, key.clone()).await.unwrap(),
+                Some(PointVersion::Missing)
+            );
+        }
+    };
+    let (results, ()) = tokio::join!(writes, pinned);
+    let mut committed = Vec::new();
+    for result in results {
+        let Status::Final {
+            lsn,
+            local,
+            verdict,
+            ..
+        } = result.unwrap()
+        else {
+            panic!("single participant not decided")
+        };
+        committed.push((local.position.index, lsn, verdict.commit.unwrap()));
+    }
+    committed.sort();
+    for pair in committed.windows(2) {
+        assert!(pair[0].0 < pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
+    }
+    let measured = c.info().pipelines[&2];
+    eprintln!("disjoint {measured:?}");
+    assert!(measured.successors > 0 && measured.peak_inflight_batches == 2);
+    assert_eq!(c.local_machine(2).unwrap().cursor().lsn, 96);
+    let fresh = other
+        .snapshot(committed.last().unwrap().2, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        other
+            .small_point(2, &fresh, key.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .row()
+            .unwrap()
+            .1,
+        "v-0"
+    );
+    assert_eq!(
+        c.small_point(2, &snapshot, key).await.unwrap(),
+        Some(PointVersion::Missing)
+    );
+    drop((fresh, snapshot, router));
+    teardown(root, nodes).await;
+}

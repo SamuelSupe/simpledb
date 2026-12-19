@@ -65,6 +65,11 @@ impl Slot {
             if at.term != s.term {
                 return Err(DbError::WriterFenced);
             }
+            // A successful applied fence resolves every older, ambiguous
+            // append in this slot. Its bytes now count as debt or were discarded.
+            if *seen == UNCERTAIN {
+                self.pipeline.ambiguous.lock().clear();
+            }
             self.machine.observe(self.machine.cursor().read_floor);
             *seen = at.term;
         }
@@ -137,6 +142,7 @@ pub(super) struct Writer {
     metrics: parking_lot::Mutex<Measurements>,
     waiters: Option<AtomicUsize>,
     points: point::Points,
+    ambiguous: parking_lot::Mutex<Vec<Reservation>>,
 }
 pub(super) struct Priority<'a>(&'a AtomicUsize);
 impl Drop for Priority<'_> {
@@ -178,6 +184,13 @@ fn unknown() -> DbError {
     DbError::CommitOutcomeUnknown("data group changed during proposal, check primary".into())
 }
 impl Writer {
+    pub(super) fn retain_unknown(&self, result: &DbResult<Receipt>, hold: Option<Reservation>) {
+        if matches!(result, Err(DbError::CommitOutcomeUnknown(_)))
+            && let Some(hold) = hold
+        {
+            self.ambiguous.lock().push(hold);
+        }
+    }
     pub(super) fn priority(&self) -> Option<Priority<'_>> {
         self.waiters.as_ref().map(|n| {
             n.fetch_add(1, Ordering::AcqRel);
@@ -211,6 +224,7 @@ impl Writer {
             metrics: Default::default(),
             waiters: c.optimizations.double.then(AtomicUsize::default),
             points: Default::default(),
+            ambiguous: Default::default(),
         }
     }
     pub(super) fn record_read(&self, barrier: Duration, serial: Duration) {
@@ -501,7 +515,7 @@ impl Worker {
                     commands.push(cmd);
                     replies.push(ReplyPermit {
                         reply: w.reply,
-                        _hold: hold,
+                        hold,
                         _bytes: w._permit,
                         _slot: w.queued_slot,
                         id,

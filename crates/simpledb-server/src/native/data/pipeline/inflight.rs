@@ -6,7 +6,7 @@ use simpledb_storage::engine::native::transaction::Plan;
 
 pub(super) struct ReplyPermit {
     pub(super) reply: oneshot::Sender<DbResult<Option<DataReply>>>,
-    pub(super) _hold: Option<Reservation>,
+    pub(super) hold: Option<Reservation>,
     pub(super) _bytes: OwnedSemaphorePermit,
     pub(super) _slot: Option<OwnedSemaphorePermit>,
     pub(super) id: Uuid,
@@ -52,6 +52,7 @@ impl Batch {
         let (mut errors, mut unknown) = (0, 0);
         for (result, p) in results.into_iter().zip(self.replies) {
             stable &= matches!(&result, Ok(ack) if ack.position.term==self.term);
+            slot.pipeline.retain_unknown(&result, p.hold);
             let out=result.and_then(|ack|{
                 if trace {
                     tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
@@ -314,7 +315,7 @@ impl Worker {
                             replies.push(ReplyPermit {
                                 id: w.id(),
                                 reply: w.reply,
-                                _hold: Some(hold),
+                                hold: Some(hold),
                                 _bytes: w._permit,
                                 _slot: w.queued_slot,
                             });

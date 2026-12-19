@@ -279,7 +279,11 @@ def observations(d, args, profiles):
                     )
                     peaks[group]["apply_gap"] = max(peaks[group]["apply_gap"], lag)
                     if group in n["pipelines"]:
-                        pipeline.update(n["pipelines"][group])
+                        for name, value in n["pipelines"][group].items():
+                            if name.startswith("peak_"):
+                                peaks[group][name] = max(peaks[group][name], value)
+                            else:
+                                pipeline[name] += value
                     if g["leader"] != g["peer"]:
                         continue
                     layout = (n["node"], g["term"], g["voters"])
@@ -323,7 +327,6 @@ def observations(d, args, profiles):
         old, _ = snapshots[r["label"] + "-before"]
         new, after = snapshots[r["label"] + "-after"]
         result = new - old
-        result.pop("peak_width", None)
         r["pipeline"] = dict(result)
         r["backlog_at_stop"] = dict(after)
         if "split" in r:
