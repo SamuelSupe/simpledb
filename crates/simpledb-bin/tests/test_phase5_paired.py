@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from native_bench import costs, operation_stats, write_stalls
 from phase5_paired import split_evidence
 from phase5_summary import paired_gate
+from phase5_profile import profile
 
 
 def row():
@@ -25,6 +26,31 @@ def row():
 
 
 class PairedTest(unittest.TestCase):
+    def test_profile_does_not_pair_across_threads_or_benchmark_windows(self):
+        lines = [
+            "data-raft 8 [001] 1.800: syscalls:sys_enter_fdatasync: fd: 5",
+            "data-raft 8 [002] 2.100: syscalls:sys_exit_fdatasync: 0x0",
+            "data-raft 7 [001] 2.101: syscalls:sys_enter_fdatasync: fd: 6",
+            "data-raft 8 [002] 2.102: syscalls:sys_enter_fsync: fd: 5",
+            "data-raft 7 [002] 2.104: syscalls:sys_exit_fdatasync: 0x0",
+            "data-raft 8 [001] 2.110: syscalls:sys_exit_fsync: -1",
+            "meta-raft 4 2.120: 300 cpu-clock:",
+            "\t1 hyper::client",
+            "\t2 hyper::client",
+            "\t3 simpledb_consensus::transport::Network",
+            "data-raft 7 2.180: 300 cpu-clock:",
+            "\t1 __arm64_sys_fdatasync",
+            "data-raft 7 3.110: 300 cpu-clock:",
+            "\t2 hyper::client",
+        ]
+        report = profile(lines, dict(label="mixed", start=2, last=3))
+        self.assertEqual(report["unmatched"], 1)
+        self.assertEqual(report["sync_errors"], 1)
+        self.assertEqual(report["sync"]["data-raft"]["total_ms"], 3)
+        self.assertEqual(report["samples"], 2)
+        self.assertEqual(report["inclusive_cpu_pct"]["http_or_tcp"], 50)
+        self.assertEqual(report["inclusive_cpu_pct"]["raft_transport"], 50)
+
     def test_split_cannot_hide_missed_offer_or_borrow_a_writer(self):
         settings = dict(
             ordinal=0, seed=0, rows=10, nodes=3, clients=2, read_clients=1, windows="split:0:1", read_rate=2
