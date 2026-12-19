@@ -52,6 +52,11 @@ struct Metrics {
     proposals: AtomicU64,
     queue_us: AtomicU64,
     wait_us: AtomicU64,
+    refresh_requested: AtomicU64,
+    refresh_skipped: AtomicU64,
+    seal_signals: AtomicU64,
+    seal_timeouts: AtomicU64,
+    seal_wait_us: AtomicU64,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ClockStats {
@@ -60,6 +65,16 @@ pub struct ClockStats {
     pub proposals: u64,
     pub queue_us: u64,
     pub wait_us: u64,
+    #[serde(default)]
+    pub refresh_requested: u64,
+    #[serde(default)]
+    pub refresh_skipped: u64,
+    #[serde(default)]
+    pub seal_signals: u64,
+    #[serde(default)]
+    pub seal_timeouts: u64,
+    #[serde(default)]
+    pub seal_wait_us: u64,
 }
 pub(super) struct Sequencer {
     tx: mpsc::Sender<Work>,
@@ -154,15 +169,104 @@ impl Cluster {
             proposals: m.proposals.load(Relaxed),
             queue_us: m.queue_us.load(Relaxed),
             wait_us: m.wait_us.load(Relaxed),
+            refresh_requested: m.refresh_requested.load(Relaxed),
+            refresh_skipped: m.refresh_skipped.load(Relaxed),
+            seal_signals: m.seal_signals.load(Relaxed),
+            seal_timeouts: m.seal_timeouts.load(Relaxed),
+            seal_wait_us: m.seal_wait_us.load(Relaxed),
         }
     }
+    pub fn record_refresh(&self, skipped: bool) {
+        let m = &self.clock.metrics;
+        if skipped {
+            &m.refresh_skipped
+        } else {
+            &m.refresh_requested
+        }
+        .fetch_add(1, Relaxed);
+    }
+
+    /// Wait for the predecessor cut, then always obtain a fresh grant on M.
+    /// Neither a local notification nor a timer is proof of a usable round.
+    pub async fn refresh_admission(
+        &self,
+        start: &Snapshot,
+        prev: Ticket,
+        deadline: tokio::time::Instant,
+    ) -> DbResult<Ticket> {
+        let timeout = || crate::busy_err("transaction admission timeout");
+        let wait = async {
+            if !prev.sealing {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            } else {
+                let begin = Instant::now();
+                if self.optimizations.seal_notify {
+                    let mut rx = self.meta.seal_updates();
+                    let notified = tokio::time::timeout(
+                        Duration::from_millis(25),
+                        rx.wait_for(|round| *round >= prev.round),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    let m = &self.clock.metrics;
+                    if notified {
+                        &m.seal_signals
+                    } else {
+                        &m.seal_timeouts
+                    }
+                    .fetch_add(1, Relaxed);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(6)).await;
+                }
+                self.clock
+                    .metrics
+                    .seal_wait_us
+                    .fetch_add(begin.elapsed().as_micros() as u64, Relaxed);
+            }
+            let next = self
+                .timestamp(Demand {
+                    instance: Some(start.instance),
+                    ..Default::default()
+                })
+                .await?;
+            if self.clock.instance() != start.instance
+                || next.guard.identity != start.ticket.guard.identity
+                || next.schema != start.ticket.schema
+                || next.round < prev.round
+                || next.first <= start.ts
+            {
+                return Err(DbError::WriterFenced);
+            }
+            Ok(next)
+        };
+        tokio::time::timeout_at(deadline, wait)
+            .await
+            .map_err(|_| timeout())?
+    }
+
     pub async fn timestamp(&self, mut d: Demand) -> DbResult<Ticket> {
         d.logged |= self.baseline.clock;
-        let started = tracing::enabled!(target: "simpledb::scheduling", tracing::Level::DEBUG)
-            .then(Instant::now);
+        let started = (self.optimizations.trace
+            || tracing::enabled!(target: "simpledb::scheduling", tracing::Level::DEBUG))
+        .then(Instant::now);
         let reply = self.route(META, &Call::Time(d)).await;
         if let Some(started) = started {
-            tracing::debug!(target: "simpledb::scheduling", "native-tso-us {}", started.elapsed().as_micros());
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            tracing::debug!(target: "simpledb::scheduling", "native-tso-us {}", elapsed_us);
+            if self.optimizations.trace {
+                let kind = match (d.ids != 0, d.instance.is_some(), d.floor != 0) {
+                    (true, ..) => "ids",
+                    (_, true, true) => "advance_and_pin",
+                    (_, false, true) => "advance",
+                    (_, true, false) => "snapshot",
+                    _ => "time",
+                };
+                let first = match &reply {
+                    Ok(Reply::Time(ticket)) => ticket.first,
+                    _ => 0,
+                };
+                tracing::debug!(target:"simpledb::native_perf", kind, first, elapsed_us, "timestamp");
+            }
         }
         match reply? {
             Reply::Time(ticket) => Ok(ticket),
@@ -305,7 +409,16 @@ impl Cluster {
             };
             m.wait_us
                 .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
-            for ((_, _, tx), r) in batch.into_iter().zip(results) {
+            let width = batch.len();
+            for ((_, queued, tx), r) in batch.into_iter().zip(results) {
+                if self.optimizations.trace
+                    && let Ok(ticket) = &r
+                {
+                    tracing::debug!(target:"simpledb::native_perf", first=ticket.first, width, term=ticket.barrier.term,
+                        index=ticket.barrier.index, round=ticket.round, sealing=ticket.sealing,
+                        queue_us=start.duration_since(queued).as_micros() as u64, grant_us=start.elapsed().as_micros() as u64,
+                        "timestamp grant");
+                }
                 let _ = tx.send(r);
             }
         }

@@ -154,6 +154,9 @@ impl std::fmt::Debug for TransactionPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("TransactionPin") }
 }
 tokio::task_local! { pub static COMMIT_PIN: TransactionPin; }
+// Scoped only to a fully materialized, standalone SQL autocommit. A request
+// backend must independently exclude scripts, interactive pins and metadata.
+tokio::task_local! { pub static FINAL_DML: (); }
 define_storage_engine! {
     ro {
         commit_batch(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability) -> Lsn; advance_lsn_at_least(_min: Lsn) -> Lsn;

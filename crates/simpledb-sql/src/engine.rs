@@ -472,6 +472,8 @@ impl SqlEngine {
             Box::pin(async {
                 // RR may invalidate a waiting writer's snapshot even after it
                 // acquires the row lock. Restart only before commit dispatch.
+                let terminal = opts.tx_receipt_id.is_some() && idem.is_none() && opts.idempotency_key.is_none()
+                    && plan.0.extended.is_none() && matches!(&plan.0.statements[..], [St::Insert(_) | St::Update(_) | St::Delete(_)]);
                 let attempts = if matches!(plan.1, Sk::Write) { 16 } else { 4 };
                 let deadline = Instant::now() + to;
                 for att in 1..=attempts {
@@ -479,13 +481,19 @@ impl SqlEngine {
                     let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
                     if let Some(ref rid) = opts.tx_receipt_id {
                         tx.set_commit_receipt(rid.clone());
-                        if idem.is_none() && opts.idempotency_key.is_none() && !plan.0.dml_ignore
-                            && plan.0.extended.is_none() && matches!(&plan.0.statements[..], [St::Insert(_)])
+                        if terminal && !plan.0.dml_ignore && matches!(first, Some(St::Insert(_)))
                         { tx.allow_conditional_insert(); }
                     }
                     match self.run_tx(t, db, &mut tx, &plan, p, remaining).await {
                         Ok(mut out) => {
-                            let idm = idem.take().map(|(k, f)| (k, f(&out))); out.lsn = tx.commit(opts.durability, idm).await?; return Ok(out);
+                            let idm = idem.take().map(|(k, f)| (k, f(&out)));
+                            let commit = tx.commit(opts.durability, idm);
+                            // All triggers have finished. Ordinary affected-row responses
+                            // carry their own commit LSN and need no further SQL reads.
+                            out.lsn = if terminal && out.columns.is_empty() && out.rows.is_empty() {
+                                simpledb_storage::engine::FINAL_DML.scope((), commit).await?
+                            } else { commit.await? };
+                            return Ok(out);
                         }
                         Err(E::WriteConflict(_)) if att < attempts => {
                             tx.rollback();

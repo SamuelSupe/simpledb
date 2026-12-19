@@ -336,6 +336,10 @@ impl Cluster {
             && p.protocol == Protocol::One
             && ts > p.start + 1
         {
+            if self.optimizations.trace {
+                tracing::debug!(target:"simpledb::native_perf", tx=%p.id, start=p.start, commit=ts,
+                    pin_next, "mandatory timestamp advance");
+            }
             // The mandatory post-apply TSO advance can also acquire the
             // protected snapshot for a subsequent statement. Never reuse
             // an unpinned ticket from before a decision or another ingress.

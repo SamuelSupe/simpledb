@@ -13,7 +13,7 @@ use simpledb_server::native::Demand;
 use simpledb_storage::{
     ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
     engine::{
-        COMMIT_PIN, TransactionPin,
+        COMMIT_PIN, FINAL_DML, TransactionPin,
         native::{DataView, PointVersion, gate::Access},
     },
 };
@@ -173,7 +173,7 @@ impl Store {
         tid: u64,
         ops: Vec<WriteOp>,
         absent: Option<Bytes>,
-    ) -> DbResult<(u64, Option<Snapshot>)> {
+    ) -> DbResult<(u64, Option<Snapshot>, bool)> {
         let start = COMMIT_PIN
             .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
             .unwrap_or_else(|_| Ok(ctx.snap.clone()))?;
@@ -206,6 +206,10 @@ impl Store {
             }
             groups.entry(id).or_default().push(op);
         }
+        let terminal = self.tx.cluster.optimizations.lazy_refresh
+            && automatic.is_some()
+            && FINAL_DML.try_with(|_| ()).is_ok()
+            && COMMIT_PIN.try_with(|_| ()).is_err();
         if let (Some(receipt), Some(WriteOp::Put { value, .. })) = (generated, automatic) {
             let key = receipt.place(tid, |k| {
                 groups.is_empty() || groups.contains_key(&self.receipt_group(k))
@@ -234,14 +238,10 @@ impl Store {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(pending("waiting for all data groups to seal"));
                 }
-                tokio::time::sleep(Duration::from_millis(6)).await;
                 ticket = self
                     .tx
                     .cluster
-                    .timestamp(Demand {
-                        instance: Some(start.instance),
-                        ..Default::default()
-                    })
+                    .refresh_admission(&start, ticket, deadline)
                     .await?;
             }
             if ticket.schema != start.ticket.schema {
@@ -256,25 +256,18 @@ impl Store {
             }
             match self
                 .tx
-                .commit_for_statement(&plan, groups.clone(), budget, true, absent.clone())
+                .commit_for_statement(&plan, groups.clone(), budget, !terminal, absent.clone())
                 .await
             {
-                Ok((r, next)) => return Ok((r.verdict.commit.ok_or_else(stale)?, next)),
+                Ok((r, next)) => return Ok((r.verdict.commit.ok_or_else(stale)?, next, terminal)),
                 // Only definitive pre-dispatch rejection or a durably aborted
                 // decision is retried. Unknown outcomes retain their original ID.
                 Err(e) if retry_round(&e) => {
-                    tokio::time::sleep(Duration::from_millis(4)).await;
                     ticket = self
                         .tx
                         .cluster
-                        .timestamp(Demand {
-                            instance: Some(start.instance),
-                            ..Default::default()
-                        })
+                        .refresh_admission(&start, ticket, deadline)
                         .await?;
-                    if ticket.schema != start.ticket.schema {
-                        return Err(stale());
-                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -978,11 +971,24 @@ impl Store {
         if ops.is_empty() {
             return Ok(ctx.snap.ts);
         }
-        let (ts, next) = if ops.iter().any(|op| metadata(op.key())) {
-            (self.commit_catalog(&f, &ctx, tid, ops).await?, None)
+        let (ts, next, terminal) = if ops.iter().any(|op| metadata(op.key())) {
+            (self.commit_catalog(&f, &ctx, tid, ops).await?, None, false)
         } else {
             self.commit_data(&ctx, tid, ops, absent).await?
         };
+        let c = &self.tx.cluster;
+        c.record_refresh(terminal);
+        if c.optimizations.trace {
+            let trace_id = TRACE_ID.try_with(Clone::clone).unwrap_or_default();
+            tracing::debug!(target:"simpledb::native_perf", %trace_id, start=ctx.snap.ts, commit=ts,
+                skipped=terminal, reused=next.is_some(), "post-commit snapshot");
+        }
+        if terminal {
+            // An unexpected consumer must fail closed, even when the HTTP body
+            // is polled later. The next request always starts a new Frame.
+            f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+            return Ok(ts);
+        }
         // A later statement in a script must see its own commit. Losing the
         // following read barrier cannot revoke the already durable result.
         let refreshed = match next {

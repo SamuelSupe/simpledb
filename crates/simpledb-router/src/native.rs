@@ -123,7 +123,7 @@ impl TxnRouter {
         if c.optimizations.trace {
             let trace_id = TRACE_ID.try_with(Clone::clone).unwrap_or_default();
             tracing::debug!(target: "simpledb::native_perf", %trace_id, tx=%id, group=p.primary,
-                conditional=absent.is_some(), pin_next, "commit dispatch");
+                start=p.start, conditional=absent.is_some(), pin_next, "commit dispatch");
         }
         let task = tokio::spawn(async move {
             let commit_guard = ownership;

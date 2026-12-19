@@ -175,6 +175,7 @@ pub struct MetaMachine {
     spec: Arc<ClusterSpec>,
     image: RwLock<Option<Image>>,
     publications: tokio::sync::watch::Sender<u64>,
+    sealed_for: tokio::sync::watch::Sender<u64>,
 }
 
 fn bad(s: impl std::fmt::Display) -> DbError {
@@ -185,17 +186,24 @@ impl MetaMachine {
     pub fn unmount(&self) {
         *self.image.write() = None;
         self.publications.send_replace(0);
+        self.sealed_for.send_replace(0);
     }
     /// A scheduling hint only. Notifications never substitute for a
     /// quorum read or a check of the manifest and participant positions.
     pub fn publications(&self) -> tokio::sync::watch::Receiver<u64> {
         self.publications.subscribe()
     }
+    /// The newest admission round whose predecessor is fully sealed.
+    /// Only a scheduling hint. Every waiter still needs a new M ticket.
+    pub fn seal_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.sealed_for.subscribe()
+    }
     pub fn new(spec: Arc<ClusterSpec>) -> Self {
         Self {
             spec,
             image: RwLock::new(None),
             publications: tokio::sync::watch::channel(0).0,
+            sealed_for: tokio::sync::watch::channel(0).0,
         }
     }
     /// Finish only a catalog decision covered by the verified archive. This
@@ -404,7 +412,11 @@ impl MetaMachine {
                     .as_mut()
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
                 let accepted = matches!(op, RecoveryOp::Accepted(_));
+                let sealed = matches!(op, RecoveryOp::Sealed { .. });
                 state.recovery.apply(&state.layout, at, op)?;
+                if sealed {
+                    self.sealed_for.send_replace(state.admission.round);
+                }
                 if accepted && let Some(p) = &state.recovery.active {
                     self.publications.send_if_modified(|seq| {
                         if *seq == p.sequence {
@@ -502,7 +514,15 @@ impl StateMachine for MetaMachine {
         self.checked_image(at, bytes).map(drop)
     }
     async fn restore(&self, at: Position, bytes: &[u8]) -> DbResult<()> {
-        *self.image.write() = Some(self.checked_image(at, bytes)?);
+        let image = self.checked_image(at, bytes)?;
+        let sealing = image
+            .recovery
+            .closing
+            .as_ref()
+            .is_some_and(|c| c.seals.is_empty());
+        let ready = image.admission.round.saturating_sub(u64::from(sealing));
+        *self.image.write() = Some(image);
+        self.sealed_for.send_replace(ready);
         Ok(())
     }
 }
@@ -529,6 +549,101 @@ impl MetaMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_complete_seals_wake_the_next_round_before_publication() {
+        use simpledb_storage::backup::{Cut, Seal};
+        let spec = Arc::new(
+            ClusterSpec::parse(include_bytes!(
+                "../../../deploy/native/cluster.example.json"
+            ))
+            .unwrap(),
+        );
+        let machine = MetaMachine::new(spec.clone());
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 2,
+        };
+        machine
+            .execute(
+                at,
+                MetaCommand::Bootstrap {
+                    lineage: Uuid::new_v4(),
+                    id: spec.bootstrap_id,
+                    digest: spec.digest(),
+                },
+            )
+            .unwrap();
+        let groups = spec
+            .groups()
+            .skip(1)
+            .map(|g| (g.id, g.uuid))
+            .collect::<BTreeMap<_, _>>();
+        let authority = Position { index: 3, ..at };
+        {
+            let mut state = machine.image.write();
+            let state = state.as_mut().unwrap();
+            state.admission.round = 2;
+            state.recovery.closing = Some(recovery::Closing {
+                cut: Cut {
+                    identity: spec.identity,
+                    at: authority,
+                    round: 1,
+                    timestamp: 100,
+                    layout: 1,
+                    schema: 1,
+                    groups: groups.clone(),
+                },
+                seals: BTreeMap::new(),
+            });
+        }
+        let mut signals = machine.seal_updates();
+        let published = machine.publications();
+        let incomplete = MetaCommand::Recovery(RecoveryOp::Sealed {
+            round: 1,
+            seals: BTreeMap::new(),
+        });
+        assert!(
+            machine
+                .execute(Position { index: 4, ..at }, incomplete)
+                .is_err()
+        );
+        assert!(!signals.has_changed().unwrap());
+        let seals = groups
+            .into_iter()
+            .map(|(id, group)| {
+                (
+                    id,
+                    Seal {
+                        bytes: 0,
+                        at: Position {
+                            group,
+                            index: 8,
+                            term: 1,
+                        },
+                        lsn: 1,
+                        round: 1,
+                        authority,
+                    },
+                )
+            })
+            .collect();
+        let pos = Position { index: 5, ..at };
+        machine
+            .execute(
+                pos,
+                MetaCommand::Recovery(RecoveryOp::Sealed { round: 1, seals }),
+            )
+            .unwrap();
+        assert_eq!(*signals.borrow_and_update(), 2);
+        assert!(!published.has_changed().unwrap());
+        let snapshot = machine.backup(pos).await.unwrap().unwrap();
+        machine.unmount();
+        assert_eq!(*signals.borrow_and_update(), 0);
+        machine.restore(pos, &snapshot).await.unwrap();
+        assert_eq!(*machine.seal_updates().borrow(), 2);
+    }
+
     #[tokio::test]
     async fn bootstrap_is_idempotent_and_snapshots_are_bound() {
         let spec = Arc::new(
