@@ -349,6 +349,20 @@ impl Cluster {
         }
         Ok(DataReply::Applied(result))
     }
+    async fn read_bound_point(
+        peer: &Peer,
+        term: u64,
+        view: simpledb_storage::engine::native::DataView,
+        key: &Bytes,
+        ts: u64,
+    ) -> DbResult<DataReply> {
+        let value = view.small_point(key, ts.min(view.limit())).await?;
+        let current = peer.status();
+        if !current.is_leader() || current.term != term {
+            return Err(DbError::WriterFenced);
+        }
+        Ok(DataReply::SmallPoint(value))
+    }
     pub(super) async fn local_read(
         &self,
         id: u64,
@@ -365,6 +379,15 @@ impl Cluster {
             let before = std::time::Instant::now();
             let mut at = peer.read_index().await?;
             let locked = std::time::Instant::now();
+            if self.optimizations.point
+                && let DataRead::SmallPoint(_, key) = q
+                && let Some(view) = slot.pipeline.bind_point(m, peer, at, access, key)
+            {
+                drop(waiting);
+                slot.pipeline
+                    .record_read(locked.duration_since(before), locked.elapsed());
+                return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
+            }
             let mut seen = slot.serial.lock().await;
             drop(waiting);
             if matches!(q, DataRead::PointBarrier(..) | DataRead::SmallPoint(..)) {
@@ -438,12 +461,7 @@ impl Cluster {
                 // while sequenced and release the gate before any SST I/O.
                 let view = m.view();
                 drop(seen);
-                let value = view.small_point(key, access.ts.min(view.limit())).await?;
-                let current = peer.status();
-                if !current.is_leader() || current.term != at.term {
-                    return Err(DbError::WriterFenced);
-                }
-                return Ok(DataReply::SmallPoint(value));
+                return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
             }
             return Ok(DataReply::Barrier(at, Box::new(m.cursor()), m.max_read()));
         }

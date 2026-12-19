@@ -243,6 +243,12 @@ impl Worker {
             }
         };
         let admission = wave.admission().await;
+        // The short mutex protects observe + view binding only. The worker
+        // continues to exclude all conflicting writes and lifecycle commands.
+        let contiguous =
+            matches!(admission, Admission::Accepted(tail) if tail.follows(state.base,n));
+        let _window = (self.opts.point && contiguous)
+            .then(|| slot.pipeline.points.open(term, state.low, state.plan.round));
         let finish = wave.finish();
         tokio::pin!(finish);
         let mut next = None;
@@ -301,7 +307,18 @@ impl Worker {
         } else if slot.pipeline.waiting() {
             slot.pipeline.metrics.lock().priority_yields += 1;
         }
-        let mut ok = first.complete(slot, finish.await, self.opts.trace);
+        let first_results = pending
+            .collect_until(
+                finish,
+                self.width,
+                self.opts.prepare && next.is_none(),
+                slot,
+            )
+            .await;
+        let mut ok = first.complete(slot, first_results, self.opts.trace);
+        if !ok {
+            drop(_window);
+        }
         if let Some((batch, second)) = next {
             let result = pending
                 .collect_until(second.finish(), self.width, self.opts.prepare, slot)

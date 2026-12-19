@@ -122,6 +122,10 @@ pub struct Measurements {
     pub successor_entries: u64,
     pub priority_yields: u64,
     pub prefix_fallbacks: u64,
+    pub concurrent_points: u64,
+    pub point_wait_visible: u64,
+    pub point_wait_floor: u64,
+    pub point_wait_prefix: u64,
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
@@ -130,6 +134,7 @@ pub(super) struct Writer {
     staged: Option<Arc<Semaphore>>,
     metrics: parking_lot::Mutex<Measurements>,
     waiters: Option<AtomicUsize>,
+    points: point::Points,
 }
 pub(super) struct Priority<'a>(&'a AtomicUsize);
 impl Drop for Priority<'_> {
@@ -203,6 +208,7 @@ impl Writer {
             budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
             metrics: Default::default(),
             waiters: c.optimizations.double.then(AtomicUsize::default),
+            points: Default::default(),
         }
     }
     pub(super) fn record_read(&self, barrier: Duration, serial: Duration) {
@@ -266,6 +272,7 @@ impl Writer {
 }
 mod collect;
 mod inflight;
+mod point;
 use collect::Collector;
 use inflight::{Batch, Prefix, ReplyPermit};
 impl Worker {
@@ -367,7 +374,7 @@ impl Worker {
             .then(|| simpledb_consensus::WaveGuard::applied(&self.peer.status()))
             .flatten();
         let cur = m.cursor();
-        let mut prefix = if self.opts.double
+        let mut prefix = if (self.opts.double || self.opts.point)
             && self.width > 1
             && !guarded
             && self.dr.mode == simpledb_common::native::Mode::Balanced
