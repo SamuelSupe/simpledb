@@ -214,13 +214,35 @@ async fn conditional_insert_binds_snapshot_row_and_receipt_before_apply() {
         m.check_insert_absent(&duplicate, &key).await,
         Err(E::DuplicateKey(_))
     ));
+    step(&m, 5, Action::Freeze { through: 1 }).await.unwrap();
+    let upload = m.plan_flush().await.unwrap().unwrap();
+    upload.upload().await.unwrap();
+    step(&m, 6, Action::Install(upload.plan)).await.unwrap();
+    let mut reinsert = insert(104);
+    let probe = m.prefetch_insert(&reinsert, &key).await.unwrap();
+    assert!(matches!(
+        m.validate_insert(&mut reinsert, &key, Some(&probe)).await,
+        Err(E::DuplicateKey(_))
+    ));
     let mut delete = batch(2);
     delete.timestamp = 103;
     delete.writes = vec![WriteOp::Delete { key: key.clone() }];
-    step(&m, 5, Action::Batch(delete)).await.unwrap();
-    let mut reinsert = insert(104);
-    m.validate_transaction(&mut reinsert).await.unwrap();
-    m.check_insert_absent(&reinsert, &key).await.unwrap();
+    step(&m, 7, Action::Batch(delete)).await.unwrap();
+    // The earlier lookup is now stale. A tombstone permits insertion.
+    m.validate_insert(&mut reinsert, &key, Some(&probe))
+        .await
+        .unwrap();
+    let mut concurrent = insert(104);
+    let missing = m.prefetch_insert(&concurrent, &key).await.unwrap();
+    step(&m, 8, Action::Transaction(Box::new(reinsert)))
+        .await
+        .unwrap();
+    // Reusing an absence across an intervening commit would lose an update.
+    assert!(matches!(
+        m.validate_insert(&mut concurrent, &key, Some(&missing))
+            .await,
+        Err(E::WriteConflict(_))
+    ));
 }
 #[tokio::test]
 async fn point_result_distinguishes_tombstones_and_never_caches_large_values() {

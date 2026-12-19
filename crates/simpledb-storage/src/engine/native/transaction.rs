@@ -290,6 +290,35 @@ impl Transactions {
     }
 }
 
+/// A local, non-replicated lookup. Never retain row values or use a lookup
+/// after restore, apply, or a change to either physical key.
+pub struct InsertProbe {
+    core: Arc<LsmCore>,
+    visible_lsn: u64,
+    visible_ts: u64,
+    start: u64,
+    keys: [B; 2],
+    versions: [Option<(u64, bool)>; 2],
+}
+
+async fn insert_versions(
+    core: &LsmCore,
+    writes: &[WriteOp],
+    visible: u64,
+    start: u64,
+) -> R<[Option<(u64, bool)>; 2]> {
+    let mut versions = [None; 2];
+    // A new receipt cannot have a post-snapshot conflict if the whole
+    // prefix is older. The row still needs a presence test, including deletes.
+    for i in 0..if visible > start { 2 } else { 1 } {
+        versions[i] = core
+            .read_entry(writes[i].key(), visible)
+            .await?
+            .map(|(ts, entry)| (ts, matches!(entry, Ev::Put(_))));
+    }
+    Ok(versions)
+}
+
 impl DataMachine {
     /// A wave may move an independent prewrite ahead of a queued decision.
     /// Do not do that if it might observe a lock that the decision releases.
@@ -368,9 +397,7 @@ impl DataMachine {
         }
         Ok(())
     }
-    /// Leader admission only. The sequencer must bind this read and
-    /// validate_transaction to the same applied prefix before proposing Start.
-    pub async fn check_insert_absent(&self, step: &Step, key: &B) -> R<()> {
+    fn insert_fields<'a>(&self, step: &'a Step, key: &B) -> R<(&'a Plan, &'a [WriteOp])> {
         use simpledb_common::codec;
         let Step::Start { plan, writes, .. } = step else {
             return Err(E::WriterFenced);
@@ -399,22 +426,62 @@ impl DataMachine {
         {
             return Err(E::WriterFenced);
         }
+        Ok((plan, writes))
+    }
+
+    /// Best effort only, outside the sequencer. Recheck all admission rules
+    /// after ordering. A failed read here is never a business result.
+    pub async fn prefetch_insert(&self, step: &Step, key: &B) -> Option<InsertProbe> {
+        let (core, visible_lsn, visible_ts) = {
+            let a = self.active.read();
+            if !a.core.state.read().has_ssts() {
+                return None;
+            }
+            (
+                a.core.clone(),
+                a.state.cursor.visible_lsn,
+                a.state.cursor.visible_ts,
+            )
+        };
+        let (plan, writes) = self.insert_fields(step, key).ok()?;
+        let access = plan.access(self.group.id).ok()?;
+        self.check_access(&access).ok()?;
+        self.check_point_pending(&access, key).ok()?;
+        let versions = insert_versions(&core, writes, visible_ts, plan.start)
+            .await
+            .ok()?;
+        Some(InsertProbe {
+            core,
+            visible_lsn,
+            visible_ts,
+            start: plan.start,
+            keys: [key.clone(), writes[1].key().clone()],
+            versions,
+        })
+    }
+
+    /// Leader admission only, with no replicated format change. The caller
+    /// holds the same proposal sequencer through final prefix validation.
+    pub async fn validate_insert(
+        &self,
+        step: &mut Step,
+        key: &B,
+        probe: Option<&InsertProbe>,
+    ) -> R<()> {
+        let (plan, writes) = self.insert_fields(step, key)?;
         let access = plan.access(self.group.id)?;
         if plan.participants[&self.group.id]
             != Participant::new(self.group.uuid, access.epoch, writes)?
         {
             return Err(E::WriterFenced);
         }
-        self.check_access(&access)?;
-        self.check_point_pending(&access, key)?;
-        let (core, ts) = {
-            let a = self.active.read();
-            (a.core.clone(), a.state.cursor.visible_ts.min(plan.start))
-        };
-        if matches!(core.read_entry(key, ts).await?, Some((_, Ev::Put(_)))) {
-            return Err(E::DuplicateKey("PRIMARY".into()));
-        }
-        Ok(())
+        self.validate_transaction_inner(step, Some((key, probe)))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn check_insert_absent(&self, step: &Step, key: &B) -> R<()> {
+        self.validate_insert(&mut step.clone(), key, None).await
     }
     pub fn has_pending_read(&self, a: &Access) -> bool {
         let guard = self.active.read();
@@ -432,6 +499,14 @@ impl DataMachine {
     /// Called while the local leader's proposal sequencer is held. Only the
     /// concrete precondition and timestamp are logged, never an SST read on apply.
     pub async fn validate_transaction(&self, step: &mut Step) -> R<()> {
+        self.validate_transaction_inner(step, None).await
+    }
+
+    async fn validate_transaction_inner(
+        &self,
+        step: &mut Step,
+        insert: Option<(&B, Option<&InsertProbe>)>,
+    ) -> R<()> {
         // Close and Seal hold this same sequencer. Once every group is
         // closed, the union of pending transactions must never grow. A
         // coordinator whose first RPC lost the race cannot manufacture a
@@ -509,7 +584,29 @@ impl DataMachine {
                 .max(cur.timestamp)
                 .max(core.lock_table.max_read_ts()),
         )?;
-        if cur.visible_ts > plan.start {
+        if let Some((row, probe)) = insert {
+            // Both the access gate and transaction reservations were checked
+            // above even on a hit. Neither can be inferred from visible_lsn.
+            let versions = match probe {
+                Some(p)
+                    if Arc::ptr_eq(&p.core, &core)
+                        && p.visible_lsn == cur.visible_lsn
+                        && p.visible_ts == cur.visible_ts
+                        && p.start == plan.start
+                        && p.keys[0] == *row
+                        && p.keys[1] == *writes[1].key() =>
+                {
+                    p.versions
+                }
+                _ => insert_versions(&core, writes, cur.visible_ts, plan.start).await?,
+            };
+            if versions.iter().flatten().any(|(ts, _)| *ts > plan.start) {
+                return Err(reject("key changed after transaction snapshot"));
+            }
+            if matches!(versions[0], Some((_, true))) {
+                return Err(E::DuplicateKey("PRIMARY".into()));
+            }
+        } else if cur.visible_ts > plan.start {
             for w in writes.iter() {
                 if core
                     .read_entry(w.key(), cur.visible_ts)
