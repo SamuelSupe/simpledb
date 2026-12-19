@@ -12,6 +12,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
+mod adjacent;
+
 type Reply = oneshot::Sender<DbResult<Receipt>>;
 enum Action {
     Fence,
@@ -1079,7 +1081,7 @@ impl Driver {
         let mut tick = tokio::time::interval_at(Instant::now() + settings.tick, settings.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut carry = None;
-        loop {
+        'driver: loop {
             let mut event = if carry.is_some() {
                 carry.take()
             } else {
@@ -1162,7 +1164,8 @@ impl Driver {
                     }
                 }
             }
-            if let Some(e) = event {
+            let mut check_next = settings.merge_ready;
+            while let Some(e) = event.take() {
                 match e {
                     Event::Proposals {
                         entries: batch,
@@ -1215,6 +1218,7 @@ impl Driver {
                         }
                     }
                     Event::Received(msg, _bytes) => {
+                        let adjacent = check_next.then(|| self.adjacent_start(&msg)).flatten();
                         let ack = matches!(
                             msg.get_msg_type(),
                             MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
@@ -1224,8 +1228,21 @@ impl Driver {
                         let term = msg.term;
                         if let Err(e) = self.node.step(msg) {
                             tracing::debug!(%e,"dropped raft message");
-                        } else if ack && self.node.raft.prs().get(from).is_some() {
-                            self.last_ack.insert(from, (term, Instant::now()));
+                        } else {
+                            if ack && self.node.raft.prs().get(from).is_some() {
+                                self.last_ack.insert(from, (term, Instant::now()));
+                            }
+                            if let Some(first) = adjacent
+                                && let Ok(next) = rx.try_recv()
+                            {
+                                if self.adjacent_end(first, &next) {
+                                    self.counters.adjacent_pairs += 1;
+                                    event = Some(next);
+                                    check_next = false;
+                                } else {
+                                    carry = Some(next);
+                                }
+                            }
                         }
                     }
                     Event::Feedback(to, snap, ok) => {
@@ -1258,7 +1275,7 @@ impl Driver {
                     }
                     Event::Shutdown(tx) => {
                         let _ = tx.send(());
-                        break;
+                        break 'driver;
                     }
                 }
             }

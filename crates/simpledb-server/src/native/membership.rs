@@ -196,6 +196,7 @@ impl Cluster {
         }
         let mut settings = self.baseline.settings();
         settings.trace_ready = self.optimizations.trace;
+        settings.merge_ready = self.optimizations.ready && group != META;
         settings.preferred_peer = self.initial_leaders.get(&group).copied();
         settings.piggyback_commits = group != META && !self.baseline.broadcast;
         let peer = pool.start(replica, created, machine, settings).await?;

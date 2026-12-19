@@ -55,6 +55,7 @@ pub struct PipelineStats {
     pub quorum_samples: u64,
     pub read_queue_us: u64,
     pub progress_with_backlog: u64,
+    pub adjacent_pairs: u64,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
@@ -102,6 +103,7 @@ pub struct Settings {
     /// next append or heartbeat. This changes no local sync or quorum rule.
     pub piggyback_commits: bool,
     pub trace_ready: bool,
+    pub merge_ready: bool,
 }
 
 impl Default for Settings {
@@ -117,6 +119,7 @@ impl Default for Settings {
             batch_proposals: true,
             piggyback_commits: false,
             trace_ready: false,
+            merge_ready: false,
         }
     }
 }

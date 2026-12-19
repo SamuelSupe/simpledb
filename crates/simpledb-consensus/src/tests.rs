@@ -588,6 +588,7 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
             tx.clone(),
             Settings {
                 piggyback_commits: true,
+                merge_ready: true,
                 queue: 32,
                 ..settings()
             },
