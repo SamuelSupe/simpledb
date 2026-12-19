@@ -114,10 +114,13 @@ pub struct Measurements {
     pub guard_fallbacks: u64,
     pub serial_wait_us: u64,
     pub between_waves_us: u64,
+    pub prepared: u64,
+    pub prepared_bytes: u64,
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
     budget: Arc<Semaphore>,
+    staged: Option<Arc<Semaphore>>,
     metrics: parking_lot::Mutex<Measurements>,
 }
 struct Work {
@@ -127,6 +130,7 @@ struct Work {
     term: u64,
     queued: Instant,
     _permit: OwnedSemaphorePermit,
+    queued_slot: Option<OwnedSemaphorePermit>,
     reply: oneshot::Sender<DbResult<Option<DataReply>>>,
 }
 impl Work {
@@ -139,7 +143,6 @@ impl Work {
     }
 }
 struct Worker {
-    rx: mpsc::Receiver<Work>,
     data: Weak<Data>,
     slot: Weak<Slot>,
     peer: Peer,
@@ -156,7 +159,6 @@ impl Writer {
     pub(super) fn new(c: &Cluster, slot: Weak<Slot>, peer: Peer) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let worker = Worker {
-            rx,
             slot,
             data: Arc::downgrade(&c.data),
             peer,
@@ -166,9 +168,13 @@ impl Writer {
             dr: c.spec.dr.clone(),
             path: c.volume.path.clone(),
         };
-        tokio::spawn(worker.run());
+        tokio::spawn(worker.run(rx));
         Self {
             tx,
+            staged: c
+                .optimizations
+                .prepare
+                .then(|| Arc::new(Semaphore::new(128))),
             budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
             metrics: Default::default(),
         }
@@ -206,6 +212,12 @@ impl Writer {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Work {
+                queued_slot: self
+                    .staged
+                    .as_ref()
+                    .map(|s| s.clone().try_acquire_owned())
+                    .transpose()
+                    .map_err(|_| crate::busy_err("data pipeline backlog"))?,
                 guarded,
                 absent,
                 step,
@@ -218,18 +230,16 @@ impl Writer {
         rx.await.map_err(|_| unknown())?
     }
 }
+mod collect;
+use collect::Collector;
 impl Worker {
-    async fn run(mut self) {
-        let mut carry = None;
+    async fn run(self, rx: mpsc::Receiver<Work>) {
+        let mut pending = Collector::new(rx);
         let mut last_wave = None::<Instant>;
         loop {
-            let conflict = carry.is_some();
-            let first = match carry.take() {
-                Some(w) => w,
-                None => match self.rx.recv().await {
-                    Some(w) => w,
-                    None => return,
-                },
+            let conflict = !pending.buffer.is_empty();
+            let Some(first) = pending.first().await else {
+                return;
             };
             let (Some(slot), Some(data)) = (self.slot.upgrade(), self.data.upgrade()) else {
                 return;
@@ -240,7 +250,7 @@ impl Worker {
             // write, a conflicting carry or completion of an existing 2PC.
             if self.coalesce
                 && !conflict
-                && self.rx.len() < 3
+                && pending.rx.len() < 3
                 && matches!(&first.step, Step::Start{plan,..} if plan.protocol==Protocol::One)
                 && first.queued.elapsed() < Duration::from_millis(1)
                 && last_wave.is_some_and(|t| t.elapsed() < Duration::from_millis(4))
@@ -271,12 +281,12 @@ impl Worker {
                 if let Step::Start { writes, .. } = &batch[0].step {
                     keys.extend(writes.iter().map(|w| w.key().clone()))
                 }
-                if self.rx.is_empty() {
+                if pending.rx.is_empty() {
                     tokio::task::yield_now().await;
                 }
             }
             while batch.len() < self.width {
-                let Ok(w) = self.rx.try_recv() else { break };
+                let Some(w) = pending.try_next() else { break };
                 if w.guarded != batch[0].guarded
                     || !ids.insert(w.id())
                     || matches!(&w.step, Step::Start {writes,..}
@@ -284,7 +294,7 @@ impl Worker {
                         || writes.iter().any(|op|!keys.insert(op.key().clone())))
                 {
                     slot.pipeline.metrics.lock().overlaps += 1;
-                    carry = Some(w);
+                    pending.buffer.push_front(w);
                     break;
                 }
                 finishing |= !matches!(w.step, Step::Start { .. });
@@ -296,11 +306,23 @@ impl Worker {
             if finishing && batch.len() > 1 {
                 batch.sort_by_key(|w| !matches!(w.step, Step::Start { .. }));
             }
-            self.write(&slot, &data, batch, term, &mut seen).await;
+            for item in &mut batch {
+                item.queued_slot.take();
+            }
+            self.write(&slot, &data, batch, term, &mut seen, &mut pending)
+                .await;
             last_wave = Some(Instant::now());
         }
     }
-    async fn write(&self, slot: &Slot, data: &Data, batch: Vec<Work>, term: u64, seen: &mut u64) {
+    async fn write(
+        &self,
+        slot: &Slot,
+        data: &Data,
+        batch: Vec<Work>,
+        term: u64,
+        seen: &mut u64,
+        pending: &mut Collector,
+    ) {
         let m = &slot.machine;
         let start = Instant::now();
         let guarded = batch[0].guarded;
@@ -441,11 +463,20 @@ impl Worker {
                         return;
                     }
                     slot.pipeline.metrics.lock().guarded += width;
-                    wave.finish().await
+                    pending
+                        .collect_until(wave.finish(), self.width, self.opts.prepare, slot)
+                        .await
                 }
             }
         } else {
-            self.peer.propose_many(commands).await
+            pending
+                .collect_until(
+                    self.peer.propose_many(commands),
+                    self.width,
+                    self.opts.prepare,
+                    slot,
+                )
+                .await
         };
         let mut stats = slot.pipeline.metrics.lock();
         stats.waves += 1;
