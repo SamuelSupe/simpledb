@@ -274,6 +274,9 @@ def observations(d, args, profiles):
             for n in sample["nodes"]:
                 if not n:
                     continue
+                # Replies are counted by the node-wide transport, once per
+                # node even when the same process leads several groups.
+                pipeline["read_replies"] += n.get("read_replies", 0)
                 for g in n["groups"]:
                     group = str(g["group"])
                     lag = g["committed"] - g["applied"]

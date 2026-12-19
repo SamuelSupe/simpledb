@@ -249,6 +249,8 @@ def main():
             parser.error("guarded requires conditional")
         if "double" in names and "prepare" not in names:
             parser.error("double requires prepare")
+        if "point_queue" in names and "point" not in names:
+            parser.error("point_queue requires point")
         if "trace" in names:
             args.trace = True
         setattr(args, key, ",".join(names))

@@ -393,32 +393,49 @@ impl Cluster {
             let m = &slot.machine;
             let waiting = slot.pipeline.priority();
             let before = std::time::Instant::now();
-            let mut at = if leader_only {
-                peer.read_index_local().await?
-            } else {
-                peer.read_index().await?
-            };
-            let locked = std::time::Instant::now();
-            if self.optimizations.point
-                && let DataRead::ConcurrentPoint(_, key) = q
-                && let Some(view) = slot.pipeline.bind_point(m, peer, at, access, key)
-            {
-                drop(waiting);
-                slot.pipeline
-                    .record_read(locked.duration_since(before), locked.elapsed());
-                return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
-            }
-            let mut seen = slot.serial.lock().await;
-            drop(waiting);
-            if matches!(
+            let point = matches!(
                 q,
                 DataRead::PointBarrier(..)
                     | DataRead::SmallPoint(..)
                     | DataRead::ConcurrentPoint(..)
-            ) {
-                slot.pipeline
-                    .record_read(locked.duration_since(before), locked.elapsed());
+            );
+            let concurrent = self.optimizations.point && matches!(q, DataRead::ConcurrentPoint(..));
+            let queue =
+                concurrent && self.optimizations.point_queue && slot.serial.try_lock().is_err();
+            let proof = async {
+                if leader_only {
+                    peer.read_index_local().await
+                } else {
+                    peer.read_index().await
+                }
+            };
+            let (mut at, proved, order, yielded) = pipeline::order_point(
+                &slot.serial,
+                proof,
+                |at| match q {
+                    DataRead::ConcurrentPoint(_, key) if concurrent => slot
+                        .pipeline
+                        .bind_point(m, peer, at, access, key)
+                        .map(|view| (view, key)),
+                    _ => None,
+                },
+                queue,
+            )
+            .await?;
+            drop(waiting);
+            if queue {
+                slot.pipeline.record_turn(yielded);
             }
+            if point {
+                slot.pipeline
+                    .record_read(proved.duration_since(before), proved.elapsed());
+            }
+            let mut seen = match order {
+                pipeline::Order::Bound((view, key)) => {
+                    return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
+                }
+                pipeline::Order::Turn(guard) => guard,
+            };
             if slot.enter(peer, &mut seen).await? != at.term {
                 return Err(DbError::WriterFenced);
             }

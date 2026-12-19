@@ -107,6 +107,8 @@ pub struct Info {
     #[serde(default)]
     pub optimizations: super::Optimizations,
     #[serde(default)]
+    pub read_replies: u64,
+    #[serde(default)]
     pub archive: simpledb_storage::backup::archive::ArchiveMetrics,
     pub meta_sync: Option<simpledb_consensus::SyncStats>,
     pub data_sync: Option<simpledb_consensus::SyncStats>,
@@ -261,6 +263,7 @@ impl Cluster {
             groups,
             baseline: self.baseline,
             optimizations: self.optimizations,
+            read_replies: self.net.read_reply_count(),
             archive: self.archive_metrics(),
             meta_sync: self._meta_pool.as_ref().map(|p| p.journal().sync_stats()),
             data_sync: self.data.sync_stats(),

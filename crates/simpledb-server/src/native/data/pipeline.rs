@@ -133,6 +133,8 @@ pub struct Measurements {
     pub point_wait_visible: u64,
     pub point_wait_floor: u64,
     pub point_wait_prefix: u64,
+    pub queued_points: u64,
+    pub yielded_points: u64,
 }
 pub(super) struct Writer {
     tx: mpsc::Sender<Work>,
@@ -244,6 +246,11 @@ impl Writer {
             ambiguous: Default::default(),
         }
     }
+    pub(super) fn record_turn(&self, yielded: bool) {
+        let mut stats = self.metrics.lock();
+        stats.queued_points += 1;
+        stats.yielded_points += u64::from(yielded);
+    }
     pub(super) fn record_read(&self, barrier: Duration, serial: Duration) {
         let mut stats = self.metrics.lock();
         stats.read_points += 1;
@@ -308,6 +315,7 @@ mod inflight;
 mod point;
 use collect::Collector;
 use inflight::{Batch, Prefix, ReplyPermit};
+pub(super) use point::{Order, order_point};
 impl Worker {
     async fn run(self, rx: mpsc::Receiver<Work>) {
         let mut pending = Collector::new(rx);

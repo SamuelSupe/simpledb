@@ -14,6 +14,10 @@ pub struct Optimizations {
     pub preupload: bool,
     pub shadow_cut: bool,
     pub trace: bool,
+    #[serde(default)]
+    pub read_reply: bool,
+    #[serde(default)]
+    pub point_queue: bool,
 }
 
 impl Optimizations {
@@ -33,6 +37,8 @@ impl Optimizations {
                 "preupload" => options.preupload = true,
                 "shadow_cut" => options.shadow_cut = true,
                 "trace" => options.trace = true,
+                "read_reply" => options.read_reply = true,
+                "point_queue" => options.point_queue = true,
                 _ => {
                     return Err(crate::sem_err(format!(
                         "unknown native optimization {name}"
@@ -46,6 +52,9 @@ impl Optimizations {
         if options.double && !options.prepare {
             return Err(crate::sem_err("double requires prepare"));
         }
+        if options.point_queue && !options.point {
+            return Err(crate::sem_err("point_queue requires point"));
+        }
         Ok(options)
     }
 }
@@ -56,7 +65,13 @@ mod tests {
     #[test]
     fn reject_incompatible_dispatch_policies() {
         assert_eq!(Optimizations::parse("").unwrap(), Optimizations::default());
-        for s in ["guarded", "double", "conditional,guarded,double", "typo"] {
+        for s in [
+            "guarded",
+            "double",
+            "point_queue",
+            "conditional,guarded,double",
+            "typo",
+        ] {
             assert!(Optimizations::parse(s).is_err(), "{s}");
         }
         assert!(

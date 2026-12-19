@@ -3,6 +3,52 @@
 //! The worker revokes it before releasing the sequencer or fencing.
 use super::*;
 use simpledb_storage::engine::native::DataView;
+pub(in crate::native::data) enum Order<'a, T> {
+    Bound(T),
+    Turn(tokio::sync::MutexGuard<'a, u64>),
+}
+
+/// Keep the FIFO position while a *fresh* proof is in flight. If the
+/// sequencer becomes available first, a stalled quorum must not pin it.
+/// Dropping this future also cancels the reservation, including on errors.
+pub(in crate::native::data) async fn order_point<T>(
+    serial: &Mutex<u64>,
+    proof: impl Future<Output = DbResult<Position>>,
+    bind: impl FnOnce(Position) -> Option<T>,
+    queue: bool,
+) -> DbResult<(Position, Instant, Order<'_, T>, bool)> {
+    let mut turn = std::pin::pin!(serial.lock());
+    let mut proof = std::pin::pin!(proof);
+    let mut yielded = false;
+    let at = if queue {
+        tokio::select! {
+            biased;
+            at = &mut proof => at?,
+            guard = &mut turn => {
+                // Wait only for an already issued proof. On a slow network
+                // keep that same proof and rejoin the queue after it returns.
+                match tokio::time::timeout(Duration::from_millis(1), &mut proof).await {
+                    Ok(at) => return Ok((at?, Instant::now(), Order::Turn(guard), false)),
+                    Err(_) => {
+                        drop(guard);
+                        yielded = true;
+                        turn.set(serial.lock());
+                        proof.await?
+                    }
+                }
+            }
+        }
+    } else {
+        proof.await?
+    };
+    let proved = Instant::now();
+    let order = match bind(at) {
+        Some(view) => Order::Bound(view),
+        None => Order::Turn(turn.await),
+    };
+    Ok((at, proved, order, yielded))
+}
+
 struct Bound {
     deadline: tokio::time::Instant,
     term: u64,
@@ -101,6 +147,63 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn index() -> Position {
+        Position {
+            group: Uuid::new_v4(),
+            term: 7,
+            index: 22,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_its_turn_when_the_proof_arrives_before_apply() {
+        let serial = Mutex::new(7);
+        let writer = serial.lock().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let proof = async { rx.await.unwrap() };
+        let mut read = std::pin::pin!(order_point(&serial, proof, |_| None::<()>, true));
+        let mut next = std::pin::pin!(serial.lock());
+        // Poll both queue entries before completing the original write.
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("read without proof"),
+            _ = &mut next => panic!("writer overtook current owner"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let at = index();
+        tx.send(Ok(at)).unwrap();
+        drop(writer);
+        tokio::select! {
+            _ = &mut next => panic!("lost FIFO position while obtaining proof"),
+            result = &mut read => {
+                let (seen, _, Order::Turn(_guard), false) = result.unwrap() else {panic!()};
+                assert_eq!(seen, at);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_quorum_yields_to_a_writer_and_never_binds_on_error() {
+        let serial = Mutex::new(7);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let proof = async { rx.await.unwrap() };
+        let mut read = std::pin::pin!(order_point::<()>(
+            &serial,
+            proof,
+            |_| panic!("bound without a proof"),
+            true
+        ));
+        let guard = tokio::select! {
+            biased;
+            _ = &mut read => panic!("read without proof"),
+            guard = tokio::time::timeout(Duration::from_secs(1), serial.lock()) => guard.unwrap()
+        };
+        tx.send(Err(DbError::WriterFenced)).unwrap();
+        assert!(matches!(read.await, Err(DbError::WriterFenced)));
+        drop(guard);
+        assert!(serial.try_lock().is_ok());
+    }
+
     #[test]
     fn a_proof_cannot_cross_configuration_or_application() {
         let mut bound = Bound {
@@ -109,11 +212,7 @@ mod tests {
             min_commit: 19,
             round: 2,
         };
-        let at = Position {
-            group: Uuid::new_v4(),
-            term: 7,
-            index: 22,
-        };
+        let at = index();
         let mut s = simpledb_consensus::Status {
             term: 7,
             leader: 1,

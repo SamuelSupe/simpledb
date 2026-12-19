@@ -181,6 +181,9 @@ impl Cluster {
         let optimizations = Optimizations::parse(
             &std::env::var("SIMPLEDB_NATIVE_OPTIMIZATIONS").unwrap_or_default(),
         )?;
+        if optimizations.read_reply {
+            net.enable_read_replies();
+        }
         let pod = membership::pod_identity()?;
         let volume = Volume::open_as(
             &spec,
