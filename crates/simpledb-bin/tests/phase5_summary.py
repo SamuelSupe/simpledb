@@ -95,6 +95,13 @@ def utilization(rows):
                 write_mib_s=round(rates["write_bytes"] / (1 << 20), 2),
                 device_busy_pct=round(rates["busy_ms"] / 10, 2),
             )
+        if "discard_ms" in rates:
+            output["vm"].update(
+                discard_mib_s=round(rates["discard_bytes"] / (1 << 20), 2),
+                discard_ms_s=round(rates["discard_ms"], 2),
+            )
+        if "flush_ms" in rates:
+            output["vm"].update(flushes_s=round(rates["flushes"], 2), flush_ms_s=round(rates["flush_ms"], 2))
     return output
 
 

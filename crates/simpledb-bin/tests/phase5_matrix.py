@@ -72,6 +72,12 @@ def system_usage(device):
     if device.is_file():
         io = list(map(int, device.read_text().split()))
         usage.update(read_bytes=io[2] * 512, write_bytes=io[6] * 512, busy_ms=io[9])
+        # A shared Btrfs transaction can block fdatasync while no application
+        # write is in progress. Track discard and flush time independently.
+        if len(io) >= 15:
+            usage.update(discard_bytes=io[13] * 512, discard_ms=io[14])
+        if len(io) >= 17:
+            usage.update(flushes=io[15], flush_ms=io[16])
     return usage
 
 
