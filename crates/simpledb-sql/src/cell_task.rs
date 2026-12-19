@@ -912,6 +912,18 @@ impl CompiledCellScan {
                         *slot = true;
                     }
                 }
+                if m.iter().enumerate().any(|(ci, &req)| {
+                    req && schema
+                        .columns
+                        .get(ci)
+                        .is_some_and(|c| matches!(c.data_type, simpledb_common::DataType::Json))
+                }) {
+                    for pk_ci in schema.pk_col_indices() {
+                        if let Some(slot) = m.get_mut(pk_ci) {
+                            *slot = true;
+                        }
+                    }
+                }
                 m.iter().any(|&v| !v).then_some(m)
             })
         };
@@ -940,74 +952,27 @@ impl CompiledCellScan {
     pub(crate) fn decode_pax_cell(pax: &simpledb_storage::PaxBlock, ci: usize, ri: usize) -> Option<Datum> {
         use simpledb_storage::PaxColKind;
         let m = pax.col_meta(ci)?;
+        macro_rules! dec_fixed {
+            ($w:expr, $make:expr) => {{
+                let (_, bm, data) = pax.fixed_col_raw(ci)?;
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { Some(Datum::Null) }
+                else { Some($make(&data[ri * $w..(ri + 1) * $w])) }
+            }};
+        }
         match m.kind {
             PaxColKind::AllNull => Some(Datum::Null),
-            PaxColKind::I64 => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Int64(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
-                }
-            }
-            PaxColKind::Date => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Date(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap())))
-                }
-            }
-            PaxColKind::Timestamp => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Timestamp(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
-                }
-            }
-            PaxColKind::Decimal16 => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Decimal(simpledb_common::Decimal::deserialize(
-                        data[ri * 16..ri * 16 + 16].try_into().unwrap(),
-                    )))
-                }
-            }
-            PaxColKind::Bool => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Bool(data[ri] != 0))
-                }
-            }
-            PaxColKind::F64 => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::Float64(f64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
-                }
-            }
-            PaxColKind::U64 => {
-                let (_, bm, data) = pax.fixed_col_raw(ci)?;
-                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                    Some(Datum::Null)
-                } else {
-                    Some(Datum::UInt64(u64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap())))
-                }
-            }
+            PaxColKind::I64 => dec_fixed!(8, |s: &[u8]| Datum::Int64(i64::from_le_bytes(s.try_into().unwrap()))),
+            PaxColKind::Date => dec_fixed!(4, |s: &[u8]| Datum::Date(i32::from_le_bytes(s.try_into().unwrap()))),
+            PaxColKind::Timestamp => dec_fixed!(8, |s: &[u8]| Datum::Timestamp(i64::from_le_bytes(s.try_into().unwrap()))),
+            PaxColKind::Decimal16 => dec_fixed!(16, |s: &[u8]| Datum::Decimal(simpledb_common::Decimal::deserialize(s.try_into().unwrap()))),
+            PaxColKind::Bool => dec_fixed!(1, |s: &[u8]| Datum::Bool(s[0] != 0)),
+            PaxColKind::F64 => dec_fixed!(8, |s: &[u8]| Datum::Float64(f64::from_le_bytes(s.try_into().unwrap()))),
+            PaxColKind::U64 => dec_fixed!(8, |s: &[u8]| Datum::UInt64(u64::from_le_bytes(s.try_into().unwrap()))),
             PaxColKind::Str => match pax.var_cell_at(ci, ri) {
                 None => Some(Datum::Null),
                 Some(b) => std::str::from_utf8(b).ok().map(|s| Datum::String(s.to_owned())),
             },
-            PaxColKind::Bytes => match pax.var_cell_at(ci, ri) {
-                None => Some(Datum::Null),
-                Some(b) => Some(Datum::Bytes(Bytes::copy_from_slice(b))),
-            },
+            PaxColKind::Bytes => Some(pax.var_cell_at(ci, ri).map_or(Datum::Null, |b| Datum::Bytes(Bytes::copy_from_slice(b)))),
             PaxColKind::Generic => None,
         }
     }
@@ -1019,98 +984,49 @@ impl CompiledCellScan {
         preds: &[RawColPred],
         sel: &mut Vec<u32>,
         fb: &mut Vec<u32>,
-    ) -> usize {
-        use simpledb_common::codec::cell_tags;
+    ) -> DbResult<usize> {
+        use simpledb_common::codec::{RawPredCond as C, cell_tags};
         use simpledb_storage::PaxColKind;
-        let start_n = sel.len();
-        let fb_start = fb.len();
+        let corrupt = |ci: usize| DbError::Corruption(format!("PAX column {ci} metadata/payload mismatch"));
+        let (start_n, fb_start) = (sel.len(), fb.len());
+        macro_rules! filt_fixed {
+            ($ci:expr, $w:expr, $ty:ty, $pred:expr) => {{
+                let (_, bm, data) = pax.fixed_col_raw($ci).ok_or_else(|| corrupt($ci))?;
+                let mut w = 0usize;
+                for i in 0..sel.len() {
+                    let ri = sel[i] as usize;
+                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
+                    let v = <$ty>::from_le_bytes(data[ri * $w..(ri + 1) * $w].try_into().unwrap());
+                    if ($pred)(v) { sel[w] = sel[i]; w += 1; }
+                }
+                sel.truncate(w);
+            }};
+        }
         for pred in preds {
-            if sel.is_empty() {
-                break;
-            }
+            if sel.is_empty() { break; }
             let ci = pred.col_idx;
-            let Some(meta) = pax.col_meta(ci) else {
-                fb.extend_from_slice(sel);
-                sel.clear();
-                break;
-            };
+            let Some(meta) = pax.col_meta(ci) else { fb.extend_from_slice(sel); sel.clear(); break; };
             match (meta.kind, &pred.cond) {
-                (PaxColKind::AllNull, simpledb_common::codec::RawPredCond::IsNull) => {}
+                (PaxColKind::AllNull, C::IsNull) => {}
                 (PaxColKind::AllNull, _) => sel.clear(),
-                (PaxColKind::Date, simpledb_common::codec::RawPredCond::DateCmp(op, rhs)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
-                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
-                        if op.matches_ord(v.cmp(rhs)) { sel[w] = sel[i]; w += 1; }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::Date, simpledb_common::codec::RawPredCond::DateBetween(lo, hi)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
-                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
-                        if v >= *lo && v <= *hi { sel[w] = sel[i]; w += 1; }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::I64, simpledb_common::codec::RawPredCond::I64Cmp(op, rhs)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
-                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
-                        if op.matches_ord(v.cmp(rhs)) { sel[w] = sel[i]; w += 1; }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::I64, simpledb_common::codec::RawPredCond::I64Between(lo, hi)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { continue; }
-                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
-                        if v >= *lo && v <= *hi { sel[w] = sel[i]; w += 1; }
-                    }
-                    sel.truncate(w);
-                }
-                (
-                    PaxColKind::I64
-                    | PaxColKind::Date
-                    | PaxColKind::Timestamp
-                    | PaxColKind::Decimal16
-                    | PaxColKind::Bool
-                    | PaxColKind::F64
-                    | PaxColKind::U64,
-                    _,
-                ) => {
-                    let (kind, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                (PaxColKind::Date, C::DateCmp(op, rhs)) => filt_fixed!(ci, 4, i32, |v: i32| op.matches_ord(v.cmp(rhs))),
+                (PaxColKind::Date, C::DateBetween(lo, hi)) => filt_fixed!(ci, 4, i32, |v: i32| v >= *lo && v <= *hi),
+                (PaxColKind::I64, C::I64Cmp(op, rhs)) => filt_fixed!(ci, 8, i64, |v: i64| op.matches_ord(v.cmp(rhs))),
+                (PaxColKind::I64, C::I64Between(lo, hi)) => filt_fixed!(ci, 8, i64, |v: i64| v >= *lo && v <= *hi),
+                (PaxColKind::I64 | PaxColKind::Date | PaxColKind::Timestamp | PaxColKind::Decimal16 | PaxColKind::Bool | PaxColKind::F64 | PaxColKind::U64, _) => {
+                    let (kind, bm, data) = pax.fixed_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                     let (tag, width) = match kind {
-                        PaxColKind::I64 => (cell_tags::INT64, 8usize),
-                        PaxColKind::Date => (cell_tags::DATE, 4usize),
-                        PaxColKind::Timestamp => (cell_tags::TIMESTAMP, 8usize),
-                        PaxColKind::Decimal16 => (cell_tags::DECIMAL, 16usize),
-                        PaxColKind::Bool => (cell_tags::BOOL, 1usize),
-                        PaxColKind::F64 => (cell_tags::FLOAT64, 8usize),
-                        PaxColKind::U64 => (cell_tags::UINT64, 8usize),
-                        _ => unreachable!(),
+                        PaxColKind::I64 => (cell_tags::INT64, 8), PaxColKind::Date => (cell_tags::DATE, 4),
+                        PaxColKind::Timestamp => (cell_tags::TIMESTAMP, 8), PaxColKind::Decimal16 => (cell_tags::DECIMAL, 16),
+                        PaxColKind::Bool => (cell_tags::BOOL, 1), PaxColKind::F64 => (cell_tags::FLOAT64, 8),
+                        PaxColKind::U64 => (cell_tags::UINT64, 8), _ => unreachable!(),
                     };
                     let mut w = 0usize;
                     for i in 0..sel.len() {
                         let ri = sel[i] as usize;
-                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
-                        let m = if is_null {
+                        let m = if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
                             cd::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
-                        } else {
-                            cd::eval_raw_cell(tag, &data[ri * width..(ri + 1) * width], &pred.cond)
-                        };
+                        } else { cd::eval_raw_cell(tag, &data[ri * width..(ri + 1) * width], &pred.cond) };
                         match m {
                             cd::RawMatch::ExactMatch => { sel[w] = sel[i]; w += 1; }
                             cd::RawMatch::Reject => {}
@@ -1120,13 +1036,12 @@ impl CompiledCellScan {
                     sel.truncate(w);
                 }
                 (PaxColKind::Str | PaxColKind::Bytes, _) => {
-                    let (kind, bm, offs, payload) = pax.var_col_raw(ci).unwrap();
+                    let (kind, bm, offs, payload) = pax.var_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                     let tag = if kind == PaxColKind::Str { cell_tags::STRING } else { cell_tags::BYTES };
                     let mut w = 0usize;
                     for i in 0..sel.len() {
                         let ri = sel[i] as usize;
-                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
-                        let m = if is_null {
+                        let m = if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
                             cd::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
                         } else {
                             let s = u32::from_le_bytes(offs[ri * 4..ri * 4 + 4].try_into().unwrap()) as usize;
@@ -1141,13 +1056,10 @@ impl CompiledCellScan {
                     }
                     sel.truncate(w);
                 }
-                (PaxColKind::Generic, _) => {
-                    fb.extend_from_slice(sel);
-                    sel.clear();
-                }
+                (PaxColKind::Generic, _) => { fb.extend_from_slice(sel); sel.clear(); }
             }
         }
-        start_n - sel.len() - (fb.len() - fb_start)
+        Ok(start_n - sel.len() - (fb.len() - fb_start))
     }
 
     /// Decode ONLY projected/needed columns for row `ri` directly from a `PaxBlock` without
@@ -1181,7 +1093,30 @@ impl CompiledCellScan {
         self.compiled.project_out(row_buf).map(Some)
     }
 
+    /// Finalize an already-decoded (and blob-resolved) row: virtual columns, decoded runtime
+    /// filters, and output projection.
+    #[inline]
+    fn finish_decoded_row(
+        &self,
+        schema: &TableSchema,
+        prof: &QueryProfileCounters,
+        row_buf: &mut Row,
+    ) -> DbResult<Option<Row>> {
+        if self.has_virt {
+            populate_generated_columns(schema, row_buf)?;
+        }
+        for rf in &self.decoded_rfs {
+            if !rf.test_decoded_row(row_buf) {
+                prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+        }
+        self.compiled.project_out(row_buf)
+    }
+
     /// Zero-`Bytes` raw filter + runtime filter + pruned slice decode into reusable scratch + right-sized projection.
+    /// If the row contains out-of-line `BlobRef`s, returns `Ok(None)` with `row_buf` and `blobs`
+    /// populated so the async caller can resolve `DATA_TAG_BLOB` and call `finish_decoded_row`.
     #[inline]
     fn decode_and_filter(
         &self,
@@ -1191,6 +1126,7 @@ impl CompiledCellScan {
         row_buf: &mut Row,
         blobs: &mut Vec<(usize, cd::BlobRef)>,
     ) -> DbResult<Option<Row>> {
+        blobs.clear();
         prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
         if !self.has_virt {
             if !self.compiled.eval_raw(raw)? {
@@ -1205,17 +1141,36 @@ impl CompiledCellScan {
         prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
         cd::decode_row_into_slice(raw, schema.columns.len(), self.needed_mask.as_deref(), row_buf, blobs)?;
         row_buf.truncate(schema.columns.len());
-        if self.has_virt {
-            populate_generated_columns(schema, row_buf)?;
+        if !blobs.is_empty() {
+            return Ok(None);
         }
-        for rf in &self.decoded_rfs {
-            if !rf.test_decoded_row(row_buf) {
-                prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-        }
-        self.compiled.project_out(row_buf)
+        self.finish_decoded_row(schema, prof, row_buf)
     }
+}
+
+async fn resolve_row_blobs(
+    engine: &Arc<dyn StorageEngine>,
+    schema: &TableSchema,
+    tid: TenantId,
+    read_ts: u64,
+    row_buf: &mut Row,
+    blobs: &mut Vec<(usize, cd::BlobRef)>,
+) -> DbResult<()> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let pk_suffix = crate::row_io::encode_table_pk_suffix(schema, row_buf);
+    for (col_idx, bref) in blobs.drain(..) {
+        let bk = cd::encode_blob_key(tid, schema.table_id, &pk_suffix, bref.col_id);
+        let val = engine
+            .get_raw(&bk, read_ts)
+            .await?
+            .map_or(Datum::Null, |b| Datum::Jsonb(simpledb_common::jsonb::Jsonb::from_trusted_bytes(b)));
+        if col_idx < row_buf.len() {
+            row_buf[col_idx] = val;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1273,11 +1228,20 @@ where
             let vals = perc.mvcc_multi_get(tid, schema.table_id, keys, read_ts).await.map_err(InputError::at(input_idx))?;
             for (i, opt) in vals.into_iter().enumerate() {
                 budget.tick(i)?;
-                if let Some(raw) = opt
-                    && let Some(row) = compiled.decode_and_filter(schema, raw.as_ref(), prof, &mut row_buf, &mut blobs)?
-                    && !on_row(row, budget)?
-                {
-                    break;
+                if let Some(raw) = opt {
+                    let row_opt = match compiled.decode_and_filter(schema, raw.as_ref(), prof, &mut row_buf, &mut blobs)? {
+                        Some(row) => Some(row),
+                        None if !blobs.is_empty() => {
+                            resolve_row_blobs(engine, schema, tid, read_ts, &mut row_buf, &mut blobs)
+                                .await
+                                .map_err(InputError::at(input_idx))?;
+                            compiled.finish_decoded_row(schema, prof, &mut row_buf)?
+                        }
+                        None => None,
+                    };
+                    if let Some(row) = row_opt && !on_row(row, budget)? {
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -1314,6 +1278,7 @@ where
             let mut pax_sel: Vec<u32> = Vec::with_capacity(512);
             let mut pax_fb: Vec<u32> = Vec::new();
             let mut pax_scratch: Vec<u8> = Vec::with_capacity(256);
+            let mut pending_blobs: Vec<(Row, Vec<(usize, cd::BlobRef)>)> = Vec::new();
             let result = perc.mvcc_visit_pax_or_raw_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |item| {
                 match item {
                     simpledb_storage::PaxOrRaw::Pax(pax, vis_rows) => {
@@ -1324,10 +1289,12 @@ where
                         budget.tick(seen)?;
                         if compiled.has_virt {
                             for &r in vis_rows {
-                                pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch);
+                                pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch)?;
                                 if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
                                     stopped = !on_row(row, budget)?;
                                     if stopped { return Ok(false); }
+                                } else if !blobs.is_empty() {
+                                    pending_blobs.push((row_buf.clone(), std::mem::take(&mut blobs)));
                                 }
                             }
                             return Ok(true);
@@ -1335,9 +1302,9 @@ where
                         pax_sel.clear();
                         pax_fb.clear();
                         pax_sel.extend_from_slice(vis_rows);
-                        let raw_rej = CompiledCellScan::filter_pax_preds(pax, compiled.compiled.raw_preds(), &mut pax_sel, &mut pax_fb);
+                        let raw_rej = CompiledCellScan::filter_pax_preds(pax, compiled.compiled.raw_preds(), &mut pax_sel, &mut pax_fb)?;
                         let rf_rej = if !compiled.raw_rf_preds.is_empty() && !pax_sel.is_empty() {
-                            CompiledCellScan::filter_pax_preds(pax, &compiled.raw_rf_preds, &mut pax_sel, &mut pax_fb)
+                            CompiledCellScan::filter_pax_preds(pax, &compiled.raw_rf_preds, &mut pax_sel, &mut pax_fb)?
                         } else {
                             0
                         };
@@ -1348,6 +1315,55 @@ where
                         if rf_rej > 0 {
                             prof.runtime_filter_rejected.fetch_add(rf_rej as u64, Ordering::Relaxed);
                         }
+                        let emit_sel = |ri: usize,
+                                            vector: &mut Option<(selection::Selection, u64)>,
+                                            row_buf: &mut Row,
+                                            blobs: &mut Vec<(usize, cd::BlobRef)>,
+                                            pax_scratch: &mut Vec<u8>,
+                                            pending_blobs: &mut Vec<(Row, Vec<(usize, cd::BlobRef)>)>,
+                                            budget: &mut CellBudget,
+                                            on_row: &mut F| -> DbResult<bool> {
+                            if let Some((sel, _)) = vector {
+                                if sel.push_pax_row(pax, ri) {
+                                    return Ok(!sel.full() || sel.drain(prof, budget, on_row)?);
+                                }
+                                if !sel.drain(prof, budget, on_row)? { return Ok(false); }
+                            }
+                            prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
+                            match compiled.decode_pax_projected(schema, pax, ri, row_buf)? {
+                                Some(Some(row)) => on_row(row, budget),
+                                Some(None) => { prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed); Ok(true) }
+                                None => {
+                                    pax.reconstruct_raw_row_into(ri, pax_scratch)?;
+                                    cd::decode_row_into_slice(pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), row_buf, blobs)?;
+                                    row_buf.truncate(schema.columns.len());
+                                    if !blobs.is_empty() {
+                                        pending_blobs.push((row_buf.clone(), std::mem::take(blobs)));
+                                        Ok(true)
+                                    } else if let Some(row) = compiled.finish_decoded_row(schema, prof, row_buf)? {
+                                        on_row(row, budget)
+                                    } else { Ok(true) }
+                                }
+                            }
+                        };
+                        let emit_fb = |ri: usize,
+                                           vector: &mut Option<(selection::Selection, u64)>,
+                                           row_buf: &mut Row,
+                                           blobs: &mut Vec<(usize, cd::BlobRef)>,
+                                           pax_scratch: &mut Vec<u8>,
+                                           pending_blobs: &mut Vec<(Row, Vec<(usize, cd::BlobRef)>)>,
+                                           budget: &mut CellBudget,
+                                           on_row: &mut F| -> DbResult<bool> {
+                            if let Some((sel, _)) = vector && !sel.drain(prof, budget, on_row)? { return Ok(false); }
+                            pax.reconstruct_raw_row_into(ri, pax_scratch)?;
+                            prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
+                            if let Some(row) = compiled.decode_and_filter(schema, pax_scratch, prof, row_buf, blobs)? {
+                                on_row(row, budget)
+                            } else {
+                                if !blobs.is_empty() { pending_blobs.push((row_buf.clone(), std::mem::take(blobs))); }
+                                Ok(true)
+                            }
+                        };
                         if !unordered && !pax_fb.is_empty() {
                             if let Some((sel, _)) = &mut vector {
                                 stopped = !sel.drain(prof, budget, &mut on_row)?;
@@ -1356,112 +1372,25 @@ where
                             pax_fb.sort_unstable();
                             let (mut si, mut fi) = (0usize, 0usize);
                             while si < pax_sel.len() || fi < pax_fb.len() {
-                                let take_sel = fi >= pax_fb.len() || (si < pax_sel.len() && pax_sel[si] < pax_fb[fi]);
-                                if take_sel {
-                                    let ri = pax_sel[si] as usize;
-                                    si += 1;
-                                    if let Some((sel, _)) = &mut vector {
-                                        if sel.push_pax_row(pax, ri) {
-                                            stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
-                                            if stopped { return Ok(false); }
-                                            continue;
-                                        }
-                                        stopped = !sel.drain(prof, budget, &mut on_row)?;
-                                        if stopped { return Ok(false); }
-                                    }
-                                    prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
-                                    match compiled.decode_pax_projected(schema, pax, ri, &mut row_buf)? {
-                                        Some(Some(row)) => {
-                                            stopped = !on_row(row, budget)?;
-                                            if stopped { return Ok(false); }
-                                        }
-                                        Some(None) => {
-                                            prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        None => {
-                                            pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
-                                            cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), &mut row_buf, &mut blobs)?;
-                                            row_buf.truncate(schema.columns.len());
-                                            let mut rf_ok = true;
-                                            for rf in &compiled.decoded_rfs {
-                                                if !rf.test_decoded_row(&row_buf) {
-                                                    prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
-                                                    rf_ok = false;
-                                                    break;
-                                                }
-                                            }
-                                            if rf_ok && let Some(row) = compiled.compiled.project_out(&mut row_buf)? {
-                                                stopped = !on_row(row, budget)?;
-                                                if stopped { return Ok(false); }
-                                            }
-                                        }
-                                    }
+                                let cont = if fi >= pax_fb.len() || (si < pax_sel.len() && pax_sel[si] < pax_fb[fi]) {
+                                    let ri = pax_sel[si] as usize; si += 1;
+                                    emit_sel(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)?
                                 } else {
-                                    let ri = pax_fb[fi] as usize;
-                                    fi += 1;
-                                    if let Some((sel, _)) = &mut vector {
-                                        stopped = !sel.drain(prof, budget, &mut on_row)?;
-                                        if stopped { return Ok(false); }
-                                    }
-                                    pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
-                                    prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
-                                    if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
-                                        stopped = !on_row(row, budget)?;
-                                        if stopped { return Ok(false); }
-                                    }
-                                }
+                                    let ri = pax_fb[fi] as usize; fi += 1;
+                                    emit_fb(ri, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)?
+                                };
+                                if !cont { stopped = true; return Ok(false); }
                             }
-                            return Ok(!stopped);
+                            return Ok(true);
                         }
                         for &r in &pax_sel {
-                            let ri = r as usize;
-                            if let Some((sel, _)) = &mut vector {
-                                if sel.push_pax_row(pax, ri) {
-                                    stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
-                                    if stopped { return Ok(false); }
-                                    continue;
-                                }
-                                stopped = !sel.drain(prof, budget, &mut on_row)?;
-                                if stopped { return Ok(false); }
-                            }
-                            prof.scan_decoded_rows.fetch_add(1, Ordering::Relaxed);
-                            match compiled.decode_pax_projected(schema, pax, ri, &mut row_buf)? {
-                                Some(Some(row)) => {
-                                    stopped = !on_row(row, budget)?;
-                                    if stopped { return Ok(false); }
-                                }
-                                Some(None) => {
-                                    prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
-                                }
-                                None => {
-                                    pax.reconstruct_raw_row_into(ri, &mut pax_scratch);
-                                    cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), compiled.needed_mask.as_deref(), &mut row_buf, &mut blobs)?;
-                                    row_buf.truncate(schema.columns.len());
-                                    let mut rf_ok = true;
-                                    for rf in &compiled.decoded_rfs {
-                                        if !rf.test_decoded_row(&row_buf) {
-                                            prof.runtime_filter_rejected.fetch_add(1, Ordering::Relaxed);
-                                            rf_ok = false;
-                                            break;
-                                        }
-                                    }
-                                    if rf_ok && let Some(row) = compiled.compiled.project_out(&mut row_buf)? {
-                                        stopped = !on_row(row, budget)?;
-                                        if stopped { return Ok(false); }
-                                    }
-                                }
+                            if !emit_sel(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)? {
+                                stopped = true; return Ok(false);
                             }
                         }
                         for &r in &pax_fb {
-                            if let Some((sel, _)) = &mut vector {
-                                stopped = !sel.drain(prof, budget, &mut on_row)?;
-                                if stopped { return Ok(false); }
-                            }
-                            pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch);
-                            prof.scan_visible_rows.fetch_sub(1, Ordering::Relaxed);
-                            if let Some(row) = compiled.decode_and_filter(schema, &pax_scratch, prof, &mut row_buf, &mut blobs)? {
-                                stopped = !on_row(row, budget)?;
-                                if stopped { return Ok(false); }
+                            if !emit_fb(r as usize, &mut vector, &mut row_buf, &mut blobs, &mut pax_scratch, &mut pending_blobs, budget, &mut on_row)? {
+                                stopped = true; return Ok(false);
                             }
                         }
                         Ok(!stopped)
@@ -1489,6 +1418,8 @@ where
                         }
                         if let Some(row) = compiled.decode_and_filter(schema, raw, prof, &mut row_buf, &mut blobs)? {
                             stopped = !on_row(row, budget)?;
+                        } else if !blobs.is_empty() {
+                            pending_blobs.push((row_buf.clone(), std::mem::take(&mut blobs)));
                         }
                         Ok(!stopped)
                     }
@@ -1502,6 +1433,18 @@ where
                 tracing::debug!(read_ts, table = schema.table_id, seen, reserved, "column comparison batch scan");
             }
             result?;
+            if !stopped && !pending_blobs.is_empty() {
+                for (mut rb, mut row_blobs) in pending_blobs {
+                    resolve_row_blobs(engine, schema, tid, read_ts, &mut rb, &mut row_blobs)
+                        .await
+                        .map_err(InputError::at(input_idx))?;
+                    if let Some(row) = compiled.finish_decoded_row(schema, prof, &mut rb)?
+                        && !on_row(row, budget)?
+                    {
+                        break;
+                    }
+                }
+            }
             let skp = zm_counter.load(Ordering::Relaxed);
             if skp > 0 {
                 prof.scan_blocks_skipped_zonemap.fetch_add(skp, Ordering::Relaxed);
@@ -2244,14 +2187,11 @@ pub fn try_build_select_cell_task(
     params: &[Datum],
     sl: &dp::SortLimit,
 ) -> DbResult<Option<NativeSelectPushdown>> {
-    if sl.lock_for_update || sl.lock_for_share || sl.hidden_pk > 0 {
+    let has_json = schema.columns.iter().any(|c| matches!(c.data_type, simpledb_common::DataType::Json));
+    if sl.lock_for_update || sl.lock_for_share || sl.hidden_pk > 0 || (schema.has_implicit_rowid && has_json) {
         return Ok(None);
     }
-    let parsed = crate::parser::parse_mysql_sql(sql)?;
-    if parsed.statements.len() != 1 {
-        return Ok(None);
-    }
-    let mut stmt = parsed.statements.into_iter().next().unwrap();
+    let mut stmt = (*dp::get_or_cache_stmt(sql, true)?.0).clone();
     if !params.is_empty() {
         ex::bind_params(&mut stmt, params, &mut 0)?;
     }

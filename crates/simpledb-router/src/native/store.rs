@@ -171,10 +171,19 @@ impl Store {
             return Ok(self.receipt_group(k));
         }
         if let Some((tenant, table, _)) = codec::extract_data_table_and_write_ts(k) {
-            if k[14] == codec::DATA_TAG_ROW
+            let pk_bytes = if k[14] == codec::DATA_TAG_ROW {
+                Some(&k[15..])
+            } else if k[14] == codec::DATA_TAG_BLOB && k.len() >= 17 {
+                // `encode_blob_key` layout: `[14-byte header | DATA_TAG_BLOB | pk_bytes | col_id(u16)]`.
+                // Co-locate out-of-line JSON blobs on the exact same shard as their owning row.
+                Some(&k[15..k.len() - 2])
+            } else {
+                None
+            };
+            if let Some(pk) = pk_bytes
                 && let Some(t) = cat.by_id.get(&(tenant, table))
             {
-                let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, &k[15..])?;
+                let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, pk)?;
                 let p = t
                     .schema
                     .partition
@@ -492,11 +501,13 @@ impl Read {
     async fn acquire_shard(&self, id: u64, key: Option<&[u8]>, wait: bool) -> DbResult<Arc<Shard>> {
         let c = &self.cluster;
         let s = &self.snap;
-        // 0-RTT linearizable local follower read fast path: if our local replica has already
-        // applied a Raft frontier proving `read_floor >= s.ts` with matching clock/epoch and
-        // no unresolved pending 2PC intents, construct the certified `DataView` directly in RAM
-        // without paying a D-leader `DataRead::Barrier` RTT!
-        if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
+        // 0-RTT linearizable local leader read fast path: ONLY permitted when this node is
+        // the healthy serving Raft leader holding an active monotonic quorum lease (proving
+        // no newer DDL/revoke/close/GC fence can have committed without applying locally).
+        if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id))
+            && p.is_healthy_fast()
+            && let Some(lease_pos) = p.try_lease_read()
+        {
             let probe_access = Access {
                 instance: s.instance,
                 ts: s.ts,
@@ -506,7 +517,7 @@ impl Read {
                 epoch: 0,
             };
             if let Some((at_index, progress, local_view)) =
-                m.safe_follower_view(p.applied_index(), &probe_access)
+                m.safe_follower_view(lease_pos.index, &probe_access)
             {
                 let access = Access {
                     epoch: progress.epoch,

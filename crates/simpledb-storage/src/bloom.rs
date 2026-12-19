@@ -75,7 +75,7 @@ impl BloomFilter {
         let num_probes = raw[0] & !BLOOM_PREFIX_FLAG;
         let data = raw.slice(1..);
         bail_if!(
-            num_probes == 0 || num_probes > 16 || data.len() % BLOCK_BYTES != 0,
+            num_probes == 0 || num_probes > 16 || !data.len().is_multiple_of(BLOCK_BYTES),
             cor("invalid blocked bloom filter layout")
         );
         let num_blocks = data.len() / BLOCK_BYTES;

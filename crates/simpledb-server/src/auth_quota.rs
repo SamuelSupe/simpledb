@@ -67,17 +67,17 @@ impl QuotaEnforcer {
                     match st.try_consume_qps_ns(q_ns) {
                         Some(true) => return Ok(guard), Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)), None => {}
                     }
-                } else if let Some(w_ns) = gcra_exact_ns_step(q.max_write_qps, cost) {
-                    if st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL {
-                        match st.try_consume_write_ns(w_ns) {
-                            Some(true) => match st.try_consume_qps_ns(q_ns) {
-                                Some(true) => return Ok(guard),
-                                Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)),
-                                None => {}
-                            },
-                            Some(false) => return Err(rate_err(t, "max_write_qps", q.max_write_qps)),
+                } else if let Some(w_ns) = gcra_exact_ns_step(q.max_write_qps, cost)
+                    && st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL
+                {
+                    match st.try_consume_write_ns(w_ns) {
+                        Some(true) => match st.try_consume_qps_ns(q_ns) {
+                            Some(true) => return Ok(guard),
+                            Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)),
                             None => {}
-                        }
+                        },
+                        Some(false) => return Err(rate_err(t, "max_write_qps", q.max_write_qps)),
+                        None => {}
                     }
                 }
             }

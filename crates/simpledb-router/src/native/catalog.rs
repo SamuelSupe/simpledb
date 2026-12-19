@@ -173,7 +173,7 @@ impl Catalog {
                             {
                                 // Remove prior table mapping for this slot before inserting updated meta.
                                 if let Some((_, Some(old_meta))) =
-                                    prev_e.history()?.into_iter().rev().next()
+                                    prev_e.history()?.into_iter().next_back()
                                 {
                                     by_id.remove(&(old_meta.tenant_id, old_meta.schema.table_id));
                                 }
@@ -183,7 +183,7 @@ impl Catalog {
                             if entry_arc.logical.is_some() {
                                 changed_logical = true;
                                 if let Some((_, Some(meta))) =
-                                    entry_arc.history()?.into_iter().rev().next()
+                                    entry_arc.history()?.into_iter().next_back()
                                     && by_id
                                         .insert((meta.tenant_id, meta.schema.table_id), meta)
                                         .is_some()

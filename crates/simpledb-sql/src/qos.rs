@@ -11,94 +11,40 @@ pub fn batch_pipeline_enabled() -> bool {
     *ENABLED.get_or_init(|| !matches!(std::env::var("SIMPLEDB_BATCH_PIPELINE").as_deref(), Ok("off" | "0" | "legacy")))
 }
 
-/// Stage 0: Lightweight per-query execution profile counters (zero overhead when unread).
-#[derive(Debug, Default)]
-pub struct QueryProfileCounters {
-    // Local execution/transport observations. Keep these out of the CellTask wire snapshot.
-    pub exchange: ExchangeProfile,
-    pub scan_visible_rows: AtomicU64,
-    pub scan_prefilter_rejected: AtomicU64,
-    pub scan_decoded_rows: AtomicU64,
-    pub scan_blocks_skipped_zonemap: AtomicU64,
-    pub scan_parallel_workers: AtomicU64,
-    pub router_run_mem_rows: AtomicU64,
-    pub router_run_spill_bytes: AtomicU64,
-    pub router_run_spill_files: AtomicU64,
-    pub cell_tasks_executed: AtomicU64,
-    pub broadcast_joins: AtomicU64,
-    pub colocated_joins: AtomicU64,
-    pub streaming_aggs: AtomicU64,
-    pub runtime_filter_rejected: AtomicU64,
-    pub batch_key_lookups: AtomicU64,
+macro_rules! define_profile_counters {
+    ($($f:ident),* $(,)?) => {
+        /// Stage 0: Lightweight per-query execution profile counters (zero overhead when unread).
+        #[derive(Debug, Default)]
+        pub struct QueryProfileCounters {
+            // Local execution/transport observations. Keep these out of the CellTask wire snapshot.
+            pub exchange: ExchangeProfile,
+            $(pub $f: AtomicU64,)*
+        }
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct QueryProfileSnapshot { $(pub $f: u64,)* }
+        impl QueryProfileCounters {
+            pub fn snapshot(&self) -> QueryProfileSnapshot {
+                QueryProfileSnapshot { $($f: self.$f.load(Relaxed),)* }
+            }
+            pub fn merge_snapshot(&self, s: &QueryProfileSnapshot) {
+                $(self.$f.fetch_add(s.$f, Relaxed);)*
+            }
+        }
+    };
 }
+define_profile_counters!(
+    scan_visible_rows, scan_prefilter_rejected, scan_decoded_rows, scan_blocks_skipped_zonemap,
+    scan_parallel_workers, router_run_mem_rows, router_run_spill_bytes, router_run_spill_files,
+    cell_tasks_executed, broadcast_joins, colocated_joins, streaming_aggs,
+    runtime_filter_rejected, batch_key_lookups,
+);
 
 #[derive(Debug, Default)]
 pub struct ExchangeProfile {
-    pub pages: AtomicU64,
-    pub rows: AtomicU64,
-    pub groups: AtomicU64,
-    pub scan_payload_bytes: AtomicU64,
-    pub largest_cell_us: AtomicU64,
-    pub attempted_stages: AtomicU64,
-    pub discarded_stages: AtomicU64,
-    pub peak_queue_bytes: AtomicU64,
-    pub spill_read_bytes: AtomicU64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueryProfileSnapshot {
-    pub scan_visible_rows: u64,
-    pub scan_prefilter_rejected: u64,
-    pub scan_decoded_rows: u64,
-    pub scan_blocks_skipped_zonemap: u64,
-    pub scan_parallel_workers: u64,
-    pub router_run_mem_rows: u64,
-    pub router_run_spill_bytes: u64,
-    pub router_run_spill_files: u64,
-    pub cell_tasks_executed: u64,
-    pub broadcast_joins: u64,
-    pub colocated_joins: u64,
-    pub streaming_aggs: u64,
-    pub runtime_filter_rejected: u64,
-    pub batch_key_lookups: u64,
-}
-
-impl QueryProfileCounters {
-    pub fn snapshot(&self) -> QueryProfileSnapshot {
-        QueryProfileSnapshot {
-            scan_visible_rows: self.scan_visible_rows.load(Relaxed),
-            scan_prefilter_rejected: self.scan_prefilter_rejected.load(Relaxed),
-            scan_decoded_rows: self.scan_decoded_rows.load(Relaxed),
-            scan_blocks_skipped_zonemap: self.scan_blocks_skipped_zonemap.load(Relaxed),
-            scan_parallel_workers: self.scan_parallel_workers.load(Relaxed),
-            router_run_mem_rows: self.router_run_mem_rows.load(Relaxed),
-            router_run_spill_bytes: self.router_run_spill_bytes.load(Relaxed),
-            router_run_spill_files: self.router_run_spill_files.load(Relaxed),
-            cell_tasks_executed: self.cell_tasks_executed.load(Relaxed),
-            broadcast_joins: self.broadcast_joins.load(Relaxed),
-            colocated_joins: self.colocated_joins.load(Relaxed),
-            streaming_aggs: self.streaming_aggs.load(Relaxed),
-            runtime_filter_rejected: self.runtime_filter_rejected.load(Relaxed),
-            batch_key_lookups: self.batch_key_lookups.load(Relaxed),
-        }
-    }
-
-    pub fn merge_snapshot(&self, s: &QueryProfileSnapshot) {
-        self.scan_visible_rows.fetch_add(s.scan_visible_rows, Relaxed);
-        self.scan_prefilter_rejected.fetch_add(s.scan_prefilter_rejected, Relaxed);
-        self.scan_decoded_rows.fetch_add(s.scan_decoded_rows, Relaxed);
-        self.scan_blocks_skipped_zonemap.fetch_add(s.scan_blocks_skipped_zonemap, Relaxed);
-        self.scan_parallel_workers.fetch_add(s.scan_parallel_workers, Relaxed);
-        self.router_run_mem_rows.fetch_add(s.router_run_mem_rows, Relaxed);
-        self.router_run_spill_bytes.fetch_add(s.router_run_spill_bytes, Relaxed);
-        self.router_run_spill_files.fetch_add(s.router_run_spill_files, Relaxed);
-        self.cell_tasks_executed.fetch_add(s.cell_tasks_executed, Relaxed);
-        self.broadcast_joins.fetch_add(s.broadcast_joins, Relaxed);
-        self.colocated_joins.fetch_add(s.colocated_joins, Relaxed);
-        self.streaming_aggs.fetch_add(s.streaming_aggs, Relaxed);
-        self.runtime_filter_rejected.fetch_add(s.runtime_filter_rejected, Relaxed);
-        self.batch_key_lookups.fetch_add(s.batch_key_lookups, Relaxed);
-    }
+    pub pages: AtomicU64, pub rows: AtomicU64, pub groups: AtomicU64,
+    pub scan_payload_bytes: AtomicU64, pub largest_cell_us: AtomicU64,
+    pub attempted_stages: AtomicU64, pub discarded_stages: AtomicU64,
+    pub peak_queue_bytes: AtomicU64, pub spill_read_bytes: AtomicU64,
 }
 macro_rules! qos_fns {
     ($s:ident;

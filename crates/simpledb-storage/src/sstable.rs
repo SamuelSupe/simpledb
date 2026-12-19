@@ -15,7 +15,7 @@ use crate::manifest::{SstClipMeta as Scm, SstMeta as Sm};
 use crate::memtable::{EntryValue as Ev, MemCursor, tenant_data_entry_bytes};
 use crate::prelude::*;
 use crate::store::ObjectStoreClient as Osc;
-use crate::{de_exact, push_budget, u32_le, u64_le};
+use crate::{de_exact, u32_le, u64_le};
 use bytes::{BufMut, BytesMut};
 use prefetch::Pending;
 use serde::{Deserialize, Serialize};
@@ -217,79 +217,34 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                 break;
             };
             pos += 1;
+            macro_rules! zm_num {
+                ($len:expr, $ty:ty, $var:ident) => {{
+                    let Some(sl) = raw_row.get(pos..pos + $len) else { has_non_pure_row = true; break; };
+                    let v = <$ty>::from_le_bytes(sl.try_into().unwrap());
+                    pos += $len;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::$var(v, v),
+                        ZoneColAcc::$var(mn, mx) => ZoneColAcc::$var(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }};
+            }
             match tag {
-                cell_tags::NULL => {
-                    nulls[ci] = nulls[ci].saturating_add(1);
-                }
+                cell_tags::NULL => nulls[ci] = nulls[ci].saturating_add(1),
                 cell_tags::BOOL => pos += 1,
-                cell_tags::DATE => {
-                    let Some(sl) = raw_row.get(pos..pos + 4) else {
-                        has_non_pure_row = true;
-                        break;
-                    };
-                    let v = i32::from_le_bytes(sl.try_into().unwrap());
-                    pos += 4;
-                    accs[ci] = match accs[ci] {
-                        ZoneColAcc::Empty => ZoneColAcc::Date(v, v),
-                        ZoneColAcc::Date(mn, mx) => ZoneColAcc::Date(mn.min(v), mx.max(v)),
-                        _ => ZoneColAcc::Invalid,
-                    };
-                }
-                cell_tags::INT64 => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else {
-                        has_non_pure_row = true;
-                        break;
-                    };
-                    let v = i64::from_le_bytes(sl.try_into().unwrap());
-                    pos += 8;
-                    accs[ci] = match accs[ci] {
-                        ZoneColAcc::Empty => ZoneColAcc::I64(v, v),
-                        ZoneColAcc::I64(mn, mx) => ZoneColAcc::I64(mn.min(v), mx.max(v)),
-                        _ => ZoneColAcc::Invalid,
-                    };
-                }
-                cell_tags::TIMESTAMP => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else {
-                        has_non_pure_row = true;
-                        break;
-                    };
-                    let v = i64::from_le_bytes(sl.try_into().unwrap());
-                    pos += 8;
-                    accs[ci] = match accs[ci] {
-                        ZoneColAcc::Empty => ZoneColAcc::Timestamp(v, v),
-                        ZoneColAcc::Timestamp(mn, mx) => ZoneColAcc::Timestamp(mn.min(v), mx.max(v)),
-                        _ => ZoneColAcc::Invalid,
-                    };
-                }
-                cell_tags::UINT64 => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else {
-                        has_non_pure_row = true;
-                        break;
-                    };
-                    let v = u64::from_le_bytes(sl.try_into().unwrap());
-                    pos += 8;
-                    accs[ci] = match accs[ci] {
-                        ZoneColAcc::Empty => ZoneColAcc::U64(v, v),
-                        ZoneColAcc::U64(mn, mx) => ZoneColAcc::U64(mn.min(v), mx.max(v)),
-                        _ => ZoneColAcc::Invalid,
-                    };
-                }
+                cell_tags::DATE => zm_num!(4, i32, Date),
+                cell_tags::INT64 => zm_num!(8, i64, I64),
+                cell_tags::TIMESTAMP => zm_num!(8, i64, Timestamp),
+                cell_tags::UINT64 => zm_num!(8, u64, U64),
                 cell_tags::FLOAT64 => {
-                    let Some(sl) = raw_row.get(pos..pos + 8) else {
-                        has_non_pure_row = true;
-                        break;
-                    };
+                    let Some(sl) = raw_row.get(pos..pos + 8) else { has_non_pure_row = true; break; };
                     let v = f64::from_le_bytes(sl.try_into().unwrap());
                     pos += 8;
-                    if v.is_nan() {
-                        accs[ci] = ZoneColAcc::Invalid;
-                    } else {
-                        accs[ci] = match accs[ci] {
-                            ZoneColAcc::Empty => ZoneColAcc::F64(v, v),
-                            ZoneColAcc::F64(mn, mx) => ZoneColAcc::F64(mn.min(v), mx.max(v)),
-                            _ => ZoneColAcc::Invalid,
-                        };
-                    }
+                    accs[ci] = if v.is_nan() { ZoneColAcc::Invalid } else { match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::F64(v, v),
+                        ZoneColAcc::F64(mn, mx) => ZoneColAcc::F64(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    }};
                 }
                 10 => {
                     pos += 14;
@@ -462,35 +417,17 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
 }
 
 #[inline]
-fn range_overlaps<T: Ord>(mn: T, mx: T, lo: Option<(T, bool)>, hi: Option<(T, bool)>) -> bool {
-    if let Some((l, inc)) = lo
-        && (if inc { mx < l } else { mx <= l })
-    {
-        return false;
-    }
-    if let Some((h, inc)) = hi
-        && (if inc { mn > h } else { mn >= h })
-    {
-        return false;
-    }
+fn range_overlaps<T: PartialOrd>(mn: T, mx: T, lo: Option<(T, bool)>, hi: Option<(T, bool)>) -> bool {
+    if let Some((l, inc)) = lo && (if inc { mx < l } else { mx <= l }) { return false; }
+    if let Some((h, inc)) = hi && (if inc { mn > h } else { mn >= h }) { return false; }
     true
 }
 
 #[inline]
 fn cmp_dec_scaled(m1: i128, s1: u8, m2: i128, s2: u8) -> Option<std::cmp::Ordering> {
-    if s1 == s2 {
-        return Some(m1.cmp(&m2));
-    }
-    let d = s1.abs_diff(s2) as usize;
-    if d >= ZM_POW10.len() {
-        return None;
-    }
-    let f = ZM_POW10[d];
-    if s1 < s2 {
-        m1.checked_mul(f).map(|a| a.cmp(&m2))
-    } else {
-        m2.checked_mul(f).map(|b| m1.cmp(&b))
-    }
+    if s1 == s2 { return Some(m1.cmp(&m2)); }
+    let f = *ZM_POW10.get(s1.abs_diff(s2) as usize)?;
+    if s1 < s2 { m1.checked_mul(f).map(|a| a.cmp(&m2)) } else { m2.checked_mul(f).map(|b| m1.cmp(&b)) }
 }
 
 impl BlockZoneMap {
@@ -498,125 +435,52 @@ impl BlockZoneMap {
     /// to satisfy all conjunctive predicates in `preds`.
     #[inline]
     pub fn may_match(&self, preds: &[ZoneMapPred]) -> bool {
-        if self.has_non_pure_row || preds.is_empty() {
-            return true;
+        if self.has_non_pure_row || preds.is_empty() { return true; }
+        macro_rules! chk_ord {
+            ($ci:expr, $var:ident, $lo:expr, $hi:expr) => {
+                if let Some((_, ColMinMax::$var(mn, mx))) = self.cols.iter().find(|(c, _)| c == $ci)
+                    && !range_overlaps(*mn, *mx, *$lo, *$hi)
+                { return false; }
+            };
         }
         for pred in preds {
             match pred {
-                ZoneMapPred::I64Range { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::I64(mn, mx))) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                        && !range_overlaps(*mn, *mx, *lo, *hi)
-                    {
-                        return false;
-                    }
-                }
-                ZoneMapPred::DateRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Date(mn, mx))) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                        && !range_overlaps(*mn, *mx, *lo, *hi)
-                    {
-                        return false;
-                    }
-                }
-                ZoneMapPred::TimestampRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Timestamp(mn, mx))) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                        && !range_overlaps(*mn, *mx, *lo, *hi)
-                    {
-                        return false;
-                    }
-                }
-                ZoneMapPred::U64Range { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::U64(mn, mx))) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                        && !range_overlaps(*mn, *mx, *lo, *hi)
-                    {
-                        return false;
-                    }
-                }
+                ZoneMapPred::I64Range { col_idx, lo, hi } => chk_ord!(col_idx, I64, lo, hi),
+                ZoneMapPred::DateRange { col_idx, lo, hi } => chk_ord!(col_idx, Date, lo, hi),
+                ZoneMapPred::TimestampRange { col_idx, lo, hi } => chk_ord!(col_idx, Timestamp, lo, hi),
+                ZoneMapPred::U64Range { col_idx, lo, hi } => chk_ord!(col_idx, U64, lo, hi),
                 ZoneMapPred::F64Range { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::F64(mn_b, mx_b))) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                    {
-                        let (mn, mx) = (f64::from_bits(*mn_b), f64::from_bits(*mx_b));
-                        if let Some((l, inc)) = *lo
-                            && (if inc { mx < l } else { mx <= l })
-                        {
-                            return false;
-                        }
-                        if let Some((h, inc)) = *hi
-                            && (if inc { mn > h } else { mn >= h })
-                        {
-                            return false;
-                        }
-                    }
+                    if let Some((_, ColMinMax::F64(mn_b, mx_b))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                        && !range_overlaps(f64::from_bits(*mn_b), f64::from_bits(*mx_b), *lo, *hi)
+                    { return false; }
                 }
                 ZoneMapPred::StrBinRange { col_idx, lo, hi } => {
-                    if let Some((
-                        _,
-                        ColMinMax::StrPrefix16 {
-                            min,
-                            min_len,
-                            max,
-                            max_len,
-                            max_truncated,
-                        },
-                    )) = self.cols.iter().find(|(c, _)| c == col_idx)
+                    if let Some((_, ColMinMax::StrPrefix16 { min, min_len, max, max_len, max_truncated })) =
+                        self.cols.iter().find(|(c, _)| c == col_idx)
                     {
-                        let mn = &min[..*min_len as usize];
-                        let mx = &max[..*max_len as usize];
+                        let (mn, mx) = (&min[..*min_len as usize], &max[..*max_len as usize]);
                         if let Some((l, inc)) = lo {
-                            let l_pfx = &l[..l.len().min(16)];
-                            if *max_truncated {
-                                // Only prune when every block string's <=16B prefix is strictly < l_pfx.
-                                if mx < l_pfx {
-                                    return false;
-                                }
-                            } else if if *inc { mx < l.as_slice() } else { mx <= l.as_slice() } {
-                                return false;
-                            }
+                            let rej = if *max_truncated { mx < &l[..l.len().min(16)] }
+                                else if *inc { mx < l.as_slice() } else { mx <= l.as_slice() };
+                            if rej { return false; }
                         }
-                        if let Some((h, inc)) = hi {
-                            // `mn` is always <= every full string in the block.
-                            if if *inc { mn > h.as_slice() } else { mn >= h.as_slice() } {
-                                return false;
-                            }
+                        if let Some((h, inc)) = hi && (if *inc { mn > h.as_slice() } else { mn >= h.as_slice() }) {
+                            return false;
                         }
                     }
                 }
-                ZoneMapPred::IsNull { col_idx } => {
-                    if self.row_count > 0
-                        && let Some(&(_, nc)) = self.null_counts.iter().find(|(c, _)| c == col_idx)
-                        && nc == 0
-                    {
-                        return false;
-                    }
-                }
-                ZoneMapPred::IsNotNull { col_idx } => {
-                    if self.row_count > 0
-                        && let Some(&(_, nc)) = self.null_counts.iter().find(|(c, _)| c == col_idx)
-                        && nc >= self.row_count
-                    {
-                        return false;
+                ZoneMapPred::IsNull { col_idx } | ZoneMapPred::IsNotNull { col_idx } => {
+                    if self.row_count > 0 && let Some(&(_, nc)) = self.null_counts.iter().find(|(c, _)| c == col_idx) {
+                        if matches!(pred, ZoneMapPred::IsNull { .. }) && nc == 0 { return false; }
+                        if matches!(pred, ZoneMapPred::IsNotNull { .. }) && nc >= self.row_count { return false; }
                     }
                 }
                 ZoneMapPred::DecRange { col_idx, lo, hi } => {
-                    if let Some((_, ColMinMax::Dec { min, max, scale })) =
-                        self.cols.iter().find(|(c, _)| c == col_idx)
-                    {
-                        if let Some((lm, ls, inc)) = *lo
-                            && let Some(ord) = cmp_dec_scaled(*max, *scale, lm, ls)
-                            && (if inc { ord.is_lt() } else { ord.is_le() })
-                        {
-                            return false;
-                        }
-                        if let Some((hm, hs, inc)) = *hi
-                            && let Some(ord) = cmp_dec_scaled(*min, *scale, hm, hs)
-                            && (if inc { ord.is_gt() } else { ord.is_ge() })
-                        {
-                            return false;
-                        }
+                    if let Some((_, ColMinMax::Dec { min, max, scale })) = self.cols.iter().find(|(c, _)| c == col_idx) {
+                        if let Some((lm, ls, inc)) = *lo && let Some(o) = cmp_dec_scaled(*max, *scale, lm, ls)
+                            && (if inc { o.is_lt() } else { o.is_le() }) { return false; }
+                        if let Some((hm, hs, inc)) = *hi && let Some(o) = cmp_dec_scaled(*min, *scale, hm, hs)
+                            && (if inc { o.is_gt() } else { o.is_ge() }) { return false; }
                     }
                 }
             }
@@ -691,15 +555,7 @@ fn table_tag_prefix_of_ik(ik: &[u8]) -> Option<&[u8]> {
     }
 }
 
-#[inline]
-fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    let n = a.len().min(b.len());
-    let mut i = 0;
-    while i < n && a[i] == b[i] {
-        i += 1;
-    }
-    i
-}
+use self::block::shared_prefix_len;
 
 #[inline]
 fn put_varu64(out: &mut BytesMut, mut v: u64) {
@@ -854,71 +710,10 @@ impl SstBuilder {
     }
 
     pub fn add(&mut self, ik: B, val: Ev) -> R<()> {
-        let (uk, ts) = decode_mvcc_key(&ik)?;
-        self.min_uk.get_or_insert_with(|| B::copy_from_slice(uk));
-        if self.entry_count == 0 || self.last_uk != uk {
-            self.hashes.push(crate::bloom::double_hash(uk));
-            if simpledb_common::codec::is_mvcc_write_key(uk) {
-                let pfx = &uk[..uk.len() - 8];
-                let prev_same = simpledb_common::codec::is_mvcc_write_key(&self.last_uk)
-                    && &self.last_uk[..self.last_uk.len() - 8] == pfx;
-                if !prev_same {
-                    self.hashes.push(crate::bloom::double_hash(pfx));
-                }
-                self.has_write_prefix = true;
-            }
-            self.last_uk.clear();
-            self.last_uk.extend_from_slice(uk);
+        if let Some(job) = self.add_deferred(ik, val)? {
+            let enc = job.encode();
+            self.push_encoded_block(enc);
         }
-        self.min_ts = self.min_ts.min(ts);
-        self.max_ts = self.max_ts.max(ts);
-        self.entry_count += 1;
-        if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) {
-            *self.tenant_bytes.entry(tid).or_insert(0) += tb;
-        } else if let Some(tid) = extract_tenant_id(uk) {
-            self.tenant_bytes.entry(tid).or_insert(0);
-        }
-        let entry_sz = 9usize
-            .saturating_add(ik.len())
-            .saturating_add(val.approx_len());
-        bail_if!(
-            16usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
-            E::QueryLimitExceeded(format!(
-                "sst entry uncompressed size {} exceeds block limit {}",
-                16usize.saturating_add(entry_sz),
-                crate::wal::MAX_LZ4_DECOMPRESS_BYTES
-            ))
-        );
-        // SST v4 table-boundary flush: never mix two `(tenant_id, table_id, data_tag)` in one block
-        // so every table block keeps clean ZoneMaps and PAX columnar eligibility!
-        let diff_tbl = self.pending.last().is_some_and(|(prev_ik, _)| {
-            match (table_tag_prefix_of_ik(prev_ik), table_tag_prefix_of_ik(&ik)) {
-                (Some(a), Some(b)) => a != b,
-                _ => false,
-            }
-        });
-        // Bug B5 fix: Prefer flushing BEFORE a different MVCC logical-key prefix (up to 4x block cap);
-        // any hard split across the same prefix is guarded in `finish()` by disabling ZoneMaps on `bi - 1`.
-        let diff_pfx = self.pending.last().is_some_and(|(prev_ik, _)| {
-            match (row_version_prefix_of_ik(prev_ik), row_version_prefix_of_ik(&ik)) {
-                (Some(a), Some(b)) => a != b,
-                _ => true,
-            }
-        });
-        let cap_4x = self.blk_sz.saturating_mul(4);
-        if !self.pending.is_empty()
-            && (diff_tbl
-                || (self.pending_bytes >= self.blk_sz && diff_pfx)
-                || self.pending_bytes >= cap_4x
-                || 16usize
-                    .saturating_add(self.pending_bytes)
-                    .saturating_add(entry_sz)
-                    > crate::wal::MAX_LZ4_DECOMPRESS_BYTES)
-        {
-            self.flush_block();
-        }
-        self.pending_bytes += entry_sz;
-        self.pending.push((ik, val));
         Ok(())
     }
 
@@ -1161,15 +956,6 @@ impl ParallelSstBuilder {
         self.inner.as_ref().is_none_or(SstBuilder::is_empty)
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn approx_bytes(&self) -> usize {
-        self.inner
-            .as_ref()
-            .map_or(0, SstBuilder::approx_bytes)
-            .saturating_add(self.in_flight_raw_bytes)
-    }
-
     /// Estimated on-disk compressed SST size (written encoded bytes + ratio-scaled pending/in-flight
     /// bytes), used to cut SST files near their true compressed target size rather than uncompressed bytes.
     #[inline]
@@ -1344,28 +1130,7 @@ struct CursorPrefetch {
     zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl CursorPrefetch {
-    fn normal() -> Self {
-        Self {
-            bypass_cache: false,
-            use_l2: true,
-            seq_blocks: 0,
-            checked_up_to: 0,
-            queue: std::collections::VecDeque::new(),
-            zone_preds: None,
-            zonemap_skipped: None,
-        }
-    }
-    fn bypass() -> Self {
-        Self {
-            bypass_cache: true,
-            use_l2: false,
-            seq_blocks: 0,
-            checked_up_to: 0,
-            queue: std::collections::VecDeque::new(),
-            zone_preds: None,
-            zonemap_skipped: None,
-        }
-    }
+    fn bypass() -> Self { Self::with_opts(true, None, None) }
     fn with_opts(
         bypass_cache: bool,
         zone_preds: Option<Arc<[ZoneMapPred]>>,
@@ -1405,17 +1170,6 @@ pub struct SstCursor {
 }
 
 impl SstCursor {
-    #[allow(dead_code)]
-    pub(crate) fn concat(
-        st: Osc,
-        ca: Tc,
-        sm: usize,
-        ssts: Vec<Sm>,
-        r: Option<(&[u8], &[u8])>,
-    ) -> Self {
-        Self::concat_with_bypass(st, ca, sm, ssts, r, false)
-    }
-
     pub(crate) fn concat_with_bypass(
         st: Osc,
         ca: Tc,
@@ -1427,6 +1181,7 @@ impl SstCursor {
         Self::concat_opts(st, ca, sm, ssts, r, bypass, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn concat_opts(
         st: Osc,
         ca: Tc,
@@ -1543,7 +1298,7 @@ impl SstCursor {
         start_bound: &[u8],
         end_bound: &[u8],
         mut mvcc_read_ts: Option<(u64, &mut MvccPaxState)>,
-        shadowed: Option<&std::collections::HashSet<B>>,
+        mut shadowed: Option<&mut std::collections::HashMap<B, (u64, bool)>>,
         mut on_item: impl FnMut(PaxOrKv<'_>) -> R<bool>,
     ) -> R<u64> {
         let mut last = Vec::with_capacity(64);
@@ -1572,7 +1327,7 @@ impl SstCursor {
                             &mut has,
                             &mut st.last_lk,
                             &mut st.lk_done,
-                            shadowed,
+                            shadowed.as_deref_mut(),
                             &mut vis_rows,
                             &mut st.max_future_cts,
                         )?;
@@ -1585,7 +1340,7 @@ impl SstCursor {
                             ts,
                             &mut last,
                             &mut has,
-                            shadowed,
+                            shadowed.as_deref_mut(),
                             &mut vis_rows,
                         )?
                     };
@@ -1614,20 +1369,36 @@ impl SstCursor {
                         )? {
                             AdvanceState::Ready => {
                                 let (ik, val) = cur.peek().unwrap();
-                                let (uk, _kts) = decode_mvcc_key(ik)?;
+                                let (uk, kts) = decode_mvcc_key(ik)?;
                                 vis_keys += 1;
                                 last.clear();
                                 last.extend_from_slice(uk);
                                 has = true;
-                                if let Some(sh) = shadowed {
-                                    let check_k = if mvcc_read_ts.is_some() {
-                                        simpledb_common::codec::mvcc_write_key_prefix_and_ts(&last)
-                                            .map(|(p, _)| p)
-                                    } else {
-                                        Some(last.as_slice())
-                                    };
-                                    if check_k.is_some_and(|k| sh.contains(k)) {
-                                        continue;
+                                if let Some(sh) = shadowed.as_deref_mut() {
+                                    if let Some((read_ts, _)) = &mvcc_read_ts {
+                                        if let Some((lk_pfx, cts)) =
+                                            simpledb_common::codec::mvcc_write_key_prefix_and_ts(&last)
+                                            && let Some((upper_cts, bottom_won)) = sh.get_mut(lk_pfx)
+                                        {
+                                            if cts <= *upper_cts {
+                                                continue;
+                                            }
+                                            if cts <= *read_ts
+                                                && let Ev::Put(vb) = val
+                                                && !matches!(
+                                                    crate::mvcc_lock::MvccWrite::decode_ref(vb.as_ref())?,
+                                                    crate::mvcc_lock::MvccWriteRef::Rollback
+                                                        | crate::mvcc_lock::MvccWriteRef::Lock
+                                                )
+                                            {
+                                                *bottom_won = true;
+                                            }
+                                        }
+                                    } else if let Some((upper_kts, bottom_won)) = sh.get_mut(last.as_slice()) {
+                                        if kts <= *upper_kts {
+                                            continue;
+                                        }
+                                        *bottom_won = true;
                                     }
                                 }
                                 if let Ev::Put(vb) = val {
@@ -2035,23 +1806,22 @@ impl<'a> PointLookup<'a> {
 }
 
 impl Sfm {
-    async fn read_block(&self, st: &Osc, ca: &Tc, e: &Bie) -> R<Arc<Db>> {
-        let key = Bck {
-            sst_id: self.sst_id_num,
-            offset: e.offset,
+    async fn fetch_and_decode_block(&self, st: &Osc, e: &Bie) -> R<(Arc<Db>, B)> {
+        let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
+        let raw = st.get_range(&self.sst_path, e.offset, end).await?;
+        let dec = if raw.len() >= 8192 {
+            let raw_c = raw.clone();
+            Arc::new(blocking("decode SST block", move || decode_data_block(&raw_c)).await??)
+        } else {
+            Arc::new(decode_data_block(&raw)?)
         };
+        Ok((dec, raw))
+    }
+
+    async fn read_block(&self, st: &Osc, ca: &Tc, e: &Bie) -> R<Arc<Db>> {
+        let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
         ca.get_or_load_block(key, &self.sst_id, || async {
-            let end = e
-                .offset
-                .checked_add(e.len as u64)
-                .ok_or_else(|| cor("sst range overflow"))?;
-            let raw = st.get_range(&self.sst_path, e.offset, end).await?;
-            let d = if raw.len() >= 8192 {
-                let raw_c = raw.clone();
-                Arc::new(blocking("decode SST block", move || decode_data_block(&raw_c)).await??)
-            } else {
-                Arc::new(decode_data_block(&raw)?)
-            };
+            let (d, raw) = self.fetch_and_decode_block(st, e).await?;
             Ok((d, Some(raw)))
         })
         .await
@@ -2061,30 +1831,11 @@ impl Sfm {
     /// reuses L1 if already resident; when `use_l2` is enabled, hits & populates local NVMe L2
     /// without polluting OLTP L1 RAM; compaction sets `use_l2 = false` to bypass both tiers.
     async fn read_block_bypass(&self, st: &Osc, ca: &Tc, e: &Bie, use_l2: bool) -> R<Arc<Db>> {
-        let key = Bck {
-            sst_id: self.sst_id_num,
-            offset: e.offset,
-        };
-        if let Some(dec) = ca.get_block_bypass(key) {
-            return Ok(dec);
-        }
-        if use_l2 && let Some(dec) = ca.get_decoded_l2(key, &self.sst_id).await {
-            return Ok(dec);
-        }
-        let end = e
-            .offset
-            .checked_add(e.len as u64)
-            .ok_or_else(|| cor("sst range overflow"))?;
-        let raw = st.get_range(&self.sst_path, e.offset, end).await?;
-        let dec = if raw.len() >= 8192 {
-            let raw_c = raw.clone();
-            Arc::new(blocking("decode SST block", move || decode_data_block(&raw_c)).await??)
-        } else {
-            Arc::new(decode_data_block(&raw)?)
-        };
-        if use_l2 {
-            ca.schedule_l2_write_raw(key, &self.sst_id, raw);
-        }
+        let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
+        if let Some(dec) = ca.get_block_bypass(key) { return Ok(dec); }
+        if use_l2 && let Some(dec) = ca.get_decoded_l2(key, &self.sst_id).await { return Ok(dec); }
+        let (dec, raw) = self.fetch_and_decode_block(st, e).await?;
+        if use_l2 { ca.schedule_l2_write_raw(key, &self.sst_id, raw); }
         Ok(dec)
     }
 
@@ -2152,18 +1903,6 @@ impl SstReader {
 
     pub(crate) fn may_contain_write_prefix(&self, pfx_hash: (u64, u64)) -> bool {
         !self.0.bloom.has_write_prefix_bloom() || self.0.bloom.may_contain_hashes(pfx_hash)
-    }
-
-    pub fn into_cursor_all(self) -> SstCursor {
-        SstCursor {
-            reader: Some(self),
-            next_blk: 0,
-            seek_target: None,
-            end_bound: None,
-            blk_cur: None,
-            seq: None,
-            prefetch: CursorPrefetch::normal(),
-        }
     }
 
     pub(crate) fn into_cursor_all_bypass(self) -> SstCursor {
@@ -2330,27 +2069,6 @@ impl SstReader {
         })
         .await?;
         Ok(out)
-    }
-
-    pub async fn scan_puts_budgeted(
-        &self,
-        s: &[u8],
-        e: &[u8],
-        ts: Lsn,
-        mr: usize,
-        mb: usize,
-        skip: impl FnMut(&[u8], Lsn) -> bool,
-    ) -> R<(Vec<(B, B)>, bool)> {
-        ret_if!(mr == 0, Ok((Vec::new(), false)));
-        let (mut out, mut used, mut more) = (Vec::with_capacity(mr.min(1024)), 0, false);
-        self.visit_visible(s, e, ts, skip, |k, _, v| {
-            let Ev::Put(val) = v else { return true };
-            let ok = push_budget(&mut out, &mut used, mr, mb, k, val.clone());
-            more |= !ok;
-            ok
-        })
-        .await?;
-        Ok((out, more))
     }
 }
 
@@ -2842,9 +2560,9 @@ mod tests {
         for i in 0..n_rows {
             let rk = encode_row_key(tid, tbl, &[Datum::Int64(i / 4), Datum::Int64((i % 4) + 1)]);
             let qty = (i % 50) + 1;
-            let price = (qty * (90_000 + (i % 10_000))) as i64;
-            let disc = (i % 11) as i64;
-            let tax = (i % 9) as i64;
+            let price = qty * (90_000 + (i % 10_000));
+            let disc = i % 11;
+            let tax = i % 9;
             let shipdate = 8_500 + (i % 2_500) as i32;
             let row = encode_row_inline_datums(&[
                 Datum::Int64(i / 4),
@@ -3399,5 +3117,110 @@ mod tests {
         );
         let expected: Vec<(i64, i64)> = (0..=10).map(|i| (i, 1000 + i)).collect();
         assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn htap_pax_overlay_newer_bottom_beats_older_upper_shadow() {
+        let tid = 1u64;
+        let tbl = 55u32;
+        let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Lz4, true);
+        let row_new = simpledb_common::codec::encode_row_inline_datums(&[
+            Datum::Int64(1),
+            Datum::Int64(999),
+        ]);
+        let row_other = simpledb_common::codec::encode_row_inline_datums(&[
+            Datum::Int64(2),
+            Datum::Int64(222),
+        ]);
+        let rk1 = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(1)]);
+        let rk2 = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(2)]);
+        // Bottom PAX SST has newer version of rk1 at ts=300 and rk2 at ts=100.
+        builder.add(encode_mvcc_key(&rk1, 300), Ev::Put(row_new)).unwrap();
+        builder.add(encode_mvcc_key(&rk2, 100), Ev::Put(row_other)).unwrap();
+        let built = builder.finish().unwrap();
+        let meta = mk_meta("sst-htap-ov", "sst/l1/htap_ov.sst", &built);
+        let osc =
+            ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(4 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+
+        let start = simpledb_common::codec::encode_table_row_prefix(tid, tbl);
+        let end = simpledb_common::codec::prefix_end(&start).unwrap();
+        // Upper delta contains an OLDER entry for rk1 (ts=150) and a NEWER entry for rk2 (ts=200).
+        let mut shadowed: std::collections::HashMap<B, (u64, bool)> = std::collections::HashMap::new();
+        shadowed.insert(rk1.clone(), (150, false));
+        shadowed.insert(rk2.clone(), (200, false));
+
+        let mut cur = reader.into_cursor_range(&start, &end);
+        let mut seen_pks = Vec::new();
+        cur.visit_single_pax_or_kv(500, &start, &end, None, Some(&mut shadowed), |item| {
+            match item {
+                PaxOrKv::Pax(pax, rows) => {
+                    for &ri in rows {
+                        let mut scratch = Vec::new();
+                        pax.reconstruct_raw_row_into(ri as usize, &mut scratch)?;
+                        let cells = simpledb_common::codec::decode_row_cells(&scratch)?;
+                        if let Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(pk))) =
+                            cells.first()
+                        {
+                            seen_pks.push(*pk);
+                        }
+                    }
+                }
+                PaxOrKv::Kv(_uk, vb, _) => {
+                    let cells = simpledb_common::codec::decode_row_cells(vb)?;
+                    if let Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(pk))) =
+                        cells.first()
+                    {
+                        seen_pks.push(*pk);
+                    }
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        // rk1 (bottom ts=300 > upper ts=150) MUST survive and mark bottom_won=true;
+        // rk2 (bottom ts=100 <= upper ts=200) MUST be suppressed by upper shadow.
+        assert_eq!(seen_pks, vec![1]);
+        assert!(shadowed.get(&rk1).unwrap().1, "rk1 bottom_won must be set");
+        assert!(!shadowed.get(&rk2).unwrap().1, "rk2 upper shadow must win");
+    }
+
+    #[test]
+    fn pax_v2_corrupt_lz4_header_fails_closed_without_oom() {
+        let tid = 1u64;
+        let tbl = 56u32;
+        let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Lz4, true);
+        for pk in 0..32i64 {
+            let rk = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+            let row = simpledb_common::codec::encode_row_inline_datums(&[
+                Datum::Int64(pk),
+                Datum::String(format!("compressible-row-payload-{pk:04}-{}", "A".repeat(48))),
+            ]);
+            builder.add(encode_mvcc_key(&rk, 100), Ev::Put(row)).unwrap();
+        }
+        let built = builder.finish().unwrap();
+        // Build a synthetic PAX v2 block with a forged 2 GiB LZ4 uncompressed-length header.
+        let mut bad = vec![0u8; 48];
+        bad[0] = block::BLOCK_KIND_PAX_V2;
+        bad[1] = 0; // raw row mode
+        bad[2..6].copy_from_slice(&1u32.to_le_bytes()); // count = 1
+        bad[6..8].copy_from_slice(&1u16.to_le_bytes()); // col_count = 1
+        bad[8] = 1; // key_codec = CODEC_LZ4
+        bad[9..13].copy_from_slice(&8u32.to_le_bytes()); // key_stored_len = 8
+        bad[13..17].copy_from_slice(&16u32.to_le_bytes()); // key_plain_len = 16
+        bad[17] = 0;
+        bad[18..22].copy_from_slice(&0u32.to_le_bytes());
+        // col dir (14 bytes at 22..36) -> key section starts at 36..44
+        bad[36..40].copy_from_slice(&(2u32 << 30).to_le_bytes()); // forged 2 GiB declared LZ4 length
+        let mut framed = Vec::with_capacity(bad.len() + 5);
+        framed.push(0); // SstCompression::None
+        framed.extend_from_slice(&bad);
+        framed.extend_from_slice(&crc32fast::hash(&bad).to_le_bytes());
+        let err = block::decode_data_block(&framed);
+        assert!(err.is_err(), "corrupted LZ4 declared length must fail closed without OOM");
+        assert!(!built.bytes.is_empty());
     }
 }

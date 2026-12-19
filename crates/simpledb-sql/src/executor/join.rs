@@ -27,6 +27,31 @@ pub(super) fn join_using_cols(op: &Jo) -> Option<(Jk, &[ObjectName])> {
         _ => None,
     }
 }
+/// Lift pure column-to-column equality predicates from `WHERE` into comma-join `ON` clauses so
+/// `FROM a, b WHERE a.id = b.a_id` runs O(N+M) Hash Join / INLJ instead of O(N*M) Cartesian product.
+pub(super) fn extract_comma_equi_on(l_scope: &Scope, r_scope: &Scope, conjuncts: &[&E]) -> Option<E> {
+    let side_col = |e: &E, sc: &Scope| -> bool {
+        match e {
+            E::Identifier(id) => sc.resolve(None, &id.value).is_ok(),
+            E::CompoundIdentifier(ids) if ids.len() == 2 => {
+                sc.resolve(Some(&ids[0].value), &ids[1].value).is_ok()
+            }
+            _ => false,
+        }
+    };
+    let mut acc: Option<E> = None;
+    for &c in conjuncts {
+        let E::BinaryOp { left, op: Bo::Eq, right } = c else { continue };
+        let lr = side_col(left, l_scope) && !side_col(left, r_scope)
+            && side_col(right, r_scope) && !side_col(right, l_scope);
+        let rl = side_col(right, l_scope) && !side_col(right, r_scope)
+            && side_col(left, r_scope) && !side_col(left, l_scope);
+        if lr || rl {
+            acc = Some(acc.map_or_else(|| c.clone(), |prev| and_expr(prev, c.clone())));
+        }
+    }
+    acc
+}
 pub(super) type PendingJoin<'a> = (&'a Tf, Jk, Option<&'a E>);
 fns! {
     pub(super) fn push_joins<'a>(pending: &mut Vec<PendingJoin<'a>>, joins: &'a [Join]) -> Res<()> {
@@ -209,6 +234,10 @@ impl<'a> FromCtx<'a> {
     fn load_factor_boxed<'b>(self, tx: OptMutTx<'b>, inp: FactorIn<'b>) -> BoxFut<'b, Res<FromOut>> where 'a: 'b {
         Box::pin(self.load_factor(tx, inp))
     }
+    #[inline(never)]
+    fn eval_extra_comma_joins_boxed<'b>(self, tx: OptMutTx<'b>, sel: &'b Select, ual: &'b StrSet, l: Rel) -> BoxFut<'b, Res<Rel>> where 'a: 'b {
+        Box::pin(self.eval_extra_comma_joins(tx, sel, ual, l))
+    }
     afns! {
         async fn load_r_fast(self, tx: OptMutTx<'_>, sp: JoinStep<'_>, l: &Rel) -> Res<Option<Rel>> {
             let (rel, kind, on_expr, r_pushed) = sp; ret_if!(self.1.is_some() || !matches!(kind, Jk::Inner | Jk::Left));
@@ -315,11 +344,33 @@ impl<'a> FromCtx<'a> {
                 Some((oe, lim, collect_shadowing_aliases(&sel.projection, &Scope { bindings: ab })))
             } else { None }; let (mut l, flt_app, osat) = self.eval_twj_boxed(
                 tx.as_deref_mut(), (first, sel.selection.as_ref(), single, &ual, (early_lim, join_lim, oh)),
-            ).await?; for extra in sel.from.iter().skip(1) {
-                let r = self.eval_twj_boxed(tx.as_deref_mut(), (extra, sel.selection.as_ref(), false, &ual, (None, None, None))).await?.0;
-                l = exec_join(self.0, Jk::Inner, l, r, None, None)?;
+            ).await?;
+            if sel.from.len() > 1 {
+                l = self.eval_extra_comma_joins_boxed(tx, sel, &ual, l).await?;
             }
             Ok((l, flt_app && single, osat && single))
+        }
+        async fn eval_extra_comma_joins(self, mut tx: OptMutTx<'_>, sel: &Select, ual: &StrSet, mut l: Rel) -> Res<Rel> {
+            let mut where_conjuncts = Vec::new();
+            if let Some(we) = sel.selection.as_ref() {
+                collect_top_and_conjuncts(we, &mut where_conjuncts);
+                where_conjuncts.retain(|c| !expr_has_subquery(c));
+            }
+            for extra in sel.from.iter().skip(1) {
+                if extra.joins.is_empty() && self.1.is_none()
+                    && let Some((rs, r_alias)) = self.0.base_table(tx.as_deref(), &extra.relation, self.3).await?
+                {
+                    let r_scope = table_scope(&rs, r_alias.as_deref());
+                    let lifted_on = extract_comma_equi_on(&l.1, &r_scope, &where_conjuncts);
+                    let r_pushed = extract_pushed_join_filter(&extra.relation, sel.selection.as_ref(), ual);
+                    l = self.join_step(tx.as_deref_mut(), (&extra.relation, Jk::Inner, lifted_on.as_ref(), r_pushed.as_ref()), None, l).await?;
+                } else {
+                    let r = self.eval_twj_boxed(tx.as_deref_mut(), (extra, sel.selection.as_ref(), false, ual, (None, None, None))).await?.0;
+                    let lifted_on = extract_comma_equi_on(&l.1, &r.1, &where_conjuncts);
+                    l = exec_join(self.0, Jk::Inner, l, r, lifted_on.as_ref(), None)?;
+                }
+            }
+            Ok(l)
         }
         async fn load_factor(self, mut tx: OptMutTx<'_>, inp: FactorIn<'_>) -> Res<FromOut> {
             let (factor, flt, early_lim, oh) = inp; let ctx = self.0; match factor {

@@ -38,10 +38,9 @@ impl FastVal {
                 }
                 if let E::Value(vw) = inner
                     && let Value::Number(s, false) = &vw.value
+                    && let Ok(v) = format!("-{s}").parse::<i64>()
                 {
-                    if let Ok(v) = format!("-{s}").parse::<i64>() {
-                        return Some(Self::Lit(D::Int64(v)));
-                    }
+                    return Some(Self::Lit(D::Int64(v)));
                 }
                 None
             }
@@ -294,6 +293,32 @@ fn is_fast_pk_col_write(col: &Col) -> bool {
     ) || (matches!(col.data_type, Dt::Varchar(_) | Dt::Text) && !col.collation.normalizes_keys())
 }
 
+/// Lossless PK coercion for `FastWriteTemplate` `WHERE pk = <val>`.
+/// Rejects cross-domain values (e.g., `1.5` or `'1.5'` against an `INT` PK, or `1` against a
+/// `VARCHAR` PK) so lossy `cast_column` rounding (`1.5 -> 2`) can NEVER delete/overwrite unrelated rows.
+fn coerce_exact_pk_write(raw_pk: &D, pk_col: &Col) -> Option<D> {
+    let same_domain = match (&pk_col.data_type, raw_pk) {
+        (Dt::TinyInt | Dt::SmallInt | Dt::Int | Dt::BigInt, D::Int64(_) | D::UInt64(_)) => true,
+        (
+            Dt::UnsignedTinyInt | Dt::UnsignedSmallInt | Dt::UnsignedInt | Dt::UnsignedBigInt,
+            D::UInt64(_),
+        ) => true,
+        (
+            Dt::UnsignedTinyInt | Dt::UnsignedSmallInt | Dt::UnsignedInt | Dt::UnsignedBigInt,
+            D::Int64(v),
+        ) if *v >= 0 => true,
+        (Dt::Varchar(_) | Dt::Text, D::String(_)) => true,
+        _ => false,
+    };
+    if !same_domain {
+        return None;
+    }
+    let pk_cast = cast_column(raw_pk, pk_col).ok()?;
+    (crate::expr::cmp_datum_collation(&pk_cast, raw_pk, pk_col.collation)
+        == std::cmp::Ordering::Equal)
+        .then_some(pk_cast)
+}
+
 pub(crate) async fn execute_fast_write(
     ctx: &Ctx<'_>,
     tx: &mut Tx,
@@ -402,115 +427,80 @@ pub(crate) async fn execute_fast_write(
             ctx.notify_table_write(&schema, 1);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
-        FastWriteKind::UpdatePk {
-            db,
-            table,
-            assigns,
-            where_col,
-            pk_val,
-        } => {
+        FastWriteKind::UpdatePk { db, table, assigns, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
-            if crate::session::get_temp_table(eff_db, table).is_some() {
-                return Ok(None);
-            }
+            if crate::session::get_temp_table(eff_db, table).is_some() { return Ok(None); }
             let lctx = ctx.with_db(eff_db);
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Update)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            if !schema_is_fast_write_safe(&schema, true) || schema.primary_key.len() != 1 {
-                return Ok(None);
-            }
-            let pk_ci = schema.pk_col_indices()[0];
-            let pk_col = &schema.columns[pk_ci];
-            if !pk_col.name.eq_ignore_ascii_case(where_col) || !is_fast_pk_col_write(pk_col) {
-                return Ok(None);
-            }
-            let Some(raw_pk) = pk_val.eval(params) else {
-                return Ok(None);
-            };
-            if raw_pk.is_null() {
-                return Ok(Some(Out::affected(0, None, tx.read_ts)));
-            }
-            let Ok(pk_cast) = cast_column(raw_pk, pk_col) else {
-                return Ok(None);
+            let Some((pk_ci, pk_cast)) = resolve_fast_pk(&schema, true, where_col, pk_val, params) else {
+                return Ok(if pk_val.eval(params).is_some_and(D::is_null) && schema_is_fast_write_safe(&schema, true)
+                    && schema.primary_key.len() == 1 && schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
+                    && is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
+                { Some(Out::affected(0, None, tx.read_ts)) } else { None });
             };
             let mut resolved_assigns = Vec::with_capacity(assigns.len());
             for (cn, fv) in assigns {
-                let Some(ci) = schema.column_index(cn) else {
-                    return Ok(None);
-                };
-                if ci == pk_ci {
-                    // PK mutation stays on full path.
-                    return Ok(None);
-                }
-                let Some(rv) = fv.eval(params) else {
-                    return Ok(None);
-                };
+                let Some(ci) = schema.column_index(cn) else { return Ok(None); };
+                if ci == pk_ci { return Ok(None); }
+                let Some(rv) = fv.eval(params) else { return Ok(None); };
                 resolved_assigns.push((ci, cast_column(rv, &schema.columns[ci])?));
             }
             ctx.check_storage_quota(0)?;
-            let epk = encode_pk_suffix(std::slice::from_ref(&pk_cast));
-            let rk = ctx.row_key(schema.table_id, &epk);
-            let Some(raw) = ctx.lock_get(tx, rk, Lm::Exclusive).await? else {
-                ctx.notify_table_write(&schema, 0);
+            let Some((epk, oc, or)) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
             };
-            let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
             let mut nr = or.clone();
-            for (ci, val) in resolved_assigns {
-                nr[ci] = val;
-            }
+            for (ci, val) in resolved_assigns { nr[ci] = val; }
             validate_row(&schema, &nr)?;
-            let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr)
-                .await?
-                .max(0) as u64;
-            if d > 0 {
-                ctx.check_storage_quota(d)?;
-            }
+            let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
+            if d > 0 { ctx.check_storage_quota(d)?; }
             ctx.notify_table_write(&schema, 1);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
-        FastWriteKind::DeletePk {
-            db,
-            table,
-            where_col,
-            pk_val,
-        } => {
+        FastWriteKind::DeletePk { db, table, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
-            if crate::session::get_temp_table(eff_db, table).is_some() {
-                return Ok(None);
-            }
+            if crate::session::get_temp_table(eff_db, table).is_some() { return Ok(None); }
             let lctx = ctx.with_db(eff_db);
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Delete)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            if !schema_is_fast_write_safe(&schema, false) || schema.primary_key.len() != 1 {
-                return Ok(None);
-            }
-            let pk_ci = schema.pk_col_indices()[0];
-            let pk_col = &schema.columns[pk_ci];
-            if !pk_col.name.eq_ignore_ascii_case(where_col) || !is_fast_pk_col_write(pk_col) {
-                return Ok(None);
-            }
-            let Some(raw_pk) = pk_val.eval(params) else {
-                return Ok(None);
+            let Some((_, pk_cast)) = resolve_fast_pk(&schema, false, where_col, pk_val, params) else {
+                return Ok(if pk_val.eval(params).is_some_and(D::is_null) && schema_is_fast_write_safe(&schema, false)
+                    && schema.primary_key.len() == 1 && schema.columns[schema.pk_col_indices()[0]].name.eq_ignore_ascii_case(where_col)
+                    && is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
+                { Some(Out::affected(0, None, tx.read_ts)) } else { None });
             };
-            if raw_pk.is_null() {
-                return Ok(Some(Out::affected(0, None, tx.read_ts)));
-            }
-            let Ok(pk_cast) = cast_column(raw_pk, pk_col) else {
-                return Ok(None);
-            };
-            let epk = encode_pk_suffix(std::slice::from_ref(&pk_cast));
-            let rk = ctx.row_key(schema.table_id, &epk);
-            let Some(raw) = ctx.lock_get(tx, rk, Lm::Exclusive).await? else {
-                ctx.notify_table_write(&schema, 0);
+            let Some((_, oc, or)) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
             };
-            let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
             delete_row_and_indexes(ctx, tx, &schema, &or, &oc).await?;
             ctx.notify_table_write(&schema, 1);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
     }
+}
+
+fn resolve_fast_pk(schema: &Schema, check_unique: bool, where_col: &str, pk_val: &FastVal, params: &[D]) -> Option<(usize, D)> {
+    if !schema_is_fast_write_safe(schema, check_unique) || schema.primary_key.len() != 1 { return None; }
+    let pk_ci = schema.pk_col_indices()[0];
+    let pk_col = &schema.columns[pk_ci];
+    if !pk_col.name.eq_ignore_ascii_case(where_col) || !is_fast_pk_col_write(pk_col) { return None; }
+    let raw_pk = pk_val.eval(params)?;
+    if raw_pk.is_null() { return None; }
+    Some((pk_ci, coerce_exact_pk_write(raw_pk, pk_col)?))
+}
+
+async fn lock_and_decode_pk(
+    ctx: &Ctx<'_>, tx: &mut Tx, schema: &Arc<Schema>, pk_cast: &D,
+) -> Res<Option<(Bytes, Vec<simpledb_common::codec::StoredCell>, Row)>> {
+    let epk = encode_pk_suffix(std::slice::from_ref(pk_cast));
+    let rk = ctx.row_key(schema.table_id, &epk);
+    let Some(raw) = ctx.lock_get(tx, rk, Lm::Exclusive).await? else {
+        ctx.notify_table_write(schema, 0);
+        return Ok(None);
+    };
+    let (oc, or) = ctx.dec_cells(Some(tx), schema, &epk, &raw).await?;
+    Ok(Some((epk, oc, or)))
 }

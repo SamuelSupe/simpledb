@@ -5,7 +5,7 @@ use simpledb_catalog::{
     TriggerEvent::{Delete, Update}, TriggerTiming::{After, Before},
 };
 use simpledb_common::codec::{self as cd, BlobRef, StoredCell};
-use simpledb_common::{Collation as C, DataType as Dt, Datum as D, DbError, DbResult, Lsn, Row, dec_json, jsonb::Jsonb};
+use simpledb_common::{Collation as C, DataType as Dt, Datum as D, DbError, DbResult, Lsn, Row, jsonb::Jsonb};
 use simpledb_txn::{LockMode::{self, Exclusive, Shared}, Transaction as Tx};
 use std::cmp::Ordering::Equal;
 use std::{collections::{BTreeSet, HashMap, HashSet}, future::Future, pin::Pin, sync::Arc};
@@ -224,12 +224,13 @@ fns! {
         go!(ret !parent.has_inbound_fks || transitions.is_empty() => Ok(()));
         go!(bail depth > MAX_CASCADE_DEPTH => DbError::ForeignKeyReferenced(format!(
             "foreign key cascade depth limit ({MAX_CASCADE_DEPTH}) exceeded on '{}'", parent.name
-        ))); let tbp = cd::encode_table_db_prefix(ctx.tenant.tenant_id, parent.db_id);
-        let vis = ctx.engine.visible_lsn(); let mut child_names = Vec::<String>::new();
-        for (_, raw) in tx.scan_at(ctx.scoped, &tbp, &pfx_end(&tbp), vis).await? {
-            if let Ok(c) = dec_json::<Schema>(&raw) && c.foreign_keys.iter().any(|f| eq_ci(&f.ref_table, &parent.name))
-                && !child_names.iter().any(|n| eq_ci(n, &c.name))
-            { child_names.push(c.name); }
+        )));
+        let inbound = ctx.catalog.list_inbound_fks_for_dml(ctx.tenant.tenant_id, parent.db_id, ctx.database, &parent.name, tx).await?;
+        let mut child_names = Vec::<String>::with_capacity(inbound.len());
+        for (c, _) in inbound.iter() {
+            if !child_names.iter().any(|n| eq_ci(n, &c.name)) {
+                child_names.push(c.name.clone());
+            }
         }
         child_names.sort();
         struct FkSpec<'b>(&'b FkDef, Vec<usize>, Vec<usize>, Vec<(Vec<D>, Option<Vec<D>>)>); for cname in child_names {

@@ -170,22 +170,6 @@ impl Transfer {
 }
 
 impl LogStreamHost {
-    /// Compatibility entry point for non-managed DataNodes.
-    pub async fn controlled_handoff(&self, target_url: &str, max_wait_ms: u64) -> DbResult<u64> {
-        let body = HandoffLsBody {
-            target_node_id: String::new(),
-            target_url: target_url.to_owned(),
-            max_wait_ms,
-            source_term: None,
-            controller_lease: None,
-            placement_version: None,
-            reason: None,
-        };
-        Ok(self.handoff(&body).await?["final_lsn"]
-            .as_u64()
-            .unwrap_or_default())
-    }
-
     pub(super) async fn handoff(&self, body: &HandoffLsBody) -> DbResult<serde_json::Value> {
         let _lifecycle = self.state.ha_lifecycle_lock.lock().await;
         let cur = self.state.current_runtime();

@@ -289,25 +289,6 @@ impl Cluster {
         }
         Err(error)
     }
-    pub async fn commit_internal(
-        &self,
-        p: &Plan,
-        writes: BTreeMap<u64, Vec<WriteOp>>,
-    ) -> DbResult<Verdict> {
-        self.commit_and_advance(p, writes, false)
-            .await
-            .map(|(v, _)| v)
-    }
-
-    pub async fn commit_and_advance(
-        &self,
-        p: &Plan,
-        writes: BTreeMap<u64, Vec<WriteOp>>,
-        pin_next: bool,
-    ) -> DbResult<(Verdict, Option<Snapshot>)> {
-        self.commit_statement(p, writes, pin_next, None).await
-    }
-
     /// A deferred primary key check is part of admission. Never discard it
     /// on a route change or when falling back from an optimistic proposal.
     pub async fn commit_statement(
@@ -343,10 +324,10 @@ impl Cluster {
         let (v, next) = self
             .commit_statement_core(p, writes, pin_next, absent)
             .await?;
-        if p.protocol == Protocol::Two {
-            if let Err(e) = self.complete_secondaries_async_primary(&v).await {
-                tracing::debug!(%e,tx=%p.id,"secondary repair pending")
-            }
+        if p.protocol == Protocol::Two
+            && let Err(e) = self.complete_secondaries_async_primary(&v).await
+        {
+            tracing::debug!(%e,tx=%p.id,"secondary repair pending")
         }
         Ok((v, next))
     }

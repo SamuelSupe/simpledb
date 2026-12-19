@@ -70,7 +70,9 @@ impl<'a> WinSumAcc<'a> {
         };
     }
 }
-struct PartCtx<'a>(&'a QueryQos, &'a Frame, Vec<usize>, Peers, Vec<Vec<D>>, &'a [OrderSpec]);
+type PartCacheKey = (Vec<String>, Vec<(String, bool, Option<bool>)>, bool, bool);
+struct CachedPart { part: Vec<usize>, ok: Vec<Vec<D>>, peers: Peers }
+struct PartCtx<'a>(&'a QueryQos, &'a Frame, &'a [usize], &'a Peers, &'a [Vec<D>], &'a [OrderSpec]);
 impl<'a> PartCtx<'a> {
     fns! {
         fn bounds(&self, pos: usize) -> DbResult<Option<(usize, usize)>> => {
@@ -105,20 +107,56 @@ impl<'a> PartCtx<'a> {
         fn framed(
             &self, out: &mut [D], empty: D, mut f: impl FnMut(usize, usize) -> DbResult<D>,
         ) -> DbResult<()> => self.run(out, |pos, _| match self.bounds(pos)? { Some((lo, hi)) => f(lo, hi), None => Ok(empty.clone()) });
-        // P2-2: Flat `Vec<i128>` + `Vec<u64>` prefix-sum fast path for non-DISTINCT Int64 SUM/AVG.
-        fn fast_int(&self, avg: bool, vs: &[D], fm: &[bool], out: &mut [D]) -> DbResult<bool> => {
-            let (mut ps, mut pc) = (vec![0i128; vs.len() + 1], vec![0u64; vs.len() + 1]); for (p, rv) in vs.iter().enumerate() {
-                (p & 255 == 0).then(|| self.0.check_deadline()).transpose()?; (ps[p + 1], pc[p + 1]) = (ps[p], pc[p]);
-                go!(cont (!fm.is_empty() && !fm[p]) || rv.is_null()); let D::Int64(v) = rv else { return Ok(false) };
-                let Some(ns) = ps[p].checked_add(*v as i128) else { return Ok(false) }; (ps[p + 1], pc[p + 1]) = (ns, pc[p] + 1);
+        // P2-2 + Wave 6: Flat `Vec<i128>` + `Vec<u64>` prefix-sum fast path for non-DISTINCT
+        // `Int64` and fixed-scale `Decimal` (`scale <= 18`) SUM/AVG without BigDecimal or String parsing.
+        fn fast_exact_prefix(&self, avg: bool, vs: &[D], fm: &[bool], out: &mut [D]) -> DbResult<bool> => {
+            const POW10: [i128; 19] = [
+                1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+                10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+                1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
+            ];
+            let (mut all_int, mut max_scale) = (true, 0u32);
+            for (p, rv) in vs.iter().enumerate() {
+                go!(cont (!fm.is_empty() && !fm[p]) || rv.is_null());
+                match rv {
+                    D::Int64(_) => {}
+                    D::Decimal(d) if d.scale() <= 18 => { all_int = false; max_scale = max_scale.max(d.scale()); }
+                    _ => return Ok(false),
+                }
             }
-            let f = if avg { "AVG" } else { "SUM" }; self.framed(out, D::Null, |lo, hi| {
-                let (s, cnt) = (ps[hi + 1] - ps[lo], pc[hi + 1] - pc[lo]); go!(ret cnt == 0 => Ok(D::Null));
-                let d = Dec::try_from_i128_with_scale(s, 0).ok(); let v = if !avg {
-                    i64::try_from(s).map(D::Int64).ok().or_else(|| d.map(|x| D::Decimal(x.normalize())))
-                } else { d.and_then(|x| x.checked_div(Dec::from(cnt))).map(D::Decimal) };
-                v.map_or_else(|| finalize_exact_window_agg(f, &Bd::from(s), cnt, true, false), Ok)
-            })?; Ok(true)
+            let (mut ps, mut pc) = (vec![0i128; vs.len() + 1], vec![0u64; vs.len() + 1]);
+            for (p, rv) in vs.iter().enumerate() {
+                (p & 255 == 0).then(|| self.0.check_deadline()).transpose()?;
+                (ps[p + 1], pc[p + 1]) = (ps[p], pc[p]);
+                go!(cont (!fm.is_empty() && !fm[p]) || rv.is_null());
+                let scaled = match rv {
+                    D::Int64(v) => (*v as i128).checked_mul(POW10[max_scale as usize]),
+                    D::Decimal(d) => d.mantissa().checked_mul(POW10[(max_scale - d.scale()) as usize]),
+                    _ => unreachable!(),
+                };
+                let Some(ns) = scaled.and_then(|v| ps[p].checked_add(v)) else { return Ok(false) };
+                (ps[p + 1], pc[p + 1]) = (ns, pc[p] + 1);
+            }
+            let f = if avg { "AVG" } else { "SUM" };
+            self.framed(out, D::Null, |lo, hi| {
+                let (s, cnt) = (ps[hi + 1] - ps[lo], pc[hi + 1] - pc[lo]);
+                go!(ret cnt == 0 => Ok(D::Null));
+                let d = Dec::try_from_i128_with_scale(s, max_scale).ok();
+                let v = if !avg {
+                    if all_int {
+                        i64::try_from(s).map(D::Int64).ok().or_else(|| d.map(|x| D::Decimal(x.normalize())))
+                    } else {
+                        d.map(D::Decimal)
+                    }
+                } else {
+                    d.and_then(|x| x.checked_div(Dec::from(cnt))).map(D::Decimal)
+                };
+                v.map_or_else(|| {
+                    let bd = if max_scale == 0 { Bd::from(s) } else { Bd::new(s.into(), max_scale as i64) };
+                    finalize_exact_window_agg(f, &bd, cnt, all_int, false)
+                }, Ok)
+            })?;
+            Ok(true)
         };
     }
 }
@@ -179,8 +217,9 @@ fns! {
                 Ok(true)
             });
         }
+        let mut part_cache: HashMap<PartCacheKey, Vec<CachedPart>> = HashMap::new();
         for (col_name, func) in win_funcs {
-            qos.check_deadline()?; let (vals, collation, wty) = eval_single_window(&func, rows, scope, col_types, qos)?;
+            qos.check_deadline()?; let (vals, collation, wty) = eval_single_window(&func, rows, scope, col_types, qos, &mut part_cache)?;
             for (i, v) in vals.iter().enumerate() { (i & 255 == 0).then(|| qos.check_deadline()).transpose()?; qos.try_alloc(dbytes(v))?; }
             let index = col_types.len(); scope.bindings.push(ColumnBinding { table_alias: None, col_name, index, collation });
             col_types.push(wty); rows.iter_mut().zip(vals).for_each(|(r, v)| r.push(v));
@@ -232,7 +271,10 @@ fns! {
         })?).ok_or_else(|| Oor(format!("window aggregate {tag} overflow")))?;
         Ok(if !avg && ai { dec.to_i64().map(D::Int64).unwrap_or_else(|| D::Decimal(dec.normalize())) } else { D::Decimal(dec) })
     };
-    fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, col_types: &[Dt], qos: &QueryQos) -> DbResult<(Vec<D>, C, Dt)> => {
+    fn eval_single_window(
+        func: &Function, rows: &[Row], scope: &RowScope, col_types: &[Dt], qos: &QueryQos,
+        part_cache: &mut HashMap<PartCacheKey, Vec<CachedPart>>,
+    ) -> DbResult<(Vec<D>, C, Dt)> => {
         let (n, fname) = (rows.len(), ex::object_name_last(&func.name).to_ascii_uppercase()); let args = ex::fn_arg_exprs(&func.args);
         let is_dist = matches!(&func.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
         let is_agg = matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX");
@@ -250,64 +292,84 @@ fns! {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => Dt::BigInt,
             _ if keeps => a0_fast.and_then(|ci| col_types.get(ci).cloned()).unwrap_or(Dt::Double), _ => Dt::Double,
         }; let mut out = vec![D::Null; n]; go!(ret n == 0 => Ok((out, out_col, wty))); let frame = compile_frame(spec)?;
-        // BUG-34: Partition using EqKey so Bool(true) == Int64(1) and GbkChineseCi never collides.
-        let parts: Vec<Vec<usize>> = if spec.partition_by.is_empty() { vec![(0..n).collect()] } else {
-            let pcols: Vec<_> = spec.partition_by.iter().map(|e| ex::expr_collation(e, scope)).collect();
-            let mut pgroups: Vec<Vec<usize>> = Vec::new(); let mut pkeys: Vec<Vec<D>> = Vec::new();
-            let mut map = HashMap::<Vec<EqKey>, usize>::new(); let mut col_flags = vec![0u8; pcols.len()];
-            let mut exact = false; for (idx, row) in rows.iter().enumerate() {
-                (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
-                let (mut raw_k, mut pkb) = (Vec::with_capacity(spec.partition_by.len()), 64u64); let mut hit_exact = false;
-                for (ci, e) in spec.partition_by.iter().enumerate() {
-                    let d = ex::eval_expr(e, row, scope)?; pkb = pkb.saturating_add(dbytes(&d));
-                    if pcols[ci].normalizes_keys() && matches!(d, D::Bytes(_) | D::Jsonb(_)) { hit_exact = true; }
-                    match d { D::Bytes(_) => col_flags[ci] |= 1, D::Enum(..) | D::Jsonb(_) => col_flags[ci] |= 2, _ => {} }
-                    if col_flags[ci] == 3 { hit_exact = true; }
-                    raw_k.push(d);
-                }
-                if !exact && hit_exact {
-                    exact = true; map.clear(); if pkeys.is_empty() && !pgroups.is_empty() {
-                        pkeys.reserve(pgroups.len()); for g in &pgroups {
-                            let rep = &rows[g[0]]; let mut k = Vec::with_capacity(spec.partition_by.len());
-                            for e in &spec.partition_by { k.push(ex::eval_expr(e, rep, scope)?); }
-                            pkeys.push(k);
+        let os: Vec<OrderSpec> = spec.order_by.iter().map(|o| (
+            !matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first, ex::expr_collation(&o.expr, scope),
+        )).collect();
+        let need_peers = matches!(frame.0, Wfu::Range | Wfu::Groups)
+            || matches!(fname.as_str(), "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST");
+        let need_range_keys = matches!(frame.1, Bound::Range(..)) || matches!(frame.2, Bound::Range(..));
+        let cache_key: PartCacheKey = (
+            spec.partition_by.iter().map(ToString::to_string).collect(),
+            spec.order_by.iter().map(|o| (o.expr.to_string(), matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first)).collect(),
+            need_peers,
+            need_range_keys,
+        );
+        if !part_cache.contains_key(&cache_key) {
+            // BUG-34: Partition using EqKey so Bool(true) == Int64(1) and GbkChineseCi never collides.
+            let raw_parts: Vec<Vec<usize>> = if spec.partition_by.is_empty() { vec![(0..n).collect()] } else {
+                let pcols: Vec<_> = spec.partition_by.iter().map(|e| ex::expr_collation(e, scope)).collect();
+                let mut pgroups: Vec<Vec<usize>> = Vec::new(); let mut pkeys: Vec<Vec<D>> = Vec::new();
+                let mut map = HashMap::<Vec<EqKey>, usize>::new(); let mut col_flags = vec![0u8; pcols.len()];
+                let mut exact = false; for (idx, row) in rows.iter().enumerate() {
+                    (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                    let (mut raw_k, mut pkb) = (Vec::with_capacity(spec.partition_by.len()), 64u64); let mut hit_exact = false;
+                    for (ci, e) in spec.partition_by.iter().enumerate() {
+                        let d = ex::eval_expr(e, row, scope)?; pkb = pkb.saturating_add(dbytes(&d));
+                        if pcols[ci].normalizes_keys() && matches!(d, D::Bytes(_) | D::Jsonb(_)) { hit_exact = true; }
+                        match d { D::Bytes(_) => col_flags[ci] |= 1, D::Enum(..) | D::Jsonb(_) => col_flags[ci] |= 2, _ => {} }
+                        if col_flags[ci] == 3 { hit_exact = true; }
+                        raw_k.push(d);
+                    }
+                    if !exact && hit_exact {
+                        exact = true; map.clear(); if pkeys.is_empty() && !pgroups.is_empty() {
+                            pkeys.reserve(pgroups.len()); for g in &pgroups {
+                                let rep = &rows[g[0]]; let mut k = Vec::with_capacity(spec.partition_by.len());
+                                for e in &spec.partition_by { k.push(ex::eval_expr(e, rep, scope)?); }
+                                pkeys.push(k);
+                            }
                         }
                     }
+                    let gidx = if exact {
+                        pkeys.iter().position(|ek| { ek.iter().zip(&raw_k).zip(&pcols).all(|((a, b), &c)| ex::cmp_datum_collation(a, b, c) == Equal) })
+                    } else {
+                        let pk: Vec<EqKey> = raw_k.iter().zip(&pcols).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+                        if let Some(&gi) = map.get(&pk) { Some(gi) } else { map.insert(pk, pgroups.len()); None }
+                    }; match gidx {
+                        Some(gi) => pgroups[gi].push(idx), None => { qos.try_alloc(pkb)?; if exact { pkeys.push(raw_k); } pgroups.push(vec![idx]); }
+                    }
                 }
-                let gidx = if exact {
-                    pkeys.iter().position(|ek| { ek.iter().zip(&raw_k).zip(&pcols).all(|((a, b), &c)| ex::cmp_datum_collation(a, b, c) == Equal) })
+                pgroups
+            };
+            let single_ord = (os.len() == 1 && !need_range_keys)
+                .then(|| ex::try_resolve_col(&spec.order_by[0].expr, scope)).flatten();
+            let mut built = Vec::with_capacity(raw_parts.len());
+            for mut part_raw in raw_parts {
+                let (part, ok) = if os.is_empty() { (part_raw, Vec::new()) } else if let Some(oci) = single_ord {
+                    qos.check_deadline()?; part_raw.sort_by(|&a, &b| cmp_one(&rows[a][oci], &rows[b][oci], os[0])); (part_raw, Vec::new())
                 } else {
-                    let pk: Vec<EqKey> = raw_k.iter().zip(&pcols).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
-                    if let Some(&gi) = map.get(&pk) { Some(gi) } else { map.insert(pk, pgroups.len()); None }
-                }; match gidx {
-                    Some(gi) => pgroups[gi].push(idx), None => { qos.try_alloc(pkb)?; if exact { pkeys.push(raw_k); } pgroups.push(vec![idx]); }
+                    let mut keyed = Vec::with_capacity(part_raw.len()); for (i, ri) in part_raw.into_iter().enumerate() {
+                        (i & 255 == 0).then(|| qos.check_deadline()).transpose()?; let ks: Vec<_> = spec.order_by.iter()
+                            .map(|o| ex::eval_expr(&o.expr, &rows[ri], scope)).collect::<DbResult<_>>()?;
+                        qos.try_alloc(approx_row_bytes(&ks))?; keyed.push((ri, ks));
+                    }
+                    keyed.sort_by(|a, b| cmp_slices(&a.1, &b.1, &os)); keyed.into_iter().unzip()
+                };
+                let (plen, mut gb, mut rg) = (part.len(), Vec::new(), Vec::new());
+                if need_peers {
+                    rg.resize(plen, 0); let eq = |a: usize, b: usize| os.is_empty() || match single_ord {
+                        Some(i) => cmp_one(&rows[part[a]][i], &rows[part[b]][i], os[0]) == Equal, None => cmp_slices(&ok[a], &ok[b], &os) == Equal,
+                    }; let mut gs = 0; while gs < plen {
+                        let mut ge = gs; while ge + 1 < plen && eq(gs, ge + 1) { ge += 1; }
+                        rg[gs..=ge].fill(gb.len()); gb.push((gs, ge)); gs = ge + 1;
+                    }
                 }
+                built.push(CachedPart { part, ok, peers: (gb, rg) });
             }
-            pgroups
-        }; let os: Vec<OrderSpec> = spec.order_by.iter().map(|o| (
-            !matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first, ex::expr_collation(&o.expr, scope),
-        )).collect(); let need_peers = matches!(frame.0, Wfu::Range | Wfu::Groups)
-            || matches!(fname.as_str(), "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST");
-        let single_ord = (os.len() == 1 && !matches!(frame.1, Bound::Range(..)) && !matches!(frame.2, Bound::Range(..)))
-            .then(|| ex::try_resolve_col(&spec.order_by[0].expr, scope)).flatten();
-        for mut part_raw in parts {
-            let (part, ok) = if os.is_empty() { (part_raw, Vec::new()) } else if let Some(oci) = single_ord {
-                qos.check_deadline()?; part_raw.sort_by(|&a, &b| cmp_one(&rows[a][oci], &rows[b][oci], os[0])); (part_raw, Vec::new())
-            } else {
-                let mut keyed = Vec::with_capacity(part_raw.len()); for (i, ri) in part_raw.into_iter().enumerate() {
-                    (i & 255 == 0).then(|| qos.check_deadline()).transpose()?; let ks: Vec<_> = spec.order_by.iter()
-                        .map(|o| ex::eval_expr(&o.expr, &rows[ri], scope)).collect::<DbResult<_>>()?;
-                    qos.try_alloc(approx_row_bytes(&ks))?; keyed.push((ri, ks));
-                }
-                keyed.sort_by(|a, b| cmp_slices(&a.1, &b.1, &os)); keyed.into_iter().unzip()
-            }; let (plen, mut gb, mut rg) = (part.len(), Vec::new(), Vec::new()); if need_peers {
-                rg.resize(plen, 0); let eq = |a: usize, b: usize| os.is_empty() || match single_ord {
-                    Some(i) => cmp_one(&rows[part[a]][i], &rows[part[b]][i], os[0]) == Equal, None => cmp_slices(&ok[a], &ok[b], &os) == Equal,
-                }; let mut gs = 0; while gs < plen {
-                    let mut ge = gs; while ge + 1 < plen && eq(gs, ge + 1) { ge += 1; }
-                    rg[gs..=ge].fill(gb.len()); gb.push((gs, ge)); gs = ge + 1;
-                }
-            }
+            part_cache.insert(cache_key.clone(), built);
+        }
+        let cached_parts = &part_cache[&cache_key];
+        for cp in cached_parts {
+            let (part, plen) = (&cp.part, cp.part.len());
             let a0_vals = if a0_fast.is_some() || a0.is_some() {
                 let mut vs = Vec::with_capacity(part.len()); for (i, &ri) in part.iter().enumerate() {
                     (i & 255 == 0).then(|| qos.check_deadline()).transpose()?; let v = match (a0_fast, a0) {
@@ -317,7 +379,7 @@ fns! {
                 Some(vs)
             } else { None }; let fmask = func.filter.as_deref().map(|fe| part.iter().enumerate().map(|(p, &ri)| {
                 (p & 255 == 0).then(|| qos.check_deadline()).transpose()?; ex::eval_predicate(fe, &rows[ri], scope)
-            }).collect::<DbResult<Vec<_>>>()).transpose()?.unwrap_or_default(); let cx = PartCtx(qos, &frame, part, (gb, rg), ok, &os);
+            }).collect::<DbResult<Vec<_>>>()).transpose()?.unwrap_or_default(); let cx = PartCtx(qos, &frame, part, &cp.peers, &cp.ok, &os);
             let inc = |p: usize| fmask.is_empty() || fmask[p]; let req = || a0_vals.as_ref().ok_or_else(|| Sem(format!("{fname} requires argument")));
             match fname.as_str() {
                 "ROW_NUMBER" => cx.run(&mut out, |p, _| Ok(D::Int64(p as i64 + 1)))?,
@@ -362,7 +424,7 @@ fns! {
                 "COUNT" | "SUM" | "AVG" => {
                     let (cnt_op, avg) = (fname == "COUNT", fname == "AVG"); let vs = a0_vals.as_ref().ok_or_else(|| if cnt_op {
                         Syn("COUNT(DISTINCT *) is invalid".into())
-                    } else { Sem(format!("{fname} requires argument")) })?; go!(cont !cnt_op && !is_dist && cx.fast_int(avg, vs, &fmask, &mut out)?);
+                    } else { Sem(format!("{fname} requires argument")) })?; go!(cont !cnt_op && !is_dist && cx.fast_exact_prefix(avg, vs, &fmask, &mut out)?);
                     let (mut wide, mut items) = (false, Vec::with_capacity(vs.len())); let exact_dist = is_dist
                         && ((a0_col.normalizes_keys() && vs.iter().any(|v| matches!(v, D::Bytes(_) | D::Jsonb(_))))
                             || (vs.iter().any(|v| matches!(v, D::Bytes(_))) && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_)))));

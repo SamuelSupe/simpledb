@@ -147,11 +147,73 @@ impl CellCoprCache {
     }
 
     #[inline]
-    fn try_hit(&self, key: &CoprCacheKey, rts: u64) -> Option<ReadOpOut> {
+    fn try_hit(&self, key: &CoprCacheKey, rts: u64) -> Option<CachedCoprEntry> {
         let entry = self.cache.get(key)?;
         if rts < entry.min_valid_read_ts { return None; }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(ReadOpOut::PreEncoded(entry.wire_ok.clone(), Some(entry.dep_lsn)))
+        Some(entry)
+    }
+
+    /// Shared singleflight lookup + Dekker barrier probe for both managed & native copr caching.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn begin_cached_lookup<'a>(
+        &'a self,
+        eng: &dyn StorageEngine,
+        tid: TenantId,
+        tbl: TableId,
+        rts: u64,
+        key: CoprCacheKey,
+        gen_b: u64,
+        ep_b: u64,
+    ) -> Result<CachedCoprEntry, (CoprCacheKey, u64, u64, Option<InflightGuard<'a>>)> {
+        if let Some(hit) = self.try_hit(&key, rts) { return Ok(hit); }
+        if let Some(wait_n) = self.inflight.get(&key).map(|v| v.value().clone()) {
+            let fut = wait_n.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+            // BUG-T10a: compare Notify Arc identity to prevent ABA 5-second hang.
+            if self.inflight.get(&key).is_some_and(|v| Arc::ptr_eq(v.value(), &wait_n)) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
+            }
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+            if let Some((gen_c, _, ep_c)) = Self::dekker_probe(eng, tid, tbl, rts)
+                && gen_c == gen_b && ep_c == ep_b
+                && let Some(hit) = self.try_hit(&key, rts)
+            {
+                return Ok(hit);
+            }
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let guard = match self.inflight.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(notify.clone());
+                Some(InflightGuard { map: &self.inflight, key: key.clone(), notify })
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+        };
+        Err((key, gen_b, ep_b, guard))
+    }
+
+    fn finish_cached_insert(
+        &self,
+        eng: &dyn StorageEngine,
+        tid: TenantId,
+        tbl: TableId,
+        rts: u64,
+        ctx: (CoprCacheKey, u64, u64, Option<InflightGuard<'_>>),
+        wire_ok: &Bytes,
+    ) -> bool {
+        let (key, gen_b, ep_b, _guard) = ctx;
+        if wire_ok.len() <= MAX_COPR_ENTRY_BYTES
+            && let Some((gen_a, _, ep_a)) = Self::dekker_probe(eng, tid, tbl, rts)
+            && gen_a == gen_b && ep_a == ep_b
+        {
+            self.cache.insert(key, CachedCoprEntry { wire_ok: wire_ok.clone(), min_valid_read_ts: rts, dep_lsn: eng.visible_lsn() });
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// Unified cache lookup + singleflight miss coalescing + pre-encoded wire `Bytes` caching.
@@ -177,53 +239,23 @@ impl CellCoprCache {
             && let Some((gen_b, _, ep_b)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
             && let Some(key) = build_copr_key(op_tag, tid, sch, gen_b, ep_b, key_payload)
         {
-            if let Some(hit) = self.try_hit(&key, rts) { return Ok(hit); }
-            if let Some(wait_n) = self.inflight.get(&key).map(|v| v.value().clone()) {
-                let fut = wait_n.notified();
-                tokio::pin!(fut);
-                fut.as_mut().enable();
-                // BUG-T10a: compare Notify Arc identity to prevent ABA 5-second hang.
-                if self.inflight.get(&key).is_some_and(|v| Arc::ptr_eq(v.value(), &wait_n)) {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
-                }
-                self.coalesced.fetch_add(1, Ordering::Relaxed);
-                if let Some((gen_c, _, ep_c)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
-                    && gen_c == gen_b && ep_c == ep_b
-                    && let Some(hit) = self.try_hit(&key, rts)
-                {
-                    return Ok(hit);
-                }
+            match self.begin_cached_lookup(eng.as_ref(), tid, sch.table_id, rts, key, gen_b, ep_b).await {
+                Ok(entry) => return Ok(ReadOpOut::PreEncoded(entry.wire_ok, Some(entry.dep_lsn))),
+                Err(ctx) => cache_ctx = Some(ctx),
             }
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            let notify = Arc::new(tokio::sync::Notify::new());
-            let guard = match self.inflight.entry(key.clone()) {
-                dashmap::mapref::entry::Entry::Vacant(v) => {
-                    v.insert(notify.clone());
-                    Some(InflightGuard { map: &self.inflight, key: key.clone(), notify })
-                }
-                dashmap::mapref::entry::Entry::Occupied(_) => None,
-            };
-            cache_ctx = Some((key, gen_b, ep_b, guard));
         }
         let (resp, dep, allow_cache) = compute().await?;
-        if allow_cache && let Some((key, gen_b, ep_b, _guard)) = cache_ctx
-            && let Some((gen_a, _, ep_a)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
-            && gen_a == gen_b && ep_a == ep_b
+        if allow_cache && let Some(ctx) = cache_ctx
             && let Ok(wire_ok) = bincode_encode_ok_resp(&resp)
-            && wire_ok.len() <= MAX_COPR_ENTRY_BYTES
+            && self.finish_cached_insert(eng.as_ref(), tid, sch.table_id, rts, ctx, &wire_ok)
         {
-            let dep_lsn = eng.visible_lsn();
-            self.cache.insert(key, CachedCoprEntry { wire_ok: wire_ok.clone(), min_valid_read_ts: rts, dep_lsn });
-            self.inserts.fetch_add(1, Ordering::Relaxed);
             return Ok(ReadOpOut::PreEncoded(wire_ok, dep));
         }
         Ok(ReadOpOut::Resp(resp, dep))
     }
 
-    /// Native-mode coprocessor cache lookup + singleflight coalescing keyed directly on the
-    /// already-serialized `request: &Bytes` (zero re-serialization!) and caching the final
-    /// LZ4-compressed wire `Bytes`. Relies on `LsmCore`'s unique per-instance `copr_global_epoch`
-    /// and strict Dekker barrier (`dekker_probe`) to prevent cross-shard or stale hits.
+    /// Native-mode coprocessor cache lookup + singleflight coalescing keyed directly on
+    /// pre-serialized `request_bytes` and caching the final LZ4-compressed wire `Bytes`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn exec_cached_native<F, Fut>(
         &self,
@@ -241,72 +273,24 @@ impl CellCoprCache {
         Fut: std::future::Future<Output = DbResult<Bytes>>,
     {
         let mut cache_ctx = None;
-        if self.enabled
-            && cacheable
-            && request_bytes.len() <= (64 << 10)
+        if self.enabled && cacheable && request_bytes.len() <= (64 << 10)
             && let Some((gen_b, _, ep_b)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
         {
             let key = CoprCacheKey {
-                op_tag,
-                tenant_id: tid,
-                table_id: sch.table_id,
+                op_tag, tenant_id: tid, table_id: sch.table_id,
                 schema_version: sch.schema_version,
                 partition_epoch: sch.partition.as_ref().map_or(0, |p| p.epoch),
-                table_write_gen: gen_b,
-                global_epoch: ep_b,
+                table_write_gen: gen_b, global_epoch: ep_b,
                 payload: request_bytes.clone(),
             };
-            if let Some(entry) = self.cache.get(&key)
-                && rts >= entry.min_valid_read_ts
-            {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(entry.wire_ok);
+            match self.begin_cached_lookup(eng.as_ref(), tid, sch.table_id, rts, key, gen_b, ep_b).await {
+                Ok(entry) => return Ok(entry.wire_ok),
+                Err(ctx) => cache_ctx = Some(ctx),
             }
-            if let Some(wait_n) = self.inflight.get(&key).map(|v| v.value().clone()) {
-                let fut = wait_n.notified();
-                tokio::pin!(fut);
-                fut.as_mut().enable();
-                if self.inflight.get(&key).is_some_and(|v| Arc::ptr_eq(v.value(), &wait_n)) {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
-                }
-                self.coalesced.fetch_add(1, Ordering::Relaxed);
-                if let Some((gen_c, _, ep_c)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
-                    && gen_c == gen_b
-                    && ep_c == ep_b
-                    && let Some(entry) = self.cache.get(&key)
-                    && rts >= entry.min_valid_read_ts
-                {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(entry.wire_ok);
-                }
-            }
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            let notify = Arc::new(tokio::sync::Notify::new());
-            let guard = match self.inflight.entry(key.clone()) {
-                dashmap::mapref::entry::Entry::Vacant(v) => {
-                    v.insert(notify.clone());
-                    Some(InflightGuard { map: &self.inflight, key: key.clone(), notify })
-                }
-                dashmap::mapref::entry::Entry::Occupied(_) => None,
-            };
-            cache_ctx = Some((key, gen_b, ep_b, guard));
         }
         let wire = compute().await?;
-        if wire.len() <= MAX_COPR_ENTRY_BYTES
-            && let Some((key, gen_b, ep_b, _guard)) = cache_ctx
-            && let Some((gen_a, _, ep_a)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
-            && gen_a == gen_b
-            && ep_a == ep_b
-        {
-            self.cache.insert(
-                key,
-                CachedCoprEntry {
-                    wire_ok: wire.clone(),
-                    min_valid_read_ts: rts,
-                    dep_lsn: eng.visible_lsn(),
-                },
-            );
-            self.inserts.fetch_add(1, Ordering::Relaxed);
+        if let Some(ctx) = cache_ctx {
+            self.finish_cached_insert(eng.as_ref(), tid, sch.table_id, rts, ctx, &wire);
         }
         Ok(wire)
     }

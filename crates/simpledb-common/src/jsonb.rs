@@ -37,7 +37,6 @@ def_fns! {
     fn node_len(s: &[u8]) -> usize { match s.first().copied() { Some(TAG_NULL | TAG_FALSE | TAG_TRUE) => 1, Some(TAG_INT32) => 5, Some(TAG_INT64 | TAG_FLOAT64) => 9, Some(TAG_STRING) => 5 + rd_u32(s, 1), Some(TAG_ARRAY | TAG_OBJECT) => rd_u32(s, 5), _ => s.len() } }
     fn put_raw_ref(r: JsonbRef<'_>, out: &mut BytesMut) { match r { JsonbRef::Slice(s) => out.put_slice(&s[..node_len(s)]), JsonbRef::InlineInt32(v) => { out.put_u8(TAG_INT32); out.put_i32_le(v); } _ => out.put_u8(r.tag()) } }
     fn put_ref_or_inline(r: JsonbRef<'_>, out: &mut BytesMut) -> Option<(u8, Option<i32>)> { match r.tag() { t @ (TAG_NULL | TAG_FALSE | TAG_TRUE) => Some((t, None)), TAG_INT32 => r.as_i64().map(|v| (TAG_INT32, Some(v as i32))), _ => { put_raw_ref(r, out); None } } }
-    fn canonical_json_int(r: JsonbRef<'_>) -> Option<i64> { r.as_i64().or_else(|| { let f = (r.tag() == TAG_FLOAT64).then(|| r.as_f64()).flatten()?; if f == 0.0 { Some(0) } else { (f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0).then_some(f as i64) } }) }
     fn push_escaped_path_key(out: &mut String, k: &str) { out.push('.'); if !k.is_empty() && k.trim() == k && !k.bytes().any(|b| b".[]\"\\*".contains(&b) || b.is_ascii_control()) { return out.push_str(k); } out.push('"'); for ch in k.chars() { if let Some(p) = "\"\\\n\r\t".find(ch) { out.push('\\'); out.push(b"\"\\nrt"[p] as char); } else { out.push(ch); } } out.push('"'); }
     fn merge_patch_ref(target: JsonbRef<'_>, patch: JsonbRef<'_>, depth: usize) -> DbResult<Jsonb> { let cap = match (target, patch) { (JsonbRef::Slice(a), JsonbRef::Slice(b)) => node_len(a).saturating_add(node_len(b)), (JsonbRef::Slice(a), _) | (_, JsonbRef::Slice(a)) => node_len(a), _ => 16 }; let mut out = BytesMut::with_capacity(cap.min(1 << 20)); merge_patch_into(target, patch, depth, &mut out)?; Ok(Jsonb(out.freeze())) }
 }
@@ -162,7 +161,6 @@ impl Jsonb {
         pub fn try_from_serde_value(v: &serde_json::Value) -> DbResult<Self> { Self::from_serde(v, Some(MAX_JSONB_DEPTH)) }
         pub fn from_serde_value(v: &serde_json::Value) -> Self { Self::from_serde(v, None).unwrap() }
         fn from_serde(v: &serde_json::Value, d: Option<usize>) -> DbResult<Self> { let mut b = BytesMut::new(); encode_serde_value(v, &mut b, 0, d, false)?; Ok(Self(b.freeze())) }
-        pub fn canonicalize_for_key(&self) -> Jsonb { let mut o = BytesMut::with_capacity(self.0.len()); encode_canonical_key_ref(self.as_ref(), &mut o, false); Jsonb(o.freeze()) }
         pub fn extract_leaves(&self, max_d: usize, excl: &[String]) -> BTreeSet<JsonLeaf> { let (mut out, mut p) = (BTreeSet::new(), String::from("$")); emit_leaves(self.as_ref(), &mut p, 0, (max_d, excl), &mut out); out }
         pub fn diff_leaves(old: &Jsonb, new: &Jsonb, max_d: usize, excl: &[String]) -> (Vec<JsonLeaf>, Vec<JsonLeaf>) { if old.0 == new.0 { return (Vec::new(), Vec::new()); } let (mut del, mut ins, mut p) = (Vec::new(), Vec::new(), String::from("$")); diff_leaves_rec(old.as_ref(), new.as_ref(), &mut p, 0, (max_d, excl), &mut del, &mut ins); del.sort(); ins.sort(); (del, ins) }
         fn apply_mod(&self, p: &JsonPath, v: Option<&Jsonb>, mode: Mode) -> DbResult<Jsonb> { ensure!(!p.has_wildcard => DbError::InvalidJson(format!("wildcards disallowed: {}", p.raw))); let Some(out) = modify_jsonb(self.as_ref(), &p.segments, v.map(Jsonb::as_ref), mode) else { return Ok(self.clone()); }; ensure!(out.as_ref().json_depth() <= MAX_JSONB_DEPTH + 1 => depth_err()); Ok(out) }
@@ -338,20 +336,6 @@ fn encode_serde_value(
             write_container(TAG_OBJECT, es.iter().copied(), out, |v, o| { encode_serde_value(v, o, depth + 1, max_d, true) })?; None
         }
     })
-}
-fn encode_canonical_key_ref(r: JsonbRef<'_>, out: &mut BytesMut, inl: bool) -> Option<(u8, Option<i32>)> {
-    match r.tag() {
-        t @ (TAG_NULL | TAG_FALSE | TAG_TRUE) => put_tag_or_inl(t, out, inl), TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => {
-            let f = r.as_f64().unwrap_or(0.0); let norm = if f == 0.0 { 0.0 } else if f.is_nan() { f64::NAN } else { f };
-            put_num_or_inl(canonical_json_int(r), norm, out, inl)
-        }
-        TAG_STRING => { put_str(r.as_str().unwrap_or(""), out); None }
-        TAG_ARRAY => {
-            let _ = write_container(TAG_ARRAY, r.array_iter().map(|v| ("", v)), out, |c, o| { Ok(encode_canonical_key_ref(c, o, true)) }); None
-        }
-        TAG_OBJECT => { let _ = write_container(TAG_OBJECT, r.object_iter(), out, |c, o| { Ok(encode_canonical_key_ref(c, o, true)) }); None }
-        _ => put_tag_or_inl(TAG_NULL, out, inl),
-    }
 }
 fn collect_matches<'a>(cur: JsonbRef<'a>, segs: &[PathSegment], out: &mut Vec<JsonbRef<'a>>) {
     let Some((first, rest)) = segs.split_first() else { return out.push(cur); }; let mut go = |n| collect_matches(n, rest, out); match first {

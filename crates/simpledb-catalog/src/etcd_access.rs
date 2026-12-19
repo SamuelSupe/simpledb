@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use etcd_client::{Compare, CompareOp, EventType, GetOptions, GetResponse, PutOptions, SortOrder, SortTarget, Txn, TxnOp, TxnOpResponse, WatchOptions};
 use serde::de::DeserializeOwned;
 use simpledb_common::cluster::{
-    ManagedClusterSpec, ManagedControllerLeader, ManagedHandoffLease, ManagedInitState,
-    ManagedNodeRegistration, ManagedOpsState, ManagedPlacementRecord, PersistedClusterSpec,
+    ManagedClusterSpec, ManagedControllerLeader, ManagedInitState,
+    ManagedNodeRegistration, ManagedPlacementRecord, PersistedClusterSpec,
 };
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use std::sync::Arc;
@@ -53,7 +53,6 @@ impl EtcdGlobalCatalog {
         pub async fn pending_ddl() -> DbResult<Option<DdlJob>> => self.get_raw(&self.k("ddl"), false).await?.first().map(|v| dec_json(v)).transpose();
         pub async fn copy_drained() -> DbResult<bool> => Ok(self.client.active().get(self.k("access/request/r/"), Some(GetOptions::new().with_prefix().with_count_only())).await.map_err(storage)?.count() == 0);
         pub async fn grant_node_lease(ttl_secs: i64) -> DbResult<i64> => retry_access(|| async { Ok(self.client.active().lease_grant(ttl_secs.max(5), None).await?.id()) }).await;
-        pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let _ = self.put_node_lease_with_rev(state, lease_id).await?; Ok(()) };
         pub async fn put_node_lease_with_rev(state: &NodeLeaseState, lease_id: i64) -> DbResult<i64> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); let r = retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(r.header().map_or(0, |h| h.revision())) };
         pub async fn renew_node_lease(lease_id: i64) -> DbResult<Option<u64>> => retry_access(|| async {
             let mut cli = self.client.lease_member().client;
@@ -79,7 +78,6 @@ impl EtcdGlobalCatalog {
         pub async fn revoke_node_lease(lease_id: i64, node_id: &str) -> DbResult<()> => { let _ = self.client.active().delete(self.nk(node_id), None).await; let _ = self.client.active().lease_revoke(lease_id).await; Ok(()) };
         pub async fn list_node_leases() -> DbResult<Vec<NodeLeaseState>> => self.list_json("nodes/").await;
         pub async fn list_table_ddl_jobs() -> DbResult<Vec<TableDdlJob>> => self.list_json("ddl/jobs/").await;
-        pub async fn list_all_routes() -> DbResult<Vec<TableRouteMeta>> => self.list_json("routes/").await;
         pub async fn complete_table_ddl_job(job: &TableDdlJob) -> DbResult<()> => {
             let jk = self.jk(&job.tenant_slug, &job.db_name, &job.table_name);
             let resp = retry_access(|| async { self.client.active().get(jk.as_str(), None).await }).await?;
@@ -92,10 +90,7 @@ impl EtcdGlobalCatalog {
             let _ = self.access_txn(txn).await?;
             Ok(())
         };
-        pub async fn upsert_table_route(route: &TableRouteMeta) -> DbResult<()> => { let (rk, payload) = (self.rk(route.table_id), enc_json(route)?); retry_access(|| async { self.client.active().put(rk.as_str(), payload.clone(), None).await }).await?; Ok(()) };
-        pub async fn get_topology() -> DbResult<Option<Vec<u8>>> => Ok(self.get_raw(&self.k("topology/current"), false).await?.pop());
         pub async fn get_topology_with_rev() -> DbResult<Option<(Vec<u8>, i64)>> => { let key = self.k("topology/current"); let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?; Ok(r.kvs().first().map(|kv| (kv.value().to_vec(), kv.mod_revision()))) };
-        pub async fn put_topology(raw: Vec<u8>) -> DbResult<()> => { let key = self.k("topology/current"); retry_access(|| async { self.client.active().put(key.as_str(), raw.clone(), None).await }).await?; Ok(()) };
         pub async fn cas_put_topology(raw: Vec<u8>, expected_mod_rev: i64) -> DbResult<bool> => { let key = self.k("topology/current"); let cmp = if expected_mod_rev == 0 { Compare::create_revision(key.as_str(), CompareOp::Equal, 0) } else { Compare::mod_revision(key.as_str(), CompareOp::Equal, expected_mod_rev) }; Ok(self.access_txn(Txn::new().when([cmp]).and_then([TxnOp::put(key.as_str(), raw, None)])).await?.succeeded()) };
         pub async fn get_ha_spec_with_rev() -> DbResult<Option<(PersistedClusterSpec, i64)>> => {
             let key = self.k("ha/spec");
@@ -133,13 +128,6 @@ impl EtcdGlobalCatalog {
                 .and_then([TxnOp::put(key.as_str(), enc_json(leader)?, Some(opts))]);
             Ok(self.access_txn(txn).await?.succeeded())
         };
-        pub async fn get_ha_handoff(ls_id: &str) -> DbResult<Option<ManagedHandoffLease>> => {
-            let key = self.k(&format!("ha/handoff/{ls_id}"));
-            let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?;
-            r.kvs().first().map(|kv| dec_json(kv.value())).transpose()
-        };
-        pub async fn list_ha_handoffs() -> DbResult<Vec<ManagedHandoffLease>> => self.list_json("ha/handoff/").await;
-        pub async fn list_ha_ops() -> DbResult<Vec<ManagedOpsState>> => self.list_json("ha/ops/").await;
         pub async fn gc_limit(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, false).await;
         pub async fn collect_until(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, true).await;
         pub async fn register(id: &str, ts: Option<u64>, exclusive: Option<bool>) -> DbResult<(u64, u64, bool)> => self.register_inner(id, ts, exclusive, None).await;
@@ -494,9 +482,6 @@ impl EtcdGlobalCatalog {
             if let Ok(k) = std::str::from_utf8(kv.key()) { excl_keys.insert(k.to_owned()); }
         }
         Ok((version, found, route_list, jobs, !ddl_r.kvs().is_empty(), !copy_r.kvs().is_empty(), excl_keys, rev))
-    }
-    pub async fn snapshot_with_revision(&self) -> DbResult<(u64, Vec<GlobalTableMeta>, Vec<TableRouteMeta>, i64)> {
-        let (v, t, r, _, _, _, _, rev) = self.snapshot_full_with_revision().await?; Ok((v, t, r, rev))
     }
     pub fn spawn_node_lease_heartbeat(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Arc<SchemaLeaseTracker>, mut stop_rx: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         let (store, cache, ttl_secs) = (self.clone(), Arc::downgrade(cache), (tracker.lease_ttl().as_secs() as i64).max(5)); tokio::spawn(async move {

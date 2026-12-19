@@ -320,124 +320,46 @@ impl Selection {
     pub(super) fn push_pax_row(&mut self, pax: &simpledb_storage::PaxBlock, ri: usize) -> bool {
         use simpledb_storage::PaxColKind;
         let prev = self.len;
+        macro_rules! push_fixed {
+            ($col:expr, $w:expr, $on_null:expr, $on_val:expr) => {{
+                let Some((_, bm, data)) = pax.fixed_col_raw($col) else { return false };
+                if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { $on_null; }
+                else { $on_val(&data[ri * $w..(ri + 1) * $w]); }
+                true
+            }};
+        }
         for (col, &need) in self.needed.iter().enumerate() {
-            if !need {
-                continue;
-            }
-            let Some(m) = pax.col_meta(col) else {
-                for c in &mut self.lanes {
-                    c.truncate(prev);
-                }
-                return false;
-            };
-            let lane = &mut self.lanes[self.slots[col]];
-            let ok = match (lane, m.kind) {
-                (Lane::Number(c), PaxColKind::AllNull) => {
-                    c.values.push(0);
-                    c.valid.push(0);
-                    true
-                }
-                (Lane::Number(c), PaxColKind::I64) if c.kind == NumKind::Int64 => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        c.values.push(0);
-                        c.valid.push(0);
-                    } else {
-                        c.values.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                        c.valid.push(1);
-                    }
-                    true
-                }
-                (Lane::Number(c), PaxColKind::Date) if c.kind == NumKind::Date => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        c.values.push(0);
-                        c.valid.push(0);
-                    } else {
-                        c.values.push(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap()) as i64);
-                        c.valid.push(1);
-                    }
-                    true
-                }
-                (Lane::Number(c), PaxColKind::Timestamp) if c.kind == NumKind::Timestamp => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        c.values.push(0);
-                        c.valid.push(0);
-                    } else {
-                        c.values.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                        c.valid.push(1);
-                    }
-                    true
-                }
-                (Lane::Decimal(v), PaxColKind::AllNull) => {
-                    v.push(None);
-                    true
-                }
-                (Lane::Decimal(v), PaxColKind::Decimal16) => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        v.push(None);
-                    } else {
-                        v.push(Some(rust_decimal::Decimal::deserialize(
-                            data[ri * 16..ri * 16 + 16].try_into().unwrap(),
-                        )));
-                    }
-                    true
-                }
-                (Lane::Decimal(v), PaxColKind::I64) => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        v.push(None);
-                    } else {
-                        v.push(Some(rust_decimal::Decimal::from(i64::from_le_bytes(
-                            data[ri * 8..ri * 8 + 8].try_into().unwrap(),
-                        ))));
-                    }
-                    true
-                }
-                (Lane::Bool(v), PaxColKind::AllNull) => {
-                    v.push(None);
-                    true
-                }
-                (Lane::Bool(v), PaxColKind::Bool) => {
-                    let (_, bm, data) = pax.fixed_col_raw(col).unwrap();
-                    if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                        v.push(None);
-                    } else {
-                        v.push(Some(data[ri] != 0));
-                    }
-                    true
-                }
-                (Lane::Text(s), PaxColKind::AllNull) => {
-                    s.spans.push((s.arena.len() as u32, 0));
-                    s.valid.push(0);
-                    true
-                }
+            if !need { continue; }
+            let ok = pax.col_meta(col).is_some_and(|m| match (&mut self.lanes[self.slots[col]], m.kind) {
+                (Lane::Number(c), PaxColKind::AllNull) => { c.values.push(0); c.valid.push(0); true }
+                (Lane::Number(c), PaxColKind::I64) if c.kind == NumKind::Int64 =>
+                    push_fixed!(col, 8, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i64::from_le_bytes(s.try_into().unwrap())); c.valid.push(1); }),
+                (Lane::Number(c), PaxColKind::Date) if c.kind == NumKind::Date =>
+                    push_fixed!(col, 4, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i32::from_le_bytes(s.try_into().unwrap()) as i64); c.valid.push(1); }),
+                (Lane::Number(c), PaxColKind::Timestamp) if c.kind == NumKind::Timestamp =>
+                    push_fixed!(col, 8, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i64::from_le_bytes(s.try_into().unwrap())); c.valid.push(1); }),
+                (Lane::Decimal(v), PaxColKind::AllNull) => { v.push(None); true }
+                (Lane::Decimal(v), PaxColKind::Decimal16) =>
+                    push_fixed!(col, 16, v.push(None), |s: &[u8]| v.push(Some(rust_decimal::Decimal::deserialize(s.try_into().unwrap())))),
+                (Lane::Decimal(v), PaxColKind::I64) =>
+                    push_fixed!(col, 8, v.push(None), |s: &[u8]| v.push(Some(rust_decimal::Decimal::from(i64::from_le_bytes(s.try_into().unwrap()))))),
+                (Lane::Bool(v), PaxColKind::AllNull) => { v.push(None); true }
+                (Lane::Bool(v), PaxColKind::Bool) =>
+                    push_fixed!(col, 1, v.push(None), |s: &[u8]| v.push(Some(s[0] != 0))),
+                (Lane::Text(s), PaxColKind::AllNull) => { s.spans.push((s.arena.len() as u32, 0)); s.valid.push(0); true }
                 (Lane::Text(s), PaxColKind::Str) => match pax.var_cell_at(col, ri) {
-                    None => {
-                        s.spans.push((s.arena.len() as u32, 0));
-                        s.valid.push(0);
+                    None => { s.spans.push((s.arena.len() as u32, 0)); s.valid.push(0); true }
+                    Some(b) if b.len() <= MAX_LANE_STR_BYTES && std::str::from_utf8(b).is_ok() => {
+                        let start = s.arena.len() as u32;
+                        s.arena.extend_from_slice(b); s.spans.push((start, b.len() as u32)); s.valid.push(1);
                         true
                     }
-                    Some(b) => {
-                        if b.len() <= MAX_LANE_STR_BYTES && std::str::from_utf8(b).is_ok() {
-                            let start = s.arena.len() as u32;
-                            s.arena.extend_from_slice(b);
-                            s.spans.push((start, b.len() as u32));
-                            s.valid.push(1);
-                            true
-                        } else {
-                            false
-                        }
-                    }
+                    Some(_) => false,
                 },
                 _ => false,
-            };
+            });
             if !ok {
-                for c in &mut self.lanes {
-                    c.truncate(prev);
-                }
+                for c in &mut self.lanes { c.truncate(prev); }
                 return false;
             }
         }

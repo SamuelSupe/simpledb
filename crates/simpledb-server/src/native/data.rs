@@ -500,81 +500,9 @@ impl Cluster {
                 }
                 pipeline::Order::Turn(guard) => guard,
             };
-            // Fast concurrent shared-read path: multiple readers execute in parallel
-            // whenever leadership term is already established and read_floor covers access.ts.
-            if *read_guard == at.term && peer.is_leader_fast() && peer.current_term() == at.term {
-                let latest = *m.subscribe().borrow();
-                let prefix_ok = if latest <= at.index {
-                    true
-                } else {
-                    let applied = peer.applied_index();
-                    let committed = peer.committed_index();
-                    if peer.is_serving_leader()
-                        && peer.is_leader_fast()
-                        && peer.current_term() == at.term
-                        && peer.config_index() <= at.index
-                        && applied >= latest
-                        && committed >= applied
-                        && peer.is_healthy_fast()
-                    {
-                        at.index = applied;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if prefix_ok {
-                    let cur = m.cursor();
-                    if cur.read_floor >= access.ts
-                        && cur
-                            .clock
-                            .is_some_and(|p| p.exclusive >= access.proof.exclusive)
-                    {
-                        m.check_access(access)?;
-                        if let DataRead::PointBarrier(_, key)
-                        | DataRead::SmallPoint(_, key)
-                        | DataRead::ConcurrentPoint(_, key) = q
-                        {
-                            m.check_point_pending(access, key)?;
-                        } else if m.waiting_for_publication(access.ts) {
-                            return Err(crate::busy_err("read waiting for publication"));
-                        } else if m.has_pending_read(access) {
-                            return Err(crate::busy_err("read waiting for primary decision"));
-                        }
-                        m.observe(access.ts);
-                        if peer.current_term() != at.term || !peer.is_leader_fast() {
-                            return Err(DbError::WriterFenced);
-                        }
-                        if let DataRead::SmallPoint(_, key) | DataRead::ConcurrentPoint(_, key) = q {
-                            if cur.activated.is_none() || cur.protected_index == 0 {
-                                return Err(crate::busy_err("initial baseline not installed"));
-                            }
-                            let view = m.view();
-                            drop(read_guard);
-                            return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
-                        }
-                        return Ok(DataReply::Barrier(at, Box::new(cur), m.max_read()));
-                    }
-                }
-            }
-            drop(read_guard);
-            let waiting = slot.pipeline.priority();
-            let mut seen = slot.serial.write().await;
-            drop(waiting);
-            if slot.enter(peer, &mut seen).await? != at.term {
-                return Err(DbError::WriterFenced);
-            }
-            // A write, resolution or Protect may have won the serial gate
-            // while this reader was collecting its batched proof. Do not
-            // pair that earlier index with a newer visibility frontier.
-            let latest = *m.subscribe().borrow();
-            if latest > at.index {
-                // A quorum proof taken after this call began is still needed.
-                // While the sequencer is held, a later committed and applied
-                // prefix of that same leader and configuration can only
-                // strengthen the index that a local follower must await.
-                let applied = peer.applied_index();
-                let committed = peer.committed_index();
+            let try_advance_prefix = |at: &mut Position, latest: u64| -> bool {
+                if latest <= at.index { return true; }
+                let (applied, committed) = (peer.applied_index(), peer.committed_index());
                 if peer.is_serving_leader()
                     && peer.is_leader_fast()
                     && peer.current_term() == at.term
@@ -584,25 +512,70 @@ impl Cluster {
                     && peer.is_healthy_fast()
                 {
                     at.index = applied;
+                    true
                 } else {
-                    at = peer.read_index().await?;
-                    if *seen != at.term || *m.subscribe().borrow() > at.index {
+                    false
+                }
+            };
+            let check_pending = || -> DbResult<()> {
+                m.check_access(access)?;
+                if let DataRead::PointBarrier(_, key)
+                | DataRead::SmallPoint(_, key)
+                | DataRead::ConcurrentPoint(_, key) = q
+                {
+                    m.check_point_pending(access, key)
+                } else if m.waiting_for_publication(access.ts) {
+                    Err(crate::busy_err("read waiting for publication"))
+                } else if m.has_pending_read(access) {
+                    Err(crate::busy_err("read waiting for primary decision"))
+                } else {
+                    Ok(())
+                }
+            };
+            // Fast concurrent shared-read path: multiple readers execute in parallel
+            // whenever leadership term is already established and read_floor covers access.ts.
+            if *read_guard == at.term
+                && peer.is_leader_fast()
+                && peer.current_term() == at.term
+                && try_advance_prefix(&mut at, *m.subscribe().borrow())
+            {
+                let cur = m.cursor();
+                if cur.read_floor >= access.ts
+                    && cur.clock.is_some_and(|p| p.exclusive >= access.proof.exclusive)
+                {
+                    check_pending()?;
+                    m.observe(access.ts);
+                    if peer.current_term() != at.term || !peer.is_leader_fast() {
                         return Err(DbError::WriterFenced);
                     }
+                    if let DataRead::SmallPoint(_, key) | DataRead::ConcurrentPoint(_, key) = q {
+                        if cur.activated.is_none() || cur.protected_index == 0 {
+                            return Err(crate::busy_err("initial baseline not installed"));
+                        }
+                        let view = m.view();
+                        drop(read_guard);
+                        return Self::read_bound_point(peer, at.term, view, key, access.ts).await;
+                    }
+                    return Ok(DataReply::Barrier(at, Box::new(cur), m.max_read()));
+                }
+            }
+            drop(read_guard);
+            let waiting = slot.pipeline.priority();
+            let mut seen = slot.serial.write().await;
+            drop(waiting);
+            if slot.enter(peer, &mut seen).await? != at.term {
+                return Err(DbError::WriterFenced);
+            }
+            // A write, resolution or Protect may have won the serial gate while this reader
+            // was collecting its batched proof; strengthen the index or fetch a fresh read_index.
+            if !try_advance_prefix(&mut at, *m.subscribe().borrow()) {
+                at = peer.read_index().await?;
+                if *seen != at.term || *m.subscribe().borrow() > at.index {
+                    return Err(DbError::WriterFenced);
                 }
             }
             let cur = m.cursor();
-            m.check_access(access)?;
-            if let DataRead::PointBarrier(_, key)
-            | DataRead::SmallPoint(_, key)
-            | DataRead::ConcurrentPoint(_, key) = q
-            {
-                m.check_point_pending(access, key)?;
-            } else if m.waiting_for_publication(access.ts) {
-                return Err(crate::busy_err("read waiting for publication"));
-            } else if m.has_pending_read(access) {
-                return Err(crate::busy_err("read waiting for primary decision"));
-            }
+            check_pending()?;
             if cur.read_floor < access.ts
                 || cur
                     .clock

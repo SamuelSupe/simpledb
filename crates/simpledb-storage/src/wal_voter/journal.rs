@@ -1,4 +1,6 @@
-use super::{MAX_FRAME, MAX_TAIL, MAX_TAIL_BYTES, Reply, Request, VolumeAnchor, VolumeId, VoterProof};
+use super::{MAX_FRAME, MAX_TAIL, MAX_TAIL_BYTES, Reply, Request, VolumeId, VoterProof};
+#[cfg(test)]
+use super::VolumeAnchor;
 use crate::{prelude::*, rest_all_zero, u32_le, wal::WalSegment, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -235,7 +237,7 @@ impl Journal {
         self.state.promised <= retired_epoch && self.state.max_seq() <= min_archived_seq
     }
     /// M0.3: Fail-closed startup verification against an externally persisted high-water anchor.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn verify_external_anchor(&self, anc: &VolumeAnchor) -> io::Result<()> {
         if anc.volume_id != 0 && self.state.volume != anc.volume_id {
             return Err(inv(format!("voter volume id mismatch: local {} != anchored {}", self.state.volume, anc.volume_id)));

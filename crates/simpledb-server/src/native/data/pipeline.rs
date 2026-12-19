@@ -245,8 +245,6 @@ struct Worker {
     slot: Weak<Slot>,
     peer: Peer,
     width: usize,
-    #[allow(dead_code)]
-    coalesce: bool,
     opts: Optimizations,
     dr: Backup,
     path: PathBuf,
@@ -281,7 +279,6 @@ impl Writer {
             peer,
             width: if c.baseline.write { 1 } else { MAX_WAVE },
             opts: c.optimizations,
-            coalesce: !c.baseline.immediate && !c.baseline.write,
             dr: c.spec.dr.clone(),
             path: c.volume.path.clone(),
         };

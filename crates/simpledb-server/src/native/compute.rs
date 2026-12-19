@@ -40,11 +40,9 @@ type CachedCtx = Arc<(TenantContext, Arc<TableSchema>, Option<Arc<TableSchema>>)
 static CTX_DECODE_CACHE: std::sync::OnceLock<
     parking_lot::Mutex<std::collections::HashMap<u64, (Bytes, CachedCtx)>>,
 > = std::sync::OnceLock::new();
-static JOIN_SCAN_CACHE: std::sync::OnceLock<
-    parking_lot::Mutex<
-        std::collections::HashMap<(u32, u64, simpledb_sql::dist_cell::join::JoinScan), Arc<simpledb_sql::dist_cell::join::CompiledJoinScan>>,
-    >,
-> = std::sync::OnceLock::new();
+type JoinScanCacheKey = (u32, u64, simpledb_sql::dist_cell::join::JoinScan);
+type JoinScanCacheMap = std::collections::HashMap<JoinScanCacheKey, Arc<simpledb_sql::dist_cell::join::CompiledJoinScan>>;
+static JOIN_SCAN_CACHE: std::sync::OnceLock<parking_lot::Mutex<JoinScanCacheMap>> = std::sync::OnceLock::new();
 
 fn olap_compute_semaphore() -> &'static tokio::sync::Semaphore {
     OLAP_COMPUTE_SLOTS.get_or_init(|| {
@@ -123,37 +121,144 @@ fn compile_cached_join_scan(
     Ok(compiled)
 }
 
+fn encode_compute_wire(resp: &DistRpcResp, table_id: u32, started: std::time::Instant) -> DbResult<Bytes> {
+    let raw_bytes = bincode::serialize(resp).map_err(crate::cor_err)?;
+    if raw_bytes.len() > 32 << 20 {
+        return Err(cell_task::paged_join_refusal());
+    }
+    let wire = simpledb_storage::compress_rpc_lz4(&raw_bytes);
+    tracing::debug!(
+        target: "simpledb::native_scan", table_id,
+        raw_bytes = raw_bytes.len(), wire_bytes = wire.len(),
+        us = started.elapsed().as_micros() as u64, "cell task"
+    );
+    Ok(Bytes::from(wire))
+}
+
+async fn run_olap_op(
+    eng: Arc<dyn StorageEngine>,
+    primary: Arc<TableSchema>,
+    secondary: Option<Arc<TableSchema>>,
+    tid: simpledb_common::TenantId,
+    ts: u64,
+    op: DistReadOp,
+    budget: CellBudget,
+) -> DbResult<DistRpcResp> {
+    let _permit = olap_compute_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| crate::busy_err("compute executor unavailable"))?;
+    match op {
+        DistReadOp::PartialAgg(_, plan, _) => {
+            let partial = olap_runtime()
+                .spawn(async move {
+                    partial_agg::execute_partial_agg_with_overlay_budgeted(
+                        &eng, &primary, tid, &plan, ts, &Default::default(), budget,
+                    )
+                    .await
+                })
+                .await
+                .map_err(|e| crate::cor_err(format!("olap partial_agg join: {e}")))??;
+            Ok(DistRpcResp::PartialAgg(partial))
+        }
+        DistReadOp::CellTask(_, _, spec) => {
+            let rows = olap_runtime()
+                .spawn(async move {
+                    cell_task::execute_cell_task(
+                        &eng, &primary, secondary.as_deref(), tid, ts, spec, budget,
+                    )
+                    .await
+                    .map_err(|e| e.error)
+                })
+                .await
+                .map_err(|e| crate::cor_err(format!("olap cell_task join: {e}")))??;
+            Ok(DistRpcResp::CellTask(rows))
+        }
+        DistReadOp::JoinPage(_, after, scan) => {
+            let compiled = compile_cached_join_scan(&primary, &scan)?;
+            let (rows, next) = olap_runtime()
+                .spawn(async move {
+                    compiled
+                        .direct_page(eng.as_ref(), &primary, tid, ts, after.as_ref(), budget)
+                        .await
+                })
+                .await
+                .map_err(|e| crate::cor_err(format!("olap join_page join: {e}")))??;
+            Ok(DistRpcResp::RowPage(rows, next))
+        }
+        _ => Err(DbError::Unsupported("invalid native read task".into())),
+    }
+}
+
 impl Cluster {
-    pub async fn acquire_olap_permit(&self) -> DbResult<tokio::sync::SemaphorePermit<'static>> {
-        olap_compute_semaphore()
-            .acquire()
-            .await
-            .map_err(|_| crate::busy_err("compute executor unavailable"))
-    }
-    /// Run a heavy OLAP scan/compute future on the isolated `"olap-compute"` worker pool.
-    pub async fn run_olap<F, T>(&self, fut: F) -> DbResult<T>
-    where
-        F: std::future::Future<Output = DbResult<T>> + Send + 'static,
-        T: Send + 'static,
-    {
-        olap_runtime()
-            .spawn(fut)
-            .await
-            .map_err(|e| crate::cor_err(format!("olap worker join error: {e}")))?
-    }
-    pub fn cell_budget(
+    /// Execute a validated native compute task (`PartialAgg`, `CellTask`, `JoinPage`) on the
+    /// isolated OLAP runtime + shared `copr_cache`.
+    /// Returns `Ok(Err(lz4_wire))` when served/cached through `copr_cache`, or `Ok(Ok(resp))`
+    /// directly without extra bincode/LZ4 round-trips for non-cacheable local calls.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_native_compute(
         &self,
+        eng: Arc<dyn StorageEngine>,
+        ts: u64,
         tenant: &TenantContext,
-        deadline: std::time::Instant,
-    ) -> CellBudget {
+        primary: Arc<TableSchema>,
+        secondary: Option<Arc<TableSchema>>,
+        op: DistReadOp,
+        deadline: Option<std::time::Instant>,
+        req_bytes: Option<&Bytes>,
+    ) -> DbResult<Result<DistRpcResp, Bytes>> {
         let mem = &self.data.queries;
-        CellBudget::for_tenant_with_global(
+        let mut budget = CellBudget::for_tenant_with_global(
             tenant,
             mem.counter_for(tenant.tenant_id),
             mem.global_budget(),
-        )
-        .with_deadline(deadline)
+        );
+        if let Some(dl) = deadline {
+            budget = budget.with_deadline(dl);
+        }
+        let started = std::time::Instant::now();
+        let cache_tag: Option<(u8, bool)> = match &op {
+            DistReadOp::PartialAgg(pt, plan, writes) => {
+                if !writes.is_empty() {
+                    return Err(DbError::Unsupported("invalid native read task".into()));
+                }
+                check(tenant, pt, &primary)?;
+                Some((11, crate::internal_dist::partial_agg_is_copr_cacheable(plan)))
+            }
+            DistReadOp::CellTask(pt, st, spec) => {
+                check(tenant, pt, &primary)?;
+                match (st, secondary.as_ref()) {
+                    (Some(target), Some(schema)) => check(tenant, target, schema)?,
+                    (None, None) => {}
+                    _ => return Err(DbError::WriterFenced),
+                }
+                (st.is_none() && secondary.is_none())
+                    .then(|| (12, crate::internal_dist::cell_task_is_copr_cacheable(spec)))
+            }
+            DistReadOp::JoinPage(pt, _, _) if secondary.is_none() => {
+                check(tenant, pt, &primary)?;
+                None
+            }
+            _ => return Err(DbError::Unsupported("invalid native read task".into())),
+        };
+        let tid = tenant.tenant_id;
+        if let (Some((op_tag, true)), Some(req)) = (cache_tag, req_bytes) {
+            let table_id = primary.table_id;
+            let eng_c = eng.clone();
+            let primary_c = primary.clone();
+            let wire = self
+                .data
+                .copr_cache
+                .exec_cached_native(&eng, tid, &primary, ts, op_tag, true, req, move || async move {
+                    let resp = run_olap_op(eng_c, primary_c, secondary, tid, ts, op, budget).await?;
+                    encode_compute_wire(&resp, table_id, started)
+                })
+                .await?;
+            return Ok(Err(wire));
+        }
+        Ok(Ok(run_olap_op(eng, primary, secondary, tid, ts, op, budget).await?))
     }
+
     pub(super) async fn compute(
         &self,
         view: DataView,
@@ -163,215 +268,20 @@ impl Cluster {
         deadline_ms: u64,
     ) -> DbResult<Bytes> {
         let ctx_arc = decode_cached_context(context)?;
-        let (tenant, primary, secondary) = (&ctx_arc.0, &ctx_arc.1, &ctx_arc.2);
+        let (tenant, primary, secondary) = (&ctx_arc.0, ctx_arc.1.clone(), ctx_arc.2.clone());
         let ts = a.ts.min(view.limit());
         let eng: Arc<dyn StorageEngine> = Arc::new(view);
-        let mem = &self.data.queries;
-        let mut budget = CellBudget::for_tenant_with_global(
-            tenant,
-            mem.counter_for(tenant.tenant_id),
-            mem.global_budget(),
-        );
-        if deadline_ms > 0 {
-            budget = budget
-                .with_deadline(std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms));
-        }
+        let deadline = (deadline_ms > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms));
         let started = std::time::Instant::now();
+        let table_id = primary.table_id;
         let op = bincode_decode_rpc::<DistReadOp>(request)?;
-        if let DistReadOp::PartialAgg(pt, plan, writes) = op {
-            if !writes.is_empty() {
-                return Err(DbError::Unsupported("invalid native read task".into()));
-            }
-            check(tenant, &pt, primary)?;
-            let cacheable = crate::internal_dist::partial_agg_is_copr_cacheable(&plan);
-            let tid = tenant.tenant_id;
-            let primary_c = primary.clone();
-            let eng_c = eng.clone();
-            return self
-                .data
-                .copr_cache
-                .exec_cached_native(
-                    &eng,
-                    tid,
-                    primary,
-                    ts,
-                    11,
-                    cacheable,
-                    request,
-                    move || async move {
-                        let _olap_permit = olap_compute_semaphore()
-                            .acquire()
-                            .await
-                            .map_err(|_| crate::busy_err("compute executor unavailable"))?;
-                        let table_id = primary_c.table_id;
-                        let partial = olap_runtime()
-                            .spawn(async move {
-                                partial_agg::execute_partial_agg_with_overlay_budgeted(
-                                    &eng_c,
-                                    &primary_c,
-                                    tid,
-                                    &plan,
-                                    ts,
-                                    &Default::default(),
-                                    budget,
-                                )
-                                .await
-                            })
-                            .await
-                            .map_err(|e| crate::cor_err(format!("olap partial_agg join: {e}")))??;
-                        let raw_bytes =
-                            bincode::serialize(&DistRpcResp::PartialAgg(partial)).map_err(crate::cor_err)?;
-                        if raw_bytes.len() > 32 << 20 {
-                            return Err(cell_task::paged_join_refusal());
-                        }
-                        let wire = simpledb_storage::compress_rpc_lz4(&raw_bytes);
-                        tracing::debug!(target:"simpledb::native_scan", table_id, raw_bytes=raw_bytes.len(), wire_bytes=wire.len(), us=started.elapsed().as_micros() as u64, "cell task");
-                        Ok(Bytes::from(wire))
-                    },
-                )
-                .await;
+        match self
+            .execute_native_compute(eng, ts, tenant, primary, secondary, op, deadline, Some(request))
+            .await?
+        {
+            Ok(resp) => encode_compute_wire(&resp, table_id, started),
+            Err(wire) => Ok(wire),
         }
-        if let DistReadOp::CellTask(pt, None, spec) = op {
-            if secondary.is_some() {
-                return Err(DbError::WriterFenced);
-            }
-            check(tenant, &pt, primary)?;
-            let cacheable = crate::internal_dist::cell_task_is_copr_cacheable(&spec);
-            let tid = tenant.tenant_id;
-            let primary_c = primary.clone();
-            let eng_c = eng.clone();
-            return self
-                .data
-                .copr_cache
-                .exec_cached_native(
-                    &eng,
-                    tid,
-                    primary,
-                    ts,
-                    12,
-                    cacheable,
-                    request,
-                    move || async move {
-                        let _olap_permit = olap_compute_semaphore()
-                            .acquire()
-                            .await
-                            .map_err(|_| crate::busy_err("compute executor unavailable"))?;
-                        let table_id = primary_c.table_id;
-                        let rows = olap_runtime()
-                            .spawn(async move {
-                                cell_task::execute_cell_task(
-                                    &eng_c,
-                                    &primary_c,
-                                    None,
-                                    tid,
-                                    ts,
-                                    spec,
-                                    budget,
-                                )
-                                .await
-                                .map_err(|e| e.error)
-                            })
-                            .await
-                            .map_err(|e| crate::cor_err(format!("olap cell_task join: {e}")))??;
-                        let raw_bytes =
-                            bincode::serialize(&DistRpcResp::CellTask(rows)).map_err(crate::cor_err)?;
-                        if raw_bytes.len() > 32 << 20 {
-                            return Err(cell_task::paged_join_refusal());
-                        }
-                        let wire = simpledb_storage::compress_rpc_lz4(&raw_bytes);
-                        tracing::debug!(target:"simpledb::native_scan", table_id, raw_bytes=raw_bytes.len(), wire_bytes=wire.len(), us=started.elapsed().as_micros() as u64, "cell task");
-                        Ok(Bytes::from(wire))
-                    },
-                )
-                .await;
-        }
-        let _olap_permit = olap_compute_semaphore()
-            .acquire()
-            .await
-            .map_err(|_| crate::busy_err("compute executor unavailable"))?;
-        let tid = tenant.tenant_id;
-        let out = match op {
-            DistReadOp::CellTask(pt, st, spec) => {
-                check(tenant, &pt, primary)?;
-                match (st, secondary.as_ref()) {
-                    (Some(target), Some(schema)) => check(tenant, &target, schema)?,
-                    (None, None) => {}
-                    _ => return Err(DbError::WriterFenced),
-                }
-                let primary_c = primary.clone();
-                let secondary_c = secondary.clone();
-                let eng_c = eng.clone();
-                let rows = olap_runtime()
-                    .spawn(async move {
-                        cell_task::execute_cell_task(
-                            &eng_c,
-                            &primary_c,
-                            secondary_c.as_deref(),
-                            tid,
-                            ts,
-                            spec,
-                            budget,
-                        )
-                        .await
-                        .map_err(|e| e.error)
-                    })
-                    .await
-                    .map_err(|e| crate::cor_err(format!("olap cell_task join: {e}")))??;
-                DistRpcResp::CellTask(rows)
-            }
-            DistReadOp::JoinPage(pt, after, scan) if secondary.is_none() => {
-                check(tenant, &pt, primary)?;
-                let compiled = compile_cached_join_scan(primary, &scan)?;
-                let primary_c = primary.clone();
-                let eng_c = eng.clone();
-                let (rows, next) = olap_runtime()
-                    .spawn(async move {
-                        compiled
-                            .direct_page(
-                                eng_c.as_ref(),
-                                &primary_c,
-                                tid,
-                                ts,
-                                after.as_ref(),
-                                budget,
-                            )
-                            .await
-                    })
-                    .await
-                    .map_err(|e| crate::cor_err(format!("olap join_page join: {e}")))??;
-                DistRpcResp::RowPage(rows, next)
-            }
-            _ => return Err(DbError::Unsupported("invalid native read task".into())),
-        };
-        let raw_bytes = bincode::serialize(&out).map_err(crate::cor_err)?;
-        if raw_bytes.len() > 32 << 20 {
-            return Err(cell_task::paged_join_refusal());
-        }
-        let wire = simpledb_storage::compress_rpc_lz4(&raw_bytes);
-        tracing::debug!(target:"simpledb::native_scan", table_id=primary.table_id, raw_bytes=raw_bytes.len(), wire_bytes=wire.len(), us=started.elapsed().as_micros() as u64, "cell task");
-        Ok(wire.into())
-    }
-    /// Execute a local-home native compute task through the shared `copr_cache`
-    /// so repeated BI queries on the local home shard get cache hits without re-scanning.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exec_cached_local_native<F, Fut>(
-        &self,
-        eng: &Arc<dyn StorageEngine>,
-        tid: simpledb_common::TenantId,
-        sch: &TableSchema,
-        rts: u64,
-        op_tag: u8,
-        cacheable: bool,
-        request_bytes: &Bytes,
-        compute: F,
-    ) -> DbResult<Bytes>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = DbResult<Bytes>>,
-    {
-        self.data
-            .copr_cache
-            .exec_cached_native(eng, tid, sch, rts, op_tag, cacheable, request_bytes, compute)
-            .await
     }
 }

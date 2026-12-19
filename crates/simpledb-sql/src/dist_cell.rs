@@ -164,11 +164,6 @@ pub(crate) fn cmp_keys(a: &[D], b: &[D], ord: &[(usize, bool, Option<bool>)], cs
     }
     Ordering::Equal
 }
-pub fn sort_and_slice_by_indices(rows: &mut Vec<Row>, order_by: &[(usize, bool)], offset: usize,
-    limit: Option<usize>) { sort_and_slice_collated(rows, order_by, offset, limit, &[]) }
-pub fn sort_and_slice_collated(rows: &mut Vec<Row>, order_by: &[(usize, bool)], offset: usize, limit: Option<usize>, collations: &[C]) {
-    let o: Vec<_> = order_by.iter().map(|&(i, d)| (i, d, None)).collect(); sort_and_slice_collated_nf(rows, &o, offset, limit, collations);
-}
 pub fn sort_and_slice_collated_nf(rows: &mut Vec<Row>, ord: &[(usize, bool, Option<bool>)], offset: usize, limit: Option<usize>, colls: &[C]) {
     if !ord.is_empty() {
         if let Some(lim) = limit {
@@ -1008,32 +1003,11 @@ pub async fn select_with_keys_budgeted_dep(engine: &Arc<dyn Engine>, schema: &Sc
     project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| (o, dep))
 }
 #[allow(clippy::too_many_arguments)]
-pub fn execute_hash_join(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
-    l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
-    sql: &str, params: &[D], lsn: Lsn) -> DbResult<ExecOut> {
-    execute_hash_join_collated(left, right, la, lc, l_rows, l_ki, ra, rc, r_rows, r_ki, is_left, sql, params, lsn).map(|(o, _)| o)
-}
-#[allow(clippy::too_many_arguments)]
-pub fn execute_hash_join_collated(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
-    l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
-    sql: &str, params: &[D], lsn: Lsn) -> DbResult<(ExecOut, Vec<C>)> {
-    execute_hash_join_inner(left, right, la, lc, l_rows, l_ki, ra, rc, r_rows, r_ki, is_left, sql, params, lsn, CellBudget::new())
-}
-#[allow(clippy::too_many_arguments)]
 fn execute_hash_join_inner(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
     l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
     sql: &str, params: &[D], lsn: Lsn, budget: CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
     let mut op = join::Join::new(left, right, la, lc, l_ki, ra, rc, r_ki, is_left, sql, params, lsn, false)?; op.budget = budget;
     let build = op.build(r_rows)?; op.probe(&build, l_rows)?; op.finish()
-}
-pub async fn cell_execute_colocated_join(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
-    tid: TenantId, sql: &str, ps: &[D], ts: u64) -> DbResult<ExecOut> {
-    cell_execute_colocated_join_inputs(e, ls, rs, tid, sql, ps, ts).await.map_err(|e| e.error)
-}
-/// Preserve which scan blocked so recovery never guesses between joined tables.
-pub async fn cell_execute_colocated_join_inputs(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
-    tid: TenantId, sql: &str, ps: &[D], ts: u64) -> Result<ExecOut, simpledb_common::error::InputError> {
-    cell_execute_colocated_join_budgeted(e, ls, rs, tid, sql, ps, ts, CellBudget::new()).await
 }
 #[allow(clippy::too_many_arguments)]
 pub async fn cell_execute_colocated_join_budgeted(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
@@ -1057,7 +1031,6 @@ async fn scan_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: Tena
         let r = decode_row_inline(schema, raw)?; b.charge_row(&r)?; rows.push(r); Ok(true)
     }).await?; Ok(rows)
 }
-pub async fn scan_all_partition_rows(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId, read_ts: u64) -> DbResult<Vec<Row>> { scan_rows_budgeted(engine, schema, tid, read_ts, &mut CellBudget::new()).await }
 pub async fn scan_all_partition_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
     read_ts: u64, mut b: CellBudget) -> DbResult<Vec<Row>> { scan_rows_budgeted(engine, schema, tid, read_ts, &mut b).await }
 pub async fn scan_index_owners(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
@@ -1111,6 +1084,34 @@ impl Projection {
         Ok(Self { cols, colls, steps })
     }
 }
+fn collect_window_needed_cols(schema: &Schema, sel: &Select, order_by: Option<&ast::OrderBy>, rel: &str) -> Vec<usize> {
+    let mut wildcard = sel.projection.iter().any(|it| matches!(it, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
+    let mut needed = vec![false; schema.columns.len()];
+    let mut visit_e = |e: &E| {
+        match e {
+            E::Identifier(id) => { if let Some(ci) = schema.column_index(&id.value) { needed[ci] = true; } }
+            E::CompoundIdentifier(ids) => {
+                let col = match ids.as_slice() {
+                    [.., tbl, c] if tbl.value.eq_ignore_ascii_case(rel) => Some(c),
+                    _ => ids.last(),
+                };
+                if let Some(c) = col && let Some(ci) = schema.column_index(&c.value) { needed[ci] = true; }
+            }
+            E::Wildcard(_) | E::QualifiedWildcard(_, _) => wildcard = true,
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = visit_expressions(sel, &mut visit_e);
+    if let Some(ob) = order_by { let _ = visit_expressions(ob, &mut visit_e); }
+    if wildcard {
+        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
+    } else {
+        let mut v: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect();
+        if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
+        v
+    }
+}
 /// Build a pruned Cell-side SQL scan query for a distributed window SELECT so each pruned Cell
 /// executes `PkRangeScan` / `IndexScan` + `WHERE` pushdown and transfers ONLY the base columns
 /// needed for window evaluation, projection, and final ordering.
@@ -1118,32 +1119,7 @@ pub fn build_window_cell_scan_sql(schema: &Schema, sql: &str, params: &[D]) -> D
     let (sel, order_by, _) = parse_select(sql, params)?;
     let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
     let rel = alias.as_deref().unwrap_or(&schema.name);
-    let mut wildcard = sel.projection.iter().any(|it| matches!(it, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
-    let mut needed = vec![false; schema.columns.len()];
-    let mut visit_e = |e: &E| {
-        match e {
-            E::Identifier(id) => { if let Some(ci) = schema.column_index(&id.value) { needed[ci] = true; } }
-            E::CompoundIdentifier(ids) => {
-                if let [.., tbl, col] = ids.as_slice() && tbl.value.eq_ignore_ascii_case(rel) {
-                    if let Some(ci) = schema.column_index(&col.value) { needed[ci] = true; }
-                } else if let Some(col) = ids.last() && let Some(ci) = schema.column_index(&col.value) {
-                    needed[ci] = true;
-                }
-            }
-            E::Wildcard(_) | E::QualifiedWildcard(_, _) => wildcard = true,
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    };
-    let _ = visit_expressions(sel.as_ref(), &mut visit_e);
-    if let Some(ob) = &order_by { let _ = visit_expressions(ob, &mut visit_e); }
-    let col_indices: Vec<usize> = if wildcard {
-        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
-    } else {
-        let mut v: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect();
-        if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
-        v
-    };
+    let col_indices = collect_window_needed_cols(schema, &sel, order_by.as_ref(), rel);
     let esc = |s: &str| format!("`{}`", s.replace('`', "``"));
     let col_list = col_indices.iter().map(|&i| esc(&schema.columns[i].name)).collect::<Vec<_>>().join(", ");
     let from_clause = match alias.as_deref() {
@@ -1168,59 +1144,22 @@ pub fn build_window_cell_task(
     let rel = alias.as_deref().unwrap_or(&schema.name);
     if let Some(w) = &sel.selection {
         let has_subq = visit_expressions(w, |e| {
-            if matches!(
-                e,
-                E::Subquery(_) | E::Exists { .. } | E::In { target: ast::InTarget::Subquery(_), .. }
-            ) {
+            if matches!(e, E::Subquery(_) | E::Exists { .. } | E::In { target: ast::InTarget::Subquery(_), .. }) {
                 ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break();
-        if has_subq {
-            return Ok(None);
-        }
+            } else { ControlFlow::Continue(()) }
+        }).is_break();
+        if has_subq { return Ok(None); }
     }
-    let mut wildcard = sel.projection.iter().any(|it| matches!(it, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
-    let mut needed = vec![false; schema.columns.len()];
-    let mut visit_e = |e: &E| {
-        match e {
-            E::Identifier(id) => { if let Some(ci) = schema.column_index(&id.value) { needed[ci] = true; } }
-            E::CompoundIdentifier(ids) => {
-                if let [.., tbl, col] = ids.as_slice() && tbl.value.eq_ignore_ascii_case(rel) {
-                    if let Some(ci) = schema.column_index(&col.value) { needed[ci] = true; }
-                } else if let Some(col) = ids.last() && let Some(ci) = schema.column_index(&col.value) {
-                    needed[ci] = true;
-                }
-            }
-            E::Wildcard(_) | E::QualifiedWildcard(_, _) => wildcard = true,
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    };
-    let _ = visit_expressions(sel.as_ref(), &mut visit_e);
-    if let Some(ob) = &order_by { let _ = visit_expressions(ob, &mut visit_e); }
-    let col_indices: Vec<usize> = if wildcard {
-        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
-    } else {
-        let mut v: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect();
-        if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
-        v
-    };
-    let filters = sel
-        .selection
-        .as_ref()
-        .map(|w| vec![crate::parser::format_mysql_node(w)])
-        .unwrap_or_default();
+    if schema.has_implicit_rowid && schema.columns.iter().any(|c| c.data_type == DT::Json) {
+        return Ok(None);
+    }
+    let col_indices = collect_window_needed_cols(schema, &sel, order_by.as_ref(), rel);
+    let filters = sel.selection.as_ref().map(|w| vec![crate::parser::format_mysql_node(w)]).unwrap_or_default();
     let spec = crate::cell_task::CellTaskSpec {
         version: crate::cell_task::CELL_TASK_VERSION,
         scan: crate::cell_task::CellScanSpec {
-            alias: rel.to_owned(),
-            columns: col_indices.clone(),
-            filters,
-            access: crate::cell_task::CellAccess::Full,
-            runtime_filters: Vec::new(),
+            alias: rel.to_owned(), columns: col_indices.clone(), filters,
+            access: crate::cell_task::CellAccess::Full, runtime_filters: Vec::new(),
         },
         stages: Vec::new(),
     };

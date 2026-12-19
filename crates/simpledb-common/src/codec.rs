@@ -878,36 +878,8 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
 /// Evaluate conjunctive `preds` (MUST be sorted ascending by `col_idx`) returning exact 3-state `RawMatch`.
 #[inline]
 pub fn eval_raw_row_preds_exact(raw: &[u8], preds: &[RawColPred], max_col: usize) -> DbResult<RawMatch> {
-    if preds.is_empty() {
-        return Ok(RawMatch::ExactMatch);
-    }
-    let mut pos = 0usize;
-    let count = rd_le!(raw, &mut pos, u16) as usize;
-    // Bug B2 fix: Legacy short rows after ALTER TABLE ADD COLUMN MUST report `NeedsFallback`!
-    if count <= max_col {
-        return Ok(RawMatch::NeedsFallback);
-    }
-    let (mut pi, n_preds, mut needs_fb) = (0usize, preds.len(), false);
-    for idx in 0..=max_col {
-        let tag = take(raw, &mut pos, 1)?[0];
-        if pi >= n_preds || preds[pi].col_idx != idx {
-            skip_cell(raw, &mut pos, tag)?;
-            continue;
-        }
-        let cell_bytes = read_raw_cell_slice(raw, &mut pos, tag)?;
-        while pi < n_preds && preds[pi].col_idx == idx {
-            match eval_raw_cell(tag, cell_bytes, &preds[pi].cond) {
-                RawMatch::Reject => return Ok(RawMatch::Reject),
-                RawMatch::NeedsFallback => needs_fb = true,
-                RawMatch::ExactMatch => {}
-            }
-            pi += 1;
-        }
-        if pi >= n_preds {
-            break;
-        }
-    }
-    Ok(if needs_fb { RawMatch::NeedsFallback } else { RawMatch::ExactMatch })
+    if preds.is_empty() { return Ok(RawMatch::ExactMatch); }
+    filter_and_visit_raw_row(raw, preds, &[], max_col, |_, _, _| Ok(true))
 }
 
 /// Conservative boolean prefilter over raw row bytes (false ONLY when guaranteed rejected).
@@ -918,9 +890,6 @@ pub fn eval_raw_row_preds(raw: &[u8], preds: &[RawColPred], max_col: usize) -> D
 
 /// Fused single-pass raw prefilter + columnar cell visitor for `ColumnBatch` vectorized decoders.
 /// Evaluates `preds` AND visits `needed` columns in ONE forward pass over `raw` (up to `max_col`).
-/// Returns `Ok(RawMatch::Reject)` if rejected, `Ok(RawMatch::NeedsFallback)` if the row is short,
-/// hits a conservative prefilter cell, or `on_cell` returns `false`, and `Ok(RawMatch::ExactMatch)`
-/// when both prefiltering and cell decoding succeeded completely.
 #[inline]
 pub fn filter_and_visit_raw_row<F>(
     raw: &[u8],
@@ -934,9 +903,7 @@ where
 {
     let mut pos = 0usize;
     let count = rd_le!(raw, &mut pos, u16) as usize;
-    if count <= max_col {
-        return Ok(RawMatch::NeedsFallback);
-    }
+    if count <= max_col { return Ok(RawMatch::NeedsFallback); }
     let (mut pi, n_preds, mut needs_fb) = (0usize, preds.len(), false);
     for idx in 0..=max_col {
         let tag = take(raw, &mut pos, 1)?[0];
@@ -956,28 +923,13 @@ where
                 }
                 pi += 1;
             }
+            if pi >= n_preds && needed.is_empty() { break; }
         }
-        if is_needed && !needs_fb {
-            if tag == CELL_JSONB_BLOB_REF || !on_cell(idx, tag, cell_bytes)? {
-                needs_fb = true;
-            }
+        if is_needed && !needs_fb && (tag == CELL_JSONB_BLOB_REF || !on_cell(idx, tag, cell_bytes)?) {
+            needs_fb = true;
         }
     }
     Ok(if needs_fb { RawMatch::NeedsFallback } else { RawMatch::ExactMatch })
-}
-
-/// Zero-copy raw cell visitor used by `ColumnBatch` decoders.
-#[inline]
-pub fn visit_raw_row_cells<F>(
-    raw: &[u8],
-    needed: &[bool],
-    max_col: usize,
-    on_cell: F,
-) -> DbResult<bool>
-where
-    F: FnMut(usize, u8, &[u8]) -> DbResult<bool>,
-{
-    Ok(filter_and_visit_raw_row(raw, &[], needed, max_col, on_cell)? == RawMatch::ExactMatch)
 }
 
 /// Decode a validated 16-byte `CELL_DECIMAL` payload into `(signed_mantissa_i128, scale)`.

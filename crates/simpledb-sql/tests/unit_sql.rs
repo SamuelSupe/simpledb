@@ -1179,3 +1179,47 @@ async fn mysql_show_create_round_trips_declared_types_and_sequence() {
     assert_eq!(run("INSERT INTO notes(code) VALUES('x')").await.unwrap().last_insert_id, Some(1));
     assert!(run("CREATE TABLE too_big(id BIGINT PRIMARY KEY AUTO_INCREMENT) AUTO_INCREMENT=18446744073709551616").await.is_err());
 }
+
+#[tokio::test]
+async fn fast_write_rejects_lossy_pk_coercion_and_preserves_varchar_numeric() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE t_int(id INT PRIMARY KEY, v INT)").await.unwrap();
+    run("INSERT INTO t_int VALUES (1, 10), (2, 20)").await.unwrap();
+    // Fractional numeric literal `1.5` must NOT round to 2 and delete/update row 2.
+    let del = sql.execute(&t, default_opts(), "DELETE FROM t_int WHERE id = ?", &[Datum::Float64(1.5)]).await.unwrap();
+    assert_eq!(del.rows_affected, 0);
+    let upd = sql.execute(&t, default_opts(), "UPDATE t_int SET v = 99 WHERE id = ?", &[Datum::Float64(1.5)]).await.unwrap();
+    assert_eq!(upd.rows_affected, 0);
+    assert_eq!(
+        run("SELECT id, v FROM t_int ORDER BY id").await.unwrap().rows,
+        vec![vec![Datum::Int64(1), Datum::Int64(10)], vec![Datum::Int64(2), Datum::Int64(20)]]
+    );
+
+    // Cross-domain numeric literal `1` against VARCHAR PK must agree with SELECT (must NOT
+    // silently cast `1 -> '1'` and wrongly delete `'1'` when `SELECT ... WHERE k = 1` returns 0 rows).
+    run("CREATE TABLE t_str(k VARCHAR(16) PRIMARY KEY, v INT)").await.unwrap();
+    run("INSERT INTO t_str VALUES ('1', 10), ('01', 20)").await.unwrap();
+    let sel_s = sql.execute(&t, default_opts(), "SELECT k FROM t_str WHERE k = ?", &[Datum::Int64(1)]).await.unwrap();
+    let del_s = sql.execute(&t, default_opts(), "DELETE FROM t_str WHERE k = ?", &[Datum::Int64(1)]).await.unwrap();
+    assert_eq!(del_s.rows_affected as usize, sel_s.rows.len());
+    assert_eq!(del_s.rows_affected, 0);
+    assert_eq!(
+        run("SELECT k FROM t_str ORDER BY k").await.unwrap().rows,
+        vec![vec![Datum::String("01".into())], vec![Datum::String("1".into())]]
+    );
+}
+
+#[tokio::test]
+async fn constant_aggregates_and_decimal_extrema_regression() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE t_agg(id INT PRIMARY KEY, amt DECIMAL(10,2))").await.unwrap();
+    run("INSERT INTO t_agg VALUES (1, 10.50), (2, 20.00), (3, 5.25)").await.unwrap();
+    let res = run("SELECT SUM(1), AVG(5), MIN(10), MAX(10), COUNT(*) FROM t_agg").await.unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0].to_string_lossy().as_deref(), Some("3"));
+    assert_eq!(res.rows[0][2].to_string_lossy().as_deref(), Some("10"));
+    assert_eq!(res.rows[0][3].to_string_lossy().as_deref(), Some("10"));
+    assert_eq!(res.rows[0][4], Datum::Int64(3));
+}

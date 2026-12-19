@@ -213,7 +213,7 @@ impl SlabL2Cache {
             return None;
         }
         let mut out = Vec::with_capacity(count);
-        for chunk in body.chunks_exact(SLAB_FOOT_ENTRY_LEN) {
+        for chunk in body.as_chunks::<SLAB_FOOT_ENTRY_LEN>().0 {
             let sst_id = u128::from_le_bytes(chunk[0..16].try_into().unwrap());
             let blk_off = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
             let offset = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
@@ -550,95 +550,7 @@ impl SlabL2Cache {
 
     #[cfg(test)]
     fn append_block(&self, key: BlockCacheKey, payload: &[u8]) {
-        if self.index.contains_key(&key) || payload.is_empty() {
-            return;
-        }
-        let rec_len = SLAB_REC_HDR_LEN as u64 + payload.len() as u64;
-        if SLAB_SEG_HDR_LEN + rec_len > self.seg_size || payload.len() > u32::MAX as usize {
-            return;
-        }
-        let mut frame = Vec::with_capacity(rec_len as usize);
-        frame.extend_from_slice(SLAB_MAGIC);
-        frame.extend_from_slice(&[0u8; 4]);
-        frame.extend_from_slice(&key.sst_id.to_le_bytes());
-        frame.extend_from_slice(&key.offset.to_le_bytes());
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(payload);
-        let crc = crc32fast::hash(&frame[8..]);
-        frame[4..8].copy_from_slice(&crc.to_le_bytes());
-        let (seg_idx, seg_gen, offset, evicted_seg) = {
-            let mut w = self.writer.lock();
-            let mut recycled = None;
-            if w.write_pos == 0 {
-                let seg = &self.segments[w.active_seg];
-                let _wg = seg.io_lock.write();
-                let seq = w.next_seq;
-                w.next_seq = w.next_seq.saturating_add(1);
-                if !Self::write_seg_hdr(&seg.file, seq) {
-                    return;
-                }
-                w.write_pos = SLAB_SEG_HDR_LEN;
-            }
-            if w.write_pos + rec_len > self.seg_size {
-                if w.write_pos > SLAB_SEG_HDR_LEN && w.write_pos < self.seg_size {
-                    let old_seg = &self.segments[w.active_seg];
-                    let _old_wg = old_seg.io_lock.write();
-                    Self::write_seg_footer(old_seg, w.write_pos);
-                }
-                let next_seg = (w.active_seg + 1) % self.segments.len();
-                let seg = &self.segments[next_seg];
-                let _wg = seg.io_lock.write();
-                let old_gen = seg
-                    .generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let old_keys = std::mem::take(&mut *seg.keys.lock());
-                let seq = w.next_seq;
-                w.next_seq = w.next_seq.saturating_add(1);
-                if !Self::write_seg_hdr(&seg.file, seq) {
-                    return;
-                }
-                (w.active_seg, w.write_pos, recycled) = (
-                    next_seg,
-                    SLAB_SEG_HDR_LEN,
-                    Some((next_seg as u32, old_gen, old_keys)),
-                );
-            }
-            let (seg, off) = (&self.segments[w.active_seg], w.write_pos);
-            w.write_pos += rec_len;
-            (w.active_seg as u32, seg.generation.load(ACQ), off, recycled)
-        };
-        if let Some((ev_seg, old_gen, old_keys)) = evicted_seg {
-            let mut freed = 0u64;
-            for (k, _, _) in old_keys {
-                if let Some((_, loc)) = self
-                    .index
-                    .remove_if(&k, |_, loc| loc.seg_idx == ev_seg && loc.seg_gen <= old_gen)
-                {
-                    freed += loc.payload_len as u64;
-                }
-            }
-            if freed > 0 {
-                self.resident_bytes.fetch_sub(freed, RLX);
-            }
-        }
-        let seg = &self.segments[seg_idx as usize];
-        let _rg = seg.io_lock.read();
-        if seg.generation.load(ACQ) == seg_gen && seg.file.write_all_at(&frame, offset).is_ok() {
-            if let Some(prev) = self.index.insert(
-                key,
-                SlabLoc {
-                    seg_idx,
-                    seg_gen,
-                    offset,
-                    payload_len: payload.len() as u32,
-                },
-            ) {
-                self.resident_bytes
-                    .fetch_sub(prev.payload_len as u64, RLX);
-            }
-            seg.keys.lock().push((key, offset, payload.len() as u32));
-            self.resident_bytes.fetch_add(payload.len() as u64, RLX);
-        }
+        self.append_batch(&[(key, B::copy_from_slice(payload), false)]);
     }
 
     fn evict(&self, key: BlockCacheKey) {
@@ -732,17 +644,6 @@ impl TieredCache {
         }
         pub fn l2_segment_count(&self) -> usize {
             self.2.as_ref().map_or(0, |s| s.segment_count())
-        }
-        /// Estimated resident RAM across L1 data cache, Meta cache, and L2 DashMap index (~104B/entry).
-        pub fn estimated_memory_bytes(&self) -> u64 {
-            let l2_idx = self
-                .2
-                .as_ref()
-                .map_or(0, |s| (s.index.len() as u64).saturating_mul(104));
-            self.0
-                .weighted_size()
-                .saturating_add(self.1.weighted_size())
-                .saturating_add(l2_idx)
         }
         pub(crate) fn get_block(&self, k: BlockCacheKey) -> Option<Arc<Db>> {
             let blk = match self.0.get(&k)? {

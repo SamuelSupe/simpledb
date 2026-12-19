@@ -2,7 +2,7 @@
 use super::store::Read;
 use super::{catalog::Draft, store::frame, *};
 use futures::{StreamExt, TryStreamExt, stream};
-use simpledb_catalog::{GlobalTableMeta, TableSchema};
+use simpledb_catalog::GlobalTableMeta;
 use simpledb_common::{ColumnMeta, Datum, Privilege, TenantContext};
 use simpledb_common::{ReadPreference, Row};
 use simpledb_server::internal_dist::{
@@ -12,7 +12,6 @@ use simpledb_server::internal_dist::{
 use simpledb_sql::{
     DistributedPlan, SqlEngine, cell_task,
     dist_cell::join::JoinScan,
-    partial_agg,
 };
 use simpledb_storage::StorageEngine;
 use simpledb_sql::{
@@ -131,6 +130,7 @@ impl DistributedQuery for NativeQueries {
             };
             plan = simpledb_sql::rel_plan::plan_relational_query(context, &bound_q)?;
         }
+        let mut precompiled_select: Option<cell_task::NativeSelectPushdown> = None;
         let native_dispatchable = match &plan {
             DistributedPlan::Relational { .. }
             | DistributedPlan::TwoStageAgg { .. }
@@ -149,17 +149,17 @@ impl DistributedQuery for NativeQueries {
                         sl.access,
                         Some(simpledb_sql::planner::AccessPath::PkPointGet { .. })
                     );
-                !sl.lock_for_update
-                    && !sl.lock_for_share
-                    && !is_oltp_pk_point
-                    && (targets.is_empty()
-                        || cell_task::try_build_select_cell_task(
-                            &meta.schema,
-                            sql,
-                            sel_params,
-                            sl,
-                        )?
-                        .is_some())
+                if !sl.lock_for_update && !sl.lock_for_share && !is_oltp_pk_point {
+                    precompiled_select = cell_task::try_build_select_cell_task(
+                        &meta.schema,
+                        sql,
+                        sel_params,
+                        sl,
+                    )?;
+                    targets.is_empty() || precompiled_select.is_some()
+                } else {
+                    false
+                }
             }
             _ => false,
         };
@@ -196,13 +196,14 @@ impl DistributedQuery for NativeQueries {
                 .await?
             }
             other => {
-                rt.execute_read_plan(
+                rt.execute_read_plan_with_select(
                     &t.tenant_slug,
                     other,
                     ts,
                     ReadPreference::Primary,
                     None,
                     Some(t),
+                    precompiled_select,
                 )
                 .await?
             }
@@ -242,24 +243,6 @@ pub(crate) fn meta_target(m: &GlobalTableMeta) -> TableTarget {
             m.partition_epoch,
         )),
     }
-}
-fn check_local_target(t: &TenantContext, target: &TableTarget, schema: &TableSchema) -> DbResult<()> {
-    if t.tenant_slug != target.tenant
-        || target.table != schema.name
-        || target.stamp
-            != Some((
-                schema.table_id,
-                schema.schema_version,
-                schema
-                    .partition
-                    .as_ref()
-                    .ok_or(DbError::WriterFenced)?
-                    .epoch,
-            ))
-    {
-        return Err(DbError::WriterFenced);
-    }
-    t.check_privilege(&target.db, Some(&target.table), Privilege::Select)
 }
 
 impl DistributedRuntime {
@@ -353,215 +336,48 @@ impl DistributedRuntime {
         let shard = self.state.shard(id).await?;
         let local_node = self.state.cluster.net.local();
         let home = self.state.cluster.compute_home(id);
-        // Phase 3 direct local execution: execute directly in-process when this
-        // node is the deterministic home replica for shard `id` (zero RPC/JSON/
-        // bincode/2nd ReadIndex while spreading shards 1-per-node across the
-        // cluster so every node keeps its dedicated shard hot in L1 cache!).
+        // Phase 3 direct local execution: execute directly in-process via the shared
+        // `Cluster::execute_native_compute` path when this node is the deterministic home replica.
         if home == Some(local_node)
             && let Some(view) = &shard.view
         {
             let eff_ts = ts.min(view.limit());
             let eng: Arc<dyn StorageEngine> = view.clone();
-            let budget = self
+            let cache_req = match op.as_ref() {
+                DistReadOp::PartialAgg(_, plan, writes)
+                    if writes.is_empty()
+                        && simpledb_server::internal_dist::partial_agg_is_copr_cacheable_pub(plan) =>
+                {
+                    Some(self.cached_op_bytes(&op)?)
+                }
+                DistReadOp::CellTask(_, None, spec)
+                    if secondary.is_none()
+                        && simpledb_server::internal_dist::cell_task_is_copr_cacheable(spec) =>
+                {
+                    Some(self.cached_op_bytes(&op)?)
+                }
+                _ => None,
+            };
+            return match self
                 .state
                 .cluster
-                .cell_budget(&self.tenant, self.qos.deadline);
-            return match op.as_ref() {
-                DistReadOp::CellTask(pt, None, spec) if secondary.is_none() => {
-                    check_local_target(&self.tenant, pt, &primary.schema)?;
-                    let cacheable = simpledb_server::internal_dist::cell_task_is_copr_cacheable(spec);
-                    if cacheable {
-                        let req_bytes = self.cached_op_bytes(&op)?;
-                        let eng_c = eng.clone();
-                        let schema_c = primary.schema.clone();
-                        let tid = self.tenant.tenant_id;
-                        let spec_c = spec.clone();
-                        let wire = self
-                            .state
-                            .cluster
-                            .exec_cached_local_native(
-                                &eng,
-                                tid,
-                                &primary.schema,
-                                eff_ts,
-                                12,
-                                true,
-                                &req_bytes,
-                                move || async move {
-                                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                                    let out = self
-                                        .state
-                                        .cluster
-                                        .run_olap(async move {
-                                            cell_task::execute_cell_task(
-                                                &eng_c,
-                                                &schema_c,
-                                                None,
-                                                tid,
-                                                eff_ts,
-                                                spec_c,
-                                                budget,
-                                            )
-                                            .await
-                                            .map_err(|e| e.error)
-                                        })
-                                        .await?;
-                                    let raw_bytes =
-                                        bincode::serialize(&DistRpcResp::CellTask(out))
-                                            .map_err(crate::int_err)?;
-                                    if raw_bytes.len() > 32 << 20 {
-                                        return Err(simpledb_sql::cell_task::paged_join_refusal());
-                                    }
-                                    Ok(bytes::Bytes::from(
-                                        simpledb_storage::compress_rpc_lz4(&raw_bytes),
-                                    ))
-                                },
-                            )
-                            .await?;
-                        let dec = simpledb_storage::decompress_rpc_lz4(&wire, 32 << 20)?;
-                        return bincode_decode_rpc(&dec);
-                    }
-                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                    let eng_c = eng.clone();
-                    let schema_c = primary.schema.clone();
-                    let tid = self.tenant.tenant_id;
-                    let spec_c = spec.clone();
-                    let out = self
-                        .state
-                        .cluster
-                        .run_olap(async move {
-                            cell_task::execute_cell_task(
-                                &eng_c,
-                                &schema_c,
-                                None,
-                                tid,
-                                eff_ts,
-                                spec_c,
-                                budget,
-                            )
-                            .await
-                            .map_err(|e| e.error)
-                        })
-                        .await?;
-                    Ok(DistRpcResp::CellTask(out))
+                .execute_native_compute(
+                    eng,
+                    eff_ts,
+                    &self.tenant,
+                    Arc::new(primary.schema.clone()),
+                    secondary.map(|s| Arc::new(s.schema.clone())),
+                    (*op).clone(),
+                    Some(self.qos.deadline),
+                    cache_req.as_ref(),
+                )
+                .await?
+            {
+                Ok(resp) => Ok(resp),
+                Err(wire) => {
+                    let dec = simpledb_storage::decompress_rpc_lz4(&wire, 32 << 20)?;
+                    bincode_decode_rpc(&dec)
                 }
-                DistReadOp::CellTask(pt, st, spec) => {
-                    check_local_target(&self.tenant, pt, &primary.schema)?;
-                    match (st, secondary) {
-                        (Some(target), Some(meta)) => {
-                            check_local_target(&self.tenant, target, &meta.schema)?;
-                        }
-                        (None, None) => {}
-                        _ => return Err(DbError::WriterFenced),
-                    }
-                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                    let out = cell_task::execute_cell_task_ref(
-                        &eng,
-                        &primary.schema,
-                        secondary.map(|s| &s.schema),
-                        self.tenant.tenant_id,
-                        eff_ts,
-                        spec,
-                        budget,
-                    )
-                    .await
-                    .map_err(|e| e.error)?;
-                    Ok(DistRpcResp::CellTask(out))
-                }
-                DistReadOp::JoinPage(pt, after, scan) if secondary.is_none() => {
-                    check_local_target(&self.tenant, pt, &primary.schema)?;
-                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                    let compiled = scan.compile(&primary.schema)?;
-                    let (rows, next) = compiled
-                        .direct_page(
-                            eng.as_ref(),
-                            &primary.schema,
-                            self.tenant.tenant_id,
-                            eff_ts,
-                            after.as_ref(),
-                            budget,
-                        )
-                        .await?;
-                    Ok(DistRpcResp::RowPage(rows, next))
-                }
-                DistReadOp::PartialAgg(pt, plan, writes) if writes.is_empty() => {
-                    check_local_target(&self.tenant, pt, &primary.schema)?;
-                    let cacheable =
-                        simpledb_server::internal_dist::partial_agg_is_copr_cacheable_pub(plan);
-                    if cacheable {
-                        let req_bytes = self.cached_op_bytes(&op)?;
-                        let eng_c = eng.clone();
-                        let schema_c = primary.schema.clone();
-                        let tid = self.tenant.tenant_id;
-                        let plan_c = plan.clone();
-                        let wire = self
-                            .state
-                            .cluster
-                            .exec_cached_local_native(
-                                &eng,
-                                tid,
-                                &primary.schema,
-                                eff_ts,
-                                11,
-                                true,
-                                &req_bytes,
-                                move || async move {
-                                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                                    let partial = self
-                                        .state
-                                        .cluster
-                                        .run_olap(async move {
-                                            partial_agg::execute_partial_agg_with_overlay_budgeted(
-                                                &eng_c,
-                                                &schema_c,
-                                                tid,
-                                                &plan_c,
-                                                eff_ts,
-                                                &Default::default(),
-                                                budget,
-                                            )
-                                            .await
-                                        })
-                                        .await?;
-                                    let raw_bytes =
-                                        bincode::serialize(&DistRpcResp::PartialAgg(partial))
-                                            .map_err(crate::int_err)?;
-                                    if raw_bytes.len() > 32 << 20 {
-                                        return Err(simpledb_sql::cell_task::paged_join_refusal());
-                                    }
-                                    Ok(bytes::Bytes::from(
-                                        simpledb_storage::compress_rpc_lz4(&raw_bytes),
-                                    ))
-                                },
-                            )
-                            .await?;
-                        let dec = simpledb_storage::decompress_rpc_lz4(&wire, 32 << 20)?;
-                        return bincode_decode_rpc(&dec);
-                    }
-                    let _permit = self.state.cluster.acquire_olap_permit().await?;
-                    let eng_c = eng.clone();
-                    let schema_c = primary.schema.clone();
-                    let tid = self.tenant.tenant_id;
-                    let plan_c = plan.clone();
-                    let partial = self
-                        .state
-                        .cluster
-                        .run_olap(async move {
-                            partial_agg::execute_partial_agg_with_overlay_budgeted(
-                                &eng_c,
-                                &schema_c,
-                                tid,
-                                &plan_c,
-                                eff_ts,
-                                &Default::default(),
-                                budget,
-                            )
-                            .await
-                        })
-                        .await?;
-                    Ok(DistRpcResp::PartialAgg(partial))
-                }
-                _ => Err(DbError::Unsupported("invalid native read task".into())),
             };
         }
         let ctx_key = (primary.schema.table_id, secondary.map(|s| s.schema.table_id));
@@ -630,7 +446,42 @@ impl DistributedRuntime {
         let dec = simpledb_storage::decompress_rpc_lz4(&raw, 32 << 20)?;
         bincode_decode_rpc(&dec)
     }
+    fn fanout_cells<'a>(
+        &'a self,
+        meta: &Arc<GlobalTableMeta>,
+        targets: Vec<simpledb_catalog::PartitionPlacement>,
+        ts: u64,
+        pref: ReadPreference,
+        op: Arc<DistReadOp>,
+    ) -> impl futures::Stream<Item = DbResult<DistRpcResp>> + 'a {
+        let mut seen = HashSet::new();
+        let meta = meta.clone();
+        stream::iter(
+            targets
+                .into_iter()
+                .filter_map(move |p| seen.insert(p.cell_id.clone()).then_some(p.cell_id)),
+        )
+        .map(move |cid| {
+            let (op, m) = (op.clone(), meta.clone());
+            async move { self.partial_read_retry(&m, None, &cid, ts, pref, op).await }
+        })
+        .buffer_unordered(8)
+    }
+
     pub(crate) async fn execute_read_plan(
+        &self,
+        slug: &str,
+        p: DistributedPlan,
+        ts: u64,
+        pref: ReadPreference,
+        staged: Option<&StagedMap>,
+        tenant: Option<&TenantContext>,
+    ) -> DbResult<ExecutionOutput> {
+        self.execute_read_plan_with_select(slug, p, ts, pref, staged, tenant, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_read_plan_with_select(
         &self,
         _slug: &str,
         p: DistributedPlan,
@@ -638,6 +489,7 @@ impl DistributedRuntime {
         pref: ReadPreference,
         _staged: Option<&StagedMap>,
         _tenant: Option<&TenantContext>,
+        precompiled_select: Option<cell_task::NativeSelectPushdown>,
     ) -> DbResult<ExecutionOutput> {
         match p {
             DistributedPlan::DistributedSelect {
@@ -647,31 +499,18 @@ impl DistributedRuntime {
                 params,
                 sl,
             } => {
-                if let Some(pushdown) =
-                    cell_task::try_build_select_cell_task(&meta.schema, &sql, &params, &sl)?
-                {
+                let pushdown = match precompiled_select {
+                    Some(pd) => Some(pd),
+                    None => cell_task::try_build_select_cell_task(&meta.schema, &sql, &params, &sl)?,
+                };
+                if let Some(pushdown) = pushdown {
                     if targets.is_empty() {
                         let mut out = ExecutionOutput::empty_ok(ts);
                         out.columns = pushdown.columns;
                         return Ok(out);
                     }
-                    let mut seen = HashSet::new();
-                    let op = Arc::new(DistReadOp::CellTask(
-                        meta_target(&meta),
-                        None,
-                        pushdown.spec,
-                    ));
-                    let mut results = stream::iter(
-                        targets
-                            .into_iter()
-                            .filter_map(|p| seen.insert(p.cell_id.clone()).then_some(p.cell_id)),
-                    )
-                    .map(|cid| {
-                        let op = op.clone();
-                        let m = meta.clone();
-                        async move { self.partial_read_retry(&m, None, &cid, ts, pref, op).await }
-                    })
-                    .buffer_unordered(8);
+                    let op = Arc::new(DistReadOp::CellTask(meta_target(&meta), None, pushdown.spec));
+                    let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
                     let mut all_rows: Vec<Row> = Vec::new();
                     while let Some(reply) = results.try_next().await? {
                         self.qos.check_deadline()?;
@@ -775,19 +614,8 @@ impl DistributedRuntime {
                 {
                     let mut full_rows = Vec::new();
                     if !targets.is_empty() {
-                        let mut seen = HashSet::new();
                         let op = Arc::new(DistReadOp::CellTask(meta_target(&meta), None, spec));
-                        let mut results = stream::iter(targets.into_iter().filter_map(|p| {
-                            seen.insert(p.cell_id.clone()).then_some(p.cell_id)
-                        }))
-                        .map(|cid| {
-                            let op = op.clone();
-                            let m = meta.clone();
-                            async move {
-                                self.partial_read_retry(&m, None, &cid, ts, pref, op).await
-                            }
-                        })
-                        .buffer_unordered(8);
+                        let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
                         let width = meta.schema.columns.len();
                         while let Some(reply) = results.try_next().await? {
                             self.qos.check_deadline()?;
@@ -835,23 +663,12 @@ impl DistributedRuntime {
                     &partial_plan,
                     Some(&meta.schema),
                 )?;
-                let mut seen = HashSet::new();
                 let op = Arc::new(DistReadOp::PartialAgg(
                     meta_target(&meta),
                     partial_plan.clone(),
                     vec![],
                 ));
-                let mut results = stream::iter(
-                    targets
-                        .into_iter()
-                        .filter_map(|p| seen.insert(p.cell_id.clone()).then_some(p.cell_id)),
-                )
-                .map(|cid| {
-                    let op = op.clone();
-                    let m = meta.clone();
-                    async move { self.partial_read_retry(&m, None, &cid, ts, pref, op).await }
-                })
-                .buffer_unordered(8);
+                let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
                 while let Some(reply) = results.try_next().await? {
                     self.qos.check_deadline()?;
                     let DistRpcResp::PartialAgg(batch) = reply else {

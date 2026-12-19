@@ -25,6 +25,43 @@
 - 单个 etcd 成员退出后，WAL 提交会放弃失效的首选连接。在原请求预算内只允许重试带相同槽位、内容、写入代次和租约条件的事务。不能据此重放整条 SQL。失去多数派时还可能出现网络超时，客户端仍须按未知结果处理。
 - etcd 与对象的备份须覆盖同一可恢复历史。禁止用旧快照覆盖正在服务的集群、手工回退任期、强删认领或清空前缀。
 
+### 主资格、同步写入与故障定位
+
+节点保活遇到传输错误时暂停新认领和本地路由授权，在原有效期内复核同一个租约、节点注册和存储绑定。复核期间不会延长原期限。明确失去身份或超过本地期限后必须重新注册。LS 续租回复还要通过原主期限和 keeper 期限中较早的一个。重复续租遇到已写入的目标值时，在同一 etcd revision 复核认领、任期、发布租约、节点租约和存储绑定。
+
+Router 将路由探测和报告发布分开，调度只消费已发布且仍新鲜的观测。若仅因观测超时无法分发，允许在剩余请求预算内等最多 500 ms 取得新的有效主路由。显式撤销、缺少有效主或发现更高任期时不会沿用旧地址。使用 `simpledb_route_expired_waits_total` 与 `simpledb_route_expired_recovered_total` 区分等待和恢复。
+
+普通单行自动提交 INSERT 在具备显式主键、分区有效、无附加索引和复杂列规则等条件下，可合并为一次远端 1PC 调用。节点仍执行写门控、配额、纪元和 MVCC 检查，等待同步决议。IGNORE、UPSERT、多行、显式事务和带幂等键的请求保留原路径。通过 Router 的 `simpledb_dist_direct_inserts_total` 观察成功次数。可在启动 Router 或融合 Server 前设置 `SIMPLEDB_DIRECT_INSERT=off` 回退。此开关与 `--local-ops` 独立。
+
+受管进程为 LS 续租预热通过线性读验证的 etcd 成员连接，复用已有 TLS 和鉴权。一次 keeper 或条件更新最多有两个尝试。首请求慢到剩余时间的四分之一或 100 ms（取较小者）时，可在原期限内向其他成员补发。补发前先在不同成员执行有时限的线性一致读，避免两次条件事务一起滞留在旧 Leader 上。选举中可在原期限内轮换探测，最多 8 次，只补发一次条件事务。探测成功不能延长租期。重建 keeper 流必须取得同一租约的正 TTL，LS 必须同时持有有效的 keeper、主记录和节点注册。慢成员有替代路径时可避免不必要的切换。若多数派无法及时返回证明，旧主必须按原期限停止服务。
+
+以下开关在进程启动时读取。对照实验应在所有对应进程使用相同设置，并保留原写入持久性、租期和配额。
+
+| 启动项 | 默认行为及对照方式 |
+| --- | --- |
+| `SIMPLEDB_HA_ALTERNATES` | 为受管 LS 启用独立成员连接和有上限的补发。设为 `off` 关闭预热和补发，仍校验有效期及身份 |
+| `SIMPLEDB_PENDING_COALESCE` | 自适应非 voter 复制 WAL 在等待上一批持久化时收集请求，完成后只取已就绪请求。空闲首笔不加定时器。保留事务、租户、字节和控制操作边界。`legacy` 恢复上一版确认后增量收批，`off` 或 `0` 关闭该增量分支 |
+| `SIMPLEDB_TSO_ALLOC_BATCH`、`SIMPLEDB_TSO_ADVANCE_BATCH` | 远程分配和推进分别控制。默认先取已到请求，低于目标时至多让出一次调度。`ready` 只取已到请求，`timed` 达目标即结束定时收集，`legacy` 恢复旧等待。当配置的等待为零时均只取已到请求 |
+| `SIMPLEDB_WAL_ADMISSION` | 受管写入在排序前按确认均值、近期峰值和队龄计算 20–150 ms 余量，续租更新或失效唤醒，不越过原期限。`legacy` 恢复均值和轮询 |
+| `SIMPLEDB_WAL_CONFIRMATION` | 受管 pending WAL 约在 40、150、350 ms 发起有界查证，第二次可换成员。缺少权威结果时仍返回未知，禁止重放 SQL。`legacy` 恢复原串行查证 |
+| `SIMPLEDB_WAL_ARCHIVE_PACING` | 受管 pending 归档按 LS 错开，共享两个归档并发名额。仍有剩余数据时继续排空。`off` 关闭错峰与并发限制 |
+| `SIMPLEDB_WAL_RECOVERY_BATCH` | 受管 pending WAL 每次最多读 8 个连续槽位，同一 revision 核对索引、epoch、路径和摘要。每个受管会话最多 16 个并发范围读。与归档交错时退回逐条解析，身份或摘要冲突即报错。`off` 使用逐条读 |
+
+发生异常时先按节点、boot、LS、任期和 writer epoch 查找 `primary fenced first cause`，再关联 `HA renewal stopped`、`HA revoking primary lease` 和 `WAL persist failed`。同一实例可能收到多条后续错误。计划停机及迁主需单独标注。租约标识仅用于受控日志。在各主分片的 `/ls/<ls>/v1/metrics` 读取以下 `simpledb_wal_` 指标，计数器按同一任期取差。
+
+| 指标后缀 | 排查用途 |
+| --- | --- |
+| `lease_admission_waits_total` | 临近主资格截止时，排序前等待续租的次数 |
+| `proposal_attempts_total`、`proposal_retries_total` | etcd pending 槽位实际提议和重发次数 |
+| `confirmation_probes_total`、`confirmation_resolved_total`、`proposal_unknown_total` | 查证次数、取得结论次数、查证后仍无结论次数。HTTP 未知结果另按响应统计 |
+| `pending_fallback_total`、`archive_batches_total`、`archive_publish_us_total` | 同步后备路径、已发布归档批数和发布耗时 |
+| `pending_snapshot_batches`、`pending_snapshot_oldest_ms` | 最近一次归档扫描时的积压和最老年龄，可能滞后。另看进程内 `pending_transactions` 和可见、持久 LSN 差 |
+| `previous_batch_wait_us_total`、`overlap_batches_total`、`overlap_extra_txns_total` | 前批等待、重叠收批次数与期间增加的请求数。重叠时间不可再加到提议耗时上 |
+| `collect_budget_us_total`、`collect_elapsed_us_total`、`collect_overshoot_us_total`、`collect_windows_total`、`collect_empty_total`、`collect_extra_txns_total` | 旧定时收批的预算、实耗、超时量、窗口、空窗和净增请求 |
+| `proposal_elapsed_us_total`、`confirmation_elapsed_us_total`、`confirm_over_100ms_total` | 提议路径、并发查证耗时和持久化超过 100 ms 的批数 |
+
+在 SQL 入口的 `/v1/metrics` 读取 `simpledb_dist_tso_local`，对远端分配与推进分别按 `simpledb_dist_tso_{alloc,advance}_{calls,requests,collect_us,rpc_us}_total` 取差。单阶段提交另看 `simpledb_dist_one_pc_rpc_us_total` 和 `simpledb_dist_one_pc_advance_us_total`。用 `HA alternate keeper`、`HA alternate CAS`、`HA slow renewal` 和 `HA promotion phases` 对齐切换时间线。定速压测按 `planned` 统计计划量，`unsent` 包含窗口末尾来不及发出的 `tail_unsent`，`within_100ms` 按计划时间起算。
+
 ### 管理状态与操作
 
 运行 `simpledb cluster status --managed-cluster prod --format json`。命令成功表示读取到受管配置和观测信息，发布流量前仍需检查各项状态。
@@ -100,6 +137,12 @@ python3 "$tests/managed_local_bench.py" --bin "$bin" --topology fused \
 
 ## 复现故障演练
 
+以下 `direct_insert` 用例检查并发同键、重复键、IGNORE、多行及幂等键回放。`member_stall` 依次暂停两个非 Leader 成员各 2.2 秒，检查暂停期间三个 LS 可写且任期不变，恢复后核对读写。该用例模拟连接未断但成员进程无响应，不能替代真实的 WAL 刷盘延迟注入。`lease_stall` 仅对演练创建的三个 etcd 进程发送暂停及恢复信号。在当前 2 秒 LS 租约配置下，检查约 350、900 ms 暂停后任期不变，2.4 秒暂停时三个旧主都不可写。对所有在途请求按主键核查，确认写不可丢，明确拒绝不可见，未知结果单独记录，重启后再次核对。
+
+单独运行 `leader_turnover` 时，仅测试用 etcd 使用 50 ms 心跳、300 ms 选举超时。连续三次终止并重新加入当前 Leader，单次选举应小于 1 秒，LS 任期不变且每次恢复后均能确认写入。若选举本身超时，需另查多数派中断时长。该测试不更改 SimpleDB 的租期、配额或同步写入设置。
+
+另一个针对丢回包的测试需要独立的测试用 etcd。设置 `SIMPLEDB_TEST_ETCD_ENDPOINTS` 后执行 `cargo test --locked --release -p simpledb-storage --test coord_etcd_full_and_proptest live_lost_renewal_reply_rechecks_registration_and_binding -- --exact --ignored`。同一续租事务写入成功后，分别替换成员租约和存储绑定，旧主不得靠重复的 leader 值重新取得资格。
+
 原址重启时，上一个进程的 TSO 租约可能仍然有效。使用 etcd 选主的内嵌 TSO 在启动时保留 8 秒的重试窗口。遇到租约刚过期或已由另一台 Router 接管的情况，Router 重新发现主节点，避免向自身转发或抢占有效租约。
 
 旧版接管和灾难演练冷启动后，脚本等待两台 Router 都注册、集群恢复服务与冗余，并在一秒内连续从两端读回预期行集。行集不符会立即失败。持续写入场景在两台 Router 都就绪后，按每笔请求的结果核对冷启动数据。
@@ -111,6 +154,9 @@ cargo build --locked --release --bin simpledb --bin simpledb-cli
 export SIMPLEDB_CLI_BIN="${CARGO_TARGET_DIR:-target}/release/simpledb-cli"
 bin="${CARGO_TARGET_DIR:-target}/release/simpledb"
 drill=crates/simpledb-bin/tests/managed_ha_drill.py
+python3 "$drill" --bin "$bin" --topology fused --local-ops read --wal etcd_pending \
+  --scenario direct_insert member_stall lease_stall session disaster
+python3 "$drill" --bin "$bin" --topology fused --local-ops read --scenario leader_turnover
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --release --workspace --no-fail-fast -- --test-threads=4
 for mode in etcd_pending s3_sync; do

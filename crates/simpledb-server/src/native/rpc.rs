@@ -214,7 +214,7 @@ pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbR
         Call::DataRead(_, DataRead::Compute { deadline_ms, .. })
         | Call::CertifiedCompute { deadline_ms, .. } => {
             if *deadline_ms > 0 {
-                ((*deadline_ms + 999) / 1000).saturating_add(2).clamp(2, 32)
+                (*deadline_ms).div_ceil(1000).saturating_add(2).clamp(2, 32)
             } else {
                 32
             }
@@ -308,9 +308,9 @@ impl Cluster {
         if let Some(p) = &self._meta_pool {
             bytes.insert(META, p.journal().bytes());
         }
-        static HOST_STATS_CACHE: std::sync::OnceLock<
-            parking_lot::Mutex<Option<(std::path::PathBuf, std::time::Instant, u64, u64, Option<(u64, u64)>)>>,
-        > = std::sync::OnceLock::new();
+        type HostStatsEntry = (std::path::PathBuf, std::time::Instant, u64, u64, Option<(u64, u64)>);
+        static HOST_STATS_CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<HostStatsEntry>>> =
+            std::sync::OnceLock::new();
         let (available, disk, cpu) = {
             let mut g = HOST_STATS_CACHE.get_or_init(|| parking_lot::Mutex::new(None)).lock();
             if let Some((ref p, at, avail, total, cpu)) = *g

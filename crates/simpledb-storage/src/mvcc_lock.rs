@@ -320,13 +320,6 @@ impl CellLockTable {
             self.read_barrier(ts);
             self.nonempty_shard(Self::key_tbl(k))?.0.read().locks.get(k).and_then(|(l, _)| l.blocks_read(ts).then(|| l.clone()))
         }
-        pub fn record_range_read_and_snapshot_locks(&self, t: Tid, b: Tbl, ts: u64) -> Vec<(B, Arc<Ml>)> {
-            self.read_barrier(ts); let s = some_or!(self.nonempty_shard((t, b)) => return vec![]);
-            s.0.read().locks.iter().filter(|(_, (l, _))| l.blocks_read(ts)).filter_map(|(k, (l, _))| parse_lk(k).map(|(_, _, lk)| (B::copy_from_slice(lk), l.clone()))).collect()
-        }
-        pub fn update_owned_lock(&self, k: &B, upd: Ml) {
-            if let Some(s) = self.0.get(&Self::key_tbl(k)) && let Some(e) = s.0.write().locks.get_mut(k) && e.0.start_ts == upd.start_ts { e.0 = Arc::new(upd); }
-        }
         pub fn push_min_commit_ts(&self, k: &B, sts: u64, min_ts: u64) -> Option<Ml> {
             let s = self.0.get(&Self::key_tbl(k))?; let mut g = s.0.write(); let e = g.locks.get_mut(k)?; ret_if!(e.0.start_ts != sts, None);
             let mut upd = (*e.0).clone(); when!(min_ts > upd.min_commit_ts => upd.min_commit_ts = min_ts; e.0 = Arc::new(upd.clone())); Some(upd)

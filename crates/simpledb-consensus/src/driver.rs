@@ -1021,8 +1021,8 @@ impl Driver {
         let transferring = r.lead_transferee.is_some();
         let is_voter = self.cached_conf.0.contains(&self.spec.peer);
         if let Some(ep) = self.endpoint.upgrade() {
-            ep.applied.store(self.applied, Ordering::Release);
-            ep.committed.store(committed, Ordering::Release);
+            ep.applied.fetch_max(self.applied, Ordering::AcqRel);
+            ep.committed.fetch_max(committed, Ordering::AcqRel);
             ep.stable.store(stable, Ordering::Release);
             ep.config_index.store(self.last_config, Ordering::Release);
             ep.term.store(r.term, Ordering::Release);
@@ -1473,6 +1473,11 @@ impl Driver {
                 self.applied = md.index;
                 self.dispatched_apply = md.index;
                 self.applied_term = md.term;
+                if let Some(ep) = self.endpoint.upgrade() {
+                    ep.applied.store(md.index, Ordering::Release);
+                    ep.committed
+                        .store(self.node.raft.raft_log.committed.max(md.index), Ordering::Release);
+                }
             }
             let mut send = rd.take_persisted_messages();
             let mut apply = rd.take_committed_entries();
@@ -1504,6 +1509,10 @@ impl Driver {
             }
             self.dispatch(send, &mut failed);
             self.report_failures(failed);
+            if let Some(ep) = self.endpoint.upgrade() {
+                ep.committed
+                    .fetch_max(self.node.raft.raft_log.committed, Ordering::AcqRel);
+            }
             self.dispatch_apply_batch(apply).await?;
             self.try_drain_apply()?;
         }
@@ -1844,7 +1853,15 @@ impl Driver {
                             tracing::debug!(target: "simpledb::scheduling", "native-meta-late-us {}", scheduled.elapsed().as_micros());
                         }
                         self.node.tick();
-                        self.maybe_refresh_lease();
+                        if !self.can_hold_lease() {
+                            self.invalidate_lease();
+                            if let Some(ep) = self.endpoint.upgrade() {
+                                ep.serving.store(false, Ordering::Release);
+                                ep.term.store(self.node.raft.term, Ordering::Release);
+                            }
+                        } else {
+                            self.maybe_refresh_lease();
+                        }
                         None
                     },
                     next=inbox.rx.recv()=>match next{Some(e)=>Some(e),None=>break}
@@ -2030,6 +2047,15 @@ impl Driver {
                         if let Err(e) = self.node.step(msg) {
                             tracing::debug!(%e,"dropped raft message");
                         } else {
+                            // Immediately revoke any active leader lease & serving flag on step-down
+                            // or term bump strictly BEFORE `ready()` persists or dispatches replies.
+                            if !self.can_hold_lease() {
+                                self.invalidate_lease();
+                                if let Some(ep) = self.endpoint.upgrade() {
+                                    ep.serving.store(false, Ordering::Release);
+                                    ep.term.store(self.node.raft.term, Ordering::Release);
+                                }
+                            }
                             if ack && self.node.raft.prs().get(from).is_some() {
                                 self.last_ack.insert(from, (term, Instant::now()));
                             }

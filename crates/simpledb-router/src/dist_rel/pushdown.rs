@@ -94,6 +94,7 @@ pub fn coerce_exact_pk_datum(v: Datum, probe_dt: &DataType) -> Option<Datum> {
 }
 
 /// Resolve an equi-join pair `(lsql, rsql)` to `(probe_proj_ci, probe_phys_ci, small_step, small_coll)`.
+#[allow(clippy::too_many_arguments)]
 fn resolve_probe_equi_pair(
     lsql: &str,
     rsql: &str,
@@ -213,6 +214,7 @@ fn prefer_eval_left_first(left: &RelPlan, right: &RelPlan, jp: &JoinParams, clea
 
 /// Extract routed per-Cell `BatchKeys` when `small` joins against `probe` on its COMPLETE PRIMARY KEY
 /// with strictly bijective non-lossy PK types (Bug B6 fix).
+#[allow(clippy::type_complexity)]
 fn try_extract_batch_keys(small: &Batch, small_is_left: bool, probe: &LeafRef<'_>, jp: &JoinParams) -> DbResult<Option<Vec<(String, Vec<Bytes>)>>> {
     if small.run.count == 0 || small.run.count > MAX_BATCH_LOOKUP_KEYS || !small.run.is_in_memory() {
         return Ok(None);

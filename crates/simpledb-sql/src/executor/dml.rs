@@ -155,6 +155,10 @@ afns! {
                 let mut next_ai: u64 = store.iter().filter_map(|r| {
                     ts.columns.iter().enumerate().find(|(_, c)| c.auto_increment).and_then(|(i, _)| r[i].as_decimal().and_then(|d| d.to_u64()))
                 }).max().unwrap_or(0) + 1;
+                let mut pk_index: HashMap<Bytes, usize> = HashMap::with_capacity(store.len() + raw_rows.len());
+                for (pos, existing) in store.iter().enumerate() {
+                    pk_index.insert(encode_table_pk_suffix(ts, existing), pos);
+                }
                 for in_row in raw_rows {
                     let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                     let mut row = vec![D::Null; ncols];
@@ -178,8 +182,7 @@ afns! {
                         if ignore_errs { continue; } else { return Err(e); }
                     }
                     let new_pk = encode_table_pk_suffix(ts, &row);
-                    let dup_pos = store.iter().position(|r| encode_table_pk_suffix(ts, r) == new_pk);
-                    if let Some(pos) = dup_pos {
+                    if let Some(&pos) = pk_index.get(&new_pk) {
                         if replace_into {
                             store[pos] = row.clone(); aff += 2;
                             if returning.is_some() { ret_rows.push(row); }
@@ -190,6 +193,8 @@ afns! {
                         }
                     } else {
                         if returning.is_some() { ret_rows.push(row.clone()); }
+                        let pos = store.len();
+                        pk_index.insert(new_pk, pos);
                         store.push(row); aff += 1;
                     }
                 }

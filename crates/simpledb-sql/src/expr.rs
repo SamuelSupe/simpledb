@@ -51,6 +51,7 @@ items! {
     static JSON_PATH_CACHE: OnceLock<DashMap<String, Arc<JsonPath>>> = OnceLock::new();
     static JSON_SCHEMA_CACHE: OnceLock<DashMap<String, Arc<CompiledSchema>>> = OnceLock::new();
     static IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledInSet>>> = OnceLock::new();
+    static TUPLE_IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledTupleInSet>>> = OnceLock::new();
     static FN_TEMPLATE: OnceLock<Function> = OnceLock::new();
     type EvalCtx<'a> = (&'a [Datum], &'a RowScope);
 }
@@ -121,12 +122,31 @@ fn eval_concat<'a>(args: impl IntoIterator<Item = &'a D>, sep: Option<&str>, op:
 items! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub enum EqKey { Val(Datum), Gbk(Vec<u8>) }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum InSetHomo { None, Int64, Date, Timestamp, Bool, Bytes, Str, Decimal }
+    enum FastInHash {
+        Int64(std::collections::HashSet<i64>),
+        Date(std::collections::HashSet<i32>),
+        Timestamp(std::collections::HashSet<i64>),
+        Bytes(std::collections::HashSet<bytes::Bytes>),
+        Bool(u8),
+    }
     pub struct CompiledInSet {
-        pub has_null: bool, pub(crate) needs_sql_comparison: bool, pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>,
+        pub has_null: bool, pub(crate) needs_sql_comparison: bool, pub(crate) homo: InSetHomo,
+        pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>,
         ci_set: OnceLock<(Collation, Vec<Datum>)>,
+        fast_hash: OnceLock<FastInHash>,
+    }
+    pub struct CompiledTupleInSet {
+        pub width: usize,
+        pub rhs_colls: Vec<(Collation, Coercibility)>,
+        complete_rows: Vec<Vec<Datum>>,
+        null_rows: Vec<Vec<Datum>>,
+        complete_needs_exact: bool,
+        fast_set: OnceLock<(Vec<Collation>, std::collections::HashSet<Vec<EqKey>>)>,
     }
     #[derive(Default)]
-    pub struct InSetScope(Vec<u64>);
+    pub struct InSetScope(Vec<u64>, Vec<u64>);
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum LikePat<T> { Any, One, Lit(T) }
     pub enum CompiledLikePat {
@@ -177,21 +197,119 @@ impl CompiledInSet {
         pub fn new_with_collation_info(items: Vec<Datum>, (collation, coercibility): (Collation, Coercibility)) -> Arc<Self> => {
             let has_null = items.iter().any(D::is_null); let mut vals: Vec<_> = items.into_iter().filter(|d| !d.is_null()).collect();
             let n = vals.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_))); vals.sort_unstable();
-            vals.dedup(); Arc::new(mk!(Self => has_null, needs_sql_comparison: n, collation, coercibility, vals, ci_set: OnceLock::new()))
+            vals.dedup();
+            let homo = match vals.first() {
+                Some(D::Int64(_)) if vals.iter().all(|d| matches!(d, D::Int64(_))) => InSetHomo::Int64,
+                Some(D::Date(_)) if vals.iter().all(|d| matches!(d, D::Date(_))) => InSetHomo::Date,
+                Some(D::Timestamp(_)) if vals.iter().all(|d| matches!(d, D::Timestamp(_))) => InSetHomo::Timestamp,
+                Some(D::Bool(_)) if vals.iter().all(|d| matches!(d, D::Bool(_))) => InSetHomo::Bool,
+                Some(D::Bytes(_)) if vals.iter().all(|d| matches!(d, D::Bytes(_))) => InSetHomo::Bytes,
+                Some(D::String(_)) if vals.iter().all(|d| matches!(d, D::String(_))) => InSetHomo::Str,
+                Some(D::Decimal(_)) if vals.iter().all(|d| matches!(d, D::Decimal(_))) => InSetHomo::Decimal,
+                _ => InSetHomo::None,
+            };
+            Arc::new(mk!(Self => has_null, needs_sql_comparison: n, homo, collation, coercibility, vals, ci_set: OnceLock::new(), fast_hash: OnceLock::new()))
         };
         #[inline] pub fn eval(&self, tv: &Datum, negated: bool, col: Collation) -> Datum => {
             ret_if!(self.vals.is_empty() && !self.has_null => D::Bool(negated)); ret_if!(tv.is_null() => D::Null);
+            let finish = |hit: bool| iff!(hit => D::Bool(!negated) => iff!(self.has_null => D::Null => D::Bool(negated)));
+            match (self.homo, tv) {
+                (InSetHomo::Bool, D::Bool(b)) => {
+                    let FastInHash::Bool(mask) = self.fast_hash.get_or_init(|| {
+                        let mut m = 0u8;
+                        for v in &self.vals { if let D::Bool(x) = v { m |= if *x { 2 } else { 1 }; } }
+                        FastInHash::Bool(m)
+                    }) else { unreachable!() };
+                    return finish((*mask & if *b { 2 } else { 1 }) != 0);
+                }
+                (InSetHomo::Date, D::Date(d)) => {
+                    if self.vals.len() >= 16 {
+                        let FastInHash::Date(hs) = self.fast_hash.get_or_init(|| {
+                            FastInHash::Date(self.vals.iter().filter_map(|v| if let D::Date(x) = v { Some(*x) } else { None }).collect())
+                        }) else { unreachable!() };
+                        return finish(hs.contains(d));
+                    }
+                    return finish(self.vals.binary_search(tv).is_ok());
+                }
+                (InSetHomo::Timestamp, D::Timestamp(t)) => {
+                    if self.vals.len() >= 16 {
+                        let FastInHash::Timestamp(hs) = self.fast_hash.get_or_init(|| {
+                            FastInHash::Timestamp(self.vals.iter().filter_map(|v| if let D::Timestamp(x) = v { Some(*x) } else { None }).collect())
+                        }) else { unreachable!() };
+                        return finish(hs.contains(t));
+                    }
+                    return finish(self.vals.binary_search(tv).is_ok());
+                }
+                (InSetHomo::Bytes, D::Bytes(b)) => {
+                    if self.vals.len() >= 16 {
+                        let FastInHash::Bytes(hs) = self.fast_hash.get_or_init(|| {
+                            FastInHash::Bytes(self.vals.iter().filter_map(|v| if let D::Bytes(x) = v { Some(x.clone()) } else { None }).collect())
+                        }) else { unreachable!() };
+                        return finish(hs.contains(b));
+                    }
+                    return finish(self.vals.binary_search(tv).is_ok());
+                }
+                (InSetHomo::Int64, D::Int64(i)) if self.vals.len() >= 16 => {
+                    let FastInHash::Int64(hs) = self.fast_hash.get_or_init(|| {
+                        FastInHash::Int64(self.vals.iter().filter_map(|v| if let D::Int64(x) = v { Some(*x) } else { None }).collect())
+                    }) else { unreachable!() };
+                    return finish(hs.contains(i));
+                }
+                _ => {}
+            }
             let lin = || self.vals.iter().any(|v| cmp_d(tv, v, col) == O::Equal); let sql = self.needs_sql_comparison
                 || matches!(tv, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_));
             let hit = iff!(sql => lin() => iff!(col.normalizes_keys() && tv.as_str().is_some() => {
                 let (cc, ci) = self.ci_set.get_or_init(|| {
                     let mut vs: Vec<_> = self.vals.iter().map(|d| norm_d(d, col)).collect(); vs.sort_unstable(); vs.dedup(); (col, vs)
                 }); iff!(*cc == col => ci.binary_search(&norm_d(tv, col)).is_ok() => lin())
-            } => self.vals.binary_search(tv).is_ok())); iff!(hit => D::Bool(!negated) => iff!(self.has_null => D::Null => D::Bool(negated)))
+            } => self.vals.binary_search(tv).is_ok())); finish(hit)
         };
         pub fn eval_quantified(&self, tv: &Datum, op: &BinaryOperator, is_all: bool, col: Collation) -> DbResult<Datum> => {
             if self.vals.is_empty() && !self.has_null { return Ok(D::Bool(is_all)); }
             if tv.is_null() { return Ok(D::Null); }
+            if matches!(op, BO::Eq) && !is_all { return Ok(self.eval(tv, false, col)); }
+            if matches!(op, BO::NotEq) && is_all { return Ok(self.eval(tv, true, col)); }
+            let total_ordered = !self.vals.is_empty() && match (self.homo, tv) {
+                (InSetHomo::Int64, D::Int64(_))
+                | (InSetHomo::Date, D::Date(_))
+                | (InSetHomo::Timestamp, D::Timestamp(_))
+                | (InSetHomo::Bytes, D::Bytes(_))
+                | (InSetHomo::Decimal, D::Decimal(_)) => true,
+                (InSetHomo::Str, D::String(_)) => !col.normalizes_keys() || col != Col::GbkChineseCi,
+                _ => false,
+            };
+            if total_ordered {
+                let (ord_lo, ord_hi) = if self.homo == InSetHomo::Str && col.normalizes_keys() {
+                    let (cc, ci) = self.ci_set.get_or_init(|| {
+                        let mut vs: Vec<_> = self.vals.iter().map(|d| norm_d(d, col)).collect(); vs.sort_unstable(); vs.dedup(); (col, vs)
+                    });
+                    if *cc == col && !ci.is_empty() {
+                        let nt = norm_d(tv, col);
+                        (nt.cmp(&ci[0]), nt.cmp(&ci[ci.len() - 1]))
+                    } else {
+                        (cmp_d(tv, &self.vals[0], col), cmp_d(tv, &self.vals[self.vals.len() - 1], col))
+                    }
+                } else {
+                    (cmp_d(tv, &self.vals[0], col), cmp_d(tv, &self.vals[self.vals.len() - 1], col))
+                };
+                let ok = match (op, is_all) {
+                    (BO::Eq, true) => ord_lo == O::Equal && ord_hi == O::Equal,
+                    (BO::NotEq, false) => ord_lo != O::Equal || ord_hi != O::Equal,
+                    (BO::Lt, false) => ord_hi == O::Less,
+                    (BO::LtEq, false) => ord_hi != O::Greater,
+                    (BO::Gt, false) => ord_lo == O::Greater,
+                    (BO::GtEq, false) => ord_lo != O::Less,
+                    (BO::Lt, true) => ord_lo == O::Less,
+                    (BO::LtEq, true) => ord_lo != O::Greater,
+                    (BO::Gt, true) => ord_hi == O::Greater,
+                    (BO::GtEq, true) => ord_hi != O::Less,
+                    _ => unreachable!(),
+                };
+                return Ok(if is_all {
+                    if !ok { D::Bool(false) } else if self.has_null { D::Null } else { D::Bool(true) }
+                } else if ok { D::Bool(true) } else if self.has_null { D::Null } else { D::Bool(false) });
+            }
             let mut saw_null = self.has_null;
             for v in &self.vals {
                 match eval_binary_datum(tv, op, v, col)?.as_bool() {
@@ -205,9 +323,100 @@ impl CompiledInSet {
         };
     }
 }
+impl CompiledTupleInSet {
+    pub fn new(rows: Vec<Vec<Datum>>, rhs_colls: Vec<(Collation, Coercibility)>) -> Arc<Self> {
+        let width = rhs_colls.len();
+        let (mut complete_rows, mut null_rows) = (Vec::new(), Vec::new());
+        let mut complete_needs_exact = false;
+        for r in rows {
+            if r.iter().any(D::is_null) {
+                null_rows.push(r);
+            } else {
+                if !complete_needs_exact
+                    && r.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_) | D::Enum(..)))
+                {
+                    complete_needs_exact = true;
+                }
+                complete_rows.push(r);
+            }
+        }
+        Arc::new(Self {
+            width,
+            rhs_colls,
+            complete_rows,
+            null_rows,
+            complete_needs_exact,
+            fast_set: OnceLock::new(),
+        })
+    }
+    pub fn eval(&self, lhs: &[Datum], lhs_colls: &[(Collation, Coercibility)], negated: bool) -> Datum {
+        if self.complete_rows.is_empty() && self.null_rows.is_empty() {
+            return D::Bool(negated);
+        }
+        let eff_cols: Vec<Collation> = lhs_colls
+            .iter()
+            .zip(&self.rhs_colls)
+            .map(|(&lc, &rc)| comb_ci(lc, rc).0)
+            .collect();
+        let lhs_has_null = lhs.iter().any(D::is_null);
+        let lhs_exact = lhs.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_) | D::Enum(..)));
+        if !lhs_has_null && !self.complete_needs_exact && !lhs_exact {
+            let (cached_cols, hs) = self.fast_set.get_or_init(|| {
+                let mut set = std::collections::HashSet::with_capacity(self.complete_rows.len());
+                for r in &self.complete_rows {
+                    let k: Vec<EqKey> = r.iter().zip(&eff_cols).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+                    set.insert(k);
+                }
+                (eff_cols.clone(), set)
+            });
+            if *cached_cols == eff_cols {
+                let lk: Vec<EqKey> = lhs.iter().zip(&eff_cols).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+                if hs.contains(&lk) {
+                    return D::Bool(!negated);
+                }
+                if self.null_rows.is_empty() {
+                    return D::Bool(negated);
+                }
+                for rr in &self.null_rows {
+                    let mut all_eq = true;
+                    for ((lv, rv), &c) in lhs.iter().zip(rr).zip(&eff_cols) {
+                        if !rv.is_null() && cmp_d(lv, rv, c) != O::Equal {
+                            all_eq = false;
+                            break;
+                        }
+                    }
+                    if all_eq {
+                        return D::Null;
+                    }
+                }
+                return D::Bool(negated);
+            }
+        }
+        let mut saw_unknown = false;
+        for rr in self.complete_rows.iter().chain(&self.null_rows) {
+            let mut row_has_null = false;
+            let mut mismatch = false;
+            for ((lv, rv), &c) in lhs.iter().zip(rr).zip(&eff_cols) {
+                if lv.is_null() || rv.is_null() {
+                    row_has_null = true;
+                } else if cmp_d(lv, rv, c) != O::Equal {
+                    mismatch = true;
+                    break;
+                }
+            }
+            if !mismatch {
+                if !row_has_null {
+                    return D::Bool(!negated);
+                }
+                saw_unknown = true;
+            }
+        }
+        if saw_unknown { D::Null } else { D::Bool(negated) }
+    }
+}
 impl InSetScope {
     fns! {
-        pub fn new() -> Self => Self(Vec::new());
+        pub fn new() -> Self => Self(Vec::new(), Vec::new());
         pub fn register(&mut self, items: Vec<Datum>) -> u64 => self.register_with_collation_info(items, DEF_COL);
         pub fn register_with_collation(&mut self, items: Vec<Datum>, c: Collation) -> u64 =>
             self.register_with_collation_info(items, (c, Co::Column));
@@ -217,13 +426,29 @@ impl InSetScope {
                 if id != 0 && let dashmap::mapref::entry::Entry::Vacant(v) = map.entry(id) { v.insert(set); self.0.push(id); return id; }
             }
         };
+        pub fn register_tuple(&mut self, rows: Vec<Vec<Datum>>, rhs_colls: Vec<(Collation, Coercibility)>) -> u64 => {
+            let map = TUPLE_IN_SET_MAP.get_or_init(DashMap::new); let set = CompiledTupleInSet::new(rows, rhs_colls); loop {
+                let id = uuid::Uuid::new_v4().as_u64_pair().0;
+                if id != 0 && let dashmap::mapref::entry::Entry::Vacant(v) = map.entry(id) { v.insert(set); self.1.push(id); return id; }
+            }
+        };
     }
 }
-impl Drop for InSetScope { fns! { fn drop(&mut self) => if let Some(m) = IN_SET_MAP.get() { for id in &self.0 { m.remove(id); } }; } }
+impl Drop for InSetScope {
+    fns! {
+        fn drop(&mut self) => {
+            if let Some(m) = IN_SET_MAP.get() { for id in &self.0 { m.remove(id); } }
+            if let Some(m) = TUPLE_IN_SET_MAP.get() { for id in &self.1 { m.remove(id); } }
+        };
+    }
+}
 fns! {
     pub fn lookup_in_set(id: u64) -> Option<Arc<CompiledInSet>> => IN_SET_MAP.get()?.get(&id).map(|e| e.value().clone());
+    pub fn lookup_tuple_in_set(id: u64) -> Option<Arc<CompiledTupleInSet>> => TUPLE_IN_SET_MAP.get()?.get(&id).map(|e| e.value().clone());
     pub fn make_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr =>
         make_fn_expr("__smdb_in_set", vec![target, val_e(Value::Number(id.to_string(), false)), val_e(Value::Boolean(negated))]);
+    pub fn make_tuple_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr =>
+        make_fn_expr("__smdb_tuple_in_set", vec![target, val_e(Value::Number(id.to_string(), false)), val_e(Value::Boolean(negated))]);
     pub fn make_quant_expr(target: Expr, op: &BinaryOperator, id: u64, is_all: bool) -> Expr => {
         let os = match op {
             BO::Eq => "=", BO::NotEq => "<>", BO::Lt => "<", BO::LtEq => "<=", BO::Gt => ">", BO::GtEq => ">=",
@@ -1304,6 +1529,20 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         "__SMDB_JSONB" if ae.len() == 1 => ret_if!(let D::Bytes(b) = ev(ae[0])? => Ok(D::Jsonb(Jsonb::from_bytes(b)?))),
         "__SMDB_IN_SET" => if let Some((t, set, neg)) = parse_in_set_fn(func) {
             let eff = comb_ci(expr_ci(t, scope), (set.collation, set.coercibility)).0; return Ok(set.eval(&ev(t)?, neg, eff));
+        }, "__SMDB_TUPLE_IN_SET" if ae.len() == 3 => {
+            if let (Expr::Tuple(lhs_exprs), Expr::Value(id_vw), neg_e) = (ae[0], ae[1], ae[2])
+                && let Value::Number(id_s, _) = &id_vw.value
+                && let Some(set) = id_s.parse().ok().and_then(lookup_tuple_in_set)
+            {
+                let neg = matches!(neg_e, Expr::Value(v) if v.value == Value::Boolean(true));
+                let mut lvals = Vec::with_capacity(lhs_exprs.len());
+                let mut lcolls = Vec::with_capacity(lhs_exprs.len());
+                for e in lhs_exprs {
+                    lvals.push(ev(e)?);
+                    lcolls.push(expr_ci(e, scope));
+                }
+                return Ok(set.eval(&lvals, &lcolls, neg));
+            }
         }, "__SMDB_QUANT" if ae.len() == 4 => {
             if let (Expr::Value(op_vw), Expr::Value(id_vw), is_all_e) = (ae[1], ae[2], ae[3])
                 && let (Value::SingleQuotedString(os), Value::Number(id_s, _)) = (&op_vw.value, &id_vw.value)

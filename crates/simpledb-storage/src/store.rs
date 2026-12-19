@@ -89,7 +89,8 @@ def_struct! {
         Operator,
     );
 }
-static SHARED_REMOTE_OPS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (Operator, Operator, Operator)>>> =
+type RemoteOpsTriple = (Operator, Operator, Operator);
+static SHARED_REMOTE_OPS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, RemoteOpsTriple>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 impl ObjectStoreClient {
     def_fns! {

@@ -5,9 +5,9 @@
 //!   protected by a trailing IEEE CRC32 over `[codec | compressed_payload]`.
 //! - `BLOCK_KIND_KV (0x01)`: Prefix-compressed restart-point KV block with O(log R) zero-copy
 //!   binary search directly on the flat decompressed `Bytes` buffer (no per-entry `Vec<(Bytes, Ev)>`).
-//! - `BLOCK_KIND_PAX (0x02)`: Mini-columnar PAX block for pure single-table native rows, storing
-//!   prefix-compressed restart-point keys alongside contiguous typed column streams for both
-//!   bit-exact single-row reconstruction and direct zero-copy columnar OLAP scans.
+//! - `BLOCK_KIND_PAX_V2 (0x03)`: Mini-columnar PAX block for pure single-table native rows, storing
+//!   prefix-compressed restart-point keys alongside independently compressed/encoded typed column
+//!   streams for both bit-exact single-row reconstruction and direct zero-copy columnar OLAP scans.
 
 use crate::memtable::EntryValue as Ev;
 use crate::prelude::*;
@@ -23,7 +23,6 @@ pub const CODEC_LZ4: u8 = 1;
 pub const CODEC_ZSTD: u8 = 2;
 
 pub const BLOCK_KIND_KV: u8 = 0x01;
-pub const BLOCK_KIND_PAX: u8 = 0x02;
 /// SST v4.1 PAX_V2: per-column independently compressed & lightweight-encoded streams
 /// (`BoolBits`, `RLE`, `Delta`, `Dict`) with lazy per-column decompression in L1 cache.
 pub const BLOCK_KIND_PAX_V2: u8 = 0x03;
@@ -99,6 +98,21 @@ impl PaxColKind {
             _ => None,
         }
     }
+    #[inline]
+    const fn cell_tag(self) -> Option<u8> {
+        Some(match self {
+            Self::I64 => cell_tags::INT64,
+            Self::Date => cell_tags::DATE,
+            Self::Timestamp => cell_tags::TIMESTAMP,
+            Self::Decimal16 => cell_tags::DECIMAL,
+            Self::Bool => cell_tags::BOOL,
+            Self::F64 => cell_tags::FLOAT64,
+            Self::U64 => cell_tags::UINT64,
+            Self::Str => cell_tags::STRING,
+            Self::Bytes => cell_tags::BYTES,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +157,7 @@ pub fn get_varu32(buf: &[u8], pos: &mut usize) -> R<u32> {
 }
 
 #[inline]
-fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i + 8 <= n && a[i..i + 8] == b[i..i + 8] {
@@ -381,7 +395,7 @@ fn is_mvcc_inline_row_key(uk: &[u8]) -> bool {
 }
 
 #[inline]
-fn extract_pax_row<'a>(vb: &'a [u8], mode: u8) -> Option<(&'a [u8], u64, bool)> {
+fn extract_pax_row(vb: &[u8], mode: u8) -> Option<(&[u8], u64, bool)> {
     if mode == PAX_MODE_DIRECT_ROW {
         Some((vb, 0, false))
     } else {
@@ -769,18 +783,37 @@ fn compress_col_stream(plain: &[u8], mode: SstCompression) -> (u8, Vec<u8>) {
     }
 }
 
-fn decompress_col_stream(codec: u8, raw: &[u8], plain_len: usize) -> Option<Vec<u8>> {
+fn decompress_col_stream(
+    codec: u8,
+    buf: &B,
+    offset: usize,
+    len: usize,
+    plain_len: usize,
+) -> Option<B> {
     if plain_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES {
         return None;
     }
+    let raw = buf.get(offset..offset.checked_add(len)?)?;
     match codec {
-        CODEC_RAW => (raw.len() == plain_len).then(|| raw.to_vec()),
-        CODEC_LZ4 => lz4_flex::decompress_size_prepended(raw)
-            .ok()
-            .filter(|v| v.len() == plain_len),
+        CODEC_RAW => (len == plain_len).then(|| buf.slice(offset..offset + len)),
+        CODEC_LZ4 => {
+            if raw.len() < 4 {
+                return None;
+            }
+            // Validate declared uncompressed size BEFORE allocating output buffer to prevent OOM DoS.
+            let declared = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            if declared != plain_len {
+                return None;
+            }
+            lz4_flex::decompress(&raw[4..], plain_len)
+                .ok()
+                .filter(|v| v.len() == plain_len)
+                .map(B::from)
+        }
         CODEC_ZSTD => zstd::bulk::decompress(raw, plain_len)
             .ok()
-            .filter(|v| v.len() == plain_len),
+            .filter(|v| v.len() == plain_len)
+            .map(B::from),
         _ => None,
     }
 }
@@ -929,12 +962,11 @@ fn lightweight_encode_col(
     (COL_ENC_PLAIN, raw.to_vec())
 }
 
-fn decode_pax_v2_col(buf: &[u8], m: &PaxColMeta, n: usize) -> Option<B> {
+fn decode_pax_v2_col(buf: &B, m: &PaxColMeta, n: usize) -> Option<B> {
     if m.kind == PaxColKind::AllNull {
         return Some(B::new());
     }
-    let stored = buf.get(m.offset..m.offset + m.len)?;
-    let light = decompress_col_stream(m.codec, stored, m.plain_len)?;
+    let light = decompress_col_stream(m.codec, buf, m.offset, m.len, m.plain_len)?;
     let bm_len = if m.has_nulls { n.div_ceil(8) } else { 0 };
     if light.len() < bm_len {
         return None;
@@ -966,7 +998,7 @@ fn decode_pax_v2_col(buf: &[u8], m: &PaxColMeta, n: usize) -> Option<B> {
                     return None;
                 }
             }
-            Some(B::from(light))
+            Some(light)
         }
         COL_ENC_BOOL_BITS => {
             let need_bits = n.div_ceil(8);
@@ -1125,20 +1157,18 @@ pub struct KvBlock {
 #[derive(Debug, Clone)]
 pub struct PaxBlock {
     buf: B,
-    /// Uncompressed key section + optional MVCC metadata (for PAX v1 this shares `buf`;
-    /// for PAX v2 this holds the independently decompressed key/MVCC buffer while untouched
-    /// column streams stay compressed in `buf`).
+    /// Independently decompressed key section + optional MVCC metadata while untouched
+    /// column streams stay compressed in `buf`.
     key_buf: B,
     row_mode: u8,
     count: usize,
     col_count: usize,
-    key_sec_start: usize,
     key_restart_interval: usize,
     key_restart_count: usize,
     key_restarts_offset: usize,
     mvcc_meta_start: usize,
     cols: Box<[PaxColMeta]>,
-    col_cache: Option<Arc<[std::sync::OnceLock<Option<B>>]>>,
+    col_cache: Arc<[std::sync::OnceLock<Option<B>>]>,
 }
 
 #[derive(Debug, Clone)]
@@ -1158,12 +1188,8 @@ pub struct DecodedBlock {
 
 impl DecodedBlock {
     pub fn empty(approx_bytes: usize) -> Self {
-        Self {
-            inner: DecodedBlockKind::Empty,
-            approx_bytes,
-        }
+        Self { inner: DecodedBlockKind::Empty, approx_bytes }
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         match &self.inner {
@@ -1172,25 +1198,12 @@ impl DecodedBlock {
             DecodedBlockKind::Pax(pax) => pax.count,
         }
     }
-
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline]
-    pub fn is_pax(&self) -> bool {
-        matches!(self.inner, DecodedBlockKind::Pax(_))
-    }
-
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
     #[inline]
     pub fn as_pax(&self) -> Option<&PaxBlock> {
-        match &self.inner {
-            DecodedBlockKind::Pax(p) => Some(p),
-            _ => None,
-        }
+        match &self.inner { DecodedBlockKind::Pax(p) => Some(p), _ => None }
     }
-
     /// O(log R) zero-copy point lookup for the newest version of `uk` with `ts <= read_ts`.
     pub fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
         match &self.inner {
@@ -1199,18 +1212,6 @@ impl DecodedBlock {
             DecodedBlockKind::Pax(pax) => pax.lookup_latest(uk, read_ts),
         }
     }
-
-    /// Materialize all entries as `(internal_key, Ev)` (used by reverse scan & tests).
-    pub fn decode_all_entries(&self) -> R<Vec<(B, Ev)>> {
-        let n = self.len();
-        let mut out = Vec::with_capacity(n);
-        let mut cur = BlockCursor::new_raw(self);
-        while cur.advance()? {
-            out.push((B::copy_from_slice(cur.key()), cur.value_ev()));
-        }
-        Ok(out)
-    }
-
     /// Return the last internal key in this block (for fast range/seek bounds checks).
     pub fn last_key(&self) -> R<Option<Vec<u8>>> {
         match &self.inner {
@@ -1221,13 +1222,49 @@ impl DecodedBlock {
     }
 }
 
+#[inline]
+fn step_kv_entry(buf: &[u8], pos: &mut usize, key_buf: &mut Vec<u8>) -> R<(bool, usize, usize)> {
+    let shared = get_varu32(buf, pos)? as usize;
+    let unshared = get_varu32(buf, pos)? as usize;
+    let val_packed = get_varu32(buf, pos)? as usize;
+    key_buf.truncate(shared);
+    key_buf.extend_from_slice(&buf[*pos..*pos + unshared]);
+    *pos += unshared;
+    let vstart = *pos;
+    let vlen = val_packed >> 1;
+    *pos += vlen;
+    Ok(((val_packed & 1) != 0, vstart, vstart + vlen))
+}
+
+#[inline]
+fn step_pax_key(buf: &[u8], pos: &mut usize, key_buf: &mut Vec<u8>) -> R<()> {
+    let shared = get_varu32(buf, pos)? as usize;
+    let unshared = get_varu32(buf, pos)? as usize;
+    key_buf.truncate(shared);
+    key_buf.extend_from_slice(&buf[*pos..*pos + unshared]);
+    *pos += unshared;
+    Ok(())
+}
+
+fn find_restart_in<'a>(
+    count: usize,
+    uk: &[u8],
+    ts: Lsn,
+    mut key_at: impl FnMut(usize) -> R<&'a [u8]>,
+) -> R<usize> {
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if cmp_ik(key_at(mid)?, uk, ts).is_lt() { lo = mid + 1; } else { hi = mid; }
+    }
+    Ok(lo.saturating_sub(1))
+}
+
 impl KvBlock {
     #[inline]
     fn restart_offset(&self, r: usize) -> usize {
         u32_le(&self.buf, self.restarts_offset + r * 4) as usize
     }
-
-    /// Read the full (unshared) key at restart index `r` with zero allocation.
     #[inline]
     fn restart_key(&self, r: usize) -> R<&[u8]> {
         let mut pos = self.restart_offset(r);
@@ -1237,78 +1274,31 @@ impl KvBlock {
         let _val_packed = get_varu32(&self.buf, &mut pos)?;
         Ok(&self.buf[pos..pos + unshared])
     }
-
-    /// Binary search restart points for the last restart group whose first key is `< (uk, ts)`.
     fn find_restart_group(&self, uk: &[u8], ts: Lsn) -> R<usize> {
-        let mut lo = 0usize;
-        let mut hi = self.restart_count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let k = self.restart_key(mid)?;
-            if cmp_ik(k, uk, ts).is_lt() {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(lo.saturating_sub(1))
+        find_restart_in(self.restart_count, uk, ts, |r| self.restart_key(r))
     }
-
     fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
-        if self.count == 0 {
-            return Ok(None);
-        }
+        ret_if!(self.count == 0, Ok(None));
         let start_r = self.find_restart_group(uk, read_ts)?;
-        let mut pos = self.restart_offset(start_r);
-        let mut idx = start_r * self.restart_interval;
-        let mut key_buf = Vec::with_capacity(64);
+        let (mut pos, mut idx, mut key_buf) = (self.restart_offset(start_r), start_r * self.restart_interval, Vec::with_capacity(64));
         while idx < self.count && pos < self.restarts_offset {
-            let shared = get_varu32(&self.buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.buf, &mut pos)? as usize;
-            let val_packed = get_varu32(&self.buf, &mut pos)? as usize;
-            let is_put = (val_packed & 1) != 0;
-            let vlen = val_packed >> 1;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.buf[pos..pos + unshared]);
-            pos += unshared;
-            let vstart = pos;
-            pos += vlen;
+            let (is_put, vstart, vend) = step_kv_entry(&self.buf, &mut pos, &mut key_buf)?;
             idx += 1;
-
-            let ord = cmp_ik(&key_buf, uk, read_ts);
-            if ord.is_lt() {
-                continue;
-            }
+            if cmp_ik(&key_buf, uk, read_ts).is_lt() { continue; }
             let (ek, kts) = decode_mvcc_key(&key_buf)?;
             if ek == uk && kts <= read_ts {
-                let ev = if is_put {
-                    Ev::Put(self.buf.slice(vstart..vstart + vlen))
-                } else {
-                    Ev::Delete
-                };
-                return Ok(Some((kts, ev)));
+                return Ok(Some((kts, if is_put { Ev::Put(self.buf.slice(vstart..vend)) } else { Ev::Delete })));
             }
             return Ok(None);
         }
         Ok(None)
     }
-
     fn last_key(&self) -> R<Option<Vec<u8>>> {
-        if self.count == 0 {
-            return Ok(None);
-        }
+        ret_if!(self.count == 0, Ok(None));
         let last_r = self.restart_count - 1;
-        let mut pos = self.restart_offset(last_r);
-        let mut key_buf = Vec::with_capacity(64);
-        let mut idx = last_r * self.restart_interval;
+        let (mut pos, mut idx, mut key_buf) = (self.restart_offset(last_r), last_r * self.restart_interval, Vec::with_capacity(64));
         while idx < self.count && pos < self.restarts_offset {
-            let shared = get_varu32(&self.buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.buf, &mut pos)? as usize;
-            let val_packed = get_varu32(&self.buf, &mut pos)? as usize;
-            let vlen = val_packed >> 1;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.buf[pos..pos + unshared]);
-            pos += unshared + vlen;
+            step_kv_entry(&self.buf, &mut pos, &mut key_buf)?;
             idx += 1;
         }
         Ok(Some(key_buf))
@@ -1316,55 +1306,26 @@ impl KvBlock {
 }
 
 impl PaxBlock {
-    #[inline]
-    pub fn row_mode(&self) -> u8 {
-        self.row_mode
-    }
-
-    #[inline]
-    pub fn row_count(&self) -> usize {
-        self.count
-    }
-
-    #[inline]
-    pub fn col_count(&self) -> usize {
-        self.col_count
-    }
-
-    #[inline]
-    pub fn col_meta(&self, ci: usize) -> Option<&PaxColMeta> {
-        self.cols.get(ci)
-    }
-
+    #[inline] pub fn row_mode(&self) -> u8 { self.row_mode }
+    #[inline] pub fn row_count(&self) -> usize { self.count }
+    #[inline] pub fn col_count(&self) -> usize { self.col_count }
+    #[inline] pub fn col_meta(&self, ci: usize) -> Option<&PaxColMeta> { self.cols.get(ci) }
     #[inline]
     pub fn col_bytes(&self, ci: usize) -> Option<&[u8]> {
         let m = self.cols.get(ci)?;
-        if let Some(cache) = &self.col_cache {
-            let decoded = cache[ci].get_or_init(|| decode_pax_v2_col(&self.buf, m, self.count));
-            return decoded.as_deref();
-        }
-        Some(&self.buf[m.offset..m.offset + m.len])
+        self.col_cache[ci].get_or_init(|| decode_pax_v2_col(&self.buf, m, self.count)).as_deref()
     }
-
     /// Check whether row `ri` is non-null in column `ci`.
     #[inline]
     pub fn is_valid(&self, ci: usize, ri: usize) -> bool {
         let m = &self.cols[ci];
-        if m.kind == PaxColKind::AllNull {
-            return false;
-        }
-        if !m.has_nulls {
-            return true;
-        }
-        let Some(data) = self.col_bytes(ci) else {
-            return false;
-        };
-        let bm = &data[..self.count.div_ceil(8)];
-        (bm[ri >> 3] & (1u8 << (ri & 7))) != 0
+        if m.kind == PaxColKind::AllNull { return false; }
+        if !m.has_nulls { return true; }
+        self.col_bytes(ci).is_some_and(|d| (d[ri >> 3] & (1u8 << (ri & 7))) != 0)
     }
-
     /// Direct typed fixed-width column slice `(optional_null_bitmap, contiguous_values_bytes)`.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub fn fixed_col_raw(&self, ci: usize) -> Option<(PaxColKind, Option<&[u8]>, &[u8])> {
         let m = self.cols.get(ci)?;
         let _w = m.kind.fixed_width()?;
@@ -1376,154 +1337,63 @@ impl PaxBlock {
             Some((m.kind, None, data))
         }
     }
-
     /// Direct variable-length string/bytes column slice `(kind, optional_null_bitmap, offsets_u32_le, payload)`.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub fn var_col_raw(&self, ci: usize) -> Option<(PaxColKind, Option<&[u8]>, &[u8], &[u8])> {
         let m = self.cols.get(ci)?;
-        if !matches!(m.kind, PaxColKind::Str | PaxColKind::Bytes) {
-            return None;
-        }
+        if !matches!(m.kind, PaxColKind::Str | PaxColKind::Bytes) { return None; }
         let data = self.col_bytes(ci)?;
         let bm_len = if m.has_nulls { self.count.div_ceil(8) } else { 0 };
         let off_bytes = (self.count + 1) * 4;
-        let bm = if m.has_nulls {
-            Some(&data[..bm_len])
-        } else {
-            None
-        };
-        Some((
-            m.kind,
-            bm,
-            &data[bm_len..bm_len + off_bytes],
-            &data[bm_len + off_bytes..],
-        ))
+        let bm = m.has_nulls.then_some(&data[..bm_len]);
+        Some((m.kind, bm, &data[bm_len..bm_len + off_bytes], &data[bm_len + off_bytes..]))
     }
-
     /// Read a variable-length string/bytes cell at row `ri` with zero copy.
     #[inline]
     pub fn var_cell_at(&self, ci: usize, ri: usize) -> Option<&[u8]> {
         let (_, bm, offs, payload) = self.var_col_raw(ci)?;
-        if let Some(bm) = bm
-            && (bm[ri >> 3] & (1u8 << (ri & 7))) == 0
-        {
-            return None;
-        }
-        let s = u32_le(offs, ri * 4) as usize;
-        let e = u32_le(offs, (ri + 1) * 4) as usize;
-        Some(&payload[s..e])
+        if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { return None; }
+        Some(&payload[u32_le(offs, ri * 4) as usize..u32_le(offs, (ri + 1) * 4) as usize])
     }
-
-    /// Read a generic cell's raw tagged bytes at row `ri` with zero copy.
-    #[inline]
-    pub fn generic_cell_at(&self, ci: usize, ri: usize) -> Option<&[u8]> {
-        let m = self.cols.get(ci)?;
-        if m.kind != PaxColKind::Generic {
-            return None;
-        }
-        let stream = self.col_bytes(ci)?;
-        let off_bytes = (self.count + 1) * 4;
-        let offs = &stream[..off_bytes];
-        let payload = &stream[off_bytes..];
-        let s = u32_le(offs, ri * 4) as usize;
-        let e = u32_le(offs, (ri + 1) * 4) as usize;
-        Some(&payload[s..e])
-    }
-
     /// Append ONLY the raw SQL row bytes (`[col_count | cells...]`) for row index `ri` into `out`.
-    pub fn append_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) {
+    pub fn append_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
         out.extend_from_slice(&(self.col_count as u16).to_le_bytes());
         let bm_len = self.count.div_ceil(8);
         let off_bytes = (self.count + 1) * 4;
         for (ci, m) in self.cols.iter().enumerate() {
-            if m.kind == PaxColKind::AllNull {
-                out.push(cell_tags::NULL);
-                continue;
-            }
-            let Some(stream) = self.col_bytes(ci) else {
-                out.push(cell_tags::NULL);
-                continue;
-            };
-            if m.has_nulls && (stream[ri >> 3] & (1u8 << (ri & 7))) == 0 {
-                out.push(cell_tags::NULL);
-                continue;
-            }
+            if m.kind == PaxColKind::AllNull { out.push(cell_tags::NULL); continue; }
+            let stream = self.col_bytes(ci).ok_or_else(|| cor(format!("corrupt PAX v2 column {ci} stream")))?;
+            if m.has_nulls && (stream[ri >> 3] & (1u8 << (ri & 7))) == 0 { out.push(cell_tags::NULL); continue; }
             let base = if m.has_nulls { bm_len } else { 0 };
-            match m.kind {
-                PaxColKind::AllNull => unreachable!(),
-                PaxColKind::I64 => {
-                    out.push(cell_tags::INT64);
-                    let p = base + ri * 8;
-                    out.extend_from_slice(&stream[p..p + 8]);
-                }
-                PaxColKind::Date => {
-                    out.push(cell_tags::DATE);
-                    let p = base + ri * 4;
-                    out.extend_from_slice(&stream[p..p + 4]);
-                }
-                PaxColKind::Timestamp => {
-                    out.push(cell_tags::TIMESTAMP);
-                    let p = base + ri * 8;
-                    out.extend_from_slice(&stream[p..p + 8]);
-                }
-                PaxColKind::Decimal16 => {
-                    out.push(cell_tags::DECIMAL);
-                    let p = base + ri * 16;
-                    out.extend_from_slice(&stream[p..p + 16]);
-                }
-                PaxColKind::Bool => {
-                    out.push(cell_tags::BOOL);
-                    out.push(stream[base + ri]);
-                }
-                PaxColKind::F64 => {
-                    out.push(cell_tags::FLOAT64);
-                    let p = base + ri * 8;
-                    out.extend_from_slice(&stream[p..p + 8]);
-                }
-                PaxColKind::U64 => {
-                    out.push(cell_tags::UINT64);
-                    let p = base + ri * 8;
-                    out.extend_from_slice(&stream[p..p + 8]);
-                }
-                PaxColKind::Str => {
-                    let offs = &stream[base..base + off_bytes];
-                    let payload = &stream[base + off_bytes..];
-                    let s = u32_le(offs, ri * 4) as usize;
-                    let e = u32_le(offs, (ri + 1) * 4) as usize;
-                    out.push(cell_tags::STRING);
+            if let Some(w) = m.kind.fixed_width() {
+                out.push(m.kind.cell_tag().unwrap());
+                let p = base + ri * w;
+                out.extend_from_slice(&stream[p..p + w]);
+            } else {
+                let offs = &stream[base..base + off_bytes];
+                let payload = &stream[base + off_bytes..];
+                let (s, e) = (u32_le(offs, ri * 4) as usize, u32_le(offs, (ri + 1) * 4) as usize);
+                if let Some(tag) = m.kind.cell_tag() {
+                    out.push(tag);
                     out.extend_from_slice(&((e - s) as u32).to_le_bytes());
-                    out.extend_from_slice(&payload[s..e]);
                 }
-                PaxColKind::Bytes => {
-                    let offs = &stream[base..base + off_bytes];
-                    let payload = &stream[base + off_bytes..];
-                    let s = u32_le(offs, ri * 4) as usize;
-                    let e = u32_le(offs, (ri + 1) * 4) as usize;
-                    out.push(cell_tags::BYTES);
-                    out.extend_from_slice(&((e - s) as u32).to_le_bytes());
-                    out.extend_from_slice(&payload[s..e]);
-                }
-                PaxColKind::Generic => {
-                    let offs = &stream[..off_bytes];
-                    let payload = &stream[off_bytes..];
-                    let s = u32_le(offs, ri * 4) as usize;
-                    let e = u32_le(offs, (ri + 1) * 4) as usize;
-                    out.extend_from_slice(&payload[s..e]);
-                }
+                out.extend_from_slice(&payload[s..e]);
             }
         }
+        Ok(())
     }
 
     /// Reconstruct ONLY the SQL row bytes (`[col_count | cells...]`) into `out`.
-    pub fn reconstruct_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) {
+    pub fn reconstruct_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
         out.clear();
-        self.append_raw_row_into(ri, out);
+        self.append_raw_row_into(ri, out)
     }
 
     /// Reconstruct the exact bit-identical SST value bytes for row index `ri`
     /// (raw SQL row for `PAX_MODE_DIRECT_ROW`, or full `MvccWrite::PutInline` wrapper
     /// for `PAX_MODE_MVCC_INLINE_ROW`).
-    pub fn reconstruct_row_into(&self, ri: usize, out: &mut Vec<u8>) {
+    pub fn reconstruct_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
         out.clear();
         if self.row_mode == PAX_MODE_MVCC_INLINE_ROW {
             let sts_off = self.mvcc_meta_start + ri * 8;
@@ -1532,28 +1402,28 @@ impl PaxBlock {
             let rlen_pos = out.len();
             out.extend_from_slice(&0u64.to_le_bytes());
             let row_start = out.len();
-            self.append_raw_row_into(ri, out);
+            self.append_raw_row_into(ri, out)?;
             let rlen = (out.len() - row_start) as u64;
             out[rlen_pos..rlen_pos + 8].copy_from_slice(&rlen.to_le_bytes());
             let rb_base = self.mvcc_meta_start + self.count * 8;
             let rb = u8::from((self.key_buf[rb_base + (ri >> 3)] & (1u8 << (ri & 7))) != 0);
             out.push(rb);
         } else {
-            self.append_raw_row_into(ri, out);
+            self.append_raw_row_into(ri, out)?;
         }
+        Ok(())
     }
 
-    pub fn reconstruct_row(&self, ri: usize) -> B {
+    pub fn reconstruct_row(&self, ri: usize) -> R<B> {
         let mut out = Vec::with_capacity(self.col_count * 12 + 2);
-        self.reconstruct_row_into(ri, &mut out);
-        B::from(out)
+        self.reconstruct_row_into(ri, &mut out)?;
+        Ok(B::from(out))
     }
 
     #[inline]
     fn key_restart_offset(&self, r: usize) -> usize {
-        self.key_sec_start + u32_le(&self.key_buf, self.key_restarts_offset + r * 4) as usize
+        u32_le(&self.key_buf, self.key_restarts_offset + r * 4) as usize
     }
-
     #[inline]
     fn key_restart_slice(&self, r: usize) -> R<&[u8]> {
         let mut pos = self.key_restart_offset(r);
@@ -1562,97 +1432,73 @@ impl PaxBlock {
         let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
         Ok(&self.key_buf[pos..pos + unshared])
     }
-
     fn find_key_restart_group(&self, uk: &[u8], ts: Lsn) -> R<usize> {
-        let mut lo = 0usize;
-        let mut hi = self.key_restart_count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let k = self.key_restart_slice(mid)?;
-            if cmp_ik(k, uk, ts).is_lt() {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(lo.saturating_sub(1))
+        find_restart_in(self.key_restart_count, uk, ts, |r| self.key_restart_slice(r))
     }
-
     fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
-        if self.count == 0 {
-            return Ok(None);
-        }
+        ret_if!(self.count == 0, Ok(None));
         let start_r = self.find_key_restart_group(uk, read_ts)?;
-        let mut pos = self.key_restart_offset(start_r);
-        let mut idx = start_r * self.key_restart_interval;
-        let mut key_buf = Vec::with_capacity(64);
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(start_r), start_r * self.key_restart_interval, Vec::with_capacity(64));
         while idx < self.count && pos < self.key_restarts_offset {
-            let shared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.key_buf[pos..pos + unshared]);
-            pos += unshared;
+            step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
             let ri = idx;
             idx += 1;
-
-            let ord = cmp_ik(&key_buf, uk, read_ts);
-            if ord.is_lt() {
-                continue;
-            }
+            if cmp_ik(&key_buf, uk, read_ts).is_lt() { continue; }
             let (ek, kts) = decode_mvcc_key(&key_buf)?;
-            if ek == uk && kts <= read_ts {
-                return Ok(Some((kts, Ev::Put(self.reconstruct_row(ri)))));
-            }
-            return Ok(None);
+            return if ek == uk && kts <= read_ts { Ok(Some((kts, Ev::Put(self.reconstruct_row(ri)?)))) } else { Ok(None) };
         }
         Ok(None)
     }
-
     fn last_key(&self) -> R<Option<Vec<u8>>> {
-        if self.count == 0 {
-            return Ok(None);
-        }
+        ret_if!(self.count == 0, Ok(None));
         let last_r = self.key_restart_count - 1;
-        let mut pos = self.key_restart_offset(last_r);
-        let mut key_buf = Vec::with_capacity(64);
-        let mut idx = last_r * self.key_restart_interval;
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(last_r), last_r * self.key_restart_interval, Vec::with_capacity(64));
         while idx < self.count && pos < self.key_restarts_offset {
-            let shared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.key_buf[pos..pos + unshared]);
-            pos += unshared;
+            step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
             idx += 1;
         }
         Ok(Some(key_buf))
     }
-
-    /// Decode the physical user key (without the 8-byte MVCC timestamp suffix) for row `target_ri`
-    /// using Section 1's prefix-compressed restart points (`O(restart_interval)` <= 16 steps).
+    /// Decode the physical user key (without the 8-byte MVCC timestamp suffix) for row `target_ri`.
     pub fn user_key_at(&self, target_ri: usize) -> R<Vec<u8>> {
-        if target_ri >= self.count {
-            return Err(cor("pax row index out of range"));
-        }
+        bail_if!(target_ri >= self.count, cor("pax row index out of range"));
         let r = target_ri / self.key_restart_interval;
-        let mut pos = self.key_restart_offset(r);
-        let mut idx = r * self.key_restart_interval;
-        let mut key_buf = Vec::with_capacity(64);
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(r), r * self.key_restart_interval, Vec::with_capacity(64));
         while idx <= target_ri && pos < self.key_restarts_offset {
-            let shared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.key_buf[pos..pos + unshared]);
-            pos += unshared;
+            step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
             idx += 1;
         }
-        let (ek, _) = decode_mvcc_key(&key_buf)?;
-        Ok(ek.to_vec())
+        Ok(decode_mvcc_key(&key_buf)?.0.to_vec())
     }
-
-    /// Walk Section 1's prefix-compressed keys to collect visible row indices in `[start_uk, end_uk)`
-    /// with `kts <= ts`, deduplicating multiple MVCC versions of the same user key and skipping
-    /// any keys shadowed by an upper HTAP delta overlay.
-    /// Returns `true` if `end_uk` was reached (caller should stop scanning further blocks).
+    #[allow(clippy::too_many_arguments)]
+    fn visit_visible_keys(
+        &self,
+        start_uk: Option<&[u8]>,
+        end_uk: &[u8],
+        snap_ts: Lsn,
+        last_uk: &mut Vec<u8>,
+        has_last: &mut bool,
+        mut on_key: impl FnMut(&[u8], Lsn, u32) -> R<()>,
+    ) -> R<bool> {
+        ret_if!(self.count == 0, Ok(false));
+        let start_r = match start_uk { Some(s) => self.find_key_restart_group(s, u64::MAX)?, None => 0 };
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(start_r), start_r * self.key_restart_interval, Vec::with_capacity(64));
+        while idx < self.count && pos < self.key_restarts_offset {
+            step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
+            let ri = idx as u32;
+            idx += 1;
+            let (uk, kts) = decode_mvcc_key(&key_buf)?;
+            if start_uk.is_some_and(|s| uk < s) { continue; }
+            if uk >= end_uk { return Ok(true); }
+            if kts > snap_ts || (*has_last && uk == last_uk.as_slice()) { continue; }
+            last_uk.clear();
+            last_uk.extend_from_slice(uk);
+            *has_last = true;
+            on_key(uk, kts, ri)?;
+        }
+        Ok(false)
+    }
+    /// Collect visible row indices in `[start_uk, end_uk)` with `kts <= ts`.
     #[allow(clippy::too_many_arguments)]
     pub fn collect_visible_rows(
         &self,
@@ -1661,56 +1507,20 @@ impl PaxBlock {
         ts: Lsn,
         last_uk: &mut Vec<u8>,
         has_last: &mut bool,
-        shadowed: Option<&std::collections::HashSet<B>>,
+        mut shadowed: Option<&mut std::collections::HashMap<B, (u64, bool)>>,
         out_rows: &mut Vec<u32>,
     ) -> R<bool> {
         out_rows.clear();
-        if self.count == 0 {
-            return Ok(false);
-        }
-        let start_r = match start_uk {
-            Some(s) => self.find_key_restart_group(s, u64::MAX)?,
-            None => 0,
-        };
-        let mut pos = self.key_restart_offset(start_r);
-        let mut idx = start_r * self.key_restart_interval;
-        let mut key_buf = Vec::with_capacity(64);
-        while idx < self.count && pos < self.key_restarts_offset {
-            let shared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.key_buf[pos..pos + unshared]);
-            pos += unshared;
-            let ri = idx as u32;
-            idx += 1;
-
-            let (uk, kts) = decode_mvcc_key(&key_buf)?;
-            if let Some(s) = start_uk
-                && uk < s
-            {
-                continue;
-            }
-            if uk >= end_uk {
-                return Ok(true);
-            }
-            if kts > ts || (*has_last && uk == last_uk.as_slice()) {
-                continue;
-            }
-            last_uk.clear();
-            last_uk.extend_from_slice(uk);
-            *has_last = true;
-            if shadowed.is_some_and(|sh| sh.contains(uk)) {
-                continue;
+        self.visit_visible_keys(start_uk, end_uk, ts, last_uk, has_last, |uk, kts, ri| {
+            if let Some(sh) = shadowed.as_deref_mut() && let Some((upper_ts, bottom_won)) = sh.get_mut(uk) {
+                if kts <= *upper_ts { return Ok(()); }
+                *bottom_won = true;
             }
             out_rows.push(ri);
-        }
-        Ok(false)
+            Ok(())
+        })
     }
-
-    /// Walk Section 1's prefix-compressed keys on a `PAX_MODE_MVCC_INLINE_ROW` block to collect
-    /// Percolator-visible row indices at `(snap_ts, read_ts)` with cross-block deduplication
-    /// and optional HTAP delta-overlay shadowing.
-    /// Returns `(hit_end, skipped_count)`.
+    /// Collect Percolator-visible row indices at `(snap_ts, read_ts)` on a `PAX_MODE_MVCC_INLINE_ROW` block.
     #[allow(clippy::too_many_arguments)]
     pub fn collect_mvcc_visible_rows(
         &self,
@@ -1722,249 +1532,34 @@ impl PaxBlock {
         has_last_uk: &mut bool,
         last_lk: &mut Vec<u8>,
         lk_done: &mut bool,
-        shadowed: Option<&std::collections::HashSet<B>>,
+        mut shadowed: Option<&mut std::collections::HashMap<B, (u64, bool)>>,
         out_rows: &mut Vec<u32>,
         max_future_cts: &mut Option<u64>,
     ) -> R<(bool, u64)> {
         out_rows.clear();
-        if self.count == 0 {
-            return Ok((false, 0));
-        }
-        let start_r = match start_uk {
-            Some(s) => self.find_key_restart_group(s, u64::MAX)?,
-            None => 0,
-        };
-        let mut pos = self.key_restart_offset(start_r);
-        let mut idx = start_r * self.key_restart_interval;
-        let mut key_buf = Vec::with_capacity(64);
         let mut skipped = 0u64;
-        while idx < self.count && pos < self.key_restarts_offset {
-            let shared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            let unshared = get_varu32(&self.key_buf, &mut pos)? as usize;
-            key_buf.truncate(shared);
-            key_buf.extend_from_slice(&self.key_buf[pos..pos + unshared]);
-            pos += unshared;
-            let ri = idx as u32;
-            idx += 1;
-
-            let (uk, kts) = decode_mvcc_key(&key_buf)?;
-            if let Some(s) = start_uk
-                && uk < s
-            {
-                continue;
-            }
-            if uk >= end_uk {
-                return Ok((true, skipped));
-            }
-            if kts > snap_ts || (*has_last_uk && uk == last_uk.as_slice()) {
-                continue;
-            }
-            last_uk.clear();
-            last_uk.extend_from_slice(uk);
-            *has_last_uk = true;
-
+        let hit_end = self.visit_visible_keys(start_uk, end_uk, snap_ts, last_uk, has_last_uk, |uk, _, ri| {
             let (lk_pfx, cts) = wk_parts(uk).ok_or_else(|| cor("sst4 pax invalid mvcc write key"))?;
             if last_lk.as_slice() != lk_pfx {
                 last_lk.clear();
                 last_lk.extend_from_slice(lk_pfx);
                 *lk_done = false;
             }
-            if *lk_done {
-                skipped += 1;
-                continue;
-            }
+            if *lk_done { skipped += 1; return Ok(()); }
             if cts > read_ts {
                 *max_future_cts = Some(max_future_cts.map_or(cts, |p| p.max(cts)));
                 skipped += 1;
-                continue;
+                return Ok(());
             }
             *lk_done = true;
-            if shadowed.is_some_and(|sh| sh.contains(lk_pfx)) {
-                skipped += 1;
-                continue;
+            if let Some(sh) = shadowed.as_deref_mut() && let Some((upper_cts, bottom_won)) = sh.get_mut(lk_pfx) {
+                if cts <= *upper_cts { skipped += 1; return Ok(()); }
+                *bottom_won = true;
             }
             out_rows.push(ri);
-        }
-        Ok((false, skipped))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Copy Sequential Block Cursor
-// ---------------------------------------------------------------------------
-
-/// Stateful forward cursor over a `DecodedBlock` reusing a single `key_buf` across all entries.
-pub struct BlockCursor<'a> {
-    blk: &'a DecodedBlock,
-    pos: usize,
-    next_idx: usize,
-    cur_idx: usize,
-    valid: bool,
-    key_buf: Vec<u8>,
-    val_is_put: bool,
-    val_range: (usize, usize),
-    cached_ev: Option<Ev>,
-}
-
-impl<'a> BlockCursor<'a> {
-    pub fn new_raw(blk: &'a DecodedBlock) -> Self {
-        let start_pos = match &blk.inner {
-            DecodedBlockKind::Empty => 0,
-            DecodedBlockKind::Kv(_) => 11,
-            DecodedBlockKind::Pax(p) => p.key_sec_start + 6,
-        };
-        Self {
-            blk,
-            pos: start_pos,
-            next_idx: 0,
-            cur_idx: 0,
-            valid: false,
-            key_buf: Vec::with_capacity(64),
-            val_is_put: false,
-            val_range: (0, 0),
-            cached_ev: None,
-        }
-    }
-
-    #[inline]
-    pub fn is_valid(&self) -> bool {
-        self.valid
-    }
-
-    #[inline]
-    pub fn key(&self) -> &[u8] {
-        &self.key_buf
-    }
-
-    #[inline]
-    pub fn row_idx(&self) -> usize {
-        self.cur_idx
-    }
-
-    #[inline]
-    pub fn value_ev(&self) -> Ev {
-        match &self.blk.inner {
-            DecodedBlockKind::Empty => Ev::Delete,
-            DecodedBlockKind::Kv(kv) => {
-                if self.val_is_put {
-                    Ev::Put(kv.buf.slice(self.val_range.0..self.val_range.1))
-                } else {
-                    Ev::Delete
-                }
-            }
-            DecodedBlockKind::Pax(pax) => Ev::Put(pax.reconstruct_row(self.cur_idx)),
-        }
-    }
-
-    /// Borrow the current value as `&Ev` (caches reconstructed row only for PAX when accessed via peek).
-    #[inline]
-    pub fn ensure_cached_ev(&mut self) -> &Ev {
-        if self.cached_ev.is_none() {
-            self.cached_ev = Some(self.value_ev());
-        }
-        self.cached_ev.as_ref().unwrap()
-    }
-
-    #[inline]
-    pub fn peek_cached(&self) -> Option<(&[u8], &Ev)> {
-        if !self.valid {
-            return None;
-        }
-        Some((self.key_buf.as_slice(), self.cached_ev.as_ref()?))
-    }
-
-    /// Seek to the first entry with internal key `>= (target_uk, target_ts)`.
-    pub fn seek_ge(&mut self, target_uk: &[u8], target_ts: Lsn) -> R<bool> {
-        self.cached_ev = None;
-        match &self.blk.inner {
-            DecodedBlockKind::Empty => {
-                self.valid = false;
-                Ok(false)
-            }
-            DecodedBlockKind::Kv(kv) => {
-                if kv.count == 0 {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let r = kv.find_restart_group(target_uk, target_ts)?;
-                self.pos = kv.restart_offset(r);
-                self.next_idx = r * kv.restart_interval;
-                self.key_buf.clear();
-                while self.advance()? {
-                    if !cmp_ik(&self.key_buf, target_uk, target_ts).is_lt() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            DecodedBlockKind::Pax(pax) => {
-                if pax.count == 0 {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let r = pax.find_key_restart_group(target_uk, target_ts)?;
-                self.pos = pax.key_restart_offset(r);
-                self.next_idx = r * pax.key_restart_interval;
-                self.key_buf.clear();
-                while self.advance()? {
-                    if !cmp_ik(&self.key_buf, target_uk, target_ts).is_lt() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-        }
-    }
-
-    /// Advance to the next entry in the block.
-    #[inline]
-    pub fn advance(&mut self) -> R<bool> {
-        self.cached_ev = None;
-        match &self.blk.inner {
-            DecodedBlockKind::Empty => {
-                self.valid = false;
-                Ok(false)
-            }
-            DecodedBlockKind::Kv(kv) => {
-                if self.next_idx >= kv.count || self.pos >= kv.restarts_offset {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let shared = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let unshared = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let val_packed = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let is_put = (val_packed & 1) != 0;
-                let vlen = val_packed >> 1;
-                self.key_buf.truncate(shared);
-                self.key_buf
-                    .extend_from_slice(&kv.buf[self.pos..self.pos + unshared]);
-                self.pos += unshared;
-                self.val_is_put = is_put;
-                self.val_range = (self.pos, self.pos + vlen);
-                self.pos += vlen;
-                self.cur_idx = self.next_idx;
-                self.next_idx += 1;
-                self.valid = true;
-                Ok(true)
-            }
-            DecodedBlockKind::Pax(pax) => {
-                if self.next_idx >= pax.count || self.pos >= pax.key_restarts_offset {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let shared = get_varu32(&pax.key_buf, &mut self.pos)? as usize;
-                let unshared = get_varu32(&pax.key_buf, &mut self.pos)? as usize;
-                self.key_buf.truncate(shared);
-                self.key_buf
-                    .extend_from_slice(&pax.key_buf[self.pos..self.pos + unshared]);
-                self.pos += unshared;
-                self.val_is_put = true;
-                self.cur_idx = self.next_idx;
-                self.next_idx += 1;
-                self.valid = true;
-                Ok(true)
-            }
-        }
+            Ok(())
+        })?;
+        Ok((hit_end, skipped))
     }
 }
 
@@ -1989,7 +1584,7 @@ impl OwnedBlockCursor {
         let start_pos = match &blk.inner {
             DecodedBlockKind::Empty => 0,
             DecodedBlockKind::Kv(_) => 11,
-            DecodedBlockKind::Pax(p) => p.key_sec_start + 6,
+            DecodedBlockKind::Pax(_) => 6,
         };
         Self {
             blk,
@@ -2005,17 +1600,12 @@ impl OwnedBlockCursor {
         }
     }
 
-    #[inline]
-    pub(crate) fn is_valid(&self) -> bool {
-        self.valid
-    }
-
+    #[inline] pub(crate) fn is_valid(&self) -> bool { self.valid }
     #[inline]
     pub(crate) fn peek(&self) -> Option<(&[u8], &Ev)> {
         debug_assert!(!self.valid || self.val_materialized);
         self.valid.then_some((self.key_buf.as_slice(), &self.cur_ev))
     }
-
     #[inline]
     pub(crate) fn current_owned(&self) -> (B, Ev) {
         debug_assert!(self.val_materialized);
@@ -2024,51 +1614,31 @@ impl OwnedBlockCursor {
 
     pub(crate) fn seek_ge(&mut self, target_uk: &[u8], target_ts: Lsn) -> R<bool> {
         self.val_materialized = false;
-        match &self.blk.inner {
-            DecodedBlockKind::Empty => {
-                self.valid = false;
-                Ok(false)
-            }
+        let (pos, next_idx) = match &self.blk.inner {
+            DecodedBlockKind::Empty => { self.valid = false; return Ok(false); }
             DecodedBlockKind::Kv(kv) => {
-                if kv.count == 0 {
-                    self.valid = false;
-                    return Ok(false);
-                }
+                if kv.count == 0 { self.valid = false; return Ok(false); }
                 let r = kv.find_restart_group(target_uk, target_ts)?;
-                self.pos = kv.restart_offset(r);
-                self.next_idx = r * kv.restart_interval;
-                self.key_buf.clear();
-                while self.advance_key_only()? {
-                    if !cmp_ik(&self.key_buf, target_uk, target_ts).is_lt() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
+                (kv.restart_offset(r), r * kv.restart_interval)
             }
             DecodedBlockKind::Pax(pax) => {
-                if pax.count == 0 {
-                    self.valid = false;
-                    return Ok(false);
-                }
+                if pax.count == 0 { self.valid = false; return Ok(false); }
                 let r = pax.find_key_restart_group(target_uk, target_ts)?;
-                self.pos = pax.key_restart_offset(r);
-                self.next_idx = r * pax.key_restart_interval;
-                self.key_buf.clear();
-                while self.advance_key_only()? {
-                    if !cmp_ik(&self.key_buf, target_uk, target_ts).is_lt() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
+                (pax.key_restart_offset(r), r * pax.key_restart_interval)
             }
+        };
+        self.pos = pos;
+        self.next_idx = next_idx;
+        self.key_buf.clear();
+        while self.advance_key_only()? {
+            if !cmp_ik(&self.key_buf, target_uk, target_ts).is_lt() { return Ok(true); }
         }
+        Ok(false)
     }
 
     /// Advance to the next entry lazily (key-only; value is materialized once on demand).
     #[inline]
-    pub(crate) fn advance(&mut self) -> R<bool> {
-        self.advance_key_only()
-    }
+    pub(crate) fn advance(&mut self) -> R<bool> { self.advance_key_only() }
 
     /// Advance key-only without materializing value bytes (fast skip over invisible MVCC versions).
     #[inline]
@@ -2080,25 +1650,15 @@ impl OwnedBlockCursor {
         step: bool,
     ) -> R<AdvanceState> {
         if step {
-            if !self.advance_key_only()? {
-                return Ok(AdvanceState::Exhausted);
-            }
+            if !self.advance_key_only()? { return Ok(AdvanceState::Exhausted); }
         } else if !self.valid {
             return Ok(AdvanceState::Exhausted);
         }
         loop {
             let (uk, kts) = decode_mvcc_key(&self.key_buf)?;
-            if end_bound.is_some_and(|e| uk >= e) {
-                self.valid = false;
-                return Ok(AdvanceState::PastEnd);
-            }
-            if kts <= ts && skip != Some(uk) {
-                self.materialize_current_val();
-                return Ok(AdvanceState::Ready);
-            }
-            if !self.advance_key_only()? {
-                return Ok(AdvanceState::Exhausted);
-            }
+            if end_bound.is_some_and(|e| uk >= e) { self.valid = false; return Ok(AdvanceState::PastEnd); }
+            if kts <= ts && skip != Some(uk) { self.materialize_current_val()?; return Ok(AdvanceState::Ready); }
+            if !self.advance_key_only()? { return Ok(AdvanceState::Exhausted); }
         }
     }
 
@@ -2106,43 +1666,20 @@ impl OwnedBlockCursor {
     fn advance_key_only(&mut self) -> R<bool> {
         self.val_materialized = false;
         match &self.blk.inner {
-            DecodedBlockKind::Empty => {
-                self.valid = false;
-                Ok(false)
-            }
+            DecodedBlockKind::Empty => { self.valid = false; Ok(false) }
             DecodedBlockKind::Kv(kv) => {
-                if self.next_idx >= kv.count || self.pos >= kv.restarts_offset {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let shared = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let unshared = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let val_packed = get_varu32(&kv.buf, &mut self.pos)? as usize;
-                let is_put = (val_packed & 1) != 0;
-                let vlen = val_packed >> 1;
-                self.key_buf.truncate(shared);
-                self.key_buf
-                    .extend_from_slice(&kv.buf[self.pos..self.pos + unshared]);
-                self.pos += unshared;
+                if self.next_idx >= kv.count || self.pos >= kv.restarts_offset { self.valid = false; return Ok(false); }
+                let (is_put, vstart, vend) = step_kv_entry(&kv.buf, &mut self.pos, &mut self.key_buf)?;
                 self.val_is_put = is_put;
-                self.val_range = (self.pos, self.pos + vlen);
-                self.pos += vlen;
+                self.val_range = (vstart, vend);
                 self.cur_idx = self.next_idx;
                 self.next_idx += 1;
                 self.valid = true;
                 Ok(true)
             }
             DecodedBlockKind::Pax(pax) => {
-                if self.next_idx >= pax.count || self.pos >= pax.key_restarts_offset {
-                    self.valid = false;
-                    return Ok(false);
-                }
-                let shared = get_varu32(&pax.key_buf, &mut self.pos)? as usize;
-                let unshared = get_varu32(&pax.key_buf, &mut self.pos)? as usize;
-                self.key_buf.truncate(shared);
-                self.key_buf
-                    .extend_from_slice(&pax.key_buf[self.pos..self.pos + unshared]);
-                self.pos += unshared;
+                if self.next_idx >= pax.count || self.pos >= pax.key_restarts_offset { self.valid = false; return Ok(false); }
+                step_pax_key(&pax.key_buf, &mut self.pos, &mut self.key_buf)?;
                 self.val_is_put = true;
                 self.cur_idx = self.next_idx;
                 self.next_idx += 1;
@@ -2153,9 +1690,9 @@ impl OwnedBlockCursor {
     }
 
     #[inline]
-    fn materialize_current_val(&mut self) {
+    fn materialize_current_val(&mut self) -> R<()> {
         if self.val_materialized {
-            return;
+            return Ok(());
         }
         self.cur_ev = match &self.blk.inner {
             DecodedBlockKind::Empty => Ev::Delete,
@@ -2166,9 +1703,10 @@ impl OwnedBlockCursor {
                     Ev::Delete
                 }
             }
-            DecodedBlockKind::Pax(pax) => Ev::Put(pax.reconstruct_row(self.cur_idx)),
+            DecodedBlockKind::Pax(pax) => Ev::Put(pax.reconstruct_row(self.cur_idx)?),
         };
         self.val_materialized = true;
+        Ok(())
     }
 
     /// Check if `target` could lie within the remaining entries of this block.
@@ -2226,52 +1764,20 @@ impl OwnedBlockRevCursor {
             DecodedBlockKind::Empty => {}
             DecodedBlockKind::Kv(kv) => {
                 let mut pos = kv.restart_offset(r);
-                let end_pos = if r + 1 < kv.restart_count {
-                    kv.restart_offset(r + 1)
-                } else {
-                    kv.restarts_offset
-                };
-                let mut idx = r * kv.restart_interval;
-                let end_idx = ((r + 1) * kv.restart_interval).min(kv.count);
-                let mut kb = Vec::with_capacity(64);
+                let end_pos = if r + 1 < kv.restart_count { kv.restart_offset(r + 1) } else { kv.restarts_offset };
+                let (mut idx, end_idx, mut kb) = (r * kv.restart_interval, ((r + 1) * kv.restart_interval).min(kv.count), Vec::with_capacity(64));
                 while idx < end_idx && pos < end_pos {
-                    let shared = get_varu32(&kv.buf, &mut pos)? as usize;
-                    let unshared = get_varu32(&kv.buf, &mut pos)? as usize;
-                    let val_packed = get_varu32(&kv.buf, &mut pos)? as usize;
-                    let is_put = (val_packed & 1) != 0;
-                    let vlen = val_packed >> 1;
-                    kb.truncate(shared);
-                    kb.extend_from_slice(&kv.buf[pos..pos + unshared]);
-                    pos += unshared;
-                    let vstart = pos;
-                    pos += vlen;
-                    self.group_keys.push((
-                        kb.clone(),
-                        RevValRef::Kv {
-                            is_put,
-                            start: vstart,
-                            end: pos,
-                        },
-                    ));
+                    let (is_put, start, end) = step_kv_entry(&kv.buf, &mut pos, &mut kb)?;
+                    self.group_keys.push((kb.clone(), RevValRef::Kv { is_put, start, end }));
                     idx += 1;
                 }
             }
             DecodedBlockKind::Pax(pax) => {
                 let mut pos = pax.key_restart_offset(r);
-                let end_pos = if r + 1 < pax.key_restart_count {
-                    pax.key_restart_offset(r + 1)
-                } else {
-                    pax.key_restarts_offset
-                };
-                let mut idx = r * pax.key_restart_interval;
-                let end_idx = ((r + 1) * pax.key_restart_interval).min(pax.count);
-                let mut kb = Vec::with_capacity(64);
+                let end_pos = if r + 1 < pax.key_restart_count { pax.key_restart_offset(r + 1) } else { pax.key_restarts_offset };
+                let (mut idx, end_idx, mut kb) = (r * pax.key_restart_interval, ((r + 1) * pax.key_restart_interval).min(pax.count), Vec::with_capacity(64));
                 while idx < end_idx && pos < end_pos {
-                    let shared = get_varu32(&pax.key_buf, &mut pos)? as usize;
-                    let unshared = get_varu32(&pax.key_buf, &mut pos)? as usize;
-                    kb.truncate(shared);
-                    kb.extend_from_slice(&pax.key_buf[pos..pos + unshared]);
-                    pos += unshared;
+                    step_pax_key(&pax.key_buf, &mut pos, &mut kb)?;
                     self.group_keys.push((kb.clone(), RevValRef::Pax { ri: idx }));
                     idx += 1;
                 }
@@ -2281,8 +1787,8 @@ impl OwnedBlockRevCursor {
         Ok(())
     }
 
-    fn materialize(&self, vref: RevValRef) -> Ev {
-        match (&self.blk.inner, vref) {
+    fn materialize(&self, vref: RevValRef) -> R<Ev> {
+        Ok(match (&self.blk.inner, vref) {
             (DecodedBlockKind::Kv(kv), RevValRef::Kv { is_put, start, end }) => {
                 if is_put {
                     Ev::Put(kv.buf.slice(start..end))
@@ -2290,9 +1796,9 @@ impl OwnedBlockRevCursor {
                     Ev::Delete
                 }
             }
-            (DecodedBlockKind::Pax(pax), RevValRef::Pax { ri }) => Ev::Put(pax.reconstruct_row(ri)),
+            (DecodedBlockKind::Pax(pax), RevValRef::Pax { ri }) => Ev::Put(pax.reconstruct_row(ri)?),
             _ => Ev::Delete,
-        }
+        })
     }
 
     pub(crate) fn seek_lt(&mut self, upper_uk: &[u8]) -> R<bool> {
@@ -2384,7 +1890,7 @@ impl OwnedBlockRevCursor {
                 return Ok(RevStep::NeedsCrossBlockLookup(ukb));
             }
             if let Some((ts, vref)) = best {
-                return Ok(RevStep::Hit(ukb, ts, self.materialize(vref)));
+                return Ok(RevStep::Hit(ukb, ts, self.materialize(vref)?));
             }
         }
     }
@@ -2408,271 +1914,67 @@ pub fn decode_data_block(raw: &[u8]) -> R<DecodedBlock> {
     bail_if!(buf.is_empty(), cor("empty sst4 data block"));
     match buf[0] {
         BLOCK_KIND_KV => validate_kv_block(buf),
-        BLOCK_KIND_PAX => validate_pax_block(buf),
         BLOCK_KIND_PAX_V2 => validate_pax_v2_block(buf),
         other => Err(cor(format!("invalid sst4 block kind {other}"))),
     }
 }
 
+fn validate_restart_section(
+    buf: &[u8],
+    data_start: usize,
+    count: usize,
+    interval: usize,
+    restart_count: usize,
+    has_val: bool,
+    tag: &str,
+) -> R<usize> {
+    bail_if!(interval == 0 || restart_count != count.div_ceil(interval), cor(format!("{tag} invalid restart header")));
+    let restarts_offset = u32_le(buf, buf.len() - 4) as usize;
+    let restarts_bytes = restart_count.checked_mul(4).ok_or_else(|| cor(format!("{tag} restart overflow")))?;
+    bail_if!(
+        restarts_offset < data_start
+            || restarts_offset.checked_add(restarts_bytes).and_then(|e| e.checked_add(4)) != Some(buf.len()),
+        cor(format!("{tag} restarts_offset out of bounds"))
+    );
+    let (mut pos, mut prev_klen) = (data_start, 0usize);
+    for i in 0..count {
+        if i % interval == 0 {
+            let expected_pos = u32_le(buf, restarts_offset + (i / interval) * 4) as usize;
+            bail_if!(expected_pos != pos, cor(format!("{tag} restart offset mismatch")));
+        }
+        let shared = get_varu32(buf, &mut pos)? as usize;
+        let unshared = get_varu32(buf, &mut pos)? as usize;
+        let vlen = if has_val {
+            let vp = get_varu32(buf, &mut pos)? as usize;
+            let (is_put, vlen) = ((vp & 1) != 0, vp >> 1);
+            bail_if!(!is_put && vlen != 0, cor(format!("{tag} delete entry with non-zero vlen")));
+            vlen
+        } else { 0 };
+        if i % interval == 0 {
+            bail_if!(shared != 0, cor(format!("{tag} restart entry has shared > 0")));
+        } else {
+            bail_if!(shared > prev_klen, cor(format!("{tag} shared > prev_klen")));
+        }
+        let klen = shared.checked_add(unshared).ok_or_else(|| cor(format!("{tag} key len overflow")))?;
+        let next_pos = pos.checked_add(unshared).and_then(|p| p.checked_add(vlen))
+            .ok_or_else(|| cor(format!("{tag} payload overflow")))?;
+        bail_if!(next_pos > restarts_offset, cor(format!("{tag} entry truncated")));
+        pos = next_pos;
+        prev_klen = klen;
+    }
+    bail_if!(pos != restarts_offset, cor(format!("{tag} trailing entry bytes")));
+    Ok(restarts_offset)
+}
+
 fn validate_kv_block(buf: B) -> R<DecodedBlock> {
-    // Min size: 1 (kind) + 4 (count) + 2 (interval) + 4 (restart_count) + 4 (restarts_offset) = 15
     bail_if!(buf.len() < 15, cor("sst4 kv block header truncated"));
     let count = u32_le(&buf, 1) as usize;
     let restart_interval = u16::from_le_bytes([buf[5], buf[6]]) as usize;
     let restart_count = u32_le(&buf, 7) as usize;
-    let restarts_offset = u32_le(&buf, buf.len() - 4) as usize;
-
-    bail_if!(restart_interval == 0, cor("sst4 kv restart_interval == 0"));
-    let expected_restarts = count.div_ceil(restart_interval);
-    bail_if!(
-        restart_count != expected_restarts,
-        cor("sst4 kv restart count mismatch")
-    );
-    let restarts_bytes = restart_count
-        .checked_mul(4)
-        .ok_or_else(|| cor("sst4 kv restart overflow"))?;
-    bail_if!(
-        restarts_offset < 11
-            || restarts_offset
-                .checked_add(restarts_bytes)
-                .and_then(|e| e.checked_add(4))
-                != Some(buf.len()),
-        cor("sst4 kv restarts_offset out of bounds")
-    );
-    // Validate entry framing and restart point offsets with zero heap allocations.
-    let mut pos = 11usize;
-    let mut prev_key_len = 0usize;
-    for i in 0..count {
-        if i % restart_interval == 0 {
-            let r_idx = i / restart_interval;
-            let expected_pos = u32_le(&buf, restarts_offset + r_idx * 4) as usize;
-            bail_if!(expected_pos != pos, cor("sst4 kv restart offset mismatch"));
-        }
-        let shared = get_varu32(&buf, &mut pos)? as usize;
-        let unshared = get_varu32(&buf, &mut pos)? as usize;
-        let val_packed = get_varu32(&buf, &mut pos)? as usize;
-        let is_put = (val_packed & 1) != 0;
-        let vlen = val_packed >> 1;
-        if i % restart_interval == 0 {
-            bail_if!(shared != 0, cor("sst4 kv restart entry has shared > 0"));
-        } else {
-            bail_if!(shared > prev_key_len, cor("sst4 kv shared > prev_key_len"));
-        }
-        if !is_put {
-            bail_if!(vlen != 0, cor("sst4 kv delete entry with non-zero vlen"));
-        }
-        let klen = shared
-            .checked_add(unshared)
-            .ok_or_else(|| cor("sst4 kv key len overflow"))?;
-        let next_pos = pos
-            .checked_add(unshared)
-            .and_then(|p| p.checked_add(vlen))
-            .ok_or_else(|| cor("sst4 kv payload overflow"))?;
-        bail_if!(next_pos > restarts_offset, cor("sst4 kv entry truncated"));
-        pos = next_pos;
-        prev_key_len = klen;
-    }
-    bail_if!(pos != restarts_offset, cor("sst4 kv trailing entry bytes"));
+    let restarts_offset = validate_restart_section(&buf, 11, count, restart_interval, restart_count, true, "sst4 kv")?;
     let approx_bytes = buf.len() + size_of::<DecodedBlock>();
     Ok(DecodedBlock {
-        inner: DecodedBlockKind::Kv(KvBlock {
-            buf,
-            count,
-            restart_interval,
-            restart_count,
-            restarts_offset,
-        }),
-        approx_bytes,
-    })
-}
-
-fn validate_pax_block(buf: B) -> R<DecodedBlock> {
-    bail_if!(buf.len() < 12, cor("sst4 pax block header truncated"));
-    let row_mode = buf[1];
-    bail_if!(
-        row_mode != PAX_MODE_DIRECT_ROW && row_mode != PAX_MODE_MVCC_INLINE_ROW,
-        cor("sst4 pax unknown row_mode")
-    );
-    let count = u32_le(&buf, 2) as usize;
-    let col_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
-    let key_sec_len = u32_le(&buf, 8) as usize;
-    bail_if!(
-        count == 0 || col_count == 0 || col_count > MAX_PAX_COLS,
-        cor("sst4 pax invalid count or col_count")
-    );
-    let key_sec_start = 12usize;
-    let key_sec_end = key_sec_start
-        .checked_add(key_sec_len)
-        .ok_or_else(|| cor("sst4 pax key section overflow"))?;
-    let bm_len = count.div_ceil(8);
-    let mvcc_meta_start = key_sec_end;
-    let mvcc_meta_len = if row_mode == PAX_MODE_MVCC_INLINE_ROW {
-        count
-            .checked_mul(8)
-            .and_then(|s| s.checked_add(bm_len))
-            .ok_or_else(|| cor("sst4 pax mvcc meta overflow"))?
-    } else {
-        0
-    };
-    let dir_start = mvcc_meta_start
-        .checked_add(mvcc_meta_len)
-        .ok_or_else(|| cor("sst4 pax dir start overflow"))?;
-    let dir_len = col_count * 10;
-    let dir_end = dir_start
-        .checked_add(dir_len)
-        .ok_or_else(|| cor("sst4 pax dir overflow"))?;
-    bail_if!(
-        key_sec_len < 10 || dir_end > buf.len(),
-        cor("sst4 pax header/dir out of bounds")
-    );
-
-    // Validate Section 1: prefix-compressed keys.
-    let key_restart_interval = u16::from_le_bytes([buf[key_sec_start], buf[key_sec_start + 1]]) as usize;
-    let key_restart_count = u32_le(&buf, key_sec_start + 2) as usize;
-    bail_if!(
-        key_restart_interval == 0 || key_restart_count != count.div_ceil(key_restart_interval),
-        cor("sst4 pax invalid key restart header")
-    );
-    let key_restarts_rel = u32_le(&buf, key_sec_end - 4) as usize;
-    let key_restarts_bytes = key_restart_count
-        .checked_mul(4)
-        .ok_or_else(|| cor("sst4 pax key restart overflow"))?;
-    bail_if!(
-        key_restarts_rel < 6
-            || key_restarts_rel
-                .checked_add(key_restarts_bytes)
-                .and_then(|e| e.checked_add(4))
-                != Some(key_sec_len),
-        cor("sst4 pax key restarts offset out of bounds")
-    );
-    let key_restarts_offset = key_sec_start + key_restarts_rel;
-    let mut pos = key_sec_start + 6;
-    let mut prev_klen = 0usize;
-    for i in 0..count {
-        if i % key_restart_interval == 0 {
-            let r_idx = i / key_restart_interval;
-            let expected_pos = key_sec_start + u32_le(&buf, key_restarts_offset + r_idx * 4) as usize;
-            bail_if!(expected_pos != pos, cor("sst4 pax key restart mismatch"));
-        }
-        let shared = get_varu32(&buf, &mut pos)? as usize;
-        let unshared = get_varu32(&buf, &mut pos)? as usize;
-        if i % key_restart_interval == 0 {
-            bail_if!(shared != 0, cor("sst4 pax key restart has shared > 0"));
-        } else {
-            bail_if!(shared > prev_klen, cor("sst4 pax key shared > prev_klen"));
-        }
-        let klen = shared
-            .checked_add(unshared)
-            .ok_or_else(|| cor("sst4 pax key len overflow"))?;
-        let next_pos = pos
-            .checked_add(unshared)
-            .ok_or_else(|| cor("sst4 pax key payload overflow"))?;
-        bail_if!(
-            next_pos > key_restarts_offset,
-            cor("sst4 pax key truncated")
-        );
-        pos = next_pos;
-        prev_klen = klen;
-    }
-    bail_if!(pos != key_restarts_offset, cor("sst4 pax trailing key bytes"));
-
-    // Validate Section 2 & 3: column directory & column stream bounds.
-    let off_bytes = (count + 1)
-        .checked_mul(4)
-        .ok_or_else(|| cor("sst4 pax offsets overflow"))?;
-    let mut cols = Vec::with_capacity(col_count);
-    for ci in 0..col_count {
-        let dpos = dir_start + ci * 10;
-        let kind = PaxColKind::from_u8(buf[dpos])
-            .ok_or_else(|| cor("sst4 pax unknown column kind"))?;
-        let has_nulls = match buf[dpos + 1] {
-            0 => false,
-            1 => true,
-            _ => return Err(cor("sst4 pax invalid null flag")),
-        };
-        let offset = u32_le(&buf, dpos + 2) as usize;
-        let len = u32_le(&buf, dpos + 6) as usize;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| cor("sst4 pax col offset overflow"))?;
-        bail_if!(offset < dir_end || end > buf.len(), cor("sst4 pax col out of bounds"));
-
-        let stream = &buf[offset..end];
-        match kind {
-            PaxColKind::AllNull => {
-                bail_if!(has_nulls || len != 0, cor("sst4 pax invalid AllNull stream"));
-            }
-            PaxColKind::I64
-            | PaxColKind::Date
-            | PaxColKind::Timestamp
-            | PaxColKind::Decimal16
-            | PaxColKind::Bool
-            | PaxColKind::F64
-            | PaxColKind::U64 => {
-                let w = kind.fixed_width().unwrap();
-                let need = (if has_nulls { bm_len } else { 0 })
-                    .checked_add(
-                        count
-                            .checked_mul(w)
-                            .ok_or_else(|| cor("sst4 pax fixed len overflow"))?,
-                    )
-                    .ok_or_else(|| cor("sst4 pax fixed len overflow"))?;
-                bail_if!(len != need, cor("sst4 pax fixed column length mismatch"));
-            }
-            PaxColKind::Str | PaxColKind::Bytes | PaxColKind::Generic => {
-                if kind == PaxColKind::Generic {
-                    bail_if!(has_nulls, cor("sst4 pax Generic col cannot set has_nulls"));
-                }
-                let base = if has_nulls { bm_len } else { 0 };
-                let payload_start = base
-                    .checked_add(off_bytes)
-                    .ok_or_else(|| cor("sst4 pax var offsets overflow"))?;
-                bail_if!(len < payload_start, cor("sst4 pax var column truncated"));
-                let payload_len = len - payload_start;
-                let offs = &stream[base..payload_start];
-                let mut prev = 0u32;
-                for ri in 0..=count {
-                    let cur = u32_le(offs, ri * 4);
-                    bail_if!(
-                        cur < prev || cur as usize > payload_len,
-                        cor("sst4 pax var offset non-monotonic or out of bounds")
-                    );
-                    prev = cur;
-                }
-                bail_if!(
-                    prev as usize != payload_len,
-                    cor("sst4 pax var payload trailing bytes")
-                );
-            }
-        }
-        cols.push(PaxColMeta {
-            kind,
-            has_nulls,
-            offset,
-            len,
-            enc: COL_ENC_PLAIN,
-            codec: CODEC_RAW,
-            plain_len: len,
-        });
-    }
-
-    let approx_bytes = buf.len() + col_count * size_of::<PaxColMeta>() + size_of::<DecodedBlock>();
-    let key_buf = buf.clone();
-    Ok(DecodedBlock {
-        inner: DecodedBlockKind::Pax(PaxBlock {
-            buf,
-            key_buf,
-            row_mode,
-            count,
-            col_count,
-            key_sec_start,
-            key_restart_interval,
-            key_restart_count,
-            key_restarts_offset,
-            mvcc_meta_start,
-            cols: cols.into_boxed_slice(),
-            col_cache: None,
-        }),
+        inner: DecodedBlockKind::Kv(KvBlock { buf, count, restart_interval, restart_count, restarts_offset }),
         approx_bytes,
     })
 }
@@ -2680,10 +1982,7 @@ fn validate_pax_block(buf: B) -> R<DecodedBlock> {
 fn validate_pax_v2_block(buf: B) -> R<DecodedBlock> {
     bail_if!(buf.len() < 22, cor("sst4.1 pax_v2 header truncated"));
     let row_mode = buf[1];
-    bail_if!(
-        row_mode != PAX_MODE_DIRECT_ROW && row_mode != PAX_MODE_MVCC_INLINE_ROW,
-        cor("sst4.1 pax_v2 unknown row_mode")
-    );
+    bail_if!(row_mode != PAX_MODE_DIRECT_ROW && row_mode != PAX_MODE_MVCC_INLINE_ROW, cor("sst4.1 pax_v2 unknown row_mode"));
     let count = u32_le(&buf, 2) as usize;
     let col_count = u16::from_le_bytes([buf[6], buf[7]]) as usize;
     let key_codec = buf[8];
@@ -2691,79 +1990,26 @@ fn validate_pax_v2_block(buf: B) -> R<DecodedBlock> {
     let key_plain_len = u32_le(&buf, 13) as usize;
     let mvcc_codec = buf[17];
     let mvcc_stored_len = u32_le(&buf, 18) as usize;
-    bail_if!(
-        count == 0 || col_count == 0 || col_count > MAX_PAX_COLS,
-        cor("sst4.1 pax_v2 invalid count or col_count")
-    );
+    bail_if!(count == 0 || col_count == 0 || col_count > MAX_PAX_COLS, cor("sst4.1 pax_v2 invalid count or col_count"));
     let dir_start = 22usize;
-    let dir_len = col_count * 14;
-    let dir_end = dir_start
-        .checked_add(dir_len)
-        .ok_or_else(|| cor("sst4.1 pax_v2 dir overflow"))?;
-    let key_end = dir_end
-        .checked_add(key_stored_len)
-        .ok_or_else(|| cor("sst4.1 pax_v2 key overflow"))?;
-    let mvcc_end = key_end
-        .checked_add(mvcc_stored_len)
-        .ok_or_else(|| cor("sst4.1 pax_v2 mvcc overflow"))?;
+    let dir_end = dir_start.checked_add(col_count * 14).ok_or_else(|| cor("sst4.1 pax_v2 dir overflow"))?;
+    let key_end = dir_end.checked_add(key_stored_len).ok_or_else(|| cor("sst4.1 pax_v2 key overflow"))?;
+    let mvcc_end = key_end.checked_add(mvcc_stored_len).ok_or_else(|| cor("sst4.1 pax_v2 mvcc overflow"))?;
     bail_if!(mvcc_end > buf.len(), cor("sst4.1 pax_v2 section out of bounds"));
 
-    let key_sec = decompress_col_stream(key_codec, &buf[dir_end..key_end], key_plain_len)
+    let key_sec = decompress_col_stream(key_codec, &buf, dir_end, key_stored_len, key_plain_len)
         .ok_or_else(|| cor("sst4.1 pax_v2 key section decompress failed"))?;
     bail_if!(key_sec.len() < 10, cor("sst4.1 pax_v2 key section too short"));
     let key_restart_interval = u16::from_le_bytes([key_sec[0], key_sec[1]]) as usize;
     let key_restart_count = u32_le(&key_sec, 2) as usize;
-    bail_if!(
-        key_restart_interval == 0 || key_restart_count != count.div_ceil(key_restart_interval),
-        cor("sst4.1 pax_v2 invalid key restart header")
-    );
-    let key_restarts_offset = u32_le(&key_sec, key_sec.len() - 4) as usize;
-    let key_restarts_bytes = key_restart_count
-        .checked_mul(4)
-        .ok_or_else(|| cor("sst4.1 pax_v2 key restart overflow"))?;
-    bail_if!(
-        key_restarts_offset < 6
-            || key_restarts_offset
-                .checked_add(key_restarts_bytes)
-                .and_then(|e| e.checked_add(4))
-                != Some(key_sec.len()),
-        cor("sst4.1 pax_v2 key restarts offset out of bounds")
-    );
-    let mut pos = 6usize;
-    let mut prev_klen = 0usize;
-    for i in 0..count {
-        if i % key_restart_interval == 0 {
-            let r_idx = i / key_restart_interval;
-            let expected_pos = u32_le(&key_sec, key_restarts_offset + r_idx * 4) as usize;
-            bail_if!(expected_pos != pos, cor("sst4.1 pax_v2 key restart mismatch"));
-        }
-        let shared = get_varu32(&key_sec, &mut pos)? as usize;
-        let unshared = get_varu32(&key_sec, &mut pos)? as usize;
-        if i % key_restart_interval == 0 {
-            bail_if!(shared != 0, cor("sst4.1 pax_v2 key restart has shared > 0"));
-        } else {
-            bail_if!(shared > prev_klen, cor("sst4.1 pax_v2 key shared > prev_klen"));
-        }
-        let klen = shared
-            .checked_add(unshared)
-            .ok_or_else(|| cor("sst4.1 pax_v2 key len overflow"))?;
-        let next_pos = pos
-            .checked_add(unshared)
-            .ok_or_else(|| cor("sst4.1 pax_v2 key payload overflow"))?;
-        bail_if!(next_pos > key_restarts_offset, cor("sst4.1 pax_v2 key truncated"));
-        pos = next_pos;
-        prev_klen = klen;
-    }
-    bail_if!(pos != key_restarts_offset, cor("sst4.1 pax_v2 trailing key bytes"));
+    let key_restarts_offset = validate_restart_section(&key_sec, 6, count, key_restart_interval, key_restart_count, false, "sst4.1 pax_v2 key")?;
 
     let bm_len = count.div_ceil(8);
     let mvcc_meta_start = key_sec.len();
     let key_buf = if row_mode == PAX_MODE_MVCC_INLINE_ROW {
-        let mvcc_plain_len = count
-            .checked_mul(8)
-            .and_then(|s| s.checked_add(bm_len))
+        let mvcc_plain_len = count.checked_mul(8).and_then(|s| s.checked_add(bm_len))
             .ok_or_else(|| cor("sst4.1 pax_v2 mvcc meta overflow"))?;
-        let mvcc_plain = decompress_col_stream(mvcc_codec, &buf[key_end..mvcc_end], mvcc_plain_len)
+        let mvcc_plain = decompress_col_stream(mvcc_codec, &buf, key_end, mvcc_stored_len, mvcc_plain_len)
             .ok_or_else(|| cor("sst4.1 pax_v2 mvcc meta decompress failed"))?;
         let mut combined = Vec::with_capacity(key_sec.len() + mvcc_plain.len());
         combined.extend_from_slice(&key_sec);
@@ -2771,58 +2017,28 @@ fn validate_pax_v2_block(buf: B) -> R<DecodedBlock> {
         B::from(combined)
     } else {
         bail_if!(mvcc_stored_len != 0, cor("sst4.1 pax_v2 unexpected mvcc meta"));
-        B::from(key_sec)
+        key_sec
     };
 
     let mut cols = Vec::with_capacity(col_count);
     for ci in 0..col_count {
         let dpos = dir_start + ci * 14;
-        let kind = PaxColKind::from_u8(buf[dpos])
-            .ok_or_else(|| cor("sst4.1 pax_v2 unknown column kind"))?;
+        let kind = PaxColKind::from_u8(buf[dpos]).ok_or_else(|| cor("sst4.1 pax_v2 unknown column kind"))?;
         let flags = buf[dpos + 1];
-        let has_nulls = (flags & 1) != 0;
-        let enc = (flags >> 1) & 0x07;
-        let codec = (flags >> 4) & 0x03;
-        let offset = u32_le(&buf, dpos + 2) as usize;
-        let len = u32_le(&buf, dpos + 6) as usize;
-        let plain_len = u32_le(&buf, dpos + 10) as usize;
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| cor("sst4.1 pax_v2 col offset overflow"))?;
-        bail_if!(
-            offset < mvcc_end || end > buf.len() || plain_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
-            cor("sst4.1 pax_v2 col out of bounds")
-        );
-        cols.push(PaxColMeta {
-            kind,
-            has_nulls,
-            offset,
-            len,
-            enc,
-            codec,
-            plain_len,
-        });
+        let (has_nulls, enc, codec) = ((flags & 1) != 0, (flags >> 1) & 0x07, (flags >> 4) & 0x03);
+        let (offset, len, plain_len) = (u32_le(&buf, dpos + 2) as usize, u32_le(&buf, dpos + 6) as usize, u32_le(&buf, dpos + 10) as usize);
+        let end = offset.checked_add(len).ok_or_else(|| cor("sst4.1 pax_v2 col offset overflow"))?;
+        bail_if!(offset < mvcc_end || end > buf.len() || plain_len > crate::wal::MAX_LZ4_DECOMPRESS_BYTES, cor("sst4.1 pax_v2 col out of bounds"));
+        cols.push(PaxColMeta { kind, has_nulls, offset, len, enc, codec, plain_len });
     }
     let col_cache: Arc<[std::sync::OnceLock<Option<B>>]> =
         Arc::from((0..col_count).map(|_| std::sync::OnceLock::new()).collect::<Vec<_>>());
-    let approx_bytes = buf.len()
-        + key_buf.len()
-        + col_count * size_of::<PaxColMeta>()
-        + size_of::<DecodedBlock>();
+    let approx_bytes = buf.len() + key_buf.len() + col_count * size_of::<PaxColMeta>() + size_of::<DecodedBlock>();
     Ok(DecodedBlock {
         inner: DecodedBlockKind::Pax(PaxBlock {
-            buf,
-            key_buf,
-            row_mode,
-            count,
-            col_count,
-            key_sec_start: 0,
-            key_restart_interval,
-            key_restart_count,
-            key_restarts_offset,
-            mvcc_meta_start,
-            cols: cols.into_boxed_slice(),
-            col_cache: Some(col_cache),
+            buf, key_buf, row_mode, count, col_count,
+            key_restart_interval, key_restart_count, key_restarts_offset, mvcc_meta_start,
+            cols: cols.into_boxed_slice(), col_cache,
         }),
         approx_bytes,
     })

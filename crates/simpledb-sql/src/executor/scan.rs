@@ -48,7 +48,7 @@ fns! {
         if p2c.iter().any(Option::is_some) { fill(&mut row, if idx.is_unique { v } else { rem }, p2c)?; }
         Ok(row)
     }
-    pub(super) fn btree_epk(idx: &Idx, pfx_len: usize, nc: usize, k: &Bytes, v: &Bytes) -> Option<Bytes> {
+    pub(crate) fn btree_epk(idx: &Idx, pfx_len: usize, nc: usize, k: &Bytes, v: &Bytes) -> Option<Bytes> {
         ret_if!(idx.is_unique => Some(v.clone())); let mut rem = k.get(pfx_len..)?;
         for i in 0..nc {
             rem = if idx.is_col_desc(i) { simpledb_common::codec::decode_datum_memcomparable_desc(rem).ok()?.1 }
@@ -115,9 +115,9 @@ fns! {
         match tx { Some(t) if locking_or_dml => t.dml_scan_ts(ctx.engine), Some(t) => t.effective_read_ts(ctx.engine), None => ctx.snapshot_lsn }
     }
 }
-pub(super) type KeyRangePlan<'a> = (Bytes, Vec<Kv>, Option<(&'a Idx, usize)>);
+pub(crate) type KeyRangePlan<'a> = (Bytes, Vec<Kv>, Option<(&'a Idx, usize)>);
 fns! {
-    pub(super) fn ap_key_ranges<'a>(ctx: &Ctx<'_>, schema: &Schema, ap: &'a Ap) -> Option<KeyRangePlan<'a>> {
+    pub(crate) fn ap_key_ranges<'a>(ctx: &Ctx<'_>, schema: &Schema, ap: &'a Ap) -> Option<KeyRangePlan<'a>> {
         let rng = |p: &Bytes, ep: &[D], lo, hi| prefixed_range_bounds(p, ep, lo, hi);
         let nc = |i: &Idx| { matches!(i.kind, Ik::BTree).then_some(i.columns.len()).unwrap_or(1) };
         let ipfx = |i: &Idx| encode_index_prefix(ctx.tid(), schema.table_id, i.index_id); match ap {

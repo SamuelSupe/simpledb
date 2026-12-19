@@ -225,15 +225,6 @@ impl EtcdGlobalCatalog {
         })
     }
 
-    pub async fn report_ha_routes(&self, report: &RouterReport, lease: i64) -> DbResult<()> {
-        let snap = self.managed_snapshot().await?;
-        if self.publish_observed_routes(&snap, report, lease).await? {
-            Ok(())
-        } else {
-            Err(conflict("superseded Router observation"))
-        }
-    }
-
     /// Never overwrite a newer report, including one from a replacement
     /// Router process that has adopted the same logical ID.
     pub async fn publish_observed_routes(

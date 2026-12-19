@@ -53,25 +53,15 @@ impl DistributedRuntime {
         is_fused_eligible(meta, plans, isolation)
     }
 
-    pub(crate) async fn drain_prewrites(&self, tables: &[Arc<GlobalTableMeta>]) -> DbResult<()> {
+    async fn drain_prewrites_inner(
+        &self,
+        ids: Vec<(String, u32)>,
+        cells: HashSet<String>,
+        scoped_tables: Option<&[Arc<GlobalTableMeta>]>,
+    ) -> DbResult<()> {
         self.wait_detached_2pc().await;
-        let tenants: HashSet<String> = tables.iter().map(|m| m.tenant_slug.to_ascii_lowercase()).collect();
-        // RTR-P0-3: Check ALL tables of affected tenants (including cross-table 2PC secondaries).
-        let extra = self
-            .catalog
-            .cached_tables()
-            .into_iter()
-            .filter(|m| tenants.contains(&m.tenant_slug.to_ascii_lowercase()));
-        let (mut ids, mut cells) = (Vec::new(), HashSet::new());
-        for m in tables.iter().cloned().chain(extra) {
-            let pair = (m.tenant_slug.clone(), m.physical_id());
-            if !ids.contains(&pair) { ids.push(pair); }
-            if let Some(p) = &m.schema.partition {
-                cells.extend(p.distinct_cell_ids());
-            }
-        }
         for retry in 0..7 {
-            if retry == 0 || retry == 4 {
+            if scoped_tables.is_none() && (retry == 0 || retry == 4) {
                 let _ = self.inspect_locks().await;
             }
             let req = DistRpcReq::InspectTables(ids.clone());
@@ -79,24 +69,7 @@ impl DistributedRuntime {
             if samples.iter().all(|v| matches!(v, DistRpcResp::Locks(None, _))) {
                 return Ok(());
             }
-            sleep_ms(2 << retry).await;
-        }
-        Err(conflict_err("pending distributed commits; retry DDL"))
-    }
-
-    /// Scoped prewrite drain for Google F1 table-level DROP TABLE: inspects and resolves
-    /// locks only on `target_cells` for `tables`, avoiding stalls from unrelated dead Cells.
-    pub(crate) async fn drain_prewrites_scoped(&self, tables: &[Arc<GlobalTableMeta>], target_cells: &[String]) -> DbResult<()> {
-        self.wait_detached_2pc().await;
-        let ids: Vec<(String, u32)> = tables.iter().map(|m| (m.tenant_slug.clone(), m.physical_id())).collect();
-        let cells: HashSet<String> = target_cells.iter().cloned().collect();
-        for retry in 0..7 {
-            let req = DistRpcReq::InspectTables(ids.clone());
-            let samples = try_join_all(cells.iter().map(|c| self.rpc_cell(c, &req))).await?;
-            if samples.iter().all(|v| matches!(v, DistRpcResp::Locks(None, _))) {
-                return Ok(());
-            }
-            if retry == 0 || retry == 4 {
+            if let Some(tables) = scoped_tables && (retry == 0 || retry == 4) {
                 for (cid, resp) in cells.iter().zip(samples.iter()) {
                     if let DistRpcResp::Locks(_, locks) = resp {
                         for l in locks {
@@ -112,6 +85,33 @@ impl DistributedRuntime {
             sleep_ms(2 << retry).await;
         }
         Err(conflict_err("pending distributed commits; retry DDL"))
+    }
+
+    pub(crate) async fn drain_prewrites(&self, tables: &[Arc<GlobalTableMeta>]) -> DbResult<()> {
+        let tenants: HashSet<String> = tables.iter().map(|m| m.tenant_slug.to_ascii_lowercase()).collect();
+        // RTR-P0-3: Check ALL tables of affected tenants (including cross-table 2PC secondaries).
+        let extra = self
+            .catalog
+            .cached_tables()
+            .into_iter()
+            .filter(|m| tenants.contains(&m.tenant_slug.to_ascii_lowercase()));
+        let (mut ids, mut cells) = (Vec::new(), HashSet::new());
+        for m in tables.iter().cloned().chain(extra) {
+            let pair = (m.tenant_slug.clone(), m.physical_id());
+            if !ids.contains(&pair) { ids.push(pair); }
+            if let Some(p) = &m.schema.partition {
+                cells.extend(p.distinct_cell_ids());
+            }
+        }
+        self.drain_prewrites_inner(ids, cells, None).await
+    }
+
+    /// Scoped prewrite drain for Google F1 table-level DROP TABLE: inspects and resolves
+    /// locks only on `target_cells` for `tables`, avoiding stalls from unrelated dead Cells.
+    pub(crate) async fn drain_prewrites_scoped(&self, tables: &[Arc<GlobalTableMeta>], target_cells: &[String]) -> DbResult<()> {
+        let ids: Vec<(String, u32)> = tables.iter().map(|m| (m.tenant_slug.clone(), m.physical_id())).collect();
+        let cells: HashSet<String> = target_cells.iter().cloned().collect();
+        self.drain_prewrites_inner(ids, cells, Some(tables)).await
     }
 
     async fn exec_1pc(self: &Arc<Self>, cid: &str, mut req: ExecPrewriteReq) -> DbResult<(Vec<u64>, u64)> {
@@ -609,25 +609,28 @@ impl DistributedRuntime {
         Err(conflict_err("2PC batch exceeded retry budget"))
     }
 
-    async fn stage_insert_chunk(
+    fn group_rows_by_cell(meta: &GlobalTableMeta, rows: impl IntoIterator<Item = (u32, Row)>) -> DbResult<BTreeMap<String, (u32, Vec<Row>)>> {
+        let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+        let mut by_cell = BTreeMap::<String, (u32, Vec<Row>)>::new();
+        for (pid, row) in rows {
+            let pl = spec.placement_for(pid).ok_or_else(|| int_err("missing placement"))?;
+            by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, Vec::new())).1.push(row);
+        }
+        Ok(by_cell)
+    }
+
+    async fn stage_cell_tasks(
         self: &Arc<Self>,
         slug: &str,
         meta: &Arc<GlobalTableMeta>,
         sts: u64,
-        rows: &[(u32, Row)],
-        ignore: bool,
+        tasks: Vec<(String, u32, DistWriteOp)>,
         staged: &mut StagedMap,
     ) -> DbResult<u64> {
-        let spec = meta.schema.partition.as_ref().unwrap();
-        let mut by_cell = BTreeMap::<String, (u32, Vec<Row>)>::new();
-        for (pid, row) in rows {
-            let pl = spec.placement_for(*pid).ok_or_else(|| int_err("missing placement"))?;
-            by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, vec![])).1.push(row.clone());
-        }
         let db = meta.db_name.as_str();
-        let futs = by_cell.into_iter().map(|(cid, (pid, crows))| {
+        let futs = tasks.into_iter().map(|(cid, pid, op)| {
             let (m, ov) = (meta.clone(), Self::collect_overlay(staged, db, &meta.schema.name, &cid));
-            let req = DistRpcReq::Stage(meta_target(&m), sts, DistWriteOp::InsertRows { rows: crows, ignore }, ov);
+            let req = DistRpcReq::Stage(meta_target(&m), sts, op, ov);
             async move { Ok::<_, DbError>((cid.clone(), pid, self.stage_cell_retry(&m, &cid, sts, &req).await?)) }
         });
         let (mut aff, mut deltas) = (0u64, Vec::new());
@@ -640,6 +643,22 @@ impl DistributedRuntime {
             self.stage_global_index_deltas(slug, db, meta, &deltas, sts, staged).await?;
         }
         Ok(aff)
+    }
+
+    async fn stage_insert_chunk(
+        self: &Arc<Self>,
+        slug: &str,
+        meta: &Arc<GlobalTableMeta>,
+        sts: u64,
+        rows: &[(u32, Row)],
+        ignore: bool,
+        staged: &mut StagedMap,
+    ) -> DbResult<u64> {
+        let tasks = Self::group_rows_by_cell(meta, rows.iter().cloned())?
+            .into_iter()
+            .map(|(cid, (pid, crows))| (cid, pid, DistWriteOp::InsertRows { rows: crows, ignore }))
+            .collect();
+        self.stage_cell_tasks(slug, meta, sts, tasks, staged).await
     }
 
     pub async fn stage_plan_into_map(self: &Arc<Self>, slug: &str, _db: &str, sts: u64, plan: DistributedPlan, staged: &mut StagedMap) -> DbResult<ExecutionOutput> {
@@ -675,13 +694,7 @@ impl DistributedRuntime {
                 return Ok(ExecutionOutput::affected(aff, None, sts));
             }
             DistributedPlan::DistributedUpsert { meta, per_partition_rows, replace_into, on_dup_sql, row_alias, col_aliases } => {
-                let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
-                let mut by_cell = BTreeMap::<String, (u32, Vec<Row>)>::new();
-                for (pid, row) in per_partition_rows {
-                    let pl = spec.placement_for(pid).ok_or_else(|| int_err("missing placement"))?;
-                    by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, vec![])).1.push(row);
-                }
-                let tasks: Vec<_> = by_cell
+                let tasks: Vec<_> = Self::group_rows_by_cell(&meta, per_partition_rows)?
                     .into_iter()
                     .map(|(c, (p, rows))| {
                         (
@@ -791,23 +804,7 @@ impl DistributedRuntime {
             }
             _ => return Err(unsup_err("unsupported write batch statement")),
         };
-        let db = meta.db_name.as_str();
-        let futs = tasks.into_iter().map(|(cid, pid, op)| {
-            let (m, ov) = (meta.clone(), Self::collect_overlay(staged, db, &meta.schema.name, &cid));
-            let req = DistRpcReq::Stage(meta_target(&m), sts, op, ov);
-            async move { Ok::<_, DbError>((cid.clone(), pid, self.stage_cell_retry(&m, &cid, sts, &req).await?)) }
-        });
-        let (mut aff, mut deltas) = (0u64, Vec::new());
-        for (cid, pid, (a, muts, ds)) in try_join_all(futs).await? {
-            aff += a.into_iter().sum::<u64>();
-            if !muts.is_empty() {
-                staged.stage(&meta, &cid, pid, muts)?;
-            }
-            deltas.extend(ds);
-        }
-        if !deltas.is_empty() {
-            self.stage_global_index_deltas(slug, db, &meta, &deltas, sts, staged).await?;
-        }
+        let aff = self.stage_cell_tasks(slug, &meta, sts, tasks, staged).await?;
         Ok(ExecutionOutput::affected(aff, None, sts))
     }
 

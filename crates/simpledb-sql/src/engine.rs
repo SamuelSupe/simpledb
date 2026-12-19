@@ -757,66 +757,27 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
                 j += 1;
             }
             let word = &sql[start..j];
-            if word.eq_ignore_ascii_case("CAST")
-                || word.eq_ignore_ascii_case("CONVERT")
-                || word.eq_ignore_ascii_case("INTERVAL")
-                || word.eq_ignore_ascii_case("COLLATE")
-                || word.eq_ignore_ascii_case("BINARY")
-                || word.eq_ignore_ascii_case("JSON")
-                || word.eq_ignore_ascii_case("DATE")
-                || word.eq_ignore_ascii_case("TIME")
-                || word.eq_ignore_ascii_case("TIMESTAMP")
-                || word.eq_ignore_ascii_case("GROUP")
-                || word.eq_ignore_ascii_case("ORDER")
-                || word.eq_ignore_ascii_case("HAVING")
-                || word.eq_ignore_ascii_case("UNION")
-                || word.eq_ignore_ascii_case("INTERSECT")
-                || word.eq_ignore_ascii_case("EXCEPT")
-                || word.eq_ignore_ascii_case("JOIN")
-                || word.eq_ignore_ascii_case("RETURNING")
-                || word.eq_ignore_ascii_case("DUPLICATE")
+            const BAIL_KW: &[&str] = &[
+                "CAST", "CONVERT", "INTERVAL", "COLLATE", "BINARY", "JSON", "DATE", "TIME",
+                "TIMESTAMP", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "EXCEPT",
+                "JOIN", "RETURNING", "DUPLICATE",
+            ];
+            if BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
+                || (word.eq_ignore_ascii_case("SELECT") && ((mode == Mode::Select && start > 0) || mode == Mode::Insert))
             {
                 return None;
             }
-            if mode == Mode::Select && start > 0 && word.eq_ignore_ascii_case("SELECT") {
-                // Subquery inside SELECT: bail out.
-                return None;
-            }
-            if mode == Mode::Insert && word.eq_ignore_ascii_case("SELECT") {
-                return None;
-            }
             match mode {
-                Mode::Select | Mode::Delete if !active && word.eq_ignore_ascii_case("WHERE") => {
-                    active = true;
-                    can_param = false;
+                Mode::Select | Mode::Delete if !active && word.eq_ignore_ascii_case("WHERE") => { active = true; can_param = false; }
+                Mode::Insert if !active && word.eq_ignore_ascii_case("VALUES") => { active = true; can_param = false; }
+                Mode::Update if !active && word.eq_ignore_ascii_case("SET") => { active = true; can_param = false; }
+                _ if active && ["LIMIT", "OFFSET", "FOR", "LOCK"].iter().any(|k| word.eq_ignore_ascii_case(k)) => {
+                    stopped = true; can_param = false;
                 }
-                Mode::Insert if !active && word.eq_ignore_ascii_case("VALUES") => {
-                    active = true;
-                    can_param = false;
-                }
-                Mode::Update if !active && word.eq_ignore_ascii_case("SET") => {
-                    active = true;
-                    can_param = false;
-                }
-                _ if active
-                    && (word.eq_ignore_ascii_case("LIMIT")
-                        || word.eq_ignore_ascii_case("OFFSET")
-                        || word.eq_ignore_ascii_case("FOR")
-                        || word.eq_ignore_ascii_case("LOCK")) =>
-                {
-                    stopped = true;
-                    can_param = false;
-                }
-                _ if active
-                    && !stopped
-                    && (word.eq_ignore_ascii_case("BETWEEN")
-                        || word.eq_ignore_ascii_case("AND")) =>
-                {
+                _ if active && !stopped && (word.eq_ignore_ascii_case("BETWEEN") || word.eq_ignore_ascii_case("AND")) => {
                     can_param = true;
                 }
-                _ => {
-                    can_param = false;
-                }
+                _ => { can_param = false; }
             }
             out.push_str(word);
             prev_ident_char = true;

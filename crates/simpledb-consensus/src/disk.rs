@@ -481,8 +481,7 @@ impl EntryCache {
         let end = (high - first) as usize;
         let mut out = Vec::with_capacity((end - start).min(64));
         let mut size = 0usize;
-        for i in start..end {
-            let e = &self.entries[i];
+        for e in self.entries.range(start..end) {
             let esz = e.compute_size() as usize;
             if !out.is_empty() && limit.is_some_and(|lim| size.saturating_add(esz) > lim) {
                 break;
@@ -625,7 +624,9 @@ impl Disk {
     pub fn installed(&mut self, s: &Snapshot) {
         self.base = s.get_metadata().index;
         self.base_term = s.get_metadata().term;
-        self.entry_cache.lock().compact_through(self.base);
+        // Snapshot installation emits `Command::Clean`, wiping any uncommitted divergent
+        // suffix > `base` on disk; clear the entire cache so stale suffix entries never survive.
+        self.entry_cache.lock().clear();
     }
     pub async fn checkpoint(&mut self, s: Snapshot, hard: HardState) -> DbResult<()> {
         let md = s.get_metadata();
@@ -649,7 +650,9 @@ impl Disk {
         self.submit_ready(b, None)?.await?;
         self.durable_hs = hard;
         self.dirty_commit = None;
-        self.installed(&s);
+        self.base = md.index;
+        self.base_term = md.term;
+        self.entry_cache.lock().compact_through(self.base);
         Ok(())
     }
 }
@@ -718,6 +721,9 @@ impl Storage for Disk {
         }
         if idx < self.base {
             return Err(StorageError::Compacted.into());
+        }
+        if idx > self.last_index()? {
+            return Err(StorageError::Unavailable.into());
         }
         if let Some(t) = self.entry_cache.lock().term(idx) {
             return Ok(t);
@@ -842,5 +848,63 @@ mod isolation_tests {
             assert_eq!(r1[0].kind, RecordKind::Command(b"payload-from-journal-A".to_vec()));
             assert_eq!(r2[0].kind, RecordKind::Command(b"payload-from-journal-B".to_vec()));
         }
+    }
+
+    #[test]
+    fn snapshot_install_clears_divergent_entry_cache_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let group = simpledb_common::native::Group {
+            id: 42,
+            uuid: uuid::Uuid::from_bytes([7u8; 16]),
+            name: "g42".into(),
+            voters: [1, 2, 3],
+        };
+        let identity = simpledb_common::native::Identity {
+            cluster_uuid: uuid::Uuid::from_bytes([1u8; 16]),
+            generation: 1,
+        };
+        let replica = Replica { group, identity, peer: 1, learner: false };
+        let lease = Arc::new(Lease(Arc::new(Mutex::new(HashSet::new())), 42));
+        let mut disk = Disk {
+            lease,
+            journal: journal.clone(),
+            replica,
+            base: 0,
+            base_term: 0,
+            durable_hs: HardState::default(),
+            pending_hs: None,
+            dirty_commit: None,
+            entry_cache: Mutex::new(EntryCache::default()),
+        };
+        let mut entries = Vec::new();
+        for idx in 1..=10 {
+            let mut e = Entry::default();
+            e.set_entry_type(EntryType::EntryNormal);
+            e.index = idx;
+            e.term = if idx <= 5 { 1 } else { 2 };
+            e.data = format!("e-{idx}").into_bytes().into();
+            entries.push(e);
+        }
+        let mut b = LogBatch::default();
+        b.add_entries::<Entries>(42, &entries).unwrap();
+        journal.write(b).unwrap();
+        disk.cache_entries(&entries);
+        assert_eq!(disk.term(8).unwrap(), 2);
+
+        // Simulate snapshot install at index 5 (which runs Command::Clean on disk).
+        let mut clean = LogBatch::default();
+        clean.add_command(42, Command::Clean);
+        journal.write(clean).unwrap();
+        let mut snap = Snapshot::default();
+        snap.mut_metadata().index = 5;
+        snap.mut_metadata().term = 3;
+        disk.installed(&snap);
+
+        assert_eq!(disk.term(5).unwrap(), 3);
+        assert!(matches!(
+            disk.term(8),
+            Err(raft::Error::Store(StorageError::Unavailable))
+        ));
     }
 }

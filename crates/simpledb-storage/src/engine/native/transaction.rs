@@ -744,6 +744,7 @@ impl DataMachine {
             digest,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn apply_version_with_digest(
         &self,
         state: &mut State,

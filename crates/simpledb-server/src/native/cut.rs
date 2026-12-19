@@ -356,7 +356,7 @@ impl Cluster {
     async fn publish_worker(&self, mut stop: watch::Receiver<bool>) {
         let is_strict = self.spec.dr.mode == Mode::Strict;
         let normal = if is_strict {
-            Duration::from_millis(self.spec.dr.interval_ms.min(2).max(1))
+            Duration::from_millis(self.spec.dr.interval_ms.clamp(1, 2))
         } else {
             Duration::from_millis(self.spec.dr.interval_ms.max(5))
         };

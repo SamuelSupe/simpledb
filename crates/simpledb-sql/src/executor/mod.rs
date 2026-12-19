@@ -13,7 +13,7 @@ use crate::expr::{
     combine_collation_info, datum_ast_bytes, datum_to_ast_expr, datum_to_jsonb_value,
     eval_binary_datum, eval_expr, eval_predicate, expr_any_no_subquery, expr_collation, expr_collation_info,
     expr_contains_agg, expr_has_subquery, expr_visit_no_subquery_mut, fn_arg_exprs, ident_name,
-    is_agg_fn_name, is_deterministic_expr, make_in_set_expr, make_quant_expr, normalize_datum_for_collation,
+    is_agg_fn_name, is_deterministic_expr, make_in_set_expr, make_quant_expr, make_tuple_in_set_expr, normalize_datum_for_collation,
     object_name_last, sql_type_to_data_type, try_resolve_col, update_exact_col_flags, wrap_column_collation, wrap_explicit_collation,
 };
 use crate::info_schema::{
@@ -139,6 +139,7 @@ mod scan;
 use {agg_subquery::*, ddl::*, dml::*, explain::*, join::*, query::*, scan::*};
 pub(crate) use agg_subquery::eval_strict_limit;
 pub(crate) use ddl::{classify_functional_or_mv_index, truncate_target};
+pub(crate) use scan::{ap_key_ranges as scan_ap_key_ranges, btree_epk as scan_btree_epk};
 fns! {
     fn eq_ci(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) }
     fn lc(s: &str) -> String { s.to_ascii_lowercase() }

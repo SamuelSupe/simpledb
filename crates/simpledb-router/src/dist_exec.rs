@@ -618,6 +618,54 @@ impl DistributedRuntime {
                 s.primary_key.iter().any(|p| p.eq_ignore_ascii_case(name))
                     || pcols.iter().any(|p| p.eq_ignore_ascii_case(name))
             };
+            let rename_col_refs = |s: &mut simpledb_catalog::TableSchema, old_n: &str, new_n: &str| {
+                for pk in &mut s.primary_key { if pk.eq_ignore_ascii_case(old_n) { *pk = new_n.to_owned(); } }
+                for idx in &mut s.indexes {
+                    for c in &mut idx.columns { if c.eq_ignore_ascii_case(old_n) { *c = new_n.to_owned(); } }
+                }
+                if let Some(ref mut ps) = s.partition {
+                    match &mut ps.strategy {
+                        PartitionStrategy::Hash { columns, .. } | PartitionStrategy::Key { columns, .. } => {
+                            for c in columns { if c.eq_ignore_ascii_case(old_n) { *c = new_n.to_owned(); } }
+                        }
+                        PartitionStrategy::Range { column, .. } => {
+                            if column.eq_ignore_ascii_case(old_n) { *column = new_n.to_owned(); }
+                        }
+                    }
+                }
+            };
+            let apply_col_modify = |s: &mut simpledb_catalog::TableSchema, old_n: &str, new_n: Option<&str>, data_type: &sqlparser::ast::DataType, options: Vec<Co>, check_pk_coll: bool| -> DbResult<()> {
+                let pos = s.column_index(old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.to_owned()))?;
+                let new_dt = expr::sql_type_to_data_type(data_type)?;
+                if is_pk_or_part(s, old_n) {
+                    bail_if!(s.columns[pos].data_type != new_dt, sem_err(format!("cannot change type of PK/partition column '{old_n}'")));
+                }
+                let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, s.columns[pos].collation, s.columns[pos].comment.clone());
+                for opt in options {
+                    match opt {
+                        Co::NotNull => nullable = false, Co::Null => nullable = true,
+                        Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
+                        Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
+                        Co::Comment(s) => comment = Some(s),
+                        _ => {}
+                    }
+                }
+                if check_pk_coll && is_pk_or_part(s, old_n) {
+                    bail_if!(s.columns[pos].collation != coll, sem_err(format!("cannot change collation of PK/partition column '{old_n}'")));
+                }
+                let col = &mut s.columns[pos];
+                if let Some(nn) = new_n { col.name = nn.to_owned(); }
+                col.data_type = new_dt;
+                col.declared_type = Some(data_type.to_string());
+                col.nullable = nullable;
+                col.default_expr_sql = def_sql;
+                col.collation = coll;
+                col.comment = comment;
+                if let Some(nn) = new_n && !old_n.eq_ignore_ascii_case(nn) {
+                    rename_col_refs(s, old_n, nn);
+                }
+                Ok(())
+            };
             for op in at.operations {
                 match op {
                     Ato::AddColumn { column_def, .. } => {
@@ -672,78 +720,15 @@ impl DistributedRuntime {
                         let pos = new_schema.column_index(&old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.clone()))?;
                         bail_if!(new_schema.column_index(&new_n).is_some(), sem_err(format!("duplicate column '{new_n}'")));
                         new_schema.columns[pos].name = new_n.clone();
-                        for pk in &mut new_schema.primary_key { if pk.eq_ignore_ascii_case(&old_n) { *pk = new_n.clone(); } }
-                        for idx in &mut new_schema.indexes {
-                            for c in &mut idx.columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
-                        }
-                        if let Some(ref mut ps) = new_schema.partition {
-                            match &mut ps.strategy {
-                                PartitionStrategy::Hash { columns, .. } | PartitionStrategy::Key { columns, .. } => {
-                                    for c in columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
-                                }
-                                PartitionStrategy::Range { column, .. } => {
-                                    if column.eq_ignore_ascii_case(&old_n) { *column = new_n.clone(); }
-                                }
-                            }
-                        }
+                        rename_col_refs(&mut new_schema, &old_n, &new_n);
                     }
                     Ato::ModifyColumn { col_name, data_type, options, .. } => {
                         let cname = expr::ident_name(&col_name);
-                        let pos = new_schema.column_index(&cname).ok_or_else(|| DbError::ColumnNotFound(cname.clone()))?;
-                        let new_dt = expr::sql_type_to_data_type(&data_type)?;
-                        if is_pk_or_part(&new_schema, &cname) {
-                            bail_if!(new_schema.columns[pos].data_type != new_dt, sem_err(format!("cannot change type of PK/partition column '{cname}'")));
-                        }
-                        let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, new_schema.columns[pos].collation, new_schema.columns[pos].comment.clone());
-                        for opt in options {
-                            match opt {
-                                Co::NotNull => nullable = false, Co::Null => nullable = true,
-                                Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
-                                Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
-                                Co::Comment(s) => comment = Some(s),
-                                _ => {}
-                            }
-                        }
-                        if is_pk_or_part(&new_schema, &cname) {
-                            bail_if!(new_schema.columns[pos].collation != coll, sem_err(format!("cannot change collation of PK/partition column '{cname}'")));
-                        }
-                        new_schema.columns[pos].data_type = new_dt;
-                        new_schema.columns[pos].declared_type = Some(data_type.to_string());
-                        new_schema.columns[pos].nullable = nullable;
-                        new_schema.columns[pos].default_expr_sql = def_sql;
-                        new_schema.columns[pos].collation = coll;
-                        new_schema.columns[pos].comment = comment;
+                        apply_col_modify(&mut new_schema, &cname, None, &data_type, options, true)?;
                     }
                     Ato::ChangeColumn { old_name, new_name, data_type, options, .. } => {
                         let (old_n, new_n) = (expr::ident_name(&old_name), expr::ident_name(&new_name));
-                        let pos = new_schema.column_index(&old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.clone()))?;
-                        let new_dt = expr::sql_type_to_data_type(&data_type)?;
-                        if is_pk_or_part(&new_schema, &old_n) {
-                            bail_if!(new_schema.columns[pos].data_type != new_dt, sem_err(format!("cannot change type of PK/partition column '{old_n}'")));
-                        }
-                        let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, new_schema.columns[pos].collation, new_schema.columns[pos].comment.clone());
-                        for opt in options {
-                            match opt {
-                                Co::NotNull => nullable = false, Co::Null => nullable = true,
-                                Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
-                                Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
-                                Co::Comment(s) => comment = Some(s),
-                                _ => {}
-                            }
-                        }
-                        new_schema.columns[pos].name = new_n.clone();
-                        new_schema.columns[pos].data_type = new_dt;
-                        new_schema.columns[pos].declared_type = Some(data_type.to_string());
-                        new_schema.columns[pos].nullable = nullable;
-                        new_schema.columns[pos].default_expr_sql = def_sql;
-                        new_schema.columns[pos].collation = coll;
-                        new_schema.columns[pos].comment = comment;
-                        if !old_n.eq_ignore_ascii_case(&new_n) {
-                            for pk in &mut new_schema.primary_key { if pk.eq_ignore_ascii_case(&old_n) { *pk = new_n.clone(); } }
-                            for idx in &mut new_schema.indexes {
-                                for c in &mut idx.columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
-                            }
-                        }
+                        apply_col_modify(&mut new_schema, &old_n, Some(&new_n), &data_type, options, false)?;
                     }
                     Ato::AlterColumn { column_name, op } => {
                         let cname = expr::ident_name(&column_name);
@@ -760,24 +745,19 @@ impl DistributedRuntime {
                         }
                     }
                     Ato::AddConstraint { constraint, .. } => match constraint {
-                        Tc::Index(ix) => {
-                            let cols: Vec<String> = ix.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
-                            for c in &cols { bail_if!(new_schema.column_index(c).is_none(), DbError::ColumnNotFound(c.clone())); }
-                            let nm = ix.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("idx_{}", new_schema.next_index_id));
-                            bail_if!(new_schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&nm)), DbError::IndexExists(nm));
-                            let idx = IndexDef {
-                                index_id: new_schema.next_index_id, name: nm, columns: cols, is_unique: false, is_global: false,
-                                kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
+                        Tc::Index(_) | Tc::Unique(_) => {
+                            let (is_unique, name, ix_cols) = match constraint {
+                                Tc::Index(ix) => (false, ix.name, ix.columns),
+                                Tc::Unique(uk) => (true, uk.name, uk.columns),
+                                _ => unreachable!(),
                             };
-                            new_schema.next_index_id += 1; new_schema.indexes.push(idx);
-                        }
-                        Tc::Unique(uk) => {
-                            let cols: Vec<String> = uk.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                            let cols: Vec<String> = ix_cols.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
                             for c in &cols { bail_if!(new_schema.column_index(c).is_none(), DbError::ColumnNotFound(c.clone())); }
-                            let nm = uk.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("uk_{}", new_schema.next_index_id));
+                            let pfx = if is_unique { "uk" } else { "idx" };
+                            let nm = name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("{pfx}_{}", new_schema.next_index_id));
                             bail_if!(new_schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&nm)), DbError::IndexExists(nm));
                             let idx = IndexDef {
-                                index_id: new_schema.next_index_id, name: nm, columns: cols, is_unique: true, is_global: false,
+                                index_id: new_schema.next_index_id, name: nm, columns: cols, is_unique, is_global: false,
                                 kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
                             };
                             new_schema.next_index_id += 1; new_schema.indexes.push(idx);

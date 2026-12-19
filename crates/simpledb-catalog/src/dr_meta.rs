@@ -1,6 +1,6 @@
 //! Control-plane S3 DR Meta-Log, Generation State Machine, and Full-Cluster Recovery Engine.
 use crate::global_catalog::{
-    EtcdGlobalCatalog, GlobalGcSafePoint, GlobalTableMeta, S3SstRefEntry, build_restored_binding_json,
+    GlobalGcSafePoint, GlobalTableMeta, S3SstRefEntry, build_restored_binding_json,
     build_stream_marker_json, enc_seg, route_from_meta,
 };
 use serde::{Deserialize, Serialize};
@@ -340,20 +340,6 @@ impl DrMetaStore {
             Ok(()) | Err(ConditionalPutError::AlreadyExists) => Ok(()),
             Err(ConditionalPutError::Other(e)) => Err(e),
         }
-    }
-
-    pub async fn load_restore_steps(&self, job_id: &str) -> DbResult<BTreeMap<String, DrRestoreAuditRecord>> {
-        paths::validate_dr_id("job_id", job_id)?;
-        let pfx = format!("restores/{job_id}/");
-        let mut out = BTreeMap::new();
-        for key in self.dr_store.list_prefix(&pfx).await? {
-            if let Some(raw) = self.dr_store.get(&key).await?
-                && let Ok(rec) = dec_json::<DrRestoreAuditRecord>(&raw)
-            {
-                out.insert(rec.step.clone(), rec);
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -777,11 +763,6 @@ impl DrRecoveryEngine {
         let act = meta.transition_generation(&cur, DrGenerationState::Active).await?;
         meta.record_restore_step(job_id, "05_active", act.generation, act.plan_digest.as_deref().unwrap_or(""), "activated after sweep").await?;
         Ok(act)
-    }
-
-    /// Helper: attach a `DrMetaStore` to an `EtcdGlobalCatalog` for live control-plane persistence.
-    pub fn attach_to_catalog(cat: &EtcdGlobalCatalog, store: Arc<DrMetaStore>, generation: u64) {
-        cat.configure_dr(store, generation);
     }
 }
 

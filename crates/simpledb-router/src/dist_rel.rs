@@ -315,7 +315,7 @@ impl BatchContext<'_>{
                                 self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await?
                             };
                             if let Some(cols) = output { result.cols = cols; }
-                            return Ok(result);
+                            Ok(result)
                         }
                         RelPlan::SemiAntiJoin{outer,inner,kind}=>{
                             let op=hash::Operation::Filter(kind);

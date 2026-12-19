@@ -52,6 +52,7 @@ pub(super) fn local_or(e: &E, alias: &str, aliases: &HashSet<String>, owners: &H
 
 // Stay within a comma-separated inner block. Keep the original order for unqualified
 // wildcards, where the output layout itself is part of the query contract.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn join_graph(
     factors: &mut Vec<(String, RelPlan)>,
     ops: &mut Vec<Jo>,

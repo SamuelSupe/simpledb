@@ -60,6 +60,11 @@ impl Pruned {
             *v = v
                 .checked_add(n)
                 .ok_or_else(|| reject("version bytes overflow"))?;
+        } else if let Some(tid) = simpledb_common::codec::extract_tenant_id(uk) {
+            // Mirror `SstBuilder::add`: tombstones & non-data tenant keys still register
+            // `(tid, 0)` in `sst.tenant_bytes`, so dropping a tenant's final dead entry must
+            // record `(tid, 0)` here to preserve `before.tenants == after.tenants`.
+            self.tenants.entry(tid).or_default();
         }
         Ok(())
     }
@@ -473,5 +478,43 @@ impl DataMachine {
         state.cursor.last_changed = at.index;
         g.2 = Arc::new(m);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prune_conservation_tests {
+    use super::*;
+
+    #[test]
+    fn prune_final_tombstone_preserves_tenant_totals_conservation() {
+        let mut before = Totals::default();
+        let mut after = Totals::default();
+        let mut t1_sst = Sm {
+            id: "1".into(),
+            level: 0,
+            path: "l0_1.sst".into(),
+            file_size: 128,
+            entry_count: 2,
+            min_user_key: B::from_static(b"a"),
+            max_user_key: B::from_static(b"z"),
+            min_ts: 10,
+            max_ts: 20,
+            tenant_bytes: BTreeMap::from([(1, 100), (7, 0)]),
+            meta_tail_offset: 64,
+        };
+        before.add(&t1_sst).unwrap();
+        t1_sst.entry_count = 1;
+        t1_sst.min_ts = 20;
+        t1_sst.tenant_bytes = BTreeMap::from([(1, 100)]);
+        after.add(&t1_sst).unwrap();
+
+        let uk = simpledb_common::codec::encode_row_key(7, 1, &[simpledb_common::Datum::Int64(1)]);
+        let mut pruned = Pruned::new(15);
+        pruned.record(&uk, 10, &Ev::Delete).unwrap();
+        let cur = Frontier { gc: 15, visible_ts: 20, ..Default::default() };
+        pruned.verify(&cur, &mut after).unwrap();
+        assert_eq!(before.count, after.count);
+        assert_eq!(before.tenants, after.tenants);
+        assert_eq!(before.min_ts, after.min_ts);
     }
 }

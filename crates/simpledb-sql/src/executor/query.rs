@@ -274,6 +274,10 @@ fns! {
 pub(super) type GroupOrd<'a> = (Option<&'a [Obe]>, &'a AliasMap);
 pub(super) type InScope<'a> = &'a mut InSetScope;
 impl<'a> QEnv<'a> {
+    #[inline(never)]
+    fn fast_vec_group_agg_boxed<'b>(self, sel: &'b Select, group_exprs: &'b [E], ob: Option<&'b OrderBy>, off: usize, lim: OptU) -> BoxFut<'b, Res<Option<QueryOut>>> where 'a: 'b {
+        Box::pin(self.fast_vec_group_agg(sel, group_exprs, ob, off, lim))
+    }
     afns! {
         /// Fast path for O(1) unfiltered single-table index MIN/MAX.
         async fn fast_single_agg(self, sel: &Select, lim: OptU) -> Res<Option<QueryOut>> {
@@ -303,6 +307,92 @@ impl<'a> QEnv<'a> {
             }
             let rows = if lim != Some(0) { vec![row] } else { Default::default() };
             Ok(Some(QueryOut::new(cols, rows, ocols, vec![Coerc::Column; ops.len()], self.0.snapshot_lsn)))
+        }
+        /// Vectorized PAX + ZoneMap + raw-byte prefilter fast path for local single-table
+        /// aggregates and `GROUP BY` queries (bypassing row materialization & async `AggCtx`).
+        async fn fast_vec_group_agg(self, sel: &Select, group_exprs: &[E], ob: Option<&OrderBy>, off: usize, lim: OptU) -> Res<Option<QueryOut>> {
+            ret_if!(self.1.is_some_and(|t| !t.write_buffer.is_empty()) || sel.having.is_some());
+            ret_if!(ob.is_some_and(|o| matches!(&o.kind, sqlparser::ast::OrderByKind::Expressions(es) if es.iter().any(|x| expr_has_subquery(&x.expr)))));
+            let Some((schema, alias_name)) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await? else { return Ok(None); };
+            ret_if!(schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)));
+            let eff_rel = alias_name.as_deref().unwrap_or(&schema.name);
+            let ap = choose_access_path_for(&schema, Some(eff_rel), sel.selection.as_ref());
+            let (sk, ek) = match &ap {
+                Ap::TableScan => {
+                    let p = self.0.row_pfx(schema.table_id);
+                    let e = pend(&p);
+                    (p, e)
+                }
+                Ap::PkRangeScan { eq_prefix, low, high } => {
+                    let p = self.0.row_pfx(schema.table_id);
+                    prefixed_range_bounds(&p, eq_prefix, low, high)
+                }
+                _ => return Ok(None),
+            };
+            let scope = table_scope(&schema, alias_name.as_deref());
+            let rge = if group_exprs.is_empty() {
+                Vec::new()
+            } else {
+                resolve_group_by_exprs(group_exprs, &sel.projection, &scope)?
+            };
+            let mut bound_sel = sel.clone();
+            bound_sel.group_by = GroupByExpr::Expressions(rge, Vec::new());
+            let Some(plan) = crate::dist_plan::build_partial_agg_plan_for_select(
+                self.0.database, &schema.name, alias_name.clone(), &bound_sel, ob, off, lim,
+            )? else { return Ok(None); };
+            let Some(vec_prog) = crate::vec_batch::try_compile_vec_agg(&schema, &plan) else { return Ok(None); };
+
+            let scan_ts = resolve_scan_ts(self.0, self.1, false);
+            if let Some(t) = self.1 { t.observe_read_ts(scan_ts); }
+            let max_scan = self.0.max_scan();
+            let mut budget = crate::dist_cell::CellBudget::from_qos(self.0.qos);
+            let mut worker = crate::vec_batch::VecAggWorker::new(&vec_prog);
+            if sk < ek {
+                let zps = crate::vec_batch::raw_preds_to_zone_preds(&vec_prog.raw_preds.preds);
+                let approx = self.0.engine.approx_range_entries(&sk, &ek);
+                let zm_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let scan_opts = simpledb_storage::ScanOpts {
+                    bypass_cache: approx >= 32_768,
+                    zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
+                    zonemap_blocks_skipped: Some(zm_cnt.clone()),
+                    unordered: true,
+                };
+                let used_pax = self.0.engine.try_visit_pax_or_kv_opts(&sk, &ek, scan_ts, &scan_opts, None, &mut |item| {
+                    match item {
+                        simpledb_storage::PaxOrKv::Pax(pax, vis_rows) => {
+                            worker.feed_pax_block(pax, vis_rows, &mut budget)?;
+                        }
+                        simpledb_storage::PaxOrKv::Kv(_uk, val_bytes, _) => {
+                            worker.feed_raw(val_bytes, &mut budget)?;
+                        }
+                    }
+                    check_scan_limit(worker.rows_scanned as usize, max_scan)?;
+                    Ok(true)
+                }).await?;
+                if !used_pax {
+                    self.0.scoped.visit_puts(&sk, &ek, scan_ts, &mut |_k, v| {
+                        worker.feed_raw(v, &mut budget)?;
+                        check_scan_limit(worker.rows_scanned as usize, max_scan)?;
+                        Ok(true)
+                    }).await?;
+                }
+                let skp = zm_cnt.load(std::sync::atomic::Ordering::Relaxed);
+                if skp > 0 {
+                    self.0.qos.profile().scan_blocks_skipped_zonemap.fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let batch = worker.finish(&schema, &plan, &mut budget)?;
+            let mut merger = crate::partial_agg::PartialAggMerger::new(&plan, Some(&schema))?;
+            merger.push_batch(batch)?;
+            let out = merger.finish_local_sql(self.0.lsn(self.1))?;
+            let mut colls = Vec::with_capacity(sel.projection.len());
+            let mut coercs = Vec::with_capacity(sel.projection.len());
+            for item in &sel.projection {
+                let (c, co) = select_item_expr(item).map_or((Coll::Utf8mb4Bin, Coerc::Default), |e| expr_collation_info(e, &scope));
+                colls.push(c);
+                coercs.push(co);
+            }
+            Ok(Some(QueryOut { out, collations: colls, coercibilities: coercs }))
         }
         pub(super) async fn plan_where_unnest(self, conjunct: &E, outer_scope: &Scope) -> Option<UnnestSpec> {
             let mut cols_by_ptr: HashMap<usize, StrSet> = HashMap::new(); let sqs: Vec<&Query> = match conjunct {
@@ -465,6 +555,9 @@ afns! {
         let fast_ok = is_agg && single_from && lm.is_none() && group_exprs.is_empty() && sel.having.is_none() && sel.distinct.is_none()
             && !(has_win || has_corr_where || has_proj_sq) && ob.is_none() && off == 0;
         if fast_ok && let Some(fast) = Box::pin(qe.fast_single_agg(sel, lim)).await? { return Ok(fast); }
+        let vec_agg_ok = is_agg && single_from && lm.is_none() && !with_rollup && sel.having.is_none() && sel.distinct.is_none()
+            && !(has_win || has_corr_where || has_proj_sq);
+        if vec_agg_ok && let Some(fast) = qe.fast_vec_group_agg_boxed(sel, &group_exprs, ob, off, lim).await? { return Ok(fast); }
         let simple = !(is_agg || has_win || has_corr_where || has_proj_sq || sel.having.is_some() || sel.distinct.is_some());
         let (can_push, raw_cap) = (single_from && simple, lim.map(|l| off.saturating_add(l)));
         let early_lim = (can_push && ob.is_none()).then_some(raw_cap).flatten();

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 const STREAM_BATCH_ROWS: usize = 64;
-const STREAM_SCAN_PAGE: usize = 1024;
+const STREAM_SCAN_PAGE: usize = 4096;
 const STREAM_CHANNEL_CAP: usize = 4;
 
 struct StreamBatchMemGuard { counter: Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>, bytes: u64 }
@@ -186,37 +186,42 @@ pub(crate) async fn try_start_stream_select(
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
             let ctx = ExecCtx { engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c, tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline, inverted_index_hint: false, dml_ignore: false, view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None };
             let prefix = codec::encode_table_row_prefix(tenant_c.tenant_id, schema.table_id);
-            let end = codec::prefix_end(&prefix).ok_or_else(|| DbError::Corruption("invalid table row prefix".into()))?;
-            let (mut cursor, mut scanned, mut skipped, mut emitted) = (prefix.to_vec(), 0u64, 0usize, 0usize);
+            let ap = crate::planner::choose_access_path_for(&schema, table_alias.as_deref(), selection.as_ref());
+            let raw_preds = if simple_inline {
+                selection.as_ref().map(|e| crate::vec_batch::extract_raw_preds(e, &schema, &scope))
+            } else {
+                None
+            };
+            let (mut scanned, mut skipped, mut emitted) = (0u64, 0usize, 0usize);
             let (mut batch, mut row_buf, mut blob_buf, ncols) = (Vec::with_capacity(STREAM_BATCH_ROWS), Vec::with_capacity(schema.columns.len()), Vec::new(), schema.columns.len());
-            loop {
-                qos.check_deadline()?; if tx.is_closed() { break; }
-                if is_as_of {
-                    let g = eng_c.min_retained_gc_ts();
-                    if snap_lsn < g { return Err(DbError::Storage(format!("as_of_lsn {snap_lsn} precedes compacted GC watermark {g}"))); }
-                }
-                let (mut raw_page, mut has_more) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE), false);
-                scoped.visit_puts(&cursor, &end, snap_lsn, &mut |k, v| {
-                    raw_page.push((k.to_vec(), v.clone())); if raw_page.len() >= STREAM_SCAN_PAGE { has_more = true; return Ok(false); }
-                    Ok(true)
-                }).await?; if raw_page.is_empty() { break; }
-                let last_key = raw_page.last().unwrap().0.clone(); for (rk, rv) in raw_page {
-                    scanned += 1; if tenant_c.quota.max_scan_rows > 0 && scanned > tenant_c.quota.max_scan_rows {
+            macro_rules! process_kv {
+                ($rk:expr, $rv:expr) => {{
+                    scanned += 1;
+                    if tenant_c.quota.max_scan_rows > 0 && scanned > tenant_c.quota.max_scan_rows {
                         return Err(DbError::QueryLimitExceeded(format!("scan row limit exceeded ({scanned} > {})", tenant_c.quota.max_scan_rows)));
                     }
-                    let mut fast_ok = false; if simple_inline {
-                        codec::decode_row_into(&rv, ncols, needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?; fast_ok = blob_buf.is_empty();
+                    let mut fast_ok = false;
+                    if simple_inline {
+                        if let Some(ref rp) = raw_preds && !rp.is_empty()
+                            && !codec::eval_raw_row_preds($rv, &rp.preds, rp.max_col)?
+                        {
+                            continue;
+                        }
+                        codec::decode_row_into($rv, ncols, needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
+                        fast_ok = blob_buf.is_empty();
                     }
                     if !fast_ok {
                         row_buf = match needed_mask.as_deref() {
-                            Some(m) => decode_row_with_mask(&ctx, None, &schema, &rk[prefix.len()..], &rv, m, true).await?,
-                            None => decode_row_with_pruning(&ctx, None, &schema, &rk[prefix.len()..], &rv, None, true).await?,
+                            Some(m) => decode_row_with_mask(&ctx, None, &schema, &$rk[prefix.len()..], $rv, m, true).await?,
+                            None => decode_row_with_pruning(&ctx, None, &schema, &$rk[prefix.len()..], $rv, None, true).await?,
                         };
                     }
-                    let row_ref = &row_buf[..]; if let Some(ref cp) = compiled_pred { if !cp.eval(row_ref)? { continue; } }
+                    let row_ref = &row_buf[..];
+                    if let Some(ref cp) = compiled_pred { if !cp.eval(row_ref)? { continue; } }
                     else if let Some(ref pred) = selection && !eval_predicate(pred, row_ref, &scope)? { continue; }
                     if skipped < offset { skipped += 1; continue; }
-                    let mut out_row = Vec::with_capacity(projs.len()); for p in &projs {
+                    let mut out_row = Vec::with_capacity(projs.len());
+                    for p in &projs {
                         match p {
                             StreamProj::AllVisible => out_row.extend(visible_indices.iter().map(|&vi| row_ref[vi].clone())),
                             StreamProj::Col(ci) => out_row.push(row_ref.get(*ci).cloned().unwrap_or(Datum::Null)),
@@ -224,7 +229,9 @@ pub(crate) async fn try_start_stream_select(
                             StreamProj::Expr(e) => out_row.push(eval_expr(e, row_ref, &scope)?),
                         }
                     }
-                    batch.push(out_row); emitted += 1; if batch.len() >= STREAM_BATCH_ROWS {
+                    batch.push(out_row);
+                    emitted += 1;
+                    if batch.len() >= STREAM_BATCH_ROWS {
                         let send_b = std::mem::replace(&mut batch, Vec::with_capacity(STREAM_BATCH_ROWS));
                         if tx.send(Ok(pack_batch(send_b)?)).await.is_err() { return Ok(()); }
                     }
@@ -232,9 +239,78 @@ pub(crate) async fn try_start_stream_select(
                         if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(std::mem::take(&mut batch))?)).await; }
                         return Ok(());
                     }
+                }};
+            }
+            match &ap {
+                crate::planner::AccessPath::PkPointGet { pk_vals } => {
+                    let rk = codec::encode_row_key(tenant_c.tenant_id, schema.table_id, pk_vals);
+                    if let Some(rv) = scoped.get(&rk, snap_lsn).await? {
+                        for (rk, rv) in std::iter::once((rk, rv)) {
+                            process_kv!(rk.as_ref(), &rv);
+                        }
+                    }
                 }
-                if !has_more { break; }
-                cursor = next_key_after(&last_key);
+                crate::planner::AccessPath::PkMultiPointGet { pk_vals_list } => {
+                    for chunk in pk_vals_list.chunks(256) {
+                        qos.check_deadline()?; if tx.is_closed() { break; }
+                        let keys: Vec<Bytes> = chunk.iter().map(|pk| codec::encode_row_key(tenant_c.tenant_id, schema.table_id, pk)).collect();
+                        let vals = scoped.multi_get(&keys, snap_lsn).await?;
+                        for (rk, rv_opt) in keys.into_iter().zip(vals) {
+                            if let Some(rv) = rv_opt { process_kv!(rk.as_ref(), &rv); }
+                        }
+                    }
+                }
+                _ => {
+                    let range_plan = crate::executor::scan_ap_key_ranges(&ctx, &schema, &ap);
+                    let (scan_pfx, ranges, idx_info) = match range_plan {
+                        Some((p, rs, ii)) => (p, rs, ii),
+                        None => {
+                            let end = codec::prefix_end(&prefix).ok_or_else(|| DbError::Corruption("invalid table row prefix".into()))?;
+                            (prefix.clone(), vec![(prefix.clone(), end)], None)
+                        }
+                    };
+                    for (r_start, r_end) in ranges {
+                        if r_start >= r_end { continue; }
+                        let mut cursor = r_start.to_vec();
+                        loop {
+                            qos.check_deadline()?; if tx.is_closed() { break; }
+                            if is_as_of {
+                                let g = eng_c.min_retained_gc_ts();
+                                if snap_lsn < g { return Err(DbError::Storage(format!("as_of_lsn {snap_lsn} precedes compacted GC watermark {g}"))); }
+                            }
+                            let (mut raw_page, mut has_more) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE), false);
+                            scoped.visit_puts(&cursor, &r_end, snap_lsn, &mut |k, v| {
+                                raw_page.push((k.to_vec(), v.clone()));
+                                if raw_page.len() >= STREAM_SCAN_PAGE { has_more = true; return Ok(false); }
+                                Ok(true)
+                            }).await?;
+                            if raw_page.is_empty() { break; }
+                            let last_key = raw_page.last().unwrap().0.clone();
+                            if let Some((idx, nc)) = idx_info {
+                                let mut row_keys = Vec::with_capacity(raw_page.len());
+                                for (ik, iv) in raw_page {
+                                    let ikb = Bytes::from(ik);
+                                    if let Some(epk) = crate::executor::scan_btree_epk(idx, scan_pfx.len(), nc, &ikb, &iv) {
+                                        row_keys.push(codec::encode_row_key_from_pk_bytes(tenant_c.tenant_id, schema.table_id, &epk));
+                                    }
+                                }
+                                for chunk in row_keys.chunks(256) {
+                                    qos.check_deadline()?; if tx.is_closed() { break; }
+                                    let vals = scoped.multi_get(chunk, snap_lsn).await?;
+                                    for (rk, rv_opt) in chunk.iter().zip(vals) {
+                                        if let Some(rv) = rv_opt { process_kv!(rk.as_ref(), &rv); }
+                                    }
+                                }
+                            } else {
+                                for (rk, rv) in raw_page {
+                                    process_kv!(rk.as_slice(), &rv);
+                                }
+                            }
+                            if !has_more { break; }
+                            cursor = next_key_after(&last_key);
+                        }
+                    }
+                }
             }
             if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(batch)?)).await; }
             Ok(())

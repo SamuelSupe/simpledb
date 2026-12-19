@@ -857,6 +857,20 @@ fn extract_order_by_names(q: &a::Query) -> (Vec<(String, bool)>, Vec<Option<bool
         _ => Default::default(),
     };
 fn build_partial_agg_plan(db: &str, table: &str, table_alias: Option<String>, q: &a::Query, sel: &a::Select) -> DbResult<Option<PartialAggPlan>> => {
+    let (limit, offset) = extract_limit_offset(q)?;
+    build_partial_agg_plan_inner(db, table, table_alias, sel, q.order_by.as_ref(), offset, limit, true)
+};
+pub(crate) fn build_partial_agg_plan_for_select(
+    db: &str, table: &str, table_alias: Option<String>, sel: &a::Select,
+    order_by: Option<&a::OrderBy>, offset: usize, limit: Option<usize>,
+) -> DbResult<Option<PartialAggPlan>> => {
+    build_partial_agg_plan_inner(db, table, table_alias, sel, order_by, offset, limit, false)
+};
+#[allow(clippy::too_many_arguments)]
+fn build_partial_agg_plan_inner(
+    db: &str, table: &str, table_alias: Option<String>, sel: &a::Select,
+    order_by_ast: Option<&a::OrderBy>, offset: usize, limit: Option<usize>, strict_err: bool,
+) -> DbResult<Option<PartialAggPlan>> => {
     let a::GroupByExpr::Expressions(ges, mods) = &sel.group_by else { return Ok(None); }; if !mods.is_empty() { return Ok(None); }
     let (gb_sql, gb_names): (Vec<_>, Vec<_>) = (ges.iter().map(fmt_sql).collect(), ges.iter().map(expr_col_name).collect());
     let (mut items, mut proj) = (Vec::new(), Vec::new()); for it in &sel.projection {
@@ -896,19 +910,31 @@ fn build_partial_agg_plan(db: &str, table: &str, table_alias: Option<String>, q:
             ControlFlow::<()>::Continue(())
         }); if unsupported_agg { return Ok(None); }
     }
-    let (limit, offset) = extract_limit_offset(q)?; let (mut order_by, mut nulls_first) = (Vec::new(), Vec::new());
-    if let Some(ob) = q.order_by.as_ref() {
-        let a::OrderByKind::Expressions(es) = &ob.kind else { return Err(unsup("unsupported distributed aggregate ORDER BY")); }; for o in es {
+    let (mut order_by, mut nulls_first) = (Vec::new(), Vec::new());
+    if let Some(ob) = order_by_ast {
+        let a::OrderByKind::Expressions(es) = &ob.kind else {
+            return if strict_err { Err(unsup("unsupported distributed aggregate ORDER BY")) } else { Ok(None) };
+        };
+        for o in es {
             let d = matches!(o.options.sort, Some(a::OrderBySort::Desc)); let pos = if let E::Value(v) = &o.expr
                 && let V::Number(s, _) = &v.value && let Ok(k) = s.parse::<usize>()
             { g!(e k == 0 || k > proj.len() => DbError::SemanticError(format!("ORDER BY ordinal {k} out of range"))); k - 1 } else {
-                let agg_hit = if let E::Function(f) = strip_nested(&o.expr) && let Some(op) = parse_agg_op(f)
-                { proj.iter().position(|(is_g, idx, _)| !*is_g && items[*idx].op == op) } else { None }; agg_hit.or_else(|| {
+                let explicit_alias_hit = if let E::Identifier(id) = strip_nested(&o.expr) {
+                    sel.projection.iter().position(|it| matches!(it, Si::ExprWithAlias { alias, .. } if ieq(&ident_name(alias), &id.value)))
+                } else { None };
+                let agg_hit = if explicit_alias_hit.is_none() && let E::Function(f) = strip_nested(&o.expr) && let Some(op) = parse_agg_op(f)
+                { proj.iter().position(|(is_g, idx, _)| !*is_g && items[*idx].op == op) } else { None };
+                let resolved = explicit_alias_hit.or(agg_hit).or_else(|| {
                     let (n, fs) = (expr_col_name(&o.expr), fmt_sql(&o.expr)); proj.iter().position(|(is_g, idx, pn)| {
                         ieq(pn, &n) || ieq(pn, &fs)
                             || (*is_g && (gb_names.get(*idx).is_some_and(|g| ieq(g, &n)) || gb_sql.get(*idx).is_some_and(|g| ieq(g, &fs))))
                     })
-                }).ok_or_else(|| unsup(format!("unresolved distributed aggregate ORDER BY {}", fmt_sql(&o.expr))))?
+                });
+                match resolved {
+                    Some(p) => p,
+                    None if !strict_err => return Ok(None),
+                    None => return Err(unsup(format!("unresolved distributed aggregate ORDER BY {}", fmt_sql(&o.expr)))),
+                }
             }; order_by.push((pos, d)); nulls_first.push(o.options.nulls_first);
         }
     }
@@ -927,11 +953,14 @@ fn resolve_insert_target_cols(schema: &TableSchema, cols: &[a::ObjectName]) -> D
         }).collect()
     }
 };
-pub fn route_rows_from_values(schema: &TableSchema, spec: &PartitionSpec, target_cols: &[usize], raw_rows: Vec<Row>) -> DbResult<Vec<(u32, Row)>> => {
+fn route_rows_core(
+    schema: &TableSchema, spec: &PartitionSpec, target_cols: &[usize], row_count: usize,
+    mut fill_row: impl FnMut(usize, &[usize], &mut Row, &mut [bool]) -> DbResult<()>,
+) -> DbResult<Vec<(u32, Row)>> => {
     const MAX_ROUTED_INSERT_BYTES: u64 = 64 << 20;
     const MAX_ROUTED_INSERT_ROWS: usize = 1_000_000;
-    g!(e raw_rows.len() > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
-        "INSERT row count ({}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})", raw_rows.len()
+    g!(e row_count > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
+        "INSERT row count ({row_count}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})"
     )));
     enum CompiledDefault { Const(Datum), Dynamic(Arc<E>) }
     let mut defaults: Vec<Option<CompiledDefault>> = Vec::with_capacity(schema.columns.len());
@@ -939,28 +968,17 @@ pub fn route_rows_from_values(schema: &TableSchema, spec: &PartitionSpec, target
     for col in &schema.columns {
         if col.generated.is_none() && let Some(ref d) = col.default_expr_sql {
             let de = parse_single_expr(d)?;
-            let cd = if ex::is_deterministic_expr(&de) {
-                CompiledDefault::Const(cast_column(&eval_const(&de)?, col)?)
-            } else {
-                CompiledDefault::Dynamic(de)
-            };
+            let cd = if ex::is_deterministic_expr(&de) { CompiledDefault::Const(cast_column(&eval_const(&de)?, col)?) }
+                else { CompiledDefault::Dynamic(de) };
             defaults.push(Some(cd)); has_defaults = true;
         } else { defaults.push(None); }
     }
-    let has_gen = schema.has_generated_columns();
-    let mut out = Vec::with_capacity(raw_rows.len().min(4096));
-    let mut total_bytes = 0u64;
-    let mut provided = vec![false; schema.columns.len()];
-    for in_row in raw_rows {
-        g!(e in_row.len() != target_cols.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
+    let (has_gen, mut total_bytes) = (schema.has_generated_columns(), 0u64);
+    let (mut out, mut provided) = (Vec::with_capacity(row_count.min(4096)), vec![false; schema.columns.len()]);
+    for ri in 0..row_count {
         let mut row = vec![Datum::Null; schema.columns.len()];
         provided.fill(false);
-        for (val, &ci) in in_row.into_iter().zip(target_cols) {
-            let col = &schema.columns[ci];
-            g!(e col.generated.is_some() => DbError::SemanticError(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
-            row[ci] = cast_column(&val, col)?;
-            provided[ci] = true;
-        }
+        fill_row(ri, target_cols, &mut row, &mut provided)?;
         if has_defaults {
             for (ci, def) in defaults.iter().enumerate() {
                 if !provided[ci] && let Some(cd) = def {
@@ -980,86 +998,53 @@ pub fn route_rows_from_values(schema: &TableSchema, spec: &PartitionSpec, target
     }
     Ok(out)
 };
+pub fn route_rows_from_values(schema: &TableSchema, spec: &PartitionSpec, target_cols: &[usize], mut raw_rows: Vec<Row>) -> DbResult<Vec<(u32, Row)>> => {
+    let n = raw_rows.len();
+    route_rows_core(schema, spec, target_cols, n, |ri, tcols, row, provided| {
+        let in_row = std::mem::take(&mut raw_rows[ri]);
+        g!(e in_row.len() != tcols.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
+        for (val, &ci) in in_row.into_iter().zip(tcols) {
+            let col = &schema.columns[ci];
+            g!(e col.generated.is_some() => DbError::SemanticError(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
+            row[ci] = cast_column(&val, col)?;
+            provided[ci] = true;
+        }
+        Ok(())
+    })
+};
 fn route_insert_values(schema: &TableSchema, spec: &PartitionSpec, ins: &a::Insert) -> DbResult<Vec<(u32, Row)>> => {
-    const MAX_ROUTED_INSERT_BYTES: u64 = 64 << 20;
-    const MAX_ROUTED_INSERT_ROWS: usize = 1_000_000;
     if !ins.assignments.is_empty() && ins.source.is_none() {
         g!(e !ins.columns.is_empty() => DbError::SyntaxError("INSERT ... SET cannot specify column list".into()));
-        let mut tcols = Vec::with_capacity(ins.assignments.len());
-        let mut vals = Vec::with_capacity(ins.assignments.len());
-        let mut seen = std::collections::HashSet::with_capacity(ins.assignments.len());
+        let (mut tcols, mut vals, mut seen) = (Vec::with_capacity(ins.assignments.len()), Vec::with_capacity(ins.assignments.len()), std::collections::HashSet::with_capacity(ins.assignments.len()));
         for asg in &ins.assignments {
             let a::AssignmentTarget::ColumnName(obj) = &asg.target else { return Err(unsup("tuple assignment in INSERT SET")); };
             let n = object_name_last(obj);
             let ci = schema.column_index(&n).ok_or_else(|| DbError::ColumnNotFound(n.clone()))?;
             g!(e !seen.insert(ci) => DbError::SemanticError(format!("column '{n}' specified twice")));
-            tcols.push(ci);
-            vals.push(eval_const(&asg.value)?);
+            tcols.push(ci); vals.push(eval_const(&asg.value)?);
         }
         return route_rows_from_values(schema, spec, &tcols, vec![vals]);
     }
     let vals = g!(p ins.source.as_ref().map(|s| s.body.as_ref()), Some(Se::Values(v)) => v; Err(unsup("INSERT without VALUES")));
-    g!(e vals.rows.len() > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
-        "INSERT VALUES row count ({}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})", vals.rows.len()
-    ))); let cmap: Vec<usize> = if ins.columns.is_empty() { schema.visible_columns().into_iter().map(|(i, _)| i).collect() } else {
-        let mut seen_cols = std::collections::HashSet::with_capacity(ins.columns.len()); ins.columns.iter().map(|c| {
-            let n = object_name_last(c); let ci = schema.column_index(&n).ok_or_else(|| DbError::ColumnNotFound(n.clone()))?;
-            g!(e !seen_cols.insert(ci) => DbError::SemanticError(format!("column '{n}' specified twice"))); Ok(ci)
-        }).collect::<DbResult<_>>()?
+    let cmap: Vec<usize> = if ins.columns.is_empty() { schema.visible_columns().into_iter().map(|(i, _)| i).collect() } else {
+        resolve_insert_target_cols(schema, &ins.columns)?
     };
-    // PERF-2b: Hoist DEFAULT expression parsing & deterministic constant evaluation out of the row loop.
-    enum CompiledDefault { Const(Datum), Dynamic(Arc<E>) }
-    let mut defaults: Vec<Option<CompiledDefault>> = Vec::with_capacity(schema.columns.len());
-    let mut has_defaults = false;
-    for col in &schema.columns {
-        if col.generated.is_none() && let Some(ref d) = col.default_expr_sql {
-            let de = parse_single_expr(d)?;
-            let cd = if ex::is_deterministic_expr(&de) {
-                CompiledDefault::Const(cast_column(&eval_const(&de)?, col)?)
-            } else {
-                CompiledDefault::Dynamic(de)
-            };
-            defaults.push(Some(cd));
-            has_defaults = true;
-        } else {
-            defaults.push(None);
-        }
-    }
-    let has_gen = schema.has_generated_columns();
-    let mut out = Vec::with_capacity(vals.rows.len().min(4096)); let mut total_bytes = 0u64;
-    let mut provided = vec![false; schema.columns.len()];
-    for vrow in &vals.rows {
-        g!(e vrow.len() != cmap.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
-        let mut row = vec![Datum::Null; schema.columns.len()];
-        provided.fill(false);
-        for (e, &ci) in vrow.iter().zip(&cmap) {
-            let col = &schema.columns[ci]; if col.generated.is_some() {
-                g!(e !matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) => DbError::SemanticError(format!(
-                        "The value specified for generated column '{}' in table '{}' \
-                         is not allowed", col.name, schema.name)));
+    route_rows_core(schema, spec, &cmap, vals.rows.len(), |ri, tcols, row, provided| {
+        let vrow = &vals.rows[ri];
+        g!(e vrow.len() != tcols.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
+        for (e, &ci) in vrow.iter().zip(tcols) {
+            let col = &schema.columns[ci];
+            let is_def = matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default"));
+            if col.generated.is_some() {
+                g!(e !is_def => DbError::SemanticError(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
                 continue;
             }
-            if matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) { continue; }
+            if is_def { continue; }
             row[ci] = cast_column(&eval_const(e)?, col)?;
             provided[ci] = true;
         }
-        if has_defaults {
-            for (ci, def) in defaults.iter().enumerate() {
-                if !provided[ci] && let Some(cd) = def {
-                    row[ci] = match cd {
-                        CompiledDefault::Const(v) => v.clone(),
-                        CompiledDefault::Dynamic(de) => cast_column(&eval_const(de)?, &schema.columns[ci])?,
-                    };
-                }
-            }
-        }
-        if has_gen { rio::populate_generated_columns(schema, &mut row)?; }
-        total_bytes = total_bytes.saturating_add(crate::qos::approx_row_bytes(&row));
-        g!(e total_bytes > MAX_ROUTED_INSERT_BYTES => DbError::QueryLimitExceeded(format!(
-            "INSERT VALUES materialized size exceeds limit ({MAX_ROUTED_INSERT_BYTES} bytes)"
-        ))); out.push((route_row(schema, spec, &row)?, row));
-    }
-    Ok(out)
+        Ok(())
+    })
 };
 fn tighten(cur: &mut Bound<Datum>, cand: Bound<Datum>, lo: bool) => {
     let c = simpledb_catalog::partition::cmp_partition_datum; let take = match (&*cur, &cand) {

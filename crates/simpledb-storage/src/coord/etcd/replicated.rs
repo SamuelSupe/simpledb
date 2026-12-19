@@ -3,29 +3,24 @@ use crate::coord::{ArchiveProgress, ReplicatedWal};
 use crate::wal_archive::{Archive, MAX_ENTRY_BYTES, PACK_ENTRIES, PAGE, PENDING_SUFFIX};
 use futures::stream::{self, StreamExt};
 pub(super) const MAX_PENDING: u64 = 2048;
-#[derive(Default)]
-pub(super) struct PendingStats {
-    proposal_attempts_total: AtomicU64,
-    proposal_retries_total: AtomicU64,
-    proposal_elapsed_us_total: AtomicU64,
-    confirmation_elapsed_us_total: AtomicU64,
-    proposal_slow_total: AtomicU64,
-    confirmation_probes_total: AtomicU64,
-    confirmation_resolved_total: AtomicU64,
-    proposal_unknown_total: AtomicU64,
-    pending_fallback_total: AtomicU64,
-    pending_snapshot_batches: AtomicU64,
-    pending_snapshot_oldest_ms: AtomicU64,
-    archive_batches_total: AtomicU64,
-    archive_publish_us_total: AtomicU64,
-    archive_remaining: AtomicU64,
-    archive_slot_wait_us_total: AtomicU64,
-    archive_inflight_bytes: AtomicU64,
-    archive_uploaded_bytes_total: AtomicU64,
-    recovery_bytes_total: AtomicU64,
-    recovery_slot_wait_us_total: AtomicU64,
-    proposal_inflight_bytes: AtomicU64,
+macro_rules! def_pending_stats {
+    ($($f:ident),* $(,)?) => {
+        #[derive(Default)]
+        pub(super) struct PendingStats { $($f: AtomicU64,)* }
+        impl PendingStats {
+            fn copy_to(&self, out: &mut crate::WalCommitMetrics) { $(out.$f = self.$f.load(RLX);)* }
+        }
+    };
 }
+def_pending_stats!(
+    proposal_attempts_total, proposal_retries_total, proposal_elapsed_us_total,
+    confirmation_elapsed_us_total, proposal_slow_total, confirmation_probes_total,
+    confirmation_resolved_total, proposal_unknown_total, pending_fallback_total,
+    pending_snapshot_batches, pending_snapshot_oldest_ms, archive_batches_total,
+    archive_publish_us_total, archive_remaining, archive_slot_wait_us_total,
+    archive_inflight_bytes, archive_uploaded_bytes_total, recovery_bytes_total,
+    recovery_slot_wait_us_total, proposal_inflight_bytes,
+);
 struct InFlightBytes<'a>(&'a AtomicU64, u64);
 impl<'a> InFlightBytes<'a> {
     fn reserve(gauge: &'a AtomicU64, bytes: usize) -> Self {
@@ -354,26 +349,7 @@ impl ReplicatedWal for EtcdMetadataBackend {
         self.replicate_impl(e, b, ep, can_send).await
     }
     fn record_metrics(&self, out: &mut crate::WalCommitMetrics) {
-        out.proposal_elapsed_us_total = self.pending_stats.proposal_elapsed_us_total.load(RLX);
-        out.confirmation_elapsed_us_total = self.pending_stats.confirmation_elapsed_us_total.load(RLX);
-        out.proposal_slow_total = self.pending_stats.proposal_slow_total.load(RLX);
-        out.proposal_attempts_total = self.pending_stats.proposal_attempts_total.load(RLX);
-        out.proposal_retries_total = self.pending_stats.proposal_retries_total.load(RLX);
-        out.confirmation_probes_total = self.pending_stats.confirmation_probes_total.load(RLX);
-        out.confirmation_resolved_total = self.pending_stats.confirmation_resolved_total.load(RLX);
-        out.proposal_unknown_total = self.pending_stats.proposal_unknown_total.load(RLX);
-        out.pending_fallback_total = self.pending_stats.pending_fallback_total.load(RLX);
-        out.pending_snapshot_batches = self.pending_stats.pending_snapshot_batches.load(RLX);
-        out.pending_snapshot_oldest_ms = self.pending_stats.pending_snapshot_oldest_ms.load(RLX);
-        out.archive_batches_total = self.pending_stats.archive_batches_total.load(RLX);
-        out.archive_publish_us_total = self.pending_stats.archive_publish_us_total.load(RLX);
-        out.archive_remaining = self.pending_stats.archive_remaining.load(RLX);
-        out.archive_slot_wait_us_total = self.pending_stats.archive_slot_wait_us_total.load(RLX);
-        out.archive_inflight_bytes = self.pending_stats.archive_inflight_bytes.load(RLX);
-        out.archive_uploaded_bytes_total = self.pending_stats.archive_uploaded_bytes_total.load(RLX);
-        out.recovery_bytes_total = self.pending_stats.recovery_bytes_total.load(RLX);
-        out.recovery_slot_wait_us_total = self.pending_stats.recovery_slot_wait_us_total.load(RLX);
-        out.proposal_inflight_bytes = self.pending_stats.proposal_inflight_bytes.load(RLX);
+        self.pending_stats.copy_to(out);
         out.background_io_isolated = u64::from(self.cfg.managed.as_ref().is_some_and(|s| s.background_members.initialized()));
     }
     fn archive_backlog(&self) -> (u64, u64) {

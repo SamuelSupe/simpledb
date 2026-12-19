@@ -525,6 +525,7 @@ def_fns! {
             }
         }
     }
+    #[allow(clippy::type_complexity)]
     fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>, Vec<(Tid, u32, u64)>, bool) {
         let (mut tc, mut tcat, mut tstats, mut tb, mut tbls) = (false, Vec::new(), false, Vec::<(Tid, u64)>::new(), Vec::<(Tid, u32, u64)>::new()); for rec in &seg.records {
             for op in &rec.ops {
@@ -681,11 +682,20 @@ impl LsmCore {
             mut mvcc_read_ts: Option<(u64, &mut crate::sstable::MvccPaxState)>,
             on_item: VisPaxItemFn<'_>,
         ) -> R<bool> {
-            const MAX_HTAP_DELTA_KEYS: u64 = 8_192;
+            const MAX_HTAP_DELTA_KEYS: u64 = 65_536;
             ret_if!(s >= e, Ok(true));
             let (mems, m) = self.snap_read(ts, None)?;
-            if !m.dropped_tenants.is_empty() || !m.sst_clips.is_empty() || !m.applied_split_refs.is_empty() {
-                return Ok(false);
+            // Scope `dropped_tenants` to the target scan range rather than disabling PAX globally.
+            if !m.dropped_tenants.is_empty() {
+                let same_tenant = simpledb_common::codec::extract_tenant_id(s).filter(|&tid| {
+                    s.len() >= 10
+                        && simpledb_common::codec::prefix_end(&s[..10])
+                            .is_some_and(|te| e <= te.as_ref())
+                        && !m.dropped_tenants.get(&tid).is_some_and(|&d| d <= ts)
+                });
+                if same_tenant.is_none() {
+                    return Ok(false);
+                }
             }
             let active_mems: Vec<Arc<MemTable>> = mems
                 .into_iter()
@@ -694,6 +704,15 @@ impl LsmCore {
             let (mut eager, mut groups, total) = Self::collect_ssts(&m, s, e, None, ts);
             if total == 0 {
                 return if active_mems.is_empty() { Ok(true) } else { Ok(false) };
+            }
+            // Scope `sst_clips` to SSTs that actually overlap `[s, e)` instead of globally disabling PAX.
+            if !m.sst_clips.is_empty()
+                && eager
+                    .iter()
+                    .chain(groups.iter().flat_map(|(v, _)| v.iter()))
+                    .any(|sst| m.sst_clips.contains_key(&sst.id))
+            {
+                return Ok(false);
             }
             // Identify bottom-most disjoint SST run eligible for zero-copy PAX + ZoneMap scanning.
             let bottom_run: Vec<Sm> = if let Some((last_lvl, dis)) = groups.last()
@@ -706,96 +725,97 @@ impl LsmCore {
                 return Ok(false);
             };
             let has_upper = !active_mems.is_empty() || !eager.is_empty() || !groups.is_empty();
-            let (shadowed, overlay_puts): (Option<std::collections::HashSet<B>>, Vec<(B, B)>) =
-                if !has_upper {
-                    (None, Vec::new())
-                } else {
-                    if !opts.unordered {
-                        return Ok(false);
-                    }
-                    let upper_est = active_mems
-                        .iter()
-                        .fold(0u64, |a, mt| a.saturating_add(mt.approx_range_entries(s, e)))
-                        .saturating_add(
-                            eager
-                                .iter()
-                                .chain(groups.iter().flat_map(|(v, _)| v.iter()))
-                                .fold(0u64, |a, sst| a.saturating_add(sst.entry_count)),
-                        );
-                    if upper_est > MAX_HTAP_DELTA_KEYS {
-                        return Ok(false);
-                    }
-                    // Build small upper-delta snapshot (upper mems + upper SSTs only) to shadow
-                    // updated/deleted keys in bottom PAX blocks without aborting PAX scanning!
-                    let mut upper_m = Mf::default();
-                    upper_m.l0_ssts = eager;
-                    upper_m.levels = groups.into_iter().map(|(v, _)| v).collect();
-                    upper_m.refresh_level_disjoint();
-                    let mut sh = std::collections::HashSet::with_capacity(
-                        (upper_est as usize).min(MAX_HTAP_DELTA_KEYS as usize),
+            type HtapShadow = Option<std::collections::HashMap<B, (u64, bool)>>;
+            let (mut shadowed, overlay_puts): (HtapShadow, Vec<(B, B, B)>) = if !has_upper {
+                (None, Vec::new())
+            } else {
+                if !opts.unordered {
+                    return Ok(false);
+                }
+                let mem_est = active_mems
+                    .iter()
+                    .fold(0u64, |a, mt| a.saturating_add(mt.approx_range_entries(s, e)));
+                if mem_est > MAX_HTAP_DELTA_KEYS {
+                    return Ok(false);
+                }
+                // Build small upper-delta snapshot (upper mems + upper SSTs only) recording
+                // exact commit_ts/kts so a newer bottom_run row is NEVER suppressed by an
+                // older upper rollback/delete/secondary commit. Upper SSTs are bounded by actual
+                // keys visited inside `[s, e)` rather than whole-SST `entry_count` across other tables.
+                let mut upper_m = Mf {
+                    l0_ssts: eager,
+                    levels: groups.into_iter().map(|(v, _)| v).collect(),
+                    ..Default::default()
+                };
+                upper_m.refresh_level_disjoint();
+                let mut sh: std::collections::HashMap<B, (u64, bool)> =
+                    std::collections::HashMap::with_capacity(
+                        (mem_est as usize).clamp(64, MAX_HTAP_DELTA_KEYS as usize),
                     );
-                    let mut puts: Vec<(B, B)> = Vec::new();
-                    let mut bail_fallback = false;
-                    let read_ts_opt = mvcc_read_ts.as_ref().map(|(rt, _)| *rt);
-                    let mut max_fcts: Option<u64> = None;
-                    let upper_opts = crate::sstable::ScanOpts::default();
-                    self.visit_entries_snap_seek_opts(
-                        (active_mems, Arc::new(upper_m)),
-                        (s, e, None, ts),
-                        &upper_opts,
-                        |uk, ev, _kts, _sb| {
-                            if let Some(read_ts) = read_ts_opt {
-                                let Ev::Put(vb) = ev else {
-                                    bail_fallback = true;
-                                    return Ok(VisitAction::Stop);
-                                };
-                                let Some((lk_pfx, cts)) =
-                                    simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk)
-                                else {
-                                    bail_fallback = true;
-                                    return Ok(VisitAction::Stop);
-                                };
-                                if cts > read_ts {
-                                    max_fcts = Some(max_fcts.map_or(cts, |p| p.max(cts)));
-                                    return Ok(VisitAction::Continue);
-                                }
-                                if sh.contains(lk_pfx) {
-                                    return Ok(VisitAction::Continue);
-                                }
-                                match crate::mvcc_lock::MvccWrite::decode_ref(vb.as_ref())? {
-                                    crate::mvcc_lock::MvccWriteRef::Rollback
-                                    | crate::mvcc_lock::MvccWriteRef::Lock => {}
-                                    crate::mvcc_lock::MvccWriteRef::Delete => {
-                                        sh.insert(B::copy_from_slice(lk_pfx));
-                                    }
-                                    crate::mvcc_lock::MvccWriteRef::PutInline(_)
-                                    | crate::mvcc_lock::MvccWriteRef::PutDataRef(_) => {
-                                        sh.insert(B::copy_from_slice(lk_pfx));
-                                        puts.push((B::copy_from_slice(uk), vb.clone()));
-                                    }
-                                }
-                            } else {
-                                sh.insert(B::copy_from_slice(uk));
-                                if let Ev::Put(vb) = ev {
-                                    puts.push((B::copy_from_slice(uk), vb.clone()));
-                                }
-                            }
-                            if sh.len() as u64 > MAX_HTAP_DELTA_KEYS {
+                let mut puts: Vec<(B, B, B)> = Vec::new();
+                let mut bail_fallback = false;
+                let read_ts_opt = mvcc_read_ts.as_ref().map(|(rt, _)| *rt);
+                let mut max_fcts: Option<u64> = None;
+                let upper_opts = crate::sstable::ScanOpts::default();
+                self.visit_entries_snap_seek_opts(
+                    (active_mems, Arc::new(upper_m)),
+                    (s, e, None, ts),
+                    &upper_opts,
+                    |uk, ev, kts, _sb| {
+                        if let Some(read_ts) = read_ts_opt {
+                            let Ev::Put(vb) = ev else {
                                 bail_fallback = true;
                                 return Ok(VisitAction::Stop);
+                            };
+                            let Some((lk_pfx, cts)) =
+                                simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk)
+                            else {
+                                bail_fallback = true;
+                                return Ok(VisitAction::Stop);
+                            };
+                            if cts > read_ts {
+                                max_fcts = Some(max_fcts.map_or(cts, |p| p.max(cts)));
+                                return Ok(VisitAction::Continue);
                             }
-                            Ok(VisitAction::Continue)
-                        },
-                    )
-                    .await?;
-                    if bail_fallback {
-                        return Ok(false);
-                    }
-                    if let (Some(cts), Some((_, st))) = (max_fcts, mvcc_read_ts.as_mut()) {
-                        st.max_future_cts = Some(st.max_future_cts.map_or(cts, |p| p.max(cts)));
-                    }
-                    (Some(sh), puts)
-                };
+                            if sh.contains_key(lk_pfx) {
+                                return Ok(VisitAction::Continue);
+                            }
+                            match crate::mvcc_lock::MvccWrite::decode_ref(vb.as_ref())? {
+                                crate::mvcc_lock::MvccWriteRef::Rollback
+                                | crate::mvcc_lock::MvccWriteRef::Lock => {}
+                                crate::mvcc_lock::MvccWriteRef::Delete => {
+                                    sh.insert(B::copy_from_slice(lk_pfx), (cts, false));
+                                }
+                                crate::mvcc_lock::MvccWriteRef::PutInline(_)
+                                | crate::mvcc_lock::MvccWriteRef::PutDataRef(_) => {
+                                    let lk_b = B::copy_from_slice(lk_pfx);
+                                    sh.insert(lk_b.clone(), (cts, false));
+                                    puts.push((lk_b, B::copy_from_slice(uk), vb.clone()));
+                                }
+                            }
+                        } else {
+                            let uk_b = B::copy_from_slice(uk);
+                            sh.insert(uk_b.clone(), (kts, false));
+                            if let Ev::Put(vb) = ev {
+                                puts.push((uk_b.clone(), uk_b, vb.clone()));
+                            }
+                        }
+                        if sh.len() as u64 > MAX_HTAP_DELTA_KEYS {
+                            bail_fallback = true;
+                            return Ok(VisitAction::Stop);
+                        }
+                        Ok(VisitAction::Continue)
+                    },
+                )
+                .await?;
+                if bail_fallback {
+                    return Ok(false);
+                }
+                if let (Some(cts), Some((_, st))) = (max_fcts, mvcc_read_ts.as_mut()) {
+                    st.max_future_cts = Some(st.max_future_cts.map_or(cts, |p| p.max(cts)));
+                }
+                (Some(sh), puts)
+            };
             let bypass = opts.bypass_cache;
             let (zp, zc) = (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone());
             let mut cur = SstCursor::concat_opts(
@@ -816,7 +836,7 @@ impl LsmCore {
                     s,
                     e,
                     mvcc_read_ts.as_mut().map(|(rt, st)| (*rt, &mut **st)),
-                    shadowed.as_ref(),
+                    shadowed.as_mut(),
                     |item| {
                         let cont = on_item(item)?;
                         if !cont {
@@ -831,7 +851,11 @@ impl LsmCore {
             }
             if !stopped && !overlay_puts.is_empty() {
                 let mut overlay_st = crate::sstable::MvccPaxState::default();
-                for (uk, vb) in &overlay_puts {
+                let sh_ref = shadowed.as_ref();
+                for (sh_key, uk, vb) in &overlay_puts {
+                    if sh_ref.is_some_and(|sh| sh.get(sh_key).is_some_and(|&(_, bw)| bw)) {
+                        continue;
+                    }
                     let st_opt = mvcc_read_ts.is_some().then_some(&mut overlay_st);
                     if !on_item(crate::sstable::PaxOrKv::Kv(uk.as_ref(), vb.as_ref(), st_opt))? {
                         break;
@@ -1426,10 +1450,10 @@ impl LsmCore {
                             } else {
                                 // Remove root (which held `idx`) and remap `swapped -> idx` if swapped != idx.
                                 heap.swap_remove(0);
-                                if swapped != idx {
-                                    if let Some(slot) = heap.iter_mut().find(|s| **s == swapped) {
-                                        *slot = idx;
-                                    }
+                                if swapped != idx
+                                    && let Some(slot) = heap.iter_mut().find(|s| **s == swapped)
+                                {
+                                    *slot = idx;
                                 }
                                 if !heap.is_empty() {
                                     sift_down(&mut heap, &srcs, 0);
@@ -2674,11 +2698,6 @@ impl ReplicaStorage {
             self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, hooks).await
         }
         pub fn stop_background_sync(&self) { let _ = self.shutdown_tx.send(true); }
-        pub async fn promote_in_place_with_backends(
-            &self, cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64, lid: Option<i64>,
-        ) -> R<Arc<PrimaryStorage>> {
-            self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, StorageRuntimeHooks { shared_cache: Some(self.core.cache.clone()), ..Default::default() }).await
-        }
         pub async fn promote_in_place_with_backends_and_hooks(
             &self, cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64, lid: Option<i64>, mut hooks: StorageRuntimeHooks,
         ) -> R<Arc<PrimaryStorage>> {

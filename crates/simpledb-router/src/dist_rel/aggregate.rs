@@ -86,6 +86,21 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
     let mut mem = b.reserve(0)?;
     let prefix = group.ordered_prefix();
     let needs_sort = group.needs_final_sort();
+    let mut emit_rows = |g: &GroupStage, mut rows: Vec<Row>| -> DbResult<()> {
+        if needs_sort {
+            if let Some(k) = prefix { g.keep_prefix(&mut rows, k); }
+            let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
+            mem.grow(bytes)?;
+            sorted.extend(rows);
+            if let Some(k) = prefix {
+                g.keep_prefix(&mut sorted, k);
+                mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
+            }
+        } else {
+            for row in rows { result.run.push_owned(row)?; }
+        }
+        Ok(())
+    };
     // Wave 5B.2: Aggregate independent hash partitions in parallel across up to 4 scoped threads.
     if n >= 2 && total_rows >= 4096 {
         let queue = parking_lot::Mutex::new(parts.into_iter().collect::<std::collections::VecDeque<_>>());
@@ -135,20 +150,7 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
                 .collect()
         });
         for rows_res in part_outputs {
-            let rows = rows_res?;
-            if needs_sort {
-                let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
-                mem.grow(bytes)?;
-                sorted.extend(rows);
-                if let Some(k) = prefix {
-                    group.keep_prefix(&mut sorted, k);
-                    mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
-                }
-            } else {
-                for row in rows {
-                    result.run.push_owned(row)?;
-                }
-            }
+            emit_rows(&group, rows_res?)?;
         }
     } else {
         for part in parts {
@@ -159,25 +161,9 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
                 }
                 Ok(())
             })?;
-            let mut rows = group.flush(&mut budget)?;
-            if needs_sort {
-                if let Some(k) = prefix {
-                    group.keep_prefix(&mut rows, k);
-                }
-                let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
-                budget.release_partition();
-                mem.grow(bytes)?;
-                sorted.extend(rows);
-                if let Some(k) = prefix {
-                    group.keep_prefix(&mut sorted, k);
-                    mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
-                }
-            } else {
-                for row in rows {
-                    result.run.push_owned(row)?;
-                }
-                budget.release_partition();
-            }
+            let rows = group.flush(&mut budget)?;
+            budget.release_partition();
+            emit_rows(&group, rows)?;
         }
     }
     if group.needs_final_sort() {

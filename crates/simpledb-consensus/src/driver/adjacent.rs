@@ -169,19 +169,14 @@ mod tests {
     use super::*;
     #[test]
     fn context_rejection_gaps_and_membership_end_a_pair() {
-        let mut m = Message::default();
-        m.from = 1;
-        m.term = 5;
-        m.index = 20;
+        let mut m = Message { from: 1, term: 5, index: 20, ..Default::default() };
         m.set_msg_type(MessageType::MsgHeartbeat);
         assert_eq!(ordinary(&m, 1, 5, 20), Some(20));
         m.set_context(vec![1].into());
         assert_eq!(ordinary(&m, 1, 5, 20), None);
         m.clear_context();
         m.set_msg_type(MessageType::MsgAppend);
-        let mut e = Entry::default();
-        e.index = 21;
-        e.term = 5;
+        let e = Entry { index: 21, term: 5, ..Default::default() };
         m.mut_entries().push(e);
         assert_eq!(ordinary(&m, 1, 5, 20), Some(21));
         assert_eq!(ordinary(&m, 1, 5, 19), None);

@@ -74,8 +74,6 @@ pub(crate) fn get_last_insert_id() -> u64 {
     if let Ok(v) = with_s(|_, s, id| Ok(s[&id].last_insert_id)) && v > 0 { return v; }
     crate::qos::SCRIPT_LAST_INSERT_ID.try_with(|a| a.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0)
 }
-#[allow(dead_code)]
-pub(crate) fn has_active_session() -> bool { ACTIVE.try_with(|_| ()).is_ok() }
 pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema, if_not_exists: bool) -> DbResult<()> {
     with_s(|_, s, id| {
         let sess = s.get_mut(&id).unwrap();

@@ -272,27 +272,22 @@ impl PercolatorStorage {
         }).await?;
         Ok((found, max_lsn))
     }
-    async fn visit_writes<F: FnMut(&[u8], u64, Mw, &mut bool) -> R<bool> + Send>(
-        &self, sc: &Tss, s: &[u8], e: &[u8], (snap, hi): (u64, u64), mut on: F,
+    async fn visit_writes_opts<F: FnMut(&[u8], u64, &B, &mut bool) -> R<bool> + Send>(
+        &self, sc: &Tss, s: &[u8], e: &[u8], (snap, hi): (u64, u64), opts: &crate::ScanOpts, mut on: F,
     ) -> R<()> {
         const SEEK_SKIP_THRESHOLD: u32 = 4;
         let (mut last, mut done, mut skipped_on_row, mut future_on_row) = (Vec::with_capacity(64), false, 0u32, 0u32);
         let (mut total_skipped, mut total_visible) = (0u64, 0u64);
-        let res = sc.visit_puts_seek(s, e, snap, &mut |k, v, seek_buf| {
+        let res = sc.visit_puts_seek_opts(s, e, snap, opts, &mut |k, v, seek_buf| {
             let (pfx, ts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
             if last.as_slice() != pfx {
                 last.clear();
                 last.extend_from_slice(pfx);
-                done = false;
-                skipped_on_row = 0;
-                future_on_row = 0;
+                (done, skipped_on_row, future_on_row) = (false, 0, 0);
             }
             if done {
                 total_skipped += 1;
                 skipped_on_row += 1;
-                // R1 + PERF-9b: Jump directly to `prefix_end(pfx)` after `SEEK_SKIP_THRESHOLD`
-                // obsolete versions so short 1-3 version updates stay sequential in L1 while
-                // long update chains skip dead blocks & O(N) memcmps.
                 if skipped_on_row >= SEEK_SKIP_THRESHOLD && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
                     return Ok(crate::VisitAction::SeekTo);
                 }
@@ -312,20 +307,38 @@ impl PercolatorStorage {
                 }
                 return Ok(crate::VisitAction::Continue);
             }
-            let w = Mw::decode_bytes(v)?;
-            if matches!(w.kind, Wk::Rollback | Wk::Lock) {
-                total_skipped += 1;
-                return Ok(crate::VisitAction::Continue);
-            }
             let was_done = done;
-            let keep = on(k, ts, w, &mut done)?;
-            if done && !was_done { total_visible += 1; }
+            let keep = on(k, ts, v, &mut done)?;
+            if done && !was_done { total_visible += 1; } else if !done { total_skipped += 1; }
             Ok(if keep { crate::VisitAction::Continue } else { crate::VisitAction::Stop })
         }).await;
-        if total_skipped > 0 || total_visible > 0 {
-            self.0.record_mvcc_scan_amp(total_skipped, total_visible);
-        }
+        if total_skipped > 0 || total_visible > 0 { self.0.record_mvcc_scan_amp(total_skipped, total_visible); }
         res
+    }
+    async fn visit_writes<F: FnMut(&[u8], u64, Mw, &mut bool) -> R<bool> + Send>(
+        &self, sc: &Tss, s: &[u8], e: &[u8], bounds: (u64, u64), mut on: F,
+    ) -> R<()> {
+        self.visit_writes_opts(sc, s, e, bounds, &crate::ScanOpts::default(), |k, ts, v, done| {
+            let w = Mw::decode_bytes(v)?;
+            if matches!(w.kind, Wk::Rollback | Wk::Lock) { return Ok(true); }
+            on(k, ts, w, done)
+        }).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_put_buf<F: FnMut(&[u8], &B) -> R<bool>>(
+        &self, sc: &Tss, t: Tid, b: Tbl, snap: u64, ts: u64,
+        buf: &mut Vec<(Vec<u8>, Result<B, u64>)>, mut on: F,
+    ) -> R<bool> {
+        if buf.is_empty() { return Ok(true); }
+        let rks: Vec<_> = buf.iter().filter_map(|(lk, it)| it.as_ref().err().map(|&s| dk_key(t, b, lk, s))).collect();
+        let values = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
+        bail_if!(values.len() != rks.len(), cor("MVCC data batch length mismatch"));
+        let mut vals = values.into_iter();
+        for (lk, it) in buf.drain(..) {
+            let v = match it { Ok(v) => v, Err(start_ts) => self.required_data(vals.next().flatten(), ts, start_ts)? };
+            if !on(&lk, &v)? { return Ok(false); }
+        }
+        Ok(true)
     }
     /// Estimates and split points must use the same physical keyspace as the scanner.
     pub fn approx_row_entries(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8]) -> R<u64> {
@@ -406,6 +419,7 @@ impl PercolatorStorage {
     /// Stage 1: Zero-copy MVCC value scanner skipping logical-key decode & `Bytes::slice` Arc churn
     /// on inline values. Caller may set `check_locks = false` ONLY after checking locks once across
     /// the parent range `[swk, ewk)` before fanning out parallel workers.
+    #[allow(clippy::too_many_arguments)]
     pub async fn mvcc_visit_raw_values<F: FnMut(&[u8]) -> R<bool> + Send>(
         &self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, check_locks: bool, f: F,
     ) -> R<()> {
@@ -427,100 +441,36 @@ impl PercolatorStorage {
         if check_locks {
             when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
         }
-        const SEEK_SKIP_THRESHOLD: u32 = 4;
         const MAX_BUF_ROWS: usize = 64;
         const MAX_BUF_BYTES: usize = 4 << 20;
         let (sc, mut scr) = (self.sc(t), Vec::with_capacity(64));
-        let (mut next_swk, mut buf): (Option<B>, Vec<(Vec<u8>, Result<B, u64>)>) = (None, Vec::new());
-        let mut last = Vec::with_capacity(64);
+        type RawPutBuf = Vec<(Vec<u8>, Result<B, u64>)>;
+        let (mut next_swk, mut buf): (Option<B>, RawPutBuf) = (None, Vec::new());
         loop {
             let snap = self.0.visible_lsn();
             let (mut buf_bytes, mut resume) = (0usize, None::<B>);
-            let (mut done, mut skipped_on_row, mut future_on_row) = (false, 0u32, 0u32);
-            let (mut total_skipped, mut total_visible) = (0u64, 0u64);
-            last.clear();
             let cur = next_swk.as_deref().unwrap_or(swk);
-            let res = sc.visit_puts_seek_opts(cur, ewk, snap, opts, &mut |k, v, seek_buf| {
-                let (pfx, kts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
-                if last.as_slice() != pfx {
-                    last.clear();
-                    last.extend_from_slice(pfx);
-                    done = false;
-                    skipped_on_row = 0;
-                    future_on_row = 0;
-                }
-                if done {
-                    total_skipped += 1;
-                    skipped_on_row += 1;
-                    if skipped_on_row >= SEEK_SKIP_THRESHOLD && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
-                        return Ok(crate::VisitAction::SeekTo);
-                    }
-                    return Ok(crate::VisitAction::Continue);
-                }
-                if kts > ts {
-                    if future_on_row == 0 && let Some((tid, tbl, _)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
-                        self.0.record_table_write_ts(tid, tbl, kts);
-                    }
-                    total_skipped += 1;
-                    future_on_row += 1;
-                    if future_on_row >= SEEK_SKIP_THRESHOLD {
-                        seek_buf.clear();
-                        seek_buf.extend_from_slice(&last);
-                        seek_buf.extend_from_slice(&(!ts).to_be_bytes());
-                        return Ok(crate::VisitAction::SeekTo);
-                    }
-                    return Ok(crate::VisitAction::Continue);
-                }
+            self.visit_writes_opts(&sc, cur, ewk, (snap, ts), opts, |k, _, v, done| {
                 match Mw::decode_ref(v.as_ref())? {
-                    crate::mvcc_lock::MvccWriteRef::Rollback | crate::mvcc_lock::MvccWriteRef::Lock => {
-                        total_skipped += 1;
-                        return Ok(crate::VisitAction::Continue);
-                    }
-                    crate::mvcc_lock::MvccWriteRef::Delete => {
-                        done = true;
-                        total_visible += 1;
-                        return Ok(crate::VisitAction::Continue);
-                    }
-                    crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) if buf.is_empty() => {
-                        done = true;
-                        total_visible += 1;
-                        return Ok(if f(raw_val)? { crate::VisitAction::Continue } else { crate::VisitAction::Stop });
-                    }
+                    crate::mvcc_lock::MvccWriteRef::Rollback | crate::mvcc_lock::MvccWriteRef::Lock => return Ok(true),
+                    crate::mvcc_lock::MvccWriteRef::Delete => { *done = true; return Ok(true); }
+                    crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) if buf.is_empty() => { *done = true; return f(raw_val); }
                     crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) => {
-                        done = true;
-                        total_visible += 1;
-                        dec_log(k, &mut scr)?;
-                        buf_bytes += scr.len() + raw_val.len();
+                        *done = true; dec_log(k, &mut scr)?; buf_bytes += scr.len() + raw_val.len();
                         buf.push((scr.clone(), Ok(B::copy_from_slice(raw_val))));
                     }
                     crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts) => {
-                        done = true;
-                        total_visible += 1;
-                        dec_log(k, &mut scr)?;
-                        buf_bytes += scr.len();
+                        *done = true; dec_log(k, &mut scr)?; buf_bytes += scr.len();
                         buf.push((scr.clone(), Err(start_ts)));
                     }
                 }
                 if buf.len() >= MAX_BUF_ROWS || buf_bytes >= MAX_BUF_BYTES {
                     resume = prefix_end(&k[..k.len() - 8]);
-                    return Ok(crate::VisitAction::Stop);
+                    return Ok(false);
                 }
-                Ok(crate::VisitAction::Continue)
-            }).await;
-            if total_skipped > 0 || total_visible > 0 {
-                self.0.record_mvcc_scan_amp(total_skipped, total_visible);
-            }
-            res?;
-            if !buf.is_empty() {
-                let rks: Vec<_> = buf.iter().filter_map(|(lk, it)| it.as_ref().err().map(|&s| dk_key(t, b, lk, s))).collect();
-                let values = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
-                if values.len() != rks.len() { return Err(cor("MVCC data batch length mismatch")); }
-                let mut vals = values.into_iter();
-                for (_, it) in buf.drain(..) {
-                    let v = match it { Ok(v) => v, Err(start_ts) => self.required_data(vals.next().flatten(), ts, start_ts)? };
-                    if !f(v.as_ref())? { return Ok(()); }
-                }
-            }
+                Ok(true)
+            }).await?;
+            if !self.flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| f(v.as_ref())).await? { return Ok(()); }
             match resume { Some(n) if n.as_ref() < ewk => next_swk = Some(n), _ => break }
         }
         Ok(())
@@ -693,15 +643,8 @@ impl PercolatorStorage {
                 }; buf.push((scr.clone(), item));
                 if buf.len() >= MAX_BUF_ROWS || buf_bytes >= MAX_BUF_BYTES { resume = prefix_end(&k[..k.len() - 8]); return Ok(false); }
                 Ok(true)
-            }).await?; if !buf.is_empty() {
-                let rks: Vec<_> = buf.iter().filter_map(|(lk, it)| it.as_ref().err().map(|&s| dk_key(t, b, lk, s))).collect();
-                let values = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
-                if values.len() != rks.len() { return Err(cor("MVCC data batch length mismatch")); }
-                let mut vals = values.into_iter(); for (lk, it) in buf.drain(..) {
-                    let v = match it { Ok(v) => v, Err(start_ts) => self.required_data(vals.next().flatten(), ts, start_ts)? };
-                    if !f(&lk, &v)? { return Ok(()); }
-                }
-            }
+            }).await?;
+            if !self.flush_put_buf(&sc, t, b, snap, ts, &mut buf, |lk, v| f(lk, v)).await? { return Ok(()); }
             match resume { Some(n) if n.as_ref() < ewk => next_swk = Some(n), _ => break }
         }
         Ok(())

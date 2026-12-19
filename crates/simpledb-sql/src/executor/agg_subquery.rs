@@ -362,13 +362,13 @@ items! {
                         let InTarget::Subquery(sq) = replace(target, InTarget::List(Vec::new())) else { unreachable!() };
                         let (inner, neg) = (self.mat_sq(replace(ex.as_mut(), null_expr()), o, is).await?, *negated);
                         let q = self.exec_sq(*sq, o, false).await?;
-                        // BUG-80/102: materialize tuple `(a, b) IN (SELECT x, y ...)` as flat list.
+                        // BUG-80/102: materialize tuple `(a, b) IN (SELECT x, y ...)` as an O(1) hashed TupleInSet.
                         if let E::Tuple(lhs) = inner {
                             let w = lhs.len(); ensure!(q.out.columns.len() == w, sem_err!("Operand should contain {w} column(s)"));
                             ret_if!(q.out.rows.is_empty() => Ok(E::Value(Value::Boolean(neg).into())));
-                            let cell = |r: &Row, j| { let (c, k) = qcol(&q, j); wrap_scalar_lit(r.get(j).unwrap_or(&D::Null), c, k) };
-                            let rows = q.out.rows.iter().map(|r| E::Tuple((0..w).map(|j| cell(r, j)).collect()));
-                            *target = InTarget::List(rows.collect()); **ex = E::Tuple(lhs); return Ok(orig);
+                            let rcolls: Vec<_> = (0..w).map(|j| qcol(&q, j)).collect();
+                            let sid = is.register_tuple(q.out.rows, rcolls);
+                            return Ok(make_tuple_in_set_expr(E::Tuple(lhs), sid, neg));
                         }
                         ensure!(q.out.columns.len() == 1, sem_err!("Operand should contain 1 column(s)")); let info = qcol(&q, 0);
                         let items = q.out.rows.into_iter().map(|mut r| { if !r.is_empty() { r.swap_remove(0) } else { D::Null } });

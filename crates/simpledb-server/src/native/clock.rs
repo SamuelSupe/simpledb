@@ -337,10 +337,10 @@ impl Cluster {
             && !self.net.peer(META).is_some_and(|p| p.is_leader_fast())
         {
             let (tx, rx) = oneshot::channel();
-            if self.clock.remote_tx.try_send((d.floor, d.instance, tx)).is_ok() {
-                if let Ok(res) = rx.await {
-                    return res;
-                }
+            if self.clock.remote_tx.try_send((d.floor, d.instance, tx)).is_ok()
+                && let Ok(res) = rx.await
+            {
+                return res;
             }
         }
         self.timestamp_direct(d).await

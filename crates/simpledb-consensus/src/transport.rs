@@ -149,15 +149,6 @@ impl Network {
     pub fn new(spec: &ClusterSpec, local: u64, key: &[u8]) -> DbResult<Self> {
         Self::with_client_factory(spec, local, key, || Ok(reqwest::Client::builder()))
     }
-    pub fn with_client(
-        spec: &ClusterSpec,
-        local: u64,
-        key: &[u8],
-        builder: reqwest::ClientBuilder,
-    ) -> DbResult<Self> {
-        let client = Self::build_lane_client(builder, TransportLane::Oltp)?;
-        Self::from_clients(spec, local, key, client.clone(), client.clone(), client)
-    }
     /// Build three physically isolated HTTP/2 connection pools (Control/Raft, OLTP, Bulk/OLAP)
     /// so heavy OLAP responses and Raft snapshots never head-of-line block heartbeats or OLTP.
     pub fn with_client_factory(
@@ -258,12 +249,6 @@ impl Network {
             .directory
             .write()
             .insert(node.id, Arc::new(EndpointEntry::new(node)));
-    }
-    pub fn set_route(&self, group: u64, peer: u64, node: u64) {
-        self.0.routes.write().insert((group, peer), node);
-    }
-    pub fn remove_route(&self, group: u64, peer: u64) {
-        self.0.routes.write().remove(&(group, peer));
     }
     pub fn node(&self, group: u64, peer: u64) -> Option<u64> {
         self.0.routes.read().get(&(group, peer)).copied()

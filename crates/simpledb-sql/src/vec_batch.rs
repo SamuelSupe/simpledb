@@ -265,6 +265,7 @@ pub fn extract_raw_preds_many(exprs: &[Arc<Expr>], schema: &TableSchema, scope: 
 }
 
 #[inline]
+#[allow(clippy::type_complexity)]
 fn cmp_bounds<T: Copy>(op: RawCmpOp, v: T) -> Option<(Option<(T, bool)>, Option<(T, bool)>)> {
     Some(match op {
         RawCmpOp::Eq => (Some((v, true)), Some((v, true))),
@@ -481,9 +482,8 @@ impl ColVec {
     }
     fn clear(&mut self) {
         match self {
-            Self::Int64 { vals, valid, has_nulls } => { vals.clear(); valid.clear(); *has_nulls = false; }
+            Self::Int64 { vals, valid, has_nulls } | Self::Timestamp { vals, valid, has_nulls } => { vals.clear(); valid.clear(); *has_nulls = false; }
             Self::Date { vals, valid, has_nulls } => { vals.clear(); valid.clear(); *has_nulls = false; }
-            Self::Timestamp { vals, valid, has_nulls } => { vals.clear(); valid.clear(); *has_nulls = false; }
             Self::Bool { vals, valid, has_nulls } => { vals.clear(); valid.clear(); *has_nulls = false; }
             Self::Dec128 { vals, valid, has_nulls, .. } => { vals.clear(); valid.clear(); *has_nulls = false; }
             Self::Str { arena, spans, valid, has_nulls, .. } => { arena.clear(); spans.clear(); valid.clear(); *has_nulls = false; }
@@ -491,22 +491,14 @@ impl ColVec {
     }
     fn truncate(&mut self, n: usize) {
         match self {
-            Self::Int64 { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
+            Self::Int64 { vals, valid, .. } | Self::Timestamp { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
             Self::Date { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
-            Self::Timestamp { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
             Self::Bool { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
             Self::Dec128 { vals, valid, .. } => { vals.truncate(n); valid.truncate(n); }
             Self::Str { arena, spans, valid, .. } => {
                 if n < spans.len() {
-                    let end = if n == 0 {
-                        0
-                    } else {
-                        let (s, l) = spans[n - 1];
-                        (s + l) as usize
-                    };
-                    arena.truncate(end);
-                    spans.truncate(n);
-                    valid.truncate(n);
+                    let end = if n == 0 { 0 } else { let (s, l) = spans[n - 1]; (s + l) as usize };
+                    arena.truncate(end); spans.truncate(n); valid.truncate(n);
                 }
             }
         }
@@ -834,6 +826,13 @@ pub fn try_compile_vec_agg(schema: &TableSchema, plan: &PartialAggPlan) -> Optio
         agg_kinds.push(k);
     }
 
+    // Constant-argument aggregates (`SUM(1)`, `AVG(5)`, `MIN(10)`) have zero referenced columns
+    // (`slot_kinds.is_empty()`), which would skip `flush_batch` and return NULL; fall back to
+    // the exact scalar path unless every aggregate is `COUNT(*)`.
+    if b.slot_kinds.is_empty() && !agg_kinds.iter().all(|k| matches!(k, VecAggKind::CountStar)) {
+        return None;
+    }
+
     let mut need_mask = vec![false; schema.columns.len()];
     let mut active_cols = Vec::with_capacity(b.slot_kinds.len());
     let mut max_needed_col = 0usize;
@@ -953,7 +952,10 @@ impl VecAcc {
             }
             Self::ExtDec { val, is_max, .. } => {
                 if let Some((&first, rest)) = vals.split_first() {
-                    let mut cur = val.unwrap_or(first);
+                    let mut cur = match *val {
+                        None => first,
+                        Some(prev) => if *is_max { prev.max(first) } else { prev.min(first) },
+                    };
                     if *is_max { for &v in rest { if v > cur { cur = v; } } }
                     else { for &v in rest { if v < cur { cur = v; } } }
                     *val = Some(cur);
@@ -1065,7 +1067,7 @@ impl<'a> VecAggWorker<'a> {
         if self.prog.raw_preds.preds.iter().any(|p| p.col_idx >= pax.col_count()) {
             let mut scratch = std::mem::take(&mut self.pax_scratch);
             for &ri in rows {
-                pax.reconstruct_raw_row_into(ri as usize, &mut scratch);
+                pax.reconstruct_raw_row_into(ri as usize, &mut scratch)?;
                 self.feed_raw_inner(&scratch, budget)?;
             }
             self.pax_scratch = scratch;
@@ -1079,162 +1081,16 @@ impl<'a> VecAggWorker<'a> {
         fb.clear();
         sel.extend_from_slice(rows);
 
-        for pred in &self.prog.raw_preds.preds {
-            if sel.is_empty() {
-                break;
-            }
-            let ci = pred.col_idx;
-            let meta = pax.col_meta(ci).unwrap();
-            match (meta.kind, &pred.cond) {
-                (PaxColKind::AllNull, RawPredCond::IsNull) => {}
-                (PaxColKind::AllNull, _) => {
-                    sel.clear();
-                }
-                (PaxColKind::Date, RawPredCond::DateCmp(op, rhs)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if let Some(bm) = bm
-                            && (bm[ri >> 3] & (1u8 << (ri & 7))) == 0
-                        {
-                            continue;
-                        }
-                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
-                        if op.matches_ord(v.cmp(rhs)) {
-                            sel[w] = sel[i];
-                            w += 1;
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::Date, RawPredCond::DateBetween(lo, hi)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if let Some(bm) = bm
-                            && (bm[ri >> 3] & (1u8 << (ri & 7))) == 0
-                        {
-                            continue;
-                        }
-                        let v = i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap());
-                        if v >= *lo && v <= *hi {
-                            sel[w] = sel[i];
-                            w += 1;
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::I64, RawPredCond::I64Cmp(op, rhs)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if let Some(bm) = bm
-                            && (bm[ri >> 3] & (1u8 << (ri & 7))) == 0
-                        {
-                            continue;
-                        }
-                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
-                        if op.matches_ord(v.cmp(rhs)) {
-                            sel[w] = sel[i];
-                            w += 1;
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::I64, RawPredCond::I64Between(lo, hi)) => {
-                    let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        if let Some(bm) = bm
-                            && (bm[ri >> 3] & (1u8 << (ri & 7))) == 0
-                        {
-                            continue;
-                        }
-                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap());
-                        if v >= *lo && v <= *hi {
-                            sel[w] = sel[i];
-                            w += 1;
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::I64 | PaxColKind::Date | PaxColKind::Timestamp | PaxColKind::Decimal16 | PaxColKind::Bool | PaxColKind::F64 | PaxColKind::U64, _) => {
-                    let (kind, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                    let (tag, width) = match kind {
-                        PaxColKind::I64 => (cell_tags::INT64, 8usize),
-                        PaxColKind::Date => (cell_tags::DATE, 4usize),
-                        PaxColKind::Timestamp => (cell_tags::TIMESTAMP, 8usize),
-                        PaxColKind::Decimal16 => (cell_tags::DECIMAL, 16usize),
-                        PaxColKind::Bool => (cell_tags::BOOL, 1usize),
-                        PaxColKind::F64 => (cell_tags::FLOAT64, 8usize),
-                        PaxColKind::U64 => (cell_tags::UINT64, 8usize),
-                        _ => unreachable!(),
-                    };
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
-                        let m = if is_null {
-                            simpledb_common::codec::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
-                        } else {
-                            simpledb_common::codec::eval_raw_cell(
-                                tag,
-                                &data[ri * width..(ri + 1) * width],
-                                &pred.cond,
-                            )
-                        };
-                        match m {
-                            RawMatch::ExactMatch => {
-                                sel[w] = sel[i];
-                                w += 1;
-                            }
-                            RawMatch::Reject => {}
-                            RawMatch::NeedsFallback => fb.push(sel[i]),
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::Str | PaxColKind::Bytes, _) => {
-                    let (kind, bm, offs, payload) = pax.var_col_raw(ci).unwrap();
-                    let tag = if kind == PaxColKind::Str { cell_tags::STRING } else { cell_tags::BYTES };
-                    let mut w = 0usize;
-                    for i in 0..sel.len() {
-                        let ri = sel[i] as usize;
-                        let is_null = bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0);
-                        let m = if is_null {
-                            simpledb_common::codec::eval_raw_cell(cell_tags::NULL, &[], &pred.cond)
-                        } else {
-                            let s = u32::from_le_bytes(offs[ri * 4..ri * 4 + 4].try_into().unwrap()) as usize;
-                            let e = u32::from_le_bytes(offs[(ri + 1) * 4..(ri + 2) * 4].try_into().unwrap()) as usize;
-                            simpledb_common::codec::eval_raw_cell(tag, &payload[s..e], &pred.cond)
-                        };
-                        match m {
-                            RawMatch::ExactMatch => {
-                                sel[w] = sel[i];
-                                w += 1;
-                            }
-                            RawMatch::Reject => {}
-                            RawMatch::NeedsFallback => fb.push(sel[i]),
-                        }
-                    }
-                    sel.truncate(w);
-                }
-                (PaxColKind::Generic, _) => {
-                    fb.extend_from_slice(&sel);
-                    sel.clear();
-                }
-            }
-        }
-
-        let rejected = rows.len() - sel.len() - fb.len();
+        let rejected = crate::cell_task::CompiledCellScan::filter_pax_preds(
+            pax,
+            &self.prog.raw_preds.preds,
+            &mut sel,
+            &mut fb,
+        )?;
         self.rows_prefiltered += rejected as u64;
 
         // Step 2: Ungrouped COUNT(*) — O(1) without touching ANY value columns!
-        if self.prog.slot_kinds.is_empty() {
+        if self.prog.slot_kinds.is_empty() && self.prog.agg_kinds.iter().all(|k| matches!(k, VecAggKind::CountStar)) {
             if !sel.is_empty() {
                 self.rows_decoded += sel.len() as u64;
                 self.global_seen = true;
@@ -1246,17 +1102,18 @@ impl<'a> VecAggWorker<'a> {
             }
         } else if !sel.is_empty() {
             // Step 3: Projected-column-only vectorized gather into `self.cols`.
+            let corrupt = |ci: usize| DbError::Corruption(format!("PAX column {ci} metadata/payload mismatch"));
             let direct_eligible = self.prog.active_cols.iter().all(|&(ci, slot)| {
                 let Some(m) = pax.col_meta(ci) else { return false; };
-                match (&self.cols[slot], m.kind) {
-                    (ColVec::Int64 { .. }, PaxColKind::I64 | PaxColKind::AllNull) => true,
-                    (ColVec::Date { .. }, PaxColKind::Date | PaxColKind::AllNull) => true,
-                    (ColVec::Timestamp { .. }, PaxColKind::Timestamp | PaxColKind::AllNull) => true,
-                    (ColVec::Bool { .. }, PaxColKind::Bool | PaxColKind::AllNull) => true,
-                    (ColVec::Dec128 { .. }, PaxColKind::Decimal16 | PaxColKind::I64 | PaxColKind::AllNull) => true,
-                    (ColVec::Str { .. }, PaxColKind::Str | PaxColKind::AllNull) => true,
-                    _ => false,
-                }
+                matches!(
+                    (&self.cols[slot], m.kind),
+                    (ColVec::Int64 { .. }, PaxColKind::I64 | PaxColKind::AllNull)
+                        | (ColVec::Date { .. }, PaxColKind::Date | PaxColKind::AllNull)
+                        | (ColVec::Timestamp { .. }, PaxColKind::Timestamp | PaxColKind::AllNull)
+                        | (ColVec::Bool { .. }, PaxColKind::Bool | PaxColKind::AllNull)
+                        | (ColVec::Dec128 { .. }, PaxColKind::Decimal16 | PaxColKind::I64 | PaxColKind::AllNull)
+                        | (ColVec::Str { .. }, PaxColKind::Str | PaxColKind::AllNull)
+                )
             });
             if !direct_eligible {
                 fb.extend_from_slice(&sel);
@@ -1269,214 +1126,97 @@ impl<'a> VecAggWorker<'a> {
                     idx = end;
 
                     let prev_len = self.batch_len;
+                    let new_len = prev_len + chunk.len();
                     let mut chunk_ok = true;
+                    macro_rules! gather_fixed {
+                        ($ci:expr, $vals:expr, $valid:expr, $hn:expr, $zero:expr, $w:expr, $dec:expr) => {{
+                            let (_, bm, data) = pax.fixed_col_raw($ci).ok_or_else(|| corrupt($ci))?;
+                            if let Some(bm) = bm {
+                                for &r in chunk {
+                                    let ri = r as usize;
+                                    if (bm[ri >> 3] & (1u8 << (ri & 7))) == 0 {
+                                        $vals.push($zero); $valid.push(false); *$hn = true;
+                                    } else {
+                                        $vals.push($dec(&data[ri * $w..(ri + 1) * $w])); $valid.push(true);
+                                    }
+                                }
+                            } else {
+                                for &r in chunk { let ri = r as usize; $vals.push($dec(&data[ri * $w..(ri + 1) * $w])); }
+                                $valid.resize(new_len, true);
+                            }
+                        }};
+                    }
                     for &(ci, slot) in &self.prog.active_cols {
-                        let kind = pax.col_meta(ci).unwrap().kind;
+                        let kind = pax.col_meta(ci).ok_or_else(|| corrupt(ci))?.kind;
+                        if kind == PaxColKind::AllNull {
+                            match &mut self.cols[slot] {
+                                ColVec::Int64 { vals, valid, has_nulls } | ColVec::Timestamp { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+                                ColVec::Date { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+                                ColVec::Dec128 { vals, valid, has_nulls, .. } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+                                ColVec::Bool { vals, valid, has_nulls } => { vals.resize(new_len, false); valid.resize(new_len, false); *has_nulls = true; }
+                                ColVec::Str { arena, spans, valid, has_nulls, .. } => {
+                                    let off = arena.len() as u32;
+                                    spans.resize(new_len, (off, 0)); valid.resize(new_len, false); *has_nulls = true;
+                                }
+                            }
+                            continue;
+                        }
                         match (&mut self.cols[slot], kind) {
-                            (ColVec::Int64 { vals, valid, has_nulls }, PaxColKind::AllNull) => {
-                                vals.resize(prev_len + chunk.len(), 0);
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
-                            }
-                            (ColVec::Int64 { vals, valid, has_nulls }, PaxColKind::I64) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                                if let Some(bm) = bm {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        if (bm[ri >> 3] & (1u8 << (ri & 7))) == 0 {
-                                            vals.push(0);
-                                            valid.push(false);
-                                            *has_nulls = true;
-                                        } else {
-                                            vals.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                                            valid.push(true);
-                                        }
-                                    }
-                                } else {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        vals.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                                    }
-                                    valid.resize(prev_len + chunk.len(), true);
-                                }
-                            }
-                            (ColVec::Date { vals, valid, has_nulls }, PaxColKind::AllNull) => {
-                                vals.resize(prev_len + chunk.len(), 0);
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
-                            }
-                            (ColVec::Date { vals, valid, has_nulls }, PaxColKind::Date) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                                if let Some(bm) = bm {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        if (bm[ri >> 3] & (1u8 << (ri & 7))) == 0 {
-                                            vals.push(0);
-                                            valid.push(false);
-                                            *has_nulls = true;
-                                        } else {
-                                            vals.push(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap()));
-                                            valid.push(true);
-                                        }
-                                    }
-                                } else {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        vals.push(i32::from_le_bytes(data[ri * 4..ri * 4 + 4].try_into().unwrap()));
-                                    }
-                                    valid.resize(prev_len + chunk.len(), true);
-                                }
-                            }
-                            (ColVec::Dec128 { vals, valid, has_nulls, .. }, PaxColKind::AllNull) => {
-                                vals.resize(prev_len + chunk.len(), 0);
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
-                            }
+                            (ColVec::Int64 { vals, valid, has_nulls }, PaxColKind::I64)
+                            | (ColVec::Timestamp { vals, valid, has_nulls }, PaxColKind::Timestamp) =>
+                                gather_fixed!(ci, vals, valid, has_nulls, 0i64, 8, |s: &[u8]| i64::from_le_bytes(s.try_into().unwrap())),
+                            (ColVec::Date { vals, valid, has_nulls }, PaxColKind::Date) =>
+                                gather_fixed!(ci, vals, valid, has_nulls, 0i32, 4, |s: &[u8]| i32::from_le_bytes(s.try_into().unwrap())),
+                            (ColVec::Bool { vals, valid, has_nulls }, PaxColKind::Bool) =>
+                                gather_fixed!(ci, vals, valid, has_nulls, false, 1, |s: &[u8]| s[0] != 0),
                             (ColVec::Dec128 { vals, valid, scale, has_nulls }, PaxColKind::Decimal16) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                                let (_, bm, data) = pax.fixed_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                                 let sc = *scale;
                                 for &r in chunk {
                                     let ri = r as usize;
                                     if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                                        vals.push(0);
-                                        valid.push(false);
-                                        *has_nulls = true;
+                                        vals.push(0); valid.push(false); *has_nulls = true;
                                     } else {
-                                        let Some((m, ds)) = simpledb_common::codec::decode_raw_decimal_parts(
-                                            data[ri * 16..ri * 16 + 16].try_into().unwrap(),
-                                        ) else {
-                                            chunk_ok = false;
-                                            break;
-                                        };
-                                        if ds == sc {
-                                            vals.push(m);
-                                            valid.push(true);
-                                        } else if ds < sc {
-                                            if let Some(am) = m.checked_mul(POW10[(sc - ds) as usize]) {
-                                                vals.push(am);
-                                                valid.push(true);
-                                            } else {
-                                                chunk_ok = false;
-                                                break;
-                                            }
-                                        } else {
-                                            chunk_ok = false;
-                                            break;
-                                        }
+                                        let Some((m, ds)) = simpledb_common::codec::decode_raw_decimal_parts(data[ri * 16..ri * 16 + 16].try_into().unwrap()) else { chunk_ok = false; break; };
+                                        let res = if ds == sc { Some(m) } else if ds < sc { m.checked_mul(POW10[(sc - ds) as usize]) } else { None };
+                                        if let Some(am) = res { vals.push(am); valid.push(true); } else { chunk_ok = false; break; }
                                     }
                                 }
                             }
                             (ColVec::Dec128 { vals, valid, scale, has_nulls }, PaxColKind::I64) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
+                                let (_, bm, data) = pax.fixed_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                                 let mult = POW10[*scale as usize];
                                 for &r in chunk {
                                     let ri = r as usize;
                                     if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                                        vals.push(0);
-                                        valid.push(false);
-                                        *has_nulls = true;
-                                    } else {
-                                        let v = i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()) as i128;
-                                        if let Some(am) = v.checked_mul(mult) {
-                                            vals.push(am);
-                                            valid.push(true);
-                                        } else {
-                                            chunk_ok = false;
-                                            break;
-                                        }
-                                    }
+                                        vals.push(0); valid.push(false); *has_nulls = true;
+                                    } else if let Some(am) = (i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()) as i128).checked_mul(mult) {
+                                        vals.push(am); valid.push(true);
+                                    } else { chunk_ok = false; break; }
                                 }
-                            }
-                            (ColVec::Timestamp { vals, valid, has_nulls }, PaxColKind::AllNull) => {
-                                vals.resize(prev_len + chunk.len(), 0);
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
-                            }
-                            (ColVec::Timestamp { vals, valid, has_nulls }, PaxColKind::Timestamp) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                                if let Some(bm) = bm {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        if (bm[ri >> 3] & (1u8 << (ri & 7))) == 0 {
-                                            vals.push(0);
-                                            valid.push(false);
-                                            *has_nulls = true;
-                                        } else {
-                                            vals.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                                            valid.push(true);
-                                        }
-                                    }
-                                } else {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        vals.push(i64::from_le_bytes(data[ri * 8..ri * 8 + 8].try_into().unwrap()));
-                                    }
-                                    valid.resize(prev_len + chunk.len(), true);
-                                }
-                            }
-                            (ColVec::Bool { vals, valid, has_nulls }, PaxColKind::AllNull) => {
-                                vals.resize(prev_len + chunk.len(), false);
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
-                            }
-                            (ColVec::Bool { vals, valid, has_nulls }, PaxColKind::Bool) => {
-                                let (_, bm, data) = pax.fixed_col_raw(ci).unwrap();
-                                if let Some(bm) = bm {
-                                    for &r in chunk {
-                                        let ri = r as usize;
-                                        if (bm[ri >> 3] & (1u8 << (ri & 7))) == 0 {
-                                            vals.push(false);
-                                            valid.push(false);
-                                            *has_nulls = true;
-                                        } else {
-                                            vals.push(data[ri] != 0);
-                                            valid.push(true);
-                                        }
-                                    }
-                                } else {
-                                    for &r in chunk {
-                                        vals.push(data[r as usize] != 0);
-                                    }
-                                    valid.resize(prev_len + chunk.len(), true);
-                                }
-                            }
-                            (ColVec::Str { arena, spans, valid, has_nulls, .. }, PaxColKind::AllNull) => {
-                                let off = arena.len() as u32;
-                                spans.resize(prev_len + chunk.len(), (off, 0));
-                                valid.resize(prev_len + chunk.len(), false);
-                                *has_nulls = true;
                             }
                             (ColVec::Str { arena, spans, valid, ascii_ci, has_nulls, .. }, PaxColKind::Str) => {
-                                let (_, bm, offs, payload) = pax.var_col_raw(ci).unwrap();
+                                let (_, bm, offs, payload) = pax.var_col_raw(ci).ok_or_else(|| corrupt(ci))?;
                                 let ci_flag = *ascii_ci;
                                 for &r in chunk {
                                     let ri = r as usize;
                                     if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) {
-                                        spans.push((arena.len() as u32, 0));
-                                        valid.push(false);
-                                        *has_nulls = true;
+                                        spans.push((arena.len() as u32, 0)); valid.push(false); *has_nulls = true;
                                     } else {
                                         let s = u32::from_le_bytes(offs[ri * 4..ri * 4 + 4].try_into().unwrap()) as usize;
                                         let e = u32::from_le_bytes(offs[(ri + 1) * 4..(ri + 2) * 4].try_into().unwrap()) as usize;
                                         let sl = &payload[s..e];
                                         if (ci_flag && !sl.is_ascii()) || arena.len().saturating_add(sl.len()) > u32::MAX as usize {
-                                            chunk_ok = false;
-                                            break;
+                                            chunk_ok = false; break;
                                         }
                                         let start = arena.len() as u32;
-                                        arena.extend_from_slice(sl);
-                                        spans.push((start, sl.len() as u32));
-                                        valid.push(true);
+                                        arena.extend_from_slice(sl); spans.push((start, sl.len() as u32)); valid.push(true);
                                     }
                                 }
                             }
-                            _ => {
-                                chunk_ok = false;
-                            }
+                            _ => { chunk_ok = false; }
                         }
-                        if !chunk_ok {
-                            break;
-                        }
+                        if !chunk_ok { break; }
                     }
 
                     if chunk_ok {
@@ -1499,7 +1239,7 @@ impl<'a> VecAggWorker<'a> {
         if !fb.is_empty() {
             let mut scratch = std::mem::take(&mut self.pax_scratch);
             for &ri in &fb {
-                pax.reconstruct_raw_row_into(ri as usize, &mut scratch);
+                pax.reconstruct_raw_row_into(ri as usize, &mut scratch)?;
                 self.feed_raw_inner(&scratch, budget)?;
             }
             self.pax_scratch = scratch;
@@ -1522,7 +1262,7 @@ impl<'a> VecAggWorker<'a> {
         // Fast path for ungrouped `COUNT(*)` with zero column slots:
         // Bug B2 fix: use exact 3-state `eval_raw_row_preds_exact` so legacy short rows / wide decimals
         // route to `fallback_rows` instead of falsely incrementing COUNT(*)!
-        if self.prog.slot_kinds.is_empty() {
+        if self.prog.slot_kinds.is_empty() && self.prog.agg_kinds.iter().all(|k| matches!(k, VecAggKind::CountStar)) {
             match eval_raw_row_preds_exact(raw, &self.prog.raw_preds.preds, self.prog.raw_preds.max_col)? {
                 RawMatch::Reject => { self.rows_prefiltered += 1; return Ok(()); }
                 RawMatch::NeedsFallback => {
@@ -1622,14 +1362,14 @@ impl<'a> VecAggWorker<'a> {
             RawMatch::Reject => {
                 for c in &mut self.cols { c.truncate(prev_len); }
                 self.rows_prefiltered += 1;
-                return Ok(());
+                Ok(())
             }
             RawMatch::NeedsFallback => {
                 for c in &mut self.cols { c.truncate(prev_len); }
                 self.rows_decoded += 1;
                 budget.charge_mem(raw.len() as u64 + 32)?;
                 self.fallback_rows.push(raw.to_vec());
-                return Ok(());
+                Ok(())
             }
             RawMatch::ExactMatch => {
                 self.rows_decoded += 1;
@@ -1652,6 +1392,26 @@ impl<'a> VecAggWorker<'a> {
         }
 
         // Step A: Evaluate CSE DAG with branchless non-null fast paths & strict checked overflow (Bug B1 fix)!
+        macro_rules! eval_bin {
+            ($nid:expr, $a:expr, $b:expr, $step:expr) => {{
+                let (src, dst) = self.node_vals.split_at_mut($nid);
+                let ((av, aok, anull), (bv, bok, bnull)) = (&src[$a], &src[$b]);
+                let (dv, dok, dnull) = &mut dst[0];
+                dv.clear(); dok.clear(); *dnull = *anull || *bnull;
+                let step = $step;
+                if !*dnull {
+                    for i in 0..n { dv.push(step(av[i], bv[i])?); }
+                } else {
+                    for i in 0..n {
+                        if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
+                        else { dv.push(0); dok.push(false); }
+                    }
+                }
+            }};
+        }
+        let check_i64 = |is_dec: bool, v: i128| -> DbResult<i128> {
+            if !is_dec && i64::try_from(v).is_err() { Err(DbError::DataOutOfRange("i64 arith overflow".into())) } else { Ok(v) }
+        };
         for (nid, node) in self.prog.nodes.iter().enumerate() {
             match node.op {
                 VecExprOp::Col(slot) => {
@@ -1659,13 +1419,11 @@ impl<'a> VecAggWorker<'a> {
                     dv.clear(); dok.clear();
                     match &self.cols[slot] {
                         ColVec::Int64 { vals, valid, has_nulls } => {
-                            dv.extend(vals.iter().map(|&v| v as i128));
-                            *dnull = *has_nulls;
+                            dv.extend(vals.iter().map(|&v| v as i128)); *dnull = *has_nulls;
                             if *has_nulls { dok.extend_from_slice(valid); }
                         }
                         ColVec::Dec128 { vals, valid, has_nulls, .. } => {
-                            dv.extend_from_slice(vals);
-                            *dnull = *has_nulls;
+                            dv.extend_from_slice(vals); *dnull = *has_nulls;
                             if *has_nulls { dok.extend_from_slice(valid); }
                         }
                         _ => return Err(DbError::Internal("invalid vec col kind in expr".into())),
@@ -1684,114 +1442,43 @@ impl<'a> VecAggWorker<'a> {
                     let (sv, sok, snull) = &src[cid];
                     let (dv, dok, dnull) = &mut dst[0];
                     dv.clear(); dok.clear(); *dnull = *snull;
+                    let step = |x: i128| check_i64(node.is_dec, x.checked_neg().ok_or_else(|| DbError::DataOutOfRange("neg overflow".into()))?);
                     if !*snull {
-                        for &x in &sv[..n] {
-                            let v = x.checked_neg().ok_or_else(|| DbError::DataOutOfRange("neg overflow".into()))?;
-                            if !node.is_dec && i64::try_from(v).is_err() {
-                                return Err(DbError::DataOutOfRange("i64 neg overflow".into()));
-                            }
-                            dv.push(v);
-                        }
+                        for &x in &sv[..n] { dv.push(step(x)?); }
                     } else {
-                        for i in 0..n {
-                            if sok[i] {
-                                let v = sv[i].checked_neg().ok_or_else(|| DbError::DataOutOfRange("neg overflow".into()))?;
-                                if !node.is_dec && i64::try_from(v).is_err() {
-                                    return Err(DbError::DataOutOfRange("i64 neg overflow".into()));
-                                }
-                                dv.push(v); dok.push(true);
-                            } else { dv.push(0); dok.push(false); }
-                        }
+                        for i in 0..n { if sok[i] { dv.push(step(sv[i])?); dok.push(true); } else { dv.push(0); dok.push(false); } }
                     }
                 }
                 VecExprOp::Add(a, b) | VecExprOp::Sub(a, b) => {
                     let is_sub = matches!(node.op, VecExprOp::Sub(_, _));
                     let (mul_a, mul_b) = (POW10[(node.scale - self.prog.nodes[a].scale) as usize], POW10[(node.scale - self.prog.nodes[b].scale) as usize]);
-                    let (src, dst) = self.node_vals.split_at_mut(nid);
-                    let ((av, aok, anull), (bv, bok, bnull)) = (&src[a], &src[b]);
-                    let (dv, dok, dnull) = &mut dst[0];
-                    dv.clear(); dok.clear(); *dnull = *anull || *bnull;
-                    let step = |x: i128, y: i128| -> DbResult<i128> {
-                        // Bug B1 fix: checked_mul (never saturating_mul!) + i64 range check for pure-int exprs.
+                    eval_bin!(nid, a, b, |x: i128, y: i128| -> DbResult<i128> {
                         let la = if mul_a == 1 { x } else { x.checked_mul(mul_a).ok_or_else(|| DbError::DataOutOfRange("scale mul overflow".into()))? };
                         let rb = if mul_b == 1 { y } else { y.checked_mul(mul_b).ok_or_else(|| DbError::DataOutOfRange("scale mul overflow".into()))? };
-                        let v = (if is_sub { la.checked_sub(rb) } else { la.checked_add(rb) })
-                            .ok_or_else(|| DbError::DataOutOfRange("add/sub overflow".into()))?;
-                        if !node.is_dec && i64::try_from(v).is_err() {
-                            return Err(DbError::DataOutOfRange("i64 add/sub overflow".into()));
-                        }
-                        Ok(v)
-                    };
-                    if !*dnull {
-                        for i in 0..n { dv.push(step(av[i], bv[i])?); }
-                    } else {
-                        for i in 0..n {
-                            if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
-                            else { dv.push(0); dok.push(false); }
-                        }
-                    }
+                        let v = (if is_sub { la.checked_sub(rb) } else { la.checked_add(rb) }).ok_or_else(|| DbError::DataOutOfRange("add/sub overflow".into()))?;
+                        check_i64(node.is_dec, v)
+                    });
                 }
-                VecExprOp::Mul(a, b) => {
-                    let (src, dst) = self.node_vals.split_at_mut(nid);
-                    let ((av, aok, anull), (bv, bok, bnull)) = (&src[a], &src[b]);
-                    let (dv, dok, dnull) = &mut dst[0];
-                    dv.clear(); dok.clear(); *dnull = *anull || *bnull;
-                    let step = |x: i128, y: i128| -> DbResult<i128> {
-                        let v = x.checked_mul(y).ok_or_else(|| DbError::DataOutOfRange("mul overflow".into()))?;
-                        if !node.is_dec && i64::try_from(v).is_err() {
-                            return Err(DbError::DataOutOfRange("i64 mul overflow".into()));
-                        }
-                        Ok(v)
-                    };
-                    if !*dnull {
-                        for i in 0..n { dv.push(step(av[i], bv[i])?); }
-                    } else {
-                        for i in 0..n {
-                            if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
-                            else { dv.push(0); dok.push(false); }
-                        }
-                    }
-                }
+                VecExprOp::Mul(a, b) => eval_bin!(nid, a, b, |x: i128, y: i128| -> DbResult<i128> {
+                    check_i64(node.is_dec, x.checked_mul(y).ok_or_else(|| DbError::DataOutOfRange("mul overflow".into()))?)
+                }),
                 VecExprOp::Div(a, b) => {
                     let (sa, sb, st) = (self.prog.nodes[a].scale as u32, self.prog.nodes[b].scale as u32, node.scale as u32);
-                    let (src, dst) = self.node_vals.split_at_mut(nid);
-                    let ((av, aok, anull), (bv, bok, bnull)) = (&src[a], &src[b]);
-                    let (dv, dok, dnull) = &mut dst[0];
-                    dv.clear(); dok.clear(); *dnull = *anull || *bnull;
-                    let step = |x: i128, y: i128| -> DbResult<i128> {
-                        if y == 0 {
-                            return Err(DbError::DataOutOfRange("div by zero fallback".into()));
-                        }
-                        let da = Decimal::try_from_i128_with_scale(x, sa)
-                            .map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
-                        let db = Decimal::try_from_i128_with_scale(y, sb)
-                            .map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
-                        let q = da.checked_div(db)
-                            .ok_or_else(|| DbError::DataOutOfRange("div overflow".into()))?;
+                    eval_bin!(nid, a, b, |x: i128, y: i128| -> DbResult<i128> {
+                        if y == 0 { return Err(DbError::DataOutOfRange("div by zero fallback".into())); }
+                        let da = Decimal::try_from_i128_with_scale(x, sa).map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
+                        let db = Decimal::try_from_i128_with_scale(y, sb).map_err(|_| DbError::DataOutOfRange("div operand overflow".into()))?;
+                        let q = da.checked_div(db).ok_or_else(|| DbError::DataOutOfRange("div overflow".into()))?;
                         let qs = q.scale();
-                        if qs == st {
-                            Ok(q.mantissa())
-                        } else if qs < st {
-                            q.mantissa()
-                                .checked_mul(POW10[(st - qs) as usize])
-                                .ok_or_else(|| DbError::DataOutOfRange("div rescale overflow".into()))
-                        } else {
-                            // Quotient carries more fractional digits than node.scale: fall back cleanly.
-                            Err(DbError::DataOutOfRange("div precision fallback".into()))
-                        }
-                    };
-                    if !*dnull {
-                        for i in 0..n { dv.push(step(av[i], bv[i])?); }
-                    } else {
-                        for i in 0..n {
-                            if (!*anull || aok[i]) && (!*bnull || bok[i]) { dv.push(step(av[i], bv[i])?); dok.push(true); }
-                            else { dv.push(0); dok.push(false); }
-                        }
-                    }
+                        if qs == st { Ok(q.mantissa()) }
+                        else if qs < st { q.mantissa().checked_mul(POW10[(st - qs) as usize]).ok_or_else(|| DbError::DataOutOfRange("div rescale overflow".into())) }
+                        else { Err(DbError::DataOutOfRange("div precision fallback".into())) }
+                    });
                 }
                 VecExprOp::CaseWhen { pred_idx, then_id, else_id } => {
                     let mul_t = POW10[(node.scale - self.prog.nodes[then_id].scale) as usize];
                     let mul_e = else_id.map_or(1, |eid| POW10[(node.scale - self.prog.nodes[eid].scale) as usize]);
+                    let scale_v = |v: i128, m: i128| if m == 1 { Ok(v) } else { v.checked_mul(m).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into())) };
                     let cond = &self.pred_bufs[pred_idx];
                     let (src, dst) = self.node_vals.split_at_mut(nid);
                     let (tv, tok, tnull) = &src[then_id];
@@ -1802,39 +1489,20 @@ impl<'a> VecAggWorker<'a> {
                             let (ev, eok, enull) = &src[eid];
                             *dnull = *tnull || *enull;
                             if !*dnull {
-                                for i in 0..n {
-                                    let v = if cond[i] == 1 {
-                                        if mul_t == 1 { tv[i] } else { tv[i].checked_mul(mul_t).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into()))? }
-                                    } else if mul_e == 1 {
-                                        ev[i]
-                                    } else {
-                                        ev[i].checked_mul(mul_e).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into()))?
-                                    };
-                                    dv.push(v);
-                                }
+                                for i in 0..n { dv.push(if cond[i] == 1 { scale_v(tv[i], mul_t)? } else { scale_v(ev[i], mul_e)? }); }
                             } else {
                                 for i in 0..n {
-                                    if cond[i] == 1 {
-                                        if !*tnull || tok[i] {
-                                            let v = if mul_t == 1 { tv[i] } else { tv[i].checked_mul(mul_t).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into()))? };
-                                            dv.push(v); dok.push(true);
-                                        } else { dv.push(0); dok.push(false); }
-                                    } else if !*enull || eok[i] {
-                                        let v = if mul_e == 1 { ev[i] } else { ev[i].checked_mul(mul_e).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into()))? };
-                                        dv.push(v); dok.push(true);
-                                    } else { dv.push(0); dok.push(false); }
+                                    let opt = if cond[i] == 1 { (!*tnull || tok[i]).then(|| scale_v(tv[i], mul_t)).transpose()? }
+                                        else { (!*enull || eok[i]).then(|| scale_v(ev[i], mul_e)).transpose()? };
+                                    if let Some(v) = opt { dv.push(v); dok.push(true); } else { dv.push(0); dok.push(false); }
                                 }
                             }
                         }
                         None => {
                             *dnull = true;
                             for i in 0..n {
-                                if cond[i] == 1 && (!*tnull || tok[i]) {
-                                    let v = if mul_t == 1 { tv[i] } else { tv[i].checked_mul(mul_t).ok_or_else(|| DbError::DataOutOfRange("case scale overflow".into()))? };
-                                    dv.push(v); dok.push(true);
-                                } else {
-                                    dv.push(0); dok.push(false);
-                                }
+                                if cond[i] == 1 && (!*tnull || tok[i]) { dv.push(scale_v(tv[i], mul_t)?); dok.push(true); }
+                                else { dv.push(0); dok.push(false); }
                             }
                         }
                     }
@@ -2078,63 +1746,28 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
             }
         }
         VecPred::ColCol { left_slot, op, right_slot } => {
+            macro_rules! cmp_cc {
+                ($lv:expr, $lok:expr, $ln:expr, $rv:expr, $rok:expr, $rn:expr) => {
+                    if !*$ln && !*$rn {
+                        for i in 0..n { out.push(u8::from(op.matches_ord($lv[i].cmp(&$rv[i])))); }
+                    } else {
+                        for i in 0..n {
+                            out.push(if (*$ln && !$lok[i]) || (*$rn && !$rok[i]) { 2 } else { u8::from(op.matches_ord($lv[i].cmp(&$rv[i]))) });
+                        }
+                    }
+                };
+            }
             match (&cols[*left_slot], &cols[*right_slot]) {
-                (
-                    ColVec::Int64 { vals: lv, valid: lok, has_nulls: ln },
-                    ColVec::Int64 { vals: rv, valid: rok, has_nulls: rn },
-                ) | (
-                    ColVec::Timestamp { vals: lv, valid: lok, has_nulls: ln },
-                    ColVec::Timestamp { vals: rv, valid: rok, has_nulls: rn },
-                ) => {
-                    if !*ln && !*rn {
-                        for i in 0..n { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                    } else {
+                (ColVec::Int64 { vals: lv, valid: lok, has_nulls: ln }, ColVec::Int64 { vals: rv, valid: rok, has_nulls: rn })
+                | (ColVec::Timestamp { vals: lv, valid: lok, has_nulls: ln }, ColVec::Timestamp { vals: rv, valid: rok, has_nulls: rn }) => cmp_cc!(lv, lok, ln, rv, rok, rn),
+                (ColVec::Date { vals: lv, valid: lok, has_nulls: ln }, ColVec::Date { vals: rv, valid: rok, has_nulls: rn }) => cmp_cc!(lv, lok, ln, rv, rok, rn),
+                (ColVec::Bool { vals: lv, valid: lok, has_nulls: ln }, ColVec::Bool { vals: rv, valid: rok, has_nulls: rn }) => cmp_cc!(lv, lok, ln, rv, rok, rn),
+                (ColVec::Dec128 { vals: lv, valid: lok, scale: ls, has_nulls: ln }, ColVec::Dec128 { vals: rv, valid: rok, scale: rs, has_nulls: rn }) => {
+                    if ls == rs { cmp_cc!(lv, lok, ln, rv, rok, rn); } else {
                         for i in 0..n {
-                            if (*ln && !lok[i]) || (*rn && !rok[i]) { out.push(2); }
-                            else { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                        }
-                    }
-                }
-                (
-                    ColVec::Date { vals: lv, valid: lok, has_nulls: ln },
-                    ColVec::Date { vals: rv, valid: rok, has_nulls: rn },
-                ) => {
-                    if !*ln && !*rn {
-                        for i in 0..n { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                    } else {
-                        for i in 0..n {
-                            if (*ln && !lok[i]) || (*rn && !rok[i]) { out.push(2); }
-                            else { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                        }
-                    }
-                }
-                (
-                    ColVec::Bool { vals: lv, valid: lok, has_nulls: ln },
-                    ColVec::Bool { vals: rv, valid: rok, has_nulls: rn },
-                ) => {
-                    for i in 0..n {
-                        if (*ln && !lok[i]) || (*rn && !rok[i]) { out.push(2); }
-                        else { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                    }
-                }
-                (
-                    ColVec::Dec128 { vals: lv, valid: lok, scale: ls, has_nulls: ln },
-                    ColVec::Dec128 { vals: rv, valid: rok, scale: rs, has_nulls: rn },
-                ) => {
-                    if ls == rs {
-                        for i in 0..n {
-                            if (*ln && !lok[i]) || (*rn && !rok[i]) { out.push(2); }
-                            else { out.push(u8::from(op.matches_ord(lv[i].cmp(&rv[i])))); }
-                        }
-                    } else {
-                        for i in 0..n {
-                            if (*ln && !lok[i]) || (*rn && !rok[i]) {
-                                out.push(2);
-                            } else {
-                                let dl = Decimal::try_from_i128_with_scale(lv[i], *ls as u32)
-                                    .map_err(|_| DbError::DataOutOfRange("dec cmp fallback".into()))?;
-                                let dr = Decimal::try_from_i128_with_scale(rv[i], *rs as u32)
-                                    .map_err(|_| DbError::DataOutOfRange("dec cmp fallback".into()))?;
+                            if (*ln && !lok[i]) || (*rn && !rok[i]) { out.push(2); } else {
+                                let dl = Decimal::try_from_i128_with_scale(lv[i], *ls as u32).map_err(|_| DbError::DataOutOfRange("dec cmp fallback".into()))?;
+                                let dr = Decimal::try_from_i128_with_scale(rv[i], *rs as u32).map_err(|_| DbError::DataOutOfRange("dec cmp fallback".into()))?;
                                 out.push(u8::from(op.matches_ord(dl.cmp(&dr))));
                             }
                         }
@@ -2144,8 +1777,7 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
             }
         }
         VecPred::ColConst { slot, cond } => {
-            let is_null_check = matches!(cond, RawPredCond::IsNull);
-            let is_not_null_check = matches!(cond, RawPredCond::IsNotNull);
+            let (is_null_chk, is_not_null_chk) = (matches!(cond, RawPredCond::IsNull), matches!(cond, RawPredCond::IsNotNull));
             let eval_cell = |tag: u8, bytes: &[u8]| -> DbResult<u8> {
                 match simpledb_common::codec::eval_raw_cell(tag, bytes, cond) {
                     RawMatch::ExactMatch => Ok(1),
@@ -2153,68 +1785,30 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
                     RawMatch::NeedsFallback => Err(DbError::DataOutOfRange("vec pred fallback".into())),
                 }
             };
+            macro_rules! eval_const {
+                ($valid:expr, $hn:expr, $eval_i:expr) => {
+                    for i in 0..n {
+                        let null = *$hn && !$valid[i];
+                        if is_null_chk { out.push(u8::from(null)); }
+                        else if is_not_null_chk { out.push(u8::from(!null)); }
+                        else if null { out.push(2); }
+                        else { out.push(($eval_i)(i)?); }
+                    }
+                };
+            }
             match &cols[*slot] {
-                ColVec::Int64 { vals, valid, has_nulls } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else { out.push(eval_cell(cell_tags::INT64, &vals[i].to_le_bytes())?); }
-                    }
-                }
-                ColVec::Date { vals, valid, has_nulls } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else { out.push(eval_cell(cell_tags::DATE, &vals[i].to_le_bytes())?); }
-                    }
-                }
-                ColVec::Timestamp { vals, valid, has_nulls } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else { out.push(eval_cell(cell_tags::TIMESTAMP, &vals[i].to_le_bytes())?); }
-                    }
-                }
-                ColVec::Bool { vals, valid, has_nulls } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else { out.push(eval_cell(cell_tags::BOOL, &[u8::from(vals[i])])?); }
-                    }
-                }
-                ColVec::Dec128 { vals, valid, scale, has_nulls } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else {
-                            let d = Decimal::try_from_i128_with_scale(vals[i], *scale as u32)
-                                .map_err(|_| DbError::DataOutOfRange("dec pred fallback".into()))?;
-                            out.push(eval_cell(cell_tags::DECIMAL, &d.serialize())?);
-                        }
-                    }
-                }
-                ColVec::Str { arena, spans, valid, has_nulls, .. } => {
-                    for i in 0..n {
-                        let null = *has_nulls && !valid[i];
-                        if is_null_check { out.push(u8::from(null)); }
-                        else if is_not_null_check { out.push(u8::from(!null)); }
-                        else if null { out.push(2); }
-                        else {
-                            let (s, l) = spans[i];
-                            out.push(eval_cell(cell_tags::STRING, &arena[s as usize..(s + l) as usize])?);
-                        }
-                    }
-                }
+                ColVec::Int64 { vals, valid, has_nulls } => eval_const!(valid, has_nulls, |i: usize| eval_cell(cell_tags::INT64, &vals[i].to_le_bytes())),
+                ColVec::Date { vals, valid, has_nulls } => eval_const!(valid, has_nulls, |i: usize| eval_cell(cell_tags::DATE, &vals[i].to_le_bytes())),
+                ColVec::Timestamp { vals, valid, has_nulls } => eval_const!(valid, has_nulls, |i: usize| eval_cell(cell_tags::TIMESTAMP, &vals[i].to_le_bytes())),
+                ColVec::Bool { vals, valid, has_nulls } => eval_const!(valid, has_nulls, |i: usize| eval_cell(cell_tags::BOOL, &[u8::from(vals[i])])),
+                ColVec::Dec128 { vals, valid, scale, has_nulls } => eval_const!(valid, has_nulls, |i: usize| {
+                    let d = Decimal::try_from_i128_with_scale(vals[i], *scale as u32).map_err(|_| DbError::DataOutOfRange("dec pred fallback".into()))?;
+                    eval_cell(cell_tags::DECIMAL, &d.serialize())
+                }),
+                ColVec::Str { arena, spans, valid, has_nulls, .. } => eval_const!(valid, has_nulls, |i: usize| {
+                    let (s, l) = spans[i];
+                    eval_cell(cell_tags::STRING, &arena[s as usize..(s + l) as usize])
+                }),
             }
         }
     }
@@ -2261,4 +1855,98 @@ pub fn merge_worker_batches(schema: &TableSchema, plan: &PartialAggPlan, batches
     let (mut gtab, mut total_scanned) = (GroupTable::new(), 0u64);
     for b in batches { total_scanned = total_scanned.saturating_add(gtab.merge_batch(b, &gb_c, &agg_c, &plan.agg_items, budget)?); }
     Ok(gtab.into_batch(total_scanned))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use simpledb_catalog::{ColumnDef, TableSchema};
+    use simpledb_common::{Collation, DataType};
+
+    #[test]
+    fn ext_dec_add_slice_respects_first_element_across_batches() {
+        let mut max_acc = VecAcc::ExtDec { val: None, scale: 2, is_max: true };
+        max_acc.add_slice(&[100, 500, 200]).unwrap();
+        // Batch 2 has the global maximum strictly at index 0 (`first`).
+        max_acc.add_slice(&[999_999, 10, 20]).unwrap();
+        match max_acc.into_wire() {
+            PartialAggState::Ext { val: Some(Datum::Decimal(d)), .. } => {
+                assert_eq!(d, Decimal::try_from_i128_with_scale(999_999, 2).unwrap());
+            }
+            other => panic!("unexpected MAX(dec) state: {other:?}"),
+        }
+
+        let mut min_acc = VecAcc::ExtDec { val: None, scale: 2, is_max: false };
+        min_acc.add_slice(&[500, 100, 200]).unwrap();
+        // Batch 2 has the global minimum strictly at index 0 (`first`).
+        min_acc.add_slice(&[-50_000, 300, 400]).unwrap();
+        match min_acc.into_wire() {
+            PartialAggState::Ext { val: Some(Datum::Decimal(d)), .. } => {
+                assert_eq!(d, Decimal::try_from_i128_with_scale(-50_000, 2).unwrap());
+            }
+            other => panic!("unexpected MIN(dec) state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn try_compile_vec_agg_rejects_constant_non_count_star() {
+        let schema = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 1,
+            db_id: 1,
+            name: "t".into(),
+            columns: vec![ColumnDef {
+                col_id: 1,
+                name: "id".into(),
+                data_type: DataType::BigInt,
+                declared_type: None,
+                nullable: false,
+                default_expr_sql: None,
+                on_update_precision: None,
+                auto_increment: false,
+                generated: None,
+                collation: Collation::Utf8mb4Bin,
+                comment: None,
+            }],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 2,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let plan = PartialAggPlan {
+            database: "default".into(),
+            table: "t".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec![],
+            group_out_names: vec![],
+            projection_order: vec![(false, 0, "s".into())],
+            agg_items: vec![
+                crate::partial_agg::PartialAggItem {
+                    out_name: "s".into(),
+                    op: PartialAggOp::Sum { expr_sql: "1".into(), distinct: false },
+                },
+            ],
+            having_sql: None,
+            order_by: vec![],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+        assert!(
+            try_compile_vec_agg(&schema, &plan).is_none(),
+            "SUM(1) has zero referenced columns and must fall back to exact scalar agg"
+        );
+    }
 }
