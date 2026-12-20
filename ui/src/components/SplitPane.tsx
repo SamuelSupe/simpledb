@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 
 interface SplitPaneProps {
   direction: 'horizontal' | 'vertical';
@@ -7,6 +8,7 @@ interface SplitPaneProps {
   maxSize: number;
   storageKey?: string;
   collapsed?: boolean;
+  onDismiss?: () => void;
   first: React.ReactNode;
   second: React.ReactNode;
 }
@@ -18,6 +20,7 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
   maxSize,
   storageKey,
   collapsed = false,
+  onDismiss,
   first,
   second,
 }) => {
@@ -34,42 +37,42 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
   });
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const draggingRef = useRef(false);
+  const { t } = useI18n();
+  const isHorizontal = direction === 'horizontal';
+  const [available, setAvailable] = useState(maxSize);
+  useLayoutEffect(() => {
+    const container = containerRef.current!;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      const minSecondSize = isHorizontal ? 340 : 192;
+      setAvailable((isHorizontal ? width : height) - minSecondSize - 1);
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [isHorizontal]);
 
-  const onMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    draggingRef.current = true;
-    document.body.style.cursor = direction === 'horizontal' ? 'col-resize' : 'row-resize';
-    document.body.style.userSelect = 'none';
-  }, [direction]);
+  const lower = isHorizontal ? minSize : Math.min(minSize, Math.max(150, available));
+  const upper = Math.max(lower, Math.min(maxSize, available));
+  const clamp = (value: number) => Math.max(lower, Math.min(upper, value));
+  const visibleSize = clamp(size);
 
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!draggingRef.current || !containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-      const raw = direction === 'horizontal' ? e.clientX - rect.left : e.clientY - rect.top;
-      const limitMax = Math.min(
-        maxSize,
-        (direction === 'horizontal' ? rect.width : rect.height) - 160,
-      );
-      const clamped = Math.max(minSize, Math.min(limitMax, raw));
-      setSize(clamped);
-    };
+  const resize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const rect = containerRef.current!.getBoundingClientRect();
+    setSize(clamp(isHorizontal ? event.clientX - rect.left : event.clientY - rect.top));
+  };
 
-    const onUp = () => {
-      if (!draggingRef.current) return;
-      draggingRef.current = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-    };
-
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-  }, [direction, minSize, maxSize]);
+  const resizeByKey = (event: React.KeyboardEvent) => {
+    const step = event.shiftKey ? 40 : 10;
+    const decrease = isHorizontal ? 'ArrowLeft' : 'ArrowUp';
+    const increase = isHorizontal ? 'ArrowRight' : 'ArrowDown';
+    if (event.key === decrease) setSize(clamp(visibleSize - step));
+    else if (event.key === increase) setSize(clamp(visibleSize + step));
+    else if (event.key === 'Home') setSize(lower);
+    else if (event.key === 'End') setSize(upper);
+    else return;
+    event.preventDefault();
+  };
 
   useEffect(() => {
     if (!storageKey) return;
@@ -80,42 +83,40 @@ export const SplitPane: React.FC<SplitPaneProps> = ({
     }
   }, [size, storageKey]);
 
-  const isHorizontal = direction === 'horizontal';
-
   return (
     <div
       ref={containerRef}
-      className={`flex h-full w-full min-h-0 min-w-0 overflow-hidden ${isHorizontal ? 'flex-row' : 'flex-col'}`}
+      className={`relative flex h-full w-full min-h-0 min-w-0 overflow-hidden ${isHorizontal ? 'flex-row' : 'flex-col'}`}
     >
       {!collapsed && (
         <>
+          {isHorizontal && onDismiss && (
+            <div aria-hidden="true" className="drawer-shade" onClick={onDismiss} />
+          )}
           <div
-            style={isHorizontal ? { width: `${size}px`, flexShrink: 0 } : { height: `${size}px`, flexShrink: 0 }}
-            className="min-h-0 min-w-0 overflow-hidden flex flex-col"
+            style={isHorizontal ? { width: onDismiss ? 320 : visibleSize, flexShrink: 0 } : { height: visibleSize, flexShrink: 0 }}
+            className={isHorizontal ? 'sidebar-pane' : 'editor-split'}
           >
             {first}
           </div>
           <div
-            onMouseDown={onMouseDown}
-            className={`group relative shrink-0 transition-colors ${
-              isHorizontal
-                ? 'w-[5px] cursor-col-resize hover:bg-[var(--accent-soft)]'
-                : 'h-[5px] cursor-row-resize hover:bg-[var(--accent-soft)]'
-            }`}
-            style={{ backgroundColor: 'transparent' }}
-          >
-            <div
-              className={`absolute transition-colors group-hover:bg-[var(--accent)] ${
-                isHorizontal
-                  ? 'inset-y-0 left-[2px] w-[1px]'
-                  : 'inset-x-0 top-[2px] h-[1px]'
-              }`}
-              style={{ backgroundColor: 'var(--border-subtle)' }}
-            />
-          </div>
+            role="separator"
+            aria-label={t(isHorizontal ? 'resizeSidebar' : 'resizeEditor')}
+            aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
+            aria-valuemin={lower}
+            aria-valuemax={upper}
+            aria-valuenow={visibleSize}
+            tabIndex={0}
+            onPointerDown={(event) => {
+              if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={resize}
+            onKeyDown={resizeByKey}
+            className={isHorizontal ? 'splitter split-col' : 'splitter split-row'}
+          />
         </>
       )}
-      <div className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col">
+      <div inert={!!onDismiss && !collapsed} className="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col">
         {second}
       </div>
     </div>

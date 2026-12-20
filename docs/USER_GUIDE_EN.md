@@ -92,6 +92,10 @@ ls -lh target/release/simpledb target/release/simpledb-cli target/release/simple
 
 This starts a single-node server listening on `127.0.0.1:8000` with embedded SimpleDB Studio (`http://127.0.0.1:8000/ui`) and OpenAPI 3.1 docs (`http://127.0.0.1:8000/v1/docs`). Use `--storage memory://` for an ephemeral in-memory instance.
 
+In Studio, use the yellow **Run** button to execute the selection or the statement at the cursor. **Run all** executes every statement in the current tab. The status bar shows connection health, LSN, and query timings. Studio opens in light mode on first use. Use the moon or sun button at the top right to switch themes. Your browser remembers the selection.
+
+Click a column header to cycle through ascending, descending, and original order. Click a cell to inspect it. The selection follows the record when you sort, and the inspector closes if a filter hides the record. Each new query starts with all rows visible. In narrow windows, use **Transaction settings** next to **Begin Tx** to choose the isolation level and read-only mode. Press Esc to close menus and dialogs. Drag a divider or focus it and use the arrow keys to resize a pane.
+
 ### Step 2: Connect via Interactive CLI
 
 In another terminal:

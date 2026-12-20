@@ -1,3 +1,4 @@
+import { Modal } from '../Modal';
 import type { Lsn } from '../../api/types';
 import React, { useState } from 'react';
 import {
@@ -15,7 +16,8 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  Sparkles,
+  Database,
+  FileCode2,
   Table2,
   X,
   Zap,
@@ -94,29 +96,32 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
       <div key={tbl.name} className="select-none">
         <div
           onClick={() => toggle(`tbl:${tbl.name}`)}
-          className="group flex items-center gap-1.5 px-2 py-1.5 rounded-md cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+          className="group schema-table"
+          data-expanded={isOpen}
         >
           {isOpen ? (
             <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
           ) : (
             <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
           )}
-          <Table2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-          <span
-            className="flex-1 truncate font-mono-code text-[12px] font-medium"
+          <Table2 size={15} className="shrink-0" />
+          <button
+            type="button"
+            aria-expanded={isOpen}
+            className="flex-1 text-left truncate font-mono-code text-[13px] font-medium"
             style={{ color: 'var(--text-primary)' }}
             title={tbl.name}
           >
             {tbl.name}
-          </span>
+          </button>
           <span
-            className="text-[10px] font-mono-code group-hover:hidden"
+            className="schema-count text-[11px] group-hover:hidden group-focus-within:hidden"
             style={{ color: 'var(--text-muted)' }}
             title={`${tbl.columns.length} ${t('columns')}`}
           >
-            {tbl.columns.length}c
+            {tbl.columns.length} {t('columns')}
           </span>
-          <div className="hidden group-hover:flex items-center gap-0.5">
+          <div className="schema-actions hidden group-hover:flex group-focus-within:flex items-center gap-0.5">
             <button
               type="button"
               title={t('previewRows')}
@@ -137,7 +142,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
                 setDdlModal({ title: `TABLE ${tbl.name}`, ddl: tbl.ddl });
               }}
               className="p-1 rounded hover:bg-[var(--accent-soft)]"
-              style={{ color: 'var(--accent)' }}
+              style={{ color: 'var(--accent-text)' }}
             >
               <Code2 className="w-3 h-3" />
             </button>
@@ -164,7 +169,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
                 key={col.name}
                 onClick={() => onInsertText(col.name)}
                 title={`${col.name} ${col.data_type}${col.nullable ? '' : ' NOT NULL'}${col.default_expr ? ` DEFAULT ${col.default_expr}` : ''}`}
-                className="flex items-center justify-between gap-2 px-2 py-1 rounded cursor-pointer hover:bg-[var(--bg-hover)] text-[11px]"
+                className="flex items-center justify-between gap-2 px-2 py-1 rounded cursor-pointer hover:bg-[var(--bg-hover)] text-[12px]"
               >
                 <div className="flex items-center gap-1.5 min-w-0">
                   {col.primary_key ? (
@@ -176,7 +181,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
                     {col.name}
                   </span>
                   {col.auto_increment && (
-                    <span className="px-1 rounded text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                    <span className="px-1 rounded text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
                       AI
                     </span>
                   )}
@@ -250,7 +255,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
                     className="flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-mono-code truncate"
                     style={{ color: 'var(--text-secondary)' }}
                   >
-                    <Link2 className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                    <Link2 className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-text)' }} />
                     <span className="truncate">
                       {fk.columns.join(',')} → {fk.ref_table}({fk.ref_columns.join(',')})
                     </span>
@@ -296,10 +301,10 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
       onClick={() => onInsertText(`\`${v.name}\``)}
     >
       <Eye className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--violet)' }} />
-      <span className="flex-1 truncate font-mono-code text-[12px]" style={{ color: 'var(--text-primary)' }}>
+      <button type="button" title={v.name} className="flex-1 text-left truncate font-mono-code text-[12px]" style={{ color: 'var(--text-primary)' }}>
         {v.name}
-      </span>
-      <div className="hidden group-hover:flex items-center gap-0.5">
+      </button>
+      <div className="schema-actions hidden group-hover:flex group-focus-within:flex items-center gap-0.5">
         <button
           type="button"
           title={t('previewRows')}
@@ -320,7 +325,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
             setDdlModal({ title: `VIEW ${v.name}`, ddl: v.ddl });
           }}
           className="p-1 rounded hover:bg-[var(--accent-soft)]"
-          style={{ color: 'var(--accent)' }}
+          style={{ color: 'var(--accent-text)' }}
         >
           <Code2 className="w-3 h-3" />
         </button>
@@ -331,15 +336,9 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Search + Refresh bar */}
-      <div className="p-2 flex items-center gap-1.5 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
-        <div
-          className="flex-1 flex items-center gap-1.5 px-2 py-1 rounded-md border"
-          style={{
-            backgroundColor: 'var(--bg-input)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+      <div className="flex items-center gap-1.5 px-3 py-3 shrink-0">
+        <div className="search-box flex-1">
+          <Search size={15} className="shrink-0" />
           <input
             type="text"
             value={filter}
@@ -349,7 +348,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
             style={{ color: 'var(--text-primary)' }}
           />
           {filter && (
-            <button type="button" onClick={() => setFilter('')} style={{ color: 'var(--text-muted)' }}>
+            <button type="button" aria-label={t('clearFilter')} onClick={() => setFilter('')} style={{ color: 'var(--text-muted)' }}>
               <X className="w-3 h-3" />
             </button>
           )}
@@ -358,14 +357,9 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
           type="button"
           onClick={onRefresh}
           title={t('refresh')}
-          className="p-1.5 rounded-md border transition-colors hover:bg-[var(--bg-hover)]"
-          style={{
-            backgroundColor: 'var(--bg-panel)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)',
-          }}
+          className="icon-tool"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={loading ? 'animate-spin' : ''} />
         </button>
       </div>
 
@@ -402,41 +396,26 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
               <button
                 type="button"
                 onClick={onOpenConnectionSettings}
-                className="self-start px-2.5 py-1 rounded text-[11px] font-medium text-white"
-                style={{ backgroundColor: 'var(--accent)' }}
+                className="primary self-start px-2.5 py-1 rounded text-[11px] font-medium"
               >
                 {t('openConnectionSettings')}
               </button>
             )}
           </div>
         ) : !schema || (schema.tables.length === 0 && schema.views.length === 0) ? (
-          <div className="flex flex-col items-center text-center px-3 py-8 gap-2.5">
-            <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center"
-              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              <Sparkles className="w-5 h-5" />
-            </div>
-            <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {t('emptyDbTitle')}
-            </div>
-            <p className="text-[11px] leading-relaxed m-0" style={{ color: 'var(--text-muted)' }}>
-              {t('emptyDbDesc')}
-            </p>
-            <button
-              type="button"
-              onClick={onLoadSampleSql}
-              className="mt-1 flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium text-white transition-opacity hover:opacity-90"
-              style={{ backgroundColor: 'var(--accent)' }}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>{t('loadSampleSql')}</span>
+          <div className="empty-schema">
+            <Database size={28} strokeWidth={1.5} />
+            <strong>{t('emptyDbTitle')}</strong>
+            <p>{t('emptyDbDesc')}</p>
+            <button type="button" onClick={onLoadSampleSql} className="tool">
+              <FileCode2 />
+              {t('loadSampleSql')}
             </button>
           </div>
         ) : (
           <>
             <div>
-              <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider flex items-center justify-between" style={{ color: 'var(--text-muted)' }}>
+              <div className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between" style={{ color: 'var(--text-muted)' }}>
                 <span>{t('tables')}</span>
                 <span className="font-mono-code">{tables.length}</span>
               </div>
@@ -451,7 +430,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
 
             {views.length > 0 && (
               <div>
-                <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider flex items-center justify-between" style={{ color: 'var(--text-muted)' }}>
+                <div className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between" style={{ color: 'var(--text-muted)' }}>
                   <span>{t('views')}</span>
                   <span className="font-mono-code">{views.length}</span>
                 </div>
@@ -464,20 +443,16 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
 
       {/* DDL Modal */}
       {ddlModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
-          onClick={() => setDdlModal(null)}
-        >
+        <Modal label={`${t('ddlModalTitle')} — ${ddlModal.title}`} onClose={() => setDdlModal(null)} dismissOnBackdrop>
           <div
             className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[80vh]"
             style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
-            onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-4 py-3 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
-              <span className="font-semibold text-[13px] font-mono-code" style={{ color: 'var(--text-primary)' }}>
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+              <span className="min-w-0 truncate font-semibold text-[13px] font-mono-code" title={ddlModal.title} style={{ color: 'var(--text-primary)' }}>
                 {t('ddlModalTitle')} — {ddlModal.title}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={copyDdl}
@@ -487,7 +462,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
                   {copiedDdl ? <Check className="w-3.5 h-3.5" style={{ color: 'var(--emerald)' }} /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedDdl ? t('copied') : t('copyDdl')}</span>
                 </button>
-                <button type="button" onClick={() => setDdlModal(null)} className="p-1 rounded hover:bg-[var(--bg-hover)]" style={{ color: 'var(--text-secondary)' }}>
+                <button type="button" title={t('close')} onClick={() => setDdlModal(null)} className="p-1 rounded hover:bg-[var(--bg-hover)]" style={{ color: 'var(--text-secondary)' }}>
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -499,7 +474,7 @@ export const SchemaTree: React.FC<SchemaTreeProps> = ({
               {ddlModal.ddl}
             </pre>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

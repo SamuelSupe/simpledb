@@ -58,13 +58,13 @@ export const ParamsDrawer: React.FC<ParamsDrawerProps> = ({
 
   return (
     <div
-      className="border-b px-3 py-2 shrink-0 max-h-48 overflow-y-auto"
+      className="border-b px-3 py-2 shrink-0 max-h-[min(42%,180px)] overflow-y-auto"
       style={{
         backgroundColor: 'var(--bg-panel)',
         borderColor: 'var(--border-subtle)',
       }}
     >
-      <div className="flex items-center justify-between mb-2">
+      <div className="flex items-center flex-wrap gap-1 justify-between">
         <div className="flex items-center gap-2 text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
           <span>{t('paramsTitle')}</span>
           <span className="font-mono-code text-[10px] px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}>
@@ -87,7 +87,7 @@ export const ParamsDrawer: React.FC<ParamsDrawerProps> = ({
             type="button"
             onClick={() => onToggleRawMode(!rawMode)}
             className="px-2 py-0.5 rounded text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--accent)' }}
+            style={{ color: 'var(--accent-text)' }}
           >
             {rawMode ? t('formMode') : t('rawJsonMode')}
           </button>
@@ -100,24 +100,20 @@ export const ParamsDrawer: React.FC<ParamsDrawerProps> = ({
           onChange={(e) => onChangeRawJson(e.target.value)}
           rows={2}
           placeholder='["order", 80, true, null, {"$smdb_hex": "deadbeef"}]'
-          className="w-full px-2.5 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+          className="mt-2 w-full px-2.5 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
           style={{
             backgroundColor: 'var(--bg-input)',
             borderColor: 'var(--border-strong)',
             color: 'var(--text-primary)',
           }}
         />
-      ) : rows.length === 0 ? (
-        <div className="text-[11px] py-1" style={{ color: 'var(--text-muted)' }}>
-          {t('paramsNone')}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+      ) : rows.length > 0 && (
+        <div className="param-fields mt-2 grid gap-1.5">
           {rows.map((row, idx) => (
             <div key={idx} className="flex items-center gap-1.5">
               <span
                 className="w-7 text-center font-mono-code text-[11px] font-semibold shrink-0"
-                style={{ color: idx < detectedCount ? 'var(--accent)' : 'var(--text-muted)' }}
+                style={{ color: idx < detectedCount ? 'var(--accent-text)' : 'var(--text-muted)' }}
               >
                 ?{idx + 1}
               </span>
@@ -168,7 +164,7 @@ export const ParamsDrawer: React.FC<ParamsDrawerProps> = ({
                   value={row.value}
                   onChange={(e) => updateRow(idx, { value: e.target.value })}
                   placeholder={row.type === 'hex' ? 'deadbeef' : t('paramPlaceholder')}
-                  className="flex-1 min-w-0 px-2 py-1 rounded border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                  className="flex-1 min-w-0 px-2 py-1 rounded border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',

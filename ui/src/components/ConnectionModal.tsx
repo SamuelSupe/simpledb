@@ -1,3 +1,4 @@
+import { Modal } from './Modal';
 import React, { useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, LogIn, LogOut, Plus, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import { fetchHealth, fetchOidcConfig } from '../api/client';
@@ -43,6 +44,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   React.useEffect(() => {
+    setShowKey(false);
     if (open) {
       setDraft(activeProfile);
       setDraftOidc(oidcConfig);
@@ -62,6 +64,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   if (!open) return null;
 
   const handleSelectExisting = (p: ConnectionProfile) => {
+    setShowKey(false);
     setDraft(p);
     onSelectProfile(p.id);
     setTestResult(null);
@@ -80,6 +83,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
       readPreference: 'auto',
       durability: 'sync',
     };
+    setShowKey(false);
     setDraft(fresh);
     setTestResult(null);
   };
@@ -143,9 +147,9 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+    <Modal label={t('connectionSettings')} onClose={onClose}>
       <div
-        className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+        className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -162,6 +166,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            title={t('close')}
             className="p-1 rounded hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -170,10 +175,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <div className="flex flex-1 flex-col sm:flex-row min-h-0 overflow-hidden">
           {/* Left profile list */}
           <div
-            className="w-48 shrink-0 border-r p-2.5 flex flex-col gap-1 overflow-y-auto"
+            className="sm:w-52 max-sm:max-h-32 shrink-0 max-sm:border-b sm:border-r p-2.5 flex flex-col gap-1 overflow-y-auto"
             style={{
               backgroundColor: 'var(--bg-panel)',
               borderColor: 'var(--border-subtle)',
@@ -188,7 +193,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 onClick={handleNewProfile}
                 title={t('newProfile')}
                 className="p-1 rounded hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--accent)' }}
+                style={{ color: 'var(--accent-text)' }}
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -202,10 +207,10 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   className="group flex items-center justify-between px-2.5 py-2 rounded-md cursor-pointer text-[12px] transition-colors"
                   style={{
                     backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-                    color: selected ? 'var(--accent)' : 'var(--text-primary)',
+                    color: selected ? 'var(--accent-text)' : 'var(--text-primary)',
                   }}
                 >
-                  <div className="truncate font-medium">{p.name}</div>
+                  <button type="button" aria-pressed={selected} className="flex-1 text-left truncate font-medium" title={p.name}>{p.name}</button>
                   {profiles.length > 1 && (
                     <button
                       type="button"
@@ -213,7 +218,8 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                         e.stopPropagation();
                         onDeleteProfile(p.id);
                       }}
-                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-black/15"
+                      title={`${t('delete')} · ${p.name}`}
+                      className="sidebar-action opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-black/15"
                       style={{ color: 'var(--rose)' }}
                     >
                       <Trash2 className="w-3 h-3" />
@@ -225,16 +231,16 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           </div>
 
           {/* Right form */}
-          <form onSubmit={handleSave} className="flex-1 p-5 overflow-y-auto flex flex-col gap-3.5">
+          <form onSubmit={handleSave} className="flex-1 min-w-0 px-4 sm:px-5 pt-4 overflow-y-auto flex flex-col gap-3.5">
             <div>
-              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+              <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                 {t('profileName')}
               </label>
               <input
                 type="text"
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                className="w-full px-3 py-1.5 rounded-md border text-[13px] outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-1.5 rounded-md border text-[13px] outline-none focus:border-[var(--focus)]"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-strong)',
@@ -244,7 +250,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+              <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                 {t('endpointUrl')}
               </label>
               <input
@@ -252,7 +258,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 value={draft.baseUrl}
                 onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
                 placeholder={window.location.origin}
-                className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-strong)',
@@ -261,16 +267,16 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 min-[460px]:grid-cols-2 items-end gap-3">
               <div>
-                <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+                <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                   {t('tenantSlug')}
                 </label>
                 <input
                   type="text"
                   value={draft.tenant}
                   onChange={(e) => setDraft({ ...draft, tenant: e.target.value })}
-                  className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',
@@ -279,14 +285,14 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+                <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                   {t('defaultDatabase')}
                 </label>
                 <input
                   type="text"
                   value={draft.database}
                   onChange={(e) => setDraft({ ...draft, database: e.target.value })}
-                  className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                  className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',
@@ -297,7 +303,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
                 <label className="block text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
                   {t('authMethod')}
                 </label>
@@ -311,7 +317,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     className="flex items-center gap-1 px-2 py-0.5 rounded transition-colors"
                     style={
                       authMode === 'api_key'
-                        ? { backgroundColor: 'var(--accent)', color: '#fff' }
+                        ? { backgroundColor: 'var(--accent)', color: 'var(--on-accent)' }
                         : { color: 'var(--text-secondary)' }
                     }
                   >
@@ -324,7 +330,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     className="flex items-center gap-1 px-2 py-0.5 rounded transition-colors"
                     style={
                       authMode === 'oidc'
-                        ? { backgroundColor: 'var(--accent)', color: '#fff' }
+                        ? { backgroundColor: 'var(--accent)', color: 'var(--on-accent)' }
                         : { color: 'var(--text-secondary)' }
                     }
                   >
@@ -350,8 +356,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                             type="button"
                             disabled={ssoBusy}
                             onClick={() => void handleSsoClick()}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                            style={{ backgroundColor: 'var(--accent)' }}
+                            className="primary flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium disabled:opacity-50"
                           >
                             <LogIn className="w-3.5 h-3.5" />
                             <span>{ssoBusy ? '...' : t('oidcSignIn')}</span>
@@ -394,7 +399,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </div>
               )}
 
-              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+              <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                 {authMode === 'oidc' ? t('jwtToken') : t('apiKey')}
               </label>
               <div className="relative">
@@ -403,7 +408,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   value={draft.apiKey}
                   onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
                   placeholder={authMode === 'oidc' ? t('jwtTokenHint') : t('apiKeyHint')}
-                  className="w-full pl-3 pr-9 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                  className="w-full pl-3 pr-9 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',
@@ -412,6 +417,8 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 />
                 <button
                   type="button"
+                  title={t(showKey ? 'hideCredential' : 'showCredential')}
+                  aria-pressed={showKey}
                   onClick={() => setShowKey((s) => !s)}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-muted)' }}
@@ -431,7 +438,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+              <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                 {t('statementTimeoutMs')}
               </label>
               <input
@@ -443,7 +450,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   setDraft({ ...draft, timeoutMs: v === '' ? undefined : Math.max(0, Number(v) || 0) });
                 }}
                 placeholder="30000"
-                className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--accent)]"
+                className="w-full px-3 py-1.5 rounded-md border text-[12px] font-mono-code outline-none focus:border-[var(--focus)]"
                 style={{
                   backgroundColor: 'var(--bg-input)',
                   borderColor: 'var(--border-strong)',
@@ -452,15 +459,15 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 min-[460px]:grid-cols-2 items-end gap-3">
               <div>
-                <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+                <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                   {t('readPreference')}
                 </label>
                 <select
                   value={draft.readPreference}
                   onChange={(e) => setDraft({ ...draft, readPreference: e.target.value as ReadPreference })}
-                  className="w-full px-2.5 py-1.5 rounded-md border text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="w-full px-2.5 py-1.5 rounded-md border text-[12px] outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',
@@ -474,13 +481,13 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
+                <label className="block text-[12px] font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>
                   {t('durability')}
                 </label>
                 <select
                   value={draft.durability}
                   onChange={(e) => setDraft({ ...draft, durability: e.target.value as Durability })}
-                  className="w-full px-2.5 py-1.5 rounded-md border text-[12px] outline-none focus:border-[var(--accent)]"
+                  className="w-full px-2.5 py-1.5 rounded-md border text-[12px] outline-none focus:border-[var(--focus)]"
                   style={{
                     backgroundColor: 'var(--bg-input)',
                     borderColor: 'var(--border-strong)',
@@ -493,20 +500,21 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               </div>
             </div>
 
-            {testResult && (
-              <div
-                className="flex items-center gap-2 px-3 py-2 rounded-md text-[12px]"
-                style={{
-                  backgroundColor: testResult.ok ? 'var(--emerald-soft)' : 'var(--rose-soft)',
-                  color: testResult.ok ? 'var(--emerald)' : 'var(--rose)',
-                }}
-              >
-                {testResult.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <XCircle className="w-4 h-4 shrink-0" />}
-                <span className="font-mono-code text-[11px]">{testResult.msg}</span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between pt-2 border-t mt-auto" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="sticky bottom-0 mt-auto flex flex-wrap items-center justify-between gap-2 border-t py-3"
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}>
+              {testResult && (
+                <div
+                  role="status"
+                  className="w-full max-h-24 overflow-auto flex items-center gap-2 px-3 py-2 rounded-md text-[12px]"
+                  style={{
+                    backgroundColor: testResult.ok ? 'var(--emerald-soft)' : 'var(--rose-soft)',
+                    color: testResult.ok ? 'var(--emerald)' : 'var(--rose)',
+                  }}
+                >
+                  {testResult.ok ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <XCircle className="w-4 h-4 shrink-0" />}
+                  <span className="font-mono-code text-[11px] break-all">{testResult.msg}</span>
+                </div>
+              )}
               <button
                 type="button"
                 disabled={testing}
@@ -530,8 +538,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 rounded-md text-[12px] font-medium text-white transition-opacity hover:opacity-90"
-                  style={{ backgroundColor: 'var(--accent)' }}
+                  className="primary px-4 py-1.5 rounded-md text-[12px] font-medium"
                 >
                   {t('save')}
                 </button>
@@ -540,6 +547,6 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
           </form>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 };
