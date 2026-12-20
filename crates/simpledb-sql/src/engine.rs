@@ -492,13 +492,15 @@ impl SqlEngine {
             }
             let first = plan.0.statements.first(); if let Some(tx_id) = opts.tx_id {
                 if let Some(St::Truncate(tr)) = first { ex::truncate_target(tr)?; }
-                if plan.1 == Sk::Ddl {
+                let is_temp_ddl = matches!(first, Some(St::CreateTable(ct)) if ct.temporary)
+                    || matches!(first, Some(St::Drop { object_type: sqlparser::ast::ObjectType::Table, temporary: true, .. }));
+                if plan.1 == Sk::Ddl && !is_temp_ddl {
                     ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnly); self.check_ddl_privs(t, db, &plan.0).await?;
                     txm.commit(tid, tx_id, opts.durability, None).await?;
                 } else {
                     return Box::pin(async {
                         let mut tx = tokio::time::timeout(to, txm.lock_tx(tid, tx_id)).await.map_err(|_| to_err())??;
-                        ret!(err tx.read_only && is_mut => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
+                        ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
                         let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p).await; let dur = g.0.max_observed_read_ts().max(ts);
                         g.3 = r.is_ok(); drop(g); if r.is_ok() { e.ensure_external_read_durable(dur).await?; }

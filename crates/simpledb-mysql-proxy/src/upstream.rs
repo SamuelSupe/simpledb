@@ -472,6 +472,30 @@ impl UpstreamClient {
         }
     }
 
+    /// Connection-scoped health probe for `COM_PING`: enforces Native cluster generation fencing
+    /// so connection pools immediately evict retired or stale-generation connections on pre-ping.
+    pub async fn ping_conn(&self) -> Res<()> {
+        if self.binding.is_retired() {
+            return Err(generation_mismatch_err());
+        }
+        let resp = self
+            .http
+            .get(self.pool.primary.ready.clone())
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|_| E::mysql(2013, "08S01", "upstream unreachable"))?;
+        if !self.binding.matches_headers(resp.headers()) {
+            self.binding.retire();
+            return Err(generation_mismatch_err());
+        }
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(E::mysql(2013, "08S01", "upstream unreachable"))
+        }
+    }
+
     fn cands(&self, pref: Rp) -> Vec<Option<usize>> {
         let n = self.pool.replicas.len();
         if n == 0 || pref == Rp::Primary {

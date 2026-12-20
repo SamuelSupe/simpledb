@@ -47,7 +47,7 @@ def_enums! {
 }
 def_structs! {
     #[derive(Parser, Debug)]
-    #[command(name = "simpledb-cli", about = "Interactive HTTP SQL client & OLTP benchmark suite for SimpleDB")]
+    #[command(name = "simpledb-cli", version, about = "Interactive HTTP SQL client & OLTP benchmark suite for SimpleDB")]
     struct Cli { #[command(subcommand)] command: Command }
     #[derive(Args, Debug, Clone)]
     struct ConnOpts {

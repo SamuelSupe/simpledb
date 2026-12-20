@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config mysql-client
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -36,10 +36,10 @@ jobs:
             exit 1
           fi
       - name: Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Workspace Tests
         run: |
-          cargo build --locked --bin simpledb-cli
+          cargo build --locked --bin simpledb-cli --bin simpledb-mysql-proxy
           cargo test --locked --workspace --no-fail-fast
 
   live-minio-s3-and-raft-e2e:
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config mysql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Start live MinIO S3 container & create test bucket
@@ -80,14 +80,16 @@ jobs:
           AWS_SECRET_ACCESS_KEY: minioadmin
           AWS_REGION: us-east-1
         run: |
-          cargo build --locked -p simpledb-bin --bin simpledb
           cargo test --locked -p simpledb-storage --lib backup::tests:: -- --ignored --test-threads=1
           cargo test --locked -p simpledb-server --test native_cluster -- --include-ignored --test-threads=1
           cargo test --locked -p simpledb-router --test native -- --ignored --test-threads=1
-          # These two fault drills require their own MinIO process to suspend.
+          # These two fault drills require their own MinIO process to suspend; staged_prefix requires preupload+shadow_cut.
           cargo test --locked -p simpledb-router --test native_archive -- --ignored --test-threads=1 \
             --skip ordered_cut_stall_bounded_debt_and_diskless_replay \
-            --skip strict_open_prepare_then_independent_write_and_private_decision
+            --skip strict_open_prepare_then_independent_write_and_private_decision \
+            --skip staged_prefix_remains_unpublished_until_seal_and_replays_with_tail
+          SIMPLEDB_NATIVE_OPTIMIZATIONS=preupload,shadow_cut \
+            cargo test --locked -p simpledb-router --test native_archive staged_prefix_remains_unpublished_until_seal_and_replays_with_tail -- --ignored --test-threads=1
       - name: Stop MinIO container
         if: always()
         run: docker rm -f simpledb-minio || true
@@ -98,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config mysql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-go@v5
@@ -114,8 +116,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Build simpledb binary
-        run: cargo build --locked --bin simpledb
+      - name: Build simpledb and simpledb-mysql-proxy binaries
+        run: cargo build --locked --bin simpledb --bin simpledb-mysql-proxy
       - name: Start SimpleDB Standalone server
         run: |
           rm -rf /tmp/simpledb-ci-sdk
@@ -158,6 +160,25 @@ jobs:
           mkdir -p build
           javac -d build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
           java -cp build io.simpledb.sdk.SimpleDbClientTest
+      - name: Run MySQL Wire-Protocol Proxy Live CLI Smoke Test
+        run: |
+          ./target/debug/simpledb-mysql-proxy \
+            --listen 127.0.0.1:13306 \
+            --admin-listen 127.0.0.1:19306 \
+            --upstream http://127.0.0.1:18000 > /tmp/simpledb-ci-proxy.log 2>&1 &
+          PROXY_PID=$!
+          trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:19306/ready | grep -q '"status":"ready"'; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -sf http://127.0.0.1:19306/ready
+          OUT=$(mysql -h 127.0.0.1 -P 13306 -u root --protocol=TCP -N -B -e \
+            "CREATE TABLE ci_proxy_t (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32)); BEGIN; INSERT INTO ci_proxy_t (name) VALUES ('ok'); CREATE TEMPORARY TABLE ci_tmp (x INT); ROLLBACK; INSERT INTO ci_proxy_t (name) VALUES ('kept'); SELECT COUNT(*), LAST_INSERT_ID() FROM ci_proxy_t;")
+          echo "MySQL CLI output: $OUT"
+          test "$OUT" = "$(printf '1\t2')" || test "$OUT" = "$(printf '1\t1')"
       - name: Stop SimpleDB Standalone server
         if: always()
         run: |

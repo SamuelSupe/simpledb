@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [2.3.0] - 2026-12-20
+
+### Independent MySQL Wire-Protocol v10 Proxy (`simpledb-mysql-proxy`)
+
+- **New Crate & Unified CLI Subcommand (`crates/simpledb-mysql-proxy`, `simpledb mysql-proxy`)**:
+  - Added stateless MySQL wire-protocol v10 proxy (`8.4.4-SimpleDB-2.3.0`) supporting standard `mysql` CLI, Go `go-sql-driver/mysql`, Node `mysql2`, Python `pymysql`/`mysqlclient`, and JDBC drivers over both Text and Binary Prepared Statement protocols (`COM_QUERY`, `COM_STMT_PREPARE/EXECUTE/SEND_LONG_DATA/RESET/CLOSE`, `COM_PING`, `COM_INIT_DB`, `COM_FIELD_LIST`, `COM_SET_OPTION`, `COM_RESET_CONNECTION`, `COM_STATISTICS`).
+  - Full authentication & transport security: `caching_sha2_password` (fast path + TLS + non-TLS RSA-OAEP), `mysql_native_password`, `mysql_clear_password` (strict TLS enforcement), static users / tenant mapping (`--static-users-only`), client mTLS, upstream TLS CA bundle, pre-auth Slowloris concurrency semaphore, and admin `/health`, `/ready`, `/metrics` (with credential-redacted upstream URL).
+  - **Native Multi-Raft Generation Fencing**: Probes `GET /v1/identity` per connection, pins immutable `x-db-cluster-uuid` / `x-db-generation` headers across queries and `COM_PING`, enforces fail-closed disconnection on `409 GENERATION_MISMATCH`, suppresses legacy `x-db-min-lsn` on Native Multi-Raft, and supports strict `--require-native` mode.
+  - **Hot-Path Performance**: Single-pass `RowsVisitor` JSON decoding, 64 KiB incremental resultset streaming with clean error rollback, zero-alloc `classify_statement` (>31M ops/s) and stack integer formatting, delta-staged `SET`, pinned idle timer reuse, and multi-statement `BEGIN; ...; COMMIT;` collapsing via `/v1/tx/batch`.
+  - **Kubernetes & Docker Packaging**: Packaged `simpledb-mysql-proxy` in [`Dockerfile`](Dockerfile) (ports `3306` & `9306`) and added hardened Native Multi-Raft manifest [`deploy/native/k8s/mysql-proxy.yaml`](deploy/native/k8s/mysql-proxy.yaml) (least-privilege CA mount, `0.0.0.0:9306` probes, `--require-native`) plus `ClientIP` session affinity on [`deploy/native/k8s/services.yaml`](deploy/native/k8s/services.yaml).
+
+### Critical Storage, SQL Engine, Proxy & CI Fixes
+
+- **P0 S3 Backup Publisher Fencing Fix (`simpledb-storage`)**: Fixed `Publisher::update` in [`publish.rs`](crates/simpledb-storage/src/backup/publish.rs) so no-op updates (`*old == next`, e.g. idempotent `reserve()`) never return `Ok` from stale cached `last_head` without re-verifying S3 `HEAD`, guaranteeing fenced publishers always receive `DbError::WriterFenced`.
+- **P0 Temporary Table Transaction Safety (`simpledb-sql`, `simpledb-mysql-proxy`)**:
+  - Exempted `CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE` from implicitly committing active transactions (and allowed them inside `READ ONLY` transactions per MySQL 8.4), preventing silent commits on `ROLLBACK`.
+  - Fixed `execute_drop` to respect the `temporary` flag so `DROP TEMPORARY TABLE <name>` never drops a persistent table of the same name.
+- **Driver & ORM Compatibility Hardening (`simpledb-sql`, `simpledb-mysql-proxy`)**:
+  - Fixed SQL injection in `SET sql_mode` and `SHOW VARIABLES LIKE ?`, remote UTF-8 panic in `norm_var`, trigger-splitter `CLIENT_MULTI_STATEMENTS=false` bypass & scalar `IF(...)` depth miscounting, `BigDecimal` DoS bounds, `static_users` case/whitespace normalization, and `x-simpledb-outcome: unknown` precedence.
+  - Added binary non-UTF-8 `[]byte`/`Buffer` parameter fallback (`0xFD`/`0xFE` -> `Datum::Bytes`) for Go `go-sql-driver/mysql` and Node `mysql2`, standard MySQL 8.4 `sql_mode` tokens & `CONCAT(...)` evaluation for Django/Rails/Laravel/Sequelize, `SET sql_mode` read-only classification & atomic commit ordering, `autocommit=0` `SAVEPOINT` implicit transactions, extended `COM_STMT_PREPARE` syntax (`UPDATE/DELETE IGNORE`, `MEMBER OF`, `MOD`, `!expr`), `LAST_INSERT_ID()` upstream session sync, expired upstream session self-healing, and accurate autocommit multi-write partial result reporting.
+- **CI & SDK Live E2E Fixes (`.github/workflows/ci.yml`, Python/TS SDKs)**:
+  - Fixed `live-minio-s3-and-raft-e2e` to run `staged_prefix_remains_unpublished_until_seal_and_replays_with_tail` with `SIMPLEDB_NATIVE_OPTIMIZATIONS=preupload,shadow_cut`.
+  - Updated Python & TypeScript SDK live integration tests to match v2.2+ Single-Node / Native Multi-Raft topologies (removing obsolete legacy replica role assertions) and added a live `simpledb-mysql-proxy` + `mysql` CLI smoke test in CI.
+  - Added `--version` flag support to `simpledb-cli` and `simpledb-mysql-proxy`.
+
+---
+
 ## [2.2.0] - 2026-12-20
 
 ### Architecture Simplification — Complete etcd & Legacy Managed Removal

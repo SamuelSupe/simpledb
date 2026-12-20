@@ -3,7 +3,11 @@ use clap::Parser;
 use simpledb_mysql_proxy::cli::{MysqlProxyArgs, run_mysql_proxy_cli};
 
 #[derive(Parser)]
-#[command(name = "simpledb-mysql-proxy", about = "MySQL v10 proxy for SimpleDB")]
+#[command(
+    name = "simpledb-mysql-proxy",
+    version,
+    about = "MySQL v10 proxy for SimpleDB"
+)]
 struct Cli {
     #[command(flatten)]
     args: MysqlProxyArgs,

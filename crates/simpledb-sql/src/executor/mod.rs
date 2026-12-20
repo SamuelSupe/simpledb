@@ -783,8 +783,8 @@ afns! {
                 }
                 Ok(Out::empty_ok(tx.read_ts))
             }
-            Stmt::Drop { object_type, if_exists, names, table, .. } => {
-                Box::pin(execute_drop(ctx, need_tx(tx)?, (object_type, if_exists, names, table))).await
+            Stmt::Drop { object_type, if_exists, names, table, temporary, .. } => {
+                Box::pin(execute_drop(ctx, need_tx(tx)?, (object_type, if_exists, names, table, temporary))).await
             }
             Stmt::AlterTable(at) => {
                 let tx = need_tx(tx)?; let (eff_db, tname) = resolve_db_and_table(ctx.database, &at.name)?;

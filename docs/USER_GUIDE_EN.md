@@ -41,6 +41,7 @@ flowchart LR
 | **`simpledb primary`** | Production single-node server with full `--config simpledb.json` support, L2 NVMe/disk block cache, external audit sinks, OTel tracing, and TLS/mTLS. |
 | **`simpledb server`** | Native Multi-Raft fused node running SQL execution, distributed query planning, Percolator 2PC coordination, the Meta Raft group (catalog, TSO, placement, GC floor, membership), and Data Raft groups (local Raft Engine WAL + S3 backup). |
 | **`simpledb cluster`** | Multi-Raft operational CLI covering spec validation (`validate-native`), live cluster inspection (`native-status`), membership management (`membership`), MVCC GC (`gc-native`), archive inspection (`inspect-archive`), retirement (`retire-native`), and full S3 cluster restore (`restore-native`). |
+| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | Stateless MySQL wire-protocol v10 proxy supporting standard `mysql` CLI & drivers, text/binary prepared statements, `caching_sha2_password`/TLS/RSA-OAEP, Native Multi-Raft `/v1/identity` generation pinning (`--require-native`), and `/health`/`/ready`/`/metrics` admin endpoints. |
 | **`simpledb pitr` / `wal-export`** | Offline streaming point-in-time recovery (by LSN or RFC 3339 timestamp) and local append-WAL export for single-node volumes. |
 
 ### Storage URI Schemes (`--storage`)
@@ -70,11 +71,11 @@ flowchart LR
 git clone https://github.com/SamuelSupe/simpledb.git
 cd simpledb
 
-# Build unified server (simpledb) and interactive CLI (simpledb-cli)
-cargo build --release --locked --bin simpledb --bin simpledb-cli
+# Build unified server (simpledb), interactive CLI (simpledb-cli), and MySQL wire-protocol proxy (simpledb-mysql-proxy)
+cargo build --release --locked --bin simpledb --bin simpledb-cli --bin simpledb-mysql-proxy
 
 # Inspect compiled binaries
-ls -lh target/release/simpledb target/release/simpledb-cli
+ls -lh target/release/simpledb target/release/simpledb-cli target/release/simpledb-mysql-proxy
 ```
 
 ---

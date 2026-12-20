@@ -41,6 +41,7 @@ flowchart LR
 | **`simpledb primary`** | 生产级单机服务，支持完整 `--config simpledb.json` 配置、二级磁盘缓存、外部审计外送、OpenTelemetry 追踪与 TLS/mTLS。 |
 | **`simpledb server`** | 原生 Multi-Raft 融合节点进程，内嵌 SQL 引擎、分布式规划与 Percolator 2PC 协调器、Meta Raft 组（目录/TSO/路由/GC/成员调度）与多个 Data Raft 组（本地 Raft Engine 持久化 + S3 备份）。 |
 | **`simpledb cluster`** | Multi-Raft 集群运维工具，涵盖清单校验（`validate-native`）、状态观测（`native-status`）、成员变更（`membership`）、历史水位管理（`gc-native`）、归档检查（`inspect-archive`）、退役（`retire-native`）与全簇 S3 重建（`restore-native`）。 |
+| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | 独立无状态 MySQL 线协议 v10 代理（支持 `mysql` CLI 及主流 MySQL 驱动、文本/二进制预处理协议、`caching_sha2_password`/TLS/RSA-OAEP、Native Multi-Raft `/v1/identity` 代次绑定与 `--require-native`、`/health`/`/ready`/`/metrics` 管理端口）。 |
 | **`simpledb pitr` / `wal-export`** | 单机对象存储卷的离线流式时间点恢复（按 LSN 或 RFC 3339 时间戳）与本地追加 WAL 导出工具。 |
 
 ### 存储 URI 规范（`--storage`）
@@ -70,11 +71,11 @@ flowchart LR
 git clone https://github.com/SamuelSupe/simpledb.git
 cd simpledb
 
-# 编译统一服务端 (simpledb) 与客户端工具 (simpledb-cli)
-cargo build --release --locked --bin simpledb --bin simpledb-cli
+# 编译统一服务端 (simpledb)、客户端工具 (simpledb-cli) 与 MySQL 协议代理 (simpledb-mysql-proxy)
+cargo build --release --locked --bin simpledb --bin simpledb-cli --bin simpledb-mysql-proxy
 
 # 查看生成的可执行文件
-ls -lh target/release/simpledb target/release/simpledb-cli
+ls -lh target/release/simpledb target/release/simpledb-cli target/release/simpledb-mysql-proxy
 ```
 
 ---

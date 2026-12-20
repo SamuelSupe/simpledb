@@ -10,6 +10,7 @@ pub const UP_DDL: u8 = 2;
 pub const UP_COMMIT: u8 = 4;
 pub const UP_SESS: u8 = 8;
 pub const UP_TX: u8 = 16;
+pub const UP_NO_BATCH: u8 = 32;
 type LocalRs = (Vec<ColumnMeta>, Vec<Vec<D>>);
 
 const DEF_STR: &str = "version_comment=SimpleDB MySQL-Compatible Proxy|sql_mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION|version_compile_os=Linux|version_compile_machine=x86_64|license=Apache-2.0|system_time_zone=UTC|time_zone=UTC|character_set_server=utf8mb4|character_set_database=utf8mb4|character_set_system=utf8mb4|character_set_client=utf8mb4|character_set_connection=utf8mb4|character_set_results=utf8mb4|collation_server=utf8mb4_general_ci|collation_database=utf8mb4_general_ci|collation_connection=utf8mb4_general_ci|init_connect=|default_storage_engine=SimpleDB|storage_engine=SimpleDB|query_cache_type=OFF";
@@ -679,9 +680,16 @@ fn trigger_depth_delta(seg: &str) -> i32 {
                     continue;
                 }
             }
-            if tok.eq_ignore_ascii_case(b"BEGIN")
+            if tok.eq_ignore_ascii_case(b"IF") {
+                // Scalar `IF(cond, a, b)` and `IF [NOT] EXISTS` are NOT compound `IF ... THEN ... END IF` blocks.
+                let after_ws = strip_comments(&seg[i..]);
+                let (nxt, _) = next_tok(after_ws);
+                if after_ws.starts_with('(') || ci(nxt, "EXISTS") || ci(nxt, "NOT") {
+                    continue;
+                }
+                delta += 1;
+            } else if tok.eq_ignore_ascii_case(b"BEGIN")
                 || tok.eq_ignore_ascii_case(b"CASE")
-                || tok.eq_ignore_ascii_case(b"IF")
                 || tok.eq_ignore_ascii_case(b"LOOP")
                 || tok.eq_ignore_ascii_case(b"WHILE")
                 || tok.eq_ignore_ascii_case(b"REPEAT")
@@ -763,10 +771,18 @@ pub fn count_placeholders(sql: &str) -> usize {
 }
 
 #[inline]
-fn has_lock_hint(s: &str) -> bool {
+fn has_session_fn_hint(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.windows(5).any(|w| w.eq_ignore_ascii_case(b"_lock"))
+        || b.windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"last_insert_id"))
+}
+
+#[inline]
+pub(crate) fn has_last_insert_id_hint(s: &str) -> bool {
     s.as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"_lock"))
+        .windows(14)
+        .any(|w| w.eq_ignore_ascii_case(b"last_insert_id"))
 }
 
 /// Returns `true` if a `SELECT` statement contains locking reads, writes, or `LAST_INSERT_ID(arg)`.
@@ -794,12 +810,14 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
     }
     if s.as_bytes()[0] == b'(' {
         let (_, _, sess, wr) = scan_select(s, false);
+        let sess = sess || has_last_insert_id_hint(s);
         return Ok(A::Upstream {
             f: UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS),
         });
     }
     let (kw, after) = next_ident(s);
-    let sfn = |x: &str| has_lock_hint(x) && scan_select(x, false).2;
+    let sfn =
+        |x: &str| has_session_fn_hint(x) && (scan_select(x, false).2 || has_last_insert_id_hint(x));
     let up = |f| Ok(A::Upstream { f });
     match (kw.len(), kw.as_bytes().first().copied().unwrap_or(0) | 0x20) {
         (6, b's') if ci(kw, "SELECT") => {
@@ -807,6 +825,7 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
             if !from && proxy && !sess {
                 return Ok(A::LocalSelect);
             }
+            let sess = sess || has_last_insert_id_hint(after);
             up(UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS))
         }
         (5, b'b') if ci(kw, "BEGIN") => Ok(A::TxBegin),
@@ -814,6 +833,7 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
         (8, b'r') if ci(kw, "ROLLBACK") => Ok(parse_tx_end(false, after)),
         (4..=6, b'w' | b't' | b'v') if eq_any(kw, &["WITH", "TABLE", "VALUES"]) => {
             let (_, _, sess, wr) = scan_select(after, ci(kw, "WITH"));
+            let sess = sess || has_last_insert_id_hint(after);
             up(UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS))
         }
         (4..=8, b'c' | b'd' | b'a' | b't' | b'r') if eq_any(kw, DDL_KW) => {
@@ -831,7 +851,10 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
                 up(UP_RO)
             }
         }
-        (7 | 9, b's' | b'r') if eq_any(kw, &["SAVEPOINT", "RELEASE"]) => up(0),
+        (7 | 9, b's' | b'r') if eq_any(kw, &["SAVEPOINT", "RELEASE"]) => up(UP_TX | UP_NO_BATCH),
+        (7 | 10, b'p' | b'e' | b'd') if eq_any(kw, &["PREPARE", "EXECUTE", "DEALLOCATE"]) => {
+            up(UP_TX | UP_SESS | UP_NO_BATCH)
+        }
         (5, b's') if ci(kw, "START") && ci(next_tok(after).0, "TRANSACTION") => Ok(A::TxBegin),
         (3, b'u') if ci(kw, "USE") => Ok(A::UseDb),
         (4, b's') if ci(kw, "SHOW") => Ok(classify_show(after)),
@@ -844,18 +867,36 @@ pub fn validate_prepared_sql(sql: &str) -> Res<A> {
     let act = classify_statement(sql)?;
     let s = strip_lead(sql);
     if matches!(act, A::Upstream { .. }) {
-        match Parser::parse_sql(&MySqlDialect {}, &s) {
+        // Normalize `UPDATE IGNORE` / `DELETE IGNORE` before stock `MySqlDialect` parse.
+        let (w1, rest) = next_ident(&s);
+        let (w2, after_w2) = next_tok(rest);
+        let parse_src: Cow<'_, str> = if eq_any(w1, &["UPDATE", "DELETE"]) && ci(w2, "IGNORE") {
+            Cow::Owned(format!("{w1} {after_w2}"))
+        } else {
+            Cow::Borrowed(&s)
+        };
+        match Parser::parse_sql(&MySqlDialect {}, &parse_src) {
             Ok(stmts) => {
                 ensure!(stmts.len() == 1, E::syntax("PREPARE expects 1 stmt"));
             }
             Err(err) => {
-                let (w1, rest) = next_ident(&s);
                 let u = rest.to_ascii_uppercase();
-                let ex = "TRIGGER|INDEX|INVERTED|VECTOR|PARTITION|GLOBAL"
+                let ex_ddl = "TRIGGER|INDEX|INVERTED|VECTOR|PARTITION|GLOBAL|DROP CHECK"
                     .split('|')
                     .any(|k| u.contains(k));
+                let ex_expr = u.contains("MEMBER OF")
+                    || u.contains("FILTER")
+                    || u.contains(" MOD ")
+                    || u.contains("BINARY ")
+                    || rest.contains('!');
                 let as_of = ci(w1, "SELECT") && u.contains("AS OF");
-                let ok = (eq_any(w1, &DDL_KW[..5]) && ex) || eq_any(w1, EXT_KW) || as_of;
+                let ok = (eq_any(w1, &DDL_KW[..5]) && ex_ddl)
+                    || eq_any(w1, EXT_KW)
+                    || as_of
+                    || (eq_any(
+                        w1,
+                        &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"],
+                    ) && ex_expr);
                 ensure!(ok, E::syntax(err.to_string()));
             }
         }
@@ -983,6 +1024,20 @@ fn eval_expr_with_stage(
     params: &[D],
     ph: &mut usize,
 ) -> Res<Option<D>> {
+    eval_expr_inner(raw, v, staged, params, ph, 0)
+}
+
+fn eval_expr_inner(
+    raw: &str,
+    v: &SessionVars,
+    staged: Option<&StagedSet>,
+    params: &[D],
+    ph: &mut usize,
+    depth: u8,
+) -> Res<Option<D>> {
+    if depth > 16 {
+        return Ok(None);
+    }
     let s = unwrap_outer_parens(raw.trim());
     if s == "?" {
         *ph += 1;
@@ -990,6 +1045,55 @@ fn eval_expr_with_stage(
     }
     if is_q(s, b"'\"") {
         return Ok(Some(D::String(unquote(s, true))));
+    }
+    // Evaluate `CONCAT(a, b, ...)` (used by Rails/ActiveRecord `SET sql_mode = CONCAT(@@sql_mode, ...)`).
+    if s.len() >= 8
+        && s.as_bytes()[..6].eq_ignore_ascii_case(b"CONCAT")
+        && let rest = s[6..].trim_start()
+        && rest.starts_with('(')
+        && rest.ends_with(')')
+        && unwrap_outer_parens(rest).len() + 2 <= rest.len()
+        && {
+            let (mut j, mut d, mut t, mut wraps) = (0usize, 0usize, false, true);
+            let rb = rest.as_bytes();
+            while j < rb.len() {
+                match rb[j] {
+                    b'\'' | b'"' | b'`' => j = skip_non_code(rb, j, &mut t),
+                    b'(' => {
+                        d += 1;
+                        j += 1;
+                    }
+                    b')' => {
+                        d = d.saturating_sub(1);
+                        j += 1;
+                        if d == 0 && j < rb.len() {
+                            wraps = false;
+                            break;
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+            wraps && d == 0
+        }
+    {
+        let inner = &rest[1..rest.len() - 1];
+        let mut out = String::new();
+        let mut saw_null = false;
+        let parts = split_top(inner, b',');
+        if !parts.is_empty() {
+            for part in parts {
+                let Some(val) = eval_expr_inner(part, v, staged, params, ph, depth + 1)? else {
+                    return Ok(None);
+                };
+                if val.is_null() {
+                    saw_null = true;
+                } else if !saw_null {
+                    out.push_str(&val.to_string_lossy().unwrap_or_default());
+                }
+            }
+            return Ok(Some(if saw_null { D::Null } else { D::String(out) }));
+        }
     }
     if let Some(rest) = s.strip_prefix('@') {
         if let Some(sys) = rest.strip_prefix('@') {
@@ -1253,7 +1357,16 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
                 if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK"]) {
                     (sess, wr) = (true, true);
                 } else if ci(word_slice, "LAST_INSERT_ID") {
-                    (proxy, wr) = (true, true);
+                    let after_p = strip_comments(&after[i..])
+                        .strip_prefix('(')
+                        .map(strip_comments)
+                        .unwrap_or("");
+                    if after_p.starts_with(')') {
+                        (proxy, wr) = (true, true);
+                    } else {
+                        // `LAST_INSERT_ID(expr)` mutates session last_insert_id -> run upstream in session.
+                        (sess, wr) = (true, true);
+                    }
                 } else if LFN
                     .split('|')
                     .any(|k| k.len() == word_slice.len() && ci(k, word_slice))

@@ -457,10 +457,10 @@ pub(crate) fn truncate_target(tr: &sqlparser::ast::Truncate) -> DbResult<&Object
         && tr.cascade.is_none() && tr.on_cluster.is_none() && !tr.table_names[0].only && !tr.table_names[0].has_asterisk;
     ensure!(ok, unsup!("TRUNCATE options: {tr}")); Ok(&tr.table_names[0].name)
 }
-pub(super) type DropArgs = (ObjectType, bool, Vec<ObjectName>, Option<ObjectName>);
+pub(super) type DropArgs = (ObjectType, bool, Vec<ObjectName>, Option<ObjectName>, bool);
 afns! {
     pub(super) async fn execute_drop(ctx: &Ctx<'_>, tx: &mut Tx, d: DropArgs) -> Res<Out> {
-        let (ot, ie, names, table) = d; let (tid, lm) = (ctx.tid(), ctx.lock_mgr); match ot {
+        let (ot, ie, names, table, temporary) = d; let (tid, lm) = (ctx.tid(), ctx.lock_mgr); match ot {
             ObjectType::Database | ObjectType::Schema => {
                 for n in names {
                     let dbn = object_name_last(&n); ctx.priv_check(&dbn, None, P::Ddl)?;
@@ -475,6 +475,10 @@ afns! {
                 for n in names {
                     let (db, tn) = ctx.res_priv(&n, P::Ddl)?; check_not_internal_gidx(&tn)?;
                     if crate::session::drop_temp_table(&db, &tn) { continue; }
+                    if temporary {
+                        if !ie { return Err(DbError::TableNotFound(tn)); }
+                        continue;
+                    }
                     if ctx.table_for_upd(&db, &tn, tx).await?.is_some() { ctx.check_refs(&db, &tn, None, tx, "drop").await?; }
                     if let Some(s) = ctx.catalog.drop_table(tid, &db, &tn, ie, tx, lm).await? {
                         let phys = s.partition.as_ref().map_or(s.table_id, |p| p.physical_id(s.table_id));

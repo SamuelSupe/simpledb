@@ -6,11 +6,11 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.2.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.2.0)
+[![Release](https://img.shields.io/badge/release-v2.3.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.3.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
-[![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F2%20%2B%20TLS%201.3%20%2F%20mTLS-6f42c1?style=flat-square)](docs/openapi.json)
+[![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F2%20%7C%20MySQL%20v10%20Proxy%20%2B%20TLS%201.3-6f42c1?style=flat-square)](docs/openapi.json)
 [![Consensus](https://img.shields.io/badge/Mode-Single--Node%20%7C%20Native%20Multi--Raft-0969da?style=flat-square)](docs/NATIVE_CLUSTER.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-lightgrey?style=flat-square)](https://www.apache.org/licenses/LICENSE-2.0)
 
@@ -119,7 +119,7 @@ flowchart TB
 ```bash
 git clone https://github.com/SamuelSupe/simpledb.git
 cd simpledb
-cargo build --release --bin simpledb --bin simpledb-cli
+cargo build --release --bin simpledb --bin simpledb-cli --bin simpledb-mysql-proxy
 ```
 
 ### 2. Single-Node Quick Start (30 Seconds)
@@ -232,16 +232,32 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.2.0 .
+docker build -t simpledb:v2.3.0 .
 ```
 
 See [**Native Kubernetes Deployment & Controlled Upgrades**](docs/NATIVE_OPERATIONS.md) for host inventory anti-affinity, Secret/PKI setup, zero-downtime rolling upgrades, and scaling workflows.
+
+### 5. MySQL Wire-Protocol v10 Proxy (Optional)
+
+Connect standard MySQL clients (`mysql` CLI, Go `go-sql-driver/mysql`, Node `mysql2`, Python `pymysql`/`mysqlclient`, JDBC, ORMs) through the stateless `simpledb-mysql-proxy` (or `simpledb mysql-proxy`):
+
+```bash
+./target/release/simpledb-mysql-proxy \
+  --listen 127.0.0.1:3306 \
+  --admin-listen 127.0.0.1:9306 \
+  --upstream http://127.0.0.1:8000
+
+# Connect with standard MySQL CLI
+mysql -h 127.0.0.1 -P 3306 -u root --protocol=TCP -e "SELECT VERSION(), 1 + 1;"
+```
+
+For Native Multi-Raft clusters, pass `--upstream https://simpledb-sql:8080 --upstream-tls-ca /run/db/ca.crt --require-native` (see [`deploy/native/k8s/mysql-proxy.yaml`](deploy/native/k8s/mysql-proxy.yaml)).
 
 ---
 
 ## 📦 Workspace Architecture
 
-SimpleDB is organized into **12 focused Rust crates** plus embedded Studio UI and 5 zero-dependency SDKs:
+SimpleDB is organized into **13 focused Rust crates** plus embedded Studio UI and 5 zero-dependency SDKs:
 
 | Crate | Responsibilities |
 |---|---|
@@ -254,7 +270,8 @@ SimpleDB is organized into **12 focused Rust crates** plus embedded Studio UI an
 | [`simpledb-sql`](crates/simpledb-sql) | MySQL-dialect SQL engine: distributed query planner & partial aggregator, multi-tenant compiled `FastPlan`, INLJ & Hash/Merge joins, covering JSON inverted indexes, FK cascades, online `CREATE INDEX`, CTEs, window functions, `EXPLAIN` / `EXPLAIN DISTRIBUTED` |
 | [`simpledb-server`](crates/simpledb-server) | HTTP/1.1 & HTTP/2 Axum server, Native Multi-Raft fused node runtime & internal RPC, TLS 1.3 / mTLS, `TxToken` fencing, audit sinks, OTel, Prometheus, `/v1/schema`, `/v1/docs`, `/ui` |
 | [`simpledb-router`](crates/simpledb-router) | Native Multi-Raft public HTTP SQL ingress & executor (`native::http`), distributed SQL planning helpers, join/shuffle spill operators, and `WriteSet` / partition routing utilities |
-| [`simpledb-bin`](crates/simpledb-bin) | Unified `simpledb` server CLI binary (`standalone`, `primary`, `server`, `cluster`, `pitr`, `wal-export`, `bench-inproc`) |
+| [`simpledb-mysql-proxy`](crates/simpledb-mysql-proxy) | Independent stateless MySQL wire-protocol v10 proxy (`caching_sha2_password` / TLS / RSA-OAEP, text & binary prepared statements, Native `/v1/identity` generation fencing, `/health`, `/ready`, `/metrics`) |
+| [`simpledb-bin`](crates/simpledb-bin) | Unified `simpledb` server CLI binary (`standalone`, `primary`, `server`, `cluster`, `mysql-proxy`, `pitr`, `wal-export`, `bench-inproc`) |
 | [`simpledb-cli`](crates/simpledb-cli) | Interactive SQL shell, pinned-snapshot paginated SQL/JSONL `dump` (atomic publish) & idempotent `load`, HTTP OLTP benchmark runner |
 | [`simpledb-sdk`](crates/simpledb-sdk) | Official Rust client SDK with automatic RYW tracking, idempotent retries, RAII transactions & mTLS |
 

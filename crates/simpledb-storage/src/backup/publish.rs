@@ -113,6 +113,7 @@ impl Publisher {
             } else {
                 None
             };
+            let used_cached = cached.is_some();
             let current = match cached {
                 Some(pair) => Some(pair),
                 None => self.repo.read_head().await?,
@@ -149,6 +150,12 @@ impl Publisher {
             next.publisher = self.grant;
             edit(&mut next)?;
             if let Some((old, old_tag)) = &current && *old == next {
+                if used_cached {
+                    // Never satisfy a no-op update purely from stale local cache:
+                    // a newer publisher may have fenced HEAD on S3 since our last write.
+                    *self.last_head.lock() = None;
+                    continue;
+                }
                 *self.last_head.lock() = Some((next.clone(), Some(old_tag.clone())));
                 return Ok(next);
             }

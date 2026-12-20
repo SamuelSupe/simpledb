@@ -40,7 +40,7 @@ docker build --network none -t "$TAG" "$ctx"
 | ConfigMap `simpledb-leaves` | 对应的单张公开 PEM 叶证书，如 `simpledb-0.crt`。工具计算 DER 的 SHA-256，作为节点身份的一部分。新成员不可复用当前或已退役成员的指纹 |
 | Secret `simpledb-objects` | S3 环境配置。配置 `AWS_REGION`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`，兼容存储另配 `AWS_ENDPOINT_URL`。只授予该集群对象根所需权限。生产使用 HTTPS，部署前验证条件写行为 |
 
-5. 对外只暴露 SQL 的 HTTPS 8080。9300 为内部双向 TLS 端口。SQL 请求继续绑定集群 UUID 和代际。允许数据库节点相互访问、解析 DNS 和访问对象存储。安装[运维角色示例](../deploy/native/k8s/operator-role.yaml)并只绑定外部运维身份，另授集群级 Nodes 的 list 权限。运维身份有 exec 和建 Pod 权限，按集群管理员保护。业务和监控身份不应有改 StatefulSet、ConfigMap、删除 Pod、执行命令或修改凭据的权限。数据库 Pod 不挂载 Kubernetes 访问令牌。禁止 HPA、GitOps 控制器等绕过工具改副本数或镜像。PDB 无法代替逐组检查。
+5. 对外只暴露 SQL 的 HTTPS 8080。9300 为内部双向 TLS 端口。SQL 请求继续绑定集群 UUID 和代际。若需要标准 MySQL 客户端/驱动接入，可在集群前端部署可选无状态代理 [`deploy/native/k8s/mysql-proxy.yaml`](../deploy/native/k8s/mysql-proxy.yaml)（启用 `--require-native`、只读挂载 `simpledb-runtime` 中的 `ca.crt`，并依赖 `simpledb-sql` Service 的 `ClientIP` 会话亲和性保持交互式事务与 SQL 会话粘性）。允许数据库节点相互访问、解析 DNS 和访问对象存储。安装[运维角色示例](../deploy/native/k8s/operator-role.yaml)并只绑定外部运维身份，另授集群级 Nodes 的 list 权限。运维身份有 exec 和建 Pod 权限，按集群管理员保护。业务和监控身份不应有改 StatefulSet、ConfigMap、删除 Pod、执行命令或修改凭据的权限。数据库 Pod 不挂载 Kubernetes 访问令牌。禁止 HPA、GitOps 控制器等绕过工具改副本数或镜像。PDB 无法代替逐组检查。
 
 ## 2. 创建和扩缩
 

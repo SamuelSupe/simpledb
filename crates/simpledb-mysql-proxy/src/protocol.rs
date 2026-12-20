@@ -1002,9 +1002,16 @@ pub fn decode_binary_params(
         out.push(if let Some(raw) = long.get(&(i as u16)) {
             if matches!(fty, 0xF9..=0xFC | 0x10) {
                 D::Bytes(Bytes::copy_from_slice(raw))
-            } else {
+            } else if fty == 0xF5 {
                 let s = String::from_utf8(raw.clone());
                 D::String(s.map_err(|_| E::mysql(1366, "HY000", "UTF-8"))?)
+            } else {
+                // Go go-sql-driver/mysql (`0xFE`) and Node mysql2 (`0xFD`) send raw []byte/Buffer
+                // binary payloads with string field types; fall back cleanly to Bytes when non-UTF-8.
+                match String::from_utf8(raw.clone()) {
+                    Ok(s) => D::String(s),
+                    Err(err) => D::Bytes(Bytes::from(err.into_bytes())),
+                }
             }
         } else if (bm[i / 8] & (1 << (i % 8))) != 0 || fty == 0x06 {
             D::Null
@@ -1103,7 +1110,14 @@ fn decode_param(d: &[u8], p: &mut usize, fty: u8, u: bool) -> Res<D> {
             D::exact_decimal(bd)
         }
         0xF9..=0xFC | 0x10 => D::Bytes(Bytes::copy_from_slice(read_lenenc_bytes(d, p)?)),
-        0x0F | 0xF5 | 0xF7 | 0xF8 | 0xFD | 0xFE => D::String(rd_str(p)?.into()),
+        0xF5 => D::String(rd_str(p)?.into()),
+        0x0F | 0xF7 | 0xF8 | 0xFD | 0xFE => {
+            let raw = read_lenenc_bytes(d, p)?;
+            match std::str::from_utf8(raw) {
+                Ok(s) => D::String(s.into()),
+                Err(_) => D::Bytes(Bytes::copy_from_slice(raw)),
+            }
+        }
         o => return Err(E::mysql(1235, "42000", format!("bad param 0x{o:02x}"))),
     })
 }

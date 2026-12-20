@@ -293,7 +293,9 @@ pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
         go!(ret let Some((i, l)) = hit => Ok(D::Enum((i + 1) as u16, l.clone())));
         if let Ok(n) = s.parse::<i64>() && let Ok(v) = D::Int64(n).cast_to(&col.data_type) { return Ok(v); }
     }
-    let st = crate::session::sql_mode().split(',').any(|m| m.trim().starts_with("STRICT_"));
+    let st = crate::session::sql_mode()
+        .split(',')
+        .any(|m| m.trim().starts_with("STRICT_") || m.trim().eq_ignore_ascii_case("TRADITIONAL"));
     val.cast_to(&col.data_type).or_else(|e| (!st).then(|| D::Enum(0, String::new())).ok_or(e))
 };
 pub fn generated_col_eval_order(cols: &[Col]) -> DbResult<Vec<usize>> => {

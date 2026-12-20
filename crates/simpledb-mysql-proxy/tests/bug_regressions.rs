@@ -603,7 +603,7 @@ async fn bug07_prepare_validation_local_params_and_long_data_cleanup() {
     let sid2 = u32::from_le_bytes(ok2[1..5].try_into().unwrap());
     let _ = c.read_pkt().await.unwrap();
 
-    // Send invalid UTF-8 long_data, trigger decode_binary_params error (1366), then verify stale long_data is cleared!
+    // Send invalid UTF-8 JSON long_data, trigger decode_binary_params error (1366), then verify stale long_data is cleared!
     c.seq = 0;
     let mut ld = BytesMut::new();
     ld.put_u8(COM_STMT_SEND_LONG_DATA);
@@ -620,7 +620,7 @@ async fn bug07_prepare_validation_local_params_and_long_data_cleanup() {
     ex_bad.put_u32_le(1);
     ex_bad.put_u8(0);
     ex_bad.put_u8(1);
-    ex_bad.put_u8(MYSQL_TYPE_VAR_STRING);
+    ex_bad.put_u8(0xF5); // MYSQL_TYPE_JSON strictly requires valid UTF-8
     ex_bad.put_u8(0);
     c.write_pkt(&ex_bad).await;
     let err_rep = c.read_pkt().await.unwrap();
@@ -2023,4 +2023,406 @@ async fn bug26_outcome_unknown_precedence_and_admin_url_redaction() {
     c.quit().await;
     proxy.shutdown().await;
     srv.abort();
+}
+
+/// BUG-27: CREATE/DROP TEMPORARY TABLE inside an active transaction must NEVER silently commit
+/// the transaction, and DROP TEMPORARY TABLE must NEVER drop a persistent table.
+#[tokio::test]
+async fn bug27_temp_table_inside_tx_no_silent_commit_and_drop_temp_safety() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    c.query("CREATE TABLE accounts (id INT PRIMARY KEY, bal INT)")
+        .await
+        .unwrap();
+
+    // 1. BEGIN -> INSERT -> CREATE TEMPORARY TABLE -> ROLLBACK must roll back the INSERT!
+    c.query("BEGIN").await.unwrap();
+    c.query("INSERT INTO accounts VALUES (1, 100)")
+        .await
+        .unwrap();
+    c.query("CREATE TEMPORARY TABLE tmp_roll (x INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("ROLLBACK").await.unwrap();
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM accounts").await.unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Some("0".into())]],
+        "CREATE TEMPORARY TABLE must NOT silently commit the enclosing transaction"
+    );
+
+    // 2. Transaction stays open across CREATE & DROP TEMPORARY TABLE and commits cleanly.
+    c.query("BEGIN").await.unwrap();
+    c.query("INSERT INTO accounts VALUES (2, 200)")
+        .await
+        .unwrap();
+    c.query("CREATE TEMPORARY TABLE tmp_keep (x INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO accounts VALUES (3, 300)")
+        .await
+        .unwrap();
+    c.query("DROP TEMPORARY TABLE tmp_keep").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM accounts").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("2".into())]]);
+
+    // 3. DROP TEMPORARY TABLE on a persistent table name must NOT drop the persistent table!
+    let err = c.query("DROP TEMPORARY TABLE accounts").await.unwrap_err();
+    assert_ne!(err.0, 0);
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM accounts").await.unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![Some("2".into())]],
+        "DROP TEMPORARY TABLE must never drop persistent tables"
+    );
+
+    // 4. Inside READ ONLY tx, CREATE TEMPORARY TABLE still works (per MySQL 8.4).
+    c.query("START TRANSACTION READ ONLY").await.unwrap();
+    c.query("CREATE TEMPORARY TABLE tmp_ro (k INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("DROP TEMPORARY TABLE tmp_ro").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-28: Binary non-UTF-8 []byte/Buffer params (Go/mysql2), ORM sql_mode + CONCAT(@@sql_mode,...),
+/// SAVEPOINT with autocommit=0 implicit tx, and atomic SET autocommit=1 + invalid sql_mode.
+#[tokio::test]
+async fn bug28_non_utf8_bytes_param_orm_sql_mode_concat_and_savepoint_autocommit0() {
+    // 1. Unit check: non-UTF-8 payload sent with MYSQL_TYPE_VAR_STRING (0xFD) & MYSQL_TYPE_STRING (0xFE)
+    //    decodes cleanly as Datum::Bytes instead of failing 1366 UTF-8.
+    let raw_bin = [0xFFu8, 0xFE, 0x00, 0x80];
+    let empty_long = std::collections::HashMap::new();
+    for fty in [MYSQL_TYPE_VAR_STRING, 0xFEu8] {
+        let mut pkt = BytesMut::new();
+        pkt.put_u8(0);
+        pkt.put_u8(1);
+        pkt.put_u8(fty);
+        pkt.put_u8(0);
+        put_lenenc_bytes(&mut pkt, &raw_bin);
+        let mut pos = 0;
+        let mut cached = Vec::new();
+        let params = decode_binary_params(&pkt, &mut pos, 1, &mut cached, &empty_long).unwrap();
+        assert_eq!(
+            params,
+            vec![Datum::Bytes(bytes::Bytes::copy_from_slice(&raw_bin))]
+        );
+    }
+
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    // 2. Django/MySQL 8.4 & Rails CONCAT(@@sql_mode, ...) initialization succeed!
+    c.query("SET sql_mode = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,TRADITIONAL'")
+        .await
+        .unwrap();
+    c.query("SET @@SESSION.sql_mode = CONCAT(CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), ',NO_AUTO_VALUE_ON_ZERO')")
+        .await
+        .unwrap();
+    let (_, _, rows) = c.query("SELECT @@sql_mode").await.unwrap();
+    let mode_s = rows[0][0].as_deref().unwrap_or("");
+    assert!(mode_s.contains("STRICT_ALL_TABLES"), "got: {mode_s}");
+    assert!(mode_s.contains("NO_AUTO_VALUE_ON_ZERO"), "got: {mode_s}");
+
+    // 3. `SET autocommit = 0; SAVEPOINT sp1; INSERT ...; ROLLBACK TO SAVEPOINT sp1; COMMIT;`
+    c.query("CREATE TABLE sp_t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("SET autocommit = 0").await.unwrap();
+    c.query("SAVEPOINT sp1").await.unwrap();
+    c.query("INSERT INTO sp_t VALUES (1)").await.unwrap();
+    c.query("ROLLBACK TO SAVEPOINT sp1").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM sp_t").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("0".into())]]);
+
+    // 4. `SET autocommit = 1, sql_mode = 'INVALID_BAD_MODE'` must NOT commit active tx on failure.
+    c.query("INSERT INTO sp_t VALUES (99)").await.unwrap();
+    let err = c
+        .query("SET autocommit = 1, sql_mode = 'NON_EXISTENT_MODE_XYZ'")
+        .await
+        .unwrap_err();
+    assert_ne!(err.0, 0);
+    // Rollback must still undo row 99 because the failed SET did not commit the tx!
+    c.query("ROLLBACK").await.unwrap();
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM sp_t").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("0".into())]]);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-29: Extended COM_STMT_PREPARE syntax (UPDATE/DELETE IGNORE, MEMBER OF, MOD, !expr),
+/// LAST_INSERT_ID() in upstream SQL & LAST_INSERT_ID(expr), scalar IF() in triggers,
+/// multi-stmt PREPARE/EXECUTE/DEALLOCATE, and autocommit multi-write partial commit reporting.
+#[tokio::test]
+async fn bug29_extended_prepare_last_insert_id_upstream_trigger_if_and_multistmt_prepare() {
+    // 1. Trigger splitter with scalar `IF(cond, a, b)` must NOT swallow following statement.
+    let stmts = split_sql_statements(
+        "CREATE TRIGGER tr AFTER INSERT ON a FOR EACH ROW BEGIN INSERT INTO b VALUES (IF(NEW.x > 0, 1, 0)); END; SELECT 1;",
+    );
+    assert_eq!(
+        stmts.len(),
+        2,
+        "scalar IF() must not unbalance trigger depth: {stmts:?}"
+    );
+    assert_eq!(stmts[1], "SELECT 1");
+
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect_caps(
+        proxy.addr,
+        "root",
+        AUTH_PLUGIN_CACHING_SHA2,
+        &[],
+        CLIENT_MULTI_STATEMENTS,
+    )
+    .await
+    .unwrap();
+
+    // 2. Extended MySQL syntax prepares cleanly in COM_STMT_PREPARE.
+    for sql in [
+        "UPDATE IGNORE t SET v = ? WHERE id = ?",
+        "DELETE IGNORE FROM t WHERE id = ?",
+        "SELECT * FROM t WHERE ? MEMBER OF(tags)",
+        "SELECT a MOD ? FROM t",
+        "SELECT !flag FROM t",
+    ] {
+        let mut p = vec![COM_STMT_PREPARE];
+        p.extend_from_slice(sql.as_bytes());
+        c.seq = 0;
+        c.write_pkt(&p).await;
+        let ok = c.read_pkt().await.unwrap();
+        assert_eq!(
+            ok[0],
+            0x00,
+            "prepare failed for `{sql}`: {:?}",
+            parse_err(&ok)
+        );
+        let np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+        for _ in 0..np {
+            let _ = c.read_pkt().await.unwrap();
+        }
+    }
+
+    // 3. LAST_INSERT_ID() works in upstream SQL (`INSERT INTO child VALUES (LAST_INSERT_ID())`)
+    //    and `SELECT LAST_INSERT_ID(42)` updates subsequent `SELECT LAST_INSERT_ID()`.
+    c.query("CREATE TABLE parent_lid (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32))")
+        .await
+        .unwrap();
+    c.query("CREATE TABLE child_lid (id INT AUTO_INCREMENT PRIMARY KEY, pid INT)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO parent_lid (name) VALUES ('p1')")
+        .await
+        .unwrap();
+    c.query("INSERT INTO child_lid (pid) VALUES (LAST_INSERT_ID())")
+        .await
+        .unwrap();
+    let (_, _, rows) = c.query("SELECT pid FROM child_lid").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+
+    c.query("SELECT LAST_INSERT_ID(42)").await.unwrap();
+    let (_, _, rows) = c.query("SELECT LAST_INSERT_ID()").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("42".into())]]);
+
+    // 4. Multi-statement SQL PREPARE / EXECUTE / DEALLOCATE succeeds.
+    let n = c
+        .query_multi("PREPARE s FROM 'SELECT 7'; EXECUTE s; DEALLOCATE PREPARE s;")
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+
+    // 5. Autocommit multi-write reports OK(MORE_RESULTS_EXISTS) for stmt 1 BEFORE ERR 1062 for stmt 2.
+    c.query("CREATE TABLE uq_mw (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.seq = 0;
+    let mut qb = vec![COM_QUERY];
+    qb.extend_from_slice(b"INSERT INTO uq_mw VALUES (1); INSERT INTO uq_mw VALUES (1);");
+    c.write_pkt(&qb).await;
+    let pkt1 = c.read_pkt().await.unwrap();
+    assert_eq!(pkt1[0], 0x00, "stmt 1 committed -> must emit OK first");
+    let pkt2 = c.read_pkt().await.unwrap();
+    assert_eq!(pkt2[0], 0xFF, "stmt 2 duplicate -> must emit ERR second");
+    assert_eq!(parse_err(&pkt2).0, 1062);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// BUG-30: Native Multi-Raft COM_PING enforces generation fencing (retires + closes stale connection),
+/// and expired upstream SQL session (1054) transparently self-heals on non-session queries.
+#[tokio::test]
+async fn bug30_native_com_ping_generation_fencing_and_expired_session_self_heal() {
+    use simpledb_common::native::{HEADER_CLUSTER, HEADER_GENERATION, Identity};
+    use std::sync::atomic::AtomicU64;
+
+    // Part A: COM_PING fails with fatal 2013 GENERATION_MISMATCH after generation bump.
+    let cluster_uuid = uuid::Uuid::new_v4();
+    let cur_gen = Arc::new(AtomicU64::new(1));
+    let (g1, g2, g3) = (cur_gen.clone(), cur_gen.clone(), cur_gen.clone());
+    let hdrs = move |g: u64| {
+        [
+            (HEADER_CLUSTER, cluster_uuid.to_string()),
+            (HEADER_GENERATION, g.to_string()),
+        ]
+    };
+    let native_app = Router::new()
+        .route(
+            "/v1/identity",
+            get(move || {
+                let g = g1.load(Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        hdrs(g),
+                        Json(Identity {
+                            cluster_uuid,
+                            generation: g,
+                        }),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/ready",
+            get(move || {
+                let g = g2.load(Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        hdrs(g),
+                        Json(json!({"status": "ok"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/auth/me",
+            get(move || {
+                let g = g3.load(Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        hdrs(g),
+                        Json(json!({"tenant_slug":"default","role":"admin","grants":[]})),
+                    )
+                }
+            }),
+        );
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, native_app).await;
+    });
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr}"),
+        require_native: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.seq = 0;
+    c.write_pkt(&[simpledb_mysql_proxy::protocol::COM_PING])
+        .await;
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0x00);
+
+    // Bump cluster generation -> COM_PING must return 2013 GENERATION_MISMATCH and close socket!
+    cur_gen.store(2, Ordering::SeqCst);
+    c.seq = 0;
+    c.write_pkt(&[simpledb_mysql_proxy::protocol::COM_PING])
+        .await;
+    let rep = c.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    let err = parse_err(&rep);
+    assert_eq!(err.0, 2013);
+    assert!(err.2.contains("GENERATION_MISMATCH"), "got: {}", err.2);
+    let mut b = [0u8; 1];
+    assert_eq!(c.io.read(&mut b).await.unwrap(), 0, "socket must close");
+    proxy.shutdown().await;
+    srv.abort();
+
+    // Part B: Expired upstream SQL session (1054) transparently self-heals on subsequent query.
+    let expired_once = Arc::new(AtomicBool::new(true));
+    let ex = expired_once.clone();
+    let heal_app = Router::new()
+        .route("/v1/ready", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/v1/auth/me",
+            get(|| async { Json(json!({"tenant_slug":"default","role":"admin","grants":[]})) }),
+        )
+        .route(
+            "/v1/sessions",
+            post(|| async { Json(json!({"session_id": uuid::Uuid::new_v4().to_string()})) }),
+        )
+        .route(
+            "/v1/sessions/{id}",
+            delete(|| async { axum::http::StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/v1/query",
+            post(move |headers: axum::http::HeaderMap| {
+                let ex = ex.clone();
+                async move {
+                    if headers.contains_key("x-db-session-id") && ex.swap(false, Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": {
+                                    "code": 1054,
+                                    "sql_state": "42S22",
+                                    "message": "invalid or expired SQL session"
+                                }
+                            })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "columns": [{"name": "ok", "type": "BIGINT"}],
+                            "rows": [[1]],
+                            "lsn": 1
+                        })),
+                    )
+                }
+            }),
+        );
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(ln2, heal_app).await;
+    });
+    let proxy2 = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr2}"),
+        eager_sql_session: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut c2 = RawClient::connect(proxy2.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    let (_, _, rows) = c2.query("SELECT 1 FROM t").await.unwrap();
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    c2.quit().await;
+    proxy2.shutdown().await;
+    srv2.abort();
 }

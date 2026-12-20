@@ -522,6 +522,8 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
         ShowDatabases { .. } | ShowSchemas { .. } | ShowCreate { .. } => K::ReadOnly,
         ShowColumns { .. } | ShowVariables { .. } | ShowVariable { .. } => K::ReadOnly,
         ShowStatus { .. } | ShowCollation { .. } | Set(SetNames { .. }) => K::ReadOnly,
+        Set(sqlparser::ast::Set::SingleAssignment { variable, .. })
+            if last_name(variable).eq_ignore_ascii_case("sql_mode") => K::ReadOnly,
         Prepare { .. } | Deallocate { .. } | Execute { .. } => K::Prepared, Use(_) => K::UseDatabase,
         StartTransaction { modes, .. } => g!(m K::TxBegin => read_only: format!("{modes:?}").to_ascii_uppercase().contains("READONLY")),
         Commit { .. } => K::TxCommit, Rollback { savepoint: None, .. } => K::TxRollback,

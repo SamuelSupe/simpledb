@@ -28,13 +28,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mysql-proxy
-          image: ghcr.io/samuelsupe/simpledb:v2.2.0
+          image: ghcr.io/samuelsupe/simpledb:v2.3.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/simpledb-mysql-proxy"]
           args:
             - "--listen=0.0.0.0:3306"
-            - "--admin-listen=127.0.0.1:9306"
+            - "--admin-listen=0.0.0.0:9306"
             - "--upstream=https://simpledb-sql:8080"
+            - "--upstream-tls-ca=/run/db/ca.crt"
+            - "--require-native"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -45,6 +47,10 @@ spec:
               containerPort: 3306
             - name: metrics
               containerPort: 9306
+          volumeMounts:
+            - name: upstream-ca
+              mountPath: /run/db
+              readOnly: true
           livenessProbe:
             httpGet:
               path: /health
@@ -64,6 +70,14 @@ spec:
             limits:
               cpu: "2"
               memory: "512Mi"
+      volumes:
+        - name: upstream-ca
+          secret:
+            secretName: simpledb-runtime
+            defaultMode: 288
+            items:
+              - key: ca.crt
+                path: ca.crt
 ---
 apiVersion: v1
 kind: Service

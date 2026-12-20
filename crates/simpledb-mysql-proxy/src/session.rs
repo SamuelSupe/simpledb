@@ -2,9 +2,10 @@ use crate::ServerCtx;
 use crate::auth::{AuthenticatedIdentity, MysqlStream, perform_handshake};
 use crate::config::{ProxyError as E, ProxyResult as Res, ensure};
 use crate::interceptor::{
-    ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_RO, UP_SESS, UP_TX, classify_statement,
-    count_placeholders, is_select_write, parse_show_vars_like, parse_tx_begin, parse_use,
-    split_sql_statements, sql_like_ci, validate_prepared_sql,
+    ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_NO_BATCH, UP_RO, UP_SESS, UP_TX,
+    classify_statement, count_placeholders, has_last_insert_id_hint, is_select_write,
+    parse_show_vars_like, parse_tx_begin, parse_use, split_sql_statements, sql_like_ci,
+    validate_prepared_sql,
 };
 use crate::protocol::*;
 use crate::upstream::{
@@ -82,6 +83,7 @@ struct ConnState {
     lsn: Lsn,
     global_ts: u64,
     sid: Option<Uuid>,
+    sid_lid_synced: u64,
     tx: Option<(String, bool, Iso)>,
     next_stmt: u32,
     stmts: HashMap<u32, PreparedStmt>,
@@ -197,6 +199,7 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         lsn: 0,
         global_ts: 0,
         sid: None,
+        sid_lid_synced: 0,
         tx: None,
         next_stmt: 1,
         stmts: HashMap::new(),
@@ -290,8 +293,20 @@ impl ConnState {
         let o = self.opts(bin, more);
         self.io.write_datum_rs("", o, cols, rows).await
     }
-    async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
-        match self.up.query(&self.qreq(sql, params, ro, dur)).await {
+    async fn run_q_impl(
+        &mut self,
+        sql: &str,
+        params: &[D],
+        ro: bool,
+        dur: Dur,
+        no_tx: bool,
+        allow_sess_heal: bool,
+    ) -> Res<UpRes> {
+        let mut req = self.qreq(sql, params, ro, dur);
+        if no_tx {
+            req.tx_id = None;
+        }
+        match self.up.query(&req).await {
             Ok(r) => {
                 self.observe(r.meta, r.lsn);
                 Ok(r)
@@ -302,9 +317,43 @@ impl ConnState {
                 if gone {
                     let _ = self.drop_tx();
                 }
+                let sess_expired = self.sid.is_some()
+                    && self.tx.is_none()
+                    && matches!(&e, E::Mysql(1054, _, m, _) if m.to_ascii_lowercase().contains("expired sql session") || m.to_ascii_lowercase().contains("invalid or expired sql session"));
+                if sess_expired {
+                    self.sid = None;
+                    self.sid_lid_synced = 0;
+                    if allow_sess_heal {
+                        // Self-heal long-lived pooled connections after upstream 1h session expiry.
+                        let custom_mode = !self
+                            .vars
+                            .effective_sql_mode()
+                            .eq_ignore_ascii_case(crate::interceptor::DEFAULT_SQL_MODE);
+                        if self.ctx.cfg.eager_sql_session || custom_mode {
+                            self.ensure_session().await?;
+                            if custom_mode {
+                                let mode = self.vars.effective_sql_mode().to_string();
+                                let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
+                                let mut sreq = self.qreq(&ssql, &[], false, dur);
+                                (sreq.tx_id, sreq.read_pref) = (None, ReadPreference::Primary);
+                                let _ = self.up.query(&sreq).await;
+                            }
+                        }
+                        let mut retry = self.qreq(sql, params, ro, dur);
+                        if no_tx {
+                            retry.tx_id = None;
+                        }
+                        let r = self.up.query(&retry).await?;
+                        self.observe(r.meta, r.lsn);
+                        return Ok(r);
+                    }
+                }
                 Err(e)
             }
         }
+    }
+    async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
+        self.run_q_impl(sql, params, ro, dur, false, true).await
     }
     fn drop_tx(&mut self) -> Option<(String, bool, Iso)> {
         self.tx.take().inspect(|_| {
@@ -328,6 +377,7 @@ impl ConnState {
             let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
         }
         if let Some(s) = self.sid.take() {
+            self.sid_lid_synced = 0;
             let p = format!("/v1/sessions/{s}");
             let _ = self
                 .up
@@ -351,6 +401,7 @@ impl ConnState {
             {
                 Ok(_) | Err(E::Mysql(1049, ..)) => {
                     self.sid = None;
+                    self.sid_lid_synced = 0;
                 }
                 Err(e) => return Err(e),
             }
@@ -465,8 +516,7 @@ impl ConnState {
         match cmd {
             COM_QUIT => return Ok(false),
             COM_PING => {
-                let up = self.up.health().await;
-                ensure!(up, E::mysql(2013, "08S01", "upstream unreachable"));
+                self.up.ping_conn().await?;
                 self.io.send_ok(caps, fl, None).await?;
             }
             COM_STATISTICS => {
@@ -676,8 +726,18 @@ impl ConnState {
         let all_ro = acts
             .iter()
             .all(|a| matches!(a, A::Upstream { f } if f & UP_RO != 0));
+        // For autocommit multi-write batches, execute sequentially so earlier committed statements
+        // emit their OK(MORE_RESULTS_EXISTS) packets accurately if a later statement errors.
+        if !all_ro && self.tx.is_none() {
+            for (idx, (&s, &a)) in sqls.iter().zip(acts).enumerate() {
+                let s_ro = matches!(a, A::Upstream { f } if f & UP_RO != 0);
+                let o = self.opts(false, more || idx + 1 < sqls.len());
+                self.exec_up(s, &[], s_ro, dur, o).await?;
+            }
+            return Ok(());
+        }
         // Always preserve configured `dur` (never silently downgrade Sync writes to Async);
-        // send contiguous batch in one `/v1/query` round-trip.
+        // send contiguous read-only or in-tx batch in one `/v1/query` round-trip.
         self.exec_part(sqls, acts, all_ro, dur, more).await
     }
 
@@ -692,6 +752,9 @@ impl ConnState {
         }
         if let Some(l) = lid {
             self.vars.last_insert_id = l;
+            if self.sid.is_some() {
+                self.sid_lid_synced = l;
+            }
         }
         self.vars.last_affected = aff;
         Ok(())
@@ -745,18 +808,16 @@ impl ConnState {
                             "Variable 'sql_mode' can't be set to that value"
                         )
                     );
-                }
-                if staged.commit_tx && self.tx.is_some() {
-                    self.end_tx(true).await?;
-                }
-                if let Some(ref mode) = staged.sql_mode
-                    && mode_changed
-                {
+                    // Forward `SET sql_mode` BEFORE committing any active tx (`SET autocommit=1, sql_mode=...`)
+                    // so a rejected sql_mode never partially commits the transaction.
                     self.ensure_session().await?;
                     let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(mode));
                     let mut req = self.qreq(&ssql, &[], false, dur);
                     (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
                     self.up.query(&req).await?;
+                }
+                if staged.commit_tx && self.tx.is_some() {
+                    self.end_tx(true).await?;
                 }
                 self.vars.apply_staged(staged);
                 ok_db = Some(None);
@@ -817,8 +878,21 @@ impl ConnState {
                 self.rs(&res.columns, &res.rows, bin, more).await?;
             }
             A::Upstream { f } => {
+                let is_temp_ddl = f & UP_DDL != 0 && f & UP_COMMIT == 0;
                 if f & UP_SESS != 0 {
                     self.ensure_session().await?;
+                    if self.vars.last_insert_id > 0
+                        && self.sid_lid_synced != self.vars.last_insert_id
+                        && has_last_insert_id_hint(sql)
+                    {
+                        let sync_sql =
+                            format!("SELECT LAST_INSERT_ID({})", self.vars.last_insert_id);
+                        let mut sreq = self.qreq(&sync_sql, &[], false, dur);
+                        (sreq.tx_id, sreq.read_pref) = (None, ReadPreference::Primary);
+                        if self.up.query(&sreq).await.is_ok() {
+                            self.sid_lid_synced = self.vars.last_insert_id;
+                        }
+                    }
                 }
                 let need = !self.vars.autocommit && self.tx.is_none() && f & UP_TX != 0;
                 if f & UP_COMMIT != 0 && self.tx.is_some() {
@@ -827,7 +901,33 @@ impl ConnState {
                     self.begin_tx(None, None).await?;
                 }
                 let o = self.opts(bin, more);
-                self.exec_up(sql, ps, f & UP_RO != 0, dur, o).await?;
+                // Temporary-table DDL must NEVER attach/commit active `self.tx`.
+                let allow_heal = f & UP_SESS == 0;
+                let r = self
+                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, is_temp_ddl, allow_heal)
+                    .await?;
+                // Sync local `last_insert_id` when `SELECT LAST_INSERT_ID(expr)` ran upstream.
+                if r.last_insert_id.is_none()
+                    && has_last_insert_id_hint(sql)
+                    && r.columns.len() == 1
+                    && r.rows.len() == 1
+                    && r.columns[0]
+                        .name
+                        .to_ascii_uppercase()
+                        .contains("LAST_INSERT_ID")
+                    && let Some(val) = r.rows[0].first()
+                {
+                    let parsed = match val {
+                        D::UInt64(u) => Some(*u),
+                        D::Int64(i) if *i >= 0 => Some(*i as u64),
+                        _ => None,
+                    };
+                    if let Some(u) = parsed {
+                        self.vars.last_insert_id = u;
+                        self.sid_lid_synced = u;
+                    }
+                }
+                self.apply_res(&r, o).await?;
             }
         }
         if let Some(db) = ok_db {
@@ -938,7 +1038,7 @@ impl ConnState {
 }
 
 fn is_batchable(a: A) -> bool {
-    matches!(a, A::Upstream { f } if f != 0 && f & (UP_DDL | UP_COMMIT | UP_SESS) == 0)
+    matches!(a, A::Upstream { f } if f != 0 && f & (UP_DDL | UP_COMMIT | UP_SESS | UP_NO_BATCH) == 0)
 }
 fn find_tx_batch_end(acts: &[A], begin: usize) -> Option<usize> {
     let lim = (begin + 1 + MAX_BATCH).min(acts.len());
