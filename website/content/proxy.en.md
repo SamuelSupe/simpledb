@@ -1,0 +1,30 @@
+SimpleDB v2.3.0 adds a standalone MySQL v10 protocol proxy. Use the mysql CLI, JDBC, mysql2 or PyMySQL to connect. The proxy translates the wire protocol. See [SQL and JSONB](docs/sql.html) for the SQL features the engine supports.
+
+## Build and run the proxy
+
+Follow the [quick start](docs/) to run a server at `127.0.0.1:8000`. Use a source checkout that includes `simpledb-mysql-proxy` (v2.3.0 or later). Open another terminal at the repository root.
+
+```bash
+cargo build --release --locked --bin simpledb-mysql-proxy
+./target/release/simpledb-mysql-proxy \
+  --listen 127.0.0.1:3306 \
+  --admin-listen 127.0.0.1:9306 \
+  --upstream http://127.0.0.1:8000
+```
+
+## Connect a MySQL client
+
+This example assumes a local development server with the default quick start settings.
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u root --protocol=TCP \
+  -e "SELECT VERSION(), 1 + 1;"
+```
+
+Clients connect on port `3306`. The management listener on port `9306` serves `/health`, `/ready` and `/metrics`. If a port is in use, update both the listener and the corresponding client.
+
+## Connect to a native cluster
+
+Use `--require-native` to require cluster identity discovery. Point `--upstream` at the SQL service and use `--upstream-tls-ca` to supply the CA file. Interactive transactions need the upstream session to stay on the same node.
+
+The proxy reads `/v1/identity` at connection time and pins the cluster UUID and generation. A generation change closes old connections. For writes with an unknown outcome, [check the transaction receipt](docs/cluster.html#part-10) before retrying. See [Kubernetes operations](docs/kubernetes.html) for deployment details.

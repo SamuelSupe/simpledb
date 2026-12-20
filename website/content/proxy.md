@@ -1,0 +1,30 @@
+从 v2.3.0 起，SimpleDB 提供独立的 MySQL v10 协议代理。应用可使用 mysql 命令行、JDBC、mysql2、PyMySQL 等客户端。代理负责转换协议，SQL 语法支持范围请参阅 [SQL 与 JSONB](docs/sql.html)。
+
+## 编译与启动
+
+先按[快速开始](docs/)启动监听 `127.0.0.1:8000` 的单机服务。下列命令需要包含 `simpledb-mysql-proxy` 的 v2.3.0 或更新版本源码。在仓库根目录打开另一个终端，执行以下命令。
+
+```bash
+cargo build --release --locked --bin simpledb-mysql-proxy
+./target/release/simpledb-mysql-proxy \
+  --listen 127.0.0.1:3306 \
+  --admin-listen 127.0.0.1:9306 \
+  --upstream http://127.0.0.1:8000
+```
+
+## 连接 MySQL 客户端
+
+以下示例仅用于本机开发，假设后端使用快速开始中的默认设置。
+
+```bash
+mysql -h 127.0.0.1 -P 3306 -u root --protocol=TCP \
+  -e "SELECT VERSION(), 1 + 1;"
+```
+
+业务端口为 `3306`。管理端口 `9306` 单独提供 `/health`、`/ready` 和 `/metrics`。如果本机端口已被占用，请同步调整代理和客户端的端口。
+
+## 连接原生集群
+
+使用 `--require-native` 可要求上游提供原生集群身份。配置 `--upstream` 指向集群 SQL 服务，并用 `--upstream-tls-ca` 指定上游 CA 文件。交互式事务需要上游会话保持在同一节点。
+
+代理连接时读取 `/v1/identity`，并绑定集群 UUID 和代际。遇到代际变化时，旧连接会断开。对结果未知的写入，应先[查证事务结果](docs/cluster.html#part-10)，再决定是否重试。部署示例见 [Kubernetes 运维](docs/kubernetes.html)。

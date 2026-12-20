@@ -1,0 +1,18 @@
+{
+  "name": "simpledb-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node src/build.mjs",
+    "preview": "python3 -m http.server 4270 --directory dist"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "highlight.js": "^11.13.0",
+    "markdown-it": "^14.3.4"
+  }
+}
