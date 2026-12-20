@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:8000/v1/query \
   -d '{"sql":"SELECT 1 + 1 AS result"}'
 ```
 
-确认响应中的 `rows` 为 `[[2]]`。同一条 SQL 也可以在 Studio 的查询编辑器中执行。
+确认响应中的 `rows` 为 `[[2]]`。也可以在 Studio 中新建查询标签页，输入 `SELECT 1 + 1 AS result` 并点击「运行」。参阅 [Studio 控制台](docs/studio.html) 了解连接设置、参数绑定和结果导出。
 
 ## 4. 写入并读取 JSON
 

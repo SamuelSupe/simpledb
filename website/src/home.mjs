@@ -75,7 +75,7 @@ export function home(en) {
   </section>
   <section class="examples wrap">
     <div><h2>${en ? 'Query JSON with SQL' : '用 SQL 查询 JSON'}</h2>
-      <p>${en ? 'Run the SQL example in Studio to create a table and insert a user. Then read the same JSON field over HTTP or with an SDK.' : '在 Studio 中运行 SQL 示例，创建用户表并写入一条记录。随后用 HTTP 或 SDK 读取同一个 JSON 字段。'}</p>
+      <p>${en ? 'Run the SQL example in <a href="docs/studio.html">Studio</a> to create a table and insert a user. Then read the same JSON field over HTTP or with an SDK.' : '在 <a href="docs/studio.html">Studio 控制台</a>中运行 SQL 示例，创建用户表并写入一条记录。随后用 HTTP 或 SDK 读取同一个 JSON 字段。'}</p>
       <a class="more" href="docs/sdk.html">${en ? 'Explore the SDKs' : '查看各语言 SDK'} ${icon('arrow')}</a>
     </div>
     <div class="snippet" data-switch>

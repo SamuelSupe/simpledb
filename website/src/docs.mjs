@@ -15,6 +15,7 @@ function documents(en) {
   const groups = [
     [en ? 'Getting started' : '入门', [
       ['index', '快速开始', 'Quick start', article('quickstart')],
+      ['studio', 'Studio 控制台', 'Studio console', chapters.get(11)],
       ['concepts', '核心概念与存储', 'Concepts and storage', chapters.get(1)],
       ['build', '环境准备与编译', 'Build from source', chapters.get(2)],
       ['cli', '命令行入门', 'Using the CLI', chapters.get(3)],
@@ -63,7 +64,11 @@ md.renderer.rules.td_open = (tokens, i, options, env, renderer) => {
 }
 md.renderer.rules.table_close = () => '</table></div>'
 
-const hrefs = { 'NATIVE_CLUSTER.md': 'docs/cluster.html', 'NATIVE_OPERATIONS.md': 'docs/kubernetes.html' }
+const hrefs = {
+  '#11-simpledb-studio': 'docs/studio.html',
+  'NATIVE_CLUSTER.md': 'docs/cluster.html',
+  'NATIVE_OPERATIONS.md': 'docs/kubernetes.html',
+}
 md.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
   const token = tokens[i]
   const href = token.attrGet('href')

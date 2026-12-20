@@ -18,6 +18,7 @@
 8. [Multi-Language SDKs & ORM Adapters](#8-multi-language-sdks--orm-adapters)
 9. [Observability, Security, Benchmarking & Troubleshooting](#9-observability-security-benchmarking--troubleshooting)
 10. [Multi-Raft Distributed Partitioning, Cross-Shard 2PC & Global SQL](#10-multi-raft-distributed-partitioning-cross-shard-2pc--global-sql)
+11. [SimpleDB Studio (Console UI)](#11-simpledb-studio)
 
 ---
 
@@ -92,9 +93,7 @@ ls -lh target/release/simpledb target/release/simpledb-cli target/release/simple
 
 This starts a single-node server listening on `127.0.0.1:8000` with embedded SimpleDB Studio (`http://127.0.0.1:8000/ui`) and OpenAPI 3.1 docs (`http://127.0.0.1:8000/v1/docs`). Use `--storage memory://` for an ephemeral in-memory instance.
 
-In Studio, use the yellow **Run** button to execute the selection or the statement at the cursor. **Run all** executes every statement in the current tab. The status bar shows connection health, LSN, and query timings. Studio opens in light mode on first use. Use the moon or sun button at the top right to switch themes. Your browser remembers the selection.
-
-Click a column header to cycle through ascending, descending, and original order. Click a cell to inspect it. The selection follows the record when you sort, and the inspector closes if a filter hides the record. Each new query starts with all rows visible. In narrow windows, use **Transaction settings** next to **Begin Tx** to choose the isolation level and read-only mode. Press Esc to close menus and dialogs. Drag a divider or focus it and use the arrow keys to resize a pane.
+To try SQL in a browser, follow the [Studio console guide](#11-simpledb-studio) and run a query in a new tab without creating any tables. For the command line, continue to the next step.
 
 ### Step 2: Connect via Interactive CLI
 
@@ -895,6 +894,27 @@ In addition to `memory://`, `file:///path`, and `s3://bucket/prefix`, SimpleDB n
 | `401 Unauthorized` with `--auth-enabled` | Create a tenant via `POST /v1/admin/tenants` to obtain a tenant API key (`Authorization: Bearer <key>`), and use `--admin-token` for `/v1/admin/*`. |
 | `409 GENERATION_MISMATCH` on Multi-Raft requests | The cluster underwent an S3 restore or generation change. Call `GET /v1/identity` to obtain the new `cluster_uuid` and `generation` before opening a fresh connection. |
 
+### 9.6 Investigate slow queries in Studio
+
+Select your tenant and database in the [Studio console](#11-simpledb-studio) and run these statements individually. The first lists queries running for the current tenant. The second ranks the ten SQL templates with the highest cumulative execution time on this node.
+
+```sql
+SHOW FULL PROCESSLIST;
+
+SELECT template_sql, calls, errors, total_ms, p95_ms, last_trace_id
+FROM information_schema.statement_stats
+ORDER BY total_ms DESC
+LIMIT 10;
+```
+
+Compare `calls` with `p95_ms` to distinguish frequent calls from slow individual executions. If tracing is enabled, use `last_trace_id` to find the most recent call in your tracing system. For an active query, inspect its ID and state in the process list. An administrator can check `GET /v1/admin/diagnostics/queries` on the node that listed it.
+
+If you ran the Studio sample script, inspect how the database reads the `events` table. **`EXPLAIN ANALYZE` executes the query.** Check `scan_visible_rows` for visible rows scanned, `zonemap_blocks_skipped` for blocks skipped and `peak_mem_bytes` for peak memory usage in bytes.
+
+```sql
+EXPLAIN ANALYZE SELECT * FROM events WHERE id >= 1;
+```
+
 ---
 
 ## 10. Multi-Raft Distributed Partitioning, Cross-Shard 2PC & Global SQL
@@ -968,3 +988,73 @@ EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY re
 - **Interactive Global Transactions (`POST /v1/tx/begin`)**: Supports `repeatable_read`, `strict_snapshot`, and `read_committed`.
 - **Distributed Relational Execution & Bounded Spill**: Supports colocated joins, broadcast joins, batched PK lookups, disk-spilling partitioned hash joins (bounded by query memory quotas and a 1 GiB temp-file cap), two-stage partial aggregation, and distributed Top-K merges.
 - **History GC & S3 Disaster Recovery**: Advance MVCC history watermarks via `simpledb cluster gc-native`, and validate or rebuild clusters from S3 via `verify-native-base`, `inspect-archive`, and `restore-native`.
+
+---
+
+## 11. SimpleDB Studio
+
+SimpleDB Studio is the built-in web console (Console UI). Start the server and open [http://127.0.0.1:8000/ui](http://127.0.0.1:8000/ui). For another instance, append `/ui` to its HTTP or HTTPS address. No separate frontend deployment is required. If Studio opens in Chinese, click **EN** at the top right.
+
+### 11.1 Run your first query
+
+Click **+** in the editor tab bar and paste the following SQL into the blank tab. Place the cursor inside the statement and click the yellow **Run** button. The grid below the editor should show one row with `5` in the `total` column.
+
+```sql
+SELECT 2 + 3 AS total;
+```
+
+The first tab opens with a sample script. **Use Run all on that script only in a test database.** It creates the `events` table and an index, inserts four rows, then selects records for `Shanghai`. Each subsequent run inserts another four rows.
+
+### 11.2 Connect and sign in
+
+1. Click the connection name in the top bar to open **Connection Settings**. Leave the endpoint blank to use the node serving Studio. Both the tenant and database initially use `default`. Switch databases in the top bar.
+2. Leave the API key blank for a local instance with authentication disabled. Otherwise, enter an API key or select **OIDC SSO / JWT** to sign in or paste a JWT. Omit the `Bearer` prefix when entering a token.
+3. Click **Test Connection**, then **Save**. The test checks node health through `/v1/health`. It does not verify table access. If you are connected but a table is missing, check the tenant, database and permissions of the current identity, then refresh **Schema**.
+
+By default, credentials last only for the current browser tab's session. Enabling persistence also saves them in `localStorage`. Studio stores editor tabs, including SQL and parameter values, query history and custom snippets in the browser. Avoid entering sensitive data on shared devices.
+
+### 11.3 Browse the schema and reuse SQL
+
+- In **Schema**, filter by table, column or index name. Expand a table to inspect its columns and indexes. Hover over a table to view its DDL, insert its name or click **Preview 100 rows** to run `SELECT … LIMIT 100` in a new tab.
+- In **History**, search by SQL text, star queries or load them into the editor. Check the target database and active transaction before running a query again.
+- In **Snippets**, open a built-in template or save SQL for reuse. In an empty database, loading the sample script replaces the current tab's contents. Save your draft first.
+
+### 11.4 Choose a run mode and bind parameters
+
+| Action | What runs |
+| --- | --- |
+| Run / Run Selection | The selected SQL, or the statement at the cursor if nothing is selected. |
+| Run all | Every statement in the current tab, in order. In autocommit mode, an error leaves earlier committed writes in place. |
+| Run menu → Run All (Atomic Tx) | Multiple statements in one transaction. Use this for writes that must succeed together. Unavailable during an interactive transaction or Time Travel. |
+| Run menu → Stream (NDJSON) | The selection or current statement, with rows displayed as they arrive. The browser retains received rows, so use `LIMIT` for large tables. |
+
+To try bound parameters, enter this query in a new tab. Click **Params → Raw JSON Array**. Replace the entire default value `[]` with `[2, 3]`, then click **Run**. Studio binds the two values to the `?` placeholders in order. The result is again `5`.
+
+```sql
+SELECT ? + ? AS total;
+```
+
+You can also set the type and value of each parameter in the form. Multi-statement batches and **Explain** do not use values from the parameter panel. Run parameterized statements individually and substitute sample literals when inspecting a plan.
+
+### 11.5 Inspect results, query plans and exports
+
+After running a script, switch between individual results in the results pane. The status bar shows connection health, LSN and query timings. Click **Explain** to inspect the access path, chosen index and raw EXPLAIN JSON.
+
+- Click a column header to cycle through ascending, descending and original order. Filtering applies only to the returned rows. The selected cell follows its record when sorting. Filtering out the record closes the inspector.
+- Click a cell for details. In the sample table's `payload` column, search the JSON tree for a key or value and insert a path expression into the editor.
+- **Export** uses the **filtered rows in their current order**. Download CSV, JSON, JSONL or SQL INSERT statements, or copy TSV or a Markdown table. Clear the filter to export every row returned by the query. A preview is still limited to 100 rows.
+
+### 11.6 Transactions, savepoints and Time Travel
+
+To review changes before committing, choose an isolation level, set **Read-Only** as needed and click **Begin Tx**. In narrow windows, open **Transaction settings** to see these options. **All editor tabs on the same Studio page share the active transaction.**
+
+1. Run a write and check the result with `SELECT`. Create a savepoint before making further edits. Roll back to that savepoint to undo only the later changes.
+2. Click **Commit** to keep your changes or **Rollback** to discard the transaction. DDL on regular tables or indexes commits earlier writes first. A subsequent rollback cannot undo those writes.
+3. To compare historical data, finish the transaction and open **Time Travel** in the top bar. Enter a retained LSN and click **Apply**, or select a recent session LSN directly. When the read-only snapshot banner appears, rerun the query. Click **Exit Time Travel** and rerun it to see current data.
+
+### 11.7 Shortcuts and troubleshooting
+
+Press `Ctrl+Enter` to run the current statement or selection, `Ctrl+Shift+Enter` to run the entire tab and `Ctrl+E` to explain a query. On macOS, use `⌘` instead of `Ctrl` for these three shortcuts. Use `Shift+Alt+F` to format SQL and `Esc` to close menus and dialogs. The top right has the shortcut list, language switch and light/dark theme toggle. Drag a divider or focus it and press the arrow keys to resize a pane.
+
+- **Did my write succeed after I clicked Stop or lost the connection?** Stopping the wait for a response does not establish that the write rolled back. Check the data before retrying. If you have the transaction receipt ID, look it up with `GET /v1/tx/status/{tx_id}`.
+- **What should I do if Studio reports “Cluster identity changed”?** Record any pending request keys before clicking **Reconnect** and authenticating again. The transaction status endpoint requires a transaction receipt ID. Do not pass a pending request key as the ID.

@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-20
+
+### Added
+
+- Operators can scrape HTTP and SQL latency histograms, inspect Native Multi-Raft activity and correlate requests across the MySQL proxy and database with OpenTelemetry traces. A separate metrics listener and a bearer token for scrapes are optional.
+- `SHOW FULL PROCESSLIST` and `information_schema.statement_stats` expose active queries and SQL digest statistics for the current tenant. `EXPLAIN ANALYZE` reports scan counts and peak memory. Administrators can inspect and cancel queries on the serving node and adjust its log filter at runtime.
+- The bilingual documentation site includes a searchable [Studio console guide](docs/USER_GUIDE_EN.md#11-simpledb-studio), setup instructions for the MySQL proxy and links to the deployment guides.
+
+### Changed
+
+- SimpleDB Studio opens in a light theme with a yellow Run button. The selection follows the same record when sorting, and the inspector closes when a filter hides that record. Narrow windows have a separate transaction settings menu.
+
 ### Fixed
 
 - Native DDL now checks the original catalog job for up to the configured Raft request timeout after an incomplete acknowledgement. A participant can finish its election without the coordinator prematurely reporting an unknown outcome.

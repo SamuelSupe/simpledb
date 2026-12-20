@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:8000/v1/query \
   -d '{"sql":"SELECT 1 + 1 AS result"}'
 ```
 
-Check that the response contains `[[2]]` in the `rows` field. You can also run the same SQL in the Studio query editor.
+Check that the response contains `[[2]]` in the `rows` field. You can also open a new tab in Studio, enter `SELECT 1 + 1 AS result` and click **Run**. See the [Studio console guide](docs/studio.html) for connection settings, parameter binding and result exports.
 
 ## 4. Write and read JSON
 

@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.3.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.3.0)
+[![Release](https://img.shields.io/badge/release-v2.4.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.4.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -28,6 +28,8 @@
 ---
 
 ## ✨ Highlights
+
+**New in [v2.4.0](https://github.com/SamuelSupe/simpledb/releases/tag/v2.4.0)** · [Explore Studio](https://samuelsupe.github.io/simpledb/en/docs/studio.html) · [Investigate slow queries](https://samuelsupe.github.io/simpledb/en/docs/operations.html#part-6) · [Read the release notes](CHANGELOG.md#240---2026-12-20)
 
 <table>
   <tr>
@@ -132,7 +134,9 @@ Launch a single-node SimpleDB server with embedded **SimpleDB Studio** in one co
   --storage file:///tmp/simpledb-demo
 ```
 
-Open **SimpleDB Studio** in your browser at **`http://127.0.0.1:8000/ui`**, explore interactive API docs at **`http://127.0.0.1:8000/v1/docs`**, or query directly via `curl`:
+Open [SimpleDB Studio](http://127.0.0.1:8000/ui) and follow the console guide in [English](docs/USER_GUIDE_EN.md#11-simpledb-studio) or [中文](docs/USER_GUIDE.md#11-simpledb-studio) to run a query, inspect JSON and export results.
+
+You can also explore the [interactive API docs](http://127.0.0.1:8000/v1/docs) or query directly with `curl`.
 
 ```bash
 # Create a table & insert rows (returns X-DB-LSN & X-DB-Durable-LSN)
@@ -232,8 +236,10 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.3.0 .
+docker build -t simpledb:v2.4.0 .
 ```
+
+Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.
 
 See [**Native Kubernetes Deployment & Controlled Upgrades**](docs/NATIVE_OPERATIONS.md) for host inventory anti-affinity, Secret/PKI setup, zero-downtime rolling upgrades, and scaling workflows.
 
@@ -308,7 +314,8 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions (bounded memory under default 64 MiB quota) |
 | `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench (with OIDC PKCE / JWT login) & RBAC-filtered schema API |
 | `GET /v1/docs` · `GET /v1/openapi.json` | Interactive OpenAPI 3.1 documentation explorer & schema |
-| `GET /v1/metrics` · `GET /v1/health` | Prometheus metrics (with 500-tenant cardinality guard) & health/readiness checks |
+| `GET /v1/metrics` · `GET /v1/health` · `GET /v1/ready` | Prometheus metrics, health and readiness. Configure a separate listener with `--metrics-bind` and protect scrapes with `SIMPLEDB_METRICS_AUTH_TOKEN`. |
+| `GET /v1/admin/diagnostics/statements` · `GET /v1/admin/diagnostics/queries` | SQL digest statistics and active queries on the addressed node |
 
 ---
 
