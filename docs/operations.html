@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>监控与租户管理 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.3.0 开发文档 · 部署与运维 · 监控与租户管理">
+  <meta name="description" content="SimpleDB v2.4.0 开发文档 · 部署与运维 · 监控与租户管理">
   <link rel="alternate" hreflang="en" href="en/docs/operations.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,8 +30,8 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
-    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" aria-current="page">监控与租户管理</a>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" aria-current="page">监控与租户管理</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -53,8 +53,9 @@
 <li>客户端携带 W3C <code>traceparent</code> 请求头时，服务端自动串联父子 Span 并在响应头回传 <code>X-DB-Trace-Id</code>。</li>
 </ul>
 <h2 id="part-2">Prometheus 监控指标</h2>
-<p>访问任意节点的 <code>GET /v1/metrics</code>，重点关注：</p>
+<p>通过业务端口的 <code>GET /v1/metrics</code> 抓取指标，无需绑定集群代际。也可用 <code>--metrics-bind 127.0.0.1:9100</code> 开启独立 HTTP 端口，提供 <code>/metrics</code>、<code>/health</code> 和 <code>/ready</code>。设置 <code>SIMPLEDB_METRICS_AUTH_TOKEN</code> 或 <code>--metrics-auth-token</code> 后，两个端口的指标请求都需携带 <code>Authorization: Bearer &lt;metrics-token&gt;</code>。</p>
 <ul>
+<li><code>simpledb_http_request_duration_seconds</code> 按路由统计 HTTP 延迟，<code>simpledb_sql_query_duration_seconds</code> 按读、写和 DDL 统计 SQL 延迟，均为直方图。</li>
 <li><code>simpledb_tenant_queries_total</code> / <code>simpledb_tenant_writes_total</code> / <code>simpledb_tenant_rate_limited_total</code> / <code>simpledb_tenant_approx_storage_bytes</code> / <code>simpledb_tenant_memory_bytes_in_use</code></li>
 <li><code>simpledb_slow_queries_total</code> / <code>simpledb_deadlocks_total</code> / <code>simpledb_held_locks</code> / <code>simpledb_auth_failures_total</code></li>
 <li><code>simpledb_visible_lsn</code> / <code>simpledb_writer_epoch</code> / <code>simpledb_active_txns</code></li>
@@ -115,18 +116,27 @@
 <td data-label="排查建议">集群已发生 S3 恢复或代际切换；重新调用 <code>GET /v1/identity</code> 获取新的 <code>cluster_uuid</code> 与 <code>generation</code> 后建立新连接。</td>
 </tr>
 </tbody>
-</table></div>
+</table></div><h2 id="part-6">在 Studio 中定位慢查询</h2>
+<p>在 <a href="docs/studio.html">Studio 控制台</a> 中选定租户和数据库，逐条运行下面的 SQL。第一条列出当前租户正在执行的查询，第二条按累计耗时列出当前节点上开销最大的十类 SQL。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">FULL</span> PROCESSLIST;
+
+<span class="hljs-keyword">SELECT</span> template_sql, calls, errors, total_ms, p95_ms, last_trace_id
+<span class="hljs-keyword">FROM</span> information_schema.statement_stats
+<span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> total_ms <span class="hljs-keyword">DESC</span>
+LIMIT <span class="hljs-number">10</span>;</code></pre></div><p>结合 <code>calls</code> 和 <code>p95_ms</code> 判断累计耗时来自高频调用还是单次慢查询。已启用追踪时，可用 <code>last_trace_id</code> 关联最近一次调用的链路。需要实时排查时，查看进程列表中的查询 ID 和状态。管理员可在列出该查询的节点上通过 <code>GET /v1/admin/diagnostics/queries</code> 核对详情。</p>
+<p>如果运行过 Studio 的示例脚本，可以进一步检查 <code>events</code> 表的访问开销。<strong><code>EXPLAIN ANALYZE</code> 会实际执行查询</strong>。输出中的 <code>scan_visible_rows</code>、<code>zonemap_blocks_skipped</code> 和 <code>peak_mem_bytes</code> 分别表示扫描的可见行数、跳过的数据块数和峰值内存字节数。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>EXPLAIN ANALYZE <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> events <span class="hljs-keyword">WHERE</span> id <span class="hljs-operator">&gt;=</span> <span class="hljs-number">1</span>;</code></pre></div>
           </article>
           <nav class="pager" aria-label="相邻章节">
             <a rel="prev" href="docs/backup.html">上一篇<strong>备份与恢复</strong></a>
             
           </nav>
         </main>
-        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/operations.html#part-1">审计外送与 OpenTelemetry 分布式追踪</a><a href="docs/operations.html#part-2">Prometheus 监控指标</a><a href="docs/operations.html#part-3">多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">内置性能压测工具</a><a href="docs/operations.html#part-5">常见问题排查（FAQ）</a></nav>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/operations.html#part-1">审计外送与 OpenTelemetry 分布式追踪</a><a href="docs/operations.html#part-2">Prometheus 监控指标</a><a href="docs/operations.html#part-3">多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">内置性能压测工具</a><a href="docs/operations.html#part-5">常见问题排查（FAQ）</a><a href="docs/operations.html#part-6">在 Studio 中定位慢查询</a></nav>
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">

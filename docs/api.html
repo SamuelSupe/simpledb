@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>HTTP API 参考 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.3.0 开发文档 · 应用开发 · HTTP API 参考">
+  <meta name="description" content="SimpleDB v2.4.0 开发文档 · 应用开发 · HTTP API 参考">
   <link rel="alternate" hreflang="en" href="en/docs/api.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,8 +30,8 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
-    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" aria-current="page">HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" aria-current="page">HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -64,7 +64,7 @@
 </tr>
 <tr><td data-label="Header"><code>Idempotency-Key</code></td>
 <td data-label="方向">请求</td>
-<td data-label="说明">写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 <code>409</code>。</td>
+<td data-label="说明">写请求或事务提交的幂等键。在回执有效期内，同键同载荷可返回原结果。查询和批量事务接口拒绝同键不同载荷的请求，回执校验失败时返回 HTTP <code>400</code>。</td>
 </tr>
 <tr><td data-label="Header"><code>X-DB-Min-LSN</code></td>
 <td data-label="方向">请求</td>
@@ -103,7 +103,10 @@
 <td data-label="说明">当前响应对应的 LSN、节点角色与耗时（ms）。</td>
 </tr>
 </tbody>
-</table></div><p>没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，<code>SELECT n FROM slots WHERE id=1</code> 和 <code>SELECT n FROM slots WHERE id=22</code> 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。</p>
+</table></div><p>自动提交写入、预处理写入、批量事务和读写事务提交返回的 <code>X-SimpleDB-Tx-Id</code> 可用于查证原提交，即使写入匹配了 0 行。每笔独立提交应使用不同的事务 ID。命中幂等回执时，响应带有 <code>X-Idempotency-Replayed: true</code>，并沿用首次提交时记录的事务 ID。重试时传入的新 ID 不会产生第二笔提交。旧回执未保存事务 ID 时，重放响应省略该头。</p>
+<p>事务状态回执从生成起有效 5 分钟。遇到提交结果未知时，尽快用原 <code>X-SimpleDB-Tx-Id</code> 查证。<code>committed</code> 返回 <code>commit_lsn</code>，<code>expired</code> 表示回执已过期，<code>not_found</code> 表示当前未查到回执。后两种状态都不能证明事务已回滚。请结合原幂等键和业务数据核对，避免重复写入。</p>
+<p>单机在线建索引的同步回执对应索引进入 <code>Ready</code> 的提交。异步回执对应建索引任务被接受的提交。通过 <code>GET /v1/admin/jobs/indexes</code> 确认后台回填结果。</p>
+<p>没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，<code>SELECT n FROM slots WHERE id=1</code> 和 <code>SELECT n FROM slots WHERE id=22</code> 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。</p>
 <p>带有简单整数比较条件的 <code>SELECT</code> 也可复用解析结果。例如，<code>WHERE n=4 AND id&gt;=2 ORDER BY id LIMIT 1</code> 中的两个整数每次单独绑定，排序和条数限制保持原样。只有在解析树确认每个替换位置都是 <code>WHERE</code> 内列比较的右操作数时才复用。包含引号、注释或其他数值类型的条件交给原解析路径处理。</p>
 <p>主键定位的单列更新还会检查是否能直接修改已解码的行内值。仅当表没有生成列或 JSON 列、所有二级索引都是不依赖目标列的普通 B 树、行结构完整且全部行内存储时，才复用未变的列并跳过索引键重算。新增索引或表结构变化后重新判断。行锁、冲突检查、类型转换、非空约束和事务回滚沿用原有规则。</p>
 <p>非锁定的主键或二级索引有序扫描可以下推行数限制时，首批最多读取结果所需的键数，包含偏移量。过滤后行数不足时，在同一个快照上从上一次读取的位置继续扫描。所有分页共用扫描行数与内存配额。</p>
@@ -195,7 +198,7 @@ SELECT COUNT(&#x27;*&#x27;) AS `totalCount` FROM test_multi_sql;&#x27;&#x27;&#x2
 <span class="hljs-keyword">assert</span> count.<span class="hljs-property">column</span>s[<span class="hljs-number">0</span>][<span class="hljs-string">&quot;name&quot;</span>] == <span class="hljs-string">&quot;totalCount&quot;</span> <span class="hljs-keyword">and</span> count.<span class="hljs-property">rows</span> == [[<span class="hljs-number">3</span>]]</code></pre></div><ul>
 <li>单条语句仍返回顶层 <code>columns</code> 和 <code>rows</code>。多条语句的顶层这两个数组为空，<code>results</code> 按执行顺序为每条语句保留一个结果，包括建表和写入。顶层 <code>rows_affected</code> 为合计值，<code>lsn</code> 为最大值，<code>last_insert_id</code> 取最后一个非空值。Python DB-API 用 <code>cursor.nextset()</code> 切换到下一项。</li>
 <li>共享一个参数数组。<code>?</code> 按整段 SQL 中出现的顺序取值，<code>$1</code> 始终引用第一个参数。<code>USE</code> 会改变后续语句的当前库。每次最多提交 4096 条非空语句，共享请求超时和结果内存预算，按语句数计入配额。</li>
-<li>首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 <code>error.statement_index</code>。自动提交时，先前成功的写入保留。用相同的 <code>Idempotency-Key</code> 和相同请求重试时，已有提交记录的写入不会重复执行，查询会重新读取数据。</li>
+<li>首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 <code>error.statement_index</code>。自动提交时，先前成功的写入保留。用相同的 <code>Idempotency-Key</code> 和相同请求续跑未完成的脚本时，已有提交记录的写入不会重复执行，查询会重新读取数据。命中完整脚本回执时，直接返回原查询结果、各语句原始 LSN 和原顶层 LSN。</li>
 <li>多条查询默认各自读取快照。分页与总数需要同一快照时，请使用可重复读事务。传入 <code>X-Tx-ID</code> 时沿用已有事务，DDL 仍会隐式提交。需要整批 DML 一起回滚时可使用 <code>/v1/tx/batch</code>。</li>
 <li>事务控制和预处理语句请单独发送。流式查询、预处理接口以及批量接口的每一项仍只接收一条语句。表锁仍需在同一 <code>X-DB-Session-ID</code> 下执行。</li>
 </ul>
@@ -259,6 +262,27 @@ curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST h
 <tr><td data-label="方法与路径"><code>PATCH /v1/admin/diagnostics/config</code></td>
 <td data-label="说明">动态调整慢查询阈值：<code>{&quot;slow_query_threshold_ms&quot;: 50}</code></td>
 </tr>
+<tr><td data-label="方法与路径"><code>GET / PATCH /v1/admin/diagnostics/log-level</code></td>
+<td data-label="说明">读取或调整当前进程的日志过滤规则。PATCH 示例为 <code>{&quot;filter&quot;:&quot;info,simpledb_server=debug&quot;}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/statements?tenant=default&amp;sort=total_ms&amp;limit=50</code></td>
+<td data-label="说明">按 SQL 摘要查看调用次数、错误数和延迟。省略 <code>tenant</code> 时包含所有租户</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/diagnostics/statements/reset</code></td>
+<td data-label="说明">清空本节点所有租户的 SQL 摘要统计，返回清除的条目数 <code>cleared</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/queries?tenant=default</code></td>
+<td data-label="说明">列出本节点正在执行的查询及其 <code>query_id</code>。省略 <code>tenant</code> 时包含所有租户</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/diagnostics/queries/{query_id}/kill</code></td>
+<td data-label="说明">请求协作式取消查询。请发往列出该查询的节点，<code>killed</code> 为 <code>false</code> 表示未找到活跃查询</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/cluster/status</code></td>
+<td data-label="说明">查看本节点状态，Multi-Raft 模式还返回缓存和 RPC 统计</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/cluster/overview</code></td>
+<td data-label="说明">查看各节点的可达性和集群目录摘要，单机模式返回本机状态</td>
+</tr>
 <tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/locks</code></td>
 <td data-label="说明">查看实时锁表快照</td>
 </tr>
@@ -278,7 +302,8 @@ curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST h
 <td data-label="说明">查看在线 <code>CREATE INDEX</code> 异步回填任务状态</td>
 </tr>
 </tbody>
-</table></div>
+</table></div><p>在 Multi-Raft 模式下，管理请求需携带 <code>X-DB-Cluster-UUID</code> 和 <code>X-DB-Generation</code>。在 SQL 中，可用 <code>SHOW FULL PROCESSLIST</code> 或 <code>information_schema.processlist</code> 查看当前租户的活跃查询，用 <code>KILL QUERY &lt;id&gt;</code> 请求取消有权管理的查询，用 <code>information_schema.statement_stats</code> 查看当前租户的 SQL 摘要统计。</p>
+
           </article>
           <nav class="pager" aria-label="相邻章节">
             <a rel="prev" href="docs/transactions.html">上一篇<strong>分区与分布式事务</strong></a>
@@ -289,7 +314,7 @@ curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST h
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">

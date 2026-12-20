@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.3.0",
+    "version": "2.4.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
@@ -10,6 +10,7 @@
   ],
   "components": {
     "securitySchemes": {
+      "MetricsToken": { "type": "http", "scheme": "bearer", "description": "Scrape token configured with --metrics-auth-token or SIMPLEDB_METRICS_AUTH_TOKEN" },
       "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write / read_only, with optional RBAC roles & DB/table grants) or OIDC/JWT Bearer token" },
       "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster administrator token or OIDC JWT with configured admin_role" }
     },
@@ -277,7 +278,7 @@
     },
     "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
     "/v1/ready": { "get": { "tags": ["Observability"], "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
-    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Prometheus text metrics endpoint", "responses": { "200": { "description": "Prometheus exposition format" } } } },
+    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Scrape Prometheus metrics", "description": "Cluster generation headers are optional. When a metrics token is configured, use it on both the main and dedicated metrics ports.", "security": [{}, { "MetricsToken": [] }], "responses": { "200": { "description": "Prometheus text exposition format 0.0.4" }, "401": { "description": "Missing or invalid metrics token" } } } },
     "/v1/schema": {
       "get": {
         "tags": ["Query"],
@@ -377,6 +378,42 @@
     "/v1/admin/compact": { "post": { "tags": ["Admin"], "summary": "Trigger manual LSM compaction", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Compacted" } } } },
     "/v1/admin/diagnostics/slow-queries": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent slow queries", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Slow query ring buffer" } } } },
     "/v1/admin/diagnostics/config": { "patch": { "tags": ["Diagnostics"], "summary": "Update slow query threshold dynamically", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated config" } } } },
+    "/v1/admin/diagnostics/log-level": {
+      "get": { "tags": ["Diagnostics"], "summary": "Read the current process log filter", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Current filter" } } },
+      "patch": {
+        "tags": ["Diagnostics"], "summary": "Change the process log filter at runtime", "security": [{ "AdminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["filter"], "properties": { "filter": { "type": "string", "example": "info,simpledb_server=debug" } } } } } },
+        "responses": { "200": { "description": "Updated filter" } }
+      }
+    },
+    "/v1/admin/diagnostics/statements": {
+      "get": {
+        "tags": ["Diagnostics"], "summary": "Rank SQL digests on this node", "security": [{ "AdminToken": [] }],
+        "parameters": [
+          { "name": "tenant", "in": "query", "schema": { "type": "string" }, "description": "Tenant slug. Omit for all tenants." },
+          { "name": "sort", "in": "query", "schema": { "type": "string", "default": "total_ms" }, "description": "Descending by total_ms, calls, errors, max_ms, avg_ms, p99_ms or rows_total." },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 } }
+        ],
+        "responses": { "200": { "description": "Sort key, result count and statement statistics" } }
+      }
+    },
+    "/v1/admin/diagnostics/statements/reset": { "post": { "tags": ["Diagnostics"], "summary": "Clear SQL digest statistics for all tenants on this node", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Reset status and number of entries cleared" } } } },
+    "/v1/admin/diagnostics/queries": {
+      "get": {
+        "tags": ["Diagnostics"], "summary": "List active queries on this node", "security": [{ "AdminToken": [] }],
+        "parameters": [{ "name": "tenant", "in": "query", "schema": { "type": "string" }, "description": "Tenant slug. Omit for all tenants." }],
+        "responses": { "200": { "description": "Active count and queries with node-local query IDs" } }
+      }
+    },
+    "/v1/admin/diagnostics/queries/{query_id}/kill": {
+      "post": {
+        "tags": ["Diagnostics"], "summary": "Request cooperative cancellation of an active query", "security": [{ "AdminToken": [] }],
+        "parameters": [{ "name": "query_id", "in": "path", "required": true, "schema": { "type": "integer", "format": "uint64" }, "description": "ID from the active query list on this same node" }],
+        "responses": { "200": { "description": "Query ID and killed flag. False means no active query matched." } }
+      }
+    },
+    "/v1/admin/cluster/status": { "get": { "tags": ["Diagnostics"], "summary": "Inspect local node status", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Single-node status or Native node, cache and RPC statistics" } } } },
+    "/v1/admin/cluster/overview": { "get": { "tags": ["Diagnostics"], "summary": "Inspect cluster reachability and directory state", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Native peer status and directory summary, or local single-node status" } } } },
     "/v1/admin/diagnostics/locks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect active locks and wait-for graph", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Lock table snapshot" } } } },
     "/v1/admin/diagnostics/deadlocks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent deadlock cycles", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deadlock history" } } } },
     "/v1/admin/diagnostics/txns": { "get": { "tags": ["Diagnostics"], "summary": "List active interactive transactions", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Active txns" } } } },

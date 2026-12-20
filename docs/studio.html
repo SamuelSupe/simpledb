@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Studio 控制台 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.4.0 开发文档 · 入门 · Studio 控制台">
+  <link rel="alternate" hreflang="en" href="en/docs/studio.html">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css?v=2">
+  <link rel="stylesheet" href="assets/docs.css?v=2">
+  <script src="assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="en" hreflang="en" href="en/docs/studio.html" aria-label="Switch to English"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>English</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" aria-current="page">Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>入门</div>
+          <article>
+            <h1>Studio 控制台</h1>
+            <p>SimpleDB Studio 是内置的 Web 控制台（Console UI）。启动服务后，在浏览器打开 <a href="http://127.0.0.1:8000/ui">http://127.0.0.1:8000/ui</a>。连接其他实例时，用该节点的 HTTP 或 HTTPS 地址加上 <code>/ui</code>，无需单独部署前端。</p>
+<h2 id="part-1">运行第一条查询</h2>
+<p>点击编辑器标签栏的 <strong>+</strong>，在空白标签页中粘贴下面的 SQL。将光标放在语句内，点击黄色的「运行」，下方结果表应显示一行，<code>total</code> 为 <code>5</code>。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SELECT</span> <span class="hljs-number">2</span> <span class="hljs-operator">+</span> <span class="hljs-number">3</span> <span class="hljs-keyword">AS</span> total;</code></pre></div><p>首次打开时，编辑器里有一段示例脚本。<strong>仅在测试库中使用「全部运行」体验这段脚本</strong>。它会创建 <code>events</code> 表和索引，插入四行数据，再查询城市为 <code>Shanghai</code> 的记录。重复运行会追加数据。</p>
+<h2 id="part-2">配置连接与登录</h2>
+<ol>
+<li>点击顶栏的连接名称，打开「连接设置」。服务地址留空会使用当前页面所在节点。初始租户和数据库均为 <code>default</code>，可在顶栏切换数据库。</li>
+<li>本地未开启认证时，API Key 可留空。启用认证后，填入 API Key，或选择「OIDC SSO / JWT」登录或粘贴 JWT。直接填写令牌时省略 <code>Bearer</code> 前缀。</li>
+<li>点击「测试连接」，再点击「保存」。测试通过 <code>/v1/health</code> 检查节点状态，不验证查表权限。如果节点已连接却看不到预期的表，先检查租户、数据库和当前身份的权限，再刷新「结构」。</li>
+</ol>
+<p>凭证默认仅保存在当前浏览器标签页的会话中。勾选持久化后，凭证也会写入 <code>localStorage</code>。查询标签页中的 SQL 和参数、历史及自定义片段会保存在本地浏览器中，避免在共享设备上输入敏感内容。</p>
+<h2 id="part-3">浏览结构与复用 SQL</h2>
+<ul>
+<li>在「结构」中按表名、列名或索引名筛选，展开表查看列和索引。将鼠标移到表名上，可查看 DDL、插入标识符，或点击「预览前 100 行」在新标签页执行 <code>SELECT … LIMIT 100</code>。</li>
+<li>在「历史」中按 SQL 搜索、收藏或载入记录。再次执行前，先确认顶栏的目标库和当前事务。</li>
+<li>在「片段」中打开内置模板，或把常用 SQL 存为自定义片段。空库中的「加载示例脚本」会替换当前标签页的内容，请先保存草稿。</li>
+</ul>
+<h2 id="part-4">选择运行方式与绑定参数</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>操作</th>
+<th>执行范围</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="操作">运行 / 运行选区</td>
+<td data-label="执行范围">优先执行选中的 SQL。没有选区时执行光标所在的语句。</td>
+</tr>
+<tr><td data-label="操作">全部运行</td>
+<td data-label="执行范围">按顺序执行当前标签页的整段脚本。在自动提交模式下，后续语句出错不会撤销前面已提交的写入。</td>
+</tr>
+<tr><td data-label="操作">运行旁的下拉菜单 → 原子事务批量运行</td>
+<td data-label="执行范围">把多条语句放在同一事务中提交，适合必须一起成功的写入。已有交互式事务或正在查看历史快照时不可用。</td>
+</tr>
+<tr><td data-label="操作">运行旁的下拉菜单 → 流式运行 (NDJSON)</td>
+<td data-label="执行范围">逐步显示选区或当前语句返回的结果。浏览器仍会保留已接收的行，查询大表时建议加 <code>LIMIT</code>。</td>
+</tr>
+</tbody>
+</table></div><p>要试用绑定参数，在新标签页中输入下面的 SQL，点击「参数」→「原始 JSON 数组」。将输入框里的 <code>[]</code> 整体替换为 <code>[2, 3]</code>，再点击「运行」。两个 <code>?</code> 按出现顺序取值，结果仍为 <code>5</code>。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SELECT</span> ? <span class="hljs-operator">+</span> ? <span class="hljs-keyword">AS</span> total;</code></pre></div><p>也可以在表单中逐个指定参数类型和值。多语句批量运行和「执行计划」不会读取参数面板中的值。带参数的语句请逐条运行，查看执行计划时可换用具体的示例值。</p>
+<h2 id="part-5">查看结果、执行计划与导出</h2>
+<p>运行多条语句后，在结果区切换各条语句的结果。底栏显示连接状态、LSN 和查询耗时。「执行计划」可查看访问路径、命中索引及原始 EXPLAIN JSON。</p>
+<ul>
+<li>点击列名依次切换升序、降序和原始顺序。筛选只作用于本次查询返回的行。排序时选中的单元格跟随原记录，筛选隐藏该记录时检查器关闭。</li>
+<li>点击单元格查看详情。对示例表的 <code>payload</code> 列，可在 JSON 树中搜索键或值，将路径提取表达式插入编辑器。</li>
+<li>「导出」使用<strong>当前筛选和排序后的结果</strong>，支持 CSV、JSON、JSONL 和 SQL INSERT，也可复制为 TSV 或 Markdown 表格。要导出本次查询的所有行，先清空筛选。预览中的 <code>LIMIT 100</code> 仍然有效。</li>
+</ul>
+<h2 id="part-6">事务、保存点与时间旅行</h2>
+<p>需要在提交前检查写入时，选择隔离级别和是否只读，点击「开启事务」。窄窗口下可从「事务设置」打开这些选项。<strong>同一 Studio 页面内的查询标签页共享活动事务</strong>。</p>
+<ol>
+<li>运行写入语句，再执行 <code>SELECT</code> 核对结果。可在下一次修改前新建保存点，之后用「回滚到此」撤销保存点以后的修改。</li>
+<li>确认无误后点击「提交」，要放弃整笔事务则点击「回滚」。普通表或索引的 DDL 会先提交已有写入，不能依靠后续回滚撤销这些写入。</li>
+<li>要对比历史数据，先结束事务，再打开顶栏「时间旅行」。输入仍在保留范围内的 LSN 并点击「应用」，或直接选择最近会话中的 LSN。看到只读快照提示后，重新执行查询。点击「退出时间旅行」并再次查询即可查看当前数据。</li>
+</ol>
+<h2 id="part-7">快捷键与常见问题</h2>
+<p>使用 <code>Ctrl+Enter</code> 运行当前语句或选区，<code>Ctrl+Shift+Enter</code> 运行全部，<code>Ctrl+E</code> 查看执行计划。macOS 将这三组快捷键中的 <code>Ctrl</code> 换为 <code>⌘</code>。用 <code>Shift+Alt+F</code> 格式化 SQL，按 <code>Esc</code> 关闭菜单或弹窗。右上角可查看快捷键、切换中英文和浅色或深色主题。拖动分隔条或聚焦后按方向键可调整面板大小。</p>
+<ul>
+<li><strong>点击「停止」或连接中断后，写入是否成功？</strong> 停止等待响应不能证明写入已回滚。先核对业务数据，有事务回执 ID 时可用 <code>GET /v1/tx/status/{tx_id}</code> 查证，再决定是否重试。</li>
+<li><strong>出现「集群身份已变化」怎么办？</strong> 先记下页面列出的待查证请求键，再点击「重新连接」并重新认证。请求键和事务回执 ID 用途不同，请勿将请求键直接填入事务状态接口。</li>
+</ul>
+
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/">上一篇<strong>快速开始</strong></a>
+            <a rel="next" href="docs/concepts.html">下一篇<strong>核心概念与存储</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/studio.html#part-1">运行第一条查询</a><a href="docs/studio.html#part-2">配置连接与登录</a><a href="docs/studio.html#part-3">浏览结构与复用 SQL</a><a href="docs/studio.html#part-4">选择运行方式与绑定参数</a><a href="docs/studio.html#part-5">查看结果、执行计划与导出</a><a href="docs/studio.html#part-6">事务、保存点与时间旅行</a><a href="docs/studio.html#part-7">快捷键与常见问题</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.4.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="搜索文档">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

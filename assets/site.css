@@ -66,6 +66,7 @@ h1,h2,h3 {line-height:1.28;font-weight:600}
 .examples {display:grid;grid-template-columns:34% 58%;align-items:center;gap:8%;padding:100px 0}
 .examples h2 {font-size:clamp(26px,2.55vw,39px);letter-spacing:-.04em}
 .examples p {margin:20px 0 26px;line-height:1.9;color:var(--muted);text-wrap:pretty}
+.examples p a,.change strong a:hover {color:var(--link);text-decoration:underline;text-underline-offset:.18em}
 .more {gap:9px;font-weight:540;width:fit-content}
 .more:hover {color:var(--ink)}
 .snippet {border:1px solid #e3e3df;border-radius:12px;overflow:hidden;background:#fbfbf9;min-width:0;font-size:14px}

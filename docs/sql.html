@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>SQL 与 JSONB · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.3.0 开发文档 · 应用开发 · SQL 与 JSONB">
+  <meta name="description" content="SimpleDB v2.4.0 开发文档 · 应用开发 · SQL 与 JSONB">
   <link rel="alternate" hreflang="en" href="en/docs/sql.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,8 +30,8 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
-    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" aria-current="page">SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" aria-current="page">SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -147,6 +147,11 @@ EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword
 <span class="hljs-keyword">ROLLBACK</span> <span class="hljs-keyword">TO</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
 <span class="hljs-keyword">RELEASE</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
 <span class="hljs-comment">-- 最后调用 /v1/tx/commit 提交</span></code></pre></div><p>在交互式事务中执行普通表或索引 DDL 时，引擎先提交已有写入，再执行 DDL。即使 DDL 在执行时报错，先前的事务令牌也已结束。后续写入可重新开启事务。<code>/v1/tx/batch</code> 仍按接口约定原子执行整批语句。</p>
+<p><code>CREATE TEMPORARY TABLE</code> 和 <code>DROP TEMPORARY TABLE</code> 不会隐式提交事务，回滚也不会撤销临时表的创建或删除。<code>CREATE TEMPORARY TABLE ... AS SELECT</code> 可以读取当前事务尚未提交的修改。对临时表执行的 <code>INSERT</code>、<code>REPLACE</code>、<code>UPDATE</code> 和 <code>DELETE</code> 支持事务回滚和保存点。撤销这些修改所需的内存计入会话和租户配额。通过 HTTP 访问时，请在同一会话内沿用当前事务 ID。另一事务在写入者结束前读写同一临时表的行会收到错误 1205。</p>
+<p><code>CREATE TABLE ... LIKE</code> 优先复制当前会话的同名临时表结构。临时表同时检查主键和唯一索引。若多个键分别与不同的行冲突，<code>REPLACE</code> 会删除所有冲突行再插入一行。<code>INSERT ... ON DUPLICATE KEY UPDATE</code> 则更新匹配行，并检查更新后的约束。指定 <code>AUTO_INCREMENT=42</code> 时首个自动分配的 ID 为 42。删除行或回滚成功的语句不会回收已分配的 ID，<code>TRUNCATE TABLE</code> 将下一个 ID 重置为 1。自增范围耗尽时返回错误 1264。</p>
+<p>同一数据库中，当前会话的临时表优先于同名持久表。此规则适用于 Native 查询、<code>SHOW INDEX</code>、<code>SHOW PARTITIONS</code>，以及 <code>UPDATE ... JOIN ... ON</code> 和 <code>DELETE ... JOIN ... ON</code> 的源表与目标表。已有持久视图仍读取其定义中的持久表。创建持久视图时不能引用临时表。</p>
+<p>若持久表上的触发器在联表写入期间修改了同一语句使用的临时表，整条语句会回滚并返回 1235。一次联表写入也不能用多个目标别名修改同一张临时表。</p>
+<p>临时表不支持 <code>ALTER TABLE</code>、创建或删除索引、重命名索引、创建触发器和显式 <code>ANALYZE TABLE</code>。这些操作返回 1235，保留同名持久表。单独的 <code>RENAME TABLE</code> 按 MySQL 语义操作持久表。若 <code>/v1/tx/batch</code> 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。</p>
 <p>跨 HTTP 请求持有命名锁时，先调用 <code>POST /v1/sessions</code>，再把返回的 UUID 放入每次 SQL 请求的 <code>X-DB-Session-ID</code> 请求头。<code>GET_LOCK('publish',0)</code> 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 <code>RELEASE_LOCK('publish')</code>。提交或回滚事务都保留锁，调用 <code>DELETE /v1/sessions/{id}</code> 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 <code>SET SESSION sql_mode=''</code> 后，非法枚举值写作错误成员（读回空字符串）。</p>
 <h3>MySQL 备份恢复、清表和监控</h3>
 <p>从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 <code>simpledb-cli</code> 一起升级到 v1.9.1 或更高版本。</p>
@@ -229,7 +234,7 @@ EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Backup and recovery · SimpleDB Documentation</title>
-  <meta name="description" content="SimpleDB v2.3.0 Documentation · Operations · Backup and recovery">
+  <meta name="description" content="SimpleDB v2.4.0 Documentation · Operations · Backup and recovery">
   <link rel="alternate" hreflang="zh-CN" href="../docs/backup.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
@@ -30,8 +30,8 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="Documentation navigation">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
-    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" aria-current="page">Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" aria-current="page">Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
     <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -39,6 +39,9 @@
           <article>
             <h1>Backup and recovery</h1>
             <h2 id="part-1">Logical Snapshot Dump &amp; Idempotent Load (<code>simpledb-cli</code>)</h2>
+<p><code>dump</code> supports a single Cell. Multi-Raft clusters use <a href="docs/cluster.html">native archiving and recovery</a> and do not support <code>dump --native</code>.</p>
+<p><strong>Resuming a load</strong> requires the same file contents, tenant, target database and <code>--batch-size</code>. Each DDL statement and data batch commits separately. An error leaves earlier commits in place. The CLI reports new writes separately from replayed receipts. Receipts describe the original request and do not verify the current data. Dropping a table or recreating a database under the same name can still leave matching receipts. For an independent restore, use a fresh database name and verify the schema and rows.</p>
+<p>Each JSONL line holds a <code>meta</code>, <code>ddl</code> or <code>row</code> record. Row records require matching <code>columns</code>, <code>column_types</code> and <code>values</code> arrays. Encode binary data as an even number of hexadecimal digits, using <code>&quot;&quot;</code> for empty bytes and <code>null</code> for SQL NULL. The CLI reports the line number and stops on malformed records.</p>
 <p><code>simpledb-cli dump</code> uses server-side pinned-snapshot dump sessions (<code>/v1/dump/sessions</code>) for consistent, memory-bounded logical backups:</p>
 <ul>
 <li><strong>Pinned Durable Snapshot</strong>: Selects a durable LSN on startup (or validates an explicit <code>--as-of-lsn</code>, failing immediately if already pruned by compaction) and pins it via <code>pin_snapshot</code> until completion or idle timeout (default 60s, configurable via <code>SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS</code>). Table DDLs, row data (<code>TEXT</code>, <code>BLOB</code>, and off-page <code>JSON</code>), persisted <code>AUTO_INCREMENT</code> high watermarks, foreign keys, views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.</li>
@@ -107,7 +110,7 @@
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">

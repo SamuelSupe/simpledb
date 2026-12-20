@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Studio console · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.4.0 Documentation · Getting started · Studio console">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/studio.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/studio.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" aria-current="page">Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Getting started</div>
+          <article>
+            <h1>Studio console</h1>
+            <p>SimpleDB Studio is the built-in web console (Console UI). Start the server and open <a href="http://127.0.0.1:8000/ui">http://127.0.0.1:8000/ui</a>. For another instance, append <code>/ui</code> to its HTTP or HTTPS address. No separate frontend deployment is required. If Studio opens in Chinese, click <strong>EN</strong> at the top right.</p>
+<h2 id="part-1">Run your first query</h2>
+<p>Click <strong>+</strong> in the editor tab bar and paste the following SQL into the blank tab. Place the cursor inside the statement and click the yellow <strong>Run</strong> button. The grid below the editor should show one row with <code>5</code> in the <code>total</code> column.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SELECT</span> <span class="hljs-number">2</span> <span class="hljs-operator">+</span> <span class="hljs-number">3</span> <span class="hljs-keyword">AS</span> total;</code></pre></div><p>The first tab opens with a sample script. <strong>Use Run all on that script only in a test database.</strong> It creates the <code>events</code> table and an index, inserts four rows, then selects records for <code>Shanghai</code>. Each subsequent run inserts another four rows.</p>
+<h2 id="part-2">Connect and sign in</h2>
+<ol>
+<li>Click the connection name in the top bar to open <strong>Connection Settings</strong>. Leave the endpoint blank to use the node serving Studio. Both the tenant and database initially use <code>default</code>. Switch databases in the top bar.</li>
+<li>Leave the API key blank for a local instance with authentication disabled. Otherwise, enter an API key or select <strong>OIDC SSO / JWT</strong> to sign in or paste a JWT. Omit the <code>Bearer</code> prefix when entering a token.</li>
+<li>Click <strong>Test Connection</strong>, then <strong>Save</strong>. The test checks node health through <code>/v1/health</code>. It does not verify table access. If you are connected but a table is missing, check the tenant, database and permissions of the current identity, then refresh <strong>Schema</strong>.</li>
+</ol>
+<p>By default, credentials last only for the current browser tab's session. Enabling persistence also saves them in <code>localStorage</code>. Studio stores editor tabs, including SQL and parameter values, query history and custom snippets in the browser. Avoid entering sensitive data on shared devices.</p>
+<h2 id="part-3">Browse the schema and reuse SQL</h2>
+<ul>
+<li>In <strong>Schema</strong>, filter by table, column or index name. Expand a table to inspect its columns and indexes. Hover over a table to view its DDL, insert its name or click <strong>Preview 100 rows</strong> to run <code>SELECT … LIMIT 100</code> in a new tab.</li>
+<li>In <strong>History</strong>, search by SQL text, star queries or load them into the editor. Check the target database and active transaction before running a query again.</li>
+<li>In <strong>Snippets</strong>, open a built-in template or save SQL for reuse. In an empty database, loading the sample script replaces the current tab's contents. Save your draft first.</li>
+</ul>
+<h2 id="part-4">Choose a run mode and bind parameters</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Action</th>
+<th>What runs</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Action">Run / Run Selection</td>
+<td data-label="What runs">The selected SQL, or the statement at the cursor if nothing is selected.</td>
+</tr>
+<tr><td data-label="Action">Run all</td>
+<td data-label="What runs">Every statement in the current tab, in order. In autocommit mode, an error leaves earlier committed writes in place.</td>
+</tr>
+<tr><td data-label="Action">Run menu → Run All (Atomic Tx)</td>
+<td data-label="What runs">Multiple statements in one transaction. Use this for writes that must succeed together. Unavailable during an interactive transaction or Time Travel.</td>
+</tr>
+<tr><td data-label="Action">Run menu → Stream (NDJSON)</td>
+<td data-label="What runs">The selection or current statement, with rows displayed as they arrive. The browser retains received rows, so use <code>LIMIT</code> for large tables.</td>
+</tr>
+</tbody>
+</table></div><p>To try bound parameters, enter this query in a new tab. Click <strong>Params → Raw JSON Array</strong>. Replace the entire default value <code>[]</code> with <code>[2, 3]</code>, then click <strong>Run</strong>. Studio binds the two values to the <code>?</code> placeholders in order. The result is again <code>5</code>.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SELECT</span> ? <span class="hljs-operator">+</span> ? <span class="hljs-keyword">AS</span> total;</code></pre></div><p>You can also set the type and value of each parameter in the form. Multi-statement batches and <strong>Explain</strong> do not use values from the parameter panel. Run parameterized statements individually and substitute sample literals when inspecting a plan.</p>
+<h2 id="part-5">Inspect results, query plans and exports</h2>
+<p>After running a script, switch between individual results in the results pane. The status bar shows connection health, LSN and query timings. Click <strong>Explain</strong> to inspect the access path, chosen index and raw EXPLAIN JSON.</p>
+<ul>
+<li>Click a column header to cycle through ascending, descending and original order. Filtering applies only to the returned rows. The selected cell follows its record when sorting. Filtering out the record closes the inspector.</li>
+<li>Click a cell for details. In the sample table's <code>payload</code> column, search the JSON tree for a key or value and insert a path expression into the editor.</li>
+<li><strong>Export</strong> uses the <strong>filtered rows in their current order</strong>. Download CSV, JSON, JSONL or SQL INSERT statements, or copy TSV or a Markdown table. Clear the filter to export every row returned by the query. A preview is still limited to 100 rows.</li>
+</ul>
+<h2 id="part-6">Transactions, savepoints and Time Travel</h2>
+<p>To review changes before committing, choose an isolation level, set <strong>Read-Only</strong> as needed and click <strong>Begin Tx</strong>. In narrow windows, open <strong>Transaction settings</strong> to see these options. <strong>All editor tabs on the same Studio page share the active transaction.</strong></p>
+<ol>
+<li>Run a write and check the result with <code>SELECT</code>. Create a savepoint before making further edits. Roll back to that savepoint to undo only the later changes.</li>
+<li>Click <strong>Commit</strong> to keep your changes or <strong>Rollback</strong> to discard the transaction. DDL on regular tables or indexes commits earlier writes first. A subsequent rollback cannot undo those writes.</li>
+<li>To compare historical data, finish the transaction and open <strong>Time Travel</strong> in the top bar. Enter a retained LSN and click <strong>Apply</strong>, or select a recent session LSN directly. When the read-only snapshot banner appears, rerun the query. Click <strong>Exit Time Travel</strong> and rerun it to see current data.</li>
+</ol>
+<h2 id="part-7">Shortcuts and troubleshooting</h2>
+<p>Press <code>Ctrl+Enter</code> to run the current statement or selection, <code>Ctrl+Shift+Enter</code> to run the entire tab and <code>Ctrl+E</code> to explain a query. On macOS, use <code>⌘</code> instead of <code>Ctrl</code> for these three shortcuts. Use <code>Shift+Alt+F</code> to format SQL and <code>Esc</code> to close menus and dialogs. The top right has the shortcut list, language switch and light/dark theme toggle. Drag a divider or focus it and press the arrow keys to resize a pane.</p>
+<ul>
+<li><strong>Did my write succeed after I clicked Stop or lost the connection?</strong> Stopping the wait for a response does not establish that the write rolled back. Check the data before retrying. If you have the transaction receipt ID, look it up with <code>GET /v1/tx/status/{tx_id}</code>.</li>
+<li><strong>What should I do if Studio reports “Cluster identity changed”?</strong> Record any pending request keys before clicking <strong>Reconnect</strong> and authenticating again. The transaction status endpoint requires a transaction receipt ID. Do not pass a pending request key as the ID.</li>
+</ul>
+
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/">Previous<strong>Quick start</strong></a>
+            <a rel="next" href="docs/concepts.html">Next<strong>Concepts and storage</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/studio.html#part-1">Run your first query</a><a href="docs/studio.html#part-2">Connect and sign in</a><a href="docs/studio.html#part-3">Browse the schema and reuse SQL</a><a href="docs/studio.html#part-4">Choose a run mode and bind parameters</a><a href="docs/studio.html#part-5">Inspect results, query plans and exports</a><a href="docs/studio.html#part-6">Transactions, savepoints and Time Travel</a><a href="docs/studio.html#part-7">Shortcuts and troubleshooting</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.4.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

@@ -33,23 +33,26 @@
         <a class="button" href="https://github.com/SamuelSupe/simpledb/releases/latest"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg> 最新正式版 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       </div>
       <section class="change">
-        <div><strong>v2.3.0</strong><time>2026-12-20</time></div>
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.4.0">v2.4.0</a></strong><time>2026-12-20</time></div>
+        <div><h2>Studio 控制台与 SQL 诊断</h2><p>在 Studio 中绑定参数、查看执行计划并导出筛选结果。按 SQL 模板查看调用次数和延迟，用 Trace ID 关联 MySQL 代理与数据库请求。本版还修复了临时表同名冲突、事务回执和备份数值精度问题。</p><a class="more" href="docs/operations.html#part-6">在 Studio 中定位慢查询 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
+      </section><section class="change">
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.3.0">v2.3.0</a></strong><time>2026-12-20</time></div>
         <div><h2>MySQL 协议代理</h2><p>新增独立的 MySQL v10 协议代理，支持 mysql 命令行、主流驱动和预处理语句。连接到原生集群时，代理会绑定集群身份和代际。本次还修复了临时表的事务行为与 S3 备份发布检查。</p><a class="more" href="docs/proxy.html">连接 MySQL 客户端 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section><section class="change">
-        <div><strong>v2.2.0</strong><time>2026-12-20</time></div>
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.2.0">v2.2.0</a></strong><time>2026-12-20</time></div>
         <div><h2>简化部署架构</h2><p>统一为单机和原生 Multi-Raft 集群两种模式。移除 etcd 依赖，节点内置路由与时间戳服务。加强日志持久化、快照安装和备份恢复检查。</p><a class="more" href="docs/deploy.html">选择部署方式 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section><section class="change">
-        <div><strong>v2.1.0</strong><time>2026-12-19</time></div>
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.1.0">v2.1.0</a></strong><time>2026-12-19</time></div>
         <div><h2>原生 Multi-Raft 与分层存储</h2><p>引入原生 Raft 共识和 S3 归档，支持两种灾备策略。SST v4.1 采用 PAX 列块布局，按查询投影读取所需字段。</p><a class="more" href="docs/cluster.html">了解原生集群 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section><section class="change">
-        <div><strong>v2.0.0</strong><time>2026-12-15</time></div>
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.0.0">v2.0.0</a></strong><time>2026-12-15</time></div>
         <div><h2>分区表与跨分片事务</h2><p>增加 HASH、KEY 和 RANGE 分区，支持跨分片两阶段提交、分布式聚合、全局排序和分页。</p><a class="more" href="docs/transactions.html">查看分布式 SQL <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section>
       <a class="more" href="https://github.com/SamuelSupe/simpledb/blob/main/CHANGELOG.md">完整更新记录 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
     </main>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">

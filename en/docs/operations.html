@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Monitoring and tenants · SimpleDB Documentation</title>
-  <meta name="description" content="SimpleDB v2.3.0 Documentation · Operations · Monitoring and tenants">
+  <meta name="description" content="SimpleDB v2.4.0 Documentation · Operations · Monitoring and tenants">
   <link rel="alternate" hreflang="zh-CN" href="../docs/operations.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
@@ -30,8 +30,8 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="Documentation navigation">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
-    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" aria-current="page">Monitoring and tenants</a>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" aria-current="page">Monitoring and tenants</a>
     <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -53,8 +53,9 @@
 <li>Incoming W3C <code>traceparent</code> headers propagate across server spans and return <code>X-DB-Trace-Id</code>.</li>
 </ul>
 <h2 id="part-2">Prometheus Metrics</h2>
-<p>Scrape <code>GET /v1/metrics</code> on any node. Key metrics include:</p>
+<p>Scrape <code>GET /v1/metrics</code> on the application port without cluster generation headers. Use <code>--metrics-bind 127.0.0.1:9100</code> to serve <code>/metrics</code>, <code>/health</code> and <code>/ready</code> on a separate HTTP port. If you set <code>SIMPLEDB_METRICS_AUTH_TOKEN</code> or <code>--metrics-auth-token</code>, include <code>Authorization: Bearer &lt;metrics-token&gt;</code> on metrics requests to either port.</p>
 <ul>
+<li>The <code>simpledb_http_request_duration_seconds</code> histogram groups HTTP latency by route. The <code>simpledb_sql_query_duration_seconds</code> histogram groups SQL latency by read, write and DDL operations.</li>
 <li><code>simpledb_tenant_queries_total</code>, <code>simpledb_tenant_writes_total</code>, <code>simpledb_tenant_rate_limited_total</code>, <code>simpledb_tenant_approx_storage_bytes</code>, <code>simpledb_tenant_memory_bytes_in_use</code></li>
 <li><code>simpledb_slow_queries_total</code>, <code>simpledb_deadlocks_total</code>, <code>simpledb_held_locks</code>, <code>simpledb_auth_failures_total</code></li>
 <li><code>simpledb_visible_lsn</code>, <code>simpledb_writer_epoch</code>, <code>simpledb_active_txns</code></li>
@@ -115,18 +116,27 @@
 <td data-label="Resolution">The cluster underwent an S3 restore or generation change. Call <code>GET /v1/identity</code> to obtain the new <code>cluster_uuid</code> and <code>generation</code> before opening a fresh connection.</td>
 </tr>
 </tbody>
-</table></div>
+</table></div><h2 id="part-6">Investigate slow queries in Studio</h2>
+<p>Select your tenant and database in the <a href="docs/studio.html">Studio console</a> and run these statements individually. The first lists queries running for the current tenant. The second ranks the ten SQL templates with the highest cumulative execution time on this node.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">FULL</span> PROCESSLIST;
+
+<span class="hljs-keyword">SELECT</span> template_sql, calls, errors, total_ms, p95_ms, last_trace_id
+<span class="hljs-keyword">FROM</span> information_schema.statement_stats
+<span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> total_ms <span class="hljs-keyword">DESC</span>
+LIMIT <span class="hljs-number">10</span>;</code></pre></div><p>Compare <code>calls</code> with <code>p95_ms</code> to distinguish frequent calls from slow individual executions. If tracing is enabled, use <code>last_trace_id</code> to find the most recent call in your tracing system. For an active query, inspect its ID and state in the process list. An administrator can check <code>GET /v1/admin/diagnostics/queries</code> on the node that listed it.</p>
+<p>If you ran the Studio sample script, inspect how the database reads the <code>events</code> table. <strong><code>EXPLAIN ANALYZE</code> executes the query.</strong> Check <code>scan_visible_rows</code> for visible rows scanned, <code>zonemap_blocks_skipped</code> for blocks skipped and <code>peak_mem_bytes</code> for peak memory usage in bytes.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>EXPLAIN ANALYZE <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> events <span class="hljs-keyword">WHERE</span> id <span class="hljs-operator">&gt;=</span> <span class="hljs-number">1</span>;</code></pre></div>
           </article>
           <nav class="pager" aria-label="Page navigation">
             <a rel="prev" href="docs/backup.html">Previous<strong>Backup and recovery</strong></a>
             
           </nav>
         </main>
-        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/operations.html#part-1">External Audit Sinks &amp; OpenTelemetry Distributed Tracing</a><a href="docs/operations.html#part-2">Prometheus Metrics</a><a href="docs/operations.html#part-3">Multi-Cloud Object Storage, QoS Governance &amp; Fine-Grained RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">Built-In Benchmarks</a><a href="docs/operations.html#part-5">Troubleshooting FAQ</a></nav>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/operations.html#part-1">External Audit Sinks &amp; OpenTelemetry Distributed Tracing</a><a href="docs/operations.html#part-2">Prometheus Metrics</a><a href="docs/operations.html#part-3">Multi-Cloud Object Storage, QoS Governance &amp; Fine-Grained RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">Built-In Benchmarks</a><a href="docs/operations.html#part-5">Troubleshooting FAQ</a><a href="docs/operations.html#part-6">Investigate slow queries in Studio</a></nav>
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.3.0</a>
+  <a href="changelog.html">v2.4.0</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">
