@@ -16,7 +16,9 @@ use simpledb_storage::engine::native::{
     transaction::{Status as TransactionStatus, Step},
 };
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use simpledb_common::observability::{HistogramSnapshot, LatencyHistogram};
 use tokio::sync::Semaphore;
 
 mod diagnostics;
@@ -62,6 +64,38 @@ pub(super) enum Call {
     },
 }
 impl Call {
+    fn method_name(&self) -> &'static str {
+        match self {
+            Self::Info => "Info",
+            Self::Barrier(_) => "Barrier",
+            Self::Retire(_) => "Retire",
+            Self::Admin(_) => "Admin",
+            Self::Handoff { .. } => "Handoff",
+            Self::Quiesce { .. } => "Quiesce",
+            Self::Configuration(..) => "Configuration",
+            Self::Confirm { .. } => "Confirm",
+            Self::Query(_) => "MetaQuery",
+            Self::Time(_) => "Time",
+            Self::Change(_) => "MetaChange",
+            Self::DataRead(..) => "DataRead",
+            Self::DataWrite(..) => "DataWrite",
+            Self::Collect(_) => "Collect",
+            Self::Conditional(..) => "Conditional",
+            Self::CertifiedCompute { .. } => "CertifiedCompute",
+        }
+    }
+    fn target_group(&self) -> u64 {
+        match self {
+            Self::Barrier(g)
+            | Self::Handoff { group: g, .. }
+            | Self::Configuration(g, _)
+            | Self::DataRead(g, _)
+            | Self::DataWrite(g, _)
+            | Self::Conditional(g, ..)
+            | Self::CertifiedCompute { group: g, .. } => *g,
+            _ => META,
+        }
+    }
     fn is_heavy_olap(&self) -> bool {
         matches!(
             self,
@@ -154,12 +188,39 @@ pub struct Info {
     pub recovery: Option<simpledb_catalog::native::recovery::Recovery>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RpcMetricsSnapshot {
+    pub oltp_permits_available: usize,
+    pub olap_permits_available: usize,
+    pub calls_total: u64,
+    pub errors_total: u64,
+    pub redirects_total: u64,
+    pub busy_rejects_total: u64,
+    pub duration: HistogramSnapshot,
+}
+
 pub(super) struct Dispatch {
     hints: RwLock<BTreeMap<u64, u64>>,
     oltp_permits: Semaphore,
     olap_permits: Semaphore,
+    calls_total: AtomicU64,
+    errors_total: AtomicU64,
+    redirects_total: AtomicU64,
+    busy_rejects_total: AtomicU64,
+    duration: LatencyHistogram,
 }
 impl Dispatch {
+    pub(super) fn snapshot(&self) -> RpcMetricsSnapshot {
+        RpcMetricsSnapshot {
+            oltp_permits_available: self.oltp_permits.available_permits(),
+            olap_permits_available: self.olap_permits.available_permits(),
+            calls_total: self.calls_total.load(Relaxed),
+            errors_total: self.errors_total.load(Relaxed),
+            redirects_total: self.redirects_total.load(Relaxed),
+            busy_rejects_total: self.busy_rejects_total.load(Relaxed),
+            duration: self.duration.snapshot(),
+        }
+    }
     pub(super) fn invalidate(&self, group: u64) {
         self.hints.write().remove(&group);
     }
@@ -184,6 +245,11 @@ impl Dispatch {
             hints: Default::default(),
             oltp_permits: Semaphore::new(1024),
             olap_permits: Semaphore::new(64),
+            calls_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            redirects_total: AtomicU64::new(0),
+            busy_rejects_total: AtomicU64::new(0),
+            duration: LatencyHistogram::new_storage(),
         }
     }
 }
@@ -215,6 +281,15 @@ fn wrong() -> DbError {
 // application result, never replace its backpressure or retry guidance
 // with a later transport failure against a different voter.
 pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbResult<Reply>> {
+    remote_traced(net, node, cmd, None).await
+}
+
+pub(super) async fn remote_traced(
+    net: &Network,
+    node: u64,
+    cmd: &Call,
+    tracer: Option<&crate::otel::OtelTracer>,
+) -> DbResult<DbResult<Reply>> {
     let buf = encode_framed(cmd)?;
     let ttl = match cmd {
         Call::DataRead(_, DataRead::Compute { deadline_ms, .. })
@@ -232,8 +307,21 @@ pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbR
     } else {
         simpledb_consensus::transport::TransportLane::Oltp
     };
-    let reply = net
-        .call_framed_lane(lane, node, RPC, buf, Duration::from_secs(ttl))
+    let otel_on = tracer.is_some_and(crate::otel::OtelTracer::is_enabled);
+    let child_tc = otel_on
+        .then(crate::otel::current_trace)
+        .flatten()
+        .map(|p| p.child_span());
+    let tp_hdr = child_tc.as_ref().map(|c| c.child_traceparent());
+    let raw_reply = net
+        .call_framed_lane_traced(
+            lane,
+            node,
+            RPC,
+            buf,
+            Duration::from_secs(ttl),
+            tp_hdr.as_deref(),
+        )
         .await
         .map_err(|e| {
             if cmd.mutates() {
@@ -241,12 +329,41 @@ pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbR
             } else {
                 crate::busy_err(e)
             }
-        })?;
-    if matches!(cmd, Call::Info) {
-        diagnostics::decode_info(&reply)
-    } else {
-        decode::<DbResult<Reply>>(&reply)
+        });
+    let decoded: DbResult<DbResult<Reply>> = match raw_reply {
+        Ok(bytes) => {
+            if matches!(cmd, Call::Info) {
+                diagnostics::decode_info(&bytes)
+            } else {
+                decode::<DbResult<Reply>>(&bytes)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if let (Some(tr), Some(tc)) = (tracer, child_tc.as_ref())
+        && otel_on
+    {
+        let (ok, err_msg) = match &decoded {
+            Ok(Ok(_)) => (true, None),
+            Ok(Err(e)) => (false, Some(e.to_string())),
+            Err(e) => (false, Some(e.to_string())),
+        };
+        let method = cmd.method_name();
+        let group = cmd.target_group();
+        tr.record_span_with(tc, "simpledb.native.rpc.client", 3, ok, || {
+            let mut attrs = vec![
+                ("rpc.system".into(), "simpledb.native".into()),
+                ("rpc.method".into(), method.into()),
+                ("peer.node_id".into(), node.to_string()),
+                ("raft.group_id".into(), group.to_string()),
+            ];
+            if let Some(m) = err_msg {
+                attrs.push(("error.message".into(), m));
+            }
+            attrs
+        });
     }
+    decoded
 }
 /// Administrative commands address M using a member list that may include
 /// retired seeds. Retry delivery only for calls with durable job identities.
@@ -275,6 +392,7 @@ pub async fn inspect(net: &Network, id: u64) -> DbResult<Info> {
 }
 async fn accept(
     State(cluster): State<Arc<Cluster>>,
+    headers: axum::http::HeaderMap,
     leaf: Option<axum::Extension<[u8; 32]>>,
     frame: Bytes,
 ) -> Result<Vec<u8>, StatusCode> {
@@ -283,7 +401,42 @@ async fn accept(
         .verify(RPC, frame, leaf)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let call: Call = decode(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let result = cluster.execute(&call).await;
+    let incoming_tc = headers
+        .get(crate::otel::HDR_TRACEPARENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| crate::otel::TraceContext::from_traceparent_str(raw, Instant::now(), cluster.otel_enabled()));
+    let result = if let Some(ref tc) = incoming_tc {
+        let tid = tc.trace_id_str().to_owned();
+        simpledb_sql::qos::CURRENT_TRACE_ID
+            .scope(
+                tid,
+                crate::otel::CURRENT_TRACE.scope(tc.clone(), cluster.execute(&call)),
+            )
+            .await
+    } else {
+        cluster.execute(&call).await
+    };
+    if let Some(ref tc) = incoming_tc
+        && cluster.otel_enabled()
+    {
+        let ok = result.is_ok();
+        let err_msg = result.as_ref().err().map(ToString::to_string);
+        let method = call.method_name();
+        let group = call.target_group();
+        let local = cluster.net.local();
+        cluster.otel_tracer().record_span_with(tc, "simpledb.native.rpc.server", 2, ok, || {
+            let mut attrs = vec![
+                ("rpc.system".into(), "simpledb.native".into()),
+                ("rpc.method".into(), method.into()),
+                ("simpledb.node_id".into(), local.to_string()),
+                ("raft.group_id".into(), group.to_string()),
+            ];
+            if let Some(m) = err_msg {
+                attrs.push(("error.message".into(), m));
+            }
+            attrs
+        });
+    }
     match &result {
         Ok(Reply::Info(info)) => {
             let body = diagnostics::encode_info(&result, info)
@@ -376,19 +529,39 @@ impl Cluster {
             ),
         }
     }
+    pub fn rpc_metrics(&self) -> RpcMetricsSnapshot {
+        self.dispatch.snapshot()
+    }
     pub fn mark_sql_ready(&self, ready: bool) {
         self.sql_ready
             .store(ready, std::sync::atomic::Ordering::Release);
     }
     async fn execute(&self, cmd: &Call) -> DbResult<Reply> {
+        let t0 = Instant::now();
+        self.dispatch.calls_total.fetch_add(1, Relaxed);
+        let res = self.execute_inner(cmd).await;
+        self.dispatch.duration.observe_us(t0.elapsed().as_micros() as u64);
+        match &res {
+            Ok(Reply::Redirect(_)) => {
+                self.dispatch.redirects_total.fetch_add(1, Relaxed);
+            }
+            Err(_) => {
+                self.dispatch.errors_total.fetch_add(1, Relaxed);
+            }
+            Ok(_) => {}
+        }
+        res
+    }
+    async fn execute_inner(&self, cmd: &Call) -> DbResult<Reply> {
         let permits = if cmd.is_heavy_olap() {
             &self.dispatch.olap_permits
         } else {
             &self.dispatch.oltp_permits
         };
-        let _slot = permits
-            .try_acquire()
-            .map_err(|_| crate::busy_err("busy group endpoint"))?;
+        let _slot = permits.try_acquire().map_err(|_| {
+            self.dispatch.busy_rejects_total.fetch_add(1, Relaxed);
+            crate::busy_err("busy group endpoint")
+        })?;
         if matches!(cmd, Call::Info) {
             return Ok(Reply::Info(Box::new(self.info())));
         }
@@ -531,7 +704,8 @@ impl Cluster {
                 let reply = if node == self.net.local() {
                     self.execute(cmd).await
                 } else {
-                    match remote(&self.net, node, cmd).await {
+                    let tr = self.otel_tracer();
+                    match remote_traced(&self.net, node, cmd, tr.is_enabled().then_some(&tr)).await {
                         Ok(r) => r,
                         Err(e @ DbError::ServerBusy(_)) => {
                             unreachable = Some(e);
@@ -631,7 +805,8 @@ impl Cluster {
         let reply = if node == self.net.local() {
             self.execute(&cmd).await?
         } else {
-            remote(&self.net, node, &cmd).await??
+            let tr = self.otel_tracer();
+            remote_traced(&self.net, node, &cmd, tr.is_enabled().then_some(&tr)).await??
         };
         match reply {
             Reply::Data(DataReply::Computed(raw)) => Ok(raw),

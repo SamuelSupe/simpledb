@@ -4,8 +4,8 @@ use simpledb_catalog::native::membership::{
     Automation, Intent, Maintenance, NATIVE_FORMAT, Pod, Request, Switch,
 };
 use simpledb_common::config::{
-    AuditSinkConfig, AuthConfig, DiagnosticsConfig, NodeFileConfig, ObjectStoreConfig as Osc,
-    OtelConfig, StorageConfig, TlsConfig, TxnConfig,
+    AuditSinkConfig, AuthConfig, LogConfig, NodeFileConfig,
+    ObjectStoreConfig as Osc, ObservabilityConfig, OtelConfig, StorageConfig, TlsConfig, TxnConfig,
 };
 use simpledb_common::native::ClusterSpec;
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
@@ -22,7 +22,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing_subscriber::EnvFilter;
 
 macro_rules! set_opt {
     ($($d:expr => $s:expr),* $(,)?) => { $(if let Some(v) = ($s).as_ref() { $d = v.clone(); })* };
@@ -36,6 +35,12 @@ macro_rules! set_opt {
     about = "Cloud-native Rust OLTP database (Single-Node & Multi-Raft)"
 )]
 struct Cli {
+    /// Log output format: text or json (overrides SIMPLEDB_LOG_FORMAT).
+    #[arg(long, global = true, env = "SIMPLEDB_LOG_FORMAT")]
+    log_format: Option<String>,
+    /// Tracing filter directive (overrides RUST_LOG, e.g. "info,simpledb_consensus=debug").
+    #[arg(long, global = true)]
+    log_level: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -62,6 +67,11 @@ enum Command {
         /// Total budget for admission drain, leadership transfer and local shutdown.
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u64).range(2..=3600))]
         shutdown_seconds: u64,
+        /// Slow query threshold in milliseconds (overrides SIMPLEDB_SLOW_QUERY_MS).
+        #[arg(long)]
+        slow_query_ms: Option<u64>,
+        #[command(flatten)]
+        obs: ObsArgs,
     },
     /// Operate and inspect a Multi-Raft cluster (status, membership, GC, archive, restore).
     Cluster {
@@ -343,6 +353,15 @@ impl ServerTlsArgs {
 
 #[derive(Args, Debug, Clone)]
 struct ObsArgs {
+    /// Optional JSON observability configuration file (log, metrics_bind, diagnostics, audit_sink, otel).
+    #[arg(long, env = "SIMPLEDB_OBS_CONFIG")]
+    obs_config: Option<String>,
+    /// Dedicated HTTP bind address for /metrics, /health, /ready (e.g. 0.0.0.0:9100).
+    #[arg(long, env = "SIMPLEDB_METRICS_BIND")]
+    metrics_bind: Option<SocketAddr>,
+    /// Optional Bearer token required to scrape /metrics and /v1/metrics.
+    #[arg(long, env = "SIMPLEDB_METRICS_AUTH_TOKEN")]
+    metrics_auth_token: Option<String>,
     #[arg(long)]
     audit_storage: Option<String>,
     #[arg(long)]
@@ -353,9 +372,20 @@ struct ObsArgs {
     otlp_logs_endpoint: Option<String>,
     #[arg(long)]
     otlp_traces_endpoint: Option<String>,
+    /// Head sampling ratio for OTLP traces (0.0..=1.0).
+    #[arg(long, env = "SIMPLEDB_OTLP_SAMPLE_RATIO")]
+    otlp_sample_ratio: Option<f64>,
 }
 
 impl ObsArgs {
+    fn load_file(&self) -> Result<ObservabilityConfig> {
+        Ok(self
+            .obs_config
+            .as_deref()
+            .map(ObservabilityConfig::load_from_json_file)
+            .transpose()?
+            .unwrap_or_default())
+    }
     fn merge_audit_sink(&self, base: Option<AuditSinkConfig>) -> Result<Option<AuditSinkConfig>> {
         let mut c = base.unwrap_or_default();
         if let Some(u) = self.audit_storage.as_deref() {
@@ -367,6 +397,22 @@ impl ObsArgs {
             c.otlp_logs_endpoint => self.otlp_logs_endpoint
         };
         Ok(c.is_enabled().then_some(c))
+    }
+    fn resolve_metrics_bind(&self, file_bind: Option<&str>) -> Result<Option<SocketAddr>> {
+        if let Some(a) = self.metrics_bind {
+            return Ok(Some(a));
+        }
+        file_bind
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.parse::<SocketAddr>().map_err(|e| anyhow::anyhow!("invalid metrics_bind '{s}': {e}")))
+            .transpose()
+    }
+    fn resolve_otel(&self, svc: &str, base: Option<OtelConfig>) -> Option<OtelConfig> {
+        let mut out = merge_otel(self.otlp_traces_endpoint.as_ref(), svc, base);
+        if let (Some(c), Some(r)) = (out.as_mut(), self.otlp_sample_ratio) {
+            c.sample_ratio = r.clamp(0.0, 1.0);
+        }
+        out
     }
 }
 
@@ -426,19 +472,29 @@ impl NodeCommon {
         let mut auth = file.auth.unwrap_or_default();
         auth.auth_enabled |= self.auth_enabled;
         set_opt! { some auth.admin_token => cli_tok.filter(|s| !s.trim().is_empty()) };
-        let mut diagnostics = file.diagnostics.unwrap_or_default();
+        let obs_file = self.obs.load_file()?;
+        let mut diagnostics = file.diagnostics.unwrap_or(obs_file.diagnostics);
         set_opt! { diagnostics.slow_query_threshold_ms => self.slow_query_ms };
+        let metrics_bind = self
+            .obs
+            .resolve_metrics_bind(file.metrics_bind.as_deref().or(obs_file.metrics_bind.as_deref()))?;
+        let metrics_auth_token = self
+            .obs
+            .metrics_auth_token
+            .clone()
+            .or(file.metrics_auth_token)
+            .or(obs_file.metrics_auth_token)
+            .filter(|s| !s.trim().is_empty());
         let opts = ServerOptions {
             tls: self.tls.merge_into(file.tls)?,
             client_tls: file.client_tls,
             diagnostics,
-            audit_sink: self.obs.merge_audit_sink(file.audit_sink)?,
-            otel: merge_otel(
-                self.obs.otlp_traces_endpoint.as_ref(),
-                "simpledb-primary",
-                file.otel,
-            ),
+            audit_sink: self.obs.merge_audit_sink(file.audit_sink.or(obs_file.audit_sink))?,
+            otel: self.obs.resolve_otel("simpledb-primary", file.otel.or(obs_file.otel)),
             oidc: file.oidc,
+            metrics_bind,
+            metrics_auth_token,
+            max_prometheus_groups: obs_file.max_prometheus_groups,
         };
         Ok((cid, scfg, file.txn.unwrap_or_default(), auth, opts))
     }
@@ -458,10 +514,12 @@ struct StandaloneArgs {
     auth_enabled: bool,
     #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")]
     admin_token: Option<String>,
-    #[arg(long, default_value_t = 100)]
-    slow_query_ms: u64,
+    #[arg(long)]
+    slow_query_ms: Option<u64>,
     #[command(flatten)]
     tls: ServerTlsArgs,
+    #[command(flatten)]
+    obs: ObsArgs,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -530,10 +588,15 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .init();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let file_log_cfg = load_command_log_config(&cli.command);
+    let log_cfg = simpledb_server::logging::resolve_log_config(
+        file_log_cfg,
+        cli.log_format.as_deref(),
+        cli.log_level.as_deref(),
+    );
+    simpledb_server::logging::init_tracing(&log_cfg);
+    match cli.command {
         Command::Cluster { operation } => run_cluster_op(operation).await?,
         Command::Server {
             peer,
@@ -545,6 +608,8 @@ async fn run() -> Result<()> {
             sql_tls,
             auth,
             shutdown_seconds,
+            slow_query_ms,
+            obs,
         } => {
             let (spec, key, tls) = peer.read()?;
             let public_tls = sql_tls
@@ -558,6 +623,22 @@ async fn run() -> Result<()> {
                 .map(|b| serde_json::from_slice(&b))
                 .transpose()?
                 .unwrap_or_default();
+            let obs_file = obs.load_file()?;
+            let mut diagnostics = obs_file.diagnostics;
+            set_opt! { diagnostics.slow_query_threshold_ms => slow_query_ms };
+            let server_opts = ServerOptions {
+                diagnostics,
+                audit_sink: obs.merge_audit_sink(obs_file.audit_sink)?,
+                otel: obs.resolve_otel("simpledb-native", obs_file.otel),
+                metrics_bind: obs.resolve_metrics_bind(obs_file.metrics_bind.as_deref())?,
+                metrics_auth_token: obs
+                    .metrics_auth_token
+                    .clone()
+                    .or(obs_file.metrics_auth_token)
+                    .filter(|s| !s.trim().is_empty()),
+                max_prometheus_groups: obs_file.max_prometheus_groups,
+                ..Default::default()
+            };
             let opts = native::Options {
                 spec,
                 node: peer.node_id,
@@ -573,8 +654,14 @@ async fn run() -> Result<()> {
                 native::start(opts).await?
             };
             tracing::info!(node = peer.node_id, "native internal listener started");
-            let mut sql =
-                simpledb_router::native::http::start(&service, sql_bind, public_tls, auth).await?;
+            let mut sql = simpledb_router::native::http::start_with_options(
+                &service,
+                sql_bind,
+                public_tls,
+                auth,
+                server_opts,
+            )
+            .await?;
             tokio::select! {
                 result = shutdown_signal() => result?,
                 _ = service.critical_worker_exit() => anyhow::bail!("native worker stopped unexpectedly"),
@@ -749,15 +836,50 @@ async fn run_cluster_op(operation: ClusterOp) -> Result<()> {
     Ok(())
 }
 
+fn load_command_log_config(cmd: &Command) -> Option<LogConfig> {
+    match cmd {
+        Command::Server { obs, .. } => obs.load_file().ok().map(|f| f.log),
+        Command::Standalone(a) => a.obs.load_file().ok().map(|f| f.log),
+        Command::Primary { common, .. } => {
+            let from_node = common
+                .config
+                .as_deref()
+                .and_then(|p| NodeFileConfig::load_from_json_file(p).ok())
+                .and_then(|f| f.log);
+            from_node.or_else(|| common.obs.load_file().ok().map(|f| f.log))
+        }
+        Command::MysqlProxy(args) => args
+            .config
+            .as_deref()
+            .and_then(|p| simpledb_mysql_proxy::MysqlProxyConfig::load_from_json_file(p).ok())
+            .map(|c| LogConfig {
+                format: c.log_format,
+                level: c.log_level,
+                ..LogConfig::default()
+            }),
+        _ => None,
+    }
+}
+
 async fn run_standalone(a: StandaloneArgs) -> Result<()> {
     let mut scfg = storage_cfg(&a.storage, a.group_commit_ms)?;
     scfg.local_disk_cache_dir = a.cache_dir;
+    let obs_file = a.obs.load_file()?;
+    let mut diagnostics = obs_file.diagnostics;
+    set_opt! { diagnostics.slow_query_threshold_ms => a.slow_query_ms };
     let opts = ServerOptions {
         tls: a.tls.to_config()?,
-        diagnostics: DiagnosticsConfig {
-            slow_query_threshold_ms: a.slow_query_ms,
-            ..Default::default()
-        },
+        diagnostics,
+        audit_sink: a.obs.merge_audit_sink(obs_file.audit_sink)?,
+        otel: a.obs.resolve_otel("simpledb-standalone", obs_file.otel),
+        metrics_bind: a.obs.resolve_metrics_bind(obs_file.metrics_bind.as_deref())?,
+        metrics_auth_token: a
+            .obs
+            .metrics_auth_token
+            .clone()
+            .or(obs_file.metrics_auth_token)
+            .filter(|s| !s.trim().is_empty()),
+        max_prometheus_groups: obs_file.max_prometheus_groups,
         ..Default::default()
     };
     let acfg = AuthConfig {
@@ -997,14 +1119,18 @@ mod tests {
     #[test]
     fn test_mysql_proxy_cli_subcommand_parsing() {
         let cli = Cli::try_parse_from([
-            "simpledb", "mysql-proxy", "--listen", "127.0.0.1:13306", "--admin-listen", "127.0.0.1:19306",
+            "simpledb", "--log-format", "json", "mysql-proxy", "--listen", "127.0.0.1:13306", "--admin-listen", "127.0.0.1:19306",
             "--upstream", "http://127.0.0.1:8000", "--default-tenant", "acme", "--require-tls",
+            "--slow-query-ms", "25", "--otlp-traces-endpoint", "http://127.0.0.1:4318",
         ]).unwrap();
+        assert_eq!(cli.log_format.as_deref(), Some("json"));
         let Command::MysqlProxy(args) = cli.command else { panic!("expected MysqlProxy subcommand") };
         assert_eq!(args.listen, Some("127.0.0.1:13306".parse().unwrap()));
         assert_eq!(args.admin_listen, Some("127.0.0.1:19306".parse().unwrap()));
         assert_eq!(args.upstream.as_deref(), Some("http://127.0.0.1:8000"));
         assert_eq!(args.default_tenant.as_deref(), Some("acme"));
         assert!(args.require_tls);
+        assert_eq!(args.slow_query_ms, Some(25));
+        assert_eq!(args.otlp_traces_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
     }
 }

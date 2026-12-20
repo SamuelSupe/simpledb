@@ -190,6 +190,8 @@ define_storage_engine! {
         record_table_write_ts(_tid: Tid, _tbl: u32, _cts: u64) -> () = ();
         bump_copr_epoch() -> () = ();
         stats_meta_epoch() -> u64 = 0;
+        object_store_ext_metrics() -> Option<crate::store::ObjectStoreExtSnapshot> = None;
+        cache_l2_resident_bytes() -> u64 = 0;
     }
     rest {
         /// A streaming producer executes on a separate Tokio task. Engines with
@@ -2563,6 +2565,12 @@ impl_storage_engine! {
             let _ = self.inner.run_compaction(safe_gc_ts, None, true).await?; let _gcg = self.inner.locks[L_GC].lock().await;
             self.inner.check_unfenced()?; let _ = self.inner.run_gc(WalGc::Full).await; Ok(())
         }
+        fn object_store_ext_metrics(&self) -> Option<crate::store::ObjectStoreExtSnapshot> {
+            Some(self.inner.core.store.ext_metrics())
+        }
+        fn cache_l2_resident_bytes(&self) -> u64 {
+            self.inner.core.cache.l2_resident_bytes()
+        }
         fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
             let mut m = self.inner.core.base_metrics((
                 self.durable_lsn(), self.inner.writer_epoch, self.inner.atoms[P_BATCHES].load(RLX), self.inner.atoms[P_TXNS].load(RLX), 0,
@@ -2839,6 +2847,12 @@ impl_storage_engine! {
                 bail_if!(now >= dl, E::ReplicaStale { local_lsn: cur, required_lsn: min_lsn });
                 let _ = tokio::time::timeout((dl - now).min(ms(15)), n).await; when!(self.visible_lsn() < min_lsn => _ = self.sync_once().await);
             }
+        }
+        fn object_store_ext_metrics(&self) -> Option<crate::store::ObjectStoreExtSnapshot> {
+            Some(self.core.store.ext_metrics())
+        }
+        fn cache_l2_resident_bytes(&self) -> u64 {
+            self.core.cache.l2_resident_bytes()
         }
         fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
             self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)))

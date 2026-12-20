@@ -8,7 +8,7 @@ pub mod upstream;
 pub use config::{MysqlProxyConfig, ProxyError, ProxyMetrics, ProxyResult, StaticUserEntry};
 
 use auth::{RsaKeyPair, build_mysql_tls_acceptor, load_static_users};
-use config::{ProxyError as E, start_admin_server};
+use config::{ProxyError as E, ProxyOtelTracer, start_admin_server};
 use session::handle_connection;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -32,6 +32,7 @@ pub(crate) struct ServerCtx {
     pub users: HashMap<String, StaticUserEntry>,
     pub upstream: UpstreamClient,
     pub metrics: Arc<ProxyMetrics>,
+    pub otel: ProxyOtelTracer,
     pub pre_auth_sem: Arc<Semaphore>,
 }
 
@@ -43,14 +44,16 @@ pub struct RunningMysqlProxy {
     shutdown_tx: watch::Sender<bool>,
     accept_handle: JoinHandle<()>,
     admin_handle: Option<JoinHandle<()>>,
+    otel_handle: Option<JoinHandle<()>>,
 }
 impl RunningMysqlProxy {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let env = std::env::var("SIMPLEDB_SHUTDOWN_DRAIN_MS").ok();
         let ms = env.and_then(|v| v.parse().ok()).unwrap_or(1_500);
-        let hs =
-            std::iter::once((self.accept_handle, ms)).chain(self.admin_handle.map(|h| (h, 2_000)));
+        let hs = std::iter::once((self.accept_handle, ms))
+            .chain(self.admin_handle.map(|h| (h, 2_000)))
+            .chain(self.otel_handle.map(|h| (h, 2_000)));
         for (mut h, t) in hs {
             let dt = Duration::from_millis(t);
             if tokio::time::timeout(dt, &mut h).await.is_err() {
@@ -68,11 +71,12 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
         cfg.rsa_private_key_path.as_deref(),
     )?);
     let users = load_static_users(cfg.users_file.as_deref(), &cfg.static_users)?;
-    let up = UpstreamClient::new(&cfg)?;
+    let metrics = Arc::new(ProxyMetrics::default());
+    let up = UpstreamClient::new(&cfg)?.with_metrics(metrics.clone());
     let ln = TcpListener::bind(cfg.listen).await.map_err(E::cfg)?;
     let addr = ln.local_addr().map_err(E::cfg)?;
-    let metrics = Arc::new(ProxyMetrics::default());
     let (shutdown_tx, sd_rx) = watch::channel(false);
+    let (otel, otel_handle) = ProxyOtelTracer::spawn(&cfg, &metrics, sd_rx.clone());
     let (mut admin_addr, mut admin_handle) = (None, None);
     if let Some(a) = cfg.admin_listen {
         let (b, h) = start_admin_server(a, up.clone(), metrics.clone(), sd_rx.clone()).await?;
@@ -87,13 +91,23 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
         users,
         upstream: up,
         metrics: metrics.clone(),
+        otel,
         pre_auth_sem: Arc::new(Semaphore::new(pre_auth_limit)),
     });
     let mut sd = sd_rx.clone();
     let accept_handle = tokio::spawn(async move {
         let (sem, next_id) = (Arc::new(Semaphore::new(max_c as usize)), AtomicU32::new(1));
         loop {
-            let next = async { Some((sem.clone().acquire_owned().await.ok()?, ln.accept().await)) };
+            let next = async {
+                let permit = match sem.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        ctx.metrics.rejected_max_connections.fetch_add(1, Relaxed);
+                        sem.clone().acquire_owned().await.ok()?
+                    }
+                };
+                Some((permit, ln.accept().await))
+            };
             let Some((permit, acc)) = (tokio::select! {
                 c = sd.changed() => { if c.is_err() || *sd.borrow() { break; } continue; }
                 r = next => r
@@ -122,5 +136,6 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
         shutdown_tx,
         accept_handle,
         admin_handle,
+        otel_handle,
     })
 }

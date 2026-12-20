@@ -42,6 +42,9 @@ impl Sessions {
     pub(crate) fn new(locks: Arc<TableLocks>, tmem: Arc<crate::qos::TenantMemRegistry>) -> Self {
         Self(DashMap::new(), locks, tmem, Mutex::new(()))
     }
+    pub fn active_count(&self) -> usize {
+        self.0.len()
+    }
     pub fn reap_expired(&self) {
         self.0.retain(|id, slot| {
             let mut s = slot.inner.lock();

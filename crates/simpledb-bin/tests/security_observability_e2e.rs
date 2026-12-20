@@ -80,7 +80,7 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
         gc_grace_period_secs: 0,..StorageConfig::default()
     }; let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-secret".into()) }; let primary = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "diag-cell", scfg.clone(), TxnConfig { lock_wait_timeout_ms: 3_000,..TxnConfig::default() }, auth.clone(),
-        ServerOptions { diagnostics: DiagnosticsConfig { slow_query_threshold_ms: 0, max_slow_queries: 64, max_audit_events: 128 },..ServerOptions::default() },
+        ServerOptions { diagnostics: DiagnosticsConfig { slow_query_threshold_ms: 0, max_slow_queries: 64, max_audit_events: 128, ..DiagnosticsConfig::default() },..ServerOptions::default() },
     ).await.unwrap(); let url = primary.url(); let client = build_http_client(None, 16, 3).unwrap();
     // 1. Trigger auth failures (admin + tenant) -> verify recorded in audit log!
     assert_eq!(client.get(format!("{url}/v1/admin/tenants")).header("authorization", "Bearer wrong").send().await.unwrap().status(), 401);

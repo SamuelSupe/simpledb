@@ -120,58 +120,103 @@ impl TxnRouter {
             tracing::debug!(target: "simpledb::native_perf", %trace_id, tx=%id, group=p.primary,
                 start=p.start, conditional=absent.is_some(), pin_next, "commit dispatch");
         }
+        let parent_tc = simpledb_server::otel::current_trace();
         let task = tokio::spawn(async move {
             let commit_guard = ownership;
-            let (v, next) = match c
-                .commit_statement_async_complete(&p, ops, pin_next, absent)
-                .await
-            {
-                Ok(v) => v,
-                Err(DbError::CommitOutcomeUnknown(_)) => {
-                    // A quorum can be changing leaders while the first status
-                    // probe runs. Only poll the same primary and the same plan.
-                    // Absence never authorizes a fresh transaction.
-                    let check = async {
-                        let mut backoff = Duration::from_millis(20);
-                        loop {
-                            match c.lookup_decision(p.primary, id).await {
-                                Ok(res) if res.verdict.plan == p => return Ok((res.verdict, None)),
-                                Err(
-                                    DbError::ServerBusy(_)
-                                    | DbError::CommitOutcomeUnknown(_)
-                                    | DbError::WriterFenced,
-                                ) => {}
-                                _ => return Err(DbError::CommitOutcomeUnknown(id.to_string())),
+            let commit_tc = parent_tc.as_ref().map(|tc| tc.child_span());
+            let run_commit = async {
+                let (v, next) = match c
+                    .commit_statement_async_complete(&p, ops, pin_next, absent)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(DbError::CommitOutcomeUnknown(_)) => {
+                        // A quorum can be changing leaders while the first status
+                        // probe runs. Only poll the same primary and the same plan.
+                        // Absence never authorizes a fresh transaction.
+                        let check = async {
+                            let mut backoff = Duration::from_millis(20);
+                            loop {
+                                match c.lookup_decision(p.primary, id).await {
+                                    Ok(res) if res.verdict.plan == p => return Ok((res.verdict, None)),
+                                    Err(
+                                        DbError::ServerBusy(_)
+                                        | DbError::CommitOutcomeUnknown(_)
+                                        | DbError::WriterFenced,
+                                    ) => {}
+                                    _ => return Err(DbError::CommitOutcomeUnknown(id.to_string())),
+                                }
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_millis(250));
                             }
-                            tokio::time::sleep(backoff).await;
-                            backoff = (backoff * 2).min(Duration::from_millis(250));
-                        }
-                    };
-                    tokio::time::timeout_at(deadline, check)
-                        .await
-                        .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))??
-                }
-                Err(e) => return Err(e),
-            };
-            if p.protocol == Protocol::Async {
-                let (cluster, decision) = (c.clone(), v.clone());
-                let retained = commit_guard.clone();
-                tokio::spawn(async move {
-                    let _guard = retained;
-                    if let Err(e) = cluster.complete_secondaries(&decision).await {
-                        tracing::debug!(%e, tx=%decision.plan.id, "secondary repair pending");
+                        };
+                        tokio::time::timeout_at(deadline, check)
+                            .await
+                            .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))??
                     }
-                });
+                    Err(e) => return Err(e),
+                };
+                if p.protocol == Protocol::Async {
+                    let (cluster, decision) = (c.clone(), v.clone());
+                    let retained = commit_guard.clone();
+                    tokio::spawn(async move {
+                        let _guard = retained;
+                        if let Err(e) = cluster.complete_secondaries(&decision).await {
+                            tracing::debug!(%e, tx=%decision.plan.id, "secondary repair pending");
+                        }
+                    });
+                }
+                let r = c
+                    .wait_for_decision(
+                        &v,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    )
+                    .await?;
+                if v.commit.is_none() {
+                    return Err(DbError::TransactionAborted(id.to_string()));
+                }
+                Ok((v, r, next))
+            };
+            let commit_res = if let Some(ref ctc) = commit_tc {
+                simpledb_server::otel::CURRENT_TRACE
+                    .scope(ctc.clone(), run_commit)
+                    .await
+            } else {
+                run_commit.await
+            };
+            if let Some(ref ctc) = commit_tc
+                && c.otel_enabled()
+            {
+                let proto = match p.protocol {
+                    Protocol::One => "1pc",
+                    Protocol::Two => "2pc",
+                    Protocol::Async => "async",
+                };
+                let (ok, outcome_lbl, err_msg) = match &commit_res {
+                    Ok(_) => (true, "committed", None),
+                    Err(e @ DbError::TransactionAborted(_)) => (false, "aborted", Some(e.to_string())),
+                    Err(e) => (false, "error", Some(e.to_string())),
+                };
+                c.otel_tracer().record_span_with(
+                    ctc,
+                    "simpledb.native.commit",
+                    1,
+                    ok,
+                    || {
+                        let mut attrs = vec![
+                            ("tx.protocol".into(), proto.into()),
+                            ("tx.outcome".into(), outcome_lbl.into()),
+                            ("tx.participants".into(), p.participants.len().to_string()),
+                            ("tx.primary_group".into(), p.primary.to_string()),
+                        ];
+                        if let Some(m) = err_msg {
+                            attrs.push(("error.message".into(), m));
+                        }
+                        attrs
+                    },
+                );
             }
-            let r = c
-                .wait_for_decision(
-                    &v,
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                )
-                .await?;
-            if v.commit.is_none() {
-                return Err(DbError::TransactionAborted(id.to_string()));
-            }
+            let (v, r, next) = commit_res?;
             // Never log SQL, keys or row values. An offline audit must check
             // every involved group, including the prepared secondary redo.
             if let Some(trace) = trace {

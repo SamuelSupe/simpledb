@@ -1,4 +1,4 @@
-use crate::config::{MysqlProxyConfig, ProxyError as E, ProxyResult as Res};
+use crate::config::{MysqlProxyConfig, ProxyError as E, ProxyMetrics, ProxyResult as Res};
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Certificate, Client, Identity, Method, Url, redirect::Policy};
@@ -7,9 +7,14 @@ use serde_json::Value;
 use simpledb_common::native::{
     GENERATION_MISMATCH, HEADER_CLUSTER, HEADER_GENERATION, Identity as ClusterIdentity,
 };
+use simpledb_common::observability::HDR_TRACEPARENT;
 use simpledb_common::{
     ColumnMeta, Datum, Durability, IsolationLevel as Iso, Lsn, ReadPreference as Rp,
 };
+
+tokio::task_local! {
+    pub(crate) static PROXY_TRACEPARENT: String;
+}
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -322,6 +327,7 @@ pub struct UpstreamClient {
     binding: ConnBinding,
     tenant: HeaderValue,
     auth: Option<HeaderValue>,
+    metrics: Option<Arc<ProxyMetrics>>,
 }
 
 impl UpstreamClient {
@@ -386,7 +392,13 @@ impl UpstreamClient {
             binding: ConnBinding::default(),
             tenant: HeaderValue::from_static("default"),
             auth: None,
+            metrics: None,
         })
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<ProxyMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -612,6 +624,9 @@ impl UpstreamClient {
                     if let Some(i) = rep
                         && retry_rep
                     {
+                        if let Some(ref m) = self.metrics {
+                            m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                        }
                         let no_cooldown = matches!(&e, E::Mysql(1226, ..))
                             || matches!(&e, E::Mysql(1205, _, m, _) if {
                                 let ml = m.to_ascii_lowercase();
@@ -701,6 +716,11 @@ impl UpstreamClient {
         for &(k, v) in extra {
             h.insert(HeaderName::from_static(k), hdr(v)?);
         }
+        if let Ok(tp) = PROXY_TRACEPARENT.try_with(Clone::clone)
+            && let Ok(hv) = HeaderValue::from_str(&tp)
+        {
+            h.insert(HeaderName::from_static(HDR_TRACEPARENT), hv);
+        }
         Ok(h)
     }
 
@@ -772,7 +792,12 @@ impl UpstreamClient {
             h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             rb = rb.body(body);
         }
-        let resp = rb.headers(h).send().await.map_err(E::tx)?;
+        let t0 = Instant::now();
+        let resp_res = rb.headers(h).send().await.map_err(E::tx);
+        if let Some(ref m) = self.metrics {
+            m.record_upstream(p, t0.elapsed().as_micros() as u64);
+        }
+        let resp = resp_res?;
         let sc = resp.status().as_u16();
         let hdrs_ok = self.binding.matches_headers(resp.headers());
         let hdr_u64 = |k| {

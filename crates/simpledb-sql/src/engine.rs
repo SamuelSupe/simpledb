@@ -139,19 +139,54 @@ helpers! {
     };
 }
 async fn with_timeout<T>(d: Duration, f: impl Future<Output = DbResult<T>>) -> DbResult<T> { tokio::time::timeout(d, f).await.map_err(|_| to_err())? }
+async fn with_timeout_or_cancel<T>(
+    d: Duration,
+    aq: Option<&crate::qos::ActiveQueryHandle>,
+    f: impl Future<Output = DbResult<T>>,
+) -> DbResult<T> {
+    let Some(h) = aq else {
+        return with_timeout(d, f).await;
+    };
+    let notified = h.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if h.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(E::QueryCancelled("query execution was interrupted".into()));
+    }
+    tokio::select! {
+        biased;
+        _ = &mut notified => Err(E::QueryCancelled("query execution was interrupted".into())),
+        res = tokio::time::timeout(d, f) => res.map_err(|_| to_err())?,
+    }
+}
 /// Process-level shared SQL parse/plan cache (e.g. shared across all mounted LogStreams on a
 /// Multi-LS DataNode to avoid N_LS x 64 MiB off-budget plan caches).
 #[derive(Clone)]
-pub struct SharedPlanCache(Arc<moka::sync::Cache<String, Arc<CachedPlan>>>);
+pub struct SharedPlanCache {
+    cache: Arc<moka::sync::Cache<String, Arc<CachedPlan>>>,
+    hits: Arc<AtomicU64>,
+    misses: Arc<AtomicU64>,
+}
 impl SharedPlanCache {
     pub fn new(max_bytes: u64) -> Self {
         let cap = max_bytes.max(1 << 20);
-        Self(Arc::new(
-            moka::sync::Cache::builder()
-                .weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
-                .max_capacity(cap)
-                .build(),
-        ))
+        Self {
+            cache: Arc::new(
+                moka::sync::Cache::builder()
+                    .weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
+                    .max_capacity(cap)
+                    .build(),
+            ),
+            hits: Arc::new(AtomicU64::new(0)),
+            misses: Arc::new(AtomicU64::new(0)),
+        }
+    }
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.cache.entry_count(),
+            self.hits.load(Relaxed),
+            self.misses.load(Relaxed),
+        )
     }
 }
 
@@ -165,10 +200,12 @@ pub trait DistributedQuery: Send + Sync {
 }
 pub struct SqlEngine {
     pub distributed: std::sync::OnceLock<Arc<dyn DistributedQuery>>,
+    pub statement_stats: std::sync::OnceLock<Arc<dyn crate::qos::StatementStatsProvider>>,
     pub sessions: Arc<crate::session::Sessions>, cfg: (u64, usize, Duration), eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>,
     cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
     plans: SharedPlanCache, prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
     tmem: Arc<TenantMemRegistry>, auto: Arc<AutoAnalyzeTracker>, jobs: Arc<IndexJobRegistry>,
+    active_queries: Arc<crate::qos::ActiveQueryRegistry>,
 }
 impl SqlEngine {
     #[allow(clippy::too_many_arguments)]
@@ -187,8 +224,11 @@ impl SqlEngine {
         let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone(), tmem.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
-        let (prep, jobs) = (DashMap::new(), Arc::default());
-        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs, distributed: Default::default() })
+        let (prep, jobs, active_queries) = (DashMap::new(), Arc::default(), crate::qos::ActiveQueryRegistry::new());
+        Arc::new(Self {
+            sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs, active_queries,
+            distributed: Default::default(), statement_stats: Default::default(),
+        })
     }
     m_fns! { self; @a pub fn new(
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64
@@ -197,7 +237,14 @@ impl SqlEngine {
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
         global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>
     ) -> Arc<Self> => Self::new_with_shared_resources(eng, txn, cat, ten, blob_inline, lsn_wait_ms, global_budget, None);
-    @s pub fn shares_plan_cache_with(other: &Self) -> bool => Arc::ptr_eq(&self.plans.0, &other.plans.0);
+    @s pub fn shares_plan_cache_with(other: &Self) -> bool => Arc::ptr_eq(&self.plans.cache, &other.plans.cache);
+    @s pub fn plan_cache_stats() -> (u64, u64, u64) => self.plans.stats();
+    @s pub fn active_session_count() -> usize => self.sessions.active_count();
+    @s pub fn active_queries() -> &Arc<crate::qos::ActiveQueryRegistry> => &self.active_queries;
+    @s pub fn active_query_count() -> usize => self.active_queries.active_count();
+    @s pub fn list_active_queries(tenant_filter: Option<TenantId>) -> Vec<crate::qos::ActiveQueryInfo> => self.active_queries.list(tenant_filter);
+    @s pub fn kill_query(query_id: u64, caller_tenant: Option<TenantId>) -> DbResult<bool> => self.active_queries.kill(query_id, caller_tenant, None);
+    @s pub fn cancel_tenant_queries(tid: TenantId) => self.active_queries.cancel_tenant(tid);
     @s pub fn storage() -> &Arc<dyn StorageEngine> => &self.eng;
     @s pub fn txn_manager() -> &Arc<TxnManager> => &self.txn; @s pub fn catalog() -> &Arc<CatalogManager> => &self.cat;
     @s pub fn tenants() -> &Arc<TenantRegistry> => &self.ten; @s pub fn auto_analyze() -> &Arc<AutoAnalyzeTracker> => &self.auto;
@@ -208,6 +255,7 @@ impl SqlEngine {
         if e.tenant_id == tid { e.cancel.store(true, std::sync::atomic::Ordering::Release); }
     }; @s pub fn remove_tenant_sessions(tid: TenantId) => { self.prep.retain(|(t, _, _), _| *t != tid); self.sessions.remove_tenant(tid); };
     @s pub fn remove_tenant_state(tid: TenantId) => {
+        self.cancel_tenant_queries(tid);
         self.cancel_tenant_index_jobs(tid); self.jobs.retain(|_, j| j.tenant_id != tid);
         self.sessions.remove_tenant(tid); self.tmem.remove_tenant(tid); self.prep.retain(|(t, _, _), _| *t != tid);
         self.cat.invalidate_tenant_caches(tid); self.auto.remove_tenant(tid); self.txn.remove_tenant(tid);
@@ -280,9 +328,10 @@ impl SqlEngine {
         const MAX_CACHED_PLAN_SQL_BYTES: usize = 16_384;
         if sql.len() > MAX_CACHED_PLAN_SQL_BYTES { return Ok(cached_plan(crate::parser::parse_mysql_sql(sql)?)); }
         let id = self.cfg.0; let hit = TLS_PLAN_CACHE.with(|c| { c.borrow().iter().find(|x| x.0 == id && x.1.as_ref() == sql).map(|x| x.2.clone()) });
-        if let Some(p) = hit { return Ok(p); }
-        let plan = if let Some(p) = self.plans.0.get(sql) { p } else {
-            let p = cached_plan(crate::parser::parse_mysql_sql(sql)?); self.plans.0.insert(sql.into(), p.clone()); p
+        if let Some(p) = hit { self.plans.hits.fetch_add(1, Relaxed); return Ok(p); }
+        let plan = if let Some(p) = self.plans.cache.get(sql) { self.plans.hits.fetch_add(1, Relaxed); p } else {
+            self.plans.misses.fetch_add(1, Relaxed);
+            let p = cached_plan(crate::parser::parse_mysql_sql(sql)?); self.plans.cache.insert(sql.into(), p.clone()); p
         }; TLS_PLAN_CACHE.with(|c| { let mut b = c.borrow_mut(); if b.len() >= 8 { b.remove(0); } b.push((id, Arc::from(sql), plan.clone())); });
         Ok(plan)
     }; @s pub(crate) fn parse_cached_for_stream(sql: &str) -> DbResult<Arc<CachedPlan>> => self.parse_cached(sql);
@@ -354,21 +403,31 @@ impl SqlEngine {
         let p = self.parse_cached(sql)?; let ok = p.0.extended.is_none() && matches!(&p.0.statements[..], [St::CreateTable(_)]);
         ret!(err !ok => E::Unsupported("expected a single CREATE TABLE".into()));
         let raw = self.txn.begin_ephemeral_internal(t, IsolationLevel::RepeatableRead, false)?; let mut tx = EphemeralTxGuard::new(&self.txn, raw);
-        self.run_tx(t, db, &mut tx, &p, &[], clamp_to(t, None, p.0.max_execution_time_ms)).await?;
+        self.run_tx(t, db, &mut tx, &p, &[], clamp_to(t, None, p.0.max_execution_time_ms), None).await?;
         self.cat.get_table(t.tenant_id, db, name, Some(&*tx)).await?.ok_or_else(|| E::Internal("missing table draft".into()))
     };
-    @f async fn run_tx(t: &TenantContext, db: &str, tx: &mut Transaction, p: &CachedPlan, ps: &[Datum], d: Duration) -> DbResult<ExecutionOutput> => {
-        let ts = tx.begin_statement_snapshot(&self.eng); let res = self.exec(t, db, (ts, false, d), Some(tx), p, ps).await;
+    @f #[allow(clippy::too_many_arguments)] async fn run_tx(t: &TenantContext, db: &str, tx: &mut Transaction, p: &CachedPlan, ps: &[Datum], d: Duration, aq: Option<&crate::qos::ActiveQueryHandle>) -> DbResult<ExecutionOutput> => {
+        let ts = tx.begin_statement_snapshot(&self.eng); let res = self.exec(t, db, (ts, false, d), Some(tx), p, ps, aq).await;
         tx.clear_statement_snapshot(); res
-    }; @f async fn exec(
-        t: &TenantContext, db: &str, mode: (Lsn, bool, Duration), tx: Option<&mut Transaction>, plan: &CachedPlan, p: &[Datum]
+    }; @f #[allow(clippy::too_many_arguments)] async fn exec(
+        t: &TenantContext, db: &str, mode: (Lsn, bool, Duration), tx: Option<&mut Transaction>, plan: &CachedPlan, p: &[Datum], aq: Option<&crate::qos::ActiveQueryHandle>
     ) -> DbResult<ExecutionOutput> => {
         let (lsn, as_of, to) = mode; let scoped = self.txn.scoped_storage(t.tenant_id);
-        let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget()); let ctx = ExecCtx {
+        let mut qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
+        if let Some(h) = aq {
+            qos = qos.with_cancel(h.cancel.clone());
+            h.attach_mem(qos.mem_tracker());
+        }
+        let (_, pc_hits, pc_misses) = self.plans.stats();
+        let ctx = ExecCtx {
             engine: &self.eng, scoped: &scoped, lock_mgr: self.txn.lock_manager(),
             catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: lsn, is_as_of: as_of, blob_inline_threshold: self.cfg.1,
             inverted_index_hint: plan.0.inverted_index_hint, dml_ignore: plan.0.dml_ignore, view_depth: 0, trigger_depth: 0,
             query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
+            active_queries: Some(&self.active_queries),
+            statement_stats: self.statement_stats.get(),
+            active_txns: self.txn.active_txn_count(),
+            plan_cache_stats: (pc_hits, pc_misses),
         }; let mut tx = tx; let fut = crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
             match &plan.0.extended {
                 Some(x) => Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await,
@@ -382,7 +441,7 @@ impl SqlEngine {
                     ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await
                 }
             }
-        }))); let mut out = with_timeout(to, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; Ok(out)
+        }))); let mut out = with_timeout_or_cancel(to, aq, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; out.exec_profile = Some(qos.summary()); Ok(out)
     }; @f async fn change_table_locks(t: &TenantContext, db: &str, stmt: &St) -> DbResult<ExecutionOutput> => {
         let ns = crate::session::ACTIVE.try_with(|_| ()).is_err();
         ret!(err ns => E::SemanticError("LOCK/UNLOCK TABLES requires X-DB-Session-ID".into())); let mut req = std::collections::BTreeMap::new();
@@ -431,6 +490,16 @@ impl SqlEngine {
         let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms));
         self.with_session_to(t, sid, sto, async move {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
+            let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
+                tenant_id: tid,
+                tenant_slug: t.tenant_slug.clone(),
+                database: opts.database.clone(),
+                principal: t.principal.clone(),
+                session_id: sid.map(|id| id.to_string()),
+                tx_id: opts.tx_id.map(|id| id.to_string()),
+                trace_id: crate::qos::current_trace_id(),
+                sql: raw.to_owned(),
+            });
             if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
             ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
@@ -457,20 +526,33 @@ impl SqlEngine {
                     let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl);
                     let ep = e.tenant_catalog_meta(tid).0;
                     let fast = if tpl.needs_async_timeout(to, tid, db, ep) {
-                        with_timeout(to, f).await?
+                        with_timeout_or_cancel(to, Some(&aq), f).await?
                     } else {
                         f.await?
                     };
                     if let Some(mut out) = fast {
                         if is_rd { e.check_readable_snapshot()?; } else { e.ensure_external_read_durable(lsn).await?; }
                         out.lsn = lsn;
+                        let n = out.rows.len() as u64;
+                        out.exec_profile = Some(crate::qos::ExecProfileSummary {
+                            scan_visible_rows: n,
+                            scan_decoded_rows: n,
+                            ..Default::default()
+                        });
                         return Ok(out);
                     }
                 }
                 if plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none()) {
-                    let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
-                    let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
-                    if let Some(output) = with_timeout(to, result).await? { return Ok(output); }
+                    let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget())
+                        .with_cancel(aq.cancel.clone());
+                    aq.attach_mem(qos.mem_tracker());
+                    let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos.clone());
+                    if let Some(mut output) = with_timeout_or_cancel(to, Some(&aq), result).await? {
+                        if output.exec_profile.is_none() {
+                            output.exec_profile = Some(qos.summary());
+                        }
+                        return Ok(output);
+                    }
                 }
             }
             if let Some(as_of) = opts.as_of_lsn {
@@ -481,14 +563,17 @@ impl SqlEngine {
                              (historical MVCC versions were pruned)"
                         ))), _ => Ok(()),
                     }; gc()?; if as_of > e.visible_lsn() { e.wait_for_lsn(as_of, self.cfg.2).await?; }
-                    let mut o = self.exec(t, db, (as_of, true, to), None, &plan, p).await?; gc()?;
+                    let mut o = self.exec(t, db, (as_of, true, to), None, &plan, p, Some(&aq)).await?; gc()?;
                     e.ensure_external_read_durable(as_of).await?; o.lsn = as_of; Ok(o)
                 }).await;
             }
             if is_table_lock(&plan) {
                 let m = "issue LOCK/UNLOCK TABLES outside an interactive transaction"; ret!(err opts.tx_id.is_some() => E::Unsupported(m.into()));
                 let f = self.change_table_locks(t, db, &plan.0.statements[0]);
-                return tokio::time::timeout(to, f).await.map_err(|_| E::LockWaitTimeout)?;
+                return with_timeout_or_cancel(to, Some(&aq), f).await.map_err(|e| match e {
+                    E::QueryLimitExceeded(_) => E::LockWaitTimeout,
+                    other => other,
+                });
             }
             let first = plan.0.statements.first(); if let Some(tx_id) = opts.tx_id {
                 if let Some(St::Truncate(tr)) = first { ex::truncate_target(tr)?; }
@@ -499,10 +584,10 @@ impl SqlEngine {
                     txm.commit(tid, tx_id, opts.durability, None).await?;
                 } else {
                     return Box::pin(async {
-                        let mut tx = tokio::time::timeout(to, txm.lock_tx(tid, tx_id)).await.map_err(|_| to_err())??;
+                        let mut tx = with_timeout_or_cancel(to, Some(&aq), txm.lock_tx(tid, tx_id)).await?;
                         ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
-                        let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p).await; let dur = g.0.max_observed_read_ts().max(ts);
+                        let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p, Some(&aq)).await; let dur = g.0.max_observed_read_ts().max(ts);
                         g.3 = r.is_ok(); drop(g); if r.is_ok() { e.ensure_external_read_durable(dur).await?; }
                         r
                     }).await;
@@ -513,8 +598,19 @@ impl SqlEngine {
                 let fast = if !tried_fast_read && let Some(tpl) = &plan.2 {
                     let now = Instant::now(); let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
                     let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl); let ep = e.tenant_catalog_meta(tid).0;
-                    if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout(to, f).await? } else { f.await? }
-                } else { None }; let mut out = match fast { Some(o) => o, None => self.exec(t, db, (lsn, false, to), None, &plan, p).await? };
+                    if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout_or_cancel(to, Some(&aq), f).await? } else { f.await? }
+                } else { None }; let mut out = match fast {
+                    Some(mut o) => {
+                        let n = o.rows.len() as u64;
+                        o.exec_profile = Some(crate::qos::ExecProfileSummary {
+                            scan_visible_rows: n,
+                            scan_decoded_rows: n,
+                            ..Default::default()
+                        });
+                        o
+                    }
+                    None => self.exec(t, db, (lsn, false, to), None, &plan, p, Some(&aq)).await?,
+                };
                 if is_rd { e.check_readable_snapshot()?; } else { e.ensure_external_read_durable(lsn).await?; }
                 out.lsn = lsn; return Ok(out);
             }
@@ -526,6 +622,9 @@ impl SqlEngine {
                 let attempts = if matches!(plan.1, Sk::Write) { 16 } else { 4 };
                 let deadline = Instant::now() + to;
                 for att in 1..=attempts {
+                    if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(E::QueryCancelled("query execution was interrupted".into()));
+                    }
                     let remaining = remaining_time(deadline)?;
                     let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
                     if let Some(ref rid) = opts.tx_receipt_id {
@@ -533,7 +632,7 @@ impl SqlEngine {
                         if terminal && !plan.0.dml_ignore && matches!(first, Some(St::Insert(_)))
                         { tx.allow_conditional_insert(); }
                     }
-                    match self.run_tx(t, db, &mut tx, &plan, p, remaining).await {
+                    match self.run_tx(t, db, &mut tx, &plan, p, remaining, Some(&aq)).await {
                         Ok(mut out) => {
                             let idm = idem.take().map(|(k, f)| (k, f(&out)));
                             let commit = tx.commit(opts.durability, idm);
@@ -575,10 +674,25 @@ impl SqlEngine {
         let mut idem = idem;
         let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
         let max_to = clamp_to(t, to_ms, None);
+        let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
+            tenant_id: t.tenant_id,
+            tenant_slug: t.tenant_slug.clone(),
+            database: db.to_owned(),
+            principal: t.principal.clone(),
+            session_id: None,
+            tx_id: None,
+            trace_id: crate::qos::current_trace_id(),
+            sql: format!("<tx batch {} statements>", stmts.len()),
+        });
         let batch_deadline = Instant::now().checked_add(max_to).unwrap_or_else(Instant::now);
         for att in 0..16u32 {
+            if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(E::QueryCancelled("query execution was interrupted".into()));
+            }
             let rem = remaining_time(batch_deadline)?;
-            let qos = QueryQos::new_with_global(t, rem, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
+            let qos = QueryQos::new_with_global(t, rem, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget())
+                .with_cancel(aq.cancel.clone());
+            aq.attach_mem(qos.mem_tracker());
             let mut tx = self.begin_eph(t, iso)?;
             if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
             let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
@@ -608,7 +722,7 @@ impl SqlEngine {
                         if plan.0.partition_clause.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
                         let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
                         let to = match remaining_time(qos.deadline) { Ok(r) => r.min(sm), Err(e) => { attempt_err = Some(e); break; } };
-                        let out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };
+                        let out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to, Some(&aq)).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };
                         if let Err(e) = qos.try_alloc(out_mem_bytes(&out, false)) { attempt_err = Some(e); break; }
                         if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
                         out

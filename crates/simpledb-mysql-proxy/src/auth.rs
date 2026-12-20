@@ -77,7 +77,13 @@ impl AsyncWrite for MysqlStream {
     }
 }
 
-pub struct AuthenticatedIdentity(pub String, pub Option<String>, pub Option<Rp>, pub bool);
+pub struct AuthenticatedIdentity(
+    pub String,
+    pub Option<String>,
+    pub Option<Rp>,
+    pub bool,
+    pub String,
+);
 
 pub struct RsaKeyPair {
     key: OaepPrivateDecryptingKey,
@@ -193,12 +199,19 @@ pub(crate) async fn perform_handshake(
     ctx: &ServerCtx,
     up: &mut Up,
 ) -> Res<HsOut> {
-    let _pre_auth_permit = ctx
-        .pre_auth_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| E::ConnectionClosed)?;
+    let _pre_auth_permit = match ctx.pre_auth_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            ctx.metrics
+                .rejected_pre_auth
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.pre_auth_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| E::ConnectionClosed)?
+        }
+    };
     let mut nonce = [0u8; 20];
     {
         let mut rng = rand::rng();
@@ -406,7 +419,11 @@ pub(crate) async fn perform_handshake(
             let r = up.query(&req).await?;
             db = r.new_database.unwrap_or_else(|| rd.clone());
         }
-        Ok((AuthenticatedIdentity(user, def_db, read_pref, ro), caps, db))
+        Ok((
+            AuthenticatedIdentity(user, def_db, read_pref, ro, tenant),
+            caps,
+            db,
+        ))
     }
     .await;
     match res {

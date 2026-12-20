@@ -22,7 +22,7 @@ pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;
 pub use data::{DataRead, DataReply};
 mod volume;
-pub use rpc::{Info, inspect};
+pub use rpc::{Info, RpcMetricsSnapshot, inspect};
 use simpledb_catalog::native::{MetaCommand, MetaMachine, MetaQuery, MetaReply};
 use simpledb_common::{
     DbError, DbResult,
@@ -115,6 +115,7 @@ pub struct Cluster {
     sql_ready: std::sync::atomic::AtomicBool,
     stopping: std::sync::atomic::AtomicBool,
     pod: Option<simpledb_catalog::native::membership::Pod>,
+    otel: parking_lot::RwLock<crate::otel::OtelTracer>,
 }
 pub struct Running {
     pub cluster: Arc<Cluster>,
@@ -170,6 +171,16 @@ pub fn add_contacts(
 }
 
 impl Cluster {
+    pub fn set_otel_tracer(&self, tracer: crate::otel::OtelTracer) {
+        *self.otel.write() = tracer;
+    }
+    pub fn otel_tracer(&self) -> crate::otel::OtelTracer {
+        self.otel.read().clone()
+    }
+    #[inline]
+    pub fn otel_enabled(&self) -> bool {
+        self.otel.read().is_enabled()
+    }
     async fn open(
         opts: &Options,
         net: Network,
@@ -230,6 +241,7 @@ impl Cluster {
             sql_ready: Default::default(),
             stopping: Default::default(),
             pod,
+            otel: parking_lot::RwLock::new(crate::otel::OtelTracer::disabled("simpledb-native")),
         });
         // A bound volume can lose just its M journal. Keep the remaining
         // D voters online and route Meta requests remotely. Reconciliation

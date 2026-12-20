@@ -78,6 +78,14 @@ pub struct MysqlProxyArgs {
     pub request_timeout_secs: Option<u64>,
     #[arg(long, env = "SIMPLEDB_MYSQL_EAGER_SQL_SESSION")]
     pub eager_sql_session: bool,
+    #[arg(long, env = "SIMPLEDB_MYSQL_SLOW_QUERY_MS")]
+    pub slow_query_ms: Option<u64>,
+    #[arg(long, env = "SIMPLEDB_MYSQL_OTLP_TRACES_ENDPOINT")]
+    pub otlp_traces_endpoint: Option<String>,
+    #[arg(long, env = "SIMPLEDB_MYSQL_OTEL_SERVICE_NAME")]
+    pub otel_service_name: Option<String>,
+    #[arg(long, env = "SIMPLEDB_MYSQL_OTEL_SAMPLE_RATIO")]
+    pub otel_sample_ratio: Option<f64>,
 }
 
 macro_rules! set_opts {
@@ -98,8 +106,11 @@ impl MysqlProxyArgs {
         set_opts!(c, self;
             val listen => listen, upstream => upstream_url, default_tenant => default_tenant, default_database => default_database,
                 read_preference => read_preference, durability => durability, max_connections => max_connections,
-                max_allowed_packet => max_allowed_packet, idle_timeout_secs => idle_timeout_secs, request_timeout_secs => request_timeout_secs;
-            opt admin_listen => admin_listen, users_file => users_file, rsa_private_key => rsa_private_key_path
+                max_allowed_packet => max_allowed_packet, idle_timeout_secs => idle_timeout_secs, request_timeout_secs => request_timeout_secs,
+                slow_query_ms => slow_query_threshold_ms, otel_service_name => otel_service_name,
+                otel_sample_ratio => otel_sample_ratio;
+            opt admin_listen => admin_listen, users_file => users_file, rsa_private_key => rsa_private_key_path,
+                otlp_traces_endpoint => otlp_traces_endpoint
         );
         if !self.replicas.is_empty() {
             c.replica_urls = self.replicas;

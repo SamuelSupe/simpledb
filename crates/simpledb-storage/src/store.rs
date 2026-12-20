@@ -2,18 +2,62 @@ use crate::{local_wal::LocalWal, prelude::*};
 use opendal::{ErrorKind, Operator, layers::{RetryLayer, TimeoutLayer}, services::{Azblob, Fs, Gcs, Memory, Oss, S3}};
 use parking_lot::Mutex;
 use simpledb_common::config::ObjectStoreConfig as Ocfg;
+use simpledb_common::observability::{HistogramSnapshot, LatencyHistogram};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Instant;
 def_enum! { #[derive(Debug)] pub enum ConditionalPutError { AlreadyExists, Other(E) } }
 use ConditionalPutError as Cpe;
 macro_rules! store_metrics {
     ($($f:ident),* $(,)?) => {
-        #[derive(Debug, Default)]
-        pub struct ObjectStoreMetrics { $(pub $f: AtomicU64,)* }
+        #[derive(Debug)]
+        pub struct ObjectStoreMetrics {
+            $(pub $f: AtomicU64,)*
+            pub get_errors: AtomicU64,
+            pub put_errors: AtomicU64,
+            pub delete_errors: AtomicU64,
+            pub get_duration: LatencyHistogram,
+            pub put_duration: LatencyHistogram,
+            pub delete_duration: LatencyHistogram,
+        }
+        impl Default for ObjectStoreMetrics {
+            fn default() -> Self {
+                Self {
+                    $($f: AtomicU64::new(0),)*
+                    get_errors: AtomicU64::new(0),
+                    put_errors: AtomicU64::new(0),
+                    delete_errors: AtomicU64::new(0),
+                    get_duration: LatencyHistogram::new_storage(),
+                    put_duration: LatencyHistogram::new_storage(),
+                    delete_duration: LatencyHistogram::new_storage(),
+                }
+            }
+        }
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
         pub struct ObjectStoreMetricsSnapshot { $(pub $f: u64,)* }
-        impl ObjectStoreMetrics { pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot { ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* } } }
+        #[derive(Debug, Clone)]
+        pub struct ObjectStoreExtSnapshot {
+            pub get_errors: u64,
+            pub put_errors: u64,
+            pub delete_errors: u64,
+            pub get_duration: HistogramSnapshot,
+            pub put_duration: HistogramSnapshot,
+            pub delete_duration: HistogramSnapshot,
+        }
+        impl ObjectStoreMetrics {
+            pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot { ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* } }
+            pub fn ext_snapshot(&self) -> ObjectStoreExtSnapshot {
+                ObjectStoreExtSnapshot {
+                    get_errors: self.get_errors.load(RLX),
+                    put_errors: self.put_errors.load(RLX),
+                    delete_errors: self.delete_errors.load(RLX),
+                    get_duration: self.get_duration.snapshot(),
+                    put_duration: self.put_duration.snapshot(),
+                    delete_duration: self.delete_duration.snapshot(),
+                }
+            }
+        }
     };
 }
 store_metrics!(gets, range_gets, puts, conditional_puts, deletes, bytes_read, bytes_written, version_stats);
@@ -127,6 +171,7 @@ impl ObjectStoreClient {
         pub fn export_local_wal(root: &Path) -> R<()> { LocalWal::finish(root).map_err(|e| sto(format!("local append WAL: {e}"))) }
         pub fn local_root(&self) -> Option<&Path> { self.2.as_deref().map(PathBuf::as_path) }
         pub fn metrics(&self) -> ObjectStoreMetricsSnapshot { self.3.snapshot() }
+        pub fn ext_metrics(&self) -> ObjectStoreExtSnapshot { self.3.ext_snapshot() }
         pub(crate) fn offline_source(cfg: &Ocfg) -> R<Self> {
             let ap = matches!(cfg, Ocfg::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(|e| sto(format!("local WAL: {e}")))?);
             Self::open(cfg, ap)
@@ -149,10 +194,15 @@ impl ObjectStoreClient {
         pub async fn list_prefix(&self, prefix: &str) -> R<Vec<String>> { Ok(self.list_prefix_with_meta(prefix).await?.into_iter().map(|(p, _)| p).collect()) }
         pub async fn delete(&self, path: &str) -> R<()> {
             self.3.deletes.fetch_add(1, RLX);
-            if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { return wal_task(move || j.lock().delete(q)).await; }
-            // R2.4: Use bounded, non-retrying `del_op` (`self.6`, 3s timeout, 0 retries) so a
-            // lease-expired old primary cannot have an in-flight S3 DELETE retry for 15-60s.
-            match self.6.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
+            let t0 = Instant::now();
+            let res = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { wal_task(move || j.lock().delete(q)).await } else {
+                // R2.4: Use bounded, non-retrying `del_op` (`self.6`, 3s timeout, 0 retries) so a
+                // lease-expired old primary cannot have an in-flight S3 DELETE retry for 15-60s.
+                match self.6.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
+            };
+            self.3.delete_duration.observe_us(t0.elapsed().as_micros() as u64);
+            if res.is_err() { self.3.delete_errors.fetch_add(1, RLX); }
+            res
         }
         pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> {
         let werr = |e: std::io::Error| sto(format!("local append WAL: {e}")); let append_wal = match cfg {
@@ -236,6 +286,7 @@ impl ObjectStoreClient {
         self.put(path, data).await?; Ok(false)
     }
     async fn write_obj(&self, path: &str, data: B, nx: bool) -> Result<(), Cpe> {
+        let t0 = Instant::now();
         let len = data.len() as u64; pick!(nx => &self.3.conditional_puts ; &self.3.puts).fetch_add(1, RLX);
         let res = if let Some(root) = self.2.clone() {
             let rel = path.to_string();
@@ -248,7 +299,13 @@ impl ObjectStoreClient {
         } else if self.7 && data.len() >= (16 << 20) {
             self.0.write_with(path, data).chunk(8 << 20).concurrent(4).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("multipart put", path, e)))
         } else { self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e))) };
-        when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX)); res
+        self.3.put_duration.observe_us(t0.elapsed().as_micros() as u64);
+        match &res {
+            Ok(()) => { self.3.bytes_written.fetch_add(len, RLX); }
+            Err(Cpe::Other(_)) => { self.3.put_errors.fetch_add(1, RLX); }
+            Err(Cpe::AlreadyExists) => {}
+        }
+        res
     }
     /// Read the bytes and the exact precondition token for that version. A racing
     /// replacement invalidates the GET rather than pairing old bytes with a new ETag.
@@ -300,23 +357,39 @@ impl ObjectStoreClient {
         }
     }
     pub async fn get(&self, path: &str) -> R<Option<B>> {
+        let t0 = Instant::now();
         self.3.gets.fetch_add(1, RLX);
-        let data = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { wal_task(move || j.lock().get(q)).await? } else {
+        let res = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { wal_task(move || j.lock().get(q)).await } else {
             match self.0.read(path).await {
-                Ok(buf) => Some(buf.to_bytes()), Err(e) if e.kind() == ErrorKind::NotFound => None, Err(e) => return Err(op_err("get", path, e)),
+                Ok(buf) => Ok(Some(buf.to_bytes())), Err(e) if e.kind() == ErrorKind::NotFound => Ok(None), Err(e) => Err(op_err("get", path, e)),
             }
-        }; when!(let Some(b) = &data => self.3.bytes_read.fetch_add(b.len() as u64, RLX)); Ok(data)
+        };
+        self.3.get_duration.observe_us(t0.elapsed().as_micros() as u64);
+        match &res {
+            Ok(Some(b)) => { self.3.bytes_read.fetch_add(b.len() as u64, RLX); }
+            Err(_) => { self.3.get_errors.fetch_add(1, RLX); }
+            Ok(None) => {}
+        }
+        res
     }
     pub async fn get_range_opt(&self, path: &str, start: u64, end: u64) -> R<Option<B>> {
+        let t0 = Instant::now();
         self.3.range_gets.fetch_add(1, RLX); if self.1.is_some() && local_wal_seq(path).is_some() {
             let Some(data) = self.get(path).await? else { return Ok(None); };
             bail_if!(start > end || end > data.len() as u64, sto("invalid WAL byte range"));
             return Ok(Some(data.slice(start as usize..end as usize)));
         }
-        let b = match self.8.read_with(path).range(start..end).await {
-            Ok(buf) => buf.to_bytes(), Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(op_err("range get", path, e)),
-        }; self.3.bytes_read.fetch_add(b.len() as u64, RLX); Ok(Some(b))
+        let res = match self.8.read_with(path).range(start..end).await {
+            Ok(buf) => Ok(Some(buf.to_bytes())), Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(op_err("range get", path, e)),
+        };
+        self.3.get_duration.observe_us(t0.elapsed().as_micros() as u64);
+        match &res {
+            Ok(Some(b)) => { self.3.bytes_read.fetch_add(b.len() as u64, RLX); }
+            Err(_) => { self.3.get_errors.fetch_add(1, RLX); }
+            Ok(None) => {}
+        }
+        res
     }
     pub async fn get_range(&self, path: &str, start: u64, end: u64) -> R<B> {
         self.get_range_opt(path, start, end).await?.ok_or_else(|| sto(format!("object not found during range get '{path}'")))

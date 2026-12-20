@@ -252,6 +252,12 @@ impl Data {
     pub fn objects(&self) -> simpledb_storage::store::ObjectStoreMetricsSnapshot {
         self.store.metrics()
     }
+    pub fn object_store_ext_metrics(&self) -> simpledb_storage::store::ObjectStoreExtSnapshot {
+        self.store.ext_metrics()
+    }
+    pub fn cache_metrics(&self) -> (simpledb_storage::cache::CacheMetricsSnapshot, u64) {
+        (self.cache.metrics(), self.cache.l2_resident_bytes())
+    }
     pub fn sync_stats(&self) -> Option<simpledb_consensus::SyncStats> {
         self.pool.get().map(|p| p.journal().sync_stats())
     }
@@ -291,6 +297,12 @@ impl Cluster {
     }
     pub fn copr_cache(&self) -> Arc<crate::internal_dist::CellCoprCache> {
         self.data.copr_cache.clone()
+    }
+    pub fn cache_metrics(&self) -> (simpledb_storage::cache::CacheMetricsSnapshot, u64) {
+        self.data.cache_metrics()
+    }
+    pub fn object_store_ext_metrics(&self) -> simpledb_storage::store::ObjectStoreExtSnapshot {
+        self.data.object_store_ext_metrics()
     }
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::Acquire)

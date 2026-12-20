@@ -3,16 +3,20 @@ use axum::{Router, extract::State, http::StatusCode, routing::get};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use simpledb_common::config::{ClientTlsConfig, TlsConfig, redact_storage_uri};
-use simpledb_common::{DEFAULT_DATABASE, DEFAULT_TENANT_SLUG, Durability, ReadPreference};
-use std::fmt::{self, Display, Write as _};
+use simpledb_common::observability::{
+    LatencyHistogram, MetricType, PromWriter, format_traceparent_bytes, new_span_id_bytes,
+    new_trace_id_bytes, next_trace_rand_u64, parse_traceparent_bytes,
+};
+use simpledb_common::{DEFAULT_DATABASE, DEFAULT_TENANT_SLUG, Durability, ReadPreference, now_unix_nanos};
+use std::fmt::{self, Display};
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering::Relaxed},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{net::TcpListener, sync::{mpsc, watch}, task::JoinHandle};
 
 pub const DEFAULT_SERVER_VERSION: &str = concat!("8.4.4-SimpleDB-", env!("CARGO_PKG_VERSION"));
 pub const MAX_ALLOWED_PACKET_CAP: usize = 1024 * 1024 * 1024;
@@ -148,6 +152,12 @@ def_cfg! {
         pub request_timeout_secs: u64 = 60,
         pub server_version: String = DEFAULT_SERVER_VERSION.into(),
         pub eager_sql_session: bool = false,
+        pub slow_query_threshold_ms: u64 = 100,
+        pub log_format: String = "text".into(),
+        pub log_level: String = "info".into(),
+        pub otlp_traces_endpoint: Option<String> = None,
+        pub otel_service_name: String = "simpledb-mysql-proxy".into(),
+        pub otel_sample_ratio: f64 = 1.0,
     }
 }
 impl MysqlProxyConfig {
@@ -197,6 +207,18 @@ impl MysqlProxyConfig {
 pub struct ProxyMetrics {
     started_at: Instant,
     pub active_transactions: AtomicU64,
+    pub active_sessions: AtomicU64,
+    pub slow_queries_total: AtomicU64,
+    pub rejected_max_connections: AtomicU64,
+    pub rejected_pre_auth: AtomicU64,
+    pub upstream_retries_total: AtomicU64,
+    pub generation_mismatches_total: AtomicU64,
+    pub otel_spans_exported: Arc<AtomicU64>,
+    pub otel_spans_dropped: Arc<AtomicU64>,
+    pub(crate) query_hist: [LatencyHistogram; 2],    // 0: text, 1: binary
+    pub(crate) upstream_hist: [LatencyHistogram; 4], // 0: query, 1: tx_batch, 2: tx_ctrl, 3: other
+    // 0:auth 1:syntax 2:protocol 3:upstream 4:generation_mismatch 5:timeout 6:other
+    pub(crate) errors: [AtomicU64; 7],
     pub(crate) c: [AtomicU64; 9],
 }
 impl Default for ProxyMetrics {
@@ -204,6 +226,22 @@ impl Default for ProxyMetrics {
         Self {
             started_at: Instant::now(),
             active_transactions: 0.into(),
+            active_sessions: 0.into(),
+            slow_queries_total: 0.into(),
+            rejected_max_connections: 0.into(),
+            rejected_pre_auth: 0.into(),
+            upstream_retries_total: 0.into(),
+            generation_mismatches_total: 0.into(),
+            otel_spans_exported: Arc::new(AtomicU64::new(0)),
+            otel_spans_dropped: Arc::new(AtomicU64::new(0)),
+            query_hist: [LatencyHistogram::new_sql(), LatencyHistogram::new_sql()],
+            upstream_hist: [
+                LatencyHistogram::new_sql(),
+                LatencyHistogram::new_sql(),
+                LatencyHistogram::new_sql(),
+                LatencyHistogram::new_sql(),
+            ],
+            errors: Default::default(),
             c: Default::default(),
         }
     }
@@ -225,37 +263,356 @@ impl ProxyMetrics {
     pub fn dec_active_tx(&self) {
         atomic_saturating_sub(&self.active_transactions, 1);
     }
+    pub fn inc_active_session(&self) {
+        self.active_sessions.fetch_add(1, Relaxed);
+    }
+    pub fn dec_active_session(&self) {
+        atomic_saturating_sub(&self.active_sessions, 1);
+    }
     pub fn get(&self, i: usize) -> u64 {
         self.c[i].load(Relaxed)
     }
     pub fn record_query(&self, bin: bool, ok: bool, us: u64) {
         self.add(8, us);
         self.add(3 + usize::from(bin) * 2 + usize::from(!ok), 1);
+        self.query_hist[usize::from(bin)].observe_us(us);
+    }
+    pub fn record_slow_query(&self) {
+        self.slow_queries_total.fetch_add(1, Relaxed);
+    }
+    pub fn record_upstream(&self, path: &str, us: u64) {
+        let idx = match path {
+            "/v1/query" => 0,
+            "/v1/tx/batch" => 1,
+            "/v1/tx/begin" | "/v1/tx/commit" | "/v1/tx/rollback" => 2,
+            _ => 3,
+        };
+        self.upstream_hist[idx].observe_us(us);
+    }
+    pub fn record_error(&self, err: &ProxyError) {
+        let idx = match err {
+            ProxyError::Mysql(1045 | 1044, ..) => 0,
+            ProxyError::Mysql(1064 | 1065, ..) => 1,
+            ProxyError::Mysql(1047 | 1153, ..) => 2,
+            ProxyError::Mysql(_, _, m, _) if m.contains("GENERATION_MISMATCH") => {
+                self.generation_mismatches_total.fetch_add(1, Relaxed);
+                4
+            }
+            ProxyError::Mysql(1205 | 3024, ..) => 5,
+            ProxyError::Mysql(2006 | 2013 | 1180 | 1290 | 1226, ..)
+            | ProxyError::Io(_)
+            | ProxyError::ConnectionClosed => 3,
+            _ => 6,
+        };
+        self.errors[idx].fetch_add(1, Relaxed);
     }
     pub fn render_mysql_statistics(&self) -> String {
         let (up, act) = (self.started_at.elapsed().as_secs(), self.get(1));
         let q: u64 = (3..=6).map(|i| self.get(i)).sum();
+        let slow = self.slow_queries_total.load(Relaxed);
         let avg = q as f64 / up.max(1) as f64;
         format!(
-            "Uptime: {up}  Threads: {act}  Questions: {q}  Slow queries: 0  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: {avg:.3}"
+            "Uptime: {up}  Threads: {act}  Questions: {q}  Slow queries: {slow}  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: {avg:.3}"
         )
     }
     pub fn render_prometheus(&self) -> String {
-        const M: &str = "connections_total|connections_active|auth_failures_total|queries_total{protocol=\"text\",status=\"ok\"}|queries_total{protocol=\"text\",status=\"err\"}|queries_total{protocol=\"binary\",status=\"ok\"}|queries_total{protocol=\"binary\",status=\"err\"}|prepared_statements_active";
-        let up = self.started_at.elapsed().as_secs();
-        let mut s = format!("simpledb_mysql_proxy_uptime_seconds {up}\n");
-        for (i, k) in M.split('|').enumerate() {
-            let _ = writeln!(s, "simpledb_mysql_proxy_{k} {}", self.get(i));
+        let mut pw = PromWriter::with_capacity(4096);
+        pw.write_u64("simpledb_mysql_proxy_build_info", MetricType::Gauge, "SimpleDB MySQL Proxy build version.", &[("version", env!("CARGO_PKG_VERSION"))], 1);
+        pw.write_u64("simpledb_mysql_proxy_uptime_seconds", MetricType::Gauge, "Seconds since MySQL proxy started.", &[], self.started_at.elapsed().as_secs());
+        pw.write_u64("simpledb_mysql_proxy_connections_total", MetricType::Counter, "Total accepted MySQL client TCP connections.", &[], self.get(0));
+        pw.write_u64("simpledb_mysql_proxy_connections_active", MetricType::Gauge, "Current active MySQL client connections.", &[], self.get(1));
+        pw.write_u64("simpledb_mysql_proxy_auth_failures_total", MetricType::Counter, "Total failed MySQL client handshakes/authentications.", &[], self.get(2));
+        pw.write_u64("simpledb_mysql_proxy_queries_total", MetricType::Counter, "Total MySQL queries by wire protocol and outcome.", &[("protocol", "text"), ("status", "ok")], self.get(3));
+        pw.write_u64("simpledb_mysql_proxy_queries_total", MetricType::Counter, "Total MySQL queries by wire protocol and outcome.", &[("protocol", "text"), ("status", "err")], self.get(4));
+        pw.write_u64("simpledb_mysql_proxy_queries_total", MetricType::Counter, "Total MySQL queries by wire protocol and outcome.", &[("protocol", "binary"), ("status", "ok")], self.get(5));
+        pw.write_u64("simpledb_mysql_proxy_queries_total", MetricType::Counter, "Total MySQL queries by wire protocol and outcome.", &[("protocol", "binary"), ("status", "err")], self.get(6));
+        pw.write_u64("simpledb_mysql_proxy_prepared_statements_active", MetricType::Gauge, "Current active server-side prepared statements.", &[], self.get(7));
+        pw.write_f64("simpledb_mysql_proxy_query_duration_seconds_total", MetricType::Counter, "Cumulative MySQL query latency in seconds.", &[], self.get(8) as f64 / 1e6);
+        pw.write_u64("simpledb_mysql_proxy_active_transactions", MetricType::Gauge, "Current active interactive transactions.", &[], self.active_transactions.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_active_sessions", MetricType::Gauge, "Current active upstream SQL sessions.", &[], self.active_sessions.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_slow_queries_total", MetricType::Counter, "Total MySQL queries exceeding slow_query_threshold_ms.", &[], self.slow_queries_total.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_connections_rejected_total", MetricType::Counter, "Total connections rejected by proxy admission limits.", &[("reason", "max_connections")], self.rejected_max_connections.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_connections_rejected_total", MetricType::Counter, "Total connections rejected by proxy admission limits.", &[("reason", "pre_auth")], self.rejected_pre_auth.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_upstream_retries_total", MetricType::Counter, "Total upstream replica/endpoint retry attempts.", &[], self.upstream_retries_total.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_generation_mismatches_total", MetricType::Counter, "Total Native cluster generation mismatch rejections.", &[], self.generation_mismatches_total.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_otel_spans_exported_total", MetricType::Counter, "Total OTLP spans exported by MySQL proxy.", &[], self.otel_spans_exported.load(Relaxed));
+        pw.write_u64("simpledb_mysql_proxy_otel_spans_dropped_total", MetricType::Counter, "Total OTLP spans dropped by MySQL proxy.", &[], self.otel_spans_dropped.load(Relaxed));
+
+        let err_cats = ["auth", "syntax", "protocol", "upstream", "generation_mismatch", "timeout", "other"];
+        for (i, cat) in err_cats.iter().enumerate() {
+            let v = self.errors[i].load(Relaxed);
+            if v > 0 {
+                pw.write_u64("simpledb_mysql_proxy_errors_total", MetricType::Counter, "Total MySQL proxy errors by category.", &[("category", cat)], v);
+            }
         }
-        let (d, tx) = (
-            self.get(8) as f64 / 1e6,
-            self.active_transactions.load(Relaxed),
-        );
-        let _ = write!(
-            s,
-            "simpledb_mysql_proxy_query_duration_seconds_total {d:.6}\nsimpledb_mysql_proxy_active_transactions {tx}\n"
-        );
-        s
+        for (i, proto) in [(0usize, "text"), (1, "binary")] {
+            let snap = self.query_hist[i].snapshot();
+            if snap.count > 0 {
+                pw.write_histogram("simpledb_mysql_proxy_query_duration_seconds", "MySQL proxy query latency distribution in seconds.", &[("protocol", proto)], &snap);
+            }
+        }
+        for (i, ep) in [(0usize, "query"), (1, "tx_batch"), (2, "tx_ctrl"), (3, "other")] {
+            let snap = self.upstream_hist[i].snapshot();
+            if snap.count > 0 {
+                pw.write_histogram("simpledb_mysql_proxy_upstream_duration_seconds", "Upstream SimpleDB HTTP call latency distribution in seconds.", &[("endpoint", ep)], &snap);
+            }
+        }
+        pw.finish()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProxyTraceCtx {
+    trace_id: [u8; 32],
+    parent_span_id: Option<[u8; 16]>,
+    span_id: [u8; 16],
+    pub sampled: bool,
+    pub start_unix_nanos: u64,
+    pub start_instant: Instant,
+}
+impl ProxyTraceCtx {
+    pub fn from_optional_traceparent(raw: Option<&str>, sample_ratio: f64, wall: bool) -> Self {
+        let parsed = raw.and_then(parse_traceparent_bytes);
+        let (trace_id, parent_span_id, sampled) = match parsed {
+            Some((tid, pid, fl)) => (tid, Some(pid), (fl & 0x01) != 0),
+            None => {
+                let sampled = if sample_ratio >= 1.0 {
+                    true
+                } else if sample_ratio <= 0.0 {
+                    false
+                } else {
+                    (next_trace_rand_u64() as f64 / u64::MAX as f64) < sample_ratio
+                };
+                (new_trace_id_bytes(), None, sampled)
+            }
+        };
+        Self {
+            trace_id,
+            parent_span_id,
+            span_id: new_span_id_bytes(),
+            sampled,
+            start_unix_nanos: if wall { now_unix_nanos() } else { 0 },
+            start_instant: Instant::now(),
+        }
+    }
+    pub fn trace_id_str(&self) -> &str {
+        std::str::from_utf8(&self.trace_id).unwrap()
+    }
+    pub fn span_id_str(&self) -> &str {
+        std::str::from_utf8(&self.span_id).unwrap()
+    }
+    pub fn parent_span_id_str(&self) -> Option<&str> {
+        self.parent_span_id.as_ref().map(|b| std::str::from_utf8(b).unwrap())
+    }
+    pub fn child_traceparent(&self) -> String {
+        let bytes = format_traceparent_bytes(&self.trace_id, &self.span_id, self.sampled);
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+}
+
+struct ProxySpanRecord {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    name: &'static str,
+    start_unix_nanos: u64,
+    end_unix_nanos: u64,
+    status_ok: bool,
+    attributes: Vec<(&'static str, String)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProxyOtelTracer {
+    tx: Option<mpsc::Sender<ProxySpanRecord>>,
+    sample_ratio: f64,
+    dropped: Arc<AtomicU64>,
+}
+
+impl ProxyOtelTracer {
+    pub fn spawn(
+        cfg: &MysqlProxyConfig,
+        metrics: &ProxyMetrics,
+        mut sd: watch::Receiver<bool>,
+    ) -> (Self, Option<JoinHandle<()>>) {
+        let Some(ref ep) = cfg.otlp_traces_endpoint else {
+            return (
+                Self {
+                    tx: None,
+                    sample_ratio: 1.0,
+                    dropped: metrics.otel_spans_dropped.clone(),
+                },
+                None,
+            );
+        };
+        let url = if ep.ends_with("/v1/traces") {
+            ep.clone()
+        } else {
+            format!("{}/v1/traces", ep.trim_end_matches('/'))
+        };
+        let svc = cfg.otel_service_name.clone();
+        let exported = metrics.otel_spans_exported.clone();
+        let dropped = metrics.otel_spans_dropped.clone();
+        let dropped_bg = dropped.clone();
+        let cli = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        let (tx, mut rx) = mpsc::channel::<ProxySpanRecord>(4096);
+        let h = tokio::spawn(async move {
+            let mut tk = tokio::time::interval(Duration::from_millis(200));
+            tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut buf = Vec::with_capacity(64);
+            while !*sd.borrow() {
+                tokio::select! {
+                    item = rx.recv() => match item {
+                        Some(x) => {
+                            buf.push(x);
+                            while buf.len() < 128 {
+                                let Ok(n) = rx.try_recv() else { break };
+                                buf.push(n);
+                            }
+                            if buf.len() >= 128 {
+                                flush_proxy_spans(&cli, &url, &svc, std::mem::take(&mut buf), &exported, &dropped_bg).await;
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = tk.tick() => if !buf.is_empty() {
+                        flush_proxy_spans(&cli, &url, &svc, std::mem::take(&mut buf), &exported, &dropped_bg).await;
+                    },
+                    _ = sd.changed() => if *sd.borrow() { break },
+                }
+            }
+            while let Ok(x) = rx.try_recv() {
+                buf.push(x);
+            }
+            if !buf.is_empty() {
+                flush_proxy_spans(&cli, &url, &svc, buf, &exported, &dropped_bg).await;
+            }
+        });
+        (
+            Self {
+                tx: Some(tx),
+                sample_ratio: cfg.otel_sample_ratio.clamp(0.0, 1.0),
+                dropped,
+            },
+            Some(h),
+        )
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+    pub fn sample_ratio(&self) -> f64 {
+        self.sample_ratio
+    }
+    pub fn record(
+        &self,
+        tc: &ProxyTraceCtx,
+        name: &'static str,
+        status_ok: bool,
+        is_slow: bool,
+        attrs: impl FnOnce() -> Vec<(&'static str, String)>,
+    ) {
+        let Some(ref tx) = self.tx else { return };
+        if !tc.sampled && status_ok && !is_slow {
+            return;
+        }
+        let elapsed = tc.start_instant.elapsed().as_nanos() as u64;
+        let (start_ns, end_ns) = if tc.start_unix_nanos > 0 {
+            (tc.start_unix_nanos, tc.start_unix_nanos.saturating_add(elapsed))
+        } else {
+            let end = now_unix_nanos();
+            (end.saturating_sub(elapsed), end)
+        };
+        if tx
+            .try_send(ProxySpanRecord {
+                trace_id: tc.trace_id_str().into(),
+                span_id: tc.span_id_str().into(),
+                parent_span_id: tc.parent_span_id_str().map(str::to_owned),
+                name,
+                start_unix_nanos: start_ns,
+                end_unix_nanos: end_ns,
+                status_ok,
+                attributes: attrs(),
+            })
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+async fn flush_proxy_spans(
+    cli: &reqwest::Client,
+    url: &str,
+    svc: &str,
+    spans: Vec<ProxySpanRecord>,
+    exported: &AtomicU64,
+    dropped: &AtomicU64,
+) {
+    let n = spans.len() as u64;
+    let otlp: Vec<_> = spans
+        .into_iter()
+        .map(|s| {
+            let attrs: Vec<_> = s
+                .attributes
+                .into_iter()
+                .map(|(k, v)| json!({"key": k, "value": {"stringValue": v}}))
+                .collect();
+            let mut o = json!({
+                "traceId": s.trace_id,
+                "spanId": s.span_id,
+                "name": s.name,
+                "kind": 2,
+                "startTimeUnixNano": s.start_unix_nanos.to_string(),
+                "endTimeUnixNano": s.end_unix_nanos.to_string(),
+                "attributes": attrs,
+                "status": {"code": if s.status_ok { 1 } else { 2 }}
+            });
+            if let Some(pid) = s.parent_span_id {
+                o["parentSpanId"] = serde_json::Value::String(pid);
+            }
+            o
+        })
+        .collect();
+    let payload = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": svc}},
+                {"key": "service.version", "value": {"stringValue": env!("CARGO_PKG_VERSION")}}
+            ]},
+            "scopeSpans": [{"scope": {"name": "simpledb.mysql_proxy.otel"}, "spans": otlp}]
+        }]
+    });
+    for attempt in 0..3u32 {
+        match cli.post(url).json(&payload).send().await {
+            Ok(r) if r.status().is_success() => {
+                exported.fetch_add(n, Relaxed);
+                return;
+            }
+            Ok(r) if r.status().is_client_error() && !matches!(r.status().as_u16(), 408 | 429) => {
+                tracing::warn!(status = %r.status(), "MySQL proxy OTLP trace export rejected");
+                dropped.fetch_add(n, Relaxed);
+                return;
+            }
+            Ok(r) => {
+                if attempt == 2 {
+                    tracing::warn!(status = %r.status(), "MySQL proxy OTLP trace export failed after retries");
+                    dropped.fetch_add(n, Relaxed);
+                    return;
+                }
+            }
+            Err(e) => {
+                if attempt == 2 {
+                    tracing::debug!("MySQL proxy OTLP trace export failed ({url}): {e}");
+                    dropped.fetch_add(n, Relaxed);
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
     }
 }
 

@@ -98,7 +98,8 @@ impl Job {
                 let qos = QueryQos::new(&self.1, Duration::from_secs(300), self.5.clone()); let ctx = ExecCtx {
                     engine: eng, scoped: &ss, lock_mgr: lm, catalog: cat, tenants: ten, tenant: &self.1, database: d, snapshot_lsn: tx.read_ts,
                     is_as_of: false, blob_inline_threshold: self.0.2, inverted_index_hint: false, dml_ignore: false, view_depth: 0,
-                    trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None,
+                    trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None, active_queries: None, statement_stats: None,
+                    active_txns: tm.active_txn_count(), plan_cache_stats: (0, 0),
                 }; for (rk, _) in &raw {
                     if cnt & 63 == 0 { qos.check_deadline()?; self.chk_cancel()?; }
                     let v = tx.lock_and_get_latest(eng, &ss, lm, rk.clone(), Sh).await?; let Some(v) = v else { continue };

@@ -52,13 +52,15 @@ type RawOpts<'a> = (Option<&'a str>, Option<Durability>, Option<Lsn>, Option<Lsn
 macro_rules! api_bail_if { ($c:expr, $e:expr) => { if $c { return Err(ApiError($e)); } }; }
 macro_rules! or_replay { ($e:expr) => { match $e { Ok(v) => v, Err(r) => return Ok(r) } }; }
 structs! {
-    #[derive(Debug, Clone, Default)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig> }
+    #[derive(Debug, Clone, Default)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig>, pub metrics_bind: Option<SocketAddr>, pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize }
     pub struct NodeRuntime { pub(crate) copr_cache: Arc<crate::internal_dist::CellCoprCache>, pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>> }
     #[derive(Clone)] pub struct AppState {
         native_identity: Option<simpledb_common::native::Identity>,
+        pub native_cluster: Option<Arc<crate::native::Cluster>>,
         pub cell_id: String, pub runtime: Arc<RwLock<Arc<NodeRuntime>>>, pub storage_cfg: StorageConfig,
         pub client_tls: Option<ClientTlsConfig>, pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>,
         pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>,
+        pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize,
         pub diagnostics: Arc<DiagnosticsStore>, pub otel: OtelTracer,
         pub shutting_down: Arc<AtomicBool>, pub idem_locks: Arc<IdemLockMap>,
         pub dump_sessions: Arc<DumpSessionManager>, pub shutdown_rx: watch::Receiver<bool>,
@@ -172,7 +174,10 @@ impl TenantReq {
             let base = Self::prepare(s, h, Some(w), wait).await?; Self::finalize(s, base, (w, q, false)).await
         }
         async fn prepare(s: &AppState, h: &HeaderMap, known_w: Option<bool>, wait: Option<Lsn>) -> Result<(Instant, TraceContext, Arc<NodeRuntime>, TenantContext), ApiError> {
-            let start = Instant::now(); let (tc, rt) = (TraceContext::from_headers_with_start(h, start, s.otel.is_enabled()), s.current_runtime());
+            let start = Instant::now();
+            let tc = crate::otel::current_trace()
+                .unwrap_or_else(|| TraceContext::from_headers_sampled(h, start, s.otel.is_enabled(), s.otel.sample_ratio()));
+            let rt = s.current_runtime();
             s.check_not_fenced(&rt)?; api_bail_if!(known_w == Some(true) && rt.role != NodeRole::Primary, DbError::ReadOnly);
             let st = rt.sql.storage();
             let mut ten = authenticate_tenant(s, &rt, h).await?;
@@ -231,6 +236,14 @@ impl TenantReq {
         fn span_attrs(&self) -> Vec<(String, String)> { vec![("db.system".into(), "simpledb".into()), ("db.tenant".into(), self.tenant.tenant_slug.clone()), ("simpledb.node_role".into(), self.rt.role.to_string())] }
         fn ok_resp(&self, mut resp: Response, lsn: Lsn) -> Response { attach_db_headers(&mut resp, lsn, self.rt.role, self.exec_ms()); attach_durable_lsn_header(&mut resp, self.rt.sql.storage().durable_lsn()); self.tc.attach_response_headers(&mut resp); resp }
         fn err_resp(&self, s: &AppState, span: &str, e: DbError) -> Response { self.stmt_err(s, span, e, 0, None) }
+        fn err_resp_sql(&self, s: &AppState, (span, ep): (&str, &str), (db, sql): (&str, &str), e: DbError, lsn: Lsn, idx: Option<usize>) -> Response {
+            let (us, ms, slug, tid) = (self.start.elapsed().as_micros() as u64, self.exec_ms(), &self.tenant.tenant_slug, self.tc.trace_id_str());
+            let err_msg = e.to_string();
+            let is_slow = ms >= s.diagnostics.slow_query_threshold_ms() as f64;
+            let digest = s.diagnostics.record_statement(slug, db, sql, us, 0, false, is_slow, Some(tid));
+            let _ = s.diagnostics.maybe_record_slow_query_ex(slug, db, ep, sql, ms, 0, self.is_write, lsn, self.rt.role, Some(tid), Some(&digest), Some(&err_msg), None);
+            self.stmt_err(s, span, e, lsn, idx)
+        }
         fn stmt_err(&self, s: &AppState, span: &str, e: DbError, lsn: Lsn, idx: Option<usize>) -> Response {
             s.otel.record_span_with(&self.tc, span, 2, false, || { let mut a = self.span_attrs(); a.push(("error.message".into(), e.to_string())); a });
             let mut resp = ApiError(e).at_statement(idx);
@@ -238,10 +251,17 @@ impl TenantReq {
         }
         fn audit_ddl(&self, s: &AppState, db: &str, sql: &str) { s.diagnostics.record_audit("ddl.execute", &self.tenant.principal, Some(self.tenant.tenant_slug.clone()), db, "ok", sql); }
         fn finish_ok(&self, s: &AppState, (span, ep): (&str, &str), (db, lbl): (&str, &str), (rows, lsn): (u64, Lsn), resp: Response) -> Response {
-            let (us, ms, slug) = (self.start.elapsed().as_micros() as u64, self.exec_ms(), &self.tenant.tenant_slug);
+            self.finish_ok_kind_profile(s, (span, ep), (db, lbl), (rows, lsn), usize::from(self.is_write), None, resp)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn finish_ok_kind_profile(&self, s: &AppState, (span, ep): (&str, &str), (db, lbl): (&str, &str), (rows, lsn): (u64, Lsn), kind_idx: usize, profile: Option<&simpledb_sql::ExecProfileSummary>, resp: Response) -> Response {
+            let (us, ms, slug, tid) = (self.start.elapsed().as_micros() as u64, self.exec_ms(), &self.tenant.tenant_slug, self.tc.trace_id_str());
             s.metrics.record_query(slug, self.is_write, rows, us);
-            s.diagnostics.maybe_record_slow_query(slug, db, ep, lbl, ms, rows, self.is_write, lsn, self.rt.role);
-            s.otel.record_span_with(&self.tc, span, 2, true, || { let mut a = self.span_attrs(); a.push(("db.name".into(), db.into())); a.push(("db.lsn".into(), lsn.to_string())); a });
+            s.metrics.record_sql_duration(kind_idx, us);
+            let will_be_slow = ms >= s.diagnostics.slow_query_threshold_ms() as f64;
+            let digest = s.diagnostics.record_statement(slug, db, lbl, us, rows, true, will_be_slow, Some(tid));
+            let is_slow = s.diagnostics.maybe_record_slow_query_ex(slug, db, ep, lbl, ms, rows, self.is_write, lsn, self.rt.role, Some(tid), Some(&digest), None, profile);
+            s.otel.record_span_ex(&self.tc, span, 2, true, is_slow, || { let mut a = self.span_attrs(); a.push(("db.name".into(), db.into())); a.push(("db.lsn".into(), lsn.to_string())); a });
             self.ok_resp(resp, lsn)
         }
     }
@@ -285,10 +305,21 @@ afns! {
         let obs = build_http_client(opts.client_tls.as_ref(), 4, 5)?;
         let audit = opts.audit_sink.and_then(|c| spawn_audit_sink(cell_id.clone(), c, obs.clone(), shutdown_rx.clone())).map(|(h, j)| { bg.push(j); h });
         let oidc = opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone())); let otel = match opts.otel {
-            Some(c) => { let (t, j) = OtelTracer::spawn_with_handle(c, obs, shutdown_rx.clone()); bg.extend(j); t }
+            Some(c) => {
+                let mut res_attrs = std::collections::HashMap::new();
+                res_attrs.insert("simpledb.cell_id".into(), cell_id.clone());
+                res_attrs.insert("simpledb.node_role".into(), role.to_string());
+                let (t, j) = OtelTracer::spawn_with_resource(c, obs, shutdown_rx.clone(), res_attrs); bg.extend(j); t
+            }
             None => OtelTracer::disabled(format!("simpledb-{role}")),
         };
-        let state = make_app_state(cell_id, rt, storage_cfg.clone(), opts.client_tls, auth_cfg, oidc, txn_cfg, role, opts.diagnostics, audit, otel, shutdown_rx.clone());
+        let mut state = make_app_state(cell_id, rt, storage_cfg.clone(), opts.client_tls, auth_cfg, oidc, txn_cfg, role, opts.diagnostics, audit, otel, shutdown_rx.clone());
+        state.metrics_auth_token = opts.metrics_auth_token.filter(|s| !s.trim().is_empty());
+        if opts.max_prometheus_groups > 0 { state.max_prometheus_groups = opts.max_prometheus_groups; }
+        if let Some(mbind) = opts.metrics_bind {
+            let (_, mh) = start_metrics_server(mbind, state.clone(), shutdown_rx.clone()).await?;
+            bg.push(mh);
+        }
         bg.push(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone()));
         let router = build_router(state.clone());
         let join_handle = tokio::spawn(serve_axum_with_optional_tls(listener, router, tls_acc, shutdown_rx));
@@ -390,6 +421,34 @@ pub async fn catch_panic_with(label: &str, req: axum::http::Request<Body>, next:
         }
     }
 }
+async fn http_observability_mw(State(s): SState, req: axum::http::Request<Body>, next: axum::middleware::Next) -> Response {
+    use tracing::Instrument;
+    let route = crate::metrics::normalize_http_route(req.uri().path());
+    let method = req.method().as_str().to_owned();
+    let _in_flight = s.metrics.inc_http_in_flight();
+    let t0 = Instant::now();
+    let incoming_tc = TraceContext::from_headers_sampled(req.headers(), t0, s.otel.is_enabled(), s.otel.sample_ratio());
+    let span = tracing::info_span!(
+        "http_request",
+        route = route,
+        method = %method,
+        trace_id = incoming_tc.trace_id_str()
+    );
+    let trace_id_str = incoming_tc.trace_id_str().to_owned();
+    let resp = simpledb_sql::qos::CURRENT_TRACE_ID
+        .scope(
+            trace_id_str,
+            crate::otel::CURRENT_TRACE.scope(incoming_tc, next.run(req).instrument(span)),
+        )
+        .await;
+    let dur_us = t0.elapsed().as_micros() as u64;
+    s.metrics.record_http_request(route, &method, resp.status().as_u16(), dur_us);
+    if let Some(ErrorMetricCategory(cat)) = resp.extensions().get::<ErrorMetricCategory>() {
+        s.metrics.record_error(cat);
+    }
+    resp
+}
+
 async fn catch_panic_mw(req: axum::http::Request<Body>, next: axum::middleware::Next) -> Response {
     let caller_tx = header_str(req.headers(), HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
     let mut resp = catch_panic_with("HTTP handler", req, next, || (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "INTERNAL_ERROR", "message": "internal server error" }))).into_response()).await;
@@ -400,7 +459,10 @@ macro_rules! add_routes { ($r:expr, $($p:literal => $h:expr),* $(,)?) => { $r $(
 fns! {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_app_state(cell_id: String, rt: Arc<NodeRuntime>, storage_cfg: StorageConfig, client_tls: Option<ClientTlsConfig>, auth_cfg: AuthConfig, oidc: Option<Arc<OidcVerifier>>, txn_cfg: TxnConfig, role: NodeRole, diag: DiagnosticsConfig, audit: Option<crate::AuditSinkHandle>, otel: OtelTracer, shutdown_rx: watch::Receiver<bool>) -> AppState {
-        AppState { native_identity: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
+        let max_groups = std::env::var("SIMPLEDB_MAX_PROMETHEUS_GROUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let diagnostics = DiagnosticsStore::new_with_sink(diag, audit);
+        let _ = rt.sql.statement_stats.set(diagnostics.clone());
+        AppState { native_identity: None, native_cluster: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), metrics_auth_token: None, max_prometheus_groups: max_groups, diagnostics, otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
     }
     fn wrap_idem(h: &str, b: &Value) -> Bytes { Bytes::from(serde_json::to_vec(&IdemEnvelope { h: h.into(), b: b.clone(), script_step: false }).unwrap_or_default()) }
     fn decode_idem_replay(cached: Bytes, scope: &str, eh: &str, lsn: Lsn) -> Result<(Bytes, &'static str), ApiError> {
@@ -444,11 +506,19 @@ fns! {
             "/v1/admin/diagnostics/config" => patch(handle_diag_update_config), "/v1/admin/diagnostics/locks" => get(handle_diag_locks),
             "/v1/admin/diagnostics/deadlocks" => get(handle_diag_deadlocks), "/v1/admin/diagnostics/txns" => get(handle_diag_txns),
             "/v1/admin/diagnostics/txns/{tx_id}/kill" => post(handle_diag_kill_txn), "/v1/admin/diagnostics/audit" => get(handle_diag_audit),
+            "/v1/admin/diagnostics/log-level" => get(handle_diag_get_log_level).patch(handle_diag_set_log_level),
+            "/v1/admin/diagnostics/statements" => get(handle_diag_statements),
+            "/v1/admin/diagnostics/statements/reset" => post(handle_diag_statements_reset),
+            "/v1/admin/diagnostics/queries" => get(handle_diag_queries),
+            "/v1/admin/diagnostics/queries/{query_id}/kill" => post(handle_diag_kill_query),
+            "/v1/admin/cluster/status" => get(handle_admin_cluster_status),
+            "/v1/admin/cluster/overview" => get(handle_admin_cluster_overview),
             "/v1/admin/jobs/indexes" => get(handle_admin_index_jobs), "/v1/admin/pitr/clone" => post(handle_admin_pitr_clone),
         }.merge(q_routes).layer(CompressionLayer::new().compress_when(SizeAbove::new(4096)))
         .merge(stream).layer(RequestDecompressionLayer::new())
-        .with_state(state)
+        .with_state(state.clone())
         .merge(extra)
+        .layer(axum::middleware::from_fn_with_state(state, http_observability_mw))
         .layer(axum::middleware::from_fn(enforce_raw_wire_limit)).layer(axum::middleware::from_fn(catch_panic_mw))
     }
     pub fn build_router(state: AppState) -> Router {
@@ -473,9 +543,11 @@ fns! {
     fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantSummary { TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id)) }
     fn attach_lsn_pair(resp: &mut Response, rt: &NodeRuntime) { attach_db_headers(resp, rt.sql.storage().visible_lsn(), rt.role, 0.0); attach_durable_lsn_header(resp, rt.sql.storage().durable_lsn()); }
     fn finish_single_sql(s: &AppState, tr: TenantReq, route: (&'static str, &'static str), db: &str, lbl: &str, is_ddl: bool, res: DbResult<ExecutionOutput>) -> Response {
-        let out = match res { Ok(o) => o, Err(e) => return tr.err_resp(s, route.0, e) }; if out.executed_ddl || is_ddl { tr.audit_ddl(s, db, lbl); }
+        let out = match res { Ok(o) => o, Err(e) => return tr.err_resp_sql(s, route, (db, lbl), e, 0, None) }; if out.executed_ddl || is_ddl { tr.audit_ddl(s, db, lbl); }
         let (rows, lsn, ms) = (out.rows.len() as u64, out.lsn, tr.exec_ms());
-        tr.finish_ok(s, route, (db, lbl), (rows, lsn), encode_query_response_json(&out, tr.rt.role, ms))
+        let kind_idx = if out.executed_ddl || is_ddl { 2 } else { usize::from(tr.is_write) };
+        let resp = encode_query_response_json(&out, tr.rt.role, ms);
+        tr.finish_ok_kind_profile(s, route, (db, lbl), (rows, lsn), kind_idx, out.exec_profile.as_ref(), resp)
     }
     fn encode_stream_hdr_parts(columns: &[simpledb_common::ColumnMeta], lsn: Lsn, role: NodeRole, rows_affected: u64) -> Bytes {
         use bytes::{BufMut, BytesMut};
@@ -580,7 +652,7 @@ afns! {
                 when!(r.executed_ddl => tr.audit_ddl(&s, cur_db, stmt)); if let Some(ndb) = &r.new_database { cur_db = ndb; }
                 rows += r.rows.len() as u64;
             }
-            if let Err(err) = res { return Ok(tr.stmt_err(&s, "simpledb.query", err, out.lsn, Some(out.results.len() + 1))); }
+            if let Err(err) = res { return Ok(tr.err_resp_sql(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), err, out.lsn, Some(out.results.len() + 1))); }
             let (lsn, resp) = (out.lsn, QueryResponse::from_output(out, tr.rt.role, tr.exec_ms()));
             // SRV-P0-1: Persist whole-script `IdemEnvelope { script_step: false }` under root `ik`.
             if let Some((ik, hash)) = ik_pair && let Ok(val) = serde_json::to_value(&resp) {
@@ -648,17 +720,12 @@ afns! {
                         (Some(hdr), handle, bytes::BytesMut::with_capacity(8192), tr._quota.take()),
                         |(mut first, mut handle, mut buf, hold)| async move {
                             if let Some(h) = first.take() { return Some((Ok::<Bytes, std::io::Error>(h), (None, handle, buf, hold))); }
-                            if let Some(batch) = handle.first_batch.take() {
-                                return match encode_ndjson_batch(&mut buf, &batch.rows) {
-                                    Ok(chunk) => Some((Ok(chunk), (None, handle, buf, hold))),
-                                    Err(e) => Some((Err(std::io::Error::other(format!("NDJSON row serialize: {e}"))), (None, handle, buf, hold))),
-                                };
-                            }
-                            match handle.rx.recv().await {
+                            match handle.next_batch().await {
                                 Some(Ok(batch)) => match encode_ndjson_batch(&mut buf, &batch.rows) {
                                     Ok(chunk) => Some((Ok(chunk), (None, handle, buf, hold))),
                                     Err(e) => Some((Err(std::io::Error::other(format!("NDJSON row serialize: {e}"))), (None, handle, buf, hold))),
-                                }, Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (None, handle, buf, hold))),
+                                },
+                                Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (None, handle, buf, hold))),
                                 None => { drop(hold); None }
                             }
                         },
@@ -667,7 +734,7 @@ afns! {
                     return Ok(tr.finish_ok(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), (0, lsn), resp));
                 }
                 Ok(None) => {}
-                Err(e) => return Ok(tr.err_resp(&s, "simpledb.query_stream", e)),
+                Err(e) => return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)),
             }
         }
         let fmt = ik_pair.map(|(ik, eh)| (ik, Box::new(move |o: &ExecutionOutput| {
@@ -675,11 +742,11 @@ afns! {
             wrap_idem(&eh, &Value::String(String::from_utf8(buf).unwrap_or_default()))
         }) as Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>));
         let out = match tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await {
-            Ok(o) => o, Err(e) => return Ok(tr.err_resp(&s, "simpledb.query_stream", e)),
+            Ok(o) => o, Err(e) => return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)),
         }; when!(out.executed_ddl || kind == StatementKind::Ddl => tr.audit_ddl(&s, &db, &req.sql));
         let (hdr, rc, lsn, rows) = (encode_stream_hdr_parts(&out.columns, out.lsn, role, out.rows_affected), out.rows.len() as u64, out.lsn, out.rows);
         let sqos = QueryQos::new_with_global(&tr.tenant, Duration::ZERO, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget());
-        if let Err(e) = sqos.try_alloc(rows_mem_bytes(&rows, hdr.len() as u64)) { return Ok(tr.err_resp(&s, "simpledb.query_stream", e)); }
+        if let Err(e) = sqos.try_alloc(rows_mem_bytes(&rows, hdr.len() as u64)) { return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)); }
         let stream = futures::StreamExt::fuse(futures::stream::unfold(
             (Some(hdr), rows, 0usize, bytes::BytesMut::with_capacity(8192), tr._quota.take(), sqos),
             |(mut first, rows, off, mut buf, hold, qos)| async move {
@@ -728,15 +795,15 @@ afns! {
         let mut p = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
         let req: ExecutePreparedRequest = match read_json_body(body, 2 << 20).await { Ok(r) => r, Err(r) => return Ok(r) };
         TenantReq::wait_lsn(&s, &mut p, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), &h).await?;
-        let entry = p.2.sql.get_prepared_entry(&p.3, &req.stmt_id)?; let (kind, db) = (entry.kind(), entry.database().to_string());
+        let entry = p.2.sql.get_prepared_entry(&p.3, &req.stmt_id)?; let (kind, db, sql_text) = (entry.kind(), entry.database().to_string(), entry.sql().to_owned());
         let is_w = matches!(kind, StatementKind::Write | StatementKind::Ddl); let tr = TenantReq::finalize(&s, p, (is_w, Some(1), false)).await?;
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
-        let payload = (&req.stmt_id, entry.sql(), &req.params, &db);
+        let payload = (&req.stmt_id, sql_text.as_str(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
         let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none(), true);
         opts.tx_receipt_id = client_tx_id.clone();
         let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role)).await;
-        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &req.stmt_id, kind == StatementKind::Ddl, res);
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
         Ok(resp)
     }
@@ -772,7 +839,10 @@ afns! {
 dto! {
     #[derive(Default)] #[serde(default)] struct SchemaQuery { database: Option<String>, as_of_lsn: Option<Lsn>, min_lsn: Option<Lsn>, tx_id: Option<String> }
     #[derive(Default)] #[serde(default)] struct LimitQuery { limit: Option<usize> }
+    #[derive(Default)] #[serde(default)] struct StatementsQuery { sort: Option<String>, limit: Option<usize>, tenant: Option<String> }
+    #[derive(Default)] #[serde(default)] struct ActiveQueriesQuery { tenant: Option<String> }
     struct UpdateDiagConfigRequest { slow_query_threshold_ms: u64 }
+    struct UpdateLogLevelRequest { filter: String }
 }
 struct SchemaTxGuard(OwnedMutexGuard<simpledb_txn::Transaction>);
 impl Drop for SchemaTxGuard { fns! { fn drop(&mut self) { self.0.clear_statement_snapshot(); self.0.touch(); } } }
@@ -816,7 +886,8 @@ tenant_ep! {
         let req: PrepareRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
         let db = extract_database(&h, req.database.as_deref());
         let info = match tr.rt.sql.prepare_statement(&tr.tenant, &db, req.name, &req.sql) { Ok(i) => i, Err(e) => return Ok(tr.err_resp(&s, "simpledb.prepare", e)) };
-        tr.finish_ok(&s, ("simpledb.prepare", "/v1/prepare"), (&db, &req.sql), (0, tr.rt.sql.storage().visible_lsn()), (StatusCode::CREATED, Json(info)).into_response())
+        let prep_lbl = format!("PREPARE {}", req.sql);
+        tr.finish_ok(&s, ("simpledb.prepare", "/v1/prepare"), (&db, &prep_lbl), (0, tr.rt.sql.storage().visible_lsn()), (StatusCode::CREATED, Json(info)).into_response())
     }
     handle_tx_rollback(None, body: Body) -> |s, h, tr| {
         let req: RollbackTxRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
@@ -879,6 +950,7 @@ admin_ep! {
         let r: UpdateTenantRequest = match read_json_body(body, 1 << 20).await { Ok(v) => v, Err(resp) => return Ok(resp) };
         let detail = format!("status={:?} quota_updated={}", r.status, r.quota.is_some());
         let m = rt.sql.tenants().update_tenant(&slug, r.status, r.quota).await?; if r.status == Some(TenantStatus::Suspended) {
+            rt.sql.cancel_tenant_queries(m.tenant_id);
             rt.sql.cancel_tenant_index_jobs(m.tenant_id); rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
             let _freeze = rt.sql.txn_manager().freeze_tenant_writes(m.tenant_id).await; rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
             s.dump_sessions.close_tenant_sessions(&rt, m.tenant_id).await; rt.sql.remove_tenant_sessions(m.tenant_id);
@@ -887,11 +959,11 @@ admin_ep! {
     }
     handle_delete_tenant(Path(slug): Path<String>) -> |s, rt| {
         let meta = rt.sql.tenants().get_tenant(&slug).await?.ok_or_else(|| ApiError(DbError::TenantNotFound(slug.clone())))?;
-        let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await; rt.sql.cancel_tenant_index_jobs(meta.tenant_id);
+        let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await; rt.sql.cancel_tenant_queries(meta.tenant_id); rt.sql.cancel_tenant_index_jobs(meta.tenant_id);
         s.dump_sessions.close_tenant_sessions(&rt, meta.tenant_id).await; rt.sql.txn_manager().abort_tenant_txns(meta.tenant_id).await;
         let tid = rt.sql.tenants().delete_tenant(&slug).await?;
         drop(_freeze); // SRV-P1-4: Release `_freeze` before `remove_tenant_state`.
-        s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid); s.idem_locks.retain(|(t, _), _| *t != tid);
+        s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); s.diagnostics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid); s.idem_locks.retain(|(t, _), _| *t != tid);
         s.audit_admin("tenant.delete", Some(slug.clone()), &slug, format!("tenant_id={tid}"));
         Json(json!({"deleted": true, "tenant_id": tid, "slug": slug})).into_response()
     }
@@ -937,6 +1009,122 @@ admin_ep! {
         Json(json!({"killed": killed, "tx_id": tx_id})).into_response()
     }
     handle_diag_audit(Query(q): Query<LimitQuery>) -> |s, _rt| { Json(json!({"auth_failures_total": s.diagnostics.auth_failures_total(), "events": s.diagnostics.recent_audit_events(q.limit.unwrap_or(100).min(512))})).into_response() }
+    handle_diag_get_log_level() -> |_s, _rt| { Json(json!({"filter": crate::logging::current_log_filter()})).into_response() }
+    handle_diag_set_log_level(body: Body) -> |s, _rt| {
+        let r: UpdateLogLevelRequest = match read_json_body(body, 16 << 10).await { Ok(v) => v, Err(resp) => return Ok(resp) };
+        crate::logging::reload_log_filter(&r.filter).map_err(|e| ApiError(sem_err(e)))?;
+        s.audit_admin("diagnostics.log_level", None, "log_filter", &r.filter);
+        Json(json!({"filter": crate::logging::current_log_filter()})).into_response()
+    }
+    handle_diag_statements(Query(q): Query<StatementsQuery>) -> |s, _rt| {
+        let sort = q.sort.as_deref().unwrap_or("total_ms");
+        let limit = q.limit.unwrap_or(50).clamp(1, 500);
+        let rows = s.diagnostics.top_statements(sort, limit, q.tenant.as_deref());
+        Json(json!({"sort": sort, "count": rows.len(), "statements": rows})).into_response()
+    }
+    handle_diag_statements_reset() -> |s, _rt| {
+        let cleared = s.diagnostics.reset_statements();
+        s.audit_admin("diagnostics.statements_reset", None, "statements", format!("cleared={cleared}"));
+        Json(json!({"reset": true, "cleared": cleared})).into_response()
+    }
+    handle_diag_queries(Query(q): Query<ActiveQueriesQuery>) -> |_s, rt| {
+        let tid = match q.tenant.as_deref() {
+            Some(slug) => match rt.sql.tenants().get_tenant(slug).await? {
+                Some(m) => Some(m.tenant_id),
+                None => return Ok(Json(json!({"active_count": 0, "queries": []})).into_response()),
+            },
+            None => None,
+        };
+        let queries = rt.sql.list_active_queries(tid);
+        Json(json!({"active_count": queries.len(), "queries": queries})).into_response()
+    }
+    handle_diag_kill_query(Path(query_id): Path<u64>) -> |s, rt| {
+        let killed = rt.sql.kill_query(query_id, None)?;
+        s.diagnostics.record_audit("query.kill", "admin", None, query_id.to_string(), if killed { "ok" } else { "not_found" }, format!("killed={killed}"));
+        Json(json!({"killed": killed, "query_id": query_id})).into_response()
+    }
+    handle_admin_cluster_status() -> |s, rt| {
+        if let Some(ref c) = s.native_cluster {
+            let info = c.info();
+            let (cache, l2_bytes) = c.cache_metrics();
+            let rpc = c.rpc_metrics();
+            return Ok(Json(json!({
+                "mode": "native",
+                "info": info,
+                "cache": cache,
+                "cache_l2_resident_bytes": l2_bytes,
+                "rpc": {
+                    "oltp_permits_available": rpc.oltp_permits_available,
+                    "olap_permits_available": rpc.olap_permits_available,
+                    "calls_total": rpc.calls_total,
+                    "errors_total": rpc.errors_total,
+                    "redirects_total": rpc.redirects_total,
+                    "busy_rejects_total": rpc.busy_rejects_total,
+                }
+            })).into_response());
+        }
+        let st = rt.sql.storage();
+        Json(json!({
+            "mode": "single_node",
+            "role": rt.role,
+            "cell_id": s.cell_id,
+            "visible_lsn": st.visible_lsn(),
+            "durable_lsn": st.durable_lsn(),
+            "writer_epoch": st.writer_epoch(),
+            "active_txns": rt.sql.txn_manager().active_txn_count(),
+        })).into_response()
+    }
+    handle_admin_cluster_overview() -> |s, rt| {
+        let Some(ref c) = s.native_cluster else {
+            let st = rt.sql.storage();
+            return Ok(Json(json!({
+                "mode": "single_node",
+                "role": rt.role,
+                "cell_id": s.cell_id,
+                "visible_lsn": st.visible_lsn(),
+                "durable_lsn": st.durable_lsn(),
+                "active_txns": rt.sql.txn_manager().active_txn_count(),
+            })).into_response());
+        };
+        let local_id = c.net.local();
+        let node_ids: Vec<u64> = c.net.nodes();
+        let futs = node_ids.into_iter().map(|nid| {
+            let cluster = c.clone();
+            async move {
+                if nid == local_id {
+                    let info = cluster.info();
+                    json!({"node_id": nid, "reachable": true, "info": info})
+                } else {
+                    match tokio::time::timeout(Duration::from_secs(3), crate::native::inspect(&cluster.net, nid)).await {
+                        Ok(Ok(info)) => json!({"node_id": nid, "reachable": true, "info": info}),
+                        Ok(Err(e)) => json!({"node_id": nid, "reachable": false, "error": e.to_string()}),
+                        Err(_) => json!({"node_id": nid, "reachable": false, "error": "timeout"}),
+                    }
+                }
+            }
+        });
+        let nodes = futures::future::join_all(futs).await;
+        let reachable_count = nodes.iter().filter(|n| n["reachable"] == true).count();
+        let dir_summary = match tokio::time::timeout(Duration::from_secs(2), c.directory()).await {
+            Ok(Ok(d)) => Some(json!({
+                "revision": d.fleet.revision,
+                "node_count": d.nodes.len(),
+                "group_count": d.placements.len(),
+                "active_job": d.fleet.current.as_ref().map(|j| json!({"id": j.request.job, "phase": format!("{:?}", j.phase)})),
+            })),
+            _ => None,
+        };
+        Json(json!({
+            "mode": "native",
+            "identity": c.spec.identity,
+            "dr_mode": format!("{:?}", c.spec.dr.mode),
+            "local_node": local_id,
+            "reachable_nodes": reachable_count,
+            "total_nodes": nodes.len(),
+            "directory": dir_summary,
+            "nodes": nodes,
+        })).into_response()
+    }
     handle_admin_index_jobs() -> |_s, rt| { Json(json!({"jobs": rt.sql.list_index_jobs()})).into_response() }
     handle_admin_pitr_clone(body: Body) -> |s, rt| {
         let r: PitrCloneRequest = match read_json_body(body, 1 << 20).await { Ok(v) => v, Err(resp) => return Ok(resp) };
@@ -963,10 +1151,14 @@ pub_ep! {
         let rt = s.current_runtime(); let (fenced, st) = (rt.role == NodeRole::Primary && s.is_primary_fenced(&rt), rt.sql.storage());
         (if fenced { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, Json(HealthResponse { status: if fenced { "fenced" } else { "ok" }.into(), role: rt.role, cell_id: s.cell_id.clone(), visible_lsn: st.visible_lsn(), writer_epoch: st.writer_epoch(), active_txns: rt.sql.txn_manager().active_txn_count(), safe_ts: st.safe_ts() }))
     }}
-    handle_metrics() -> Response { |s| {
-        let rt = s.current_runtime();
-        let mut body = s.metrics.render_prometheus(rt.role, &rt.sql.storage().metrics_snapshot(), rt.sql.txn_manager().active_txn_count(), rt.sql.tenants(), rt.sql.txn_manager().lock_manager(), &s.diagnostics, &rt.sql).await;
-        crate::metrics::append_copr_cache_metrics(&mut body, rt.role, rt.copr_cache.snapshot());
+    handle_metrics(h: HeaderMap) -> Response { |s| {
+        if let Some(ref expected) = s.metrics_auth_token
+            && !match_secret(Some(expected.as_str()), extract_bearer_token(&h))
+        {
+            s.audit_denied("auth.metrics", "scraper", None, "metrics", "invalid or missing metrics auth token");
+            return ApiError(unauth_err("invalid or missing metrics auth token")).into_response();
+        }
+        let body = render_state_prometheus(&s).await;
         Response::builder().status(StatusCode::OK).header("content-type", "text/plain; version=0.0.4; charset=utf-8").body(Body::from(body)).unwrap()
     }}
     handle_auth_oidc_config() -> Json<OidcPublicConfig> { |s| {
@@ -981,6 +1173,212 @@ fn scoped_idempotency(id: Option<simpledb_common::native::Identity>, scope: &str
     }
 }
 
+pub async fn render_state_prometheus(s: &AppState) -> String {
+    let rt = s.current_runtime();
+    let mut pw = simpledb_common::observability::PromWriter::with_capacity(8192);
+    s.metrics
+        .write_prometheus(
+            &mut pw,
+            rt.role,
+            &rt.sql.storage().metrics_snapshot(),
+            rt.sql.txn_manager().active_txn_count(),
+            rt.sql.tenants(),
+            rt.sql.txn_manager().lock_manager(),
+            &s.diagnostics,
+            &rt.sql,
+        )
+        .await;
+    crate::metrics::append_otel_and_runtime_metrics(
+        &mut pw,
+        rt.role,
+        s.otel.exported_total(),
+        s.otel.dropped_total(),
+        rt.sql.active_query_count(),
+    );
+    if let Some(ref c) = s.native_cluster {
+        crate::metrics::append_native_cluster_metrics(&mut pw, c, s.max_prometheus_groups);
+    }
+    crate::metrics::append_copr_cache_metrics_pw(&mut pw, rt.role, rt.copr_cache.snapshot());
+    pw.finish()
+}
+
+async fn handle_metrics_ready(State(s): SState) -> (StatusCode, Json<HealthResponse>) {
+    let rt = s.current_runtime();
+    let st = rt.sql.storage();
+    let ready = if let Some(ref c) = s.native_cluster {
+        c.info().sql_ready
+    } else {
+        !(rt.role == NodeRole::Primary && s.is_primary_fenced(&rt))
+    };
+    (
+        if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+        Json(HealthResponse {
+            status: if ready { "ok" } else { "not_ready" }.into(),
+            role: rt.role,
+            cell_id: s.cell_id.clone(),
+            visible_lsn: st.visible_lsn(),
+            writer_epoch: st.writer_epoch(),
+            active_txns: rt.sql.txn_manager().active_txn_count(),
+            safe_ts: st.safe_ts(),
+        }),
+    )
+}
+
+/// Start an independent lightweight observability HTTP listener (`/metrics`, `/health`, `/ready`)
+/// decoupled from the public SQL port's TLS/admission/drain lifecycle.
+pub async fn start_metrics_server(
+    bind: SocketAddr,
+    state: AppState,
+    sd: watch::Receiver<bool>,
+) -> DbResult<(SocketAddr, JoinHandle<()>)> {
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|e| int_err(format!("bind metrics listener {bind}: {e}")))?;
+    serve_metrics_listener(listener, state, sd)
+}
+
+/// Serve the observability HTTP listener on a pre-bound `TcpListener` (enables fail-fast binding).
+pub fn serve_metrics_listener(
+    listener: TcpListener,
+    state: AppState,
+    sd: watch::Receiver<bool>,
+) -> DbResult<(SocketAddr, JoinHandle<()>)> {
+    let addr = listener
+        .local_addr()
+        .map_err(|e| int_err(format!("metrics local_addr: {e}")))?;
+    let app = Router::new()
+        .route("/metrics", get(handle_metrics))
+        .route("/v1/metrics", get(handle_metrics))
+        .route("/health", get(handle_health))
+        .route("/v1/health", get(handle_health))
+        .route("/ready", get(handle_metrics_ready))
+        .route("/v1/ready", get(handle_metrics_ready))
+        .with_state(Arc::new(state));
+    let handle = tokio::spawn(crate::tls::serve_axum_with_optional_tls(
+        listener, app, None, sd,
+    ));
+    tracing::info!(addr = %addr, "metrics HTTP listener started");
+    Ok((addr, handle))
+}
+
+/// Shared handle populated once a Native Multi-Raft node finishes SQL bootstrap/restore,
+/// seamlessly upgrading the early `/metrics`, `/health`, and `/ready` listener to full telemetry.
+#[derive(Clone, Default)]
+pub struct NativeMetricsSlot(Arc<RwLock<Option<Arc<AppState>>>>);
+
+impl NativeMetricsSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set(&self, app: AppState) {
+        *self.0.write() = Some(Arc::new(app));
+    }
+    fn get(&self) -> Option<Arc<AppState>> {
+        self.0.read().clone()
+    }
+}
+
+#[derive(Clone)]
+struct NativeMetricsState {
+    cluster: Arc<crate::native::Cluster>,
+    app: NativeMetricsSlot,
+    metrics_auth_token: Option<String>,
+    max_groups: usize,
+}
+
+async fn handle_native_metrics_scrape(State(ns): State<NativeMetricsState>, h: HeaderMap) -> Response {
+    if let Some(app) = ns.app.get() {
+        return handle_metrics(State(app), h).await;
+    }
+    if let Some(ref expected) = ns.metrics_auth_token
+        && !match_secret(Some(expected.as_str()), extract_bearer_token(&h))
+    {
+        return ApiError(unauth_err("invalid or missing metrics auth token")).into_response();
+    }
+    let mut pw = simpledb_common::observability::PromWriter::with_capacity(4096);
+    pw.write_u64(
+        "simpledb_build_info",
+        simpledb_common::observability::MetricType::Gauge,
+        "SimpleDB build version and node role metadata.",
+        &[("version", env!("CARGO_PKG_VERSION")), ("role", "primary")],
+        1,
+    );
+    crate::metrics::append_native_cluster_metrics(&mut pw, &ns.cluster, ns.max_groups);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+        .body(Body::from(pw.finish()))
+        .unwrap()
+}
+
+async fn handle_native_metrics_health(State(ns): State<NativeMetricsState>) -> Response {
+    if let Some(app) = ns.app.get() {
+        return handle_health(State(app)).await.into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "starting",
+            "role": NodeRole::Primary,
+            "node_id": ns.cluster.net.local(),
+            "sql_ready": false,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_native_metrics_ready(State(ns): State<NativeMetricsState>) -> Response {
+    if let Some(app) = ns.app.get() {
+        return handle_metrics_ready(State(app)).await.into_response();
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "status": "not_ready",
+            "role": NodeRole::Primary,
+            "node_id": ns.cluster.net.local(),
+            "sql_ready": false,
+        })),
+    )
+        .into_response()
+}
+
+/// Serve a Native Multi-Raft observability HTTP listener immediately on startup (before SQL
+/// bootstrap/restore completes) so `/health` stays live (200), `/ready` reports 503 until SQL
+/// admission opens, and `/metrics` immediately exports Raft/restore/DR telemetry. Once the SQL
+/// `AppState` is populated into `app_slot`, all endpoints seamlessly upgrade to full metrics.
+pub fn serve_native_metrics_listener(
+    listener: TcpListener,
+    cluster: Arc<crate::native::Cluster>,
+    app_slot: NativeMetricsSlot,
+    metrics_auth_token: Option<String>,
+    max_groups: usize,
+    sd: watch::Receiver<bool>,
+) -> DbResult<(SocketAddr, JoinHandle<()>)> {
+    let addr = listener
+        .local_addr()
+        .map_err(|e| int_err(format!("metrics local_addr: {e}")))?;
+    let state = NativeMetricsState {
+        cluster,
+        app: app_slot,
+        metrics_auth_token: metrics_auth_token.filter(|s| !s.trim().is_empty()),
+        max_groups: max_groups.max(1),
+    };
+    let app = Router::new()
+        .route("/metrics", get(handle_native_metrics_scrape))
+        .route("/v1/metrics", get(handle_native_metrics_scrape))
+        .route("/health", get(handle_native_metrics_health))
+        .route("/v1/health", get(handle_native_metrics_health))
+        .route("/ready", get(handle_native_metrics_ready))
+        .route("/v1/ready", get(handle_native_metrics_ready))
+        .with_state(state);
+    let handle = tokio::spawn(crate::tls::serve_axum_with_optional_tls(
+        listener, app, None, sd,
+    ));
+    tracing::info!(addr = %addr, "native metrics HTTP listener started");
+    Ok((addr, handle))
+}
+
 /// Build only the authenticated SQL runtime. The fused owner controls
 /// admission, routing, TLS, replication and shutdown.
 #[allow(clippy::too_many_arguments)]
@@ -990,14 +1388,54 @@ pub async fn native_sql_state(
     queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, memory: Arc<simpledb_sql::TenantMemRegistry>,
     copr_cache: Arc<crate::internal_dist::CellCoprCache>, stop: watch::Receiver<bool>,
 ) -> DbResult<AppState> {
+    native_sql_state_with_options(
+        identity, None, engine, cell, auth, queries, memory, copr_cache, ServerOptions::default(), stop,
+    ).await.map(|(app, _)| app)
+}
+
+/// Build the Native Multi-Raft SQL runtime with full observability options (diagnostics, audit sinks,
+/// OpenTelemetry tracing, OIDC, metrics auth, and direct `Cluster` telemetry hook).
+#[allow(clippy::too_many_arguments)]
+pub async fn native_sql_state_with_options(
+    identity: simpledb_common::native::Identity,
+    cluster: Option<Arc<crate::native::Cluster>>,
+    engine: Arc<dyn StorageEngine>, cell: String, auth: AuthConfig,
+    queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, memory: Arc<simpledb_sql::TenantMemRegistry>,
+    copr_cache: Arc<crate::internal_dist::CellCoprCache>, opts: ServerOptions, stop: watch::Receiver<bool>,
+) -> DbResult<(AppState, Vec<JoinHandle<()>>)> {
     let cfg = StorageConfig::default();
     let txn = TxnConfig::default();
     let rt = build_node_runtime_with_memory(cell.clone(), NodeRole::Primary, engine, None, &cfg, txn.clone(), memory, None, Some(copr_cache)).await?;
     rt.sql.distributed.set(queries).map_err(|_| int_err("duplicate SQL adapter"))?;
-    let mut app = make_app_state(cell, rt, cfg, None, auth, None, txn, NodeRole::Primary,
-        Default::default(), None, OtelTracer::disabled("simpledb-native"), stop);
+    let mut bg = Vec::new();
+    let obs = build_http_client(opts.client_tls.as_ref(), 4, 5)?;
+    let audit = opts.audit_sink.and_then(|c| spawn_audit_sink(cell.clone(), c, obs.clone(), stop.clone())).map(|(h, j)| { bg.push(j); h });
+    let oidc = opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone()));
+    let otel = match opts.otel {
+        Some(c) => {
+            let mut res_attrs = std::collections::HashMap::new();
+            res_attrs.insert("simpledb.cell_id".into(), cell.clone());
+            res_attrs.insert("simpledb.cluster_uuid".into(), identity.cluster_uuid.to_string());
+            res_attrs.insert("simpledb.generation".into(), identity.generation.to_string());
+            if let Some(ref cl) = cluster {
+                res_attrs.insert("simpledb.node_id".into(), cl.net.local().to_string());
+            }
+            let (t, j) = OtelTracer::spawn_with_resource(c, obs, stop.clone(), res_attrs);
+            bg.extend(j);
+            if let Some(ref cl) = cluster {
+                cl.set_otel_tracer(t.clone());
+            }
+            t
+        }
+        None => OtelTracer::disabled("simpledb-native"),
+    };
+    let mut app = make_app_state(cell, rt, cfg, opts.client_tls, auth, oidc, txn, NodeRole::Primary,
+        opts.diagnostics, audit, otel, stop);
     app.native_identity = Some(identity);
-    Ok(app)
+    app.native_cluster = cluster;
+    app.metrics_auth_token = opts.metrics_auth_token.filter(|s| !s.trim().is_empty());
+    if opts.max_prometheus_groups > 0 { app.max_prometheus_groups = opts.max_prometheus_groups; }
+    Ok((app, bg))
 }
 
 /// Fast pre-snapshot auth rejection to avoid allocating a TSO or pinning a live

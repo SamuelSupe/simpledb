@@ -24,6 +24,7 @@ pub enum ExtendedCommand {
     RenameIndex { database: Option<String>, table: String, old_name: String, new_name: String },
     ShowIndexes { table: String, database: Option<String> }, ShowTableStatus { database: Option<String>, like: Option<String> },
     ShowTriggers { database: Option<String>, like: Option<String> }, ShowEngines,
+    ShowProcesslist { full: bool }, KillQuery { query_id: u64 },
     ShowCreateDatabase { database: String }, ShowPartitions { database: Option<String>, table: String },
     ExplainDistributed { inner_sql: String }, SplitPartition {
         database: Option<String>, table: String, target_partition: String, split_at_sql: String,
@@ -187,7 +188,7 @@ fn classify_single(sql: &str) -> StatementKind => {
                 K::ReadOnly
             }
         }
-        "SHOW" | "DESCRIBE" | "DESC" => K::ReadOnly, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "SAVEPOINT" | "RELEASE" => K::Write,
+        "SHOW" | "DESCRIBE" | "DESC" | "KILL" => K::ReadOnly, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "SAVEPOINT" | "RELEASE" => K::Write,
         "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "ANALYZE" | "RENAME" => K::Ddl, "PREPARE" | "DEALLOCATE" | "EXECUTE" | "EXEC" => K::Prepared,
         "BEGIN" | "START" => g!(m K::TxBegin => read_only: has_kw(sql, &["READ", "ONLY"])), "COMMIT" => K::TxCommit,
         "ROLLBACK" => [K::TxRollback, K::Write][usize::from(has_kw(sql, &["TO"]))], "USE" => K::UseDatabase,
@@ -362,6 +363,18 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> => {
             (!columns.is_empty()).then(|| g!(m Ec::CreateGlobalIndex => unique, index_name: unq(h[i]), database, table, columns))
         }
         ("SHOW", "ENGINES") if toks.len() == 2 => Some(Ec::ShowEngines),
+        ("SHOW", "PROCESSLIST") if toks.len() == 2 => Some(Ec::ShowProcesslist { full: false }),
+        ("SHOW", "FULL") if toks.len() == 3 && eq(2, "PROCESSLIST") => Some(Ec::ShowProcesslist { full: true }),
+        ("KILL", _) => {
+            let id_tok = if toks.len() == 2 {
+                Some(toks[1])
+            } else if toks.len() == 3 && (eq(1, "QUERY") || eq(1, "CONNECTION")) {
+                Some(toks[2])
+            } else {
+                None
+            };
+            id_tok.and_then(|t| t.parse::<u64>().ok()).map(|query_id| Ec::KillQuery { query_id })
+        }
         ("SHOW", "CREATE") if toks.len() == 4 && (eq(2, "DATABASE") || eq(2, "SCHEMA")) =>
             Some(g!(m Ec::ShowCreateDatabase => database: unq(toks[3]))),
         ("SHOW", "PARTITIONS" | "INDEX" | "INDEXES" | "KEYS") if toks.len() >= 4 && fi(2) => {

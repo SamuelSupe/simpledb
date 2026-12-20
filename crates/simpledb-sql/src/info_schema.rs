@@ -14,7 +14,9 @@ transaction_isolation autocommit sql_mode max_execution_time max_query_memory_by
 max_tenant_memory_bytes max_scan_rows lower_case_table_names time_zone";
 const STATUS_NAMES: &str = "Visible_lsn Durable_lsn Writer_epoch Manifest_id Active_memtable_bytes \
 L0_sst_count L1_sst_count L2_plus_sst_count Group_commit_batches Group_commit_txns \
-Object_store_gets Object_store_puts";
+Object_store_gets Object_store_puts Block_cache_hits_l1 Block_cache_hits_l2 Block_cache_misses \
+Scan_range_total Scan_mvcc_versions_skipped Active_txns Active_queries Held_locks Deadlocks_total \
+Plan_cache_hits Plan_cache_misses";
 const SP: &str = "\
 tables|@T TABLE_TYPE:32 ENGINE:32 TABLE_ROWS:b DATA_LENGTH:b TABLE_COLLATION \
 AUTO_INCREMENT:b CREATE_TIME:ts TABLE_COMMENT:255;\
@@ -30,10 +32,13 @@ UPDATE_RULE:32 DELETE_RULE:32 TABLE_NAME REFERENCED_TABLE_NAME;schemata|CATALOG_
 DEFAULT_CHARACTER_SET_NAME:32 DEFAULT_COLLATION_NAME;views|@T VIEW_DEFINITION:t IS_UPDATABLE:8;\
 triggers|TRIGGER_CATALOG TRIGGER_SCHEMA TRIGGER_NAME EVENT_MANIPULATION:16 EVENT_OBJECT_SCHEMA \
 EVENT_OBJECT_TABLE ACTION_STATEMENT:t ACTION_TIMING:16;engines|ENGINE:32 SUPPORT:16 COMMENT:255 \
-TRANSACTIONS:8 XA:8 SAVEPOINTS:8;check_constraints|@C CHECK_CLAUSE:t";
+TRANSACTIONS:8 XA:8 SAVEPOINTS:8;check_constraints|@C CHECK_CLAUSE:t;\
+processlist|ID:b USER HOST DB COMMAND TIME:b STATE INFO:t TRACE_ID PEAK_MEM_BYTES:b;\
+statement_stats|DIGEST TEMPLATE_SQL:t TENANT DATABASE_NAME CALLS:b ERRORS:b SLOW_COUNT:b \
+TOTAL_MS:d AVG_MS:d MIN_MS:d MAX_MS:d P95_MS:d P99_MS:d ROWS_TOTAL:b LAST_SEEN_UNIX_MS:b LAST_TRACE_ID";
 trait D { fn d(self) -> Dt; }
 macro_rules! id { ($($t:ty => $s:ident $e:expr;)*) => { $(impl D for $t { fn d($s) -> Dt { $e } })* }; }
-id! { &str => self Dt::String(self.into()); String => self Dt::String(self); &String => self Dt::String(self.clone()); i64 => self Dt::Int64(self); }
+id! { &str => self Dt::String(self.into()); String => self Dt::String(self); &String => self Dt::String(self.clone()); i64 => self Dt::Int64(self); f64 => self Dt::Float64(self); }
 impl<T: D> D for Option<T> { fn d(self) -> Dt { self.map_or(Dt::Null, D::d) } }
 macro_rules! drow { ($($e:expr),* $(,)?) => { vec![$(D::d($e)),*] }; }
 fn up(v: impl std::fmt::Debug) -> String { format!("{v:?}").to_ascii_uppercase() }
@@ -210,11 +215,61 @@ pub async fn load_information_schema_table(
     }
     let desc = "Cloud-Native S3/Multi-Cloud Multi-Level LSM MVCC Engine";
     if idx == 9 { push_is_row(ctx, &mut rs, drow![ENG, "DEFAULT", desc, "YES", "NO", "YES"])?; }
+    if idx == 11
+        && let Some(reg) = ctx.active_queries
+    {
+        for q in reg.list(Some(tid)) {
+            push_is_row(
+                ctx,
+                &mut rs,
+                drow![
+                    q.query_id as i64,
+                    q.principal,
+                    q.tenant,
+                    q.database,
+                    "Query",
+                    (q.elapsed_ms / 1000) as i64,
+                    q.state,
+                    q.sql,
+                    q.trace_id,
+                    q.peak_mem_bytes as i64
+                ],
+            )?;
+        }
+    }
+    if idx == 12
+        && let Some(prov) = ctx.statement_stats
+    {
+        for st in prov.snapshot(Some(&ten.tenant_slug), 512) {
+            push_is_row(
+                ctx,
+                &mut rs,
+                drow![
+                    st.digest,
+                    st.template_sql,
+                    st.tenant,
+                    st.database,
+                    st.calls as i64,
+                    st.errors as i64,
+                    st.slow_count as i64,
+                    st.total_ms,
+                    st.avg_ms,
+                    st.min_ms,
+                    st.max_ms,
+                    st.p95_ms,
+                    st.p99_ms,
+                    st.rows_total as i64,
+                    st.last_seen_unix_ms as i64,
+                    st.last_trace_id
+                ],
+            )?;
+        }
+    }
     let s = sp[k.len()..].replace("@T", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME");
     let s = s.replace("@C", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME"); let (mut ps, mut ts) = (Vec::new(), Vec::new());
     for c in s.split_whitespace() {
         let (n, w) = c.split_once(':').unwrap_or((c, "64")); ps.push((n.into(), Collation::Utf8mb4GeneralCi));
-        ts.push(match w { "i" => DataType::Int, "b" => DataType::BigInt, "t" => DataType::Text, "ts" => DataType::Timestamp, w => DataType::Varchar(Some(w.parse().unwrap())) });
+        ts.push(match w { "i" => DataType::Int, "b" => DataType::BigInt, "d" => DataType::Double, "t" => DataType::Text, "ts" => DataType::Timestamp, w => DataType::Varchar(Some(w.parse().unwrap())) });
     }
     let sc = RowScope::from_names_with_collations(Some(alias.unwrap_or(table_name).into()), &ps); Ok((rs, sc, ts))
 }
@@ -272,9 +327,48 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
     let mut v: Vec<String> = h.map(Into::into).into(); v.extend(["REPEATABLE-READ".into(), "ON".into(), m]);
     v.extend([a, b, c, e].map(|x| x.to_string())); v.extend(["1".into(), "UTC".into()]); kv_zip(VAR_NAMES, &v, like, lsn)
 }
+pub fn execute_show_processlist(ctx: &ExecCtx<'_>, full: bool, lsn: Lsn) -> ExecutionOutput {
+    let mut rows = Vec::new();
+    if let Some(reg) = ctx.active_queries {
+        for q in reg.list(Some(ctx.tenant.tenant_id)) {
+            let info = if full {
+                q.sql
+            } else {
+                q.sql.chars().take(100).collect()
+            };
+            rows.push(drow![
+                q.query_id as i64,
+                q.principal,
+                q.tenant,
+                q.database,
+                "Query",
+                (q.elapsed_ms / 1000) as i64,
+                q.state,
+                info,
+                q.trace_id,
+                q.peak_mem_bytes as i64
+            ]);
+        }
+    }
+    show_out(
+        "Id:BIGINT User Host db Command Time:BIGINT State Info:TEXT Trace_id Peak_mem_bytes:BIGINT",
+        rows,
+        lsn,
+    )
+}
 pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
     let s = ctx.engine.metrics_snapshot(); let (vl, dl, we) = (s.visible_lsn, s.durable_lsn, s.writer_epoch);
     let (mi, m) = (s.manifest_id, s.active_memtable_bytes as u64); let (l0, l1) = (s.l0_sst_count as u64, s.l1_sst_count as u64);
     let (l2, gc) = (s.l2_plus_sst_count as u64, s.group_commit_batches); let (gt, o) = (s.group_commit_txns, &s.object_store);
-    let (g, p) = (o.gets, o.puts + o.conditional_puts); let v = [vl, dl, we, mi, m, l0, l1, l2, gc, gt, g, p]; kv_zip(STATUS_NAMES, &v, like, lsn)
+    let (g, p) = (o.gets, o.puts + o.conditional_puts);
+    let active_q = ctx.active_queries.map_or(0, |r| r.active_count() as u64);
+    let v = [
+        vl, dl, we, mi, m, l0, l1, l2, gc, gt, g, p,
+        s.cache.block_hits_l1, s.cache.block_hits_l2, s.cache.block_misses,
+        s.scan_amp.range_scans_total, s.scan_amp.mvcc_versions_skipped,
+        ctx.active_txns as u64, active_q,
+        ctx.lock_mgr.held_entry_count() as u64, ctx.lock_mgr.deadlocks_total(),
+        ctx.plan_cache_stats.0, ctx.plan_cache_stats.1,
+    ];
+    kv_zip(STATUS_NAMES, &v, like, lsn)
 }

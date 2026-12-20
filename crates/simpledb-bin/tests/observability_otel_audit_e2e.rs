@@ -42,7 +42,7 @@ async fn test_audit_sinks_otel_tracing_and_openapi_e2e() {
                 object_store: Some(ObjectStoreConfig::LocalFs { root: audit_tmp.path().to_string_lossy().into() }), object_store_prefix: "audit".into(),
                 webhook_url: Some(format!("{collector_url}/webhook")), webhook_secret: Some(webhook_secret.into()),
                 otlp_logs_endpoint: Some(collector_url.clone()), flush_interval_ms: 100, batch_size: 16,
-            }), otel: Some(OtelConfig { otlp_traces_endpoint: Some(collector_url.clone()), service_name: "simpledb-primary".into(), flush_interval_ms: 100 }),
+            }), otel: Some(OtelConfig { otlp_traces_endpoint: Some(collector_url.clone()), service_name: "simpledb-primary".into(), flush_interval_ms: 100, ..OtelConfig::default() }),
             ..ServerOptions::default()
         },
     ).await.unwrap(); let http = reqwest::Client::new();

@@ -240,13 +240,13 @@ afns! {
                     let t0 = std::time::Instant::now();
                     let qout = Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?;
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    Some((ms, qout.out.rows.len()))
+                    Some((ms, qout.out.rows.len(), ctx.qos.summary()))
                 } else { None };
-                let mut lines = Vec::with_capacity(st.plan.len());
+                let mut lines = Vec::with_capacity(st.plan.len() + 1);
                 for (depth, op) in st.plan.iter().rev().enumerate() {
                     let indent = "    ".repeat(depth);
                     let stats = if depth == 0 {
-                        if let Some((ms, rows)) = actual {
+                        if let Some((ms, rows, _)) = &actual {
                             format!("  (cost={cost:.2} rows={}) (actual time={ms:.3}..{ms:.3} rows={rows} loops=1)", st.est_rows)
                         } else {
                             format!("  (cost={cost:.2} rows={})", st.est_rows)
@@ -255,6 +255,19 @@ afns! {
                         format!("  (cost={cost:.2} rows={})", st.est_rows)
                     } else { String::new() };
                     lines.push(format!("{indent}-> {op}{stats}"));
+                }
+                if let Some((_, _, prof)) = actual {
+                    lines.push(format!(
+                        "Execution Profile: scan_visible_rows={}, prefilter_rejected={}, decoded_rows={}, zonemap_blocks_skipped={}, spill_bytes={}, exchange_pages={}, exchange_bytes={}, peak_mem_bytes={}",
+                        prof.scan_visible_rows,
+                        prof.scan_prefilter_rejected,
+                        prof.scan_decoded_rows,
+                        prof.scan_blocks_skipped_zonemap,
+                        prof.spill_bytes,
+                        prof.exchange_pages,
+                        prof.exchange_bytes,
+                        prof.peak_mem_bytes,
+                    ));
                 }
                 let tree = lines.join("\n");
                 Ok(show_out("EXPLAIN:TEXT", vec![vec![dstr(tree)]], ctx.snapshot_lsn))

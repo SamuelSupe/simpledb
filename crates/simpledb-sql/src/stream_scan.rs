@@ -82,7 +82,43 @@ fn reserve_batch_mem(
 pub struct StreamBatch { pub rows: Vec<Row>, _mem: StreamBatchMemGuard }
 pub struct StreamSelectHandle {
     pub columns: Vec<ColumnMeta>, pub lsn: Lsn, pub first_batch: Option<StreamBatch>,
-    pub rx: mpsc::Receiver<DbResult<StreamBatch>>, driver: tokio::task::JoinHandle<()>,
+    pub rx: mpsc::Receiver<DbResult<StreamBatch>>,
+    terminal_err: Arc<parking_lot::Mutex<Option<DbError>>>,
+    done: bool,
+    driver: tokio::task::JoinHandle<()>,
+}
+impl StreamSelectHandle {
+    /// Receive the next batch, guaranteeing any producer cancellation, timeout, or terminal
+    /// error is surfaced even when the bounded channel was full under client backpressure.
+    pub async fn next_batch(&mut self) -> Option<DbResult<StreamBatch>> {
+        if self.done {
+            return None;
+        }
+        if let Some(e) = self.terminal_err.lock().take() {
+            self.done = true;
+            return Some(Err(e));
+        }
+        if let Some(b) = self.first_batch.take() {
+            return Some(Ok(b));
+        }
+        match self.rx.recv().await {
+            Some(Ok(b)) => {
+                if let Some(e) = self.terminal_err.lock().take() {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+                Some(Ok(b))
+            }
+            Some(Err(e)) => {
+                self.done = true;
+                Some(Err(e))
+            }
+            None => {
+                self.done = true;
+                self.terminal_err.lock().take().map(Err)
+            }
+        }
+    }
 }
 impl Drop for StreamSelectHandle { fn drop(&mut self) { self.driver.abort(); } }
 #[derive(Clone)]
@@ -206,18 +242,46 @@ pub(crate) async fn try_start_stream_select(
     let (tx, mut rx) = mpsc::channel::<DbResult<StreamBatch>>(STREAM_CHANNEL_CAP);
     let (eng_c, txn_c, cat_c, ten_c, tmem_c, tenant_c, eff_db_c) = (eng.clone(), txn.clone(), cat.clone(), ten.clone(), tmem.clone(), tenant.clone(), eff_db.into_owned());
     let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect();
+    let aq = engine.active_queries().register(crate::qos::ActiveQueryMeta {
+        tenant_id: tenant.tenant_id,
+        tenant_slug: tenant.tenant_slug.clone(),
+        database: eff_db_c.clone(),
+        principal: tenant.principal.clone(),
+        session_id: opts.session_id.map(|id| id.to_string()),
+        tx_id: opts.tx_id.map(|id| id.to_string()),
+        trace_id: crate::qos::current_trace_id(),
+        sql: sql.to_owned(),
+    });
+    let terminal_err: Arc<parking_lot::Mutex<Option<DbError>>> = Arc::new(parking_lot::Mutex::new(None));
+    let terminal_err_c = terminal_err.clone();
     let driver = eng.spawn_reader(snap_lsn, Box::pin(async move {
         let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
         let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
         let global_budget = tmem_c.global_budget();
         let query_used = Arc::new(AtomicU64::new(0));
-        let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), global_budget.clone()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
+        let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), global_budget.clone())
+            .with_cancel(aq.cancel.clone());
+        aq.attach_mem(qos.mem_tracker());
+        let _aq_guard = aq;
+        let notified = _aq_guard.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let deadline_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(qos.deadline));
+        tokio::pin!(deadline_sleep);
+        let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
             Ok(StreamBatch { rows, _mem: reserve_batch_mem(&query_used, &tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
-        }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {
+        };
+        let run_fut = STATEMENT_MICROS.scope(qos.statement_micros, async {
             if limit == Some(0) { return Ok(()); }
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
-            let ctx = ExecCtx { engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c, tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline, inverted_index_hint: false, dml_ignore: false, view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None };
+            let ctx = ExecCtx {
+                engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c,
+                tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline,
+                inverted_index_hint: false, dml_ignore: false, view_depth: 0, trigger_depth: 0, query_depth: 0,
+                qos: &qos, auto_analyze: None, active_queries: None, statement_stats: None,
+                active_txns: txn_c.active_txn_count(), plan_cache_stats: (0, 0),
+            };
             let prefix = codec::encode_table_row_prefix(tenant_c.tenant_id, schema.table_id);
             let ap = crate::planner::choose_access_path_for(&schema, table_alias.as_deref(), selection.as_ref());
             let raw_preds = if simple_inline {
@@ -363,7 +427,48 @@ pub(crate) async fn try_start_stream_select(
             }
             if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(batch)?)).await; }
             Ok(())
-        }).await; if let Err(e) = run { let _ = tx.send(Err(e)).await; }
-    })).await?; let first_batch = match rx.recv().await { Some(Ok(b)) => Some(b), Some(Err(e)) => { driver.abort(); return Err(e); } None => None };
-    Ok(Some(StreamSelectHandle { columns, lsn: snap_lsn, first_batch, rx, driver }))
+        });
+        let outcome: DbResult<()> = if _aq_guard.cancel.load(Ordering::Acquire) {
+            Err(DbError::QueryCancelled("query execution was interrupted".into()))
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut notified => Err(DbError::QueryCancelled("query execution was interrupted".into())),
+                _ = &mut deadline_sleep => Err(DbError::QueryLimitExceeded("query execution timeout exceeded".into())),
+                res = run_fut => res,
+            }
+        };
+        if let Err(e) = outcome {
+            match e {
+                DbError::QueryCancelled(_) | DbError::QueryLimitExceeded(_) => {
+                    // Store out-of-band so backpressured consumers wake with error instead of
+                    // draining stale buffered batches or observing silent EOF truncation.
+                    let _ = terminal_err_c.lock().get_or_insert(e);
+                }
+                other => {
+                    if let Err(mpsc::error::TrySendError::Full(Err(err))) = tx.try_send(Err(other)) {
+                        let _ = terminal_err_c.lock().get_or_insert(err);
+                    }
+                }
+            }
+        }
+    })).await?;
+    let first_batch = match rx.recv().await {
+        Some(Ok(b)) => {
+            if let Some(e) = terminal_err.lock().take() {
+                driver.abort();
+                return Err(e);
+            }
+            Some(b)
+        }
+        Some(Err(e)) => { driver.abort(); return Err(e); }
+        None => {
+            if let Some(e) = terminal_err.lock().take() {
+                driver.abort();
+                return Err(e);
+            }
+            None
+        }
+    };
+    Ok(Some(StreamSelectHandle { columns, lsn: snap_lsn, first_batch, rx, terminal_err, done: false, driver }))
 }

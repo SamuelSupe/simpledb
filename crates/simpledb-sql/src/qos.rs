@@ -1,9 +1,13 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use simpledb_common::{Datum, DbError, DbResult, GlobalMemoryBudget, TenantContext, TenantId};
+use simpledb_common::{Datum, DbError, DbResult, GlobalMemoryBudget, TenantContext, TenantId, now_unix_ms};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64},
+};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// Process-level rollback for the incremental exchange and vector scan kernels.
 pub fn batch_pipeline_enabled() -> bool {
@@ -180,8 +184,26 @@ impl Drop for QosMemTracker {
         }
     }
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecProfileSummary {
+    pub peak_mem_bytes: u64,
+    pub scan_visible_rows: u64,
+    pub scan_decoded_rows: u64,
+    pub scan_prefilter_rejected: u64,
+    pub scan_blocks_skipped_zonemap: u64,
+    pub spill_bytes: u64,
+    pub exchange_pages: u64,
+    pub exchange_bytes: u64,
+}
+
 #[derive(Clone)]
-pub struct QueryQos { pub deadline: Instant, pub statement_micros: i64, mem: Arc<QosMemTracker>, profile: Arc<QueryProfileCounters> }
+pub struct QueryQos {
+    pub deadline: Instant,
+    pub statement_micros: i64,
+    mem: Arc<QosMemTracker>,
+    profile: Arc<QueryProfileCounters>,
+    cancel: Option<Arc<AtomicBool>>,
+}
 impl QueryQos {
     qos_fns! { self;
         @a pub fn new(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>) -> Self => {
@@ -192,20 +214,276 @@ impl QueryQos {
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
             let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global, 0u64.into(), parking_lot::Mutex::new(()))); let now = Instant::now();
             let capped = timeout.min(Duration::from_secs(86_400)); let deadline = now.checked_add(capped).unwrap_or(now);
-            let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem, profile: Arc::new(QueryProfileCounters::default()) }
+            let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem, profile: Arc::new(QueryProfileCounters::default()), cancel: None }
         };
         pub fn mem_tracker() -> Arc<QosMemTracker> => self.mem.clone();
         pub fn profile() -> &Arc<QueryProfileCounters> => &self.profile;
         pub fn max_query_memory_bytes() -> u64 => self.mem.0;
         pub fn remaining_budget_bytes() -> u64 => self.mem.0.saturating_sub(self.mem.used_bytes());
-        #[inline] pub fn check_deadline() -> DbResult<()> => (Instant::now() < self.deadline).then_some(())
-            .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
+        #[inline] pub fn is_cancelled() -> bool => self.cancel.as_ref().is_some_and(|c| c.load(Relaxed));
+        #[inline] pub fn check_deadline() -> DbResult<()> => {
+            if self.is_cancelled() {
+                return Err(DbError::QueryCancelled("query execution was interrupted".into()));
+            }
+            (Instant::now() < self.deadline).then_some(())
+                .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()))
+        };
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.mem.try_alloc(bytes);
         #[inline] pub(crate) fn alloc_with_limit_reason(bytes: u64, reason: Option<&'static str>) -> DbResult<()> => self.mem.alloc_with_limit_reason(bytes, reason);
         #[inline] pub fn release_mem(bytes: u64) => self.mem.release(bytes);
         pub fn used_bytes() -> u64 => self.mem.used_bytes();
         pub fn peak_reserved_bytes() -> u64 => self.mem.7.load(Relaxed);
+        pub fn summary() -> ExecProfileSummary => {
+            let p = self.profile.snapshot();
+            let ex = &self.profile.exchange;
+            ExecProfileSummary {
+                peak_mem_bytes: self.peak_reserved_bytes(),
+                scan_visible_rows: p.scan_visible_rows,
+                scan_decoded_rows: p.scan_decoded_rows,
+                scan_prefilter_rejected: p.scan_prefilter_rejected,
+                scan_blocks_skipped_zonemap: p.scan_blocks_skipped_zonemap,
+                spill_bytes: p.router_run_spill_bytes,
+                exchange_pages: ex.pages.load(Relaxed),
+                exchange_bytes: ex.scan_payload_bytes.load(Relaxed),
+            }
+        };
     }
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+/// Snapshot of a currently executing SQL query for `SHOW PROCESSLIST` and `/v1/admin/diagnostics/queries`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveQueryInfo {
+    pub query_id: u64,
+    pub tenant_id: TenantId,
+    pub tenant: String,
+    pub database: String,
+    pub principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub state: String,
+    pub elapsed_ms: u64,
+    pub started_unix_ms: u64,
+    pub sql: String,
+    pub peak_mem_bytes: u64,
+}
+
+pub struct ActiveQueryMeta {
+    pub tenant_id: TenantId,
+    pub tenant_slug: String,
+    pub database: String,
+    pub principal: String,
+    pub session_id: Option<String>,
+    pub tx_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub sql: String,
+}
+
+struct ActiveQuerySlot {
+    query_id: u64,
+    tenant_id: TenantId,
+    tenant_slug: String,
+    database: String,
+    principal: String,
+    session_id: Option<String>,
+    tx_id: Option<String>,
+    trace_id: Option<String>,
+    sql: String,
+    started_unix_ms: u64,
+    started_at: Instant,
+    cancel: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    mem: parking_lot::Mutex<Option<Arc<QosMemTracker>>>,
+}
+
+pub struct ActiveQueryHandle {
+    registry: Arc<ActiveQueryRegistry>,
+    pub query_id: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub notify: Arc<Notify>,
+}
+
+impl ActiveQueryHandle {
+    pub fn attach_mem(&self, mem: Arc<QosMemTracker>) {
+        self.registry.attach_mem(self.query_id, mem);
+    }
+}
+
+impl Drop for ActiveQueryHandle {
+    fn drop(&mut self) {
+        self.registry.entries.remove(&self.query_id);
+    }
+}
+
+pub struct ActiveQueryRegistry {
+    next_id: AtomicU64,
+    entries: DashMap<u64, ActiveQuerySlot>,
+}
+
+impl Default for ActiveQueryRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            entries: DashMap::new(),
+        }
+    }
+}
+
+impl ActiveQueryRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(self: &Arc<Self>, meta: ActiveQueryMeta) -> ActiveQueryHandle {
+        let query_id = self.next_id.fetch_add(1, Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let sql: String = meta.sql.chars().take(1024).collect();
+        self.entries.insert(
+            query_id,
+            ActiveQuerySlot {
+                query_id,
+                tenant_id: meta.tenant_id,
+                tenant_slug: meta.tenant_slug,
+                database: meta.database,
+                principal: meta.principal,
+                session_id: meta.session_id,
+                tx_id: meta.tx_id,
+                trace_id: meta.trace_id,
+                sql,
+                started_unix_ms: now_unix_ms(),
+                started_at: Instant::now(),
+                cancel: cancel.clone(),
+                notify: notify.clone(),
+                mem: parking_lot::Mutex::new(None),
+            },
+        );
+        ActiveQueryHandle {
+            registry: Arc::clone(self),
+            query_id,
+            cancel,
+            notify,
+        }
+    }
+
+    pub fn attach_mem(&self, query_id: u64, mem: Arc<QosMemTracker>) {
+        if let Some(entry) = self.entries.get(&query_id) {
+            *entry.mem.lock() = Some(mem);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn list(&self, tenant_filter: Option<TenantId>) -> Vec<ActiveQueryInfo> {
+        let mut out: Vec<ActiveQueryInfo> = self
+            .entries
+            .iter()
+            .filter(|e| tenant_filter.is_none_or(|tid| e.tenant_id == tid))
+            .map(|e| {
+                let s = e.value();
+                let state = if s.cancel.load(Relaxed) {
+                    "Killed"
+                } else {
+                    "Executing"
+                };
+                let peak_mem_bytes = s
+                    .mem
+                    .lock()
+                    .as_ref()
+                    .map_or(0, |m| m.7.load(Relaxed));
+                ActiveQueryInfo {
+                    query_id: s.query_id,
+                    tenant_id: s.tenant_id,
+                    tenant: s.tenant_slug.clone(),
+                    database: s.database.clone(),
+                    principal: s.principal.clone(),
+                    session_id: s.session_id.clone(),
+                    tx_id: s.tx_id.clone(),
+                    trace_id: s.trace_id.clone(),
+                    state: state.into(),
+                    elapsed_ms: s.started_at.elapsed().as_millis() as u64,
+                    started_unix_ms: s.started_unix_ms,
+                    sql: s.sql.clone(),
+                    peak_mem_bytes,
+                }
+            })
+            .collect();
+        out.sort_by_key(|q| (q.started_unix_ms, q.query_id));
+        out
+    }
+
+    pub fn kill(
+        &self,
+        query_id: u64,
+        caller_tenant: Option<TenantId>,
+        restrict_principal: Option<&str>,
+    ) -> DbResult<bool> {
+        let Some(entry) = self.entries.get(&query_id) else {
+            return Ok(false);
+        };
+        if caller_tenant.is_some_and(|tid| entry.tenant_id != tid) {
+            return Err(DbError::Forbidden(format!(
+                "cannot kill query {query_id} owned by another tenant"
+            )));
+        }
+        if let Some(p) = restrict_principal
+            && entry.principal != p
+        {
+            return Err(DbError::Forbidden(format!(
+                "read-only principal '{p}' cannot kill query {query_id} owned by '{}'",
+                entry.principal
+            )));
+        }
+        entry.cancel.store(true, Release);
+        entry.notify.notify_waiters();
+        Ok(true)
+    }
+
+    pub fn cancel_tenant(&self, tid: TenantId) {
+        for entry in self.entries.iter() {
+            if entry.tenant_id == tid {
+                entry.cancel.store(true, Release);
+                entry.notify.notify_waiters();
+            }
+        }
+    }
+}
+
+/// Aggregated Top-SQL digest row surfaced to `information_schema.statement_stats` and admin APIs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatementDigestRow {
+    pub digest: String,
+    pub template_sql: String,
+    pub tenant: String,
+    pub database: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub slow_count: u64,
+    pub total_ms: f64,
+    pub avg_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub rows_total: u64,
+    pub last_seen_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trace_id: Option<String>,
+}
+
+/// Pluggable provider registered by `simpledb-server` on `SqlEngine` so SQL views can query
+/// server-side statement digest statistics without inverting crate dependencies.
+pub trait StatementStatsProvider: Send + Sync {
+    fn snapshot(&self, tenant_filter: Option<&str>, limit: usize) -> Vec<StatementDigestRow>;
 }
 #[inline]
 pub fn approx_row_bytes(row: &[Datum]) -> u64 {
@@ -222,4 +500,10 @@ tokio::task_local! {
     pub(crate) static STATEMENT_MICROS: i64;
     pub(crate) static CURRENT_DATABASE: String;
     pub(crate) static SCRIPT_LAST_INSERT_ID: Arc<AtomicU64>;
+    pub static CURRENT_TRACE_ID: String;
+}
+
+#[inline]
+pub fn current_trace_id() -> Option<String> {
+    CURRENT_TRACE_ID.try_with(Clone::clone).ok()
 }

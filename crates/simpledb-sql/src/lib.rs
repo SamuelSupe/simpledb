@@ -33,5 +33,8 @@ pub use parser::{ExtendedCommand, ParsedPartitionClause, ParsedPartitionKind, St
 pub use partial_agg::{
     PartialAggBatch, PartialAggItem, PartialAggOp, PartialAggPlan, PartialAggState, execute_partial_agg_on_cell, merge_partial_agg_batches,
 };
-pub use qos::{QueryQos, TenantMemRegistry};
+pub use qos::{
+    ActiveQueryInfo, ActiveQueryRegistry, ExecProfileSummary, QueryQos, StatementDigestRow,
+    StatementStatsProvider, TenantMemRegistry,
+};
 pub use stream_scan::StreamSelectHandle;
