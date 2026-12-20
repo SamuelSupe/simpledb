@@ -1330,12 +1330,42 @@ impl StorageEngine for Store {
     ) -> DbResult<(ChangesPage, bool)> {
         Ok((self.scan_changes_since(s, e, a, u).await?, false))
     }
+    fn object_store_ext_metrics(&self) -> Option<simpledb_storage::store::ObjectStoreExtSnapshot> {
+        Some(self.tx.cluster.object_store_ext_metrics())
+    }
+    fn cache_l2_resident_bytes(&self) -> u64 {
+        self.tx.cluster.cache_metrics().1
+    }
     fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
+        let info = self.tx.cluster.info();
+        let (cache, _) = self.tx.cluster.cache_metrics();
+        let mut active_memtable_bytes = 0usize;
+        let mut l0_sst_count = 0usize;
+        let mut l1_sst_count = 0usize;
+        let mut l2_plus_sst_count = 0usize;
+        for st in info.lsm.values() {
+            active_memtable_bytes = active_memtable_bytes.saturating_add(st.memtable_bytes as usize);
+            l0_sst_count = l0_sst_count.saturating_add(st.l0);
+            if let Some(&l1) = st.levels.first() {
+                l1_sst_count = l1_sst_count.saturating_add(l1);
+            }
+            for &cnt in st.levels.iter().skip(1) {
+                l2_plus_sst_count = l2_plus_sst_count.saturating_add(cnt);
+            }
+        }
+        let vlsn = self.visible_lsn();
         StorageMetricsSnapshot {
             writer_epoch: self.writer_epoch(),
-            visible_lsn: self.visible_lsn(),
-            durable_lsn: self.visible_lsn(),
-            readable_lsn: self.visible_lsn(),
+            visible_lsn: vlsn,
+            durable_lsn: vlsn,
+            readable_lsn: vlsn,
+            manifest_id: info.revision,
+            active_memtable_bytes,
+            l0_sst_count,
+            l1_sst_count,
+            l2_plus_sst_count,
+            object_store: info.objects,
+            cache,
             ..Default::default()
         }
     }

@@ -416,6 +416,7 @@ impl<'a> FromCtx<'a> {
                     if let Some(view) = ctx.view_at(&eff_db, &tn, tx.as_deref()).await? {
                         ctx.priv_check(&eff_db, Some(&view.name), P::Select)?;
                         ensure!(ctx.view_depth < MAX_VIEW_DEPTH, sem_err!("view recursion depth limit ({MAX_VIEW_DEPTH}) exceeded on '{tn}'"));
+                        ctx.check_query_depth()?;
                         let vq = parse_view_query_cached(&tn, &view.query_sql)?; let (mut vctx, empty) = (ctx.with_db(&eff_db), CteMap::new());
                         vctx.view_depth += 1; let qout = Box::pin(QEnv(&vctx, tx.as_deref(), &empty).exec_ro((*vq).clone())).await?;
                         let (al, cl) = (view.columns.len(), qout.out.columns.len());
@@ -425,7 +426,9 @@ impl<'a> FromCtx<'a> {
                     Err(DbError::TableNotFound(tn))
                 }
                 Tf::Derived { subquery, alias,.. } => {
-                    let qout = Box::pin(QEnv(ctx, tx.as_deref(), self.3).exec_ro(*subquery.clone())).await?; let ca: Vec<_> = alias.as_ref()
+                    // Cloning the remaining AST can exhaust the stack before exec_query checks the limit.
+                    ctx.check_query_depth()?;
+                    let qout = Box::pin(QEnv(ctx, tx.as_deref(), self.3).exec_ro((**subquery).clone())).await?; let ca: Vec<_> = alias.as_ref()
                         .map(|a| a.columns.iter().map(|c| ident_name(&c.name)).collect()).unwrap_or_default();
                     let (al, cl) = (ca.len(), qout.out.columns.len());
                     ensure!(al == 0 || al == cl, sem_err!("derived table alias column count ({al}) != column count ({cl})"));

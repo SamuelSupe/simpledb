@@ -595,12 +595,21 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 |---|---|
 | `GET /v1/admin/diagnostics/slow-queries?limit=100` | 查询最近慢查询环形缓冲区 |
 | `PATCH /v1/admin/diagnostics/config` | 动态调整慢查询阈值：`{"slow_query_threshold_ms": 50}` |
+| `GET / PATCH /v1/admin/diagnostics/log-level` | 读取或调整当前进程的日志过滤规则。PATCH 示例为 `{"filter":"info,simpledb_server=debug"}` |
+| `GET /v1/admin/diagnostics/statements?tenant=default&sort=total_ms&limit=50` | 按 SQL 摘要查看调用次数、错误数和延迟。省略 `tenant` 时包含所有租户 |
+| `POST /v1/admin/diagnostics/statements/reset` | 清空本节点所有租户的 SQL 摘要统计，返回清除的条目数 `cleared` |
+| `GET /v1/admin/diagnostics/queries?tenant=default` | 列出本节点正在执行的查询及其 `query_id`。省略 `tenant` 时包含所有租户 |
+| `POST /v1/admin/diagnostics/queries/{query_id}/kill` | 请求协作式取消查询。请发往列出该查询的节点，`killed` 为 `false` 表示未找到活跃查询 |
+| `GET /v1/admin/cluster/status` | 查看本节点状态，Multi-Raft 模式还返回缓存和 RPC 统计 |
+| `GET /v1/admin/cluster/overview` | 查看各节点的可达性和集群目录摘要，单机模式返回本机状态 |
 | `GET /v1/admin/diagnostics/locks` | 查看实时锁表快照 |
 | `GET /v1/admin/diagnostics/deadlocks` | 查看最近死锁环路记录 |
 | `GET /v1/admin/diagnostics/txns` | 查看当前活跃交互式事务列表 |
 | `POST /v1/admin/diagnostics/txns/{tx_id}/kill` | 强制查杀指定阻塞事务并唤醒等待者 |
 | `GET /v1/admin/diagnostics/audit` | 查询结构化安全与管控审计日志 |
 | `GET /v1/admin/jobs/indexes` | 查看在线 `CREATE INDEX` 异步回填任务状态 |
+
+在 Multi-Raft 模式下，管理请求需携带 `X-DB-Cluster-UUID` 和 `X-DB-Generation`。在 SQL 中，可用 `SHOW FULL PROCESSLIST` 或 `information_schema.processlist` 查看当前租户的活跃查询，用 `KILL QUERY <id>` 请求取消有权管理的查询，用 `information_schema.statement_stats` 查看当前租户的 SQL 摘要统计。
 
 ---
 
@@ -821,7 +830,9 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 
 ### 9.2 Prometheus 监控指标
 
-访问任意节点的 `GET /v1/metrics`，重点关注：
+通过业务端口的 `GET /v1/metrics` 抓取指标，无需绑定集群代际。也可用 `--metrics-bind 127.0.0.1:9100` 开启独立 HTTP 端口，提供 `/metrics`、`/health` 和 `/ready`。设置 `SIMPLEDB_METRICS_AUTH_TOKEN` 或 `--metrics-auth-token` 后，两个端口的指标请求都需携带 `Authorization: Bearer <metrics-token>`。
+
+- `simpledb_http_request_duration_seconds` 按路由统计 HTTP 延迟，`simpledb_sql_query_duration_seconds` 按读、写和 DDL 统计 SQL 延迟，均为直方图。
 - `simpledb_tenant_queries_total` / `simpledb_tenant_writes_total` / `simpledb_tenant_rate_limited_total` / `simpledb_tenant_approx_storage_bytes` / `simpledb_tenant_memory_bytes_in_use`
 - `simpledb_slow_queries_total` / `simpledb_deadlocks_total` / `simpledb_held_locks` / `simpledb_auth_failures_total`
 - `simpledb_visible_lsn` / `simpledb_writer_epoch` / `simpledb_active_txns`

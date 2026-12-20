@@ -103,15 +103,19 @@ summary_impls! {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorMetricCategory(pub &'static str);
+
 pub struct ApiError(pub DbError);
 impl From<DbError> for ApiError { fn from(e: DbError) -> Self { Self(e) } }
 impl IntoResponse for ApiError { fn into_response(self) -> Response { self.at_statement(None) } }
 impl ApiError {
     fns! {
         pub(crate) fn at_statement(self, statement_index: Option<usize>) -> Response {
-            let e = self.0; let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let e = self.0; let cat = e.metric_category(); let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let body = ErrorResponse { error: ErrorBody { code: e.mysql_errno(), sql_state: e.sql_state().into(), message: e.to_string(), retryable: e.is_retryable(), statement_index } };
             let mut resp = (st, Json(body)).into_response();
+            resp.extensions_mut().insert(ErrorMetricCategory(cat));
             if st == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); }
             if matches!(e, DbError::TenantSuspended(_)) { resp.headers_mut().insert("x-db-tenant-suspended", HeaderValue::from_static("1")); }
             if matches!(e, DbError::WriterFenced | DbError::ServerBusy(_) | DbError::ReadOnly) { resp.headers_mut().insert(HDR_OUTCOME, HeaderValue::from_static("rejected")); }

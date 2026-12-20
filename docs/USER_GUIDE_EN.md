@@ -597,12 +597,21 @@ Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configure
 |---|---|
 | `GET /v1/admin/diagnostics/slow-queries?limit=100` | Inspect recent slow queries |
 | `PATCH /v1/admin/diagnostics/config` | Update slow-query threshold dynamically: `{"slow_query_threshold_ms": 50}` |
+| `GET / PATCH /v1/admin/diagnostics/log-level` | Read or update the process log filter. A sample PATCH body is `{"filter":"info,simpledb_server=debug"}` |
+| `GET /v1/admin/diagnostics/statements?tenant=default&sort=total_ms&limit=50` | Inspect calls, errors and latency by SQL digest. Omit `tenant` to include all tenants |
+| `POST /v1/admin/diagnostics/statements/reset` | Clear SQL digest statistics for all tenants on this node. The response includes the number of entries `cleared` |
+| `GET /v1/admin/diagnostics/queries?tenant=default` | List active queries and their `query_id` values on this node. Omit `tenant` to include all tenants |
+| `POST /v1/admin/diagnostics/queries/{query_id}/kill` | Request cooperative cancellation on the node that listed the query. A `killed` value of `false` means no active query matched |
+| `GET /v1/admin/cluster/status` | Inspect local node status, including cache and RPC statistics in Multi-Raft mode |
+| `GET /v1/admin/cluster/overview` | Inspect node reachability and a directory summary, or local status in single-node mode |
 | `GET /v1/admin/diagnostics/locks` | Live lock table snapshot |
 | `GET /v1/admin/diagnostics/deadlocks` | Recent deadlock cycles |
 | `GET /v1/admin/diagnostics/txns` | Active interactive transactions |
 | `POST /v1/admin/diagnostics/txns/{tx_id}/kill` | Force-kill a blocking transaction and wake waiters |
 | `GET /v1/admin/diagnostics/audit` | Structured security and admin audit log |
 | `GET /v1/admin/jobs/indexes` | Online `CREATE INDEX` backfill job status |
+
+In Multi-Raft mode, include `X-DB-Cluster-UUID` and `X-DB-Generation` on admin requests. In SQL, use `SHOW FULL PROCESSLIST` or `information_schema.processlist` to list active queries for the current tenant. Use `KILL QUERY <id>` to request cancellation of a query you can manage. Query `information_schema.statement_stats` for the current tenant's SQL digest statistics.
 
 ---
 
@@ -823,7 +832,9 @@ Enable concurrent non-blocking audit log shipping (S3 JSONL, HMAC-SHA256 Webhook
 
 ### 9.2 Prometheus Metrics
 
-Scrape `GET /v1/metrics` on any node. Key metrics include:
+Scrape `GET /v1/metrics` on the application port without cluster generation headers. Use `--metrics-bind 127.0.0.1:9100` to serve `/metrics`, `/health` and `/ready` on a separate HTTP port. If you set `SIMPLEDB_METRICS_AUTH_TOKEN` or `--metrics-auth-token`, include `Authorization: Bearer <metrics-token>` on metrics requests to either port.
+
+- The `simpledb_http_request_duration_seconds` histogram groups HTTP latency by route. The `simpledb_sql_query_duration_seconds` histogram groups SQL latency by read, write and DDL operations.
 - `simpledb_tenant_queries_total`, `simpledb_tenant_writes_total`, `simpledb_tenant_rate_limited_total`, `simpledb_tenant_approx_storage_bytes`, `simpledb_tenant_memory_bytes_in_use`
 - `simpledb_slow_queries_total`, `simpledb_deadlocks_total`, `simpledb_held_locks`, `simpledb_auth_failures_total`
 - `simpledb_visible_lsn`, `simpledb_writer_epoch`, `simpledb_active_txns`

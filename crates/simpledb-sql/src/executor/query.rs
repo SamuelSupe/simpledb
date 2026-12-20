@@ -40,7 +40,7 @@ fns! {
     }
     pub(super) fn exec_query<'a>((ctx, mut tx, oc): MutExec<'a>, mut query: Query) -> QFut<'a> {
         Box::pin(async move {
-            ensure!(ctx.query_depth < MAX_QUERY_DEPTH, DbError::QueryLimitExceeded("maximum query nesting depth exceeded".into()));
+            ctx.check_query_depth()?;
             let next = ctx.deeper(); let ctx = &next; let mut ctes = oc.clone(); if let Some(ref w) = query.with {
                 ensure!(w.cte_tables.len() <= 64, DbError::QueryLimitExceeded("query exceeds maximum number of CTEs (64)".into()));
             }
@@ -189,7 +189,7 @@ fns! {
             match body {
                 Se::Select(mut sel) => Box::pin(exec_select((ctx, tx, ctes), &mut sel, (None, lm, 0, None))).await,
                 Se::Query(q) => exec_query((ctx, tx, ctes), *q).await, Se::SetOperation { op, set_quantifier, left, right } => {
-                    ensure!(ctx.query_depth < MAX_QUERY_DEPTH, DbError::QueryLimitExceeded("maximum query nesting depth exceeded".into()));
+                    ctx.check_query_depth()?;
                     let next = ctx.deeper(); let ctx = &next; let mut l = exec_set_expr((ctx, tx.as_deref_mut(), ctes), *left, lm).await?;
                     let r = exec_set_expr((ctx, tx, ctes), *right, lm).await?; let (ll, rl) = (l.out.columns.len(), r.out.columns.len());
                     ensure!(ll == rl, sem_err!("set operation column count mismatch: {ll} vs {rl}"));
@@ -444,7 +444,9 @@ impl<'a> QEnv<'a> {
                             Us::Exists { corr_eqs, inner_query, .. }
                             | Us::ScalarAggCmp { corr_eqs, inner_query, .. } => (inner_query, false, corr_eqs),
                             Us::InSubquery { corr_eqs, inner_query, .. } => (inner_query, true, corr_eqs),
-                        }; let iq = self.exec_ro(inner_q.clone()).await?; if !has_json_corr_values(&rows, &iq.out.rows, corr_eqs, check_in) {
+                        };
+                        self.0.check_query_depth()?;
+                        let iq = self.exec_ro(inner_q.clone()).await?; if !has_json_corr_values(&rows, &iq.out.rows, corr_eqs, check_in) {
                             let r = std::mem::take(&mut rows); let res = match spec {
                                 Us::Exists { negated, corr_eqs,.. } => Ok(apply_exists_unnest(r, negated, &corr_eqs, iq.out.rows, &iq.collations, self.0.qos)?),
                                 Us::InSubquery { negated, lhs_expr, corr_eqs,.. } => apply_in_unnest(

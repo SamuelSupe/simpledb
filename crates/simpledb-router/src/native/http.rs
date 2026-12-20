@@ -20,7 +20,7 @@ use simpledb_common::{
     config::{AuthConfig, TlsConfig},
     native::{GENERATION_MISMATCH, HEADER_CLUSTER, HEADER_GENERATION, Identity},
 };
-use simpledb_server::{AppState, native::Running, protocol::ApiError, server, tls};
+use simpledb_server::{AppState, ServerOptions, native::Running, protocol::ApiError, server, tls};
 use std::net::SocketAddr;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -45,6 +45,7 @@ fn allowed(path: &str) -> bool {
         "/v1/sessions/",
         "/v1/admin/tenants/",
         "/v1/admin/diagnostics/",
+        "/v1/admin/cluster/",
     ]
     .iter()
     .any(|p| path.starts_with(p))
@@ -121,29 +122,61 @@ async fn lookup(
     })
     .into_response())
 }
+fn record_gate_reject(
+    app: &AppState,
+    path: &str,
+    method: &str,
+    t0: std::time::Instant,
+    resp: Response,
+    err_cat: Option<&'static str>,
+) -> Response {
+    let route = simpledb_server::metrics::normalize_http_route(path);
+    let dur_us = t0.elapsed().as_micros() as u64;
+    app.metrics
+        .record_http_request(route, method, resp.status().as_u16(), dur_us);
+    if let Some(cat) = err_cat.or_else(|| {
+        resp.extensions()
+            .get::<simpledb_server::protocol::ErrorMetricCategory>()
+            .map(|c| c.0)
+    }) {
+        app.metrics.record_error(cat);
+    }
+    resp
+}
 async fn gate(
     State((store, app, hdrs)): State<(Arc<Store>, AppState, IdentityHeaders)>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    let gate_t0 = std::time::Instant::now();
     let id = hdrs.id;
     req.headers_mut()
         .remove(simpledb_server::signed_auth::HDR_SIGNED_TENANT);
-    let path = req.uri().path();
+    let path = req.uri().path().to_owned();
+    let method_str = req.method().as_str().to_owned();
     if req.method() == Method::GET && path == "/v1/ready" {
         let check = tokio::time::timeout(Duration::from_secs(2), store.tx.cluster.recovery()).await;
         if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && store.tx.cluster.accepts_sql() && r.active.is_some() && r.ready.is_some())
         {
-            return identify(StatusCode::SERVICE_UNAVAILABLE.into_response(), &hdrs);
+            let resp = record_gate_reject(
+                &app,
+                &path,
+                &method_str,
+                gate_t0,
+                StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                Some("busy"),
+            );
+            return identify(resp, &hdrs);
         }
     }
     if req.method() == Method::OPTIONS
         || (req.method() == Method::GET
             && (matches!(
-                path,
+                path.as_str(),
                 "/v1/identity"
                     | "/v1/health"
                     | "/v1/ready"
+                    | "/v1/metrics"
                     | "/v1/openapi.json"
                     | "/v1/docs"
                     | "/ui"
@@ -151,18 +184,30 @@ async fn gate(
     {
         return identify(next.run(req).await, &hdrs);
     }
-    if !allowed(path) {
-        return identify(StatusCode::NOT_FOUND.into_response(), &hdrs);
+    if !allowed(&path) {
+        let resp = record_gate_reject(
+            &app,
+            &path,
+            &method_str,
+            gate_t0,
+            StatusCode::NOT_FOUND.into_response(),
+            None,
+        );
+        return identify(resp, &hdrs);
     }
     if !bound(req.headers(), id) {
         if app.auth_cfg.auth_enabled || app.auth_cfg.admin_token.is_some() {
             let is_admin = path.starts_with("/v1/admin/");
             if let Err(e) = server::native_precheck_auth(&app, req.headers(), is_admin) {
-                return identify(e.into_response(), &hdrs);
+                let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
+                return identify(resp, &hdrs);
             }
             let f = match store.begin().await {
                 Ok(v) => v,
-                Err(e) => return identify(ApiError(e).into_response(), &hdrs),
+                Err(e) => {
+                    let resp = record_gate_reject(&app, &path, &method_str, gate_t0, ApiError(e).into_response(), None);
+                    return identify(resp, &hdrs);
+                }
             };
             if let Err(e) = CURRENT
                 .scope(
@@ -171,40 +216,55 @@ async fn gate(
                 )
                 .await
             {
-                return identify(e.into_response(), &hdrs);
+                let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
+                return identify(resp, &hdrs);
             }
         }
-        return identify(
+        let resp = record_gate_reject(
+            &app,
+            &path,
+            &method_str,
+            gate_t0,
             (
                 StatusCode::CONFLICT,
                 Json(json!({"error":{"code":GENERATION_MISMATCH,
             "message":"Reconnect and bind the current cluster identity","retryable":false}})),
             )
                 .into_response(),
-            &hdrs,
+            Some("conflict"),
         );
+        return identify(resp, &hdrs);
     }
     if !store.tx.cluster.accepts_sql()
         && !matches!(
-            path,
+            path.as_str(),
             "/v1/tx/commit" | "/v1/tx/rollback" | "/v1/recovery/lookup"
         )
     {
-        return identify(
+        let resp = record_gate_reject(
+            &app,
+            &path,
+            &method_str,
+            gate_t0,
             ApiError(DbError::ServerBusy("node draining".into())).into_response(),
-            &hdrs,
+            None,
         );
+        return identify(resp, &hdrs);
     }
-    if matches!(path, "/v1/metrics" | "/v1/auth/oidc/config") {
+    if path == "/v1/auth/oidc/config" {
         return identify(next.run(req).await, &hdrs);
     }
     if let Err(e) = server::native_precheck_auth(&app, req.headers(), path.starts_with("/v1/admin/"))
     {
-        return identify(e.into_response(), &hdrs);
+        let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
+        return identify(resp, &hdrs);
     }
     let f = match store.begin().await {
         Ok(v) => v,
-        Err(e) => return identify(ApiError(e).into_response(), &hdrs),
+        Err(e) => {
+            let resp = record_gate_reject(&app, &path, &method_str, gate_t0, ApiError(e).into_response(), None);
+            return identify(resp, &hdrs);
+        }
     };
     let dispatch = |req| {
         CURRENT.scope(
@@ -236,24 +296,31 @@ async fn gate(
     });
     identify(Response::from_parts(head, Body::from_stream(b)), &hdrs)
 }
-async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -> DbResult<Router> {
+async fn build(
+    c: Arc<Cluster>,
+    auth: AuthConfig,
+    opts: ServerOptions,
+    stop: watch::Receiver<bool>,
+) -> DbResult<(Router, AppState, Vec<JoinHandle<()>>)> {
     c.check_sql_bootstrap().await?;
     let store = Store::new(c.clone()).await?;
     let f = store.begin().await?;
     f.read()?.all().await?;
     let cell = format!("native-{}", c.net.local());
     let dispatcher = Arc::new(NativeQueries::default());
-    let app = CURRENT
+    let (app, bg) = CURRENT
         .scope(
             f,
-            server::native_sql_state(
+            server::native_sql_state_with_options(
                 c.spec.identity,
+                Some(c.clone()),
                 store.clone(),
                 cell,
                 auth,
                 dispatcher.clone(),
                 c.query_memory(),
                 c.copr_cache(),
+                opts,
                 stop,
             ),
         )
@@ -265,8 +332,8 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
         .route("/v1/identity", get(move || async move { Json(id) }));
-    Ok(server::build_router_no_cors_with_extra(app.clone(), extra)
-        .layer(middleware::from_fn_with_state((store, app, hdrs), gate))
+    let router = server::build_router_no_cors_with_extra(app.clone(), extra)
+        .layer(middleware::from_fn_with_state((store, app.clone(), hdrs), gate))
         .layer(
             tower_http::cors::CorsLayer::permissive().expose_headers(
                 [
@@ -274,6 +341,8 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
                     HEADER_GENERATION,
                     "x-db-lsn",
                     "x-db-durable-lsn",
+                    "x-db-trace-id",
+                    "traceparent",
                     "x-tx-id",
                     "x-simpledb-tx-id",
                     "x-simpledb-outcome",
@@ -282,13 +351,23 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
                 ]
                 .map(axum::http::HeaderName::from_static),
             ),
-        ))
+        );
+    Ok((router, app, bg))
 }
 pub async fn start(
     service: &Running,
     bind: Option<SocketAddr>,
     tls_cfg: Option<TlsConfig>,
     auth: AuthConfig,
+) -> DbResult<JoinHandle<DbResult<()>>> {
+    start_with_options(service, bind, tls_cfg, auth, ServerOptions::default()).await
+}
+pub async fn start_with_options(
+    service: &Running,
+    bind: Option<SocketAddr>,
+    tls_cfg: Option<TlsConfig>,
+    auth: AuthConfig,
+    opts: ServerOptions,
 ) -> DbResult<JoinHandle<DbResult<()>>> {
     let c = service.cluster.clone();
     let n = &c.member;
@@ -313,14 +392,50 @@ pub async fn start(
         ));
     }
     let mut stop = service.subscribe_shutdown();
+    let metrics_slot = server::NativeMetricsSlot::new();
+    let metrics_handle = match opts.metrics_bind {
+        Some(mbind) => {
+            let mln = TcpListener::bind(mbind)
+                .await
+                .map_err(|e| DbError::Storage(format!("bind metrics listener {mbind}: {e}")))?;
+            let max_groups = if opts.max_prometheus_groups > 0 {
+                opts.max_prometheus_groups
+            } else {
+                std::env::var("SIMPLEDB_MAX_PROMETHEUS_GROUPS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(128)
+            };
+            let (_, mh) = server::serve_native_metrics_listener(
+                mln,
+                c.clone(),
+                metrics_slot.clone(),
+                opts.metrics_auth_token.clone(),
+                max_groups,
+                stop.clone(),
+            )?;
+            Some(mh)
+        }
+        None => None,
+    };
     Ok(tokio::spawn(async move {
         let mut delay = tokio::time::interval(Duration::from_millis(250));
         delay.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tries = 0;
-        let router = loop {
-            tokio::select! {_=stop.changed()=>return Ok(()),_=delay.tick()=>{}}
-            match build(c.clone(), auth.clone(), stop.clone()).await {
-                Ok(app) => break app,
+        let (router, app, mut bg) = loop {
+            tokio::select! {
+                _ = stop.changed() => {
+                    if let Some(mut mh) = metrics_handle
+                        && tokio::time::timeout(Duration::from_secs(3), &mut mh).await.is_err()
+                    {
+                        mh.abort();
+                    }
+                    return Ok(());
+                }
+                _ = delay.tick() => {}
+            }
+            match build(c.clone(), auth.clone(), opts.clone(), stop.clone()).await {
+                Ok(built) => break built,
                 Err(e) => {
                     tries += 1;
                     if tries % 20 == 0 {
@@ -329,10 +444,19 @@ pub async fn start(
                 }
             }
         };
+        if let Some(mh) = metrics_handle {
+            metrics_slot.set(app);
+            bg.push(mh);
+        }
         c.mark_sql_ready(true);
         tracing::info!(node = c.net.local(), "native SQL ready");
         tls::serve_axum_with_optional_tls(listener, router, accept, stop).await;
         c.mark_sql_ready(false);
+        for mut h in bg {
+            if tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err() {
+                h.abort();
+            }
+        }
         Ok(())
     }))
 }

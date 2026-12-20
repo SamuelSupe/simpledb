@@ -17,7 +17,41 @@ macro_rules! define_db_errors {
                 match self { $( define_db_errors!(@p $v $( ( $ty ) )? $( { $( $fn ),* } )?) => ($e, $st, $h, $r), )* } }
             pub fn mysql_errno(&self) -> u16 { self.meta().0 } pub fn sql_state(&self) -> &'static str { self.meta().1 }
             pub fn http_status(&self) -> u16 { self.meta().2 } pub fn is_retryable(&self) -> bool { self.meta().3 }
-            pub fn is_outcome_unknown(&self) -> bool { matches!(self, Self::CommitOutcomeUnknown(_)) } } };
+            pub fn is_outcome_unknown(&self) -> bool { matches!(self, Self::CommitOutcomeUnknown(_)) }
+            pub fn metric_category(&self) -> &'static str {
+                match self {
+                    Self::SyntaxError(_) => "syntax",
+                    Self::SemanticError(_) | Self::ColumnNotFound(_) | Self::SavepointNotFound(_) => "semantic",
+                    Self::TypeError(_) | Self::DivisionByZero | Self::DataOutOfRange(_) | Self::InvalidJson(_) => "type_error",
+                    Self::DatabaseNotFound(_) | Self::TableNotFound(_) | Self::IndexNotFound(_)
+                    | Self::TransactionNotFound(_) | Self::TenantNotFound(_) => "not_found",
+                    Self::DatabaseExists(_) | Self::TableExists(_) | Self::IndexExists(_)
+                    | Self::TenantExists(_) | Self::NotNullViolation(_) | Self::DuplicateKey(_)
+                    | Self::ForeignKeyViolation(_) | Self::ForeignKeyReferenced(_)
+                    | Self::CheckConstraintViolation(_) => "constraint",
+                    Self::Deadlock => "deadlock",
+                    Self::LockWaitTimeout | Self::LockNoWait => "lock_timeout",
+                    Self::WriteConflict(_) | Self::KeyLocked { .. } | Self::StalePartitionEpoch { .. }
+                    | Self::TransactionAborted(_) => "conflict",
+                    Self::TsoUnavailable(_) => "tso",
+                    Self::ReadOnly => "read_only",
+                    Self::WriterFenced => "fenced",
+                    Self::CommitOutcomeUnknown(_) => "commit_unknown",
+                    Self::ServerBusy(_) => "busy",
+                    Self::ReplicaStale { .. } => "replica_stale",
+                    Self::Unauthorized(_) => "auth",
+                    Self::Forbidden(_) | Self::TenantSuspended(_) => "forbidden",
+                    Self::RateLimited(_) => "rate_limited",
+                    Self::StorageQuotaExceeded(_) => "quota",
+                    Self::QueryLimitExceeded(_) => "query_limit",
+                    Self::QueryCancelled(_) => "cancelled",
+                    Self::Storage(_) => "storage",
+                    Self::Corruption(_) => "corruption",
+                    Self::Unsupported(_) => "unsupported",
+                    Self::Internal(_) => "internal",
+                }
+            }
+        } };
     (@p $v:ident ( $ty:ty )) => { Self::$v(_) }; (@p $v:ident { $( $f:ident ),* }) => { Self::$v { .. } }; (@p $v:ident) => { Self::$v }; }
 define_db_errors! { SyntaxError(String) => ("SQL syntax error: {0}", 1064, "42000", 400, false),
 SemanticError(String) => ("semantic error: {0}", 1054, "42S22", 400, false),
@@ -60,6 +94,7 @@ TenantSuspended(String) => ("tenant '{0}' is suspended or being deleted", 1290, 
 RateLimited(String) => ("tenant rate or concurrency limit reached: {0}", 1226, "42000", 429, true),
 StorageQuotaExceeded(String) => ("tenant storage quota exceeded: {0}", 1114, "HY000", 507, false),
 QueryLimitExceeded(String) => ("query limit exceeded: {0}", 3024, "HY000", 408, false),
+QueryCancelled(String) => ("query execution was interrupted: {0}", 1317, "70100", 408, false),
 Storage(String) => ("storage error: {0}", 1030, "HY000", 500, false),
 Corruption(String) => ("corrupted data: {0}", 1034, "HY000", 500, false),
 Unsupported(String) => ("unsupported feature: {0}", 1235, "42000", 400, false),

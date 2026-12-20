@@ -1,6 +1,6 @@
 use crate::ServerCtx;
 use crate::auth::{AuthenticatedIdentity, MysqlStream, perform_handshake};
-use crate::config::{ProxyError as E, ProxyResult as Res, ensure};
+use crate::config::{ProxyError as E, ProxyResult as Res, ProxyTraceCtx, ensure};
 use crate::interceptor::{
     ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_NO_BATCH, UP_RO, UP_SESS, UP_TX,
     classify_statement, count_placeholders, has_last_insert_id_hint, is_select_write,
@@ -9,9 +9,10 @@ use crate::interceptor::{
 };
 use crate::protocol::*;
 use crate::upstream::{
-    BeginTxResp, CommitTxResp, QueryReq, RespMeta, SessionResp, UpstreamClient,
+    BeginTxResp, CommitTxResp, PROXY_TRACEPARENT, QueryReq, RespMeta, SessionResp, UpstreamClient,
     UpstreamQueryResult as UpRes, dur_s,
 };
+use simpledb_common::observability::extract_sqlcommenter_traceparent;
 use reqwest::Method;
 use serde::Serialize;
 use simpledb_common::{
@@ -96,7 +97,7 @@ struct ConnState {
 impl Drop for ConnState {
     fn drop(&mut self) {
         let tx = self.tx.take();
-        let sid = self.sid.take();
+        let sid = self.clear_sid();
         if tx.is_some() {
             self.ctx.metrics.dec_active_tx();
         }
@@ -171,10 +172,21 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         r = tokio::time::timeout(Duration::from_secs(15), hs) => r,
         _ = sd.changed() => return,
     };
-    let Ok(Ok((io, id, caps, db))) = hs_res else {
-        ctx.metrics.add(2, 1);
-        return;
+    let (io, id, caps, db) = match hs_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            ctx.metrics.add(2, 1);
+            ctx.metrics.record_error(&e);
+            tracing::warn!(cid, peer = %p, error = %e, "MySQL handshake/auth failed");
+            return;
+        }
+        Err(_) => {
+            ctx.metrics.add(2, 1);
+            tracing::warn!(cid, peer = %p, "MySQL handshake timed out");
+            return;
+        }
     };
+    tracing::debug!(cid, peer = %p, user = %id.0, tenant = %id.4, database = %db, "MySQL client connected");
     let c = &ctx.cfg;
     let vars = SessionVars {
         conn_id: cid,
@@ -242,12 +254,17 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
             Ok(true) => {}
             Ok(false) | Err(E::ConnectionClosed | E::Io(_)) => break,
             Err(e) => {
+                st.ctx.metrics.record_error(&e);
+                if e.is_fatal() {
+                    tracing::warn!(cid, user = %st.id.0, tenant = %st.id.4, error = %e, "fatal MySQL session error");
+                }
                 if st.io.send_err(&e).await.is_err() || e.is_fatal() {
                     break;
                 }
             }
         }
     }
+    tracing::debug!(cid, user = %st.id.0, tenant = %st.id.4, "MySQL client disconnected");
     st.cleanup_best_effort().await;
 }
 
@@ -318,8 +335,7 @@ impl ConnState {
                     && self.tx.is_none()
                     && matches!(&e, E::Mysql(1054, _, m, _) if m.to_ascii_lowercase().contains("expired sql session") || m.to_ascii_lowercase().contains("invalid or expired sql session"));
                 if sess_expired {
-                    self.sid = None;
-                    self.sid_lid_synced = Some(0);
+                    let _ = self.clear_sid();
                     if allow_sess_heal {
                         // Self-heal long-lived pooled connections after upstream 1h session expiry.
                         let custom_mode = !self
@@ -366,12 +382,19 @@ impl ConnState {
         self.prep_sql_bytes = 0;
         self.long_data_bytes = 0;
     }
+    fn clear_sid(&mut self) -> Option<Uuid> {
+        let s = self.sid.take();
+        if s.is_some() {
+            self.sid_lid_synced = Some(0);
+            self.ctx.metrics.dec_active_session();
+        }
+        s
+    }
     async fn cleanup_best_effort(&mut self) {
         if let Some((id, _, _)) = self.drop_tx() {
             let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
         }
-        if let Some(s) = self.sid.take() {
-            self.sid_lid_synced = Some(0);
+        if let Some(s) = self.clear_sid() {
             let p = format!("/v1/sessions/{s}");
             let _ = self
                 .up
@@ -394,8 +417,7 @@ impl ConnState {
                 .await
             {
                 Ok(_) | Err(E::Mysql(1049, ..)) => {
-                    self.sid = None;
-                    self.sid_lid_synced = Some(0);
+                    let _ = self.clear_sid();
                 }
                 Err(e) => return Err(e),
             }
@@ -418,6 +440,7 @@ impl ConnState {
             .await?;
         let s = v.session_id.parse().map_err(|_| E::proto("sid"))?;
         self.sid = Some(s);
+        self.ctx.metrics.inc_active_session();
         Ok(s)
     }
     async fn begin_tx(&mut self, iso_ov: Option<Iso>, ro_ov: Option<bool>) -> Res<()> {
@@ -600,38 +623,78 @@ impl ConnState {
 
     async fn handle_query(&mut self, raw_sql: &str) -> Res<()> {
         let (start, t) = (Instant::now(), raw_sql.trim());
-        let res = async {
-            ensure!(!t.is_empty(), E::mysql(1065, "42000", "Query was empty"));
-            let semi = t.as_bytes().iter().position(|&b| b == b';');
-            if semi.is_none() || semi == Some(t.len() - 1) {
-                let s = t.strip_suffix(';').unwrap_or(t).trim();
-                if s.is_empty() {
-                    self.push_ok(false, None);
+        let extracted_tp = extract_sqlcommenter_traceparent(raw_sql);
+        let tc = ProxyTraceCtx::from_optional_traceparent(
+            extracted_tp.as_deref(),
+            self.ctx.otel.sample_ratio(),
+            self.ctx.otel.is_enabled(),
+        );
+        let child_tp = tc.child_traceparent();
+        let res = PROXY_TRACEPARENT
+            .scope(child_tp, async {
+                ensure!(!t.is_empty(), E::mysql(1065, "42000", "Query was empty"));
+                let semi = t.as_bytes().iter().position(|&b| b == b';');
+                if semi.is_none() || semi == Some(t.len() - 1) {
+                    let s = t.strip_suffix(';').unwrap_or(t).trim();
+                    if s.is_empty() {
+                        self.push_ok(false, None);
+                    } else {
+                        self.exec_action(s, classify_statement(s)?, &[], false, false)
+                            .await?;
+                    }
                 } else {
-                    self.exec_action(s, classify_statement(s)?, &[], false, false)
-                        .await?;
+                    let stmts = split_sql_statements(raw_sql);
+                    ensure!(stmts.len() <= 1 || self.multi, E::syntax("multi-stmt off"));
+                    ensure!(
+                        stmts.len() <= self.ctx.cfg.max_multi_statements,
+                        E::syntax(format!(
+                            "too many statements (max {})",
+                            self.ctx.cfg.max_multi_statements
+                        ))
+                    );
+                    if stmts.is_empty() {
+                        self.push_ok(false, None);
+                    } else {
+                        self.exec_multi(&stmts).await?;
+                    }
                 }
-            } else {
-                let stmts = split_sql_statements(raw_sql);
-                ensure!(stmts.len() <= 1 || self.multi, E::syntax("multi-stmt off"));
-                ensure!(
-                    stmts.len() <= self.ctx.cfg.max_multi_statements,
-                    E::syntax(format!(
-                        "too many statements (max {})",
-                        self.ctx.cfg.max_multi_statements
-                    ))
-                );
-                if stmts.is_empty() {
-                    self.push_ok(false, None);
-                } else {
-                    self.exec_multi(&stmts).await?;
-                }
-            }
-            self.io.flush().await
-        }
-        .await;
+                self.io.flush().await
+            })
+            .await;
         let us = start.elapsed().as_micros() as u64;
+        let ms = us as f64 / 1000.0;
         self.ctx.metrics.record_query(false, res.is_ok(), us);
+        let is_slow = ms >= self.ctx.cfg.slow_query_threshold_ms as f64;
+        if is_slow {
+            self.ctx.metrics.record_slow_query();
+            let snippet: String = t.chars().take(512).collect();
+            tracing::warn!(
+                target: "simpledb_mysql_proxy::slow_query",
+                conn_id = self.vars.conn_id,
+                user = %self.id.0,
+                tenant = %self.id.4,
+                database = %self.vars.database,
+                trace_id = tc.trace_id_str(),
+                duration_ms = ms,
+                ok = res.is_ok(),
+                sql = %snippet,
+                "MySQL proxy slow query detected"
+            );
+        }
+        let err_msg = res.as_ref().err().map(ToString::to_string);
+        self.ctx.otel.record(&tc, "mysql.query", res.is_ok(), is_slow, || {
+            let mut attrs = vec![
+                ("db.system", "mysql".into()),
+                ("db.tenant", self.id.4.clone()),
+                ("db.name", self.vars.database.clone()),
+                ("mysql.protocol", "text".into()),
+                ("mysql.conn_id", self.vars.conn_id.to_string()),
+            ];
+            if let Some(m) = err_msg {
+                attrs.push(("error.message", m));
+            }
+            attrs
+        });
         res
     }
 
@@ -1018,22 +1081,68 @@ impl ConnState {
 
     async fn handle_execute(&mut self, body: &[u8]) -> Res<()> {
         let start = Instant::now();
-        let res = async {
-            ensure!(body.len() >= 9, E::proto("truncated EXECUTE"));
-            let id = u32_le(body)?;
-            let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
-            let st = self.stmts.get_mut(&id).ok_or_else(e)?;
-            let (compiled, long) = (Arc::clone(&st.0), std::mem::take(&mut st.3));
-            let freed: usize = long.values().map(Vec::len).sum();
-            self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
-            let params = decode_binary_params(body, &mut 9, st.1, &mut st.2, &long)?;
-            self.exec_action(&compiled.0, compiled.1, &params, true, false)
-                .await?;
-            self.io.flush().await
-        }
-        .await;
+        let stmt_id_opt = (body.len() >= 4).then(|| u32_le(body).ok()).flatten();
+        let extracted_tp = stmt_id_opt
+            .and_then(|id| self.stmts.get(&id))
+            .and_then(|st| extract_sqlcommenter_traceparent(&st.0.0));
+        let tc = ProxyTraceCtx::from_optional_traceparent(
+            extracted_tp.as_deref(),
+            self.ctx.otel.sample_ratio(),
+            self.ctx.otel.is_enabled(),
+        );
+        let child_tp = tc.child_traceparent();
+        let res = PROXY_TRACEPARENT
+            .scope(child_tp, async {
+                ensure!(body.len() >= 9, E::proto("truncated EXECUTE"));
+                let id = u32_le(body)?;
+                let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
+                let st = self.stmts.get_mut(&id).ok_or_else(e)?;
+                let (compiled, long) = (Arc::clone(&st.0), std::mem::take(&mut st.3));
+                let freed: usize = long.values().map(Vec::len).sum();
+                self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
+                let params = decode_binary_params(body, &mut 9, st.1, &mut st.2, &long)?;
+                self.exec_action(&compiled.0, compiled.1, &params, true, false)
+                    .await?;
+                self.io.flush().await
+            })
+            .await;
         let us = start.elapsed().as_micros() as u64;
+        let ms = us as f64 / 1000.0;
         self.ctx.metrics.record_query(true, res.is_ok(), us);
+        let is_slow = ms >= self.ctx.cfg.slow_query_threshold_ms as f64;
+        if is_slow {
+            self.ctx.metrics.record_slow_query();
+            let stmt_sql_hint: String = stmt_id_opt
+                .and_then(|id| self.stmts.get(&id))
+                .map(|st| st.0.0.chars().take(512).collect())
+                .unwrap_or_default();
+            tracing::warn!(
+                target: "simpledb_mysql_proxy::slow_query",
+                conn_id = self.vars.conn_id,
+                user = %self.id.0,
+                tenant = %self.id.4,
+                database = %self.vars.database,
+                trace_id = tc.trace_id_str(),
+                duration_ms = ms,
+                ok = res.is_ok(),
+                sql = %stmt_sql_hint,
+                "MySQL proxy slow prepared statement execution"
+            );
+        }
+        let err_msg = res.as_ref().err().map(ToString::to_string);
+        self.ctx.otel.record(&tc, "mysql.execute", res.is_ok(), is_slow, || {
+            let mut attrs = vec![
+                ("db.system", "mysql".into()),
+                ("db.tenant", self.id.4.clone()),
+                ("db.name", self.vars.database.clone()),
+                ("mysql.protocol", "binary".into()),
+                ("mysql.conn_id", self.vars.conn_id.to_string()),
+            ];
+            if let Some(m) = err_msg {
+                attrs.push(("error.message", m));
+            }
+            attrs
+        });
         res
     }
 }

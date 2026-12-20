@@ -56,6 +56,61 @@ pub fn cpu_usage() -> Option<(u64, f64)> {
     Some((usage, cpus))
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct ProcessResourceSnapshot {
+    pub rss_bytes: Option<u64>,
+    pub cgroup_memory_current_bytes: Option<u64>,
+    pub open_fds: Option<u64>,
+    pub max_fds: Option<u64>,
+    pub cpu_usage_us: Option<u64>,
+    pub cpu_quota_cores: Option<f64>,
+}
+
+/// Lightweight Linux procfs/cgroup resource snapshot (returns None fields cleanly on non-Linux).
+pub fn process_resources() -> ProcessResourceSnapshot {
+    let rss_bytes = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024))
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .map(|pages| pages.saturating_mul(4096))
+        });
+    let cgroup_memory_current_bytes = current()
+        .and_then(|dir| std::fs::read_to_string(dir.join("memory.current")).ok())
+        .or_else(|| std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes").ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    let open_fds = std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|rd| rd.count().saturating_sub(1) as u64);
+    let max_fds = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Max open files"))
+                .and_then(|l| l.strip_prefix("Max open files"))
+                .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        });
+    let (cpu_usage_us, cpu_quota_cores) = match cpu_usage() {
+        Some((us, cores)) => (Some(us), Some(cores)),
+        None => (None, None),
+    };
+    ProcessResourceSnapshot {
+        rss_bytes,
+        cgroup_memory_current_bytes,
+        open_fds,
+        max_fds,
+        cpu_usage_us,
+        cpu_quota_cores,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

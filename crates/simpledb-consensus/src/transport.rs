@@ -538,7 +538,19 @@ impl Network {
         framed: Vec<u8>,
         timeout: Duration,
     ) -> DbResult<Bytes> {
-        self.call_framed(lane, node, path, framed, timeout).await
+        self.call_framed(lane, node, path, framed, timeout, None).await
+    }
+    pub async fn call_framed_lane_traced(
+        &self,
+        lane: TransportLane,
+        node: u64,
+        path: &str,
+        framed: Vec<u8>,
+        timeout: Duration,
+        traceparent: Option<&str>,
+    ) -> DbResult<Bytes> {
+        self.call_framed(lane, node, path, framed, timeout, traceparent)
+            .await
     }
     async fn call_framed(
         &self,
@@ -547,8 +559,12 @@ impl Network {
         path: &str,
         framed: Vec<u8>,
         timeout: Duration,
+        traceparent: Option<&str>,
     ) -> DbResult<Bytes> {
-        match self.call_framed_raw(lane, node, path, framed, timeout).await {
+        match self
+            .call_framed_raw(lane, node, path, framed, timeout, traceparent)
+            .await
+        {
             Ok(b) => Ok(b),
             Err(CallError::NotFound) => Err(fault("HTTP 404 Not Found")),
             Err(CallError::Other(e)) => Err(e),
@@ -561,6 +577,7 @@ impl Network {
         mut path: &str,
         mut framed: Vec<u8>,
         timeout: Duration,
+        traceparent: Option<&str>,
     ) -> Result<Bytes, CallError> {
         if framed.len() < FRAME || framed.len() - FRAME > LIMIT {
             return Err(CallError::Other(fault("internal message too large")));
@@ -580,9 +597,13 @@ impl Network {
             let nonce = Uuid::new_v4();
             self.sign_in_place(path, node, nonce, false, mtls, &mut framed);
             let retry_buf = (path == READ_PATH).then(|| framed.clone());
-            let res = client
+            let mut req = client
                 .post(endpoint.url(path).map_err(CallError::Other)?)
-                .timeout(timeout)
+                .timeout(timeout);
+            if let Some(tp) = traceparent {
+                req = req.header(simpledb_common::observability::HDR_TRACEPARENT, tp);
+            }
+            let res = req
                 .body(framed)
                 .send()
                 .await
@@ -694,7 +715,7 @@ impl Network {
         let mut framed = Vec::with_capacity(FRAME + body.len());
         framed.resize(FRAME, 0);
         framed.extend_from_slice(body);
-        self.call_framed(lane, node, path, framed, timeout).await
+        self.call_framed(lane, node, path, framed, timeout, None).await
     }
     pub async fn call(
         &self,
@@ -903,6 +924,7 @@ impl Network {
                     READ_PATH,
                     framed,
                     Duration::from_secs(2),
+                    None,
                 )
                 .await?;
             if !reply.is_empty() {
@@ -928,7 +950,7 @@ impl Network {
         } else {
             (TransportLane::Control, PATH, 2)
         };
-        self.call_framed(lane, target, path, framed, Duration::from_secs(timeout))
+        self.call_framed(lane, target, path, framed, Duration::from_secs(timeout), None)
             .await?;
         Ok(())
     }
@@ -973,6 +995,7 @@ impl Network {
                 BATCH_PATH,
                 framed,
                 Duration::from_secs(2),
+                None,
             )
             .await
         {

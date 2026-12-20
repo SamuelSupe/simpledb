@@ -171,13 +171,22 @@ def exercise(cluster, enabled, offset, receipts, replays):
         script = a.sql(f"INSERT INTO ins VALUES({offset + 4},14); "
                        f"SELECT v FROM ins WHERE k={offset + 4}")
         assert script["results"][-1]["rows"] == [[14]], script
-        assert a.sql(f"INSERT IGNORE INTO ins VALUES({offset},999)")["rows_affected"] == 0
         tx = a.call("/v1/tx/begin", {})["tx_id"]
         a.sql(f"INSERT INTO ins VALUES({offset + 5},15)", tx_id=tx)
         a.call("/v1/tx/rollback", {"tx_id": tx})
         assert b.sql(f"SELECT v FROM ins WHERE k={offset + 5}")["rows"] == []
         assert counters(cluster) == after
-        print("conditional", enabled, "admissions and retired frames", after, flush=True)
+
+        # A duplicate still uses the generic check. Its zero-row commit writes
+        # a receipt, so lazy refresh can retire the final statement's snapshot.
+        ignored = a.sql(f"INSERT IGNORE INTO ins VALUES({offset},999)")
+        assert ignored["rows_affected"] == 0 and a.last_receipt, ignored
+        b.receipt(a.last_receipt, ignored["lsn"])
+        receipts[a.last_receipt] = ignored["lsn"]
+        assert b.sql(f"SELECT v FROM ins WHERE k={offset}")["rows"] == [[11]]
+        final = counters(cluster)
+        assert final == (after[0], after[1] + int(enabled)), (after, final, enabled)
+        print("conditional", enabled, "admissions and retired frames", final, flush=True)
 
 
 def main():

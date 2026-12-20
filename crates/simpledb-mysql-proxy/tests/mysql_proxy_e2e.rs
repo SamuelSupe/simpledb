@@ -1947,3 +1947,218 @@ async fn e2e_real_mysql_cli_interoperability() {
     proxy_auth.shutdown().await;
     primary_auth.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_observability_tracing_slow_queries_and_metrics() {
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use simpledb_common::config::OtelConfig;
+    use simpledb_server::{ServerOptions, start_primary_node_with_options};
+    use tokio::sync::Mutex;
+
+    let spans_store: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/v1/traces",
+            post(
+                |State(st): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                 Json(v): Json<serde_json::Value>| async move {
+                    if let Some(rs) = v["resourceSpans"].as_array() {
+                        let mut g = st.lock().await;
+                        for r in rs {
+                            if let Some(ss) = r["scopeSpans"].as_array() {
+                                for s in ss {
+                                    if let Some(arr) = s["spans"].as_array() {
+                                        for sp in arr {
+                                            g.push(sp.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(spans_store.clone());
+    let collector_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let collector_url = format!("http://{}", collector_ln.local_addr().unwrap());
+    let collector_task = tokio::spawn(async move {
+        let _ = axum::serve(collector_ln, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs {
+            root: dir.path().to_string_lossy().into_owned(),
+        },
+        group_commit_interval_ms: 2,
+        ..StorageConfig::default()
+    };
+    let primary = start_primary_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        "default",
+        scfg,
+        TxnConfig::default(),
+        AuthConfig::default(),
+        ServerOptions {
+            otel: Some(OtelConfig {
+                otlp_traces_endpoint: Some(collector_url.clone()),
+                service_name: "simpledb-primary-test".into(),
+                flush_interval_ms: 80,
+                ..OtelConfig::default()
+            }),
+            ..ServerOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: Some("127.0.0.1:0".parse().unwrap()),
+        upstream_url: primary.url(),
+        slow_query_threshold_ms: 0,
+        otlp_traces_endpoint: Some(collector_url.clone()),
+        otel_service_name: "simpledb-mysql-proxy-test".into(),
+        otel_sample_ratio: 1.0,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut cli = TestMysqlClient::connect(proxy.addr, ConnectOpts::default())
+        .await
+        .unwrap();
+
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent_span = "00f067aa0ba902b7";
+    let sql = format!(
+        "/* traceparent='00-{tid}-{parent_span}-01' */ CREATE TABLE trace_tbl (id INT PRIMARY KEY, v VARCHAR(16))"
+    );
+    assert!(matches!(cli.query(&sql).await, QueryOutcome::Ok { .. }));
+
+    let tid2 = "5bf92f3577b34da6a3ce929d0e0e4737";
+    let parent2 = "11f067aa0ba902b8";
+    let sql2 = format!(
+        "/* traceparent='00-{tid2}-{parent2}-01' */ INSERT INTO trace_tbl VALUES (1, 'ok')"
+    );
+    assert!(matches!(cli.query(&sql2).await, QueryOutcome::Ok { .. }));
+
+    // Trigger a failing query with sqlcommenter traceparent and verify error.message on OTLP error span
+    let tid_err = "6bf92f3577b34da6a3ce929d0e0e4738";
+    let parent_err = "22f067aa0ba902b9";
+    let sql_err = format!(
+        "/* traceparent='00-{tid_err}-{parent_err}-01' */ SELECT * FROM no_such_proxy_obs_tbl"
+    );
+    assert!(matches!(cli.query(&sql_err).await, QueryOutcome::Err { .. }));
+
+    // COM_STATISTICS must report real slow query count (not hardcoded 0!)
+    let stats = cli.statistics().await;
+    assert!(
+        stats.contains("Slow queries: ") && !stats.contains("Slow queries: 0  "),
+        "expected non-zero slow queries in COM_STATISTICS, got: {stats}"
+    );
+
+    // Wait for OTLP background batches to flush (200ms proxy / 80ms primary)
+    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+
+    let spans = spans_store.lock().await;
+    let proxy_sp = spans
+        .iter()
+        .find(|s| s["traceId"] == tid2 && s["name"] == "mysql.query")
+        .unwrap_or_else(|| panic!("missing mysql.query span for {tid2}; got spans: {spans:?}"));
+    assert_eq!(
+        proxy_sp["parentSpanId"], parent2,
+        "mysql.query span must link to sqlcommenter parent span"
+    );
+    let proxy_span_id = proxy_sp["spanId"].as_str().unwrap();
+
+    let upstream_sp = spans
+        .iter()
+        .find(|s| s["traceId"] == tid2 && s["name"] == "simpledb.query")
+        .unwrap_or_else(|| {
+            panic!("missing upstream simpledb.query span for {tid2}; got spans: {spans:?}")
+        });
+    assert_eq!(
+        upstream_sp["parentSpanId"], proxy_span_id,
+        "upstream simpledb.query span must link directly to mysql.query span"
+    );
+
+    let err_sp = spans
+        .iter()
+        .find(|s| s["traceId"] == tid_err && s["name"] == "mysql.query")
+        .unwrap_or_else(|| panic!("missing error mysql.query span for {tid_err}; got spans: {spans:?}"));
+    assert_eq!(err_sp["status"]["code"], 2, "failed mysql.query span must have ERROR status code 2");
+    let has_err_msg = err_sp["attributes"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|kv| kv["key"] == "error.message" && kv["value"]["stringValue"].as_str().is_some_and(|s| !s.is_empty())));
+    assert!(has_err_msg, "failed mysql.query span must carry non-empty error.message attribute: {err_sp:?}");
+    drop(spans);
+
+    // Check upgraded Prometheus /metrics output from MySQL proxy
+    let adm = proxy.admin_addr.unwrap();
+    let metrics_text = reqwest::Client::new()
+        .get(format!("http://{adm}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("# HELP simpledb_mysql_proxy_queries_total "));
+    assert!(metrics_text.contains("# TYPE simpledb_mysql_proxy_queries_total counter"));
+    assert!(metrics_text.contains("simpledb_mysql_proxy_query_duration_seconds_bucket{"));
+    assert!(metrics_text.contains("simpledb_mysql_proxy_upstream_duration_seconds_bucket{"));
+    assert!(metrics_text.contains("simpledb_mysql_proxy_slow_queries_total "));
+    assert!(metrics_text.contains("simpledb_mysql_proxy_otel_spans_exported_total "));
+
+    // Verify active_sessions gauge does NOT leak after disconnect (open session via GET_LOCK, quit, scrape)
+    assert!(matches!(
+        cli.query("SELECT GET_LOCK('obs_sess_leak_chk', 0)").await,
+        QueryOutcome::Rows { .. }
+    ));
+    cli.quit().await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let m_after_quit = reqwest::Client::new()
+        .get(format!("http://{adm}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        m_after_quit.contains("simpledb_mysql_proxy_active_sessions 0\n"),
+        "active_sessions gauge leaked after clean disconnect:\n{m_after_quit}"
+    );
+    // Strict non-interleaving Prometheus exposition format check on proxy /metrics
+    let mut closed = std::collections::HashSet::<String>::new();
+    let mut cur: Option<String> = None;
+    for line in m_after_quit.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rest) = line.strip_prefix("# HELP ").or_else(|| line.strip_prefix("# TYPE ")) {
+            let fam = rest.split_whitespace().next().unwrap().to_owned();
+            if cur.as_deref() != Some(fam.as_str()) {
+                if let Some(prev) = cur.take() {
+                    closed.insert(prev);
+                }
+                assert!(!closed.contains(&fam), "interleaved proxy metric family '{fam}'");
+                cur = Some(fam);
+            }
+        } else if !line.starts_with('#') {
+            let m = line.split(|c: char| c == '{' || c.is_ascii_whitespace()).next().unwrap();
+            let c = cur.as_deref().unwrap();
+            assert!(
+                m == c || m.strip_prefix(c).is_some_and(|s| matches!(s, "_bucket" | "_sum" | "_count")),
+                "interleaved proxy sample '{m}' inside '{c}'"
+            );
+        }
+    }
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+    collector_task.abort();
+}

@@ -17,9 +17,10 @@ use crate::expr::{
     object_name_last, sql_type_to_data_type, try_resolve_col, update_exact_col_flags, wrap_column_collation, wrap_explicit_collation,
 };
 use crate::info_schema::{
-    apply_show_where, col_key_and_extra, execute_show_indexes, execute_show_status, execute_show_table_status,
-    execute_show_triggers, execute_show_variables, extract_show_like_pattern,
-    load_information_schema_table, match_show_like, simple_out as simple_rows_out,
+    apply_show_where, col_key_and_extra, execute_show_indexes, execute_show_processlist,
+    execute_show_status, execute_show_table_status, execute_show_triggers, execute_show_variables,
+    extract_show_like_pattern, load_information_schema_table, match_show_like,
+    simple_out as simple_rows_out,
 };
 use crate::parser::{ExtendedCommand, format_mysql_node, parse_mysql_sql};
 use crate::planner::{
@@ -182,6 +183,7 @@ fns! {
 pub struct ExecutionOutput {
     pub columns: Vec<ColumnMeta>, pub rows: Vec<Row>, pub rows_affected: u64, pub last_insert_id: Option<u64>,
     pub lsn: Lsn, pub new_database: Option<String>, pub executed_ddl: bool, pub results: Vec<ExecutionOutput>,
+    pub exec_profile: Option<crate::qos::ExecProfileSummary>,
 }
 
 impl ExecutionOutput {
@@ -190,7 +192,7 @@ impl ExecutionOutput {
         pub fn affected(rows_affected: u64, last_insert_id: Option<u64>, lsn: Lsn) -> Self {
             Self {
                 columns: Vec::new(), rows: Vec::new(), rows_affected, last_insert_id,
-                lsn, new_database: None, executed_ddl: false, results: Vec::new(),
+                lsn, new_database: None, executed_ddl: false, results: Vec::new(), exec_profile: None,
             }
         }
         fn rows(columns: Vec<ColumnMeta>, rows: Vec<Row>, lsn: Lsn) -> Self { Self { columns, rows,..Self::empty_ok(lsn) } }
@@ -219,6 +221,10 @@ pub struct ExecCtx<'a> {
     pub tenants: &'a TenantRegistry, pub tenant: &'a TenantContext, pub database: &'a str, pub snapshot_lsn: Lsn,
     pub is_as_of: bool, pub blob_inline_threshold: usize, pub inverted_index_hint: bool, pub dml_ignore: bool, pub view_depth: usize,
     pub trigger_depth: usize, pub query_depth: usize, pub qos: &'a QueryQos, pub auto_analyze: Option<&'a Arc<AutoAnalyzeTracker>>,
+    pub active_queries: Option<&'a Arc<crate::qos::ActiveQueryRegistry>>,
+    pub statement_stats: Option<&'a Arc<dyn crate::qos::StatementStatsProvider>>,
+    pub active_txns: usize,
+    pub plan_cache_stats: (u64, u64),
 }
 
 impl<'a> ExecCtx<'a> {
@@ -235,6 +241,10 @@ impl<'a> ExecCtx<'a> {
         fn tid(&self) -> TenantId { self.tenant.tenant_id }
         fn max_scan(&self) -> usize { self.tenant.quota.max_scan_rows as usize }
         fn with_db<'b>(&'b self, db: &'b str) -> Ctx<'b> { Ctx { database: db, ..*self } }
+        fn check_query_depth(&self) -> Res<()> {
+            ensure!(self.query_depth < MAX_QUERY_DEPTH, DbError::QueryLimitExceeded("maximum query nesting depth exceeded".into()));
+            Ok(())
+        }
         fn deeper(&self) -> Ctx<'a> { Ctx { query_depth: self.query_depth + 1, ..*self } }
         fn priv_check(&self, db: &str, tbl: Option<&str>, p: P) -> Res<()> { self.tenant.check_privilege(db, tbl, p) }
         fn res_priv(&self, obj: &ObjectName, p: P) -> Res<(Cow<'a, str>, String)> {
@@ -554,6 +564,21 @@ afns! {
             ExtendedCommand::ShowEngines => {
                 let rows = load_information_schema_table(ctx, tx.as_deref(), "engines", None).await?.0;
                 Ok(show_out("Engine Support Comment Transactions XA Savepoints", rows, lsn))
+            }
+            ExtendedCommand::ShowProcesslist { full } => Ok(execute_show_processlist(ctx, full, lsn)),
+            ExtendedCommand::KillQuery { query_id } => {
+                let reg = ctx
+                    .active_queries
+                    .ok_or_else(|| unsup!("KILL QUERY is not supported in this execution context"))?;
+                let can_kill_others = !ctx.tenant.is_read_only()
+                    && (!ctx.tenant.has_custom_grants()
+                        || ctx.tenant.grants.iter().any(|g| g.allows(P::Admin)));
+                let restrict = (!can_kill_others).then_some(ctx.tenant.principal.as_str());
+                let killed = reg.kill(query_id, Some(ctx.tenant.tenant_id), restrict)?;
+                if !killed {
+                    return Err(DbError::SemanticError(format!("Unknown thread/query id: {query_id}")));
+                }
+                Ok(Out::empty_ok(lsn))
             }
             ExtendedCommand::ShowCreateDatabase { database } => {
                 ctx.can_see_db(&database)?; let (t, cl) = (tx.as_deref(), ctx.catalog_lsn(tx.as_deref()));
