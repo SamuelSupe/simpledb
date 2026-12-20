@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Backup and recovery · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.3.0 Documentation · Operations · Backup and recovery">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/backup.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/backup.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" aria-current="page">Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Operations</div>
+          <article>
+            <h1>Backup and recovery</h1>
+            <h2 id="part-1">Logical Snapshot Dump &amp; Idempotent Load (<code>simpledb-cli</code>)</h2>
+<p><code>simpledb-cli dump</code> uses server-side pinned-snapshot dump sessions (<code>/v1/dump/sessions</code>) for consistent, memory-bounded logical backups:</p>
+<ul>
+<li><strong>Pinned Durable Snapshot</strong>: Selects a durable LSN on startup (or validates an explicit <code>--as-of-lsn</code>, failing immediately if already pruned by compaction) and pins it via <code>pin_snapshot</code> until completion or idle timeout (default 60s, configurable via <code>SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS</code>). Table DDLs, row data (<code>TEXT</code>, <code>BLOB</code>, and off-page <code>JSON</code>), persisted <code>AUTO_INCREMENT</code> high watermarks, foreign keys, views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.</li>
+<li><strong>Staged Logical Restore (Cyclic FKs &amp; Sequence Watermarks)</strong>: Emits backups in four stages — FK-free <code>CREATE TABLE</code> (preserving PKs, UNIQUE keys, and indexes) → row data (<code>INSERT</code>) → <code>ALTER TABLE ... AUTO_INCREMENT = N</code> sequence watermarks → deferred <code>ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...</code> → views and triggers (supported in both SQL and JSONL). Self-referencing and cross-table cyclic FKs restore cleanly, large-table FK validation uses column-pruned batched scans under the default 64 MiB quota, and monotonic sync-persisted <code>AUTO_INCREMENT</code> watermarks prevent reusing previously deleted IDs.</li>
+<li><strong>Primary-Key / <code>_rowid</code> Budgeted Pagination</strong>: Bounds rows and bytes directly at the storage scan layer and resumes strictly after the last emitted storage key (handling single PK, composite PK, and implicit <code>_rowid</code> tables). Per-batch memory budgets cover scanning, decoding, and serialization so large tables export safely under the default 64 MiB query memory quota without raising peak memory; oversized single rows report the exact table name and PK/<code>_rowid</code>.</li>
+<li><strong>Atomic Backup Publication</strong>: Streams output into a hidden temporary file in the same directory, flushes and <code>sync_all</code>s after all pages succeed, and atomically <code>rename</code>s onto <code>--output</code>. Any read failure, pruned snapshot, or disk-full error removes the temp file, releases the server-side pin, preserves any existing backup file, and exits non-zero.</li>
+</ul>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># Export to SQL (optional --as-of-lsn &lt;LSN&gt; for historical snapshots)</span>
+./target/release/simpledb-cli dump \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--tenant</span> acme \
+  <span class="hljs-attr">--api-key</span> <span class="hljs-string">&quot;<span class="hljs-variable">$SIMPLEDB_API_KEY</span>&quot;</span> \
+  <span class="hljs-attr">--format</span> sql \
+  <span class="hljs-attr">--output</span> backup.sql
+
+<span class="hljs-comment"># Export to JSONL</span>
+./target/release/simpledb-cli dump \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--format</span> jsonl \
+  <span class="hljs-attr">--output</span> backup.jsonl
+
+<span class="hljs-comment"># Idempotent batched import (--format auto detects sql or jsonl)</span>
+./target/release/simpledb-cli load \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--tenant</span> acme-restored \
+  <span class="hljs-attr">--api-key</span> <span class="hljs-string">&quot;<span class="hljs-variable">$TARGET_API_KEY</span>&quot;</span> \
+  <span class="hljs-attr">--input</span> backup.sql \
+  <span class="hljs-attr">--batch-size</span> 100</code></pre></div><h2 id="part-2">Offline Point-in-Time Recovery (<code>simpledb pitr</code>, Single-Node)</h2>
+<p>Non-destructively restores a single-node object-store volume to a fresh target URI by exact LSN or RFC 3339 timestamp:</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># Restore by RFC 3339 timestamp</span>
+./target/release/simpledb pitr \
+  <span class="hljs-attr">--source</span> s3://my-bucket/node-1 \
+  <span class="hljs-attr">--target</span> s3://my-bucket/node-1-restored \
+  <span class="hljs-attr">--to-time</span> 2026-12-07T10:30:00Z
+
+<span class="hljs-comment"># Restore by LSN</span>
+./target/release/simpledb pitr \
+  <span class="hljs-attr">--source</span> file:///tmp/simpledb-data \
+  <span class="hljs-attr">--target</span> file:///tmp/simpledb-restored \
+  <span class="hljs-attr">--to-lsn</span> 1250</code></pre></div><h2 id="part-3">Online Tenant Snapshot Clone (<code>POST /v1/admin/pitr/clone</code>)</h2>
+<p>Clone a tenant at any retained historical <code>as_of_lsn</code> into a new tenant inside a running instance (pins the snapshot against GC and returns a fresh API key):</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST http://127.0.0.1:8080/v1/admin/pitr/clone \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Authorization: Bearer my-secret-admin-token&#x27;</span> \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Content-Type: application/json&#x27;</span> \
+  <span class="hljs-attr">-d</span> <span class="hljs-string">&#x27;{&quot;source_tenant&quot;:&quot;acme&quot;,&quot;target_tenant&quot;:&quot;acme-staging&quot;,&quot;as_of_lsn&quot;:1200}&#x27;</span></code></pre></div><h2 id="part-4">Multi-Raft S3 Verification, Retirement &amp; Rebuild</h2>
+<p>Multi-Raft disaster-recovery validation, MVCC history GC, and full cluster rebuilds use <code>simpledb cluster</code> subcommands (see <a href="docs/cluster.html">NATIVE_CLUSTER.md</a>):</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># Verify S3 baseline integrity offline</span>
+./target/release/simpledb cluster verify-native-base <span class="hljs-attr">--file</span> cluster.json
+
+<span class="hljs-comment"># Inspect archive chain and history watermarks directly from the source S3 prefix</span>
+./target/release/simpledb cluster inspect-archive <span class="hljs-attr">--source</span> s3://my-bucket/native-cluster
+
+<span class="hljs-comment"># Rebuild a fresh Multi-Raft cluster generation directly from an isolated S3 source (no surviving local disks required)</span>
+./target/release/simpledb cluster restore-native \
+  <span class="hljs-attr">--source</span> s3://my-bucket/native-cluster \
+  <span class="hljs-attr">--target</span> new-cluster.json \
+  <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-subst">$(uuidgen)</span>&quot;</span> \
+  <span class="hljs-attr">--isolation</span> isolation.json</code></pre></div>
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/kubernetes.html">Previous<strong>Kubernetes operations</strong></a>
+            <a rel="next" href="docs/operations.html">Next<strong>Monitoring and tenants</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/backup.html#part-1">Logical Snapshot Dump &amp; Idempotent Load (simpledb-cli)</a><a href="docs/backup.html#part-2">Offline Point-in-Time Recovery (simpledb pitr, Single-Node)</a><a href="docs/backup.html#part-3">Online Tenant Snapshot Clone (POST /v1/admin/pitr/clone)</a><a href="docs/backup.html#part-4">Multi-Raft S3 Verification, Retirement &amp; Rebuild</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

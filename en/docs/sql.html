@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>SQL and JSONB · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.3.0 Documentation · Development · SQL and JSONB">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/sql.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/sql.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" aria-current="page">SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Development</div>
+          <article>
+            <h1>SQL and JSONB</h1>
+            <p>SimpleDB implements MySQL-dialect SQL with full OLTP relational and semi-structured capabilities:</p>
+<h2 id="part-1">Tables, Foreign Key Cascades, <code>CHECK</code> Constraints &amp; Collations</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> departments (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  code <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">32</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_general_ci <span class="hljs-keyword">UNIQUE</span> <span class="hljs-keyword">NOT NULL</span>
+);
+
+<span class="hljs-keyword">CREATE TABLE</span> employees (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span> AUTO_INCREMENT,
+  dept_id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span>,
+  email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">128</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_unicode_ci <span class="hljs-keyword">UNIQUE</span> <span class="hljs-keyword">NOT NULL</span>,
+  salary <span class="hljs-type">DECIMAL</span>(<span class="hljs-number">12</span>, <span class="hljs-number">2</span>) <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">CHECK</span> (salary <span class="hljs-operator">&gt;</span> <span class="hljs-number">0</span>),
+  <span class="hljs-keyword">FOREIGN KEY</span> (dept_id) <span class="hljs-keyword">REFERENCES</span> departments(id) <span class="hljs-keyword">ON</span> <span class="hljs-keyword">DELETE</span> CASCADE <span class="hljs-keyword">ON</span> <span class="hljs-keyword">UPDATE</span> RESTRICT
+);</code></pre></div><ul>
+<li>Supports <code>CHECK</code> constraints and recursive foreign keys (<code>RESTRICT</code>, <code>NO ACTION</code>, <code>CASCADE</code>, <code>SET NULL</code>).</li>
+<li>Supports <code>utf8mb4_bin</code>, <code>utf8mb4_general_ci</code>, <code>utf8mb4_unicode_ci</code>, and expression-level <code>COLLATE</code>.</li>
+</ul>
+<p>New tables use the MySQL 5.7 <code>utf8mb4_general_ci</code> default for text and ENUM columns. Equality, unique keys and ordering use these weights. Specify <code>COLLATE utf8mb4_bin</code> for case-sensitive identifiers. Existing table metadata retains its stored collation. Use <code>ORDER BY CONVERT(fileName USING gbk), id</code> for Chinese lists with a stable tie-breaker. MySQL TINY, MEDIUM and LONG text and binary large-object declarations map to SimpleDB TEXT and BLOB storage types.</p>
+<p><code>ENUM('refused','completed')</code> reads as text and sorts in declaration order. Strict mode rejects unknown members. Exact <code>DECIMAL(p,s)</code> supports up to 38 digits. Send money over HTTP as a string or a typed decimal parameter to preserve its precision. Unsigned integer columns support their full declared ranges, including <code>18446744073709551615</code> for <code>BIGINT UNSIGNED</code>.</p>
+<p><code>ON UPDATE CURRENT_TIMESTAMP(6)</code> refreshes a temporal column when another value changes, unless the statement explicitly assigns that column. <code>UTC_TIMESTAMP(6)</code> uses microsecond precision. Column positions in <code>ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER</code> also apply to existing rows. For multi-row inserts, <code>last_insert_id</code> identifies the first generated ID.</p>
+<h3>MySQL connection charset, index changes and table definitions</h3>
+<p>Starting with v1.9.2, HTTP connections accept <code>SET NAMES</code> for the fixed <code>utf8mb4</code> charset. Both <code>SET NAMES utf8mb4</code> and <code>SET NAMES 'utf8mb4'</code> work without an explicit SQL session. Other character sets raise an error. The three connection variables below are also available through <code>SHOW VARIABLES</code>.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SET</span> NAMES <span class="hljs-string">&#x27;utf8mb4&#x27;</span>;
+<span class="hljs-keyword">SELECT</span> @<span class="hljs-variable">@character_set_client</span>, @<span class="hljs-variable">@character_set_connection</span>, @<span class="hljs-variable">@character_set_results</span>;
+<span class="hljs-keyword">CREATE TABLE</span> settings (
+  id <span class="hljs-type">BIGINT</span> AUTO_INCREMENT <span class="hljs-keyword">PRIMARY KEY</span>,
+  <span class="hljs-keyword">scope</span> <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  `key` <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  label <span class="hljs-type">CHAR</span>(<span class="hljs-number">12</span>),
+  body LONGTEXT,
+  <span class="hljs-keyword">UNIQUE</span> KEY scoped_key(<span class="hljs-keyword">scope</span>, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT<span class="hljs-operator">=</span><span class="hljs-number">123</span>;
+<span class="hljs-keyword">INSERT INTO</span> settings(<span class="hljs-keyword">scope</span>, `key`, label, body) <span class="hljs-keyword">VALUES</span> (<span class="hljs-string">&#x27;app&#x27;</span>,<span class="hljs-string">&#x27;abc&#x27;</span>,<span class="hljs-string">&#x27;zh&#x27;</span>,<span class="hljs-string">&#x27;中文🧩&#x27;</span>);
+<span class="hljs-keyword">ALTER TABLE</span> settings <span class="hljs-keyword">DROP</span> INDEX old_label, <span class="hljs-keyword">ADD</span> INDEX by_key(`key`, <span class="hljs-keyword">scope</span>);
+<span class="hljs-keyword">SHOW</span> INDEX <span class="hljs-keyword">FROM</span> settings;
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">CREATE TABLE</span> settings;</code></pre></div><ul>
+<li>Use <code>DROP INDEX</code>, <code>ADD INDEX</code> and <code>ADD UNIQUE INDEX</code> separately or together in one <code>ALTER TABLE</code>. The engine holds an exclusive schema lock while backfilling from existing rows. A failed operation rolls back the entire statement. Allow time and transaction space for large backfills.</li>
+<li>Equality and unique keys under <code>utf8mb4_bin</code> ignore trailing ASCII spaces (U+0020) and preserve case distinctions. In the same scope, <code>'abc '</code> finds <code>'abc'</code> and a duplicate insert fails with 1062. Inserting <code>'ABC'</code> succeeds. <code>LIKE</code> matches the original text. Use <code>BINARY</code> for byte comparisons.</li>
+<li><code>SHOW CREATE TABLE</code> preserves declarations such as <code>CHAR(n)</code> and <code>LONGTEXT</code> for new or redeclared columns. They still use VARCHAR and TEXT storage internally. The first insert above receives 123 and the primary then reports <code>AUTO_INCREMENT=124</code>. Historical snapshots and restarts use the next value beyond the persisted reservation, so gaps are possible. CLI dumps restore the snapshot sequence watermark separately.</li>
+</ul>
+<p><strong>Upgrading from v1.9.1 or earlier</strong>. Upgrade all nodes before creating or modifying tables with the new collation. Existing binary indexes retain their original trailing-space semantics. Generated DDL uses <code>utf8mb4_0900_bin</code> for these columns so distinct old keys survive a restore. To adopt <code>utf8mb4_bin</code>, redefine non-primary columns as below, keeping the actual lengths, nullability, defaults and other attributes.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">ALTER TABLE</span> settings
+  MODIFY <span class="hljs-keyword">COLUMN</span> <span class="hljs-keyword">scope</span> <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  MODIFY <span class="hljs-keyword">COLUMN</span> `key` <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>;</code></pre></div><p>If trailing spaces are the only difference between unique keys, the migration fails with 1062 and leaves the original table intact. Resolve those conflicts before retrying. For primary keys, create a table with the new definition and migrate the rows. Earlier versions discarded some type aliases and ignored initial sequence values. Use the original DDL to redeclare those types with <code>MODIFY COLUMN</code> and raise the sequence with <code>ALTER TABLE ... AUTO_INCREMENT = N</code> as needed.</p>
+<h2 id="part-2">Binary JSONB, Inverted &amp; Wildcard Array Indexes, and JSON Schema Validation</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> events (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  payload JSON <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">CHECK</span> (
+    JSON_SCHEMA_VALID(
+      <span class="hljs-string">&#x27;{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;city&quot;,&quot;score&quot;],&quot;properties&quot;:{&quot;city&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;score&quot;:{&quot;type&quot;:&quot;integer&quot;,&quot;minimum&quot;:0}}}&#x27;</span>,
+      payload
+    )
+  )
+);
+
+<span class="hljs-comment">-- Unified JSON inverted index (indexes scalar &amp; wildcard array paths; accelerates covering FastPlan queries)</span>
+<span class="hljs-keyword">CREATE</span> INDEX idx_ev_inv <span class="hljs-keyword">ON</span> events (payload) <span class="hljs-keyword">USING</span> INVERTED;
+
+<span class="hljs-comment">-- Scalar equality lookup &amp; extraction</span>
+<span class="hljs-keyword">SELECT</span> id, payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;&gt;</span><span class="hljs-string">&#x27;$.city&#x27;</span>
+<span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;&gt;</span><span class="hljs-string">&#x27;$.city&#x27;</span> <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;Shanghai&#x27;</span>
+LIMIT <span class="hljs-number">10</span>;
+
+<span class="hljs-comment">-- Wildcard array range/equality predicates &amp; JSON_OVERLAPS</span>
+<span class="hljs-keyword">SELECT</span> id <span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.items[*].price&#x27;</span> <span class="hljs-operator">&gt;=</span> <span class="hljs-number">100</span> <span class="hljs-keyword">AND</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.items[*].price&#x27;</span> <span class="hljs-operator">&lt;=</span> <span class="hljs-number">200</span>;
+
+<span class="hljs-keyword">SELECT</span> id <span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> JSON_OVERLAPS(payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.tags&#x27;</span>, <span class="hljs-string">&#x27;[&quot;rust&quot;,&quot;oltp&quot;]&#x27;</span>);
+
+<span class="hljs-comment">-- Detailed JSON Schema validation report</span>
+<span class="hljs-keyword">SELECT</span> JSON_SCHEMA_VALIDATION_REPORT(<span class="hljs-string">&#x27;{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;id&quot;]}&#x27;</span>, <span class="hljs-string">&#x27;{}&#x27;</span>);</code></pre></div><h2 id="part-3">Online Non-Blocking <code>CREATE INDEX</code></h2>
+<p>For single-node unpartitioned tables, <code>CREATE INDEX</code> executes a linearizable 3-stage online backfill (<code>WriteOnly</code> dual-write → batched <code>Shared</code>-locked backfill → <code>Ready</code>) without blocking normal OLTP traffic. Pass HTTP header <code>X-DB-Async-DDL: true</code> to return immediately and track backfill status via <code>GET /v1/admin/jobs/indexes</code>. On Multi-Raft partitioned tables, use synchronous DDL or <code>CREATE GLOBAL [UNIQUE] INDEX</code> instead of the single-node async backfill path.</p>
+<h2 id="part-4">CTEs, Window Functions, Subqueries, Views, Triggers &amp; <code>EXPLAIN</code></h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- Recursive CTE</span>
+<span class="hljs-keyword">WITH</span> <span class="hljs-keyword">RECURSIVE</span> seq(n) <span class="hljs-keyword">AS</span> (
+  <span class="hljs-keyword">SELECT</span> <span class="hljs-number">1</span>
+  <span class="hljs-keyword">UNION</span> <span class="hljs-keyword">ALL</span>
+  <span class="hljs-keyword">SELECT</span> n <span class="hljs-operator">+</span> <span class="hljs-number">1</span> <span class="hljs-keyword">FROM</span> seq <span class="hljs-keyword">WHERE</span> n <span class="hljs-operator">&lt;</span> <span class="hljs-number">5</span>
+)
+<span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> seq;
+
+<span class="hljs-comment">-- Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, framed aggregates)</span>
+<span class="hljs-keyword">SELECT</span> id, dept_id, salary,
+       <span class="hljs-built_in">RANK</span>() <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> salary <span class="hljs-keyword">DESC</span>) <span class="hljs-keyword">AS</span> dept_rank,
+       <span class="hljs-built_in">SUM</span>(salary) <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> id <span class="hljs-keyword">ROWS</span> <span class="hljs-keyword">BETWEEN</span> <span class="hljs-number">2</span> PRECEDING <span class="hljs-keyword">AND</span> <span class="hljs-keyword">CURRENT</span> <span class="hljs-type">ROW</span>) <span class="hljs-keyword">AS</span> moving_sum
+<span class="hljs-keyword">FROM</span> employees;
+
+<span class="hljs-comment">-- Views &amp; Triggers</span>
+<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">OR</span> REPLACE <span class="hljs-keyword">VIEW</span> high_earners <span class="hljs-keyword">AS</span>
+  <span class="hljs-keyword">SELECT</span> id, email, salary <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> salary <span class="hljs-operator">&gt;=</span> <span class="hljs-number">20000</span>;
+
+<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">TRIGGER</span> trg_audit_emp AFTER <span class="hljs-keyword">INSERT</span> <span class="hljs-keyword">ON</span> employees
+<span class="hljs-keyword">FOR</span> <span class="hljs-keyword">EACH</span> <span class="hljs-type">ROW</span>
+  <span class="hljs-keyword">INSERT INTO</span> audit_log (msg) <span class="hljs-keyword">VALUES</span> (NEW.email);
+
+<span class="hljs-comment">-- Query execution plans (tabular and JSON)</span>
+EXPLAIN <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;</code></pre></div><h2 id="part-5">Interactive MVCC Transactions, Spill-to-Disk &amp; Nested <code>SAVEPOINT</code></h2>
+<p>Interactive transactions support <code>RepeatableRead</code> (default) and <code>StrictSnapshot</code>, automatically spill oversized write buffers to temporary disk files, and support nested named savepoints:</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- Acquire tx_id via POST /v1/tx/begin, then send X-Tx-Id on each statement:</span>
+<span class="hljs-keyword">INSERT INTO</span> accounts (id, bal) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, <span class="hljs-number">1000</span>);
+<span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-keyword">UPDATE</span> accounts <span class="hljs-keyword">SET</span> bal <span class="hljs-operator">=</span> bal <span class="hljs-operator">-</span> <span class="hljs-number">200</span> <span class="hljs-keyword">WHERE</span> id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+<span class="hljs-keyword">ROLLBACK</span> <span class="hljs-keyword">TO</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-keyword">RELEASE</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-comment">-- Commit via POST /v1/tx/commit</span></code></pre></div><p>Ordinary table and index DDL in an interactive transaction commits prior work before executing the DDL. This ends the transaction token even if the DDL fails during execution. Begin a new transaction for subsequent work. The explicit atomic <code>/v1/tx/batch</code> endpoint retains its all-or-nothing contract.</p>
+<p>For cross-request locks, call <code>POST /v1/sessions</code>, then pass the returned UUID in <code>X-DB-Session-ID</code> on each SQL request. <code>GET_LOCK('publish',0)</code> returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching <code>RELEASE_LOCK('publish')</code>. Commit and rollback preserve locks. <code>DELETE /v1/sessions/{id}</code> releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use <code>SET SESSION sql_mode=''</code> to enable the empty error member for invalid ENUM assignments.</p>
+<h3>MySQL backup restore, table cleanup and monitoring</h3>
+<p>Upgrade both the server and <code>simpledb-cli</code> to v1.9.1 or later before restoring SQL backups that use table locks.</p>
+<p><code>SELECT VERSION()</code> returns the same product and build version string as <code>SHOW VARIABLES LIKE 'version'</code>.</p>
+<p><code>TRUNCATE [TABLE] logs</code> empties a single table, preserves its columns, constraints, indexes and triggers, and skips row DELETE triggers. It works on empty tables and restarts generated IDs at 1. It requires DDL privileges and rejects tables referenced by other tables' foreign keys. Interactive transactions follow the DDL commit rules above. An atomic batch can roll back a truncate. Cleanup scans the old data in pages and deletes it in one transaction. Allow time and transaction space for large tables.</p>
+<p>Load a compatible SQL backup into an empty database with the updated CLI. For example, save the following statements as <code>backup.sql</code>.</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> logs (id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>, msg TEXT, doc TEXT, payload <span class="hljs-type">BLOB</span>);
+LOCK TABLES `logs` WRITE;
+<span class="hljs-keyword">INSERT INTO</span> logs <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, _utf8mb4 X<span class="hljs-string">&#x27;E4B8AD&#x27;</span>, _utf8mb4 <span class="hljs-number">0x7B7D</span>, X<span class="hljs-string">&#x27;00FF&#x27;</span>),
+                        (<span class="hljs-number">2</span>, _utf8mb4 X<span class="hljs-string">&#x27;&#x27;</span>, <span class="hljs-keyword">NULL</span>, <span class="hljs-keyword">NULL</span>);
+UNLOCK TABLES;</code></pre></div><div class="snippet"><div class="codebar">SH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>simpledb-cli load <span class="hljs-attr">--url</span> http://127.0.0.1:8000 <span class="hljs-attr">--database</span> default <span class="hljs-attr">--format</span> sql <span class="hljs-attr">--input</span> backup.sql</code></pre></div><ul>
+<li><code>_utf8mb4</code> decodes strict UTF-8 and rejects invalid bytes. The other text introducers are <code>_utf8</code>, <code>_utf8mb3</code> and <code>_ascii</code>. Bare hex and <code>_binary</code> preserve raw bytes. Empty strings remain distinct from SQL NULL.</li>
+<li>The loader flushes pending batches before lock commands and uses one SQL session across batches. It closes the session on success or failure. Errors stop the load and earlier committed batches remain. Restore into a separate database and verify it before switching traffic.</li>
+<li>For direct HTTP restores, send <code>LOCK TABLES</code> and <code>UNLOCK TABLES</code> as individual <code>/v1/query</code> requests outside interactive transactions and atomic batches. Send the same <code>X-DB-Session-ID</code> on every request and close the session even after errors. Reacquire locks before retrying a failed write.</li>
+<li>Lock multiple tables in the current database with one statement. READ permits shared reads and prevents writes. WRITE allows the owner to read and write and excludes other sessions. Both require SELECT, and WRITE also requires INSERT. Acquisition waits for outstanding writers. Conflicting accesses then fail with 1205. A new set replaces the previous one. Unlock, SQL execution failure, session close and idle expiry release table locks. Locks are local to the serving node. Existing snapshot reads can finish, and failover or switching nodes requires a new session. Direct affected traffic to the same node during restore.</li>
+</ul>
+<p><code>SHOW TABLE STATUS [LIKE 'logs']</code> scans visible keys in pages, including the current transaction's changes. Logical encoded sizes exclude historical versions, WAL, compression and file overhead. Use LIKE to narrow large scans. If a table exceeds <code>max_scan_rows</code>, all four metrics below are SQL NULL. Timeouts and storage errors fail the query.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Field"><code>Rows</code></td>
+<td data-label="Meaning">Visible row count</td>
+</tr>
+<tr><td data-label="Field"><code>Data_length</code></td>
+<td data-label="Meaning">Row and external BLOB key and value bytes, including primary keys</td>
+</tr>
+<tr><td data-label="Field"><code>Index_length</code></td>
+<td data-label="Meaning">Secondary and inverted index key and value bytes</td>
+</tr>
+<tr><td data-label="Field"><code>Avg_row_length</code></td>
+<td data-label="Meaning">Integer division of data length by row count, or zero for an empty table</td>
+</tr>
+</tbody>
+</table></div><p>Compute total logical size as <code>Data_length + Index_length</code>. A NULL operand means the total is unknown.</p>
+<h2 id="part-6">CBO Table Statistics, Merge Join, Subquery Unnesting &amp; MySQL Parity</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 1. Collect table/column histograms, NDV &amp; MCV stats (also triggered automatically in the background)</span>
+ANALYZE <span class="hljs-keyword">TABLE</span> employees;
+EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span> <span class="hljs-keyword">AND</span> salary <span class="hljs-operator">&gt;</span> <span class="hljs-number">20000</span>;
+
+<span class="hljs-comment">-- 2. Automatic correlated subquery unnesting (EXISTS / NOT EXISTS / IN / NOT IN / scalar aggregates)</span>
+<span class="hljs-keyword">SELECT</span> e.name,
+       (<span class="hljs-keyword">SELECT</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> orders o <span class="hljs-keyword">WHERE</span> o.emp_id <span class="hljs-operator">=</span> e.id) <span class="hljs-keyword">AS</span> order_cnt
+<span class="hljs-keyword">FROM</span> employees e
+<span class="hljs-keyword">WHERE</span> <span class="hljs-keyword">EXISTS</span> (<span class="hljs-keyword">SELECT</span> <span class="hljs-number">1</span> <span class="hljs-keyword">FROM</span> departments d <span class="hljs-keyword">WHERE</span> d.id <span class="hljs-operator">=</span> e.dept_id <span class="hljs-keyword">AND</span> d.active <span class="hljs-operator">=</span> <span class="hljs-number">1</span>);
+
+<span class="hljs-comment">-- 3. Multi-table UPDATE ... JOIN / DELETE ... JOIN &amp; DML RETURNING</span>
+<span class="hljs-keyword">UPDATE</span> employees e <span class="hljs-keyword">JOIN</span> bonus b <span class="hljs-keyword">ON</span> e.id <span class="hljs-operator">=</span> b.emp_id <span class="hljs-keyword">SET</span> e.salary <span class="hljs-operator">=</span> e.salary <span class="hljs-operator">+</span> b.delta <span class="hljs-keyword">WHERE</span> b.approved <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+<span class="hljs-keyword">DELETE</span> e <span class="hljs-keyword">FROM</span> employees e <span class="hljs-keyword">JOIN</span> terminated_ids t <span class="hljs-keyword">ON</span> e.id <span class="hljs-operator">=</span> t.emp_id;
+<span class="hljs-keyword">INSERT INTO</span> employees (id, email, salary) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">99</span>, <span class="hljs-string">&#x27;new@corp.io&#x27;</span>, <span class="hljs-number">18000</span>) RETURNING id, email;
+
+<span class="hljs-comment">-- 4. Extended Online ALTER TABLE (including monotonic AUTO_INCREMENT) &amp; RENAME TABLE</span>
+<span class="hljs-keyword">ALTER TABLE</span> employees MODIFY <span class="hljs-keyword">COLUMN</span> email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">255</span>) <span class="hljs-keyword">NOT NULL</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees CHANGE <span class="hljs-keyword">COLUMN</span> salary base_salary <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">DEFAULT</span> <span class="hljs-number">0</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees AUTO_INCREMENT <span class="hljs-operator">=</span> <span class="hljs-number">1001</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees RENAME INDEX idx_dept <span class="hljs-keyword">TO</span> idx_dept_v2;
+<span class="hljs-keyword">ALTER TABLE</span> employees RENAME <span class="hljs-keyword">TO</span> staff;
+
+<span class="hljs-comment">-- 5. INFORMATION_SCHEMA, SHOW views &amp; SQL Prepared Statements</span>
+<span class="hljs-keyword">SELECT</span> TABLE_NAME, TABLE_ROWS <span class="hljs-keyword">FROM</span> INFORMATION_SCHEMA.TABLES <span class="hljs-keyword">WHERE</span> TABLE_SCHEMA <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;default&#x27;</span>;
+<span class="hljs-keyword">SHOW</span> INDEX <span class="hljs-keyword">FROM</span> staff;
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">TABLE</span> STATUS <span class="hljs-keyword">LIKE</span> <span class="hljs-string">&#x27;st%&#x27;</span>;
+<span class="hljs-keyword">DESCRIBE</span> staff;
+
+<span class="hljs-keyword">PREPARE</span> find_staff <span class="hljs-keyword">FROM</span> <span class="hljs-string">&#x27;SELECT id, email FROM staff WHERE id = ?&#x27;</span>;
+<span class="hljs-keyword">EXECUTE</span> find_staff <span class="hljs-keyword">USING</span> <span class="hljs-number">99</span>;
+<span class="hljs-keyword">DEALLOCATE</span> <span class="hljs-keyword">PREPARE</span> find_staff;
+
+<span class="hljs-comment">-- 6. Statement-level timeout hint (also supported via X-DB-Timeout-Ms header or timeout_ms field)</span>
+<span class="hljs-keyword">SELECT</span> <span class="hljs-comment">/*+ MAX_EXECUTION_TIME(2000) */</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> staff;</code></pre></div>
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/cli.html">Previous<strong>Using the CLI</strong></a>
+            <a rel="next" href="docs/transactions.html">Next<strong>Distributed transactions</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/sql.html#part-1">Tables, Foreign Key Cascades, CHECK Constraints &amp; Collations</a><a href="docs/sql.html#part-2">Binary JSONB, Inverted &amp; Wildcard Array Indexes, and JSON Schema Validation</a><a href="docs/sql.html#part-3">Online Non-Blocking CREATE INDEX</a><a href="docs/sql.html#part-4">CTEs, Window Functions, Subqueries, Views, Triggers &amp; EXPLAIN</a><a href="docs/sql.html#part-5">Interactive MVCC Transactions, Spill-to-Disk &amp; Nested SAVEPOINT</a><a href="docs/sql.html#part-6">CBO Table Statistics, Merge Join, Subquery Unnesting &amp; MySQL Parity</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

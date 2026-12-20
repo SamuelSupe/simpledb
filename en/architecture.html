@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  
+  <title>Architecture · SimpleDB</title>
+  <meta name="description" content="Compare single-node and Multi-Raft deployments and follow a write from SQL to durable storage.">
+  <link rel="alternate" hreflang="zh-CN" href="../architecture.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" aria-current="page">Architecture</a><a href="docs/" >Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../architecture.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+  <main class="wrap architecture" data-switch>
+    <div class="page-heading">
+      <div><h1>Architecture</h1><p>One binary supports two deployment models.</p></div>
+      <div class="modes"><button data-choice aria-pressed="true">Multi-Raft cluster</button><button data-choice aria-pressed="false">Single node</button></div>
+    </div>
+    <section data-panel >
+      <div class="overview">
+        <div class="diagram " role="img" aria-label="Multi-Raft cluster topology">
+    <div class="endpoint">App · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg>
+    <div class="servers"><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 02</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 03</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div></div>
+    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg><div class="endpoint">S3 baselines and incremental archives</div>
+  </div>
+        <div class="explain">
+          <h2>Multi-Raft cluster</h2><p>Use a cluster to scale horizontally or tolerate a node failure. In this three-node deployment, every Raft group has three voting members.</p>
+          <h3>Connect to any node</h3><p>Every node runs simpledb server. It parses SQL, prunes partitions and routes requests. MySQL clients can connect through a separate proxy.</p><h3>Replicate metadata and data separately</h3><p>Meta Raft manages the catalog, shard placement and timestamp windows. Each Data Raft group elects its own leader and stores logs on private node volumes.</p><h3>Choose a recovery policy</h3><p>Balanced mode archives changes to S3 asynchronously. Strict mode waits for proof of recovery before acknowledging protected writes.</p>
+        </div>
+      </div>
+      <div class="flow">
+        <h2>A cross-shard write</h2>
+        <div>
+          <ol><li><h3>Locate the shards</h3><p>The SQL engine reads the table definition and uses its HASH, KEY or RANGE partitioning rule to identify the data groups that own the rows.</p></li><li><h3>Prewrite and lock</h3><p>The coordinator fixes the set of participating groups. Each group checks for conflicting versions, then persists pending changes and locks in its Raft log.</p></li><li><h3>Commit and reconcile</h3><p>The primary verifies the participants and write set, then records the outcome. Other shards apply that decision. If the connection drops before confirmation, use the original transaction ID to check the result.</p></li></ol>
+          <a class="more" href="docs/cluster.html">Read the cluster guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+        </div>
+      </div>
+    </section><section data-panel hidden>
+      <div class="overview">
+        <div class="diagram single" role="img" aria-label="Single node topology">
+    <div class="endpoint">App · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg>
+    <div class="servers"><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
+      <span>SQL · CBO</span><span>MVCC transactions</span><span>LSM storage</span>
+    </div></div>
+    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg><div class="endpoint">Memory, local files or object storage</div>
+  </div>
+        <div class="explain">
+          <h2>Single node</h2><p>Use a single node for local development, testing or a workload that fits on one server. One process handles queries, transactions and storage.</p>
+          <h3>Start one process</h3><p>Run simpledb standalone for local use or simpledb primary to load a full configuration. Studio and the HTTP API share a port.</p><h3>Execute transactions locally</h3><p>The SQL optimizer uses statistics to choose indexes and join strategies. MVCC gives each transaction a consistent view of the data.</p><h3>Select a storage backend</h3><p>Memory storage loses data on restart. For persistence, choose a local directory, S3, GCS, Azure Blob, OSS or R2.</p>
+        </div>
+      </div>
+      <div class="flow">
+        <h2>A single-node write</h2>
+        <div>
+          <ol><li><h3>Parse and execute</h3><p>The server resolves the schema for the tenant and database, parses the SQL and checks permissions and constraints. Row and index updates enter the same transaction.</p></li><li><h3>Commit the transaction</h3><p>After conflict checks, the transaction enters the group commit queue. A single WAL write can cover several transactions. Synchronous commits wait for the durable watermark.</p></li><li><h3>Flush and compact</h3><p>When the memtable reaches its limit, the engine freezes it and writes SST files. Background compaction merges levels. Bloom filters and block statistics reduce the amount of data read.</p></li></ol>
+          <a class="more" href="docs/deploy.html">Read the deployment guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+        </div>
+      </div>
+    </section>
+  </main>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

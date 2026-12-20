@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Kubernetes operations · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.3.0 Documentation · Operations · Kubernetes operations">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/kubernetes.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/kubernetes.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" aria-current="page">Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Operations</div>
+          <article>
+            <h1>Kubernetes operations</h1>
+            <p>Use <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/native_ops.py">native_ops.py</a> in a dedicated namespace. One StatefulSet runs the cluster. The Meta group and each Data group maintain three voters. HTTP readiness controls SQL traffic. Meta separately authorizes each maintenance step.</p>
+<p>For an existing cluster that has lost its volumes, follow <a href="docs/cluster.html#part-13">cluster recovery</a>. An empty-volume bootstrap creates a new cluster.</p>
+<h2 id="part-1">1. Prepare the deployment</h2>
+<p>The <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/statefulset.yaml">StatefulSet template</a> uses Parallel pod management, OnDelete updates and retained volumes. The SQL service selects ready pods. The headless internal service publishes addresses before readiness so peers can elect leaders. The operations tool sets the replica count.</p>
+<p>Build on Linux with an approved CA bundle that includes any private S3 CA. Prepare an empty build context.</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>cargo build <span class="hljs-attr">--release</span> <span class="hljs-attr">--locked</span> <span class="hljs-attr">-p</span> simpledb-bin <span class="hljs-attr">--bin</span> simpledb
+ctx=$(<span class="hljs-built_in">mktemp</span> <span class="hljs-attr">-d</span>)
+<span class="hljs-built_in">cp</span> <span class="hljs-string">&quot;<span class="hljs-variable">${CARGO_TARGET_DIR:-target}</span>/release/simpledb&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/&quot;</span>
+<span class="hljs-built_in">cp</span> deploy/native/k8s/{Dockerfile,native-start} <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/&quot;</span>
+<span class="hljs-built_in">cp</span> <span class="hljs-string">&quot;<span class="hljs-variable">$APPROVED_CA_BUNDLE</span>&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/ca-certificates.crt&quot;</span>
+docker build <span class="hljs-attr">--network</span> none <span class="hljs-attr">-t</span> <span class="hljs-string">&quot;<span class="hljs-variable">$TAG</span>&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>&quot;</span></code></pre></div><p>Use an immutable image digest. Local <code>kind-</code> contexts also accept non-latest tags in <code>local/</code>. The example assumes the DNS suffix <code>cluster.local</code>. Match certificates and addresses to your domain. Use a StorageClass that supports file locking, directory sync, volume topology and writes by UID/GID 10001.</p>
+<p>Prepare a trusted inventory keyed by Kubernetes node name. Match each UID to its API object and each zone to the node label. Record the physical host separately. Multiple virtual machines on one physical host count as one placement.</p>
+<div class="snippet"><div class="codebar">JSON<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-punctuation">{</span>
+  <span class="hljs-attr">&quot;worker-a&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;c1d8284d-31b1-4924-b54b-67355c85fbde&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack4-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-a&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-b&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;0f244a81-042f-4282-bd13-3d7258d53624&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack5-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-b&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-c&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;a3b66737-b40a-4ec8-827c-7298467b831b&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack6-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-c&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-d&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;f599e889-5ae6-43d0-99a9-78374aef49a4&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack7-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-d&quot;</span><span class="hljs-punctuation">}</span>
+<span class="hljs-punctuation">}</span></code></pre></div><p>Create the following objects in the dedicated namespace using your credential management system.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Object</th>
+<th>Contents</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Object">Secret <code>simpledb-runtime</code></td>
+<td data-label="Contents">A random <code>peer.key</code> of at least 32 bytes, internal <code>ca.crt</code>, client-facing <code>sql.crt</code> and <code>sql.key</code>, and <code>auth.json</code> with authentication enabled and an admin token.</td>
+</tr>
+<tr><td data-label="Object">Secret <code>simpledb-peers</code></td>
+<td data-label="Contents">A dedicated certificate and key for each ordinal. Each leaf must support client and server authentication and cover loopback and the pod DNS name.</td>
+</tr>
+<tr><td data-label="Object">ConfigMap <code>simpledb-leaves</code></td>
+<td data-label="Contents">Each public leaf certificate in PEM format. Each new member needs a unique fingerprint.</td>
+</tr>
+<tr><td data-label="Object">Secret <code>simpledb-objects</code></td>
+<td data-label="Contents">S3 region and credentials scoped to the cluster prefix. Set a custom endpoint for compatible storage. Verify HTTPS and conditional writes before deployment.</td>
+</tr>
+</tbody>
+</table></div><p>Expose SQL over HTTPS on port 8080. Reserve 9300 for internal mTLS. The optional <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/mysql-proxy.yaml">MySQL proxy</a> uses native identity discovery, a read-only CA mount and ClientIP affinity for interactive transactions. Restrict the <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/operator-role.yaml">operator role</a> to the operator identity. Keep other controllers from changing the image or replica count during operations.</p>
+<h2 id="part-2">2. Create and resize the cluster</h2>
+<p>Use Bash, Python 3 and kubectl in a trusted environment. Verify the context, namespace and unused S3 prefix. Record the job UUID for each operation before continuing.</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>ops=(python3 deploy/native/k8s/native_ops.py <span class="hljs-attr">--context</span> <span class="hljs-string">&quot;<span class="hljs-variable">$CONTEXT</span>&quot;</span> <span class="hljs-attr">--namespace</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NS</span>&quot;</span> <span class="hljs-attr">--inventory</span> <span class="hljs-string">&quot;<span class="hljs-variable">$INVENTORY</span>&quot;</span>)
+<span class="hljs-function"><span class="hljs-title">new_job</span></span>() { python3 <span class="hljs-attr">-c</span> <span class="hljs-string">&#x27;import uuid; print(uuid.uuid4())&#x27;</span>; }
+boot=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$boot</span>&quot;</span> bootstrap <span class="hljs-attr">--hosts</span> worker-a worker-b worker-c \
+  <span class="hljs-attr">--root</span> <span class="hljs-string">&quot;<span class="hljs-variable">$UNUSED_S3_PREFIX</span>&quot;</span> <span class="hljs-attr">--image</span> <span class="hljs-string">&quot;<span class="hljs-variable">$IMAGE_DIGEST</span>&quot;</span> <span class="hljs-attr">--groups</span> 12 <span class="hljs-attr">--storage-class</span> <span class="hljs-string">&quot;<span class="hljs-variable">$STORAGE_CLASS</span>&quot;</span> \
+  <span class="hljs-attr">--placement</span> require_three_zones <span class="hljs-attr">--mode</span> balanced
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status
+add=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$add</span>&quot;</span> <span class="hljs-built_in">expand</span> <span class="hljs-attr">--host</span> worker-d
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status</code></pre></div><p>Defaults are balanced recovery, preferred zone separation, twelve Data groups and a 16 GiB request per volume. Select strict recovery at bootstrap when every acknowledged write must be recoverable from S3. Size the volumes for your workload.</p>
+<p>The tool verifies pods, hosts and PVC identities before issuing a one-time empty-volume permit. SQL starts accepting traffic after the initial recovery point is published. Before adding a node, prepare its certificate and inventory entry. Wait for membership completion and SQL readiness before the next expansion.</p>
+<p>For removal, read the last entry in <code>plan.bindings</code> and use its <code>member.id</code>. A pod ordinal need not equal a node ID.</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>drain=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$drain</span>&quot;</span> shrink <span class="hljs-attr">--node-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$LAST_NODE_ID</span>&quot;</span>
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status</code></pre></div><p>Shrink by one node at a time and keep at least three. The tool waits for Meta to authorize shutdown and checks pod identity, traffic removal and PVC ownership. It retains the PVC. Isolate and archive old volumes before reusing an ordinal. New members need fresh node and store IDs and a new certificate.</p>
+<h2 id="part-3">3. Roll out, roll back or resume</h2>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>roll=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$roll</span>&quot;</span> rollout <span class="hljs-attr">--image</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NEXT_IMAGE_DIGEST</span>&quot;</span>
+<span class="hljs-comment"># Resume only after an interruption or an explicit pause</span>
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$roll</span>&quot;</span> resume</code></pre></div><p>The tool checks <code>simpledb cluster native-format</code> in a temporary pod before updating the template. A rolling upgrade or rollback requires matching formats. Test interoperability, recovery and rollback between the specific releases.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>State</th>
+<th>Required action</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="State">registered or scheduled</td>
+<td data-label="Required action">Verify workload UID, host, certificates, volume, template and format. Correct configuration under the same job ID.</td>
+</tr>
+<tr><td data-label="State">Quiescing</td>
+<td data-label="Required action">Allow existing transactions to finish and leaders to transfer. Wait for Meta and publishing ownership to move before stopping a process.</td>
+</tr>
+<tr><td data-label="State">Offline</td>
+<td data-label="Required action">Wait for endpoint removal and a fresh check of all voters, terms, disk space, replication progress and S3 ownership.</td>
+</tr>
+<tr><td data-label="State">deleted</td>
+<td data-label="Required action">The tool deletes only the matching pod using UID and resource version. Recheck the actual pod on conflict before resuming.</td>
+</tr>
+<tr><td data-label="State">Completed</td>
+<td data-label="Required action">The replacement must use the original PVC and store, pass all group barriers, and report the expected image and service readiness.</td>
+</tr>
+<tr><td data-label="State">Inconclusive</td>
+<td data-label="Required action">A restart or process replacement invalidates the permit. Resume to create a fresh maintenance sub-job after replica recovery.</td>
+</tr>
+</tbody>
+</table></div><p>Use <code>status</code> to inspect <code>plan.pending</code>, <code>membership.job</code>, <code>membership.blocked</code> and <code>directory.fleet</code>. A stop permit never authorizes volume deletion. Stop maintenance if quorum is lost.</p>
+<h3>Bare-metal maintenance</h3>
+<p>On bare metal only, collect the node, store, process instance and format from native status. From a different active node, use the <a href="docs/cluster.html#part-14">membership arguments</a> and current revision.</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> maintain <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span> <span class="hljs-attr">--revision</span> <span class="hljs-string">&quot;<span class="hljs-variable">$REV</span>&quot;</span> \
+  <span class="hljs-attr">--target</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NODE</span>&quot;</span> <span class="hljs-attr">--store-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$STORE</span>&quot;</span> <span class="hljs-attr">--instance</span> <span class="hljs-string">&quot;<span class="hljs-variable">$INSTANCE</span>&quot;</span> <span class="hljs-attr">--format</span> 1
+simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> status <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span>
+<span class="hljs-comment"># Wait for Offline, then use the revision returned by status</span>
+simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> permit <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span> <span class="hljs-attr">--revision</span> <span class="hljs-string">&quot;<span class="hljs-variable">$OFFLINE_REV</span>&quot;</span></code></pre></div><p>Restart the authorized process immediately after the final recheck. Reopen the original volume without bootstrap or join flags. Wait for completion before proceeding.</p>
+<h2 id="part-4">4. Diagnostics and shutdown</h2>
+<ul>
+<li><code>native-live</code> checks the local internal mTLS listener. Slow S3 or remote quorum loss alone does not indicate local process failure.</li>
+<li><code>/v1/ready</code> checks SQL availability, recovery proof and drain state. Consult <code>groups</code>, <code>restoring</code>, <code>mount_errors</code> and the active Meta job to assess individual voters.</li>
+<li>SIGTERM stops new traffic, drains accepted work and attempts to transfer leadership. The default deadline is eight seconds. The template sets 25 seconds with a 40-second pod grace period. Reconcile unknown results by original request identity after a timeout.</li>
+<li>Rotate pinned peer certificates through drain, isolation and admission under a new identity. Verify power-loss recovery and network behavior on independent hardware before production.</li>
+</ul>
+<h2 id="part-5">5. Recorded verification</h2>
+<p>The project tested Kubernetes v1.34.0 in OrbStack Ubuntu with four worker containers simulating zones on shared hardware. These exercises cover orchestration and recovery behavior.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Scenario</th>
+<th>Recorded result</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Scenario">Balanced, three groups</td>
+<td data-label="Recorded result">Fixed missing CA roots, resumed expansion after Meta registration, and rejected an incorrect shrink target.</td>
+</tr>
+<tr><td data-label="Scenario">Rolling update</td>
+<td data-label="Recorded result">Resumed after authorization and deletion. A stale UID conflicted and left the replacement pod intact.</td>
+</tr>
+<tr><td data-label="Scenario">Retirement and restart</td>
+<td data-label="Recorded result">Retained the PVC, rejected direct volume reuse and renewed an invalid permit. Verified 90 rows.</td>
+</tr>
+<tr><td data-label="Scenario">Strict, twelve groups</td>
+<td data-label="Recorded result">Verified 100 rows after an upgrade, expansion, shrink and request replay.</td>
+</tr>
+<tr><td data-label="Scenario">Missing Data log</td>
+<td data-label="Recorded result">SQL returned 200 but Meta blocked the next maintenance step until all 13 groups recovered.</td>
+</tr>
+<tr><td data-label="Scenario">SIGTERM</td>
+<td data-label="Recorded result">New traffic received 503 while an existing transaction committed. All three entry points read the row after restart.</td>
+</tr>
+</tbody>
+</table></div>
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/cluster.html">Previous<strong>Multi-Raft clusters</strong></a>
+            <a rel="next" href="docs/backup.html">Next<strong>Backup and recovery</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/kubernetes.html#part-1">1. Prepare the deployment</a><a href="docs/kubernetes.html#part-2">2. Create and resize the cluster</a><a href="docs/kubernetes.html#part-3">3. Roll out, roll back or resume</a><a href="docs/kubernetes.html#part-4">4. Diagnostics and shutdown</a><a href="docs/kubernetes.html#part-5">5. Recorded verification</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

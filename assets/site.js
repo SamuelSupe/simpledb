@@ -1,5 +1,12 @@
 const one = (selector, root = document) => root.querySelector(selector)
 const all = (selector, root = document) => [...root.querySelectorAll(selector)]
+const en = document.documentElement.lang === 'en'
+const language = one('.language')
+function syncAnchor() {
+  language.hash = location.hash
+}
+syncAnchor()
+window.addEventListener('hashchange', syncAnchor)
 
 function closeMenus() {
   for (const button of all('button[aria-expanded=true]')) {
@@ -22,14 +29,17 @@ document.addEventListener('click', event => {
 for (const group of all('[data-switch]')) {
   const choices = all('[data-choice]', group)
   const panels = all('[data-panel]', group)
-  choices.forEach((choice, index) => {
-    choice.addEventListener('click', () => {
-      choices.forEach((button, i) => {
-        button.setAttribute('aria-pressed', String(i === index))
-        panels[i].hidden = i !== index
-      })
+  function select(index) {
+    choices.forEach((button, i) => {
+      button.setAttribute('aria-pressed', String(i === index))
+      panels[i].hidden = i !== index
     })
-  })
+    if (group.classList.contains('architecture')) {
+      language.search = index === 1 ? '?mode=single' : ''
+    }
+  }
+  choices.forEach((choice, index) => choice.addEventListener('click', () => select(index)))
+  if (group.classList.contains('architecture') && new URLSearchParams(location.search).get('mode') === 'single') select(1)
 }
 
 let clearNotice
@@ -42,10 +52,10 @@ for (const button of all('.copy')) {
       await navigator.clipboard.writeText(code.textContent)
       button.classList.add('done')
       setTimeout(() => button.classList.remove('done'), 1800)
-      notice.textContent = '代码已复制'
+      notice.textContent = en ? 'Code copied' : '代码已复制'
     } catch {
       window.getSelection().selectAllChildren(code)
-      notice.textContent = '代码已选中，请手动复制'
+      notice.textContent = en ? 'Code selected. Copy it manually.' : '代码已选中，请手动复制'
     }
     clearTimeout(clearNotice)
     clearNotice = setTimeout(() => { notice.textContent = '' }, 2000)
@@ -73,7 +83,9 @@ function showResults() {
     matched.push({ ...entry, score, position: text.indexOf(terms[0]) })
   }
   matched.sort((a,b) => b.score - a.score)
-  label.textContent = !query ? '浏览开发文档' : matched.length ? `找到 ${matched.length} 个结果` : '未找到匹配内容，请尝试其他关键词'
+  if (!query) label.textContent = en ? 'Browse documentation' : '浏览开发文档'
+  else if (!matched.length) label.textContent = en ? 'No results. Try another search.' : '未找到匹配内容，请尝试其他关键词'
+  else label.textContent = en ? `${matched.length} result${matched.length === 1 ? '' : 's'}` : `找到 ${matched.length} 个结果`
   results.replaceChildren()
   selected = 0
   for (const entry of matched) {
@@ -95,13 +107,13 @@ async function openSearch() {
   dialog.showModal()
   input.focus()
   if (!index) {
-    label.textContent = '正在载入文档…'
+    label.textContent = en ? 'Loading documentation…' : '正在载入文档…'
     try {
-      const response = await fetch('assets/search.json')
+      const response = await fetch(en ? '../assets/search.en.json' : 'assets/search.json')
       if (!response.ok) throw new Error('Search index unavailable')
       index = await response.json()
     } catch {
-      label.textContent = '文档索引暂时无法加载，请稍后重试'
+      label.textContent = en ? 'Could not load the search index. Please try again.' : '文档索引暂时无法加载，请稍后重试'
       return
     }
   }
@@ -143,7 +155,12 @@ if (sections.length) {
   const highlightTopic = () => {
     const i = sections.findLastIndex(heading => heading.getBoundingClientRect().top <= 155)
     const bottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2
-    const active = bottom ? links.length - 1 : Math.max(0, i)
+    // Keep a linked heading while it's visible, including when several targets share the last viewport.
+    const target = one('article h2:target')
+    const top = target?.getBoundingClientRect().top
+    const anchored = top >= 60 && top < window.innerHeight
+    const active = bottom ? (anchored ? sections.indexOf(target) : links.length - 1) : Math.max(0, i)
+    language.hash = anchored || window.scrollY <= 10 ? location.hash : links[active].hash
     if (links[active].hasAttribute('aria-current')) return
     one('.toc [aria-current]')?.removeAttribute('aria-current')
     const link = links[active]
@@ -155,4 +172,5 @@ if (sections.length) {
   }
   document.addEventListener('scroll', highlightTopic, { passive: true })
   window.addEventListener('pageshow', highlightTopic)
+  window.addEventListener('hashchange', highlightTopic)
 }

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>SDKs and ORMs · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.3.0 Documentation · Development · SDKs and ORMs">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/sdk.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/sdk.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" aria-current="page">SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Development</div>
+          <article>
+            <h1>SDKs and ORMs</h1>
+            <p>Every official SDK has <strong>zero third-party runtime dependencies</strong> and includes automatic session-level <code>X-DB-Min-LSN</code> RYW tracking, UUID v4 <code>Idempotency-Key</code> retries, interactive transactions + <code>SAVEPOINT</code>, streaming queries, and native TLS/mTLS.</p>
+<h2 id="part-1">Rust SDK (<code>crates/simpledb-sdk</code>)</h2>
+<div class="snippet"><div class="codebar">RUST<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">use</span> simpledb_common::Datum;
+<span class="hljs-keyword">use</span> simpledb_sdk::{SimpleDbClient, TxOptions};
+
+<span class="hljs-keyword">let</span> <span class="hljs-variable">db</span> = SimpleDbClient::<span class="hljs-title function_ invoke__">builder</span>(<span class="hljs-string">&quot;http://127.0.0.1:8000&quot;</span>)
+    .<span class="hljs-title function_ invoke__">tenant</span>(<span class="hljs-string">&quot;acme&quot;</span>)
+    .<span class="hljs-title function_ invoke__">api_key</span>(<span class="hljs-string">&quot;smdb_rw_...&quot;</span>)
+    .<span class="hljs-title function_ invoke__">build</span>()?;
+
+db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;INSERT INTO orders (id, amount) VALUES (?, ?)&quot;</span>, &amp;[Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">1</span>), Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">500</span>)]).<span class="hljs-keyword">await</span>?;
+<span class="hljs-comment">// Automatically sends X-DB-Min-LSN for causal Read-Your-Writes consistency</span>
+<span class="hljs-keyword">let</span> <span class="hljs-variable">res</span> = db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;SELECT * FROM orders WHERE id = ?&quot;</span>, &amp;[Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">1</span>)]).<span class="hljs-keyword">await</span>?;
+
+<span class="hljs-comment">// Closure transaction with automatic retry on deadlocks/conflicts &amp; RAII rollback on Drop</span>
+db.<span class="hljs-title function_ invoke__">transaction</span>(TxOptions::<span class="hljs-title function_ invoke__">default</span>(), |tx| <span class="hljs-keyword">async</span> <span class="hljs-keyword">move</span> {
+    tx.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal - ? WHERE id = ?&quot;</span>, &amp;[Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">100</span>), Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">1</span>)]).<span class="hljs-keyword">await</span>?;
+    tx.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal + ? WHERE id = ?&quot;</span>, &amp;[Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">100</span>), Datum::<span class="hljs-title function_ invoke__">Int64</span>(<span class="hljs-number">2</span>)]).<span class="hljs-keyword">await</span>?;
+    <span class="hljs-title function_ invoke__">Ok</span>(())
+}).<span class="hljs-keyword">await</span>?;</code></pre></div><h2 id="part-2">TypeScript / Edge SDK + Drizzle / Prisma (<code>sdks/typescript</code>)</h2>
+<p>Works out of the box in Node 22/24+, Deno, Bun, and Cloudflare Workers:</p>
+<div class="snippet"><div class="codebar">TS<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">import</span> { <span class="hljs-title class_">SimpleDbClient</span> } <span class="hljs-keyword">from</span> <span class="hljs-string">&quot;@simpledb/sdk&quot;</span>;
+
+<span class="hljs-keyword">const</span> db = <span class="hljs-keyword">new</span> <span class="hljs-title class_">SimpleDbClient</span>({
+  <span class="hljs-attr">url</span>: <span class="hljs-string">&quot;https://127.0.0.1:8000&quot;</span>,
+  <span class="hljs-attr">tenant</span>: <span class="hljs-string">&quot;acme&quot;</span>,
+  <span class="hljs-attr">apiKey</span>: process.<span class="hljs-property">env</span>.<span class="hljs-property">SIMPLEDB_API_KEY</span>,
+});
+
+<span class="hljs-keyword">await</span> db.<span class="hljs-title function_">query</span>(<span class="hljs-string">&quot;INSERT INTO orders (id, amount) VALUES (?, ?)&quot;</span>, [<span class="hljs-number">1</span>, <span class="hljs-number">500</span>]);
+<span class="hljs-keyword">const</span> res = <span class="hljs-keyword">await</span> db.<span class="hljs-title function_">query</span>(<span class="hljs-string">&quot;SELECT * FROM orders WHERE id = ?&quot;</span>, [<span class="hljs-number">1</span>]);
+
+<span class="hljs-keyword">await</span> db.<span class="hljs-title function_">withTransaction</span>(<span class="hljs-title function_">async</span> (tx) =&gt; {
+  <span class="hljs-keyword">await</span> tx.<span class="hljs-title function_">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal - ? WHERE id = ?&quot;</span>, [<span class="hljs-number">100</span>, <span class="hljs-number">1</span>]);
+  <span class="hljs-keyword">await</span> tx.<span class="hljs-title function_">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal + ? WHERE id = ?&quot;</span>, [<span class="hljs-number">100</span>, <span class="hljs-number">2</span>]);
+});</code></pre></div><ul>
+<li><strong>Drizzle Adapter</strong>: <a href="https://github.com/SamuelSupe/simpledb/blob/main/sdks/typescript/src/adapters/drizzle.ts"><code>sdks/typescript/src/adapters/drizzle.ts</code></a></li>
+<li><strong>Prisma DriverAdapter</strong>: <a href="https://github.com/SamuelSupe/simpledb/blob/main/sdks/typescript/src/adapters/prisma.ts"><code>sdks/typescript/src/adapters/prisma.ts</code></a></li>
+</ul>
+<h2 id="part-3">Python SDK + DB-API 2.0 / SQLAlchemy (<code>sdks/python</code>)</h2>
+<p>Pure Python 3.9+ standard library:</p>
+<div class="snippet"><div class="codebar">PYTHON<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">from</span> simpledb_sdk <span class="hljs-keyword">import</span> SimpleDbClient
+
+db = SimpleDbClient(
+    <span class="hljs-string">&quot;https://127.0.0.1:8000&quot;</span>,
+    tenant=<span class="hljs-string">&quot;acme&quot;</span>,
+    api_key=<span class="hljs-string">&quot;smdb_rw_...&quot;</span>,
+    tls_ca_file=<span class="hljs-string">&quot;/etc/simpledb/ca.crt&quot;</span>,
+)
+
+db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;INSERT INTO orders (id, amount) VALUES (?, ?)&quot;</span>, [<span class="hljs-number">1</span>, <span class="hljs-number">500</span>])
+res = db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;SELECT * FROM orders WHERE id = ?&quot;</span>, [<span class="hljs-number">1</span>])
+
+<span class="hljs-keyword">with</span> db.<span class="hljs-title function_ invoke__">transaction</span>() <span class="hljs-keyword">as</span> tx:
+    tx.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal - ? WHERE id = ?&quot;</span>, [<span class="hljs-number">100</span>, <span class="hljs-number">1</span>])
+    tx.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&quot;UPDATE accounts SET bal = bal + ? WHERE id = ?&quot;</span>, [<span class="hljs-number">100</span>, <span class="hljs-number">2</span>])</code></pre></div><ul>
+<li><strong>PEP 249 DB-API 2.0</strong>: <a href="https://github.com/SamuelSupe/simpledb/blob/main/sdks/python/simpledb_sdk/dbapi.py"><code>sdks/python/simpledb_sdk/dbapi.py</code></a></li>
+<li><strong>SQLAlchemy Dialect</strong>: <a href="https://github.com/SamuelSupe/simpledb/blob/main/sdks/python/simpledb_sdk/sqlalchemy_dialect.py"><code>sdks/python/simpledb_sdk/sqlalchemy_dialect.py</code></a></li>
+</ul>
+<p>After installing the Python SDK and SQLAlchemy 2.x, use <code>create_engine(&quot;simpledb+http://127.0.0.1:8000/default&quot;, pool_pre_ping=True)</code>. Each physical connection owns one SQL session. Explicitly release named locks before returning the connection to the pool.</p>
+<h2 id="part-4">Go SDK (<code>sdks/go</code>)</h2>
+<div class="snippet"><div class="codebar">GO<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>client, err := simpledb.NewClient(simpledb.Config{
+    URL:            <span class="hljs-string">&quot;https://127.0.0.1:8000&quot;</span>,
+    Tenant:         <span class="hljs-string">&quot;acme&quot;</span>,
+    APIKey:         <span class="hljs-string">&quot;smdb_rw_...&quot;</span>,
+    CACertPath:     <span class="hljs-string">&quot;/etc/simpledb/ca.crt&quot;</span>,
+    ClientCertPath: <span class="hljs-string">&quot;/etc/simpledb/client.crt&quot;</span>,
+    ClientKeyPath:  <span class="hljs-string">&quot;/etc/simpledb/client.key&quot;</span>,
+})
+res, err := client.Query(ctx, <span class="hljs-string">&quot;SELECT * FROM users WHERE id = ?&quot;</span>, []<span class="hljs-type">any</span>{<span class="hljs-number">1</span>}, <span class="hljs-literal">nil</span>)</code></pre></div><h2 id="part-5">Java SDK (<code>sdks/java</code>, JDK 17+)</h2>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-built_in">cd</span> sdks/java
+javac <span class="hljs-attr">-d</span> build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
+SIMPLEDB_URL=http://127.0.0.1:8000 java <span class="hljs-attr">-cp</span> build io.simpledb.sdk.SimpleDbClientTest</code></pre></div>
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/proxy.html">Previous<strong>MySQL proxy</strong></a>
+            <a rel="next" href="docs/deploy.html">Next<strong>Deployment</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/sdk.html#part-1">Rust SDK (crates/simpledb-sdk)</a><a href="docs/sdk.html#part-2">TypeScript / Edge SDK + Drizzle / Prisma (sdks/typescript)</a><a href="docs/sdk.html#part-3">Python SDK + DB-API 2.0 / SQLAlchemy (sdks/python)</a><a href="docs/sdk.html#part-4">Go SDK (sdks/go)</a><a href="docs/sdk.html#part-5">Java SDK (sdks/java, JDK 17+)</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

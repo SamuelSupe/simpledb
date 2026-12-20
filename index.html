@@ -6,19 +6,21 @@
   
   <title>SimpleDB · 云原生分布式数据库</title>
   <meta name="description" content="用 Rust 构建的多租户 SQL 与 JSONB 数据库。一个二进制文件支持单机与原生 Multi-Raft 集群。">
-  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="alternate" hreflang="en" href="en/">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/site.css?v=2">
   
-  <script src="assets/site.js" defer></script>
+  <script src="assets/site.js?v=2" defer></script>
 </head>
 <body>
 <header class="top">
   <div class="wrap bar">
-    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
     <nav aria-label="主导航" id="navigation"><a href="./" aria-current="page">首页</a><a href="architecture.html" >架构说明</a><a href="docs/" >开发文档</a><a href="changelog.html" >更新日志</a></nav>
     <div class="tools">
       <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="en" hreflang="en" href="en/" aria-label="Switch to English"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>English</span></a>
       <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
     </div>
@@ -35,17 +37,17 @@
         <a class="button" href="architecture.html"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> 了解架构</a>
       </div>
     </div>
-    <img class="stack" src="assets/stack.svg" width="800" height="600" alt="SimpleDB 分层数据库与周围相连的节点" fetchpriority="high">
+    <img class="stack" src="assets/stack.svg?v=2" width="800" height="600" alt="SimpleDB 分层数据库与周围相连的节点" fetchpriority="high">
   </section>
   <section class="features wrap" aria-label="核心特性">
     <a href="docs/operations.html#part-3">
-      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#ecf3ff" d="m20 2 15 6v11q0 11-15 19Q5 30 5 19V8z"/><circle cx="20" cy="15" r="4"/><path d="M12 26q2-5 8-5t8 5"/></svg>
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#ffed9e" d="m20 2 15 6v11q0 11-15 19Q5 30 5 19V8z"/><circle cx="20" cy="15" r="4"/><path d="M12 26q2-5 8-5t8 5"/></svg>
       <h2>多租户隔离 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>为每个租户独立设置访问权限、查询并发和内存配额。</p></a><a href="architecture.html">
-      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10v9L8 26m12-7 12 7"/><g fill="#eaf2ff"><path d="m20 2 7 4v8l-7 4-7-4V6zM9 22l7 4v8l-7 4-7-4v-8zM31 22l7 4v8l-7 4-7-4v-8z"/><path d="m13 6 7 4 7-4m-7 4v8M2 26l7 4 7-4m-7 4v8m15-12 7 4 7-4m-7 4v8"/></g></svg>
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10v9L8 26m12-7 12 7"/><g fill="#ffed9e"><path d="m20 2 7 4v8l-7 4-7-4V6zM9 22l7 4v8l-7 4-7-4v-8zM31 22l7 4v8l-7 4-7-4v-8z"/><path d="m13 6 7 4 7-4m-7 4v8M2 26l7 4 7-4m-7 4v8m15-12 7 4 7-4m-7 4v8"/></g></svg>
       <h2>原生 Multi-Raft <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>节点内置共识与路由，支持水平分区，无需部署 etcd。</p></a><a href="docs/transactions.html#part-3">
-      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse fill="#eaf2ff" cx="17" cy="8" rx="13" ry="5.5"/><path d="M4 8v21c0 4 8 6 15 5m11-26v8M4 18c0 4 9 6 14 5"/><circle cx="28" cy="28" r="10" fill="#eaf2ff"/><path d="m23 28 3.5 3.5L33 25"/></svg>
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse fill="#ffed9e" cx="17" cy="8" rx="13" ry="5.5"/><path d="M4 8v21c0 4 8 6 15 5m11-26v8M4 18c0 4 9 6 14 5"/><circle cx="28" cy="28" r="10" fill="#ffed9e"/><path d="m23 28 3.5 3.5L33 25"/></svg>
       <h2>分布式事务 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>通过 MVCC 和两阶段提交，保证跨分片原子写入。</p></a><a href="docs/concepts.html#part-2">
-      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#edf4ff" d="M11 31a9 9 0 0 1-1-18 11.8 11.8 0 0 1 22 4 7.2 7.2 0 0 1-1 14z"/><path d="m15 21 5-5 5 5m-5-5v10"/></svg>
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#ffed9e" d="M11 31a9 9 0 0 1-1-18 11.8 11.8 0 0 1 22 4 7.2 7.2 0 0 1-1 14z"/><path d="m15 21 5-5 5 5m-5-5v10"/></svg>
       <h2>多云对象存储 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>通过统一存储接口接入 S3、GCS、Azure Blob、OSS 和 R2。</p></a>
   </section>
   <section class="examples wrap">
@@ -87,11 +89,11 @@ result = db.<span class="hljs-title function_ invoke__">query</span>(
   </section>
 </main>
 <footer><div class="wrap foot">
-  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
   <a href="changelog.html">v2.3.0</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
-<dialog aria-label="文档搜索">
+<dialog aria-label="搜索文档">
   <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
   <p class="result-label" role="status"></p>
   <div class="results"></div>
