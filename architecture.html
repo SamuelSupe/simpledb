@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  
+  <title>架构说明 · SimpleDB</title>
+  <meta name="description" content="比较原生 Multi-Raft 集群和单机模式，了解从 SQL 接入到持久化的完整写入路径。">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" aria-current="page">架构说明</a><a href="docs/" >开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+  <main class="wrap architecture" data-switch>
+    <div class="page-heading">
+      <div><h1>架构说明</h1><p>一个二进制文件，两种部署方式。</p></div>
+      <div class="modes"><button data-choice aria-pressed="true">原生 Multi-Raft 集群</button><button data-choice aria-pressed="false">单机模式</button></div>
+    </div>
+    <section data-panel >
+      <div class="overview">
+        <div class="diagram " role="img" aria-label="原生 Multi-Raft 集群拓扑图">
+    <div class="endpoint">应用 · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg>
+    <div class="servers"><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 02</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 03</strong>
+      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
+    </div></div>
+    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg><div class="endpoint">S3 恢复基线与增量归档</div>
+  </div>
+        <div class="explain">
+          <h2>原生 Multi-Raft 集群</h2><p>适合需要水平扩展或容忍单个节点故障的服务。图中展示三个节点的初始部署，每个 Raft 组各有三名投票成员。</p>
+          <h3>任意节点接入</h3><p>每个节点都运行 simpledb server，负责 SQL 解析、分区裁剪和请求路由。MySQL 客户端可以通过独立代理接入。</p><h3>元数据与数据分组复制</h3><p>Meta Raft 管理目录、分片位置和时间戳窗口。各 Data Raft 组独立选举 Leader，在节点私有卷上持久化日志。</p><h3>按需选择灾备策略</h3><p>balanced 模式异步归档到 S3。strict 模式会等待恢复证明，再对外确认受保护的写入。</p>
+        </div>
+      </div>
+      <div class="flow">
+        <h2>一次跨分片写入</h2>
+        <div>
+          <ol><li><h3>定位分片</h3><p>SQL 引擎读取表定义，根据 HASH、KEY 或 RANGE 分区规则，将写入分配给对应的数据组。</p></li><li><h3>预写与加锁</h3><p>事务协调器确定参与本次写入的所有数据组。各组检查版本冲突，通过自己的 Raft 日志持久化预写数据和锁。</p></li><li><h3>提交并查证</h3><p>主分片核对参与组和写入内容，持久化事务决定，其他分片据此完成提交或回滚。若连接在确认前中断，客户端可用原事务 ID 查询结果。</p></li></ol>
+          <a class="more" href="docs/cluster.html">阅读集群指南 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+        </div>
+      </div>
+    </section><section data-panel hidden>
+      <div class="overview">
+        <div class="diagram single" role="img" aria-label="单机模式拓扑图">
+    <div class="endpoint">应用 · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg>
+    <div class="servers"><div class="server">
+      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
+      <span>SQL · CBO</span><span>MVCC 事务</span><span>LSM 存储引擎</span>
+    </div></div>
+    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
+    <path d="M300 0V48"/>
+    <circle cx="300" cy="19" r="4"/>
+  </svg><div class="endpoint">内存 / 本地文件 / 对象存储</div>
+  </div>
+        <div class="explain">
+          <h2>单机模式</h2><p>适合本地开发、功能验证和单机负载。一个进程就能完成查询、事务处理和数据持久化。</p>
+          <h3>启动一个进程</h3><p>用 simpledb standalone 快速启动本地服务，或用 simpledb primary 加载完整配置。Studio 和 HTTP API 共用服务端口。</p><h3>在本地执行事务</h3><p>SQL 优化器根据统计信息选择索引和连接方式。事务管理器通过 MVCC 维护不同时间点的数据视图。</p><h3>选择存储后端</h3><p>内存模式适合临时验证，重启后数据会丢失。需要持久化时可使用本地目录、S3、GCS、Azure Blob、OSS 或 R2。</p>
+        </div>
+      </div>
+      <div class="flow">
+        <h2>一次单机写入</h2>
+        <div>
+          <ol><li><h3>解析与执行</h3><p>服务根据租户和数据库确定表结构，解析 SQL，校验权限和约束，再把行与索引的改动放入事务。</p></li><li><h3>提交事务</h3><p>事务通过冲突检查后进入组提交队列。多笔事务可以合并写入 WAL，同步写入等待对应的持久化水位。</p></li><li><h3>刷表与合并</h3><p>内存表达到阈值后冻结并刷成 SST 文件。后台压实任务合并不同层级的数据，读取时用布隆过滤器和块统计信息缩小扫描范围。</p></li></ol>
+          <a class="more" href="docs/deploy.html">阅读部署指南 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+        </div>
+      </div>
+    </section>
+  </main>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>核心概念与存储 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 入门 · 核心概念与存储">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" aria-current="page">核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>入门</div>
+          <article>
+            <h1>核心概念与存储</h1>
+            <p>SimpleDB 通过统一的 <code>simpledb</code> 二进制提供两种部署形态，均不依赖 etcd 或独立路由/时钟服务：</p>
+<a class="more" href="architecture.html">查看单机与集群架构图 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a><h2 id="part-1">核心组件角色</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>命令 / 组件</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb standalone</code></strong></td>
+<td data-label="职责">单进程开箱即用模式，直接基于 <code>memory://</code>、<code>file://</code> 或云对象存储提供完整 SQL、MVCC 事务、RBAC/OIDC 与嵌入式 Studio UI (<code>/ui</code>)。</td>
+</tr>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb primary</code></strong></td>
+<td data-label="职责">生产级单机服务，支持完整 <code>--config simpledb.json</code> 配置、二级磁盘缓存、外部审计外送、OpenTelemetry 追踪与 TLS/mTLS。</td>
+</tr>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb server</code></strong></td>
+<td data-label="职责">原生 Multi-Raft 融合节点进程，内嵌 SQL 引擎、分布式规划与 Percolator 2PC 协调器、Meta Raft 组（目录/TSO/路由/GC/成员调度）与多个 Data Raft 组（本地 Raft Engine 持久化 + S3 备份）。</td>
+</tr>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb cluster</code></strong></td>
+<td data-label="职责">Multi-Raft 集群运维工具，涵盖清单校验（<code>validate-native</code>）、状态观测（<code>native-status</code>）、成员变更（<code>membership</code>）、历史水位管理（<code>gc-native</code>）、归档检查（<code>inspect-archive</code>）、退役（<code>retire-native</code>）与全簇 S3 重建（<code>restore-native</code>）。</td>
+</tr>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb-mysql-proxy</code> / <code>simpledb mysql-proxy</code></strong></td>
+<td data-label="职责">独立无状态 MySQL 线协议 v10 代理（支持 <code>mysql</code> CLI 及主流 MySQL 驱动、文本/二进制预处理协议、<code>caching_sha2_password</code>/TLS/RSA-OAEP、Native Multi-Raft <code>/v1/identity</code> 代次绑定与 <code>--require-native</code>、<code>/health</code>/<code>/ready</code>/<code>/metrics</code> 管理端口）。</td>
+</tr>
+<tr><td data-label="命令 / 组件"><strong><code>simpledb pitr</code> / <code>wal-export</code></strong></td>
+<td data-label="职责">单机对象存储卷的离线流式时间点恢复（按 LSN 或 RFC 3339 时间戳）与本地追加 WAL 导出工具。</td>
+</tr>
+</tbody>
+</table></div><h2 id="part-2">存储 URI 规范（<code>--storage</code>）</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>URI 格式</th>
+<th>说明</th>
+<th>相关环境变量</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="URI 格式"><code>memory://</code></td>
+<td data-label="说明">纯内存存储（适用于开发与基准测试）</td>
+<td data-label="相关环境变量">无</td>
+</tr>
+<tr><td data-label="URI 格式"><code>file:///path/to/dir</code></td>
+<td data-label="说明">本地文件系统对象存储，需支持文件与目录的 <code>fsync</code>。原子写入后若父目录同步失败，即使文件已可见也会返回存储错误。</td>
+<td data-label="相关环境变量">无</td>
+</tr>
+<tr><td data-label="URI 格式"><code>s3://bucket/prefix</code></td>
+<td data-label="说明">AWS S3 或兼容 S3 协议对象存储（如 MinIO / R2）</td>
+<td data-label="相关环境变量"><code>AWS_REGION</code>（默认 <code>us-east-1</code>）、<code>AWS_ENDPOINT_URL</code>、<code>AWS_ACCESS_KEY_ID</code>、<code>AWS_SECRET_ACCESS_KEY</code>、<code>S3_VIRTUAL_HOST_STYLE=1</code></td>
+</tr>
+<tr><td data-label="URI 格式"><code>gs://bucket/prefix</code>（或 <code>gcs://</code>）</td>
+<td data-label="说明">Google Cloud Storage</td>
+<td data-label="相关环境变量"><code>GOOGLE_APPLICATION_CREDENTIALS</code>、<code>GCS_CREDENTIAL_PATH</code>、<code>GCS_ENDPOINT</code>、<code>STORAGE_EMULATOR_HOST</code></td>
+</tr>
+<tr><td data-label="URI 格式"><code>azblob://container/prefix</code></td>
+<td data-label="说明">Azure Blob Storage</td>
+<td data-label="相关环境变量"><code>AZURE_STORAGE_ACCOUNT_NAME</code>、<code>AZURE_STORAGE_ACCOUNT_KEY</code>、<code>AZURE_STORAGE_SAS_TOKEN</code>、<code>AZURE_STORAGE_ENDPOINT</code></td>
+</tr>
+<tr><td data-label="URI 格式"><code>oss://bucket/prefix</code></td>
+<td data-label="说明">阿里云 OSS</td>
+<td data-label="相关环境变量"><code>OSS_ENDPOINT</code>、<code>OSS_ACCESS_KEY_ID</code>、<code>OSS_ACCESS_KEY_SECRET</code>、<code>OSS_SECURITY_TOKEN</code></td>
+</tr>
+<tr><td data-label="URI 格式"><code>r2://bucket/prefix</code></td>
+<td data-label="说明">Cloudflare R2</td>
+<td data-label="相关环境变量"><code>CLOUDFLARE_ACCOUNT_ID</code>（或 <code>R2_ACCOUNT_ID</code>）、<code>R2_ACCESS_KEY_ID</code>、<code>R2_SECRET_ACCESS_KEY</code>、<code>R2_ENDPOINT</code></td>
+</tr>
+</tbody>
+</table></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/">上一篇<strong>快速开始</strong></a>
+            <a rel="next" href="docs/build.html">下一篇<strong>环境准备与编译</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/concepts.html#part-1">核心组件角色</a><a href="docs/concepts.html#part-2">存储 URI 规范（--storage）</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

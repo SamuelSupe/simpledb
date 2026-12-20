@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>备份与恢复 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 部署与运维 · 备份与恢复">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" aria-current="page">备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>部署与运维</div>
+          <article>
+            <h1>备份与恢复</h1>
+            <h2 id="part-1"><code>simpledb-cli</code> 逻辑快照导出与幂等导入</h2>
+<p><code>simpledb-cli dump</code> 通过服务端固定快照会话（<code>/v1/dump/sessions</code>）执行无损逻辑导出，具有以下保障：</p>
+<ul>
+<li><strong>全局一致快照与防回收 Pin</strong>：开始导出时自动选定已持久化的 <code>durable_lsn</code>（或校验显式 <code>--as-of-lsn</code> 未被 Compaction 回收，否则启动阶段立即报错），复用 <code>pin_snapshot</code> 保留快照直至导出完成或空闲超时（服务端默认 60 秒，可通过 <code>SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS</code> 调整）。表结构、数据（含 <code>TEXT</code>/<code>BLOB</code>/离页 <code>JSON</code>）、自增号段上界、外键约束、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。</li>
+<li><strong>分阶段无损恢复（自引用/循环外键 + 自增水位保护）</strong>：备份按 <strong>建表（不含外键，保留主键/唯一键/索引）→ 导入数据 → <code>ALTER TABLE ... AUTO_INCREMENT = N</code> 恢复序列水位 → <code>ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...</code> 分批校验并恢复外键 → 视图与触发器</strong> 顺序输出（SQL 与 JSONL 均支持）。自引用与跨表循环外键无需手工调整导入顺序，大表外键校验按列裁剪并分批读取以受控在默认 64 MiB 内存配额内，且自增水位只升不降并同步持久化，避免恢复后复用已删除的自增 ID。</li>
+<li><strong>按主键 / <code>_rowid</code> 预算分批</strong>：在存储扫描层限制每批行数与字节数，从上一批最后存储键继续推进（支持复合主键与无显式主键表的内部 <code>_rowid</code>），并将扫描、解码与序列化纳入每批内存预算。在默认 64 MiB 查询内存配额下大表导出仅增加批次数而不膨胀峰值内存；若单行本身超预算则明确报告表名和主键/<code>_rowid</code>。</li>
+<li><strong>原子发布备份文件</strong>：先写入目标路径同目录的隐藏临时文件，全部页读取、写入并 <code>sync_all</code> 成功后原子重命名为 <code>--output</code>；若中途读取失败、快照失效或磁盘写满，自动清理临时文件、释放服务端快照 Pin、保留原有备份文件完好并返回非零退出码。</li>
+</ul>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 导出为 SQL 文件（可附加 --as-of-lsn &lt;LSN&gt; 导出历史快照）</span>
+./target/release/simpledb-cli dump \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--tenant</span> acme \
+  <span class="hljs-attr">--api-key</span> <span class="hljs-string">&quot;<span class="hljs-variable">$SIMPLEDB_API_KEY</span>&quot;</span> \
+  <span class="hljs-attr">--format</span> sql \
+  <span class="hljs-attr">--output</span> backup.sql
+
+<span class="hljs-comment"># 也支持 JSONL 格式导出</span>
+./target/release/simpledb-cli dump \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--format</span> jsonl \
+  <span class="hljs-attr">--output</span> backup.jsonl
+
+<span class="hljs-comment"># 幂等分批导入（--format auto 自动识别 sql / jsonl）</span>
+./target/release/simpledb-cli load \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--tenant</span> acme-restored \
+  <span class="hljs-attr">--api-key</span> <span class="hljs-string">&quot;<span class="hljs-variable">$TARGET_API_KEY</span>&quot;</span> \
+  <span class="hljs-attr">--input</span> backup.sql \
+  <span class="hljs-attr">--batch-size</span> 100</code></pre></div><h2 id="part-2">离线时间点恢复（单机 PITR）</h2>
+<p>非破坏性恢复至全新目标存储路径，支持按精确 LSN 或 RFC 3339 时间戳恢复（纯对象存储 / 本地文件离线流式恢复）：</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 按时间戳恢复</span>
+./target/release/simpledb pitr \
+  <span class="hljs-attr">--source</span> s3://my-bucket/node-1 \
+  <span class="hljs-attr">--target</span> s3://my-bucket/node-1-restored \
+  <span class="hljs-attr">--to-time</span> 2026-12-07T10:30:00Z
+
+<span class="hljs-comment"># 按 LSN 恢复</span>
+./target/release/simpledb pitr \
+  <span class="hljs-attr">--source</span> file:///tmp/simpledb-data \
+  <span class="hljs-attr">--target</span> file:///tmp/simpledb-restored \
+  <span class="hljs-attr">--to-lsn</span> 1250</code></pre></div><h2 id="part-3">在线租户时间点克隆（<code>POST /v1/admin/pitr/clone</code>）</h2>
+<p>在运行中实例内直接将某租户在指定历史 <code>as_of_lsn</code> 的一致状态安全克隆为新租户（自动 Pin 快照防 GC 并返回新租户 API Key）：</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST http://127.0.0.1:8080/v1/admin/pitr/clone \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Authorization: Bearer my-secret-admin-token&#x27;</span> \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Content-Type: application/json&#x27;</span> \
+  <span class="hljs-attr">-d</span> <span class="hljs-string">&#x27;{&quot;source_tenant&quot;:&quot;acme&quot;,&quot;target_tenant&quot;:&quot;acme-staging&quot;,&quot;as_of_lsn&quot;:1200}&#x27;</span></code></pre></div><h2 id="part-4">Multi-Raft 集群 S3 校验、退役与重建</h2>
+<p>Multi-Raft 集群的灾备基线检查、历史水位推进与全簇重建均通过 <code>simpledb cluster</code> 子命令完成（详见 <a href="docs/cluster.html">NATIVE_CLUSTER.md</a>）：</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 离线校验 S3 恢复基线完整性</span>
+./target/release/simpledb cluster verify-native-base <span class="hljs-attr">--file</span> cluster.json
+
+<span class="hljs-comment"># 检查归档对象链与历史水位（无需旧节点在线，直接传入源 S3 前缀）</span>
+./target/release/simpledb cluster inspect-archive <span class="hljs-attr">--source</span> s3://my-bucket/native-cluster
+
+<span class="hljs-comment"># 从已隔离的源 S3 归档独立重建全新一代 Multi-Raft 集群（零本地卷依赖）</span>
+./target/release/simpledb cluster restore-native \
+  <span class="hljs-attr">--source</span> s3://my-bucket/native-cluster \
+  <span class="hljs-attr">--target</span> new-cluster.json \
+  <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-subst">$(uuidgen)</span>&quot;</span> \
+  <span class="hljs-attr">--isolation</span> isolation.json</code></pre></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/kubernetes.html">上一篇<strong>Kubernetes 运维</strong></a>
+            <a rel="next" href="docs/operations.html">下一篇<strong>监控与租户管理</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/backup.html#part-1">simpledb-cli 逻辑快照导出与幂等导入</a><a href="docs/backup.html#part-2">离线时间点恢复（单机 PITR）</a><a href="docs/backup.html#part-3">在线租户时间点克隆（POST /v1/admin/pitr/clone）</a><a href="docs/backup.html#part-4">Multi-Raft 集群 S3 校验、退役与重建</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

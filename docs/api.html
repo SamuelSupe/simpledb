@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>HTTP API 参考 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 应用开发 · HTTP API 参考">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" aria-current="page">HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>应用开发</div>
+          <article>
+            <h1>HTTP API 参考</h1>
+            <h2 id="part-1">核心 HTTP 请求/响应头</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Header</th>
+<th>方向</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Header"><code>Authorization: Bearer &lt;token&gt;</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">数据面传租户 API Key；<code>/v1/admin/*</code> 传 <code>--admin-token</code>。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Tenant</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">租户 Slug（默认 <code>default</code>；仅允许小写 ASCII 字母、数字、<code>_</code>、<code>-</code>，最长 64 字符）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Database</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">目标数据库名（默认 <code>default</code>）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-Tx-Id</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">交互式事务 ID。</td>
+</tr>
+<tr><td data-label="Header"><code>Idempotency-Key</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 <code>409</code>。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Min-LSN</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">因果一致性水位（Read-Your-Writes）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-As-Of-LSN</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">历史时间旅行快照 LSN（支持历史 Schema 一致性读取）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Cluster-UUID</code> / <code>X-DB-Generation</code></td>
+<td data-label="方向">请求/响应</td>
+<td data-label="说明">Multi-Raft 集群身份与代际绑定头（通过 <code>GET /v1/identity</code> 发现，代际不匹配返回 <code>409 GENERATION_MISMATCH</code>）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-SimpleDB-Tx-Id</code></td>
+<td data-label="方向">请求/响应</td>
+<td data-label="说明">写事务回执标识，可通过 <code>GET /v1/tx/status/{tx_id}</code> 对结果未知的提交做原子查证。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Durability</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">持久化级别：<code>sync</code>（默认，WAL/Raft 落盘后应答）或 <code>async</code>（内存确认并异步串行落盘）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Async-DDL</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">设为 <code>true</code> 时，<code>CREATE INDEX</code> 立即返回并在后台异步回填。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-Timeout-Ms</code></td>
+<td data-label="方向">请求</td>
+<td data-label="说明">整个查询请求的超时（毫秒），也可通过请求体 <code>timeout_ms</code> 指定。可用 <code>/*+ MAX_EXECUTION_TIME(N) */</code> 缩短单条语句的限时。</td>
+</tr>
+<tr><td data-label="Header"><code>traceparent</code> / <code>X-DB-Trace-Id</code></td>
+<td data-label="方向">请求/响应</td>
+<td data-label="说明">W3C 分布式链路追踪透传与返回 Trace ID。</td>
+</tr>
+<tr><td data-label="Header"><code>X-DB-LSN</code> / <code>X-DB-Node-Role</code> / <code>X-DB-Execution-Ms</code></td>
+<td data-label="方向">响应</td>
+<td data-label="说明">当前响应对应的 LSN、节点角色与耗时（ms）。</td>
+</tr>
+</tbody>
+</table></div><p>没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，<code>SELECT n FROM slots WHERE id=1</code> 和 <code>SELECT n FROM slots WHERE id=22</code> 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。</p>
+<p>带有简单整数比较条件的 <code>SELECT</code> 也可复用解析结果。例如，<code>WHERE n=4 AND id&gt;=2 ORDER BY id LIMIT 1</code> 中的两个整数每次单独绑定，排序和条数限制保持原样。只有在解析树确认每个替换位置都是 <code>WHERE</code> 内列比较的右操作数时才复用。包含引号、注释或其他数值类型的条件交给原解析路径处理。</p>
+<p>主键定位的单列更新还会检查是否能直接修改已解码的行内值。仅当表没有生成列或 JSON 列、所有二级索引都是不依赖目标列的普通 B 树、行结构完整且全部行内存储时，才复用未变的列并跳过索引键重算。新增索引或表结构变化后重新判断。行锁、冲突检查、类型转换、非空约束和事务回滚沿用原有规则。</p>
+<p>非锁定的主键或二级索引有序扫描可以下推行数限制时，首批最多读取结果所需的键数，包含偏移量。过滤后行数不足时，在同一个快照上从上一次读取的位置继续扫描。所有分页共用扫描行数与内存配额。</p>
+<p>优化器优先使用已有表统计中的总行数。只有缺少统计时，才会从内存表和 SST 估算总行数。当单侧范围超出采样直方图边界时，优化器会按至少一个样本的权重估计选择率，降低持续追加数据时误选大范围扫描的概率。</p>
+<p>请求分流时，SELECT 和 WITH 语句在一次词法扫描中检查锁定读、LAST_INSERT_ID 和公共表表达式中的写操作。普通注释可以出现在锁定子句的关键词之间。引号内的内容和点号后的列名不会被当作锁定关键词。</p>
+<p>点查发现可见版本后，会跳过最大时间戳不超过该版本的 L0 文件。删除标记也参与判断，历史快照仍可读到当时的值。</p>
+<p>Primary 上的普通自动提交 <code>SELECT</code> 可以在最新的可读快照上完成，即使更晚的同步提交仍在落盘。<code>X-DB-LSN</code> 对应该查询实际读取的快照。携带 <code>X-DB-Min-LSN</code> 时，快照至少达到指定水位。<code>X-DB-As-Of-LSN</code> 仍指定确切快照。通过配置 <code>storage.readable_snapshots=false</code> 可恢复读取最新应用快照后等待持久化的路径。</p>
+<p>Primary 在为事务分配提交 LSN 前检查 WAL 队列。默认最多允许 1,024 笔待写事务、全局约 64 MiB 和每租户约 32 MiB 的待处理写入。最老待写入超过 1 秒时暂停接纳新事务并返回可重试的 <code>503</code>。可以通过 <code>storage.wal_max_pending_transactions</code>、<code>wal_max_pending_bytes</code>、<code>wal_max_pending_tenant_bytes</code> 和 <code>wal_max_pending_age_ms</code> 调整，年龄设为 <code>0</code> 时跳过年龄检查。单笔大型事务可以占用整个相关字节预算并维持原子性。异步确认后预算仍保留到持久化结束。自适应合批从上一次同步批次发出时开始计时，空闲后的首笔写入可以立即发出。有前一批仍在落盘时，等待其完成的时间由 <code>group_commit_interval_ms</code> 限制，最多 5 ms。<code>storage.adaptive_group_commit=false</code> 恢复固定的同步合批等待。</p>
+<p>在原生 Multi-Raft 集群中，每个数据组分别维护待处理请求与编码体积准入上限，并在切主、S3 恢复或锁冲突时返回可重试错误或通过 <code>POST /v1/recovery/lookup</code> / <code>GET /v1/tx/status/{tx_id}</code> 核对结果。持续过载时仍会返回 <code>503</code>。</p>
+<p>指标 <code>simpledb_wal_admission_rejected_oldest_age_total</code> 统计笔数、全局字节和租户字节均有余量，但因最老待写事务达到时限而被拒绝的请求。它是 <code>simpledb_wal_admission_rejected_total</code> 的子集。在待写事务数量很少时，连续多个慢同步批次也可能让最老事务的累计等待超过时限。可同时观察 <code>simpledb_wal_oldest_pending_us</code>、<code>simpledb_wal_pending_transactions</code> 和 <code>simpledb_durable_lsn</code> 来定位这种停顿。</p>
+<h2 id="part-2">私有本地卷上的追加 WAL 模式（单机）</h2>
+<p>停写后把完整数据卷复制到独立的本地卷，仅挂载给一个单机 Primary。在节点 JSON 中设置 <code>{&quot;storage&quot;:{&quot;local_append_wal&quot;:true}}</code>，用 <code>simpledb primary --config node.json --storage file:///data</code> 启动。首次打开会转换该副本的 WAL 目录，要求独占本地卷。</p>
+<p>每个同步批次追加一帧，包含原有 WAL 段、序号、任期、校验和及完成标记。活动日志的数据同步成功后，提交器才确认该批次。活动日志达到 2,048 帧或 8 MiB 时，下一次追加先把原文件封存，完成封存目录同步，再原子替换活动文件并同步卷目录。单个大事务可以完整跨过软上限。Linux 使用数据同步方式打开活动文件，通过向量写一次提交帧头、负载和完成标记；只有完整帧写入成功后才应答。其余平台对完整帧显式执行数据同步。正常写入时无需为每帧创建旧格式文件。回收整个封存文件时可直接删除，部分回收和离线导出会先转换为旧格式段。</p>
+<p>重启校验封存文件和活动日志，重新建立每帧的位置索引。只有活动日志末尾未完成的帧可截除。完整帧损坏、封存文件截断或与另一份有效历史内容冲突会使恢复失败。停止 Primary 后可直接执行离线 PITR，或通过 <code>simpledb wal-export --storage file:///data</code> 将其导出为标准对象存储 WAL 文件。</p>
+<p><code>/v1/metrics</code> 导出可读 LSN、WAL 待处理笔数和字节、最老待写入年龄，以及合批排队、编码、持久化和可见性等待累计时间（<code>_us_total</code>，单位微秒）。</p>
+<h2 id="part-3">数据面端点</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>方法与路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="方法与路径"><code>POST /v1/query</code></td>
+<td data-label="说明">执行单条参数化 SQL 或以分号分隔的多条 SQL，按顺序返回结果</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/query/batch</code></td>
+<td data-label="说明">1-RTT 管线化批量查询：<code>{&quot;queries&quot;: [{&quot;sql&quot;: &quot;...&quot;, &quot;params&quot;: [...]}]}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/query/stream</code></td>
+<td data-label="说明">真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/dump/sessions</code> · <code>.../scan</code> · <code>DELETE /v1/dump/sessions/{id}</code></td>
+<td data-label="说明">固定持久化快照的分批逻辑导出会话：复用 <code>pin_snapshot</code> 防 Compaction 回收，按主键/隐式 <code>_rowid</code> 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST / GET /v1/prepare</code> · <code>DELETE /v1/prepare/{stmt_id}</code></td>
+<td data-label="说明">服务端 Prepared Statement 缓存注册、列出与释放</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/execute</code></td>
+<td data-label="说明">按 <code>stmt_id</code> 与 <code>params</code> 执行已缓存的 Prepared Statement</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/identity</code></td>
+<td data-label="说明">查询 Multi-Raft 集群身份（<code>cluster_uuid</code>、<code>generation</code>）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/recovery/lookup</code></td>
+<td data-label="说明">跨切主或跨代际按原身份、作用域、幂等键与请求摘要查证已提交结果（不推进当前会话水位）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/tx/status/{tx_id}</code></td>
+<td data-label="说明">按事务回执 ID 查证提交状态与 <code>commit_lsn</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/auth/oidc/config</code> · <code>GET /v1/auth/me</code></td>
+<td data-label="说明">获取 OIDC Discovery 公开配置（供 Studio UI PKCE 登录）与查询当前认证主体/RBAC 角色</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/tx/begin</code></td>
+<td data-label="说明">开启交互式事务：<code>{&quot;isolation&quot;: &quot;repeatable_read&quot;, &quot;read_only&quot;: false}</code> → 返回 <code>tx_id</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/tx/commit</code></td>
+<td data-label="说明">提交交互式事务：<code>{&quot;tx_id&quot;: &quot;...&quot;}</code>（支持 <code>Idempotency-Key</code>）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/tx/rollback</code></td>
+<td data-label="说明">回滚交互式事务：<code>{&quot;tx_id&quot;: &quot;...&quot;}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/tx/batch</code></td>
+<td data-label="说明">1-RTT 原子批事务：<code>{&quot;statements&quot;: [{&quot;sql&quot;: &quot;...&quot;, &quot;params&quot;: [...]}]}</code>（支持 <code>Idempotency-Key</code>）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/health</code> / <code>GET /v1/ready</code></td>
+<td data-label="说明">节点健康检查与当前 <code>visible_lsn</code> / <code>writer_epoch</code>（被围栏降级时返回 <code>503</code>）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/metrics</code></td>
+<td data-label="说明">Prometheus 文本格式指标</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/openapi.json</code> / <code>GET /v1/docs</code></td>
+<td data-label="说明">OpenAPI 3.1 规范与交互式文档页面</td>
+</tr>
+</tbody>
+</table></div><h3>一次提交多条 SQL</h3>
+<p>在 Multi-Raft 分布式集群中，包含分区表操作的多语句脚本需单独提交，或使用 <code>/v1/tx/batch</code> 提交原子分布式 DML；单机非分区表可在同一个 <code>sql</code> 字符串中提交多条分号分隔的语句。下面的示例在空库中调用三次 <code>POST /v1/query</code>，依次建表并写入数据、替换索引、查询分页和总数。字符串、带引号的标识符和注释中的分号不会分隔语句。</p>
+<div class="snippet"><div class="codebar">PYTHON<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">from</span> simpledb_sdk <span class="hljs-keyword">import</span> SimpleDbClient
+
+db = SimpleDbClient(<span class="hljs-string">&quot;http://127.0.0.1:8000&quot;</span>)
+db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&#x27;&#x27;&#x27;CREATE TABLE test_multi_sql (
+    seq INT PRIMARY KEY, scriptSetId VARCHAR(64), KEY SCRIPT_TASK_ID (scriptSetId)
+);
+INSERT INTO test_multi_sql VALUES (1, &#x27;a;b&#x27;), (2, &#x27;b&#x27;), (3, &#x27;c&#x27;);&#x27;&#x27;&#x27;</span>)
+db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&#x27;&#x27;&#x27;ALTER TABLE test_multi_sql DROP INDEX SCRIPT_TASK_ID;
+ALTER TABLE test_multi_sql ADD INDEX SCRIPT_SET_ID (scriptSetId);&#x27;&#x27;&#x27;</span>)
+page, count = db.<span class="hljs-title function_ invoke__">query</span>(<span class="hljs-string">&#x27;&#x27;&#x27;SELECT seq, scriptSetId FROM test_multi_sql ORDER BY seq LIMIT 2 OFFSET 0;
+SELECT COUNT(&#x27;*&#x27;) AS `totalCount` FROM test_multi_sql;&#x27;&#x27;&#x27;</span>).<span class="hljs-property">results</span>
+<span class="hljs-keyword">assert</span> page.<span class="hljs-property">rows</span> == [[<span class="hljs-number">1</span>, <span class="hljs-string">&quot;a;b&quot;</span>], [<span class="hljs-number">2</span>, <span class="hljs-string">&quot;b&quot;</span>]]
+<span class="hljs-keyword">assert</span> count.<span class="hljs-property">column</span>s[<span class="hljs-number">0</span>][<span class="hljs-string">&quot;name&quot;</span>] == <span class="hljs-string">&quot;totalCount&quot;</span> <span class="hljs-keyword">and</span> count.<span class="hljs-property">rows</span> == [[<span class="hljs-number">3</span>]]</code></pre></div><ul>
+<li>单条语句仍返回顶层 <code>columns</code> 和 <code>rows</code>。多条语句的顶层这两个数组为空，<code>results</code> 按执行顺序为每条语句保留一个结果，包括建表和写入。顶层 <code>rows_affected</code> 为合计值，<code>lsn</code> 为最大值，<code>last_insert_id</code> 取最后一个非空值。Python DB-API 用 <code>cursor.nextset()</code> 切换到下一项。</li>
+<li>共享一个参数数组。<code>?</code> 按整段 SQL 中出现的顺序取值，<code>$1</code> 始终引用第一个参数。<code>USE</code> 会改变后续语句的当前库。每次最多提交 4096 条非空语句，共享请求超时和结果内存预算，按语句数计入配额。</li>
+<li>首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 <code>error.statement_index</code>。自动提交时，先前成功的写入保留。用相同的 <code>Idempotency-Key</code> 和相同请求重试时，已有提交记录的写入不会重复执行，查询会重新读取数据。</li>
+<li>多条查询默认各自读取快照。分页与总数需要同一快照时，请使用可重复读事务。传入 <code>X-Tx-ID</code> 时沿用已有事务，DDL 仍会隐式提交。需要整批 DML 一起回滚时可使用 <code>/v1/tx/batch</code>。</li>
+<li>事务控制和预处理语句请单独发送。流式查询、预处理接口以及批量接口的每一项仍只接收一条语句。表锁仍需在同一 <code>X-DB-Session-ID</code> 下执行。</li>
+</ul>
+<h3><code>curl</code> 事务调用示例</h3>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 1. 单条写入（带幂等键）</span>
+curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST http://127.0.0.1:8000/v1/query \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Content-Type: application/json&#x27;</span> \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;X-DB-Tenant: default&#x27;</span> \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Idempotency-Key: order-create-001&#x27;</span> \
+  <span class="hljs-attr">-d</span> <span class="hljs-string">&#x27;{&quot;sql&quot;:&quot;INSERT INTO users (name, profile) VALUES (?, ?)&quot;,&quot;params&quot;:[&quot;Carol&quot;,&quot;{\&quot;city\&quot;:\&quot;Beijing\&quot;}&quot;]}&#x27;</span>
+
+<span class="hljs-comment"># 2. 1-RTT 原子转账事务</span>
+curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST http://127.0.0.1:8000/v1/tx/batch \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Content-Type: application/json&#x27;</span> \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Idempotency-Key: transfer-001&#x27;</span> \
+  <span class="hljs-attr">-d</span> <span class="hljs-string">&#x27;{
+    &quot;statements&quot;: [
+      {&quot;sql&quot;:&quot;UPDATE accounts SET bal = bal - ? WHERE id = ?&quot;,&quot;params&quot;:[100, 1]},
+      {&quot;sql&quot;:&quot;UPDATE accounts SET bal = bal + ? WHERE id = ?&quot;,&quot;params&quot;:[100, 2]}
+    ]
+  }&#x27;</span></code></pre></div><h2 id="part-4">管控面与诊断端点（需携带管理员 Bearer Token）</h2>
+<h3>多租户与 API Key 管控</h3>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>方法与路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/tenants</code></td>
+<td data-label="说明">列出所有租户与精确存储占用</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/tenants</code></td>
+<td data-label="说明">创建租户并返回初始密钥：<code>{&quot;slug&quot;: &quot;acme&quot;, &quot;quota&quot;: {...}}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET / PATCH / DELETE /v1/admin/tenants/{slug}</code></td>
+<td data-label="说明">查询 / 更新状态与配额 / 安全删除租户（冻结写入并中止活跃事务）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/tenants/{slug}/keys</code></td>
+<td data-label="说明">签发租户 API Key：<code>{&quot;role&quot;: &quot;read_write&quot;, &quot;rbac_roles&quot;: [&quot;app_dml&quot;], &quot;grants&quot;: [...]}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>DELETE /v1/admin/tenants/{slug}/keys/{key_id}</code></td>
+<td data-label="说明">吊销指定 API Key</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET / POST /v1/admin/tenants/{slug}/roles</code> · <code>DELETE .../roles/{role}</code></td>
+<td data-label="说明">管理租户自定义库/表级 RBAC 角色（支持 <code>select</code>/<code>insert</code>/<code>update</code>/<code>delete</code>/<code>ddl</code>/<code>admin</code> 权限分离）</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/compact</code></td>
+<td data-label="说明">手动触发存储 Compaction</td>
+</tr>
+</tbody>
+</table></div><h3>实时诊断与在线作业</h3>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>方法与路径</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/slow-queries?limit=100</code></td>
+<td data-label="说明">查询最近慢查询环形缓冲区</td>
+</tr>
+<tr><td data-label="方法与路径"><code>PATCH /v1/admin/diagnostics/config</code></td>
+<td data-label="说明">动态调整慢查询阈值：<code>{&quot;slow_query_threshold_ms&quot;: 50}</code></td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/locks</code></td>
+<td data-label="说明">查看实时锁表快照</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/deadlocks</code></td>
+<td data-label="说明">查看最近死锁环路记录</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/txns</code></td>
+<td data-label="说明">查看当前活跃交互式事务列表</td>
+</tr>
+<tr><td data-label="方法与路径"><code>POST /v1/admin/diagnostics/txns/{tx_id}/kill</code></td>
+<td data-label="说明">强制查杀指定阻塞事务并唤醒等待者</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/diagnostics/audit</code></td>
+<td data-label="说明">查询结构化安全与管控审计日志</td>
+</tr>
+<tr><td data-label="方法与路径"><code>GET /v1/admin/jobs/indexes</code></td>
+<td data-label="说明">查看在线 <code>CREATE INDEX</code> 异步回填任务状态</td>
+</tr>
+</tbody>
+</table></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/transactions.html">上一篇<strong>分区与分布式事务</strong></a>
+            <a rel="next" href="docs/proxy.html">下一篇<strong>MySQL 代理</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/api.html#part-1">核心 HTTP 请求/响应头</a><a href="docs/api.html#part-2">私有本地卷上的追加 WAL 模式（单机）</a><a href="docs/api.html#part-3">数据面端点</a><a href="docs/api.html#part-4">管控面与诊断端点（需携带管理员 Bearer Token）</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

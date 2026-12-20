@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>监控与租户管理 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 部署与运维 · 监控与租户管理">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" aria-current="page">监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>部署与运维</div>
+          <article>
+            <h1>监控与租户管理</h1>
+            <h2 id="part-1">审计外送与 OpenTelemetry 分布式追踪</h2>
+<p>启动 <code>primary</code> 时可同时启用三路非阻塞审计导出与 OTLP 链路追踪：</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>./target/release/simpledb primary \
+  <span class="hljs-attr">--listen</span> 127.0.0.1:8080 \
+  <span class="hljs-attr">--storage</span> s3://my-bucket/node-1 \
+  <span class="hljs-attr">--slow-query-ms</span> 50 \
+  <span class="hljs-attr">--audit-storage</span> s3://my-bucket/audit-logs \
+  <span class="hljs-attr">--audit-webhook</span> https://siem.example.com/hook \
+  <span class="hljs-attr">--audit-webhook-secret</span> my-hmac-secret \
+  <span class="hljs-attr">--otlp-logs-endpoint</span> http://127.0.0.1:4318/v1/logs \
+  <span class="hljs-attr">--otlp-traces-endpoint</span> http://127.0.0.1:4318/v1/traces</code></pre></div><ul>
+<li>Webhook 外送自动携带 <code>X-SimpleDB-Signature</code>（RFC 2104 HMAC-SHA256 签名）。</li>
+<li>客户端携带 W3C <code>traceparent</code> 请求头时，服务端自动串联父子 Span 并在响应头回传 <code>X-DB-Trace-Id</code>。</li>
+</ul>
+<h2 id="part-2">Prometheus 监控指标</h2>
+<p>访问任意节点的 <code>GET /v1/metrics</code>，重点关注：</p>
+<ul>
+<li><code>simpledb_tenant_queries_total</code> / <code>simpledb_tenant_writes_total</code> / <code>simpledb_tenant_rate_limited_total</code> / <code>simpledb_tenant_approx_storage_bytes</code> / <code>simpledb_tenant_memory_bytes_in_use</code></li>
+<li><code>simpledb_slow_queries_total</code> / <code>simpledb_deadlocks_total</code> / <code>simpledb_held_locks</code> / <code>simpledb_auth_failures_total</code></li>
+<li><code>simpledb_visible_lsn</code> / <code>simpledb_writer_epoch</code> / <code>simpledb_active_txns</code></li>
+<li><code>simpledb_block_cache_hits_l1_total</code> / <code>simpledb_block_cache_hits_l2_total</code> / <code>simpledb_block_cache_misses_total</code></li>
+<li><code>simpledb_audit_exported_total</code> / <code>simpledb_audit_dropped_total</code></li>
+</ul>
+<h2 id="part-3">多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO</h2>
+<h3>1. 多云对象存储 URI（Apache OpenDAL 0.59）</h3>
+<p>除 <code>memory://</code>、<code>file:///path</code>、<code>s3://bucket/prefix</code> 外，SimpleDB 原生支持：</p>
+<ul>
+<li><strong>Google Cloud Storage</strong>：<code>gs://my-bucket/node-1</code>（支持 <code>GOOGLE_APPLICATION_CREDENTIALS</code> / <code>GCS_ENDPOINT</code> / <code>?credential_path=...</code>）</li>
+<li><strong>Azure Blob Storage</strong>：<code>azblob://my-container/node-1</code>（支持 <code>AZURE_STORAGE_ACCOUNT_NAME</code> / <code>AZURE_STORAGE_ACCOUNT_KEY</code> / <code>AZURE_STORAGE_SAS_TOKEN</code>）</li>
+<li><strong>阿里云 OSS</strong>：<code>oss://my-bucket/node-1?endpoint=https://oss-cn-hangzhou.aliyuncs.com</code>（支持 <code>OSS_ACCESS_KEY_ID</code> / <code>OSS_ACCESS_KEY_SECRET</code>）</li>
+<li><strong>Cloudflare R2</strong>：<code>r2://my-bucket/node-1?account_id=&lt;id&gt;</code>（支持 <code>CLOUDFLARE_ACCOUNT_ID</code> / <code>R2_ACCESS_KEY_ID</code> / <code>R2_SECRET_ACCESS_KEY</code>）</li>
+</ul>
+<h3>2. 多租户 QoS 与 Compaction I/O 限速</h3>
+<ul>
+<li><strong>内存与超时配额</strong>：创建/更新租户时可在 <code>quota</code> 中设置 <code>max_query_memory_bytes</code>（默认 64 MiB）、<code>max_tenant_memory_bytes</code>（默认 256 MiB）、<code>max_query_timeout_ms</code>（默认 30s），防止单条大查询拖垮集群。</li>
+<li><strong>后台 Compaction I/O 限速</strong>：启动节点时传入 <code>--compaction-io-limit-bps 67108864</code>（或环境变量 <code>SIMPLEDB_COMPACTION_IO_LIMIT_BPS</code> / JSON 配置 <code>storage.compaction_io_limit_bytes_per_sec</code>），平滑限制后台合并带宽，保障在线 P99 延迟。</li>
+</ul>
+<h3>3. 库/表级 RBAC 与 OIDC/JWT SSO</h3>
+<ul>
+<li>在节点配置 <code>simpledb.json</code> 中启用 <code>oidc</code>（支持 <code>HS256</code>、<code>RS256</code>、<code>ES256</code> 与自动 JWKS 缓存刷新）；</li>
+<li>通过 <code>POST /v1/admin/tenants/{slug}/roles</code> 定义库/表通配权限角色（如 <code>public_*</code> 只读、<code>app.*</code> DML、<code>app.*</code> DDL 独立分离），签发绑定 <code>rbac_roles</code> 的 API Key 或通过 OIDC JWT <code>roles</code> Claim 映射权限；</li>
+<li>打开 <strong>SimpleDB Studio (<code>/ui</code>)</strong> 连接弹窗，可切换 <strong>OIDC SSO / JWT</strong> 模式一键发起 PKCE S256 登录或粘贴 JWT，顶栏自动展示当前认证主体与角色。</li>
+</ul>
+<h2 id="part-4">内置性能压测工具</h2>
+<h3>1. 进程内引擎微基准（测试 SQL / SST / JSON 倒排 / JSON Schema / 窗口 / 外键 / Spill / 子查询）</h3>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>./target/release/simpledb bench-inproc <span class="hljs-attr">--rows</span> 500 <span class="hljs-attr">--iters</span> 50000</code></pre></div><h3>2. 真实 HTTP 集群压测（支持 <code>point-read</code>、<code>point-write</code>、<code>oltp-rw</code>、<code>oltp-batch</code>、<code>bank-transfer</code>、<code>json-oltp</code>）</h3>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 混合 80/20 读写压测（32 并发，10 秒）</span>
+./target/release/simpledb-cli bench \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--workload</span> oltp-rw \
+  <span class="hljs-attr">--concurrency</span> 32 \
+  <span class="hljs-attr">--duration-secs</span> 10 \
+  <span class="hljs-attr">--durability</span> <span class="hljs-built_in">sync</span>
+
+<span class="hljs-comment"># 高吞吐批管线读压测（每批 100 条）</span>
+./target/release/simpledb-cli bench \
+  <span class="hljs-attr">--url</span> http://127.0.0.1:8000 \
+  <span class="hljs-attr">--workload</span> oltp-batch \
+  <span class="hljs-attr">--concurrency</span> 32 \
+  <span class="hljs-attr">--duration-secs</span> 10 \
+  <span class="hljs-attr">--batch-size</span> 100</code></pre></div><h2 id="part-5">常见问题排查（FAQ）</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>现象</th>
+<th>排查建议</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="现象">写请求返回 <code>503 WriterFenced</code> / 健康检查 <code>503</code></td>
+<td data-label="排查建议">当前节点已被安全围栏或所在 Raft 组暂未选出 Leader；使用 <code>simpledb cluster native-status</code> 检查各组任期、Leader 与 <code>fault</code> 字段，并通过 <code>GET /v1/tx/status/{tx_id}</code> 核对结果未知的提交。</td>
+</tr>
+<tr><td data-label="现象">开启 <code>--auth-enabled</code> 后请求报 <code>401</code></td>
+<td data-label="排查建议">数据面需通过 <code>POST /v1/admin/tenants</code> 创建租户获取 API Key（<code>Authorization: Bearer &lt;key&gt;</code>），管理接口需传入与 <code>--admin-token</code> 一致的 Bearer Token。</td>
+</tr>
+<tr><td data-label="现象">Multi-Raft 请求返回 <code>409 GENERATION_MISMATCH</code></td>
+<td data-label="排查建议">集群已发生 S3 恢复或代际切换；重新调用 <code>GET /v1/identity</code> 获取新的 <code>cluster_uuid</code> 与 <code>generation</code> 后建立新连接。</td>
+</tr>
+</tbody>
+</table></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/backup.html">上一篇<strong>备份与恢复</strong></a>
+            
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/operations.html#part-1">审计外送与 OpenTelemetry 分布式追踪</a><a href="docs/operations.html#part-2">Prometheus 监控指标</a><a href="docs/operations.html#part-3">多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">内置性能压测工具</a><a href="docs/operations.html#part-5">常见问题排查（FAQ）</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

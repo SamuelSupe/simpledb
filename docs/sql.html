@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>SQL 与 JSONB · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 应用开发 · SQL 与 JSONB">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" aria-current="page">SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>应用开发</div>
+          <article>
+            <h1>SQL 与 JSONB</h1>
+            <p>SimpleDB 兼容 MySQL 常用 SQL 语法，支持以下核心能力：</p>
+<h2 id="part-1">表定义、约束与大小写不敏感 Collation</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> departments (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  code <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">32</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_general_ci <span class="hljs-keyword">UNIQUE</span> <span class="hljs-keyword">NOT NULL</span>
+);
+
+<span class="hljs-keyword">CREATE TABLE</span> employees (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span> AUTO_INCREMENT,
+  dept_id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span>,
+  email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">128</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_unicode_ci <span class="hljs-keyword">UNIQUE</span> <span class="hljs-keyword">NOT NULL</span>,
+  salary <span class="hljs-type">DECIMAL</span>(<span class="hljs-number">12</span>, <span class="hljs-number">2</span>) <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">CHECK</span> (salary <span class="hljs-operator">&gt;</span> <span class="hljs-number">0</span>),
+  <span class="hljs-keyword">FOREIGN KEY</span> (dept_id) <span class="hljs-keyword">REFERENCES</span> departments(id) <span class="hljs-keyword">ON</span> <span class="hljs-keyword">DELETE</span> CASCADE <span class="hljs-keyword">ON</span> <span class="hljs-keyword">UPDATE</span> RESTRICT
+);</code></pre></div><ul>
+<li>支持 <code>CHECK</code> 约束与外键 <code>RESTRICT</code> / <code>NO ACTION</code> / <code>CASCADE</code> / <code>SET NULL</code> 递归级联。</li>
+<li>支持 <code>utf8mb4_bin</code>、<code>utf8mb4_general_ci</code>、<code>utf8mb4_unicode_ci</code> 与查询内显式 <code>COLLATE</code>。</li>
+</ul>
+<p>新建表的文本和枚举列默认使用 MySQL 5.7 的 <code>utf8mb4_general_ci</code> 权重进行比较、唯一性检查和排序。标识符需要区分大小写时可显式声明 <code>COLLATE utf8mb4_bin</code>。已有表沿用元数据中保存的排序规则。中文列表可用 <code>ORDER BY CONVERT(fileName USING gbk), id</code>，其中 <code>id</code> 用来固定同权重文件名的分页顺序。MySQL 的 TINY、MEDIUM 和 LONG 文本及二进制大对象声明分别映射到 SimpleDB 的 TEXT 和 BLOB 存储类型。</p>
+<p><code>ENUM('refused','completed')</code> 读回成员文本，按声明顺序排序，严格模式拒绝未声明的成员。<code>DECIMAL(p,s)</code> 支持最多 38 位有效数字；通过 HTTP 传金额时可使用字符串或带类型的十进制参数保留精度。无符号整数支持各自的完整范围，<code>BIGINT UNSIGNED</code> 最大为 <code>18446744073709551615</code>。</p>
+<p><code>ON UPDATE CURRENT_TIMESTAMP(6)</code> 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。<code>UTC_TIMESTAMP(6)</code> 提供微秒精度。<code>ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER</code> 同时调整旧行的列位置。批量插入时，<code>last_insert_id</code> 返回首个自动生成的 ID。</p>
+<h3>MySQL 字符集、索引升级和建表语句</h3>
+<p>从 v1.9.2 起，可以在固定使用 <code>utf8mb4</code> 的 HTTP 连接上执行 <code>SET NAMES</code>。<code>SET NAMES utf8mb4</code> 和 <code>SET NAMES 'utf8mb4'</code> 均可用，不需要预先创建 SQL 会话。其他字符集会返回错误。下面的三个连接变量也可用 <code>SHOW VARIABLES</code> 查询。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SET</span> NAMES <span class="hljs-string">&#x27;utf8mb4&#x27;</span>;
+<span class="hljs-keyword">SELECT</span> @<span class="hljs-variable">@character_set_client</span>, @<span class="hljs-variable">@character_set_connection</span>, @<span class="hljs-variable">@character_set_results</span>;
+<span class="hljs-keyword">CREATE TABLE</span> settings (
+  id <span class="hljs-type">BIGINT</span> AUTO_INCREMENT <span class="hljs-keyword">PRIMARY KEY</span>,
+  <span class="hljs-keyword">scope</span> <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  `key` <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  label <span class="hljs-type">CHAR</span>(<span class="hljs-number">12</span>),
+  body LONGTEXT,
+  <span class="hljs-keyword">UNIQUE</span> KEY scoped_key(<span class="hljs-keyword">scope</span>, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT<span class="hljs-operator">=</span><span class="hljs-number">123</span>;
+<span class="hljs-keyword">INSERT INTO</span> settings(<span class="hljs-keyword">scope</span>, `key`, label, body) <span class="hljs-keyword">VALUES</span> (<span class="hljs-string">&#x27;app&#x27;</span>,<span class="hljs-string">&#x27;abc&#x27;</span>,<span class="hljs-string">&#x27;zh&#x27;</span>,<span class="hljs-string">&#x27;中文🧩&#x27;</span>);
+<span class="hljs-keyword">ALTER TABLE</span> settings <span class="hljs-keyword">DROP</span> INDEX old_label, <span class="hljs-keyword">ADD</span> INDEX by_key(`key`, <span class="hljs-keyword">scope</span>);
+<span class="hljs-keyword">SHOW</span> INDEX <span class="hljs-keyword">FROM</span> settings;
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">CREATE TABLE</span> settings;</code></pre></div><ul>
+<li><code>ALTER TABLE</code> 可单独或组合执行 <code>DROP INDEX</code>、<code>ADD INDEX</code> 和 <code>ADD UNIQUE INDEX</code>。引擎持有表结构写锁，使用已有数据回填索引。组合语句中的任一操作失败时，整条语句回滚。大表需要预留回填时间和事务空间。</li>
+<li><code>utf8mb4_bin</code> 的等值比较和唯一索引忽略尾部普通空格（U+0020），保留大小写差异。在上例的同一 scope 下，<code>'abc '</code> 能查到 <code>'abc'</code>，再次写入会报 1062，<code>'ABC'</code> 可以写入。<code>LIKE</code> 仍按原文匹配。需要逐字节比较时使用 <code>BINARY</code>。</li>
+<li>新建或重新声明的列在 <code>SHOW CREATE TABLE</code> 中保留 <code>CHAR(n)</code>、<code>LONGTEXT</code> 等声明，内部仍复用 VARCHAR、TEXT 等存储类型。上例首次插入得到 123，随后主节点的建表语句包含 <code>AUTO_INCREMENT=124</code>。历史快照和重启后使用持久化号段上界的下一值，序号可能跳跃。CLI 逻辑备份仍单独恢复快照的自增水位。</li>
+</ul>
+<p><strong>从 v1.9.1 及更早版本迁移</strong>。先升级所有节点，再创建或修改使用新排序规则的表。旧表的二进制索引保留原有尾空格语义，导出时以 <code>utf8mb4_0900_bin</code> 表示，以免恢复时合并不同的旧键。要切换到新的 <code>utf8mb4_bin</code> 规则，非主键列可按原定义执行以下操作，保留实际长度、可空性、默认值等属性。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">ALTER TABLE</span> settings
+  MODIFY <span class="hljs-keyword">COLUMN</span> <span class="hljs-keyword">scope</span> <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>,
+  MODIFY <span class="hljs-keyword">COLUMN</span> `key` <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">64</span>) <span class="hljs-keyword">COLLATE</span> utf8mb4_bin <span class="hljs-keyword">NOT NULL</span>;</code></pre></div><p>如果原表存在仅尾空格不同的重复键，迁移会报 1062 并保留原表。按业务规则解决冲突后重试。主键列需按新定义建表并迁移数据。旧版本已丢失的类型别名和未生效的自增起始值无法自动推断，请根据原始 DDL 用 <code>MODIFY COLUMN</code> 补回类型，并按需用 <code>ALTER TABLE ... AUTO_INCREMENT = N</code> 调高序列。</p>
+<h2 id="part-2">半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> events (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  payload JSON <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">CHECK</span> (
+    JSON_SCHEMA_VALID(
+      <span class="hljs-string">&#x27;{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;city&quot;,&quot;score&quot;],&quot;properties&quot;:{&quot;city&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;score&quot;:{&quot;type&quot;:&quot;integer&quot;,&quot;minimum&quot;:0}}}&#x27;</span>,
+      payload
+    )
+  )
+);
+
+<span class="hljs-comment">-- JSON 倒排索引（统一索引标量路径与通配数组路径，并自动命中覆盖式 FastPlan 加速）</span>
+<span class="hljs-keyword">CREATE</span> INDEX idx_ev_inv <span class="hljs-keyword">ON</span> events (payload) <span class="hljs-keyword">USING</span> INVERTED;
+
+<span class="hljs-comment">-- 等值点查与路径提取</span>
+<span class="hljs-keyword">SELECT</span> id, payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;&gt;</span><span class="hljs-string">&#x27;$.city&#x27;</span>
+<span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;&gt;</span><span class="hljs-string">&#x27;$.city&#x27;</span> <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;Shanghai&#x27;</span>
+LIMIT <span class="hljs-number">10</span>;
+
+<span class="hljs-comment">-- 多值数组通配路径范围/等值查询与 JSON_OVERLAPS</span>
+<span class="hljs-keyword">SELECT</span> id <span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.items[*].price&#x27;</span> <span class="hljs-operator">&gt;=</span> <span class="hljs-number">100</span> <span class="hljs-keyword">AND</span> payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.items[*].price&#x27;</span> <span class="hljs-operator">&lt;=</span> <span class="hljs-number">200</span>;
+
+<span class="hljs-keyword">SELECT</span> id <span class="hljs-keyword">FROM</span> events
+<span class="hljs-keyword">WHERE</span> JSON_OVERLAPS(payload<span class="hljs-operator">-</span><span class="hljs-operator">&gt;</span><span class="hljs-string">&#x27;$.tags&#x27;</span>, <span class="hljs-string">&#x27;[&quot;rust&quot;,&quot;oltp&quot;]&#x27;</span>);
+
+<span class="hljs-comment">-- JSON Schema 详细错误报告</span>
+<span class="hljs-keyword">SELECT</span> JSON_SCHEMA_VALIDATION_REPORT(<span class="hljs-string">&#x27;{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;id&quot;]}&#x27;</span>, <span class="hljs-string">&#x27;{}&#x27;</span>);</code></pre></div><h2 id="part-3">在线非阻塞 <code>CREATE INDEX</code></h2>
+<p>普通单机非分区表的 <code>CREATE INDEX</code> 默认三阶段并发回填（<code>WriteOnly</code> 双写 → 分批 <code>Shared</code> 锁回填 → <code>Ready</code> 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 <code>X-DB-Async-DDL: true</code>，并通过 <code>GET /v1/admin/jobs/indexes</code> 查询回填进度。Multi-Raft 分区表需使用同步 DDL 或 <code>CREATE GLOBAL [UNIQUE] INDEX</code>（不走单机异步在线回填路径）。</p>
+<h2 id="part-4">复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 <code>EXPLAIN</code>）</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 递归 CTE</span>
+<span class="hljs-keyword">WITH</span> <span class="hljs-keyword">RECURSIVE</span> seq(n) <span class="hljs-keyword">AS</span> (
+  <span class="hljs-keyword">SELECT</span> <span class="hljs-number">1</span>
+  <span class="hljs-keyword">UNION</span> <span class="hljs-keyword">ALL</span>
+  <span class="hljs-keyword">SELECT</span> n <span class="hljs-operator">+</span> <span class="hljs-number">1</span> <span class="hljs-keyword">FROM</span> seq <span class="hljs-keyword">WHERE</span> n <span class="hljs-operator">&lt;</span> <span class="hljs-number">5</span>
+)
+<span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> seq;
+
+<span class="hljs-comment">-- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE / 滑动聚合帧）</span>
+<span class="hljs-keyword">SELECT</span> id, dept_id, salary,
+       <span class="hljs-built_in">RANK</span>() <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> salary <span class="hljs-keyword">DESC</span>) <span class="hljs-keyword">AS</span> dept_rank,
+       <span class="hljs-built_in">SUM</span>(salary) <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> id <span class="hljs-keyword">ROWS</span> <span class="hljs-keyword">BETWEEN</span> <span class="hljs-number">2</span> PRECEDING <span class="hljs-keyword">AND</span> <span class="hljs-keyword">CURRENT</span> <span class="hljs-type">ROW</span>) <span class="hljs-keyword">AS</span> moving_sum
+<span class="hljs-keyword">FROM</span> employees;
+
+<span class="hljs-comment">-- 视图与触发器</span>
+<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">OR</span> REPLACE <span class="hljs-keyword">VIEW</span> high_earners <span class="hljs-keyword">AS</span>
+  <span class="hljs-keyword">SELECT</span> id, email, salary <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> salary <span class="hljs-operator">&gt;=</span> <span class="hljs-number">20000</span>;
+
+<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">TRIGGER</span> trg_audit_emp AFTER <span class="hljs-keyword">INSERT</span> <span class="hljs-keyword">ON</span> employees
+<span class="hljs-keyword">FOR</span> <span class="hljs-keyword">EACH</span> <span class="hljs-type">ROW</span>
+  <span class="hljs-keyword">INSERT INTO</span> audit_log (msg) <span class="hljs-keyword">VALUES</span> (NEW.email);
+
+<span class="hljs-comment">-- 执行计划（表格格式与 JSON 格式）</span>
+EXPLAIN <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;</code></pre></div><h2 id="part-5">显式交互式事务与嵌套 <code>SAVEPOINT</code></h2>
+<p>交互式事务支持 <code>RepeatableRead</code>（默认）、<code>StrictSnapshot</code> 等隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 <code>SAVEPOINT</code>：</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 通过 /v1/tx/begin 获取 tx_id 后，携带 X-Tx-Id 执行：</span>
+<span class="hljs-keyword">INSERT INTO</span> accounts (id, bal) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, <span class="hljs-number">1000</span>);
+<span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-keyword">UPDATE</span> accounts <span class="hljs-keyword">SET</span> bal <span class="hljs-operator">=</span> bal <span class="hljs-operator">-</span> <span class="hljs-number">200</span> <span class="hljs-keyword">WHERE</span> id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+<span class="hljs-keyword">ROLLBACK</span> <span class="hljs-keyword">TO</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-keyword">RELEASE</span> <span class="hljs-keyword">SAVEPOINT</span> sp1;
+<span class="hljs-comment">-- 最后调用 /v1/tx/commit 提交</span></code></pre></div><p>在交互式事务中执行普通表或索引 DDL 时，引擎先提交已有写入，再执行 DDL。即使 DDL 在执行时报错，先前的事务令牌也已结束。后续写入可重新开启事务。<code>/v1/tx/batch</code> 仍按接口约定原子执行整批语句。</p>
+<p>跨 HTTP 请求持有命名锁时，先调用 <code>POST /v1/sessions</code>，再把返回的 UUID 放入每次 SQL 请求的 <code>X-DB-Session-ID</code> 请求头。<code>GET_LOCK('publish',0)</code> 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 <code>RELEASE_LOCK('publish')</code>。提交或回滚事务都保留锁，调用 <code>DELETE /v1/sessions/{id}</code> 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 <code>SET SESSION sql_mode=''</code> 后，非法枚举值写作错误成员（读回空字符串）。</p>
+<h3>MySQL 备份恢复、清表和监控</h3>
+<p>从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 <code>simpledb-cli</code> 一起升级到 v1.9.1 或更高版本。</p>
+<p><code>SELECT VERSION()</code> 与 <code>SHOW VARIABLES LIKE 'version'</code> 返回相同的版本字符串，包含 SimpleDB 产品名和构建版本。</p>
+<p><code>TRUNCATE [TABLE] logs</code> 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。</p>
+<p>已有 SQL 备份可用新版 CLI 原样导入空的目标库。示例文件 <code>backup.sql</code> 包含以下内容。</p>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> logs (id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>, msg TEXT, doc TEXT, payload <span class="hljs-type">BLOB</span>);
+LOCK TABLES `logs` WRITE;
+<span class="hljs-keyword">INSERT INTO</span> logs <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, _utf8mb4 X<span class="hljs-string">&#x27;E4B8AD&#x27;</span>, _utf8mb4 <span class="hljs-number">0x7B7D</span>, X<span class="hljs-string">&#x27;00FF&#x27;</span>),
+                        (<span class="hljs-number">2</span>, _utf8mb4 X<span class="hljs-string">&#x27;&#x27;</span>, <span class="hljs-keyword">NULL</span>, <span class="hljs-keyword">NULL</span>);
+UNLOCK TABLES;</code></pre></div><div class="snippet"><div class="codebar">SH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>simpledb-cli load <span class="hljs-attr">--url</span> http://127.0.0.1:8000 <span class="hljs-attr">--database</span> default <span class="hljs-attr">--format</span> sql <span class="hljs-attr">--input</span> backup.sql</code></pre></div><ul>
+<li><code>_utf8mb4</code> 以严格 UTF-8 解码，非法字节报错。还支持 <code>_utf8</code>、<code>_utf8mb3</code>、<code>_ascii</code>。<code>_binary</code> 和无前缀十六进制值保留原始字节。空串和 SQL NULL 分开处理。</li>
+<li>CLI 会在锁语句前提交当前批次，以同一 SQL 会话执行锁语句与后续批次，结束或出错时关闭会话。错误会中止导入，已提交的批次仍保留。建议在独立目标库恢复并核验后再切换业务。</li>
+<li>自行通过 HTTP 恢复时，同一会话用独立的 <code>/v1/query</code> 请求执行 <code>LOCK TABLES</code> 和 <code>UNLOCK TABLES</code>，两者均放在交互事务和 <code>/v1/tx/batch</code> 之外。每次请求都带 <code>X-DB-Session-ID</code>，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。</li>
+<li>锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前服务节点，节点切换或重启后不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一节点。</li>
+</ul>
+<p><code>SHOW TABLE STATUS [LIKE 'logs']</code> 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 <code>max_scan_rows</code> 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>字段</th>
+<th>计算口径</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="字段"><code>Rows</code></td>
+<td data-label="计算口径">可见数据行数</td>
+</tr>
+<tr><td data-label="字段"><code>Data_length</code></td>
+<td data-label="计算口径">行及外置 BLOB 的键和值字节数，含主键</td>
+</tr>
+<tr><td data-label="字段"><code>Index_length</code></td>
+<td data-label="计算口径">二级索引和倒排索引的键和值字节数</td>
+</tr>
+<tr><td data-label="字段"><code>Avg_row_length</code></td>
+<td data-label="计算口径">数据大小除以行数，向下取整，空表为 0</td>
+</tr>
+</tbody>
+</table></div><p>总大小为 <code>Data_length + Index_length</code>，指标为 NULL 时总大小也应记为未知。</p>
+<h2 id="part-6">CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 1. 收集表/列直方图、NDV 与 MCV 统计信息（同时后台在累计写入后自动触发采样）</span>
+ANALYZE <span class="hljs-keyword">TABLE</span> employees;
+EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span> <span class="hljs-keyword">AND</span> salary <span class="hljs-operator">&gt;</span> <span class="hljs-number">20000</span>;
+
+<span class="hljs-comment">-- 2. 关联子查询自动去关联（EXISTS / NOT EXISTS / IN / NOT IN / 标量聚合）</span>
+<span class="hljs-keyword">SELECT</span> e.name,
+       (<span class="hljs-keyword">SELECT</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> orders o <span class="hljs-keyword">WHERE</span> o.emp_id <span class="hljs-operator">=</span> e.id) <span class="hljs-keyword">AS</span> order_cnt
+<span class="hljs-keyword">FROM</span> employees e
+<span class="hljs-keyword">WHERE</span> <span class="hljs-keyword">EXISTS</span> (<span class="hljs-keyword">SELECT</span> <span class="hljs-number">1</span> <span class="hljs-keyword">FROM</span> departments d <span class="hljs-keyword">WHERE</span> d.id <span class="hljs-operator">=</span> e.dept_id <span class="hljs-keyword">AND</span> d.active <span class="hljs-operator">=</span> <span class="hljs-number">1</span>);
+
+<span class="hljs-comment">-- 3. 多表 UPDATE ... JOIN / DELETE ... JOIN 与 DML RETURNING</span>
+<span class="hljs-keyword">UPDATE</span> employees e <span class="hljs-keyword">JOIN</span> bonus b <span class="hljs-keyword">ON</span> e.id <span class="hljs-operator">=</span> b.emp_id <span class="hljs-keyword">SET</span> e.salary <span class="hljs-operator">=</span> e.salary <span class="hljs-operator">+</span> b.delta <span class="hljs-keyword">WHERE</span> b.approved <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
+<span class="hljs-keyword">DELETE</span> e <span class="hljs-keyword">FROM</span> employees e <span class="hljs-keyword">JOIN</span> terminated_ids t <span class="hljs-keyword">ON</span> e.id <span class="hljs-operator">=</span> t.emp_id;
+<span class="hljs-keyword">INSERT INTO</span> employees (id, email, salary) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">99</span>, <span class="hljs-string">&#x27;new@corp.io&#x27;</span>, <span class="hljs-number">18000</span>) RETURNING id, email;
+
+<span class="hljs-comment">-- 4. 在线 ALTER TABLE（含只升不降 AUTO_INCREMENT 水位设置）与 RENAME TABLE</span>
+<span class="hljs-keyword">ALTER TABLE</span> employees MODIFY <span class="hljs-keyword">COLUMN</span> email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">255</span>) <span class="hljs-keyword">NOT NULL</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees CHANGE <span class="hljs-keyword">COLUMN</span> salary base_salary <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">DEFAULT</span> <span class="hljs-number">0</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees AUTO_INCREMENT <span class="hljs-operator">=</span> <span class="hljs-number">1001</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees RENAME INDEX idx_dept <span class="hljs-keyword">TO</span> idx_dept_v2;
+<span class="hljs-keyword">ALTER TABLE</span> employees RENAME <span class="hljs-keyword">TO</span> staff;
+
+<span class="hljs-comment">-- 5. INFORMATION_SCHEMA、SHOW 视图与 SQL Prepared Statement</span>
+<span class="hljs-keyword">SELECT</span> TABLE_NAME, TABLE_ROWS <span class="hljs-keyword">FROM</span> INFORMATION_SCHEMA.TABLES <span class="hljs-keyword">WHERE</span> TABLE_SCHEMA <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;default&#x27;</span>;
+<span class="hljs-keyword">SHOW</span> INDEX <span class="hljs-keyword">FROM</span> staff;
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">TABLE</span> STATUS <span class="hljs-keyword">LIKE</span> <span class="hljs-string">&#x27;st%&#x27;</span>;
+<span class="hljs-keyword">DESCRIBE</span> staff;
+
+<span class="hljs-keyword">PREPARE</span> find_staff <span class="hljs-keyword">FROM</span> <span class="hljs-string">&#x27;SELECT id, email FROM staff WHERE id = ?&#x27;</span>;
+<span class="hljs-keyword">EXECUTE</span> find_staff <span class="hljs-keyword">USING</span> <span class="hljs-number">99</span>;
+<span class="hljs-keyword">DEALLOCATE</span> <span class="hljs-keyword">PREPARE</span> find_staff;
+
+<span class="hljs-comment">-- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）</span>
+<span class="hljs-keyword">SELECT</span> <span class="hljs-comment">/*+ MAX_EXECUTION_TIME(2000) */</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> staff;</code></pre></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/cli.html">上一篇<strong>命令行入门</strong></a>
+            <a rel="next" href="docs/transactions.html">下一篇<strong>分区与分布式事务</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/sql.html#part-1">表定义、约束与大小写不敏感 Collation</a><a href="docs/sql.html#part-2">半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验</a><a href="docs/sql.html#part-3">在线非阻塞 CREATE INDEX</a><a href="docs/sql.html#part-4">复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 EXPLAIN）</a><a href="docs/sql.html#part-5">显式交互式事务与嵌套 SAVEPOINT</a><a href="docs/sql.html#part-6">CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

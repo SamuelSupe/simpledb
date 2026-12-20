@@ -1,0 +1,388 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SimpleDB HTTP/2 SQL API",
+    "version": "2.3.0",
+    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
+  },
+  "servers": [
+    { "url": "/", "description": "Current SimpleDB Server (Standalone or Multi-Raft Node)" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write / read_only, with optional RBAC roles & DB/table grants) or OIDC/JWT Bearer token" },
+      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster administrator token or OIDC JWT with configured admin_role" }
+    },
+    "parameters": {
+      "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default", "pattern": "^[a-z0-9_-]{1,64}$" } },
+      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "SQL session owning named locks, table locks and session SQL mode. Use the same session on every request during a locked restore." },
+      "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
+      "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
+      "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
+      "ClusterUuidHeader": { "name": "X-DB-Cluster-UUID", "in": "header", "required": false, "schema": { "type": "string", "format": "uuid" }, "description": "Bound Multi-Raft cluster UUID discovered from GET /v1/identity" },
+      "GenerationHeader": { "name": "X-DB-Generation", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Bound Multi-Raft cluster generation discovered from GET /v1/identity (mismatch returns 409 GENERATION_MISMATCH)" },
+      "ClientTxIdHeader": { "name": "X-SimpleDB-Tx-Id", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Atomic transaction receipt ID resolvable via GET /v1/tx/status/{tx_id}" },
+      "ReadonlyHeader": { "name": "X-DB-Readonly", "in": "header", "required": false, "schema": { "type": "string", "enum": ["1", "true"] }, "description": "Fast-path read-only hint for SELECT queries" },
+      "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
+      "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
+      "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
+      "TimeoutMsHeader": { "name": "X-DB-Timeout-Ms", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Per-request SQL execution timeout in milliseconds" },
+      "TraceparentHeader": { "name": "traceparent", "in": "header", "required": false, "schema": { "type": "string" }, "description": "W3C Trace Context header" }
+    },
+    "schemas": {
+      "QueryRequest": {
+        "type": "object",
+        "required": ["sql"],
+        "properties": {
+          "sql": { "type": "string" },
+          "params": { "type": "array", "items": {} },
+          "database": { "type": "string" },
+          "tx_id": { "type": "string" },
+          "durability": { "type": "string", "enum": ["sync", "async"] },
+          "min_lsn": { "type": "integer" },
+          "as_of_lsn": { "type": "integer" },
+          "timeout_ms": { "type": "integer" }
+        }
+      },
+      "QueryResponse": {
+        "type": "object",
+        "properties": {
+          "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "type": { "type": "string" } } } },
+          "rows": { "type": "array", "items": { "type": "array", "items": {} } },
+          "rows_affected": { "type": "integer" },
+          "last_insert_id": { "type": ["integer", "null"], "description": "First generated ID, or the last explicit auto-increment value if the statement generated none" },
+          "lsn": { "type": "integer", "description": "Actual read snapshot or write commit LSN" },
+          "node_role": { "type": "string", "enum": ["primary"] },
+          "execution_ms": { "type": "number", "description": "Elapsed time for the request" },
+          "new_database": { "type": "string" },
+          "results": { "type": "array", "description": "Present for multiple statements only. One result per statement in execution order. Top-level rows and columns are empty. The summary reports total rows_affected, maximum lsn and last non-null last_insert_id.", "items": { "$ref": "#/components/schemas/QueryResponse" } }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "integer" },
+              "sql_state": { "type": "string" },
+              "message": { "type": "string" },
+              "retryable": { "type": "boolean" },
+              "statement_index": { "type": "integer", "minimum": 1, "description": "One-based position of the failing statement in a SQL script" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/v1/sessions": {
+      "post": {
+        "tags": ["Data Plane"],
+        "summary": "Open a primary-local SQL session for the authenticated tenant and principal",
+        "description": "The session expires after one idle hour or a primary failover.",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Session opened", "content": { "application/json": { "schema": { "type": "object", "required": ["session_id"], "properties": { "session_id": { "type": "string", "format": "uuid" } } } } } } }
+      }
+    },
+    "/v1/sessions/{id}": {
+      "delete": {
+        "tags": ["Data Plane"],
+        "summary": "Close a SQL session and release its named locks and table locks",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "204": { "description": "Session closed" } }
+      }
+    },
+    "/v1/query": {
+      "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
+        "tags": ["Data Plane"],
+        "summary": "Execute a SQL statement or a semicolon-separated script",
+        "description": "Submit up to 4096 statements in sql. The server executes them in order and stops at the first error, returning error.statement_index. Prior autocommit writes remain committed. Positional parameters span the entire request. Queries take separate snapshots unless a transaction or snapshot is specified. Send prepared commands and transaction control separately. Use LOCK TABLES and UNLOCK TABLES with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors. SET NAMES utf8mb4 accepts quoted and unquoted charset names without a session. The HTTP connection charset is fixed at utf8mb4.",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryRequest" } } } },
+        "responses": {
+          "200": { "description": "Query succeeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryResponse" } } } },
+          "400": { "description": "SQL / constraint error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "409": { "description": "Constraint violation or transaction conflict. See error.retryable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "503": { "description": "Read-only / LSN lag / migrating (retryable)" }
+        }
+      }
+    },
+    "/v1/query/batch": {
+      "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
+        "tags": ["Data Plane"],
+        "summary": "Execute multiple SQL statements in a single HTTP pipelined round-trip",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Batch results" } }
+      }
+    },
+    "/v1/query/stream": {
+      "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
+        "tags": ["Data Plane"],
+        "summary": "Stream query result rows as NDJSON chunks",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "application/x-ndjson stream" } }
+      }
+    },
+    "/v1/prepare": {
+      "get": {
+        "tags": ["Prepared Statements"],
+        "summary": "List cached server-side prepared statements for the authenticated tenant",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Prepared statement list" } }
+      },
+      "post": {
+        "tags": ["Prepared Statements"],
+        "summary": "Prepare and cache a parameterized SQL statement on the server",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "201": { "description": "Prepared statement metadata and stmt_id" } }
+      }
+    },
+    "/v1/prepare/{stmt_id}": {
+      "delete": {
+        "tags": ["Prepared Statements"],
+        "summary": "Deallocate a server-side prepared statement",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Deallocated" } }
+      }
+    },
+    "/v1/execute": {
+      "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
+        "tags": ["Prepared Statements"],
+        "summary": "Execute a server-side prepared statement by stmt_id with bound params",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Query execution response" } }
+      }
+    },
+    "/v1/auth/oidc/config": {
+      "get": {
+        "tags": ["Auth & SSO"],
+        "summary": "Public OIDC configuration and discovered endpoints for Studio UI PKCE SSO",
+        "responses": { "200": { "description": "OIDC public config" } }
+      }
+    },
+    "/v1/auth/me": {
+      "get": {
+        "tags": ["Auth & SSO"],
+        "summary": "Return authenticated principal, tenant, RBAC roles, effective grants, and admin status",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Authenticated identity and RBAC grants" } }
+      }
+    },
+    "/v1/identity": {
+      "get": {
+        "tags": ["Multi-Raft"],
+        "summary": "Discover Native Multi-Raft cluster identity (cluster_uuid and generation)",
+        "responses": {
+          "200": {
+            "description": "Cluster identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["cluster_uuid", "generation"],
+                  "properties": {
+                    "cluster_uuid": { "type": "string", "format": "uuid" },
+                    "generation": { "type": "integer", "format": "uint64" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/recovery/lookup": {
+      "post": {
+        "tags": ["Multi-Raft"],
+        "summary": "Look up a committed write or transaction receipt across failovers or cluster generations without advancing session watermarks",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["source", "scope", "key", "digest"],
+                "properties": {
+                  "source": {
+                    "type": "object",
+                    "required": ["cluster_uuid", "generation"],
+                    "properties": {
+                      "cluster_uuid": { "type": "string", "format": "uuid" },
+                      "generation": { "type": "integer", "format": "uint64" }
+                    }
+                  },
+                  "scope": { "type": "string", "enum": ["query", "tx_commit"] },
+                  "key": { "type": "string" },
+                  "digest": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Receipt lookup result (found with source_lsn and original response, or unknown)" },
+          "409": { "description": "Generation mismatch or digest conflict", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
+        }
+      }
+    },
+    "/v1/tx/begin": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Begin an interactive MVCC transaction (repeatable_read | read_committed | strict_snapshot)",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Transaction token and snapshot LSN" } }
+      }
+    },
+    "/v1/tx/commit": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Commit an interactive transaction",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Commit LSN" } }
+      }
+    },
+    "/v1/tx/rollback": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Rollback an interactive transaction",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Rolled back" } }
+      }
+    },
+    "/v1/tx/batch": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Execute an atomic multi-statement transaction in 1 HTTP RTT",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Atomic batch results and commit LSN" } }
+      }
+    },
+    "/v1/tx/status/{tx_id}": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "Reconcile commit outcome and commit LSN for an atomic transaction receipt ID",
+        "parameters": [{ "name": "tx_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "security": [{ "TenantApiKey": [] }],
+        "responses": {
+          "200": { "description": "Transaction status (committed, aborted, or unknown)" }
+        }
+      }
+    },
+    "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
+    "/v1/ready": { "get": { "tags": ["Observability"], "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
+    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Prometheus text metrics endpoint", "responses": { "200": { "description": "Prometheus exposition format" } } } },
+    "/v1/schema": {
+      "get": {
+        "tags": ["Query"],
+        "summary": "Structured tenant schema introspection (databases, tables, columns, indexes, FKs, checks, views, triggers) with optional as_of_lsn / tx_id",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Structured schema response" } }
+      }
+    },
+    "/v1/dump/sessions": {
+      "post": {
+        "tags": ["Backup & Dump"],
+        "summary": "Create a pinned-snapshot logical dump session at a durable LSN (or explicit as_of_lsn) and return staged restore DDLs (FK-free CREATE TABLE, sequence_ddls, foreign_key_ddls, views, triggers)",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "database": { "type": "string" },
+                  "as_of_lsn": { "type": "integer", "format": "uint64" },
+                  "ttl_secs": { "type": "integer", "format": "uint64" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Dump session created with pinned snapshot LSN, FK-free table DDLs, AUTO_INCREMENT sequence_ddls, deferred foreign_key_ddls, views, and triggers" },
+          "500": { "description": "Requested as_of_lsn precedes compacted GC watermark" }
+        }
+      }
+    },
+    "/v1/dump/sessions/{session_id}/scan": {
+      "post": {
+        "tags": ["Backup & Dump"],
+        "summary": "Scan the next budgeted batch of rows for a table in a pinned dump session by primary key or implicit _rowid cursor",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["table"],
+                "properties": {
+                  "table": { "type": "string" },
+                  "after_key_b64": { "type": "string" },
+                  "max_rows": { "type": "integer" },
+                  "max_bytes": { "type": "integer" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Paginated row batch with has_more flag, next_key_b64 cursor, and peak_batch_memory_bytes" },
+          "404": { "description": "Dump session not found or expired" },
+          "408": { "description": "Single row exceeds query memory budget (error reports table and PK/_rowid)" }
+        }
+      }
+    },
+    "/v1/dump/sessions/{session_id}": {
+      "delete": {
+        "tags": ["Backup & Dump"],
+        "summary": "Close a logical dump session and immediately release its pinned snapshot",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Dump session closed and snapshot pin released" } }
+      }
+    },
+    "/v1/openapi.json": { "get": { "tags": ["Observability"], "summary": "OpenAPI 3.1.0 machine-readable specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },
+    "/v1/docs": { "get": { "tags": ["Observability"], "summary": "Interactive API documentation explorer", "responses": { "200": { "description": "HTML documentation" } } } },
+    "/ui": { "get": { "tags": ["Observability"], "summary": "Embedded SimpleDB Studio SQL Workbench web UI", "responses": { "200": { "description": "HTML web application" } } } },
+    "/v1/admin/tenants": {
+      "get": { "tags": ["Admin"], "summary": "List all tenants", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant list" } } },
+      "post": { "tags": ["Admin"], "summary": "Create a new tenant and issue initial API key", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Created tenant" } } }
+    },
+    "/v1/admin/tenants/{slug}": {
+      "get": { "tags": ["Admin"], "summary": "Get tenant metadata & storage usage", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant detail" } } },
+      "patch": { "tags": ["Admin"], "summary": "Update tenant status or quotas", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated" } } },
+      "delete": { "tags": ["Admin"], "summary": "Soft-delete and reclaim tenant data", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deleted" } } }
+    },
+    "/v1/admin/tenants/{slug}/keys": {
+      "post": { "tags": ["Admin"], "summary": "Issue a scoped API key (optional rbac_roles and DB/table grants)", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Issued key" } } }
+    },
+    "/v1/admin/tenants/{slug}/keys/{key_id}": {
+      "delete": { "tags": ["Admin"], "summary": "Revoke a tenant API key", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Revoked" } } }
+    },
+    "/v1/admin/tenants/{slug}/roles": {
+      "get": { "tags": ["RBAC"], "summary": "List custom and built-in RBAC roles for a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "RBAC roles" } } },
+      "post": { "tags": ["RBAC"], "summary": "Create or update a custom DB/table RBAC role for a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated tenant summary" } } }
+    },
+    "/v1/admin/tenants/{slug}/roles/{role_name}": {
+      "delete": { "tags": ["RBAC"], "summary": "Delete a custom RBAC role from a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Role deleted" } } }
+    },
+    "/v1/admin/compact": { "post": { "tags": ["Admin"], "summary": "Trigger manual LSM compaction", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Compacted" } } } },
+    "/v1/admin/diagnostics/slow-queries": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent slow queries", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Slow query ring buffer" } } } },
+    "/v1/admin/diagnostics/config": { "patch": { "tags": ["Diagnostics"], "summary": "Update slow query threshold dynamically", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated config" } } } },
+    "/v1/admin/diagnostics/locks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect active locks and wait-for graph", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Lock table snapshot" } } } },
+    "/v1/admin/diagnostics/deadlocks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent deadlock cycles", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deadlock history" } } } },
+    "/v1/admin/diagnostics/txns": { "get": { "tags": ["Diagnostics"], "summary": "List active interactive transactions", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Active txns" } } } },
+    "/v1/admin/diagnostics/txns/{tx_id}/kill": { "post": { "tags": ["Diagnostics"], "summary": "Abort an active transaction and wake lock waiters", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Killed" } } } },
+    "/v1/admin/diagnostics/audit": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent structured audit events", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Audit events" } } } },
+    "/v1/admin/jobs/indexes": { "get": { "tags": ["Online DDL"], "summary": "List online CREATE INDEX backfill jobs", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Index jobs" } } } },
+    "/v1/admin/pitr/clone": { "post": { "tags": ["PITR"], "summary": "Online point-in-time clone of a tenant at an exact historical LSN", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cloned tenant" } } } }
+  }
+}

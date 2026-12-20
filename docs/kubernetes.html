@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Kubernetes 运维 · SimpleDB 开发文档</title>
+  <meta name="description" content="SimpleDB v2.3.0 中文开发文档 · 部署与运维 · Kubernetes 运维">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/docs.css">
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" >首页</a><a href="architecture.html" >架构说明</a><a href="docs/" aria-current="page">开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="文档导航">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.3.0</a></div>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" aria-current="page">Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
+    <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>部署与运维</div>
+          <article>
+            <h1>Kubernetes 运维</h1>
+            <p>用 <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/native_ops.py">native_ops.py</a> 操作一个独立命名空间。一个 StatefulSet 承载 N 个融合进程。M 和每个 D 各自维持三个投票成员。<strong>HTTP 就绪只决定入口流量，下一次维护必须取得 M 的单独授权。</strong> 运维机可退出，副本、作业和投票关系以 Raft 状态为准。Kubernetes 保存 Pod 与卷映射以及编排进度。</p>
+<p>本手册面向全新原生集群。需要恢复已毁集群时先读<a href="docs/cluster.html">恢复和退役说明</a>，沿用已验证的源根、隔离证明和新代际。禁止把空盘 <code>bootstrap</code> 当成恢复。</p>
+<h2 id="part-1">1. 上线前准备</h2>
+<p><a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/statefulset.yaml">工作负载</a>使用 Parallel、OnDelete 和双 Retain。SQL Service 只接就绪 Pod，内部无头 Service 使用 <code>publishNotReadyAddresses</code>，让初次选举独立于 SQL 就绪。机制参见 <a href="https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/">StatefulSet 文档</a>和<a href="https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/">服务发现规则</a>。模板默认副本数为 0，使用工具生成实际部署。每台默认上限 4 CPU、6 GiB，查询和租户配额沿用服务默认值。</p>
+<ol>
+<li>在 Linux 构建原生二进制。镜像上下文使用单独的空目录，仅放下列文件。对象存储客户端需要系统信任根。SQL、内部通信和 S3 的 CA 可各自独立。私有 S3 CA 也要包含在镜像的根包内。</li>
+</ol>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>cargo build <span class="hljs-attr">--release</span> <span class="hljs-attr">--locked</span> <span class="hljs-attr">-p</span> simpledb-bin <span class="hljs-attr">--bin</span> simpledb
+ctx=$(<span class="hljs-built_in">mktemp</span> <span class="hljs-attr">-d</span>)
+<span class="hljs-built_in">cp</span> <span class="hljs-string">&quot;<span class="hljs-variable">${CARGO_TARGET_DIR:-target}</span>/release/simpledb&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/&quot;</span>
+<span class="hljs-built_in">cp</span> deploy/native/k8s/{Dockerfile,native-start} <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/&quot;</span>
+<span class="hljs-built_in">cp</span> <span class="hljs-string">&quot;<span class="hljs-variable">$APPROVED_CA_BUNDLE</span>&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>/ca-certificates.crt&quot;</span>
+docker build <span class="hljs-attr">--network</span> none <span class="hljs-attr">-t</span> <span class="hljs-string">&quot;<span class="hljs-variable">$TAG</span>&quot;</span> <span class="hljs-string">&quot;<span class="hljs-variable">$ctx</span>&quot;</span></code></pre></div><ol start="2">
+<li>通过正常发布流程取得镜像摘要。工具按 <code>仓库@sha256:64位十六进制</code> 接收。只有本地 <code>kind-</code> 上下文可用 <code>local/</code> 下的非 latest 标签。示例按 <code>cluster.local</code> DNS 域编排，其他域需同步调整服务地址与证书。准备支持持久化、文件锁、目录同步和卷拓扑约束的 StorageClass。示例需要卷内 UID/GID 10001 可写。应评估每台主机磁盘余量、预期追赶流量、设备失效域及快照空间。</li>
+<li>使用可信的宿主机台账，在运维机准备 <code>inventory.json</code>。键是 Kubernetes Node 名，<code>uid</code> 与 API 对象一致，<code>host</code> 是外部资产系统确认的底层物理机 ID，<code>zone</code> 必须匹配 <code>topology.kubernetes.io/zone</code>。同一物理机的多个虚拟节点只能占一个位置。建群和变更会检查台账，容器也会核对调度主机名与卷绑定。系统无法独立推断虚拟机背后的真实物理拓扑。</li>
+</ol>
+<div class="snippet"><div class="codebar">JSON<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-punctuation">{</span>
+  <span class="hljs-attr">&quot;worker-a&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;c1d8284d-31b1-4924-b54b-67355c85fbde&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack4-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-a&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-b&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;0f244a81-042f-4282-bd13-3d7258d53624&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack5-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-b&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-c&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;a3b66737-b40a-4ec8-827c-7298467b831b&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack6-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-c&quot;</span><span class="hljs-punctuation">}</span><span class="hljs-punctuation">,</span>
+  <span class="hljs-attr">&quot;worker-d&quot;</span><span class="hljs-punctuation">:</span> <span class="hljs-punctuation">{</span><span class="hljs-attr">&quot;uid&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;f599e889-5ae6-43d0-99a9-78374aef49a4&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;host&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;rack7-server1&quot;</span><span class="hljs-punctuation">,</span><span class="hljs-attr">&quot;zone&quot;</span><span class="hljs-punctuation">:</span><span class="hljs-string">&quot;az-d&quot;</span><span class="hljs-punctuation">}</span>
+<span class="hljs-punctuation">}</span></code></pre></div><ol start="4">
+<li>在专用命名空间预置下列对象。密钥由受信凭据系统分发，禁止加入仓库、命令参数或 ConfigMap。空白示例中的 <code>NS</code> 替换为实际命名空间。证书链须能被对应 CA 验证。</li>
+</ol>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>对象</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="对象">Secret <code>simpledb-runtime</code></td>
+<td data-label="内容"><code>peer.key</code> 为至少 32 个随机字节的集群密钥，<code>ca.crt</code> 为内部 CA，<code>sql.crt</code> 和 <code>sql.key</code> 覆盖客户端访问名，<code>auth.json</code> 含 <code>auth_enabled=true</code> 和强随机 <code>admin_token</code></td>
+</tr>
+<tr><td data-label="对象">Secret <code>simpledb-peers</code></td>
+<td data-label="内容">每个序号一对 <code>simpledb-0.crt</code>、<code>simpledb-0.key</code> 等文件。叶证书支持 clientAuth 和 serverAuth，SAN 包括 <code>127.0.0.1</code> 及 <code>simpledb-0.simpledb-internal.NS.svc.cluster.local</code>。进程只挂载自己的两份文件</td>
+</tr>
+<tr><td data-label="对象">ConfigMap <code>simpledb-leaves</code></td>
+<td data-label="内容">对应的单张公开 PEM 叶证书，如 <code>simpledb-0.crt</code>。工具计算 DER 的 SHA-256，作为节点身份的一部分。新成员不可复用当前或已退役成员的指纹</td>
+</tr>
+<tr><td data-label="对象">Secret <code>simpledb-objects</code></td>
+<td data-label="内容">S3 环境配置。配置 <code>AWS_REGION</code>、<code>AWS_ACCESS_KEY_ID</code>、<code>AWS_SECRET_ACCESS_KEY</code>，兼容存储另配 <code>AWS_ENDPOINT_URL</code>。只授予该集群对象根所需权限。生产使用 HTTPS，部署前验证条件写行为</td>
+</tr>
+</tbody>
+</table></div><ol start="5">
+<li>对外只暴露 SQL 的 HTTPS 8080。9300 为内部双向 TLS 端口。SQL 请求继续绑定集群 UUID 和代际。若需要标准 MySQL 客户端/驱动接入，可在集群前端部署可选无状态代理 <a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/mysql-proxy.yaml"><code>deploy/native/k8s/mysql-proxy.yaml</code></a>（启用 <code>--require-native</code>、只读挂载 <code>simpledb-runtime</code> 中的 <code>ca.crt</code>，并依赖 <code>simpledb-sql</code> Service 的 <code>ClientIP</code> 会话亲和性保持交互式事务与 SQL 会话粘性）。允许数据库节点相互访问、解析 DNS 和访问对象存储。安装<a href="https://github.com/SamuelSupe/simpledb/blob/main/deploy/native/k8s/operator-role.yaml">运维角色示例</a>并只绑定外部运维身份，另授集群级 Nodes 的 list 权限。运维身份有 exec 和建 Pod 权限，按集群管理员保护。业务和监控身份不应有改 StatefulSet、ConfigMap、删除 Pod、执行命令或修改凭据的权限。数据库 Pod 不挂载 Kubernetes 访问令牌。禁止 HPA、GitOps 控制器等绕过工具改副本数或镜像。PDB 无法代替逐组检查。</li>
+</ol>
+<h2 id="part-2">2. 创建和扩缩</h2>
+<p>以下为 Bash 示例，在装有 Python 3 和 kubectl 的受信环境执行。使用独立且持久记录的作业 UUID，先校验目标上下文、命名空间和 S3 前缀。</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>ops=(python3 deploy/native/k8s/native_ops.py <span class="hljs-attr">--context</span> <span class="hljs-string">&quot;<span class="hljs-variable">$CONTEXT</span>&quot;</span> <span class="hljs-attr">--namespace</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NS</span>&quot;</span> <span class="hljs-attr">--inventory</span> <span class="hljs-string">&quot;<span class="hljs-variable">$INVENTORY</span>&quot;</span>)
+<span class="hljs-function"><span class="hljs-title">new_job</span></span>() { python3 <span class="hljs-attr">-c</span> <span class="hljs-string">&#x27;import uuid; print(uuid.uuid4())&#x27;</span>; }
+boot=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$boot</span>&quot;</span> bootstrap <span class="hljs-attr">--hosts</span> worker-a worker-b worker-c \
+  <span class="hljs-attr">--root</span> <span class="hljs-string">&quot;<span class="hljs-variable">$UNUSED_S3_PREFIX</span>&quot;</span> <span class="hljs-attr">--image</span> <span class="hljs-string">&quot;<span class="hljs-variable">$IMAGE_DIGEST</span>&quot;</span> <span class="hljs-attr">--groups</span> 12 <span class="hljs-attr">--storage-class</span> <span class="hljs-string">&quot;<span class="hljs-variable">$STORAGE_CLASS</span>&quot;</span> \
+  <span class="hljs-attr">--placement</span> require_three_zones <span class="hljs-attr">--mode</span> balanced
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status
+add=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$add</span>&quot;</span> <span class="hljs-built_in">expand</span> <span class="hljs-attr">--host</span> worker-d
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status</code></pre></div><p>默认 <code>balanced</code>、<code>prefer_zone</code>、12 个 D 组。需要仅凭 S3 恢复所有成功写时，建群指定 <code>strict</code>。省略 <code>--size</code> 时每卷请求 16 GiB，生产按实际容量设置。初始三票优先分散 AZ。第一个阶段只调度 Pod 和卷，工具在确认 Pod、主机、声明归属、实际 PVC UID 后发放一次性空卷票据。原清单此后固定。重启只按原卷绑定打开。首次发布完成前 SQL 不接请求。</p>
+<p>扩容前准备新序号的证书和新主机台账。工具先向 M 登记新节点，成功后才增加一个 Pod。等待成员作业完成和新 SQL 入口就绪。自动均衡与后续修复独立观察。更多节点按相同步骤逐台执行。缩容前用 <code>status</code> 找到 <code>plan.bindings</code> 的最后一项，读取 <code>member.id</code>，序号与节点 ID 不能混用。</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>drain=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$drain</span>&quot;</span> shrink <span class="hljs-attr">--node-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$LAST_NODE_ID</span>&quot;</span>
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> status</code></pre></div><p>每次只减一台，最少保留三台。M 完成排空并签发与集群、节点、卷、进程和作业匹配的 <code>stop</code> 后，工具再次核实真实 Pod、PVC 和服务摘流，再用 StatefulSet UID、resourceVersion 和原副本数作前置条件。工具不删除 PVC。复用序号前由存储管理员独立归档、隔离并解除旧卷与该名称的绑定，重新签发新叶证书。新节点使用全新 ID 和 store ID。保留需恢复的旧卷，尤其要检查 StorageClass 删除声明时的回收策略。Pod 复核和控制器缩容属于两个 API 操作，需保持外部写入者互斥。</p>
+<h2 id="part-3">3. 升级、降级和中断续跑</h2>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>roll=$(new_job)
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$roll</span>&quot;</span> rollout <span class="hljs-attr">--image</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NEXT_IMAGE_DIGEST</span>&quot;</span>
+<span class="hljs-comment"># 仅在工具中断或主动暂停后执行</span>
+<span class="hljs-string">&quot;<span class="hljs-variable">${ops[@]}</span>&quot;</span> <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$roll</span>&quot;</span> resume</code></pre></div><p>工具先在不挂载业务凭据的临时 Pod 中运行 <code>simpledb cluster native-format</code>，核对当前节点的同一格式号，随后更新 OnDelete 模板。首版格式号 1 涵盖内部协议、日志、快照和恢复清单。只允许同格式滚动和回滚。不同格式的升级需要先交付双解码和全员确认机制，首版直接拒绝。禁止让不兼容的旧二进制打开新卷。上线新版本前仍需运行实际相邻版本的互通、恢复和回滚测试。</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>状态</th>
+<th>放行条件</th>
+<th>失败时的动作</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="状态"><code>registered</code> 或 <code>scheduled</code></td>
+<td data-label="放行条件">核对工作负载 UID、物理机、证书、卷、模板和格式</td>
+<td data-label="失败时的动作">修正配置，沿用同一作业 ID</td>
+</tr>
+<tr><td data-label="状态"><code>Quiescing</code></td>
+<td data-label="放行条件">每组先过一次 ReadIndex 和三票检查。目标停止接纳新业务，保留既有事务的提交与回滚路径。读者、提交任务和 D 上的保护全部清理，逐组转主，最后交接 M 及恢复根发布权</td>
+<td data-label="失败时的动作">不停进程，不并行排空，等待持有事务和发布权释放</td>
+</tr>
+<tr><td data-label="状态"><code>Offline</code></td>
+<td data-label="放行条件">M 已记录停机前所有组的屏障。工具等待 SQL Service 对应 EndpointSlice 摘流，再请求 <code>permit</code> 复核实际三票、任期、配置、持久与应用位置、可用空间和 S3 所有权</td>
+<td data-label="失败时的动作">旧作业状态不能代替现场复核。任何一票不健康都拒绝授权</td>
+</tr>
+<tr><td data-label="状态"><code>deleted</code></td>
+<td data-label="放行条件">只对匹配的旧 Pod 发起一次带 UID 和资源版本的 <a href="https://kubernetes.io/docs/reference/kubernetes-api/definitions/delete-options-v1-meta/">DeleteOptions</a> 请求。使用 <a href="https://kubernetes.io/docs/reference/kubectl/generated/kubectl_delete/">kubectl delete --raw</a> 传入请求体</td>
+<td data-label="失败时的动作">API 冲突时核对实际 Pod，再续跑。不得改用裸名称删除</td>
+</tr>
+<tr><td data-label="状态"><code>Completed</code></td>
+<td data-label="放行条件">新进程使用原 PVC 和 store。重新取得全部组固定屏障，三票任期、配置、持久位、应用位和 Leader 进度均合格，初次确认后再间隔 550 ms 检查三次，期间进程集合稳定。工具另外核对新 Pod UID、镜像与服务就绪</td>
+<td data-label="失败时的动作">HTTP Ready 但 D 日志缺失、挂载失败或快照未装完时，下一台仍被阻止</td>
+</tr>
+<tr><td data-label="状态"><code>Inconclusive</code></td>
+<td data-label="放行条件">容器在原 Pod 内重启，或发出许可前进程更换。旧许可失效。M 确认当前副本已恢复后才能释放维护锁</td>
+<td data-label="失败时的动作">再次执行 <code>resume</code>，对该序号创建新的维护子作业并从头核对</td>
+</tr>
+</tbody>
+</table></div><p>工具支持 <code>--pause-after admitted</code>、<code>--pause-after drained</code>、<code>--pause-after authorized</code>、<code>--pause-after deleted</code> 和 <code>--pause-after verified</code>，这些全局参数放在子命令前。使用 <code>status</code> 查看 <code>plan.pending</code>、<code>membership.job</code>、<code>membership.blocked</code> 和 <code>directory.fleet</code>。编排进度存在 <code>simpledb-plan</code>，所有替换写都要匹配资源版本。M 用作业 UUID 和目录版本串行化成员变更。停机许可不允许删卷，替换失效磁盘需要新的成员身份。丢失多数派时停止维护并按灾备手册处理。</p>
+<p><strong>裸机维护</strong>使用相同的 M 流程。先在目标执行 <code>cluster native-status</code>，记录 <code>node</code>、<code>store_id</code>、<code>instance</code> 和 <code>native_format</code>。在其他在役节点使用<a href="docs/cluster.html">成员管理参数</a>发起维护。下例仅适用于未绑定 Pod 的裸机，部署在 Kubernetes 内请使用完整编排。</p>
+<div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> maintain <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span> <span class="hljs-attr">--revision</span> <span class="hljs-string">&quot;<span class="hljs-variable">$REV</span>&quot;</span> \
+  <span class="hljs-attr">--target</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NODE</span>&quot;</span> <span class="hljs-attr">--store-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$STORE</span>&quot;</span> <span class="hljs-attr">--instance</span> <span class="hljs-string">&quot;<span class="hljs-variable">$INSTANCE</span>&quot;</span> <span class="hljs-attr">--format</span> 1
+simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> status <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span>
+<span class="hljs-comment"># 等待 Offline，再取 status 返回的当前目录版本</span>
+simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-variable">${PEER[@]}</span>&quot;</span> permit <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB</span>&quot;</span> <span class="hljs-attr">--revision</span> <span class="hljs-string">&quot;<span class="hljs-variable">$OFFLINE_REV</span>&quot;</span></code></pre></div><p>只在最后一次复核成功后立即重启对应进程。原盘启动不传 <code>--bootstrap</code> 或 <code>--join</code>。作业回到 Completed 后才可继续。遇到超时或失联先重新查证，不能凭时间推断许可有效。</p>
+<h2 id="part-4">4. 诊断和退出</h2>
+<ul>
+<li><code>native-live</code> 通过 127.0.0.1 对本机内部端口发起 mTLS 请求。只验证本机可调度及响应。内部关键任务意外退出会结束融合进程，可由 kubelet 拉起。S3 变慢、Leader 不在本机、远端丢失多数本身不触发该故障。</li>
+<li><code>/v1/ready</code> 验证 SQL 入口、当前代际恢复证明和摘流状态。它不证明本机是健康投票成员。以 <code>native-status</code> 的 <code>groups</code>、<code>restoring</code>、<code>mount_errors</code> 和当前 M 作业为准。检查已发布位置与各组滞后量，避免误把后台积压当成已备份。</li>
+<li>SIGTERM 先摘流，等待已接收的请求和异步提交，再尝试交接领导权。进程共享一个截止时间，默认 8 秒，模板为 25 秒，Pod 宽限 40 秒。超过截止时间按异常退出恢复并通过原请求身份查证未知结果。正常滚动在发送信号前已完成受控排空。单独的 SIGTERM 无权启动下一次维护。</li>
+<li>同一物理机上的虚拟实验只能验证流程。部署前还需在真实独立设备和故障域验证同步刷盘、网络延迟与断电恢复。运维角色和编排器约束不能阻止集群管理员直接调用 Kubernetes API。当前只支持在新节点加入时换发内部叶证书，按排空、隔离、可信新身份加入流程轮换。不得在运行中直接替换已固定的证书。</li>
+</ul>
+<h2 id="part-5">5. 已执行验证</h2>
+<p>OrbStack Ubuntu 内建立专用 Kubernetes v1.34.0 集群。四个独立 worker 容器模拟四个 AZ，共享物理设备。使用独立 MinIO、命名空间、证书、对象前缀和持久卷。数据库进程没有配置外部协调服务。Kubernetes 自身的控制平面单独运行。</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>场景</th>
+<th>观测</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="场景">Balanced，3 个 D，3→4→3</td>
+<td data-label="观测">新集群首次镜像缺系统信任根，三个入口保持未就绪。补齐信任根后按原卷和原引导身份恢复。扩容在 M 登记后暂停，实际 Pod 数仍为 3，续跑成功。选错缩容节点被拒绝</td>
+</tr>
+<tr><td data-label="场景">四台逐台升级</td>
+<td data-label="观测">管理工具分别在许可、删除后退出。重发旧 UID 的删除由 API 返回 Conflict，同名新 Pod 保留。所有节点按顺序回报新进程及完整屏障</td>
+</tr>
+<tr><td data-label="场景">退役与重启</td>
+<td data-label="观测">排空停在已签发凭证时，退役成员管理请求被拒绝。续跑只缩掉最高序号，保留 PVC。尝试直接复用该卷被拒绝。再升级时容器在原 Pod 内重启，旧许可失效，经新子作业完成。累计核对 90 行</td>
+</tr>
+<tr><td data-label="场景">Strict，12 个 D，三台升级和 3→4→3</td>
+<td data-label="观测">从空卷启动，先通过认证入口写 24 行。升级、扩容及缩容后重发原请求并追加数据，最终逐行核对 100 行</td>
+</tr>
+<tr><td data-label="场景">SQL 已就绪但数据副本缺失</td>
+<td data-label="观测"><a href="https://github.com/SamuelSupe/simpledb/blob/main/crates/simpledb-bin/tests/native_maintenance.py">native_maintenance.py</a> 的 <code>--groups 12 --missing</code> 分别验证两种模式。暂时移开目标的 D 日志，HTTP 返回 200，M 拒绝下一次维护。放回原日志后，所有 13 个组均确认通过</td>
+</tr>
+<tr><td data-label="场景">SIGTERM</td>
+<td data-label="观测"><code>--sigterm --mode strict</code> 在持有显式事务的 M Leader 上触发退出。入口先返回 503，原事务成功提交，本次退出 0.668 秒，原盘重启后三个入口均查到该行</td>
+</tr>
+</tbody>
+</table></div>
+          </article>
+          <nav class="pager" aria-label="相邻章节">
+            <a rel="prev" href="docs/cluster.html">上一篇<strong>Multi-Raft 集群</strong></a>
+            <a rel="next" href="docs/backup.html">下一篇<strong>备份与恢复</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/kubernetes.html#part-1">1. 上线前准备</a><a href="docs/kubernetes.html#part-2">2. 创建和扩缩</a><a href="docs/kubernetes.html#part-3">3. 升级、降级和中断续跑</a><a href="docs/kubernetes.html#part-4">4. 诊断和退出</a><a href="docs/kubernetes.html#part-5">5. 已执行验证</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

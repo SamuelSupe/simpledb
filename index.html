@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  
+  <title>SimpleDB · 云原生分布式数据库</title>
+  <meta name="description" content="用 Rust 构建的多租户 SQL 与 JSONB 数据库。一个二进制文件支持单机与原生 Multi-Raft 集群。">
+  <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
+  <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="assets/site.css">
+  
+  <script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="主导航" id="navigation"><a href="./" aria-current="page">首页</a><a href="architecture.html" >架构说明</a><a href="docs/" >开发文档</a><a href="changelog.html" >更新日志</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="搜索文档" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>搜索文档</span><kbd>⌘ K</kbd></button>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB GitHub 仓库"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="主导航" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap">
+    <div class="intro">
+      <h1>SimpleDB<span>云原生分布式数据库</span></h1>
+      <p>用 Rust 构建，原生支持 SQL 与 JSONB。<br>从单机到 Multi-Raft 集群，无需外部协调服务。</p>
+      <div class="actions">
+        <a class="button primary" href="docs/">快速开始 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+        <a class="button" href="architecture.html"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> 了解架构</a>
+      </div>
+    </div>
+    <img class="stack" src="assets/stack.svg" width="800" height="600" alt="SimpleDB 分层数据库与周围相连的节点" fetchpriority="high">
+  </section>
+  <section class="features wrap" aria-label="核心特性">
+    <a href="docs/operations.html#part-3">
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#ecf3ff" d="m20 2 15 6v11q0 11-15 19Q5 30 5 19V8z"/><circle cx="20" cy="15" r="4"/><path d="M12 26q2-5 8-5t8 5"/></svg>
+      <h2>多租户隔离 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>为每个租户独立设置访问权限、查询并发和内存配额。</p></a><a href="architecture.html">
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10v9L8 26m12-7 12 7"/><g fill="#eaf2ff"><path d="m20 2 7 4v8l-7 4-7-4V6zM9 22l7 4v8l-7 4-7-4v-8zM31 22l7 4v8l-7 4-7-4v-8z"/><path d="m13 6 7 4 7-4m-7 4v8M2 26l7 4 7-4m-7 4v8m15-12 7 4 7-4m-7 4v8"/></g></svg>
+      <h2>原生 Multi-Raft <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>节点内置共识与路由，支持水平分区，无需部署 etcd。</p></a><a href="docs/transactions.html#part-3">
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse fill="#eaf2ff" cx="17" cy="8" rx="13" ry="5.5"/><path d="M4 8v21c0 4 8 6 15 5m11-26v8M4 18c0 4 9 6 14 5"/><circle cx="28" cy="28" r="10" fill="#eaf2ff"/><path d="m23 28 3.5 3.5L33 25"/></svg>
+      <h2>分布式事务 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>通过 MVCC 和两阶段提交，保证跨分片原子写入。</p></a><a href="docs/concepts.html#part-2">
+      <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path fill="#edf4ff" d="M11 31a9 9 0 0 1-1-18 11.8 11.8 0 0 1 22 4 7.2 7.2 0 0 1-1 14z"/><path d="m15 21 5-5 5 5m-5-5v10"/></svg>
+      <h2>多云对象存储 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></h2><p>通过统一存储接口接入 S3、GCS、Azure Blob、OSS 和 R2。</p></a>
+  </section>
+  <section class="examples wrap">
+    <div><h2>用 SQL 查询 JSON</h2>
+      <p>在 Studio 中运行 SQL 示例，创建用户表并写入一条记录。随后用 HTTP 或 SDK 读取同一个 JSON 字段。</p>
+      <a class="more" href="docs/sdk.html">查看各语言 SDK <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+    </div>
+    <div class="snippet" data-switch>
+      <div class="codebar"><button aria-pressed="true" data-choice>SQL</button><button aria-pressed="false" data-choice>HTTP</button><button aria-pressed="false" data-choice>Python</button><button aria-pressed="false" data-choice>TypeScript</button><button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div>
+      <div data-panel ><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> users (
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  profile JSON
+);
+
+<span class="hljs-keyword">INSERT INTO</span> users <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, <span class="hljs-string">&#x27;{&quot;city&quot;:&quot;Shanghai&quot;}&#x27;</span>);
+<span class="hljs-keyword">SELECT</span> profile<span class="hljs-operator">-</span><span class="hljs-operator">&gt;&gt;</span><span class="hljs-string">&#x27;$.city&#x27;</span> <span class="hljs-keyword">AS</span> city <span class="hljs-keyword">FROM</span> users <span class="hljs-keyword">WHERE</span> id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;</code></pre></div><div data-panel hidden><pre tabindex="0"><code>curl <span class="hljs-attr">-s</span> http://127.0.0.1:8000/v1/query \
+  <span class="hljs-attr">-H</span> <span class="hljs-string">&#x27;Content-Type: application/json&#x27;</span> \
+  <span class="hljs-attr">-d</span> @- &lt;&lt;<span class="hljs-string">&#x27;JSON&#x27;</span>
+{
+  <span class="hljs-string">&quot;sql&quot;</span>: <span class="hljs-string">&quot;SELECT profile-&gt;&gt;&#x27;$.city&#x27; AS city FROM users WHERE id = ?&quot;</span>,
+  <span class="hljs-string">&quot;params&quot;</span>: [1]
+}
+JSON</code></pre></div><div data-panel hidden><pre tabindex="0"><code><span class="hljs-keyword">from</span> simpledb_sdk <span class="hljs-keyword">import</span> SimpleDbClient
+
+db = SimpleDbClient(<span class="hljs-string">&quot;http://127.0.0.1:8000&quot;</span>)
+result = db.<span class="hljs-title function_ invoke__">query</span>(
+    <span class="hljs-string">&quot;SELECT profile-&gt;&gt;&#x27;$.city&#x27; AS city FROM users WHERE id = ?&quot;</span>,
+    [<span class="hljs-number">1</span>],
+)
+<span class="hljs-built_in">print</span>(result.<span class="hljs-property">rows</span>)</code></pre></div><div data-panel hidden><pre tabindex="0"><code><span class="hljs-keyword">import</span> { <span class="hljs-title class_">SimpleDbClient</span> } <span class="hljs-keyword">from</span> <span class="hljs-string">&quot;@simpledb/sdk&quot;</span>;
+
+<span class="hljs-keyword">const</span> db = <span class="hljs-keyword">new</span> <span class="hljs-title class_">SimpleDbClient</span>({ <span class="hljs-attr">url</span>: <span class="hljs-string">&quot;http://127.0.0.1:8000&quot;</span> });
+<span class="hljs-keyword">const</span> result = <span class="hljs-keyword">await</span> db.<span class="hljs-title function_">query</span>(
+  <span class="hljs-string">&quot;SELECT profile-&gt;&gt;&#x27;$.city&#x27; AS city FROM users WHERE id = ?&quot;</span>,
+  [<span class="hljs-number">1</span>],
+);
+<span class="hljs-variable language_">console</span>.<span class="hljs-title function_">log</span>(result.<span class="hljs-property">rows</span>);</code></pre></div>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="assets/mark.svg" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.3.0</a>
+  <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="文档搜索">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="搜索文档、命令和 API…" aria-label="搜索文档、命令和 API" autofocus><button type="button" aria-label="关闭搜索">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>
