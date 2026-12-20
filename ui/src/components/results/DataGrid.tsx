@@ -22,6 +22,8 @@ import {
   toSqlInsert,
   toTsv,
 } from '../../utils/export';
+import { matchesFilter, visibleResultRows } from '../../utils/resultRows';
+import { usePopover } from '../usePopover';
 import { CellInspector } from './CellInspector';
 
 interface DataGridProps {
@@ -36,41 +38,18 @@ function guessTableName(sql: string): string {
   return m?.[1] ?? 'query_result';
 }
 
-function compareCells(a: unknown, b: unknown): number {
-  if (a === b) return 0;
-  if (a === null || a === undefined) return -1;
-  if (b === null || b === undefined) return 1;
-  if (typeof a === 'number' && typeof b === 'number') return a - b;
-  const sa = formatCellPlain(a);
-  const sb = formatCellPlain(b);
-  const na = Number(sa);
-  const nb = Number(sb);
-  if (sa !== '' && sb !== '' && !Number.isNaN(na) && !Number.isNaN(nb)) {
-    return na - nb;
-  }
-  return sa.localeCompare(sb);
-}
-
 export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsertJsonPath }) => {
   const { t } = useI18n();
   const [filterText, setFilterText] = useState('');
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [exportOpen, setExportOpen] = useState(false);
+  const { ref: exportRef, open: exportOpen, setOpen: setExportOpen } = usePopover();
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [inspected, setInspected] = useState<{ rowIdx: number; colIdx: number; value: unknown } | null>(null);
+  const [inspected, setInspected] = useState<{ row: unknown[]; colIdx: number } | null>(null);
   const [customWidths, setCustomWidths] = useState<Record<number, number>>({});
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const resizeStateRef = useRef<{ colIdx: number; startX: number; startWidth: number } | null>(null);
-
-  // Reset per-grid transient state when columns signature changes
-  const colSignature = columns.map((c) => `${c.name}:${c.type}`).join('|');
-  useEffect(() => {
-    setCustomWidths({});
-    setSortCol(null);
-    setInspected(null);
-  }, [colSignature]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -87,32 +66,31 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      onUp();
     };
   }, []);
 
-  const processedRows = useMemo(() => {
-    let list = rows;
-    const q = filterText.trim().toLowerCase();
-    if (q) {
-      list = rows.filter((row) =>
-        row.some((cell) => formatCellPlain(cell).toLowerCase().includes(q)),
-      );
-    }
-    if (sortCol !== null) {
-      const col = sortCol;
-      const mul = sortDir === 'asc' ? 1 : -1;
-      list = [...list].sort((a, b) => compareCells(a[col], b[col]) * mul);
-    }
-    return list;
-  }, [rows, filterText, sortCol, sortDir]);
+  const changeFilter = (text: string) => {
+    setFilterText(text);
+    const query = text.trim().toLowerCase();
+    if (inspected && query && !matchesFilter(inspected.row, query)) setInspected(null);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  };
+
+  const processedRows = useMemo(
+    () => visibleResultRows(rows, filterText, sortCol, sortDir),
+    [rows, filterText, sortCol, sortDir],
+  );
 
   const rowVirtualizer = useVirtualizer({
     count: processedRows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 31,
+    estimateSize: () => 34,
     overscan: 16,
   });
 
@@ -139,6 +117,12 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
 
   const totalWidth = useMemo(() => 52 + colWidths.reduce((a, b) => a + b, 0), [colWidths]);
 
+  const columnStyle = (idx: number) => ({
+    width: colWidths[idx],
+    flexGrow: idx === columns.length - 1 && customWidths[idx] === undefined ? 1 : 0,
+    borderColor: 'var(--border-subtle)',
+  });
+
   const showToast = (msg: string) => {
     setToastMsg(msg);
     window.setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 1500);
@@ -158,7 +142,7 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
   const startResize = (idx: number, e: React.MouseEvent) => {
     e.stopPropagation();
     e.preventDefault();
-    resizeStateRef.current = { colIdx: idx, startX: e.clientX, startWidth: colWidths[idx] };
+    resizeStateRef.current = { colIdx: idx, startX: e.clientX, startWidth: e.currentTarget.parentElement?.clientWidth ?? colWidths[idx] };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
   };
@@ -209,14 +193,14 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
     }
     if (typeof val === 'object') {
       return (
-        <span className="font-mono-code text-[11px]" style={{ color: 'var(--violet)' }}>
+        <span className="font-mono-code text-[12px]" style={{ color: 'var(--violet)' }}>
           {JSON.stringify(val)}
         </span>
       );
     }
     if (typeof val === 'number') {
       return (
-        <span className="font-mono-code text-[12px] block text-right w-full" style={{ color: 'var(--amber)' }}>
+        <span className="font-mono-code text-[13px] block text-right w-full">
           {val}
         </span>
       );
@@ -224,37 +208,34 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
     const str = String(val);
     if (colType.toUpperCase().includes('JSON')) {
       return (
-        <span className="font-mono-code text-[11px]" style={{ color: 'var(--violet)' }}>
+        <span className="font-mono-code text-[12px]" style={{ color: 'var(--violet)' }}>
           {str}
         </span>
       );
     }
-    return <span className="font-mono-code text-[12px]">{str}</span>;
+    return <span className="font-mono-code text-[13px]">{str}</span>;
   };
 
   return (
     <div className="flex flex-col h-full min-h-0">
       {/* Mini Toolbar: Filter + Toast + Export */}
       <div
-        className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b shrink-0"
+        className="flex items-center justify-between gap-2 px-4 py-2 border-b shrink-0"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <div
-            className="flex items-center gap-1.5 px-2 py-1 rounded-md border w-64 max-w-full"
-            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-          >
-            <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+          <div className="search-box w-72 max-w-full">
+            <Search size={15} className="shrink-0" />
             <input
               type="text"
               value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
+              onChange={(e) => changeFilter(e.target.value)}
               placeholder={t('filterRows')}
-              className="w-full bg-transparent text-[11px] outline-none"
+              className="w-full bg-transparent text-[12px] outline-none"
               style={{ color: 'var(--text-primary)' }}
             />
             {filterText && (
-              <button type="button" onClick={() => setFilterText('')} style={{ color: 'var(--text-muted)' }}>
+              <button type="button" aria-label={t('clearFilter')} onClick={() => changeFilter('')} style={{ color: 'var(--text-muted)' }}>
                 <X className="w-3 h-3" />
               </button>
             )}
@@ -270,33 +251,28 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
           {filterText && (
             <span className="text-[11px] font-mono-code" style={{ color: 'var(--text-muted)' }}>
               {processedRows.length} / {rows.length} {processedRows.length === 1 ? t('rowSingular') : t('rows')}
             </span>
           )}
 
-          <div className="relative">
+          <div className="relative" ref={exportRef} data-popover>
             <button
               type="button"
               onClick={() => setExportOpen((o) => !o)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-              style={{
-                backgroundColor: 'var(--bg-panel)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
+              className="tool border border-[var(--border-strong)]"
+              aria-expanded={exportOpen}
             >
-              <Download className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              <Download />
               <span>{t('export')}</span>
             </button>
 
             {exportOpen && (
               <div
-                className="absolute right-0 top-full mt-1 w-52 rounded-lg border shadow-xl py-1 z-40"
+                className="export-menu absolute right-0 top-full mt-1 w-52 rounded-lg border shadow-xl py-1 z-40 overflow-auto"
                 style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                onMouseLeave={() => setExportOpen(false)}
               >
                 <button
                   type="button"
@@ -376,8 +352,8 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
       </div>
 
       {/* Virtualized Table + Optional Cell Inspector */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        <div ref={scrollRef} className="flex-1 overflow-auto relative">
+      <div className="grid-body flex flex-1 min-h-0 overflow-hidden">
+        <div ref={scrollRef} className="grid-viewport flex-1 min-w-0 overflow-auto relative">
           <div style={{ width: `${totalWidth}px`, minWidth: '100%' }}>
             {/* Sticky Resizable Header */}
             <div
@@ -398,32 +374,37 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
                 return (
                   <div
                     key={`${col.name}-${idx}`}
-                    onClick={() => handleSort(idx)}
-                    style={{
-                      width: `${colWidths[idx]}px`,
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                    className="relative shrink-0 px-2.5 py-1.5 border-r cursor-pointer hover:bg-[var(--bg-hover)] flex items-center justify-between gap-1.5 transition-colors"
+                    style={columnStyle(idx)}
+                    className="relative shrink-0 border-r"
                   >
-                    <div className="min-w-0">
-                      <div className="font-mono-code text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                        {col.name}
+                    <button
+                      type="button"
+                      onClick={() => handleSort(idx)}
+                      title={`${col.name} · ${col.type}`}
+                      aria-label={`${t('sortColumn')} · ${col.name}${isSorted ? ' · ' + t(sortDir === 'asc' ? 'sortAsc' : 'sortDesc') : ''}`}
+                      className="grid-heading flex w-full items-center justify-between gap-1.5 px-2.5 py-1.5 text-left"
+                      data-sorted={isSorted}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-mono-code text-[12px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                          {col.name}
+                        </div>
+                        <div className="font-mono-code text-[10px] uppercase truncate" style={{ color: 'var(--text-muted)' }}>
+                          {col.type}
+                        </div>
                       </div>
-                      <div className="font-mono-code text-[9px] uppercase truncate" style={{ color: 'var(--text-muted)' }}>
-                        {col.type}
-                      </div>
-                    </div>
-                    <span className="shrink-0 pr-1" style={{ color: isSorted ? 'var(--accent)' : 'var(--text-muted)' }}>
-                      {isSorted ? (
-                        sortDir === 'asc' ? (
-                          <ArrowUp className="w-3 h-3" />
+                      <span className="shrink-0 pr-1" style={{ color: isSorted ? 'var(--accent-text)' : 'var(--text-muted)' }}>
+                        {isSorted ? (
+                          sortDir === 'asc' ? (
+                            <ArrowUp className="w-3 h-3" />
+                          ) : (
+                            <ArrowDown className="w-3 h-3" />
+                          )
                         ) : (
-                          <ArrowDown className="w-3 h-3" />
-                        )
-                      ) : (
-                        <ArrowUpDown className="w-3 h-3 opacity-40" />
-                      )}
-                    </span>
+                          <ArrowUpDown className="w-3 h-3 opacity-40" />
+                        )}
+                      </span>
+                    </button>
                     {/* Column Resize Handle */}
                     <div
                       onMouseDown={(e) => startResize(idx, e)}
@@ -438,7 +419,7 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
 
             {/* Virtualized Rows */}
             {processedRows.length === 0 ? (
-              <div className="py-10 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
+              <div className="grid-empty sticky left-0 py-6 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 {rows.length === 0 ? t('noRows') : t('noMatches')}
               </div>
             ) : (
@@ -450,7 +431,6 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
               >
                 {rowVirtualizer.getVirtualItems().map((vRow) => {
                   const row = processedRows[vRow.index];
-                  const isEven = vRow.index % 2 === 1;
                   return (
                     <div
                       key={vRow.index}
@@ -461,16 +441,15 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
                         width: '100%',
                         height: `${vRow.size}px`,
                         transform: `translateY(${vRow.start}px)`,
-                        backgroundColor: isEven ? 'var(--bg-panel)' : 'var(--bg-surface)',
                         borderColor: 'var(--border-subtle)',
                       }}
-                      className="flex items-stretch border-b hover:bg-[var(--bg-hover)] transition-colors"
+                      className="grid-row flex items-stretch border-b"
                     >
                       <button
                         type="button"
                         onClick={() => copyRowJson(row)}
                         title={t('clickCopyRow')}
-                        className="w-[52px] shrink-0 px-2 flex items-center justify-end font-mono-code text-[10px] border-r select-none hover:text-[var(--accent)] cursor-pointer"
+                        className="w-[52px] shrink-0 px-2 flex items-center justify-end font-mono-code text-[10px] border-r select-none hover:text-[var(--accent-text)] cursor-pointer"
                         style={{ color: 'var(--text-muted)', borderColor: 'var(--border-subtle)' }}
                       >
                         {vRow.index + 1}
@@ -478,19 +457,19 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
                       {columns.map((col, colIdx) => {
                         const cellVal = row[colIdx];
                         const isSelected =
-                          inspected?.rowIdx === vRow.index && inspected?.colIdx === colIdx;
+                          inspected?.row === row && inspected.colIdx === colIdx;
                         return (
                           <div
                             key={colIdx}
-                            onClick={() => setInspected({ rowIdx: vRow.index, colIdx, value: cellVal })}
+                            onClick={() => setInspected({ row, colIdx })}
                             onDoubleClick={() => {
                               void navigator.clipboard.writeText(formatCellPlain(cellVal));
                               showToast(t('doubleClickCopied'));
                             }}
                             style={{
-                              width: `${colWidths[colIdx]}px`,
-                              borderColor: 'var(--border-subtle)',
+                              ...columnStyle(colIdx),
                               backgroundColor: isSelected ? 'var(--accent-soft)' : undefined,
+                              boxShadow: isSelected ? 'inset 0 0 0 1px var(--focus)' : undefined,
                             }}
                             className="shrink-0 px-2.5 flex items-center border-r truncate cursor-pointer"
                             title={formatCellPlain(cellVal)}
@@ -511,7 +490,7 @@ export const DataGrid: React.FC<DataGridProps> = ({ columns, rows, sql, onInsert
           <CellInspector
             columnName={columns[inspected.colIdx].name}
             columnType={columns[inspected.colIdx].type}
-            value={inspected.value}
+            value={inspected.row[inspected.colIdx]}
             onClose={() => setInspected(null)}
             onInsertJsonPath={onInsertJsonPath}
           />

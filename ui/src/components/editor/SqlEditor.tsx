@@ -56,7 +56,7 @@ interface SqlEditorProps {
   value: string;
   schema: SchemaResponse | null;
   theme: Theme;
-  placeholder?: string;
+  placeholder: string;
   onChange: (value: string) => void;
   onCursorChange?: (info: EditorCursorInfo) => void;
   onRunActive: () => void;
@@ -65,35 +65,19 @@ interface SqlEditorProps {
   onFormat: () => void;
 }
 
-const darkHighlight = HighlightStyle.define([
-  { tag: tags.keyword, color: '#7dd3fc', fontWeight: '600' },
-  { tag: tags.operatorKeyword, color: '#7dd3fc', fontWeight: '600' },
-  { tag: tags.typeName, color: '#c4b5fd' },
-  { tag: tags.string, color: '#86efac' },
-  { tag: tags.number, color: '#fcd34d' },
-  { tag: tags.bool, color: '#fca5a5' },
-  { tag: tags.null, color: '#94a3b8', fontStyle: 'italic' },
-  { tag: tags.comment, color: '#64748b', fontStyle: 'italic' },
-  { tag: tags.operator, color: '#cbd5e1' },
-  { tag: tags.punctuation, color: '#94a3b8' },
-  { tag: tags.name, color: '#e2e8f0' },
-  { tag: tags.propertyName, color: '#93c5fd' },
-]);
+function sqlHighlight(keyword: string, literal: string) {
+  return HighlightStyle.define([
+    { tag: [tags.keyword, tags.operatorKeyword], color: keyword, fontWeight: '600' },
+    { tag: [tags.typeName, tags.number, tags.bool], color: 'var(--violet)' },
+    { tag: tags.string, color: literal },
+    { tag: [tags.null, tags.comment], color: 'var(--text-muted)', fontStyle: 'italic' },
+    { tag: [tags.operator, tags.punctuation], color: 'var(--text-secondary)' },
+    { tag: [tags.name, tags.propertyName], color: 'var(--text-primary)' },
+  ]);
+}
 
-const lightHighlight = HighlightStyle.define([
-  { tag: tags.keyword, color: '#0369a1', fontWeight: '600' },
-  { tag: tags.operatorKeyword, color: '#0369a1', fontWeight: '600' },
-  { tag: tags.typeName, color: '#6d28d9' },
-  { tag: tags.string, color: '#15803d' },
-  { tag: tags.number, color: '#b45309' },
-  { tag: tags.bool, color: '#be123c' },
-  { tag: tags.null, color: '#64748b', fontStyle: 'italic' },
-  { tag: tags.comment, color: '#94a3b8', fontStyle: 'italic' },
-  { tag: tags.operator, color: '#334155' },
-  { tag: tags.punctuation, color: '#64748b' },
-  { tag: tags.name, color: '#0f172a' },
-  { tag: tags.propertyName, color: '#1d4ed8' },
-]);
+const darkHighlight = sqlHighlight('#ffda53', '#87dab6');
+const lightHighlight = sqlHighlight('#935500', '#08775c');
 
 const SIMPLEDB_EXTRA_KEYWORDS: Completion[] = [
   { label: 'USING INVERTED', type: 'keyword', detail: 'SimpleDB JSON index' },
@@ -179,7 +163,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(
       value,
       schema,
       theme,
-      placeholder = '-- Write SQL here (Cmd/Ctrl + Enter to run)...',
+      placeholder,
       onChange,
       onCursorChange,
       onRunActive,
@@ -198,6 +182,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(
     const themeRef = useRef(theme);
     themeRef.current = theme;
 
+    const placeholderCompartment = useMemo(() => new Compartment(), []);
     const sqlCompartment = useMemo(() => new Compartment(), []);
     const themeCompartment = useMemo(() => new Compartment(), []);
     const completionCompartment = useMemo(() => new Compartment(), []);
@@ -349,7 +334,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(
             bracketMatching(),
             closeBrackets(),
             highlightSelectionMatches(),
-            cmPlaceholder(placeholder),
+            placeholderCompartment.of(cmPlaceholder(placeholder)),
             sqlCompartment.of(buildSqlExtension(schemaRef.current)),
             completionCompartment.of(buildCompletionExtensions(schemaRef.current)),
             themeCompartment.of(
@@ -381,6 +366,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(
         buildSqlExtension,
         completionCompartment,
         placeholder,
+        placeholderCompartment,
         sqlCompartment,
         themeCompartment,
       ],
@@ -472,6 +458,10 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(
         ],
       });
     }, [schema, sqlCompartment, completionCompartment, buildSqlExtension, buildCompletionExtensions]);
+
+    useEffect(() => {
+      viewRef.current?.dispatch({ effects: placeholderCompartment.reconfigure(cmPlaceholder(placeholder)) });
+    }, [tabId, placeholder, placeholderCompartment]);
 
     // Update syntax highlight theme dynamically
     useEffect(() => {

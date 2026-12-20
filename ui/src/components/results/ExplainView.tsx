@@ -19,7 +19,7 @@ interface ExplainViewProps {
 function stepColors(category: PlanStepCategory): { bg: string; border: string; text: string } {
   switch (category) {
     case 'scan':
-      return { bg: 'var(--accent-soft)', border: 'var(--accent)', text: 'var(--accent)' };
+      return { bg: 'var(--accent-soft)', border: 'var(--accent)', text: 'var(--accent-text)' };
     case 'join':
       return { bg: 'var(--violet-soft)', border: 'var(--violet)', text: 'var(--violet)' };
     case 'filter':
@@ -51,7 +51,7 @@ export const ExplainView: React.FC<ExplainViewProps> = ({ plan }) => {
     plan.accessRisk === 'optimal'
       ? { bg: 'var(--emerald-soft)', color: 'var(--emerald)' }
       : plan.accessRisk === 'good'
-        ? { bg: 'var(--accent-soft)', color: 'var(--accent)' }
+        ? { bg: 'var(--accent-soft)', color: 'var(--accent-text)' }
         : plan.accessRisk === 'warn'
           ? { bg: 'var(--rose-soft)', color: 'var(--rose)' }
           : { bg: 'var(--violet-soft)', color: 'var(--violet)' };
@@ -80,12 +80,12 @@ export const ExplainView: React.FC<ExplainViewProps> = ({ plan }) => {
   return (
     <div className="h-full overflow-auto p-4 flex flex-col gap-4">
       {/* Top KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="explain-stats grid gap-3">
         <div className="rounded-lg border p-3" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
           <div className="text-[10px] font-semibold uppercase tracking-wider mb-1.5" style={{ color: 'var(--text-muted)' }}>
             {t('explainAccessType')}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span
               className="px-2 py-0.5 rounded font-mono-code text-[12px] font-bold"
               style={{ backgroundColor: riskStyle.bg, color: riskStyle.color }}
@@ -171,9 +171,9 @@ export const ExplainView: React.FC<ExplainViewProps> = ({ plan }) => {
 
       {/* Operator Pipeline Flow */}
       <div className="rounded-lg border p-4" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-            <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+            <Cpu className="w-3.5 h-3.5" style={{ color: 'var(--accent-text)' }} />
             <span>{t('explainPipeline')}</span>
           </div>
           <button
@@ -256,7 +256,7 @@ export const ExplainView: React.FC<ExplainViewProps> = ({ plan }) => {
               ) : h.tone === 'ok' ? (
                 <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--emerald)' }} />
               ) : (
-                <Sparkles className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+                <Sparkles className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent-text)' }} />
               )}
               <span>{h.text}</span>
             </div>

@@ -10,6 +10,24 @@ import {
 import { toCsv, toJson, toJsonl, toMarkdownTable, toSqlInsert } from '../export';
 import { parseExplainPayload } from '../explain';
 import { formatSql } from '../sqlFormat';
+import { visibleResultRows } from '../resultRows';
+
+describe('query results', () => {
+  it('keeps the inspected row through filtering and sorting without changing the original result', () => {
+    const rows = [['Bob', 87], ['Alice', 98], ['Carol', 92]];
+    const inspected = rows[2];
+    const sorted = visibleResultRows(rows, ' O ', 1, 'desc');
+    expect(sorted).toEqual([['Carol', 92], ['Bob', 87]]);
+    expect(sorted[0]).toBe(inspected);
+    expect(visibleResultRows(rows, 'Bob', 1, 'desc')).not.toContain(inspected);
+    expect(rows.map(([name]) => name)).toEqual(['Bob', 'Alice', 'Carol']);
+  });
+
+  it('orders adjacent 64-bit decimal strings without rounding them to the same value', () => {
+    const rows = [['18446744073709551615'], ['18446744073709551614'], [null]];
+    expect(visibleResultRows(rows, '', 0, 'asc')).toEqual([[null], ['18446744073709551614'], ['18446744073709551615']]);
+  });
+});
 
 describe('sqlParser', () => {
   it('splits multi-statement SQL while ignoring quotes and comments', () => {

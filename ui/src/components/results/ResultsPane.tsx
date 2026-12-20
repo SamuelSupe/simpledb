@@ -1,20 +1,20 @@
-import type { Lsn } from '../../api/types';
-import React, { useMemo, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
   CheckCircle2,
+  CircleStop,
+  AlertCircle,
   Code2,
-  Copy,
   GitBranch,
   Loader2,
   MessageSquare,
   Radio,
   Table2,
-  Terminal,
+  MousePointer2,
 } from 'lucide-react';
 import type { ExecutionErrorState, ExecutionResultItem } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { parseExplainPayload } from '../../utils/explain';
+import { modKey } from '../ShortcutsModal';
 import { DataGrid } from './DataGrid';
 import { ErrorCard } from './ErrorCard';
 import { ExplainView } from './ExplainView';
@@ -26,9 +26,9 @@ interface ResultsPaneProps {
   activeResultIdx: number;
   error: ExecutionErrorState | null;
   statusMessage: string | null;
+  cancelled?: boolean;
   running: boolean;
   runningElapsedMs: number;
-  minLsn: Lsn;
   onSelectResultIdx: (idx: number) => void;
   onInsertJsonPath: (expr: string) => void;
 }
@@ -38,17 +38,25 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
   activeResultIdx,
   error,
   statusMessage,
+  cancelled,
   running,
   runningElapsedMs,
-  minLsn,
   onSelectResultIdx,
   onInsertJsonPath,
 }) => {
   const { t } = useI18n();
-  const [viewMode, setViewMode] = useState<ViewMode>('result');
-  const [copiedTrace, setCopiedTrace] = useState(false);
-
   const active = results[activeResultIdx] ?? results[0] ?? null;
+
+  const activeTab = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const button = activeTab.current;
+    if (!button?.parentElement) return;
+    const observer = new ResizeObserver(() => {
+      button.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    });
+    observer.observe(button.parentElement);
+    return () => observer.disconnect();
+  }, [active?.id]);
 
   const explainPlan = useMemo(() => {
     if (!active) return null;
@@ -58,48 +66,38 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
     return null;
   }, [active]);
 
-  // Auto-switch to Explain tab when an explain result arrives
-  React.useEffect(() => {
-    if (active?.isExplain && explainPlan) {
-      setViewMode('explain');
-    } else if (active && viewMode === 'explain' && !explainPlan) {
-      setViewMode('result');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.id]);
+  const [viewMode, setViewMode] = useState<ViewMode>(active?.isExplain && explainPlan ? 'explain' : 'result');
 
-  const copyTrace = () => {
-    if (!active?.traceId) return;
-    void navigator.clipboard.writeText(active.traceId);
-    setCopiedTrace(true);
-    window.setTimeout(() => setCopiedTrace(false), 1500);
-  };
+  const modes = [
+    { id: 'result', label: t('gridView'), Icon: Table2 },
+    { id: 'explain', label: t('explainTab'), Icon: GitBranch },
+    { id: 'json', label: t('rawJsonTab'), Icon: Code2 },
+    { id: 'messages', label: t('messagesTab'), Icon: MessageSquare },
+  ] as const;
 
   return (
     <div
-      className="h-full flex flex-col min-h-0"
+      className="results-pane h-full flex flex-col min-h-0"
       style={{ backgroundColor: 'var(--bg-surface)' }}
     >
       {/* Header Bar: Result Set Tabs + View Mode Switcher */}
-      <div
-        className="h-9 shrink-0 flex items-center justify-between gap-2 px-2.5 border-b select-none"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex items-center gap-1 overflow-x-auto min-w-0">
-          {results.length > 0 ? (
+      <div className="tab-strip results-header">
+        <div className="tab-scroll flex h-full items-center min-w-0">
+          {error ? (
+            <span className="tab-link" style={{ color: 'var(--rose)' }}>
+              <AlertCircle />{t('errorTitle')}
+            </span>
+          ) : results.length > 0 ? (
             results.map((r, idx) => {
               const selected = idx === activeResultIdx;
               return (
                 <button
                   key={r.id}
+                  ref={selected ? activeTab : undefined}
                   type="button"
                   onClick={() => onSelectResultIdx(idx)}
-                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors shrink-0"
-                  style={
-                    selected
-                      ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }
-                      : { color: 'var(--text-secondary)' }
-                  }
+                  className="tab-link"
+                  aria-pressed={selected}
                 >
                   {r.isExplain ? (
                     <GitBranch className="w-3 h-3" />
@@ -116,20 +114,20 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
                         : t('resultTab')}
                   </span>
                   {r.columns.length > 0 && !r.isExplain && (
-                    <span className="font-mono-code text-[10px] opacity-80">({r.rows.length})</span>
+                    <span className="font-mono-code text-[11px]">({r.rows.length})</span>
                   )}
                 </button>
               );
             })
           ) : (
-            <span className="text-[11px] font-medium px-1" style={{ color: 'var(--text-muted)' }}>
-              {t('resultTab')}
+            <span className="tab-link is-active">
+              <Table2 />{t('resultTab')}
             </span>
           )}
           {running && (
             <span
               className="flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-mono-code shrink-0"
-              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}
             >
               <Loader2 className="w-3 h-3 animate-spin" />
               <span>
@@ -141,90 +139,60 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
 
         {/* View switcher */}
         {active && !error && (
-          <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setViewMode('result')}
-              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium"
-              style={
-                viewMode === 'result'
-                  ? { backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }
-                  : { color: 'var(--text-muted)' }
-              }
-            >
-              <Table2 className="w-3 h-3" />
-              <span>{t('resultTab')}</span>
-            </button>
-            {explainPlan && (
+          <div className="result-modes">
+            {modes.map(({ id, label, Icon }) => (id !== 'explain' || explainPlan) && (
               <button
                 type="button"
-                onClick={() => setViewMode('explain')}
-                className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium"
-                style={
-                  viewMode === 'explain'
-                    ? { backgroundColor: 'var(--bg-surface)', color: 'var(--violet)' }
-                    : { color: 'var(--text-muted)' }
-                }
+                key={id}
+                aria-pressed={viewMode === id}
+                aria-label={label}
+                title={label}
+                onClick={() => setViewMode(id)}
               >
-                <GitBranch className="w-3 h-3" />
-                <span>{t('explainTab')}</span>
+                <Icon size={14} />
+                <span>{label}</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setViewMode('json')}
-              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium"
-              style={
-                viewMode === 'json'
-                  ? { backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }
-                  : { color: 'var(--text-muted)' }
-              }
-            >
-              <Code2 className="w-3 h-3" />
-              <span>{t('rawJsonTab')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('messages')}
-              className="flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium"
-              style={
-                viewMode === 'messages'
-                  ? { backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }
-                  : { color: 'var(--text-muted)' }
-              }
-            >
-              <MessageSquare className="w-3 h-3" />
-              <span>{t('messagesTab')}</span>
-            </button>
+            ))}
           </div>
         )}
       </div>
+
+      {statusMessage && active && !error && (
+        <div role="status" className="flex items-center gap-2 px-4 py-1.5 text-xs bg-[var(--emerald-soft)] text-[var(--emerald)]">
+          <CheckCircle2 size={15} className="shrink-0" />
+          <span className="truncate" title={statusMessage}>{statusMessage}</span>
+        </div>
+      )}
 
       {/* Main Result Content */}
       <div className="flex-1 min-h-0 overflow-hidden">
         {error ? (
           <ErrorCard error={error} />
         ) : !active ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-6 gap-2">
-            <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center"
-              style={{ backgroundColor: 'var(--bg-panel)', color: 'var(--text-muted)' }}
-            >
-              <Terminal className="w-5 h-5" />
-            </div>
-            {statusMessage ? (
-              <div className="flex items-center gap-2 text-[13px] font-medium" style={{ color: 'var(--emerald)' }}>
-                <CheckCircle2 className="w-4 h-4" />
+          <div className="empty-result">
+            {cancelled ? (
+              <div role="status" className="flex items-center gap-2">
+                <CircleStop size={18} />{t('queryCancelled')}
+              </div>
+            ) : statusMessage ? (
+              <div className="flex items-center gap-2 font-medium" style={{ color: 'var(--emerald)' }}>
+                <CheckCircle2 size={18} />
                 <span>{statusMessage}</span>
               </div>
+            ) : running ? (
+              <Loader2 size={24} className="animate-spin" />
             ) : (
               <>
-                <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {t('welcomeResultTitle')}
+                <div className="result-preview" aria-hidden="true">
+                  <Table2 size={54} strokeWidth={1} />
+                  <MousePointer2 size={26} />
                 </div>
-                <p className="text-[12px] max-w-md m-0" style={{ color: 'var(--text-muted)' }}>
-                  {t('welcomeResultDesc')}
-                </p>
+                <h2>{t('welcomeResultTitle')}</h2>
+                <div className="shortcut-hints">
+                  <span>{t('runStatement')} <kbd>{modKey}</kbd><kbd>Enter</kbd></span>
+                  <span>{t('runAllBatch')} <kbd>{modKey}</kbd><kbd>Shift</kbd><kbd>Enter</kbd></span>
+                  <span>{t('explain')} <kbd>{modKey}</kbd><kbd>E</kbd></span>
+                </div>
               </>
             )}
           </div>
@@ -257,7 +225,7 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
                 className="rounded-lg border p-3 flex flex-col gap-1"
                 style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--emerald)' }}>
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>
@@ -303,70 +271,13 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
               </span>
             </div>
             {active.newDatabase && (
-              <div className="text-[12px] font-mono-code" style={{ color: 'var(--accent)' }}>
-                Switched database → {active.newDatabase}
+              <div className="text-[12px] font-mono-code" style={{ color: 'var(--accent-text)' }}>
+                {t('dbSwitched')} → {active.newDatabase}
               </div>
             )}
           </div>
         )}
       </div>
-
-      {/* Telemetry Footer */}
-      <footer
-        className="h-7 shrink-0 flex items-center justify-between gap-3 px-3 border-t text-[11px] font-mono-code select-none overflow-x-auto"
-        style={{
-          backgroundColor: 'var(--bg-panel)',
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-muted)',
-        }}
-      >
-        <div className="flex items-center gap-3 shrink-0">
-          {active ? (
-            <>
-              <span style={{ color: 'var(--text-primary)' }}>
-                {active.columns.length > 0
-                  ? `${active.rows.length} ${active.rows.length === 1 ? t('rowSingular') : t('rows')}`
-                  : `${t('rowsAffected')}: ${active.rowsAffected}`}
-              </span>
-              {active.isStreaming && (
-                <span style={{ color: 'var(--violet)' }}>{t('streaming')}</span>
-              )}
-              {active.isStreamed && !active.isStreaming && (
-                <span style={{ color: 'var(--violet)' }}>{t('streamed')}</span>
-              )}
-              <span>
-                {t('serverTime')}: {active.serverMs.toFixed(2)}ms
-              </span>
-              <span>
-                {t('totalTime')}: {active.clientMs.toFixed(1)}ms
-              </span>
-              <span>LSN: {active.lsn}</span>
-              <span className="uppercase">
-                {active.nodeRole}
-                {active.routedVia ? ' (routed)' : ''}
-              </span>
-            </>
-          ) : (
-            <span>{statusMessage || 'SimpleDB Studio'}</span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-3 shrink-0">
-          {BigInt(minLsn) > 0n && <span title="Read-Your-Writes X-DB-Min-LSN watermark">RYW ≥ {minLsn}</span>}
-          {active?.traceId && (
-            <button
-              type="button"
-              onClick={copyTrace}
-              className="flex items-center gap-1 hover:underline"
-              style={{ color: 'var(--text-secondary)' }}
-              title={`${t('traceId')}: ${active.traceId}`}
-            >
-              <span>trace:{active.traceId.slice(0, 10)}</span>
-              {copiedTrace ? <Check className="w-3 h-3" style={{ color: 'var(--emerald)' }} /> : <Copy className="w-3 h-3" />}
-            </button>
-          )}
-        </div>
-      </footer>
     </div>
   );
 };

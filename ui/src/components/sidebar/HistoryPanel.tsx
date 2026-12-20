@@ -38,12 +38,9 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="p-2 flex flex-col gap-1.5 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
-        <div
-          className="flex items-center gap-1.5 px-2 py-1 rounded-md border"
-          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-        >
-          <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+      <div className="p-3 flex flex-col gap-2 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div className="search-box">
+          <Search size={15} className="shrink-0" />
           <input
             type="text"
             value={query}
@@ -53,14 +50,15 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
             style={{ color: 'var(--text-primary)' }}
           />
           {query && (
-            <button type="button" onClick={() => setQuery('')} style={{ color: 'var(--text-muted)' }}>
+            <button type="button" aria-label={t('clearFilter')} onClick={() => setQuery('')} style={{ color: 'var(--text-muted)' }}>
               <X className="w-3 h-3" />
             </button>
           )}
         </div>
-        <div className="flex items-center justify-between text-[11px] px-0.5">
+        <div className="flex flex-wrap items-center justify-between text-[11px] px-0.5">
           <button
             type="button"
+            aria-pressed={onlyStarred}
             onClick={() => setOnlyStarred((v) => !v)}
             className="flex items-center gap-1 px-1.5 py-0.5 rounded transition-colors"
             style={{
@@ -88,21 +86,17 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1.5">
         {filtered.length === 0 ? (
           <div className="text-center py-8 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            {t('noHistory')}
+            {query.trim() || onlyStarred ? t('noMatches') : t('noHistory')}
           </div>
         ) : (
           filtered.map((item) => (
             <div
               key={item.id}
               onClick={() => onLoadSql(item.sql)}
-              className="group rounded-lg border p-2 cursor-pointer transition-colors hover:border-[var(--accent)]"
-              style={{
-                backgroundColor: 'var(--bg-panel)',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="group sidebar-item"
             >
               <div className="flex items-center justify-between gap-1 mb-1">
-                <div className="flex items-center gap-1.5 text-[10px]">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px]">
                   {item.ok ? (
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--emerald)' }} />
                   ) : (
@@ -115,7 +109,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                     {item.executionMs.toFixed(1)}ms
                   </span>
                   {item.lsn !== undefined && (
-                    <span className="font-mono-code" style={{ color: 'var(--text-muted)' }}>
+                    <span className="font-mono-code truncate" title={`LSN ${item.lsn}`} style={{ color: 'var(--text-muted)' }}>
                       LSN {item.lsn}
                     </span>
                   )}
@@ -128,7 +122,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       e.stopPropagation();
                       onRunSql(item.sql);
                     }}
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-[var(--accent-soft)]"
+                    className="sidebar-action opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 rounded hover:bg-[var(--accent-soft)]"
                     style={{ color: 'var(--emerald)' }}
                   >
                     <Play className="w-3 h-3" />
@@ -139,6 +133,8 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       e.stopPropagation();
                       onToggleStar(item.id);
                     }}
+                    title={t('starHistory')}
+                    aria-pressed={!!item.starred}
                     className="p-1 rounded hover:bg-[var(--bg-hover)]"
                     style={{ color: item.starred ? 'var(--amber)' : 'var(--text-muted)' }}
                   >
@@ -146,12 +142,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                   </button>
                 </div>
               </div>
-              <pre
-                className="m-0 text-[11px] font-mono-code whitespace-pre-wrap line-clamp-3 break-all"
+              <button
+                type="button"
+                title={t('loadIntoEditor')}
+                className="w-full text-left text-[11px] font-mono-code whitespace-pre-wrap line-clamp-3 break-all"
                 style={{ color: 'var(--text-primary)' }}
               >
                 {item.sql}
-              </pre>
+              </button>
               {item.errorMessage && (
                 <div className="mt-1 text-[10px] truncate" style={{ color: 'var(--rose)' }}>
                   {item.errorMessage}

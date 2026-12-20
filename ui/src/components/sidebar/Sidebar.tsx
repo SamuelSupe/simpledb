@@ -63,13 +63,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside
-      className="h-full flex flex-col min-h-0 select-none"
-      style={{ backgroundColor: 'var(--bg-surface)' }}
+      className="studio-sidebar h-full flex flex-col min-h-0 select-none"
+      style={{ backgroundColor: 'var(--bg-panel)' }}
     >
-      <div
-        className="flex items-center border-b shrink-0 px-1.5 pt-1.5 gap-1"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
+      <div className="tab-strip sidebar-tabs">
         {tabs.map((item) => {
           const active = tab === item.id;
           return (
@@ -77,12 +74,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               key={item.id}
               type="button"
               onClick={() => setTab(item.id)}
-              className="flex-1 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-t-md text-[12px] font-medium border-b-2 transition-colors"
-              style={{
-                borderBottomColor: active ? 'var(--accent)' : 'transparent',
-                color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
-              }}
+              aria-pressed={active}
+              title={item.label}
+              className="tab-link"
             >
               {item.icon}
               <span>{item.label}</span>

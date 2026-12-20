@@ -15,9 +15,10 @@ import { ParamsDrawer } from './components/editor/ParamsDrawer';
 import { SqlEditor, type EditorCursorInfo, type SqlEditorHandle } from './components/editor/SqlEditor';
 import { TxBar } from './components/editor/TxBar';
 import { ResultsPane } from './components/results/ResultsPane';
-import { ShortcutsModal } from './components/ShortcutsModal';
+import { modKey, ShortcutsModal } from './components/ShortcutsModal';
 import { Sidebar } from './components/sidebar/Sidebar';
 import { SplitPane } from './components/SplitPane';
+import { StatusBar } from './components/StatusBar';
 import { TopBar } from './components/TopBar';
 import { useI18n } from './i18n';
 import { useConnection } from './state/useConnection';
@@ -42,7 +43,10 @@ interface TabExecutionState {
   activeResultIdx: number;
   error: ExecutionErrorState | null;
   statusMessage: string | null;
+  cancelled?: boolean;
 }
+
+const narrowViewport = window.matchMedia('(max-width: 760px)');
 
 const EMPTY_TAB_RESULT: TabExecutionState = {
   results: [],
@@ -61,7 +65,20 @@ export const App: React.FC = () => {
   const workbench = useWorkbench();
   const editorRef = useRef<SqlEditorHandle>(null);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [narrow, setNarrow] = useState(narrowViewport.matches);
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const sidebarOpen = narrow ? drawerOpen : sidebarExpanded;
+  const dismissNarrowSidebar = () => setDrawerOpen(false);
+  useEffect(() => {
+    const updateLayout = () => {
+      setNarrow(narrowViewport.matches);
+      setDrawerOpen(false);
+    };
+    narrowViewport.addEventListener('change', updateLayout);
+    return () => narrowViewport.removeEventListener('change', updateLayout);
+  }, []);
+
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [paramsOpen, setParamsOpen] = useState(false);
@@ -75,7 +92,8 @@ export const App: React.FC = () => {
     stmtCount: 0,
   });
 
-  const [running, setRunning] = useState(false);
+  const [runningTabId, setRunningTabId] = useState<string | null>(null);
+  const running = runningTabId !== null;
   const [runningElapsedMs, setRunningElapsedMs] = useState(0);
   const [tabStates, setTabStates] = useState<Record<string, TabExecutionState>>({});
   const abortRef = useRef<AbortController | null>(null);
@@ -169,7 +187,7 @@ export const App: React.FC = () => {
     (tabId: string, sqlText: string, err: unknown, startMs: number) => {
       const clientMs = performance.now() - startMs;
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setTabState(tabId, (prev) => ({ ...prev, statusMessage: 'Query aborted' }));
+        setTabState(tabId, () => ({ ...EMPTY_TAB_RESULT, cancelled: true }));
         return;
       }
       if (err instanceof SimpleDbApiError) {
@@ -228,11 +246,10 @@ export const App: React.FC = () => {
       opts?: { stream?: boolean; explain?: boolean; ignoreParams?: boolean; targetTabId?: string },
     ) => {
       const sqlText = rawSql.trim();
-      if (!sqlText) return;
+      if (!sqlText || abortRef.current) return;
       const tabId = opts?.targetTabId ?? currentTabId;
 
       const start = performance.now();
-      setTabState(tabId, (prev) => ({ ...prev, error: null, statusMessage: null }));
 
       // Intercept interactive transaction control statements typed manually
       const ctrl = detectControlCommand(sqlText);
@@ -251,7 +268,7 @@ export const App: React.FC = () => {
               results: [],
               activeResultIdx: 0,
               error: null,
-              statusMessage: `Transaction started (${started.txId.split('.').pop()?.slice(0, 8)} · read_lsn=${started.readLsn})`,
+              statusMessage: `${t('txStarted')} (${started.txId.split('.').pop()?.slice(0, 8)} · read_lsn=${started.readLsn})`,
             }));
           } catch (err) {
             handleApiError(tabId, sqlText, err, start);
@@ -262,7 +279,7 @@ export const App: React.FC = () => {
           if (!txApi.tx) {
             setTabState(tabId, (prev) => ({
               ...prev,
-              error: { sql: sqlText, status: 400, message: 'No active interactive transaction to COMMIT', clientMs: 0 },
+              error: { sql: sqlText, status: 400, message: `${t('noTx')} · COMMIT`, clientMs: 0 },
             }));
             return;
           }
@@ -273,8 +290,8 @@ export const App: React.FC = () => {
               activeResultIdx: 0,
               error: null,
               statusMessage: committed
-                ? `Transaction committed (commit_lsn=${committed.commit_lsn}, ${committed.duration_ms.toFixed(2)}ms)`
-                : 'Transaction committed',
+                ? `${t('txCommitted')} (commit_lsn=${committed.commit_lsn}, ${committed.duration_ms.toFixed(2)}ms)`
+                : t('txCommitted'),
             }));
           } catch (err) {
             handleApiError(tabId, sqlText, err, start);
@@ -285,7 +302,7 @@ export const App: React.FC = () => {
           if (!txApi.tx) {
             setTabState(tabId, (prev) => ({
               ...prev,
-              error: { sql: sqlText, status: 400, message: 'No active interactive transaction to ROLLBACK', clientMs: 0 },
+              error: { sql: sqlText, status: 400, message: `${t('noTx')} · ROLLBACK`, clientMs: 0 },
             }));
             return;
           }
@@ -295,7 +312,7 @@ export const App: React.FC = () => {
               results: [],
               activeResultIdx: 0,
               error: null,
-              statusMessage: 'Transaction rolled back',
+              statusMessage: t('txRolledBack'),
             }));
           } catch (err) {
             handleApiError(tabId, sqlText, err, start);
@@ -334,7 +351,8 @@ export const App: React.FC = () => {
 
       const controller = new AbortController();
       abortRef.current = controller;
-      setRunning(true);
+      setTabState(tabId, () => EMPTY_TAB_RESULT);
+      setRunningTabId(tabId);
 
       const reqOpts = {
         database: conn.activeProfile.database,
@@ -471,7 +489,7 @@ export const App: React.FC = () => {
       } catch (err) {
         handleApiError(tabId, finalSql, err, start);
       } finally {
-        setRunning(false);
+        setRunningTabId(null);
         abortRef.current = null;
       }
     },
@@ -502,6 +520,7 @@ export const App: React.FC = () => {
 
   const handleRunAll = useCallback(
     async (mode: 'batch' | 'tx_batch') => {
+      if (abortRef.current) return;
       const tabId = currentTabId;
       const spans = splitSqlStatements(workbench.activeTab.sql);
       if (spans.length === 0) return;
@@ -511,10 +530,10 @@ export const App: React.FC = () => {
       }
 
       const start = performance.now();
-      setTabState(tabId, (prev) => ({ ...prev, error: null, statusMessage: null }));
       const controller = new AbortController();
       abortRef.current = controller;
-      setRunning(true);
+      setTabState(tabId, () => EMPTY_TAB_RESULT);
+      setRunningTabId(tabId);
 
       try {
         if (txApi.tx) {
@@ -664,7 +683,7 @@ export const App: React.FC = () => {
       } catch (err) {
         handleApiError(tabId, workbench.activeTab.sql, err, start);
       } finally {
-        setRunning(false);
+        setRunningTabId(null);
         abortRef.current = null;
       }
     },
@@ -674,12 +693,16 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts (works even when typing in ParamsDrawer)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (connModalOpen || shortcutsOpen) return;
+      if (connModalOpen || shortcutsOpen || e.defaultPrevented || e.isComposing) return;
+      if (drawerOpen) {
+        if (e.key === 'Escape' && !(e.target as HTMLElement)?.closest('dialog')) setDrawerOpen(false);
+        return;
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       // Let CodeMirror handle its own keybindings when editor itself has focus
       const target = e.target as HTMLElement | null;
-      if (target?.closest('.cm-editor')) return;
+      if (target?.closest('.cm-editor, dialog, [data-popover]')) return;
 
       if (e.key === 'Enter' && e.shiftKey) {
         e.preventDefault();
@@ -694,7 +717,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [connModalOpen, shortcutsOpen, handleRunActive, handleRunAll, handleExplain]);
+  }, [connModalOpen, shortcutsOpen, drawerOpen, handleRunActive, handleRunAll, handleExplain]);
 
   const handleStop = useCallback(() => {
     abortRef.current?.abort();
@@ -735,85 +758,84 @@ export const App: React.FC = () => {
     editorRef.current?.insertText(text);
   }, []);
 
+  const showTxStatus = useCallback((message: string) => {
+    setTabState(currentTabId, (prev) => ({ ...prev, error: null, cancelled: false, statusMessage: message }));
+  }, [currentTabId, setTabState]);
+
   const handleTxBegin = useCallback(async () => {
-    setTabState(currentTabId, (prev) => ({ ...prev, error: null }));
+    setTabState(currentTabId, (prev) => ({ ...prev, error: null, statusMessage: null }));
     try {
       const started = await txApi.begin();
-      setTabState(currentTabId, (prev) => ({
-        ...prev,
-        statusMessage: `Transaction started (${started.txId.split('.').pop()?.slice(0, 8)} · read_lsn=${started.readLsn})`,
-      }));
+      showTxStatus(`${t('txStarted')} (${started.txId.split('.').pop()?.slice(0, 8)} · read_lsn=${started.readLsn})`);
     } catch (err) {
       handleApiError(currentTabId, 'BEGIN', err, performance.now());
     }
-  }, [currentTabId, handleApiError, setTabState, txApi]);
+  }, [currentTabId, handleApiError, setTabState, showTxStatus, t, txApi]);
 
   const handleTxCommit = useCallback(async () => {
-    setTabState(currentTabId, (prev) => ({ ...prev, error: null }));
+    setTabState(currentTabId, (prev) => ({ ...prev, error: null, statusMessage: null }));
     try {
       const res = await txApi.commit();
       if (res) {
-        setTabState(currentTabId, (prev) => ({
-          ...prev,
-          statusMessage: `Committed at LSN ${res.commit_lsn} (${res.duration_ms.toFixed(2)}ms)`,
-        }));
+        showTxStatus(`${t('txCommitted')} · LSN ${res.commit_lsn} (${res.duration_ms.toFixed(2)}ms)`);
       }
     } catch (err) {
       handleApiError(currentTabId, 'COMMIT', err, performance.now());
     }
-  }, [currentTabId, handleApiError, setTabState, txApi]);
+  }, [currentTabId, handleApiError, setTabState, showTxStatus, t, txApi]);
 
   const handleTxRollback = useCallback(async () => {
-    setTabState(currentTabId, (prev) => ({ ...prev, error: null }));
+    setTabState(currentTabId, (prev) => ({ ...prev, error: null, statusMessage: null }));
     try {
       await txApi.rollback();
-      setTabState(currentTabId, (prev) => ({ ...prev, statusMessage: 'Transaction rolled back' }));
+      showTxStatus(t('txRolledBack'));
     } catch (err) {
       handleApiError(currentTabId, 'ROLLBACK', err, performance.now());
     }
-  }, [currentTabId, handleApiError, setTabState, txApi]);
+  }, [currentTabId, handleApiError, setTabState, showTxStatus, t, txApi]);
 
   const handleCreateSavepoint = useCallback(
     async (name: string) => {
       try {
         await txApi.createSavepoint(name);
-        setTabState(currentTabId, (prev) => ({ ...prev, statusMessage: `SAVEPOINT ${name} created` }));
+        showTxStatus(`${t('savepointAdded')} · ${name}`);
       } catch (err) {
         handleApiError(currentTabId, `SAVEPOINT ${name}`, err, performance.now());
       }
     },
-    [currentTabId, handleApiError, setTabState, txApi],
+    [currentTabId, handleApiError, showTxStatus, t, txApi],
   );
 
   const handleRollbackToSavepoint = useCallback(
     async (name: string) => {
       try {
         await txApi.rollbackToSavepoint(name);
-        setTabState(currentTabId, (prev) => ({ ...prev, statusMessage: `Rolled back to SAVEPOINT ${name}` }));
+        showTxStatus(`${t('savepointReverted')} · ${name}`);
       } catch (err) {
         handleApiError(currentTabId, `ROLLBACK TO SAVEPOINT ${name}`, err, performance.now());
       }
     },
-    [currentTabId, handleApiError, setTabState, txApi],
+    [currentTabId, handleApiError, showTxStatus, t, txApi],
   );
 
   const handleReleaseSavepoint = useCallback(
     async (name: string) => {
       try {
         await txApi.releaseSavepoint(name);
-        setTabState(currentTabId, (prev) => ({ ...prev, statusMessage: `Released SAVEPOINT ${name}` }));
+        showTxStatus(`${t('savepointReleased')} · ${name}`);
       } catch (err) {
         handleApiError(currentTabId, `RELEASE SAVEPOINT ${name}`, err, performance.now());
       }
     },
-    [currentTabId, handleApiError, setTabState, txApi],
+    [currentTabId, handleApiError, showTxStatus, t, txApi],
   );
 
   const editorPane = (
-    <div className="h-full flex flex-col min-h-0" style={{ backgroundColor: 'var(--editor-bg)' }}>
+    <div className="editor-pane h-full flex flex-col min-h-0" style={{ backgroundColor: 'var(--editor-bg)' }}>
       <EditorTabs
         tabs={workbench.tabs}
         activeTabId={currentTabId}
+        runningTabId={runningTabId}
         onSelectTab={workbench.setActiveTabId}
         onAddTab={() => workbench.addTab('')}
         onCloseTab={handleCloseTab}
@@ -897,6 +919,7 @@ export const App: React.FC = () => {
         <SqlEditor
           ref={editorRef}
           tabId={currentTabId}
+          placeholder={`-- ${t('sqlPlaceholder')} (${modKey} + Enter)`}
           value={workbench.activeTab.sql}
           schema={conn.schema}
           theme={theme}
@@ -907,35 +930,20 @@ export const App: React.FC = () => {
           onExplain={handleExplain}
           onFormat={handleFormat}
         />
-        {/* Subtle floating editor cursor / active-statement telemetry pill */}
-        <div
-          className="pointer-events-none absolute bottom-1.5 right-3 px-2 py-0.5 rounded border text-[10px] font-mono-code opacity-75 select-none"
-          style={{
-            backgroundColor: 'var(--bg-panel)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-muted)',
-          }}
-        >
-          Ln {cursorInfo.line}, Col {cursorInfo.col}
-          {cursorInfo.hasSelection
-            ? ` · ${t('selectedChars')} ${cursorInfo.selectionLength}`
-            : cursorInfo.stmtCount > 1
-              ? ` · ${t('stmtLabel')} ${cursorInfo.stmtIndex}/${cursorInfo.stmtCount}`
-              : ''}
-        </div>
       </div>
     </div>
   );
 
   const resultsPane = (
     <ResultsPane
+      key={currentTabState.results[currentTabState.activeResultIdx]?.id ?? currentTabId}
+      cancelled={currentTabState.cancelled}
       results={currentTabState.results}
       activeResultIdx={currentTabState.activeResultIdx}
       error={currentTabState.error}
       statusMessage={currentTabState.statusMessage}
-      running={running}
+      running={runningTabId === currentTabId}
       runningElapsedMs={runningElapsedMs}
-      minLsn={conn.minLsn}
       onSelectResultIdx={(idx) => setTabState(currentTabId, (prev) => ({ ...prev, activeResultIdx: idx }))}
       onInsertJsonPath={handleInsertText}
     />
@@ -951,8 +959,8 @@ export const App: React.FC = () => {
           <p className="text-sm">{t('generationReconnectHint')}</p>
           {source && <p className="font-mono-code break-all text-xs">{source.cluster_uuid} · {source.generation}</p>}
           {keys.length > 0 && <p className="text-sm break-all">{t('pendingRequestKeys')} {keys.join(', ')}</p>}
-          <button className="rounded-md px-4 py-2 text-sm font-medium" type="button"
-            style={{ background: 'var(--accent)', color: 'white' }} onClick={() => window.location.reload()}>
+          <button className="primary rounded-md px-4 py-2 text-sm font-medium" type="button"
+            onClick={() => window.location.reload()}>
             {t('reconnect')}
           </button>
         </section>
@@ -965,7 +973,6 @@ export const App: React.FC = () => {
       <TopBar
         profile={conn.activeProfile}
         health={conn.health}
-        healthStatus={conn.healthStatus}
         authMe={conn.authMe}
         databases={conn.schema?.databases ?? [conn.activeProfile.database]}
         asOfLsn={conn.asOfLsn}
@@ -973,7 +980,7 @@ export const App: React.FC = () => {
         recentLsns={recentLsns}
         sidebarOpen={sidebarOpen}
         theme={theme}
-        onToggleSidebar={() => setSidebarOpen((o) => !o)}
+        onToggleSidebar={() => narrow ? setDrawerOpen(!drawerOpen) : setSidebarExpanded(!sidebarExpanded)}
         onSelectDatabase={(db) => conn.updateActiveProfile({ database: db })}
         onChangeAsOfLsn={(lsn) => {
           if (lsn !== undefined && txApi.tx) {
@@ -985,10 +992,6 @@ export const App: React.FC = () => {
         onLogoutSso={conn.logoutSso}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleTheme={toggleTheme}
-        onRefreshHealth={() => {
-          void conn.refreshHealth();
-          void conn.refreshSchema();
-        }}
       />
 
       <main className="flex-1 min-h-0 overflow-hidden">
@@ -999,6 +1002,7 @@ export const App: React.FC = () => {
           maxSize={460}
           storageKey="simpledb_studio_sidebar_w"
           collapsed={!sidebarOpen}
+          onDismiss={narrow ? dismissNarrowSidebar : undefined}
           first={
             <Sidebar
               schema={conn.schema}
@@ -1010,16 +1014,18 @@ export const App: React.FC = () => {
               snippets={workbench.snippets}
               currentSql={workbench.activeTab.sql}
               onRefreshSchema={() => void conn.refreshSchema()}
-              onInsertText={handleInsertText}
-              onPreviewTable={handlePreviewTable}
-              onLoadSampleSql={handleLoadSampleSql}
+              onInsertText={(text) => { handleInsertText(text); dismissNarrowSidebar(); }}
+              onPreviewTable={(name) => { handlePreviewTable(name); dismissNarrowSidebar(); }}
+              onLoadSampleSql={() => { handleLoadSampleSql(); dismissNarrowSidebar(); }}
               onOpenConnectionSettings={() => setConnModalOpen(true)}
               onLoadSql={(sql, title) => {
+                dismissNarrowSidebar();
                 if (title) workbench.addTab(sql, title);
                 else workbench.updateActiveSql(sql);
                 editorRef.current?.focus();
               }}
               onRunSql={(sql) => {
+                dismissNarrowSidebar();
                 workbench.updateActiveSql(sql);
                 void executeSingleStatement(sql, { ignoreParams: true });
               }}
@@ -1032,8 +1038,8 @@ export const App: React.FC = () => {
           second={
             <SplitPane
               direction="vertical"
-              initialSize={320}
-              minSize={150}
+              initialSize={Math.round(Math.min(560, Math.max(270, window.innerHeight * 0.5)))}
+              minSize={200}
               maxSize={640}
               storageKey="simpledb_studio_editor_h"
               first={editorPane}
@@ -1042,6 +1048,19 @@ export const App: React.FC = () => {
           }
         />
       </main>
+
+      <StatusBar
+        health={conn.health}
+        healthStatus={conn.healthStatus}
+        endpoint={conn.activeProfile.baseUrl || window.location.origin}
+        onRefresh={() => {
+          void conn.refreshHealth();
+          void conn.refreshSchema();
+        }}
+        cursor={cursorInfo}
+        result={currentTabState.error ? undefined : currentTabState.results[currentTabState.activeResultIdx]}
+        minLsn={conn.minLsn}
+      />
 
       <ConnectionModal
         open={connModalOpen}

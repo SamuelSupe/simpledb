@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 
 export type Theme = 'dark' | 'light';
 
@@ -12,10 +12,10 @@ export function useTheme() {
     } catch {
       // ignore
     }
-    return 'dark';
+    return 'light';
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');

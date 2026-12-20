@@ -125,6 +125,8 @@ const JsonTreeNode: React.FC<JsonNodeProps> = ({
           <button
             type="button"
             onClick={() => setOpen((o) => !o)}
+            aria-label={path}
+            aria-expanded={effectiveOpen}
             className="p-0.5 shrink-0"
             style={{ color: 'var(--text-muted)' }}
           >
@@ -135,7 +137,7 @@ const JsonTreeNode: React.FC<JsonNodeProps> = ({
         )}
 
         {keyName !== undefined && (
-          <span style={{ color: 'var(--accent)' }}>
+          <span className="min-w-0 break-all" style={{ color: 'var(--accent-text)' }}>
             {keyName}
             <span style={{ color: 'var(--text-muted)' }}>: </span>
           </span>
@@ -154,11 +156,11 @@ const JsonTreeNode: React.FC<JsonNodeProps> = ({
             type="button"
             title={`${t('insertJsonPath')}: ${sqlExpr}`}
             onClick={() => onInsertPath(sqlExpr)}
-            className="ml-auto opacity-0 group-hover:opacity-100 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition-opacity shrink-0"
-            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+            className="insert-path ml-auto opacity-0 group-hover:opacity-100 focus-visible:opacity-100 flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition-opacity shrink-0"
+            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}
           >
             <CornerDownLeft className="w-2.5 h-2.5" />
-            <span>{path}</span>
+            <span className="truncate max-w-24">{path}</span>
           </button>
         )}
       </div>
@@ -208,6 +210,7 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
   React.useEffect(() => {
     setMode(isJson ? 'tree' : 'raw');
     setJsonSearch('');
+    setCopied(false);
   }, [isJson, columnName, value]);
 
   const prettyText = useMemo(() => {
@@ -224,7 +227,7 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
 
   return (
     <div
-      className="w-80 lg:w-96 shrink-0 border-l flex flex-col min-h-0"
+      className="cell-inspector w-80 lg:w-96 max-w-full shrink-0 border-l flex flex-col min-h-0"
       style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
     >
       <div
@@ -247,27 +250,29 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
             >
               <button
                 type="button"
+                aria-pressed={mode === 'tree'}
                 onClick={() => setMode('tree')}
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded"
                 style={{
                   backgroundColor: mode === 'tree' ? 'var(--accent-soft)' : 'transparent',
-                  color: mode === 'tree' ? 'var(--accent)' : 'var(--text-secondary)',
+                  color: mode === 'tree' ? 'var(--accent-text)' : 'var(--text-secondary)',
                 }}
               >
                 <Braces className="w-3 h-3" />
-                <span>Tree</span>
+                <span>{t('jsonTree')}</span>
               </button>
               <button
                 type="button"
+                aria-pressed={mode === 'raw'}
                 onClick={() => setMode('raw')}
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded"
                 style={{
                   backgroundColor: mode === 'raw' ? 'var(--accent-soft)' : 'transparent',
-                  color: mode === 'raw' ? 'var(--accent)' : 'var(--text-secondary)',
+                  color: mode === 'raw' ? 'var(--accent-text)' : 'var(--text-secondary)',
                 }}
               >
                 <FileText className="w-3 h-3" />
-                <span>Raw</span>
+                <span>{t('rawText')}</span>
               </button>
             </div>
           )}
@@ -283,6 +288,7 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
           <button
             type="button"
             onClick={onClose}
+            title={t('close')}
             className="p-1 rounded hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -297,7 +303,7 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
         >
           <div
-            className="flex-1 flex items-center gap-1 px-2 py-0.5 rounded border"
+            className="search-box flex-1 min-w-0"
             style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
           >
             <Search className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />
@@ -310,7 +316,7 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
               style={{ color: 'var(--text-primary)' }}
             />
             {jsonSearch && (
-              <button type="button" onClick={() => setJsonSearch('')} style={{ color: 'var(--text-muted)' }}>
+              <button type="button" aria-label={t('clearFilter')} onClick={() => setJsonSearch('')} style={{ color: 'var(--text-muted)' }}>
                 <X className="w-3 h-3" />
               </button>
             )}
@@ -338,7 +344,9 @@ export const CellInspector: React.FC<CellInspectorProps> = ({
 
       <div className="flex-1 overflow-auto p-3">
         {isJson && mode === 'tree' ? (
-          <JsonTreeNode
+          jsonSearch.trim() && !subtreeMatches(undefined, parsed, jsonSearch.trim().toLowerCase()) ? (
+            <p className="py-3 text-center text-xs text-[var(--text-muted)]">{t('noMatches')}</p>
+          ) : <JsonTreeNode
             value={parsed}
             path="$"
             columnName={columnName}

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertOctagon, Check, Copy } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import type { ExecutionErrorState } from '../../api/types';
 import { useI18n } from '../../i18n';
 
@@ -19,34 +19,32 @@ export const ErrorCard: React.FC<ErrorCardProps> = ({ error }) => {
   };
 
   return (
-    <div className="p-4 h-full overflow-auto">
+    <div role="alert" className="p-3 sm:p-4 h-full overflow-auto">
       <div
-        className="rounded-xl border p-4 max-w-3xl"
+        className="rounded-lg border p-3 sm:p-4 max-w-3xl"
         style={{
           backgroundColor: 'var(--rose-soft)',
           borderColor: 'var(--rose)',
         }}
       >
-        <div className="flex items-start justify-between gap-3 mb-2">
-          <div className="flex items-center gap-2 font-semibold text-[13px]" style={{ color: 'var(--rose)' }}>
-            <AlertOctagon className="w-4 h-4 shrink-0" />
-            <span>{t('errorTitle')}</span>
+        <div className="flex flex-wrap items-center gap-2 mb-2 empty:hidden">
+          <div className="flex flex-wrap items-center gap-2 font-semibold text-[12px] empty:hidden" style={{ color: 'var(--rose)' }}>
             {error.code !== undefined && (
-              <span className="px-1.5 py-0.5 rounded font-mono-code text-[11px] bg-black/15">
+              <span className="px-1.5 py-0.5 rounded font-mono-code text-[11px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] whitespace-nowrap">
                 ERROR {error.code}
               </span>
             )}
             {error.sqlState && (
-              <span className="px-1.5 py-0.5 rounded font-mono-code text-[11px] bg-black/15">
+              <span className="px-1.5 py-0.5 rounded font-mono-code text-[11px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] whitespace-nowrap">
                 SQLSTATE {error.sqlState}
               </span>
             )}
           </div>
           {error.retryable !== undefined && (
             <span
-              className="px-2 py-0.5 rounded text-[10px] font-semibold"
+              className="ml-auto whitespace-nowrap px-2 py-0.5 rounded text-[11px] font-semibold"
               style={{
-                backgroundColor: error.retryable ? 'var(--amber-soft)' : 'rgba(0,0,0,0.18)',
+                backgroundColor: error.retryable ? 'var(--amber-soft)' : 'transparent',
                 color: error.retryable ? 'var(--amber)' : 'var(--rose)',
               }}
             >
@@ -63,13 +61,13 @@ export const ErrorCard: React.FC<ErrorCardProps> = ({ error }) => {
         </div>
 
         <div className="flex items-center flex-wrap gap-3 text-[11px] font-mono-code" style={{ color: 'var(--text-secondary)' }}>
-          <span>HTTP {error.status}</span>
+          {error.status > 0 && <span>HTTP {error.status}</span>}
           <span>{error.clientMs.toFixed(1)} ms</span>
           {error.traceId && (
             <button
               type="button"
               onClick={copyTrace}
-              className="flex items-center gap-1 hover:underline"
+              className="flex min-w-0 items-center gap-1 break-all text-left hover:underline"
               style={{ color: 'var(--text-primary)' }}
             >
               <span>
