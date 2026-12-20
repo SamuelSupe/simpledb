@@ -136,6 +136,66 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
 }
 
 #[tokio::test]
+async fn logical_restore_preserves_escaped_keys_and_double_bits_across_retries() {
+    let (node, work) = start_test_primary(128).await;
+    exec_sql(&node, "default", "CREATE TABLE `a``b` (`k``x` INT PRIMARY KEY, v DOUBLE, u BIGINT UNSIGNED)").await;
+    exec_sql(&node, "default", "INSERT INTO `a``b` VALUES
+        (1,1.2345678901234567e-45,18446744073709551615), (2,2052975.3892185558,0),
+        (3,-14993924466.056427,1), (4,CAST('-0.0' AS DOUBLE),2), (5,5e-324,3)").await;
+    let values = [1.2345678901234567e-45_f64, 2052975.3892185558, -14993924466.056427, -0.0, f64::from_bits(1)];
+    let check = |rows: &[Vec<Datum>]| {
+        assert_eq!(rows.len(), values.len());
+        for (row, expected) in rows.iter().zip(values) {
+            let Datum::Float64(actual) = row[0] else { panic!("unexpected row {row:?}") };
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{actual} vs {expected}");
+        }
+        assert_eq!(rows[0][1], Datum::UInt64(u64::MAX));
+    };
+    let read = "SELECT v,u FROM `a``b` ORDER BY `k``x`";
+    check(&exec_sql(&node, "default", read).await.rows);
+    for fmt in ["sql", "jsonl"] {
+        let target = format!("restored_{fmt}");
+        exec_sql(&node, "default", &format!("CREATE DATABASE {target}")).await;
+        let path = work.path().join(format!("double.{fmt}"));
+        let url = node.url();
+        let db = target.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = path.to_str().unwrap();
+            let dump = run_cli(&["dump", "--url", &url, "--format", fmt, "--output", file], &[("SIMPLEDB_DUMP_BATCH_ROWS", "1")]);
+            assert!(dump.status.success(), "{}", String::from_utf8_lossy(&dump.stderr));
+            for _ in 0..2 {
+                let load = run_cli(&["load", "--url", &url, "--database", &db, "--input", file, "--batch-size", "2"], &[]);
+                assert!(load.status.success(), "{}", String::from_utf8_lossy(&load.stderr));
+            }
+        }).await.unwrap();
+        check(&exec_sql(&node, &target, read).await.rows);
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn jsonl_load_rejects_corrupt_rows_before_committing_the_batch() {
+    let (node, work) = start_test_primary(128).await;
+    exec_sql(&node, "default", "CREATE TABLE t(id INT PRIMARY KEY, b BLOB)").await;
+    let row = json!({"type":"row","table":"t","columns":["id","b"],"column_types":["INT","BLOB"],"values":[1,"00ff"]});
+    for (key, value) in [
+        ("type", json!("unknown")), ("type", json!("ddl")), ("columns", json!(["id", null, "b"])),
+        ("column_types", json!(["INT"])), ("values", json!([2,"0G"])), ("values", json!([2,"abc"])),
+    ] {
+        let mut bad = row.clone();
+        bad["values"][0] = json!(2);
+        bad[key] = value;
+        let path = work.path().join("bad.jsonl");
+        std::fs::write(&path, format!("{row}\n{bad}\n")).unwrap();
+        let url = node.url();
+        let out = tokio::task::spawn_blocking(move || run_cli(&["load", "--url", &url, "--input", path.to_str().unwrap()], &[])).await.unwrap();
+        assert!(!out.status.success(), "accepted {bad}");
+        assert!(exec_sql(&node, "default", "SELECT * FROM t").await.rows.is_empty(), "committed part of {bad}");
+    }
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     // Low blob_inline_threshold_bytes so large JSON columns are stored off-page in DATA_TAG_BLOB.
     let (node, _data_dir) = start_test_primary(256).await; let work_dir = tempfile::tempdir().unwrap(); let url = node.url(); let http = reqwest::Client::new();

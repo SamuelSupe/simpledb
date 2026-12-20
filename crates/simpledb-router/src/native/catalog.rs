@@ -32,6 +32,12 @@ pub(super) fn jpath(k: &[u8]) -> bool {
         && k.get(9) == Some(&codec::TENANT_NS_CATALOG)
         && k.get(10..16) == Some(b"jpath/")
 }
+pub(super) fn table_stats(k: &[u8]) -> bool {
+    k.len() == 24
+        && k[0] == codec::NS_TENANT
+        && k[9] == codec::TENANT_NS_CATALOG
+        && &k[10..16] == b"stats/"
+}
 fn slot(k: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(k)[..8].try_into().unwrap())
 }

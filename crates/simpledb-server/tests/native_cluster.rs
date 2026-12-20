@@ -37,6 +37,12 @@ async fn meta_quorum_remote_discovery_failover_and_missing_disk() {
     assert!(servers[&1].cluster.directory().await.is_err());
     assert!(servers[&4].cluster.net.peer(META).is_none());
     assert!(!servers[&1].cluster.info().sql_ready);
+    // The scheduler takes differences between consecutive reports. A cached
+    // disk sample must not also freeze the cumulative CPU clock.
+    if let Some((lower_bound, _)) = simpledb_common::cgroup::cpu_usage() {
+        let (usage, _) = servers[&1].cluster.info().cpu.unwrap();
+        assert!(usage >= lower_bound, "stale CPU sample {usage} < {lower_bound}");
+    }
     for id in [2, 3] {
         servers.insert(id, isolated(config(&spec, &root, id, true)).await.unwrap());
     }
@@ -357,7 +363,7 @@ async fn s3_windows_protection_schema_and_election() {
         expected: old.ticket.schema,
         definitions: Definitions(BTreeMap::from([(10, Some(b"accounts".to_vec()))])),
     };
-    c.begin_change(job, change).await.unwrap();
+    c.begin_change_with_retry(job, change).await.unwrap();
     let final_job = c.finish_change(job, true).await.unwrap();
     assert_eq!(final_job.finished.len(), 3);
     assert!(c.finish_change(job, false).await.is_err());
@@ -440,7 +446,7 @@ async fn s3_schema_redo_requires_every_participant_and_survives_coordinator_exit
                 parts: [(2, digest), (3, digest)].into(),
             },
         };
-        let job = origin.begin_change(id, change).await.unwrap();
+        let job = origin.begin_change_with_retry(id, change).await.unwrap();
         assert!(
             origin
                 .write_group(

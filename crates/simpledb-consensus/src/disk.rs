@@ -200,6 +200,23 @@ impl Drop for Lease {
 }
 
 impl Journal {
+    // Concurrent subprocess tests can inherit the flock between fork and exec.
+    // A persistent lock must fail the test, even if it expects a corrupt log.
+    #[cfg(test)]
+    pub(crate) async fn reopen_for_test(path: &Path) -> DbResult<Self> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Self::open(path) {
+                Err(DbError::Storage(msg)) if msg.contains("Failed to lock file") => {
+                    assert!(Instant::now() < deadline, "journal still locked: {msg}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn open(path: &Path) -> DbResult<Self> {
         simpledb_common::native::validate_store_path(path)?;
         let prefill = std::env::var("SIMPLEDB_RAFT_PREFILL_WAL")

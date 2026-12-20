@@ -48,6 +48,19 @@ type ApiRes = Result<Response, ApiError>;
 type QueryIdemFmt = (String, Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>);
 type IdemOut = (Option<(String, String)>, Option<IdemLockGuard>);
 type OptsIdemOut = (QueryRequestOpts, Option<(String, String)>, Option<IdemLockGuard>);
+#[derive(Serialize, serde::Deserialize)]
+struct HttpReceipt {
+    #[serde(flatten)]
+    envelope: IdemEnvelope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tx_receipt_id: Option<String>,
+}
+struct IdemReplay {
+    body: Bytes,
+    content_type: &'static str,
+    lsn: Lsn,
+    tx_receipt_id: Option<String>,
+}
 type RawOpts<'a> = (Option<&'a str>, Option<Durability>, Option<Lsn>, Option<Lsn>, Option<u64>);
 macro_rules! api_bail_if { ($c:expr, $e:expr) => { if $c { return Err(ApiError($e)); } }; }
 macro_rules! or_replay { ($e:expr) => { match $e { Ok(v) => v, Err(r) => return Ok(r) } }; }
@@ -218,15 +231,26 @@ impl TenantReq {
         let afp = hash_req(&(&self.tenant.role, &self.tenant.rbac_roles, &self.tenant.grants)); let eh = format!("{}:{afp}", hash_req(payload));
         let guard = lock_map_key(&s.idem_locks, (self.tenant.tenant_id, ik.clone())).await; let tm = self.rt.sql.txn_manager();
         if let Some((cached, lsn)) = tm.lookup_idempotency_with_lsn(self.tenant.tenant_id, &ik).await?
-        {
-            let (body, ct) = decode_idem_replay(cached, scope, &eh, lsn)?; ret_if!(ct.is_empty(), Ok(Ok((Some((ik, eh)), Some(guard)))));
-            let resp = Response::builder().status(StatusCode::OK).header("content-type", ct).header("x-idempotency-replayed", "true")
-                .body(Body::from(body)).unwrap();
-            return Ok(Err(self.ok_resp(resp, lsn)));
+            && let Some(replay) = decode_idem_replay(cached, scope, &eh, lsn)? {
+            let mut resp = Response::builder().status(StatusCode::OK)
+                .header("content-type", replay.content_type).header("x-idempotency-replayed", "true")
+                .body(Body::from(replay.body)).unwrap();
+            attach_tx_id_hdr(&mut resp, replay.tx_receipt_id.as_deref());
+            return Ok(Err(self.ok_resp(resp, replay.lsn)));
         }
         Ok(Ok((Some((ik, eh)), Some(guard))))
     }
     fns! {
+        fn client_tx_id(&self, h: &HeaderMap, is_write: bool, script: bool, idem: &Option<(String, String)>) -> Option<String> {
+            if !is_write { return None; }
+            if let Some(id) = header_str(h, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128) {
+                return Some(id.to_owned());
+            }
+            if let Some((key, _)) = idem && !script {
+                return Some(crate::native::receipt::generate_bound(self.tenant.tenant_id, key));
+            }
+            Some(crate::native::receipt::generate(!script))
+        }
         fn exec_ms(&self) -> f64 { self.start.elapsed().as_secs_f64() * 1000.0 }
         fn span_attrs(&self) -> Vec<(String, String)> { vec![("db.system".into(), "simpledb".into()), ("db.tenant".into(), self.tenant.tenant_slug.clone()), ("simpledb.node_role".into(), self.rt.role.to_string())] }
         fn ok_resp(&self, mut resp: Response, lsn: Lsn) -> Response { attach_db_headers(&mut resp, lsn, self.rt.role, self.exec_ms()); attach_durable_lsn_header(&mut resp, self.rt.sql.storage().durable_lsn()); self.tc.attach_response_headers(&mut resp); resp }
@@ -393,7 +417,9 @@ pub async fn catch_panic_with(label: &str, req: axum::http::Request<Body>, next:
 async fn catch_panic_mw(req: axum::http::Request<Body>, next: axum::middleware::Next) -> Response {
     let caller_tx = header_str(req.headers(), HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned);
     let mut resp = catch_panic_with("HTTP handler", req, next, || (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "INTERNAL_ERROR", "message": "internal server error" }))).into_response()).await;
-    if !resp.headers().contains_key(HDR_CLIENT_TX_ID) { attach_tx_id_hdr(&mut resp, caller_tx.as_deref()); }
+    if !resp.headers().contains_key(HDR_CLIENT_TX_ID) && !resp.headers().contains_key("x-idempotency-replayed") {
+        attach_tx_id_hdr(&mut resp, caller_tx.as_deref());
+    }
     resp
 }
 macro_rules! add_routes { ($r:expr, $($p:literal => $h:expr),* $(,)?) => { $r $(.route($p, $h))* }; }
@@ -402,21 +428,35 @@ fns! {
     pub(crate) fn make_app_state(cell_id: String, rt: Arc<NodeRuntime>, storage_cfg: StorageConfig, client_tls: Option<ClientTlsConfig>, auth_cfg: AuthConfig, oidc: Option<Arc<OidcVerifier>>, txn_cfg: TxnConfig, role: NodeRole, diag: DiagnosticsConfig, audit: Option<crate::AuditSinkHandle>, otel: OtelTracer, shutdown_rx: watch::Receiver<bool>) -> AppState {
         AppState { native_identity: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
     }
-    fn wrap_idem(h: &str, b: &Value) -> Bytes { Bytes::from(serde_json::to_vec(&IdemEnvelope { h: h.into(), b: b.clone(), script_step: false }).unwrap_or_default()) }
-    fn decode_idem_replay(cached: Bytes, scope: &str, eh: &str, lsn: Lsn) -> Result<(Bytes, &'static str), ApiError> {
-        let Ok(mut env) = serde_json::from_slice::<IdemEnvelope>(&cached) else { return Ok((cached, "application/json")); };
+    fn wrap_idem(h: &str, b: Value, tx_receipt_id: Option<String>) -> Bytes {
+        let envelope = IdemEnvelope { h: h.into(), b, script_step: false };
+        Bytes::from(serde_json::to_vec(&HttpReceipt { envelope, tx_receipt_id }).unwrap_or_default())
+    }
+    fn decode_idem_replay(cached: Bytes, scope: &str, eh: &str, lsn: Lsn) -> Result<Option<IdemReplay>, ApiError> {
+        let mut replay = IdemReplay { body: cached, content_type: "application/json", lsn, tx_receipt_id: None };
+        let Ok(HttpReceipt { envelope: mut env, tx_receipt_id }) = serde_json::from_slice(&replay.body) else { return Ok(Some(replay)); };
         api_bail_if!(env.h != eh, sem_err("Idempotency-Key reused with different request payload or privileges"));
-        ret_if!(env.script_step, Ok((Bytes::new(), ""))); if scope == "query_stream" && let Value::String(ndjson) = env.b {
+        ret_if!(env.script_step, Ok(None));
+        replay.tx_receipt_id = tx_receipt_id;
+        if scope == "query_stream" && let Value::String(ndjson) = env.b {
             // BUG-136: Patch line-1 NDJSON `StreamHeader.lsn` with committed `lsn`.
             let patched = if let Some((first, rest)) = ndjson.split_once('\n') && let Ok(mut hdr) = serde_json::from_str::<Value>(first) && let Some(o) = hdr.as_object_mut() && o.contains_key("lsn") {
                 o.insert("lsn".into(), json!(lsn)); format!("{}\n{rest}", serde_json::to_string(&hdr).unwrap_or_else(|_| first.into()))
-            } else { ndjson }; return Ok((Bytes::from(patched), "application/x-ndjson"));
+            } else { ndjson };
+            replay.body = Bytes::from(patched);
+            replay.content_type = "application/x-ndjson";
+            return Ok(Some(replay));
         }
-        if let Some(o) = env.b.as_object_mut() {
+        // Whole scripts are recorded in a later transaction, after each statement
+        // already has its own LSN. Atomic requests instead store placeholders.
+        if scope == "query" && env.b.get("results").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            replay.lsn = env.b["lsn"].as_u64().ok_or_else(|| ApiError(sem_err("invalid script receipt LSN")))?;
+        } else if let Some(o) = env.b.as_object_mut() {
             for k in ["lsn", "commit_lsn"] { if o.contains_key(k) { o.insert(k.into(), json!(lsn)); } }
             if let Some(a) = o.get_mut("results").and_then(Value::as_array_mut) { for r in a { if let Some(ro) = r.as_object_mut() { ro.insert("lsn".into(), json!(lsn)); } } }
         }
-        Ok((Bytes::from(serde_json::to_vec(&env.b).unwrap_or_default()), "application/json"))
+        replay.body = Bytes::from(serde_json::to_vec(&env.b).unwrap_or_default());
+        Ok(Some(replay))
     }
     pub fn build_router_no_cors(state: AppState) -> Router {
         build_router_no_cors_with_extra(state, Router::new())
@@ -467,8 +507,15 @@ fns! {
     fn sql_session_hdr(h: &HeaderMap) -> Result<Option<Uuid>, ApiError> { header_str(h, "x-db-session-id").map(|s| Uuid::parse_str(s).map_err(|_| ApiError(sem_err("invalid SQL session ID")))).transpose() }
     fn check_batch_len(n: usize, kind: &str) -> Result<(), ApiError> { api_bail_if!(n > MAX_BATCH_STATEMENTS, DbError::QueryLimitExceeded(format!("{kind} exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"))); Ok(()) }
     fn resolve_wait_lsn(h: &HeaderMap, min: Option<Lsn>, as_of: Option<Lsn>) -> Option<Lsn> { [min.or_else(|| extract_u64_header(h, HDR_MIN_LSN)), as_of.or_else(|| extract_u64_header(h, HDR_AS_OF_LSN))].into_iter().flatten().max() }
-    fn make_query_idem_fmt(ik: Option<(String, String)>, role: NodeRole) -> Option<QueryIdemFmt> {
-        ik.map(|(k, h)| (k, Box::new(move |out: &ExecutionOutput| wrap_idem(&h, &serde_json::to_value(QueryResponse::from_output(out.clone(), role, 0.0)).unwrap_or_default())) as Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>))
+    fn make_query_idem_fmt(ik: Option<(String, String)>, role: NodeRole, receipt: &Option<String>) -> Option<QueryIdemFmt> {
+        ik.map(|(k, h)| {
+            let id = receipt.clone();
+            let fmt = move |out: &ExecutionOutput| {
+                let body = serde_json::to_value(QueryResponse::from_output(out.clone(), role, 0.0)).unwrap_or_default();
+                wrap_idem(&h, body, id)
+            };
+            (k, Box::new(fmt) as _)
+        })
     }
     fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantSummary { TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id)) }
     fn attach_lsn_pair(resp: &mut Response, rt: &NodeRuntime) { attach_db_headers(resp, rt.sql.storage().visible_lsn(), rt.role, 0.0); attach_durable_lsn_header(resp, rt.sql.storage().durable_lsn()); }
@@ -502,12 +549,6 @@ fns! {
         rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(extra)
     }
     fn raw_qopts(r: &QueryRequest) -> RawOpts<'_> { (r.tx_id.as_deref(), r.durability, r.min_lsn, r.as_of_lsn, r.timeout_ms) }
-    fn resolve_client_tx_id(h: &HeaderMap, is_write: bool, allow_placement: bool) -> Option<String> {
-        is_write.then(|| {
-            header_str(h, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned)
-                .unwrap_or_else(|| crate::native::receipt::generate(allow_placement))
-        })
-    }
     fn attach_tx_id_hdr(resp: &mut Response, tx_id: Option<&str>) {
         let assigned = tx_id.and_then(crate::native::receipt::response_id);
         if let Some(id) = assigned.as_deref().or(tx_id) && let Ok(v) = axum::http::HeaderValue::from_str(id) {
@@ -566,7 +607,7 @@ afns! {
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
-        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_none());
+        let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_some(), &ik_pair);
         opts.tx_receipt_id = client_tx_id.clone();
         if let Some(parts) = parts {
             let tm = tr.rt.sql.txn_manager();
@@ -584,13 +625,14 @@ afns! {
             let (lsn, resp) = (out.lsn, QueryResponse::from_output(out, tr.rt.role, tr.exec_ms()));
             // SRV-P0-1: Persist whole-script `IdemEnvelope { script_step: false }` under root `ik`.
             if let Some((ik, hash)) = ik_pair && let Ok(val) = serde_json::to_value(&resp) {
-                let _ = tm.store_idempotency_receipt(tr.tenant.tenant_id, &ik, wrap_idem(&hash, &val)).await;
+                let id = client_tx_id.filter(|id| header_str(&h, HDR_CLIENT_TX_ID) == Some(id.as_str()));
+                let _ = tm.store_idempotency_receipt(tr.tenant.tenant_id, &ik, wrap_idem(&hash, val, id)).await;
             }
             return Ok(tr.finish_ok(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), (rows, lsn), Json(resp).into_response()));
         }
-        let fmt = make_query_idem_fmt(ik_pair, tr.rt.role);
+        let fmt = make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_id);
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
-            drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_idem(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt).await
+            drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
         let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
@@ -672,7 +714,7 @@ afns! {
         }
         let fmt = ik_pair.map(|(ik, eh)| (ik, Box::new(move |o: &ExecutionOutput| {
             let mut buf = encode_stream_hdr(o, role); let _ = push_ndjson_rows(&mut buf, &o.rows);
-            wrap_idem(&eh, &Value::String(String::from_utf8(buf).unwrap_or_default()))
+            wrap_idem(&eh, Value::String(String::from_utf8(buf).unwrap_or_default()), None)
         }) as Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>));
         let out = match tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&s, "simpledb.query_stream", e)),
@@ -713,10 +755,10 @@ afns! {
             }
         }; let tr = TenantReq::finalize(&s, p, (!tx_ro && !missing, Some(1), true)).await?;
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_commit", !tx_ro && tr.tenant.role != ApiKeyRole::ReadOnly, &raw).await?);
-        let client_tx_id = resolve_client_tx_id(&h, !tx_ro, true);
+        let client_tx_id = tr.client_tx_id(&h, !tx_ro, false, &ik_pair);
         let (tx_id, prev) = (validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?, serde_json::to_value(mk_commit_tx_resp(0, 0.0)).unwrap_or_default());
         if let Some(ref rid) = client_tx_id { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
-        let res = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, &prev)))).await;
+        let res = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, prev, client_tx_id.clone())))).await;
         let mut resp = match res {
             Ok(lsn) => tr.ok_resp(Json(mk_commit_tx_resp(lsn, tr.exec_ms())).into_response(), lsn),
             Err(e) => tr.err_resp(&s, "simpledb.tx_commit", e),
@@ -733,9 +775,9 @@ afns! {
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, entry.sql(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
-        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none(), true);
+        let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
         opts.tx_receipt_id = client_tx_id.clone();
-        let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role)).await;
+        let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_id)).await;
         let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &req.stmt_id, kind == StatementKind::Ddl, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
         Ok(resp)
@@ -747,13 +789,17 @@ afns! {
         let tr = TenantReq::finalize(&s, pre, (true, Some(req.statements.len().max(1) as u32), false)).await?;
         let db = extract_database(&h, req.database.as_deref());
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_batch", true, &(&req, &db)).await?);
-        let client_tx_id = resolve_client_tx_id(&h, true, true);
+        let client_tx_id = tr.client_tx_id(&h, true, false, &ik_pair);
         let (n, role) = (req.statements.len(), tr.rt.role); let stmt_sqls: Vec<_> = req.statements.iter().map(|x| x.sql.clone()).collect();
         let stmts: Vec<_> = req.statements.into_iter().map(|x| (x.sql, x.params)).collect();
-        let idem_fmt = ik_pair.map(|(k, eh)| (k, Box::new(move |outs: &[ExecutionOutput], lsn: Lsn| {
-            let results = outs.iter().cloned().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, 0.0) }).collect();
-            wrap_idem(&eh, &serde_json::to_value(mk_batch_tx_resp(results, lsn, 0.0)).unwrap_or_default())
-        }) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>));
+        let idem_fmt = ik_pair.map(|(k, eh)| {
+            let id = client_tx_id.clone();
+            let fmt = move |outs: &[ExecutionOutput], lsn: Lsn| {
+                let results = outs.iter().cloned().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, 0.0) }).collect();
+                wrap_idem(&eh, serde_json::to_value(mk_batch_tx_resp(results, lsn, 0.0)).unwrap_or_default(), id)
+            };
+            (k, Box::new(fmt) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>)
+        });
         let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt, client_tx_id.clone()).await {
             Ok(r) => r,
             Err(e) => {
@@ -808,7 +854,12 @@ macro_rules! tenant_ep {
     )*};
 }
 tenant_ep! {
-    open_sql_session(Some(1)) -> |_s, _h, tr| { Json(json!({"session_id": tr.rt.sql.sessions.open(&tr.tenant)?})).into_response() }
+    open_sql_session(Some(1), body: Body) -> |_s, _h, tr| {
+        // Clients send either no body or an empty object. Dropping an unread
+        // HTTP/1 body can close the connection before the next SQL request.
+        if let Err(status) = read_body_limited(body, QUERY_BODY_LIMIT).await { return Ok(status.into_response()); }
+        Json(json!({"session_id": tr.rt.sql.sessions.open(&tr.tenant)?})).into_response()
+    }
     close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.sessions.close(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
     handle_list_prepared(Some(1)) -> |_s, _h, tr| { Json(json!({"statements": tr.rt.sql.list_prepared_statements(&tr.tenant)})).into_response() }
     handle_deallocate_prepared(Some(1), Path(id): Path<String>) -> |_s, _h, tr| { Json(json!({"deallocated": tr.rt.sql.deallocate_prepared(&tr.tenant, &id)?, "stmt_id": id})).into_response() }
@@ -1057,8 +1108,9 @@ pub async fn native_receipt(
     let Some((raw, lsn)) = tr.rt.sql.txn_manager().lookup_idempotency_with_lsn(tr.tenant.tenant_id, &ik).await? else { return Ok(None); };
     // Old unwrapped values are never evidence for a digest-bound lookup.
     let _: IdemEnvelope = serde_json::from_slice(&raw).map_err(|_| ApiError(sem_err("invalid receipt format")))?;
-    let (result, ct) = decode_idem_replay(raw, scope, &format!("{digest}:{fingerprint}"), lsn)?;
-    if ct.is_empty() { return Ok(None); } // Partial script, no final response yet.
+    let Some(IdemReplay { body: result, content_type: ct, lsn, .. }) =
+        decode_idem_replay(raw, scope, &format!("{digest}:{fingerprint}"), lsn)?
+    else { return Ok(None); }; // Partial script, no final response yet.
     let body = if ct == "application/x-ndjson" {
         Value::String(std::str::from_utf8(&result).map_err(|_| ApiError(sem_err("invalid stream receipt")))?.to_owned())
     } else {

@@ -93,9 +93,9 @@ impl ExplainState {
                 } else {
                     let mut exp_state: Option<ExpLeft> = None; if unqual && ctes.iter().any(|c| eq_ci(c, &tname)) {
                         self.acc_type = "CTE".into(); self.plan.push(format!("CteScan({tname})"));
-                    } else if let Some((ts, trows)) = crate::session::get_temp_table(&first_db, &tname) {
-                        self.acc_type = "ALL".into(); self.est_rows = trows.len().max(1) as u64;
-                        self.plan.push(format!("TempTableScan({})", ts.name));
+                    } else if let Some(len) = crate::session::temp_table_size(&first_db, &tname) {
+                        self.acc_type = "ALL".into(); self.est_rows = len.max(1) as u64;
+                        self.plan.push(format!("TempTableScan({tname})"));
                     } else if let Some(s) = ctx.table_arc_at(&first_db, &tname, tx).await? {
                         let t_sc = table_scope(&s, talias.as_deref()); let nd = collect_referenced_col_ids(&s, &refs, star);
                         let (eff_rel, flt) = (talias.as_deref().unwrap_or(&s.name), sel.selection.as_ref());
@@ -112,7 +112,8 @@ impl ExplainState {
                     } else { return Err(DbError::TableNotFound(tname)); }
                     for j in &first.joins {
                         if let Ok((jdb, jt, jal)) = db_table_alias(ctx.database, &j.relation) {
-                            let (jk, jon) = join_kind_and_on(&j.join_operator); if let Some(rs) = ctx.table_arc_at(&jdb, &jt, tx).await?
+                            let (jk, jon) = join_kind_and_on(&j.join_operator);
+                            if !crate::session::has_temp_table(&jdb, &jt) && let Some(rs) = ctx.table_arc_at(&jdb, &jt, tx).await?
                                 && let Some(l) = exp_state.as_mut()
                             {
                                 let r_est = estimate_filtered_rows_cbo(ctx, &rs, None).await;

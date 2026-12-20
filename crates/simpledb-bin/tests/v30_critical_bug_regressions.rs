@@ -709,6 +709,63 @@ async fn m0_1_commit_outcome_unknown_tx_receipt_status_and_idempotency_contract(
 }
 
 #[tokio::test]
+async fn idempotent_retry_returns_the_original_status_receipt() {
+    use simpledb_server::protocol::HDR_CLIENT_TX_ID;
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node("127.0.0.1:0".parse().unwrap(), "receipts", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let cli = reqwest::Client::new();
+    let base = format!("{}/v1", node.url());
+    let post = async |path: &str, body: Value| {
+        cli.post(format!("{base}/{path}")).json(&body).send().await.unwrap()
+            .error_for_status().unwrap().json::<Value>().await.unwrap()
+    };
+    post("query", json!({"sql":"CREATE TABLE counts (id INT PRIMARY KEY, n INT)"})).await;
+    post("query", json!({"sql":"INSERT INTO counts VALUES (1,0)"})).await;
+    let tx = post("tx/begin", json!({})).await;
+    let update = "UPDATE counts SET n=n+1 WHERE id=1";
+    post("query", json!({"sql":update, "tx_id":tx["tx_id"]})).await;
+    let prepared = post("prepare", json!({"sql":update})).await;
+    for (key, path, body) in [
+        ("commit", "tx/commit", json!({"tx_id":tx["tx_id"]})),
+        ("prepared", "execute", json!({"stmt_id":prepared["stmt_id"]})),
+        ("write", "query", json!({"sql":update})),
+        ("zero", "query", json!({"sql":"DELETE FROM counts WHERE id=99"})),
+        ("batch", "tx/batch", json!({"statements":[{"sql":update},{"sql":"SELECT n FROM counts"}]})),
+        ("index", "query", json!({"sql":"CREATE INDEX idx_n ON counts(n)"})),
+        ("existing", "query", json!({"sql":"CREATE INDEX IF NOT EXISTS idx_n ON counts(n)"})),
+    ] {
+        let request = || cli.post(format!("{base}/{path}")).header("idempotency-key", key).json(&body);
+        let first = if key == "batch" { request().header(HDR_CLIENT_TX_ID, "original") } else { request() };
+        let first = first.send().await.unwrap().error_for_status().unwrap();
+        let id = first.headers()[HDR_CLIENT_TX_ID].to_str().unwrap().to_owned();
+        if key == "batch" { assert_eq!(id, "original"); }
+        let lsn = first.headers()["x-db-lsn"].to_str().unwrap().parse::<u64>().unwrap();
+        let status: Value = cli.get(format!("{base}/tx/status/{id}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(status["status"], "committed", "{key}");
+        assert_eq!(status["commit_lsn"], lsn, "{key}");
+        let first: Value = first.json().await.unwrap();
+        let field = if path.starts_with("tx/") { "commit_lsn" } else { "lsn" };
+        assert_eq!(first[field], lsn, "{key}");
+        for retry in [request(), request().header(HDR_CLIENT_TX_ID, "unrelated")] {
+            let r = retry.send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(r.headers()["x-idempotency-replayed"], "true");
+            assert_eq!(r.headers()[HDR_CLIENT_TX_ID], id, "{key}");
+            let replay: Value = r.json().await.unwrap();
+            assert_eq!(replay[field], lsn, "{key}");
+            if key == "batch" {
+                assert_eq!(replay["results"][0]["lsn"], lsn);
+                assert_eq!(replay["results"][1]["lsn"], lsn);
+                assert_eq!(replay["results"][1]["rows"], json!([[4]]));
+            }
+        }
+    }
+    let rows = post("query", json!({"sql":"SELECT n FROM counts"})).await;
+    assert_eq!(rows["rows"], json!([[4]]));
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn r1_r2_data_loss_prevention_split_compaction_pitr() {
     use simpledb_common::codec::{encode_mvcc_lock_key, encode_mvcc_row_logical_key, encode_pk_suffix};
     use simpledb_common::{Datum, DbError, Durability};

@@ -523,7 +523,18 @@ def one_partition(c, case, net, pool):
             2,
         )
         isolated = [j.result() for j in isolated_ops]
-        assert all(j["state"] != "ok" for j in isolated), isolated
+        # A read racing the cut can still hold a valid pre-cut quorum lease.
+        # Keep it in the linearizability check, then probe the old leader
+        # again after the new majority has acknowledged a conflicting write.
+        if case in NETWORK:
+            assert all(j["state"] != "ok" for j in isolated if j["key"]), isolated
+            late = [
+                pool.submit(invoke, c, lost, read, None, 4),
+                pool.submit(invoke, c, lost, bump, name + "-after-election", 4),
+            ]
+            fenced = [j.result() for j in late]
+            assert all(j["state"] != "ok" for j in fenced), fenced
+            ops.extend(fenced)
         ops.extend(isolated)
     row["release"] = NOW()
     ops.extend(j.result() for j in first)

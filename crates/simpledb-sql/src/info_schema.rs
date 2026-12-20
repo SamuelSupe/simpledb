@@ -222,8 +222,13 @@ pub async fn execute_show_indexes(
     ctx: &ExecCtx<'_>, tx: Option<&Transaction>, table: &str, db_opt: Option<&str>, lsn: Lsn,
 ) -> DbResult<ExecutionOutput> {
     let (db, t) = (db_opt.unwrap_or(ctx.database), ctx.tenant); let (tid, cl, mut rows) = (t.tenant_id, ctx.catalog_lsn(tx), Vec::new());
-    t.check_privilege(db, Some(table), simpledb_common::Privilege::Select)?; let s = ctx.catalog.get_table_at(tid, db, table, tx, cl).await?;
-    let s = s.ok_or_else(|| E::TableNotFound(table.into()))?; push_idx_rows(ctx, &mut rows, &s, live_stats(ctx, &s).await.as_deref(), None)?;
+    t.check_privilege(db, Some(table), simpledb_common::Privilege::Select)?;
+    if let Some(s) = crate::session::get_temp_table_schema(db, table) {
+        push_idx_rows(ctx, &mut rows, &s, None, None)?;
+    } else {
+        let s = ctx.catalog.get_table_at(tid, db, table, tx, cl).await?.ok_or_else(|| E::TableNotFound(table.into()))?;
+        push_idx_rows(ctx, &mut rows, &s, live_stats(ctx, &s).await.as_deref(), None)?;
+    }
     let cols = "Table Non_unique:INT Key_name Seq_in_index:INT Column_name Collation \
                 Cardinality:BIGINT Index_type Expression:TEXT";
     Ok(show_out(cols, rows, lsn))

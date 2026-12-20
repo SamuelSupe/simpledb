@@ -198,11 +198,18 @@ async fn test_srv_p0_1_multistmt_script_idempotency_replay() {
         .unwrap().error_for_status().unwrap();
     let script = "SELECT v FROM t_idem ORDER BY id; DROP TABLE t_idem"; let r1 = cli.post(&url).header("idempotency-key", "script-idem-001")
         .json(&json!({"sql": script})).send().await.unwrap();
-    assert_eq!(r1.status(), 200); let b1: Value = r1.json().await.unwrap(); assert_eq!(b1["results"][0]["rows"], json!([["alpha"], ["beta"]]));
+    assert_eq!(r1.status(), 200);
+    let first_lsn = r1.headers()["x-db-lsn"].clone();
+    let b1: Value = r1.json().await.unwrap(); assert_eq!(b1["results"][0]["rows"], json!([["alpha"], ["beta"]]));
+    assert_ne!(b1["results"][0]["lsn"], b1["results"][1]["lsn"]);
+    assert_eq!(b1["lsn"], b1["results"][1]["lsn"]);
     // Exact replay after table has already been dropped MUST return original SELECT rows with replay header!
     let r2 = cli.post(&url).header("idempotency-key", "script-idem-001").json(&json!({"sql": script})).send().await.unwrap();
     assert_eq!(r2.status(), 200); assert_eq!(r2.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
-    let b2: Value = r2.json().await.unwrap(); assert_eq!(b2["results"][0]["rows"], json!([["alpha"], ["beta"]]));
+    assert_eq!(r2.headers()["x-db-lsn"], first_lsn);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b2["results"], b1["results"]);
+    assert_eq!(b2["lsn"], b1["lsn"]);
     // Reusing the same key with a different write payload MUST fail (400 semantic error)!
     let r3 = cli.post(&url).header("idempotency-key", "script-idem-001").json(&json!({"sql": "SELECT 1; CREATE TABLE t_other (id INT PRIMARY KEY)"}))
         .send().await.unwrap();
@@ -683,6 +690,39 @@ async fn test_audit_r3_stability_and_perf_sql_regressions() {
     assert_ne!(q_with("INSERT INTO tmp_atomic VALUES (2, 20), (1, 99)", Some(&sid)).await.0, 200);
     let (_, tmp_rows) = q_with("SELECT id, v FROM tmp_atomic ORDER BY id", Some(&sid)).await;
     assert_eq!(tmp_rows["rows"], json!([[1, 10]]), "C2: temp table INSERT left partial rows after error!");
+    // A session may be shared by requests with different transaction IDs.
+    let tx: Value = cli.post(format!("{base}/v1/tx/begin")).json(&json!({}))
+        .send().await.unwrap().json().await.unwrap();
+    let id = tx["tx_id"].as_str().unwrap();
+    let write = cli.post(format!("{base}/v1/query")).header("x-db-session-id", &sid)
+        .json(&json!({"sql":"INSERT INTO tmp_atomic VALUES (2,20)", "tx_id":id}))
+        .send().await.unwrap();
+    assert!(write.status().is_success());
+    for sql in ["SELECT * FROM tmp_atomic", "UPDATE tmp_atomic SET v=30 WHERE id=2"] {
+        assert_eq!(q_with(sql, Some(&sid)).await.1["error"]["code"], 1205, "{sql}");
+    }
+    cli.post(format!("{base}/v1/tx/rollback")).json(&json!({"tx_id":id}))
+        .send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(q_with("SELECT * FROM tmp_atomic", Some(&sid)).await.1["rows"], json!([[1, 10]]));
+    // TRUNCATE inside an atomic batch must restore both rows and the old sequence on error.
+    assert_eq!(q_with("CREATE TEMPORARY TABLE seq_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v INT)", Some(&sid)).await.0, 200);
+    assert_eq!(q_with("INSERT INTO seq_tmp VALUES (7,70)", Some(&sid)).await.0, 200);
+    let batch = |statements: Value| cli.post(format!("{base}/v1/tx/batch"))
+        .header("x-db-session-id", &sid).json(&json!({"statements": statements})).send();
+    let failed: Value = batch(json!([
+        {"sql":"TRUNCATE TABLE seq_tmp"},
+        {"sql":"INSERT INTO seq_tmp(v) VALUES (20)"},
+        {"sql":"INSERT INTO seq_tmp VALUES (1,30)"}
+    ])).await.unwrap().json().await.unwrap();
+    assert_eq!(failed["error"]["code"], 1062, "{failed}");
+    assert_eq!(q_with("INSERT INTO seq_tmp(v) VALUES (80)", Some(&sid)).await.0, 200);
+    assert_eq!(q_with("SELECT * FROM seq_tmp ORDER BY id", Some(&sid)).await.1["rows"], json!([[7,70],[8,80]]));
+    batch(json!([
+        {"sql":"INSERT INTO seq_tmp(v) VALUES (90)"},
+        {"sql":"TRUNCATE TABLE seq_tmp"},
+        {"sql":"INSERT INTO seq_tmp(v) VALUES (40)"}
+    ])).await.unwrap().error_for_status().unwrap();
+    assert_eq!(q_with("SELECT * FROM seq_tmp", Some(&sid)).await.1["rows"], json!([[1,40]]));
     // Failed CTAS temp table must not leave an empty ghost table behind!
     assert_ne!(q_with("CREATE TEMPORARY TABLE tmp_bad (id INT PRIMARY KEY) AS SELECT 1 UNION ALL SELECT 1", Some(&sid)).await.0, 200);
     assert_ne!(q_with("SELECT * FROM tmp_bad", Some(&sid)).await.0, 200, "C2: failed temp CTAS left ghost table!");

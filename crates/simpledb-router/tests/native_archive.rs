@@ -77,7 +77,9 @@ async fn wait_round(c: &Cluster, round: u64) {
 #[ignore = "requires private SIMPLEDB_TEST_S3 and SIMPLEDB_NATIVE_OPTIMIZATIONS=preupload,shadow_cut"]
 async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
-        s.dr.interval_ms = 990;
+        // This test controls both seals. An automatic cut during the S3 replay
+        // would close the very round whose staged prefix and tail we compare.
+        s.dr.interval_ms = 60_000;
     })
     .await;
     let leader = |group| {
@@ -97,10 +99,8 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     let data = leader(2);
     assert!(data.optimizations.preupload);
     let router = TxnRouter::new(nodes[&3].cluster.clone());
-    // Start just after an automatic cut, leaving a full interval for staging.
     write(&router, 2, "prime", "ready".into()).await.unwrap();
-    wait_round(&meta, 1).await;
-    let before = meta.recovery().await.unwrap().active.unwrap();
+    let before = meta.publish_round(true).await.unwrap();
     let first = write(&router, 2, "staged", "first".into()).await.unwrap();
     let changed = data.local_machine(2).unwrap().cursor().last_business;
     timeout(Duration::from_secs(5), async {

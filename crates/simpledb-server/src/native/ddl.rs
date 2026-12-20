@@ -19,6 +19,21 @@ impl Cluster {
             .admission_command(Command::Begin { job: id, change })
             .await?)
     }
+    /// A seal or reader revocation may temporarily own the catalog. Only retry
+    /// Begin with the same identity and plan, never SQL execution or Finish.
+    pub async fn begin_change_with_retry(&self, id: Uuid, change: Change) -> DbResult<Job> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut backoff = Duration::from_millis(10);
+        loop {
+            match self.begin_change(id, change.clone()).await {
+                Err(DbError::ServerBusy(_)) if tokio::time::Instant::now() + backoff < deadline => {
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(160));
+                }
+                result => return result,
+            }
+        }
+    }
     async fn witnesses(
         &self,
         j: &Job,
@@ -68,7 +83,11 @@ impl Cluster {
                 delay = (delay * 2).min(160);
             }
         };
-        tokio::time::timeout(Duration::from_secs(2), verify)
+        // A participant may still be electing a leader when the coordinator
+        // loses its acknowledgement. One election can take nearly 2T (3s by
+        // default), followed by the recovery worker's next pass. Use the Raft
+        // request budget for this read-only check of the original job.
+        tokio::time::timeout(self.baseline.settings().deadline, verify)
             .await
             .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
     }

@@ -83,7 +83,8 @@ struct ConnState {
     lsn: Lsn,
     global_ts: u64,
     sid: Option<Uuid>,
-    sid_lid_synced: u64,
+    // None means an upstream expression may have changed the session value.
+    sid_lid_synced: Option<u64>,
     tx: Option<(String, bool, Iso)>,
     next_stmt: u32,
     stmts: HashMap<u32, PreparedStmt>,
@@ -199,7 +200,7 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         lsn: 0,
         global_ts: 0,
         sid: None,
-        sid_lid_synced: 0,
+        sid_lid_synced: Some(0),
         tx: None,
         next_stmt: 1,
         stmts: HashMap::new(),
@@ -299,13 +300,9 @@ impl ConnState {
         params: &[D],
         ro: bool,
         dur: Dur,
-        no_tx: bool,
         allow_sess_heal: bool,
     ) -> Res<UpRes> {
-        let mut req = self.qreq(sql, params, ro, dur);
-        if no_tx {
-            req.tx_id = None;
-        }
+        let req = self.qreq(sql, params, ro, dur);
         match self.up.query(&req).await {
             Ok(r) => {
                 self.observe(r.meta, r.lsn);
@@ -322,7 +319,7 @@ impl ConnState {
                     && matches!(&e, E::Mysql(1054, _, m, _) if m.to_ascii_lowercase().contains("expired sql session") || m.to_ascii_lowercase().contains("invalid or expired sql session"));
                 if sess_expired {
                     self.sid = None;
-                    self.sid_lid_synced = 0;
+                    self.sid_lid_synced = Some(0);
                     if allow_sess_heal {
                         // Self-heal long-lived pooled connections after upstream 1h session expiry.
                         let custom_mode = !self
@@ -339,10 +336,7 @@ impl ConnState {
                                 let _ = self.up.query(&sreq).await;
                             }
                         }
-                        let mut retry = self.qreq(sql, params, ro, dur);
-                        if no_tx {
-                            retry.tx_id = None;
-                        }
+                        let retry = self.qreq(sql, params, ro, dur);
                         let r = self.up.query(&retry).await?;
                         self.observe(r.meta, r.lsn);
                         return Ok(r);
@@ -353,7 +347,7 @@ impl ConnState {
         }
     }
     async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
-        self.run_q_impl(sql, params, ro, dur, false, true).await
+        self.run_q_impl(sql, params, ro, dur, true).await
     }
     fn drop_tx(&mut self) -> Option<(String, bool, Iso)> {
         self.tx.take().inspect(|_| {
@@ -377,7 +371,7 @@ impl ConnState {
             let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
         }
         if let Some(s) = self.sid.take() {
-            self.sid_lid_synced = 0;
+            self.sid_lid_synced = Some(0);
             let p = format!("/v1/sessions/{s}");
             let _ = self
                 .up
@@ -401,7 +395,7 @@ impl ConnState {
             {
                 Ok(_) | Err(E::Mysql(1049, ..)) => {
                     self.sid = None;
-                    self.sid_lid_synced = 0;
+                    self.sid_lid_synced = Some(0);
                 }
                 Err(e) => return Err(e),
             }
@@ -753,7 +747,7 @@ impl ConnState {
         if let Some(l) = lid {
             self.vars.last_insert_id = l;
             if self.sid.is_some() {
-                self.sid_lid_synced = l;
+                self.sid_lid_synced = Some(l);
             }
         }
         self.vars.last_affected = aff;
@@ -765,8 +759,40 @@ impl ConnState {
         self.apply_res(&r, o).await
     }
 
+    async fn seed_insert_id(&mut self) -> Res<()> {
+        self.ensure_session().await?;
+        if self
+            .sid_lid_synced
+            .is_some_and(|id| id != self.vars.last_insert_id)
+        {
+            let sql = format!("SELECT LAST_INSERT_ID({})", self.vars.last_insert_id);
+            let mut req = self.qreq(&sql, &[], false, self.ctx.cfg.durability);
+            (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+            self.up.query(&req).await?;
+            self.sid_lid_synced = Some(self.vars.last_insert_id);
+        }
+        Ok(())
+    }
+
     async fn exec_action(&mut self, sql: &str, act: A, ps: &[D], bin: bool, more: bool) -> Res<()> {
         let (dur, mut ok_db) = (self.ctx.cfg.durability, None::<Option<String>>);
+        if self.sid_lid_synced.is_none()
+            && matches!(act, A::LocalSelect | A::Set)
+            && has_last_insert_id_hint(sql)
+        {
+            // Aliases, projections and arithmetic cannot tell us what the
+            // setter stored. Read the session value only on local demand.
+            let mut req = self.qreq("SELECT LAST_INSERT_ID()", &[], false, dur);
+            (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+            let r = self.up.query(&req).await?;
+            let id = match r.rows.first().and_then(|row| row.first()) {
+                Some(D::UInt64(v)) => *v,
+                Some(D::Int64(v)) if *v >= 0 => *v as u64,
+                _ => return Err(E::proto("invalid LAST_INSERT_ID() response")),
+            };
+            self.vars.last_insert_id = id;
+            self.sid_lid_synced = Some(id);
+        }
         match act {
             A::Empty => self.push_ok(more, None),
             A::TxBegin => {
@@ -829,6 +855,9 @@ impl ConnState {
                 }
                 None => {
                     let ro = !is_select_write(sql);
+                    if has_last_insert_id_hint(sql) {
+                        self.seed_insert_id().await?;
+                    }
                     if !self.vars.autocommit && self.tx.is_none() {
                         self.begin_tx(None, None).await?;
                     }
@@ -878,21 +907,11 @@ impl ConnState {
                 self.rs(&res.columns, &res.rows, bin, more).await?;
             }
             A::Upstream { f } => {
-                let is_temp_ddl = f & UP_DDL != 0 && f & UP_COMMIT == 0;
-                if f & UP_SESS != 0 {
+                let uses_insert_id = f & UP_SESS != 0 && has_last_insert_id_hint(sql);
+                if uses_insert_id {
+                    self.seed_insert_id().await?;
+                } else if f & UP_SESS != 0 {
                     self.ensure_session().await?;
-                    if self.vars.last_insert_id > 0
-                        && self.sid_lid_synced != self.vars.last_insert_id
-                        && has_last_insert_id_hint(sql)
-                    {
-                        let sync_sql =
-                            format!("SELECT LAST_INSERT_ID({})", self.vars.last_insert_id);
-                        let mut sreq = self.qreq(&sync_sql, &[], false, dur);
-                        (sreq.tx_id, sreq.read_pref) = (None, ReadPreference::Primary);
-                        if self.up.query(&sreq).await.is_ok() {
-                            self.sid_lid_synced = self.vars.last_insert_id;
-                        }
-                    }
                 }
                 let need = !self.vars.autocommit && self.tx.is_none() && f & UP_TX != 0;
                 if f & UP_COMMIT != 0 && self.tx.is_some() {
@@ -901,31 +920,13 @@ impl ConnState {
                     self.begin_tx(None, None).await?;
                 }
                 let o = self.opts(bin, more);
-                // Temporary-table DDL must NEVER attach/commit active `self.tx`.
+                // Temporary DDL shares the active snapshot without committing it.
                 let allow_heal = f & UP_SESS == 0;
                 let r = self
-                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, is_temp_ddl, allow_heal)
+                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, allow_heal)
                     .await?;
-                // Sync local `last_insert_id` when `SELECT LAST_INSERT_ID(expr)` ran upstream.
-                if r.last_insert_id.is_none()
-                    && has_last_insert_id_hint(sql)
-                    && r.columns.len() == 1
-                    && r.rows.len() == 1
-                    && r.columns[0]
-                        .name
-                        .to_ascii_uppercase()
-                        .contains("LAST_INSERT_ID")
-                    && let Some(val) = r.rows[0].first()
-                {
-                    let parsed = match val {
-                        D::UInt64(u) => Some(*u),
-                        D::Int64(i) if *i >= 0 => Some(*i as u64),
-                        _ => None,
-                    };
-                    if let Some(u) = parsed {
-                        self.vars.last_insert_id = u;
-                        self.sid_lid_synced = u;
-                    }
+                if uses_insert_id && r.last_insert_id.is_none() {
+                    self.sid_lid_synced = None;
                 }
                 self.apply_res(&r, o).await?;
             }

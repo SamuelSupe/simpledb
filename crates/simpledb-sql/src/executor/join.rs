@@ -154,7 +154,8 @@ afns! {
             let Tf::Table { name, alias, .. } = factor else { return Ok(None); }; ret_if!(is_info_schema_name(ctx, name).is_some());
             let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?; ret_if!(name.0.len() == 1 && ctes.contains(&lc(&tn)));
             let al = alias.as_ref().map(|a| ident_name(&a.name)); let eff = lc(al.as_deref().unwrap_or(&tn));
-            ret_if!(!ual.contains(&eff)); let Some(schema) = ctx.table_arc_at(&eff_db, &tn, tx).await? else { return Ok(None); };
+            ret_if!(!ual.contains(&eff) || (ctx.view_depth == 0 && crate::session::has_temp_table(&eff_db, &tn)));
+            let Some(schema) = ctx.table_arc_at(&eff_db, &tn, tx).await? else { return Ok(None); };
             ensure!(schema.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", schema.name));
             let pushed_filter = extract_pushed_join_filter(factor, sel, ual);
             let est_rows = estimate_filtered_rows_cbo(ctx, &schema, pushed_filter.as_ref()).await;
@@ -387,7 +388,10 @@ impl<'a> FromCtx<'a> {
                         let sc = scope_from_cols(Some(alias_name.unwrap_or(tn)), cols, colls);
                         return Ok(((rows.clone(), sc, vec![Dt::Text; cols.len()]), false, false));
                     }
-                    if let Some((ts, trows)) = crate::session::get_temp_table_qos(&eff_db, &tn, ctx.qos)? {
+                    // Persistent view definitions resolve their own base tables
+                    // independently of the caller's temporary tables.
+                    if ctx.view_depth == 0
+                        && let Some((ts, trows)) = crate::session::get_temp_table_qos(&eff_db, &tn, ctx.qos, tx.as_deref())? {
                         let (sc, types) = (table_scope(&ts, alias_name.as_deref()), table_col_types(&ts));
                         return Ok(((trows, sc, types), false, false));
                     }

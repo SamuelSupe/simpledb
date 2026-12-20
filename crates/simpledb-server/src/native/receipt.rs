@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 tokio::task_local! {
     static GENERATED: OnceLock<Arc<Generated>>;
+    static RECEIPT_GROUP: fn(&[u8]) -> u64;
 }
 
 pub struct Generated {
@@ -18,6 +19,18 @@ pub struct Generated {
 /// and background work do not register an allocation.
 pub async fn scope<F: std::future::Future>(f: F) -> F::Output {
     GENERATED.scope(OnceLock::new(), f).await
+}
+
+pub async fn scope_with_placement<F: std::future::Future>(group: fn(&[u8]) -> u64, f: F) -> F::Output {
+    RECEIPT_GROUP.scope(group, scope(f)).await
+}
+
+/// An idempotency result embeds the public ID before commit. Choose it once
+/// beside the result's known owner, without registering a later relocation.
+pub(crate) fn generate_bound(tid: TenantId, idem: &str) -> String {
+    let Ok(group) = RECEIPT_GROUP.try_with(|g| *g) else { return generate(false); };
+    let owner = group(&codec::encode_idem_key(tid, idem));
+    choose(tid, &generate(false), |k| group(k) == owner)
 }
 
 pub(crate) fn generate(allow_placement: bool) -> String {
@@ -51,6 +64,19 @@ fn key(tid: TenantId, id: &str) -> Bytes {
     codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(id))
 }
 
+fn choose(tid: TenantId, initial: &str, preferred: impl Fn(&Bytes) -> bool) -> String {
+    if !preferred(&key(tid, initial)) {
+        // Bound work even for many groups and sparse placement maps.
+        for _ in 0..64 {
+            let candidate = Uuid::new_v4().simple().to_string();
+            if preferred(&key(tid, &candidate)) {
+                return candidate;
+            }
+        }
+    }
+    initial.to_owned()
+}
+
 impl Generated {
     pub fn original_key(&self, tid: TenantId) -> Bytes {
         key(tid, &self.initial)
@@ -59,18 +85,7 @@ impl Generated {
     /// Only the UUID can be selected. Never change the owner of a bucket
     /// or reassign an ID after a retry, timeout or ambiguous response.
     pub fn place(&self, tid: TenantId, preferred: impl Fn(&Bytes) -> bool) -> Bytes {
-        let selected = self.assigned.get_or_init(|| {
-            if !preferred(&self.original_key(tid)) {
-                // Bound work even for many groups and sparse placement maps.
-                for _ in 0..64 {
-                    let candidate = Uuid::new_v4().simple().to_string();
-                    if preferred(&key(tid, &candidate)) {
-                        return candidate;
-                    }
-                }
-            }
-            self.initial.clone()
-        });
+        let selected = self.assigned.get_or_init(|| choose(tid, &self.initial, preferred));
         key(tid, selected)
     }
 }

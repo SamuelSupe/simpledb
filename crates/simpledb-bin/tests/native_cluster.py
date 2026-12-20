@@ -72,6 +72,10 @@ class BoundConnection(http.client.HTTPConnection):
             self.close()
             raise RuntimeError(("stale generation", self.identity, (headers or {}).get("Idempotency-Key")))
         if status != r.status:
+            # The error body can name an internal job. Keep the public receipt
+            # for a read-only status check after reopening the original volumes.
+            if self.last_receipt and r.getheader("X-SimpleDB-Outcome")=="unknown":
+                print("Unknown commit, X-SimpleDB-Tx-Id",self.last_receipt,flush=True)
             raise AssertionError((path, status, r.status, body[:1024]))
         return json.loads(body)
 
@@ -279,8 +283,11 @@ def smoke(c):
     assert len(b.sql("SHOW PARTITIONS FROM t")["rows"])==3
     insert="INSERT INTO t VALUES(1,1),(11,2),(21,3)"
     first=a.sql(insert,"first")
+    first_id=a.last_receipt
     print("first",first,flush=True)
     assert first["rows_affected"]==3 and first["lsn"]==b.sql(insert,"first")["lsn"]
+    assert first_id and b.last_receipt==first_id
+    b.receipt(first_id, first["lsn"])
     digest=hashlib.sha256(json.dumps([insert,[],"default",False],separators=(",",":")).encode()).hexdigest()
     rec=b.call("/v1/recovery/lookup",dict(source=c.identity,scope="query",key="first",digest=digest))
     assert rec["result"]["lsn"]==first["lsn"] and rec["result"]["rows_affected"]==3
@@ -315,6 +322,14 @@ def smoke(c):
     assert a.sql("SELECT v FROM t WHERE k=1",tx_id=tx)["rows"]==[[2]]
     a.call("/v1/tx/rollback",{"tx_id":tx})
     assert a.sql("SELECT v FROM t WHERE k=1")["rows"]==[[7]]
+    script="UPDATE t SET v=v+1 WHERE k=1; SELECT v FROM t WHERE k=1; UPDATE t SET v=v-1 WHERE k=1"
+    original=a.sql(script,"script")
+    assert original["results"][1]["rows"]==[[8]]
+    assert original["results"][0]["lsn"] < original["results"][2]["lsn"]
+    assert b.sql(script,"script")==original
+    digest=hashlib.sha256(json.dumps([script,[],"default",False],separators=(",",":")).encode()).hexdigest()
+    rec=b.call("/v1/recovery/lookup",dict(source=c.identity,scope="query",key="script",digest=digest))
+    assert rec["source_lsn"]==original["lsn"] and rec["result"]==original
     a.sql("ALTER TABLE t ADD COLUMN z INT DEFAULT 5")
     assert b.sql("SELECT v,z FROM t WHERE k=1")["rows"]==[[7,5]]
     b.sql("CREATE TABLE counters (k INT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT=25")
@@ -350,6 +365,7 @@ def smoke(c):
         raise AssertionError("leaders did not recover")
     live=c.connect(owner)
     assert live.sql(insert,"first")["lsn"]==first["lsn"]
+    assert live.last_receipt==first_id
     assert live.sql("SELECT v FROM t WHERE k=1")["rows"]==[[7]]
     c.start(victim)
     c.wait()
@@ -375,6 +391,26 @@ def smoke(c):
     for node in nodes:
         with contextlib.closing(c.connect(node)) as client:
             assert client.sql("SELECT k FROM reopened")["rows"] == [[3]]
+    # Keep the catalog leader alive, but interrupt one participant just before
+    # the first DDL. Never retry the SQL or count an unknown outcome as success.
+    leaders={g["group"]:g["leader"] for g in c.status(1)["groups"]}
+    meta=leaders[1]
+    victim=next((n for n in leaders.values() if n and n!=meta),None)
+    if victim is None:
+        print("DDL election not exercised: all groups share the catalog leader",flush=True)
+    else:
+        with contextlib.closing(c.connect(meta)) as client:
+            c.stop(victim,kill=True)
+            result=client.sql("CREATE TABLE during_election (k INT PRIMARY KEY)")
+            receipt=client.last_receipt
+            client.receipt(receipt,result["lsn"])
+        c.start(victim)
+        c.wait()
+        for node in nodes:
+            with contextlib.closing(c.connect(node)) as follower:
+                follower.receipt(receipt,result["lsn"])
+                assert follower.sql("SELECT * FROM during_election")["rows"]==[]
+        print("DDL acknowledged across data leader election",flush=True)
     print("native SQL generation, DDL, transactions, historical reads and lookup passed",flush=True)
 
 

@@ -45,8 +45,43 @@ enum ConflictCheck {
     Write { baseline: Option<Lsn> },
 }
 
+// Session-local changes share savepoint ordering with the persistent write
+// buffer, but must never be serialized into a commit payload or WAL.
+type SessionChange = Box<dyn FnOnce(bool) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct SessionChanges(Vec<(usize, SessionChange)>);
+
+impl std::fmt::Debug for SessionChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionChanges").field(&self.0.len()).finish()
+    }
+}
+
+impl SessionChanges {
+    fn rollback_to(&mut self, sp: usize) {
+        while self.0.last().is_some_and(|(pos, _)| *pos >= sp) {
+            let (_, finish) = self.0.pop().unwrap();
+            finish(false);
+        }
+    }
+
+    pub(crate) fn commit(mut self) {
+        while let Some((_, finish)) = self.0.pop() {
+            finish(true);
+        }
+    }
+}
+
+impl Drop for SessionChanges {
+    fn drop(&mut self) {
+        self.rollback_to(0);
+    }
+}
+
 #[derive(Debug)]
 pub struct Transaction {
+    pub(crate) session_changes: SessionChanges,
     pub(crate) start_pin: Option<simpledb_storage::engine::TransactionPin>,
     pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
     pub isolation: IsolationLevel, pub read_only: bool, pub write_buffer: TxnWriteBuffer, pub named_savepoints: Vec<(String, usize)>,
@@ -82,12 +117,17 @@ impl Transaction {
                 terminated: AtomicBool::new(false), kill_requested: AtomicBool::new(false),
             })
         }); Self {
-            tx_id, tenant_id, owner_principal, read_ts, start_pin: None,
+            tx_id, tenant_id, owner_principal, read_ts, start_pin: None, session_changes: SessionChanges::default(),
             allow_conditional_insert: false, insert_absent: None,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
             held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
             created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
         }
+    }
+    /// Register a session-local effect. The callback receives true only after
+    /// successful commit, and false on rollback, savepoint rewind or cancellation.
+    pub fn on_session_change(&mut self, finish: impl FnOnce(bool) + Send + Sync + 'static) {
+        self.session_changes.0.push((self.savepoint(), Box::new(finish)));
     }
     pub fn set_commit_receipt(&mut self, tx_id: String) { self.commit_receipt_id = Some(tx_id); }
     /// Only the top-level autocommit executor may opt in. Keep schema locks
@@ -239,7 +279,7 @@ impl Transaction {
         mut pub(crate) fn mark_terminated() => { self.terminated = true; if let Some(ref m) = self.meta { m.terminated.store(true, AO::Release); } };
         mut pub(crate) fn drain_held_locks() -> Vec<Bytes> => { self.lock_log.clear(); self.explicit_lock_log.clear(); self.explicit_locks.clear(); self.held_locks.drain().map(|(k, _)| k).collect() };
         mut pub fn touch() => { self.last_active = Instant::now(); if let Some(ref m) = self.meta { m.last_active_ms.store(now_unix_ms(), AO::Release); } };
-        pub fn savepoint() -> usize => self.write_buffer.savepoint();
+        pub fn savepoint() -> usize => self.write_buffer.savepoint() + self.session_changes.0.len();
         pub fn lock_savepoint() -> usize => self.lock_log.len();
         pub fn named_savepoint_len() -> usize => self.named_savepoints.len();
         pub fn observe_read_ts(ts: Lsn) => { let _ = self.max_read_lsn.fetch_max(ts, AO::AcqRel); };
@@ -252,7 +292,12 @@ impl Transaction {
             self.stmt_read_ts = Some(ts); self.observe_read_ts(ts); ts
         };
         mut pub fn clear_statement_snapshot() => { self.stmt_read_ts = None; };
-        mut pub fn rollback_to(sp: usize) => { self.write_buffer.rollback_to(sp); self.named_savepoints.retain(|(_, p)| *p <= sp); self.sync_hints(); };
+        mut pub fn rollback_to(sp: usize) => {
+            self.session_changes.rollback_to(sp);
+            self.write_buffer.rollback_to(sp - self.session_changes.0.len());
+            self.named_savepoints.retain(|(_, p)| *p <= sp);
+            self.sync_hints();
+        };
         mut pub fn rollback_statement(write_sp: usize, lock_sp: usize, lm: &LockManager) => {
             self.rollback_to(write_sp); let mut rel = Vec::new();
             while self.lock_log.len() > lock_sp { if let Some((k, prev)) = self.lock_log.pop() { self.revert_lock_entry(lm, k, prev, &mut rel); } }
@@ -272,8 +317,8 @@ impl Transaction {
             self.rollback_statement(write_sp, lock_sp, lm);
         };
         mut pub fn rollback_statement_with_savepoints(wsp: usize, lsp: usize, nsp: usize, lm: &LockManager) => { self.named_savepoints.truncate(nsp); self.rollback_statement(wsp, lsp, lm); };
-        mut pub fn set_named_savepoint(name: String) => self.named_savepoints.push((name.to_ascii_lowercase(), self.write_buffer.savepoint()));
-        mut pub fn rollback_to_named_savepoint(name: &str) -> DbResult<()> => { let i = self.find_sp(name)?; self.write_buffer.rollback_to(self.named_savepoints[i].1); self.named_savepoints.truncate(i + 1); self.sync_hints(); Ok(()) };
+        mut pub fn set_named_savepoint(name: String) => self.named_savepoints.push((name.to_ascii_lowercase(), self.savepoint()));
+        mut pub fn rollback_to_named_savepoint(name: &str) -> DbResult<()> => { let i = self.find_sp(name)?; self.rollback_to(self.named_savepoints[i].1); self.named_savepoints.truncate(i + 1); Ok(()) };
         mut pub fn release_named_savepoint(name: &str) -> DbResult<()> => { let i = self.find_sp(name)?; self.named_savepoints.truncate(i); Ok(()) };
         pub fn effective_read_ts(eng: &Arc<dyn StorageEngine>) -> Lsn => {
             let ts = self.stmt_read_ts.unwrap_or_else(|| match IsolationPolicy::new(self.isolation).read_version(ReadKind::Snapshot) {

@@ -37,11 +37,16 @@ def digest(sql):
     return hashlib.sha256(json.dumps([sql, [], "default", False], separators=(",", ":")).encode()).hexdigest()
 
 
-def covered(c, through=0):
+def covered(c, through=0, *, single_stream=False):
     st = c.status(1)
-    return st and len(st["streams"]) == len(c.cfg["streams"]) and all(
-        g["visible_ts"] >= through and g["publication"] and g["protected_index"] >= g["last_business"] and not g["pending_writes"]
-        for g in st["streams"].values())
+    if not st or len(st["streams"]) != len(c.cfg["streams"]):
+        return False
+    streams = st["streams"].values()
+    # An idle stream does not advance visible_ts for another stream's write.
+    visible = any if single_stream else all
+    return visible(g["visible_ts"] >= through for g in streams) and all(
+        g["publication"] and g["protected_index"] >= g["last_business"] and not g["pending_writes"]
+        for g in streams)
 
 
 def kill_all(c):

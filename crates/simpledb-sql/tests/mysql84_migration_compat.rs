@@ -472,6 +472,210 @@ async fn p2_json_aggregates_rollup_windows_quantifiers_cte_dml_explain_and_temp_
 }
 
 #[tokio::test]
+async fn escaped_identifiers_do_not_redirect_reads_updates_or_primary_keys() {
+    let (_tmp, sql, tenant) = setup_engine().await;
+    // The second name is what the first looks like after SQL escaping.
+    for (name, value) in [("`a``b`", 101), ("`a````b`", 202)] {
+        exec(&sql, &tenant, &format!("CREATE TABLE {name}(id INT PRIMARY KEY, v INT)")).await;
+        exec(&sql, &tenant, &format!("INSERT INTO {name} VALUES (1,{value})")).await;
+    }
+    for q in ["SELECT v FROM `a``b` WHERE id=1", "SELECT v FROM `a``b` WHERE id IN (1,2)"] {
+        assert_eq!(exec(&sql, &tenant, q).await.rows, [[Datum::Int64(101)]], "{q}");
+    }
+    exec(&sql, &tenant, "UPDATE `a``b` SET `a``b`.v=111 WHERE id=1").await;
+    exec(&sql, &tenant, "UPDATE `a``b` JOIN `a````b` ON `a``b`.id=`a````b`.id SET `a``b`.v=`a``b`.v+1").await;
+    assert_eq!(exec(&sql, &tenant, "SELECT v FROM `a``b`").await.rows, [[Datum::Int64(112)]]);
+    assert_eq!(exec(&sql, &tenant, "SELECT v FROM `a````b`").await.rows, [[Datum::Int64(202)]]);
+
+    exec(&sql, &tenant, "CREATE TABLE p(`a``b` INT, `a````b` INT)").await;
+    exec(&sql, &tenant, "ALTER TABLE p ADD PRIMARY KEY (`a``b`)").await;
+    exec(&sql, &tenant, "INSERT INTO p VALUES (1,1),(2,1)").await;
+    let err = sql.execute(&tenant, QueryRequestOpts::default(), "INSERT INTO p VALUES (1,2)", &[]).await.unwrap_err();
+    assert!(matches!(err, DbError::DuplicateKey(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn temp_join_targets_and_sources_never_fall_through_to_durable_rows() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TABLE item (id INT PRIMARY KEY, v INT)").await;
+    q("INSERT INTO item VALUES (1,10)").await;
+    q("CREATE TABLE rhs (id INT PRIMARY KEY, v INT)").await;
+    q("INSERT INTO rhs VALUES (1,111),(3,333)").await;
+    q("CREATE TEMPORARY TABLE item (id INT PRIMARY KEY, v INT UNIQUE)").await;
+    q("INSERT INTO item VALUES (1,99),(2,88)").await;
+    assert_eq!(q("UPDATE item i JOIN rhs r ON i.id=r.id SET i.v=r.v").await.rows_affected, 1);
+    assert_eq!(q("SELECT v FROM item WHERE id=1").await.rows, vec![vec![Datum::Int64(111)]]);
+    q("UPDATE rhs r JOIN item i ON r.id=i.id SET r.v=i.v+1").await;
+    assert_eq!(q("SELECT v FROM rhs WHERE id=1").await.rows, vec![vec![Datum::Int64(112)]]);
+    let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+    let err = sql.execute(&t, opts, "UPDATE item i JOIN rhs r ON i.id=r.id SET i.v=88,r.v=999", &[]).await.unwrap_err();
+    assert!(matches!(err, DbError::DuplicateKey(_)), "{err:?}");
+    assert_eq!(q("SELECT v FROM rhs WHERE id=1").await.rows, vec![vec![Datum::Int64(112)]]);
+    q("CREATE TEMPORARY TABLE replica LIKE item").await;
+    q("INSERT INTO replica VALUES (1,8),(2,9)").await;
+    assert_eq!(q("UPDATE item i JOIN replica r ON i.id=r.id SET i.v=r.v,r.v=i.v").await.rows_affected, 4);
+    assert_eq!(q("SELECT v FROM replica ORDER BY id").await.rows, vec![vec![Datum::Int64(111)], vec![Datum::Int64(88)]]);
+    assert_eq!(q("DELETE i,r FROM item i JOIN replica r ON i.id=r.id WHERE i.id=2").await.rows_affected, 2);
+    q("INSERT INTO item VALUES (2,88)").await;
+    assert_eq!(q("DELETE i FROM item i LEFT JOIN rhs r ON i.id=r.id WHERE r.id IS NULL").await.rows_affected, 1);
+    assert_eq!(q("SELECT * FROM item").await.rows, vec![vec![Datum::Int64(1), Datum::Int64(8)]]);
+    q("DROP TEMPORARY TABLE item").await;
+    assert_eq!(q("SELECT * FROM item").await.rows, vec![vec![Datum::Int64(1), Datum::Int64(10)]]);
+}
+
+#[tokio::test]
+async fn temp_join_with_reentrant_trigger_rolls_back_all_targets() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TABLE driver (id INT PRIMARY KEY)").await;
+    q("INSERT INTO driver VALUES (1),(2),(3)").await;
+    q("CREATE TABLE notes (id INT PRIMARY KEY)").await;
+    q("CREATE TRIGGER purge AFTER DELETE ON driver FOR EACH ROW DELETE FROM notes WHERE id=1").await;
+    q("CREATE TEMPORARY TABLE notes (id INT PRIMARY KEY)").await;
+    q("INSERT INTO notes VALUES (1),(2),(3)").await;
+    let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+    let stmt = "DELETE d,n FROM driver d JOIN notes n ON d.id=n.id WHERE d.id=2";
+    assert!(matches!(sql.execute(&t, opts, stmt, &[]).await, Err(DbError::Unsupported(_))));
+    let rows = vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)], vec![Datum::Int64(3)]];
+    assert_eq!(q("SELECT * FROM notes ORDER BY id").await.rows, rows);
+    assert_eq!(q("SELECT * FROM driver ORDER BY id").await.rows, rows);
+}
+
+#[tokio::test]
+async fn temp_shadow_does_not_rebind_persisted_views_or_cte_aliases() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TABLE prices (id INT PRIMARY KEY, v INT, extra INT)").await;
+    q("INSERT INTO prices VALUES (1,5,7),(2,6,9)").await;
+    q("CREATE VIEW old_prices AS SELECT id,v FROM prices").await;
+    q("CREATE TEMPORARY TABLE prices (id INT PRIMARY KEY, v INT)").await;
+    q("INSERT INTO prices VALUES (1,99),(3,199)").await;
+    let rows = q("SELECT o.v,p.v FROM old_prices o JOIN prices p ON o.id=p.id").await.rows;
+    assert_eq!(rows, vec![vec![Datum::Int64(5), Datum::Int64(99)]]);
+    q("CREATE VIEW cte_prices AS WITH prices AS (SELECT 7 AS v) SELECT v FROM prices").await;
+    assert_eq!(q("SELECT * FROM cte_prices").await.rows, vec![vec![Datum::Int64(7)]]);
+    let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+    let stmt = "CREATE VIEW invalid_prices AS WITH prices AS (SELECT v FROM prices) SELECT v FROM prices";
+    assert!(matches!(sql.execute(&t, opts, stmt, &[]).await, Err(DbError::Unsupported(_))));
+}
+
+#[tokio::test]
+async fn temp_metadata_commands_respect_the_visible_schema() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TABLE shape (id INT PRIMARY KEY, v INT, KEY durable(v))").await;
+    q("CREATE TEMPORARY TABLE shape (id INT PRIMARY KEY, v INT, UNIQUE KEY local_v(v))").await;
+    let idx = q("SHOW INDEX FROM shape").await;
+    assert!(idx.rows.iter().any(|r| r[2].as_str() == Some("local_v")), "{:?}", idx.rows);
+    for stmt in [
+        "ALTER TABLE shape DROP COLUMN v",
+        "ALTER TABLE shape RENAME TO other",
+        "CREATE INDEX ix ON shape(v)",
+        "DROP INDEX durable ON shape",
+        "ALTER TABLE shape RENAME INDEX durable TO x",
+        "ANALYZE TABLE shape",
+        "CREATE TRIGGER alter_v BEFORE INSERT ON shape FOR EACH ROW SET NEW.v=40",
+        "CREATE VIEW shape_view AS SELECT * FROM shape",
+    ] {
+        let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+        let err = sql.execute(&t, opts, stmt, &[]).await.unwrap_err();
+        assert!(matches!(err, DbError::Unsupported(_)), "{stmt}: {err:?}");
+    }
+    q("DROP TEMPORARY TABLE shape").await;
+    q("INSERT INTO shape VALUES (1,10)").await;
+    assert_eq!(q("SELECT v FROM shape").await.rows, vec![vec![Datum::Int64(10)]]);
+    assert!(q("SHOW INDEX FROM shape").await.rows.iter().any(|r| r[2].as_str() == Some("durable")));
+}
+
+#[tokio::test]
+async fn temp_sequence_survives_deletes_and_handles_the_last_unsigned_value() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TEMPORARY TABLE ids (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT=42").await;
+    assert_eq!(q("INSERT INTO ids(v) VALUES (1),(2)").await.last_insert_id, Some(42));
+    q("DELETE FROM ids").await;
+    assert_eq!(q("INSERT INTO ids(v) VALUES (3)").await.last_insert_id, Some(44));
+    q("UPDATE ids SET id=60").await;
+    q("DELETE FROM ids").await;
+    assert_eq!(q("INSERT INTO ids(v) VALUES (4)").await.last_insert_id, Some(61));
+    q("INSERT INTO ids VALUES (18446744073709551615,5)").await;
+    let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+    let err = sql.execute(&t, opts, "INSERT INTO ids(v) VALUES (6)", &[]).await.unwrap_err();
+    assert!(matches!(err, DbError::DataOutOfRange(_)), "{err:?}");
+    assert_eq!(q("SELECT COUNT(*) FROM ids").await.rows[0][0], Datum::Int64(2));
+    q("TRUNCATE TABLE ids").await;
+    assert_eq!(q("INSERT INTO ids(v) VALUES (7)").await.last_insert_id, Some(1));
+}
+
+#[tokio::test]
+async fn temp_unique_keys_cover_multiple_conflicts_and_failed_batches() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TEMPORARY TABLE u (id INT PRIMARY KEY, tag VARCHAR(32) UNIQUE, a INT, b INT, UNIQUE KEY ab (a,b))").await;
+    q("INSERT INTO u VALUES (1,'Red',1,1),(2,'Blue',2,2),(3,NULL,1,NULL),(4,NULL,1,NULL)").await;
+    for stmt in [
+        "INSERT INTO u VALUES (5,'Green',5,5),(6,'RED',6,6)",
+        "UPDATE u SET a=1,b=1 WHERE id=2",
+        "INSERT INTO u VALUES (2,'Yellow',4,4) ON DUPLICATE KEY UPDATE tag='Red'",
+        "CREATE TEMPORARY TABLE bad (id INT PRIMARY KEY, k INT UNIQUE) AS SELECT 1,7 UNION ALL SELECT 2,7",
+    ] {
+        let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+        let err = sql.execute(&t, opts, stmt, &[]).await.unwrap_err();
+        assert!(matches!(err, DbError::DuplicateKey(_)), "{stmt}: {err:?}");
+    }
+    q("CREATE TEMPORARY TABLE bad (id INT)").await;
+    assert_eq!(q("INSERT IGNORE INTO u VALUES (6,'red',6,6),(7,'white',7,7)").await.rows_affected, 1);
+    assert_eq!(q("REPLACE INTO u VALUES (1,'blue',7,7)").await.rows_affected, 4);
+    assert_eq!(q("SELECT id FROM u ORDER BY id").await.rows,
+               vec![vec![Datum::Int64(1)], vec![Datum::Int64(3)], vec![Datum::Int64(4)]]);
+}
+
+#[tokio::test]
+async fn temp_upsert_uses_existing_row_and_reindexes_each_input() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TEMPORARY TABLE totals (id INT PRIMARY KEY, k INT UNIQUE, n INT)").await;
+    q("INSERT INTO totals VALUES (1,10,3)").await;
+    let out = q("INSERT INTO totals VALUES (2,10,4),(3,11,8) ON DUPLICATE KEY UPDATE k=k+1,n=n+VALUES(n)").await;
+    assert_eq!(out.rows_affected, 4);
+    assert_eq!(q("SELECT * FROM totals").await.rows, vec![vec![Datum::Int64(1), Datum::Int64(12), Datum::Int64(15)]]);
+    q("CREATE TEMPORARY TABLE tags (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, n INT CHECK (n>0))").await;
+    q("INSERT INTO tags(k,n) VALUES (4,1)").await;
+    q("INSERT INTO tags(k,n) VALUES (4,-1) ON DUPLICATE KEY UPDATE n=7").await;
+    let out = q("INSERT IGNORE INTO tags(k,n) VALUES (4,5),(5,10) ON DUPLICATE KEY UPDATE n=-1").await;
+    assert_eq!(out.rows_affected, 1);
+    assert_eq!(q("SELECT id,n FROM tags ORDER BY id").await.rows, vec![
+        vec![Datum::Int64(1), Datum::Int64(7)], vec![Datum::Int64(2), Datum::Int64(10)],
+    ]);
+    assert_eq!(q("UPDATE IGNORE tags SET k=k+1 ORDER BY id").await.rows_affected, 1);
+    assert_eq!(q("SELECT k FROM tags ORDER BY id").await.rows, vec![vec![Datum::Int64(4)], vec![Datum::Int64(6)]]);
+}
+
+#[tokio::test]
+async fn create_like_resolves_session_schema_before_persistent_namesake() {
+    let (_tmp, sql, t) = setup_engine().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let q = |stmt| exec_sess(&sql, &t, sid, stmt);
+    q("CREATE TABLE shape (a INT PRIMARY KEY)").await;
+    q("CREATE TEMPORARY TABLE shape (id INT PRIMARY KEY, v INT UNIQUE)").await;
+    q("CREATE TEMPORARY TABLE local_copy LIKE shape").await;
+    q("INSERT IGNORE INTO local_copy VALUES (1,8),(2,8)").await;
+    assert_eq!(q("SELECT v FROM local_copy").await.rows, vec![vec![Datum::Int64(8)]]);
+    q("CREATE TABLE archived LIKE local_copy").await;
+    q("INSERT INTO archived VALUES (3,9)").await;
+    sql.sessions.close(&t, sid).unwrap();
+    assert_eq!(exec(&sql, &t, "SELECT v FROM archived").await.rows, vec![vec![Datum::Int64(9)]]);
+}
+
+#[tokio::test]
 async fn security_and_stability_dos_overflow_guards() {
     let (_tmp, sql, t) = setup_engine().await;
 

@@ -314,25 +314,27 @@ impl Cluster {
         if let Some(p) = &self._meta_pool {
             bytes.insert(META, p.journal().bytes());
         }
-        type HostStatsEntry = (std::path::PathBuf, std::time::Instant, u64, u64, Option<(u64, u64)>);
-        static HOST_STATS_CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<HostStatsEntry>>> =
+        type DiskStats = (std::path::PathBuf, std::time::Instant, u64, u64);
+        static DISK_STATS_CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<DiskStats>>> =
             std::sync::OnceLock::new();
-        let (available, disk, cpu) = {
-            let mut g = HOST_STATS_CACHE.get_or_init(|| parking_lot::Mutex::new(None)).lock();
-            if let Some((ref p, at, avail, total, cpu)) = *g
+        let (available, disk) = {
+            let mut g = DISK_STATS_CACHE.get_or_init(|| parking_lot::Mutex::new(None)).lock();
+            if let Some((ref p, at, avail, total)) = *g
                 && *p == self.volume.path
                 && at.elapsed() < Duration::from_secs(2)
             {
-                (avail, total, cpu)
+                (avail, total)
             } else {
                 let avail = fs2::available_space(&self.volume.path).unwrap_or_default();
                 let total = fs2::total_space(&self.volume.path).unwrap_or_default();
-                let cpu = simpledb_common::cgroup::cpu_usage()
-                    .map(|(us, cores)| (us, (cores * 1000.0).round() as u64));
-                *g = Some((self.volume.path.clone(), std::time::Instant::now(), avail, total, cpu));
-                (avail, total, cpu)
+                *g = Some((self.volume.path.clone(), std::time::Instant::now(), avail, total));
+                (avail, total)
             }
         };
+        // Balance computes a rate from consecutive samples. Reusing a cumulative
+        // counter across reporting intervals creates false idle and overload spikes.
+        let cpu = simpledb_common::cgroup::cpu_usage()
+            .map(|(us, cores)| (us, (cores * 1000.0).round() as u64));
         Info {
             pod: self.pod,
             native_format: simpledb_catalog::native::membership::NATIVE_FORMAT,

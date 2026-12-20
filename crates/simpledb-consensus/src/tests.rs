@@ -360,7 +360,7 @@ async fn committed_prefix_survives_ready_boundaries_and_interrupted_apply() {
             p.shutdown().await;
             let restored = Arc::new(Prefix::default());
             let p = Peer::start(
-                Journal::open(dir.path()).unwrap(),
+                Journal::reopen_for_test(dir.path()).await.unwrap(),
                 replica(2),
                 false,
                 restored.clone(),
@@ -384,8 +384,8 @@ async fn committed_prefix_survives_ready_boundaries_and_interrupted_apply() {
     }
 }
 
-#[test]
-fn damaged_tail_rejected() {
+#[tokio::test]
+async fn damaged_tail_rejected() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     {
@@ -408,7 +408,7 @@ fn damaged_tail_rejected() {
         f.sync_all().unwrap();
     }
     {
-        let j = Journal::open(dir.path()).unwrap();
+        let j = Journal::reopen_for_test(dir.path()).await.unwrap();
         let _disk = j.attach(&replica(1), false).unwrap();
     }
     // Corrupting a non-last (closed) segment MUST still be rejected as fatal corruption.
@@ -422,7 +422,7 @@ fn damaged_tail_rejected() {
         f.write_all(&[0xff; 64]).unwrap();
         f.sync_all().unwrap();
     }
-    assert!(Journal::open(dir.path()).is_err());
+    assert!(Journal::reopen_for_test(dir.path()).await.is_err());
 }
 
 // Each child opens a different on-disk log. The parent uses SIGKILL without a graceful close.
@@ -955,22 +955,24 @@ async fn leader_lease_serves_zero_rtt_reads_and_invalidates_on_transfer_and_part
     let ack = leader.propose(vec![7]).await.unwrap();
     // Committing a proposal establishes a valid leader lease; subsequent reads need 0 extra read_rounds.
     until(|| leader.has_valid_lease()).await;
-    let before_rounds = leader.status().counters.read_rounds;
+    let before = leader.status().counters;
     for _ in 0..32 {
         let pos = leader.read_index().await.unwrap();
         assert_eq!(pos.index, ack.position.index);
         let pos_local = leader.read_index_local().await.unwrap();
         assert_eq!(pos_local.index, ack.position.index);
     }
-    assert_eq!(leader.status().counters.read_rounds, before_rounds);
+    let after = leader.status().counters;
+    assert_eq!(after.read_rounds, before.read_rounds);
+    assert_eq!(after.read_requests - before.read_requests, 64);
 
     // Partitioning the leader must expire its lease before followers elect a new leader.
     partition.store(true, Ordering::Relaxed);
     until(|| !leader.has_valid_lease()).await;
     assert!(leader.try_lease_read().is_none());
-    // Wait for followers 2 & 3 to elect a new leader and commit under the new term.
-    until(|| nodes[&2].status().is_leader() || nodes[&3].status().is_leader()).await;
-    let new_leader_id = if nodes[&2].status().is_leader() { 2 } else { 3 };
+    // Election alone precedes applying the new term's entry. Proposals require both.
+    until(|| nodes[&2].is_serving_leader() || nodes[&3].is_serving_leader()).await;
+    let new_leader_id = if nodes[&2].is_serving_leader() { 2 } else { 3 };
     let new_leader = &nodes[&new_leader_id];
     new_leader.propose(vec![9]).await.unwrap();
     // Partitioned old leader still cannot serve a lease read.
@@ -981,7 +983,7 @@ async fn leader_lease_serves_zero_rtt_reads_and_invalidates_on_transfer_and_part
     until(|| new_leader.has_valid_lease()).await;
     new_leader.transfer(target).await.unwrap();
     assert!(!new_leader.has_valid_lease());
-    until(|| nodes[&target].status().is_leader()).await;
+    until(|| nodes[&target].is_serving_leader()).await;
 
     pump.abort();
     for p in nodes.values() {

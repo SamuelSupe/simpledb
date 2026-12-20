@@ -1386,13 +1386,21 @@ mod tests {
         // and node 3 downgrades to PATH on 404.
         let mut futs = Vec::new();
         for i in 0..8u8 {
-            let p1 = leaders[0].clone();
-            let p2 = leaders[1].clone();
-            futs.push(tokio::spawn(async move { p1.propose(vec![1, i]).await }));
-            futs.push(tokio::spawn(async move { p2.propose(vec![2, i]).await }));
+            for (group, peer) in leaders.iter().enumerate() {
+                let peer = peer.clone();
+                let command = [group as u8 + 1, i];
+                let task = tokio::spawn(async move { peer.propose(command.to_vec()).await });
+                futs.push((group, command, task));
+            }
         }
-        for h in futs {
-            h.await.unwrap().unwrap();
+        let statuses = |group: usize| {
+            hosts.iter().map(|(_, peers, _)| peers[group].status()).collect::<Vec<_>>()
+        };
+        for (group, command, task) in futs {
+            let receipt = task.await.unwrap().unwrap_or_else(|e| {
+                panic!("proposal {command:?} failed: {e:?}, peers: {:?}", statuses(group))
+            });
+            assert_eq!(receipt.result, command);
         }
         // Explicitly exercise multi-group BATCH_PATH to node 2 (200 OK) and
         // node 3 (404 -> caches no_batch and falls back cleanly to PATH).
@@ -1430,8 +1438,21 @@ mod tests {
         // Detach node 2 so quorum MUST pass through legacy node 3 via 404 fallback.
         hosts[1].0.detach(g1.id);
         hosts[1].0.detach(g2.id);
-        leaders[0].propose(vec![9, 1]).await.unwrap();
-        leaders[1].propose(vec![9, 2]).await.unwrap();
+        for (group, leader) in leaders.iter().enumerate() {
+            let command = [9, group as u8 + 1];
+            let receipt = leader.propose(command.to_vec()).await.unwrap_or_else(|e| {
+                panic!("fallback {command:?} failed: {e:?}, peers: {:?}", statuses(group))
+            });
+            assert_eq!(receipt.result, command);
+            let index = receipt.position.index;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hosts[2].1[group].applied_index() < index {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("legacy peer did not apply {index}: {:?}", statuses(group)));
+        }
         assert!(net1.0.no_batch.read().contains(&3));
         assert!(!net1.0.no_batch.read().contains(&2));
         for (_, peers, task) in hosts {

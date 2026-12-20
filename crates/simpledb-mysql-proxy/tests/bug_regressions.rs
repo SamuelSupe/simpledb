@@ -2088,6 +2088,118 @@ async fn bug27_temp_table_inside_tx_no_silent_commit_and_drop_temp_safety() {
     c.query("DROP TEMPORARY TABLE tmp_ro").await.unwrap();
     c.query("COMMIT").await.unwrap();
 
+    // CTAS must read our own pending write, even when shadowing its source.
+    c.query("BEGIN").await.unwrap();
+    c.query("UPDATE accounts SET bal=201 WHERE id=2")
+        .await
+        .unwrap();
+    c.query("CREATE TEMPORARY TABLE accounts AS SELECT bal FROM accounts WHERE id=2")
+        .await
+        .unwrap();
+    assert_eq!(
+        c.query("SELECT bal FROM accounts").await.unwrap().2,
+        [[Some("201".into())]]
+    );
+    c.query("DROP TEMPORARY TABLE accounts").await.unwrap();
+    c.query("ROLLBACK").await.unwrap();
+    assert_eq!(
+        c.query("SELECT bal FROM accounts WHERE id=2")
+            .await
+            .unwrap()
+            .2,
+        [[Some("200".into())]]
+    );
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn temp_rows_follow_savepoints_rollback_and_failed_batches() {
+    let (primary, proxy) = start_env(|_| {}).await;
+    let mut c = RawClient::connect_caps(
+        proxy.addr,
+        "root",
+        AUTH_PLUGIN_CACHING_SHA2,
+        &[],
+        CLIENT_MULTI_STATEMENTS,
+    )
+    .await
+    .unwrap();
+    c.query("CREATE TEMPORARY TABLE cart (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO cart VALUES (1,10),(2,20),(3,30)")
+        .await
+        .unwrap();
+    c.query("CREATE TABLE orders (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query("BEGIN").await.unwrap();
+    c.query("UPDATE cart SET v=11 WHERE id=1").await.unwrap();
+    c.query("INSERT INTO orders VALUES (1)").await.unwrap();
+    c.query("SAVEPOINT s").await.unwrap();
+    c.query("DELETE FROM cart WHERE id<>2").await.unwrap();
+    c.query("INSERT INTO orders VALUES (2)").await.unwrap();
+    c.query("REPLACE INTO cart VALUES (2,22),(4,40)")
+        .await
+        .unwrap();
+    c.query("ROLLBACK TO s").await.unwrap();
+    assert_eq!(
+        c.query("SELECT id FROM orders").await.unwrap().2,
+        [[Some("1".into())]]
+    );
+    let all = "SELECT v FROM cart ORDER BY id";
+    let original = vec![
+        vec![Some("10".into())],
+        vec![Some("20".into())],
+        vec![Some("30".into())],
+    ];
+    let mut changed = original.clone();
+    changed[0][0] = Some("11".into());
+    assert_eq!(c.query(all).await.unwrap().2, changed);
+    c.query("ROLLBACK").await.unwrap();
+    assert!(c.query("SELECT * FROM orders").await.unwrap().2.is_empty());
+    assert_eq!(c.query(all).await.unwrap().2, original);
+    c.query_multi("BEGIN; UPDATE cart SET v=11 WHERE id=1; COMMIT")
+        .await
+        .unwrap();
+    assert_eq!(
+        c.query_multi("BEGIN; DELETE FROM cart WHERE id=1; INSERT INTO cart VALUES (2,42); COMMIT")
+            .await
+            .unwrap_err()
+            .0,
+        1062
+    );
+    assert_eq!(c.query(all).await.unwrap().2, changed);
+    c.query("BEGIN").await.unwrap();
+    c.query("DELETE FROM cart").await.unwrap();
+    c.query("DROP TEMPORARY TABLE cart").await.unwrap();
+    c.query("CREATE TEMPORARY TABLE cart (v INT)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO cart VALUES (99)").await.unwrap();
+    c.query("ROLLBACK").await.unwrap();
+    assert!(c.query("SELECT * FROM cart").await.unwrap().2.is_empty());
+    c.query("CREATE TEMPORARY TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, sku INT UNIQUE)")
+        .await
+        .unwrap();
+    c.query("INSERT INTO items(sku) VALUES (10),(20)").await.unwrap();
+    c.query("BEGIN").await.unwrap();
+    c.query("SAVEPOINT saved").await.unwrap();
+    c.query("REPLACE INTO items VALUES (1,20),(NULL,30)").await.unwrap();
+    c.query("ROLLBACK TO saved").await.unwrap();
+    c.query("INSERT INTO items(sku) VALUES (40)").await.unwrap();
+    c.query("COMMIT").await.unwrap();
+    assert_eq!(
+        c.query("SELECT id,sku FROM items ORDER BY id").await.unwrap().2,
+        [
+            [Some("1".into()), Some("10".into())],
+            [Some("2".into()), Some("20".into())],
+            [Some("4".into()), Some("40".into())],
+        ]
+    );
     c.quit().await;
     proxy.shutdown().await;
     primary.shutdown().await;
@@ -2226,6 +2338,10 @@ async fn bug29_extended_prepare_last_insert_id_upstream_trigger_if_and_multistmt
     c.query("INSERT INTO parent_lid (name) VALUES ('p1')")
         .await
         .unwrap();
+    assert_eq!(
+        c.query("SELECT LAST_INSERT_ID()+100").await.unwrap().2,
+        [[Some("101".into())]]
+    );
     c.query("INSERT INTO child_lid (pid) VALUES (LAST_INSERT_ID())")
         .await
         .unwrap();
@@ -2235,6 +2351,20 @@ async fn bug29_extended_prepare_last_insert_id_upstream_trigger_if_and_multistmt
     c.query("SELECT LAST_INSERT_ID(42)").await.unwrap();
     let (_, _, rows) = c.query("SELECT LAST_INSERT_ID()").await.unwrap();
     assert_eq!(rows, vec![vec![Some("42".into())]]);
+    for (sql, expected) in [
+        ("SELECT LAST_INSERT_ID(43) AS marker", "43"),
+        ("SELECT LAST_INSERT_ID(44), 77", "44"),
+        ("SELECT LAST_INSERT_ID(45) + 5", "45"),
+        ("SELECT 123 AS LAST_INSERT_ID", "45"),
+        ("SELECT LAST_INSERT_ID(0) AS marker", "0"),
+    ] {
+        c.query(sql).await.unwrap();
+        assert_eq!(
+            c.query("SELECT LAST_INSERT_ID()").await.unwrap().2,
+            [[Some(expected.to_owned())]],
+            "{sql}"
+        );
+    }
 
     // 4. Multi-statement SQL PREPARE / EXECUTE / DEALLOCATE succeeds.
     let n = c

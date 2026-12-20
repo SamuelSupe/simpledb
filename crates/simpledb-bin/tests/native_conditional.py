@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -22,6 +23,67 @@ def counters(cluster):
 def current_points(cluster):
     return sum(g["overlap"]["points"] for node in cluster.nodes
                for g in cluster.status(node)["groups"] if g["group"] != 1)
+
+
+def check_stats(cluster, restart):
+    def schema():
+        return max(stream["schema"] for node in cluster.nodes
+                   for stream in cluster.status(node)["streams"].values())
+
+    query = "SELECT table_rows FROM information_schema.tables WHERE table_name='stats_test'"
+    with closing(cluster.connect(1)) as a, closing(cluster.connect(2)) as b:
+        if restart:
+            assert b.sql(query)["rows"] == [[2]]
+            a.sql("ALTER TABLE stats_test ADD COLUMN extra INT")
+            assert b.sql(query)["rows"] == [[0]]
+            return
+        a.sql("CREATE TABLE stats_test (id INT PRIMARY KEY)")
+        a.sql("INSERT INTO stats_test VALUES (1),(2)")
+        assert b.sql(query)["rows"] == [[0]]
+        before = schema()
+        tx = b.call("/v1/tx/begin", {})["tx_id"]
+        b.sql("INSERT INTO stats_test VALUES (3)", tx_id=tx)
+        a.sql("ANALYZE TABLE stats_test")
+        assert schema() == before, "updating statistics fenced a concurrent transaction"
+        b.call("/v1/tx/commit", {"tx_id": tx})
+        assert b.sql(query)["rows"] == [[2]]
+        assert a.sql("SELECT COUNT(*) FROM stats_test")["rows"] == [[3]]
+
+
+def check_session_shadow(client, key):
+    # A split HTTP/1.1 body must leave the connection usable for the first SQL request.
+    def fragments():
+        yield b"{"
+        time.sleep(0.02)
+        yield b"}"
+
+    client.request("POST", "/v1/sessions", fragments(),
+                   {"Content-Type": "application/json", "Content-Length": "2"})
+    connection = client.sock
+    response = client.getresponse()
+    opened = json.loads(response.read())
+    assert response.status == 200, opened
+    sid = opened["session_id"]
+
+    def local(sql):
+        return client.call("/v1/query", {"sql": sql}, {"X-DB-Session-ID": sid})
+
+    point = f"SELECT v FROM ins WHERE k={key}"
+    local("CREATE TEMPORARY TABLE ins (k INT PRIMARY KEY, v INT, UNIQUE KEY local_v(v))")
+    assert client.sock is connection, "opening the session closed the HTTP connection"
+    local(f"INSERT INTO ins VALUES ({key},77),({key+1},88)")
+    assert local(point)["rows"] == [[77]]
+    assert local("SELECT COUNT(*) FROM ins")["rows"] == [[2]]
+    assert local("WITH x AS (SELECT * FROM ins) SELECT v FROM x ORDER BY k")["rows"] == [[77], [88]]
+    assert local("SHOW PARTITIONS FROM ins")["rows"] == []
+    assert any(r[2] == "local_v" for r in local("SHOW INDEX FROM ins")["rows"])
+    assert client.sql(point)["rows"] == [[11]]
+    local("DROP TEMPORARY TABLE ins")
+    assert local(point)["rows"] == [[11]]
+    client.request("DELETE", f"/v1/sessions/{sid}")
+    response = client.getresponse()
+    response.read()
+    assert response.status in (200, 204)
 
 
 def race(cluster, key):
@@ -82,6 +144,7 @@ def exercise(cluster, enabled, offset, receipts, replays):
         assert (after_point > before_point) == enabled, (before_point, after_point, enabled)
         assert b.sql(f"SELECT v FROM ins WHERE k={offset}", as_of_lsn=first["lsn"])["rows"] == [[10]]
         assert current_points(cluster) == after_point, "historical read tagged as a current point"
+        check_session_shadow(a, offset)
         tx, lsn = race(cluster, offset + 1)
         receipts[tx] = lsn
         after = counters(cluster)
@@ -129,6 +192,8 @@ def main():
         for i, flags in enumerate(("", opts, "")):
             os.environ["SIMPLEDB_NATIVE_OPTIMIZATIONS"] = flags
             with cluster:
+                if i < 2:
+                    check_stats(cluster, i == 1)
                 exercise(cluster, bool(flags), i * 100, receipts, replays)
                 nodes = [cluster.status(peer) for peer in cluster.nodes]
                 for n in nodes:

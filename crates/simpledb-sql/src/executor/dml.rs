@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) type TrigKind = (TriggerTiming, TriggerEvent);
 #[derive(Clone, Copy)]
-pub(super) struct RowMut<'a>(&'a Ctx<'a>, &'a Schema);
+pub(super) struct RowMut<'a>(pub(super) &'a Ctx<'a>, pub(super) &'a Schema);
 impl RowMut<'_> {
     async fn trig(self, t: &mut Tx, k: TrigKind, o: Option<&Row>, n: Option<&mut Row>) -> Res<()> {
         fire_triggers(self.0, t, self.1, k.0, k.1, o, n).await
@@ -14,6 +14,52 @@ impl RowMut<'_> {
             if let Some(p) = col.on_update_precision && !assigned(i)
             { let unit = 10_i64.pow(6 - u32::from(p)); new[i] = D::Timestamp(self.0.qos.statement_micros / unit * unit); }
         }
+    }
+    pub(super) async fn duplicate_row(
+        self, tx: &Tx, old: &Row, row: &Row, assigns: &[Assignment],
+        insert_alias: Option<&sqlparser::ast::InsertAliases>, ctes: &CteMap,
+    ) -> Res<Row> {
+        let schema = self.1;
+        let (mut upd, scope, mut exp) = (old.clone(), table_scope(schema, None), vec![false; schema.columns.len()]);
+        for a in assigns {
+            let cn = assignment_col(&a.target, None)?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
+            reject_generated_write(schema, ci)?; exp[ci] = true;
+            let mut ve = a.value.clone();
+            let row_alias_name = insert_alias.as_ref().map(|ia| object_name_last(&ia.row_alias));
+            let col_aliases = insert_alias.as_ref().and_then(|ia| ia.col_aliases.as_ref()).filter(|c| !c.is_empty());
+            let res = visit_expressions_mut(&mut ve, |e| {
+                if let E::Function(f) = e && eq_ci(&object_name_last(&f.name), "VALUES")
+                    && let [a0] = fn_arg_exprs(&f.args).as_slice() && let Some(c) = match a0 {
+                        E::Identifier(id) => Some(id.value.as_str()),
+                        E::CompoundIdentifier(ids) => { ids.last().map(|id| id.value.as_str()) }
+                        _ => None,
+                    }
+                {
+                    let Some(vci) = schema.column_index(c) else { return Cf::Break(DbError::ColumnNotFound(c.into())); };
+                    *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
+                } else if let Some(ref ran) = row_alias_name
+                    && let E::CompoundIdentifier(ids) = e && ids.len() == 2 && eq_ci(&ids[0].value, ran)
+                {
+                    let col_nm = &ids[1].value;
+                    let vci = if let Some(cas) = col_aliases {
+                        let Some(pos) = cas.iter().position(|id| eq_ci(&id.value, col_nm)) else {
+                            return Cf::Break(DbError::ColumnNotFound(col_nm.clone()));
+                        };
+                        let vis: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect();
+                        let Some(&ci) = vis.get(pos) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
+                        ci
+                    } else {
+                        let Some(ci) = schema.column_index(col_nm) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
+                        ci
+                    };
+                    *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
+                }
+                Cf::Continue(())
+            }); if let Cf::Break(err) = res { return Err(err); }
+            let val = self.0.eval_mat(Some(tx), &ve, old, &scope, ctes).await?; upd[ci] = cast_column(&val, &schema.columns[ci])?;
+        }
+        self.refresh_ts(old, &mut upd, |i| exp[i]);
+        Ok(upd)
     }
     afns! {
         async fn reload(self, tx: &mut Tx, epk: &[u8]) -> Res<OptCells> {
@@ -59,6 +105,10 @@ impl RowMut<'_> {
     }
 }
 pub(super) type DmlOut = (Vec<Row>, u64, Option<u64>);
+pub(super) fn ignorable_insert_error(e: &DbError) -> bool {
+    matches!(e, DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_)
+        | DbError::ForeignKeyViolation(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_))
+}
 pub(super) type DmlRet<'a> = (Option<&'a str>, Option<Vec<Si>>, DmlOut);
 afns! {
     pub(super) async fn finish_dml(ctx: &Ctx<'_>, tx: &Tx, s: &ArcSchema, r: DmlRet<'_>) -> Res<Out> {
@@ -148,82 +198,11 @@ afns! {
             (targets, raw_rows)
         };
         if temp_opt.is_some() {
-            let ncols = schema.columns.len();
-            let mut prov_tmpl = vec![false; ncols]; for &ci in &targets { prov_tmpl[ci] = true; }
-            let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
-            let res = crate::session::with_temp_table_budgeted(ctx.database, &tname, tmp_lim, |ts, store, mem| {
-                let orig_len = store.len();
-                let mut replaced: Vec<(usize, Row)> = Vec::new();
-                let body = (|| -> DbResult<_> {
-                    let (mut aff, mut first_gen, mut ret_rows) = (0u64, None::<u64>, Vec::new());
-                    let mut next_ai: u64 = store.iter().filter_map(|r| {
-                        ts.columns.iter().enumerate().find(|(_, c)| c.auto_increment).and_then(|(i, _)| r[i].as_decimal().and_then(|d| d.to_u64()))
-                    }).max().unwrap_or(0) + 1;
-                    let mut pk_index: HashMap<Bytes, usize> = HashMap::with_capacity(store.len() + raw_rows.len());
-                    for (pos, existing) in store.iter().enumerate() {
-                        pk_index.insert(encode_table_pk_suffix(ts, existing), pos);
-                    }
-                    for (row_idx, in_row) in raw_rows.into_iter().enumerate() {
-                        if (row_idx & 255) == 0 { ctx.check_timeout()?; }
-                        let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
-                        let mut row = vec![D::Null; ncols];
-                        for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &ts.columns[ci])?; }
-                        for (i, col) in ts.columns.iter().enumerate() {
-                            if col.generated.is_none() && !col.auto_increment && !prov_tmpl[i] { row[i] = default_column_value(col)?; }
-                        }
-                        for (i, col) in ts.columns.iter().enumerate() {
-                            if col.generated.is_none() && col.auto_increment {
-                                if row[i].is_null() {
-                                    row[i] = D::UInt64(next_ai).cast_to(&col.data_type)?;
-                                    first_gen.get_or_insert(next_ai);
-                                    next_ai += 1;
-                                } else if let Some(exp) = row[i].as_decimal().and_then(|d| d.to_u64()) {
-                                    next_ai = next_ai.max(exp + 1);
-                                }
-                            }
-                        }
-                        populate_generated_columns(ts, &mut row)?;
-                        if let Err(e) = validate_row(ts, &row) {
-                            if ignore_errs { continue; } else { return Err(e); }
-                        }
-                        let row_bytes = crate::qos::approx_row_bytes(&row);
-                        let new_pk = encode_table_pk_suffix(ts, &row);
-                        if let Some(&pos) = pk_index.get(&new_pk) {
-                            if replace_into {
-                                let old_bytes = crate::qos::approx_row_bytes(&store[pos]);
-                                let next_total = mem.cur_total().saturating_sub(old_bytes).saturating_add(row_bytes);
-                                mem.set_total(next_total)?;
-                                if pos < orig_len {
-                                    replaced.push((pos, std::mem::replace(&mut store[pos], row.clone())));
-                                } else {
-                                    store[pos] = row.clone();
-                                }
-                                aff += 2;
-                                if returning.is_some() { ctx.charge_row(&row)?; ret_rows.push(row); }
-                            } else if ignore_errs {
-                                continue;
-                            } else {
-                                return Err(DbError::DuplicateKey("PRIMARY".into()));
-                            }
-                        } else {
-                            let next_total = mem.cur_total().saturating_add(row_bytes);
-                            mem.set_total(next_total)?;
-                            if returning.is_some() { ctx.charge_row(&row)?; ret_rows.push(row.clone()); }
-                            let pos = store.len();
-                            pk_index.insert(new_pk, pos);
-                            store.push(row); aff += 1;
-                        }
-                    }
-                    Ok((ret_rows, aff, first_gen))
-                })();
-                if body.is_err() {
-                    store.truncate(orig_len);
-                    for (pos, old_row) in replaced.into_iter().rev() {
-                        store[pos] = old_row;
-                    }
-                }
-                body
-            }).ok_or_else(|| DbError::TableNotFound(tname.clone()))??;
+            let plan = temp::InsertPlan {
+                targets, replace: replace_into, ignore: ignore_errs, returning: returning.is_some(),
+                on_dup: on_dup.as_deref(), alias: insert_alias.as_ref(),
+            };
+            let res = plan.execute(orig_ctx, tx, ctx.database, &schema, raw_rows, ctes).await?;
             return finish_dml(ctx, tx, &schema, (None, returning, res)).await;
         }
         let (rm, want_ret, sp) = (RowMut(ctx, &schema), returning.is_some(), tx.savepoint());
@@ -249,7 +228,7 @@ afns! {
                 ctx.check_timeout()?; if wb > 0 { ctx.check_storage_quota(wb)?; }
                 let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                 let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: Res<_> = async {
-                    let (mut row, mut ids) = (vec![D::Null; ncols], (None, None)); let n = ncols;
+                    let (mut row, mut ids) = (vec![D::Null; ncols], (None, None));
                     for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &schema.columns[ci])?; }
                     for (i, det_val) in &missing_defaults {
                         row[*i] = match det_val { Some(v) => v.clone(), None => default_column_value(&schema.columns[*i])? };
@@ -297,45 +276,8 @@ afns! {
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
                         let (oc, or) = ctx.dec_cells(Some(tx), &schema, &cpk, &old_raw).await?;
-                        let (mut upd, scope, mut exp) = (or.clone(), table_scope(&schema, None), vec![false; n]);
-                        for a in assigns {
-                            let cn = assignment_col(&a.target, None)?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
-                            reject_generated_write(&schema, ci)?; exp[ci] = true;
-                            let mut ve = a.value.clone();
-                            let row_alias_name = insert_alias.as_ref().map(|ia| object_name_last(&ia.row_alias));
-                            let col_aliases = insert_alias.as_ref().and_then(|ia| ia.col_aliases.as_ref()).filter(|c| !c.is_empty());
-                            let res = visit_expressions_mut(&mut ve, |e| {
-                                if let E::Function(f) = e && eq_ci(&object_name_last(&f.name), "VALUES")
-                                    && let [a0] = fn_arg_exprs(&f.args).as_slice() && let Some(c) = match a0 {
-                                        E::Identifier(id) => Some(id.value.as_str()),
-                                        E::CompoundIdentifier(ids) => { ids.last().map(|id| id.value.as_str()) }
-                                        _ => None,
-                                    }
-                                {
-                                    let Some(vci) = schema.column_index(c) else { return Cf::Break(DbError::ColumnNotFound(c.into())); };
-                                    *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
-                                } else if let Some(ref ran) = row_alias_name
-                                    && let E::CompoundIdentifier(ids) = e && ids.len() == 2 && eq_ci(&ids[0].value, ran)
-                                {
-                                    let col_nm = &ids[1].value;
-                                    let vci = if let Some(cas) = col_aliases {
-                                        let Some(pos) = cas.iter().position(|id| eq_ci(&id.value, col_nm)) else {
-                                            return Cf::Break(DbError::ColumnNotFound(col_nm.clone()));
-                                        };
-                                        let vis: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect();
-                                        let Some(&ci) = vis.get(pos) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
-                                        ci
-                                    } else {
-                                        let Some(ci) = schema.column_index(col_nm) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
-                                        ci
-                                    };
-                                    *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
-                                }
-                                Cf::Continue(())
-                            }); if let Cf::Break(err) = res { return Err(err); }
-                            let val = orig_ctx.eval_mat(Some(tx), &ve, &or, &scope, ctes).await?; upd[ci] = cast_column(&val, &schema.columns[ci])?;
-                        }
-                        rm.refresh_ts(&or, &mut upd, |i| exp[i]); let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
+                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, &or, &row, assigns, insert_alias.as_ref(), ctes).await?;
+                        let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
                         return Ok((u64::from(d.is_some()) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
                     } else if pre_epk.is_none() { validate_row(&schema, &row)?; }
                     let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
@@ -346,11 +288,7 @@ afns! {
                     Ok((a, d, (fg, le), rr)) => {
                         (wb, aff, first_gen, last_exp) = (wb.saturating_add(d), aff + a, first_gen.or(fg), le.or(last_exp)); ret_rows.extend(rr);
                     }
-                    Err(
-                        DbError::DuplicateKey(_) | DbError::NotNullViolation(_)
-                        | DbError::CheckConstraintViolation(_) | DbError::ForeignKeyViolation(_)
-                        | DbError::DataOutOfRange(_) | DbError::TypeError(_),
-                    ) if ignore_errs => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                    Err(ref e) if ignore_errs && ignorable_insert_error(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
                     Err(e) => return Err(e),
                 }
             }
@@ -363,6 +301,20 @@ pub(super) fn snapshot_tx_for_dml(tx: &Tx) -> Tx {
     c.observe_read_ts(tx.max_observed_read_ts()); c.write_buffer = tx.write_buffer.clone_snapshot(); c
 }
 pub(super) type AssignPlan = (Vec<(usize, bool, Option<CompiledExpr>)>, Vec<bool>);
+fn compile_update(schema: &Schema, eff_rel: &str, scope: &Scope, assigns: &[Assignment]) -> Res<(AssignPlan, bool)> {
+    let (mut items, mut exp, mut key_hit) = (Vec::with_capacity(assigns.len()), vec![false; schema.columns.len()], false);
+    for a in assigns {
+        let cn = assignment_col(&a.target, Some(eff_rel))?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn.clone()))?;
+        reject_generated_write(schema, ci)?; exp[ci] = true; key_hit |= is_pk_col(schema, &cn) || schema.indexes.iter().any(|i| {
+                i.is_unique && matches!(i.state, Is::Ready | Is::WriteOnly) && index_refs_col(i, &cn)
+            });
+        let has_sq = expr_has_subquery(&a.value); let ce = (!has_sq).then(|| CompiledExpr::try_compile(&a.value, scope)).flatten();
+        items.push((ci, has_sq, ce));
+    }
+    // BEFORE UPDATE triggers / PK / UNIQUE / generated / inbound FKs require staged swap.
+    let stage = !items.is_empty() && (schema.has_triggers || schema.has_inbound_fks || schema.has_generated_columns() || key_hit);
+    Ok(((items, exp), stage))
+}
 #[derive(Clone, Copy)]
 pub(super) struct DmlCtx<'a>(&'a Ctx<'a>, &'a Ctx<'a>, OptTx<'a>, &'a Schema, &'a str, &'a Scope, Option<&'a E>, &'a CteMap);
 impl DmlCtx<'_> {
@@ -431,7 +383,7 @@ afns! {
         let lctx = ctx.with_db(&eff_db); let ctx = &lctx;
         let is_upd = matches!(op, DmlOp::Update(_)); ctx.priv_check(ctx.database, Some(&tname), if is_upd { P::Update } else { P::Delete })?;
         if returning.is_some() { ctx.priv_check(ctx.database, Some(&tname), P::Select)?; }
-        if let Some((ts, trows)) = crate::session::get_temp_table_qos(ctx.database, &tname, ctx.qos)? {
+        if let Some((ts, trows)) = crate::session::get_temp_table_qos(ctx.database, &tname, ctx.qos, Some(tx))? {
             let schema = Arc::new(ts);
             let (eff_rel, scope) = (alias.as_deref().unwrap_or(&schema.name), table_scope(&schema, alias.as_deref()));
             let limit_n = limit.as_ref().map(|e| eval_strict_limit(e, "LIMIT")).transpose()?;
@@ -461,18 +413,24 @@ afns! {
             let mut updated_map: HashMap<usize, Row> = HashMap::new();
             let mut ret_rows = Vec::new();
             if let DmlOp::Update(ref assigns) = op {
+                let (compiled, _) = compile_update(&schema, eff_rel, &scope, assigns)?;
+                let dml = DmlCtx(ctx, orig_ctx, Some(tx), &schema, eff_rel, &scope, selection.as_ref(), ctes);
+                let mut index = ctx.dml_ignore.then(|| temp::UniqueKeys::from_rows(ctx, &schema, &trows)).transpose()?;
                 for (mi, &idx) in matched.iter().enumerate() {
                     if (mi & 255) == 0 { ctx.check_timeout()?; }
-                    let mut nr = trows[idx].clone();
-                    for a in assigns {
-                        let cn = assignment_col(&a.target, Some(eff_rel))?;
-                        let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
-                        reject_generated_write(&schema, ci)?;
-                        let v = orig_ctx.eval_mat(Some(tx), &a.value, &trows[idx], &scope, ctes).await?;
-                        nr[ci] = cast_column(&v, &schema.columns[ci])?;
-                    }
-                    populate_generated_columns(&schema, &mut nr)?;
-                    validate_row(&schema, &nr)?;
+                    let candidate = dml.eval_set(assigns, &compiled, &trows[idx]).await.and_then(|mut nr| {
+                        if let Some(keys) = &mut index {
+                            keys.update(&schema, idx, &trows[idx], &mut nr)?;
+                        } else {
+                            populate_generated_columns(&schema, &mut nr)?;
+                            validate_row(&schema, &nr)?;
+                        }
+                        Ok(nr)
+                    });
+                    let nr = match candidate {
+                        Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => continue,
+                        other => other?,
+                    };
                     ctx.charge_row(&nr)?;
                     if returning.is_some() { ret_rows.push(nr.clone()); }
                     updated_map.insert(idx, nr);
@@ -480,34 +438,8 @@ afns! {
             } else if returning.is_some() {
                 for &idx in &matched { ctx.charge_row(&trows[idx])?; ret_rows.push(trows[idx].clone()); }
             }
-            let aff = matched.len() as u64;
-            let del_set: HashSet<usize> = matched.into_iter().collect();
-            let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
-            crate::session::with_temp_table_budgeted(ctx.database, &tname, tmp_lim, |sc, store, mem| {
-                if is_upd {
-                    let mut seen_pks: HashSet<Bytes> = HashSet::with_capacity(store.len());
-                    for (i, existing) in store.iter().enumerate() {
-                        let candidate = updated_map.get(&i).unwrap_or(existing);
-                        let epk = encode_table_pk_suffix(sc, candidate);
-                        ensure!(seen_pks.insert(epk), DbError::DuplicateKey("PRIMARY".into()));
-                    }
-                    let mut delta_total = mem.cur_total();
-                    for (&idx, nr) in &updated_map {
-                        if idx < store.len() {
-                            let old_b = crate::qos::approx_row_bytes(&store[idx]);
-                            let new_b = crate::qos::approx_row_bytes(nr);
-                            delta_total = delta_total.saturating_sub(old_b).saturating_add(new_b);
-                            mem.set_total(delta_total)?;
-                        }
-                    }
-                    for (idx, nr) in updated_map { if idx < store.len() { store[idx] = nr; } }
-                } else {
-                    let mut keep = Vec::with_capacity(store.len());
-                    for (i, r) in store.drain(..).enumerate() { if !del_set.contains(&i) { keep.push(r); } }
-                    *store = keep;
-                }
-                Ok(())
-            }).ok_or_else(|| DbError::TableNotFound(tname.clone()))??;
+            let changes = if is_upd { temp::Changes::Update(updated_map) } else { temp::Changes::Delete(matched.into_iter().collect()) };
+            let aff = changes.apply(ctx, tx, ctx.database, &tname)?;
             return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (ret_rows, aff, None))).await;
         }
         let schema = ctx.need_tbl_dml(ctx.database, &tname, tx).await?; if is_upd { ctx.check_storage_quota(0)?; }
@@ -537,18 +469,8 @@ afns! {
         let pre_tx = (any_sq && (selection.as_ref().is_some_and(expr_has_subquery) || assign_sq)).then(|| snapshot_tx_for_dml(tx));
         let (compiled, need_stage) = match &op {
             DmlOp::Update(assigns) => {
-                let (mut items, mut exp, mut key_hit) = (Vec::with_capacity(assigns.len()), vec![false; schema.columns.len()], false);
-                for a in assigns {
-                    let cn = assignment_col(&a.target, Some(eff_rel))?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn.clone()))?;
-                    reject_generated_write(&schema, ci)?; exp[ci] = true; key_hit |= is_pk_col(&schema, &cn) || schema.indexes.iter().any(|i| {
-                            i.is_unique && matches!(i.state, Is::Ready | Is::WriteOnly) && index_refs_col(i, &cn)
-                        });
-                    let has_sq = expr_has_subquery(&a.value); let ce = (!has_sq).then(|| CompiledExpr::try_compile(&a.value, &scope)).flatten();
-                    items.push((ci, has_sq, ce));
-                }
-                // BUG-78: BEFORE UPDATE triggers / PK / UNIQUE / generated / inbound FKs require staged swap.
-                let stage = !items.is_empty() && (schema.has_triggers || schema.has_inbound_fks || schema.has_generated_columns() || key_hit);
-                (Some((items, exp)), stage)
+                let (plan, stage) = compile_update(&schema, eff_rel, &scope, assigns)?;
+                (Some(plan), stage)
             }
             DmlOp::Delete => (None, false),
         }; let dml = DmlCtx(ctx, orig_ctx, pre_tx.as_ref(), &schema, eff_rel, &scope, selection.as_ref(), ctes);
@@ -667,7 +589,9 @@ afns! {
         unreachable!()
     }
 }
-pub(super) struct JoinPart(String, ArcSchema, String, usize, usize);
+#[derive(PartialEq)]
+enum JoinSource { Persistent, Temporary, Cte }
+pub(super) struct JoinPart(String, ArcSchema, String, usize, usize, JoinSource);
 fns! {
     pub(super) fn find_join_part(parts: &[JoinPart], db_opt: Option<&str>, name_lc: &str) -> Res<usize> {
         let pick = |m: Vec<usize>, label: &str| match m.len() {
@@ -722,6 +646,10 @@ afns! {
                     let k = (p.1.table_id, epk.clone()); if let Some((_, row)) = pre_data.get(&k) {
                         jrow[p.3..p.3 + row.len()].clone_from_slice(row); pks[pi] = Some(k);
                     } else { missing[pi] = true; }
+                } else if let D::UInt64(pos) = jrow[p.4] {
+                    // A session row needs an identity for outer-join revalidation,
+                    // but never a storage lock. Table ID zero is not a storage ID.
+                    pks[pi] = Some((0, Bytes::copy_from_slice(&pos.to_be_bytes())));
                 }
             }
             let mut fbs: Vec<OuterFb> = Vec::new(); for &(ts, rp, kind, ref on_e) in join_ons {
@@ -823,27 +751,43 @@ afns! {
                         has_triggers: false, comment: None, created_at_unix: 0,
                     });
                     let off = base_off + tr.as_ref().map_or(0, |t| t.2.len()); let pk_slot = off + cols.len();
-                    parts.push(JoinPart(eff_db.into_owned(), fake_schema, eff_alias, off, pk_slot));
+                    parts.push(JoinPart(eff_db.into_owned(), fake_schema, eff_alias, off, pk_slot, JoinSource::Cte));
                     let rel = (r_rows, r_scope, r_types);
                     tr = Some(match tr { None => rel, Some(l) => exec_join(ctx, kind, l, rel, on_expr, None)? });
                     continue;
                 }
                 ctx.priv_check(&eff_db, Some(&tname), P::Select)?;
-                let schema = ctx.need_tbl_dml(&eff_db, &tname, tx).await?;
-                let (mut r_types, mut bindings) = (table_col_types(&schema), table_scope(&schema, alias.as_deref()).bindings); r_types.push(Dt::Blob);
+                let (schema, tmp) = match crate::session::get_temp_table_qos(&eff_db, &tname, ctx.qos, Some(tx))? {
+                    Some((s, rows)) => (Arc::new(s), Some(rows)),
+                    None => (ctx.need_tbl_dml(&eff_db, &tname, tx).await?, None),
+                };
+                let (mut r_types, mut bindings) = (table_col_types(&schema), table_scope(&schema, alias.as_deref()).bindings);
                 bindings.push(col_bind(None, format!("__epk_{}", schema.table_id), schema.columns.len(), Coll::Utf8mb4Bin));
                 let (r_scope, eff_alias) = (Scope { bindings }, lc(alias.as_deref().unwrap_or(&schema.name)));
-                let can_push = (idx == 0 && last_right.is_none()) || (idx > 0 && !kind.preserves_left() && last_right.is_none_or(|lr| lr <= idx));
-                let pushed = can_push.then(|| extract_pushed_join_filter(factor, selection, &ualiases)).flatten();
-                let ap = pushed.as_ref().map_or(Ap::TableScan, |pf| { choose_access_path_for(&schema, Some(&eff_alias), Some(pf)) });
-                let fp = pushed.as_ref().and_then(|pf| CompiledPred::try_compile(pf, &r_scope)); let mut r_rows = Vec::new();
-                for (epk, v) in ctx.scan_ap_raw(tx, &schema, &ap, scan_ts, false).await? {
-                    ctx.check_timeout()?; let mut row = ctx.dec_mask(Some(tx), (&schema, &epk, &v, None), BlobReadMode::At(scan_ts)).await?;
-                    cont_if!(!eval_opt_pred(fp.as_ref(), pushed.as_ref(), &row, &r_scope)?); row.push(D::Bytes(epk));
-                    ctx.charge_row(&row)?; r_rows.push(row);
-                }
+                let (r_rows, source) = if let Some(mut rows) = tmp {
+                    r_types.push(Dt::UnsignedBigInt);
+                    for (pos, row) in rows.iter_mut().enumerate() {
+                        ctx.tick(pos)?;
+                        ctx.charge_mem(std::mem::size_of::<D>() as u64)?;
+                        row.push(D::UInt64(pos as u64));
+                    }
+                    (rows, JoinSource::Temporary)
+                } else {
+                    r_types.push(Dt::Blob);
+                    let mut r_rows = Vec::new();
+                    let can_push = (idx == 0 && last_right.is_none()) || (idx > 0 && !kind.preserves_left() && last_right.is_none_or(|lr| lr <= idx));
+                    let pushed = can_push.then(|| extract_pushed_join_filter(factor, selection, &ualiases)).flatten();
+                    let ap = pushed.as_ref().map_or(Ap::TableScan, |pf| { choose_access_path_for(&schema, Some(&eff_alias), Some(pf)) });
+                    let fp = pushed.as_ref().and_then(|pf| CompiledPred::try_compile(pf, &r_scope));
+                    for (epk, v) in ctx.scan_ap_raw(tx, &schema, &ap, scan_ts, false).await? {
+                        ctx.check_timeout()?; let mut row = ctx.dec_mask(Some(tx), (&schema, &epk, &v, None), BlobReadMode::At(scan_ts)).await?;
+                        cont_if!(!eval_opt_pred(fp.as_ref(), pushed.as_ref(), &row, &r_scope)?); row.push(D::Bytes(epk));
+                        ctx.charge_row(&row)?; r_rows.push(row);
+                    }
+                    (r_rows, JoinSource::Persistent)
+                };
                 let off = base_off + tr.as_ref().map_or(0, |t| t.2.len()); let pk_slot = off + schema.columns.len();
-                parts.push(JoinPart(eff_db.into_owned(), schema, eff_alias, off, pk_slot)); let rel = (r_rows, r_scope, r_types);
+                parts.push(JoinPart(eff_db.into_owned(), schema, eff_alias, off, pk_slot, source)); let rel = (r_rows, r_scope, r_types);
                 tr = Some(match tr { None => rel, Some(l) => exec_join(ctx, kind, l, rel, on_expr, None)? });
             }
             if let Some(t) = tr { cur = Some(match cur { None => t, Some(l) => exec_join(ctx, Jk::Inner, l, t, None, None)? }); }
@@ -854,19 +798,86 @@ afns! {
     }
 }
 items! { enum MultiDmlOp { Update(Vec<(usize, usize, E)>), Delete } type MultiRun<'a> = (MultiPrep, BTreeSet<usize>, Option<&'a E>, MultiDmlOp); }
+type TempJoin<'a> = (&'a JoinPart, usize, &'a [ValidJoinTuple], &'a Scope, &'a MultiDmlOp);
+async fn stage_temp_join(ctx: &Ctx<'_>, tx: &Tx, pt: OptTx<'_>, input: TempJoin<'_>, ctes: &CteMap) -> Res<temp::Changes> {
+    let (part, pi, tuples, scope, op) = input;
+    let s = &part.1;
+    let mut seen = HashSet::new();
+    let mut updated = HashMap::new();
+    let mut keys = if ctx.dml_ignore && matches!(op, MultiDmlOp::Update(_)) {
+        Some(crate::session::inspect_temp_rows(&part.0, &s.name, tx, |rows, _| temp::UniqueKeys::from_rows(ctx, s, rows))?)
+    } else { None };
+    for (n, (row, _)) in tuples.iter().enumerate() {
+        ctx.tick(n)?;
+        let D::UInt64(pos) = row[part.4] else { continue };
+        let pos = pos as usize;
+        if !seen.insert(pos) { continue; }
+        let MultiDmlOp::Update(assignments) = op else { continue };
+        let old = &row[part.3..part.4];
+        let candidate: Res<Row> = async {
+            let mut new = old.to_vec();
+            for (target, ci, expr) in assignments {
+                if *target == pi {
+                    let value = ctx.eval_mat(pt.or(Some(tx)), expr, row, scope, ctes).await?;
+                    new[*ci] = cast_column(&value, &s.columns[*ci])?;
+                }
+            }
+            RowMut(ctx, s).refresh_ts(old, &mut new, |i| assignments.iter().any(|(t, ci, _)| *t == pi && *ci == i));
+            if let Some(keys) = &mut keys {
+                keys.update(s, pos, old, &mut new)?;
+            } else {
+                populate_generated_columns(s, &mut new)?;
+                validate_row(s, &new)?;
+            }
+            Ok(new)
+        }.await;
+        let new = match candidate {
+            Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => continue,
+            other => other?,
+        };
+        ctx.charge_row(&new)?;
+        updated.insert(pos, new);
+    }
+    Ok(match op {
+        MultiDmlOp::Delete => temp::Changes::Delete(seen),
+        MultiDmlOp::Update(_) => temp::Changes::Update(updated),
+    })
+}
 afns! {
     async fn run_multi_dml(ctx: &Ctx<'_>, tx: &mut Tx, r: MultiRun<'_>, ctes: &CteMap) -> Res<Out> {
         let ((parts, joined_rows, scope, join_ons), targets, sel, op) = r; let is_upd = matches!(op, MultiDmlOp::Update(_));
         let priv_ = if is_upd { P::Update } else { P::Delete };
+        let mut temp_names = HashSet::new();
         for &pi in &targets {
-            ensure!(parts[pi].1.table_id != 0, sem_err!("cannot modify CTE '{}'", parts[pi].1.name));
+            let p = &parts[pi];
+            ensure!(p.5 != JoinSource::Cte, sem_err!("cannot modify CTE '{}'", p.1.name));
+            if p.5 == JoinSource::Temporary {
+                ensure!(temp_names.insert((lc(&p.0), lc(&p.1.name))), unsup!("multiple target aliases for temporary table '{}'", p.1.name));
+            }
             ctx.priv_check(&parts[pi].0, Some(&parts[pi].1.name), priv_)?;
         } if is_upd { ctx.check_storage_quota(0)?; }
         let op_sq = matches!(&op, MultiDmlOp::Update(g) if g.iter().any(|(_, _, e)| expr_has_subquery(e)));
         let pre_tx = (op_sq || sel.is_some_and(expr_has_subquery)).then(|| snapshot_tx_for_dml(tx)); let sp = tx.savepoint();
+        let (local, targets): (BTreeSet<_>, BTreeSet<_>) = targets.into_iter().partition(|&pi| parts[pi].5 == JoinSource::Temporary);
+        let mut staged_local = Vec::new();
+        // A trigger on a persistent target can write a session table during
+        // this same statement. Its original row positions would then be stale.
+        let mut watched = Vec::new();
+        if !targets.is_empty() {
+            for p in parts.iter().filter(|p| p.5 == JoinSource::Temporary) {
+                watched.push((p, crate::session::temp_table_revision(&p.0, &p.1.name)?));
+            }
+        }
         let res: Res<u64> = async {
             let rv = (&parts[..], &targets, &join_ons[..], joined_rows, &scope, sel);
-            let (valid_tuples, mut live_data) = Box::pin(lock_reval(ctx, tx, pre_tx.as_ref(), rv, ctes)).await?; match op {
+            let (valid_tuples, mut live_data) = Box::pin(lock_reval(ctx, tx, pre_tx.as_ref(), rv, ctes)).await?;
+            for pi in local {
+                let input = (&parts[pi], pi, &valid_tuples[..], &scope, &op);
+                let changes = stage_temp_join(ctx, tx, pre_tx.as_ref(), input, ctes).await?;
+                staged_local.push((pi, changes));
+            }
+            if targets.is_empty() { return Ok(0); }
+            match op {
                 MultiDmlOp::Update(grouped) => {
                     let (mut live_pk, mut touched, mut wb) = (HashMap::<(TableId, Bytes), Bytes>::new(), HashSet::new(), 0u64);
                     let any_trig = parts.iter().any(|p| p.1.has_triggers); let any_se = any_trig || parts.iter().any(|p| p.1.has_inbound_fks);
@@ -949,7 +960,7 @@ afns! {
                         cont_if!(pending.is_empty()); for (pi, pk_info) in pks.iter().enumerate() {
                             if let Some((tid_k, oepk)) = pk_info {
                                 let k = (*tid_k, oepk.clone()); let cepk = live_pk.get(&k).cloned().unwrap_or_else(|| oepk.clone());
-                                if any_se && let Some(cr) = ctx.get_full(tx, &parts[pi].1, &cepk).await?
+                                if any_se && parts[pi].5 == JoinSource::Persistent && let Some(cr) = ctx.get_full(tx, &parts[pi].1, &cepk).await?
                                 { live_data.insert(k.clone(), cr); }
                                 if let Some((_, row)) = live_data.get(&k) { jrow[parts[pi].3..parts[pi].3 + row.len()].clone_from_slice(row); }
                             }
@@ -1017,8 +1028,19 @@ afns! {
                 }
             }
         }.await; if let Some(ref pt) = pre_tx { tx.observe_read_ts(pt.max_observed_read_ts()); }
+        let mut local_count = 0;
+        let res = res.and_then(|count| {
+            for (p, revision) in watched {
+                ensure!(crate::session::temp_table_revision(&p.0, &p.1.name)? == revision,
+                    unsup!("trigger modified temporary table '{}' used by the outer statement", p.1.name));
+            }
+            for (pi, changes) in staged_local {
+                local_count += changes.apply(ctx, tx, &parts[pi].0, &parts[pi].1.name)?;
+            }
+            Ok(count)
+        });
         let c = finish_sp(tx, sp, res)?; for &pi in &targets { ctx.with_db(&parts[pi].0).notify_table_write(&parts[pi].1, c); }
-        Ok(Out::affected(c, None, tx.read_ts))
+        Ok(Out::affected(c + local_count, None, tx.read_ts))
     }
     pub(super) async fn execute_update(ctx: &Ctx<'_>, tx: &mut Tx, u: Update) -> Res<Out> {
         Box::pin(execute_update_with_ctes(ctx, tx, u, &CteMap::new())).await
@@ -1029,16 +1051,16 @@ afns! {
             let cl = (selection, order_by, limit, returning);
             return Box::pin(dml_scan(ctx, tx, &table.relation, DmlOp::Update(assignments), cl, ctes)).await;
         }
-        let strip = |o: &ObjectName, back: usize| lc(o.0[o.0.len() - back].to_string().trim_matches('`'));
+        let qualifier = |o: &ObjectName, back: usize| lc(&crate::expr::object_name_part(&o.0[o.0.len() - back]));
         let pre_specs: Vec<_> = assignments.iter().filter_map(|a| match &a.target {
-            AssignmentTarget::ColumnName(o) if o.0.len() >= 2 => Some((None, strip(o, 2))), _ => None,
+            AssignmentTarget::ColumnName(o) if o.0.len() >= 2 => Some((None, qualifier(o, 2))), _ => None,
         }).collect(); let ob_lim = !order_by.is_empty() || limit.is_some();
         let inp = ("UPDATE ... JOIN", returning.is_some(), ob_lim, P::Update, std::slice::from_ref(&table), &pre_specs[..], selection.as_ref());
         let prep = prep_multi_dml(ctx, tx, inp, ctes).await?;
         let (mut grouped, mut target_parts) = (Vec::with_capacity(assignments.len()), BTreeSet::new()); for a in assignments {
             let AssignmentTarget::ColumnName(obj) = &a.target else { return Err(unsup!("assignment target {}", a.target)); };
             let col_n = object_name_last(obj); let (pi, ci) = if obj.0.len() >= 2 {
-                let db_opt = (obj.0.len() >= 3).then(|| strip(obj, 3)); let pi = find_join_part(&prep.0, db_opt.as_deref(), &strip(obj, 2))?;
+                let db_opt = (obj.0.len() >= 3).then(|| qualifier(obj, 3)); let pi = find_join_part(&prep.0, db_opt.as_deref(), &qualifier(obj, 2))?;
                 (pi, prep.0[pi].1.column_index(&col_n).ok_or(DbError::ColumnNotFound(col_n))?)
             } else {
                 let m: Vec<_> = prep.0.iter().enumerate().filter_map(|(i, p)| p.1.column_index(&col_n).map(|c| (i, c))).collect(); match m.len() {

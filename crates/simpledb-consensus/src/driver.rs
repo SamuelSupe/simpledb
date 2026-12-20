@@ -98,6 +98,7 @@ struct Endpoint {
     is_voter: AtomicBool,
     lease_term: AtomicU64,
     lease_until_ns: AtomicU64,
+    lease_reads: AtomicU64,
     journal: Weak<Journal>,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
@@ -413,6 +414,7 @@ impl Peer {
             is_voter: AtomicBool::new(init_is_voter),
             lease_term: AtomicU64::new(0),
             lease_until_ns: AtomicU64::new(0),
+            lease_reads: AtomicU64::new(0),
             journal: Arc::downgrade(&journal),
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
@@ -638,6 +640,11 @@ impl Peer {
     }
     pub fn status(&self) -> Status {
         let mut s = self.0.status.borrow().clone();
+        // Lease proofs bypass the driver queue. Include their load in scheduling
+        // without charging them a quorum round or waking the driver.
+        s.counters.read_requests = s.counters.read_requests.saturating_add(
+            self.0.lease_reads.load(Ordering::Relaxed),
+        );
         let atomic_applied = self.0.applied.load(Ordering::Acquire);
         if atomic_applied > s.applied {
             s.applied = atomic_applied;
@@ -869,6 +876,7 @@ impl Peer {
         {
             return None;
         }
+        self.0.lease_reads.fetch_add(1, Ordering::Relaxed);
         Some(Position {
             group: self.0.group_uuid,
             index: applied,

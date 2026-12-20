@@ -272,10 +272,17 @@ async fn test_v18_server_batch_limits_idem_and_router_stream_timeout_and_sdk_rol
     // Async CREATE INDEX idempotency returns & replays real job_id, and rejects hash mismatch when async_ddl differs!
     let ik = "async-idx-idem-v18"; let a1 = http.post(format!("{base}/v1/query")).header("idempotency-key", ik)
         .header("x-db-async-ddl", "true").json(&json!({"sql": "CREATE INDEX idx_sv ON s_t (v)"})).send().await.unwrap();
-    assert!(a1.status().is_success()); let a1_json: Value = a1.json().await.unwrap(); let job_id = a1_json["rows"][0][0].as_str().unwrap().to_string();
+    assert!(a1.status().is_success());
+    let receipt = a1.headers()["x-simpledb-tx-id"].to_str().unwrap().to_owned();
+    let a1_json: Value = a1.json().await.unwrap(); let job_id = a1_json["rows"][0][0].as_str().unwrap().to_string();
+    let accepted: Value = http.get(format!("{base}/v1/tx/status/{receipt}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(accepted["status"], "committed");
+    assert_eq!(accepted["commit_lsn"], a1_json["lsn"]);
     assert!(job_id.starts_with("idxjob") && job_id.len() > 6, "expected real job_id, got {a1_json}"); let a2 = http.post(format!("{base}/v1/query"))
         .header("idempotency-key", ik).header("x-db-async-ddl", "true").json(&json!({"sql": "CREATE INDEX idx_sv ON s_t (v)"})).send().await.unwrap();
+    assert_eq!(a2.headers()["x-simpledb-tx-id"], receipt);
     assert_eq!(a2.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true")); let a2_json: Value = a2.json().await.unwrap();
+    assert_eq!(a2_json["lsn"], a1_json["lsn"]);
     assert_eq!(a2_json["rows"][0][0].as_str(), Some(job_id.as_str())); let a_mismatch = http.post(format!("{base}/v1/query"))
         .header("idempotency-key", ik).json(&json!({"sql": "CREATE INDEX idx_sv ON s_t (v)"})).send().await.unwrap();
     assert_eq!(a_mismatch.status(), reqwest::StatusCode::BAD_REQUEST);

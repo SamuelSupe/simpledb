@@ -351,6 +351,16 @@ RELEASE SAVEPOINT sp1;
 
 在交互式事务中执行普通表或索引 DDL 时，引擎先提交已有写入，再执行 DDL。即使 DDL 在执行时报错，先前的事务令牌也已结束。后续写入可重新开启事务。`/v1/tx/batch` 仍按接口约定原子执行整批语句。
 
+`CREATE TEMPORARY TABLE` 和 `DROP TEMPORARY TABLE` 不会隐式提交事务，回滚也不会撤销临时表的创建或删除。`CREATE TEMPORARY TABLE ... AS SELECT` 可以读取当前事务尚未提交的修改。对临时表执行的 `INSERT`、`REPLACE`、`UPDATE` 和 `DELETE` 支持事务回滚和保存点。撤销这些修改所需的内存计入会话和租户配额。通过 HTTP 访问时，请在同一会话内沿用当前事务 ID。另一事务在写入者结束前读写同一临时表的行会收到错误 1205。
+
+`CREATE TABLE ... LIKE` 优先复制当前会话的同名临时表结构。临时表同时检查主键和唯一索引。若多个键分别与不同的行冲突，`REPLACE` 会删除所有冲突行再插入一行。`INSERT ... ON DUPLICATE KEY UPDATE` 则更新匹配行，并检查更新后的约束。指定 `AUTO_INCREMENT=42` 时首个自动分配的 ID 为 42。删除行或回滚成功的语句不会回收已分配的 ID，`TRUNCATE TABLE` 将下一个 ID 重置为 1。自增范围耗尽时返回错误 1264。
+
+同一数据库中，当前会话的临时表优先于同名持久表。此规则适用于 Native 查询、`SHOW INDEX`、`SHOW PARTITIONS`，以及 `UPDATE ... JOIN ... ON` 和 `DELETE ... JOIN ... ON` 的源表与目标表。已有持久视图仍读取其定义中的持久表。创建持久视图时不能引用临时表。
+
+若持久表上的触发器在联表写入期间修改了同一语句使用的临时表，整条语句会回滚并返回 1235。一次联表写入也不能用多个目标别名修改同一张临时表。
+
+临时表不支持 `ALTER TABLE`、创建或删除索引、重命名索引、创建触发器和显式 `ANALYZE TABLE`。这些操作返回 1235，保留同名持久表。单独的 `RENAME TABLE` 按 MySQL 语义操作持久表。若 `/v1/tx/batch` 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。
+
 跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头。`GET_LOCK('publish',0)` 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 `RELEASE_LOCK('publish')`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
 
 #### MySQL 备份恢复、清表和监控
@@ -442,7 +452,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Tenant` | 请求 | 租户 Slug（默认 `default`；仅允许小写 ASCII 字母、数字、`_`、`-`，最长 64 字符）。 |
 | `X-DB-Database` | 请求 | 目标数据库名（默认 `default`）。 |
 | `X-Tx-Id` | 请求 | 交互式事务 ID。 |
-| `Idempotency-Key` | 请求 | 写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 `409`。 |
+| `Idempotency-Key` | 请求 | 写请求或事务提交的幂等键。在回执有效期内，同键同载荷可返回原结果。查询和批量事务接口拒绝同键不同载荷的请求，回执校验失败时返回 HTTP `400`。 |
 | `X-DB-Min-LSN` | 请求 | 因果一致性水位（Read-Your-Writes）。 |
 | `X-DB-As-Of-LSN` | 请求 | 历史时间旅行快照 LSN（支持历史 Schema 一致性读取）。 |
 | `X-DB-Cluster-UUID` / `X-DB-Generation` | 请求/响应 | Multi-Raft 集群身份与代际绑定头（通过 `GET /v1/identity` 发现，代际不匹配返回 `409 GENERATION_MISMATCH`）。 |
@@ -452,6 +462,12 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Timeout-Ms` | 请求 | 整个查询请求的超时（毫秒），也可通过请求体 `timeout_ms` 指定。可用 `/*+ MAX_EXECUTION_TIME(N) */` 缩短单条语句的限时。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、节点角色与耗时（ms）。 |
+
+自动提交写入、预处理写入、批量事务和读写事务提交返回的 `X-SimpleDB-Tx-Id` 可用于查证原提交，即使写入匹配了 0 行。每笔独立提交应使用不同的事务 ID。命中幂等回执时，响应带有 `X-Idempotency-Replayed: true`，并沿用首次提交时记录的事务 ID。重试时传入的新 ID 不会产生第二笔提交。旧回执未保存事务 ID 时，重放响应省略该头。
+
+事务状态回执从生成起有效 5 分钟。遇到提交结果未知时，尽快用原 `X-SimpleDB-Tx-Id` 查证。`committed` 返回 `commit_lsn`，`expired` 表示回执已过期，`not_found` 表示当前未查到回执。后两种状态都不能证明事务已回滚。请结合原幂等键和业务数据核对，避免重复写入。
+
+单机在线建索引的同步回执对应索引进入 `Ready` 的提交。异步回执对应建索引任务被接受的提交。通过 `GET /v1/admin/jobs/indexes` 确认后台回填结果。
 
 没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，`SELECT n FROM slots WHERE id=1` 和 `SELECT n FROM slots WHERE id=22` 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。
 
@@ -529,7 +545,7 @@ assert count.columns[0]["name"] == "totalCount" and count.rows == [[3]]
 
 - 单条语句仍返回顶层 `columns` 和 `rows`。多条语句的顶层这两个数组为空，`results` 按执行顺序为每条语句保留一个结果，包括建表和写入。顶层 `rows_affected` 为合计值，`lsn` 为最大值，`last_insert_id` 取最后一个非空值。Python DB-API 用 `cursor.nextset()` 切换到下一项。
 - 共享一个参数数组。`?` 按整段 SQL 中出现的顺序取值，`$1` 始终引用第一个参数。`USE` 会改变后续语句的当前库。每次最多提交 4096 条非空语句，共享请求超时和结果内存预算，按语句数计入配额。
-- 首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 `error.statement_index`。自动提交时，先前成功的写入保留。用相同的 `Idempotency-Key` 和相同请求重试时，已有提交记录的写入不会重复执行，查询会重新读取数据。
+- 首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 `error.statement_index`。自动提交时，先前成功的写入保留。用相同的 `Idempotency-Key` 和相同请求续跑未完成的脚本时，已有提交记录的写入不会重复执行，查询会重新读取数据。命中完整脚本回执时，直接返回原查询结果、各语句原始 LSN 和原顶层 LSN。
 - 多条查询默认各自读取快照。分页与总数需要同一快照时，请使用可重复读事务。传入 `X-Tx-ID` 时沿用已有事务，DDL 仍会隐式提交。需要整批 DML 一起回滚时可使用 `/v1/tx/batch`。
 - 事务控制和预处理语句请单独发送。流式查询、预处理接口以及批量接口的每一项仍只接收一条语句。表锁仍需在同一 `X-DB-Session-ID` 下执行。
 
@@ -587,6 +603,12 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 ## 7. 命令行工具与备份恢复（CLI / PITR / Multi-Raft 灾备）
 
 ### 7.1 `simpledb-cli` 逻辑快照导出与幂等导入
+
+`dump` 适用于单 Cell。Multi-Raft 集群使用[原生归档与灾备恢复](NATIVE_CLUSTER.md)，不支持 `dump --native`。
+
+**中断续跑**时保留原文件、租户、目标库和 `--batch-size`。导入按 DDL 和数据批次提交，后续错误不会撤销先前已提交的批次。CLI 将本次写入和服务器重放的历史回执分开统计。回执只说明原请求已执行，不能证明当前数据仍在。删除表或重建同名库后，使用相同输入仍可能命中旧回执。独立恢复请指定新的空库，再核对表结构和数据。
+
+JSONL 每行是一条 `meta`、`ddl` 或 `row` 记录。行记录的 `columns`、`column_types`、`values` 必须一一对应。非空二进制值使用偶数位十六进制字符串，空字节串写作 `""`，SQL 空值写作 `null`。格式错误时 CLI 报告行号并停止导入。
 
 `simpledb-cli dump` 通过服务端固定快照会话（`/v1/dump/sessions`）执行无损逻辑导出，具有以下保障：
 

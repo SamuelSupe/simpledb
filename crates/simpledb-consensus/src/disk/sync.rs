@@ -605,19 +605,7 @@ mod tests {
                 assert!(j.sync(b).await.is_err());
             }
             drop(j);
-            // Concurrent subprocess tests may briefly retain the flock between fork and exec.
-            let until = Instant::now() + std::time::Duration::from_secs(2);
-            let rebuilt = loop {
-                match Journal::open(dir.path()) {
-                    Err(e)
-                        if e.to_string().contains("Failed to lock file")
-                            && Instant::now() < until =>
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await
-                    }
-                    result => break result.unwrap(),
-                }
-            };
+            let rebuilt = Journal::reopen_for_test(dir.path()).await.unwrap();
             for id in 2..=4 {
                 assert_eq!(
                     rebuilt.0.get(id, b"test"),

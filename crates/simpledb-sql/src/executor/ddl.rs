@@ -134,6 +134,12 @@ afns! {
     }
 }
 fns! {
+    fn primary_key_columns(pk: &sqlparser::ast::PrimaryKeyConstraint) -> Vec<String> {
+        pk.columns.iter().map(|c| match &c.column.expr {
+            E::Identifier(id) => ident_name(id),
+            expr => expr.to_string(),
+        }).collect()
+    }
     pub(super) fn check_idx_cols(cols: &[String], what: &str, columns: &[Col]) -> Res<()> {
         for (i, icn) in cols.iter().enumerate() {
             ensure!(columns.iter().any(|c| eq_ci(&c.name, icn)), DbError::ColumnNotFound(icn.clone()));
@@ -247,14 +253,16 @@ afns! {
             };
             let (src_db, src_tbl) = resolve_db_and_table(orig_ctx.database, &src_name)?;
             ctx.priv_check(&src_db, Some(&src_tbl), P::Select)?;
-            let src_schema = orig_ctx.table_at(&src_db, &src_tbl, Some(tx)).await?.ok_or(DbError::TableNotFound(src_tbl))?;
-            let mut cloned = src_schema;
+            let mut cloned = match crate::session::get_temp_table_schema(&src_db, &src_tbl) {
+                Some(schema) => schema,
+                None => orig_ctx.table_at(&src_db, &src_tbl, Some(tx)).await?.ok_or(DbError::TableNotFound(src_tbl))?,
+            };
             cloned.table_id = 0; cloned.db_id = 0; cloned.name = table_name;
             cloned.foreign_keys.clear(); cloned.has_inbound_fks = false; cloned.has_triggers = false;
             cloned.partition = None; cloned.partition_group = None; cloned.schema_version = 0;
             cloned.created_at_unix = simpledb_common::now_unix_secs();
             if ct.temporary {
-                crate::session::create_temp_table(ctx.database, cloned, ct.if_not_exists)?;
+                crate::session::create_temp_table(ctx.database, cloned, ct.if_not_exists, None)?;
                 return Ok(Out::empty_ok(tx.read_ts));
             }
             ctx.catalog.create_table_with_auto_increment(ctx.tid(), ctx.database, cloned, ct.if_not_exists, None, tx, ctx.lock_mgr).await?;
@@ -322,7 +330,7 @@ afns! {
         generated_col_eval_order(&columns)?; for c in ct.constraints {
             match c {
                 Tc::PrimaryKey(pk) => {
-                    pk_cols = pk.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                    pk_cols = primary_key_columns(&pk);
                     check_idx_cols(&pk_cols, "PRIMARY KEY", &columns)?;
                     pk_cols.iter().for_each(|p| { columns.iter_mut().find(|c| eq_ci(&c.name, p)).unwrap().nullable = false });
                 }
@@ -344,16 +352,20 @@ afns! {
             sem_err!("incorrect table definition; there can be only one auto column and it must be defined as a key")
         ); let db = ctx.catalog.get_database(ctx.tid(), ctx.database, Some(tx)).await?;
         let db_id = db.ok_or_else(|| DbError::DatabaseNotFound(ctx.database.into()))?.db_id;
-        let lock_keys: BTreeSet<Bytes> = std::iter::once(&table_name).chain(foreign_keys.iter().map(|fk| &fk.ref_table))
-            .map(|n| encode_table_key(ctx.tid(), db_id, &lc(n))).collect();
-        for lk in lock_keys { tx.acquire_lock(ctx.lock_mgr, lk, Lm::Exclusive).await?; }
-        let mut self_ref = ctx.list_tables_ddl(ctx.database, tx).await?.iter()
-            .any(|ex| { ex.foreign_keys.iter().any(|f| fk_refs_table_col(f, &table_name, None)) });
-        for fk in &foreign_keys {
-            if eq_ci(&fk.ref_table, &table_name) {
-                self_ref = true;
-            } else if let Some(mut p) = ctx.table_for_upd(ctx.database, &fk.ref_table, tx).await? {
-                p.has_inbound_fks = true; ctx.save_schema(&p, tx).await?;
+        let mut self_ref = false;
+        // A session-local table does not own its namesake's catalog key.
+        if !ct.temporary {
+            let lock_keys: BTreeSet<Bytes> = std::iter::once(&table_name).chain(foreign_keys.iter().map(|fk| &fk.ref_table))
+                .map(|n| encode_table_key(ctx.tid(), db_id, &lc(n))).collect();
+            for lk in lock_keys { tx.acquire_lock(ctx.lock_mgr, lk, Lm::Exclusive).await?; }
+            self_ref = ctx.list_tables_ddl(ctx.database, tx).await?.iter()
+                .any(|ex| { ex.foreign_keys.iter().any(|f| fk_refs_table_col(f, &table_name, None)) });
+            for fk in &foreign_keys {
+                if eq_ci(&fk.ref_table, &table_name) {
+                    self_ref = true;
+                } else if let Some(mut p) = ctx.table_for_upd(ctx.database, &fk.ref_table, tx).await? {
+                    p.has_inbound_fks = true; ctx.save_schema(&p, tx).await?;
+                }
             }
         }
         let schema = Schema {
@@ -365,24 +377,20 @@ afns! {
         if ct.temporary {
             let mut tmp_schema = schema;
             tmp_schema.table_id = u32::MAX - 1;
-            let created_new = crate::session::create_temp_table(ctx.database, tmp_schema, ct.if_not_exists)?;
+            let created_new = crate::session::create_temp_table(ctx.database, tmp_schema, ct.if_not_exists, ai_start)?;
             if created_new && let Some(rows_in) = ctas_rows {
-                let mut next_id = ai_start.unwrap_or(1);
                 let tmp_lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
-                let fill = crate::session::with_temp_table_budgeted(ctx.database, &table_name, tmp_lim, |sc, store, mem| {
+                let fill = crate::session::with_temp_table_budgeted(None, ctx.database, &table_name, tmp_lim, |sc, store, mem| {
                     let vis_idxs: Vec<usize> = sc.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect();
-                    let mut seen_pks: HashSet<Bytes> = HashSet::with_capacity(rows_in.len());
+                    let mut keys = temp::UniqueKeys::default();
                     for (ri, raw) in rows_in.into_iter().enumerate() {
                         if (ri & 255) == 0 { ctx.check_timeout()?; }
                         ensure!(raw.len() == vis_idxs.len(), sem_err!("column count ({}) != value count ({})", vis_idxs.len(), raw.len()));
                         let mut row = vec![D::Null; sc.columns.len()];
                         for (&ci, val) in vis_idxs.iter().zip(raw) { row[ci] = cast_column(&val, &sc.columns[ci])?; }
-                        for (i, c) in sc.columns.iter().enumerate() {
-                            if c.auto_increment && row[i].is_null() { row[i] = D::UInt64(next_id).cast_to(&c.data_type)?; next_id += 1; }
-                        }
+                        temp::assign_id(sc, &mut row, &mut mem.auto_inc_hi)?;
                         populate_generated_columns(sc, &mut row)?; validate_row(sc, &row)?;
-                        let epk = encode_table_pk_suffix(sc, &row);
-                        ensure!(seen_pks.insert(epk), DbError::DuplicateKey("PRIMARY".into()));
+                        keys.add(sc, &row, ri)?;
                         let next_total = mem.cur_total().saturating_add(crate::qos::approx_row_bytes(&row));
                         mem.set_total(next_total)?;
                         store.push(row);
@@ -503,6 +511,7 @@ afns! {
                         if let Some(ref t) = tn { ctx.priv_check(&edb, Some(t), P::Ddl)?; }
                         (edb, tn, inm)
                     }; let Some(tn) = t_opt else { ensure!(ie, DbError::IndexNotFound(inm)); continue; };
+                    temp::require_persistent(&db, &tn)?;
                     let Some(mut s) = ctx.table_for_upd(&db, &tn, tx).await? else { ensure!(ie, DbError::TableNotFound(tn)); continue; };
                     let Some(pos) = s.indexes.iter().position(|i| eq_ci(&i.name, &inm)) else { ensure!(ie, DbError::IndexNotFound(inm)); continue; };
                     let rem = s.indexes.remove(pos); ctx.drop_idx_data(tx, s.table_id, rem.index_id, &rem.kind).await?;
@@ -902,7 +911,7 @@ afns! {
                     }
                     Tc::PrimaryKey(pk) => {
                         ensure!(schema.has_implicit_rowid, sem_err!("multiple primary key defined"));
-                        let pk_cols: Vec<String> = pk.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                        let pk_cols = primary_key_columns(&pk);
                         check_idx_cols(&pk_cols, "PRIMARY KEY", &schema.columns)?;
                         rebuild_table_pk(ctx, tx, &mut schema, Some(pk_cols)).await?;
                     }

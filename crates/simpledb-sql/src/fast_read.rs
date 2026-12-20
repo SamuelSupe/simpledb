@@ -1,4 +1,4 @@
-use crate::expr::{ident_name, normalize_datum_for_collation, object_name_last};
+use crate::expr::{ident_name, normalize_datum_for_collation, object_name_last, object_name_part};
 use crate::planner::{explicit_collation_conflicts, extract_json_path_ref, path_covered};
 use crate::qos::{TenantMemRegistry, approx_row_bytes};
 use crate::{executor::ExecutionOutput, parser::ParsedSql};
@@ -240,8 +240,14 @@ fns! {
         let mut n = q.locks.len() + q.pipe_operators.len() + gr.len() + md.len() + from.joins.len();
         n += sel.named_window.len() + sel.lateral_views.len() + sel.cluster_by.len();
         g!(if bad || n + sel.distribute_by.len() + sel.sort_by.len() > 0 => None);
-        let trim = |x: &ast::ObjectNamePart| x.to_string().trim_matches('`').to_string(); let (db, tbl) = match name.0.as_slice() {
-            [t] => (None, trim(t)), [d, t] if !trim(d).eq_ignore_ascii_case("information_schema") => (Some(trim(d)), trim(t)), _ => return None,
+        let (db, tbl) = match name.0.as_slice() {
+            [t] => (None, object_name_part(t)),
+            [d, t] => {
+                let db = object_name_part(d);
+                g!(if db.eq_ignore_ascii_case("information_schema") => None);
+                (Some(db), object_name_part(t))
+            }
+            _ => return None,
         }; let rel = alias.as_ref().map_or_else(|| tbl.clone(), |a| ident_name(&a.name)); let (off, lim) = match &q.limit_clause {
             None => (0, None), Some(LC::LimitOffset { limit, offset, limit_by, .. }) if limit_by.is_empty() => (
                 match offset { Some(o) => static_usize(&o.value)?, None => 0 }, match limit { Some(l) => Some(static_usize(l)?), None => None },

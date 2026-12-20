@@ -170,8 +170,12 @@ impl TxnManagerInner {
         let pres = match commit {
             None => None,
             Some((dur, idem)) => {
-                let has_w = !tx.write_buffer.is_empty(); let eff = (!t.4 && (has_w || !self.engine.is_read_only())).then_some(idem).flatten();
-                let eff_receipt = (!t.4 && has_w).then_some(receipt).flatten();
+                let has_w = !tx.write_buffer.is_empty();
+                // A write can match zero rows. Its advertised status must still be
+                // committed atomically with the result, even without any row ops.
+                let writable = !t.4 && (has_w || !self.engine.is_read_only());
+                let eff = writable.then_some(idem).flatten();
+                let eff_receipt = writable.then_some(receipt).flatten();
                 if absent.is_some() && (interactive || eff.is_some() || eff_receipt.is_none()) {
                     Some((dur, Err(DbError::WriterFenced)))
                 } else {
@@ -317,7 +321,16 @@ impl TxnManager {
         };
         pub async fn set_tx_receipt(tid: TenantId, tx_id: TxId, receipt_id: String) -> DbResult<()> => { let mut tx = self.lock_tx(tid, tx_id).await?; tx.set_commit_receipt(receipt_id); Ok(()) };
         pub async fn store_idempotency_receipt(tid: TenantId, key: &str, body: Bytes) -> DbResult<Lsn> => { let (key, value) = self.inner.encode_idem_op(tid, key, &body); self.scoped_storage(tid).commit_ops(vec![WriteOp::Put { key, value }], Durability::Sync).await };
-        pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => { let mut tx = tx; tx.auto_cleanup = None; let (t, mr, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))).await; drop(tx); self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, lg, tg).await };
+        pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => {
+            let mut tx = tx;
+            tx.auto_cleanup = None;
+            let changes = std::mem::take(&mut tx.session_changes);
+            let (t, mr, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))).await;
+            drop(tx);
+            let lsn = self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, lg, tg).await?;
+            changes.commit();
+            Ok(lsn)
+        };
         pub fn rollback_ephemeral(tx: Transaction) => { let mut tx = tx; tx.auto_cleanup = None; let held = tx.drain_held_locks(); self.inner.release_res(tx.track(false), &held); };
         pub async fn commit(tid: TenantId, tx_id: TxId, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => self.finish_tx(tid, tx_id, Some((dur, idem))).await;
         pub async fn rollback(tid: TenantId, tx_id: TxId) -> DbResult<()> => self.finish_tx(tid, tx_id, None).await.map(|_| ());
@@ -347,14 +360,17 @@ impl TxnManager {
         let mut tx = arc.lock().await; if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
         if exp_tid.is_some_and(|et| tx.tenant_id != et) { return Err(DbError::Forbidden("tenant mismatch".into())); }
         let pin = tx.start_pin.take();
+        let changes = std::mem::take(&mut tx.session_changes);
         tx.mark_terminated(); let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit).await; tx.write_buffer.clear_async().await; drop(tx);
         match pres {
             Some((dur, Ok(p))) => {
                 let f = inner.execute_payload(t.0, max_rts, dur, p, lg, tg);
-                match pin {
+                let lsn = match pin {
                     Some(pin) => simpledb_storage::engine::COMMIT_PIN.scope(pin, f).await,
                     None => f.await,
-                }.map(Some)
+                }?;
+                changes.commit();
+                Ok(Some(lsn))
             }
             Some((_, Err(e))) => Err(e), None => Ok(Some(t.2)),
         }
@@ -375,7 +391,7 @@ impl TxnManager {
             let exp = arc.try_lock().ok().and_then(|mut tx| {
                 // BUG-57: also reap killed txns whose kill_tx future was cancelled.
                 let due = now.duration_since(tx.last_active) >= ttl || tx.is_killed();
-                (!tx.terminated && due).then(|| { tx.mark_terminated(); tx.write_buffer.clear(); (tx.track(true), tx.drain_held_locks()) })
+                (!tx.terminated && due).then(|| { tx.mark_terminated(); tx.write_buffer.clear(); tx.session_changes = Default::default(); (tx.track(true), tx.drain_held_locks()) })
             }); if let Some((t, held)) = exp { self.inner.release_res(t, &held); }
         }
     }

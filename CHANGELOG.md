@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- Native DDL now checks the original catalog job for up to the configured Raft request timeout after an incomplete acknowledgement. A participant can finish its election without the coordinator prematurely reporting an unknown outcome.
+- Idempotent retries of writes and transaction commits return the original transaction ID when recorded. Script replay and Native recovery lookup preserve the original statement and response LSNs.
+- Zero-row writes and online index operations now persist their advertised transaction receipts. Synchronous index creation reports the commit that made the index ready. Asynchronous creation reports the commit that accepted the job.
+- Primary-key lookups, qualified updates, joined updates and primary-key definitions preserve embedded backticks. Two distinct quoted names can no longer redirect those operations to a different table or column.
+- Decimal inputs convert to `DOUBLE` without intermediate rounding. SQL and JSONL logical backups preserve binary64 values, including subnormal values and signed zero.
+- `simpledb-cli load` reports new writes separately from replayed receipts. It rejects malformed JSONL records, inconsistent column lists and invalid binary hex with the input line number. `dump --native` explains the single-Cell limitation before opening an output file.
+- Opening a SQL session now consumes the HTTP request body before returning the session ID, so a delayed request body no longer breaks the next query on a reused connection.
+- Joined updates and deletes now resolve temporary tables as sources and targets, including mixed transactions with persistent tables. Unsupported schema and index changes, statistics collection and trigger creation on a temporary table return an error before touching a persistent namesake.
+- Native queries, `SHOW INDEX` and `SHOW PARTITIONS` respect session-local tables. A persistent view keeps its original base tables when a session later shadows them. Creating a view over a temporary table is rejected.
+- A failed atomic batch now undoes temporary-table `TRUNCATE`, including the sequence reset. The batch can write to the same table before and after truncating it.
+- Native balancing now counts successful leader-lease reads and samples cumulative CPU time separately from the disk cache. Sustained read hotspots can trigger a handoff without spurious CPU spikes resetting the observation window.
+- Temporary tables now enforce secondary unique keys across inserts, updates, replacements and table creation from queries. Duplicate-key updates, ignored rows and multi-key replacements follow the same conflict rules as persistent tables.
+- Temporary tables honor `AUTO_INCREMENT` starting values, retain the sequence across deletes and rollbacks, and report exhaustion without overflowing. `CREATE TABLE ... LIKE` resolves a session-local source before its persistent namesake.
+- Native `ANALYZE TABLE` and automatic statistics refreshes no longer advance the schema version or fence unrelated writers. Statistics remain visible across nodes and restarts, and schema changes invalidate old values.
+- Temporary-table row changes now follow transaction rollback, savepoints and failed atomic batches. The MySQL proxy keeps the active transaction snapshot for temporary-table DDL, including `CREATE TEMPORARY TABLE ... AS SELECT`.
+- The MySQL proxy now preserves the session value of `LAST_INSERT_ID(expr)` when the result uses an alias, arithmetic or multiple columns, including when the value is zero.
+- The Rust SDK checks the native generation again before each retry, even when the endpoint URL is unchanged.
+- The native GC recovery test now waits for the post-GC write to reach the observed archive boundary before destroying the source volumes.
+
 ## [2.3.0] - 2026-12-20
 
 ### Independent MySQL Wire-Protocol v10 Proxy (`simpledb-mysql-proxy`)

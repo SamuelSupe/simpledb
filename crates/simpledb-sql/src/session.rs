@@ -2,7 +2,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use simpledb_catalog::table_locks::{SESSION_ID, TableLocks};
 use simpledb_common::{Datum, Datum::Int64 as I, DbError as E, DbResult, Row, TenantContext, TenantId};
-use simpledb_txn::LockMode;
+use simpledb_txn::{LockMode, Transaction};
 use std::collections::{BTreeMap, HashMap as H};
 use std::sync::atomic::{AtomicBool, Ordering as AO};
 use std::{sync::Arc, time::Duration, time::Instant};
@@ -14,6 +14,10 @@ pub(crate) const MAX_TEMP_TABLE_BYTES: u64 = 64 << 20;
 const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,NO_ZERO_DATE,TRADITIONAL,NO_AUTO_VALUE_ON_ZERO,ANSI_QUOTES,NO_UNSIGNED_SUBTRACTION,PIPES_AS_CONCAT,REAL_AS_FLOAT,ANSI,HIGH_NOT_PRECEDENCE,IGNORE_SPACE,NO_BACKSLASH_ESCAPES,NO_DIR_IN_CREATE,PAD_CHAR_TO_FULL_LENGTH,TIME_TRUNCATE_FRACTIONAL,ALLOW_INVALID_DATES";
 type TempTable = (simpledb_catalog::TableSchema, Vec<Row>);
 struct TempEntry {
+    id: Uuid,
+    revision: u64,
+    writer: Option<Uuid>,
+    auto_inc_hi: u64,
     schema: simpledb_catalog::TableSchema,
     rows: Vec<Row>,
     bytes: u64,
@@ -154,7 +158,7 @@ pub(crate) fn get_last_insert_id() -> u64 {
     if let Ok(v) = with_s(|_, sess, _, _| Ok(sess.last_insert_id)) && v > 0 { return v; }
     crate::qos::SCRIPT_LAST_INSERT_ID.try_with(|a| a.load(AO::Relaxed)).unwrap_or(0)
 }
-pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema, if_not_exists: bool) -> DbResult<bool> {
+pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema, if_not_exists: bool, start: Option<u64>) -> DbResult<bool> {
     with_s(|_, sess, _, _| {
         let key = (db.to_ascii_lowercase(), schema.name.to_ascii_lowercase());
         if sess.temp_tables.contains_key(&key) {
@@ -163,7 +167,9 @@ pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema,
         if sess.temp_tables.len() >= 64 {
             return Err(E::QueryLimitExceeded("session temporary table limit exceeded (max 64)".into()));
         }
-        sess.temp_tables.insert(key, TempEntry { schema, rows: Vec::new(), bytes: 0 });
+        sess.temp_tables.insert(key, TempEntry {
+            id: Uuid::new_v4(), revision: 0, writer: None, auto_inc_hi: start.unwrap_or(1).saturating_sub(1), schema, rows: Vec::new(), bytes: 0,
+        });
         Ok(true)
     })
 }
@@ -179,12 +185,61 @@ pub(crate) fn has_temp_table(db: &str, name: &str) -> bool {
         })
         .unwrap_or(false)
 }
-pub(crate) fn get_temp_table(db: &str, name: &str) -> Option<TempTable> {
+// Distributed plans and persisted view definitions cannot resolve session rows.
+// Inspect the current session at execution time, even for a cached statement.
+pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
+    use sqlparser::ast::{ObjectName, Query, Visit, Visitor};
+    use std::ops::ControlFlow::{self, Break, Continue};
+    if !ACTIVE.try_with(|(_, _, slot)| !slot.inner.lock().temp_tables.is_empty()).unwrap_or(false) {
+        return false;
+    }
+    struct References<'a> {
+        db: &'a str,
+        // A non-recursive alias becomes visible after its defining query.
+        aliases: Vec<(String, Option<*const Query>)>,
+    }
+    impl Visitor for References<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if let Some(w) = &q.with {
+                for cte in &w.cte_tables {
+                    self.aliases.push((cte.alias.name.value.clone(), (!w.recursive).then_some(&*cte.query)));
+                }
+            }
+            Continue(())
+        }
+        fn post_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if let Some(w) = &q.with {
+                self.aliases.truncate(self.aliases.len() - w.cte_tables.len());
+            }
+            for (_, pending) in &mut self.aliases {
+                if pending.is_some_and(|p| std::ptr::eq(p, q)) { *pending = None; }
+            }
+            Continue(())
+        }
+        fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
+            if let Ok((db, tn)) = crate::executor::resolve_db_and_table(self.db, name)
+                && !(name.0.len() == 1 && self.aliases.iter().any(|(n, p)| p.is_none() && n.eq_ignore_ascii_case(&tn)))
+                && has_temp_table(&db, &tn)
+            { return Break(()); }
+            Continue(())
+        }
+    }
+    q.visit(&mut References { db, aliases: Vec::new() }).is_break()
+}
+pub(crate) fn temp_table_revision(db: &str, name: &str) -> DbResult<(Uuid, u64)> {
+    with_s(|_, sess, _, _| {
+        let entry = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .ok_or_else(|| E::TableNotFound(name.into()))?;
+        Ok((entry.id, entry.revision))
+    })
+}
+pub(crate) fn temp_table_size(db: &str, name: &str) -> Option<usize> {
     with_s(|_, sess, _, _| {
         Ok(sess
             .temp_tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
-            .map(|e| (e.schema.clone(), e.rows.clone())))
+            .map(|e| e.rows.len()))
     })
     .ok()
     .flatten()
@@ -199,20 +254,85 @@ pub(crate) fn get_temp_table_schema(db: &str, name: &str) -> Option<simpledb_cat
     .ok()
     .flatten()
 }
-pub(crate) fn get_temp_table_qos(db: &str, name: &str, qos: &crate::qos::QueryQos) -> DbResult<Option<TempTable>> {
+pub(crate) fn inspect_temp_rows<T>(
+    db: &str, name: &str, tx: &Transaction, f: impl FnOnce(&[Row], u64) -> DbResult<T>,
+) -> DbResult<T> {
+    with_s(|_, sess, _, _| {
+        let entry = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .ok_or_else(|| E::TableNotFound(name.into()))?;
+        if entry.writer.is_some_and(|id| id != tx.tx_id) { return Err(E::LockWaitTimeout); }
+        f(&entry.rows, entry.auto_inc_hi)
+    })
+}
+pub(crate) fn get_temp_table_qos(db: &str, name: &str, qos: &crate::qos::QueryQos, tx: Option<&Transaction>) -> DbResult<Option<TempTable>> {
     match with_s(|_, sess, _, _| {
         let Some(e) = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase())) else {
             return Ok(None);
         };
+        // HTTP can use the same SQL session with distinct transaction IDs.
+        // Don't materialize indices that another transaction can roll back.
+        if e.writer.is_some() && e.writer != tx.map(|t| t.tx_id) {
+            return Err(E::LockWaitTimeout);
+        }
         qos.try_alloc(e.bytes)?;
         Ok(Some((e.schema.clone(), e.rows.clone())))
     }) {
         Ok(v) => Ok(v),
-        Err(E::QueryLimitExceeded(m)) => Err(E::QueryLimitExceeded(m)),
+        Err(e @ (E::QueryLimitExceeded(_) | E::LockWaitTimeout)) => Err(e),
         Err(_) => Ok(None),
     }
 }
+// Retain only replaced/deleted rows. Appends need just the old length.
+pub(crate) enum TempUndo {
+    Write(usize, Vec<(usize, Row)>),
+    // REPLACE can delete several rows before appending the replacement.
+    Delete(usize, Vec<(usize, Row)>),
+    Truncate(Vec<Row>, u64),
+}
+
+impl TempUndo {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Write(_, rows) | Self::Delete(_, rows) =>
+                128 + rows.iter().map(|(_, row)| crate::qos::approx_row_bytes(row) + 32).sum::<u64>(),
+            // TRUNCATE moves the existing allocation into the undo log.
+            Self::Truncate(rows, _) => rows.iter().map(|row| crate::qos::approx_row_bytes(row)).sum::<u64>().max(128),
+        }
+    }
+
+    fn restore(self, store: &mut Vec<Row>, hi: &mut u64) {
+        match self {
+            Self::Truncate(rows, prev) => {
+                *store = rows;
+                *hi = prev;
+            }
+            Self::Write(len, replaced) => {
+                store.truncate(len);
+                for (i, old) in replaced.into_iter().rev() {
+                    store[i] = old;
+                }
+            }
+            Self::Delete(kept, deleted) => {
+                store.truncate(kept);
+                let len = store.len() + deleted.len();
+                let mut keep = std::mem::take(store).into_iter();
+                let mut deleted = deleted.into_iter().peekable();
+                store.reserve(len);
+                for i in 0..len {
+                    let row = match deleted.next_if(|(index, _)| *index == i) {
+                        Some((_, old)) => old,
+                        None => keep.next().unwrap(),
+                    };
+                    store.push(row);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct TempMemGuard<'a> {
+    pub(crate) undo: Option<TempUndo>,
+    pub(crate) auto_inc_hi: u64,
     tmem: &'a crate::qos::TenantMemRegistry,
     tid: TenantId,
     tenant_lim: u64,
@@ -239,6 +359,7 @@ impl TempMemGuard<'_> {
     }
 }
 pub(crate) fn with_temp_table_budgeted<T>(
+    tx: Option<&mut Transaction>,
     db: &str,
     name: &str,
     limit_bytes: u64,
@@ -252,9 +373,14 @@ pub(crate) fn with_temp_table_budgeted<T>(
         let Some(entry) = sess.temp_tables.get_mut(&key) else {
             return Ok(None);
         };
+        if let Some(writer) = entry.writer && tx.as_ref().is_none_or(|t| t.tx_id != writer) {
+            return Ok(Some(Err(E::LockWaitTimeout)));
+        }
         let other_bytes = old_sess_bytes.saturating_sub(entry.bytes);
         let eff_limit = limit_bytes.min(MAX_TEMP_TABLE_BYTES);
         let mut guard = TempMemGuard {
+            undo: None,
+            auto_inc_hi: entry.auto_inc_hi,
             tmem: &r.2,
             tid,
             tenant_lim,
@@ -262,9 +388,44 @@ pub(crate) fn with_temp_table_budgeted<T>(
             cur_total: old_sess_bytes,
             reserved: old_sess_bytes,
         };
-        let res = f(&mut entry.schema, &mut entry.rows, &mut guard);
-        let actual_table_bytes: u64 = entry.rows.iter().map(|row| crate::qos::approx_row_bytes(row)).sum();
-        let new_sess_bytes = other_bytes.saturating_add(actual_table_bytes);
+        let mut res = f(&mut entry.schema, &mut entry.rows, &mut guard);
+        let mut actual_table_bytes: u64 = entry.rows.iter().map(|row| crate::qos::approx_row_bytes(row)).sum();
+        let mut retained = 0;
+        if let (Some(tx), Some(undo)) = (tx, guard.undo.take()) {
+            let bytes = undo.bytes();
+            if let Err(e) = guard.set_total(other_bytes + actual_table_bytes + bytes) {
+                undo.restore(&mut entry.rows, &mut entry.auto_inc_hi);
+                actual_table_bytes = entry.bytes;
+                res = Err(e);
+            } else {
+                retained = bytes;
+                entry.revision = entry.revision.wrapping_add(1);
+                let (id, old_bytes, prev) = (entry.id, entry.bytes, entry.writer.replace(tx.tx_id));
+                let slot = ACTIVE.with(|(_, _, slot)| Arc::downgrade(slot));
+                let registry = r.2.clone();
+                tx.on_session_change(move |commit| {
+                    let Some(slot) = slot.upgrade() else { return };
+                    let mut s = slot.inner.lock();
+                    // Closing a session already released both live and undo bytes.
+                    if s.temp_bytes == 0 { return; }
+                    let mut release = bytes;
+                    if let Some(table) = s.temp_tables.get_mut(&key).filter(|t| t.id == id) {
+                        table.writer = prev;
+                        if !commit {
+                            undo.restore(&mut table.rows, &mut table.auto_inc_hi);
+                            release = bytes + table.bytes - old_bytes;
+                            table.bytes = old_bytes;
+                        }
+                    }
+                    s.temp_bytes -= release;
+                    registry.release_tenant(tid, release);
+                });
+            }
+        }
+        // Ordinary row rollback leaves allocated IDs consumed. Only undoing
+        // TRUNCATE restores the sequence that existed before the reset.
+        if res.is_ok() { entry.auto_inc_hi = guard.auto_inc_hi; }
+        let new_sess_bytes = other_bytes.saturating_add(actual_table_bytes).saturating_add(retained);
         let final_reserved = if guard.reserved > new_sess_bytes {
             r.2.release_tenant(tid, guard.reserved - new_sess_bytes);
             new_sess_bytes
@@ -279,15 +440,21 @@ pub(crate) fn with_temp_table_budgeted<T>(
         } else {
             guard.reserved
         };
-        entry.bytes = final_reserved.saturating_sub(other_bytes);
+        entry.bytes = final_reserved.saturating_sub(other_bytes + retained);
         sess.temp_bytes = final_reserved;
         Ok(Some(res))
     })
     .ok()
     .flatten()
 }
-pub(crate) fn with_temp_table_mut<T>(db: &str, name: &str, f: impl FnOnce(&mut simpledb_catalog::TableSchema, &mut Vec<Row>) -> DbResult<T>) -> Option<DbResult<T>> {
-    with_temp_table_budgeted(db, name, MAX_TEMP_TABLE_BYTES, |sc, rows, _| f(sc, rows))
+pub(crate) fn truncate_temp_table(tx: &mut Transaction, db: &str, name: &str) -> Option<DbResult<()>> {
+    with_temp_table_budgeted(Some(tx), db, name, MAX_TEMP_TABLE_BYTES, |_, rows, mem| {
+        if !rows.is_empty() || mem.auto_inc_hi != 0 {
+            mem.undo = Some(TempUndo::Truncate(std::mem::take(rows), mem.auto_inc_hi));
+        }
+        mem.auto_inc_hi = 0;
+        Ok(())
+    })
 }
 pub(crate) fn drop_temp_table(db: &str, name: &str) -> bool {
     with_s(|r, sess, _, _| {

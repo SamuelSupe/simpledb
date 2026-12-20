@@ -383,7 +383,7 @@ pub(crate) fn canonicalize_functional_datum(val: D) -> D => {
         o => o,
     }
 };
-fn eval_idx(s: &Schema, idx: &Idx, row: &Row) -> DbResult<(Vec<D>, Bytes)> => {
+pub(crate) fn eval_idx(s: &Schema, idx: &Idx, row: &[D]) -> DbResult<(Vec<D>, Bytes)> => {
     let mut origs = BytesMut::new(); let vals = match &idx.kind {
         IK::BTree => idx.columns.iter().enumerate().map(|(slot, c)| {
             let ci = s.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?; let cc = s.columns[ci].collation;

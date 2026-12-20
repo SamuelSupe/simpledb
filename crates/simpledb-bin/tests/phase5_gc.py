@@ -156,8 +156,8 @@ def exercise(c):
         # Force a business update after GC, then wait until the exact D
         # prefix has been archived. Balanced does not wait for S3 at ACK.
         with closing(c.connect(2)) as client:
-            client.sql("INSERT INTO after_gc VALUES (3)")
-        eventually(lambda: covered(c))
+            inserted = client.sql("INSERT INTO after_gc VALUES (3)")["lsn"]
+        eventually(lambda: covered(c, inserted, single_stream=True))
         kill_all(c)
     target = target_for(c)
     discard(c)

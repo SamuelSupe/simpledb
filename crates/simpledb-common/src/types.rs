@@ -215,7 +215,17 @@ impl Datum {
         #[inline] pub fn is_null(&self) -> bool { matches!(self, Self::Null) }
         pub fn as_bool(&self) -> Option<bool> { match self { Self::WideDecimal(d) => Some(**d != 0), Self::UInt64(u) => Some(*u != 0), Self::Bool(b) => Some(*b), Self::Int64(i) => Some(*i != 0), Self::Float64(f) => Some(*f != 0.0), Self::Decimal(d) => Some(!d.is_zero()), _ => None } }
         pub fn as_i64(&self) -> Option<i64> { match self { Self::WideDecimal(d) => d.to_i64(), Self::UInt64(u) => i64::try_from(*u).ok(), Self::Int64(i) => Some(*i), Self::Bool(b) => Some(i64::from(*b)), Self::Float64(f) if f.is_finite() => Some(*f as i64), Self::Decimal(d) => d.to_i64(), Self::String(s) => s.trim().parse().ok(), _ => None } }
-        pub fn as_f64(&self) -> Option<f64> { match self { Self::WideDecimal(d) => d.to_f64(), Self::UInt64(u) => Some(*u as f64), Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64), Self::Decimal(d) => d.to_f64(), Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None } }
+        pub fn as_f64(&self) -> Option<f64> { match self {
+            Self::WideDecimal(d) => d.to_f64(), Self::UInt64(u) => Some(*u as f64),
+            Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64),
+            // Divide only when both operands are exact in binary64. Otherwise parse
+            // the full decimal once to avoid rounding its integer and fraction separately.
+            Self::Decimal(d) if d.scale() == 0 || d.is_zero() => d.to_f64(),
+            Self::Decimal(d) if d.scale() <= 22 && d.mantissa().unsigned_abs() <= 1 << 53 =>
+                Some(d.mantissa() as f64 / 10_u128.pow(d.scale()) as f64),
+            Self::Decimal(d) => d.to_string().parse().ok(),
+            Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None,
+        } }
         pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::UInt64(u) => Some(Decimal::from(*u)), Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::Bool(b) => Some(Decimal::from(i64::from(*b))), Self::WideDecimal(d) => Decimal::from_str_exact(&d.normalized().to_plain_string()).ok(), Self::String(s) => { let t = s.trim(); t.parse().ok().or_else(|| Decimal::from_scientific(t).ok()) } _ => None } }
         fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.as_ref().clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => parse_bounded_big_decimal(s), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
         pub fn as_str(&self) -> Option<&str> { match self { Self::String(s) | Self::Enum(_, s) => Some(s.as_str()), _ => None } }

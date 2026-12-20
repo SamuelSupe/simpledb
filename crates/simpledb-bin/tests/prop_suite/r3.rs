@@ -33,7 +33,9 @@ proptest! {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap(); let cfg = StorageConfig {
                 object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into_owned() }, group_commit_interval_ms: 1,
-                memtable_size_bytes: 4096,..StorageConfig::default()
+                // Exercise acknowledged writes across flushes. A slow fsync must
+                // not reject the next writer before it reaches the WAL.
+                memtable_size_bytes: 4096, wal_max_pending_age_ms: 0,..StorageConfig::default()
             }; let storage = PrimaryStorage::open(cfg.clone()).await.unwrap(); let writers = (0..4usize).map(|w| {
                     let st = storage.clone(); tokio::spawn(async move {
                         let mut written = Vec::new(); for i in 0..batch_count {
@@ -46,7 +48,7 @@ proptest! {
                 }).collect::<Vec<_>>();
             let flusher = {
                 let st = storage.clone();
-                tokio::spawn(async move { for _ in 0..6 { let _ = st.flush_memtable().await; tokio::time::sleep(Duration::from_millis(2)).await; } })
+                tokio::spawn(async move { for _ in 0..6 { st.flush_memtable().await.unwrap(); tokio::time::sleep(Duration::from_millis(2)).await; } })
             }; let mut expected = Vec::new(); for h in writers { expected.extend(h.await.unwrap()); }
             flusher.await.unwrap();
             // Simulate ungraceful crash: drop without graceful_shutdown!

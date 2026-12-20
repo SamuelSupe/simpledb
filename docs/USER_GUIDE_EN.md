@@ -351,6 +351,16 @@ RELEASE SAVEPOINT sp1;
 
 Ordinary table and index DDL in an interactive transaction commits prior work before executing the DDL. This ends the transaction token even if the DDL fails during execution. Begin a new transaction for subsequent work. The explicit atomic `/v1/tx/batch` endpoint retains its all-or-nothing contract.
 
+`CREATE TEMPORARY TABLE` and `DROP TEMPORARY TABLE` leave the transaction open. Rolling back the transaction preserves these changes to table definitions. `CREATE TEMPORARY TABLE ... AS SELECT` can read the transaction's pending writes. Temporary-table `INSERT`, `REPLACE`, `UPDATE` and `DELETE` support rollback and savepoints. Undo records count toward session and tenant memory limits. When using HTTP, keep the same transaction ID within the session. A separate transaction that reads or writes the same temporary table's rows before the writer finishes receives error 1205.
+
+`CREATE TABLE ... LIKE` uses the session's temporary table when it shadows a persistent source. Temporary tables enforce primary and unique keys. When different keys conflict with different rows, `REPLACE` deletes all conflicting rows before inserting one row. `INSERT ... ON DUPLICATE KEY UPDATE` updates the matching row and checks the resulting constraints. With `AUTO_INCREMENT=42`, the first generated ID is 42. Deleting a row or rolling back a successful statement does not reclaim allocated IDs. `TRUNCATE TABLE` resets the next ID to 1. Exhausting the sequence returns error 1264.
+
+A temporary table takes precedence over a persistent table of the same name in the same database. This applies to Native queries, `SHOW INDEX`, `SHOW PARTITIONS`, and both sources and targets of `UPDATE ... JOIN ... ON` and `DELETE ... JOIN ... ON`. Existing views continue to read their persistent base tables. A new persistent view cannot reference a temporary table.
+
+If a trigger on a persistent table modifies a temporary table used by the same joined update or delete, the whole statement rolls back with error 1235. A single statement also cannot modify the same temporary table through multiple target aliases.
+
+Temporary tables do not support `ALTER TABLE`, index creation, removal or renaming, trigger creation, or explicit `ANALYZE TABLE`. These statements return error 1235 and leave the persistent table intact. The separate `RENAME TABLE` statement operates on the persistent table, as in MySQL. If a `/v1/tx/batch` request fails after truncating a temporary table, rollback restores the rows and undoes the sequence reset. IDs allocated by successful statements before the first truncate remain consumed.
+
 For cross-request locks, call `POST /v1/sessions`, then pass the returned UUID in `X-DB-Session-ID` on each SQL request. `GET_LOCK('publish',0)` returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching `RELEASE_LOCK('publish')`. Commit and rollback preserve locks. `DELETE /v1/sessions/{id}` releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
 
 #### MySQL backup restore, table cleanup and monitoring
@@ -442,16 +452,22 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Tenant` | Request | Tenant slug (default: `default`; lowercase ASCII `[a-z0-9_-]`, max 64 chars). |
 | `X-DB-Database` | Request | Target database name (default: `default`). |
 | `X-Tx-Id` | Request | Interactive transaction ID. |
-| `Idempotency-Key` | Request | Idempotency key for writes/commits; identical retries replay the cached response, mismatched payloads return `409`. |
+| `Idempotency-Key` | Request | Identical writes and commits can replay the original result while the receipt is valid. The query and batch transaction endpoints reject a different payload under the same key with HTTP `400` when validating the receipt. |
 | `X-DB-Min-LSN` | Request | Causal Read-Your-Writes floor. |
 | `X-DB-As-Of-LSN` | Request | Historical time-travel snapshot LSN (with historical schema consistency). |
 | `X-DB-Cluster-UUID` / `X-DB-Generation` | Req / Resp | Multi-Raft cluster identity and generation binding (`GET /v1/identity`; mismatch returns `409 GENERATION_MISMATCH`). |
-| `X-SimpleDB-Tx-Id` | Req / Resp | Atomic transaction receipt ID resolvable via `GET /v1/tx/status/{tx_id}`. |
+| `X-SimpleDB-Tx-Id` | Req / Resp | Transaction receipt ID resolvable via `GET /v1/tx/status/{tx_id}`. Use a distinct ID for each independent commit. |
 | `X-DB-Durability` | Request | `sync` (default, waits for WAL/Raft persistence) or `async` (acknowledges in memory and persists serially in the background). |
 | `X-DB-Async-DDL` | Request | Set to `true` to run `CREATE INDEX` backfill asynchronously. |
 | `X-DB-Timeout-Ms` | Request | Request timeout in ms. The body also accepts `timeout_ms`. A `/*+ MAX_EXECUTION_TIME(N) */` hint can shorten the limit for one statement. |
 | `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role, and execution time in ms. |
+
+The ID returned by autocommit writes, prepared writes, batch transactions and read-write commits resolves to the original commit even when the statement matched zero rows. A replay carries `X-Idempotency-Replayed: true` and the recorded transaction ID. A different ID on the retry creates no additional commit. Replays omit the ID header for older receipts that did not record it.
+
+Transaction status receipts expire five minutes after creation. If a commit outcome is unknown, check the original `X-SimpleDB-Tx-Id` promptly. A `committed` response includes the `commit_lsn`. An `expired` receipt has passed its retention window. A `not_found` response means no receipt was visible at lookup time. Neither of the latter states establishes a rollback. Check the original idempotency key and application data before submitting another write.
+
+For single-node online index creation, a synchronous receipt identifies the commit that made the index `Ready`. An asynchronous receipt identifies the commit that accepted the job. Check `GET /v1/admin/jobs/indexes` for the outcome of the background build.
 
 Simple single-table lookups, updates and deletes without bound parameters can share a plan when only the trailing integer equality value changes. For example, `SELECT n FROM slots WHERE id=1` and `SELECT n FROM slots WHERE id=22` can use one plan. The parser must identify the lookup value. Each execution binds its own value and retains tenant, database and schema version checks. This also applies to individual statements within a transaction batch. Explicit parameters and prepared statements use their existing interfaces.
 
@@ -529,7 +545,7 @@ assert count.columns[0]["name"] == "totalCount" and count.rows == [[3]]
 
 - Single statements still return top-level `columns` and `rows`. Scripts leave those two arrays empty and return one entry per statement in `results`, including DDL and DML acknowledgements. The top level reports the sum of `rows_affected`, the highest `lsn` and the last non-null `last_insert_id`. Python DB-API cursors advance with `cursor.nextset()`.
 - All statements share one parameter array. Each `?` consumes the next positional parameter across the script and `$1` always refers to the first parameter. `USE` changes the database for subsequent statements. A request accepts up to 4096 nonempty statements, shares one timeout and result memory budget, and counts each statement towards the quota.
-- Execution stops at the first error. The response preserves the error code and SQLSTATE and includes a one-based `error.statement_index`. In autocommit mode earlier writes remain committed. Retrying the same request with the same `Idempotency-Key` skips writes with saved commit records and reruns reads.
+- Execution stops at the first error. The response preserves the error code and SQLSTATE and includes a one-based `error.statement_index`. In autocommit mode earlier writes remain committed. Resuming an incomplete script with the same request and `Idempotency-Key` skips writes with saved commit records and reruns reads. A complete script receipt replays the original rows, each statement's LSN and the original top-level LSN.
 - Each query normally takes its own snapshot. For a consistent page and count, use a repeatable-read transaction. `X-Tx-ID` reuses an existing transaction and DDL still implicitly commits it. Use `/v1/tx/batch` for atomic DML.
 - Send transaction control and prepared commands separately. Streaming, preparation and individual batch entries still accept one statement each. Table locks require a shared `X-DB-Session-ID`.
 
@@ -589,6 +605,12 @@ Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configure
 ## 7. CLI Tools, Backup/Restore, PITR & Multi-Raft DR
 
 ### 7.1 Logical Snapshot Dump & Idempotent Load (`simpledb-cli`)
+
+`dump` supports a single Cell. Multi-Raft clusters use [native archiving and recovery](NATIVE_CLUSTER.md) and do not support `dump --native`.
+
+**Resuming a load** requires the same file contents, tenant, target database and `--batch-size`. Each DDL statement and data batch commits separately. An error leaves earlier commits in place. The CLI reports new writes separately from replayed receipts. Receipts describe the original request and do not verify the current data. Dropping a table or recreating a database under the same name can still leave matching receipts. For an independent restore, use a fresh database name and verify the schema and rows.
+
+Each JSONL line holds a `meta`, `ddl` or `row` record. Row records require matching `columns`, `column_types` and `values` arrays. Encode binary data as an even number of hexadecimal digits, using `""` for empty bytes and `null` for SQL NULL. The CLI reports the line number and stops on malformed records.
 
 `simpledb-cli dump` uses server-side pinned-snapshot dump sessions (`/v1/dump/sessions`) for consistent, memory-bounded logical backups:
 

@@ -117,6 +117,28 @@ impl SessionBinding {
         binding.validate(&headers, None)?;
         Ok(binding)
     }
+    // Initial replica reads may reuse discovery. A retry must check the
+    // endpoint again even if a previous retry went to the same URL.
+    pub(crate) async fn verify_replica(
+        &self,
+        http: &reqwest::Client,
+        base: &str,
+        key: Option<&str>,
+    ) -> SdkResult<()> {
+        if self.verified_targets.read().is_ok_and(|g| g.contains(base)) {
+            return self.ensure_current(key);
+        }
+        self.verify_target(http, base, key).await?;
+        if self.identity.is_some()
+            && let Ok(mut g) = self.verified_targets.write()
+        {
+            g.insert(base.to_owned());
+        }
+        self.ensure_current(key)
+    }
+
+    /// Rediscover a native endpoint before retrying, preserving the original
+    /// operation key if the cluster has changed generation.
     pub async fn verify_target(
         &self,
         http: &reqwest::Client,
@@ -125,20 +147,8 @@ impl SessionBinding {
     ) -> SdkResult<()> {
         self.ensure_current(key)?;
         if self.identity.is_some() {
-            if self
-                .verified_targets
-                .read()
-                .map(|g| g.contains(base))
-                .unwrap_or(false)
-            {
-                return self.ensure_current(key);
-            }
             match Self::discover(http, base, true).await {
-                Ok(peer) if peer.identity == self.identity => {
-                    if let Ok(mut g) = self.verified_targets.write() {
-                        g.insert(base.to_owned());
-                    }
-                }
+                Ok(peer) if peer.identity == self.identity => {}
                 Ok(_) => self.retire(),
                 Err(
                     SdkError::GenerationMismatch { .. }

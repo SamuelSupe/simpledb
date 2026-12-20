@@ -2,7 +2,7 @@ use crate::cbo::AutoAnalyzeTracker;
 use crate::executor::{self as ex, ExecCtx, ExecutionOutput};
 use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
 use crate::fast_read::{FastReadTemplate, compile_fast_read, execute_fast_read};
-use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index};
+use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index_with_receipt};
 use crate::parser::classify_statement;
 use crate::parser::{ExtendedCommand as EC, ParsedSql, StatementKind, classify_sql};
 use crate::qos::{QueryQos, STATEMENT_MICROS, TenantMemRegistry};
@@ -308,6 +308,9 @@ impl SqlEngine {
         -> DbResult<ExecutionOutput> => self.execute_create_index_online_with_idem(t, db, sql, a, None, None).await;
     @f pub async fn execute_create_index_online_with_idem(
         t: &TenantContext, db: &str, sql: &str, async_mode: bool, timeout_ms: Option<u64>, idem: OutIdem
+    ) -> DbResult<ExecutionOutput> => self.execute_create_index_online_with_receipt(t, db, sql, async_mode, timeout_ms, idem, None).await;
+    @f #[allow(clippy::too_many_arguments)] pub async fn execute_create_index_online_with_receipt(
+        t: &TenantContext, db: &str, sql: &str, async_mode: bool, timeout_ms: Option<u64>, idem: OutIdem, receipt: Option<String>
     ) -> DbResult<ExecutionOutput> => {
         self.check_writable(t)?; let plan = self.parse_cached(sql)?;
         crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?; let ci = match plan.0.statements.as_slice() {
@@ -320,10 +323,10 @@ impl SqlEngine {
                 o.rows = vec![[&j.job_id, &j.state].map(|s| Datum::String(s.clone())).into()];
             }
             o
-        }; let mp = idem.map(|(k, f)| (k, Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l))) as _)); let fut = start_online_create_index(
+        }; let mp = idem.map(|(k, f)| (k, Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l))) as _)); let fut = start_online_create_index_with_receipt(
             self.eng.clone(), self.txn.clone(), self.cat.clone(), self.ten.clone(), self.jobs.clone(), self.tmem.counter_for(t.tenant_id), t.clone(),
-            eff_db.into_owned(), ci, plan.0.inverted_index_hint, self.cfg.1, async_mode, mp,
-        ); let job = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?; Ok(mk(&job, self.eng.visible_lsn()))
+            eff_db.into_owned(), ci, plan.0.inverted_index_hint, self.cfg.1, async_mode, mp, receipt,
+        ); let (job, lsn) = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?; Ok(mk(&job, lsn))
     }; @f pub async fn try_execute_stream(
         t: &TenantContext, opts: &QueryRequestOpts, sql: &str, p: &[Datum]
     ) -> DbResult<Option<crate::stream_scan::StreamSelectHandle>> => {
@@ -467,7 +470,15 @@ impl SqlEngine {
                         return Ok(out);
                     }
                 }
-                if plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none()) {
+                // execute_with_idem may already have entered the session and
+                // consumed opts.session_id before invoking this cached plan.
+                let session_read = match (&plan.0.extended, plan.0.statements.first()) {
+                    (Some(EC::ShowPartitions { database, table }), _) =>
+                        crate::session::has_temp_table(database.as_deref().unwrap_or(db), table),
+                    (_, Some(St::Query(query))) => crate::session::query_uses_temp(db, query),
+                    _ => false,
+                };
+                if plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none() && !session_read) {
                     let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
                     let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
                     if let Some(output) = with_timeout(to, result).await? { return Ok(output); }

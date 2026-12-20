@@ -2,7 +2,7 @@
 //! snapshot and schema. A local follower can answer only after applying the
 //! leader's quorum barrier. Non-hosts page the same snapshot through that leader.
 use super::{
-    catalog::{Catalog, Draft, jpath, metadata, sequence},
+    catalog::{Catalog, Draft, jpath, metadata, sequence, table_stats},
     *,
 };
 use async_trait::async_trait;
@@ -32,6 +32,10 @@ fn stale() -> DbError {
 }
 fn pending(s: &str) -> DbError {
     DbError::ServerBusy(s.into())
+}
+// DDL can seed or invalidate these keys in M. Runtime updates live in D.
+fn dual_source(k: &[u8]) -> bool {
+    sequence(k) || jpath(k) || table_stats(k)
 }
 pub(super) struct Store {
     pub tx: TxnRouter,
@@ -68,6 +72,9 @@ pub(super) struct Shard {
 tokio::task_local! { pub(super) static CURRENT: Arc<Frame>; }
 pub(super) fn frame() -> DbResult<Arc<Frame>> {
     CURRENT.try_with(Clone::clone).map_err(|_| stale())
+}
+pub(super) fn receipt_group(key: &[u8]) -> u64 {
+    CURRENT.with(|f| f.store.receipt_group(key))
 }
 fn read() -> DbResult<Arc<Read>> {
     frame()?.read()
@@ -380,20 +387,7 @@ impl Store {
             };
         }
         let id = Uuid::new_v4();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        // A seal or another node's post-restart reader revocation may
-        // temporarily own the catalog. Begin is idempotent for the same
-        // job and change. Never restart the SQL or resubmit an unknown Finish.
-        let mut backoff = Duration::from_millis(10);
-        let begun = loop {
-            match c.begin_change(id, change.clone()).await {
-                Err(DbError::ServerBusy(_)) if tokio::time::Instant::now() + backoff < deadline => {
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_millis(160));
-                }
-                result => break result?,
-            }
-        };
+        let begun = c.begin_change_with_retry(id, change).await?;
         let job = match c.finish_with_rows(id, true, &rows).await {
             Ok(j) => j,
             Err(e) if !rows.is_empty() && c.finish_change(id, false).await.is_ok() => {
@@ -1000,6 +994,10 @@ impl StorageEngine for Store {
     fn sequence_epoch(&self) -> Option<u64> {
         Some(self.catalog_meta_epoch())
     }
+    fn stats_meta_epoch(&self) -> u64 {
+        // Another node may have analyzed the table without a schema change.
+        self.visible_lsn()
+    }
     fn visible_lsn(&self) -> u64 {
         read().map_or_else(|_| self.tx.cluster.max_known_m_ts(), |r| r.snap.ts)
     }
@@ -1050,9 +1048,7 @@ impl StorageEngine for Store {
     }
     async fn get_raw_with_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
         let r = read()?;
-        if sequence(k) || jpath(k) {
-            // DDL seeds/resets sequences and cleans jpath/ tombstones in M; normal runtime
-            // allocations commit to D without triggering cluster-wide Meta-Raft DDL barriers.
+        if dual_source(k) {
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
                 .await?
@@ -1089,7 +1085,7 @@ impl StorageEngine for Store {
         let mut by_shard: BTreeMap<u64, Vec<(usize, Bytes)>> = BTreeMap::new();
         let mut seq_indices: Vec<usize> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            if sequence(k) || jpath(k) {
+            if dual_source(k) {
                 seq_indices.push(i);
                 continue;
             }
@@ -1127,7 +1123,7 @@ impl StorageEngine for Store {
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
         let r = read()?;
-        if sequence(k) || jpath(k) {
+        if dual_source(k) {
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
                 .await?
@@ -1397,7 +1393,12 @@ impl Store {
         if ops.is_empty() {
             return Ok(ctx.snap.ts);
         }
-        let (ts, next, terminal) = if ops.iter().any(|op| metadata(op.key())) {
+        // ANALYZE (including auto-analyze) must not fence concurrent writers.
+        // Keep DDL and its stats tombstones together in the catalog decision.
+        let ddl = ops.iter().any(|op| {
+            metadata(op.key()) && !matches!(op, WriteOp::Put { key, .. } if table_stats(key))
+        });
+        let (ts, next, terminal) = if ddl {
             (self.commit_catalog(&f, &ctx, tid, ops).await?, None, false)
         } else {
             self.commit_data(&ctx, tid, ops, absent).await?

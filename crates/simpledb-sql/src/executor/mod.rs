@@ -136,6 +136,7 @@ pub(crate) mod fast_write;
 mod join;
 mod query;
 mod scan;
+mod temp;
 use {agg_subquery::*, ddl::*, dml::*, explain::*, join::*, query::*, scan::*};
 pub(crate) use agg_subquery::eval_strict_limit;
 pub(crate) use ddl::{classify_functional_or_mv_index, truncate_target};
@@ -269,6 +270,7 @@ impl<'a> ExecCtx<'a> {
             Ok(out)
         }
         async fn need_tbl_upd(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<Schema> {
+            temp::require_persistent(db, tn)?;
             self.table_for_upd(db, tn, tx).await?.ok_or_else(|| DbError::TableNotFound(tn.into()))
         }
         async fn table_for_dml(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<Option<ArcSchema>> {
@@ -395,7 +397,7 @@ impl<'a> ExecCtx<'a> {
         async fn base_table(&self, tx: OptTx<'_>, f: &Tf, c: &CteMap) -> Res<Option<BaseTbl>> {
             let Tf::Table { name, alias, .. } = f else { return Ok(None); }; ret_if!(is_info_schema_name(self, name).is_some());
             let (eff_db, tn) = resolve_db_and_table(self.database, name)?; ret_if!(name.0.len() == 1 && c.contains_key(&lc(&tn)));
-            ret_if!(crate::session::has_temp_table(&eff_db, &tn));
+            ret_if!(self.view_depth == 0 && crate::session::has_temp_table(&eff_db, &tn));
             self.priv_check(&eff_db, Some(&tn), P::Select)?; let al = alias.as_ref().map(|a| ident_name(&a.name));
             let out = self.table_arc_at(&eff_db, &tn, tx).await?; if let Some(ref s) = out && s.partition.is_some() {
                 return Err(unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
@@ -404,7 +406,7 @@ impl<'a> ExecCtx<'a> {
         }
         async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>) -> Res<Out> {
             let (db, tn) = self.res_priv(o, P::Select)?;
-            let s = if let Some((ts, _)) = crate::session::get_temp_table(&db, &tn) { ts } else {
+            let s = if let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) { ts } else {
                 self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?
             };
             let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
@@ -561,7 +563,10 @@ afns! {
             }
             ExtendedCommand::ShowPartitions { database, table } => {
                 let db = database.as_deref().unwrap_or(ctx.database); ctx.priv_check(db, Some(&table), P::Select)?;
-                let tbl = ctx.table_arc_at(db, &table, tx.as_deref()).await?.ok_or(DbError::TableNotFound(table))?;
+                let tbl = match crate::session::get_temp_table_schema(db, &table) {
+                    Some(s) => Arc::new(s),
+                    None => ctx.table_arc_at(db, &table, tx.as_deref()).await?.ok_or(DbError::TableNotFound(table))?,
+                };
                 let rows = tbl.partition.iter().flat_map(|sp| {
                         sp.placements.iter().map(move |p| {
                             let (pid, ep) = (D::Int64(p.partition_id as i64), D::Int64(sp.epoch as i64));
@@ -580,7 +585,9 @@ afns! {
         let ro = ctx.engine.is_read_only() || ctx.tenant.is_read_only() || tx.as_deref().is_some_and(|t| t.read_only);
         ensure!(!ro, DbError::ReadOnly); let lsn = ctx.lsn(tx.as_deref());
         let explicit_tbl = an.table_name.is_some(); let (eff_db, tables) = if let Some(obj) = an.table_name {
-            let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?; let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?;
+            let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?;
+            temp::require_persistent(&edb, &tn)?;
+            let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?;
             (edb, vec![t.ok_or(DbError::TableNotFound(tn))?])
         } else {
             ctx.priv_check(ctx.database, None, P::Ddl)?; let ts = ctx.catalog.list_tables_at(ctx.tid(), ctx.database, tx.as_deref(), None).await?;
@@ -678,7 +685,7 @@ afns! {
                     let esc = |s: &str| s.replace('`', "``"); let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
                     let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
                     let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql); ("View", "Create View", v.name, sql)
-                } else if let Some((s, _)) = crate::session::get_temp_table(&eff_db, &tn) {
+                } else if let Some(s) = crate::session::get_temp_table_schema(&eff_db, &tn) {
                     let ddl = s.show_create_table().replacen("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1);
                     ("Table", "Create Table", s.name, ddl)
                 } else {
@@ -717,7 +724,8 @@ afns! {
             Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2),
             Stmt::Query(q) => Ok(Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?.out), Stmt::Truncate(tr) => {
                 let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
-                if crate::session::with_temp_table_mut(&db, &name, |_, rows| { rows.clear(); Ok(()) }).is_some() {
+                if let Some(result) = crate::session::truncate_temp_table(tx, &db, &name) {
+                    result?;
                     return Ok(Out::empty_ok(tx.read_ts));
                 }
                 let s = ctx.need_tbl_upd(&db, &name, tx).await?; let busy = s.indexes.iter().any(|i| i.state == Is::WriteOnly);
@@ -732,6 +740,7 @@ afns! {
             }
             Stmt::CreateTable(ct) => Box::pin(execute_create_table(ctx, need_tx(tx)?, ct)).await, Stmt::CreateView(cv) => {
                 let tx = need_tx(tx)?; let (eff_db, name) = ctx.res_priv(&cv.name, P::Ddl)?;
+                ensure!(!crate::session::query_uses_temp(&eff_db, &cv.query), unsup!("a view cannot reference a temporary table"));
                 let vcols: Vec<String> = cv.columns.into_iter().map(|c| ident_name(&c.name)).collect(); let mut seen_vc = StrSet::new();
                 for c in &vcols { ensure!(seen_vc.insert(lc(c)), sem_err!("duplicate column name '{c}' in view '{name}'")); }
                 if !vcols.is_empty() && let Se::Select(s) = cv.query.body.as_ref()
@@ -748,7 +757,9 @@ afns! {
                 let tx = need_tx(tx)?; let (eff_db, table_name) = resolve_db_and_table(ctx.database, &ct.table_name)?;
                 check_not_internal_gidx(&table_name)?; let (tr_db, name) = resolve_db_and_table(&eff_db, &ct.name)?;
                 ensure!(eq_ci(&tr_db, &eff_db), unsup!("cross-database CREATE TRIGGER is not supported"));
-                ctx.priv_check(&eff_db, Some(&table_name), P::Ddl)?; let timing = match ct.period {
+                ctx.priv_check(&eff_db, Some(&table_name), P::Ddl)?;
+                temp::require_persistent(&eff_db, &table_name)?;
+                let timing = match ct.period {
                     Some(TriggerPeriod::Before) => TriggerTiming::Before, Some(TriggerPeriod::After) => TriggerTiming::After,
                     o => return Err(unsup!("trigger timing: {o:?}")),
                 }; let event = match ct.events.first() {

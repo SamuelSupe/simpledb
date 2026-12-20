@@ -41,6 +41,10 @@ jobs:
         run: |
           cargo build --locked --bin simpledb-cli --bin simpledb-mysql-proxy
           cargo test --locked --workspace --no-fail-fast
+      - name: Verify Rust SDK generation isolation on rejection and retry
+        run: |
+          python3 sdks/native_contract.py cargo test --locked -p simpledb-sdk --test native_generation retired_pool -- --ignored
+          SIMPLEDB_TEST_RETRY=1 python3 sdks/native_contract.py cargo test --locked -p simpledb-sdk --test native_generation retired_pool -- --ignored
 
   live-minio-s3-and-raft-e2e:
     name: Live MinIO S3 & Multi-Raft E2E
@@ -90,6 +94,8 @@ jobs:
             --skip staged_prefix_remains_unpublished_until_seal_and_replays_with_tail
           SIMPLEDB_NATIVE_OPTIMIZATIONS=preupload,shadow_cut \
             cargo test --locked -p simpledb-router --test native_archive staged_prefix_remains_unpublished_until_seal_and_replays_with_tail -- --ignored --test-threads=1
+          cargo build --locked --bin simpledb
+          python3 crates/simpledb-bin/tests/native_conditional.py target/debug/simpledb
       - name: Stop MinIO container
         if: always()
         run: docker rm -f simpledb-minio || true

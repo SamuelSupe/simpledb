@@ -376,7 +376,11 @@ impl SimpleDbClient {
         let key=headers.get("idempotency-key").and_then(|v|v.to_str().ok());
         let binding=&self.0.4;
         loop {
-            if base!=self.0.2.base_url || attempt>0 {binding.verify_target(&self.0.0,base,key).await?}
+            if attempt > 0 {
+                binding.verify_target(&self.0.0, base, key).await?;
+            } else if base != self.0.2.base_url {
+                binding.verify_replica(&self.0.0, base, key).await?;
+            }
             let mut rb = self.0.0.request(method.clone(), &url).headers(headers.clone());
             if let Some(ref b) = body { rb = rb.header(CONTENT_TYPE, "application/json").body(b.clone()); }
             let (err, ra) = match binding.send(rb,key).await {
@@ -419,7 +423,7 @@ impl SimpleDbClient {
         let resp = self.failover(
                 !looks_like_write(sql), self.0.2.read_preference, true, |base, _| {
                     let (h, raw) = (h.clone(), raw.clone()); async move {
-                        if base!=self.0.2.base_url {self.0.4.verify_target(&self.0.0,base,None).await?}
+                        if base!=self.0.2.base_url {self.0.4.verify_replica(&self.0.0,base,None).await?}
                         let u = format!("{base}/v1/query/stream"); let req = self.0.1.post(u).headers(h).header(CONTENT_TYPE, "application/json");
                         let resp = timeout(to, self.0.4.send(req.body(raw),None)).await.map_err(to_err("query_stream response header timed out"))??;
                         let st = resp.status().as_u16(); if (200..300).contains(&st) { return Ok(resp); }

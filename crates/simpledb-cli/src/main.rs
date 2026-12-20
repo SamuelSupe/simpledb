@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use simpledb_sdk::{SdkError, SessionBinding};
@@ -37,6 +37,13 @@ def_enums! {
     enum DumpFormat { Sql, Jsonl }
     #[derive(ValueEnum, Debug, Clone, Copy)]
     enum LoadFormat { Auto, Sql, Jsonl }
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum JsonlRecord {
+        Meta,
+        Ddl { sql: String },
+        Row { table: String, columns: Vec<String>, column_types: Vec<String>, values: Vec<Value> },
+    }
     #[derive(ValueEnum, Debug, Clone, Copy)]
     enum Workload { PointRead, PointWrite, OltpRw, OltpBatch, BankTransfer, JsonOltp }
     #[derive(Subcommand, Debug)]
@@ -81,7 +88,13 @@ def_structs! {
     struct DumpScanPage { rows: Vec<Vec<Value>>, has_more: bool, #[serde(default)] next_key_b64: Option<String> }
     #[derive(Default)]
     struct SqlSplitter { cur: String, quote: Option<u8>, line_cmt: bool, blk_cmt: bool, begin_depth: usize, in_trigger: bool, in_create: bool, after_dot: bool, cond_cmt: bool, prev_word: String, word: String, pending_escape: bool }
-    struct LoadBatcher<'a> { hc: &'a mut HttpClient, run_id: String, bs: usize, batch: Vec<Value>, batch_bytes: usize, ddl_cnt: usize, row_cnt: u64, batch_idx: usize }
+    #[derive(Debug)]
+    struct ReplyInfo { distributed: bool, replayed: bool }
+    #[derive(Default)]
+    struct LoadCounts { ddl: usize, rows: u64, batches: usize }
+    #[derive(Default)]
+    struct LoadSummary { applied: LoadCounts, replayed: LoadCounts }
+    struct LoadBatcher<'a> { hc: &'a mut HttpClient, run_id: String, bs: usize, batch: Vec<Value>, batch_bytes: usize, counts: LoadSummary }
 }
 
 impl HttpClient {
@@ -89,7 +102,7 @@ impl HttpClient {
         fn is_dist(h: &reqwest::header::HeaderMap) -> bool => h.contains_key("x-db-global-ts") || h.contains_key("x-db-catalog-version");
         fn req(&self, m: Method, path: &str) -> reqwest::RequestBuilder => { let r = self.client.request(m, format!("{}{path}", self.url)).header("x-db-tenant", &self.tenant).header("x-db-database", &self.database); let r = self.api_key.iter().fold(r, |r, k| r.header("authorization", format!("Bearer {k}"))); self.sql_session.iter().fold(r, |r, id| r.header("x-db-session-id", id)) };
         async fn q(&self, sql: &str) -> Result<Value> => self.query(sql, None, None, None).await.map(|(v, _)| v);
-        async fn tx_raw(&self, path: &str, tx_id: Option<&str>, body: &Value) -> Result<(Value, bool)> => {
+        async fn tx_raw(&self, path: &str, tx_id: Option<&str>, body: &Value) -> Result<(Value, ReplyInfo)> => {
             let mut h=Vec::new();
             if let Some(id)=tx_id { h.push(("x-tx-id",id.to_owned())); }
             if path=="/v1/tx/commit" {h.push(("idempotency-key",uuid::Uuid::new_v4().to_string()));}
@@ -124,7 +137,11 @@ impl HttpClient {
             Ok(s.to_owned())
         };
         async fn delete_path(&self, path: &str, ok_404: bool) -> Result<()> => { let r = self.binding.send(self.req(Method::DELETE, path).timeout(Duration::from_secs(10)),None).await?; let st = r.status(); let err_body = if st.is_success() || (ok_404 && st.as_u16() == 404) { String::new() } else { String::from_utf8_lossy(&Self::read_body_bounded(r, 1 << 20).await.unwrap_or_default()).into_owned() }; ensure!(st.is_success() || (ok_404 && st.as_u16() == 404), "HTTP {st}: {err_body}"); Ok(()) };
-        async fn tx_batch(&self, stmts: Vec<Value>, k: &str) -> Result<u64> => { let (v, _): (Value, _) = self.post_json("/v1/tx/batch", &[("idempotency-key", k.into())], &json!({"statements": stmts}), 4).await?; Ok(v["results"].as_array().ok_or_else(|| anyhow::anyhow!("invalid tx_batch"))?.iter().map(|r| r["rows_affected"].as_u64().unwrap_or(0)).sum()) };
+        async fn tx_batch(&self, stmts: Vec<Value>, k: &str) -> Result<(u64, ReplyInfo)> => {
+            let (v, info): (Value, _) = self.post_json("/v1/tx/batch", &[("idempotency-key", k.into())], &json!({"statements": stmts}), 4).await?;
+            let results = v["results"].as_array().context("invalid tx_batch")?;
+            Ok((results.iter().map(|r| r["rows_affected"].as_u64().unwrap_or(0)).sum(), info))
+        };
         async fn ensure_sql_session(&mut self) -> Result<()> => { if self.sql_session.is_none() { let (v, _): (Value, _) = self.post_json("/v1/sessions", &[], &json!({}), 1).await?; let raw = v["session_id"].as_str().ok_or_else(|| anyhow::anyhow!("missing session_id"))?; self.sql_session = Some(Self::validate_sql_session_id(raw)?); } Ok(()) };
         async fn close_sql_session(&mut self) -> Result<()> => { if let Some(id) = self.sql_session.take() { let id = Self::validate_sql_session_id(&id)?; self.delete_path(&format!("/v1/sessions/{id}"), false).await?; } Ok(()) };
         async fn bench_post(&self, path: &str, dur: &str, body: &Value) -> Result<String> => { let mut op = self.req(Method::POST, path).timeout(Duration::from_secs(60)).header("x-db-durability", dur).json(body);
@@ -138,19 +155,23 @@ impl HttpClient {
             self.binding.check_error(status.as_u16(),&raw,key.as_deref())?;
             ensure!(status.is_success(), "HTTP {status}");
             Ok(role) };
-        async fn query(&self, sql: &str, tx: Option<&str>, lsn: Option<u64>, idem: Option<&str>) -> Result<(Value, bool)> => { let generated = (tx.is_none() && self.binding.identity().is_some() && idem.is_none() && !is_safe_ro_retry_sql(sql)).then(||uuid::Uuid::new_v4().to_string());
+        async fn query(&self, sql: &str, tx: Option<&str>, lsn: Option<u64>, idem: Option<&str>) -> Result<(Value, ReplyInfo)> => { let generated = (tx.is_none() && self.binding.identity().is_some() && idem.is_none() && !is_safe_ro_retry_sql(sql)).then(||uuid::Uuid::new_v4().to_string());
             let idem=idem.or(generated.as_deref());
             let retry = tx.is_none() && (idem.is_some() || is_safe_ro_retry_sql(sql)); let h: Vec<_> = [tx.map(|v| ("x-tx-id", v.into())), lsn.map(|v| ("x-db-min-lsn", v.to_string())), idem.map(|v| ("idempotency-key", v.into()))].into_iter().flatten().collect(); self.post_json("/v1/query", &h, &json!({ "sql": sql, "params": [] }), if retry { 4 } else { 1 }).await };
         async fn new(conn: &ConnOpts, pool: usize) -> Result<Self> => { let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(10)).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64)); if let Some(ca) = &conn.tls_ca { b = Certificate::from_pem_bundle(&std::fs::read(ca)?)?.into_iter().fold(b, |b, c| b.add_root_certificate(c)); } match (&conn.tls_client_cert, &conn.tls_client_key) { (Some(cp), Some(kp)) => { b = b.identity(Identity::from_pem(&[std::fs::read(cp)?, b"\n".to_vec(), std::fs::read(kp)?].concat())?); } (None, None) => {} _ => bail!("both --tls-client-cert and --tls-client-key must be provided together"), } let client=b.build()?;
             let binding=if conn.native { SessionBinding::discover(&client,&conn.url,true).await? } else { SessionBinding::standalone() };
             Ok(Self { binding,client, sql_session: None, url: conn.url.trim_end_matches('/').into(), tenant: conn.tenant.clone(), api_key: conn.api_key.clone(), database: conn.database.clone() }) };
-        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, bool)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; let key=hdrs.iter().find(|(name,_)|*name=="idempotency-key").map(|(_,k)|k.as_str());
+        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, ReplyInfo)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; let key=hdrs.iter().find(|(name,_)|*name=="idempotency-key").map(|(_,k)|k.as_str());
             for attempt in 0..attempts {
                 if attempt>0 {self.binding.verify_target(&self.client,&self.url,key).await?;}
-                let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match self.binding.send(r.json(body),key).await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let (st, dist) = (resp.status(), Self::is_dist(resp.headers())); let raw = match Self::read_body_bounded(resp, 64 << 20).await { Ok(b) => b, Err(_) if retry && st.is_success() => { sleep(Duration::from_millis(100u64 << attempt)).await; continue; } Err(e) if st.is_success() => return Err(e), Err(_) => Vec::new() }; let txt = String::from_utf8(raw).map_err(|e| anyhow::anyhow!("invalid UTF-8 HTTP response: {e}"))?; self.binding.check_error(st.as_u16(),txt.as_bytes(),key)?;
-                ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, dist)); } Err(SdkError::Transport(_)) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
+                let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match self.binding.send(r.json(body),key).await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let st = resp.status();
+                let info = ReplyInfo {
+                    distributed: Self::is_dist(resp.headers()),
+                    replayed: resp.headers().get("x-idempotency-replayed").is_some_and(|v| v == "true"),
+                }; let raw = match Self::read_body_bounded(resp, 64 << 20).await { Ok(b) => b, Err(_) if retry && st.is_success() => { sleep(Duration::from_millis(100u64 << attempt)).await; continue; } Err(e) if st.is_success() => return Err(e), Err(_) => Vec::new() }; let txt = String::from_utf8(raw).map_err(|e| anyhow::anyhow!("invalid UTF-8 HTTP response: {e}"))?; self.binding.check_error(st.as_u16(),txt.as_bytes(),key)?;
+                ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, info)); } Err(SdkError::Transport(_)) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
     }
-    async fn post_json<T: DeserializeOwned>(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(T, bool)> { let (txt, dist) = self.post_raw(path, hdrs, body, max_attempts).await?; Ok((serde_json::from_str(&txt)?, dist)) }
+    async fn post_json<T: DeserializeOwned>(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(T, ReplyInfo)> { let (txt, info) = self.post_raw(path, hdrs, body, max_attempts).await?; Ok((serde_json::from_str(&txt)?, info)) }
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -194,13 +215,13 @@ fns! {
                 let Some(tid) = active_tx.take() else { println!("No active transaction"); continue; };
                 let ep = if cmd == "\\commit" || cmd.eq_ignore_ascii_case("COMMIT") { "/v1/tx/commit" } else { "/v1/tx/rollback" };
                 match hc.tx_raw(ep, Some(&tid), &json!({ "tx_id": tid })).await {
-                    Ok((r, dist)) => { if !dist { last_lsn = r["commit_lsn"].as_u64().or(last_lsn); } println!("{r}"); }
+                    Ok((r, info)) => { if !info.distributed { last_lsn = r["commit_lsn"].as_u64().or(last_lsn); } println!("{r}"); }
                     Err(e) => eprintln!("ERROR: {e}"),
                 }
             } else {
                 match hc.query(cmd, active_tx.as_deref(), last_lsn, None).await {
-                    Ok((resp, dist)) => {
-                        if !dist && let Some(l) = resp["lsn"].as_u64() { last_lsn = Some(last_lsn.unwrap_or(0).max(l)); }
+                    Ok((resp, info)) => {
+                        if !info.distributed && let Some(l) = resp["lsn"].as_u64() { last_lsn = Some(last_lsn.unwrap_or(0).max(l)); }
                         if let Some(db) = resp["new_database"].as_str() { hc.database = db.into(); }
                         print_query_result(&resp);
                     }
@@ -336,14 +357,61 @@ fns! {
         if toks.windows(4).any(|w| w[0] == "LOCK" && w[1] == "IN" && w[2] == "SHARE" && w[3] == "MODE") { return false; }
         true
     };
-    fn sql_literal_for_col(v: &Value, ct: &str) -> String => { if !is_json_type(ct) && let Some(f) = f64_sentinel(v) { return format!("CAST('{f}' AS DOUBLE)"); } match v { v if is_json_type(ct) && is_json_null_marker(v) => "'null'".into(), Value::Null => "NULL".into(), _ if is_json_type(ct) => escape_sql_string(&unwrap_dump_json(v).to_string()), Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(), Value::Number(n) => n.to_string(), Value::String(s) if is_blob_type(ct) && is_valid_hex_str(s) => format!("X'{s}'"), Value::String(s) => escape_sql_string(s), _ => escape_sql_string(&v.to_string()) } };
-    fn jsonl_row_stmt(rec: &Value) -> Value => { let arr = |k: &str| rec[k].as_array().map_or(&[][..], Vec::as_slice); let cols: Vec<_> = arr("columns").iter().filter_map(|v| v.as_str().map(quote_ident)).collect(); let ctypes: Vec<_> = arr("column_types").iter().map(|v| v.as_str().unwrap_or("")).collect(); let params: Vec<Value> = arr("values").iter().enumerate().map(|(i, val)| { let ct = ctypes.get(i).copied().unwrap_or(""); match val { Value::String(hx) if is_blob_type(ct) && is_valid_hex_str(hx) => json!({"$smdb_hex": hx}), _ if is_json_type(ct) && is_json_null_marker(val) => Value::String("null".into()), _ if is_json_type(ct) && !val.is_null() => Value::String(unwrap_dump_json(val).to_string()), _ => val.clone() } }).collect(); let tbl = quote_ident(rec["table"].as_str().unwrap_or("")); let ph = vec!["?"; params.len()].join(", "); json!({"sql": format!("INSERT INTO {tbl} ({}) VALUES ({ph})", cols.join(", ")), "params": params}) };
+    fn sql_literal_for_col(v: &Value, ct: &str) -> String => {
+        if !is_json_type(ct) && let Some(f) = f64_sentinel(v) { return format!("CAST('{f}' AS DOUBLE)"); }
+        match v {
+            v if is_json_type(ct) && is_json_null_marker(v) => "'null'".into(),
+            Value::Null => "NULL".into(),
+            _ if is_json_type(ct) => escape_sql_string(&unwrap_dump_json(v).to_string()),
+            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            // Exponent notation keeps the SQL parser from rounding through DECIMAL.
+            Value::Number(n) if n.is_f64() => format!("{:e}", n.as_f64().unwrap()),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) if is_blob_type(ct) && is_valid_hex_str(s) => format!("X'{s}'"),
+            Value::String(s) => escape_sql_string(s),
+            _ => escape_sql_string(&v.to_string()),
+        }
+    };
+    fn jsonl_row_stmt(table: &str, columns: &[String], types: &[String], mut values: Vec<Value>) -> Result<Value> => {
+        ensure!(!table.is_empty() && !columns.iter().any(String::is_empty), "missing table or column name");
+        ensure!(columns.len() == types.len() && columns.len() == values.len(),
+            "table {table}: {} columns, {} column types, {} values", columns.len(), types.len(), values.len());
+        for ((name, ct), val) in columns.iter().zip(types).zip(&mut values) {
+            ensure!(!ct.trim().is_empty(), "missing column type for {table}.{name}");
+            if val.is_null() { continue; }
+            if is_blob_type(ct) {
+                let hex = val.as_str().filter(|s| is_valid_hex_str(s))
+                    .with_context(|| format!("invalid hexadecimal value for {table}.{name}"))?;
+                *val = json!({"$smdb_hex": hex});
+            } else if is_json_type(ct) {
+                *val = Value::String(if is_json_null_marker(val) { "null".into() } else { unwrap_dump_json(val).to_string() });
+            }
+        }
+        let cols = columns.iter().map(|name| quote_ident(name)).collect::<Vec<_>>().join(", ");
+        let tbl = quote_ident(table);
+        let ph = vec!["?"; values.len()].join(", ");
+        Ok(json!({"sql": format!("INSERT INTO {tbl} ({cols}) VALUES ({ph})"), "params": values}))
+    };
     fn write_ddl(w: &mut impl Write, fmt: DumpFormat, k: &str, n: &str, sql: &str) -> Result<()> => { match fmt { DumpFormat::Sql => writeln!(w, "{sql};")?, DumpFormat::Jsonl => writeln!(w, "{}", json!({"type": "ddl", k: n, "sql": sql}))? }; Ok(()) };
     fn sanitize_sql_comment(s: &str) -> String => s.chars().map(|c| if matches!(c, '\r' | '\n' | '\0') { ' ' } else { c }).collect();
     fn dump_header(fmt: DumpFormat, tn: &str, db: &str, lsn: u64) -> String => match fmt { DumpFormat::Sql => format!("-- SimpleDB logical dump (tenant={}, db={}, as_of_lsn={lsn})", sanitize_sql_comment(tn), sanitize_sql_comment(db)), DumpFormat::Jsonl => json!({"type": "meta", "tenant": tn, "database": db, "as_of_lsn": lsn}).to_string() };
     #[allow(clippy::too_many_arguments)] fn write_dump_row(w: &mut impl Write, fmt: DumpFormat, tbl: &str, qtbl: &str, cl: &str, cn: &[&str], ct: &[&str], r: &[Value]) -> Result<()> => { let get = |i| r.get(i).unwrap_or(&Value::Null); match fmt { DumpFormat::Sql => { let v: Vec<_> = ct.iter().enumerate().map(|(i, c)| sql_literal_for_col(get(i), c)).collect(); writeln!(w, "INSERT INTO {qtbl} ({cl}) VALUES ({});", v.join(", "))? } DumpFormat::Jsonl => { let v: Vec<_> = (0..cn.len()).map(|i| get(i).clone()).collect(); writeln!(w, "{}", json!({"type": "row", "table": tbl, "columns": cn, "column_types": ct, "values": v}))? } }; Ok(()) };
     fn deterministic_load_run_id_file(tenant: &str, db: &str, path: &str) -> Result<String> => { let mut h = Sha256::new(); for p in [tenant.as_bytes(), &[0u8], db.as_bytes(), &[0u8]] { h.update(p); } io::copy(&mut std::fs::File::open(path)?, &mut h)?; Ok(h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()) };
-    async fn run_load(a: LoadArgs) -> Result<()> => { let mut hc = HttpClient::new(&a.conn, 8).await?; let (res, cl) = (load_file(&mut hc, &a.input, a.format, a.batch_size).await, hc.close_sql_session().await); let (d, r, b) = match (res, cl) { (Err(l), Err(c)) => bail!("{l:#}; failed to close SQL session: {c:#}"), (Err(e), _) | (_, Err(e)) => return Err(e), (Ok(c), Ok(())) => c }; println!("Loaded {d} DDL statements and {r} rows ({b} batches) from {}", a.input); Ok(()) };
+    async fn run_load(a: LoadArgs) -> Result<()> => {
+        let mut hc = HttpClient::new(&a.conn, 8).await?;
+        let res = load_file(&mut hc, &a.input, a.format, a.batch_size).await;
+        let LoadSummary { applied, replayed } = match (res, hc.close_sql_session().await) {
+            (Err(l), Err(c)) => bail!("{l:#}; failed to close SQL session: {c:#}"),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
+            (Ok(c), Ok(())) => c,
+        };
+        println!("Loaded {} DDL statements and {} rows ({} batches) from {}", applied.ddl, applied.rows, applied.batches, a.input);
+        if replayed.ddl + replayed.batches > 0 {
+            println!("Replayed prior receipts for {} DDL statements and {} rows ({} batches). Current target contents were not verified.",
+                replayed.ddl, replayed.rows, replayed.batches);
+        }
+        Ok(())
+    };
 }
 
 struct TempFileGuard(std::path::PathBuf, bool);
@@ -410,6 +478,7 @@ impl SqlSplitter {
 }
 fns! {
     async fn run_dump(a: DumpArgs) -> Result<()> => {
+        ensure!(!a.conn.native, "logical dump requires a single Cell. Multi-Raft clusters use native archive and restore-native");
         let hc = HttpClient::new(&a.conn, 4).await?; let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         let (mut body, mut hdrs) = (json!({ "database": hc.database }), Vec::new());
         if let Some(l) = a.as_of_lsn { body["as_of_lsn"] = json!(l); hdrs.push(("x-db-as-of-lsn", l.to_string())); }
@@ -458,9 +527,29 @@ fns! {
 impl<'a> LoadBatcher<'a> {
     const MAX_BYTES: usize = 1024 * 1024;
     fns! {
-        fn new(hc: &'a mut HttpClient, run_id: String, bs: usize) -> Self => Self { hc, run_id, bs, batch: Vec::with_capacity(bs), batch_bytes: 0, ddl_cnt: 0, row_cnt: 0, batch_idx: 0 };
-        async fn flush(&mut self) -> Result<()> => { if !self.batch.is_empty() { (self.batch_idx, self.batch_bytes) = (self.batch_idx + 1, 0); let k = format!("load-{}-{}", self.run_id, self.batch_idx); self.row_cnt += self.hc.tx_batch(std::mem::take(&mut self.batch), &k).await?; } Ok(()) };
-        async fn exec_ddl(&mut self, sql: &str) -> Result<()> => { self.flush().await?; self.ddl_cnt += 1; let k = format!("load-{}-ddl-{}", self.run_id, self.ddl_cnt); self.hc.query(sql, None, None, Some(&k)).await?; Ok(()) };
+        fn new(hc: &'a mut HttpClient, run_id: String, bs: usize) -> Self => Self {
+            hc, run_id, bs, batch: Vec::new(), batch_bytes: 0, counts: LoadSummary::default(),
+        };
+        async fn flush(&mut self) -> Result<()> => {
+            if self.batch.is_empty() { return Ok(()); }
+            self.batch_bytes = 0;
+            let n = self.counts.applied.batches + self.counts.replayed.batches + 1;
+            let key = format!("load-{}-{n}", self.run_id);
+            let (rows, info) = self.hc.tx_batch(std::mem::take(&mut self.batch), &key).await?;
+            let counts = if info.replayed { &mut self.counts.replayed } else { &mut self.counts.applied };
+            counts.batches += 1;
+            counts.rows += rows;
+            Ok(())
+        };
+        async fn exec_ddl(&mut self, sql: &str) -> Result<()> => {
+            self.flush().await?;
+            let n = self.counts.applied.ddl + self.counts.replayed.ddl + 1;
+            let key = format!("load-{}-ddl-{n}", self.run_id);
+            let (_, info) = self.hc.query(sql, None, None, Some(&key)).await?;
+            let counts = if info.replayed { &mut self.counts.replayed } else { &mut self.counts.applied };
+            counts.ddl += 1;
+            Ok(())
+        };
         async fn push_dml(&mut self, stmt: Value, est: usize) -> Result<()> => { if !self.batch.is_empty() && self.batch_bytes + est > Self::MAX_BYTES { self.flush().await?; } self.batch_bytes += est; self.batch.push(stmt); if self.batch.len() >= self.bs || self.batch_bytes >= Self::MAX_BYTES { self.flush().await?; } Ok(()) };
     }
 }
@@ -473,15 +562,25 @@ fns! {
         else if let Some(rest) = s.strip_prefix("*/") { s = rest; }
         else { return &s[..b.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count()]; }
     };
-    async fn load_file(hc: &mut HttpClient, input: &str, fmt: LoadFormat, bs: usize) -> Result<(usize, u64, usize)> => {
+    async fn load_file(hc: &mut HttpClient, input: &str, fmt: LoadFormat, bs: usize) -> Result<LoadSummary> => {
         let is_jsonl = match fmt { LoadFormat::Jsonl => true, LoadFormat::Sql => false, LoadFormat::Auto => input.ends_with(".jsonl") || io::BufReader::new(std::fs::File::open(input)?).lines().find_map(|l| l.ok().filter(|s| !s.trim().is_empty())).is_some_and(|l| l.trim_start().starts_with('{')) };
         let run_id = deterministic_load_run_id_file(&hc.tenant, &hc.database, input)?; let mut b = LoadBatcher::new(hc, run_id, bs.max(1));
         if is_jsonl {
-            for line in io::BufReader::new(std::fs::File::open(input)?).lines() {
-                let line = line?; let t = line.trim(); if t.is_empty() { continue; }
-                let rec: Value = serde_json::from_str(t)?; match rec["type"].as_str() {
-                    Some("ddl") if rec["sql"].is_string() => b.exec_ddl(rec["sql"].as_str().unwrap()).await?,
-                    Some("row") => b.push_dml(jsonl_row_stmt(&rec), t.len() + 128).await?, _ => {}
+            for (i, line) in io::BufReader::new(std::fs::File::open(input)?).lines().enumerate() {
+                let location = || format!("JSONL line {}", i + 1);
+                let line = line.with_context(location)?;
+                let t = line.trim();
+                if t.is_empty() { continue; }
+                match serde_json::from_str(t).with_context(location)? {
+                    JsonlRecord::Meta => continue,
+                    JsonlRecord::Ddl { sql } => {
+                        ensure!(!sql.trim().is_empty(), "{}: empty DDL", location());
+                        b.exec_ddl(&sql).await.with_context(location)?;
+                    }
+                    JsonlRecord::Row { table, columns, column_types, values } => {
+                        let stmt = jsonl_row_stmt(&table, &columns, &column_types, values).with_context(location)?;
+                        b.push_dml(stmt, t.len() + 128).await?;
+                    }
                 }
             }
         } else {
@@ -499,7 +598,7 @@ fns! {
                 if n == 0 { break; }
             }
         }
-        b.flush().await?; Ok((b.ddl_cnt, b.row_cnt, b.batch_idx))
+        b.flush().await?; Ok(b.counts)
     };
 }
 
@@ -531,9 +630,9 @@ mod tests {
             let (mut s1, _) = listener.accept().await.unwrap(); let mut buf = [0u8; 2048]; let _ = s1.read(&mut buf).await; let _ = s1
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\"").await;
             drop(s1);
-            // Attempt 2: return complete valid JSON.
+            // A retry can receive the original result from the server's receipt.
             let (mut s2, _) = listener.accept().await.unwrap(); let _ = s2.read(&mut buf).await; let body = br#"{"rows":[[42]]}"#;
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Idempotency-Replayed: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = s2.write_all(resp.as_bytes()).await; let _ = s2.write_all(body).await; drop(s2);
             // Attempt 3 (for max_attempts=1): truncated 200 body again.
             let (mut s3, _) = listener.accept().await.unwrap(); let _ = s3.read(&mut buf).await;
@@ -544,9 +643,11 @@ mod tests {
             native:false, tls_ca: None, tls_client_cert: None, tls_client_key: None,
         }; let hc = HttpClient::new(&conn, 2).await.unwrap();
         // With max_attempts=2: attempt 1 truncated body triggers retry and attempt 2 succeeds.
-        let (v, _): (Value, _) = hc.post_json("/v1/query", &[], &json!({"sql": "SELECT 42", "params": []}), 2).await.unwrap();
+        let (v, info): (Value, _) = hc.post_json("/v1/query", &[("idempotency-key", "retry".into())], &json!({"sql": "SELECT 42", "params": []}), 2).await.unwrap();
         assert_eq!(v["rows"], json!([[42]]));
-        // With max_attempts=1: truncated 200 body MUST return Err (never Ok(("", dist))).
+        assert!(info.replayed);
+        assert!(!info.distributed);
+        // With max_attempts=1 a truncated 200 body must return an error.
         let err = hc.post_raw("/v1/query", &[], &json!({"sql": "SELECT 42", "params": []}), 1).await;
         assert!(err.is_err(), "truncated HTTP 200 body must return Err, got {err:?}"); srv.await.unwrap();
     }

@@ -84,7 +84,7 @@ impl Job {
         }
         Ok(())
     }
-    async fn build(&self, lsn_a: Lsn, final_idem: Option<(String, Bytes)>) -> DbResult<u64> {
+    async fn build(&self, lsn_a: Lsn, final_idem: Option<(String, Bytes)>, receipt: Option<String>) -> DbResult<(u64, Lsn)> {
         let (eng, tm, cat, ten) = &self.0.0; let (tid, (d, t, exp), idx, id) = (self.1.tenant_id, &self.2, &self.3, self.3.index_id);
         let (ss, nf) = (tm.scoped_storage(tid), || E::TableNotFound(t.clone())); let sc = cat.get_table_arc(tid, d, t, None).await?.ok_or_else(nf)?;
         sem!(if sc.table_id != *exp, "online index build aborted: table '{t}' was replaced"); self.wait_rw_snaps(lsn_a, true).await?;
@@ -109,11 +109,12 @@ impl Job {
             }); scanned += n; self.upd_job(|j| j.rows_scanned = scanned); if raw.len() < 256 { break; }
             cur = [&last[..], &[0u8]].concat().into();
         }
-        self.chk_cancel()?; let _ = retry_tx!(self, 4, 20, final_idem.clone(), |tx| {
+        self.chk_cancel()?; let (_, lsn) = retry_tx!(self, 4, 20, final_idem.clone(), |tx| {
+            if let Some(id) = &receipt { tx.set_commit_receipt(id.clone()); }
             self.chk_cancel()?; let mut cs = self.0.upd(tid, d, t, &mut tx).await?.ok_or_else(nf)?;
             sem!(if !eq(&cs), "online index finalize aborted: schema changed on '{t}'"); let e = || E::IndexNotFound(idx.name.clone());
             let f = cs.indexes.iter_mut().find(|i| i.index_id == id); f.ok_or_else(e)?.state = Ready; self.0.save(tid, &cs, &mut tx).await
-        }); Ok(scanned)
+        }); Ok((scanned, lsn))
     }
     async fn detach(&self) -> DbResult<(Option<u32>, Lsn)> {
         let (tid, (d, t, exp), iid) = (self.1.tenant_id, &self.2, self.3.index_id); Ok(retry_tx!(self, 8, 20, None, |tx| {
@@ -137,9 +138,9 @@ impl Job {
             Ok(next)
         }); Ok(next)
     }
-    async fn run(self, lsn_a: Lsn, idem: Option<(String, Bytes)>) -> DbResult<()> {
-        let err = match self.build(lsn_a, idem).await {
-            Ok(n) => { self.upd_job(|j| (j.state, j.rows_scanned) = ("ready".into(), n)); return Ok(()); }
+    async fn run(self, lsn_a: Lsn, idem: Option<(String, Bytes)>, receipt: Option<String>) -> DbResult<Lsn> {
+        let err = match self.build(lsn_a, idem, receipt).await {
+            Ok((n, lsn)) => { self.upd_job(|j| (j.state, j.rows_scanned) = ("ready".into(), n)); return Ok(lsn); }
             Err(e) => e,
         }; if let Ok((Some(ti), d)) = self.detach().await {
             let (tid, id) = (self.1.tenant_id, self.3.index_id); if self.wait_rw_snaps(d, false).await.is_ok() {
@@ -155,13 +156,24 @@ impl Job {
         let msg = err.to_string(); self.upd_job(|j| (j.state = "failed".into(), j.error = Some(msg)).0); Err(err)
     }
 }
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+type IndexIdem = Option<(String, Box<dyn FnOnce(&IndexBuildJob, Lsn) -> Bytes + Send>)>;
+#[allow(clippy::too_many_arguments)]
 pub async fn start_online_create_index(
     eng: Arc<dyn StorageEngine>, tm: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
     jobs: Arc<IndexJobRegistry>, tmem: Arc<AtomicU64>, tenant: TenantContext, db: String,
     ci: sqlparser::ast::CreateIndex, inverted_index_hint: bool, bi: usize, async_mode: bool,
-    mut idem: Option<(String, Box<dyn FnOnce(&IndexBuildJob, Lsn) -> Bytes + Send>)>,
+    idem: IndexIdem,
 ) -> DbResult<IndexBuildJob> {
+    start_online_create_index_with_receipt(eng, tm, cat, ten, jobs, tmem, tenant, db, ci,
+        inverted_index_hint, bi, async_mode, idem, None).await.map(|(job, _)| job)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_online_create_index_with_receipt(
+    eng: Arc<dyn StorageEngine>, tm: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
+    jobs: Arc<IndexJobRegistry>, tmem: Arc<AtomicU64>, tenant: TenantContext, db: String,
+    ci: sqlparser::ast::CreateIndex, inverted_index_hint: bool, bi: usize, async_mode: bool,
+    mut idem: IndexIdem, mut receipt: Option<String>,
+) -> DbResult<(IndexBuildJob, Lsn)> {
     let env = Env((eng, tm, cat, ten), jobs.clone(), bi); let (tid, jid) = (tenant.tenant_id, short_id("idxjob", 12));
     let tn = object_name_last(&ci.table_name); let (tbl, table_id, ini, idx, lsn) = {
         let (_g, mut tx) = env.begin_tx(&tenant, false).await?; let nf = || E::TableNotFound(tn.clone());
@@ -171,11 +183,18 @@ pub async fn start_online_create_index(
         }
         let def = || format!("idx_{}", sc.next_index_id); let name = ci.name.as_ref().map_or_else(def, object_name_last);
         let dup = |i: &IndexDef| i.name.eq_ignore_ascii_case(&name); if sc.indexes.iter().any(dup) {
-            let j = ci.if_not_exists.then(|| mk_job("noop", tid, &db, &tn, &name, "ready")); return j.ok_or(E::IndexExists(name));
+            if !ci.if_not_exists { return Err(E::IndexExists(name)); }
+            let job = mk_job("noop", tid, &db, &tn, &name, "ready");
+            if let Some(id) = receipt { tx.set_commit_receipt(id); }
+            let rts = tx.read_ts;
+            let lsn = tx.commit(Sync, idem.map(|(k, f)| (k, f(&job, rts)))).await?;
+            return Ok((job, lsn));
         }
         let idx = build_index_def(&sc, &ci, inverted_index_hint, WriteOnly)?; sc.next_index_id += 1;
         sc.indexes.push(idx.clone()); env.save(tid, &sc, &mut tx).await?;
         let ini = mk_job(&jid, tid, &db, &sc.name, &name, "backfilling"); let (rts, ia) = (tx.read_ts, async_mode.then(|| idem.take()).flatten());
+        // Async acknowledges the job submission. Sync acknowledges the Ready transition.
+        if async_mode && let Some(id) = receipt.take() { tx.set_commit_receipt(id); }
         let lsn = tx.commit(Sync, ia.map(|(k, f)| (k, f(&ini, rts)))).await?; jobs.insert(jid.clone(), ini.clone());
         (sc.name, sc.table_id, ini, idx, lsn)
     }; if jobs.len() > 256 {
@@ -187,11 +206,12 @@ pub async fn start_online_create_index(
     let bg_eng = env.0.0.clone();
     let job = Job(env, tenant, (db, tbl, table_id), idx, jid.clone(), tmem, cancel.clone()); let (tx_o, rx_o) = tokio::sync::oneshot::channel();
     let (jg_reg, jg_id) = (jobs.clone(), jid.clone());
-    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = tx_o.send(job.run(lsn, fi).await); })); if async_mode { return Ok(ini); }
+    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = tx_o.send(job.run(lsn, fi, receipt).await); }));
+    if async_mode { return Ok((ini, lsn)); }
     struct SyncGuard(Arc<AtomicBool>, bool);
     impl Drop for SyncGuard { fn drop(&mut self) { if !self.1 { self.0.store(true, Ordering::Release); } } }
     let mut sg = SyncGuard(cancel, false); let ab = |_| E::Internal("online index build task aborted".into());
-    let res = rx_o.await.map_err(ab)?; sg.1 = true; res?; Ok(jobs.get(&jid).map_or(ini, |e| e.value().clone()))
+    let res = rx_o.await.map_err(ab)?; sg.1 = true; Ok((jobs.get(&jid).map_or(ini, |e| e.value().clone()), res?))
 }
 pub async fn recover_orphan_write_only_indexes(
     eng: Arc<dyn StorageEngine>, tm: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
@@ -218,7 +238,7 @@ pub async fn recover_orphan_write_only_indexes(
                     let bg_eng = env.0.0.clone();
                     let job = Job(env.clone(), tc.clone(), meta, idx.clone(), id.clone(), tmem.counter_for(tc.tenant_id), j.cancel.clone());
                     let (jg_reg, jg_id) = (jobs.clone(), id.clone()); let _ = (jobs.insert(id, j), recovered += 1);
-                    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = job.run(lsn, None).await; }));
+                    bg_eng.spawn_background(Box::pin(async move { let _jg = JobGuard(jg_reg, jg_id); let _ = job.run(lsn, None, None).await; }));
                 }
             }
         }
