@@ -10,7 +10,7 @@ use simpledb_common::{
     DbError, DbResult, TenantId, codec, config::DistributedConfig, native::Mode, now_unix_ms,
 };
 use simpledb_server::{
-    internal_dist::native::Resolved,
+    internal_dist::native::{CommitFastOutcome, Resolved},
     native::{Cluster, DataRead, DataReply, Snapshot},
 };
 use simpledb_storage::{
@@ -24,6 +24,10 @@ use uuid::Uuid;
 // the validated W3C trace ID into its optional proof audit.
 tokio::task_local! { static TRACE_ID: String; }
 pub type Changes = BTreeMap<u64, Vec<WriteOp>>;
+enum CommitOutcome {
+    Full(Box<Resolved>),
+    FastAsync(u64),
+}
 pub struct TxnRouter {
     pub cluster: Arc<Cluster>,
     pub config: DistributedConfig,
@@ -94,9 +98,13 @@ impl TxnRouter {
         })
     }
     pub async fn commit(&self, p: &Plan, ops: Changes, budget: Duration) -> DbResult<Resolved> {
-        self.commit_for_statement(p, ops, budget, false, None)
-            .await
-            .map(|(r, _)| r)
+        let (res, _) = self
+            .commit_for_statement_inner(p, ops, budget, false, None, false, false)
+            .await?;
+        match res {
+            CommitOutcome::Full(r) => Ok(*r),
+            CommitOutcome::FastAsync(_) => Err(DbError::CommitOutcomeUnknown(p.id.to_string())),
+        }
     }
     async fn commit_for_statement(
         &self,
@@ -105,7 +113,28 @@ impl TxnRouter {
         budget: Duration,
         pin_next: bool,
         absent: Option<Bytes>,
-    ) -> DbResult<(Resolved, Option<Snapshot>)> {
+        absent_batch: bool,
+    ) -> DbResult<(u64, Option<Snapshot>)> {
+        let (res, next) = self
+            .commit_for_statement_inner(p, ops, budget, pin_next, absent, absent_batch, true)
+            .await?;
+        let ts = match res {
+            CommitOutcome::Full(r) => r.verdict.commit.ok_or(DbError::WriterFenced)?,
+            CommitOutcome::FastAsync(ts) => ts,
+        };
+        Ok((ts, next))
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_for_statement_inner(
+        &self,
+        p: &Plan,
+        ops: Changes,
+        budget: Duration,
+        pin_next: bool,
+        absent: Option<Bytes>,
+        absent_batch: bool,
+        allow_fast_1rtt: bool,
+    ) -> DbResult<(CommitOutcome, Option<Snapshot>)> {
         let c = self.cluster.clone();
         let p = p.clone();
         let id = p.id;
@@ -125,11 +154,38 @@ impl TxnRouter {
             let commit_guard = ownership;
             let commit_tc = parent_tc.as_ref().map(|tc| tc.child_span());
             let run_commit = async {
-                let (v, next) = match c
-                    .commit_statement_async_complete(&p, ops, pin_next, absent)
-                    .await
-                {
-                    Ok(v) => v,
+                let outcome = if allow_fast_1rtt && p.protocol == Protocol::AsyncOneRtt {
+                    c.commit_statement_1rtt_ex(&p, ops, pin_next, absent, absent_batch)
+                        .await
+                } else {
+                    c.commit_statement_async_complete_ex(&p, ops, pin_next, absent, absent_batch)
+                        .await
+                        .map(|(v, next)| CommitFastOutcome::Decided(Box::new(v), next))
+                };
+                let (v, next) = match outcome {
+                    Ok(CommitFastOutcome::AsyncOneRtt {
+                        plan,
+                        commit_ts,
+                        prepared,
+                    }) => {
+                        let cluster = c.clone();
+                        let retained = commit_guard.clone();
+                        tokio::spawn(async move {
+                            let _guard = retained;
+                            if let Err(e) = cluster
+                                .finalize_async_1rtt(&plan, commit_ts, prepared)
+                                .await
+                            {
+                                tracing::debug!(
+                                    %e,
+                                    tx=%plan.id,
+                                    "async 1-RTT background finalization pending recovery"
+                                );
+                            }
+                        });
+                        return Ok((None, CommitOutcome::FastAsync(commit_ts), None));
+                    }
+                    Ok(CommitFastOutcome::Decided(v, next)) => (*v, next),
                     Err(DbError::CommitOutcomeUnknown(_)) => {
                         // A quorum can be changing leaders while the first status
                         // probe runs. Only poll the same primary and the same plan.
@@ -156,12 +212,12 @@ impl TxnRouter {
                     }
                     Err(e) => return Err(e),
                 };
-                if p.protocol == Protocol::Async {
+                if matches!(p.protocol, Protocol::Async | Protocol::AsyncOneRtt) {
                     let (cluster, decision) = (c.clone(), v.clone());
                     let retained = commit_guard.clone();
                     tokio::spawn(async move {
                         let _guard = retained;
-                        if let Err(e) = cluster.complete_secondaries(&decision).await {
+                        if let Err(e) = cluster.complete_secondaries_async_primary(&decision).await {
                             tracing::debug!(%e, tx=%decision.plan.id, "secondary repair pending");
                         }
                     });
@@ -175,7 +231,7 @@ impl TxnRouter {
                 if v.commit.is_none() {
                     return Err(DbError::TransactionAborted(id.to_string()));
                 }
-                Ok((v, r, next))
+                Ok((Some(v), CommitOutcome::Full(Box::new(r)), next))
             };
             let commit_res = if let Some(ref ctc) = commit_tc {
                 simpledb_server::otel::CURRENT_TRACE
@@ -191,6 +247,7 @@ impl TxnRouter {
                     Protocol::One => "1pc",
                     Protocol::Two => "2pc",
                     Protocol::Async => "async",
+                    Protocol::AsyncOneRtt => "async_1rtt",
                 };
                 let (ok, outcome_lbl, err_msg) = match &commit_res {
                     Ok(_) => (true, "committed", None),
@@ -216,14 +273,16 @@ impl TxnRouter {
                     },
                 );
             }
-            let (v, r, next) = commit_res?;
+            let (v_opt, r, next) = commit_res?;
             // Never log SQL, keys or row values. An offline audit must check
             // every involved group, including the prepared secondary redo.
-            if let Some(trace) = trace {
+            if let Some(trace) = trace
+                && let (Some(v), CommitOutcome::Full(resolved)) = (v_opt, &r)
+            {
                 let positions = std::iter::once(v.applied.position)
                     .chain(v.prepared.values().map(|part| part.applied.position))
                     .collect::<Vec<_>>();
-                let proof = r.protection.as_ref().map(|p| (p.sequence, p.manifest));
+                let proof = resolved.protection.as_ref().map(|p| (p.sequence, p.manifest));
                 if let Ok(row) = serde_json::to_string(&(
                     v.commit,
                     p.round,

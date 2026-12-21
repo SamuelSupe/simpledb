@@ -35,6 +35,7 @@ impl Collector {
         }
         tokio::pin!(finish);
         let mut keys = BTreeSet::new();
+        let mut fast_update_keys = BTreeSet::new();
         let mut ids = BTreeSet::new();
         while self.buffer.len() < width {
             let next = tokio::select! {
@@ -43,8 +44,34 @@ impl Collector {
                 w=self.rx.recv()=>w,
             };
             let Some(w) = next else { break };
-            let stop = !matches!(&w.step,Step::Start{writes,plan,..} if plan.protocol==Protocol::One &&
-              ids.insert(plan.id) && writes.iter().all(|op|keys.insert(op.key().clone())))
+            let compatible = if let Some(op) = &w.fast_op {
+                let rck = op.receipt_key();
+                let id_ok = ids.insert(w.fast_id);
+                let rck_ok = !fast_update_keys.contains(rck) && keys.insert(rck.clone());
+                let row_ok = if op.is_atomic_update() {
+                    let rk = op.single_row_key().expect("atomic update row key");
+                    !keys.contains(rk) && {
+                        fast_update_keys.insert(rk.clone());
+                        true
+                    }
+                } else {
+                    let mut ok = true;
+                    op.for_each_row_key(|rk| {
+                        if fast_update_keys.contains(rk) || !keys.insert(rk.clone()) {
+                            ok = false;
+                        }
+                    });
+                    ok
+                };
+                id_ok && rck_ok && row_ok
+            } else if w.raw_action.is_some() {
+                false
+            } else {
+                matches!(&w.step, Step::Start { writes, plan, .. } if plan.protocol == Protocol::One
+                    && ids.insert(plan.id)
+                    && writes.iter().all(|op| !fast_update_keys.contains(op.key()) && keys.insert(op.key().clone())))
+            };
+            let stop = !compatible
                 || self
                     .buffer
                     .front()

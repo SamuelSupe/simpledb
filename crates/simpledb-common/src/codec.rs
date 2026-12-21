@@ -455,6 +455,128 @@ pub fn try_encode_row_inline_ref(row: &[Datum]) -> DbResult<Bytes> {
     }
     Ok(o.freeze())
 }
+
+pub const WIRE_QUERY_BIN_CONTENT_TYPE: &str = "application/x-simpledb-bin";
+const WIRE_QUERY_BIN_MAGIC: [u8; 4] = *b"SDB1";
+
+#[derive(Debug, Clone)]
+pub struct DecodedBinaryQueryResp {
+    pub columns: Vec<crate::ColumnMeta>,
+    pub rows: Vec<Vec<Datum>>,
+    pub rows_affected: u64,
+    pub last_insert_id: Option<u64>,
+    pub lsn: u64,
+    pub commit_lsn: u64,
+    pub new_database: Option<String>,
+}
+
+/// Compact binary `/v1/query` response encoder for internal Proxy <-> Server transport.
+/// Avoids JSON string escaping and `serde_json::Value` allocations while preserving all `Datum` variants.
+pub fn encode_binary_query_resp(
+    columns: &[crate::ColumnMeta],
+    rows: &[Vec<Datum>],
+    rows_affected: u64,
+    last_insert_id: Option<u64>,
+    lsn: u64,
+    commit_lsn: u64,
+    new_database: Option<&str>,
+) -> DbResult<Bytes> {
+    let mut out = BytesMut::with_capacity(64 + columns.len() * 24 + rows.len() * 64);
+    out.put_slice(&WIRE_QUERY_BIN_MAGIC);
+    let flags = u8::from(last_insert_id.is_some()) | (u8::from(new_database.is_some()) << 1);
+    out.put_u8(flags);
+    out.put_u64_le(lsn);
+    out.put_u64_le(commit_lsn);
+    out.put_u64_le(rows_affected);
+    if let Some(lid) = last_insert_id {
+        out.put_u64_le(lid);
+    }
+    if let Some(db) = new_database {
+        let len = u32::try_from(db.len()).map_err(|_| cor("database name too long"))?;
+        out.put_u32_le(len);
+        out.put_slice(db.as_bytes());
+    }
+    let col_n = u32::try_from(columns.len()).map_err(|_| cor("too many columns"))?;
+    out.put_u32_le(col_n);
+    for c in columns {
+        let nl = u32::try_from(c.name.len()).map_err(|_| cor("column name too long"))?;
+        let tl = u32::try_from(c.data_type.len()).map_err(|_| cor("column type too long"))?;
+        out.put_u32_le(nl);
+        out.put_slice(c.name.as_bytes());
+        out.put_u32_le(tl);
+        out.put_slice(c.data_type.as_bytes());
+    }
+    let row_n = u32::try_from(rows.len()).map_err(|_| cor("too many rows"))?;
+    out.put_u32_le(row_n);
+    for row in rows {
+        let count = u16::try_from(row.len()).map_err(|_| cor("row column count exceeds u16::MAX"))?;
+        let len_pos = out.len();
+        out.put_u32_le(0);
+        let start = out.len();
+        out.put_u16_le(count);
+        for d in row {
+            encode_inline_datum(d, &mut out);
+        }
+        let body_len = u32::try_from(out.len() - start).map_err(|_| cor("encoded row exceeds u32::MAX"))?;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+    Ok(out.freeze())
+}
+
+pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp> {
+    let buf = raw.as_ref();
+    let mut pos = 0usize;
+    let magic = take(buf, &mut pos, 4)?;
+    ensure!(magic == WIRE_QUERY_BIN_MAGIC => cor("invalid binary query response magic"));
+    let flags = take(buf, &mut pos, 1)?[0];
+    let lsn = rd_le!(buf, &mut pos, u64);
+    let commit_lsn = rd_le!(buf, &mut pos, u64);
+    let rows_affected = rd_le!(buf, &mut pos, u64);
+    let last_insert_id = if (flags & 1) != 0 {
+        Some(rd_le!(buf, &mut pos, u64))
+    } else {
+        None
+    };
+    let new_database = if (flags & 2) != 0 {
+        Some(take_s(buf, &mut pos)?.to_owned())
+    } else {
+        None
+    };
+    let col_n = rd_le!(buf, &mut pos, u32) as usize;
+    let mut columns = Vec::with_capacity(col_n.min(256));
+    for _ in 0..col_n {
+        let name = take_s(buf, &mut pos)?.to_owned();
+        let data_type = take_s(buf, &mut pos)?.to_owned();
+        columns.push(crate::ColumnMeta { name, data_type });
+    }
+    let row_n = rd_le!(buf, &mut pos, u32) as usize;
+    let mut rows = Vec::with_capacity(row_n.min(4096));
+    for _ in 0..row_n {
+        let rlen = rd_le!(buf, &mut pos, u32) as usize;
+        ensure!(pos.checked_add(rlen).is_some_and(|e| e <= buf.len()) => cor("truncated binary query row"));
+        let row_slice = raw.slice(pos..pos + rlen);
+        pos += rlen;
+        let mut vals = Vec::with_capacity(columns.len());
+        decode_cells_core(&row_slice, Some(&row_slice), None, |_, cell| {
+            if let StoredCell::Inline(d) = cell {
+                vals.push(d);
+            } else {
+                vals.push(Datum::Null);
+            }
+        })?;
+        rows.push(vals);
+    }
+    ensure!(pos == buf.len() => cor("trailing bytes in binary query response"));
+    Ok(DecodedBinaryQueryResp {
+        columns,
+        rows,
+        rows_affected,
+        last_insert_id,
+        lsn,
+        commit_lsn,
+        new_database,
+    })
+}
 pub fn encode_row_cells(cells: &[StoredCell]) -> Bytes { try_encode_row_cells(cells).expect("row cell count exceeds u16::MAX") }
 pub type DecodedRowDatums = (Vec<Datum>, Vec<(usize, BlobRef)>);
 fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>, mut on_cell: impl FnMut(usize, StoredCell)) -> DbResult<usize> {
@@ -520,6 +642,133 @@ pub fn extract_int_cols_from_row(raw: &[u8], targets: &[usize], max_target: usiz
         for (slot, &t) in targets.iter().enumerate() { if t == idx { out[slot] = val; } }
     }
     Ok(true)
+}
+
+/// Compact column-level patch for leader-side atomic Read-Modify-Write updates.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum RowColPatch {
+    /// Apply `col = col +/- delta` to a signed integer column with exact domain bounds.
+    IntDelta {
+        col_idx: u16,
+        delta: i64,
+        sub: bool,
+        min: i64,
+        max: i64,
+        not_null: bool,
+    },
+    /// Replace a column with a pre-cast, validated inline `Datum`.
+    SetDatum {
+        col_idx: u16,
+        value: Datum,
+    },
+}
+
+/// Apply `patches` directly to an encoded row payload on the shard leader.
+/// Returns `Ok(None)` when the row requires full schema-aware fallback (short legacy row,
+/// out-of-line `BlobRef`, or unexpected cell tag). Preserves exact NULL and overflow errors.
+pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatch]) -> DbResult<Option<Bytes>> {
+    if patches.is_empty() {
+        return Ok(Some(Bytes::copy_from_slice(raw)));
+    }
+    let mut pos = 0usize;
+    let count = rd_le!(raw, &mut pos, u16) as usize;
+    if count < expected_cols {
+        return Ok(None);
+    }
+    // Ultra-fast in-place path: all patches are IntDelta -> zero Vec<StoredCell> decoding.
+    if patches.iter().all(|p| matches!(p, RowColPatch::IntDelta { .. })) {
+        let max_col = patches
+            .iter()
+            .map(|p| match p {
+                RowColPatch::IntDelta { col_idx, .. } => *col_idx as usize,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if max_col >= count {
+            return Ok(None);
+        }
+        let mut buf: Option<BytesMut> = None;
+        for idx in 0..=max_col {
+            let tag = take(raw, &mut pos, 1)?[0];
+            let mut matched = false;
+            for p in patches {
+                let RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } = *p else { continue };
+                if col_idx as usize != idx {
+                    continue;
+                }
+                matched = true;
+                match tag {
+                    CELL_NULL => {
+                        if not_null {
+                            return Err(DbError::NotNullViolation(format!("col#{col_idx}")));
+                        }
+                    }
+                    CELL_INT64 => {
+                        let val_off = pos;
+                        if val_off + 8 > raw.len() {
+                            return Err(cor("truncated INT64 cell in row"));
+                        }
+                        let cur_bytes = match buf.as_ref() {
+                            Some(b) => &b[val_off..val_off + 8],
+                            None => &raw[val_off..val_off + 8],
+                        };
+                        let cur = i64::from_le_bytes(cur_bytes.try_into().unwrap());
+                        let next = if sub { cur.checked_sub(delta) } else { cur.checked_add(delta) }
+                            .filter(|&v| v >= min && v <= max)
+                            .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
+                        let out = buf.get_or_insert_with(|| BytesMut::from(raw));
+                        out[val_off..val_off + 8].copy_from_slice(&next.to_le_bytes());
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            if matched && tag == CELL_INT64 {
+                pos += 8;
+            } else if !matched || tag != CELL_NULL {
+                skip_cell(raw, &mut pos, tag)?;
+            }
+        }
+        return Ok(Some(match buf {
+            Some(b) => b.freeze(),
+            None => Bytes::copy_from_slice(raw),
+        }));
+    }
+    // General inline path for SetDatum or mixed IntDelta + SetDatum.
+    let mut cells = Vec::with_capacity(count);
+    decode_cells_core(raw, None, None, |_, c| cells.push(c))?;
+    if cells.len() < expected_cols {
+        return Ok(None);
+    }
+    for p in patches {
+        match p {
+            RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } => {
+                let Some(cell) = cells.get_mut(*col_idx as usize) else { return Ok(None); };
+                match cell {
+                    StoredCell::Inline(Datum::Null) => {
+                        if *not_null {
+                            return Err(DbError::NotNullViolation(format!("col#{col_idx}")));
+                        }
+                    }
+                    StoredCell::Inline(Datum::Int64(cur)) => {
+                        let next = if *sub { cur.checked_sub(*delta) } else { cur.checked_add(*delta) }
+                            .filter(|&v| v >= *min && v <= *max)
+                            .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
+                        *cur = next;
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            RowColPatch::SetDatum { col_idx, value } => {
+                let Some(cell) = cells.get_mut(*col_idx as usize) else { return Ok(None); };
+                if matches!(cell, StoredCell::BlobRef(_)) {
+                    return Ok(None);
+                }
+                *cell = StoredCell::Inline(value.clone());
+            }
+        }
+    }
+    Ok(Some(try_encode_row_cells(&cells)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -970,4 +1219,194 @@ pub mod cell_tags {
     pub const TIMESTAMP: u8 = super::CELL_TIMESTAMP;
     pub const UINT64: u8 = super::CELL_UINT64;
     pub const ENUM: u8 = super::CELL_ENUM;
+}
+
+#[cfg(test)]
+mod patch_row_tests {
+    use super::*;
+
+    fn decode_inline(raw: &[u8]) -> Vec<Datum> {
+        let mut out = Vec::new();
+        decode_cells_core(raw, None, None, |_, c| match c {
+            StoredCell::Inline(d) => out.push(d),
+            StoredCell::BlobRef(_) => panic!("unexpected blob ref"),
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn patch_encoded_row_int_delta_inplace_and_overflow() {
+        let row = vec![
+            Datum::Int64(42),
+            Datum::String("alice".into()),
+            Datum::Int64(1000),
+            Datum::Null,
+        ];
+        let encoded = encode_row_inline_datums(&row);
+        // Fast in-place IntDelta patch on col 2 (+250)
+        let patched = patch_encoded_row(
+            &encoded,
+            4,
+            &[RowColPatch::IntDelta {
+                col_idx: 2,
+                delta: 250,
+                sub: false,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: true,
+            }],
+        )
+        .unwrap()
+        .expect("should patch in-place");
+        assert_eq!(patched.len(), encoded.len());
+        assert_eq!(
+            decode_inline(&patched),
+            vec![
+                Datum::Int64(42),
+                Datum::String("alice".into()),
+                Datum::Int64(1250),
+                Datum::Null,
+            ]
+        );
+        // Subtraction delta (-1500)
+        let patched2 = patch_encoded_row(
+            &patched,
+            4,
+            &[RowColPatch::IntDelta {
+                col_idx: 2,
+                delta: 1500,
+                sub: true,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: true,
+            }],
+        )
+        .unwrap()
+        .expect("should patch subtraction delta");
+        assert_eq!(decode_inline(&patched2)[2], Datum::Int64(-250));
+        // Overflow must return DataOutOfRange error
+        let max_row = encode_row_inline_datums(&[Datum::Int64(i64::MAX)]);
+        let err = patch_encoded_row(
+            &max_row,
+            1,
+            &[RowColPatch::IntDelta {
+                col_idx: 0,
+                delta: 1,
+                sub: false,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: true,
+            }],
+        );
+        assert!(matches!(err, Err(DbError::DataOutOfRange(_))));
+        // NULL + delta stays NULL when nullable, rejects with NotNullViolation when not_null
+        let null_patched = patch_encoded_row(
+            &encoded,
+            4,
+            &[RowColPatch::IntDelta {
+                col_idx: 3,
+                delta: 10,
+                sub: false,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: false,
+            }],
+        )
+        .unwrap()
+        .expect("null delta keeps null");
+        assert_eq!(decode_inline(&null_patched)[3], Datum::Null);
+        let nn_err = patch_encoded_row(
+            &encoded,
+            4,
+            &[RowColPatch::IntDelta {
+                col_idx: 3,
+                delta: 10,
+                sub: false,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: true,
+            }],
+        );
+        assert!(matches!(nn_err, Err(DbError::NotNullViolation(_))));
+    }
+
+    #[test]
+    fn patch_encoded_row_set_datum_and_legacy_fallback() {
+        let row = vec![
+            Datum::Int64(7),
+            Datum::String("short".into()),
+            Datum::Int64(99),
+        ];
+        let encoded = encode_row_inline_datums(&row);
+        let patched = patch_encoded_row(
+            &encoded,
+            3,
+            &[
+                RowColPatch::SetDatum {
+                    col_idx: 1,
+                    value: Datum::String("much_longer_payload".into()),
+                },
+                RowColPatch::IntDelta {
+                    col_idx: 2,
+                    delta: 9,
+                    sub: true,
+                    min: i64::MIN,
+                    max: i64::MAX,
+                    not_null: true,
+                },
+            ],
+        )
+        .unwrap()
+        .expect("should rebuild row with SetDatum + IntDelta");
+        assert_eq!(
+            decode_inline(&patched),
+            vec![
+                Datum::Int64(7),
+                Datum::String("much_longer_payload".into()),
+                Datum::Int64(90),
+            ]
+        );
+        // Legacy short row (count < expected_cols) cleanly returns Ok(None) for fallback
+        let fallback = patch_encoded_row(
+            &encoded,
+            5,
+            &[RowColPatch::IntDelta {
+                col_idx: 2,
+                delta: 1,
+                sub: false,
+                min: i64::MIN,
+                max: i64::MAX,
+                not_null: false,
+            }],
+        )
+        .unwrap();
+        assert!(fallback.is_none());
+    }
+
+    #[test]
+    fn binary_query_resp_roundtrips_all_datum_variants() {
+        let cols = vec![
+            crate::ColumnMeta { name: "id".into(), data_type: "BIGINT".into() },
+            crate::ColumnMeta { name: "name".into(), data_type: "VARCHAR(32)".into() },
+            crate::ColumnMeta { name: "meta".into(), data_type: "JSON".into() },
+        ];
+        let jb = Jsonb::from_json_str(r#"{"city":"tokyo","v":24}"#).unwrap();
+        let rows = vec![
+            vec![Datum::Int64(42), Datum::String("hello".into()), Datum::Jsonb(jb)],
+            vec![Datum::Null, Datum::Bool(true), Datum::Bytes(Bytes::from_static(b"abc"))],
+            vec![Datum::UInt64(99), Datum::Float64(3.25), Datum::Date(19700)],
+            vec![Datum::Timestamp(1_700_000_000_000_000), Datum::Decimal(Decimal::new(1234, 2)), Datum::Enum(1, "pro".into())],
+        ];
+        let raw = encode_binary_query_resp(&cols, &rows, 4, Some(77), 12345, 0, Some("bench")).unwrap();
+        let dec = decode_binary_query_resp(&raw).unwrap();
+        assert_eq!(dec.columns.len(), 3);
+        assert_eq!(dec.columns[1].name, "name");
+        assert_eq!(dec.rows, rows);
+        assert_eq!(dec.rows_affected, 4);
+        assert_eq!(dec.last_insert_id, Some(77));
+        assert_eq!(dec.lsn, 12345);
+        assert_eq!(dec.commit_lsn, 0);
+        assert_eq!(dec.new_database.as_deref(), Some("bench"));
+    }
 }

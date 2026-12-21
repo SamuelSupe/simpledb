@@ -338,7 +338,7 @@ pub fn estimate_leaf_join_cost(schema: &TableSchema, pushed_filters: usize) -> f
 }
 
 /// Cardinality prior for plans without persisted global statistics.
-pub(crate) fn estimate_leaf_rows(schema: &TableSchema, pushed_filters: usize) -> f64 {
+pub fn estimate_leaf_rows(schema: &TableSchema, pushed_filters: usize) -> f64 {
     let base_rows = if schema.primary_key.len() >= 2 {
         400_000.0
     } else if schema.columns.len() >= 8 {

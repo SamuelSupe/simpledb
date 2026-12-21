@@ -589,11 +589,36 @@ fns! {
     }
     fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantSummary { TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id)) }
     fn attach_lsn_pair(resp: &mut Response, rt: &NodeRuntime) { attach_db_headers(resp, rt.sql.storage().visible_lsn(), rt.role, 0.0); attach_durable_lsn_header(resp, rt.sql.storage().durable_lsn()); }
-    fn finish_single_sql(s: &AppState, tr: TenantReq, route: (&'static str, &'static str), db: &str, lbl: &str, is_ddl: bool, res: DbResult<ExecutionOutput>) -> Response {
+    #[allow(clippy::too_many_arguments)]
+    fn finish_single_sql(s: &AppState, tr: TenantReq, route: (&'static str, &'static str), db: &str, lbl: &str, is_ddl: bool, want_bin: bool, res: DbResult<ExecutionOutput>) -> Response {
         let out = match res { Ok(o) => o, Err(e) => return tr.err_resp_sql(s, route, (db, lbl), e, 0, None) }; if out.executed_ddl || is_ddl { tr.audit_ddl(s, db, lbl); }
         let (rows, lsn, ms) = (out.rows.len() as u64, out.lsn, tr.exec_ms());
         let kind_idx = if out.executed_ddl || is_ddl { 2 } else { usize::from(tr.is_write) };
-        let resp = encode_query_response_json(&out, tr.rt.role, ms);
+        let resp = if want_bin
+            && out.results.is_empty()
+            && let Ok(bin) = simpledb_common::codec::encode_binary_query_resp(
+                &out.columns,
+                &out.rows,
+                out.rows_affected,
+                out.last_insert_id,
+                out.lsn,
+                0,
+                out.new_database.as_deref(),
+            )
+        {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(
+                        simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE,
+                    ),
+                )
+                .body(Body::from(bin))
+                .unwrap()
+        } else {
+            encode_query_response_json(&out, tr.rt.role, ms)
+        };
         tr.finish_ok_kind_profile(s, route, (db, lbl), (rows, lsn), kind_idx, out.exec_profile.as_ref(), resp)
     }
     fn encode_stream_hdr_parts(columns: &[simpledb_common::ColumnMeta], lsn: Lsn, role: NodeRole, rows_affected: u64) -> Bytes {
@@ -706,7 +731,9 @@ afns! {
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
             drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
-        let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, res);
+        let want_bin = header_str(&h, "accept")
+            .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, want_bin, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
         Ok(resp)
     }
@@ -825,7 +852,17 @@ afns! {
         let client_tx_id = tr.client_tx_id(&h, !tx_ro, false, &ik_pair);
         let (tx_id, prev) = (validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?, serde_json::to_value(mk_commit_tx_resp(0, 0.0)).unwrap_or_default());
         if let Some(ref rid) = client_tx_id { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
-        let res = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, prev, client_tx_id.clone())))).await;
+        let res = simpledb_storage::engine::FINAL_TX
+            .scope(
+                (),
+                tr.rt.sql.txn_manager().commit(
+                    tr.tenant.tenant_id,
+                    tx_id,
+                    extract_durability(&h, req.durability),
+                    ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, prev, client_tx_id.clone()))),
+                ),
+            )
+            .await;
         let mut resp = match res {
             Ok(lsn) => tr.ok_resp(Json(mk_commit_tx_resp(lsn, tr.exec_ms())).into_response(), lsn),
             Err(e) => tr.err_resp(&s, "simpledb.tx_commit", e),
@@ -845,7 +882,9 @@ afns! {
         let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
         opts.tx_receipt_id = client_tx_id.clone();
         let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_id)).await;
-        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, res);
+        let want_bin = header_str(&h, "accept")
+            .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, want_bin, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
         Ok(resp)
     }

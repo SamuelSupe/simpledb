@@ -212,6 +212,9 @@ impl Sequencer {
     }
 }
 impl Cluster {
+    pub fn instance(&self) -> Uuid {
+        self.clock.instance()
+    }
     // A plan may carry another ingress's snapshot. Count work on the
     // executing process. D fences still check the original snapshot owner.
     pub fn track_commit(&self) -> DbResult<Arc<CommitGuard>> {
@@ -313,6 +316,11 @@ impl Cluster {
         self.clock
             .max_m_ts
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[inline]
+    pub fn is_registered(&self) -> bool {
+        self.clock.readers.confirmed.load(Acquire) != 0
+            && !self.clock.readers.draining.load(Acquire)
     }
     fn note_m_ticket(&self, ticket: &Ticket) {
         if ticket.guard.identity == self.spec.identity && ticket.count > 0 {
@@ -482,7 +490,7 @@ impl Cluster {
     pub async fn clock_state(&self) -> DbResult<Summary> {
         summary(self.read_meta(MetaQuery::Admission(Query::Clock)).await?)
     }
-    pub(super) fn local_clock(&self) -> DbResult<Summary> {
+    pub(crate) fn local_clock(&self) -> DbResult<Summary> {
         summary(self.meta.query(&MetaQuery::Admission(Query::Clock))?)
     }
     async fn grant(

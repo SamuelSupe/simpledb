@@ -464,6 +464,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Async-DDL` | Request | Set to `true` to run `CREATE INDEX` backfill asynchronously. |
 | `X-DB-Timeout-Ms` | Request | Request timeout in ms. The body also accepts `timeout_ms`. A `/*+ MAX_EXECUTION_TIME(N) */` hint can shorten the limit for one statement. |
 | `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
+| `Accept: application/x-simpledb-bin` | Request | Optional compact binary response negotiation for single-statement OK results on `/v1/query` and `/v1/execute`. Automatically falls back to JSON for errors, multi-statement scripts, or older servers (used automatically by `simpledb-mysql-proxy`). |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role, and execution time in ms. |
 
 The ID returned by autocommit writes, prepared writes, batch transactions and read-write commits resolves to the original commit even when the statement matched zero rows. A replay carries `X-Idempotency-Replayed: true` and the recorded transaction ID. A different ID on the retry creates no additional commit. Replays omit the ID header for older receipts that did not record it.
@@ -986,7 +987,8 @@ EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY re
 - **Unified Isolation Semantics**: Single-node and distributed execution share identical `ReadCommitted`, `RepeatableRead` (default), and `StrictSnapshot` rules for snapshots, locking reads, read-your-own-writes, and per-key write-conflict protection.
 - **Atomic Batch Transactions (`/v1/tx/batch`)**: Single-shard batches take the **1PC fast path**; multi-shard batches execute **Percolator 2PC / Async Commit** with atomic `X-SimpleDB-Tx-Id` receipts, `Idempotency-Key` replay, and automatic orphan lock recovery.
 - **Interactive Global Transactions (`POST /v1/tx/begin`)**: Supports `repeatable_read`, `strict_snapshot`, and `read_committed`.
-- **Distributed Relational Execution & Bounded Spill**: Supports colocated joins, broadcast joins, batched PK lookups, disk-spilling partitioned hash joins (bounded by query memory quotas and a 1 GiB temp-file cap), two-stage partial aggregation, and distributed Top-K merges.
+- **Distributed Relational Execution & Bounded Spill**: Supports colocated joins, broadcast joins, compact star-schema dictionary broadcast pushdown (PAX-direct and `copr_cache`-friendly), batched `IN (...)` PK lookups, unified PK-ASC/DESC ordered `LIMIT` fast scans, disk-spilling partitioned hash joins (bounded by query memory quotas and a 1 GiB temp-file cap), two-stage partial aggregation, and distributed Top-K merges.
+- **High-Throughput Batch Ingestion**: Multi-row `INSERT` batches take the fast native write path with atomic leader-side uniqueness checks, including tables with `STORED` JSON generated columns, secondary B-tree indexes, and batch-prewarmed JSON inverted indexes.
 - **History GC & S3 Disaster Recovery**: Advance MVCC history watermarks via `simpledb cluster gc-native`, and validate or rebuild clusters from S3 via `verify-native-base`, `inspect-archive`, and `restore-native`.
 
 ---

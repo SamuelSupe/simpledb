@@ -410,8 +410,8 @@ impl Cluster {
                 if self.net.peer(META).is_some_and(|p| p.status().is_leader())
                     && r.closing.is_none()
                     && r.retirement.is_none()
-                    && (active.sequence.saturating_sub(b.sequence) >= 128
-                        || r.replay_bytes >= 128 << 20)
+                    && (active.sequence.saturating_sub(b.sequence) >= 64
+                        || r.replay_bytes >= 64 << 20)
                 {
                     self.roll_base().await?;
                 }

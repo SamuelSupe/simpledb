@@ -13,7 +13,7 @@ use simpledb_server::native::Demand;
 use simpledb_storage::{
     ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
     engine::{
-        COMMIT_PIN, FINAL_DML, TransactionPin,
+        COMMIT_PIN, FINAL_DML, FINAL_TX, TransactionPin,
         native::{DataView, PointVersion, gate::Access},
     },
 };
@@ -47,17 +47,20 @@ pub(super) struct Store {
 }
 pub(super) struct Frame {
     store: Arc<Store>,
-    current: RwLock<Arc<Read>>,
+    current: RwLock<Option<Arc<Read>>>,
+    init: OnceCell<()>,
     pub draft: Mutex<Option<Draft>>,
     poisoned: std::sync::atomic::AtomicBool,
 }
+type SmallPointCache = Vec<(u64, u64, Bytes, Option<PointVersion>)>;
+
 pub(super) struct Read {
     pub snap: Arc<Snapshot>,
     pub cat: Arc<Catalog>,
     pub cluster: Arc<Cluster>,
-    shards: BTreeMap<u64, OnceCell<Arc<Shard>>>,
+    shards: Box<[OnceCell<Arc<Shard>>]>,
     point_fallbacks: std::sync::atomic::AtomicU64,
-    first_point: OnceCell<Option<(u64, Bytes, PointVersion)>>,
+    small_points: Mutex<SmallPointCache>,
 }
 pub(super) struct Shard {
     pub id: u64,
@@ -153,25 +156,45 @@ impl Store {
             Some(ts) if ts < cat.latest => Arc::new(cat.historical(ts)?),
             _ => cat,
         };
-        let shards = (2..self.cells.len() as u64 + 2)
-            .map(|g| (g, OnceCell::new()))
-            .collect();
+        let shards: Box<[OnceCell<Arc<Shard>>]> = (0..self.cells.len())
+            .map(|_| OnceCell::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Arc::new(Read {
             snap,
             cluster: c.clone(),
             cat,
             shards,
             point_fallbacks: Default::default(),
-            first_point: Default::default(),
+            small_points: Default::default(),
         }))
     }
     pub async fn begin(self: &Arc<Self>) -> DbResult<Arc<Frame>> {
+        let r = self.snapshot(0, None).await?;
         Ok(Arc::new(Frame {
             store: self.clone(),
-            current: RwLock::new(self.snapshot(0, None).await?),
+            current: RwLock::new(Some(r)),
+            init: OnceCell::new_with(Some(())),
             draft: Default::default(),
             poisoned: Default::default(),
         }))
+    }
+    pub fn can_lazy_begin(&self) -> bool {
+        let c = &self.tx.cluster;
+        c.spec.dr.mode == Mode::Balanced
+            && !c.baseline.clock
+            && !c.baseline.separate_point
+            && c.is_registered()
+            && self.catalog.read().is_some()
+    }
+    pub fn begin_lazy(self: &Arc<Self>) -> Arc<Frame> {
+        Arc::new(Frame {
+            store: self.clone(),
+            current: RwLock::new(None),
+            init: OnceCell::new(),
+            draft: Default::default(),
+            poisoned: Default::default(),
+        })
     }
     fn receipt_group(&self, k: &[u8]) -> u64 {
         let h = Sha256::digest(k);
@@ -213,6 +236,7 @@ impl Store {
         tid: u64,
         ops: Vec<WriteOp>,
         absent: Option<Bytes>,
+        absent_batch: bool,
     ) -> DbResult<(u64, Option<Snapshot>, bool)> {
         let start = COMMIT_PIN
             .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
@@ -247,9 +271,10 @@ impl Store {
             groups.entry(id).or_default().push(op);
         }
         let terminal = self.tx.cluster.optimizations.lazy_refresh
-            && automatic.is_some()
-            && FINAL_DML.try_with(|_| ()).is_ok()
-            && COMMIT_PIN.try_with(|_| ()).is_err();
+            && ((automatic.is_some()
+                && FINAL_DML.try_with(|_| ()).is_ok()
+                && COMMIT_PIN.try_with(|_| ()).is_err())
+                || FINAL_TX.try_with(|_| ()).is_ok());
         if let (Some(receipt), Some(WriteOp::Put { value, .. })) = (generated, automatic) {
             let key = receipt.place(tid, |k| {
                 groups.is_empty() || groups.contains_key(&self.receipt_group(k))
@@ -288,6 +313,13 @@ impl Store {
                 return Err(stale());
             }
             let mut plan = self.tx.plan(&start, tid, primary, vec![], &groups)?;
+            if plan.protocol == Protocol::Async
+                && self.tx.cluster.spec.dr.mode == Mode::Balanced
+                && !self.tx.cluster.baseline.clock
+                && !self.tx.cluster.baseline.two_phase
+            {
+                plan.protocol = Protocol::AsyncOneRtt;
+            }
             plan.round = ticket.round;
             plan.guard = ticket.guard;
             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -296,10 +328,17 @@ impl Store {
             }
             match self
                 .tx
-                .commit_for_statement(&plan, groups.clone(), budget, !terminal, absent.clone())
+                .commit_for_statement(
+                    &plan,
+                    groups.clone(),
+                    budget,
+                    !terminal,
+                    absent.clone(),
+                    absent_batch,
+                )
                 .await
             {
-                Ok((r, next)) => return Ok((r.verdict.commit.ok_or_else(stale)?, next, terminal)),
+                Ok((ts, next)) => return Ok((ts, next, terminal)),
                 // Only definitive pre-dispatch rejection or a durably aborted
                 // decision is retried. Unknown outcomes retain their original ID.
                 Err(e) if retry_round(&e) => {
@@ -411,10 +450,29 @@ impl Frame {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
             return Err(stale());
         }
-        Ok(self.current.read().clone())
+        self.current.read().clone().ok_or_else(stale)
+    }
+    pub fn is_lazy(&self) -> bool {
+        !self.poisoned.load(std::sync::atomic::Ordering::Acquire) && self.current.read().is_none()
+    }
+    pub async fn ensure_read(&self) -> DbResult<Arc<Read>> {
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(stale());
+        }
+        if let Some(r) = self.current.read().clone() {
+            return Ok(r);
+        }
+        self.init
+            .get_or_try_init(|| async {
+                let r = self.store.snapshot(0, None).await?;
+                *self.current.write() = Some(r);
+                Ok::<_, DbError>(())
+            })
+            .await?;
+        self.read()
     }
     pub async fn history(&self, ts: u64) -> DbResult<Arc<Read>> {
-        let initial = self.read()?;
+        let initial = self.ensure_read().await?;
         if ts > initial.snap.ts {
             return Err(DbError::ReplicaStale {
                 local_lsn: initial.snap.ts,
@@ -425,7 +483,7 @@ impl Frame {
         if history.cat.version != initial.cat.version {
             return Err(stale());
         }
-        *self.current.write() = history.clone();
+        *self.current.write() = Some(history.clone());
         Ok(history)
     }
 }
@@ -433,49 +491,75 @@ impl Read {
     pub fn cell_id(&self, name: &str) -> DbResult<u64> {
         group_id(&self.cluster.spec, name)
     }
+    #[inline]
+    fn shard_slot(&self, id: u64) -> DbResult<&OnceCell<Arc<Shard>>> {
+        id.checked_sub(2)
+            .and_then(|i| self.shards.get(i as usize))
+            .ok_or_else(stale)
+    }
     pub async fn all(&self) -> DbResult<Vec<Arc<Shard>>> {
-        try_join_all(self.shards.keys().map(|g| self.shard(*g))).await
+        try_join_all((2..2 + self.shards.len() as u64).map(|g| self.shard(g))).await
     }
     pub async fn shard(&self, id: u64) -> DbResult<Arc<Shard>> {
-        let slot = self.shards.get(&id).ok_or_else(stale)?;
+        let slot = self.shard_slot(id)?;
         slot.get_or_try_init(|| self.acquire_shard(id, None, true))
             .await
             .cloned()
     }
-    /// The first key in this snapshot can fetch a small row and its version
-    /// with the leader proof. Never use that proof for another key, an older
-    /// MVCC timestamp or a scan. Bulk reads keep their per-group barrier.
-    async fn small_point(&self, id: u64, key: &[u8], ts: u64) -> DbResult<Option<&PointVersion>> {
+    /// Up to 4 distinct small-row point lookups in this snapshot can fetch a row and its
+    /// version directly with a lock-free leader proof (`ConcurrentPoint`), supporting both
+    /// autocommit (`ts == self.snap.ts`) and interactive transactions (`ts <= self.snap.ts`).
+    /// Eliminates `Barrier` + `Point` 2-RPC overhead and false `has_pending_for` stalls.
+    async fn small_point(&self, id: u64, key: &[u8], ts: u64) -> DbResult<Option<PointVersion>> {
         if self.cluster.baseline.separate_point
-            || ts < self.snap.ts
+            || ts > self.snap.ts
             || key.len() > 512
-            || self.shards.get(&id).ok_or_else(stale)?.initialized()
+            || self.shard_slot(id)?.initialized()
         {
             return Ok(None);
         }
-        let result = self
-            .first_point
-            .get_or_try_init(|| async {
-                let k = Bytes::copy_from_slice(key);
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-                loop {
-                    match self.cluster.small_point(id, &self.snap, k.clone()).await {
-                        Err(DbError::ServerBusy(m))
-                            if pending_read(&m) && tokio::time::Instant::now() < deadline =>
-                        {
-                            tokio::time::sleep(Duration::from_millis(3)).await;
-                        }
-                        v => return v.map(|point| point.map(|value| (id, k, value))),
-                    }
+        {
+            let cache = self.small_points.lock();
+            if let Some((_, _, _, cached)) = cache
+                .iter()
+                .find(|(g, cached_ts, k, _)| *g == id && *cached_ts == ts && k.as_ref() == key)
+            {
+                return Ok(cached.clone());
+            }
+            if cache.len() >= 4 {
+                return Ok(None);
+            }
+        }
+        let k = Bytes::copy_from_slice(key);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut wait_ms = 1u64;
+        let value = loop {
+            match self
+                .cluster
+                .small_point_at(id, &self.snap, ts, k.clone())
+                .await
+            {
+                Err(DbError::ServerBusy(m))
+                    if pending_read(&m) && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    wait_ms = (wait_ms + 1).min(3);
                 }
-            })
-            .await?;
-        Ok(result
-            .as_ref()
-            .and_then(|(group, k, v)| (*group == id && k.as_ref() == key).then_some(v)))
+                v => break v?,
+            }
+        };
+        let mut cache = self.small_points.lock();
+        if cache.len() < 4
+            && !cache
+                .iter()
+                .any(|(g, cached_ts, ck, _)| *g == id && *cached_ts == ts && ck.as_ref() == key)
+        {
+            cache.push((id, ts, k, value.clone()));
+        }
+        Ok(value)
     }
     async fn for_point(&self, id: u64, key: &[u8]) -> DbResult<Arc<Shard>> {
-        let slot = self.shards.get(&id).ok_or_else(stale)?;
+        let slot = self.shard_slot(id)?;
         // On a busy group avoid parking a disjoint point lookup behind
         // another transaction. Never install a point proof as a scan proof.
         // Bulk writers switch back to a single group proof after eight misses.
@@ -536,6 +620,7 @@ impl Read {
             }
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut wait_ms = 1u64;
         let (at, progress, observed) = loop {
             match c
                 .read_barrier_for(id, s, vec![], key.map(Bytes::copy_from_slice))
@@ -544,7 +629,8 @@ impl Read {
                 Err(DbError::ServerBusy(m))
                     if wait && pending_read(&m) && tokio::time::Instant::now() < deadline =>
                 {
-                    tokio::time::sleep(Duration::from_millis(3)).await
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    wait_ms = (wait_ms + 1).min(3);
                 }
                 v => break v?,
             }
@@ -719,12 +805,14 @@ impl Shard {
 }
 
 impl Store {
-    /// Prune range scans `[s, e)` to the exact owner shard(s) instead of fanning out
-    /// `Barrier` + `Page` to every shard in the cluster.
-    async fn shards_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<Vec<Arc<Shard>>> {
+    /// Prune range scans `[s, e)` to the exact owner shard group IDs instead of fanning out
+    /// `Barrier` + `Page` to every shard in the cluster. Returns `(group_ids, disjoint_range_order)`
+    /// where `disjoint_range_order` is true iff the returned shards hold strictly disjoint,
+    /// monotonically ascending key intervals for `[s, e)`.
+    fn group_ids_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<(Option<Vec<u64>>, bool)> {
         if sequence(s) || jpath(s) {
             let def = group_id(&self.tx.cluster.spec, &self.tx.cluster.spec.default_cell)?;
-            return Ok(vec![r.shard(def).await?]);
+            return Ok((Some(vec![def]), true));
         }
         if s.len() >= 15
             && s[0] == codec::NS_TENANT
@@ -737,9 +825,100 @@ impl Store {
             if let Some(t) = r.cat.by_id.get(&(tid, tbl)) {
                 let single_tag = codec::prefix_end(&s[..15]).is_some_and(|pe| e <= pe.as_ref());
                 if single_tag && s[14] != codec::DATA_TAG_ROW {
-                    return Ok(vec![r.shard(default_group).await?]);
+                    return Ok((Some(vec![default_group]), true));
                 }
                 if let Some(part) = &t.schema.partition {
+                    if single_tag
+                        && s[14] == codec::DATA_TAG_ROW
+                        && let simpledb_catalog::PartitionStrategy::Range { column, .. } = &part.strategy
+                    {
+                        let pk_cols = t.schema.pk_col_indices();
+                        if !pk_cols.is_empty()
+                            && t.schema.column_index(column) == Some(pk_cols[0])
+                            && !t.schema.columns[pk_cols[0]].collation.normalizes_keys()
+                        {
+                            let col_dt = &t.schema.columns[pk_cols[0]].data_type;
+                            let matches_dt = |d: &simpledb_common::Datum| match col_dt {
+                                simpledb_common::DataType::TinyInt
+                                | simpledb_common::DataType::SmallInt
+                                | simpledb_common::DataType::Int
+                                | simpledb_common::DataType::BigInt => {
+                                    matches!(d, simpledb_common::Datum::Int64(_))
+                                }
+                                simpledb_common::DataType::UnsignedTinyInt
+                                | simpledb_common::DataType::UnsignedSmallInt
+                                | simpledb_common::DataType::UnsignedInt => {
+                                    matches!(
+                                        d,
+                                        simpledb_common::Datum::Int64(_)
+                                            | simpledb_common::Datum::UInt64(_)
+                                    )
+                                }
+                                simpledb_common::DataType::UnsignedBigInt => {
+                                    matches!(d, simpledb_common::Datum::UInt64(_))
+                                }
+                                simpledb_common::DataType::Date => {
+                                    matches!(d, simpledb_common::Datum::Date(_))
+                                }
+                                simpledb_common::DataType::DateTime
+                                | simpledb_common::DataType::Timestamp
+                                | simpledb_common::DataType::TimestampFsp(_) => {
+                                    matches!(d, simpledb_common::Datum::Timestamp(_))
+                                }
+                                simpledb_common::DataType::Varchar(_)
+                                | simpledb_common::DataType::Text => {
+                                    matches!(d, simpledb_common::Datum::String(_))
+                                }
+                                simpledb_common::DataType::Blob => {
+                                    matches!(d, simpledb_common::Datum::Bytes(_))
+                                }
+                                _ => false,
+                            };
+                            let lo_val = (s.len() > 15)
+                                .then(|| {
+                                    codec::decode_datum_memcomparable(&s[15..])
+                                        .ok()
+                                        .map(|(d, _)| d)
+                                        .filter(matches_dt)
+                                })
+                                .flatten();
+                            let (hi_val, hi_excl) = if e.len() > 15 && e[..15] == s[..15] {
+                                match codec::decode_datum_memcomparable(&e[15..]) {
+                                    Ok((d, rem)) if matches_dt(&d) => (Some(d), rem.is_empty()),
+                                    _ => (None, false),
+                                }
+                            } else {
+                                (None, false)
+                            };
+                            let lo_b = lo_val
+                                .as_ref()
+                                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+                            let hi_b = match &hi_val {
+                                Some(v) if hi_excl => std::ops::Bound::Excluded(v),
+                                Some(v) => std::ops::Bound::Included(v),
+                                None => std::ops::Bound::Unbounded,
+                            };
+                            let pids = part.prune_range(lo_b, hi_b);
+                            let mut ordered_groups: Vec<u64> = Vec::with_capacity(pids.len());
+                            let mut all_distinct = true;
+                            let mut missing_pl = false;
+                            for pid in pids {
+                                let Some(pl) = part.placement_for(pid) else {
+                                    missing_pl = true;
+                                    break;
+                                };
+                                let gid = group_id(&self.tx.cluster.spec, &pl.cell_id)?;
+                                if ordered_groups.contains(&gid) {
+                                    all_distinct = false;
+                                } else {
+                                    ordered_groups.push(gid);
+                                }
+                            }
+                            if !missing_pl {
+                                return Ok((Some(ordered_groups), all_distinct));
+                            }
+                        }
+                    }
                     let mut groups = std::collections::BTreeSet::new();
                     if !(single_tag && s[14] == codec::DATA_TAG_ROW) {
                         groups.insert(default_group);
@@ -747,12 +926,20 @@ impl Store {
                     for p in &part.placements {
                         groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
                     }
-                    return try_join_all(groups.into_iter().map(|id| r.shard(id))).await;
+                    let ids: Vec<u64> = groups.into_iter().collect();
+                    let disjoint = ids.len() <= 1;
+                    return Ok((Some(ids), disjoint));
                 }
             }
-            return Ok(vec![r.shard(default_group).await?]);
+            return Ok((Some(vec![default_group]), true));
         }
-        r.all().await
+        Ok((None, false))
+    }
+    async fn shards_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<Vec<Arc<Shard>>> {
+        match self.group_ids_for_range(r, s, e)? {
+            (Some(ids), _) => try_join_all(ids.into_iter().map(|id| r.shard(id))).await,
+            (None, _) => r.all().await,
+        }
     }
     async fn page(
         &self,
@@ -779,7 +966,7 @@ impl Store {
                     .ok_or_else(stale)?,
             };
         } else {
-            let r = read()?;
+            let r = frame()?.ensure_read().await?;
             let shards = self.shards_for_range(&r, s, e).await?;
             let pages = try_join_all(
                 shards
@@ -860,8 +1047,48 @@ impl Store {
             return Ok(Vec::new());
         }
         if !metadata(s) && !jpath(s) {
-            let r = read()?;
-            let shards = self.shards_for_range(&r, s, e).await?;
+            let r = frame()?.ensure_read().await?;
+            let (gids_opt, disjoint_range) = self.group_ids_for_range(&r, s, e)?;
+            let shards = match gids_opt {
+                Some(mut gids) if disjoint_range => {
+                    if gids.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    if reverse {
+                        gids.reverse();
+                    }
+                    let mut out = Vec::with_capacity(lim.min(PAGE));
+                    for gid in gids {
+                        if out.len() >= lim {
+                            break;
+                        }
+                        let shard = r.shard(gid).await?;
+                        let (mut start, mut end) = (s.to_vec(), e.to_vec());
+                        while out.len() < lim {
+                            let page = shard
+                                .page(&start, &end, ts, (lim - out.len()).min(PAGE), BYTES, reverse)
+                                .await?;
+                            out.extend(page.entries);
+                            if !page.has_more {
+                                break;
+                            }
+                            let k = &out.last().ok_or_else(stale)?.0;
+                            if reverse {
+                                end = k.to_vec();
+                            } else {
+                                start = k.to_vec();
+                                start.push(0);
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                Some(ids) => try_join_all(ids.into_iter().map(|id| r.shard(id))).await?,
+                None => r.all().await?,
+            };
+            if shards.is_empty() {
+                return Ok(Vec::new());
+            }
             if shards.len() > 1 {
                 // Streaming k-way merge across per-shard buffered cursors eliminates O(S)
                 // scan/network amplification from discarding `(S - 1) * PAGE` rows per page.
@@ -959,7 +1186,7 @@ impl StorageEngine for Store {
         reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
     ) -> DbResult<tokio::task::JoinHandle<()>> {
         let owner = frame()?;
-        if owner.read()?.snap.ts != ts {
+        if owner.ensure_read().await?.snap.ts != ts {
             owner.history(ts).await?;
         }
         Ok(tokio::spawn(CURRENT.scope(owner, reader)))
@@ -987,6 +1214,9 @@ impl StorageEngine for Store {
             .read()
             .as_ref()
             .is_some_and(|c| c.by_id.contains_key(&(tid, tbl)))
+    }
+    fn supports_partitioned_fast_read(&self) -> bool {
+        true
     }
     fn transaction_pin(&self) -> Option<TransactionPin> {
         read().ok().map(|r| TransactionPin(r.snap.clone()))
@@ -1036,8 +1266,262 @@ impl StorageEngine for Store {
             .or_else(|| self.catalog.read().as_ref().map(|c| c.latest))
             .unwrap_or(0)
     }
+    async fn ensure_snapshot(&self) -> DbResult<()> {
+        if let Ok(f) = frame() {
+            f.ensure_read().await?;
+        }
+        Ok(())
+    }
+    async fn try_fast_lease_point_get(
+        &self,
+        k: &[u8],
+        min_lsn: Option<u64>,
+    ) -> DbResult<Option<(u64, Option<Bytes>)>> {
+        if metadata(k) || dual_source(k) || codec::is_idem_key(k) {
+            return Ok(None);
+        }
+        let Ok(f) = frame() else {
+            return Ok(None);
+        };
+        if !f.is_lazy() {
+            return Ok(None);
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return Ok(None);
+        };
+        let id = self.route(&cat, k)?;
+        self.tx
+            .cluster
+            .fast_lease_point(id, cat.version, min_lsn.unwrap_or(0), Bytes::copy_from_slice(k))
+            .await
+    }
+    async fn try_fast_single_insert(
+        &self,
+        tid: u64,
+        row_key: Bytes,
+        row_val: Bytes,
+        receipt_id: &str,
+        min_ts: u64,
+    ) -> DbResult<Option<u64>> {
+        let c = &self.tx.cluster;
+        if c.spec.dr.mode != Mode::Balanced
+            || c.baseline.clock
+            || c.baseline.write
+            || !c.optimizations.conditional
+            || !c.optimizations.lazy_refresh
+            || COMMIT_PIN.try_with(|_| ()).is_ok()
+        {
+            return Ok(None);
+        }
+        let Ok(f) = frame() else {
+            return Ok(None);
+        };
+        if !f.is_lazy() {
+            return Ok(None);
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return Ok(None);
+        };
+        let Some(generated) = simpledb_server::native::receipt::current() else {
+            return Ok(None);
+        };
+        if generated.original_key(tid)
+            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+        {
+            return Ok(None);
+        }
+        let id = self.route(&cat, &row_key)?;
+        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
+        if self.receipt_group(&receipt_key) != id {
+            return Ok(None);
+        }
+        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+        let receipt_val = codec::encode_idem_value(exp, b"OK");
+        let op = simpledb_server::native::FastWriteOp::Insert {
+            tenant: tid,
+            instance: c.instance(),
+            schema: cat.version,
+            min_ts,
+            row_key,
+            row_val,
+            receipt_key,
+            receipt_val,
+        };
+        match c.fast_single_write(id, op).await? {
+            Some((commit_ts, _)) => {
+                c.record_refresh(true);
+                f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Some(commit_ts))
+            }
+            None => Ok(None),
+        }
+    }
+    async fn try_fast_atomic_update(
+        &self,
+        tid: u64,
+        row_key: Bytes,
+        expected_cols: u16,
+        patches: &[codec::RowColPatch],
+        receipt_id: &str,
+        min_ts: u64,
+    ) -> DbResult<Option<(u64, u64)>> {
+        let c = &self.tx.cluster;
+        if c.spec.dr.mode != Mode::Balanced
+            || c.baseline.clock
+            || c.baseline.write
+            || !c.optimizations.conditional
+            || !c.optimizations.lazy_refresh
+            || COMMIT_PIN.try_with(|_| ()).is_ok()
+        {
+            return Ok(None);
+        }
+        let Ok(f) = frame() else {
+            return Ok(None);
+        };
+        if !f.is_lazy() {
+            return Ok(None);
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return Ok(None);
+        };
+        let Some(generated) = simpledb_server::native::receipt::current() else {
+            return Ok(None);
+        };
+        if generated.original_key(tid)
+            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+        {
+            return Ok(None);
+        }
+        let id = self.route(&cat, &row_key)?;
+        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
+        if self.receipt_group(&receipt_key) != id {
+            return Ok(None);
+        }
+        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+        let receipt_val = codec::encode_idem_value(exp, b"OK");
+        let op = simpledb_server::native::FastWriteOp::AtomicUpdate {
+            tenant: tid,
+            instance: c.instance(),
+            schema: cat.version,
+            min_ts,
+            row_key,
+            expected_cols,
+            patches: patches.to_vec(),
+            receipt_key,
+            receipt_val,
+        };
+        match c.fast_single_write(id, op).await? {
+            Some((commit_ts, aff)) => {
+                c.record_refresh(true);
+                f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Some((commit_ts, aff)))
+            }
+            None => Ok(None),
+        }
+    }
+    async fn try_fast_single_shard_batch_insert(
+        &self,
+        tid: u64,
+        rows: Vec<(Bytes, Bytes)>,
+        receipt_id: &str,
+        min_ts: u64,
+    ) -> DbResult<Option<u64>> {
+        if rows.is_empty() || rows.len() > 4096 {
+            return Ok(None);
+        }
+        let c = &self.tx.cluster;
+        if c.spec.dr.mode != Mode::Balanced
+            || c.baseline.clock
+            || c.baseline.write
+            || !c.optimizations.conditional
+            || !c.optimizations.lazy_refresh
+            || COMMIT_PIN.try_with(|_| ()).is_ok()
+        {
+            return Ok(None);
+        }
+        let Ok(f) = frame() else {
+            return Ok(None);
+        };
+        if !f.is_lazy() {
+            return Ok(None);
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return Ok(None);
+        };
+        let Some(generated) = simpledb_server::native::receipt::current() else {
+            return Ok(None);
+        };
+        if generated.original_key(tid)
+            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+        {
+            return Ok(None);
+        }
+        let id = self.route(&cat, &rows[0].0)?;
+        for (rk, _) in rows.iter().skip(1) {
+            if self.route(&cat, rk)? != id {
+                return Ok(None);
+            }
+        }
+        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
+        if self.receipt_group(&receipt_key) != id {
+            return Ok(None);
+        }
+        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+        let receipt_val = codec::encode_idem_value(exp, b"OK");
+        let op = simpledb_server::native::FastWriteOp::InsertBatch {
+            tenant: tid,
+            instance: c.instance(),
+            schema: cat.version,
+            min_ts,
+            rows,
+            receipt_key,
+            receipt_val,
+        };
+        match c.fast_single_write(id, op).await? {
+            Some((commit_ts, _)) => {
+                c.record_refresh(true);
+                f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                Ok(Some(commit_ts))
+            }
+            None => Ok(None),
+        }
+    }
+    async fn prefetch_points(&self, keys: &[Bytes], ts: u64) -> DbResult<()> {
+        if keys.len() < 2 || keys.len() > 4 {
+            return Ok(());
+        }
+        let Ok(f) = frame() else {
+            return Ok(());
+        };
+        let Ok(r) = f.ensure_read().await else {
+            return Ok(());
+        };
+        let mut items: Vec<(u64, Bytes)> = Vec::with_capacity(keys.len());
+        for k in keys {
+            if metadata(k) || dual_source(k) || codec::is_idem_key(k) || k.len() > 512 {
+                continue;
+            }
+            let Ok(id) = self.route(&r.cat, k) else {
+                continue;
+            };
+            if !items.iter().any(|(g, ek)| *g == id && ek == k) {
+                items.push((id, k.clone()));
+            }
+        }
+        if items.len() < 2 {
+            return Ok(());
+        }
+        let futs = items.into_iter().map(|(id, k)| {
+            let r = r.clone();
+            async move {
+                let _ = r.small_point(id, &k, ts).await;
+            }
+        });
+        futures::future::join_all(futs).await;
+        Ok(())
+    }
     async fn wait_for_lsn(&self, min: u64, _timeout: Duration) -> DbResult<u64> {
-        let local = read()?.snap.ts;
+        let local = frame()?.ensure_read().await?.snap.ts;
         if local < min {
             return Err(DbError::ReplicaStale {
                 local_lsn: local,
@@ -1047,7 +1531,7 @@ impl StorageEngine for Store {
         Ok(local)
     }
     async fn get_raw_with_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
-        let r = read()?;
+        let r = frame()?.ensure_read().await?;
         if dual_source(k) {
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
@@ -1080,7 +1564,7 @@ impl StorageEngine for Store {
         if keys.len() == 1 {
             return Ok(vec![self.get_raw(&keys[0], ts).await?]);
         }
-        let r = read()?;
+        let r = frame()?.ensure_read().await?;
         let mut out: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut by_shard: BTreeMap<u64, Vec<(usize, Bytes)>> = BTreeMap::new();
         let mut seq_indices: Vec<usize> = Vec::new();
@@ -1122,7 +1606,7 @@ impl StorageEngine for Store {
         Ok(out)
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
-        let r = read()?;
+        let r = frame()?.ensure_read().await?;
         if dual_source(k) {
             let data = r
                 .for_point(self.route(&r.cat, k)?, k)
@@ -1190,8 +1674,11 @@ impl StorageEngine for Store {
             return Ok(());
         }
         if !metadata(s) && !jpath(s) {
-            let r = read()?;
+            let r = frame()?.ensure_read().await?;
             let shards = self.shards_for_range(&r, s, e).await?;
+            if shards.is_empty() {
+                return Ok(());
+            }
             if shards.len() > 1 {
                 struct SeekCur {
                     shard: Arc<Shard>,
@@ -1395,6 +1882,14 @@ impl StorageEngine for Store {
         let placed = generated.place(tid, |k| self.receipt_group(k) == group);
         self.receipt_group(&placed) == group
     }
+    fn can_defer_batch_insert(&self, _tid: u64, rows: usize) -> bool {
+        let c = &self.tx.cluster;
+        rows >= 2
+            && c.optimizations.conditional
+            && c.spec.dr.mode == Mode::Balanced
+            && COMMIT_PIN.try_with(|_| ()).is_err()
+            && simpledb_server::native::receipt::current().is_some()
+    }
     async fn commit_insert_if_absent(
         &self,
         tid: u64,
@@ -1402,10 +1897,18 @@ impl StorageEngine for Store {
         _dur: Durability,
         key: Bytes,
     ) -> DbResult<u64> {
-        self.commit_ops(tid, ops, Some(key)).await
+        self.commit_ops(tid, ops, Some(key), false).await
+    }
+    async fn commit_batch_insert_if_absent(
+        &self,
+        tid: u64,
+        ops: Vec<WriteOp>,
+        _dur: Durability,
+    ) -> DbResult<u64> {
+        self.commit_ops(tid, ops, None, true).await
     }
     async fn commit_batch(&self, tid: u64, ops: Vec<WriteOp>, _dur: Durability) -> DbResult<u64> {
-        self.commit_ops(tid, ops, None).await
+        self.commit_ops(tid, ops, None, false).await
     }
 }
 impl Store {
@@ -1414,10 +1917,13 @@ impl Store {
         tid: u64,
         ops: Vec<WriteOp>,
         absent: Option<Bytes>,
+        absent_batch: bool,
     ) -> DbResult<u64> {
         let f = frame()?;
-        let ctx = f.read()?;
-        if absent.is_some() && (ops.is_empty() || ops.iter().any(|op| metadata(op.key()))) {
+        let ctx = f.ensure_read().await?;
+        if (absent.is_some() || absent_batch)
+            && (ops.is_empty() || ops.iter().any(|op| metadata(op.key())))
+        {
             return Err(stale());
         }
         if ops.is_empty() {
@@ -1431,7 +1937,7 @@ impl Store {
         let (ts, next, terminal) = if ddl {
             (self.commit_catalog(&f, &ctx, tid, ops).await?, None, false)
         } else {
-            self.commit_data(&ctx, tid, ops, absent).await?
+            self.commit_data(&ctx, tid, ops, absent, absent_batch).await?
         };
         let c = &self.tx.cluster;
         c.record_refresh(terminal);
@@ -1455,7 +1961,7 @@ impl Store {
             _ => self.snapshot(ts, None).await,
         };
         match refreshed {
-            Ok(r) => *f.current.write() = r,
+            Ok(r) => *f.current.write() = Some(r),
             Err(_) => f.poisoned.store(true, std::sync::atomic::Ordering::Release),
         }
         Ok(ts)

@@ -23,6 +23,18 @@ pub struct Resolved {
     pub verdict: Verdict,
     pub protection: Option<Published>,
 }
+
+/// Result of [`Cluster::commit_statement_1rtt`].
+/// `AsyncOneRtt` returns immediately after Phase 1 (`prepare_transaction`) succeeds across all
+/// participants while the caller spawns `CommitGuard`-tracked background finalization.
+pub enum CommitFastOutcome {
+    Decided(Box<Verdict>, Option<Snapshot>),
+    AsyncOneRtt {
+        plan: Plan,
+        commit_ts: u64,
+        prepared: BTreeMap<u64, Prepared>,
+    },
+}
 pub fn visible(mode: Mode, v: &Verdict, root: Option<&Published>) -> DbResult<Resolved> {
     v.verify()?;
     let protection = match mode {
@@ -41,6 +53,23 @@ pub fn visible(mode: Mode, v: &Verdict, root: Option<&Published>) -> DbResult<Re
 fn unknown(id: Uuid) -> DbError {
     DbError::CommitOutcomeUnknown(format!("transaction {id}"))
 }
+fn row_absent_keys(ops: &[WriteOp]) -> Vec<bytes::Bytes> {
+    use simpledb_common::codec;
+    ops.iter()
+        .filter_map(|op| match op {
+            WriteOp::Put { key, .. }
+                if key.len() >= 15
+                    && key[0] == codec::NS_TENANT
+                    && key[9] == codec::TENANT_NS_DATA
+                    && key[14] == codec::DATA_TAG_ROW =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl Cluster {
     pub async fn transaction_step(&self, group: u64, step: Step) -> DbResult<Status> {
         match self
@@ -140,12 +169,40 @@ impl Cluster {
         p: &Plan,
         writes: BTreeMap<u64, Vec<WriteOp>>,
     ) -> DbResult<BTreeMap<u64, Prepared>> {
+        self.prepare_transaction_ex(p, writes, false).await
+    }
+    async fn prepare_transaction_ex(
+        &self,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        absent_batch: bool,
+    ) -> DbResult<BTreeMap<u64, Prepared>> {
         if p.protocol == Protocol::One || !p.participants.keys().eq(writes.keys()) {
             return Err(DbError::WriterFenced);
         }
         let receipts = stream::iter(writes)
             .map(|(id, ops)| async move {
-                match self.start_participant(id, p, ops).await? {
+                let st = if absent_batch {
+                    let keys = row_absent_keys(&ops);
+                    if keys.is_empty() {
+                        self.start_participant(id, p, ops).await?
+                    } else {
+                        self.batch_conditional_start(
+                            id,
+                            Step::Start {
+                                plan: p.clone(),
+                                writes: ops,
+                                expected_lsn: 0,
+                                min_commit: 0,
+                            },
+                            keys,
+                        )
+                        .await?
+                    }
+                } else {
+                    self.start_participant(id, p, ops).await?
+                };
+                match st {
                     Status::Prepared(known, w) if known == *p => Ok((id, w)),
                     Status::Final { verdict, .. } if verdict.commit.is_none() => {
                         Err(DbError::TransactionAborted(p.id.to_string()))
@@ -153,7 +210,7 @@ impl Cluster {
                     _ => Err(unknown(p.id)),
                 }
             })
-            .buffer_unordered(8)
+            .buffer_unordered(16)
             .try_collect::<BTreeMap<_, _>>()
             .await?;
         p.validate_prepares(&receipts)?;
@@ -167,18 +224,40 @@ impl Cluster {
         prepared: BTreeMap<u64, Prepared>,
     ) -> DbResult<Verdict> {
         let min = p.validate_prepares(&prepared)?;
-        // Advance before making a commit irrevocable. A failure still permits a
-        // checked rollback on the primary, never recovery by inference.
-        let t = self
-            .timestamp(Demand {
-                floor: min - 1,
-                ..Default::default()
-            })
-            .await?;
-        if t.sealing || p.round != t.round {
-            return Err(crate::busy_err("transaction round closed before decision"));
-        }
-        let ts = p.guard.next_commit(t.first)?;
+        // In Balanced mode, when Meta's already-observed monotonic TSO (`max_known_m_ts`,
+        // an even timestamp issued by M) guarantees that every future snapshot will exceed
+        // `cand = p.guard.next_commit(min - 1)` (i.e. `cand <= max_known_m_ts + 1`), skip
+        // the redundant serial Meta TSO RTT while preserving full external consistency.
+        let fast_ts = if self.spec.dr.mode == Mode::Balanced
+            && !self.baseline.clock
+            && !self
+                .local_clock()
+                .is_ok_and(|c| c.sealing || c.round != p.round)
+        {
+            let known_bound = self.max_known_m_ts().saturating_add(1);
+            p.guard
+                .next_commit(min - 1)
+                .ok()
+                .filter(|&cand| cand <= known_bound)
+        } else {
+            None
+        };
+        let ts = if let Some(cand) = fast_ts {
+            cand
+        } else {
+            // Advance before making a commit irrevocable. A failure still permits a
+            // checked rollback on the primary, never recovery by inference.
+            let t = self
+                .timestamp(Demand {
+                    floor: min - 1,
+                    ..Default::default()
+                })
+                .await?;
+            if t.sealing || p.round != t.round {
+                return Err(crate::busy_err("transaction round closed before decision"));
+            }
+            p.guard.next_commit(t.first)?
+        };
         let step = Step::Decide {
             plan: p.clone(),
             commit: Some(ts),
@@ -247,7 +326,41 @@ impl Cluster {
                     _ => Err(unknown(p.id)),
                 }
             })
-            .buffer_unordered(8)
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        Ok(Some(proofs))
+    }
+    async fn resolve_secondaries_proofs_batched(
+        self: &Arc<Self>,
+        v: &Verdict,
+    ) -> DbResult<Option<BTreeMap<u64, Applied>>> {
+        if self.spec.dr.mode != Mode::Balanced {
+            return self.resolve_secondaries_proofs(v).await;
+        }
+        v.verify()?;
+        let p = &v.plan;
+        if p.participants.len() == 1 {
+            return Ok(None);
+        }
+        let ids = p
+            .participants
+            .keys()
+            .filter(|id| **id != p.primary)
+            .copied()
+            .collect::<Vec<_>>();
+        let proofs = stream::iter(ids)
+            .map(|id| async move {
+                let res = match self.resolve_step_batched(id, Step::Resolve(v.clone())).await {
+                    Ok(st) => Ok(st),
+                    Err(_) => self.transaction_step(id, Step::Resolve(v.clone())).await,
+                };
+                match res? {
+                    Status::Final { verdict, local, .. } if verdict == *v => Ok((id, local)),
+                    _ => Err(unknown(p.id)),
+                }
+            })
+            .buffer_unordered(16)
             .try_collect()
             .await?;
         Ok(Some(proofs))
@@ -267,25 +380,14 @@ impl Cluster {
         };
         // All secondaries have durably applied the verdict; `Step::Complete` on the primary
         // is bookkeeping-only (repaired automatically by `reconcile_transaction` on crash),
-        // so run it asynchronously under a bounded concurrency permit to cut 1 full Raft RTT
-        // off every Protocol::Two commit without allowing unbounded background task growth.
-        if self.is_stopping() {
-            return Ok(());
-        }
-        let Ok(permit) = self.try_acquire_complete_slot() else {
-            return Ok(());
-        };
-        let primary = v.plan.primary;
-        let tx = v.plan.id;
-        let cluster = self.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                cluster.transaction_step(primary, Step::Complete { tx, proofs }),
-            )
-            .await;
-        });
+        // so coalesce completions into batched `Action::Wave` entries per primary shard.
+        self.enqueue_complete_step(
+            v.plan.primary,
+            Step::Complete {
+                tx: v.plan.id,
+                proofs,
+            },
+        );
         Ok(())
     }
     async fn abort_on_error(&self, p: &Plan, error: DbError) -> DbResult<Verdict> {
@@ -309,7 +411,7 @@ impl Cluster {
         absent: Option<bytes::Bytes>,
     ) -> DbResult<(Verdict, Option<Snapshot>)> {
         let (v, next) = self
-            .commit_statement_core(p, writes, pin_next, absent)
+            .commit_statement_core(p, writes, pin_next, absent, false)
             .await?;
         if p.protocol == Protocol::Two {
             // The durable decision outlives a failed secondary RPC. The repair
@@ -331,8 +433,20 @@ impl Cluster {
         pin_next: bool,
         absent: Option<bytes::Bytes>,
     ) -> DbResult<(Verdict, Option<Snapshot>)> {
+        self.commit_statement_async_complete_ex(p, writes, pin_next, absent, false)
+            .await
+    }
+
+    pub async fn commit_statement_async_complete_ex(
+        self: &Arc<Self>,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+        absent_batch: bool,
+    ) -> DbResult<(Verdict, Option<Snapshot>)> {
         let (v, next) = self
-            .commit_statement_core(p, writes, pin_next, absent)
+            .commit_statement_core(p, writes, pin_next, absent, absent_batch)
             .await?;
         if p.protocol == Protocol::Two
             && let Err(e) = self.complete_secondaries_async_primary(&v).await
@@ -342,16 +456,225 @@ impl Cluster {
         Ok((v, next))
     }
 
+    /// True 1-RTT Async Commit fast path for `Protocol::AsyncOneRtt` in Balanced mode.
+    ///
+    /// After Phase 1 (`prepare_transaction`) durably Raft-commits `Status::Prepared` on ALL
+    /// participants, returns immediately with deterministic `commit_ts = max(min_commit)` when:
+    /// 1. Balanced mode without `baseline.clock` / `baseline.two_phase`,
+    /// 2. Round is not sealing and matches `p.round`,
+    /// 3. TTL safety margin (`>= 1s` remaining before `resolve_after_ms`) holds, and
+    /// 4. External consistency is guaranteed (`commit_ts <= max_known_m_ts + 1` or Meta TSO advanced).
+    ///
+    /// Recovery (`settle_async_1rtt` in `cut.rs::fence_groups` and `reconcile_transaction`)
+    /// commits deterministically at the exact same `commit_ts` whenever all participants prepared.
+    pub async fn commit_statement_1rtt(
+        self: &Arc<Self>,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+    ) -> DbResult<CommitFastOutcome> {
+        self.commit_statement_1rtt_ex(p, writes, pin_next, absent, false)
+            .await
+    }
+
+    pub async fn commit_statement_1rtt_ex(
+        self: &Arc<Self>,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+        pin_next: bool,
+        absent: Option<bytes::Bytes>,
+        absent_batch: bool,
+    ) -> DbResult<CommitFastOutcome> {
+        if p.protocol != Protocol::AsyncOneRtt {
+            let (v, next) = self
+                .commit_statement_async_complete_ex(p, writes, pin_next, absent, absent_batch)
+                .await?;
+            return Ok(CommitFastOutcome::Decided(Box::new(v), next));
+        }
+        if !p.participants.keys().eq(writes.keys()) || absent.is_some() {
+            return Err(DbError::WriterFenced);
+        }
+        let prepared = match self.prepare_transaction_ex(p, writes, absent_batch).await {
+            Ok(pr) => pr,
+            Err(e) => {
+                return self
+                    .abort_on_error(p, e)
+                    .await
+                    .map(|v| CommitFastOutcome::Decided(Box::new(v), None));
+            }
+        };
+        let min = p.validate_prepares(&prepared)?;
+        let ttl_ms = p.resolve_after_ms.saturating_sub(p.created_ms);
+        let ttl_safe = ttl_ms >= 2_000 && now_unix_ms().saturating_add(1_000) < p.resolve_after_ms;
+        let mode_ok = self.spec.dr.mode == Mode::Balanced
+            && !self.baseline.clock
+            && !self.baseline.two_phase
+            && !self
+                .local_clock()
+                .is_ok_and(|c| c.sealing || c.round != p.round);
+        if mode_ok && ttl_safe {
+            let causal_ok = if min <= self.max_known_m_ts().saturating_add(1) {
+                true
+            } else {
+                match self
+                    .timestamp(Demand {
+                        floor: min,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(t) => !t.sealing && t.round == p.round,
+                    Err(_) => false,
+                }
+            };
+            if causal_ok {
+                return Ok(CommitFastOutcome::AsyncOneRtt {
+                    plan: p.clone(),
+                    commit_ts: min,
+                    prepared,
+                });
+            }
+        }
+        // Fallback to synchronous primary decision when near TTL, sealing, or non-Balanced.
+        let v = match self.decide_primary(p, prepared).await {
+            Ok(v) => v,
+            Err(e @ DbError::CommitOutcomeUnknown(_)) => return Err(e),
+            Err(e) => {
+                return self
+                    .abort_on_error(p, e)
+                    .await
+                    .map(|v| CommitFastOutcome::Decided(Box::new(v), None));
+            }
+        };
+        Ok(CommitFastOutcome::Decided(Box::new(v), None))
+    }
+
+    /// Background finalization for a 1-RTT Async Committed transaction: writes `Step::Decide`
+    /// on primary and resolves all secondaries + primary completion, retrying transient errors
+    /// quickly so locks clear in milliseconds without waiting for TTL recovery.
+    pub async fn finalize_async_1rtt(
+        self: &Arc<Self>,
+        p: &Plan,
+        commit_ts: u64,
+        prepared: BTreeMap<u64, Prepared>,
+    ) -> DbResult<Verdict> {
+        let mut backoff = Duration::from_millis(5);
+        let mut verdict = None;
+        for attempt in 0..6 {
+            let step = Step::Decide {
+                plan: p.clone(),
+                commit: Some(commit_ts),
+                prepared: prepared.clone(),
+            };
+            match self.decide_step_batched(p.primary, step).await {
+                Ok(Status::Final { verdict: v, .. }) => {
+                    verdict = Some(v);
+                    break;
+                }
+                Ok(_) => match self.read_primary(p).await {
+                    Ok(v) => {
+                        verdict = Some(v);
+                        break;
+                    }
+                    Err(_) if attempt < 5 => {}
+                    Err(e) => return Err(e),
+                },
+                Err(DbError::ServerBusy(_) | DbError::WriterFenced | DbError::CommitOutcomeUnknown(_))
+                    if attempt < 5 =>
+                {
+                    if let Ok(v) = self.read_primary(p).await {
+                        verdict = Some(v);
+                        break;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(80));
+        }
+        let v = match verdict {
+            Some(v) => v,
+            None => self.read_primary(p).await?,
+        };
+        if let Some(proofs) = self.resolve_secondaries_proofs_batched(&v).await? {
+            self.enqueue_complete_step(
+                v.plan.primary,
+                Step::Complete {
+                    tx: v.plan.id,
+                    proofs,
+                },
+            );
+        }
+        Ok(v)
+    }
+
+    /// Deterministic crash-recovery settlement for `Protocol::AsyncOneRtt`:
+    /// - If primary (or any participant) already has a `Final` verdict, follow it.
+    /// - If ALL participants hold `Status::Prepared` for `p`, commit at `max(min_commit)`.
+    /// - If ANY participant is absent and either `fenced` (after `Action::Close(cut)`) or
+    ///   `now >= p.resolve_after_ms`, abort on primary.
+    pub(crate) async fn settle_async_1rtt(&self, p: &Plan, fenced: bool) -> DbResult<Verdict> {
+        if let Some(Status::Final { verdict, .. }) = self.lookup_internal(p.primary, p.id).await?
+            && verdict.plan == *p
+        {
+            return Ok(verdict);
+        }
+        let ids: Vec<u64> = p.participants.keys().copied().collect();
+        let statuses: Vec<(u64, Option<Status>)> = stream::iter(ids)
+            .map(|gid| async move {
+                let st = self.lookup_internal(gid, p.id).await?;
+                Ok::<_, DbError>((gid, st))
+            })
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        let mut prepared = BTreeMap::new();
+        let mut some_witness: Option<Prepared> = None;
+        for (gid, st) in statuses {
+            match st {
+                Some(Status::Final { verdict, .. }) if verdict.plan == *p => {
+                    return Ok(verdict);
+                }
+                Some(Status::Prepared(known, w)) if known == *p => {
+                    if some_witness.is_none() {
+                        some_witness = Some(w.clone());
+                    }
+                    prepared.insert(gid, w);
+                }
+                _ => {}
+            }
+        }
+        if prepared.len() == p.participants.len() {
+            let min = p.validate_prepares(&prepared)?;
+            let step = Step::Decide {
+                plan: p.clone(),
+                commit: Some(min),
+                prepared,
+            };
+            return match self.transaction_step(p.primary, step).await {
+                Ok(Status::Final { verdict, .. }) => Ok(verdict),
+                _ => self.read_primary(p).await,
+            };
+        }
+        if fenced || now_unix_ms() >= p.resolve_after_ms {
+            return self.abort_with_witness(p, some_witness.as_ref()).await;
+        }
+        Err(crate::busy_err("undecided transaction"))
+    }
+
     async fn commit_statement_core(
         &self,
         p: &Plan,
         mut writes: BTreeMap<u64, Vec<WriteOp>>,
         pin_next: bool,
         absent: Option<bytes::Bytes>,
+        absent_batch: bool,
     ) -> DbResult<(Verdict, Option<Snapshot>)> {
         if !p.participants.keys().eq(writes.keys())
             || (absent.is_some()
                 && (p.protocol != Protocol::One || self.spec.dr.mode != Mode::Balanced))
+            || (absent_batch && self.spec.dr.mode != Mode::Balanced)
         {
             return Err(DbError::WriterFenced);
         }
@@ -369,6 +692,23 @@ impl Cluster {
                     key,
                 )
                 .await
+            } else if absent_batch {
+                let keys = row_absent_keys(&ops);
+                if keys.is_empty() {
+                    self.start_participant(p.primary, p, ops).await
+                } else {
+                    self.batch_conditional_start(
+                        p.primary,
+                        Step::Start {
+                            plan: p.clone(),
+                            writes: ops,
+                            expected_lsn: 0,
+                            min_commit: 0,
+                        },
+                        keys,
+                    )
+                    .await
+                }
             } else {
                 self.start_participant(p.primary, p, ops).await
             };
@@ -379,7 +719,7 @@ impl Cluster {
                 _ => return Err(unknown(p.id)),
             }
         } else {
-            let prepared = match self.prepare_transaction(p, writes).await {
+            let prepared = match self.prepare_transaction_ex(p, writes, absent_batch).await {
                 Ok(pr) => pr,
                 Err(e) => return self.abort_on_error(p, e).await.map(|v| (v, None)),
             };
@@ -424,6 +764,12 @@ impl Cluster {
         let p = status.plan();
         let v = if let Some(v) = status.verdict() {
             v.clone()
+        } else if p.protocol == Protocol::AsyncOneRtt {
+            match self.lookup_internal(p.primary, p.id).await? {
+                Some(Status::Final { verdict, .. }) if verdict.plan == *p => verdict,
+                _ if now >= p.resolve_after_ms => self.settle_async_1rtt(p, false).await?,
+                _ => return Err(crate::busy_err("undecided transaction")),
+            }
         } else {
             match self.lookup_internal(p.primary, p.id).await? {
                 Some(Status::Final { verdict, .. }) if verdict.plan == *p => verdict,

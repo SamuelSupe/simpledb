@@ -34,7 +34,7 @@ type ScanOpt = (usize, Option<usize>, usize, Instant, Lsn);
 #[derive(Clone)]
 enum FastKind {
     SingleColEq(RawProj, String, FastArg), PkMultiGet(RawProj, String, Vec<FastArg>),
-    PkRangeLimit(RawProj, String, FastArg, FastArg, bool), CoveringInvEq(Vec<(Option<String>, String)>, String, String, usize, FastArg),
+    PkRangeLimit(RawProj, String, FastArg, FastArg, bool, bool), CoveringInvEq(Vec<(Option<String>, String)>, String, String, usize, FastArg),
 }
 struct TemplateSpec(Option<String>, String, FastKind, usize, Option<usize>, usize);
 pub(crate) struct FastReadTemplate { spec: TemplateSpec, cache: RwLock<Vec<Arc<ResolvedCacheEntry>>> }
@@ -46,6 +46,16 @@ impl FastReadTemplate {
     }
     pub(crate) fn is_single_col_eq(&self) -> bool {
         matches!(self.spec.2, FastKind::SingleColEq(..))
+    }
+    pub(crate) fn is_native_fast_read(&self) -> bool {
+        match &self.spec.2 {
+            FastKind::SingleColEq(..)
+            | FastKind::PkMultiGet(..)
+            | FastKind::CoveringInvEq(..) => true,
+            FastKind::PkRangeLimit(..) => {
+                self.spec.4.is_some_and(|l| self.spec.3.saturating_add(l) <= 4096)
+            }
+        }
     }
     pub(crate) fn needs_async_timeout(&self, timeout: Duration, tid: TenantId, database: &str, catalog_epoch: u64) -> bool {
         g!(if timeout < Duration::from_secs(10) => true); let eff_db = self.spec.0.as_deref().unwrap_or(database);
@@ -102,6 +112,7 @@ struct TableScan(String, TableId, DataType, usize, Vec<usize>, Vec<bool>, bool, 
 struct CovMeta(String, TableId, u32, usize, Vec<Option<usize>>, Vec<ColumnMeta>);
 enum ResolvedPlan {
     Unsupported, TableScan(TableScan), CoveringInvEq(CovMeta, String, AtomicU64), CoveringBTreeEq(CovMeta, bool, DataType, Collation, bool),
+    BTreeEqLookup(TableScan, u32, bool, DataType, Collation),
 }
 enum CovMode<'a> { Inv(Datum), BTree(bool, bool, bool, &'a Datum, &'a Datum) }
 fns! {
@@ -278,21 +289,69 @@ fns! {
                     }
                     g!(if !col_for_rel(&oe.expr, &rel)?.eq_ignore_ascii_case(&wc) => None); matches!(oe.options.sort, Some(ast::OrderBySort::Desc))
                 } else { false }; let (lo, hi) = (extract_arg(low, &mut nq)?, extract_arg(high, &mut nq)?);
-                let mp = arg_mp(&lo).max(arg_mp(&hi)); (FastKind::PkRangeLimit(proj, wc, lo, hi, rev), mp)
+                let mp = arg_mp(&lo).max(arg_mp(&hi)); (FastKind::PkRangeLimit(proj, wc, lo, hi, true, rev), mp)
+            }
+            Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => {
+                // Match `col >= lo AND col < hi`, `col >= lo AND col <= hi` (in either order or flipped operands).
+                enum BoundSide { Lo(String, FastArg), Hi(String, FastArg, bool) }
+                let parse_side = |e: &Expr, nq: &mut usize| -> Option<BoundSide> {
+                    g!(Expr::BinaryOp { left: l, op, right: r } = unwrap_nested(e));
+                    match op {
+                        ast::BinaryOperator::GtEq => {
+                            if let Some(c) = col_for_rel(l, &rel) { Some(BoundSide::Lo(c, extract_arg(r, nq)?)) }
+                            else { let arg = extract_arg(l, nq)?; Some(BoundSide::Hi(col_for_rel(r, &rel)?, arg, true)) }
+                        }
+                        ast::BinaryOperator::LtEq => {
+                            if let Some(c) = col_for_rel(l, &rel) { Some(BoundSide::Hi(c, extract_arg(r, nq)?, true)) }
+                            else { let arg = extract_arg(l, nq)?; Some(BoundSide::Lo(col_for_rel(r, &rel)?, arg)) }
+                        }
+                        ast::BinaryOperator::Lt => {
+                            if let Some(c) = col_for_rel(l, &rel) { Some(BoundSide::Hi(c, extract_arg(r, nq)?, false)) }
+                            else { None }
+                        }
+                        ast::BinaryOperator::Gt => {
+                            if col_for_rel(l, &rel).is_none() {
+                                let arg = extract_arg(l, nq)?;
+                                Some(BoundSide::Hi(col_for_rel(r, &rel)?, arg, false))
+                            } else { None }
+                        }
+                        _ => None,
+                    }
+                };
+                let s1 = parse_side(left, &mut nq)?;
+                let s2 = parse_side(right, &mut nq)?;
+                let (wc, lo, hi, hi_inc) = match (s1, s2) {
+                    (BoundSide::Lo(c1, lo), BoundSide::Hi(c2, hi, inc)) if c1.eq_ignore_ascii_case(&c2) => (c1, lo, hi, inc),
+                    (BoundSide::Hi(c2, hi, inc), BoundSide::Lo(c1, lo)) if c1.eq_ignore_ascii_case(&c2) => (c1, lo, hi, inc),
+                    _ => return None,
+                };
+                let rev = if let Some(ob) = &q.order_by {
+                    g!(ast::OrderByKind::Expressions(oes) = &ob.kind); g!([oe] = oes.as_slice());
+                    g!(if oe.options.nulls_first.is_some() => None); if let (Expr::Identifier(id), Some(cs)) = (unwrap_nested(&oe.expr), &proj) {
+                        let sh = cs.iter().any(|(c, o)| { o.eq_ignore_ascii_case(&id.value) && !c.eq_ignore_ascii_case(o) }); g!(if sh => None);
+                    }
+                    g!(if !col_for_rel(&oe.expr, &rel)?.eq_ignore_ascii_case(&wc) => None); matches!(oe.options.sort, Some(ast::OrderBySort::Desc))
+                } else { false };
+                let mp = arg_mp(&lo).max(arg_mp(&hi));
+                (FastKind::PkRangeLimit(proj, wc, lo, hi, hi_inc, rev), mp)
             }
             _ => return None,
         }; mk_tpl(TemplateSpec(db, tbl, kind, off, lim, mp))
     };
-    fn build_table_scan(s: &TableSchema, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
-        g!(if s.primary_key.len() != 1 => None); g!(if s.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) => None);
-        let pk = &s.columns[s.pk_col_indices()[0]]; g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_fast_pk_col(pk) => None);
+    fn build_proj_scan(s: &TableSchema, proj: &RawProj, dt: DataType) -> Option<TableScan> => {
+        g!(if s.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) => None);
         let (mut pc, mut cols, mut need) = (Vec::new(), Vec::new(), vec![false; s.columns.len()]);
         let mut add = |ci: usize, out: String| { pc.push(ci); need[ci] = true; cols.push(cm(out, &s.columns[ci].data_type.to_string())); };
         if let Some(list) = proj { for (c, o) in list { add(s.column_index(c)?, o.clone()); } } else {
             for (i, c) in s.columns.iter().enumerate() { if !(s.has_implicit_rowid && c.name == "_rowid") { add(i, c.name.clone()); } }
         }
-        let id_pfx = pc.windows(2).all(|w| w[0] < w[1]); let (nm, tid, pt, n) = (s.name.clone(), s.table_id, pk.data_type.clone(), s.columns.len());
-        Some(TableScan(nm, tid, pt, n, pc, need, id_pfx, cols))
+        let id_pfx = pc.windows(2).all(|w| w[0] < w[1]); let (nm, tid, n) = (s.name.clone(), s.table_id, s.columns.len());
+        Some(TableScan(nm, tid, dt, n, pc, need, id_pfx, cols))
+    };
+    fn build_table_scan(s: &TableSchema, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
+        g!(if s.primary_key.len() != 1 => None);
+        let pk = &s.columns[s.pk_col_indices()[0]]; g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_fast_pk_col(pk) => None);
+        build_proj_scan(s, proj, pk.data_type.clone())
     };
     fn build_cov<'a>(
         s: &TableSchema, idx: (u32, Option<usize>), pks: &[usize], items: impl Iterator<Item = (Option<&'a str>, &'a str)>
@@ -310,14 +369,26 @@ fns! {
     fn resolve_plan(tpl: &FastReadTemplate, s: &TableSchema) -> Option<ResolvedPlan> => match &tpl.spec.2 {
             FastKind::SingleColEq(p, w, _) => {
                 if let Some(ts) = build_table_scan(s, p, w) { return Some(ResolvedPlan::TableScan(ts)); }
-                let (list, idx_ci) = (p.as_ref()?, s.column_index(w)?); let ic = &s.columns[idx_ci];
-                g!(if ic.generated.as_ref().is_some_and(|g| !g.stored) => None); let pks = lossless_pks(s)?;
-                let ix = find_idx(s, w, |k| matches!(k, IndexKind::BTree))?; let it = list.iter().map(|(c, o)| (Some(c.as_str()), o.as_str()));
-                let (meta, nv) = build_cov(s, (ix.index_id, Some(idx_ci)), &pks, it)?;
-                let norm_ok = matches!(ic.data_type, DataType::Varchar(_) | DataType::Text)
-                    && ic.collation.normalizes_keys() && (!nv || !ix.is_unique);
-                g!(if !is_lossless(ic) && !norm_ok => None); let dt = ic.data_type.clone();
-                Some(ResolvedPlan::CoveringBTreeEq(meta, ix.is_unique, dt, ic.collation, nv))
+                let idx_ci = s.column_index(w)?; let ic = &s.columns[idx_ci];
+                g!(if ic.generated.as_ref().is_some_and(|g| !g.stored) => None);
+                let ix = find_idx(s, w, |k| matches!(k, IndexKind::BTree))?;
+                if let Some(list) = p.as_ref()
+                    && let Some(pks) = lossless_pks(s)
+                    && let Some((meta, nv)) = build_cov(s, (ix.index_id, Some(idx_ci)), &pks, list.iter().map(|(c, o)| (Some(c.as_str()), o.as_str())))
+                {
+                    let norm_ok = matches!(ic.data_type, DataType::Varchar(_) | DataType::Text)
+                        && ic.collation.normalizes_keys() && (!nv || !ix.is_unique);
+                    if is_lossless(ic) || norm_ok {
+                        return Some(ResolvedPlan::CoveringBTreeEq(meta, ix.is_unique, ic.data_type.clone(), ic.collation, nv));
+                    }
+                }
+                let bounded = ix.is_unique || tpl.spec.4.is_some_and(|l| tpl.spec.3.saturating_add(l) <= 4096);
+                let dt_ok = is_plain_int(&ic.data_type)
+                    || is_plain_uint(&ic.data_type)
+                    || (matches!(ic.data_type, DataType::Varchar(_) | DataType::Text) && ic.collation != Collation::GbkChineseCi);
+                g!(if !bounded || !dt_ok || s.has_implicit_rowid => None);
+                let ts = build_proj_scan(s, p, ic.data_type.clone())?;
+                Some(ResolvedPlan::BTreeEqLookup(ts, ix.index_id, ix.is_unique, ic.data_type.clone(), ic.collation))
             }
             FastKind::PkMultiGet(p, w, _) | FastKind::PkRangeLimit(p, w, ..) => build_table_scan(s, p, w).map(ResolvedPlan::TableScan),
             FastKind::CoveringInvEq(rp, jc, np, d, _) => {
@@ -377,7 +448,7 @@ afns! {
             Some(e) => e, None => {
                 let vw = catalog.get_view_at(tid, eff_db, t_nm, None, Some(snap_lsn)).await?; g!(if vw.is_some() => Ok(None));
                 let s = catalog.get_table_arc_at(tid, eff_db, t_nm, None, Some(snap_lsn)); let s = g!(some s.await? => Ok(None));
-                let plan = if s.partition.is_some() {
+                let plan = if s.partition.is_some() && !engine.supports_partitioned_fast_read() {
                     ResolvedPlan::Unsupported
                 } else {
                     resolve_plan(tpl, &s).unwrap_or(ResolvedPlan::Unsupported)
@@ -388,7 +459,7 @@ afns! {
                 g.push(e.clone()); e
             }
         }; let tname = match &entry.3 {
-            ResolvedPlan::Unsupported => return Ok(None), ResolvedPlan::TableScan(t) => &t.0,
+            ResolvedPlan::Unsupported => return Ok(None), ResolvedPlan::TableScan(t) | ResolvedPlan::BTreeEqLookup(t, ..) => &t.0,
             ResolvedPlan::CoveringInvEq(m, ..) | ResolvedPlan::CoveringBTreeEq(m, ..) => &m.0,
         }; tenant.check_privilege(eff_db, Some(tname), Privilege::Select)?;
         let scoped = TenantScopedStorage::new(engine.clone(), tid); let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
@@ -410,13 +481,14 @@ afns! {
                 let raw_b: u64 = vals.iter().flatten().map(|b| (b.len() + 24) as u64).sum();
                 finish_table_rows(ts, vals.iter().map(|v| v.as_ref()), (0, raw_b), opt, &mut mem)
             }
-            (ResolvedPlan::TableScan(ts), FastKind::PkRangeLimit(_, _, lo, hi, rev)) => {
+            (ResolvedPlan::TableScan(ts), FastKind::PkRangeLimit(_, _, lo, hi, hi_inc, rev)) => {
                 let lv = g!(some eval_typed(lo, params, &ts.2) => Ok(None)); let hv = g!(some eval_typed(hi, params, &ts.2) => Ok(None));
                 let (sk, hk) = (rk(ts.1, &lv), rk(ts.1, &hv));
-                g!(if sk > hk || lim == Some(0) => empty(&ts.7)); let ek = g!(some cd::prefix_end(&hk) => Ok(None));
+                let ek = if *hi_inc { g!(some cd::prefix_end(&hk) => Ok(None)) } else { hk };
+                g!(if sk >= ek || lim == Some(0) => empty(&ts.7));
                 let mut rows = Vec::with_capacity(lim.unwrap_or(16).min(1024));
                 let (mut seen, mut fb) = (0usize, false);
-                if !*rev {
+                if !*rev && lim.is_none() {
                     scoped.visit_puts(&sk, &ek, snap_lsn, &mut |_k, v| {
                         seen += 1;
                         g!(if seen & 63 == 0 && Instant::now() >= deadline => Err(to_err()));
@@ -428,11 +500,11 @@ afns! {
                         };
                         mem.charge(approx_row_bytes(&row))?;
                         rows.push(row);
-                        Ok(lim.is_none_or(|l| rows.len() < l))
+                        Ok(true)
                     }).await?;
                 } else {
                     const PAGE_ROWS: usize = 512;
-                    let mut cur_end = ek;
+                    let (mut cur_start, mut cur_end) = (sk.clone(), ek.clone());
                     while lim.is_none_or(|l| rows.len() < l) {
                         g!(if Instant::now() >= deadline => Err(to_err()));
                         let rem_scan = max_scan.saturating_add(1).saturating_sub(seen);
@@ -440,10 +512,10 @@ afns! {
                         let want = lim.map_or(rem_scan, |l| off.saturating_add(l).saturating_sub(seen).min(rem_scan));
                         let chunk = want.min(PAGE_ROWS);
                         if chunk == 0 { break; }
-                        let kvs = scoped.scan_ordered(&sk, &cur_end, snap_lsn, Some(chunk), true).await?;
+                        let kvs = scoped.scan_ordered(&cur_start, &cur_end, snap_lsn, Some(chunk), *rev).await?;
                         if kvs.is_empty() { break; }
                         let got = kvs.len();
-                        let next_end = kvs.last().unwrap().0.clone();
+                        let last_k = kvs.last().unwrap().0.clone();
                         for (i, (_, v)) in kvs.iter().enumerate() {
                             seen += 1;
                             g!(if i & 63 == 0 && Instant::now() >= deadline => Err(to_err()));
@@ -457,11 +529,40 @@ afns! {
                             rows.push(row);
                             if lim.is_some_and(|l| rows.len() >= l) { break; }
                         }
-                        if fb || got < chunk || next_end <= sk { break; }
-                        cur_end = next_end;
+                        if fb || got < chunk { break; }
+                        if *rev {
+                            if last_k <= sk { break; }
+                            cur_end = last_k;
+                        } else {
+                            let mut next = last_k.to_vec();
+                            next.push(0);
+                            cur_start = Bytes::from(next);
+                            if cur_start >= ek { break; }
+                        }
                     }
                 }
                 Ok((!fb).then(|| rows_out(&ts.7, rows, snap_lsn)))
+            }
+            (ResolvedPlan::BTreeEqLookup(ts, iid, uq, ct, cl), FastKind::SingleColEq(.., arg)) => {
+                let eq = g!(some eval_typed(arg, params, ct) => Ok(None)); g!(if lim == Some(0) => empty(&ts.7));
+                let nk = cl.normalizes_keys(); let norm_o = nk.then(|| normalize_datum_for_collation(&eq, *cl));
+                let norm = norm_o.as_ref().unwrap_or(&eq); let mut sb = BytesMut::with_capacity(48);
+                sb.extend_from_slice(&cd::encode_index_prefix(tid, ts.1, *iid)); cd::encode_datum_memcomparable(norm, &mut sb);
+                let pfx = sb.freeze(); let end = g!(some cd::prefix_end(&pfx) => Ok(None));
+                let lcap = max_scan.saturating_add(1);
+                let cap = if *uq { 1 } else { lim.map_or(lcap, |l| off.saturating_add(l).min(lcap)) };
+                let kvs = scoped.scan_ordered(&pfx, &end, snap_lsn, Some(cap), false).await?;
+                g!(if kvs.len() > max_scan => Err(scan_err(max_scan)));
+                if kvs.len() <= off { return empty(&ts.7); }
+                let mut rks = Vec::with_capacity(kvs.len() - off);
+                for (k, v) in &kvs[off..] {
+                    let epk = if *uq { v.as_ref() } else { k.get(pfx.len()..).ok_or_else(|| cor("short btree index key"))? };
+                    rks.push(cd::encode_row_key_from_pk_bytes(tid, ts.1, epk));
+                }
+                let vals = scoped.multi_get(&rks, snap_lsn).await?;
+                let raw_b: u64 = vals.iter().flatten().map(|b| (b.len() + 24) as u64).sum();
+                let r_opt = (0, lim, max_scan, deadline, snap_lsn);
+                finish_table_rows(ts, vals.iter().map(|v| v.as_ref()), (kvs.len(), raw_b), r_opt, &mut mem)
             }
             (ResolvedPlan::CoveringInvEq(m, np, cpid), FastKind::CoveringInvEq(.., arg)) => {
                 let eq_s = g!(some eval_str(arg, params) => Ok(None)); let tr = eq_s.trim();
@@ -485,4 +586,57 @@ afns! {
             _ => Ok(None),
         }
     };
+}
+
+/// 0/1-hop linearizable leader-lease PK point lookup bypassing Meta TSO when the
+/// `FastReadTemplate` already has a cached `ResolvedPlan::TableScan` for `SingleColEq`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_fast_lease_point_read(
+    tpl: &FastReadTemplate,
+    engine: &Arc<dyn StorageEngine>,
+    catalog: &Arc<CatalogManager>,
+    tenant_mem_reg: &TenantMemRegistry,
+    tenant: &TenantContext,
+    database: &str,
+    min_lsn: Option<Lsn>,
+    params: &[Datum],
+    deadline: Instant,
+) -> DbResult<Option<ExecutionOutput>> {
+    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec;
+    let FastKind::SingleColEq(_, _, arg) = kind else {
+        return Ok(None);
+    };
+    if params.len() != *min_p || *off > 0 || *lim == Some(0) {
+        return Ok(None);
+    }
+    let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
+    if eff_db.eq_ignore_ascii_case("information_schema")
+        || crate::session::has_temp_table(eff_db, t_nm)
+    {
+        return Ok(None);
+    }
+    let max_scan = tenant.quota.max_scan_rows as usize;
+    if max_scan == 0 {
+        return Ok(None);
+    }
+    let (ep, _) = engine.tenant_catalog_meta(tid);
+    let Some(entry) = tpl.cached(tid, ep, eff_db) else {
+        return Ok(None);
+    };
+    let ResolvedPlan::TableScan(ts) = &entry.3 else {
+        return Ok(None);
+    };
+    catalog.table_locks.check(tid, eff_db, t_nm, false)?;
+    tenant.check_privilege(eff_db, Some(&ts.0), Privilege::Select)?;
+    let Some(pk) = eval_typed(arg, params, &ts.2) else {
+        return Ok(None);
+    };
+    let rk = cd::encode_row_key(tid, ts.1, std::slice::from_ref(&pk));
+    let Some((read_ts, raw)) = engine.try_fast_lease_point_get(&rk, min_lsn).await? else {
+        return Ok(None);
+    };
+    let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
+    let it = raw.as_ref().into_iter().map(Some);
+    let p_opt = (0, Some(1), max_scan, deadline, read_ts);
+    finish_table_rows(ts, it, (0, 0), p_opt, &mut mem)
 }

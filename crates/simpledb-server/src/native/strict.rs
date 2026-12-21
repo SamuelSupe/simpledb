@@ -88,7 +88,16 @@ impl Cluster {
         let chosen = if self.baseline.strict {
             simpledb_storage::engine::native::strict::single(&windows, previous.strict.as_ref())?
         } else {
-            select(&windows, previous.strict.as_ref())?
+            let total_marks: usize = windows.values().map(|w| w.len()).sum();
+            if total_marks > 256 {
+                let prior_open = previous.strict.clone();
+                let windows_owned = windows;
+                tokio::task::spawn_blocking(move || select(&windows_owned, prior_open.as_ref()))
+                    .await
+                    .map_err(crate::int_err)??
+            } else {
+                select(&windows, previous.strict.as_ref())?
+            }
         };
         if full || (catalog && chosen.ends.is_empty()) {
             return Ok(None);
@@ -98,6 +107,11 @@ impl Cluster {
         }
         let prior = previous.pieces;
         let ends = &chosen.ends;
+        let archive_conc = if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+            8
+        } else {
+            3
+        };
         let pieces = stream::iter(prior)
             .map(|(id, piece)| async move {
                 let Some(&(end, lsn)) = ends.get(&id) else {
@@ -124,7 +138,7 @@ impl Cluster {
                 }
                 Ok((id, next))
             })
-            .buffer_unordered(8)
+            .buffer_unordered(archive_conc)
             .try_collect()
             .await?;
         let manifest = Manifest {

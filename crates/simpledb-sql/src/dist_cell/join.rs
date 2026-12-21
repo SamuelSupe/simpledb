@@ -22,6 +22,20 @@ impl CompiledJoinScan {
     pub fn needed_mask(&self) -> Option<&[bool]> { self.needed_mask.as_deref() }
     pub fn pk_range(&self) -> Option<(&Bytes, &Bytes)> { self.pk_range.as_ref().map(|(lo, hi)| (lo, hi)) }
     pub fn raw_preds(&self) -> &[simpledb_common::codec::RawColPred] { &self.raw_preds.preds }
+    pub fn filters_fully_covered(&self) -> bool { self.filters.is_empty() || self.raw_preds.fully_covered }
+    #[inline]
+    pub fn eval_filters(&self, row: &[Datum]) -> DbResult<bool> {
+        for (cp, pred) in &self.filters {
+            let ok = match cp {
+                Some(c) => c.eval(row)?,
+                None => eval_predicate(pred, row, &self.scope)?,
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     #[inline]
     pub fn eval_raw(&self, raw: &[u8]) -> DbResult<bool> {
         if self.raw_preds.is_empty() {

@@ -23,7 +23,7 @@ impl Pool {
             .enable_all()
             .build()
             .map_err(fault)?;
-        let journal = match Journal::open(dir) {
+        let journal = match Journal::open_with_prefill(dir, !meta) {
             Ok(j) => j,
             Err(e) => {
                 runtime.shutdown_background();

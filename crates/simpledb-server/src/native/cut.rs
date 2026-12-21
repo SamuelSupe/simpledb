@@ -103,11 +103,16 @@ impl Cluster {
             .collect::<BTreeMap<_, _>>();
         stream::iter(jobs.into_values())
             .map(|s| async move {
-                // Every D has fenced new starts. Race the coordinator by
-                // ordering an abort on the primary. A prior commit wins.
-                use simpledb_storage::engine::native::transaction::Status;
+                // Every D has fenced new starts. For `Protocol::AsyncOneRtt`, check all
+                // participants so a 1-RTT committed tx always commits at `max(min_commit)`;
+                // for `Protocol::Two` / `Protocol::Async`, race the coordinator by ordering
+                // an abort on the primary (any prior primary commit wins).
+                use simpledb_storage::engine::native::transaction::{Protocol, Status};
                 let v = match s {
                     Status::Final { verdict, .. } => verdict,
+                    Status::Prepared(p, _) if p.protocol == Protocol::AsyncOneRtt => {
+                        self.settle_async_1rtt(&p, true).await?
+                    }
                     Status::Prepared(p, w) => self.abort_with_witness(&p, Some(&w)).await?,
                 };
                 self.complete_secondaries(&v).await
@@ -361,8 +366,21 @@ impl Cluster {
             Duration::from_millis(self.spec.dr.interval_ms.max(5))
         };
         let max_idle_strict = Duration::from_millis(50);
+        // In Balanced mode with production-scale intervals (>= 150ms), adaptively
+        // coalesce consecutive delta rounds under steady write traffic up to
+        // 2000ms while unprotected debt stays below 32 MiB, slashing S3 object
+        // churn and disk fsync contention without affecting Strict mode or forced cuts.
+        let coalesce_balanced = !is_strict && self.spec.dr.interval_ms >= 150;
+        let max_balanced_coalesce = Duration::from_millis(
+            self.spec
+                .dr
+                .interval_ms
+                .saturating_mul(10)
+                .clamp(1_000, 2_000),
+        );
         let mut delay = normal;
         let mut idle_streak = 0u32;
+        let mut busy_streak = 0u32;
         let mut last_seq = 0u64;
         loop {
             // In Strict mode wake immediately on write arrival (`strict_wake`) or immediately
@@ -393,6 +411,7 @@ impl Cluster {
                 if is_strict {
                     delay = max_idle_strict;
                 }
+                busy_streak = 0;
                 continue;
             }
             let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round(false)=>r};
@@ -402,8 +421,20 @@ impl Cluster {
                         last_seq = proof.sequence;
                         idle_streak = 0;
                         delay = Duration::ZERO;
+                    } else if coalesce_balanced && proof.sequence > last_seq {
+                        last_seq = proof.sequence;
+                        busy_streak = busy_streak.saturating_add(1).min(8);
+                        let local_debt = self.data.total_debt();
+                        if busy_streak >= 2 && local_debt < (32 << 20) {
+                            let mult = 1u64 << (busy_streak.min(4) - 1);
+                            delay = Duration::from_millis(
+                                self.spec.dr.interval_ms.saturating_mul(mult),
+                            )
+                            .min(max_balanced_coalesce);
+                        }
                     } else {
                         last_seq = proof.sequence;
+                        busy_streak = 0;
                         if is_strict {
                             idle_streak = idle_streak.saturating_add(1).min(6);
                             delay = (normal * (1u32 << idle_streak.min(5))).min(max_idle_strict);
@@ -411,6 +442,7 @@ impl Cluster {
                     }
                 }
                 Err(e) => {
+                    busy_streak = 0;
                     if self.local_clock().is_ok_and(|s| s.sealing) {
                         delay = Duration::from_millis(20).min(normal);
                     }

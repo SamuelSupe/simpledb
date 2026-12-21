@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-21
+
+### Added
+
+- **Compact Binary Wire Framing (`simpledb-common`, `simpledb-server`, `simpledb-mysql-proxy`)**: `/v1/query` and `/v1/execute` now honor `Accept: application/x-simpledb-bin` for single-statement OK responses using zero-dependency inline datum encoding. `simpledb-mysql-proxy` negotiates this automatically with transparent JSON fallback for errors, multi-statement scripts, and older servers.
+- **Compact Star-Schema Broadcast Join Pushdown (`simpledb-sql`, `simpledb-router`, `simpledb-server`)**: Added `CompactIntDimExtract` and `CompactIntBroadcastJoin` (`DenseU16` / `SparseU16` canonical dictionary maps) so star-schema joins against unique integer primary-key dimensions compile into compact, `copr_cache`-friendly PAX-direct aggregations on every fact shard.
+- **Data Raft WAL Recycle Prefill (`simpledb-consensus`)**: Enabled Raft Engine `prefill_for_recycle` (160 MiB recycle cap, 128 MiB purge threshold) by default for Data Raft journals while keeping Meta Raft journals lightweight; controllable via `SIMPLEDB_RAFT_PREFILL_WAL=0|1`.
+
+### Changed
+
+- **Native Multi-Raft Write Pipeline & Durability (`simpledb-consensus`, `simpledb-server`, `simpledb-router`, `simpledb-storage`)**:
+  - Aligned write-wave batch accumulation (`pipeline.rs` / `inflight.rs`) with `sync::Lane` disk-sync activity (`is_syncing` / `wait_sync_done`), coalescing up to 16 concurrent writes while `fdatasync` is active and waking immediately upon completion with zero idle-disk latency penalty.
+  - Added fast single-roundtrip native write paths (`FastWriteOp::Insert`, `InsertBatch`, `AtomicUpdate`), Balanced-mode background `DecideBatch` wave aggregation (keeping Strict mode unbatched), and adaptive Balanced DR cut coalescing under steady write traffic.
+- **Low-Contention Linearizable Reads (`simpledb-consensus`, `simpledb-server`)**:
+  - Leaders holding a valid quorum lease now await local apply catch-up (`applied_notify` / `wait_lease_read`) instead of issuing a cross-node ReadIndex RTT when `applied < committed`.
+  - Point reads advance lease indices before prefix waits and micro-retry across the ~20 µs `Validating` window, cutting `read_serial` wait time by over 80% and keeping >99% of concurrent point reads lock-free.
+- **Distributed SQL, Range Scan & Bulk Load Acceleration (`simpledb-sql`, `simpledb-router`, `simpledb-txn`)**:
+  - Added batched multi-key `IN (...)` point-read pushdown across shards and unified both PK-ASC and PK-DESC `ORDER BY pk LIMIT N` onto direct `scan_raw_ordered`, narrowing trailing range-partition `LIMIT` probes.
+  - Precompiled `STORED` `JSON_UNQUOTE(JSON_EXTRACT(...))` / `->>` generated columns, enabled them on `execute_fast_batch_insert` with single-pass secondary B-tree index encoding and batch `PathDict` prewarming, and skipped redundant client-side `check_write_conflict` point-read RPCs on `insert_absent_batch` loads validated atomically by shard leaders.
+
 ## [2.4.0] - 2026-12-20
 
 ### Added

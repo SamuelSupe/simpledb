@@ -1091,12 +1091,12 @@ impl Network {
                     let (ptx, mut prx) = mpsc::channel::<Outbound>(1024);
                     let weak_inner = inner.clone();
                     tokio::spawn(async move {
-                        // Persistent 4-worker pool per peer: eliminates per-batch `tokio::spawn`
+                        // Persistent 6-worker pool per peer: eliminates per-batch `tokio::spawn`
                         // overhead and queues bursts smoothly instead of immediately dropping batches.
-                        const PEER_SEND_WORKERS: usize = 4;
+                        const PEER_SEND_WORKERS: usize = 6;
                         let mut worker_txs = Vec::with_capacity(PEER_SEND_WORKERS);
                         for _ in 0..PEER_SEND_WORKERS {
-                            let (wtx, mut wrx) = mpsc::channel::<Vec<Outbound>>(8);
+                            let (wtx, mut wrx) = mpsc::channel::<Vec<Outbound>>(32);
                             let w_inner = weak_inner.clone();
                             tokio::spawn(async move {
                                 while let Some(batch) = wrx.recv().await {

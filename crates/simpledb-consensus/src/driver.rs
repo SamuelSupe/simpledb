@@ -99,6 +99,7 @@ struct Endpoint {
     lease_term: AtomicU64,
     lease_until_ns: AtomicU64,
     lease_reads: AtomicU64,
+    applied_notify: tokio::sync::Notify,
     journal: Weak<Journal>,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
@@ -251,6 +252,17 @@ impl WaveGuard {
             && self.term == base.term
             && self.config == base.config
             && base.tail.checked_add(count as u64) == Some(self.tail)
+    }
+    /// Check that this post-admission tail immediately follows a previous post-admission tail
+    /// (used when chaining multi-inflight speculative successor waves).
+    pub fn follows_tail(&self, prev: Self, count: usize) -> bool {
+        !self.require_applied
+            && !prev.require_applied
+            && self.group == prev.group
+            && self.peer == prev.peer
+            && self.term == prev.term
+            && self.config == prev.config
+            && prev.tail.checked_add(count as u64) == Some(self.tail)
     }
     pub fn term(&self) -> u64 {
         self.term
@@ -415,6 +427,7 @@ impl Peer {
             lease_term: AtomicU64::new(0),
             lease_until_ns: AtomicU64::new(0),
             lease_reads: AtomicU64::new(0),
+            applied_notify: tokio::sync::Notify::new(),
             journal: Arc::downgrade(&journal),
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
@@ -469,6 +482,7 @@ impl Peer {
                                 last_at = Some(job.at);
                                 if let Some(ep) = apply_ep.upgrade() {
                                     ep.applied.store(job.at.index, Ordering::Release);
+                                    ep.applied_notify.notify_waiters();
                                 }
                                 if let Some(p) = job.pending {
                                     let r = if p.token.as_slice() == job.context.as_ref() {
@@ -637,6 +651,18 @@ impl Peer {
     #[inline]
     pub fn is_healthy_voter(&self) -> bool {
         self.0.is_voter.load(Ordering::Acquire) && self.is_healthy_fast()
+    }
+    #[inline]
+    pub fn journal_syncing(&self) -> bool {
+        self.0
+            .journal
+            .upgrade()
+            .is_some_and(|j| j.is_syncing())
+    }
+    pub async fn wait_journal_idle(&self) {
+        if let Some(j) = self.0.journal.upgrade() {
+            j.wait_sync_done().await;
+        }
     }
     pub fn status(&self) -> Status {
         let mut s = self.0.status.borrow().clone();
@@ -883,8 +909,31 @@ impl Peer {
             term,
         })
     }
-    pub async fn read_index(&self) -> DbResult<Position> {
+    async fn wait_lease_read(&self) -> Option<Position> {
         if let Some(pos) = self.try_lease_read() {
+            return Some(pos);
+        }
+        if !self.has_valid_lease() || self.0.tx.is_closed() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2);
+        loop {
+            let notified = self.0.applied_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(pos) = self.try_lease_read() {
+                return Some(pos);
+            }
+            if !self.has_valid_lease() || self.0.tx.is_closed() {
+                return None;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.try_lease_read();
+            }
+        }
+    }
+    pub async fn read_index(&self) -> DbResult<Position> {
+        if let Some(pos) = self.wait_lease_read().await {
             return Ok(pos);
         }
         self.call(Action::Read {
@@ -897,7 +946,7 @@ impl Peer {
     /// Safe ReadIndex for data consumed on this leader. Callers that wait
     /// for another replica to apply the result must use `read_index` instead.
     pub async fn read_index_local(&self) -> DbResult<Position> {
-        if let Some(pos) = self.try_lease_read() {
+        if let Some(pos) = self.wait_lease_read().await {
             return Ok(pos);
         }
         self.local_proof(None).await
@@ -905,14 +954,14 @@ impl Peer {
     /// First Safe ReadIndex for a current point lookup consumed on this leader.
     /// The caller must still validate its view and any intervening mutations.
     pub async fn read_index_point(&self) -> DbResult<Position> {
-        if let Some(pos) = self.try_lease_read() {
+        if let Some(pos) = self.wait_lease_read().await {
             return Ok(pos);
         }
         self.local_proof(Some(0)).await
     }
     /// The diagnostic id is process-local and never used to identify a proof.
     pub async fn read_index_point_traced(&self, id: u64) -> DbResult<Position> {
-        if let Some(pos) = self.try_lease_read() {
+        if let Some(pos) = self.wait_lease_read().await {
             return Ok(pos);
         }
         self.local_proof(Some(id)).await
@@ -1528,6 +1577,7 @@ impl Driver {
                     ep.applied.store(md.index, Ordering::Release);
                     ep.committed
                         .store(self.node.raft.raft_log.committed.max(md.index), Ordering::Release);
+                    ep.applied_notify.notify_waiters();
                 }
             }
             let mut send = rd.take_persisted_messages();

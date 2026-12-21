@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { icon, layout, repo } from './layout.mjs'
 
 const changes = [
+  ['2.5.0', '全链路读写、星型 Join 与代理性能优化', 'Data Raft 日志预分配循环池与刷盘感知写波合批显著提升高并发写入与持续混载能力；新增星型维度压缩字典广播下推、批量 IN 主键点查、PK 正倒序 LIMIT 直扫及 STORED JSON 生成列批量直写；Leader 租约读本地唤醒大幅降低并发点查阻塞；MySQL 代理新增紧凑二进制响应协议。', 'cluster.html#part-12', '查看 Multi-Raft 流水线与性能核账'],
   ['2.4.0', 'Studio 控制台与 SQL 诊断', '在 Studio 中绑定参数、查看执行计划并导出筛选结果。按 SQL 模板查看调用次数和延迟，用 Trace ID 关联 MySQL 代理与数据库请求。本版还修复了临时表同名冲突、事务回执和备份数值精度问题。', 'operations.html#part-6', '在 Studio 中定位慢查询'],
   ['2.3.0', 'MySQL 协议代理', '新增独立的 MySQL v10 协议代理，支持 mysql 命令行、主流驱动和预处理语句。连接到原生集群时，代理会绑定集群身份和代际。本次还修复了临时表的事务行为与 S3 备份发布检查。', 'proxy.html', '连接 MySQL 客户端'],
   ['2.2.0', '简化部署架构', '统一为单机和原生 Multi-Raft 集群两种模式。移除 etcd 依赖，节点内置路由与时间戳服务。加强日志持久化、快照安装和备份恢复检查。', 'deploy.html', '选择部署方式'],
@@ -9,6 +10,7 @@ const changes = [
   ['2.0.0', '分区表与跨分片事务', '增加 HASH、KEY 和 RANGE 分区，支持跨分片两阶段提交、分布式聚合、全局排序和分页。', 'transactions.html', '查看分布式 SQL'],
 ]
 const englishChanges = [
+  ['2.5.0', 'End-to-end OLTP, star-join and proxy performance', 'Data Raft WAL recycle prefill and sync-aligned wave batching accelerate concurrent writes and sustained mixed workloads. Star-schema dictionary broadcast pushdown, batched IN lookups, unified ordered LIMIT scans and STORED JSON batch inserts speed up OLAP and bulk loads, while leader-lease apply-wait and compact binary proxy framing cut read latency.', 'cluster.html#part-12', 'Explore Multi-Raft pipeline tuning'],
   ['2.4.0', 'Studio console and SQL diagnostics', 'Bind parameters, inspect plans and export filtered results in Studio. Compare latency by SQL template and follow a trace from the MySQL proxy to the database. This release also fixes temporary table shadowing, transaction receipts and numeric precision in backups.', 'operations.html#part-6', 'Investigate slow queries in Studio'],
   ['2.3.0', 'MySQL protocol proxy', 'Connect the mysql CLI and common drivers through a standalone MySQL v10 proxy with prepared statement support. Each native connection binds to its cluster identity and generation. This release also fixes temporary table transactions and S3 backup publication checks.', 'proxy.html', 'Connect a MySQL client'],
   ['2.2.0', 'Simpler deployment', 'Choose a single node or a native Multi-Raft cluster. Nodes now handle routing and timestamp allocation without etcd. This release strengthens log persistence, snapshot installation and recovery checks.', 'deploy.html', 'Choose a deployment model'],

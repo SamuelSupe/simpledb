@@ -1068,3 +1068,237 @@ async fn a1_a2_transactions_pruned_in_round_and_on_seal_with_deferred_checkpoint
         assert_eq!(v.get_raw(k.as_bytes(), last_ts).await.unwrap().unwrap(), expected.as_bytes());
     }
 }
+
+#[tokio::test]
+async fn lease_point_view_and_async_1rtt_safety_invariants() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Status, Step};
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard { identity: s.identity, revision: 1, exclusive: 100_000 };
+    step(&m, 5, Action::ReadFloor { proof: clock, observed: 50_000 }).await.unwrap();
+    let inst = Uuid::new_v4();
+    let g3_uuid = s.groups().nth(2).unwrap().uuid;
+
+    // Commit an initial 1PC row at ts = 101 so visible_ts = 101.
+    let init_writes = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v1") }];
+    let p_init = Plan {
+        id: Uuid::new_v4(), tenant: 1, start: 100, instance: inst, round: 1, schema: 1,
+        tables: vec![], guard: clock, protocol: Protocol::One, primary: m.group.id,
+        participants: BTreeMap::from([(m.group.id, Participant::new(m.group.uuid, 1, &init_writes).unwrap())]),
+        created_ms: 0, resolve_after_ms: 60_000,
+    };
+    step(&m, 6, Action::Transaction(Box::new(Step::Start {
+        plan: p_init, writes: init_writes, expected_lsn: 0, min_commit: 101,
+    }))).await.unwrap();
+
+    // Clean lease point view succeeds at visible_ts = 101.
+    let (rts, view) = m.try_lease_point_view(6, inst, 1, 0, b"k1").expect("clean lease view");
+    assert_eq!(rts, 101);
+    assert_eq!(view.get_raw(b"k1", rts).await.unwrap().unwrap(), b"v1".as_slice());
+
+    // Stale schema or min_ts > visible_ts or lagged applied_index must cleanly miss (fall back to TSO).
+    assert!(m.try_lease_point_view(6, inst, 2, 0, b"k1").is_none());
+    assert!(m.try_lease_point_view(6, inst, 1, 200, b"k1").is_none());
+    assert!(m.try_lease_point_view(5, inst, 1, 0, b"k1").is_none());
+
+    // Prepare a Protocol::AsyncOneRtt cross-shard tx touching k1 with min_commit = 201 > visible_ts (101).
+    let w_p = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v2") }];
+    let w_s = vec![WriteOp::Put { key: B::from_static(b"k2"), value: B::from_static(b"v2") }];
+    let p_async = Plan {
+        id: Uuid::new_v4(), tenant: 1, start: 150, instance: inst, round: 1, schema: 1,
+        tables: vec![], guard: clock, protocol: Protocol::AsyncOneRtt, primary: m.group.id,
+        participants: BTreeMap::from([
+            (m.group.id, Participant::new(m.group.uuid, 1, &w_p).unwrap()),
+            (3, Participant::new(g3_uuid, 1, &w_s).unwrap()),
+        ]),
+        created_ms: 0, resolve_after_ms: 60_000,
+    };
+    let ResultData::Transaction(st) = step(&m, 7, Action::Transaction(Box::new(Step::Start {
+        plan: p_async.clone(), writes: w_p, expected_lsn: 1, min_commit: 201,
+    }))).await.unwrap() else { panic!("expected prepared") };
+    assert!(matches!(*st, Status::Prepared(_, _)));
+
+    // Unconditionally reject locked key k1 even though min_commit (201) > visible_ts (101),
+    // while disjoint unlocked key k_other still succeeds lock-free!
+    assert!(m.try_lease_point_view(7, inst, 1, 0, b"k1").is_none());
+    assert!(m.try_lease_point_view(7, inst, 1, 0, b"k_other").is_some());
+
+    // Strict mode MUST reject Protocol::AsyncOneRtt and try_lease_point_view.
+    let s_strict = spec(Mode::Strict);
+    let ms = machine(&s_strict, store).await;
+    init(&s_strict, &ms).await;
+    let act_s = Position { group: ms.meta, index: 4, term: 1 };
+    step(&ms, 3, Action::Activate { decision: act_s }).await.unwrap();
+    step(&ms, 4, protect(&ms, 3)).await.unwrap();
+    assert!(ms.try_lease_point_view(4, inst, 1, 0, b"k1").is_none());
+    let w_p2 = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v2") }];
+    assert!(step(&ms, 5, Action::Transaction(Box::new(Step::Start {
+        plan: p_async, writes: w_p2, expected_lsn: 0, min_commit: 201,
+    }))).await.is_err());
+}
+
+#[tokio::test]
+async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
+    use simpledb_common::codec;
+    use simpledb_common::native::ClockGuard;
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard { identity: s.identity, revision: 1, exclusive: 100_000 };
+    step(&m, 5, Action::ReadFloor { proof: clock, observed: 50_000 }).await.unwrap();
+    let inst = Uuid::new_v4();
+
+    let rk_hot = codec::encode_row_key_from_pk_bytes(1, 7, b"hot");
+    let rk_other = codec::encode_row_key_from_pk_bytes(1, 7, b"other");
+    let rck1 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 1u128)));
+    let rck2 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 2u128)));
+    let rck3 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 3u128)));
+    let rval = codec::encode_idem_value(u64::MAX, b"OK");
+
+    let entries = vec![
+        FastWaveEntry {
+            tenant: 1,
+            instance: inst,
+            commit_ts: 101,
+            row_key: Some(rk_hot.clone()),
+            row_val: Some(B::from_static(b"v1")),
+            receipt_key: rck1.clone(),
+            receipt_val: rval.clone(),
+        },
+        FastWaveEntry {
+            tenant: 1,
+            instance: inst,
+            commit_ts: 103,
+            row_key: Some(rk_hot.clone()),
+            row_val: Some(B::from_static(b"v2")),
+            receipt_key: rck2.clone(),
+            receipt_val: rval.clone(),
+        },
+        FastWaveEntry {
+            tenant: 1,
+            instance: inst,
+            commit_ts: 105,
+            row_key: Some(rk_other.clone()),
+            row_val: Some(B::from_static(b"other_v1")),
+            receipt_key: rck3.clone(),
+            receipt_val: rval.clone(),
+        },
+    ];
+    let ResultData::FastWave(n) = step(
+        &m,
+        6,
+        Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 0,
+            created_ms: 1234,
+            entries,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected ResultData::FastWave");
+    };
+    assert_eq!(n, 3);
+    let cur = m.cursor();
+    assert_eq!(cur.lsn, 3);
+    assert_eq!(cur.visible_lsn, 3);
+    assert_eq!(cur.timestamp, 105);
+    assert_eq!(cur.visible_ts, 105);
+    // Zero bloated 1PC Status::Final records added to transactions.records!
+    assert_eq!(m.active.read().state.transactions.record_count(), 0);
+    // Both historical and latest folded versions + receipts are visible.
+    let v = m.view();
+    assert_eq!(v.get_raw(&rk_hot, 101).await.unwrap().unwrap(), b"v1".as_slice());
+    assert_eq!(v.get_raw(&rk_hot, 105).await.unwrap().unwrap(), b"v2".as_slice());
+    assert_eq!(v.get_raw(&rk_other, 105).await.unwrap().unwrap(), b"other_v1".as_slice());
+    assert_eq!(v.get_raw(&rck1, 105).await.unwrap().unwrap(), rval);
+    assert_eq!(v.get_raw(&rck2, 105).await.unwrap().unwrap(), rval);
+    assert_eq!(v.get_raw(&rck3, 105).await.unwrap().unwrap(), rval);
+
+    // Wrong expected_lsn is fenced cleanly without mutating state.
+    let err = step(
+        &m,
+        7,
+        Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 2,
+            created_ms: 1235,
+            entries: vec![FastWaveEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 107,
+                row_key: None,
+                row_val: None,
+                receipt_key: rck1.clone(),
+                receipt_val: rval.clone(),
+            }],
+        },
+    )
+    .await;
+    assert!(err.is_err());
+    assert_eq!(m.cursor().lsn, 3);
+
+    // FastBatch applies multiple rows atomically under a single commit_ts + LSN.
+    let rk_b1 = codec::encode_row_key_from_pk_bytes(1, 7, b"b1");
+    let rk_b2 = codec::encode_row_key_from_pk_bytes(1, 7, b"b2");
+    let rck_b = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 4u128)));
+    let ResultData::FastWave(bn) = step(
+        &m,
+        7,
+        Action::FastBatch {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 3,
+            created_ms: 1236,
+            tenant: 1,
+            instance: inst,
+            commit_ts: 109,
+            rows: vec![
+                (rk_b1.clone(), B::from_static(b"bv1")),
+                (rk_b2.clone(), B::from_static(b"bv2")),
+            ],
+            receipt_key: rck_b.clone(),
+            receipt_val: rval.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected ResultData::FastWave(1)");
+    };
+    assert_eq!(bn, 1);
+    assert_eq!(m.cursor().lsn, 4);
+    assert_eq!(m.cursor().timestamp, 109);
+    assert_eq!(m.active.read().state.transactions.record_count(), 0);
+
+    // Protect + checkpoint + cold restore preserves FastWave & FastBatch rows & receipts.
+    step(&m, 8, protect(&m, 7)).await.unwrap();
+    let at = pos(&m, 7);
+    let image = m.checkpoint(at).await.unwrap().unwrap();
+    let cold = machine(&s, store).await;
+    cold.restore(at, &image).await.unwrap();
+    assert_eq!(cold.cursor().lsn, 4);
+    let cv = cold.view();
+    assert_eq!(cv.get_raw(&rk_hot, 109).await.unwrap().unwrap(), b"v2".as_slice());
+    assert_eq!(cv.get_raw(&rk_b1, 109).await.unwrap().unwrap(), b"bv1".as_slice());
+    assert_eq!(cv.get_raw(&rk_b2, 109).await.unwrap().unwrap(), b"bv2".as_slice());
+    assert_eq!(cv.get_raw(&rck3, 109).await.unwrap().unwrap(), rval);
+    assert_eq!(cv.get_raw(&rck_b, 109).await.unwrap().unwrap(), rval);
+}

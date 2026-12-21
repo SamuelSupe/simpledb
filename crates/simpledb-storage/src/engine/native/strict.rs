@@ -25,8 +25,34 @@ enum Event {
     Local,
     Prepare(Prewrite),
     Decision(Decision, bool),
+    // Multiple disjoint transaction steps packed into one `Action::Wave` Raft index.
+    Wave(Vec<Event>),
     // Catalog changes require an atomic M + all-D cut.
     Catalog,
+}
+impl Event {
+    fn needs_cut(&self, round: u64) -> bool {
+        match self {
+            Self::Decision(d, _) => d.applied.round != round,
+            Self::Catalog => true,
+            Self::Wave(evs) => evs.iter().any(|e| e.needs_cut(round)),
+            Self::Local | Self::Prepare(_) => false,
+        }
+    }
+    fn has_catalog(&self) -> bool {
+        match self {
+            Self::Catalog => true,
+            Self::Wave(evs) => evs.iter().any(Self::has_catalog),
+            _ => false,
+        }
+    }
+    fn is_local_or_prepare(&self) -> bool {
+        match self {
+            Self::Local | Self::Prepare(_) => true,
+            Self::Wave(evs) => evs.iter().all(Self::is_local_or_prepare),
+            Self::Decision(_, _) | Self::Catalog => false,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Mark {
@@ -38,7 +64,19 @@ struct Mark {
 pub(super) struct Journal(BTreeMap<u64, Mark>);
 impl Journal {
     fn add(&mut self, at: Position, lsn: u64, event: Event) {
-        if self.0.len() < 65536 || self.0.contains_key(&at.index) {
+        if let Some(existing) = self.0.get_mut(&at.index) {
+            existing.lsn = lsn;
+            match (&mut existing.event, event) {
+                (Event::Local, ev) => existing.event = ev,
+                (_, Event::Local) => {}
+                (Event::Wave(list), Event::Wave(more)) => list.extend(more),
+                (Event::Wave(list), ev) => list.push(ev),
+                (prev, ev) => {
+                    let first = std::mem::replace(prev, Event::Local);
+                    *prev = Event::Wave(vec![first, ev]);
+                }
+            }
+        } else if self.0.len() < 65536 {
             self.0.insert(at.index, Mark { at, lsn, event });
         }
     }
@@ -98,6 +136,9 @@ impl Window {
     pub fn is_empty(&self) -> bool {
         self.marks.is_empty()
     }
+    pub fn len(&self) -> usize {
+        self.marks.len()
+    }
 }
 impl DataMachine {
     /// Replay may still have old marks because the real Protect entry followed
@@ -128,10 +169,7 @@ impl DataMachine {
             // A delayed rollback from a previously sealed round cannot
             // form a same-round delta. Reconcile the complete global cut
             // instead of waiting forever for an already archived partner.
-            if matches!(&m.event, Event::Decision(d, _) if d.applied.round != round)
-                || matches!(m.event, Event::Catalog)
-                || marks.len() == 16_384
-            {
+            if m.event.needs_cut(round) || marks.len() == 16_384 {
                 needs_cut = true;
                 break;
             }
@@ -163,7 +201,7 @@ impl DataMachine {
             || s.strict
                 .0
                 .range((after + 1)..=end.index)
-                .any(|(_, m)| matches!(m.event, Event::Catalog))
+                .any(|(_, m)| m.event.has_catalog())
         {
             return Err(E::WriterFenced);
         }
@@ -207,6 +245,50 @@ struct Seen<'a> {
     first: BTreeMap<u64, usize>,
     complete: BTreeSet<u64>,
 }
+fn visit_event<'a>(
+    ev: &'a Event,
+    id: u64,
+    mark_idx: usize,
+    mark_at: Position,
+    chosen: &mut Selection,
+    txs: &mut BTreeMap<Uuid, Seen<'a>>,
+) -> R<()> {
+    match ev {
+        Event::Local => Ok(()),
+        Event::Catalog => Err(E::WriterFenced),
+        Event::Prepare(p) => {
+            let key = (id, p.receipt.id);
+            if p.receipt.applied.position != mark_at
+                || chosen.open.insert(key, p.clone()).is_some()
+            {
+                return Err(cor("inconsistent Strict prewrite"));
+            }
+            Ok(())
+        }
+        Event::Decision(d, complete) => {
+            let seen = txs.entry(d.tx).or_default();
+            if seen.decision.is_some_and(|v| v != d)
+                || !d.members.contains(&id)
+                || (d.primary == id && !*complete && d.applied.position != mark_at)
+            {
+                return Err(cor("incompatible Strict decision"));
+            }
+            seen.decision = Some(d);
+            seen.first.entry(id).or_insert(mark_idx);
+            if *complete {
+                seen.complete.insert(id);
+            }
+            Ok(())
+        }
+        Event::Wave(evs) => {
+            for sub in evs {
+                visit_event(sub, id, mark_idx, mark_at, chosen, txs)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Select the greatest closed set of available prefixes. Truncating A can
 /// remove evidence for B, so repeat until every remaining decision is whole.
 /// Each restart strictly shortens at least one prefix.
@@ -220,32 +302,7 @@ pub fn select(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Select
         let mut txs = BTreeMap::<Uuid, Seen>::new();
         for (&id, w) in windows {
             for (i, m) in w.marks[..sizes[&id]].iter().enumerate() {
-                match &m.event {
-                    Event::Local => {}
-                    Event::Catalog => return Err(E::WriterFenced),
-                    Event::Prepare(p) => {
-                        let key = (id, p.receipt.id);
-                        if p.receipt.applied.position != m.at
-                            || chosen.open.insert(key, p.clone()).is_some()
-                        {
-                            return Err(cor("inconsistent Strict prewrite"));
-                        }
-                    }
-                    Event::Decision(d, complete) => {
-                        let seen = txs.entry(d.tx).or_default();
-                        if seen.decision.is_some_and(|v| v != d)
-                            || !d.members.contains(&id)
-                            || (d.primary == id && !*complete && d.applied.position != m.at)
-                        {
-                            return Err(cor("incompatible Strict decision"));
-                        }
-                        seen.decision = Some(d);
-                        seen.first.entry(id).or_insert(i);
-                        if *complete {
-                            seen.complete.insert(id);
-                        }
-                    }
-                }
+                visit_event(&m.event, id, i, m.at, &mut chosen, &mut txs)?;
                 chosen.ends.insert(id, (m.at, m.lsn));
             }
         }
@@ -284,7 +341,7 @@ pub fn select(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Select
 pub fn single(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Selection> {
     for (&id, w) in windows {
         if let Some(first) = w.marks.first()
-            && matches!(first.event, Event::Local | Event::Prepare(_))
+            && first.event.is_local_or_prepare()
         {
             let one = Window {
                 marks: vec![first.clone()],
@@ -414,5 +471,49 @@ mod tests {
         inconsistent.commit = Some(101);
         w.insert(4, window(4, vec![Event::Decision(inconsistent, true)]));
         assert!(select(&w, None).is_err());
+    }
+
+    #[test]
+    fn packed_wave_marks_truncate_atomically_until_all_decisions_complete() {
+        let a = abort(2, 3, 201, 2);
+        let b = abort(2, 3, 202, 2);
+        // Group 2 packs both Decide(a, false) and Decide(b, false) into Raft index 2.
+        let mut g2 = Journal::default();
+        g2.add(at(2, 1), 1, Event::Local);
+        g2.add(at(2, 2), 2, Event::Decision(a.clone(), false));
+        g2.add(at(2, 2), 3, Event::Decision(b.clone(), false));
+        assert_eq!(g2.0.len(), 2);
+        assert_eq!(g2.0[&2].lsn, 3);
+        let w2 = Window {
+            needs_cut: false,
+            installed: 0,
+            marks: g2.0.values().cloned().collect(),
+        };
+        // Only `a` completed on group 3, not `b` yet -> the entire wave at index 2 must be trimmed.
+        let w3_partial = window(3, vec![Event::Local, Event::Decision(a.clone(), true)]);
+        let sel = select(&BTreeMap::from([(2, w2.clone()), (3, w3_partial)]), None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 1));
+        assert_eq!(sel.ends[&3].0, at(3, 1));
+
+        // Once both `a` and `b` complete on both participants, the full packed wave is selected.
+        g2.add(at(2, 3), 3, Event::Decision(a.clone(), true));
+        g2.add(at(2, 3), 3, Event::Decision(b.clone(), true));
+        let w2_done = Window {
+            needs_cut: false,
+            installed: 0,
+            marks: g2.0.values().cloned().collect(),
+        };
+        let mut g3 = Journal::default();
+        g3.add(at(3, 1), 1, Event::Local);
+        g3.add(at(3, 2), 2, Event::Decision(a, true));
+        g3.add(at(3, 2), 3, Event::Decision(b, true));
+        let w3_done = Window {
+            needs_cut: false,
+            installed: 0,
+            marks: g3.0.values().cloned().collect(),
+        };
+        let sel = select(&BTreeMap::from([(2, w2_done), (3, w3_done)]), None).unwrap();
+        assert_eq!(sel.ends[&2], (at(2, 3), 3));
+        assert_eq!(sel.ends[&3], (at(3, 2), 3));
     }
 }

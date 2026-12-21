@@ -142,21 +142,119 @@ fn encode_compute_wire(resp: &DistRpcResp, table_id: u32, started: std::time::In
     Ok(Bytes::from(wire))
 }
 
+pub const RPC_REQ_LZ4_MAGIC: [u8; 4] = *b"SLZ4";
+
+static NEXT_OP_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub fn next_op_cache_id() -> u64 {
+    NEXT_OP_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Optionally wrap large compute RPC requests (`>= 4 KiB`) in an LZ4 frame prefixed with `SLZ4`.
+/// Backward-compatible: `decode_compute_request` transparently accepts raw bincode frames too.
+pub fn encode_compute_request(raw: &[u8]) -> Bytes {
+    if raw.len() >= 4096 {
+        let comp = simpledb_storage::compress_rpc_lz4(raw);
+        if comp.len() + RPC_REQ_LZ4_MAGIC.len() < raw.len() {
+            let mut out = Vec::with_capacity(RPC_REQ_LZ4_MAGIC.len() + comp.len());
+            out.extend_from_slice(&RPC_REQ_LZ4_MAGIC);
+            out.extend_from_slice(&comp);
+            return Bytes::from(out);
+        }
+    }
+    Bytes::copy_from_slice(raw)
+}
+
+type DecodedReqEntry = (
+    u64,
+    Bytes,
+    Arc<tokio::sync::OnceCell<(Arc<DistReadOp>, u64)>>,
+);
+static BCAST_REQ_CACHE: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::VecDeque<DecodedReqEntry>>,
+> = std::sync::OnceLock::new();
+
+fn decode_req_uncached(request: &Bytes) -> DbResult<DistReadOp> {
+    if let Some(rest) = request.strip_prefix(&RPC_REQ_LZ4_MAGIC) {
+        let dec = simpledb_storage::decompress_rpc_lz4(rest, 32 << 20)?;
+        bincode_decode_rpc::<DistReadOp>(&dec)
+    } else {
+        bincode_decode_rpc::<DistReadOp>(request)
+    }
+}
+
+async fn decode_cached_request(request: &Bytes) -> DbResult<(Arc<DistReadOp>, Option<u64>)> {
+    if request.len() < 4096 {
+        return Ok((Arc::new(decode_req_uncached(request)?), None));
+    }
+    let h = fnv64_bytes(request);
+    let cache = BCAST_REQ_CACHE
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::VecDeque::new()));
+    let cell = {
+        let mut g = cache.lock();
+        if let Some((_, _, existing)) = g
+            .iter()
+            .find(|(eh, eraw, _)| *eh == h && eraw.as_ref() == request.as_ref())
+        {
+            existing.clone()
+        } else {
+            let c = Arc::new(tokio::sync::OnceCell::new());
+            if g.len() >= 16 {
+                g.pop_front();
+            }
+            g.push_back((h, request.clone(), c.clone()));
+            c
+        }
+    };
+    let req_clone = request.clone();
+    let (op, id) = cell
+        .get_or_try_init(|| async move {
+            let op = tokio::task::spawn_blocking(move || decode_req_uncached(&req_clone))
+                .await
+                .map_err(|e| crate::cor_err(format!("decode compute request join: {e}")))??;
+            Ok::<_, DbError>((Arc::new(op), next_op_cache_id()))
+        })
+        .await?
+        .clone();
+    Ok((op, Some(id)))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_olap_op(
     eng: Arc<dyn StorageEngine>,
     primary: Arc<TableSchema>,
     secondary: Option<Arc<TableSchema>>,
     tid: simpledb_common::TenantId,
     ts: u64,
-    op: DistReadOp,
+    op: Arc<DistReadOp>,
+    op_cache_id: Option<u64>,
     budget: CellBudget,
 ) -> DbResult<DistRpcResp> {
+    if let DistReadOp::CellTask(_, None, ref spec) = *op
+        && spec.is_lightweight_oltp()
+    {
+        let rows = cell_task::execute_cell_task_ref_cached(
+            &eng,
+            &primary,
+            secondary.as_deref(),
+            tid,
+            ts,
+            spec,
+            budget,
+            op_cache_id,
+        )
+        .await
+        .map_err(|e| e.error)?;
+        return Ok(DistRpcResp::CellTask(rows));
+    }
     let _permit = olap_compute_semaphore()
         .acquire()
         .await
         .map_err(|_| crate::busy_err("compute executor unavailable"))?;
-    match op {
+    match op.as_ref() {
         DistReadOp::PartialAgg(_, plan, _) => {
+            let plan = plan.clone();
             let partial = olap_runtime()
                 .spawn(async move {
                     partial_agg::execute_partial_agg_with_overlay_budgeted(
@@ -168,11 +266,14 @@ async fn run_olap_op(
                 .map_err(|e| crate::cor_err(format!("olap partial_agg join: {e}")))??;
             Ok(DistRpcResp::PartialAgg(partial))
         }
-        DistReadOp::CellTask(_, _, spec) => {
+        DistReadOp::CellTask(_, _, _) => {
             let rows = olap_runtime()
                 .spawn(async move {
-                    cell_task::execute_cell_task(
-                        &eng, &primary, secondary.as_deref(), tid, ts, spec, budget,
+                    let DistReadOp::CellTask(_, _, spec) = op.as_ref() else {
+                        unreachable!()
+                    };
+                    cell_task::execute_cell_task_ref_cached(
+                        &eng, &primary, secondary.as_deref(), tid, ts, spec, budget, op_cache_id,
                     )
                     .await
                     .map_err(|e| e.error)
@@ -182,7 +283,8 @@ async fn run_olap_op(
             Ok(DistRpcResp::CellTask(rows))
         }
         DistReadOp::JoinPage(_, after, scan) => {
-            let compiled = compile_cached_join_scan(tid, &primary, &scan)?;
+            let compiled = compile_cached_join_scan(tid, &primary, scan)?;
+            let after = after.clone();
             let (rows, next) = olap_runtime()
                 .spawn(async move {
                     compiled
@@ -209,7 +311,8 @@ impl Cluster {
         tenant: &TenantContext,
         primary: Arc<TableSchema>,
         secondary: Option<Arc<TableSchema>>,
-        op: DistReadOp,
+        op: Arc<DistReadOp>,
+        op_cache_id: Option<u64>,
         deadline: Option<std::time::Instant>,
         req_bytes: Option<&Bytes>,
     ) -> DbResult<Result<DistRpcResp, Bytes>> {
@@ -223,7 +326,7 @@ impl Cluster {
             budget = budget.with_deadline(dl);
         }
         let started = std::time::Instant::now();
-        let cache_tag: Option<(u8, bool)> = match &op {
+        let cache_tag: Option<(u8, bool)> = match op.as_ref() {
             DistReadOp::PartialAgg(pt, plan, writes) => {
                 if !writes.is_empty() {
                     return Err(DbError::Unsupported("invalid native read task".into()));
@@ -256,13 +359,25 @@ impl Cluster {
                 .data
                 .copr_cache
                 .exec_cached_native(&eng, tid, &primary, ts, op_tag, true, req, move || async move {
-                    let resp = run_olap_op(eng_c, primary_c, secondary, tid, ts, op, budget).await?;
+                    let resp = run_olap_op(
+                        eng_c,
+                        primary_c,
+                        secondary,
+                        tid,
+                        ts,
+                        op,
+                        op_cache_id,
+                        budget,
+                    )
+                    .await?;
                     encode_compute_wire(&resp, table_id, started)
                 })
                 .await?;
             return Ok(Err(wire));
         }
-        Ok(Ok(run_olap_op(eng, primary, secondary, tid, ts, op, budget).await?))
+        Ok(Ok(
+            run_olap_op(eng, primary, secondary, tid, ts, op, op_cache_id, budget).await?,
+        ))
     }
 
     pub(super) async fn compute(
@@ -281,9 +396,19 @@ impl Cluster {
             .then(|| std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms));
         let started = std::time::Instant::now();
         let table_id = primary.table_id;
-        let op = bincode_decode_rpc::<DistReadOp>(request)?;
+        let (op, op_cache_id) = decode_cached_request(request).await?;
         match self
-            .execute_native_compute(eng, ts, tenant, primary, secondary, op, deadline, Some(request))
+            .execute_native_compute(
+                eng,
+                ts,
+                tenant,
+                primary,
+                secondary,
+                op,
+                op_cache_id,
+                deadline,
+                Some(request),
+            )
             .await?
         {
             Ok(resp) => encode_compute_wire(&resp, table_id, started),

@@ -164,6 +164,29 @@ pub struct RespMeta {
     pub local_lsn: u64,
     pub global_ts: u64,
     pub is_cat: bool,
+    pub is_bin: bool,
+}
+
+fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> {
+    let mut out = if meta.is_bin {
+        let dec = simpledb_common::codec::decode_binary_query_resp(raw)
+            .map_err(|e| E::proto(e.to_string()))?;
+        UpstreamQueryResult {
+            columns: dec.columns,
+            rows: dec.rows,
+            rows_affected: dec.rows_affected,
+            last_insert_id: dec.last_insert_id,
+            lsn: dec.lsn,
+            commit_lsn: dec.commit_lsn,
+            new_database: dec.new_database,
+            results: Vec::new(),
+            meta,
+        }
+    } else {
+        serde_json::from_slice::<UpstreamQueryResult>(raw).map_err(E::proto)?
+    };
+    out.meta = meta;
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -574,7 +597,11 @@ impl UpstreamClient {
         }
         let ro = r.is_read_only && r.tx_id.is_none() && r.session_id.is_none();
         let pref = if ro { r.read_pref } else { Rp::Primary };
-        let h = self.qhdrs(r, pref, ro)?;
+        let mut h = self.qhdrs(r, pref, ro)?;
+        h.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static(simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE),
+        );
         let b = Body {
             sql: r.sql,
             params: WireParams(r.params),
@@ -590,9 +617,7 @@ impl UpstreamClient {
             let (raw, meta) = self
                 .send(None, Method::POST, "/v1/query", h, Some(body), None)
                 .await?;
-            let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
-            out.meta = meta;
-            return Ok(out);
+            return decode_query_result(&raw, meta);
         }
         let cands = self.cands(pref);
         for (pos, rep) in cands.iter().copied().enumerate() {
@@ -611,9 +636,7 @@ impl UpstreamClient {
                     if let Some(i) = rep {
                         self.pool.cooldowns[i].store(0, Ordering::Release);
                     }
-                    let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
-                    out.meta = meta;
-                    return Ok(out);
+                    return decode_query_result(&raw, meta);
                 }
                 Err(e) => {
                     if e.is_fatal() {
@@ -809,6 +832,11 @@ impl UpstreamClient {
         };
         let global_ts = hdr_u64("x-db-global-ts");
         let is_cat = resp.headers().contains_key("x-db-catalog-version");
+        let is_bin = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
         let local_lsn = if !self.is_native() && global_ts == 0 && !is_cat {
             hdr_u64("x-db-lsn")
         } else {
@@ -840,6 +868,7 @@ impl UpstreamClient {
                     local_lsn,
                     global_ts,
                     is_cat,
+                    is_bin,
                 },
             ))
         } else {

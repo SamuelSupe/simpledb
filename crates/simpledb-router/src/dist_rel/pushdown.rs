@@ -16,9 +16,10 @@ use simpledb_common::{Collation, DataType, Datum, DbResult, codec};
 use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcResp};
 use simpledb_sql::cell_task::{
     CELL_TASK_VERSION, CellAccess, CellJoinKind, CellScanSpec, CellStage, CellTaskOutput,
-    CellTaskSpec, FusedAggPlan, MAX_BATCH_LOOKUP_KEYS, MAX_BROADCAST_BUILD_BYTES,
-    MAX_BROADCAST_BUILD_ROWS, MAX_RUNTIME_FILTER_KEYS, RuntimeFilter, extract_safe_cell_having,
-    merge_fused_partial_agg, needs_paged_join, try_plan_fused_agg,
+    CellTaskSpec, CompactBroadcastMap, FusedAggPlan, MAX_BATCH_LOOKUP_KEYS,
+    MAX_BROADCAST_BUILD_BYTES, MAX_BROADCAST_BUILD_ROWS, MAX_RUNTIME_FILTER_KEYS, RuntimeFilter,
+    compact_broadcast_bytes, extract_safe_cell_having, merge_fused_partial_agg, needs_paged_join,
+    try_plan_fused_agg,
 };
 use simpledb_sql::collated_ops::EvalStep;
 use simpledb_sql::dist_cell::join::JoinScan;
@@ -467,6 +468,17 @@ pub(super) async fn execute_join_with_pushdown(
         };
     }
 
+    // Strategy 1b: Compact PAX-direct dictionary-encoded Star-Schema Join + FusedPartialAgg.
+    // Extracts a unique-PK integer dimension as `(keys, u16 dict ids)` and broadcasts a tiny
+    // canonical `DenseU16`/`SparseU16` lookup map to fact shards, eliminating row materialization
+    // and multi-megabyte `Vec<Row>` bincode copies while keeping `copr_cache` deterministic.
+    if let Some((stmt, scalars)) = fused_agg_sql
+        && let Some(batch) =
+            try_exec_compact_star_join_agg(ctx, &left, &right, &jp, stmt, scalars).await?
+    {
+        return Ok((batch, true));
+    }
+
     // Strategy 2/3/4: Asymmetric build-first evaluation for BatchKeys, BroadcastHashJoin, or RuntimeFilter!
     let (left_is_leaf, right_is_leaf) = (extract_leaf(&left).is_some(), extract_leaf(&right).is_some());
     let eval_left_first = prefer_eval_left_first(&left, &right, &jp, clean);
@@ -504,8 +516,42 @@ async fn join_built(
     }
 
     let small_is_left = !local_is_left;
-    let finish_router_join = |build_b: Batch, probe_b: Batch, op: hash::Operation| async move {
+    let fused_plan_opt = match fused_agg_sql {
+        Some((s, sc)) => try_plan_fused_agg(&out_cols, s, sc)?,
+        None => None,
+    };
+    let finish_router_join = |build_b: Batch,
+                              probe_b: Batch,
+                              op: hash::Operation,
+                              fused_plan: Option<FusedAggPlan>| async move {
         let (l_b, r_b) = if small_is_left { (build_b, probe_b) } else { (probe_b, build_b) };
+        if let Some(fp) = fused_plan
+            && let hash::Operation::Join(Join::Inner, ref eqs, None) = op
+            && l_b.run.is_in_memory()
+            && r_b.run.is_in_memory()
+        {
+            let eqs_c = eqs.clone();
+            let b_ctx = ctx.budget.clone();
+            return tokio::task::spawn_blocking(move || -> DbResult<(Batch, bool)> {
+                if let (Some(l_rows), Some(r_rows)) = (l_b.run.mem_rows(), r_b.run.mem_rows())
+                    && let Some(partial) = simpledb_sql::cell_task::try_exec_router_int_join_agg(
+                        &l_b.cols,
+                        l_rows,
+                        &r_b.cols,
+                        r_rows,
+                        &eqs_c,
+                        &fp.cell_spec,
+                        &b_ctx.qos,
+                    )?
+                {
+                    let tbl = merge_fused_partial_agg(&fp, vec![partial], &b_ctx.qos)?;
+                    return Ok((Batch::from_table(tbl, &b_ctx)?, true));
+                }
+                Ok((hash::execute(l_b, r_b, op, &b_ctx)?, false))
+            })
+            .await
+            .map_err(|e| int_err(format!("relational worker failed: {e}")))?;
+        }
         Ok::<_, simpledb_common::DbError>((ctx.worker(move |b| hash::execute(l_b, r_b, op, b)).await?, false))
     };
 
@@ -523,41 +569,86 @@ async fn join_built(
                 .collect();
             let probe_batch = fanout_cell_fold(ctx, probe_leaf.meta, None, specs,
                 Batch::empty(probe_leaf.cols.to_vec(), &ctx.budget)?, exchange::append_rows).await?;
-            return finish_router_join(build_batch, probe_batch, op).await;
+            return finish_router_join(build_batch, probe_batch, op, fused_plan_opt).await;
         }
 
         // Strategy 3: BroadcastHashJoin (+ optional FusedPartialAgg) on Cells.
+        // Replicating a large build batch (> 25k rows or > 4 MiB) to many cells builds N
+        // independent hash tables and multiplies wire traffic by N. Only allow large
+        // multi-cell broadcasts for Star-Schema shapes where `FusedPartialAgg` collapses
+        // the probe stream on the cells AND the probe side is not already keyed on its
+        // unique primary key (broadcasting a fact slice onto a PK-keyed dimension table
+        // is strictly slower than pulling the dimension table via RuntimeFilter/RouterHash).
+        let build_bcast_bytes =
+            simpledb_sql::cell_task::broadcast_build_bytes(build_batch.run.bytes, build_batch.run.count);
         if broadcast_allowed(jp.kind, local_is_left)
             && build_batch.run.is_in_memory()
             && build_batch.run.count <= MAX_BROADCAST_BUILD_ROWS
-            && simpledb_sql::cell_task::broadcast_build_bytes(build_batch.run.bytes, build_batch.run.count) <= MAX_BROADCAST_BUILD_BYTES
+            && build_bcast_bytes <= MAX_BROADCAST_BUILD_BYTES
         {
-            let build_rows = build_batch.run.mem_rows().unwrap_or(&[]);
-            let right_has_null = jp.membership && jp.kind == CellJoinKind::Anti && build_rows.iter().any(|r| r.first().is_none_or(Datum::is_null));
-            let fused_plan = match fused_agg_sql { Some((s, sc)) => try_plan_fused_agg(&out_cols, s, sc)?, None => None };
-            let rfs = if matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi) {
-                try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)?.into_iter().collect()
-            } else {
-                Vec::new()
-            };
-            let mut stages = vec![CellStage::BroadcastHashJoin {
-                local_is_left,
-                kind: jp.kind,
-                build_cols: build_batch.cols.clone(),
-                build_rows: build_rows.to_vec(),
-                equi_pairs_sql: jp.equi_pairs.clone(),
-                inequalities_sql: jp.inequalities.clone(),
-                residual_on_sql: jp.residual_on.clone(),
-                membership: jp.membership,
-                right_has_null,
-            }];
-            if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
             let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
-            let batch = match fanout_batch(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages, &out_cols, fused_plan.as_ref()).await {
-                Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
-                result => result?,
+            let large_multi_cell = cells.len() > 2
+                && (build_batch.run.count > 25_000 || build_bcast_bytes > (4 << 20));
+            let allow_broadcast = if !large_multi_cell {
+                true
+            } else if fused_plan_opt.is_some() {
+                let pk_indices = probe_leaf.meta.schema.pk_col_indices();
+                let probe_key_covers_pk = !probe_leaf.meta.schema.has_implicit_rowid
+                    && !pk_indices.is_empty()
+                    && {
+                        let (small_scope, probe_scope) =
+                            (scope_of(&build_batch.cols), scope_of(probe_leaf.cols));
+                        let mut covered = vec![false; pk_indices.len()];
+                        for (lsql, rsql) in &jp.equi_pairs {
+                            if let Some((_, phys_ci, _, _)) = resolve_probe_equi_pair(
+                                lsql,
+                                rsql,
+                                small_is_left,
+                                jp.membership,
+                                &build_batch.cols,
+                                &small_scope,
+                                &probe_leaf,
+                                &probe_scope,
+                            ) && let Some(pos) = pk_indices.iter().position(|&c| c == phys_ci)
+                            {
+                                covered[pos] = true;
+                            }
+                        }
+                        covered.into_iter().all(|b| b)
+                    };
+                !probe_key_covers_pk
+            } else {
+                false
             };
-            return Ok((batch, fused_plan.is_some()));
+            if allow_broadcast {
+                let build_rows = build_batch.run.mem_rows().unwrap_or(&[]);
+                let right_has_null = jp.membership && jp.kind == CellJoinKind::Anti && build_rows.iter().any(|r| r.first().is_none_or(Datum::is_null));
+                // Avoid attaching a large ExactI64/Bloom runtime filter when BroadcastHashJoin
+                // already has the build table on the Cell (fast path pushes [min_key, max_key]
+                // ZoneMaps automatically without extra wire payload or O(log N) binary searches).
+                let rfs = if matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi) && build_rows.len() <= 256 {
+                    try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)?.into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                let mut stages = vec![CellStage::BroadcastHashJoin {
+                    local_is_left,
+                    kind: jp.kind,
+                    build_cols: build_batch.cols.clone(),
+                    build_rows: build_rows.to_vec(),
+                    equi_pairs_sql: jp.equi_pairs.clone(),
+                    inequalities_sql: jp.inequalities.clone(),
+                    residual_on_sql: jp.residual_on.clone(),
+                    membership: jp.membership,
+                    right_has_null,
+                }];
+                if let Some(ref fp) = fused_plan_opt { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
+                let batch = match fanout_batch(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages, &out_cols, fused_plan_opt.as_ref()).await {
+                    Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op, fused_plan_opt).await,
+                    result => result?,
+                };
+                return Ok((batch, fused_plan_opt.is_some()));
+            }
         }
 
         // Strategy 4: RuntimeFilter pushdown into probe leaf Cell scan.
@@ -570,13 +661,366 @@ async fn join_built(
         if rf_safe && let Some(rf) = try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)? {
             let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
             let probe_batch = match fanout_batch(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, vec![rf]), Vec::new(), probe_leaf.cols, None).await {
-                Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
+                Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op, fused_plan_opt).await,
                 result => result?,
             };
-            return finish_router_join(build_batch, probe_batch, op).await;
+            return finish_router_join(build_batch, probe_batch, op, fused_plan_opt).await;
         }
     }
 
     let probe_batch = ctx.eval(probe_node).await?;
-    finish_router_join(build_batch, probe_batch, op).await
+    finish_router_join(build_batch, probe_batch, op, fused_plan_opt).await
+}
+
+/// Compact dictionary-encoded Star-Schema Inner Join + `FusedPartialAgg`.
+async fn try_exec_compact_star_join_agg(
+    ctx: &BatchContext<'_>,
+    left: &RelPlan,
+    right: &RelPlan,
+    jp: &JoinParams,
+    stmt: &str,
+    scalars: &HashMap<String, Datum>,
+) -> DbResult<Option<Batch>> {
+    if jp.kind != CellJoinKind::Inner
+        || jp.residual_on.is_some()
+        || !jp.inequalities.is_empty()
+        || jp.membership
+        || jp.equi_pairs.len() != 1
+    {
+        return Ok(None);
+    }
+    let (Some(ll), Some(rr)) = (extract_leaf(left), extract_leaf(right)) else {
+        return Ok(None);
+    };
+    if has_staged_overlay(ctx.staged, ll.meta) || has_staged_overlay(ctx.staged, rr.meta) {
+        return Ok(None);
+    }
+    let has_virt = |leaf: &LeafRef<'_>| {
+        leaf.meta
+            .schema
+            .columns
+            .iter()
+            .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
+    };
+    if has_virt(&ll) || has_virt(&rr) {
+        return Ok(None);
+    }
+    let out_cols = join_out_cols(ll.cols, rr.cols, CellJoinKind::Inner);
+    let Some(fused_plan) = try_plan_fused_agg(&out_cols, stmt, scalars)? else {
+        return Ok(None);
+    };
+    let agg = &fused_plan.cell_spec;
+    if agg.where_sql.is_some() || agg.input_cols.len() != out_cols.len() {
+        return Ok(None);
+    }
+    let (lsql, rsql) = &jp.equi_pairs[0];
+    let (lscope, rscope) = (scope_of(ll.cols), scope_of(rr.cols));
+    let Some(lci) = parse_single_expr(lsql).ok().and_then(|e| ex::try_resolve_col(&e, &lscope)) else {
+        return Ok(None);
+    };
+    let Some(rci) = parse_single_expr(rsql).ok().and_then(|e| ex::try_resolve_col(&e, &rscope)) else {
+        return Ok(None);
+    };
+    if !is_signed_int(&ll.cols[lci].data_type) || !is_signed_int(&rr.cols[rci].data_type) {
+        return Ok(None);
+    }
+    let (Some(&lphys), Some(&rphys)) = (ll.scan.columns().get(lci), rr.scan.columns().get(rci)) else {
+        return Ok(None);
+    };
+    let agg_scope = scope_of(&agg.input_cols);
+
+    // Try right-as-dim (`local_is_left = true`) first, then left-as-dim (`local_is_left = false`).
+    let mut chosen = None;
+    for (dim, dim_key_phys, fact, local_is_left) in [
+        (&rr, rphys, &ll, true),
+        (&ll, lphys, &rr, false),
+    ] {
+        let dsch = &dim.meta.schema;
+        if dsch.has_implicit_rowid || dsch.pk_col_indices() != [dim_key_phys] {
+            continue;
+        }
+        let dim_est = simpledb_sql::cbo::estimate_leaf_rows(dsch, dim.scan.filters().len()).ceil() as u64;
+        if dim_est > MAX_BROADCAST_BUILD_ROWS as u64 {
+            continue;
+        }
+        let fact_cells = target_cells_for_scan(fact.meta, fact.scan)?;
+        if fact_cells.len() < 2 && !fact.scan.filters().is_empty() {
+            continue;
+        }
+        let (fact_start, fact_end, dim_start) = if local_is_left {
+            (0usize, fact.cols.len(), fact.cols.len())
+        } else {
+            (dim.cols.len(), dim.cols.len() + fact.cols.len(), 0usize)
+        };
+
+        // Verify all aggregates come strictly from `fact` (or `COUNT(*)`) with supported ops.
+        let mut aggs_ok = true;
+        for it in &agg.agg_items {
+            match &it.op {
+                simpledb_sql::partial_agg::PartialAggOp::CountStar => {}
+                simpledb_sql::partial_agg::PartialAggOp::CountExpr { expr_sql, distinct: false }
+                | simpledb_sql::partial_agg::PartialAggOp::Sum { expr_sql, distinct: false }
+                | simpledb_sql::partial_agg::PartialAggOp::Avg { expr_sql, distinct: false }
+                | simpledb_sql::partial_agg::PartialAggOp::Min { expr_sql }
+                | simpledb_sql::partial_agg::PartialAggOp::Max { expr_sql } => {
+                    let Some(ici) = parse_single_expr(expr_sql)
+                        .ok()
+                        .and_then(|e| ex::try_resolve_col(&e, &agg_scope))
+                    else {
+                        aggs_ok = false;
+                        break;
+                    };
+                    if ici < fact_start || ici >= fact_end {
+                        aggs_ok = false;
+                        break;
+                    }
+                    let fproj = ici - fact_start;
+                    let needs_int = !matches!(
+                        &it.op,
+                        simpledb_sql::partial_agg::PartialAggOp::CountExpr { .. }
+                    );
+                    if needs_int && !is_signed_int(&fact.cols[fproj].data_type) {
+                        aggs_ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    aggs_ok = false;
+                    break;
+                }
+            }
+        }
+        if !aggs_ok {
+            continue;
+        }
+
+        // Collect distinct dim GB columns and validate probe GB columns.
+        let mut build_gb_cols: Vec<(usize, Collation)> = Vec::new();
+        let mut val_phys_cols: Vec<(usize, Collation)> = Vec::new();
+        let mut probe_gb_count = 0usize;
+        let mut gb_ok = true;
+        for gsql in &agg.group_by_sql {
+            let Some(ge) = parse_single_expr(gsql).ok() else {
+                gb_ok = false;
+                break;
+            };
+            let Some(ici) = ex::try_resolve_col(&ge, &agg_scope) else {
+                gb_ok = false;
+                break;
+            };
+            let coll = ex::expr_collation(&ge, &agg_scope);
+            if coll == Collation::GbkChineseCi {
+                gb_ok = false;
+                break;
+            }
+            if ici >= fact_start && ici < fact_end {
+                let dt = &fact.cols[ici - fact_start].data_type;
+                if !(is_signed_int(dt) || matches!(dt, DataType::Varchar(_) | DataType::Text)) {
+                    gb_ok = false;
+                    break;
+                }
+                probe_gb_count += 1;
+            } else {
+                let bci = ici - dim_start;
+                if !build_gb_cols.iter().any(|&(c, _)| c == bci) {
+                    let Some(&phys) = dim.scan.columns().get(bci) else {
+                        gb_ok = false;
+                        break;
+                    };
+                    build_gb_cols.push((bci, coll));
+                    val_phys_cols.push((phys, coll));
+                }
+            }
+        }
+        if !gb_ok || probe_gb_count > 4 || val_phys_cols.len() > 4 {
+            continue;
+        }
+        chosen = Some((dim, dim_key_phys, fact, fact_cells, local_is_left, build_gb_cols, val_phys_cols));
+        break;
+    }
+
+    let Some((dim, dim_key_phys, fact, fact_cells, local_is_left, build_gb_cols, val_phys_cols)) = chosen else {
+        return Ok(None);
+    };
+    if fact_cells.is_empty() {
+        let tbl = merge_fused_partial_agg(&fused_plan, Vec::new(), &ctx.budget.qos)?;
+        return Ok(Some(Batch::from_table(tbl, &ctx.budget)?));
+    }
+
+    // Phase 1: Compact PAX-direct extraction of dimension `(key -> dict_id)` across dim shards.
+    let dim_cells = target_cells_for_scan(dim.meta, dim.scan)?;
+    let dim_stages = vec![CellStage::CompactIntDimExtract {
+        key_phys_col: dim_key_phys,
+        val_phys_cols: val_phys_cols.clone(),
+    }];
+    let dim_outs = match fanout_uniform(
+        ctx,
+        dim.meta,
+        None,
+        dim_cells,
+        scan_spec(dim.scan, CellAccess::Full, Vec::new()),
+        dim_stages,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) if needs_paged_join(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    // Phase 2: Merge shard dictionaries and assemble canonical `DenseU16` / `SparseU16` map.
+    let mut raw_dict: Vec<Vec<Datum>> = Vec::new();
+    let mut dict_map: HashMap<Vec<ex::EqKey>, u16> = HashMap::new();
+    let mut shard_data: Vec<(Vec<i64>, Vec<u16>, Vec<u16>)> = Vec::with_capacity(dim_outs.len());
+    let mut total_keys = 0usize;
+    let mut min_key = i64::MAX;
+    let mut max_key = i64::MIN;
+    let mut eq_scratch: Vec<ex::EqKey> = Vec::with_capacity(val_phys_cols.len());
+
+    for out in dim_outs {
+        let CellTaskOutput::CompactDim { dict, keys, gids, .. } = out else {
+            return Err(int_err("expected CompactDim from CellTask"));
+        };
+        if keys.len() != gids.len() {
+            return Ok(None);
+        }
+        total_keys = total_keys.saturating_add(keys.len());
+        if total_keys > MAX_BROADCAST_BUILD_ROWS {
+            return Ok(None);
+        }
+        let mut remap = Vec::with_capacity(dict.len());
+        for tuple in dict {
+            eq_scratch.clear();
+            for (d, &(_, coll)) in tuple.iter().zip(&val_phys_cols) {
+                if matches!(d, Datum::Bytes(_) | Datum::Jsonb(_)) && coll.normalizes_keys() {
+                    return Ok(None);
+                }
+                eq_scratch.push(ex::EqKey::from_datum(d, coll));
+            }
+            let gid = if let Some(&existing) = dict_map.get(eq_scratch.as_slice()) {
+                existing
+            } else {
+                if raw_dict.len() >= 65_534 {
+                    return Ok(None);
+                }
+                let id = raw_dict.len() as u16;
+                dict_map.insert(eq_scratch.clone(), id);
+                raw_dict.push(tuple);
+                id
+            };
+            remap.push(gid);
+        }
+        for &k in &keys {
+            if k < min_key { min_key = k; }
+            if k > max_key { max_key = k; }
+        }
+        shard_data.push((keys, gids, remap));
+    }
+
+    if total_keys == 0 {
+        let tbl = merge_fused_partial_agg(&fused_plan, Vec::new(), &ctx.budget.qos)?;
+        return Ok(Some(Batch::from_table(tbl, &ctx.budget)?));
+    }
+
+    let span = (max_key as i128) - (min_key as i128) + 1;
+    let dense_limit = ((total_keys as i128).saturating_mul(4)).clamp(4096, 2_000_000);
+    let (canon_dict, map) = if span > 0 && span <= dense_limit {
+        let mut slots = vec![0u16; span as usize];
+        for (keys, gids, remap) in shard_data {
+            for (k, g) in keys.into_iter().zip(gids) {
+                let off = k.wrapping_sub(min_key) as u64 as usize;
+                if slots[off] != 0 {
+                    return Ok(None);
+                }
+                let Some(&global_g) = remap.get(g as usize) else {
+                    return Ok(None);
+                };
+                slots[off] = global_g + 1;
+            }
+        }
+        // Canonicalize dictionary ordering in ascending key order so wire payload and
+        // `copr_cache` keys are 100% deterministic regardless of shard completion order.
+        let mut canon_remap = vec![u16::MAX; raw_dict.len()];
+        let mut canon_dict = Vec::with_capacity(raw_dict.len());
+        for s in &mut slots {
+            if *s != 0 {
+                let old = (*s - 1) as usize;
+                let next_id = if canon_remap[old] != u16::MAX {
+                    canon_remap[old]
+                } else {
+                    let id = canon_dict.len() as u16;
+                    canon_remap[old] = id;
+                    canon_dict.push(std::mem::take(&mut raw_dict[old]));
+                    id
+                };
+                *s = next_id + 1;
+            }
+        }
+        (canon_dict, CompactBroadcastMap::DenseU16 { min_key, slots })
+    } else {
+        let mut pairs: Vec<(i64, u16)> = Vec::with_capacity(total_keys);
+        for (keys, gids, remap) in shard_data {
+            for (k, g) in keys.into_iter().zip(gids) {
+                let Some(&global_g) = remap.get(g as usize) else {
+                    return Ok(None);
+                };
+                pairs.push((k, global_g));
+            }
+        }
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(None);
+        }
+        let mut canon_remap = vec![u16::MAX; raw_dict.len()];
+        let mut canon_dict = Vec::with_capacity(raw_dict.len());
+        let mut out_keys = Vec::with_capacity(pairs.len());
+        let mut out_gids = Vec::with_capacity(pairs.len());
+        for (k, old_g) in pairs {
+            let old = old_g as usize;
+            let next_id = if canon_remap[old] != u16::MAX {
+                canon_remap[old]
+            } else {
+                let id = canon_dict.len() as u16;
+                canon_remap[old] = id;
+                canon_dict.push(std::mem::take(&mut raw_dict[old]));
+                id
+            };
+            out_keys.push(k);
+            out_gids.push(next_id);
+        }
+        (canon_dict, CompactBroadcastMap::SparseU16 { keys: out_keys, gids: out_gids })
+    };
+
+    if compact_broadcast_bytes(&canon_dict, &map) > MAX_BROADCAST_BUILD_BYTES {
+        return Ok(None);
+    }
+
+    // Phase 3: Broadcast compact lookup map to fact shards and run fused PAX-direct probe+agg.
+    let fact_stages = vec![
+        CellStage::CompactIntBroadcastJoin {
+            local_is_left,
+            build_cols: dim.cols.to_vec(),
+            build_gb_cols,
+            dict: canon_dict,
+            map,
+            equi_pair_sql: jp.equi_pairs[0].clone(),
+        },
+        CellStage::FusedPartialAgg(fused_plan.cell_spec.clone()),
+    ];
+    match fanout_batch(
+        ctx,
+        fact.meta,
+        None,
+        fact_cells,
+        scan_spec(fact.scan, CellAccess::Full, Vec::new()),
+        fact_stages,
+        &out_cols,
+        Some(&fused_plan),
+    )
+    .await
+    {
+        Ok(batch) => Ok(Some(batch)),
+        Err(e) if needs_paged_join(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

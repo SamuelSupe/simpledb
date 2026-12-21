@@ -259,11 +259,15 @@ async fn gate(
         let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
         return identify(resp, &hdrs);
     }
-    let f = match store.begin().await {
-        Ok(v) => v,
-        Err(e) => {
-            let resp = record_gate_reject(&app, &path, &method_str, gate_t0, ApiError(e).into_response(), None);
-            return identify(resp, &hdrs);
+    let f = if path == "/v1/query" && store.can_lazy_begin() {
+        store.begin_lazy()
+    } else {
+        match store.begin().await {
+            Ok(v) => v,
+            Err(e) => {
+                let resp = record_gate_reject(&app, &path, &method_str, gate_t0, ApiError(e).into_response(), None);
+                return identify(resp, &hdrs);
+            }
         }
     };
     let dispatch = |req| {

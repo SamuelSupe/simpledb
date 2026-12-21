@@ -160,6 +160,9 @@ tokio::task_local! { pub static COMMIT_PIN: TransactionPin; }
 // Scoped only to a fully materialized, standalone SQL autocommit. A request
 // backend must independently exclude scripts, interactive pins and metadata.
 tokio::task_local! { pub static FINAL_DML: (); }
+// Scoped only to the final commit of a terminal HTTP transaction endpoint
+// (`/v1/tx/commit`, `/v1/tx/batch`) where the request `Frame` is immediately dropped.
+tokio::task_local! { pub static FINAL_TX: (); }
 define_storage_engine! {
     ro {
         commit_batch(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability) -> Lsn; advance_lsn_at_least(_min: Lsn) -> Lsn;
@@ -170,6 +173,8 @@ define_storage_engine! {
     }
     sync_def {
         can_defer_insert(_tid: Tid, _key: &[u8], _receipt: &str) -> bool = false;
+        can_defer_batch_insert(_tid: Tid, _rows: usize) -> bool = false;
+        supports_partitioned_fast_read() -> bool = false;
         transaction_pin() -> Option<TransactionPin> = None;
         sequence_epoch() -> Option<u64> = None;
         direct_cell_rows() -> bool = false;
@@ -213,6 +218,60 @@ define_storage_engine! {
         async fn get_raw_with_ts(&self, uk: &[u8], ts: Lsn) -> R<Option<(Lsn, B)>>;
         async fn get_latest_commit_ts(&self, uk: &[u8], ts: Lsn) -> R<Option<Lsn>>;
         async fn get_raw(&self, uk: &[u8], ts: Lsn) -> R<Option<B>> { Ok(self.get_raw_with_ts(uk, ts).await?.map(|(_, v)| v)) }
+        /// Optional 0/1-hop linearizable leader-lease PK point read bypassing Meta TSO.
+        /// Returns `Ok(Some((read_ts, value_opt)))` if satisfied directly under an active leader lease,
+        /// or `Ok(None)` to fall back transparently to the standard Meta TSO snapshot path.
+        async fn try_fast_lease_point_get(&self, _uk: &[u8], _min_lsn: Option<Lsn>) -> R<Option<(Lsn, Option<B>)>> {
+            Ok(None)
+        }
+        /// Materialize a lazy request-scoped storage snapshot (if any) before general SQL execution.
+        async fn ensure_snapshot(&self) -> R<()> { Ok(()) }
+        /// Optional 0/1-hop single-shard fast conditional PK insert bypassing Meta TSO.
+        async fn try_fast_single_insert(
+            &self,
+            _tid: Tid,
+            _row_key: B,
+            _row_val: B,
+            _receipt_id: &str,
+            _min_ts: Lsn,
+        ) -> R<Option<Lsn>> {
+            Ok(None)
+        }
+        /// Optional 0/1-hop single-shard leader-side atomic PK Read-Modify-Write bypassing Meta TSO
+        /// and pre-read RPCs while folding concurrent hot-key updates inside a single Raft wave.
+        async fn try_fast_atomic_update(
+            &self,
+            _tid: Tid,
+            _row_key: B,
+            _expected_cols: u16,
+            _patches: &[simpledb_common::codec::RowColPatch],
+            _receipt_id: &str,
+            _min_ts: Lsn,
+        ) -> R<Option<(Lsn, u64)>> {
+            Ok(None)
+        }
+        /// Optional 0/1-hop single-shard leader-side multi-row conditional INSERT bypassing Meta
+        /// TSO, local LockManager, and per-replica SHA-256 Plan digests when all rows route to
+        /// one shard in Balanced mode.
+        async fn try_fast_single_shard_batch_insert(
+            &self,
+            _tid: Tid,
+            _rows: Vec<(B, B)>,
+            _receipt_id: &str,
+            _min_ts: Lsn,
+        ) -> R<Option<Lsn>> {
+            Ok(None)
+        }
+        /// Concurrently prefetch up to 4 point keys into the current request's small-point cache
+        /// (used by `/v1/tx/batch` to collapse serial multi-shard PK reads into 1 parallel RTT).
+        async fn prefetch_points(&self, _keys: &[B], _ts: Lsn) -> R<()> {
+            Ok(())
+        }
+        /// Multi-row / multi-shard conditional insert that pushes PK absence checks to each
+        /// shard leader's admission validator instead of pre-reading keys across all shards.
+        async fn commit_batch_insert_if_absent(&self, tid: Tid, ops: Vec<WriteOp>, dur: Durability) -> R<Lsn> {
+            self.commit_batch(tid, ops, dur).await
+        }
         async fn multi_get_raw(&self, keys: &[B], ts: Lsn) -> R<Vec<Option<B>>> {
             let mut out = Vec::with_capacity(keys.len()); for k in keys { out.push(self.get_raw(k, ts).await?); }
             Ok(out)
@@ -345,7 +404,7 @@ impl TenantScopedStorage {
         ret_if!(s >= e, Ok(true));
         self.0.try_visit_pax_or_kv_opts(s, e, ts, opts, mvcc_read_ts, on_item).await
     }
-    tenant_fwd! { commit commit_ops() => commit_batch; commit_insert_if_absent(key: B) => commit_insert_if_absent; }
+    tenant_fwd! { commit commit_ops() => commit_batch; commit_insert_if_absent(key: B) => commit_insert_if_absent; commit_batch_insert_if_absent() => commit_batch_insert_if_absent; }
     tenant_fwd! {
         sync_range try_visit_memtable_puts(ts: Lsn, f: &mut dyn FnMut(&[u8], &B) -> R<bool>) [Some(Ok(()))] => try_visit_memtable_puts : Option<R<()>>;
         approx_range_entries() [0] => approx_range_entries : u64;

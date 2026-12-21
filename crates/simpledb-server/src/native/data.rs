@@ -77,6 +77,8 @@ pub enum DataRead {
         context: Bytes,
         request: Bytes,
         deadline_ms: u64,
+        #[serde(default)]
+        lightweight: bool,
     },
     Capture,
     StrictWindow {
@@ -131,6 +133,123 @@ pub enum DataRead {
         access: Access,
         keys: Vec<Bytes>,
     },
+    FastLeasePoint {
+        instance: Uuid,
+        schema: u64,
+        min_ts: u64,
+        key: Bytes,
+    },
+}
+/// Single-shard leader-side fast write bypassing Meta TSO (Balanced mode only).
+/// Executed atomically inside the shard leader's wave sequencer (`pipeline::Worker`),
+/// folding concurrent hot-key updates into one deterministic `Action::Wave` Raft entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FastWriteOp {
+    Insert {
+        tenant: u64,
+        instance: Uuid,
+        schema: u64,
+        #[serde(default)]
+        min_ts: u64,
+        row_key: Bytes,
+        row_val: Bytes,
+        receipt_key: Bytes,
+        receipt_val: Bytes,
+    },
+    AtomicUpdate {
+        tenant: u64,
+        instance: Uuid,
+        schema: u64,
+        #[serde(default)]
+        min_ts: u64,
+        row_key: Bytes,
+        expected_cols: u16,
+        patches: Vec<simpledb_common::codec::RowColPatch>,
+        receipt_key: Bytes,
+        receipt_val: Bytes,
+    },
+    InsertBatch {
+        tenant: u64,
+        instance: Uuid,
+        schema: u64,
+        #[serde(default)]
+        min_ts: u64,
+        rows: Vec<(Bytes, Bytes)>,
+        receipt_key: Bytes,
+        receipt_val: Bytes,
+    },
+}
+impl FastWriteOp {
+    #[inline]
+    pub fn min_ts(&self) -> u64 {
+        match self {
+            Self::Insert { min_ts, .. }
+            | Self::AtomicUpdate { min_ts, .. }
+            | Self::InsertBatch { min_ts, .. } => *min_ts,
+        }
+    }
+    #[inline]
+    pub fn schema(&self) -> u64 {
+        match self {
+            Self::Insert { schema, .. }
+            | Self::AtomicUpdate { schema, .. }
+            | Self::InsertBatch { schema, .. } => *schema,
+        }
+    }
+    #[inline]
+    pub fn single_row_key(&self) -> Option<&Bytes> {
+        match self {
+            Self::Insert { row_key, .. } | Self::AtomicUpdate { row_key, .. } => Some(row_key),
+            Self::InsertBatch { .. } => None,
+        }
+    }
+    #[inline]
+    pub fn for_each_row_key(&self, mut f: impl FnMut(&Bytes)) {
+        match self {
+            Self::Insert { row_key, .. } | Self::AtomicUpdate { row_key, .. } => f(row_key),
+            Self::InsertBatch { rows, .. } => {
+                for (rk, _) in rows {
+                    f(rk);
+                }
+            }
+        }
+    }
+    #[inline]
+    pub fn any_row_key(&self, mut f: impl FnMut(&Bytes) -> bool) -> bool {
+        match self {
+            Self::Insert { row_key, .. } | Self::AtomicUpdate { row_key, .. } => f(row_key),
+            Self::InsertBatch { rows, .. } => rows.iter().any(|(rk, _)| f(rk)),
+        }
+    }
+    #[inline]
+    pub fn receipt_key(&self) -> &Bytes {
+        match self {
+            Self::Insert { receipt_key, .. }
+            | Self::AtomicUpdate { receipt_key, .. }
+            | Self::InsertBatch { receipt_key, .. } => receipt_key,
+        }
+    }
+    #[inline]
+    pub fn is_atomic_update(&self) -> bool {
+        matches!(self, Self::AtomicUpdate { .. })
+    }
+    #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Insert { row_key, row_val, receipt_key, receipt_val, .. } => {
+                row_key.len() + row_val.len() + receipt_key.len() + receipt_val.len() + 128
+            }
+            Self::AtomicUpdate { row_key, receipt_key, receipt_val, patches, .. } => {
+                row_key.len() + receipt_key.len() + receipt_val.len() + patches.len() * 48 + 128
+            }
+            Self::InsertBatch { rows, receipt_key, receipt_val, .. } => {
+                rows.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                    + receipt_key.len()
+                    + receipt_val.len()
+                    + 256
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
@@ -149,6 +268,8 @@ pub enum DataReply {
     SmallPoint(Option<simpledb_storage::engine::native::PointVersion>),
     ArchiveWitness(simpledb_storage::backup::archive::ArchiveWitness),
     MultiPoint(Vec<Option<Bytes>>),
+    FastPoint(Option<(u64, Option<Bytes>)>),
+    FastWrite(Option<(u64, u64)>),
 }
 impl Data {
     pub async fn open(
@@ -283,6 +404,12 @@ impl Data {
             })
             .collect()
     }
+    pub(super) fn total_debt(&self) -> u64 {
+        self.slots
+            .read()
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.machine.reserve_debt()))
+    }
     pub fn cursors(&self) -> BTreeMap<u64, Frontier> {
         self.slots
             .read()
@@ -306,11 +433,6 @@ impl Cluster {
     }
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::Acquire)
-    }
-    pub(crate) fn try_acquire_complete_slot(
-        &self,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        self.complete_slots.clone().try_acquire_owned()
     }
     pub fn local_machine(&self, id: u64) -> DbResult<Arc<DataMachine>> {
         let peer = self.net.peer(id).ok_or(DbError::WriterFenced)?;
@@ -362,6 +484,43 @@ impl Cluster {
             .await?
             .ok_or(DbError::WriterFenced)
     }
+    pub(super) async fn local_batch_conditional(
+        &self,
+        id: u64,
+        peer: &Peer,
+        step: simpledb_storage::engine::native::transaction::Step,
+        keys: Vec<Bytes>,
+    ) -> DbResult<DataReply> {
+        use simpledb_storage::engine::native::transaction::Step;
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || !matches!(step, Step::Start { .. })
+        {
+            return Err(DbError::WriterFenced);
+        }
+        let slot = self.data.local(id)?;
+        if keys.is_empty() {
+            return slot.pipeline.submit(step, peer.current_term()).await;
+        }
+        slot.pipeline
+            .submit_batch_conditional(step, peer.current_term(), keys)
+            .await
+    }
+    pub(super) async fn local_fast_write(
+        &self,
+        id: u64,
+        peer: &Peer,
+        op: FastWriteOp,
+    ) -> DbResult<DataReply> {
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || self.baseline.clock
+            || self.baseline.write
+            || !self.optimizations.conditional
+        {
+            return Ok(DataReply::FastWrite(None));
+        }
+        let slot = self.data.local(id)?;
+        slot.pipeline.submit_fast_write(op, peer.current_term()).await
+    }
     pub(super) async fn local_write(
         &self,
         id: u64,
@@ -369,8 +528,38 @@ impl Cluster {
         action: Action,
     ) -> DbResult<DataReply> {
         let slot = self.data.local(id)?;
-        if let Action::Transaction(step) = action {
-            return slot.pipeline.submit(*step, peer.current_term()).await;
+        match action {
+            Action::Transaction(step) => {
+                return slot.pipeline.submit(*step, peer.current_term()).await;
+            }
+            Action::Protect(proof) => {
+                // Route Protect through the regular write pipeline so periodic DR publication
+                // piggybacks on the active Raft propose_many batch instead of calling priority()
+                // + serial.write() + synchronous Freeze across all 12 shards simultaneously.
+                return slot
+                    .pipeline
+                    .submit_raw_action(Action::Protect(proof), peer.current_term())
+                    .await;
+            }
+            Action::Wave(steps)
+                if steps.iter().all(|s| {
+                    matches!(
+                        s,
+                        simpledb_storage::engine::native::transaction::Step::Resolve(_)
+                            | simpledb_storage::engine::native::transaction::Step::Complete { .. }
+                    ) || (self.spec.dr.mode == simpledb_common::native::Mode::Balanced
+                        && matches!(
+                            s,
+                            simpledb_storage::engine::native::transaction::Step::Decide { .. }
+                        ))
+                }) =>
+            {
+                return slot
+                    .pipeline
+                    .submit_raw_action(Action::Wave(steps), peer.current_term())
+                    .await;
+            }
+            _ => {}
         }
         let waiting = slot.pipeline.priority();
         let mut seen = slot.serial.write().await;
@@ -402,7 +591,7 @@ impl Cluster {
         } else {
             None
         };
-        let quiet = matches!(action, Action::Seal(_) | Action::Protect(_));
+        let quiet = matches!(action, Action::Seal(_));
         let cmd = slot.machine.command(term, action);
         let outcome = slot.ordered(peer, encode(&cmd)?, &mut seen).await;
         slot.pipeline.retain_unknown(&outcome, reservation);
@@ -439,7 +628,10 @@ impl Cluster {
         peer: &Peer,
         q: &DataRead,
     ) -> DbResult<DataReply> {
-        let leader_only = matches!(q, DataRead::SmallPoint(..) | DataRead::ConcurrentPoint(..));
+        let leader_only = matches!(
+            q,
+            DataRead::SmallPoint(..) | DataRead::ConcurrentPoint(..) | DataRead::FastLeasePoint { .. }
+        );
         self.local_read_inner(id, peer, q, leader_only).await
     }
     // A routed PointBarrier may be used to bind a follower view. Only the
@@ -451,6 +643,37 @@ impl Cluster {
         q: &DataRead,
         leader_only: bool,
     ) -> DbResult<DataReply> {
+        if let DataRead::FastLeasePoint {
+            instance,
+            schema,
+            min_ts,
+            key,
+        } = q
+        {
+            if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+                || self.baseline.clock
+                || self.baseline.separate_point
+            {
+                return Ok(DataReply::FastPoint(None));
+            }
+            let Some(at) = peer.try_lease_read() else {
+                return Ok(DataReply::FastPoint(None));
+            };
+            let m = self.local_machine(id)?;
+            let Some((read_ts, view)) =
+                m.try_lease_point_view(at.index, *instance, *schema, *min_ts, key)
+            else {
+                return Ok(DataReply::FastPoint(None));
+            };
+            let val = view.get_raw_with_ts(key, read_ts).await?.map(|(_, b)| b);
+            if !peer.is_leader_fast()
+                || peer.current_term() != at.term
+                || !peer.has_valid_lease()
+            {
+                return Ok(DataReply::FastPoint(None));
+            }
+            return Ok(DataReply::FastPoint(Some((read_ts, val))));
+        }
         if let DataRead::Barrier(access)
         | DataRead::PointBarrier(access, _)
         | DataRead::SmallPoint(access, _)
@@ -489,15 +712,20 @@ impl Cluster {
                     peer.read_index().await
                 }
             };
-            let (mut at, proved, order, yielded) = pipeline::order_point(
+            let (mut at, proved, order, yielded) = pipeline::order_point_retry(
                 &slot.serial,
                 proof,
                 |at| match q {
-                    DataRead::ConcurrentPoint(_, key) if concurrent => slot
-                        .pipeline
-                        .bind_point(m, peer, at, access, key)
-                        .map(|view| (view, key)),
-                    _ => None,
+                    DataRead::ConcurrentPoint(_, key) if concurrent => {
+                        match slot.pipeline.bind_point_attempt(m, peer, at, access, key) {
+                            pipeline::BindAttempt::Bound(view) => {
+                                pipeline::BindAttempt::Bound((view, key))
+                            }
+                            pipeline::BindAttempt::Validating => pipeline::BindAttempt::Validating,
+                            pipeline::BindAttempt::Fallback => pipeline::BindAttempt::Fallback,
+                        }
+                    }
+                    _ => pipeline::BindAttempt::Fallback,
                 },
                 queue,
             )
@@ -653,6 +881,7 @@ impl Cluster {
                 context,
                 request,
                 deadline_ms,
+                ..
             } => {
                 machine.check_access(access)?;
                 let view = machine.view();
@@ -731,7 +960,8 @@ impl Cluster {
             DataRead::Barrier(_)
             | DataRead::PointBarrier(_, _)
             | DataRead::SmallPoint(_, _)
-            | DataRead::ConcurrentPoint(..) => {
+            | DataRead::ConcurrentPoint(..)
+            | DataRead::FastLeasePoint { .. } => {
                 unreachable!()
             }
             DataRead::Progress => DataReply::Progress(at, Box::new(machine.cursor())),
@@ -834,7 +1064,20 @@ impl Cluster {
         snap: &Snapshot,
         key: Bytes,
     ) -> DbResult<Option<simpledb_storage::engine::native::PointVersion>> {
-        let a = Self::access(snap, vec![]);
+        self.small_point_at(id, snap, snap.ts, key).await
+    }
+    /// Lock-free `ConcurrentPoint` lookup at `ts <= snap.ts`, supporting both autocommit
+    /// (`ts == snap.ts`) and interactive transactions (`ts == tx.read_ts < snap.ts`) in
+    /// Balanced mode without falling back to a 2-RPC `Barrier` + `Point` round-trip.
+    pub async fn small_point_at(
+        &self,
+        id: u64,
+        snap: &Snapshot,
+        ts: u64,
+        key: Bytes,
+    ) -> DbResult<Option<simpledb_storage::engine::native::PointVersion>> {
+        let mut a = Self::access(snap, vec![]);
+        a.ts = ts.min(snap.ts);
         let point = if self.optimizations.point
             && !snap.historical
             && snap.ts == snap.ticket.first
@@ -847,6 +1090,94 @@ impl Cluster {
         match self.read_group(id, point).await? {
             DataReply::SmallPoint(point) => Ok(point),
             _ => Err(crate::cor_err("invalid point response")),
+        }
+    }
+    /// 0/1-hop single-shard leader-side fast write (`FastWriteOp::Insert` / `AtomicUpdate`)
+    /// bypassing Meta TSO in Balanced mode while preserving full external consistency.
+    pub async fn fast_single_write(
+        &self,
+        id: u64,
+        op: FastWriteOp,
+    ) -> DbResult<Option<(u64, u64)>> {
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || self.baseline.clock
+            || self.baseline.write
+            || !self.optimizations.conditional
+        {
+            return Ok(None);
+        }
+        let reply = match self.route(id, &Call::FastWrite(id, Box::new(op))).await {
+            Ok(Reply::Data(DataReply::FastWrite(v))) => v,
+            Ok(_) => None,
+            Err(DbError::WriterFenced) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some((commit_ts, affected)) = reply {
+            // Preserve strict external consistency: ensure Meta M has passed `commit_ts`.
+            // Once M advances to wall-clock `now_ms << 18`, the next ~200k writes satisfy
+            // `commit_ts <= max_known_m_ts + 1` with zero Meta TSO RPCs.
+            if commit_ts > self.max_known_m_ts().saturating_add(1) {
+                self.timestamp(super::Demand {
+                    floor: commit_ts,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| DbError::CommitOutcomeUnknown(format!("fast write {commit_ts}")))?;
+            }
+            return Ok(Some((commit_ts, affected)));
+        }
+        Ok(None)
+    }
+    /// 0-hop (local leased leader) or 1-hop (remote leased leader) linearizable single-key
+    /// point lookup bypassing Meta TSO and `slot.serial` locks in Balanced mode.
+    pub async fn fast_lease_point(
+        &self,
+        id: u64,
+        schema: u64,
+        min_ts: u64,
+        key: Bytes,
+    ) -> DbResult<Option<(u64, Option<Bytes>)>> {
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || self.baseline.clock
+            || self.baseline.separate_point
+        {
+            return Ok(None);
+        }
+        let instance = self.clock.instance();
+        if let (Ok(m), Some(peer)) = (self.local_machine(id), self.net.peer(id))
+            && peer.is_healthy_fast()
+            && let Some(at) = peer.try_lease_read()
+        {
+            let Some((read_ts, view)) =
+                m.try_lease_point_view(at.index, instance, schema, min_ts, &key)
+            else {
+                return Ok(None);
+            };
+            let val = view.get_raw_with_ts(&key, read_ts).await?.map(|(_, b)| b);
+            if !peer.is_leader_fast()
+                || peer.current_term() != at.term
+                || !peer.has_valid_lease()
+            {
+                return Ok(None);
+            }
+            return Ok(Some((read_ts, val)));
+        }
+        match self
+            .read_group(
+                id,
+                DataRead::FastLeasePoint {
+                    instance,
+                    schema,
+                    min_ts,
+                    key,
+                },
+            )
+            .await
+        {
+            Ok(DataReply::FastPoint(v)) => Ok(v),
+            Ok(_) => Ok(None),
+            Err(DbError::WriterFenced | DbError::ServerBusy(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
     fn access(snap: &Snapshot, tables: Vec<u64>) -> Access {
@@ -1009,6 +1340,22 @@ impl Cluster {
         }
     }
 
+    async fn local_freeze(&self, id: u64, peer: &Peer) -> DbResult<()> {
+        let slot = self.data.local(id)?;
+        let mut seen = slot.serial.write().await;
+        let term = slot.enter(peer, &mut seen).await?;
+        if slot.machine.has_frozen() || !slot.machine.needs_freeze() {
+            return Ok(());
+        }
+        let action = Action::Freeze {
+            through: slot.machine.cursor().visible_lsn,
+        };
+        let cmd = slot.machine.command(term, action);
+        let receipt = slot.ordered(peer, encode(&cmd)?, &mut seen).await?;
+        decode::<DbResult<ResultData>>(&receipt.result)??;
+        Ok(())
+    }
+
     async fn flush(&self, id: u64, peer: &Peer, slot: &Slot) -> DbResult<()> {
         let Ok(_g) = slot.flush.try_lock() else {
             return Ok(());
@@ -1016,14 +1363,7 @@ impl Cluster {
         let term = peer.current_term();
         let machine = &slot.machine;
         if !machine.has_frozen() && machine.needs_freeze() {
-            self.local_write(
-                id,
-                peer,
-                Action::Freeze {
-                    through: machine.cursor().visible_lsn,
-                },
-            )
-            .await?;
+            self.local_freeze(id, peer).await?;
         }
         let Some(upload) = machine.plan_flush().await? else {
             return Ok(());

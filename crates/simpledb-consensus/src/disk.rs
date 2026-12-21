@@ -218,10 +218,15 @@ impl Journal {
     }
 
     pub fn open(path: &Path) -> DbResult<Self> {
+        Self::open_with_prefill(path, false)
+    }
+
+    pub fn open_with_prefill(path: &Path, default_prefill: bool) -> DbResult<Self> {
         simpledb_common::native::validate_store_path(path)?;
-        let prefill = std::env::var("SIMPLEDB_RAFT_PREFILL_WAL")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let prefill = match std::env::var("SIMPLEDB_RAFT_PREFILL_WAL").ok() {
+            Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+            None => default_prefill,
+        };
         let cfg = Config {
             dir: path
                 .to_str()
@@ -229,10 +234,15 @@ impl Journal {
                 .to_owned(),
             recovery_mode: RecoveryMode::TolerateTailCorruption,
             target_file_size: ReadableSize::mb(32),
-            purge_threshold: ReadableSize::mb(256),
+            purge_threshold: if prefill {
+                ReadableSize::mb(128)
+            } else {
+                ReadableSize::mb(256)
+            },
             recovery_threads: 2,
             enable_log_recycle: true,
             prefill_for_recycle: prefill,
+            prefill_limit: prefill.then_some(ReadableSize::mb(160)),
             ..Config::default()
         };
         let lane = Arc::new(sync::Lane::default());
@@ -253,6 +263,13 @@ impl Journal {
     }
     pub fn bytes(&self) -> u64 {
         self.0.get_used_size() as u64
+    }
+    #[inline]
+    pub fn is_syncing(&self) -> bool {
+        self.2.is_syncing()
+    }
+    pub async fn wait_sync_done(&self) {
+        self.2.wait_sync_done().await
     }
     #[cfg(test)]
     pub fn fail_writes(&self) {

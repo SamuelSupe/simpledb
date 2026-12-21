@@ -223,8 +223,98 @@ afns! {
                 }; missing_defaults.push((i, det_val));
             }
         }
-        let has_ai = schema.columns.iter().any(|c| c.generated.is_none() && c.auto_increment); let res: Res<(u64, Option<u64>, Vec<Row>)> = async {
-            let (mut aff, mut first_gen, mut last_exp, mut ret_rows, mut wb) = (0u64, None, None, Vec::new(), 0u64); for in_row in raw_rows {
+        let has_ai = schema.columns.iter().any(|c| c.generated.is_none() && c.auto_increment);
+        let batch_pk_probe = raw_rows.len() > 1
+            && !replace_into
+            && on_dup.is_none()
+            && !ignore_errs
+            && !has_ai
+            && !schema.has_triggers
+            && !schema.has_implicit_rowid
+            && !schema.primary_key.is_empty()
+            && schema.foreign_keys.is_empty()
+            && !schema.has_inbound_fks
+            && !schema.indexes.iter().any(|i| i.is_unique)
+            && schema.columns.iter().all(|c| c.generated.is_none())
+            && matches!(tx.isolation, IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted);
+        let res: Res<(u64, Option<u64>, Vec<Row>)> = async {
+            let (mut aff, mut first_gen, mut last_exp, mut ret_rows, mut wb) = (0u64, None, None, Vec::new(), 0u64);
+            if batch_pk_probe {
+                return Box::pin(async {
+                    let mut prepared: Vec<(Row, Bytes, Bytes)> = Vec::with_capacity(raw_rows.len());
+                    let mut seen_epks: HashSet<Bytes> = HashSet::with_capacity(raw_rows.len());
+                    let pk_cols = schema.pk_col_indices();
+                    for in_row in raw_rows {
+                        ctx.check_timeout()?;
+                        let (tl, rl) = (targets.len(), in_row.len());
+                        ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
+                        let mut row = vec![D::Null; ncols];
+                        for (&ci, val) in targets.iter().zip(in_row) {
+                            row[ci] = cast_column(&val, &schema.columns[ci])?;
+                        }
+                        for (i, det_val) in &missing_defaults {
+                            row[*i] = match det_val {
+                                Some(v) => v.clone(),
+                                None => default_column_value(&schema.columns[*i])?,
+                            };
+                        }
+                        validate_row(&schema, &row)?;
+                        if pk_cols.iter().any(|&pi| row[pi].is_null()) {
+                            return Err(DbError::NotNullViolation("PRIMARY".into()));
+                        }
+                        let epk = encode_table_pk_suffix(&schema, &row);
+                        if !seen_epks.insert(epk.clone()) {
+                            return Err(DbError::DuplicateKey("PRIMARY".into()));
+                        }
+                        let rk = ctx.row_key(schema.table_id, &epk);
+                        prepared.push((row, epk, rk));
+                    }
+                    // Acquire row locks in deterministic sorted key order to prevent deadlocks.
+                    let mut sorted_rks: Vec<Bytes> = prepared.iter().map(|(_, _, rk)| rk.clone()).collect();
+                    sorted_rks.sort();
+                    for rk in sorted_rks {
+                        tx.acquire_lock(ctx.lock_mgr, rk, Lm::Exclusive).await?;
+                    }
+                    let mut probe_keys: Vec<Bytes> = Vec::with_capacity(prepared.len());
+                    for (_, _, rk) in &prepared {
+                        match tx.write_buffer.get_async(rk).await? {
+                            Some(Some(_)) => return Err(DbError::DuplicateKey("PRIMARY".into())),
+                            Some(None) => {}
+                            None => probe_keys.push(rk.clone()),
+                        }
+                    }
+                    if !probe_keys.is_empty() {
+                        let can_defer = schema.check_constraints.is_empty()
+                            && schema.indexes.iter().all(|i| !i.is_unique && !i.is_global && i.state == Is::Ready)
+                            && prepared.iter().all(|(row, _, _)| {
+                                row.iter().all(|v| match v {
+                                    D::Jsonb(jb) => jb.len() <= schema.blob_inline_threshold_bytes,
+                                    D::Bytes(b) => b.len() <= schema.blob_inline_threshold_bytes,
+                                    D::String(s) => s.len() <= schema.blob_inline_threshold_bytes,
+                                    _ => true,
+                                })
+                            });
+                        if !(can_defer && tx.defer_batch_insert_if_supported(ctx.engine, probe_keys.len())) {
+                            let scan_ts = tx.dml_scan_ts(ctx.engine);
+                            let existing = ctx.scoped.multi_get(&probe_keys, scan_ts).await?;
+                            if existing.iter().any(Option::is_some) {
+                                return Err(DbError::DuplicateKey("PRIMARY".into()));
+                            }
+                        }
+                    }
+                    for (row, epk, _) in prepared {
+                        ctx.check_timeout()?;
+                        if wb > 0 { ctx.check_storage_quota(wb)?; }
+                        let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, Some(&epk)).await?.max(0) as u64;
+                        wb = wb.saturating_add(d);
+                        aff += 1;
+                        if want_ret { ret_rows.push(row); }
+                    }
+                    Ok((aff, None, ret_rows))
+                })
+                .await;
+            }
+            for in_row in raw_rows {
                 ctx.check_timeout()?; if wb > 0 { ctx.check_storage_quota(wb)?; }
                 let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                 let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: Res<_> = async {

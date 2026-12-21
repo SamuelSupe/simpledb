@@ -18,7 +18,7 @@ simpledb cluster validate-native --file deploy/native/cluster.example.json
 
 `simpledb-consensus` 使用 raft-rs 0.7 和 Raft Engine 0.4。每台节点的 Meta 与 Data 使用独立的 Tokio 运行时、同步日志引擎和发送预算。投票、心跳与 ReadIndex 保留发送并发，快照单独限流。内部请求和响应绑定清单摘要、代际、发送及接收节点、路径和随机请求标识，用集群密钥做 HMAC-SHA256 认证。HMAC 不提供内容保密，跨不可信网络须使用加密链路。认证密钥至少 32 字节，独立于 SQL 凭据。
 
-同一个日志引擎中每组只能有一个写入者。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。
+同一个日志引擎中每组只能有一个写入者。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。自 v2.5.0 起，Data Raft 日志引擎默认开启 `prefill_for_recycle`（回收池上限 160 MiB、128 MiB 触发回收，可通过 `SIMPLEDB_RAFT_PREFILL_WAL=0` 关闭），减少写入热路径上的文件系统块分配抖动；Meta Raft 仍保持按需分配。
 
 在 OrbStack 的 Ubuntu 中运行 `cargo test --locked -p simpledb-consensus`。三进程用例从独立目录启动，强杀 Leader 后向余下两票写入，截断日志，验证旧节点安装快照，并强杀整组三进程后核对前缀。其余用例覆盖投票成员替换、重复及迟到的追加消息、仅提交的 Ready、丢失多数、应用失败和刷盘失败。该测试使用小型确定性状态机，物理断电与跨机房延迟需另测。
 
@@ -199,7 +199,7 @@ DDL 协调者已登记变更但没有收到完整确认时，会按原作业 ID 
 
 ## 流水线和负载核账
 
-每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证。无法确认提议结果时，后续验证先等待同任期屏障。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
+每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证。无法确认提议结果时，后续验证先等待同任期屏障。写波合批会感知底层 `sync::Lane` 的刷盘状态：磁盘空闲时立即下发，磁盘正在 `fdatasync` 时继续聚合并在落盘完成微秒级唤醒。Leader 持有有效多数派租约且仅本地 apply 短暂落后时，线性化点查直接等待本地应用通知，无需退回跨节点 ReadIndex RTT；点查在遇到极短验证窗口时会微重试避让以保持无锁并发。Balanced 模式下异步 2PC 的后台 `Decide` 步骤会合批提交，并在稳定写入负载下自适应合并增量 S3 切点（Strict 模式保持逐批即时发布语义）。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
 
 `SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制原生读写路径的流水线优化开关。未设置该环境变量时默认启用生产推荐集合（`conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify,read_reply,point_queue`）；显式设为空串 `SIMPLEDB_NATIVE_OPTIMIZATIONS=""` 可关闭全部优化。集群内各节点应使用相同构建和开关。依赖约束：`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`，`ready_read_overlap` 依赖 `ready` 与 `point`，`overlap_commit_hint` 依赖 `ready_read_overlap`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。回退到默认推荐配置时取消设置该变量，或设为空串关闭全部开关并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
 

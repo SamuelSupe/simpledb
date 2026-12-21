@@ -91,7 +91,7 @@ impl DistributedQuery for NativeQueries {
         }
         let state = match opts.as_of_lsn {
             Some(ts) => f.history(ts).await?,
-            None => f.read()?,
+            None => f.ensure_read().await?,
         };
         if let Some(ExtendedCommand::ShowPartitions { database, table }) = &parsed.extended {
             let db = database.as_ref().unwrap_or(&opts.database);
@@ -172,14 +172,34 @@ impl DistributedQuery for NativeQueries {
                 params: sel_params,
                 sl,
             } => {
-                // Keep OLTP single-shard PK point reads on FastReadTemplate (`Store::get` / 0-RTT
-                // local follower view) and locking SELECTs on the transactional path.
+                // Keep OLTP single-shard PK point reads and bounded/unique secondary index
+                // lookups on `SqlEngine`/`Store` (global secondary index on 1 shard + batched
+                // `multi_get` base rows, avoiding 12-shard full table scans).
                 let is_oltp_pk_point = targets.len() == 1
                     && matches!(
                         sl.access,
                         Some(simpledb_sql::planner::AccessPath::PkPointGet { .. })
                     );
-                if !sl.lock_for_update && !sl.lock_for_share && !is_oltp_pk_point {
+                let is_oltp_index = match sl.access.as_ref() {
+                    Some(simpledb_sql::planner::AccessPath::IndexScan {
+                        index, eq_prefix, ..
+                    }) => {
+                        (index.is_unique && eq_prefix.len() == index.columns.len())
+                            || (sl.order_by.is_empty()
+                                && sl
+                                    .limit
+                                    .is_some_and(|l| sl.offset.saturating_add(l) <= 4096))
+                    }
+                    Some(simpledb_sql::planner::AccessPath::IndexMultiPointScan { .. }) => {
+                        sl.order_by.is_empty()
+                            && sl
+                                .limit
+                                .is_some_and(|l| sl.offset.saturating_add(l) <= 4096)
+                    }
+                    _ => false,
+                };
+                if !sl.lock_for_update && !sl.lock_for_share && !is_oltp_pk_point && !is_oltp_index
+                {
                     precompiled_select = cell_task::try_build_select_cell_task(
                         &meta.schema,
                         sql,
@@ -242,6 +262,8 @@ impl DistributedQuery for NativeQueries {
     }
 }
 
+type CachedOpEntry = (Arc<DistReadOp>, u64, Option<bytes::Bytes>);
+
 pub(crate) struct DistributedRuntime {
     sql: Arc<SqlEngine>,
     tenant: TenantContext,
@@ -250,9 +272,7 @@ pub(crate) struct DistributedRuntime {
     /// Per-query cache hoisting JSON schema context & shared bincode op serialization
     /// across all shard fanouts and JoinPage iterations.
     ctx_cache: parking_lot::Mutex<std::collections::HashMap<(u32, Option<u32>), bytes::Bytes>>,
-    op_cache: parking_lot::Mutex<
-        std::collections::HashMap<usize, (Arc<DistReadOp>, bytes::Bytes)>,
-    >,
+    op_cache: parking_lot::Mutex<std::collections::HashMap<usize, CachedOpEntry>>,
 }
 /// Explicit transactions use the engine's own transactional overlay. The
 /// read-only relational fanout cannot be constructed with staged mutations.
@@ -330,21 +350,44 @@ impl DistributedRuntime {
             out.rows,
         ))
     }
+    fn local_op_cache_id(&self, op: &Arc<DistReadOp>) -> Option<u64> {
+        if Arc::strong_count(op) <= 1 {
+            return None;
+        }
+        let op_ptr = Arc::as_ptr(op) as usize;
+        let mut g = self.op_cache.lock();
+        if let Some((cached_op, id, _)) = g.get(&op_ptr)
+            && Arc::ptr_eq(cached_op, op)
+        {
+            return Some(*id);
+        }
+        let id = simpledb_server::native::compute::next_op_cache_id();
+        g.insert(op_ptr, (op.clone(), id, None));
+        Some(id)
+    }
     fn cached_op_bytes(&self, op: &Arc<DistReadOp>) -> DbResult<bytes::Bytes> {
         let op_ptr = Arc::as_ptr(op) as usize;
         if Arc::strong_count(op) > 1 {
-            if let Some((cached_op, cached_bytes)) = self.op_cache.lock().get(&op_ptr).cloned()
+            if let Some((cached_op, _, Some(cached_bytes))) = self.op_cache.lock().get(&op_ptr).cloned()
                 && Arc::ptr_eq(&cached_op, op)
             {
                 return Ok(cached_bytes);
             }
-            let encoded: bytes::Bytes = bincode::serialize(op.as_ref()).map_err(crate::int_err)?.into();
-            self.op_cache
-                .lock()
-                .insert(op_ptr, (op.clone(), encoded.clone()));
+            let raw = bincode::serialize(op.as_ref()).map_err(crate::int_err)?;
+            let encoded = simpledb_server::native::compute::encode_compute_request(&raw);
+            let mut g = self.op_cache.lock();
+            if let Some((cached_op, _, slot)) = g.get_mut(&op_ptr)
+                && Arc::ptr_eq(cached_op, op)
+            {
+                *slot = Some(encoded.clone());
+            } else {
+                let id = simpledb_server::native::compute::next_op_cache_id();
+                g.insert(op_ptr, (op.clone(), id, Some(encoded.clone())));
+            }
             Ok(encoded)
         } else {
-            Ok(bincode::serialize(op.as_ref()).map_err(crate::int_err)?.into())
+            let raw = bincode::serialize(op.as_ref()).map_err(crate::int_err)?;
+            Ok(simpledb_server::native::compute::encode_compute_request(&raw))
         }
     }
     pub(crate) async fn partial_read_retry(
@@ -388,6 +431,7 @@ impl DistributedRuntime {
                 }
                 _ => None,
             };
+            let op_cache_id = self.local_op_cache_id(&op);
             return match self
                 .state
                 .cluster
@@ -397,7 +441,8 @@ impl DistributedRuntime {
                     &self.tenant,
                     Arc::new(primary.schema.clone()),
                     secondary.map(|s| Arc::new(s.schema.clone())),
-                    (*op).clone(),
+                    op,
+                    op_cache_id,
                     Some(self.qos.deadline),
                     cache_req.as_ref(),
                 )
@@ -434,6 +479,7 @@ impl DistributedRuntime {
         if context.len() + request.len() > 32 << 20 {
             return Err(simpledb_sql::cell_task::paged_join_refusal());
         }
+        let lightweight = op.is_lightweight_oltp();
         // Try the deterministic home replica first using the already-certified
         // quorum barrier (balanced 1-shard-per-node L1 cache & full cluster CPU),
         // falling back transparently to the group leader if the home replica is
@@ -453,12 +499,16 @@ impl DistributedRuntime {
                     context.clone(),
                     request.clone(),
                     deadline_ms,
+                    lightweight,
                 )
                 .await
             {
                 Ok(raw) => {
                     let dec = simpledb_storage::decompress_rpc_lz4(&raw, 32 << 20)?;
                     return bincode_decode_rpc(&dec);
+                }
+                Err(DbError::ServerBusy(ref msg)) if msg.contains("busy group endpoint") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
                 }
                 Err(DbError::ServerBusy(_) | DbError::WriterFenced) => {}
                 Err(e) => return Err(e),
@@ -469,6 +519,7 @@ impl DistributedRuntime {
             context,
             request,
             deadline_ms,
+            lightweight,
         };
         let DataReply::Computed(raw) = self.state.cluster.read_group(id, read).await? else {
             return Err(DbError::WriterFenced);
@@ -495,7 +546,7 @@ impl DistributedRuntime {
             let (op, m) = (op.clone(), meta.clone());
             async move { self.partial_read_retry(&m, None, &cid, ts, pref, op).await }
         })
-        .buffer_unordered(8)
+        .buffer_unordered(16)
     }
 
     pub(crate) async fn execute_read_plan(
@@ -539,21 +590,235 @@ impl DistributedRuntime {
                         out.columns = pushdown.columns;
                         return Ok(out);
                     }
-                    let op = Arc::new(DistReadOp::CellTask(meta_target(&meta), None, pushdown.spec));
-                    let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
                     let mut all_rows: Vec<Row> = Vec::new();
-                    while let Some(reply) = results.try_next().await? {
-                        self.qos.check_deadline()?;
-                        let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows { rows, .. }) =
-                            reply
-                        else {
-                            return Err(DbError::WriterFenced);
-                        };
-                        for r in &rows {
-                            self.qos
-                                .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+                    if let Some(per_cell) = pushdown.batch_keys_by_cell {
+                        if per_cell.is_empty() {
+                            let mut out = ExecutionOutput::empty_ok(ts);
+                            out.columns = pushdown.columns;
+                            return Ok(out);
                         }
-                        all_rows.extend(rows);
+                        let base_spec = pushdown.spec;
+                        let target_meta = meta_target(&meta);
+                        let conc = per_cell.len().clamp(1, 12);
+                        let mut results = stream::iter(per_cell)
+                            .map(|(cid, keys)| {
+                                let m = meta.clone();
+                                let mut spec = base_spec.clone();
+                                spec.scan.access = cell_task::CellAccess::BatchKeys(keys);
+                                let op = Arc::new(DistReadOp::CellTask(
+                                    target_meta.clone(),
+                                    None,
+                                    spec,
+                                ));
+                                async move {
+                                    self.partial_read_retry(&m, None, &cid, ts, pref, op).await
+                                }
+                            })
+                            .buffer_unordered(conc);
+                        while let Some(reply) = results.try_next().await? {
+                            self.qos.check_deadline()?;
+                            let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
+                                rows, ..
+                            }) = reply
+                            else {
+                                return Err(DbError::WriterFenced);
+                            };
+                            for r in &rows {
+                                self.qos
+                                    .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+                            }
+                            all_rows.extend(rows);
+                        }
+                    } else {
+                        let need_cap = (!pushdown.distinct)
+                            .then_some(pushdown.limit)
+                            .flatten()
+                            .map(|l| pushdown.offset.saturating_add(l));
+                        let op =
+                            Arc::new(DistReadOp::CellTask(meta_target(&meta), None, pushdown.spec));
+                        let mut dedup_cells: Vec<(u32, String)> = Vec::with_capacity(targets.len());
+                        let mut seen = HashSet::with_capacity(targets.len());
+                        let mut all_distinct_cells = true;
+                        for p in &targets {
+                            if seen.insert(p.cell_id.clone()) {
+                                dedup_cells.push((p.partition_id, p.cell_id.clone()));
+                            } else {
+                                all_distinct_cells = false;
+                            }
+                        }
+                        let range_order_desc = if need_cap.is_some()
+                            && all_distinct_cells
+                            && dedup_cells.len() > 1
+                            && let Some(&(proj_i, desc, _)) = pushdown.order_by.first()
+                            && let Some(part) = &meta.schema.partition
+                            && let simpledb_catalog::PartitionStrategy::Range { column, .. } =
+                                &part.strategy
+                            && let Some(col_ci) = meta.schema.column_index(column)
+                            && !meta.schema.columns[col_ci].collation.normalizes_keys()
+                        {
+                            match op.as_ref() {
+                                DistReadOp::CellTask(_, None, spec)
+                                    if spec.scan.columns.get(proj_i) == Some(&col_ci) =>
+                                {
+                                    Some(desc)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let (Some(cap), Some(desc)) = (need_cap, range_order_desc) {
+                            // RANGE partitions are strictly ordered; probe in partition order
+                            // and stop as soon as `offset + limit` rows are collected.
+                            dedup_cells.sort_by_key(|(pid, _)| *pid);
+                            if desc {
+                                dedup_cells.reverse();
+                            }
+                            for (_, cid) in dedup_cells {
+                                if all_rows.len() >= cap {
+                                    break;
+                                }
+                                self.qos.check_deadline()?;
+                                let req_op = if !all_rows.is_empty()
+                                    && let DistReadOp::CellTask(pt, st, spec) = op.as_ref()
+                                    && let [cell_task::CellStage::TopN { order_by, limit }] =
+                                        spec.stages.as_slice()
+                                    && *limit > cap - all_rows.len()
+                                {
+                                    let mut narrowed = spec.clone();
+                                    narrowed.stages = vec![cell_task::CellStage::TopN {
+                                        order_by: order_by.clone(),
+                                        limit: cap - all_rows.len(),
+                                    }];
+                                    Arc::new(DistReadOp::CellTask(pt.clone(), st.clone(), narrowed))
+                                } else {
+                                    op.clone()
+                                };
+                                let reply = self
+                                    .partial_read_retry(&meta, None, &cid, ts, pref, req_op)
+                                    .await?;
+                                let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
+                                    rows,
+                                    ..
+                                }) = reply
+                                else {
+                                    return Err(DbError::WriterFenced);
+                                };
+                                for r in &rows {
+                                    self.qos
+                                        .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+                                }
+                                all_rows.extend(rows);
+                            }
+                        } else if let Some(cap) = need_cap
+                            && pushdown.order_by.is_empty()
+                            && dedup_cells.len() > 1
+                        {
+                            // Unordered LIMIT: prioritize local-home leader shards first and
+                            // probe progressively (1 -> 3 -> rest) to avoid waking all 12 shards
+                            // when the first local shard already fills LIMIT.
+                            let local_node = self.state.cluster.net.local();
+                            dedup_cells.sort_by_key(|(_, cid)| {
+                                let Ok(gid) = self.state.cell_id(cid) else {
+                                    return 3u8;
+                                };
+                                let is_home = self.state.cluster.compute_home(gid) == Some(local_node);
+                                let is_leader = self
+                                    .state
+                                    .cluster
+                                    .net
+                                    .peer(gid)
+                                    .is_some_and(|p| p.is_leader_fast());
+                                match (is_home, is_leader) {
+                                    (true, true) => 0u8,
+                                    (true, false) => 1u8,
+                                    (false, true) => 2u8,
+                                    (false, false) => 3u8,
+                                }
+                            });
+                            let mut idx = 0usize;
+                            let waves = [1usize, 3usize, usize::MAX];
+                            for wave_sz in waves {
+                                if idx >= dedup_cells.len() || all_rows.len() >= cap {
+                                    break;
+                                }
+                                let end = idx.saturating_add(wave_sz).min(dedup_cells.len());
+                                let batch: Vec<String> =
+                                    dedup_cells[idx..end].iter().map(|(_, c)| c.clone()).collect();
+                                idx = end;
+                                if batch.len() == 1 {
+                                    self.qos.check_deadline()?;
+                                    let reply = self
+                                        .partial_read_retry(
+                                            &meta,
+                                            None,
+                                            &batch[0],
+                                            ts,
+                                            pref,
+                                            op.clone(),
+                                        )
+                                        .await?;
+                                    let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
+                                        rows,
+                                        ..
+                                    }) = reply
+                                    else {
+                                        return Err(DbError::WriterFenced);
+                                    };
+                                    for r in &rows {
+                                        self.qos
+                                            .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+                                    }
+                                    all_rows.extend(rows);
+                                } else {
+                                    let mut results = stream::iter(batch)
+                                        .map(|cid| {
+                                            let (op, m) = (op.clone(), meta.clone());
+                                            async move {
+                                                self.partial_read_retry(&m, None, &cid, ts, pref, op)
+                                                    .await
+                                            }
+                                        })
+                                        .buffer_unordered(16);
+                                    while let Some(reply) = results.try_next().await? {
+                                        self.qos.check_deadline()?;
+                                        let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
+                                            rows,
+                                            ..
+                                        }) = reply
+                                        else {
+                                            return Err(DbError::WriterFenced);
+                                        };
+                                        for r in &rows {
+                                            self.qos.try_alloc(
+                                                simpledb_sql::qos::approx_row_bytes(r),
+                                            )?;
+                                        }
+                                        all_rows.extend(rows);
+                                        if all_rows.len() >= cap {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
+                            while let Some(reply) = results.try_next().await? {
+                                self.qos.check_deadline()?;
+                                let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
+                                    rows,
+                                    ..
+                                }) = reply
+                                else {
+                                    return Err(DbError::WriterFenced);
+                                };
+                                for r in &rows {
+                                    self.qos
+                                        .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+                                }
+                                all_rows.extend(rows);
+                            }
+                        }
                     }
                     let visible_cols = pushdown.visible_remap.len();
                     let is_identity = pushdown
@@ -763,7 +1028,7 @@ impl Input {
         let parallelism = if sequential && ordered {
             1
         } else {
-            cells.len().clamp(1, 8)
+            cells.len().clamp(1, 16)
         };
         let (tx, rx) = crate::join::exchange::Producer::channel(qos);
         let (rt, meta) = (rt.clone(), meta.clone());

@@ -10,6 +10,7 @@ pub enum Protocol {
     One,
     Two,
     Async,
+    AsyncOneRtt,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Participant {
@@ -97,7 +98,7 @@ impl Plan {
                 .len()
                 != self.participants.len()
             || (self.protocol == Protocol::One) != (self.participants.len() == 1)
-            || (mode == Mode::Strict && self.protocol == Protocol::Async)
+            || (mode == Mode::Strict && matches!(self.protocol, Protocol::Async | Protocol::AsyncOneRtt))
         {
             return Err(E::WriterFenced);
         }
@@ -261,6 +262,10 @@ impl Transactions {
     pub(super) fn busy(&self) -> bool {
         !self.redo.is_empty()
     }
+    #[inline]
+    pub(super) fn has_any_key_lock(&self, key: &[u8]) -> bool {
+        self.locks.contains_key(key) || self.private.contains_key(key)
+    }
     pub(super) fn has_pending_for(&self, a: &Access) -> bool {
         self.redo.keys().any(|id| match &self.records[id] {
             Status::Prepared(p, w) => {
@@ -378,6 +383,19 @@ impl Transactions {
                 self.pruned_through_round = self.pruned_through_round.max(round);
             }
         }
+    }
+    #[inline]
+    pub(super) fn check_key(&self, k: &[u8], tenant: Tid) -> R<()> {
+        if k.is_empty() || (k[0] == NS_TENANT && extract_tenant_id(k) != Some(tenant)) {
+            return Err(reject("wrong tenant or empty key"));
+        }
+        if self.private.contains_key(k) {
+            return Err(E::ServerBusy("waiting for publication".into()));
+        }
+        if self.locks.contains_key(k) {
+            return Err(E::ServerBusy("transaction resolution pending".into()));
+        }
+        Ok(())
     }
     fn check(&self, writes: &[WriteOp], tenant: Tid) -> R<()> {
         let mut distinct = BTreeSet::new();
@@ -618,7 +636,7 @@ impl DataMachine {
         let Step::Start { plan, writes, .. } = step else {
             return None;
         };
-        if writes.is_empty() || writes.len() > 64 {
+        if writes.is_empty() || writes.len() > 1024 {
             return None;
         }
         let (core, visible_lsn, visible_ts) = {
@@ -634,13 +652,28 @@ impl DataMachine {
                 .await
                 .ok()?
                 .is_some_and(|(ts, _)| ts > plan.start)
-        } else {
+        } else if writes.len() <= 32 {
             let checks = writes.iter().map(|w| core.read_entry(w.key(), visible_ts));
             futures::future::try_join_all(checks)
                 .await
                 .ok()?
                 .into_iter()
                 .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
+        } else {
+            let mut hit = false;
+            for chunk in writes.chunks(32) {
+                let checks = chunk.iter().map(|w| core.read_entry(w.key(), visible_ts));
+                if futures::future::try_join_all(checks)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            hit
         };
         Some(WriteProbe {
             core,
@@ -658,6 +691,71 @@ impl DataMachine {
         probe: Option<&WriteProbe>,
     ) -> R<()> {
         self.validate_transaction_inner(step, None, probe).await
+    }
+
+    /// Validate a multi-row conditional `INSERT` on this shard while holding the leader's
+    /// proposal sequencer: confirms every key in `absent_keys` does not currently exist as a
+    /// live value and has no version newer than `plan.start`, avoiding 2×N pre-read RPCs.
+    pub async fn validate_batch_insert(&self, step: &mut Step, absent_keys: &[B]) -> R<()> {
+        let Step::Start {
+            plan,
+            writes,
+            expected_lsn,
+            min_commit,
+        } = step
+        else {
+            return Err(E::WriterFenced);
+        };
+        plan.verify(self.mode, self.identity, &self.group)?;
+        let (core, cur) = {
+            let a = self.active.read();
+            let s = &a.state;
+            if let Some(old) = s.transactions.records.get(&plan.id) {
+                if old.plan() != plan {
+                    return Err(reject("transaction ID reused"));
+                }
+                return Ok(());
+            }
+            s.gates.check(&s.cursor, &plan.access(self.group.id)?)?;
+            s.transactions.check(writes, plan.tenant)?;
+            (a.core.clone(), s.cursor.clone())
+        };
+        if cur.closing.is_some() || cur.round != plan.round {
+            return Err(E::ServerBusy("stale recovery round".into()));
+        }
+        if cur.activated.is_none() {
+            return Err(E::WriterFenced);
+        }
+        *expected_lsn = cur.lsn;
+        *min_commit = plan.guard.next_commit(
+            plan.start
+                .max(cur.timestamp)
+                .max(core.lock_table.max_read_ts()),
+        )?;
+        let read_ts = cur.visible_ts;
+        let checks = absent_keys.iter().map(|k| core.read_entry(k, read_ts));
+        let results = futures::future::try_join_all(checks).await?;
+        for (ts, ev) in results.into_iter().flatten() {
+            if ts > plan.start {
+                return Err(reject("key changed after transaction snapshot"));
+            }
+            if matches!(ev, Ev::Put(_)) {
+                return Err(E::DuplicateKey("PRIMARY".into()));
+            }
+        }
+        if cur.visible_ts > plan.start {
+            for w in writes.iter() {
+                if !absent_keys.iter().any(|k| k == w.key())
+                    && core
+                        .read_entry(w.key(), cur.visible_ts)
+                        .await?
+                        .is_some_and(|(ts, _)| ts > plan.start)
+                {
+                    return Err(reject("key changed after transaction snapshot"));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Called while the local leader's proposal sequencer is held. Only the

@@ -501,11 +501,18 @@ impl ConnState {
             return Ok(());
         };
         let (dur, ik) = (self.ctx.cfg.durability, Uuid::new_v4().to_string());
-        let ex = [
+        let mut ex = vec![
             ("x-tx-id", &*id),
             ("x-db-durability", dur_s(dur)),
-            ("idempotency-key", &ik),
         ];
+        // On Native Multi-Raft, an explicit random Idempotency-Key hashes to an arbitrary
+        // receipt bucket across all data groups, forcing ~92% of intra-shard 1PC commits
+        // into cross-shard 2PC. Native commits already carry an automatic co-located
+        // transaction receipt keyed by `x-tx-id`, so only attach synthetic idempotency
+        // keys for legacy single-node upstreams.
+        if !self.up.is_native() {
+            ex.push(("idempotency-key", &ik));
+        }
         let b = TxCommitBody {
             tx_id: &id,
             durability: dur,

@@ -38,7 +38,68 @@ pub enum BlobReadMode { Snapshot, Latest, At(Lsn) }
 use self::BlobReadMode as BRM;
 impl From<bool> for BlobReadMode { fn from(cur: bool) -> Self { if cur { Self::Latest } else { Self::Snapshot } } }
 static EXPR_PARSE_CACHE: OnceLock<DashMap<String, Arc<E>>> = OnceLock::new();
-struct CompiledEval(RowScope, Vec<(usize, bool, Arc<E>)>);
+enum FastGenExpr {
+    Ast(Arc<E>),
+    JsonExtractUnquote {
+        src_col: usize,
+        path: Arc<simpledb_common::jsonb::JsonPath>,
+        fallback: Arc<E>,
+    },
+}
+struct CompiledEval(RowScope, Vec<(usize, bool, FastGenExpr)>);
+
+fn compile_fast_gen_expr(expr: Arc<E>, scope: &RowScope) -> FastGenExpr {
+    fn strip_nested(mut e: &E) -> &E {
+        while let E::Nested(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    fn extract_str_lit(e: &E) -> Option<&str> {
+        match strip_nested(e) {
+            E::Value(v) => match &v.value {
+                sqlparser::ast::Value::SingleQuotedString(s) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let resolve_json_unquote_extract = |root: &E| -> Option<(usize, Arc<simpledb_common::jsonb::JsonPath>)> {
+        match strip_nested(root) {
+            E::BinaryOp { left, op: sqlparser::ast::BinaryOperator::LongArrow, right } => {
+                let ci = try_resolve_col(strip_nested(left), scope)?;
+                let ps = extract_str_lit(right)?;
+                let path = get_compiled_json_path(ps).ok()?;
+                (!path.has_wildcard).then_some((ci, path))
+            }
+            E::Function(f) if object_name_last(&f.name).eq_ignore_ascii_case("JSON_UNQUOTE") => {
+                let args = fn_arg_exprs(&f.args);
+                if args.len() != 1 {
+                    return None;
+                }
+                if let E::Function(inner) = strip_nested(args[0])
+                    && object_name_last(&inner.name).eq_ignore_ascii_case("JSON_EXTRACT")
+                {
+                    let iargs = fn_arg_exprs(&inner.args);
+                    if iargs.len() != 2 {
+                        return None;
+                    }
+                    let ci = try_resolve_col(strip_nested(iargs[0]), scope)?;
+                    let ps = extract_str_lit(iargs[1])?;
+                    let path = get_compiled_json_path(ps).ok()?;
+                    return (!path.has_wildcard).then_some((ci, path));
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+    if let Some((src_col, path)) = resolve_json_unquote_extract(&expr) {
+        FastGenExpr::JsonExtractUnquote { src_col, path, fallback: expr }
+    } else {
+        FastGenExpr::Ast(expr)
+    }
+}
 fns! {
 fn sem(m: impl Into<String>) -> DbError => { DbError::SemanticError(m.into()) };
 async fn tx_pb(c: &ExecCtx<'_>, t: &mut Tx, k: Bytes, v: Bytes, b: Option<Lsn>) -> DbResult<()> => { t.put_with_baseline(c.engine, c.scoped, c.lock_mgr, k, v, b).await };
@@ -327,9 +388,10 @@ fn compiled_eval(s: &Schema) -> DbResult<Arc<CompiledEval>> => {
     let hit = LAST.with(|c| c.borrow().as_ref().and_then(|(k, v)| (*k == key && ok(v)).then(|| v.clone()))); go!(ret let Some(v) = hit => Ok(v));
     let cache = CACHE.get_or_init(|| moka::sync::Cache::new(1024)); let v = if let Some(v) = cache.get(&key).filter(ok) { v } else {
         let ord = go!(iff s.has_generated_columns() => generated_col_eval_order(&s.columns)?, vec![]);
+        let scope = table_scope(s, None);
         let steps: DbResult<Vec<_>> = ord.into_iter().filter_map(|i| s.columns[i].generated.as_ref()
-            .map(|g| parse_single_expr(&g.expr_sql).map(|e| (i, g.stored, e)))).collect();
-        let v = Arc::new(CompiledEval(table_scope(s, None), steps?)); cache.insert(key, v.clone()); v
+            .map(|g| parse_single_expr(&g.expr_sql).map(|e| (i, g.stored, compile_fast_gen_expr(e, &scope))))).collect();
+        let v = Arc::new(CompiledEval(scope, steps?)); cache.insert(key, v.clone()); v
     }; LAST.with(|c| *c.borrow_mut() = Some((key, v.clone()))); Ok(v)
 };
 fn eval_gen_cols_inner(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>, best_effort: bool) -> DbResult<()> => {
@@ -337,7 +399,18 @@ fn eval_gen_cols_inner(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>
     go!(ret go!(iff virt => !s.columns.iter().any(has_v), !s.has_generated_columns()) => Ok(())); let ce = compiled_eval(s)?;
     for &(i, stored, ref expr) in &ce.1 {
         go!(cont (virt && stored) || !m.is_none_or(|k| k.get(i).copied().unwrap_or(true))); let c = &s.columns[i];
-        let v = match eval_expr(expr, row, &ce.0).and_then(|raw| cast_column(&raw, c)) {
+        let raw_res = match expr {
+            FastGenExpr::JsonExtractUnquote { src_col, path, fallback } => match row.get(*src_col) {
+                Some(D::Null) | None => Ok(D::Null),
+                Some(D::Jsonb(jb)) => Ok(match jb.as_ref().get_by_simple_path(path) {
+                    Some(n) => D::String(n.unquote()),
+                    None => D::Null,
+                }),
+                _ => eval_expr(fallback, row, &ce.0),
+            },
+            FastGenExpr::Ast(e) => eval_expr(e, row, &ce.0),
+        };
+        let v = match raw_res.and_then(|raw| cast_column(&raw, c)) {
             Ok(v) => v, Err(_) if best_effort => continue, Err(e) => return Err(e),
         }; if !virt && !c.nullable && v.is_null() { if best_effort { continue; } return Err(DbError::NotNullViolation(c.name.clone())); }
         row[i] = v;

@@ -61,7 +61,11 @@ pub(super) enum Call {
         context: Bytes,
         request: Bytes,
         deadline_ms: u64,
+        #[serde(default)]
+        lightweight: bool,
     },
+    BatchConditional(u64, Box<Step>, Vec<Bytes>),
+    FastWrite(u64, Box<data::FastWriteOp>),
 }
 impl Call {
     fn method_name(&self) -> &'static str {
@@ -82,6 +86,8 @@ impl Call {
             Self::Collect(_) => "Collect",
             Self::Conditional(..) => "Conditional",
             Self::CertifiedCompute { .. } => "CertifiedCompute",
+            Self::BatchConditional(..) => "BatchConditional",
+            Self::FastWrite(..) => "FastWrite",
         }
     }
     fn target_group(&self) -> u64 {
@@ -92,7 +98,9 @@ impl Call {
             | Self::DataRead(g, _)
             | Self::DataWrite(g, _)
             | Self::Conditional(g, ..)
-            | Self::CertifiedCompute { group: g, .. } => *g,
+            | Self::CertifiedCompute { group: g, .. }
+            | Self::BatchConditional(g, ..)
+            | Self::FastWrite(g, _) => *g,
             _ => META,
         }
     }
@@ -101,14 +109,14 @@ impl Call {
             self,
             Self::DataRead(
                 _,
-                DataRead::Compute { .. }
+                DataRead::Compute { lightweight: false, .. }
                     | DataRead::Page { .. }
                     | DataRead::Capture
                     | DataRead::Archive { .. }
                     | DataRead::StrictArchive { .. }
                     | DataRead::ArchiveWitness { .. }
                     | DataRead::StrictWindow { .. }
-            ) | Self::CertifiedCompute { .. }
+            ) | Self::CertifiedCompute { lightweight: false, .. }
                 | Self::Admin(_)
                 | Self::Collect(_)
                 | Self::Handoff { .. }
@@ -121,6 +129,8 @@ impl Call {
             Self::Change(_)
                 | Self::DataWrite(..)
                 | Self::Conditional(..)
+                | Self::BatchConditional(..)
+                | Self::FastWrite(..)
                 | Self::Retire(_)
                 | Self::Collect(Collect { apply: true, .. })
                 | Self::Admin(
@@ -201,8 +211,8 @@ pub struct RpcMetricsSnapshot {
 
 pub(super) struct Dispatch {
     hints: RwLock<BTreeMap<u64, u64>>,
-    oltp_permits: Semaphore,
-    olap_permits: Semaphore,
+    oltp_permits: Arc<Semaphore>,
+    olap_permits: Arc<Semaphore>,
     calls_total: AtomicU64,
     errors_total: AtomicU64,
     redirects_total: AtomicU64,
@@ -243,8 +253,8 @@ impl Dispatch {
     pub fn new() -> Self {
         Self {
             hints: Default::default(),
-            oltp_permits: Semaphore::new(1024),
-            olap_permits: Semaphore::new(64),
+            oltp_permits: Arc::new(Semaphore::new(1024)),
+            olap_permits: Arc::new(Semaphore::new(64)),
             calls_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             redirects_total: AtomicU64::new(0),
@@ -555,15 +565,31 @@ impl Cluster {
         res
     }
     async fn execute_inner(&self, cmd: &Call) -> DbResult<Reply> {
-        let permits = if cmd.is_heavy_olap() {
+        let heavy = cmd.is_heavy_olap();
+        let permits = if heavy {
             &self.dispatch.olap_permits
         } else {
             &self.dispatch.oltp_permits
         };
-        let _slot = permits.try_acquire().map_err(|_| {
+        let (_fast_slot, _slow_slot) = if let Ok(slot) = permits.try_acquire() {
+            (Some(slot), None)
+        } else if heavy {
+            match tokio::time::timeout(
+                Duration::from_millis(50),
+                permits.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(slot)) => (None, Some(slot)),
+                _ => {
+                    self.dispatch.busy_rejects_total.fetch_add(1, Relaxed);
+                    return Err(crate::busy_err("busy group endpoint"));
+                }
+            }
+        } else {
             self.dispatch.busy_rejects_total.fetch_add(1, Relaxed);
-            crate::busy_err("busy group endpoint")
-        })?;
+            return Err(crate::busy_err("busy group endpoint"));
+        };
         if matches!(cmd, Call::Info) {
             return Ok(Reply::Info(Box::new(self.info())));
         }
@@ -584,6 +610,7 @@ impl Cluster {
             context,
             request,
             deadline_ms,
+            ..
         } = cmd
         {
             let (Ok(machine), Some(peer)) = (self.local_machine(*group), self.net.peer(*group))
@@ -610,7 +637,11 @@ impl Cluster {
             Call::Barrier(group) | Call::Handoff { group, .. } | Call::Configuration(group, _) => {
                 *group
             }
-            Call::DataRead(id, _) | Call::DataWrite(id, _) | Call::Conditional(id, ..) => *id,
+            Call::DataRead(id, _)
+            | Call::DataWrite(id, _)
+            | Call::Conditional(id, ..)
+            | Call::BatchConditional(id, ..)
+            | Call::FastWrite(id, _) => *id,
             _ => META,
         };
         let Some(peer) = self.net.peer(id) else {
@@ -656,6 +687,13 @@ impl Cluster {
             Call::Conditional(_, step, key) => Ok(Reply::Data(
                 self.local_conditional(id, &peer, *step.clone(), key.clone())
                     .await?,
+            )),
+            Call::BatchConditional(_, step, keys) => Ok(Reply::Data(
+                self.local_batch_conditional(id, &peer, *step.clone(), keys.clone())
+                    .await?,
+            )),
+            Call::FastWrite(_, op) => Ok(Reply::Data(
+                self.local_fast_write(id, &peer, op.as_ref().clone()).await?,
             )),
             Call::Configuration(_, at) => {
                 Ok(Reply::Configuration(peer.configuration_at(*at).await?))
@@ -768,6 +806,20 @@ impl Cluster {
             _ => Err(wrong()),
         }
     }
+    pub(crate) async fn batch_conditional_start(
+        &self,
+        group: u64,
+        step: Step,
+        keys: Vec<Bytes>,
+    ) -> DbResult<TransactionStatus> {
+        match self
+            .route(group, &Call::BatchConditional(group, Box::new(step), keys))
+            .await?
+        {
+            Reply::Data(DataReply::Applied(ResultData::Transaction(status))) => Ok(*status),
+            _ => Err(wrong()),
+        }
+    }
     /// Deterministic home replica node for OLAP compute fanout so every data shard
     /// stays pinned to one dedicated node's L1 cache and CPU cores even when Raft
     /// leaders cluster unevenly on a subset of nodes.
@@ -794,6 +846,7 @@ impl Cluster {
         context: Bytes,
         request: Bytes,
         deadline_ms: u64,
+        lightweight: bool,
     ) -> DbResult<Bytes> {
         let cmd = Call::CertifiedCompute {
             group,
@@ -803,6 +856,7 @@ impl Cluster {
             context,
             request,
             deadline_ms,
+            lightweight,
         };
         let reply = if node == self.net.local() {
             self.execute(&cmd).await?

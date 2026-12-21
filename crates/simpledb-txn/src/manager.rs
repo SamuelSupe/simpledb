@@ -167,6 +167,7 @@ impl TxnManagerInner {
         let lg = LockGuard(self.lock_mgr.clone(), t.1, tx.drain_held_locks()); let tg = TrackGuard(self.clone(), t);
         let receipt = tx.commit_receipt_id.take();
         let absent = tx.insert_absent.take();
+        let absent_batch = std::mem::take(&mut tx.insert_absent_batch);
         let pres = match commit {
             None => None,
             Some((dur, idem)) => {
@@ -176,10 +177,10 @@ impl TxnManagerInner {
                 let writable = !t.4 && (has_w || !self.engine.is_read_only());
                 let eff = writable.then_some(idem).flatten();
                 let eff_receipt = writable.then_some(receipt).flatten();
-                if absent.is_some() && (interactive || eff.is_some() || eff_receipt.is_none()) {
+                if (absent.is_some() || absent_batch) && (interactive || eff.is_some() || eff_receipt.is_none()) {
                     Some((dur, Err(DbError::WriterFenced)))
                 } else {
-                    let p = if has_w && tx.write_buffer.is_spilled() && absent.is_none() {
+                    let p = if has_w && tx.write_buffer.is_spilled() && absent.is_none() && !absent_batch {
                         let mut stg = match eff {
                             Some((ik, body)) => {
                                 let (k, v) = self.encode_idem_op(t.0, &ik, &body);
@@ -199,6 +200,7 @@ impl TxnManagerInner {
                             }
                             match absent {
                                 Some(key) => TxCommitPayload::InsertIfAbsent(ops, key),
+                                None if absent_batch => TxCommitPayload::BatchInsertIfAbsent(ops),
                                 None => TxCommitPayload::Batch(ops, eff),
                             }
                         })
@@ -217,6 +219,11 @@ impl TxnManagerInner {
             TxCommitPayload::Stream(s) => { self.scoped_storage(tid).commit_stream_elr(s, dur, Some(on_ord)).await }
             TxCommitPayload::InsertIfAbsent(ops, key) => {
                 let result = self.scoped_storage(tid).commit_insert_if_absent(ops, dur, key).await;
+                on_ord();
+                result
+            }
+            TxCommitPayload::BatchInsertIfAbsent(ops) => {
+                let result = self.scoped_storage(tid).commit_batch_insert_if_absent(ops, dur).await;
                 on_ord();
                 result
             }
@@ -411,7 +418,7 @@ impl OwnedReadSnapshotGuard {
 }
 impl Drop for OwnedReadSnapshotGuard { fn drop(&mut self) { self.inner.snap_shards[self.shard].snaps.lock().ro.upd(self.read_ts, false); } }
 
-enum TxCommitPayload { Stream(WriteOpStream), Batch(Vec<WriteOp>, Option<(String, Bytes)>), InsertIfAbsent(Vec<WriteOp>, Bytes) }
+enum TxCommitPayload { Stream(WriteOpStream), Batch(Vec<WriteOp>, Option<(String, Bytes)>), InsertIfAbsent(Vec<WriteOp>, Bytes), BatchInsertIfAbsent(Vec<WriteOp>) }
 struct LockGuard(Arc<LockManager>, TxId, Vec<Bytes>);
 impl LockGuard { fn release_now(&mut self) { if !self.2.is_empty() { self.0.release_all(self.1, &std::mem::take(&mut self.2)); } } }
 impl Drop for LockGuard { fn drop(&mut self) { self.release_now(); } }

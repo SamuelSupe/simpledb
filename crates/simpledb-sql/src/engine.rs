@@ -1,7 +1,7 @@
 use crate::cbo::AutoAnalyzeTracker;
 use crate::executor::{self as ex, ExecCtx, ExecutionOutput};
 use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
-use crate::fast_read::{FastReadTemplate, compile_fast_read, execute_fast_read};
+use crate::fast_read::{FastReadTemplate, compile_fast_read, execute_fast_lease_point_read, execute_fast_read};
 use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index_with_receipt};
 use crate::parser::classify_statement;
 use crate::parser::{ExtendedCommand as EC, ParsedSql, StatementKind, classify_sql};
@@ -390,8 +390,104 @@ impl SqlEngine {
     }; @f pub async fn execute_with_idem(
         t: &TenantContext, opts: QueryRequestOpts, sql: &str, p: &[Datum], idem: OutIdem
     ) -> DbResult<ExecutionOutput> => {
-        let mut opts = opts; let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, None));
+        let (mut opts, mut idem) = (opts, idem); let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, None));
         self.with_session_to(t, sid, sto, async move {
+            if p.is_empty()
+                && opts.tx_id.is_none()
+                && opts.as_of_lsn.is_none()
+                && !opts.require_read_only
+                && let Some(batch) = ex::fast_write::try_parse_fast_batch_insert(sql)
+            {
+                let fast_out: DbResult<Option<ExecutionOutput>> = Box::pin(async {
+                    let (e, tid, db) = (&self.eng, t.tenant_id, opts.database.as_str());
+                    if self.distributed.get().is_some()
+                        && idem.is_none()
+                        && opts.idempotency_key.is_none()
+                        && let Some(ref rid) = opts.tx_receipt_id
+                    {
+                        self.check_writable(t)?;
+                        if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
+                            &batch,
+                            e,
+                            &self.cat,
+                            t,
+                            db,
+                            rid,
+                            opts.min_lsn.unwrap_or(0),
+                        ))
+                        .await?
+                        {
+                            return Ok(Some(out));
+                        }
+                    }
+                    e.ensure_snapshot().await?;
+                    if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
+                    self.check_writable(t)?;
+                    let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
+                        tenant_id: tid,
+                        tenant_slug: t.tenant_slug.clone(),
+                        database: opts.database.clone(),
+                        principal: t.principal.clone(),
+                        session_id: sid.map(|id| id.to_string()),
+                        tx_id: None,
+                        trace_id: crate::qos::current_trace_id(),
+                        sql: sql.to_owned(),
+                    });
+                    let to = clamp_to(t, opts.timeout_ms, None);
+                    let terminal = opts.tx_receipt_id.is_some() && idem.is_none() && opts.idempotency_key.is_none();
+                    let deadline = Instant::now() + to;
+                    for att in 1..=16u64 {
+                        if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(E::QueryCancelled("query execution was interrupted".into()));
+                        }
+                        let remaining = remaining_time(deadline)?;
+                        let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
+                        if let Some(ref rid) = opts.tx_receipt_id {
+                            tx.set_commit_receipt(rid.clone());
+                            if terminal { tx.allow_conditional_insert(); }
+                        }
+                        let ts = tx.begin_statement_snapshot(e);
+                        let scoped = self.txn.scoped_storage(tid);
+                        let qos = QueryQos::new_with_global(t, remaining, self.tmem.counter_for(tid), self.tmem.global_budget());
+                        let (_, pc_hits, pc_misses) = self.plans.stats();
+                        let ctx = ExecCtx {
+                            engine: e, scoped: &scoped, lock_mgr: self.txn.lock_manager(),
+                            catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: ts, is_as_of: false,
+                            blob_inline_threshold: self.cfg.1, inverted_index_hint: false, dml_ignore: false, view_depth: 0,
+                            trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
+                            active_queries: Some(&self.active_queries), statement_stats: self.statement_stats.get(),
+                            active_txns: self.txn.active_txn_count(), plan_cache_stats: (pc_hits, pc_misses),
+                        };
+                        let res = Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)).await;
+                        tx.clear_statement_snapshot();
+                        match res {
+                            Ok(Some(mut out)) => {
+                                let idm = idem.take().map(|(k, f)| (k, f(&out)));
+                                let commit = tx.commit(opts.durability, idm);
+                                out.lsn = if terminal {
+                                    simpledb_storage::engine::FINAL_DML.scope((), commit).await?
+                                } else { commit.await? };
+                                return Ok(Some(out));
+                            }
+                            Ok(None) => {
+                                tx.rollback();
+                                return Ok(None);
+                            }
+                            Err(E::WriteConflict(_)) if att < 16 => {
+                                tx.rollback();
+                                let delay = Duration::from_millis((att * 2).min(16));
+                                tokio::time::sleep(delay.min(remaining_time(deadline)?)).await;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    unreachable!()
+                })
+                .await;
+                if let Some(out) = fast_out? {
+                    return Ok(out);
+                }
+            }
             let normalized = p.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
             let (eff_sql, eff_params): (&str, &[Datum]) = match &normalized {
                 Some((s, ps)) => (s.as_str(), ps.as_slice()),
@@ -503,20 +599,79 @@ impl SqlEngine {
                 trace_id: crate::qos::current_trace_id(),
                 sql: raw.to_owned(),
             });
-            if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
             ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
             let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
             let busy = "statement requires write admission \
                 (prepared statement changed concurrently) — retry request";
-            ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into())); if is_mut { self.check_writable(t)?; }
+            ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into()));
             let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
+            if self.distributed.get().is_some()
+                && plan.1 == Sk::ReadOnly
+                && opts.tx_id.is_none()
+                && opts.as_of_lsn.is_none()
+                && let Some(tpl) = plan.2.as_ref().filter(|tpl| tpl.is_single_col_eq())
+            {
+                let now = Instant::now();
+                let dl = now.checked_add(to).unwrap_or(now);
+                let f = Box::pin(execute_fast_lease_point_read(
+                    tpl, e, &self.cat, &self.tmem, t, db, opts.min_lsn, p, dl,
+                ));
+                let ep = e.tenant_catalog_meta(tid).0;
+                let fast = if tpl.needs_async_timeout(to, tid, db, ep) {
+                    with_timeout_or_cancel(to, Some(&aq), f).await?
+                } else {
+                    f.await?
+                };
+                if let Some(mut out) = fast {
+                    let n = out.rows.len() as u64;
+                    out.exec_profile = Some(crate::qos::ExecProfileSummary {
+                        scan_visible_rows: n,
+                        scan_decoded_rows: n,
+                        ..Default::default()
+                    });
+                    return Ok(out);
+                }
+            }
+            if self.distributed.get().is_some()
+                && plan.1 == Sk::Write
+                && opts.tx_id.is_none()
+                && opts.as_of_lsn.is_none()
+                && idem.is_none()
+                && opts.idempotency_key.is_none()
+                && !plan.0.dml_ignore
+                && plan.0.extended.is_none()
+                && let Some(ref rid) = opts.tx_receipt_id
+                && let Some(tpl) = plan.3.as_ref()
+            {
+                self.check_writable(t)?;
+                if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_single_write_direct(
+                    tpl,
+                    e,
+                    &self.cat,
+                    t,
+                    db,
+                    p,
+                    rid,
+                    opts.min_lsn.unwrap_or(0),
+                ))
+                .await?
+                {
+                    return Ok(out);
+                }
+            }
+            e.ensure_snapshot().await?;
+            if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
+            if is_mut { self.check_writable(t)?; }
             let mut tried_fast_read = false;
             if let Some(dispatch) = self.distributed.get() {
                 if plan.1 == Sk::ReadOnly
                     && opts.tx_id.is_none()
                     && opts.as_of_lsn.is_none()
-                    && let Some(tpl) = plan.2.as_ref().filter(|tpl| tpl.is_single_col_eq())
+                    && let Some(tpl) = plan.2.as_ref().filter(|tpl| {
+                        tpl.is_single_col_eq()
+                            || (e.supports_partitioned_fast_read() && tpl.is_native_fast_read())
+                    })
                 {
                     tried_fast_read = true;
                     let rd = matches!(plan.0.statements.first(), Some(St::Query(_)))
@@ -526,7 +681,7 @@ impl SqlEngine {
                     let lsn = snap.read_ts();
                     let now = Instant::now();
                     let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
-                    let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl);
+                    let f = Box::pin(execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl));
                     let ep = e.tenant_catalog_meta(tid).0;
                     let fast = if tpl.needs_async_timeout(to, tid, db, ep) {
                         with_timeout_or_cancel(to, Some(&aq), f).await?
@@ -608,7 +763,7 @@ impl SqlEngine {
                 let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot())); let lsn = snap.read_ts();
                 let fast = if !tried_fast_read && let Some(tpl) = &plan.2 {
                     let now = Instant::now(); let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
-                    let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl); let ep = e.tenant_catalog_meta(tid).0;
+                    let f = Box::pin(execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl)); let ep = e.tenant_catalog_meta(tid).0;
                     if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout_or_cancel(to, Some(&aq), f).await? } else { f.await? }
                 } else { None }; let mut out = match fast {
                     Some(mut o) => {
@@ -707,6 +862,32 @@ impl SqlEngine {
             let mut tx = self.begin_eph(t, iso)?;
             if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
             let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
+            if stmts.len() >= 2 && stmts.len() <= 4 {
+                let ep = self.eng.tenant_catalog_meta(t.tenant_id).0;
+                let mut pkeys = Vec::with_capacity(stmts.len());
+                for (sql, p_orig) in &stmts {
+                    let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
+                    let (eff_sql, eff_p): (&str, &[Datum]) = match &normalized {
+                        Some((s, ps)) => (s.as_str(), ps.as_slice()),
+                        None => (sql.as_str(), p_orig.as_slice()),
+                    };
+                    if let Ok(pl) = self.parse_cached(eff_sql)
+                        && let Some(tpl) = pl.3.as_ref()
+                        && let Some(rk) = ex::fast_write::extract_fast_pk_row_key(
+                            tpl,
+                            t.tenant_id,
+                            ep,
+                            &cur_db,
+                            eff_p,
+                        )
+                    {
+                        pkeys.push(rk);
+                    }
+                }
+                if pkeys.len() >= 2 {
+                    let _ = self.eng.prefetch_points(&pkeys, snap).await;
+                }
+            }
             let mut res = Vec::with_capacity(stmts.len());
             let mut attempt_err = None;
             for (sql, p_orig) in &stmts {
@@ -750,7 +931,7 @@ impl SqlEngine {
                 return Err(e);
             }
             let idm = idem.take().map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1))));
-            let lsn = tx.commit(dur, idm).await?;
+            let lsn = simpledb_storage::engine::FINAL_TX.scope((), tx.commit(dur, idm)).await?;
             res.iter_mut().for_each(|r| r.lsn = lsn);
             return Ok((res, lsn));
         }

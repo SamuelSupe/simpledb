@@ -370,6 +370,10 @@ pub fn cell_task_is_copr_cacheable(spec: &simpledb_sql::cell_task::CellTaskSpec)
         CellStage::FusedPartialAgg(agg) => !fused_ok(agg),
         CellStage::TopN { .. } => false,
         CellStage::PeerGroups { predicate_sql, .. } => !sql_is_copr_cacheable(predicate_sql),
+        CellStage::CompactIntDimExtract { .. } => false,
+        CellStage::CompactIntBroadcastJoin { equi_pair_sql: (a, b), .. } => {
+            !sql_is_copr_cacheable(a) || !sql_is_copr_cacheable(b)
+        }
     })
 }
 
@@ -394,6 +398,11 @@ pub mod wire {
         PartialAgg(TableTarget, PartialAggPlan, Vec<PercolatorMutation>),
         JoinPage(TableTarget, Option<Bytes>, dist_cell::join::JoinScan),
         CellTask(TableTarget, Option<TableTarget>, cell_task::CellTaskSpec),
+    }
+    impl DistReadOp {
+        pub fn is_lightweight_oltp(&self) -> bool {
+            matches!(self, Self::CellTask(_, None, spec) if spec.is_lightweight_oltp())
+        }
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[allow(clippy::type_complexity, clippy::large_enum_variant)]

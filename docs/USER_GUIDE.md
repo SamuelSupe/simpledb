@@ -464,6 +464,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
 | `X-DB-Timeout-Ms` | 请求 | 整个查询请求的超时（毫秒），也可通过请求体 `timeout_ms` 指定。可用 `/*+ MAX_EXECUTION_TIME(N) */` 缩短单条语句的限时。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
+| `Accept: application/x-simpledb-bin` | 请求 | 可选的紧凑二进制响应协商头。对 `/v1/query` 与 `/v1/execute` 单条成功结果返回紧凑内联编码；错误、多语句脚本或旧版服务端自动回退 JSON（`simpledb-mysql-proxy` 默认启用）。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、节点角色与耗时（ms）。 |
 
 自动提交写入、预处理写入、批量事务和读写事务提交返回的 `X-SimpleDB-Tx-Id` 可用于查证原提交，即使写入匹配了 0 行。每笔独立提交应使用不同的事务 ID。命中幂等回执时，响应带有 `X-Idempotency-Replayed: true`，并沿用首次提交时记录的事务 ID。重试时传入的新 ID 不会产生第二笔提交。旧回执未保存事务 ID 时，重放响应省略该头。
@@ -984,7 +985,8 @@ EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY re
 - **统一隔离级别语义**：单机与分布式路径统一支持 `ReadCommitted`、`RepeatableRead`（默认）与 `StrictSnapshot`，均保证读取自身写入、一致的锁定读行为与逐 Key 并发写冲突保护。
 - **原子批量事务（`/v1/tx/batch`）**：单分片自动走 **1PC 快速路径**；跨分片自动走 **Percolator 2PC / Async Commit**，自动附带 `X-SimpleDB-Tx-Id` 原子回执并支持 `Idempotency-Key` 幂等重放与崩溃锁恢复。
 - **交互式分布式事务（`POST /v1/tx/begin`）**：支持 `repeatable_read`、`strict_snapshot` 与 `read_committed`。
-- **分布式关系执行与防 OOM 溢写**：支持共置 Join、广播 Join、批量主键查与分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。
+- **分布式关系执行与防 OOM 溢写**：支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 `copr_cache`）、批量 `IN (...)` 主键查、PK 正/倒序 `LIMIT` 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。
+- **高吞吐批量写入**：批量 `INSERT` 经快速直写路径在分片 Leader 原子校验唯一键，支持含 `STORED` JSON 生成列与二级 B-Tree / JSON 倒排索引的表（批量预热路径字典）。
 - **历史版本与 S3 灾备**：历史 MVCC 水位通过 `simpledb cluster gc-native` 管理，全簇备份校验与恢复通过 `verify-native-base` / `inspect-archive` / `restore-native` 执行。
 
 ---

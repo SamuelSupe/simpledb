@@ -111,6 +111,7 @@ async fn execute<T>(
             CellTaskOutput::PartialAgg { batch, profile } => {
                 (0, batch.groups.len() as u64, profile)
             }
+            CellTaskOutput::CompactDim { keys, profile, .. } => (keys.len() as u64, 0, profile),
         };
         qos.profile().merge_snapshot(counters);
         rows += nr;
@@ -162,18 +163,28 @@ fn uniform(
 ) -> DbResult<Dispatch<impl ExactSizeIterator<Item = (String, Arc<DistReadOp>)>>> {
     // All lanes share one immutable retry template. Only the in-flight
     // clone and (for a remote read) the wire buffer are private to a lane.
-    let (template, per_request) =
-        if let Some(CellStage::BroadcastHashJoin { build_rows, .. }) = stages.first() {
+    let (template, per_request) = match stages.first() {
+        Some(CellStage::BroadcastHashJoin { build_rows, .. }) => {
             let rows = build_rows
                 .iter()
                 .map(|row| approx_row_bytes(row))
                 .sum::<u64>();
-            let template = rows + bincode::serialized_size(&scan).map_err(int_err)?;
-            let wire = bincode::serialized_size(&(&scan, &stages)).map_err(int_err)?;
-            (template, template + wire)
-        } else {
-            (0, 0)
-        };
+            let scan_bytes = bincode::serialized_size(&scan).map_err(int_err)?;
+            let template = rows.saturating_add(scan_bytes);
+            // `approx_row_bytes` strictly bounds bincode row wire size (24 B/Datum + 32 B/Row),
+            // avoiding an extra full-table bincode size walk over 60k+ broadcast rows.
+            let wire = template.saturating_add(4096);
+            (template, template.saturating_add(wire))
+        }
+        Some(CellStage::CompactIntBroadcastJoin { dict, map, .. }) => {
+            let compact = simpledb_sql::cell_task::compact_broadcast_bytes(dict, map);
+            let scan_bytes = bincode::serialized_size(&scan).map_err(int_err)?;
+            let template = compact.saturating_add(scan_bytes);
+            let wire = template.saturating_add(4096);
+            (template, template.saturating_add(wire))
+        }
+        _ => (0, 0),
+    };
     let spec = CellTaskSpec {
         version: CELL_TASK_VERSION,
         scan,

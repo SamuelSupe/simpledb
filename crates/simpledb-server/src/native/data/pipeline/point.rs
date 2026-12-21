@@ -8,13 +8,19 @@ pub(in crate::native::data) enum Order<'a, T> {
     Turn(tokio::sync::RwLockReadGuard<'a, u64>),
 }
 
+pub(in crate::native::data) enum BindAttempt<T> {
+    Bound(T),
+    Validating,
+    Fallback,
+}
+
 /// Keep the FIFO position while a *fresh* proof is in flight. If the
 /// sequencer becomes available first, a stalled quorum must not pin it.
 /// Dropping this future also cancels the reservation, including on errors.
-pub(in crate::native::data) async fn order_point<T>(
+pub(in crate::native::data) async fn order_point_retry<T>(
     serial: &tokio::sync::RwLock<u64>,
     proof: impl Future<Output = DbResult<Position>>,
-    bind: impl FnOnce(Position) -> Option<T>,
+    mut bind: impl FnMut(Position) -> BindAttempt<T>,
     queue: bool,
 ) -> DbResult<(Position, Instant, Order<'_, T>, bool)> {
     let mut turn = std::pin::pin!(serial.read());
@@ -25,8 +31,6 @@ pub(in crate::native::data) async fn order_point<T>(
             biased;
             at = &mut proof => at?,
             guard = &mut turn => {
-                // Wait only for an already issued proof. On a slow network
-                // keep that same proof and rejoin the queue after it returns.
                 match tokio::time::timeout(Duration::from_millis(1), &mut proof).await {
                     Ok(at) => return Ok((at?, Instant::now(), Order::Turn(guard), false)),
                     Err(_) => {
@@ -42,11 +46,47 @@ pub(in crate::native::data) async fn order_point<T>(
         proof.await?
     };
     let proved = Instant::now();
-    let order = match bind(at) {
-        Some(view) => Order::Bound(view),
-        None => Order::Turn(turn.await),
-    };
-    Ok((at, proved, order, yielded))
+    for attempt in 0..4 {
+        match bind(at) {
+            BindAttempt::Bound(view) => {
+                return Ok((at, proved, Order::Bound(view), yielded));
+            }
+            BindAttempt::Validating if attempt < 3 => {
+                // Wave validation lasts ~20-40us before entering `InFlight`; wait briefly
+                // while racing `serial.read()` so concurrent point reads bind lock-free
+                // instead of stalling for a full 4-5ms Raft write wave.
+                tokio::select! {
+                    biased;
+                    guard = &mut turn => {
+                        return Ok((at, proved, Order::Turn(guard), yielded));
+                    }
+                    _ = tokio::time::sleep(Duration::from_micros(40)) => {}
+                }
+            }
+            BindAttempt::Validating | BindAttempt::Fallback => break,
+        }
+    }
+    Ok((at, proved, Order::Turn(turn.await), yielded))
+}
+
+#[cfg(test)]
+pub(in crate::native::data) async fn order_point<T>(
+    serial: &tokio::sync::RwLock<u64>,
+    proof: impl Future<Output = DbResult<Position>>,
+    bind: impl FnOnce(Position) -> Option<T>,
+    queue: bool,
+) -> DbResult<(Position, Instant, Order<'_, T>, bool)> {
+    let mut bind = Some(bind);
+    order_point_retry(
+        serial,
+        proof,
+        |at| match bind.take().and_then(|f| f(at)) {
+            Some(v) => BindAttempt::Bound(v),
+            None => BindAttempt::Fallback,
+        },
+        queue,
+    )
+    .await
 }
 
 struct Bound {
@@ -57,11 +97,27 @@ struct Bound {
     keys: BTreeSet<Bytes>,
 }
 #[derive(Default)]
-pub(super) struct Points(parking_lot::Mutex<Option<Bound>>);
+enum PointState {
+    #[default]
+    Idle,
+    Validating,
+    InFlight(Bound),
+}
+#[derive(Default)]
+pub(super) struct Points(parking_lot::Mutex<PointState>);
+pub(super) struct WriteGuard<'a>(&'a Points);
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.0.lock() = PointState::Idle;
+    }
+}
 pub(super) struct Window<'a>(&'a Points);
 impl Drop for Window<'_> {
     fn drop(&mut self) {
-        *self.0.0.lock() = None
+        let mut g = self.0.0.lock();
+        if matches!(*g, PointState::InFlight(_)) {
+            *g = PointState::Validating;
+        }
     }
 }
 impl Window<'_> {
@@ -74,7 +130,7 @@ impl Window<'_> {
         m: &DataMachine,
     ) -> bool {
         let mut guard = self.0.0.lock();
-        let Some(bound) = guard.as_mut() else {
+        let PointState::InFlight(bound) = &mut *guard else {
             return false;
         };
         if m.max_read() >= first_commit {
@@ -85,6 +141,10 @@ impl Window<'_> {
     }
 }
 impl Points {
+    pub(super) fn begin_write(&self) -> WriteGuard<'_> {
+        *self.0.lock() = PointState::Validating;
+        WriteGuard(self)
+    }
     pub(super) fn open(
         &self,
         term: u64,
@@ -93,7 +153,7 @@ impl Points {
         deadline: tokio::time::Instant,
         keys: BTreeSet<Bytes>,
     ) -> Window<'_> {
-        *self.0.lock() = Some(Bound {
+        *self.0.lock() = PointState::InFlight(Bound {
             deadline,
             term,
             min_commit,
@@ -140,51 +200,140 @@ impl Bound {
         applied >= at.index && stable >= applied && committed >= applied
     }
 }
+#[inline]
+fn covers_idle_fast(at: Position, peer: &Peer, latest: u64) -> bool {
+    if latest > at.index
+        || !peer.is_serving_leader()
+        || !peer.is_leader_fast()
+        || peer.current_term() != at.term
+        || peer.is_transferring()
+        || peer.has_outgoing()
+        || peer.config_index() > at.index
+        || !peer.is_healthy_fast()
+    {
+        return false;
+    }
+    let applied = peer.applied_index();
+    let stable = peer.stable_index().max(applied);
+    let committed = peer.committed_index().max(applied);
+    applied >= at.index && stable >= applied && committed >= applied
+}
+
+#[inline]
+fn maybe_advance_lease_index(at: &mut Position, peer: &Peer, latest: u64) {
+    if latest > at.index
+        && peer.has_valid_lease()
+        && peer.is_serving_leader()
+        && peer.is_leader_fast()
+        && peer.current_term() == at.term
+        && peer.config_index() <= at.index
+        && !peer.is_transferring()
+        && !peer.has_outgoing()
+        && peer.is_healthy_fast()
+    {
+        let applied = peer.applied_index();
+        let committed = peer.committed_index();
+        if applied >= latest && committed >= applied {
+            at.index = applied;
+        }
+    }
+}
+
 impl Writer {
-    pub(in crate::native::data) fn bind_point(
+    pub(in crate::native::data) fn bind_point_attempt(
         &self,
         m: &DataMachine,
         peer: &Peer,
-        at: Position,
+        mut at: Position,
         a: &Access,
         key: &Bytes,
-    ) -> Option<DataView> {
+    ) -> BindAttempt<DataView> {
         let active = self.points.0.lock();
-        let bound = active.as_ref()?;
-        if a.ts >= bound.min_commit && bound.keys.contains(key) {
-            self.metrics.lock().point_wait_visible += 1;
-            return None;
+        match &*active {
+            PointState::Validating => BindAttempt::Validating,
+            PointState::Idle => {
+                // No writer holds `slot.serial.write()` (even if a writer is waiting in the
+                // fair `RwLock` FIFO). Binding under `self.points` ensures `m.observe(a.ts)`
+                // happens strictly before any writer can transition to `Validating`.
+                let cur = m.cursor();
+                if cur.read_floor < a.ts
+                    || cur
+                        .clock
+                        .is_none_or(|c| c.exclusive < a.proof.exclusive)
+                {
+                    self.metrics.lock().point_wait_floor += 1;
+                    return BindAttempt::Fallback;
+                }
+                let changes = m.subscribe();
+                let latest = *changes.borrow();
+                maybe_advance_lease_index(&mut at, peer, latest);
+                if !covers_idle_fast(at, peer, latest)
+                    || cur.activated.is_none()
+                    || cur.protected_index == 0
+                    || cur.closing.is_some()
+                    || m.check_point_pending(a, key).is_err()
+                {
+                    self.metrics.lock().point_wait_prefix += 1;
+                    return BindAttempt::Fallback;
+                }
+                let Ok(view) = m.certified_view(a, &cur) else {
+                    return BindAttempt::Fallback;
+                };
+                m.observe(a.ts);
+                let latest2 = *changes.borrow();
+                maybe_advance_lease_index(&mut at, peer, latest2);
+                if !covers_idle_fast(at, peer, latest2)
+                    || m.cursor().last_changed != cur.last_changed
+                {
+                    self.metrics.lock().point_wait_prefix += 1;
+                    return BindAttempt::Fallback;
+                }
+                self.metrics.lock().concurrent_points += 1;
+                BindAttempt::Bound(view)
+            }
+            PointState::InFlight(bound) => {
+                if a.ts >= bound.min_commit && bound.keys.contains(key) {
+                    self.metrics.lock().point_wait_visible += 1;
+                    return BindAttempt::Fallback;
+                }
+                let cur = m.cursor();
+                if cur.read_floor < a.ts
+                    || cur
+                        .clock
+                        .is_none_or(|c| c.exclusive < a.proof.exclusive)
+                {
+                    self.metrics.lock().point_wait_floor += 1;
+                    return BindAttempt::Fallback;
+                }
+                let changes = m.subscribe();
+                let latest = *changes.borrow();
+                maybe_advance_lease_index(&mut at, peer, latest);
+                if !bound.covers_fast(at, peer, latest)
+                    || cur.round != bound.round
+                    || cur.activated.is_none()
+                    || cur.protected_index == 0
+                    || cur.closing.is_some()
+                    || m.check_point_pending(a, key).is_err()
+                {
+                    self.metrics.lock().point_wait_prefix += 1;
+                    return BindAttempt::Fallback;
+                }
+                let Ok(view) = m.certified_view(a, &cur) else {
+                    return BindAttempt::Fallback;
+                };
+                m.observe(a.ts);
+                let latest2 = *changes.borrow();
+                maybe_advance_lease_index(&mut at, peer, latest2);
+                if !bound.covers_fast(at, peer, latest2)
+                    || m.cursor().last_changed != cur.last_changed
+                {
+                    self.metrics.lock().point_wait_prefix += 1;
+                    return BindAttempt::Fallback;
+                }
+                self.metrics.lock().concurrent_points += 1;
+                BindAttempt::Bound(view)
+            }
         }
-        let cur = m.cursor();
-        if cur.read_floor < a.ts
-            || cur
-                .clock
-                .is_none_or(|c| c.exclusive < a.proof.exclusive)
-        {
-            self.metrics.lock().point_wait_floor += 1;
-            return None;
-        }
-        let changes = m.subscribe();
-        if !bound.covers_fast(at, peer, *changes.borrow())
-            || cur.round != bound.round
-            || cur.activated.is_none()
-            || cur.protected_index == 0
-            || cur.closing.is_some()
-            || m.check_point_pending(a, key).is_err()
-        {
-            self.metrics.lock().point_wait_prefix += 1;
-            return None;
-        }
-        let view = m.certified_view(a, &cur).ok()?;
-        m.observe(a.ts);
-        if !bound.covers_fast(at, peer, *changes.borrow())
-            || m.cursor().last_changed != cur.last_changed
-        {
-            self.metrics.lock().point_wait_prefix += 1;
-            return None;
-        }
-        self.metrics.lock().concurrent_points += 1;
-        Some(view)
     }
 }
 

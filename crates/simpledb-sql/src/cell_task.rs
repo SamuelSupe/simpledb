@@ -37,17 +37,38 @@ use std::sync::atomic::Ordering;
 
 mod compound;
 pub use compound::build_bytes as compound_build_bytes;
+mod fast_bcast;
+pub use fast_bcast::try_exec_router_int_join_agg;
 mod peer_groups;
 mod selection;
 mod scheduler;
 
 pub const CELL_TASK_VERSION: u16 = 1;
-pub const MAX_BROADCAST_BUILD_BYTES: u64 = 8 << 20;
-pub const MAX_BROADCAST_BUILD_ROWS: usize = 50_000;
+pub const MAX_BROADCAST_BUILD_BYTES: u64 = 16 << 20;
+pub const MAX_BROADCAST_BUILD_ROWS: usize = 120_000;
 
 /// Ordinary broadcast retains a hash-table entry in addition to each row.
 pub fn broadcast_build_bytes(row_bytes: u64, rows: usize) -> u64 {
     row_bytes.saturating_add((rows as u64).saturating_mul(32))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CompactBroadcastMap {
+    Empty,
+    /// Dense lookup array `slots[key - min_key] = dict_id + 1` (0 = absent).
+    DenseU16 { min_key: i64, slots: Vec<u16> },
+    /// Sorted unique `(keys[i], gids[i])` for sparse key ranges.
+    SparseU16 { keys: Vec<i64>, gids: Vec<u16> },
+}
+
+pub fn compact_broadcast_bytes(dict: &[Vec<Datum>], map: &CompactBroadcastMap) -> u64 {
+    let dict_bytes: u64 = dict.iter().map(|r| approx_row_bytes(r)).sum();
+    let map_bytes: u64 = match map {
+        CompactBroadcastMap::Empty => 0,
+        CompactBroadcastMap::DenseU16 { slots, .. } => (slots.len() as u64).saturating_mul(4),
+        CompactBroadcastMap::SparseU16 { keys, .. } => (keys.len() as u64).saturating_mul(32),
+    };
+    dict_bytes.saturating_add(map_bytes).saturating_add(1024)
 }
 
 pub const MAX_RUNTIME_FILTER_KEYS: usize = 65_536;
@@ -435,6 +456,20 @@ pub enum CellStage {
         predicate_sql: String,
         allowed: Vec<i64>,
     },
+    /// PAX-direct dictionary-encoded `(i64_key -> dict_group_id)` extraction for star-schema dimensions.
+    CompactIntDimExtract {
+        key_phys_col: usize,
+        val_phys_cols: Vec<(usize, Collation)>,
+    },
+    /// Dictionary-encoded compact integer broadcast join fused with `FusedPartialAgg`.
+    CompactIntBroadcastJoin {
+        local_is_left: bool,
+        build_cols: Vec<RelCol>,
+        build_gb_cols: Vec<(usize, Collation)>,
+        dict: Vec<Vec<Datum>>,
+        map: CompactBroadcastMap,
+        equi_pair_sql: (String, String),
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,10 +479,33 @@ pub struct CellTaskSpec {
     pub stages: Vec<CellStage>,
 }
 
+impl CellTaskSpec {
+    /// True for narrow OLTP point-batch or bounded small-LIMIT leaf scans that should
+    /// execute on the low-latency OLTP lane instead of contending for the heavy OLAP pool.
+    pub fn is_lightweight_oltp(&self) -> bool {
+        match (&self.scan.access, self.stages.as_slice()) {
+            (CellAccess::BatchKeys(ks), []) if ks.len() <= 512 => true,
+            (CellAccess::BatchKeys(ks), [CellStage::TopN { limit, .. }])
+                if ks.len() <= 512 && *limit <= 512 =>
+            {
+                true
+            }
+            (_, [CellStage::TopN { limit, .. }]) if *limit <= 512 => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CellTaskOutput {
     Rows { cols: Vec<RelCol>, rows: Vec<Row>, profile: QueryProfileSnapshot },
     PartialAgg { batch: PartialAggBatch, profile: QueryProfileSnapshot },
+    CompactDim {
+        dict: Vec<Vec<Datum>>,
+        keys: Vec<i64>,
+        gids: Vec<u16>,
+        profile: QueryProfileSnapshot,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -893,6 +951,8 @@ impl<'a> FusedAggSink<'a> {
 pub(crate) struct CompiledCellScan {
     compiled: crate::dist_cell::join::CompiledJoinScan,
     raw_rf_preds: Vec<RawColPred>,
+    pax_raw_rf_preds: Vec<RawColPred>,
+    dense_i64_rfs: Vec<fast_bcast::DenseI64Bitset>,
     raw_rf_max_col: usize,
     decoded_rfs: Vec<RuntimeFilter>,
     needed_mask: Option<Vec<bool>>,
@@ -905,7 +965,8 @@ impl CompiledCellScan {
         let compiled = JoinScan::from_parts(spec.alias.clone(), spec.columns.clone(), spec.filters.clone()).compile(schema)?;
         let out_cols = spec.out_cols(schema)?;
         let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
-        let (mut raw_rf_preds, mut decoded_rfs) = (Vec::new(), Vec::new());
+        let (mut raw_rf_preds, mut pax_raw_rf_preds, mut dense_i64_rfs, mut decoded_rfs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for rf in &spec.runtime_filters {
             if let RuntimeFilter::Bloom64 { mask, words, k, .. } = rf
                 && (*k == 0 || *k > 16 || words.is_empty() || ((*mask >> 6) as usize) >= words.len())
@@ -913,12 +974,20 @@ impl CompiledCellScan {
                 return Err(DbError::Corruption("invalid runtime bloom64 filter parameters".into()));
             }
             if !has_virt && let Some(rp) = rf.to_raw_pred() {
+                if let RuntimeFilter::ExactI64 { col_idx, sorted_keys } = rf
+                    && let Some(bs) = fast_bcast::DenseI64Bitset::try_from_sorted(*col_idx, sorted_keys)
+                {
+                    dense_i64_rfs.push(bs);
+                } else {
+                    pax_raw_rf_preds.push(rp.clone());
+                }
                 raw_rf_preds.push(rp);
             } else {
                 decoded_rfs.push(rf.clone());
             }
         }
         raw_rf_preds.sort_by_key(|p| p.col_idx);
+        pax_raw_rf_preds.sort_by_key(|p| p.col_idx);
         let raw_rf_max_col = raw_rf_preds.last().map_or(0, |p| p.col_idx);
         let needed_mask = if has_virt {
             None
@@ -945,7 +1014,17 @@ impl CompiledCellScan {
                 m.iter().any(|&v| !v).then_some(m)
             })
         };
-        Ok(Self { compiled, raw_rf_preds, raw_rf_max_col, decoded_rfs, needed_mask, out_cols, has_virt })
+        Ok(Self {
+            compiled,
+            raw_rf_preds,
+            pax_raw_rf_preds,
+            dense_i64_rfs,
+            raw_rf_max_col,
+            decoded_rfs,
+            needed_mask,
+            out_cols,
+            has_virt,
+        })
     }
 
     fn write_key_bounds(&self, tid: TenantId, table_id: u32) -> DbResult<(Bytes, Bytes)> {
@@ -1365,11 +1444,15 @@ where
                         pax_fb.clear();
                         pax_sel.extend_from_slice(vis_rows);
                         let raw_rej = CompiledCellScan::filter_pax_preds(pax, compiled.compiled.raw_preds(), &mut pax_sel, &mut pax_fb)?;
-                        let rf_rej = if !compiled.raw_rf_preds.is_empty() && !pax_sel.is_empty() {
-                            CompiledCellScan::filter_pax_preds(pax, &compiled.raw_rf_preds, &mut pax_sel, &mut pax_fb)?
-                        } else {
-                            0
-                        };
+                        let mut rf_rej = 0usize;
+                        for bs in &compiled.dense_i64_rfs {
+                            if !pax_sel.is_empty() {
+                                rf_rej += bs.filter_pax(pax, &mut pax_sel, &mut pax_fb)?;
+                            }
+                        }
+                        if !compiled.pax_raw_rf_preds.is_empty() && !pax_sel.is_empty() {
+                            rf_rej += CompiledCellScan::filter_pax_preds(pax, &compiled.pax_raw_rf_preds, &mut pax_sel, &mut pax_fb)?;
+                        }
                         prof.scan_visible_rows.fetch_add(vis_rows.len() as u64, Ordering::Relaxed);
                         if raw_rej > 0 {
                             prof.scan_prefilter_rejected.fetch_add(raw_rej as u64, Ordering::Relaxed);
@@ -1706,7 +1789,21 @@ pub async fn execute_cell_task_ref(
     tid: TenantId,
     read_ts: u64,
     spec: &CellTaskSpec,
+    budget: CellBudget,
+) -> Result<CellTaskOutput, InputError> {
+    execute_cell_task_ref_cached(engine, primary, secondary, tid, read_ts, spec, budget, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cell_task_ref_cached(
+    engine: &Arc<dyn StorageEngine>,
+    primary: &TableSchema,
+    secondary: Option<&TableSchema>,
+    tid: TenantId,
+    read_ts: u64,
+    spec: &CellTaskSpec,
     mut budget: CellBudget,
+    op_cache_id: Option<u64>,
 ) -> Result<CellTaskOutput, InputError> {
     if spec.version != CELL_TASK_VERSION {
         return Err(DbError::Unsupported(format!("unsupported CellTask version {} (expected {CELL_TASK_VERSION})", spec.version)).into());
@@ -1727,14 +1824,156 @@ pub async fn execute_cell_task_ref(
             .await?;
             Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() })
         }
-        // Bug B10 fix + Phase 3 bounded max-heap TopN: O(cap) memory, O(1) rejection of worse rows!
+        // Bug B10 fix + Phase 3 bounded max-heap TopN + early-stop fast paths for
+        // unordered LIMIT, PK-ASC ordered LIMIT, and Native PK-DESC reverse LIMIT.
         [CellStage::TopN { order_by, limit }] => {
             let cap = (*limit).min(MAX_DIST_CELL_ROWS);
             if cap == 0 {
                 return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows: Vec::new(), profile: prof.snapshot() });
             }
+            if order_by.is_empty() {
+                let mut rows = Vec::with_capacity(cap.min(256));
+                let mut seen = 0usize;
+                stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, true, 0, &mut budget, &prof, |row, b| {
+                    seen += 1;
+                    b.tick(seen)?;
+                    b.charge_mem(approx_row_bytes(&row))?;
+                    rows.push(row);
+                    Ok(rows.len() < cap)
+                })
+                .await?;
+                return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() });
+            }
+            // Check whether `order_by` matches a prefix of the table's PRIMARY KEY in
+            // uniform ASC or DESC direction (with non-normalizing collations & matching NULL order).
+            let pk_order_dir: Option<bool> = if matches!(spec.scan.access, CellAccess::Full) && !primary.has_implicit_rowid {
+                let pk_cols = primary.pk_col_indices();
+                if !pk_cols.is_empty() && order_by.len() <= pk_cols.len() {
+                    let want_desc = order_by[0].1;
+                    let ok = order_by.iter().enumerate().all(|(pos, &(proj_i, desc, nf))| {
+                        let Some(&schema_ci) = spec.scan.columns.get(proj_i) else {
+                            return false;
+                        };
+                        if schema_ci != pk_cols[pos] || desc != want_desc {
+                            return false;
+                        }
+                        let col = &primary.columns[schema_ci];
+                        if matches!(col.data_type, DataType::Json | DataType::Enum(_))
+                            || col.collation.normalizes_keys()
+                        {
+                            return false;
+                        }
+                        let asc = !desc;
+                        !(col.nullable && nf.unwrap_or(asc) != asc)
+                    });
+                    ok.then_some(want_desc)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(desc) = pk_order_dir
+                && engine.direct_cell_rows()
+                && spec.scan.runtime_filters.is_empty()
+                && cap <= 1024
+            {
+                let base_pfx = cd::encode_table_row_prefix(tid, primary.table_id);
+                let mut s = base_pfx.clone();
+                let mut e = cd::prefix_end(&base_pfx)
+                    .ok_or_else(|| DbError::Corruption("invalid row prefix".into()))?;
+                let mut empty_range = false;
+                if let Some((lo_lk, hi_lk)) = comp_scan.compiled.pk_range() {
+                    if lo_lk >= hi_lk {
+                        empty_range = true;
+                    } else {
+                        if let Some(lo_pk) = lo_lk.strip_prefix(&[MVCC_SUBTAG_ROW]) {
+                            let rk = cd::encode_row_key_from_pk_bytes(tid, primary.table_id, lo_pk);
+                            if rk > s { s = rk; }
+                        }
+                        if let Some(hi_pk) = hi_lk.strip_prefix(&[MVCC_SUBTAG_ROW]) {
+                            let rk = cd::encode_row_key_from_pk_bytes(tid, primary.table_id, hi_pk);
+                            if rk < e { e = rk; }
+                        }
+                    }
+                }
+                if empty_range || s >= e {
+                    return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows: Vec::new(), profile: prof.snapshot() });
+                }
+                let snap = read_ts.min(engine.visible_lsn());
+                let mut rows = Vec::with_capacity(cap.min(256));
+                let mut row_buf = Vec::with_capacity(primary.columns.len());
+                let mut blobs = Vec::new();
+                let (mut cur_start, mut cur_end) = (s.clone(), e.clone());
+                let mut page = cap.clamp(16, 256);
+                let mut seen = 0usize;
+                while rows.len() < cap && cur_start < cur_end {
+                    let kvs = engine
+                        .scan_raw_ordered(&cur_start, &cur_end, snap, Some(page), desc)
+                        .await
+                        .map_err(InputError::at(0))?;
+                    if kvs.is_empty() {
+                        break;
+                    }
+                    let got = kvs.len();
+                    let last_k = kvs.last().unwrap().0.clone();
+                    for (_, raw) in &kvs {
+                        seen += 1;
+                        budget.tick(seen)?;
+                        let row_opt = match comp_scan.decode_and_filter(primary, raw.as_ref(), &prof, &mut row_buf, &mut blobs)? {
+                            Some(row) => Some(row),
+                            None if !blobs.is_empty() => {
+                                resolve_row_blobs(engine, primary, tid, read_ts, &mut row_buf, &mut blobs)
+                                    .await
+                                    .map_err(InputError::at(0))?;
+                                comp_scan.finish_decoded_row(primary, &prof, &mut row_buf)?
+                            }
+                            None => None,
+                        };
+                        if let Some(row) = row_opt {
+                            budget.charge_mem(approx_row_bytes(&row))?;
+                            rows.push(row);
+                            if rows.len() >= cap {
+                                break;
+                            }
+                        }
+                    }
+                    if rows.len() >= cap || got < page {
+                        break;
+                    }
+                    if desc {
+                        if last_k <= cur_start {
+                            break;
+                        }
+                        cur_end = last_k;
+                    } else {
+                        let mut next_k = last_k.to_vec();
+                        next_k.push(0);
+                        let next_b = Bytes::from(next_k);
+                        if next_b >= cur_end {
+                            break;
+                        }
+                        cur_start = next_b;
+                    }
+                    page = page.saturating_mul(2).clamp(32, 1024);
+                }
+                return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() });
+            }
+            if pk_order_dir == Some(false) {
+                let mut rows = Vec::with_capacity(cap.min(256));
+                let mut seen = 0usize;
+                stream_scan_range_opts(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, false, 0, &mut budget, &prof, |row, b| {
+                    seen += 1;
+                    b.tick(seen)?;
+                    b.charge_mem(approx_row_bytes(&row))?;
+                    rows.push(row);
+                    Ok(rows.len() < cap)
+                })
+                .await?;
+                return Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() });
+            }
             let colls: Vec<Collation> = comp_scan.out_cols.iter().map(|c| c.collation).collect();
-            if cap <= 2048 && !order_by.is_empty() {
+            if cap <= 2048 {
                 let mut heap: Vec<Row> = Vec::with_capacity(cap.min(256));
                 let mut seen = 0usize;
                 let sift_up = |h: &mut [Row], mut i: usize| {
@@ -1871,7 +2110,22 @@ pub async fn execute_cell_task_ref(
             } = &spec.stages[0] else { unreachable!() };
             exec_broadcast_hash_join(
                 engine, primary, tid, read_ts, &spec.scan, &comp_scan, *local_is_left, *kind, build_cols, build_rows,
-                equi_pairs_sql, inequalities_sql, residual_on_sql.as_deref(), *membership, *right_has_null, fused, &mut budget, &prof,
+                equi_pairs_sql, inequalities_sql, residual_on_sql.as_deref(), *membership, *right_has_null, fused,
+                op_cache_id, &mut budget, &prof,
+            ).await
+        }
+        [CellStage::CompactIntDimExtract { key_phys_col, val_phys_cols }] => {
+            fast_bcast::exec_compact_int_dim_extract(
+                engine, primary, tid, read_ts, &spec.scan, &comp_scan,
+                *key_phys_col, val_phys_cols, &mut budget, &prof,
+            ).await
+        }
+        [CellStage::CompactIntBroadcastJoin { local_is_left, build_cols, build_gb_cols, dict, map, equi_pair_sql }, CellStage::FusedPartialAgg(fused)] => {
+            prof.broadcast_joins.fetch_add(1, Ordering::Relaxed);
+            fast_bcast::exec_compact_int_broadcast_agg(
+                engine, primary, tid, read_ts, &spec.scan, &comp_scan,
+                *local_is_left, build_cols, build_gb_cols, dict, map, equi_pair_sql,
+                fused, op_cache_id, &mut budget, &prof,
             ).await
         }
         [CellStage::ColocatedJoin { .. }] | [CellStage::ColocatedJoin { .. }, CellStage::FusedPartialAgg(_)] => {
@@ -1995,6 +2249,7 @@ async fn exec_broadcast_hash_join(
     membership: bool,
     right_has_null: bool,
     fused_agg: Option<&FusedAggSpec>,
+    op_cache_id: Option<u64>,
     budget: &mut CellBudget,
     prof: &Arc<QueryProfileCounters>,
 ) -> Result<CellTaskOutput, InputError> {
@@ -2020,14 +2275,31 @@ async fn exec_broadcast_hash_join(
         });
     }
 
-    let mk = Arc::new(MatchKeys::compile(left_cols, right_cols, equi_pairs_sql, inequalities_sql, residual_on_sql, membership)?);
-    let build_side = usize::from(local_is_left);
-    let mut ht = JoinHashTable::with_capacity(build_rows.len());
-    for row in build_rows {
-        let h = mk.hash(row, build_side)?;
-        ht.insert(row.clone(), h);
-    }
-    let ht = Arc::new(ht);
+    let plan = fast_bcast::get_or_build_broadcast_plan(
+        op_cache_id,
+        primary,
+        scan_spec,
+        comp_scan,
+        local_is_left,
+        kind,
+        build_cols,
+        build_rows,
+        equi_pairs_sql,
+        inequalities_sql,
+        residual_on_sql,
+        membership,
+        fused_agg,
+    )
+    .await?;
+    let (mk, ht) = match plan.as_ref() {
+        fast_bcast::CachedBroadcastPlan::FastIntAgg(fast_build) => {
+            return fast_bcast::exec_fast_int_broadcast_agg(
+                engine, primary, tid, read_ts, comp_scan, fast_build, budget, prof,
+            )
+            .await;
+        }
+        fast_bcast::CachedBroadcastPlan::Generic { mk, ht } => (mk.clone(), ht.clone()),
+    };
     let comp_agg = fused_agg.map(CompiledFusedAgg::compile).transpose()?.map(Arc::new);
     let null_pad: Arc<Vec<Datum>> = Arc::new(vec![Datum::Null; build_cols.len()]);
 
@@ -2279,8 +2551,11 @@ async fn exec_colocated_join(
     })
 }
 
+pub type CellBatchKeys = Vec<(String, Vec<Bytes>)>;
+
 /// Wave 5B.1: Compiled shard-pushdown plan for a single-table `DistributedSelect` query,
-/// optionally wiring `CellStage::TopN` so each shard returns at most `limit + offset` rows.
+/// optionally wiring `CellStage::TopN` so each shard returns at most `limit + offset` rows,
+/// and per-cell routed `BatchKeys` when `WHERE pk IN (...)` matches the partition key.
 pub struct NativeSelectPushdown {
     pub spec: CellTaskSpec,
     pub columns: Vec<simpledb_common::ColumnMeta>,
@@ -2290,6 +2565,130 @@ pub struct NativeSelectPushdown {
     pub distinct: bool,
     pub offset: usize,
     pub limit: Option<usize>,
+    pub batch_keys_by_cell: Option<CellBatchKeys>,
+}
+
+fn coerce_exact_pk_literal(v: Datum, pk_dt: &DataType) -> Option<Datum> {
+    match pk_dt {
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => match v {
+            Datum::Int64(_) => Some(v),
+            Datum::UInt64(u) => i64::try_from(u).ok().map(Datum::Int64),
+            _ => None,
+        },
+        DataType::UnsignedTinyInt
+        | DataType::UnsignedSmallInt
+        | DataType::UnsignedInt
+        | DataType::UnsignedBigInt => match v {
+            Datum::UInt64(_) => Some(v),
+            Datum::Int64(i) if i >= 0 => Some(Datum::UInt64(i as u64)),
+            _ => None,
+        },
+        DataType::Date => matches!(v, Datum::Date(_)).then_some(v),
+        DataType::Timestamp => matches!(v, Datum::Timestamp(_)).then_some(v),
+        DataType::Varchar(_) | DataType::Text => matches!(v, Datum::String(_)).then_some(v),
+        _ => None,
+    }
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Nested(inner) => collect_and_conjuncts(inner, out),
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            collect_and_conjuncts(left, out);
+            collect_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Extract per-cell routed `CellAccess::BatchKeys` when a single-column PK partitioned on
+/// that same PK column has a constant `WHERE pk IN (k1, ..., kN)` predicate.
+fn extract_pk_in_batch_keys(
+    schema: &TableSchema,
+    selection: Option<&Expr>,
+    scope: &RowScope,
+) -> DbResult<Option<CellBatchKeys>> {
+    let Some(where_expr) = selection else {
+        return Ok(None);
+    };
+    if schema.has_implicit_rowid {
+        return Ok(None);
+    }
+    let pk_indices = schema.pk_col_indices();
+    if pk_indices.len() != 1 {
+        return Ok(None);
+    }
+    let pk_ci = pk_indices[0];
+    let pk_col = &schema.columns[pk_ci];
+    if matches!(pk_col.data_type, DataType::Varchar(_) | DataType::Text)
+        && pk_col.collation.normalizes_keys()
+    {
+        return Ok(None);
+    }
+    let Some(part_spec) = schema.partition.as_ref() else {
+        return Ok(None);
+    };
+    let part_cols = part_spec.partition_columns();
+    if part_cols.len() != 1 || schema.column_index(part_cols[0]) != Some(pk_ci) {
+        return Ok(None);
+    }
+
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(where_expr, &mut conjuncts);
+    for conj in conjuncts {
+        let Expr::In {
+            expr,
+            target: ast::InTarget::List(list),
+            negated: false,
+            ..
+        } = conj
+        else {
+            continue;
+        };
+        if list.is_empty() || list.len() > MAX_BATCH_LOOKUP_KEYS {
+            continue;
+        }
+        if ex::try_resolve_col(expr, scope) != Some(pk_ci) {
+            continue;
+        }
+        let empty_scope = RowScope::default();
+        let mut per_cell: std::collections::BTreeMap<String, std::collections::BTreeSet<Bytes>> =
+            std::collections::BTreeMap::new();
+        let mut all_valid = true;
+        for item in list {
+            let Ok(val) = ex::eval_expr(item, &[], &empty_scope) else {
+                all_valid = false;
+                break;
+            };
+            if val.is_null() {
+                continue;
+            }
+            let Some(exact) = coerce_exact_pk_literal(val, &pk_col.data_type) else {
+                all_valid = false;
+                break;
+            };
+            let part_idx = part_spec.route_values(std::slice::from_ref(&exact))?;
+            let Some(pl) = part_spec.placement_for(part_idx) else {
+                all_valid = false;
+                break;
+            };
+            let key = cd::encode_mvcc_row_logical_key(&cd::encode_pk_suffix(&[exact]));
+            per_cell.entry(pl.cell_id.clone()).or_default().insert(key);
+        }
+        if all_valid {
+            return Ok(Some(
+                per_cell
+                    .into_iter()
+                    .map(|(cid, ks)| (cid, ks.into_iter().collect()))
+                    .collect(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Try to compile a single-table `DistributedSelect` SQL string into a pushed-down `CellTaskSpec`
@@ -2462,6 +2861,7 @@ pub fn try_build_select_cell_task(
         }
         _ => vec![],
     };
+    let batch_keys_by_cell = extract_pk_in_batch_keys(schema, sel.selection.as_ref(), &scope)?;
     let spec = CellTaskSpec {
         version: CELL_TASK_VERSION,
         scan: CellScanSpec {
@@ -2482,5 +2882,6 @@ pub fn try_build_select_cell_task(
         distinct: sl.distinct,
         offset: sl.offset,
         limit: sl.limit,
+        batch_keys_by_cell,
     }))
 }

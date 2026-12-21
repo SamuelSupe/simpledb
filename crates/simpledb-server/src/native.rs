@@ -3,7 +3,7 @@ mod optimizations;
 pub use optimizations::Optimizations;
 mod backup;
 mod clock;
-mod compute;
+pub mod compute;
 mod cut;
 mod data;
 mod ddl;
@@ -20,7 +20,7 @@ mod strict;
 pub use clock::{ClockStats, CommitGuard, Demand, Snapshot};
 pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;
-pub use data::{DataRead, DataReply};
+pub use data::{DataRead, DataReply, FastWriteOp};
 mod volume;
 pub use rpc::{Info, RpcMetricsSnapshot, inspect};
 use simpledb_catalog::native::{MetaCommand, MetaMachine, MetaQuery, MetaReply};
@@ -96,6 +96,10 @@ impl Baseline {
         }
     }
 }
+type ResolveBatchItem = (
+    simpledb_storage::engine::native::transaction::Step,
+    tokio::sync::oneshot::Sender<DbResult<simpledb_storage::engine::native::transaction::Status>>,
+);
 pub struct Cluster {
     pub baseline: Baseline,
     pub optimizations: Optimizations,
@@ -111,7 +115,20 @@ pub struct Cluster {
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
-    complete_slots: Arc<tokio::sync::Semaphore>,
+    complete_batchers: parking_lot::Mutex<
+        std::collections::BTreeMap<
+            u64,
+            tokio::sync::mpsc::UnboundedSender<
+                simpledb_storage::engine::native::transaction::Step,
+            >,
+        >,
+    >,
+    resolve_batchers: parking_lot::Mutex<
+        std::collections::BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<ResolveBatchItem>>,
+    >,
+    decide_batchers: parking_lot::Mutex<
+        std::collections::BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<ResolveBatchItem>>,
+    >,
     sql_ready: std::sync::atomic::AtomicBool,
     stopping: std::sync::atomic::AtomicBool,
     pod: Option<simpledb_catalog::native::membership::Pod>,
@@ -140,7 +157,13 @@ pub fn network(
         None => None,
     };
     let net = Network::with_client_factory(spec, node, key, move |pin| {
-        crate::tls::apply_client_tls_pinned(reqwest::Client::builder(), client.as_ref(), pin)
+        let mut builder = reqwest::Client::builder();
+        if client.is_none() {
+            // Loopback internal servers use HyperAutoBuilder supporting h2c; prior knowledge
+            // avoids HTTP/1.1 head-of-line queuing and multiplexes Raft + OLTP RPCs over HTTP/2.
+            builder = builder.http2_prior_knowledge();
+        }
+        crate::tls::apply_client_tls_pinned(builder, client.as_ref(), pin)
     })?;
     add_contacts(&net, &spec.nodes, tls.is_some())?;
     Ok(net)
@@ -173,6 +196,216 @@ pub fn add_contacts(
 impl Cluster {
     pub fn set_otel_tracer(&self, tracer: crate::otel::OtelTracer) {
         *self.otel.write() = tracer;
+    }
+    /// Coalesce background 2PC `Step::Complete` bookkeeping steps per primary group into
+    /// a single `Action::Wave` Raft entry (up to 32 items or 15ms linger), eliminating ~95%
+    /// of background `Complete` Raft proposals and fsyncs.
+    pub fn enqueue_complete_step(
+        self: &Arc<Self>,
+        primary: u64,
+        step: simpledb_storage::engine::native::transaction::Step,
+    ) {
+        if self.is_stopping() {
+            return;
+        }
+        let tx = {
+            let mut map = self.complete_batchers.lock();
+            if let Some(existing) = map.get(&primary)
+                && !existing.is_closed()
+            {
+                existing.clone()
+            } else {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                map.insert(primary, tx.clone());
+                let cluster = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    let mut batch = Vec::with_capacity(32);
+                    loop {
+                        let Some(first) = rx.recv().await else {
+                            break;
+                        };
+                        batch.clear();
+                        batch.push(first);
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(15);
+                        while batch.len() < 32 {
+                            match rx.try_recv() {
+                                Ok(next) => batch.push(next),
+                                Err(_) => {
+                                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                                        Ok(Some(next)) => batch.push(next),
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        let Some(c) = cluster.upgrade() else {
+                            break;
+                        };
+                        if c.is_stopping() {
+                            break;
+                        }
+                        let action = if batch.len() == 1 {
+                            simpledb_storage::engine::native::Action::Transaction(Box::new(
+                                batch.pop().unwrap(),
+                            ))
+                        } else {
+                            simpledb_storage::engine::native::Action::Wave(std::mem::take(
+                                &mut batch,
+                            ))
+                        };
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            c.write_group(primary, action),
+                        )
+                        .await;
+                    }
+                });
+                tx
+            }
+        };
+        let _ = tx.send(step);
+    }
+    /// Coalesce background secondary `Step::Resolve` steps per target shard into a single
+    /// `Action::Wave` RPC + Raft entry (up to 32 items or 2ms linger), slashing background
+    /// Raft index & RPC churn on `BatchInsert50` and `CrossShard_2PC` without delaying readers.
+    pub async fn resolve_step_batched(
+        self: &Arc<Self>,
+        group: u64,
+        step: simpledb_storage::engine::native::transaction::Step,
+    ) -> DbResult<simpledb_storage::engine::native::transaction::Status> {
+        self.batch_bg_tx_step(&self.resolve_batchers, group, step).await
+    }
+    /// Coalesce background Async-1RTT primary `Step::Decide` steps per primary group into a
+    /// single `Action::Wave` RPC + Raft entry in Balanced mode (up to 32 items or 2ms linger).
+    pub async fn decide_step_batched(
+        self: &Arc<Self>,
+        group: u64,
+        step: simpledb_storage::engine::native::transaction::Step,
+    ) -> DbResult<simpledb_storage::engine::native::transaction::Status> {
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced {
+            return self.transaction_step(group, step).await;
+        }
+        self.batch_bg_tx_step(&self.decide_batchers, group, step).await
+    }
+    async fn batch_bg_tx_step(
+        self: &Arc<Self>,
+        batchers: &parking_lot::Mutex<
+            std::collections::BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<ResolveBatchItem>>,
+        >,
+        group: u64,
+        step: simpledb_storage::engine::native::transaction::Step,
+    ) -> DbResult<simpledb_storage::engine::native::transaction::Status> {
+        if self.is_stopping() {
+            return Err(crate::busy_err("cluster stopping"));
+        }
+        let tx = {
+            let mut map = batchers.lock();
+            if let Some(existing) = map.get(&group)
+                && !existing.is_closed()
+            {
+                existing.clone()
+            } else {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ResolveBatchItem>();
+                map.insert(group, tx.clone());
+                let cluster = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    let mut steps = Vec::with_capacity(32);
+                    let mut waiters = Vec::with_capacity(32);
+                    loop {
+                        let Some((first_step, first_tx)) = rx.recv().await else {
+                            break;
+                        };
+                        steps.clear();
+                        waiters.clear();
+                        steps.push(first_step);
+                        waiters.push(first_tx);
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(2);
+                        while steps.len() < 32 {
+                            match rx.try_recv() {
+                                Ok((s, w)) => {
+                                    steps.push(s);
+                                    waiters.push(w);
+                                }
+                                Err(_) => {
+                                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                                        Ok(Some((s, w))) => {
+                                            steps.push(s);
+                                            waiters.push(w);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        let Some(c) = cluster.upgrade() else {
+                            for w in waiters.drain(..) {
+                                let _ = w.send(Err(crate::busy_err("cluster stopping")));
+                            }
+                            break;
+                        };
+                        if c.is_stopping() {
+                            for w in waiters.drain(..) {
+                                let _ = w.send(Err(crate::busy_err("cluster stopping")));
+                            }
+                            break;
+                        }
+                        let n = steps.len();
+                        let action = if n == 1 {
+                            simpledb_storage::engine::native::Action::Transaction(Box::new(
+                                steps.pop().unwrap(),
+                            ))
+                        } else {
+                            simpledb_storage::engine::native::Action::Wave(std::mem::take(
+                                &mut steps,
+                            ))
+                        };
+                        let res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            c.write_group(group, action),
+                        )
+                        .await;
+                        match res {
+                            Ok(Ok(simpledb_storage::engine::native::ResultData::Transaction(st)))
+                                if n == 1 =>
+                            {
+                                if let Some(w) = waiters.pop() {
+                                    let _ = w.send(Ok(*st));
+                                }
+                            }
+                            Ok(Ok(simpledb_storage::engine::native::ResultData::Wave(results)))
+                                if results.len() == waiters.len() =>
+                            {
+                                for (w, r) in waiters.drain(..).zip(results) {
+                                    let _ = w.send(r);
+                                }
+                            }
+                            Ok(Ok(_)) => {
+                                for w in waiters.drain(..) {
+                                    let _ = w.send(Err(DbError::WriterFenced));
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                for w in waiters.drain(..) {
+                                    let _ = w.send(Err(e.clone()));
+                                }
+                            }
+                            Err(_) => {
+                                for w in waiters.drain(..) {
+                                    let _ = w.send(Err(crate::busy_err("resolve batch timeout")));
+                                }
+                            }
+                        }
+                    }
+                });
+                tx
+            }
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send((step, reply_tx))
+            .map_err(|_| crate::busy_err("resolve batcher closed"))?;
+        reply_rx
+            .await
+            .map_err(|_| crate::busy_err("resolve batcher dropped"))?
     }
     pub fn otel_tracer(&self) -> crate::otel::OtelTracer {
         self.otel.read().clone()
@@ -237,7 +470,9 @@ impl Cluster {
             volume,
             dispatch: rpc::Dispatch::new(),
             clock,
-            complete_slots: Arc::new(tokio::sync::Semaphore::new(256)),
+            complete_batchers: Default::default(),
+            resolve_batchers: Default::default(),
+            decide_batchers: Default::default(),
             sql_ready: Default::default(),
             stopping: Default::default(),
             pod,

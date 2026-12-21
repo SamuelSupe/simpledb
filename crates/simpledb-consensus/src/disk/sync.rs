@@ -66,6 +66,8 @@ struct State {
     worker_alive: bool,
     paused: bool,
     closed: bool,
+    last_flush: Option<Instant>,
+    solo_lingers: u8,
     counters: SyncStats,
 }
 #[derive(Default)]
@@ -73,6 +75,8 @@ pub(super) struct Lane {
     state: Mutex<State>,
     wake: parking_lot::Condvar,
     separate: AtomicBool,
+    syncing: AtomicBool,
+    sync_done: tokio::sync::Notify,
     append: Mutex<()>,
     failure: std::sync::OnceLock<DbError>,
     #[cfg(test)]
@@ -81,7 +85,37 @@ pub(super) struct Lane {
     crash_cut: std::sync::OnceLock<(bool, tokio::sync::Notify)>,
 }
 
+struct SyncGuard<'a>(&'a Lane);
+impl<'a> SyncGuard<'a> {
+    fn enter(lane: &'a Lane) -> Self {
+        lane.syncing.store(true, Ordering::Release);
+        Self(lane)
+    }
+}
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        self.0.syncing.store(false, Ordering::Release);
+        self.0.sync_done.notify_waiters();
+    }
+}
+
 impl Lane {
+    #[inline]
+    pub(super) fn is_syncing(&self) -> bool {
+        self.syncing.load(Ordering::Acquire)
+    }
+    pub(super) async fn wait_sync_done(&self) {
+        if !self.is_syncing() {
+            return;
+        }
+        let notified = self.sync_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_syncing() {
+            return;
+        }
+        notified.await;
+    }
     pub(super) fn close(&self) {
         let mut s = self.state.lock();
         s.closed = true;
@@ -335,6 +369,9 @@ impl Journal {
         })
     }
     fn drain_once(&self) {
+        const LINGER_MAX: std::time::Duration = std::time::Duration::from_micros(60);
+        const LINGER_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
+        const LINGER_TARGET_BATCH: usize = 8;
         loop {
             let mut work = {
                 let mut s = self.2.state.lock();
@@ -357,21 +394,92 @@ impl Journal {
                         bytes += next.batch.approximate_size();
                         v.push(next);
                     }
+                    let initial_len = v.len();
+                    if initial_len > 1 {
+                        s.solo_lingers = 0;
+                    }
+                    // Adaptive micro-linger: under active write traffic (last flush < 10ms) and a
+                    // small batch (< 8 groups), pause up to 60us so concurrent shard Ready flushes
+                    // coalesce into one fdatasync. Self-disables on sequential c=1 traffic
+                    // (`solo_lingers >= 2`, probing once every 16 flushes) so cold/serial latency
+                    // pays ~0us.
+                    let may_linger = initial_len > 1
+                        || s.solo_lingers < 2
+                        || s.counters.flushes.is_multiple_of(16);
+                    if may_linger
+                        && v.len() < LINGER_TARGET_BATCH
+                        && bytes < (4 << 20)
+                        && s.queue.is_empty()
+                        && !s.closed
+                        && !s.paused
+                        && s.last_flush
+                            .is_some_and(|t| t.elapsed() < LINGER_ACTIVE_WINDOW)
+                    {
+                        let deadline = Instant::now() + LINGER_MAX;
+                        while v.len() < LINGER_TARGET_BATCH
+                            && bytes < (4 << 20)
+                            && !s.closed
+                            && !s.paused
+                        {
+                            let mut popped = false;
+                            while v.len() < 32
+                                && s.queue.front().is_some_and(|w| {
+                                    bytes.saturating_add(w.batch.approximate_size()) <= 8 << 20
+                                })
+                            {
+                                let next = s.queue.pop_front().unwrap();
+                                bytes += next.batch.approximate_size();
+                                v.push(next);
+                                popped = true;
+                            }
+                            if v.len() >= LINGER_TARGET_BATCH
+                                || bytes >= (4 << 20)
+                                || (!s.queue.is_empty() && !popped)
+                            {
+                                break;
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            if self.2.wake.wait_for(&mut s, deadline - now).timed_out() {
+                                while v.len() < 32
+                                    && s.queue.front().is_some_and(|w| {
+                                        bytes.saturating_add(w.batch.approximate_size()) <= 8 << 20
+                                    })
+                                {
+                                    let next = s.queue.pop_front().unwrap();
+                                    bytes += next.batch.approximate_size();
+                                    v.push(next);
+                                }
+                                break;
+                            }
+                        }
+                        if v.len() > initial_len {
+                            s.solo_lingers = 0;
+                        } else if initial_len == 1 {
+                            s.solo_lingers = s.solo_lingers.saturating_add(1);
+                        }
+                    }
                 }
                 s.counters.bytes += bytes as u64;
                 v
             };
             let start = Instant::now();
-            let result = self.append(|| {
-                let mut batch = std::mem::take(&mut work[0].batch);
-                for w in &mut work[1..] {
-                    batch.merge(&mut w.batch).map_err(fault)?;
-                }
-                Ok(batch)
-            });
+            let result = {
+                let _syncing = SyncGuard::enter(&self.2);
+                self.append(|| {
+                    let mut batch = std::mem::take(&mut work[0].batch);
+                    for w in &mut work[1..] {
+                        batch.merge(&mut w.batch).map_err(fault)?;
+                    }
+                    Ok(batch)
+                })
+            };
             let n = work.len() as u64;
             {
                 let mut s = self.2.state.lock();
+                s.last_flush = Some(Instant::now());
                 let c = &mut s.counters;
                 c.requests += n;
                 c.flushes += 1;

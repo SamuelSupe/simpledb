@@ -172,6 +172,19 @@ impl CatalogManager {
         pub async fn list_databases_at(tid: TenantId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Vec<DatabaseSchema>> => { let mut dbs: Vec<DatabaseSchema> = self.list_sorted(tid, &encode_db_prefix(tid), tx, as_of, |d: &DatabaseSchema| &d.name).await?; if !dbs.iter().any(|d| d.name == DEFAULT_DATABASE) { dbs.push(default_db()); dbs.sort_by(|a, b| a.name.cmp(&b.name)); } Ok(dbs) };
         pub async fn create_database(tid: TenantId, db: &str, if_ne: bool, tx: &mut Transaction, lm: &LockManager) -> DbResult<DatabaseSchema> => { let l = db.to_ascii_lowercase(); if l == "information_schema" { return Err(DbError::Forbidden("cannot create reserved database 'information_schema'".into())); } let k = encode_db_key(tid, &l); if let Some(ex) = self.lock_ex(tid, k.clone(), tx, lm).await? { return if if_ne { dec_json(&ex) } else { Err(DbError::DatabaseExists(l)) }; } if l == DEFAULT_DATABASE && !if_ne { return Err(DbError::DatabaseExists(l)); } let db_id = if l == DEFAULT_DATABASE { 1 } else { self.alloc_object_id(tid, tx, lm).await? }; let s = DatabaseSchema { db_id, name: l }; self.put_and_bump(tid, k, &s, tx, lm).await?; Ok(s) };
         pub async fn drop_database(tid: TenantId, db: &str, if_ex: bool, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> => self.drop_database_returning_table_ids(tid, db, if_ex, tx, lm).await.map(|_| ());
+        pub fn get_table_cached(tid: TenantId, db: &str, tbl: &str) -> Option<Arc<TableSchema>> => {
+            let (ldb, lt) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase());
+            let (base_ep, clsn) = self.engine.tenant_catalog_meta(tid);
+            if self.engine.visible_lsn() < clsn {
+                return None;
+            }
+            let ck = CatKey::Tbl(tid, ldb, lt);
+            let ep = self.cache_epoch(tid, &ck, base_ep);
+            match self.cache.get(&ck) {
+                Some((cep, CatVal::Tbl(arc))) if cep == ep => Some(arc),
+                _ => None,
+            }
+        };
         pub async fn get_table_arc(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>) -> DbResult<Option<Arc<TableSchema>>> => self.get_table_arc_at(tid, db, tbl, tx, None).await;
         pub async fn get_local_table_arc_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<Arc<TableSchema>>> => check_local(self.get_table_arc_at(tid, db, tbl, tx, as_of).await?);
         pub async fn get_table_arc_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<Arc<TableSchema>>> => { let (ldb, lt) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase()); self.table_locks.check(tid, &ldb, &lt, false)?; cached_val!(self, tid, tx, as_of, CatKey::Tbl(tid, ldb.clone(), lt.clone()), Tbl, || async { let Some(d) = self.get_database_at(tid, &ldb, tx, as_of).await? else { return Ok(None); }; self.read_key(tid, &encode_table_key(tid, d.db_id, &lt), tx, as_of).await?.map(|b| dec_json(&b).map(Arc::new)).transpose() }) };

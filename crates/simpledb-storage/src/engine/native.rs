@@ -38,6 +38,16 @@ pub struct BatchResult {
     pub timestamp: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FastWaveEntry {
+    pub tenant: Tid,
+    pub instance: Uuid,
+    pub commit_ts: u64,
+    pub row_key: Option<B>,
+    pub row_val: Option<B>,
+    pub receipt_key: B,
+    pub receipt_val: B,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
     Initialize {
         bootstrap: Uuid,
@@ -65,6 +75,29 @@ pub enum Action {
     Compact(Compact),
     CompactHistory(Compact, Pruned),
     Wave(Vec<transaction::Step>),
+    FastWave {
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        entries: Vec<FastWaveEntry>,
+    },
+    FastBatch {
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        tenant: Tid,
+        instance: Uuid,
+        commit_ts: u64,
+        rows: Vec<(B, B)>,
+        receipt_key: B,
+        receipt_val: B,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
@@ -109,6 +142,7 @@ pub enum ResultData {
     Witness(gate::Witness),
     Transaction(Box<transaction::Status>),
     Wave(Vec<R<transaction::Status>>),
+    FastWave(u32),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending {
@@ -408,6 +442,128 @@ impl DataMachine {
         Some((applied_index, cur.clone(), view))
     }
 
+    /// 0/1-hop linearizable leader-lease point read view without a Meta TSO RPC or `slot.serial` lock.
+    /// Safe in Balanced mode when the leader holds a valid quorum lease (`applied_index >= committed`)
+    /// and `key` has zero unresolved 2PC/private locks. Linearizes at `cur.visible_ts`, which is
+    /// `>=` every committed write applied on this shard and strictly `<` every in-flight write wave's
+    /// `min_commit`, so observing `cur.visible_ts` never aborts concurrent writers.
+    pub fn try_lease_point_view(
+        &self,
+        applied_index: u64,
+        instance: Uuid,
+        schema: u64,
+        min_ts: u64,
+        key: &[u8],
+    ) -> Option<(u64, DataView)> {
+        if self.mode != Mode::Balanced {
+            return None;
+        }
+        let g = self.active.read();
+        let cur = &g.state.cursor;
+        if cur.activated.is_none()
+            || cur.protected_index == 0
+            || cur.closing.is_some()
+            || applied_index < cur.last_changed
+        {
+            return None;
+        }
+        let clock = cur.clock?;
+        // `cur.visible_ts` is bounded by Raft-persisted `cur.timestamp`, which permanently
+        // fences all future writes on this shard strictly above `read_ts` even across leader
+        // crash/failover, without advancing `lock_table.max_read_ts` into `cur.read_floor`'s
+        // 60-second future reservation window.
+        let read_ts = cur.visible_ts;
+        if read_ts == 0
+            || read_ts < min_ts
+            || read_ts <= cur.gc
+            || clock.next_commit(read_ts).is_err()
+        {
+            return None;
+        }
+        let eff_access = gate::Access {
+            instance,
+            ts: read_ts,
+            proof: clock,
+            tables: vec![],
+            schema,
+            epoch: cur.epoch,
+        };
+        if g.state.gates.check(cur, &eff_access).is_err() {
+            return None;
+        }
+        // Unconditionally reject if `key` has ANY active 2PC or private lock (even if its
+        // `min_commit > read_ts`, since an Async Commit transaction may have already committed on
+        // its primary at a higher timestamp before resolving this participant).
+        if g.state.transactions.has_any_key_lock(key) {
+            return None;
+        }
+        g.core.lock_table.observe_ts(read_ts);
+        Some((read_ts, DataView::new(g.core.clone(), read_ts)))
+    }
+
+    #[inline]
+    pub fn group_id(&self) -> u64 {
+        self.group.id
+    }
+    #[inline]
+    pub fn group_uuid(&self) -> Uuid {
+        self.group.uuid
+    }
+    /// Check admission invariants for a single-shard leader-side fast write (`FastInsert` /
+    /// `FastAtomicUpdate`) bypassing Meta TSO in Balanced mode. Returns `(round, epoch,
+    /// visible_ts, guard)` if safe to execute directly inside the wave sequencer.
+    pub fn check_fast_write_gate(
+        &self,
+        instance: Uuid,
+        schema: u64,
+        min_ts: u64,
+        keys: &[&[u8]],
+    ) -> Option<(u64, u64, u64, simpledb_common::native::ClockGuard)> {
+        if self.mode != Mode::Balanced {
+            return None;
+        }
+        let g = self.active.read();
+        let cur = &g.state.cursor;
+        if cur.activated.is_none()
+            || cur.protected_index == 0
+            || cur.closing.is_some()
+            || cur.schema != schema
+        {
+            return None;
+        }
+        let guard = cur.clock?;
+        let probe_ts = cur
+            .timestamp
+            .max(g.core.lock_table.max_read_ts())
+            .max(min_ts);
+        let commit_ts = guard.next_commit(probe_ts).ok()?;
+        let eff_access = gate::Access {
+            instance,
+            ts: commit_ts - 1,
+            proof: guard,
+            tables: vec![],
+            schema,
+            epoch: cur.epoch,
+        };
+        if g.state.gates.check(cur, &eff_access).is_err() {
+            return None;
+        }
+        if keys.iter().any(|k| g.state.transactions.has_any_key_lock(k)) {
+            return None;
+        }
+        Some((cur.round, cur.epoch, cur.visible_ts, guard))
+    }
+
+    /// Read the latest live value for `key` visible at `ts` directly from local `LsmCore`
+    /// (MemTable + BlockCache + SST), returning `Ok(None)` if absent or deleted.
+    pub async fn read_live_row(&self, key: &[u8], ts: u64) -> R<Option<B>> {
+        let core = self.active.read().core.clone();
+        Ok(match core.read_entry(key, ts).await? {
+            Some((_, crate::memtable::EntryValue::Put(v))) => Some(v),
+            _ => None,
+        })
+    }
+
     fn execute(&self, at: Position, c: Command) -> R<ResultData> {
         if at.group != self.group.uuid
             || c.group != at.group
@@ -416,10 +572,38 @@ impl DataMachine {
         {
             return Err(E::WriterFenced);
         }
+        let touches_objects = matches!(
+            c.action,
+            Action::Install(_)
+                | Action::Compact(_)
+                | Action::CompactHistory(..)
+                | Action::Stage(..)
+                | Action::Fence(..)
+                | Action::Retire(..)
+        );
         let mut a = self.active.write();
         let Active { core, state } = &mut *a;
+        let out = self.execute_locked(at, c.action, core, state);
+        if out.is_ok() {
+            let debt = Self::compute_reserve_debt(state);
+            self.cached_reserve_debt.store(debt, RLX);
+            if touches_objects {
+                self.cached_live_object_bytes
+                    .store(Self::compute_live_object_bytes(state), RLX);
+            }
+        }
+        out
+    }
+
+    fn execute_locked(
+        &self,
+        at: Position,
+        action: Action,
+        core: &Arc<LsmCore>,
+        state: &mut State,
+    ) -> R<ResultData> {
         let cur = &mut state.cursor;
-        match c.action {
+        match action {
             Action::Initialize { bootstrap, digest } => {
                 if self.bootstrap != bootstrap || self.digest != digest {
                     return Err(reject("different bootstrap"));
@@ -518,6 +702,60 @@ impl DataMachine {
                     results.push(self.transaction(state, core, at, step));
                 }
                 return Ok(ResultData::Wave(results));
+            }
+            Action::FastWave {
+                round,
+                epoch,
+                schema,
+                guard,
+                expected_lsn,
+                created_ms,
+                entries,
+            } => {
+                return self.apply_fast_wave(
+                    state,
+                    core,
+                    at,
+                    round,
+                    epoch,
+                    schema,
+                    guard,
+                    expected_lsn,
+                    created_ms,
+                    entries,
+                );
+            }
+            Action::FastBatch {
+                round,
+                epoch,
+                schema,
+                guard,
+                expected_lsn,
+                created_ms,
+                tenant,
+                instance,
+                commit_ts,
+                rows,
+                receipt_key,
+                receipt_val,
+            } => {
+                return self.apply_fast_batch(
+                    state,
+                    core,
+                    at,
+                    round,
+                    epoch,
+                    schema,
+                    guard,
+                    expected_lsn,
+                    created_ms,
+                    tenant,
+                    instance,
+                    commit_ts,
+                    rows,
+                    receipt_key,
+                    receipt_val,
+                );
             }
             Action::Stage(b, rows) => return self.fence(state, core, at, b, None, rows),
             Action::Fence(b, d) => return self.fence(state, core, at, b, d, vec![]),
@@ -624,6 +862,272 @@ impl DataMachine {
 }
 
 impl DataMachine {
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fast_wave(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        entries: Vec<FastWaveEntry>,
+    ) -> R<ResultData> {
+        if self.mode != Mode::Balanced || entries.is_empty() || entries.len() > (1 << 16) {
+            return Err(E::WriterFenced);
+        }
+        {
+            let cur = &state.cursor;
+            if cur.activated.is_none()
+                || cur.closing.is_some()
+                || round != cur.round
+                || epoch != cur.epoch
+                || schema != cur.schema
+                || expected_lsn != cur.lsn
+                || guard.identity != self.identity
+                || cur
+                    .clock
+                    .is_some_and(|g| g.revision == guard.revision && g != guard)
+                || (cur.clock.is_none_or(|g| g.revision < guard.revision)
+                    && cur.clock.is_some_and(|g| g.exclusive > guard.exclusive))
+            {
+                return Err(E::WriterFenced);
+            }
+            cur.lsn
+                .checked_add(entries.len() as u64)
+                .ok_or_else(|| reject("LSN exhausted"))?;
+            let mut prev_ts = cur.timestamp;
+            let mut instance_min_start: Vec<(Uuid, u64)> = Vec::new();
+            for e in &entries {
+                if e.instance.is_nil()
+                    || e.commit_ts <= prev_ts
+                    || e.commit_ts <= cur.gc
+                    || e.commit_ts & 1 == 0
+                    || guard.next_commit(e.commit_ts - 1)? != e.commit_ts
+                {
+                    return Err(E::WriterFenced);
+                }
+                prev_ts = e.commit_ts;
+                let start_ts = e.commit_ts - 1;
+                if let Some(slot) = instance_min_start
+                    .iter_mut()
+                    .find(|(id, _)| *id == e.instance)
+                {
+                    slot.1 = slot.1.min(start_ts);
+                } else {
+                    instance_min_start.push((e.instance, start_ts));
+                }
+                state.transactions.check_key(&e.receipt_key, e.tenant)?;
+                match (&e.row_key, &e.row_val) {
+                    (Some(rk), Some(_)) => state.transactions.check_key(rk, e.tenant)?,
+                    (None, None) => {}
+                    _ => return Err(reject("malformed fast wave entry")),
+                }
+            }
+            for (instance, min_start) in instance_min_start {
+                let access = gate::Access {
+                    instance,
+                    ts: min_start,
+                    proof: guard,
+                    tables: Vec::new(),
+                    schema,
+                    epoch,
+                };
+                state.gates.check(cur, &access)?;
+            }
+        }
+        let count = entries.len() as u32;
+        let final_lsn = state.cursor.lsn + u64::from(count);
+        let min_ts = entries[0].commit_ts;
+        let max_ts = entries[entries.len() - 1].commit_ts;
+        let mut total_bytes = 0u64;
+        let mut records = Vec::with_capacity(entries.len());
+        for e in entries {
+            let mut ops = Vec::with_capacity(if e.row_key.is_some() { 2 } else { 1 });
+            if let (Some(rk), Some(rv)) = (e.row_key, e.row_val) {
+                total_bytes = total_bytes
+                    .saturating_add((rk.len() + rv.len()) as u64);
+                ops.push(WriteOp::Put { key: rk, value: rv });
+            }
+            total_bytes = total_bytes
+                .saturating_add((e.receipt_key.len() + e.receipt_val.len()) as u64);
+            ops.push(WriteOp::Put {
+                key: e.receipt_key,
+                value: e.receipt_val,
+            });
+            records.push(TxnWalRecord {
+                commit_ts: e.commit_ts,
+                tenant_id: e.tenant,
+                ops,
+            });
+        }
+        let seg = WalSegment {
+            writer_epoch: at.term,
+            wal_seq: final_lsn,
+            min_ts,
+            max_ts,
+            commit_unix_ms: created_ms,
+            records,
+            ..Default::default()
+        };
+        let cur = &mut state.cursor;
+        if cur.clock.is_none_or(|g| g.revision < guard.revision) {
+            cur.clock = Some(guard);
+        }
+        cur.last_changed = at.index;
+        cur.last_business = at.index;
+        cur.lsn = final_lsn;
+        cur.timestamp = cur.timestamp.max(max_ts);
+        cur.debt = cur.debt.saturating_add(total_bytes);
+        if state.pending.is_empty() {
+            cur.oldest_pending_ms = created_ms;
+        }
+        make_visible(core, cur, &seg);
+        match state.pending.entry(at.index) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                cur.pending_writes += 1;
+                slot.insert(Pending {
+                    lsn: final_lsn,
+                    ts: max_ts,
+                    created_ms,
+                    bytes: total_bytes,
+                    held: None,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let p = slot.get_mut();
+                p.lsn = final_lsn;
+                p.ts = p.ts.max(max_ts);
+                p.bytes = p.bytes.saturating_add(total_bytes);
+            }
+        }
+        state.strict.local(at, final_lsn);
+        Ok(ResultData::FastWave(count))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fast_batch(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        tenant: Tid,
+        instance: Uuid,
+        commit_ts: u64,
+        rows: Vec<(B, B)>,
+        receipt_key: B,
+        receipt_val: B,
+    ) -> R<ResultData> {
+        if self.mode != Mode::Balanced || rows.is_empty() || rows.len() > 4096 {
+            return Err(E::WriterFenced);
+        }
+        {
+            let cur = &state.cursor;
+            if cur.activated.is_none()
+                || cur.closing.is_some()
+                || round != cur.round
+                || epoch != cur.epoch
+                || schema != cur.schema
+                || expected_lsn != cur.lsn
+                || instance.is_nil()
+                || guard.identity != self.identity
+                || commit_ts <= cur.timestamp
+                || commit_ts <= cur.gc
+                || commit_ts & 1 == 0
+                || guard.next_commit(commit_ts - 1)? != commit_ts
+                || cur
+                    .clock
+                    .is_some_and(|g| g.revision == guard.revision && g != guard)
+                || (cur.clock.is_none_or(|g| g.revision < guard.revision)
+                    && cur.clock.is_some_and(|g| g.exclusive > guard.exclusive))
+            {
+                return Err(E::WriterFenced);
+            }
+            cur.lsn
+                .checked_add(1)
+                .ok_or_else(|| reject("LSN exhausted"))?;
+            let access = gate::Access {
+                instance,
+                ts: commit_ts - 1,
+                proof: guard,
+                tables: Vec::new(),
+                schema,
+                epoch,
+            };
+            state.gates.check(cur, &access)?;
+            state.transactions.check_key(&receipt_key, tenant)?;
+            for (rk, _) in &rows {
+                state.transactions.check_key(rk, tenant)?;
+            }
+        }
+        let final_lsn = state.cursor.lsn + 1;
+        let mut total_bytes = (receipt_key.len() + receipt_val.len()) as u64;
+        let mut ops = Vec::with_capacity(rows.len() + 1);
+        for (rk, rv) in rows {
+            total_bytes = total_bytes.saturating_add((rk.len() + rv.len()) as u64);
+            ops.push(WriteOp::Put { key: rk, value: rv });
+        }
+        ops.push(WriteOp::Put {
+            key: receipt_key,
+            value: receipt_val,
+        });
+        let seg = WalSegment {
+            writer_epoch: at.term,
+            wal_seq: final_lsn,
+            min_ts: commit_ts,
+            max_ts: commit_ts,
+            commit_unix_ms: created_ms,
+            records: vec![TxnWalRecord {
+                commit_ts,
+                tenant_id: tenant,
+                ops,
+            }],
+            ..Default::default()
+        };
+        let cur = &mut state.cursor;
+        if cur.clock.is_none_or(|g| g.revision < guard.revision) {
+            cur.clock = Some(guard);
+        }
+        cur.last_changed = at.index;
+        cur.last_business = at.index;
+        cur.lsn = final_lsn;
+        cur.timestamp = cur.timestamp.max(commit_ts);
+        cur.debt = cur.debt.saturating_add(total_bytes);
+        if state.pending.is_empty() {
+            cur.oldest_pending_ms = created_ms;
+        }
+        make_visible(core, cur, &seg);
+        match state.pending.entry(at.index) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                cur.pending_writes += 1;
+                slot.insert(Pending {
+                    lsn: final_lsn,
+                    ts: commit_ts,
+                    created_ms,
+                    bytes: total_bytes,
+                    held: None,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let p = slot.get_mut();
+                p.lsn = final_lsn;
+                p.ts = p.ts.max(commit_ts);
+                p.bytes = p.bytes.saturating_add(total_bytes);
+            }
+        }
+        state.strict.local(at, final_lsn);
+        Ok(ResultData::FastWave(1))
+    }
+
     fn apply_batch(
         &self,
         state: &mut State,
@@ -801,25 +1305,8 @@ impl StateMachine for DataMachine {
             .with_limit(command.len() as u64)
             .deserialize(command)
             .map_err(cor)?;
-        let touches_objects = matches!(
-            cmd.action,
-            Action::Install(_)
-                | Action::Compact(_)
-                | Action::CompactHistory(..)
-                | Action::Stage(..)
-                | Action::Fence(..)
-                | Action::Retire(..)
-        );
         let result = self.execute(at, cmd);
         if result.is_ok() {
-            let g = self.active.read();
-            let debt = Self::compute_reserve_debt(&g.state);
-            self.cached_reserve_debt.store(debt, RLX);
-            if touches_objects {
-                self.cached_live_object_bytes
-                    .store(Self::compute_live_object_bytes(&g.state), RLX);
-            }
-            drop(g);
             self.changes.send_replace(at.index);
         }
         if !need_result {

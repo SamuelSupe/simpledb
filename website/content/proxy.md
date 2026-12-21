@@ -27,4 +27,4 @@ mysql -h 127.0.0.1 -P 3306 -u root --protocol=TCP \
 
 使用 `--require-native` 可要求上游提供原生集群身份。配置 `--upstream` 指向集群 SQL 服务，并用 `--upstream-tls-ca` 指定上游 CA 文件。交互式事务需要上游会话保持在同一节点。
 
-代理连接时读取 `/v1/identity`，并绑定集群 UUID 和代际。遇到代际变化时，旧连接会断开。对结果未知的写入，应先[查证事务结果](docs/cluster.html#part-10)，再决定是否重试。部署示例见 [Kubernetes 运维](docs/kubernetes.html)。
+代理连接时读取 `/v1/identity`，并绑定集群 UUID 和代际。遇到代际变化时，旧连接会断开。对结果未知的写入，应先[查证事务结果](docs/cluster.html#part-10)，再决定是否重试。自 v2.5.0 起，代理默认通过 `Accept: application/x-simpledb-bin` 与兼容服务端协商紧凑二进制响应编码以降低序列化开销，并在错误、多语句脚本或旧版服务端场景下自动回退 JSON。部署示例见 [Kubernetes 运维](docs/kubernetes.html)。
