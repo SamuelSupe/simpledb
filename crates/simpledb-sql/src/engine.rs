@@ -361,6 +361,7 @@ impl SqlEngine {
     @f #[allow(clippy::too_many_arguments)] pub async fn execute_create_index_online_with_receipt(
         t: &TenantContext, db: &str, sql: &str, async_mode: bool, timeout_ms: Option<u64>, idem: OutIdem, receipt: Option<String>
     ) -> DbResult<ExecutionOutput> => {
+        self.eng.ensure_snapshot().await?;
         self.check_writable(t)?; let plan = self.parse_cached(sql)?;
         crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?; let ci = match plan.0.statements.as_slice() {
             [St::CreateIndex(ci)] => ci.clone(), [_] => return Err(E::SyntaxError("expected CREATE INDEX statement".into())),

@@ -224,40 +224,18 @@ impl Cluster {
         prepared: BTreeMap<u64, Prepared>,
     ) -> DbResult<Verdict> {
         let min = p.validate_prepares(&prepared)?;
-        // In Balanced mode, when Meta's already-observed monotonic TSO (`max_known_m_ts`,
-        // an even timestamp issued by M) guarantees that every future snapshot will exceed
-        // `cand = p.guard.next_commit(min - 1)` (i.e. `cand <= max_known_m_ts + 1`), skip
-        // the redundant serial Meta TSO RTT while preserving full external consistency.
-        let fast_ts = if self.spec.dr.mode == Mode::Balanced
-            && !self.baseline.clock
-            && !self
-                .local_clock()
-                .is_ok_and(|c| c.sealing || c.round != p.round)
-        {
-            let known_bound = self.max_known_m_ts().saturating_add(1);
-            p.guard
-                .next_commit(min - 1)
-                .ok()
-                .filter(|&cand| cand <= known_bound)
-        } else {
-            None
-        };
-        let ts = if let Some(cand) = fast_ts {
-            cand
-        } else {
-            // Advance before making a commit irrevocable. A failure still permits a
-            // checked rollback on the primary, never recovery by inference.
-            let t = self
-                .timestamp(Demand {
-                    floor: min - 1,
-                    ..Default::default()
-                })
-                .await?;
-            if t.sealing || p.round != t.round {
-                return Err(crate::busy_err("transaction round closed before decision"));
-            }
-            p.guard.next_commit(t.first)?
-        };
+        // Advance before making a commit irrevocable. A failure still permits a
+        // checked rollback on the primary, never recovery by inference.
+        let t = self
+            .timestamp(Demand {
+                floor: min - 1,
+                ..Default::default()
+            })
+            .await?;
+        if t.sealing || p.round != t.round {
+            return Err(crate::busy_err("transaction round closed before decision"));
+        }
+        let ts = p.guard.next_commit(t.first)?;
         let step = Step::Decide {
             plan: p.clone(),
             commit: Some(ts),

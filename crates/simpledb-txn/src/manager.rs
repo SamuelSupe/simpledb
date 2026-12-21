@@ -313,8 +313,9 @@ impl TxnManager {
         pub async fn is_tx_read_only(tid: TenantId, tx_id: TxId) -> DbResult<bool> => Ok(self.lock_tx(tid, tx_id).await?.read_only);
         pub async fn lookup_idempotency(tid: TenantId, key: &str) -> DbResult<Option<Bytes>> => Ok(self.lookup_idempotency_with_lsn(tid, key).await?.map(|(b, _)| b));
         // BUG-110: pin read snapshot across storage read so compaction cannot advance GC past read_ts.
-        pub async fn lookup_idempotency_with_lsn(tid: TenantId, key: &str) -> DbResult<Option<(Bytes, Lsn)>> => { let snap = self.pin_read_snapshot(); let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, key), snap.read_ts()).await? else { return Ok(None); }; drop(snap); if is_idem_value_expired(&raw, now_unix_ms()) { return Ok(None); } self.inner.engine.ensure_external_read_durable(cts).await?; Ok(Some((decode_idem_value(&raw).1, cts))) };
+        pub async fn lookup_idempotency_with_lsn(tid: TenantId, key: &str) -> DbResult<Option<(Bytes, Lsn)>> => { self.inner.engine.ensure_snapshot().await?; let snap = self.pin_read_snapshot(); let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, key), snap.read_ts()).await? else { return Ok(None); }; drop(snap); if is_idem_value_expired(&raw, now_unix_ms()) { return Ok(None); } self.inner.engine.ensure_external_read_durable(cts).await?; Ok(Some((decode_idem_value(&raw).1, cts))) };
         pub async fn lookup_tx_receipt(tid: TenantId, tx_id: &str) -> DbResult<TxReceiptStatus> => {
+            self.inner.engine.ensure_snapshot().await?;
             let snap = self.pin_read_snapshot();
             let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), snap.read_ts()).await? else {
                 return Ok(TxReceiptStatus::NotFound);
