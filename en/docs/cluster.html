@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Multi-Raft clusters · SimpleDB Documentation</title>
-  <meta name="description" content="SimpleDB v2.4.0 Documentation · Operations · Multi-Raft clusters">
+  <meta name="description" content="SimpleDB v2.5.0 Documentation · Operations · Multi-Raft clusters">
   <link rel="alternate" hreflang="zh-CN" href="../docs/cluster.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="Documentation navigation">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.4.0</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.0</a></div>
     <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" aria-current="page">Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a>
     <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -44,7 +44,7 @@
 <p>Meta uses group 1. Stream names determine initial Data group numbering. Each group starts on three independent hosts. Use <code>require_three_zones</code> to require three known zones instead of the default <code>prefer_zone</code>. Choose balanced or strict recovery before bootstrap.</p>
 <h2 id="part-2">Consensus runtime</h2>
 <p>The consensus layer uses raft-rs and Raft Engine. Meta and Data have separate Tokio runtimes, synchronous logs and send budgets. Votes, heartbeats and ReadIndex retain reserved capacity while snapshots have their own limits.</p>
-<p>One writer owns each group in a log engine. The node persists entries, HardState and required snapshots before sending dependent responses. A storage or checksum error isolates the replica. Preserve the volume and verify the remaining voters before attempting recovery.</p>
+<p>One writer owns each group in a log engine. The node persists entries, HardState and required snapshots before sending dependent responses. A storage or checksum error isolates the replica. Preserve the volume and verify the remaining voters before attempting recovery. Since v2.5.0, Data Raft journals prefill recycled WAL files by default (160 MiB recycle cap, controllable via <code>SIMPLEDB_RAFT_PREFILL_WAL=0</code>) to avoid file-allocation stalls on the write hot path while keeping Meta journals lightweight.</p>
 <h2 id="part-3">Build, bootstrap and restart</h2>
 <p>Build the server with a Rust toolchain that supports Edition 2024.</p>
 <div class="snippet"><div class="codebar">SH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>cargo build <span class="hljs-attr">--locked</span> <span class="hljs-attr">-p</span> simpledb-bin <span class="hljs-attr">--bin</span> simpledb
@@ -120,7 +120,7 @@ simpledb cluster gc-native <span class="hljs-string">&quot;<span class="hljs-var
 <p>Strict mode waits for a published recovery proof that covers the transaction. An internal apply signal alone cannot confirm the client outcome. Monitor the last protected position, the current publisher, S3 conditional updates and pending requests. Check the original receipt before retrying after a timeout.</p>
 <p>If publication stalls, preserve the local Raft volumes and fix the storage or ownership issue. Verify the recovery chain and the gap between applied, visible and protected positions before resuming traffic.</p>
 <h2 id="part-12">Pipeline and workload reconciliation</h2>
-<p>Measure offered load, completed operations, queue growth, durable positions and recovery after restart. Use an isolated benchmark environment and a new output directory. The following example runs the two-phase baseline.</p>
+<p>Measure offered load, completed operations, queue growth, durable positions and recovery after restart. Write-wave batching tracks <code>sync::Lane</code> disk activity—dispatching immediately when idle and coalescing concurrent writes while <code>fdatasync</code> is active—while leader-lease reads await local apply catch-up without an extra quorum RTT and Balanced mode batches background <code>Decide</code> steps (Strict stays unbatched). Use an isolated benchmark environment and a new output directory. The following example runs the two-phase baseline.</p>
 <div class="snippet"><div class="codebar">SH<button type="button" class="copy" aria-label="Copy code" title="Copy code"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py <span class="hljs-string">&quot;<span class="hljs-variable">$BINARY</span>&quot;</span> \
   <span class="hljs-attr">--mode</span> balanced <span class="hljs-attr">--nodes</span> 3 <span class="hljs-attr">--groups</span> 12 <span class="hljs-attr">--partitions</span> 12 <span class="hljs-attr">--output</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NEW_DIR</span>&quot;</span> \
   <span class="hljs-attr">--rows</span> 12000 <span class="hljs-attr">--clients</span> 16 <span class="hljs-attr">--cross-every</span> 5 <span class="hljs-attr">--receipts</span> <span class="hljs-attr">--require-all</span> \
@@ -173,7 +173,7 @@ simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-va
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.4.0</a>
+  <a href="changelog.html">v2.5.0</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">

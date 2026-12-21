@@ -33,6 +33,9 @@
         <a class="button" href="https://github.com/SamuelSupe/simpledb/releases/latest"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg> Latest release <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       </div>
       <section class="change">
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.0">v2.5.0</a></strong><time>2026-12-21</time></div>
+        <div><h2>End-to-end OLTP, star-join and proxy performance</h2><p>Data Raft WAL recycle prefill and sync-aligned wave batching accelerate concurrent writes and sustained mixed workloads. Star-schema dictionary broadcast pushdown, batched IN lookups, unified ordered LIMIT scans and STORED JSON batch inserts speed up OLAP and bulk loads, while leader-lease apply-wait and compact binary proxy framing cut read latency.</p><a class="more" href="docs/cluster.html#part-12">Explore Multi-Raft pipeline tuning <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
+      </section><section class="change">
         <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.4.0">v2.4.0</a></strong><time>2026-12-20</time></div>
         <div><h2>Studio console and SQL diagnostics</h2><p>Bind parameters, inspect plans and export filtered results in Studio. Compare latency by SQL template and follow a trace from the MySQL proxy to the database. This release also fixes temporary table shadowing, transaction receipts and numeric precision in backups.</p><a class="more" href="docs/operations.html#part-6">Investigate slow queries in Studio <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section><section class="change">
@@ -52,7 +55,7 @@
     </main>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.4.0</a>
+  <a href="changelog.html">v2.5.0</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">
