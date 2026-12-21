@@ -64,13 +64,81 @@ fn key(tid: TenantId, id: &str) -> Bytes {
     codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(id))
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn next_fast_u128() -> u128 {
+    use std::cell::Cell;
+    thread_local! {
+        static STATE: Cell<[u64; 2]> = Cell::new({
+            let (a, b) = Uuid::new_v4().as_u64_pair();
+            [a | 1, b | 1]
+        });
+    }
+    STATE.with(|c| {
+        let mut s = c.get();
+        let mut x = s[0];
+        let y = s[1];
+        s[0] = y;
+        x ^= x << 23;
+        s[1] = x ^ y ^ (x >> 17) ^ (y >> 26);
+        let lo = s[1].wrapping_add(y);
+        let mut z = lo.wrapping_add(0x9e3779b97f4a7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let hi = z ^ (z >> 31);
+        c.set(s);
+        ((hi as u128) << 64) | (lo as u128)
+    })
+}
+
+#[inline]
+fn fill_receipt_key_prefix(tid: TenantId, buf: &mut [u8; 53]) {
+    buf[0] = codec::NS_TENANT;
+    buf[1..9].copy_from_slice(&tid.to_be_bytes());
+    buf[9] = codec::TENANT_NS_CATALOG;
+    buf[10..15].copy_from_slice(b"idem/");
+    buf[15..21].copy_from_slice(codec::TX_RECEIPT_KEY_PREFIX.as_bytes());
+}
+
+#[inline]
+fn encode_hex_u128(v: u128, out: &mut [u8]) {
+    let bytes = v.to_be_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
+fn choose_slice(tid: TenantId, initial: &str, preferred: impl Fn(&[u8]) -> bool) -> String {
+    let init_key = key(tid, initial);
+    if preferred(init_key.as_ref()) {
+        return initial.to_owned();
+    }
+    // Zero-allocation stack-buffer search (up to 512 tries -> <1e-18 miss rate on 12 shards,
+    // eliminating silent single-shard -> 2PC fallback cascades on hot keys).
+    let mut buf = [0u8; 53];
+    fill_receipt_key_prefix(tid, &mut buf);
+    for _ in 0..512 {
+        let v = next_fast_u128();
+        encode_hex_u128(v, &mut buf[21..53]);
+        if preferred(&buf) {
+            let cand = std::str::from_utf8(&buf[21..53]).expect("ascii hex").to_owned();
+            debug_assert_eq!(key(tid, &cand).as_ref(), &buf[..]);
+            return cand;
+        }
+    }
+    initial.to_owned()
+}
+
 fn choose(tid: TenantId, initial: &str, preferred: impl Fn(&Bytes) -> bool) -> String {
     if !preferred(&key(tid, initial)) {
-        // Bound work even for many groups and sparse placement maps.
-        for _ in 0..64 {
-            let candidate = Uuid::new_v4().simple().to_string();
-            if preferred(&key(tid, &candidate)) {
-                return candidate;
+        for _ in 0..512 {
+            let mut hex = [0u8; 32];
+            encode_hex_u128(next_fast_u128(), &mut hex);
+            let candidate = std::str::from_utf8(&hex).expect("ascii hex");
+            if preferred(&key(tid, candidate)) {
+                return candidate.to_owned();
             }
         }
     }
@@ -86,6 +154,14 @@ impl Generated {
     /// or reassign an ID after a retry, timeout or ambiguous response.
     pub fn place(&self, tid: TenantId, preferred: impl Fn(&Bytes) -> bool) -> Bytes {
         let selected = self.assigned.get_or_init(|| choose(tid, &self.initial, preferred));
+        key(tid, selected)
+    }
+
+    /// Zero-allocation slice-predicate variant of [`Self::place`].
+    pub fn place_slice(&self, tid: TenantId, preferred: impl Fn(&[u8]) -> bool) -> Bytes {
+        let selected = self
+            .assigned
+            .get_or_init(|| choose_slice(tid, &self.initial, preferred));
         key(tid, selected)
     }
 }
@@ -114,5 +190,25 @@ mod tests {
         })
         .await;
         assert!(current().is_none());
+    }
+
+    #[tokio::test]
+    async fn place_slice_matches_encode_idem_key_and_hits_target_shard() {
+        use sha2::{Digest, Sha256};
+        for target in 0u16..12 {
+            scope(async move {
+                let original = generate(true);
+                let receipt = current().unwrap();
+                let placed = receipt.place_slice(7, |k| {
+                    let h = Sha256::digest(k);
+                    (u16::from_be_bytes([h[0], h[1]]) % 12) == target
+                });
+                let h = Sha256::digest(&placed);
+                assert_eq!(u16::from_be_bytes([h[0], h[1]]) % 12, target);
+                let final_id = response_id(&original).unwrap();
+                assert_eq!(placed, key(7, &final_id));
+            })
+            .await;
+        }
     }
 }

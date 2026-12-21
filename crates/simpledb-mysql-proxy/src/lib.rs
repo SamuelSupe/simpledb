@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod interceptor;
 pub mod protocol;
+pub mod route_cache;
 pub mod session;
 pub mod upstream;
 pub use config::{MysqlProxyConfig, ProxyError, ProxyMetrics, ProxyResult, StaticUserEntry};

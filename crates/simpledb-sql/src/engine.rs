@@ -1,7 +1,10 @@
 use crate::cbo::AutoAnalyzeTracker;
 use crate::executor::{self as ex, ExecCtx, ExecutionOutput};
 use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
-use crate::fast_read::{FastReadTemplate, compile_fast_read, execute_fast_lease_point_read, execute_fast_read};
+use crate::fast_read::{
+    FastReadTemplate, compile_fast_read, execute_fast_lease_point_read,
+    execute_fast_lease_range_read, execute_fast_read,
+};
 use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index_with_receipt};
 use crate::parser::classify_statement;
 use crate::parser::{ExtendedCommand as EC, ParsedSql, StatementKind, classify_sql};
@@ -404,9 +407,9 @@ impl SqlEngine {
                     if self.distributed.get().is_some()
                         && idem.is_none()
                         && opts.idempotency_key.is_none()
-                        && let Some(ref rid) = opts.tx_receipt_id
                     {
                         self.check_writable(t)?;
+                        let rid = opts.tx_receipt_id.as_deref().unwrap_or("");
                         if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
                             &batch,
                             e,
@@ -435,7 +438,7 @@ impl SqlEngine {
                         sql: sql.to_owned(),
                     });
                     let to = clamp_to(t, opts.timeout_ms, None);
-                    let terminal = opts.tx_receipt_id.is_some() && idem.is_none() && opts.idempotency_key.is_none();
+                    let terminal = idem.is_none() && opts.idempotency_key.is_none();
                     let deadline = Instant::now() + to;
                     for att in 1..=16u64 {
                         if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -611,18 +614,25 @@ impl SqlEngine {
                 && plan.1 == Sk::ReadOnly
                 && opts.tx_id.is_none()
                 && opts.as_of_lsn.is_none()
-                && let Some(tpl) = plan.2.as_ref().filter(|tpl| tpl.is_single_col_eq())
+                && let Some(tpl) = plan
+                    .2
+                    .as_ref()
+                    .filter(|tpl| tpl.is_single_col_eq() || tpl.is_pk_range_limit())
             {
                 let now = Instant::now();
                 let dl = now.checked_add(to).unwrap_or(now);
-                let f = Box::pin(execute_fast_lease_point_read(
-                    tpl, e, &self.cat, &self.tmem, t, db, opts.min_lsn, p, dl,
-                ));
                 let ep = e.tenant_catalog_meta(tid).0;
-                let fast = if tpl.needs_async_timeout(to, tid, db, ep) {
-                    with_timeout_or_cancel(to, Some(&aq), f).await?
+                let need_to = tpl.needs_async_timeout(to, tid, db, ep);
+                let fast = if tpl.is_single_col_eq() {
+                    let f = Box::pin(execute_fast_lease_point_read(
+                        tpl, e, &self.cat, &self.tmem, t, db, opts.min_lsn, p, dl,
+                    ));
+                    if need_to { with_timeout_or_cancel(to, Some(&aq), f).await? } else { f.await? }
                 } else {
-                    f.await?
+                    let f = Box::pin(execute_fast_lease_range_read(
+                        tpl, e, &self.cat, &self.tmem, t, db, opts.min_lsn, p, dl,
+                    ));
+                    if need_to { with_timeout_or_cancel(to, Some(&aq), f).await? } else { f.await? }
                 };
                 if let Some(mut out) = fast {
                     let n = out.rows.len() as u64;
@@ -642,10 +652,10 @@ impl SqlEngine {
                 && opts.idempotency_key.is_none()
                 && !plan.0.dml_ignore
                 && plan.0.extended.is_none()
-                && let Some(ref rid) = opts.tx_receipt_id
                 && let Some(tpl) = plan.3.as_ref()
             {
                 self.check_writable(t)?;
+                let rid = opts.tx_receipt_id.as_deref().unwrap_or("");
                 if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_single_write_direct(
                     tpl,
                     e,
@@ -784,7 +794,7 @@ impl SqlEngine {
             Box::pin(async {
                 // RR may invalidate a waiting writer's snapshot even after it
                 // acquires the row lock. Restart only before commit dispatch.
-                let terminal = opts.tx_receipt_id.is_some() && idem.is_none() && opts.idempotency_key.is_none()
+                let terminal = idem.is_none() && opts.idempotency_key.is_none()
                     && plan.0.extended.is_none() && matches!(&plan.0.statements[..], [St::Insert(_) | St::Update(_) | St::Delete(_)]);
                 let attempts = if matches!(plan.1, Sk::Write) { 16 } else { 4 };
                 let deadline = Instant::now() + to;

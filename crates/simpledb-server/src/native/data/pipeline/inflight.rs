@@ -11,7 +11,7 @@ const MAX_TOTAL_WAVES: usize = 3;
 pub(super) enum CmdKind {
     Single,
     Wave(usize),
-    FastWave(usize),
+    FastWave { entries: usize, replies: usize },
 }
 
 pub(super) struct ReplyPermit {
@@ -66,18 +66,20 @@ impl Batch {
         for (result, kind) in results.into_iter().zip(self.cmd_kinds) {
             stable &= matches!(&result, Ok(ack) if ack.position.term == self.term);
             match kind {
-                CmdKind::FastWave(count) => {
+                CmdKind::FastWave { entries, replies } => {
                     let wave_res: DbResult<Position> =
                         result.as_ref().map_err(Clone::clone).and_then(|ack| {
                             match decode::<DbResult<ResultData>>(&ack.result)?? {
-                                ResultData::FastWave(n) if n as usize == count => Ok(ack.position),
+                                ResultData::FastWave(n) if n as usize == entries => {
+                                    Ok(ack.position)
+                                }
                                 _ => Err(crate::cor_err("unexpected packed fast wave reply")),
                             }
                         });
                     match wave_res {
                         Ok(pos) => {
                             let raft_us = self.before.elapsed().as_micros() as u64;
-                            for _ in 0..count {
+                            for _ in 0..replies {
                                 let Some(p) = replies_iter.next() else { break };
                                 slot.pipeline.retain_unknown(&result, p.hold);
                                 if trace {
@@ -92,7 +94,7 @@ impl Batch {
                             }
                         }
                         Err(e) => {
-                            for _ in 0..count {
+                            for _ in 0..replies {
                                 let Some(p) = replies_iter.next() else { break };
                                 slot.pipeline.retain_unknown(&result, p.hold);
                                 errors += 1;
@@ -216,9 +218,16 @@ impl Prefix {
         bytes: u64,
         low: u64,
     ) -> Option<Self> {
+        let expected_replies: usize = planned
+            .iter()
+            .map(|item| match item {
+                PlannedItem::Fast { entry, .. } => 1 + entry.extra_receipts.len(),
+                _ => 1,
+            })
+            .sum();
         if base.term() != term
             || planned.is_empty()
-            || planned.len() != replies.len()
+            || expected_replies != replies.len()
             || cur.closing.is_some()
             || cur.activated.is_none()
             || cur.protected_index == 0
@@ -268,10 +277,12 @@ impl Prefix {
         let mut ids = BTreeSet::new();
         let mut keys = BTreeSet::new();
         let mut fast_update_keys = fast_update_row_keys.clone();
-        for (item, r) in planned.iter().zip(replies) {
+        for r in replies {
             if !ids.insert(r.id) {
                 return None;
             }
+        }
+        for item in planned {
             match item {
                 PlannedItem::Fast {
                     round,
@@ -296,7 +307,14 @@ impl Prefix {
                             keys.insert(rk.clone());
                         }
                     }
-                    keys.insert(entry.receipt_key.clone());
+                    if !entry.receipt_key.is_empty() {
+                        keys.insert(entry.receipt_key.clone());
+                    }
+                    for (erk, _) in &entry.extra_receipts {
+                        if !erk.is_empty() {
+                            keys.insert(erk.clone());
+                        }
+                    }
                 }
                 PlannedItem::FastBatch {
                     round,
@@ -305,6 +323,7 @@ impl Prefix {
                     guard: g,
                     instance,
                     rows,
+                    extra_writes,
                     receipt_key,
                     ..
                 } => {
@@ -322,7 +341,15 @@ impl Prefix {
                         }
                         keys.insert(rk.clone());
                     }
-                    keys.insert(receipt_key.clone());
+                    for (ek, _) in extra_writes {
+                        if fast_update_row_keys.contains(ek) {
+                            return None;
+                        }
+                        keys.insert(ek.clone());
+                    }
+                    if !receipt_key.is_empty() {
+                        keys.insert(receipt_key.clone());
+                    }
                 }
                 PlannedItem::Step(Step::Start { plan, writes, .. }) => {
                     if plan.protocol != Protocol::One
@@ -426,7 +453,7 @@ impl Prefix {
             return false;
         }
         let rck = fop.receipt_key();
-        if self.keys.contains(rck) || self.fast_update_keys.contains(rck) {
+        if !rck.is_empty() && (self.keys.contains(rck) || self.fast_update_keys.contains(rck)) {
             return false;
         }
         if fop.is_atomic_update() {
@@ -474,12 +501,17 @@ impl Worker {
         // `sync::Lane` (up to 16 items until `fdatasync` completes or 1ms cap), or spend 180us
         // collecting up to 8 items when the journal is idle. Racing `head_finish` in `drain`'s
         // `tokio::select!` ensures 0us extra wait if Wave 1 completes earlier.
-        if !base_state.guarded && self.width > 1 {
-            let sync_target = 16.min(self.width);
+        let first_is_batch = pending
+            .buffer
+            .front()
+            .and_then(|w| w.fast_op.as_ref())
+            .is_some_and(FastWriteOp::is_insert_batch);
+        if !base_state.guarded && !first_is_batch && self.width > 1 {
+            let sync_target = 32.min(self.width);
             if self.peer.journal_syncing() && pending.buffer.len() < sync_target {
                 let idle = self.peer.wait_journal_idle();
                 tokio::pin!(idle);
-                let deadline = tokio::time::sleep(Duration::from_micros(1000));
+                let deadline = tokio::time::sleep(Duration::from_micros(350));
                 tokio::pin!(deadline);
                 while pending.buffer.len() < sync_target && !slot.pipeline.waiting() {
                     tokio::select! {
@@ -527,6 +559,51 @@ impl Worker {
         };
         let m = &slot.machine;
         let mut reserve_budget = data.wave_budget(&self.dr, &self.path).ok();
+        let mut fold_slots: HashMap<Bytes, usize> = HashMap::new();
+        let mut fold_hdr: Option<(u64, u64, u64, ClockGuard)> = None;
+        // Parallel prefetch of distinct queued single-row fast write keys not yet in wave_overlay.
+        let prefetch_vis_ts = m.cursor().visible_ts;
+        let mut prefetched: HashMap<Bytes, Option<Bytes>> = HashMap::new();
+        {
+            let mut seen_ins: BTreeSet<Bytes> = BTreeSet::new();
+            let mut ins_keys: Vec<Bytes> = Vec::new();
+            let mut seen_upd: BTreeSet<Bytes> = BTreeSet::new();
+            let mut upd_keys: Vec<Bytes> = Vec::new();
+            for w in pending.buffer.iter().take(self.width) {
+                if let Some(ref fop) = w.fast_op
+                    && let Some(rk) = fop.single_row_key()
+                    && !state.wave_overlay.contains_key(rk)
+                {
+                    if fop.is_insert() {
+                        if seen_ins.insert(rk.clone()) {
+                            ins_keys.push(rk.clone());
+                        }
+                    } else if seen_upd.insert(rk.clone()) {
+                        upd_keys.push(rk.clone());
+                    }
+                }
+            }
+            if !ins_keys.is_empty() {
+                let refs: Vec<&[u8]> = ins_keys.iter().map(Bytes::as_ref).collect();
+                if matches!(m.any_live_row_exists(&refs, prefetch_vis_ts).await, Ok(false)) {
+                    prefetched.reserve(ins_keys.len());
+                    for rk in ins_keys {
+                        prefetched.insert(rk, None);
+                    }
+                }
+            }
+            if upd_keys.len() >= 2 {
+                let futs = upd_keys
+                    .iter()
+                    .map(|rk| m.read_live_row(rk, prefetch_vis_ts));
+                if let Ok(vals) = futures::future::try_join_all(futs).await {
+                    prefetched.reserve(upd_keys.len());
+                    for (rk, val) in upd_keys.into_iter().zip(vals) {
+                        prefetched.insert(rk, val);
+                    }
+                }
+            }
+        }
         for i in 0..self.width {
             if i == pending.buffer.len() {
                 let Ok(w) = pending.rx.try_recv() else { break };
@@ -546,19 +623,26 @@ impl Worker {
                     instance,
                     schema: schema_ver,
                     rows,
+                    extra_writes,
                     receipt_key,
                     receipt_val,
                     ..
                 } = fop
                 {
-                    if rows.is_empty() || rows.len() > 4096 {
+                    if rows.is_empty() || rows.len() > 4096 || extra_writes.len() > 16_384 {
                         break;
                     }
-                    let mut check_keys: Vec<&[u8]> = Vec::with_capacity(rows.len() + 1);
+                    let mut check_keys: Vec<&[u8]> =
+                        Vec::with_capacity(rows.len() + extra_writes.len() + 1);
                     for (rk, _) in rows {
                         check_keys.push(rk.as_ref());
                     }
-                    check_keys.push(receipt_key.as_ref());
+                    for (ek, _) in extra_writes {
+                        check_keys.push(ek.as_ref());
+                    }
+                    if !receipt_key.is_empty() {
+                        check_keys.push(receipt_key.as_ref());
+                    }
                     let Some((round, epoch, visible_ts, guard)) =
                         m.check_fast_write_gate(*instance, *schema_ver, min_ts, &check_keys)
                     else {
@@ -588,16 +672,14 @@ impl Worker {
                         break;
                     }
                     if !to_probe.is_empty() {
-                        let checks = to_probe
-                            .into_iter()
-                            .map(|rk| m.read_live_row(rk, visible_ts));
-                        match futures::future::try_join_all(checks).await {
-                            Ok(results) if results.iter().all(Option::is_none) => {}
+                        match m.any_live_row_exists(&to_probe, visible_ts).await {
+                            Ok(false) => {}
                             _ => break,
                         }
                     }
                     let incoming: u64 = rows
                         .iter()
+                        .chain(extra_writes.iter())
                         .map(|(k, v)| (k.len() + v.len()) as u64)
                         .sum::<u64>()
                         .saturating_add((receipt_key.len() + receipt_val.len()) as u64);
@@ -619,8 +701,15 @@ impl Worker {
                         state.keys.insert(rk.clone());
                         state.wave_overlay.insert(rk.clone(), Some(rv.clone()));
                     }
-                    candidate.keys.insert(receipt_key.clone());
-                    state.keys.insert(receipt_key.clone());
+                    for (ek, ev) in extra_writes {
+                        candidate.keys.insert(ek.clone());
+                        state.keys.insert(ek.clone());
+                        state.wave_overlay.insert(ek.clone(), Some(ev.clone()));
+                    }
+                    if !receipt_key.is_empty() {
+                        candidate.keys.insert(receipt_key.clone());
+                        state.keys.insert(receipt_key.clone());
+                    }
                     state.ids.insert(w.fast_id);
                     let item = PlannedItem::FastBatch {
                         round,
@@ -633,6 +722,7 @@ impl Worker {
                         instance: *instance,
                         commit_ts,
                         rows: rows.clone(),
+                        extra_writes: extra_writes.clone(),
                         receipt_key: receipt_key.clone(),
                         receipt_val: receipt_val.clone(),
                     };
@@ -641,6 +731,8 @@ impl Worker {
                     state.high = commit_ts;
                     state.bytes = next_bytes;
                     candidate.low = candidate.low.min(commit_ts);
+                    fold_slots.clear();
+                    fold_hdr = None;
                     planned_items.push(item);
                     candidate.items.push((hold, Some((commit_ts, aff))));
                     continue;
@@ -664,11 +756,17 @@ impl Worker {
                     } => (*tenant, *instance, *schema, row_key.clone(), receipt_key.clone()),
                     FastWriteOp::InsertBatch { .. } => unreachable!(),
                 };
+                let gate_keys_buf: [&[u8]; 2] = [&row_key, &receipt_key];
+                let gate_keys: &[&[u8]] = if receipt_key.is_empty() {
+                    &gate_keys_buf[..1]
+                } else {
+                    &gate_keys_buf[..]
+                };
                 let Some((round, epoch, visible_ts, guard)) = m.check_fast_write_gate(
                     instance,
                     schema_ver,
                     min_ts,
-                    &[&row_key, &receipt_key],
+                    gate_keys,
                 ) else {
                     break;
                 };
@@ -679,83 +777,142 @@ impl Worker {
                 else {
                     break;
                 };
-                let (row_pair, receipt_val, incoming, affected, next_overlay) = match fop {
-                    FastWriteOp::Insert {
-                        row_key,
-                        row_val,
-                        receipt_key,
-                        receipt_val,
-                        ..
-                    } => {
-                        let exists = match state.wave_overlay.get(row_key) {
-                            Some(v) => v.is_some(),
-                            None => match m.read_live_row(row_key, visible_ts).await {
-                                Ok(v) => v.is_some(),
-                                Err(_) => break,
-                            },
-                        };
-                        if exists {
-                            break;
-                        }
-                        let incoming = (row_key.len()
-                            + row_val.len()
-                            + receipt_key.len()
-                            + receipt_val.len()) as u64;
-                        (
-                            Some((row_key.clone(), row_val.clone())),
-                            receipt_val.clone(),
-                            incoming,
-                            1u64,
-                            Some((row_key.clone(), Some(row_val.clone()))),
-                        )
-                    }
-                    FastWriteOp::AtomicUpdate {
-                        row_key,
-                        expected_cols,
-                        patches,
-                        receipt_key,
-                        receipt_val,
-                        ..
-                    } => {
-                        let cur_val = match state.wave_overlay.get(row_key) {
-                            Some(v) => v.clone(),
-                            None => match m.read_live_row(row_key, visible_ts).await {
-                                Ok(v) => v,
-                                Err(_) => break,
-                            },
-                        };
-                        match cur_val {
-                            None => {
-                                let incoming = (receipt_key.len() + receipt_val.len()) as u64;
-                                (None, receipt_val.clone(), incoming, 0u64, None)
+                let (row_pair, receipt_val, incoming, affected, next_overlay, foldable_update) =
+                    match fop {
+                        FastWriteOp::Insert {
+                            row_key,
+                            row_val,
+                            receipt_key,
+                            receipt_val,
+                            ..
+                        } => {
+                            let exists = match state.wave_overlay.get(row_key) {
+                                Some(v) => v.is_some(),
+                                None if visible_ts == prefetch_vis_ts
+                                    && prefetched.contains_key(row_key) =>
+                                {
+                                    prefetched[row_key].is_some()
+                                }
+                                None => match m.any_live_row_exists(&[row_key.as_ref()], visible_ts).await {
+                                    Ok(v) => v,
+                                    Err(_) => break,
+                                },
+                            };
+                            if exists {
+                                break;
                             }
-                            Some(old_bytes) => {
-                                let Ok(Some(new_bytes)) =
-                                    simpledb_common::codec::patch_encoded_row(
-                                        &old_bytes,
-                                        *expected_cols as usize,
-                                        patches,
+                            let incoming = (row_key.len()
+                                + row_val.len()
+                                + receipt_key.len()
+                                + receipt_val.len()) as u64;
+                            (
+                                Some((row_key.clone(), row_val.clone())),
+                                receipt_val.clone(),
+                                incoming,
+                                1u64,
+                                Some((row_key.clone(), Some(row_val.clone()))),
+                                false,
+                            )
+                        }
+                        FastWriteOp::AtomicUpdate {
+                            row_key,
+                            expected_cols,
+                            patches,
+                            receipt_key,
+                            receipt_val,
+                            ..
+                        } => {
+                            let cur_val = match state.wave_overlay.get(row_key) {
+                                Some(v) => v.clone(),
+                                None if visible_ts == prefetch_vis_ts
+                                    && prefetched.contains_key(row_key) =>
+                                {
+                                    prefetched[row_key].clone()
+                                }
+                                None => match m.read_live_row(row_key, visible_ts).await {
+                                    Ok(v) => v,
+                                    Err(_) => break,
+                                },
+                            };
+                            match cur_val {
+                                None => {
+                                    let incoming = (receipt_key.len() + receipt_val.len()) as u64;
+                                    (None, receipt_val.clone(), incoming, 0u64, None, false)
+                                }
+                                Some(old_bytes) => {
+                                    let Ok(Some(new_bytes)) =
+                                        simpledb_common::codec::patch_encoded_row(
+                                            &old_bytes,
+                                            *expected_cols as usize,
+                                            patches,
+                                        )
+                                    else {
+                                        break;
+                                    };
+                                    let incoming = (row_key.len()
+                                        + new_bytes.len()
+                                        + receipt_key.len()
+                                        + receipt_val.len())
+                                        as u64;
+                                    (
+                                        Some((row_key.clone(), new_bytes.clone())),
+                                        receipt_val.clone(),
+                                        incoming,
+                                        1u64,
+                                        Some((row_key.clone(), Some(new_bytes))),
+                                        true,
                                     )
-                                else {
-                                    break;
-                                };
-                                let incoming = (row_key.len()
-                                    + new_bytes.len()
-                                    + receipt_key.len()
-                                    + receipt_val.len())
-                                    as u64;
-                                (
-                                    Some((row_key.clone(), new_bytes.clone())),
-                                    receipt_val.clone(),
-                                    incoming,
-                                    1u64,
-                                    Some((row_key.clone(), Some(new_bytes))),
-                                )
+                                }
                             }
                         }
+                        FastWriteOp::InsertBatch { .. } => unreachable!(),
+                    };
+                let hdr_key = (round, epoch, schema_ver, guard);
+                if fold_hdr != Some(hdr_key) {
+                    fold_slots.clear();
+                    fold_hdr = Some(hdr_key);
+                }
+                if foldable_update
+                    && let Some((ref rk, ref rv)) = row_pair
+                    && let Some(&slot_idx) = fold_slots.get(rk)
+                    && let Some(PlannedItem::Fast { entry, .. }) = planned_items.get_mut(slot_idx)
+                    && entry.tenant == tenant
+                    && entry.instance == instance
+                    && entry.row_key.as_ref() == Some(rk)
+                    && min_ts < entry.commit_ts
+                    && entry.extra_receipts.len() < 256
+                {
+                    let prev_len = entry.row_val.as_ref().map_or(0, Bytes::len);
+                    let delta_bytes = (receipt_key.len() + receipt_val.len()) as u64
+                        + rv.len().saturating_sub(prev_len) as u64;
+                    let Some(next_bytes) = state.bytes.checked_add(delta_bytes) else {
+                        break;
+                    };
+                    let Ok(hold) = (if let Some(ref mut wb) = reserve_budget {
+                        data.reserve_in_wave(slot, &self.dr, &self.path, wb, delta_bytes, state.bytes)
+                    } else {
+                        data.reserve(slot, &self.dr, &self.path, delta_bytes, state.bytes)
+                    }) else {
+                        break;
+                    };
+                    let shared_ts = entry.commit_ts;
+                    entry.row_val = Some(rv.clone());
+                    entry
+                        .extra_receipts
+                        .push((receipt_key.clone(), receipt_val));
+                    if !receipt_key.is_empty() {
+                        candidate.keys.insert(receipt_key.clone());
+                        state.keys.insert(receipt_key);
                     }
-                    FastWriteOp::InsertBatch { .. } => unreachable!(),
-                };
+                    state.ids.insert(w.fast_id);
+                    state.fast_update_keys.insert(row_key);
+                    if let Some((k, v)) = next_overlay {
+                        state.wave_overlay.insert(k, v);
+                    }
+                    state.bytes = next_bytes;
+                    candidate.items.push((hold, Some((shared_ts, affected))));
+                    continue;
+                }
                 let Some(next_bytes) = state.bytes.checked_add(incoming) else {
                     break;
                 };
@@ -772,7 +929,9 @@ impl Worker {
                 if let Some((ref rk, _)) = row_pair {
                     candidate.keys.insert(rk.clone());
                 }
-                candidate.keys.insert(receipt_key.clone());
+                if !receipt_key.is_empty() {
+                    candidate.keys.insert(receipt_key.clone());
+                }
                 let (row_key_opt, row_val_opt) = match row_pair {
                     Some((rk, rv)) => (Some(rk), Some(rv)),
                     None => (None, None),
@@ -792,10 +951,16 @@ impl Worker {
                         row_val: row_val_opt,
                         receipt_key: receipt_key.clone(),
                         receipt_val,
+                        extra_receipts: Vec::new(),
                     },
                 };
                 state.ids.insert(w.fast_id);
-                state.keys.insert(receipt_key);
+                if !receipt_key.is_empty() {
+                    state.keys.insert(receipt_key);
+                }
+                if foldable_update {
+                    fold_slots.insert(row_key.clone(), planned_items.len());
+                }
                 if fop.is_atomic_update() {
                     state.fast_update_keys.insert(row_key);
                 } else {
@@ -889,10 +1054,12 @@ impl Worker {
             state.high = next_commit;
             state.bytes = next_bytes;
             candidate.low = candidate.low.min(next_commit);
+            fold_slots.clear();
+            fold_hdr = None;
             planned_items.push(PlannedItem::Step(step));
             candidate.items.push((hold, None));
         }
-        if planned_items.len() < minimum
+        if candidate.items.len() < minimum
             || slot.pipeline.waiting()
             || !self.peer.is_leader_fast()
             || self.peer.current_term() != state.base.term()

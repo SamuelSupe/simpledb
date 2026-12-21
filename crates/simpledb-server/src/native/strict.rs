@@ -56,7 +56,11 @@ impl Cluster {
             .buffer_unordered(16)
             .try_collect::<BTreeMap<_, _>>()
             .await?;
-        let max_fast = 512;
+        let max_fast = if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+            512
+        } else {
+            1024
+        };
         let full = force || r.fast_batches >= max_fast;
         let catalog = windows.values().any(|w| w.needs_cut);
         if !full && !catalog && windows.values().all(|w| w.is_empty()) {

@@ -47,7 +47,8 @@ impl Collector {
             let compatible = if let Some(op) = &w.fast_op {
                 let rck = op.receipt_key();
                 let id_ok = ids.insert(w.fast_id);
-                let rck_ok = !fast_update_keys.contains(rck) && keys.insert(rck.clone());
+                let rck_ok = rck.is_empty()
+                    || (!fast_update_keys.contains(rck) && keys.insert(rck.clone()));
                 let row_ok = if op.is_atomic_update() {
                     let rk = op.single_row_key().expect("atomic update row key");
                     !keys.contains(rk) && {

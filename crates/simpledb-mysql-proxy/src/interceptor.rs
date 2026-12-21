@@ -950,12 +950,16 @@ pub fn parse_show_vars_like(sql: &str, params: &[D]) -> Option<String> {
     }
 }
 pub fn parse_tx_begin(sql: &str) -> Res<(Option<Iso>, Option<bool>)> {
+    let (iso, ro, _) = parse_tx_begin_ex(sql)?;
+    Ok((iso, ro))
+}
+pub fn parse_tx_begin_ex(sql: &str) -> Res<(Option<Iso>, Option<bool>, bool)> {
     let lead = strip_lead(sql);
     let (w1, r1) = next_tok(&lead);
     if ci(w1, "START") {
-        parse_tx_clauses(next_tok(r1).1)
+        parse_tx_clauses_ex(next_tok(r1).1)
     } else {
-        Ok((None, None))
+        Ok((None, None, false))
     }
 }
 pub fn parse_use(sql: &str) -> Res<String> {
@@ -1201,7 +1205,11 @@ fn parse_iso(s: &str) -> Res<Iso> {
     }
 }
 fn parse_tx_clauses(s: &str) -> Res<(Option<Iso>, Option<bool>)> {
-    let (mut iso, mut ro) = (None, None);
+    let (iso, ro, _) = parse_tx_clauses_ex(s)?;
+    Ok((iso, ro))
+}
+fn parse_tx_clauses_ex(s: &str) -> Res<(Option<Iso>, Option<bool>, bool)> {
+    let (mut iso, mut ro, mut snap) = (None, None, false);
     for c in split_top(strip_trail(s), b',') {
         let (w1, r1) = next_tok(c);
         let (w2, r2) = next_tok(r1);
@@ -1216,9 +1224,14 @@ fn parse_tx_clauses(s: &str) -> Res<(Option<Iso>, Option<bool>)> {
             iso = Some(parse_iso(&lvl)?);
         } else if ci(w1, "READ") && eq_any(w2, &["ONLY", "WRITE"]) {
             ro = Some(ci(w2, "ONLY"));
+        } else if ci(w1, "WITH") && ci(w2, "CONSISTENT") {
+            let (w3, _) = next_tok(r2);
+            if ci(w3, "SNAPSHOT") {
+                snap = true;
+            }
         }
     }
-    Ok((iso, ro))
+    Ok((iso, ro, snap))
 }
 fn parse_tx_end(commit: bool, after: &str) -> A {
     let a = strip_comments(after);
@@ -1706,4 +1719,34 @@ pub fn sql_like_ci(val: &str, pat: &str) -> bool {
         }
     }
     pc[pi..].iter().all(|&(c, esc)| !esc && c == '%')
+}
+
+#[cfg(test)]
+mod tx_begin_tests {
+    use super::*;
+
+    #[test]
+    fn parses_begin_and_consistent_snapshot_flags() {
+        assert_eq!(parse_tx_begin_ex("BEGIN").unwrap(), (None, None, false));
+        assert_eq!(
+            parse_tx_begin_ex("START TRANSACTION").unwrap(),
+            (None, None, false)
+        );
+        assert_eq!(
+            parse_tx_begin_ex("START TRANSACTION READ ONLY").unwrap(),
+            (None, Some(true), false)
+        );
+        assert_eq!(
+            parse_tx_begin_ex("START TRANSACTION READ WRITE").unwrap(),
+            (None, Some(false), false)
+        );
+        assert_eq!(
+            parse_tx_begin_ex("START TRANSACTION WITH CONSISTENT SNAPSHOT").unwrap(),
+            (None, None, true)
+        );
+        assert_eq!(
+            parse_tx_begin_ex("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY").unwrap(),
+            (None, Some(true), true)
+        );
+    }
 }

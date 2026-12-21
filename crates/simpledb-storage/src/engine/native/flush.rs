@@ -111,8 +111,18 @@ impl DataMachine {
     pub fn needs_freeze(&self) -> bool {
         let a = self.active.read();
         let g = a.core.state.read();
+        let base = a.core.cfg.memtable_size_bytes;
+        // Stagger MemTable freeze watermarks across groups in Balanced mode (±14%) so
+        // 12 shards never flush/compact in lockstep on the same disk during sustained loads.
+        let threshold = if self.mode == Mode::Balanced && base >= (1 << 20) {
+            const FACTORS: [usize; 5] = [86, 93, 100, 107, 114];
+            let pct = FACTORS[(self.group.id as usize) % FACTORS.len()];
+            base.saturating_mul(pct) / 100
+        } else {
+            base
+        };
         g.1.len() < 4
-            && g.0.approx_size() >= a.core.cfg.memtable_size_bytes
+            && g.0.approx_size() >= threshold
             && !a.state.transactions.busy()
             && (self.mode != Mode::Strict || a.state.pending.is_empty())
     }

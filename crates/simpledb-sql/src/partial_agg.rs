@@ -834,6 +834,7 @@ async fn try_run_vec_agg_morsels(
         zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
         zonemap_blocks_skipped: Some(zm_counter.clone()),
         unordered: true,
+        col_mask: None,
     };
     let mut vb = budget.fork_worker(1);
     let mut worker = crate::vec_batch::VecAggWorker::new(prog, schema, plan);
@@ -963,6 +964,7 @@ async fn exec_partial_agg_subrange(
         zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
         zonemap_blocks_skipped: Some(zm_counter.clone()),
         unordered: true,
+        col_mask: None,
     };
     let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope));
     let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;

@@ -135,7 +135,7 @@ impl Cluster {
     ) -> DbResult<Peer> {
         let group = replica.group.id;
         let created = !self.volume.exists(group);
-        let log = pool.journal();
+        let log = pool.journal_for(group);
         let old = log.binding(group)?;
         if old.as_ref() != Some(&replica) {
             if old.is_none() && !created {

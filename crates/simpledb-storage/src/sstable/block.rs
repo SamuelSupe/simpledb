@@ -1231,10 +1231,18 @@ impl DecodedBlock {
     }
     /// O(log R) zero-copy point lookup for the newest version of `uk` with `ts <= read_ts`.
     pub fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
+        self.lookup_latest_projected(uk, read_ts, None)
+    }
+    pub fn lookup_latest_projected(
+        &self,
+        uk: &[u8],
+        read_ts: Lsn,
+        col_mask: Option<&[bool]>,
+    ) -> R<Option<(Lsn, Ev)>> {
         match &self.inner {
             DecodedBlockKind::Empty => Ok(None),
             DecodedBlockKind::Kv(kv) => kv.lookup_latest(uk, read_ts),
-            DecodedBlockKind::Pax(pax) => pax.lookup_latest(uk, read_ts),
+            DecodedBlockKind::Pax(pax) => pax.lookup_latest_projected(uk, read_ts, col_mask),
         }
     }
     /// Return the last internal key in this block (for fast range/seek bounds checks).
@@ -1335,6 +1343,10 @@ impl PaxBlock {
     #[inline] pub fn row_count(&self) -> usize { self.count }
     #[inline] pub fn col_count(&self) -> usize { self.col_count }
     #[inline] pub fn col_meta(&self, ci: usize) -> Option<&PaxColMeta> { self.cols.get(ci) }
+    #[cfg(test)]
+    pub fn is_col_decoded(&self, ci: usize) -> bool {
+        self.col_cache.get(ci).is_some_and(|c| c.get().is_some())
+    }
     #[inline]
     pub fn col_bytes(&self, ci: usize) -> Option<&[u8]> {
         let m = self.cols.get(ci)?;
@@ -1383,12 +1395,23 @@ impl PaxBlock {
         if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) { return None; }
         Some(&payload[u32_le(offs, ri * 4) as usize..u32_le(offs, (ri + 1) * 4) as usize])
     }
-    /// Append ONLY the raw SQL row bytes (`[col_count | cells...]`) for row index `ri` into `out`.
-    pub fn append_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
+    /// Append ONLY the raw SQL row bytes (`[col_count | cells...]`) for row index `ri` into `out`,
+    /// emitting a 1-byte `NULL` placeholder (without decoding the PAX column stream) for any
+    /// column `ci` explicitly marked `false` in `col_mask`.
+    pub fn append_raw_row_projected_into(
+        &self,
+        ri: usize,
+        col_mask: Option<&[bool]>,
+        out: &mut Vec<u8>,
+    ) -> R<()> {
         out.extend_from_slice(&(self.col_count as u16).to_le_bytes());
         let bm_len = self.count.div_ceil(8);
         let off_bytes = (self.count + 1) * 4;
         for (ci, m) in self.cols.iter().enumerate() {
+            if col_mask.is_some_and(|mask| mask.get(ci) == Some(&false)) {
+                out.push(cell_tags::NULL);
+                continue;
+            }
             if m.kind == PaxColKind::AllNull { out.push(cell_tags::NULL); continue; }
             let stream = self.col_bytes(ci).ok_or_else(|| cor(format!("corrupt PAX v2 column {ci} stream")))?;
             if m.has_nulls && (stream[ri >> 3] & (1u8 << (ri & 7))) == 0 { out.push(cell_tags::NULL); continue; }
@@ -1411,16 +1434,25 @@ impl PaxBlock {
         Ok(())
     }
 
+    /// Append ONLY the raw SQL row bytes (`[col_count | cells...]`) for row index `ri` into `out`.
+    pub fn append_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
+        self.append_raw_row_projected_into(ri, None, out)
+    }
+
     /// Reconstruct ONLY the SQL row bytes (`[col_count | cells...]`) into `out`.
     pub fn reconstruct_raw_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
         out.clear();
         self.append_raw_row_into(ri, out)
     }
 
-    /// Reconstruct the exact bit-identical SST value bytes for row index `ri`
-    /// (raw SQL row for `PAX_MODE_DIRECT_ROW`, or full `MvccWrite::PutInline` wrapper
-    /// for `PAX_MODE_MVCC_INLINE_ROW`).
-    pub fn reconstruct_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
+    /// Reconstruct the SST value bytes for row index `ri`, projecting only columns enabled in
+    /// `col_mask` (if `Some`) so unreferenced wide columns are never decoded or copied.
+    pub fn reconstruct_row_projected_into(
+        &self,
+        ri: usize,
+        col_mask: Option<&[bool]>,
+        out: &mut Vec<u8>,
+    ) -> R<()> {
         out.clear();
         if self.row_mode == PAX_MODE_MVCC_INLINE_ROW {
             let sts_off = self.mvcc_meta_start + ri * 8;
@@ -1429,22 +1461,37 @@ impl PaxBlock {
             let rlen_pos = out.len();
             out.extend_from_slice(&0u64.to_le_bytes());
             let row_start = out.len();
-            self.append_raw_row_into(ri, out)?;
+            self.append_raw_row_projected_into(ri, col_mask, out)?;
             let rlen = (out.len() - row_start) as u64;
             out[rlen_pos..rlen_pos + 8].copy_from_slice(&rlen.to_le_bytes());
             let rb_base = self.mvcc_meta_start + self.count * 8;
             let rb = u8::from((self.key_buf[rb_base + (ri >> 3)] & (1u8 << (ri & 7))) != 0);
             out.push(rb);
         } else {
-            self.append_raw_row_into(ri, out)?;
+            self.append_raw_row_projected_into(ri, col_mask, out)?;
         }
         Ok(())
     }
 
-    pub fn reconstruct_row(&self, ri: usize) -> R<B> {
-        let mut out = Vec::with_capacity(self.col_count * 12 + 2);
-        self.reconstruct_row_into(ri, &mut out)?;
+    /// Reconstruct the exact bit-identical SST value bytes for row index `ri`
+    /// (raw SQL row for `PAX_MODE_DIRECT_ROW`, or full `MvccWrite::PutInline` wrapper
+    /// for `PAX_MODE_MVCC_INLINE_ROW`).
+    pub fn reconstruct_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
+        self.reconstruct_row_projected_into(ri, None, out)
+    }
+
+    pub fn reconstruct_row_projected(&self, ri: usize, col_mask: Option<&[bool]>) -> R<B> {
+        let cap = match col_mask {
+            Some(m) => m.iter().filter(|&&b| b).count() * 12 + self.col_count + 2,
+            None => self.col_count * 12 + 2,
+        };
+        let mut out = Vec::with_capacity(cap);
+        self.reconstruct_row_projected_into(ri, col_mask, &mut out)?;
         Ok(B::from(out))
+    }
+
+    pub fn reconstruct_row(&self, ri: usize) -> R<B> {
+        self.reconstruct_row_projected(ri, None)
     }
 
     #[inline]
@@ -1462,7 +1509,12 @@ impl PaxBlock {
     fn find_key_restart_group(&self, uk: &[u8], ts: Lsn) -> R<usize> {
         find_restart_in(self.key_restart_count, uk, ts, |r| self.key_restart_slice(r))
     }
-    fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
+    fn lookup_latest_projected(
+        &self,
+        uk: &[u8],
+        read_ts: Lsn,
+        col_mask: Option<&[bool]>,
+    ) -> R<Option<(Lsn, Ev)>> {
         ret_if!(self.count == 0, Ok(None));
         let start_r = self.find_key_restart_group(uk, read_ts)?;
         let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(start_r), start_r * self.key_restart_interval, Vec::with_capacity(64));
@@ -1472,7 +1524,11 @@ impl PaxBlock {
             idx += 1;
             if cmp_ik(&key_buf, uk, read_ts).is_lt() { continue; }
             let (ek, kts) = decode_mvcc_key(&key_buf)?;
-            return if ek == uk && kts <= read_ts { Ok(Some((kts, Ev::Put(self.reconstruct_row(ri)?)))) } else { Ok(None) };
+            return if ek == uk && kts <= read_ts {
+                Ok(Some((kts, Ev::Put(self.reconstruct_row_projected(ri, col_mask)?))))
+            } else {
+                Ok(None)
+            };
         }
         Ok(None)
     }
@@ -1604,10 +1660,11 @@ pub(crate) struct OwnedBlockCursor {
     val_is_put: bool,
     val_range: (usize, usize),
     cur_ev: Ev,
+    col_mask: Option<Arc<[bool]>>,
 }
 
 impl OwnedBlockCursor {
-    pub(crate) fn new(blk: Arc<DecodedBlock>) -> Self {
+    pub(crate) fn with_col_mask(blk: Arc<DecodedBlock>, col_mask: Option<Arc<[bool]>>) -> Self {
         let start_pos = match &blk.inner {
             DecodedBlockKind::Empty => 0,
             DecodedBlockKind::Kv(_) => 11,
@@ -1624,6 +1681,7 @@ impl OwnedBlockCursor {
             val_is_put: false,
             val_range: (0, 0),
             cur_ev: Ev::Delete,
+            col_mask,
         }
     }
 
@@ -1730,7 +1788,9 @@ impl OwnedBlockCursor {
                     Ev::Delete
                 }
             }
-            DecodedBlockKind::Pax(pax) => Ev::Put(pax.reconstruct_row(self.cur_idx)?),
+            DecodedBlockKind::Pax(pax) => {
+                Ev::Put(pax.reconstruct_row_projected(self.cur_idx, self.col_mask.as_deref())?)
+            }
         };
         self.val_materialized = true;
         Ok(())
@@ -1764,15 +1824,17 @@ pub(crate) struct OwnedBlockRevCursor {
     cur_group: isize,
     group_keys: Vec<(Vec<u8>, RevValRef)>,
     pos: usize,
+    col_mask: Option<Arc<[bool]>>,
 }
 
 impl OwnedBlockRevCursor {
-    pub(crate) fn new(blk: Arc<DecodedBlock>) -> Self {
+    pub(crate) fn with_col_mask(blk: Arc<DecodedBlock>, col_mask: Option<Arc<[bool]>>) -> Self {
         Self {
             blk,
             cur_group: -1,
             group_keys: Vec::with_capacity(DEFAULT_RESTART_INTERVAL as usize),
             pos: 0,
+            col_mask,
         }
     }
 
@@ -1823,7 +1885,9 @@ impl OwnedBlockRevCursor {
                     Ev::Delete
                 }
             }
-            (DecodedBlockKind::Pax(pax), RevValRef::Pax { ri }) => Ev::Put(pax.reconstruct_row(ri)?),
+            (DecodedBlockKind::Pax(pax), RevValRef::Pax { ri }) => {
+                Ev::Put(pax.reconstruct_row_projected(ri, self.col_mask.as_deref())?)
+            }
             _ => Ev::Delete,
         })
     }

@@ -169,8 +169,6 @@ def bootstrap(c, gate):
 
 
 def run(exe, mode, case):
-    if case == "prepared" and mode != "strict":
-        return
     os.environ["SIMPLEDB_NATIVE_BASELINE"] = "2pc,strict" if case == "prepared" else "2pc"
     c = Cluster(exe, mode=mode)
     root = c.cfg["dr"]["root"]
@@ -189,9 +187,9 @@ def run(exe, mode, case):
             initial = client.sql(insert, "seed")
             wait_until(lambda: covered(c, initial["lsn"]), 30)
             prior = command(exe, "inspect-archive", "--source", root)
-            # Strict can publish a prepare-only prefix. Distinguish that
-            # genuine root from the later one with a completed decision.
-            if case == "published" and mode == "strict":
+            # Both publishers can advance HEAD with only prewrites. Wait for
+            # the decision itself before cutting the reply to its publication.
+            if case == "published":
 
                 def complete():
                     p = command(exe, "inspect-archive", "--source", root)

@@ -224,6 +224,20 @@ define_storage_engine! {
         async fn try_fast_lease_point_get(&self, _uk: &[u8], _min_lsn: Option<Lsn>) -> R<Option<(Lsn, Option<B>)>> {
             Ok(None)
         }
+        /// Optional 0/1-hop linearizable leader-lease single-partition PK range LIMIT scan bypassing
+        /// Meta TSO when `[start, end)` prunes to a single shard in Balanced mode.
+        #[allow(clippy::too_many_arguments)]
+        async fn try_fast_lease_range_limit(
+            &self,
+            _start: &[u8],
+            _end: &[u8],
+            _limit: usize,
+            _reverse: bool,
+            _col_mask: Option<&[bool]>,
+            _min_lsn: Option<Lsn>,
+        ) -> R<Option<(Lsn, Vec<(B, B)>)>> {
+            Ok(None)
+        }
         /// Materialize a lazy request-scoped storage snapshot (if any) before general SQL execution.
         async fn ensure_snapshot(&self) -> R<()> { Ok(()) }
         /// Optional 0/1-hop single-shard fast conditional PK insert bypassing Meta TSO.
@@ -257,6 +271,7 @@ define_storage_engine! {
             &self,
             _tid: Tid,
             _rows: Vec<(B, B)>,
+            _extra_writes: Vec<(B, B)>,
             _receipt_id: &str,
             _min_ts: Lsn,
         ) -> R<Option<Lsn>> {
@@ -325,6 +340,18 @@ define_storage_engine! {
         async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>, rev: bool) -> KvVec {
             if !rev { return match lim { Some(l) => self.scan_raw_limit(s, e, ts, l).await, None => self.scan_raw(s, e, ts).await }; }
             let mut out = self.scan_raw(s, e, ts).await?; out.reverse(); out.truncate(lim.unwrap_or(usize::MAX)); Ok(out)
+        }
+        async fn scan_raw_ordered_projected(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            lim: Option<usize>,
+            rev: bool,
+            col_mask: Option<&[bool]>,
+        ) -> KvVec {
+            let _ = col_mask;
+            self.scan_raw_ordered(s, e, ts, lim, rev).await
         }
         async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> R<Vec<(B, Option<B>)>>;
         async fn scan_changes_since_page(&self, start: &[u8], end: &[u8], after: Lsn, up_to: Lsn, max_rows: usize, max_bytes: usize) -> R<(Vec<(B, Option<B>)>, bool)>;
@@ -717,6 +744,80 @@ impl LsmCore {
             when!(let Some((a, m)) = self.mem_only(lo, hi, true, ts) => return Ok(a.count_visible_sorted(sk, ts, |uk, _| is_dropped(&m.dropped_tenants, uk, ts))));
             Ok(self.read_points_batch(sk, ts).await?.into_iter().filter(Option::is_some).count() as u64)
         }
+        /// Single-lock, SST-range-pruned batch existence check for `INSERT` / `InsertBatch`
+        /// uniqueness enforcement. For monotonic/append-only inserts whose `[min, max]` key
+        /// interval does not overlap any SST, returns `Ok(false)` synchronously in microseconds
+        /// with zero Bloom probes, zero BlockCache lookups, and zero per-key futures.
+        pub(crate) async fn any_live_key_exists(&self, keys: &[&[u8]], ts: Lsn) -> R<bool> {
+            ret_if!(keys.is_empty(), Ok(false));
+            let (miss, m) = {
+                let g = self.state.read();
+                check_gc_wm(&g.2, ts, None)?;
+                let has_ssts = g.has_ssts();
+                let has_split = !g.2.sst_clips.is_empty() || !g.2.applied_split_refs.is_empty();
+                let mut miss: Vec<usize> = Vec::new();
+                for (i, &uk) in keys.iter().enumerate() {
+                    cont_if!(is_dropped(&g.2.dropped_tenants, uk, ts));
+                    match g.get_mem(uk, ts) {
+                        Some((hit_ts, Ev::Put(_))) => {
+                            if !has_split || !has_ssts || !any_sst_can_beat(&g.2, uk, hit_ts) {
+                                return Ok(true);
+                            }
+                            miss.push(i);
+                        }
+                        Some((hit_ts, Ev::Delete)) => {
+                            if has_split && has_ssts && any_sst_can_beat(&g.2, uk, hit_ts) {
+                                miss.push(i);
+                            }
+                        }
+                        None => {
+                            if has_ssts {
+                                miss.push(i);
+                            }
+                        }
+                    }
+                }
+                ret_if!(miss.is_empty(), Ok(false));
+                // Fast SST range prune over `[lo, hi]` before leaving the read lock.
+                let (lo, hi) = min_max_keys(miss.iter().map(|&i| keys[i])).unwrap();
+                let any_sst_overlap = g.2.l0_ssts.iter().any(|s| sst_overlaps(s, lo, hi, true, ts))
+                    || g.2.levels.iter().enumerate().any(|(li, lvl)| {
+                        level_slice(lvl, g.2.level_is_disjoint(li), lo, hi, true)
+                            .iter()
+                            .any(|s| sst_overlaps(s, lo, hi, true, ts))
+                    });
+                ret_if!(!any_sst_overlap, Ok(false));
+                // Narrow down to only keys that individually overlap at least one SST.
+                let filtered: Vec<usize> = miss
+                    .into_iter()
+                    .filter(|&i| {
+                        let uk = keys[i];
+                        let cf = crate::manifest::classify_cf(uk);
+                        g.2.l0_ssts.iter().any(|s| {
+                            s.matches_cf(cf)
+                                && sst_overlaps(s, uk, uk, true, ts)
+                                && clip_allows(&g.2, &s.id, uk)
+                        }) || g.2.levels.iter().enumerate().any(|(li, lvl)| {
+                            level_slice(lvl, g.2.level_is_disjoint(li), uk, uk, true)
+                                .iter()
+                                .any(|s| {
+                                    s.matches_cf(cf)
+                                        && sst_overlaps(s, uk, uk, true, ts)
+                                        && clip_allows(&g.2, &s.id, uk)
+                                })
+                        })
+                    })
+                    .collect();
+                ret_if!(filtered.is_empty(), Ok(false));
+                (filtered, g.2.clone())
+            };
+            drop(m);
+            if miss.len() == 1 {
+                return Ok(matches!(self.read_entry(keys[miss[0]], ts).await?, Some((_, Ev::Put(_)))));
+            }
+            let own: Vec<B> = miss.into_iter().map(|i| B::copy_from_slice(keys[i])).collect();
+            Ok(self.read_points_batch(&own, ts).await?.into_iter().any(|v| v.is_some()))
+        }
         fn snap_read(&self, ts: Lsn, after: Option<Lsn>) -> R<ReadSnap> {
             let g = self.state.read(); check_gc_wm(&g.2, ts, after)?;
             Ok((std::iter::once(g.0.clone()).chain(g.1.iter().rev().cloned()).collect(), g.2.clone()))
@@ -991,11 +1092,28 @@ impl LsmCore {
             self.probe_levels_into(&m, uk, ts, &pt, &mut best).await?; Ok(best)
         }
         async fn scan_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>) -> KvVec {
-            ret_if!(s >= e || lim == Some(0), Ok(vec![])); let mut out = Vec::with_capacity(lim.unwrap_or(0).min(1024));
-            self.visit_entries((s, e, None, ts), |uk, v| {
-                if let Ev::Put(b) = v { out.push((B::copy_from_slice(uk), b.clone())); ret_if!(lim.is_some_and(|l| out.len() >= l), Ok(false)); }
-                Ok(true)
-            }).await?; Ok(out)
+            self.scan_limit_projected(s, e, ts, lim, None).await
+        }
+        async fn scan_limit_projected(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            lim: Option<usize>,
+            col_mask: Option<Arc<[bool]>>,
+        ) -> KvVec {
+            ret_if!(s >= e || lim == Some(0), Ok(vec![]));
+            let snap = self.snap_read(ts, None)?;
+            let opts = crate::sstable::ScanOpts { col_mask, ..Default::default() };
+            let mut out = Vec::with_capacity(lim.unwrap_or(0).min(1024));
+            self.visit_entries_snap_seek_opts(snap, (s, e, None, ts), &opts, |uk, v, _, _| {
+                if let Ev::Put(b) = v {
+                    out.push((B::copy_from_slice(uk), b.clone()));
+                    ret_if!(lim.is_some_and(|l| out.len() >= l), Ok(VisitAction::Stop));
+                }
+                Ok(VisitAction::Continue)
+            }).await?;
+            Ok(out)
         }
         async fn open_with_cache(cfg: StorageConfig, store: Osc, active: Arc<MemTable>, mut m: Mf, vis: Lsn, shared_cache: Option<Tc>) -> R<Self> {
             let cache = match shared_cache {
@@ -1417,17 +1535,18 @@ impl LsmCore {
                 std::collections::HashSet::new()
             };
             let bypass = opts.bypass_cache;
+            let col_mask = opts.col_mask.clone();
             let (st, ca) = (&self.store, &self.cache); let mut srcs = self.open_range_sources(mems, &m, (eager, groups), (s, e, false),
                 |mt| MergeSource::Mem(mt.cursor_range(s, e)),
                 |mat, sm| {
                     let allow_zm = !bottom_ids.is_empty() && mat.iter().all(|x| bottom_ids.contains(&x.id));
                     let (zp, zc) = if allow_zm { (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone()) } else { (None, None) };
-                    MergeSource::Sst(Box::new(SstCursor::concat_opts(st.clone(), ca.clone(), sm, mat, Some((s, e)), bypass, zp, zc)))
+                    MergeSource::Sst(Box::new(SstCursor::concat_opts(st.clone(), ca.clone(), sm, mat, Some((s, e)), bypass, zp, zc).with_col_mask(col_mask.clone())))
                 },
                 |r, a, b| {
                     let allow_zm = !bottom_ids.is_empty() && bottom_ids.contains(r.sst_id());
                     let (zp, zc) = if allow_zm { (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone()) } else { (None, None) };
-                    MergeSource::Sst(Box::new(r.into_cursor_range_opts(a, b, bypass, zp, zc)))
+                    MergeSource::Sst(Box::new(r.into_cursor_range_opts(a, b, bypass, zp, zc).with_col_mask(col_mask.clone())))
                 }).await?;
             let mut i = 0; while i < srcs.len() { pick!(srcs[i].seek_next_visible(ts, None, false).await? => i += 1 ; _ = srcs.swap_remove(i)); }
             // Hot-path acceleration: when scanning a single SST source with no dropped tenants or
@@ -1550,12 +1669,22 @@ impl LsmCore {
             res
         }
         async fn scan_rev(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>) -> KvVec {
+            self.scan_rev_projected(s, e, ts, lim, None).await
+        }
+        async fn scan_rev_projected(
+            &self,
+            s: &[u8],
+            e: &[u8],
+            ts: Lsn,
+            lim: Option<usize>,
+            col_mask: Option<Arc<[bool]>>,
+        ) -> KvVec {
             ret_if!(s >= e || lim == Some(0), Ok(vec![])); let (mems, m) = self.snap_read(ts, None)?;
             let (eager, groups, _) = Self::collect_ssts(&m, s, e, None, ts); let (st, ca) = (&self.store, &self.cache);
             let mut srcs = self.open_range_sources(mems, &m, (eager, groups), (s, e, true),
                 |mt| RevSource::Mem(mt.cursor_range_rev(s, e, ts)),
-                |mat, sm| RevSource::Sst(Box::new(SstRevCursor::concat(st.clone(), ca.clone(), sm, mat, s, e, ts))),
-                |r, a, b| RevSource::Sst(Box::new(r.into_cursor_range_rev(a, b, ts)))).await?;
+                |mat, sm| RevSource::Sst(Box::new(SstRevCursor::concat(st.clone(), ca.clone(), sm, mat, s, e, ts).with_col_mask(col_mask.clone()))),
+                |r, a, b| RevSource::Sst(Box::new(r.into_cursor_range_rev(a, b, ts).with_col_mask(col_mask.clone())))).await?;
             let (mut heap, mut pvals) = (BinaryHeap::with_capacity(srcs.len()), vec![None; srcs.len()]); for (i, src) in srcs.iter_mut().enumerate() {
                 when!(let Some((uk, kts, v)) = src.prev(None).await? => pvals[i] = Some(v); heap.push((uk, kts, i)));
             }
@@ -2485,6 +2614,22 @@ macro_rules! impl_storage_engine {
             async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, l: Option<usize>, rev: bool) -> KvVec {
                 if rev { run_read!($mode, self, ts, self.lsm_core().scan_rev(s, e, ts, l)) }
                 else { run_read!($mode, self, ts, self.lsm_core().scan_limit(s, e, ts, l)) }
+            }
+            async fn scan_raw_ordered_projected(
+                &self,
+                s: &[u8],
+                e: &[u8],
+                ts: Lsn,
+                l: Option<usize>,
+                rev: bool,
+                col_mask: Option<&[bool]>,
+            ) -> KvVec {
+                let mask: Option<Arc<[bool]>> = col_mask.map(Arc::from);
+                if rev {
+                    run_read!($mode, self, ts, self.lsm_core().scan_rev_projected(s, e, ts, l, mask.clone()))
+                } else {
+                    run_read!($mode, self, ts, self.lsm_core().scan_limit_projected(s, e, ts, l, mask.clone()))
+                }
             }
             async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> R<Vec<(B, Option<B>)>> {
                 run_read!($mode, self, change_check_bound!($mode, a, u), async {

@@ -196,35 +196,67 @@ impl Store {
             poisoned: Default::default(),
         })
     }
+    pub(super) fn cached_catalog(&self) -> Option<Arc<Catalog>> {
+        self.catalog.read().clone()
+    }
     fn receipt_group(&self, k: &[u8]) -> u64 {
         let h = Sha256::digest(k);
         self.buckets[usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096]
+    }
+    #[inline]
+    fn is_local_btree_index(
+        schema: &simpledb_catalog::TableSchema,
+        idx: &simpledb_catalog::IndexDef,
+    ) -> bool {
+        schema.partition.is_some()
+            && !idx.is_global
+            && !idx.is_unique
+            && matches!(idx.kind, simpledb_catalog::IndexKind::BTree)
     }
     fn route(&self, cat: &Catalog, k: &[u8]) -> DbResult<u64> {
         if codec::is_idem_key(k) {
             return Ok(self.receipt_group(k));
         }
         if let Some((tenant, table, _)) = codec::extract_data_table_and_write_ts(k) {
-            let pk_bytes = if k[14] == codec::DATA_TAG_ROW {
-                Some(&k[15..])
-            } else if k[14] == codec::DATA_TAG_BLOB && k.len() >= 17 {
-                // `encode_blob_key` layout: `[14-byte header | DATA_TAG_BLOB | pk_bytes | col_id(u16)]`.
-                // Co-locate out-of-line JSON blobs on the exact same shard as their owning row.
-                Some(&k[15..k.len() - 2])
-            } else {
-                None
-            };
-            if let Some(pk) = pk_bytes
-                && let Some(t) = cat.by_id.get(&(tenant, table))
-            {
-                let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, pk)?;
-                let p = t
-                    .schema
-                    .partition
-                    .as_ref()
-                    .and_then(|s| s.placement_for(pid))
-                    .ok_or_else(stale)?;
-                return group_id(&self.tx.cluster.spec, &p.cell_id);
+            if let Some(t) = cat.by_id.get(&(tenant, table)) {
+                let pk_bytes = if k[14] == codec::DATA_TAG_ROW {
+                    Some(&k[15..])
+                } else if k[14] == codec::DATA_TAG_BLOB && k.len() >= 17 {
+                    // `encode_blob_key` layout: `[14-byte header | DATA_TAG_BLOB | pk_bytes | col_id(u16)]`.
+                    // Co-locate out-of-line JSON blobs on the exact same shard as their owning row.
+                    Some(&k[15..k.len() - 2])
+                } else if k[14] == codec::DATA_TAG_INDEX && k.len() >= 19 {
+                    // Co-locate non-unique LOCAL BTree secondary index entries on the exact same
+                    // partition shard as their owning row (eliminating 2PC & single-shard bottlenecks).
+                    let idx_id = u32::from_be_bytes(k[15..19].try_into().unwrap());
+                    if let Some(idx) = t
+                        .schema
+                        .indexes
+                        .iter()
+                        .find(|i| i.index_id == idx_id && Self::is_local_btree_index(&t.schema, i))
+                    {
+                        let pk = codec::extract_pk_from_btree_index_key(
+                            k,
+                            idx.columns.len(),
+                            &idx.col_desc,
+                        )?;
+                        (!pk.is_empty()).then_some(pk)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(pk) = pk_bytes {
+                    let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, pk)?;
+                    let p = t
+                        .schema
+                        .partition
+                        .as_ref()
+                        .and_then(|s| s.placement_for(pid))
+                        .ok_or_else(stale)?;
+                    return group_id(&self.tx.cluster.spec, &p.cell_id);
+                }
             }
             return Ok(2 + u64::from(table) % self.cells.len() as u64);
         }
@@ -232,7 +264,8 @@ impl Store {
     }
     async fn commit_data(
         &self,
-        ctx: &Read,
+        snap: &Arc<Snapshot>,
+        cat: &Catalog,
         tid: u64,
         ops: Vec<WriteOp>,
         absent: Option<Bytes>,
@@ -240,8 +273,8 @@ impl Store {
     ) -> DbResult<(u64, Option<Snapshot>, bool)> {
         let start = COMMIT_PIN
             .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
-            .unwrap_or_else(|_| Ok(ctx.snap.clone()))?;
-        if start.ticket.schema != ctx.cat.version || start.instance != ctx.snap.instance {
+            .unwrap_or_else(|_| Ok(snap.clone()))?;
+        if start.ticket.schema != cat.version || start.instance != snap.instance {
             return Err(stale());
         }
         let mut groups = Changes::new();
@@ -264,19 +297,19 @@ impl Store {
                 }
                 continue;
             }
-            let id = self.route(&ctx.cat, op.key())?;
+            let id = self.route(cat, op.key())?;
             if codec::is_idem_key(op.key()) {
                 owner.get_or_insert(id);
             }
             groups.entry(id).or_default().push(op);
         }
         let terminal = self.tx.cluster.optimizations.lazy_refresh
-            && ((automatic.is_some()
+            && (((automatic.is_some() || generated.is_none())
                 && FINAL_DML.try_with(|_| ()).is_ok()
                 && COMMIT_PIN.try_with(|_| ()).is_err())
                 || FINAL_TX.try_with(|_| ()).is_ok());
         if let (Some(receipt), Some(WriteOp::Put { value, .. })) = (generated, automatic) {
-            let key = receipt.place(tid, |k| {
+            let key = receipt.place_slice(tid, |k| {
                 groups.is_empty() || groups.contains_key(&self.receipt_group(k))
             });
             let id = self.receipt_group(&key);
@@ -293,7 +326,7 @@ impl Store {
         let primary = owner
             .or_else(|| groups.keys().next().copied())
             .ok_or_else(stale)?;
-        let mut ticket = ctx.snap.ticket;
+        let mut ticket = snap.ticket;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         loop {
             // During Close, some groups may still be in E while others already
@@ -455,6 +488,15 @@ impl Frame {
     pub fn is_lazy(&self) -> bool {
         !self.poisoned.load(std::sync::atomic::Ordering::Acquire) && self.current.read().is_none()
     }
+    pub(super) fn cached_catalog(&self) -> Option<Arc<Catalog>> {
+        self.store.cached_catalog()
+    }
+    pub(super) fn cluster(&self) -> &Arc<Cluster> {
+        &self.store.tx.cluster
+    }
+    pub(super) fn cell_group_id(&self, cell: &str) -> DbResult<u64> {
+        group_id(&self.store.tx.cluster.spec, cell)
+    }
     pub async fn ensure_read(&self) -> DbResult<Arc<Read>> {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
             return Err(stale());
@@ -520,10 +562,15 @@ impl Read {
         }
         {
             let cache = self.small_points.lock();
-            if let Some((_, _, _, cached)) = cache
-                .iter()
-                .find(|(g, cached_ts, k, _)| *g == id && *cached_ts == ts && k.as_ref() == key)
-            {
+            if let Some((_, _, _, cached)) = cache.iter().find(|(g, cached_ts, k, pv)| {
+                *g == id
+                    && k.as_ref() == key
+                    && (*cached_ts == ts
+                        || (*cached_ts > ts
+                            && pv
+                                .as_ref()
+                                .is_some_and(|v| v.version().is_none_or(|at| at <= ts))))
+            }) {
                 return Ok(cached.clone());
             }
             if cache.len() >= 4 {
@@ -531,23 +578,49 @@ impl Read {
             }
         }
         let k = Bytes::copy_from_slice(key);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        let mut wait_ms = 1u64;
-        let value = loop {
-            match self
-                .cluster
-                .small_point_at(id, &self.snap, ts, k.clone())
-                .await
-            {
-                Err(DbError::ServerBusy(m))
-                    if pending_read(&m) && tokio::time::Instant::now() < deadline =>
+        let fetch = |probe_ts: u64, key_bytes: Bytes| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let mut wait_ms = 1u64;
+            loop {
+                match self
+                    .cluster
+                    .small_point_at(id, &self.snap, probe_ts, key_bytes.clone())
+                    .await
                 {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    wait_ms = (wait_ms + 1).min(3);
+                    Err(DbError::ServerBusy(m))
+                        if pending_read(&m) && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        wait_ms = (wait_ms + 1).min(3);
+                    }
+                    v => return v,
                 }
-                v => break v?,
             }
         };
+        // Interactive transaction RPC collapse (D-1b): when reading at `ts < snap.ts`
+        // (e.g., `UPDATE` inside `RepeatableRead`), probe `snap.ts` first. If the latest
+        // version `<= snap.ts` has `version <= ts` (99.9% uncontended case), it is exact for
+        // BOTH `ts` and `snap.ts`, turning the subsequent `check_write_conflict(snap.ts)`
+        // into a 0-RPC cache hit!
+        if ts < self.snap.ts && self.snap.ts == self.snap.ticket.first {
+            let latest = fetch(self.snap.ts, k.clone()).await?;
+            {
+                let mut cache = self.small_points.lock();
+                if cache.len() < 4
+                    && !cache.iter().any(|(g, cached_ts, ck, _)| {
+                        *g == id && *cached_ts == self.snap.ts && ck.as_ref() == key
+                    })
+                {
+                    cache.push((id, self.snap.ts, k.clone(), latest.clone()));
+                }
+            }
+            match latest {
+                None => return Ok(None),
+                Some(ref pv) if pv.version().is_none_or(|at| at <= ts) => return Ok(latest),
+                Some(_) => {}
+            }
+        }
+        let value = fetch(ts, k.clone()).await?;
         let mut cache = self.small_points.lock();
         if cache.len() < 4
             && !cache
@@ -586,9 +659,11 @@ impl Read {
         // 0-RTT linearizable local leader read fast path: ONLY permitted when this node is
         // the healthy serving Raft leader holding an active monotonic quorum lease (proving
         // no newer DDL/revoke/close/GC fence can have committed without applying locally).
+        // Uses snapshot-target `wait_lease_read()` so interactive transactions and scans wait
+        // only for the entry-time `committed` index instead of falling back to ReadIndex RTT.
         if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id))
             && p.is_healthy_fast()
-            && let Some(lease_pos) = p.try_lease_read()
+            && let Some(lease_pos) = p.wait_lease_read().await
         {
             let probe_access = Access {
                 instance: s.instance,
@@ -810,6 +885,14 @@ impl Store {
     /// where `disjoint_range_order` is true iff the returned shards hold strictly disjoint,
     /// monotonically ascending key intervals for `[s, e)`.
     fn group_ids_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<(Option<Vec<u64>>, bool)> {
+        self.group_ids_for_range_cat(&r.cat, s, e)
+    }
+    fn group_ids_for_range_cat(
+        &self,
+        cat: &Catalog,
+        s: &[u8],
+        e: &[u8],
+    ) -> DbResult<(Option<Vec<u64>>, bool)> {
         if sequence(s) || jpath(s) {
             let def = group_id(&self.tx.cluster.spec, &self.tx.cluster.spec.default_cell)?;
             return Ok((Some(vec![def]), true));
@@ -822,8 +905,101 @@ impl Store {
             let tid = u64::from_be_bytes(s[1..9].try_into().unwrap());
             let tbl = u32::from_be_bytes(s[10..14].try_into().unwrap());
             let default_group = 2 + u64::from(tbl) % self.cells.len() as u64;
-            if let Some(t) = r.cat.by_id.get(&(tid, tbl)) {
+            if let Some(t) = cat.by_id.get(&(tid, tbl)) {
                 let single_tag = codec::prefix_end(&s[..15]).is_some_and(|pe| e <= pe.as_ref());
+                if single_tag && s[14] == codec::DATA_TAG_INDEX {
+                    if let Some(part) = &t.schema.partition {
+                        if s.len() >= 19
+                            && codec::prefix_end(&s[..19]).is_some_and(|pe| e <= pe.as_ref())
+                        {
+                            let idx_id = u32::from_be_bytes(s[15..19].try_into().unwrap());
+                            if let Some(idx) = t.schema.indexes.iter().find(|i| {
+                                i.index_id == idx_id && Self::is_local_btree_index(&t.schema, i)
+                            }) {
+                                // Exact equality lookup on a Range-partitioned table (partitioned on
+                                // ascending pk_cols[0]) has identical encoded index prefix `s` across
+                                // all partitions, so keys are strictly disjoint and monotonically
+                                // ordered by partition (`ordered()` stops after hitting the first shard!).
+                                if codec::is_exact_btree_index_eq_prefix(
+                                    s,
+                                    e,
+                                    idx.columns.len(),
+                                    &idx.col_desc,
+                                ) && let simpledb_catalog::PartitionStrategy::Range { column, .. } =
+                                    &part.strategy
+                                {
+                                    let pk_cols = t.schema.pk_col_indices();
+                                    if !pk_cols.is_empty()
+                                        && t.schema.column_index(column) == Some(pk_cols[0])
+                                        && !t.schema.columns[pk_cols[0]]
+                                            .collation
+                                            .normalizes_keys()
+                                    {
+                                        let pids = part.prune_range(
+                                            std::ops::Bound::Unbounded,
+                                            std::ops::Bound::Unbounded,
+                                        );
+                                        let mut ordered_groups: Vec<u64> =
+                                            Vec::with_capacity(pids.len());
+                                        let mut all_distinct = true;
+                                        let mut missing_pl = false;
+                                        for pid in pids {
+                                            let Some(pl) = part.placement_for(pid) else {
+                                                missing_pl = true;
+                                                break;
+                                            };
+                                            let gid =
+                                                group_id(&self.tx.cluster.spec, &pl.cell_id)?;
+                                            if ordered_groups.contains(&gid) {
+                                                all_distinct = false;
+                                            } else {
+                                                ordered_groups.push(gid);
+                                            }
+                                        }
+                                        if !missing_pl {
+                                            return Ok((Some(ordered_groups), all_distinct));
+                                        }
+                                    }
+                                }
+                                let mut groups = std::collections::BTreeSet::new();
+                                for p in &part.placements {
+                                    groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
+                                }
+                                let ids: Vec<u64> = groups.into_iter().collect();
+                                let disjoint = ids.len() <= 1;
+                                return Ok((Some(ids), disjoint));
+                            }
+                            return Ok((Some(vec![default_group]), true));
+                        }
+                        if t.schema
+                            .indexes
+                            .iter()
+                            .any(|i| Self::is_local_btree_index(&t.schema, i))
+                        {
+                            let mut groups = std::collections::BTreeSet::new();
+                            groups.insert(default_group);
+                            for p in &part.placements {
+                                groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
+                            }
+                            let ids: Vec<u64> = groups.into_iter().collect();
+                            let disjoint = ids.len() <= 1;
+                            return Ok((Some(ids), disjoint));
+                        }
+                    }
+                    return Ok((Some(vec![default_group]), true));
+                }
+                if single_tag && s[14] == codec::DATA_TAG_BLOB {
+                    if let Some(part) = &t.schema.partition {
+                        let mut groups = std::collections::BTreeSet::new();
+                        for p in &part.placements {
+                            groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
+                        }
+                        let ids: Vec<u64> = groups.into_iter().collect();
+                        let disjoint = ids.len() <= 1;
+                        return Ok((Some(ids), disjoint));
+                    }
+                    return Ok((Some(vec![default_group]), true));
+                }
                 if single_tag && s[14] != codec::DATA_TAG_ROW {
                     return Ok((Some(vec![default_group]), true));
                 }
@@ -1295,6 +1471,57 @@ impl StorageEngine for Store {
             .fast_lease_point(id, cat.version, min_lsn.unwrap_or(0), Bytes::copy_from_slice(k))
             .await
     }
+    async fn try_fast_lease_range_limit(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        reverse: bool,
+        col_mask: Option<&[bool]>,
+        min_lsn: Option<u64>,
+    ) -> DbResult<Option<(u64, Vec<(Bytes, Bytes)>)>> {
+        if start >= end
+            || limit == 0
+            || limit > 1024
+            || metadata(start)
+            || dual_source(start)
+            || codec::is_idem_key(start)
+            || start.len() < 15
+            || start[0] != codec::NS_TENANT
+            || start[9] != codec::TENANT_NS_DATA
+            || start[14] != codec::DATA_TAG_ROW
+        {
+            return Ok(None);
+        }
+        let Ok(f) = frame() else {
+            return Ok(None);
+        };
+        if !f.is_lazy() {
+            return Ok(None);
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return Ok(None);
+        };
+        let (Some(ids), _) = self.group_ids_for_range_cat(&cat, start, end)? else {
+            return Ok(None);
+        };
+        if ids.len() != 1 {
+            return Ok(None);
+        }
+        self.tx
+            .cluster
+            .fast_lease_range_limit(
+                ids[0],
+                cat.version,
+                min_lsn.unwrap_or(0),
+                Bytes::copy_from_slice(start),
+                Bytes::copy_from_slice(end),
+                limit,
+                reverse,
+                col_mask.map(<[bool]>::to_vec),
+            )
+            .await
+    }
     async fn try_fast_single_insert(
         &self,
         tid: u64,
@@ -1322,21 +1549,28 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
-        let Some(generated) = simpledb_server::native::receipt::current() else {
-            return Ok(None);
-        };
-        if generated.original_key(tid)
-            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
-        {
-            return Ok(None);
-        }
         let id = self.route(&cat, &row_key)?;
-        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
-        if self.receipt_group(&receipt_key) != id {
-            return Ok(None);
-        }
-        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
-        let receipt_val = codec::encode_idem_value(exp, b"OK");
+        let (receipt_key, receipt_val) = if receipt_id.is_empty() {
+            if simpledb_server::native::receipt::current().is_some() {
+                return Ok(None);
+            }
+            (Bytes::new(), Bytes::new())
+        } else {
+            let Some(generated) = simpledb_server::native::receipt::current() else {
+                return Ok(None);
+            };
+            if generated.original_key(tid)
+                != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+            {
+                return Ok(None);
+            }
+            let rk = generated.place_slice(tid, |k| self.receipt_group(k) == id);
+            if self.receipt_group(&rk) != id {
+                return Ok(None);
+            }
+            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+            (rk, codec::encode_idem_value(exp, b"OK"))
+        };
         let op = simpledb_server::native::FastWriteOp::Insert {
             tenant: tid,
             instance: c.instance(),
@@ -1384,21 +1618,28 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
-        let Some(generated) = simpledb_server::native::receipt::current() else {
-            return Ok(None);
-        };
-        if generated.original_key(tid)
-            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
-        {
-            return Ok(None);
-        }
         let id = self.route(&cat, &row_key)?;
-        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
-        if self.receipt_group(&receipt_key) != id {
-            return Ok(None);
-        }
-        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
-        let receipt_val = codec::encode_idem_value(exp, b"OK");
+        let (receipt_key, receipt_val) = if receipt_id.is_empty() {
+            if simpledb_server::native::receipt::current().is_some() {
+                return Ok(None);
+            }
+            (Bytes::new(), Bytes::new())
+        } else {
+            let Some(generated) = simpledb_server::native::receipt::current() else {
+                return Ok(None);
+            };
+            if generated.original_key(tid)
+                != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+            {
+                return Ok(None);
+            }
+            let rk = generated.place_slice(tid, |k| self.receipt_group(k) == id);
+            if self.receipt_group(&rk) != id {
+                return Ok(None);
+            }
+            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+            (rk, codec::encode_idem_value(exp, b"OK"))
+        };
         let op = simpledb_server::native::FastWriteOp::AtomicUpdate {
             tenant: tid,
             instance: c.instance(),
@@ -1423,10 +1664,11 @@ impl StorageEngine for Store {
         &self,
         tid: u64,
         rows: Vec<(Bytes, Bytes)>,
+        extra_writes: Vec<(Bytes, Bytes)>,
         receipt_id: &str,
         min_ts: u64,
     ) -> DbResult<Option<u64>> {
-        if rows.is_empty() || rows.len() > 4096 {
+        if rows.is_empty() || rows.len() > 4096 || extra_writes.len() > 16_384 {
             return Ok(None);
         }
         let c = &self.tx.cluster;
@@ -1448,42 +1690,159 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
-        let Some(generated) = simpledb_server::native::receipt::current() else {
-            return Ok(None);
-        };
-        if generated.original_key(tid)
-            != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
-        {
-            return Ok(None);
-        }
-        let id = self.route(&cat, &rows[0].0)?;
-        for (rk, _) in rows.iter().skip(1) {
-            if self.route(&cat, rk)? != id {
+        let generated = if receipt_id.is_empty() {
+            if simpledb_server::native::receipt::current().is_some() {
                 return Ok(None);
             }
+            None
+        } else {
+            let Some(g) = simpledb_server::native::receipt::current() else {
+                return Ok(None);
+            };
+            if g.original_key(tid)
+                != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
+            {
+                return Ok(None);
+            }
+            Some(g)
+        };
+        let first_gid = self.route(&cat, &rows[0].0)?;
+        let mut all_same_group = true;
+        for (rk, _) in rows.iter().skip(1) {
+            if self.route(&cat, rk)? != first_gid {
+                all_same_group = false;
+                break;
+            }
         }
-        let receipt_key = generated.place(tid, |k| self.receipt_group(k) == id);
-        if self.receipt_group(&receipt_key) != id {
+        if all_same_group {
+            for (ek, _) in &extra_writes {
+                if self.route(&cat, ek)? != first_gid {
+                    all_same_group = false;
+                    break;
+                }
+            }
+        }
+        let receipt_val = if generated.is_some() {
+            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+            codec::encode_idem_value(exp, b"OK")
+        } else {
+            Bytes::new()
+        };
+        // Case 1: All rows and secondary index entries route to a single shard -> 0/1-hop
+        // `FastWriteOp::InsertBatch` (zero Meta TSO, zero 2PC, zero `Transaction`).
+        if all_same_group {
+            let receipt_opt = match &generated {
+                Some(g) => {
+                    let rk = g.place_slice(tid, |k| self.receipt_group(k) == first_gid);
+                    (self.receipt_group(&rk) == first_gid).then_some(rk)
+                }
+                None => Some(Bytes::new()),
+            };
+            if let Some(receipt_key) = receipt_opt {
+                let op = simpledb_server::native::FastWriteOp::InsertBatch {
+                    tenant: tid,
+                    instance: c.instance(),
+                    schema: cat.version,
+                    min_ts,
+                    rows,
+                    extra_writes,
+                    receipt_key,
+                    receipt_val,
+                };
+                return match c.fast_single_write(first_gid, op).await? {
+                    Some((commit_ts, _)) => {
+                        c.record_refresh(true);
+                        f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                        Ok(Some(commit_ts))
+                    }
+                    None => Ok(None),
+                };
+            }
+        }
+        // Case 2: Multi-shard batch (e.g. partitioned rows + table-scoped secondary index shard,
+        // or rows spanning multiple partitions) -> direct 1-RTT `Protocol::AsyncOneRtt` commit
+        // bypassing local `Transaction`, `WriteBuffer`, and per-row `LockManager::acquire`.
+        if c.baseline.two_phase {
             return Ok(None);
         }
-        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
-        let receipt_val = codec::encode_idem_value(exp, b"OK");
-        let op = simpledb_server::native::FastWriteOp::InsertBatch {
-            tenant: tid,
-            instance: c.instance(),
-            schema: cat.version,
-            min_ts,
-            rows,
-            receipt_key,
-            receipt_val,
+        let ctx = f.ensure_read().await?;
+        if ctx.cat.version != cat.version || (min_ts > 0 && ctx.snap.ts < min_ts) {
+            return Ok(None);
+        }
+        // Strict PRIMARY KEY uniqueness is enforced atomically on each participant shard
+        // leader during `Prepare` via `absent_batch = true` (`row_absent_keys` ->
+        // `batch_conditional_start` -> `validate_batch_insert`), avoiding a redundant
+        // cross-shard pre-read RTT while keeping secondary index writes outside the check.
+        let mut groups = Changes::new();
+        for (rk, rv) in rows {
+            let gid = self.route(&ctx.cat, &rk)?;
+            groups
+                .entry(gid)
+                .or_default()
+                .push(WriteOp::Put { key: rk, value: rv });
+        }
+        for (ek, ev) in extra_writes {
+            let gid = self.route(&ctx.cat, &ek)?;
+            groups
+                .entry(gid)
+                .or_default()
+                .push(WriteOp::Put { key: ek, value: ev });
+        }
+        let primary = if let Some(g) = generated {
+            let receipt_key = g.place_slice(tid, |k| {
+                groups.is_empty() || groups.contains_key(&self.receipt_group(k))
+            });
+            let primary = self.receipt_group(&receipt_key);
+            groups.entry(primary).or_default().push(WriteOp::Put {
+                key: receipt_key,
+                value: receipt_val,
+            });
+            primary
+        } else {
+            let Some(&p) = groups.keys().next() else {
+                return Ok(None);
+            };
+            p
         };
-        match c.fast_single_write(id, op).await? {
-            Some((commit_ts, _)) => {
-                c.record_refresh(true);
-                f.poisoned.store(true, std::sync::atomic::Ordering::Release);
-                Ok(Some(commit_ts))
+        let start = ctx.snap.clone();
+        let mut ticket = start.ticket;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            while ticket.sealing {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(pending("waiting for all data groups to seal"));
+                }
+                ticket = c.refresh_admission(&start, ticket, deadline).await?;
             }
-            None => Ok(None),
+            if ticket.schema != start.ticket.schema {
+                return Ok(None);
+            }
+            let mut plan = self.tx.plan(&start, tid, primary, vec![], &groups)?;
+            if plan.protocol == Protocol::Async {
+                plan.protocol = Protocol::AsyncOneRtt;
+            }
+            plan.round = ticket.round;
+            plan.guard = ticket.guard;
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if budget.is_zero() {
+                return Err(pending("transaction admission timeout"));
+            }
+            match self
+                .tx
+                .commit_for_statement(&plan, groups.clone(), budget, false, None, true)
+                .await
+            {
+                Ok((commit_ts, _)) => {
+                    c.record_refresh(true);
+                    f.poisoned.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(Some(commit_ts));
+                }
+                Err(e) if retry_round(&e) => {
+                    ticket = c.refresh_admission(&start, ticket, deadline).await?;
+                }
+                Err(DbError::WriteConflict(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
         }
     }
     async fn prefetch_points(&self, keys: &[Bytes], ts: u64) -> DbResult<()> {
@@ -1920,30 +2279,69 @@ impl Store {
         absent_batch: bool,
     ) -> DbResult<u64> {
         let f = frame()?;
-        let ctx = f.ensure_read().await?;
         if (absent.is_some() || absent_batch)
             && (ops.is_empty() || ops.iter().any(|op| metadata(op.key())))
         {
             return Err(stale());
-        }
-        if ops.is_empty() {
-            return Ok(ctx.snap.ts);
         }
         // ANALYZE (including auto-analyze) must not fence concurrent writers.
         // Keep DDL and its stats tombstones together in the catalog decision.
         let ddl = ops.iter().any(|op| {
             metadata(op.key()) && !matches!(op, WriteOp::Put { key, .. } if table_stats(key))
         });
+        // Zero-Meta-RTT interactive commit fast path: when `/v1/tx/commit` entered lazily
+        // (`f.is_lazy()`) and `COMMIT_PIN` carries the transaction's pinned `start` snapshot
+        // from `BEGIN`, reuse `start` + `cached_catalog()` whenever `local_clock()` confirms
+        // the round/schema is current and not sealing — saving 1 full Meta TSO RTT per commit!
+        let pinned_fast = if !ddl && f.is_lazy() {
+            COMMIT_PIN
+                .try_with(|pin| pin.0.clone().downcast::<Snapshot>().ok())
+                .ok()
+                .flatten()
+                .and_then(|start| {
+                    let c = &self.tx.cluster;
+                    let cat = self.catalog.read().clone()?;
+                    let clk = c.local_clock().ok()?;
+                    (start.instance == c.instance()
+                        && cat.version == start.ticket.schema
+                        && !clk.sealing
+                        && clk.round == start.ticket.round
+                        && clk.schema == start.ticket.schema)
+                        .then_some((start, cat))
+                })
+        } else {
+            None
+        };
+        let (snap_ref, cat_ref, ctx_hold);
+        if let Some((start, cat)) = pinned_fast {
+            if ops.is_empty() {
+                return Ok(start.ts);
+            }
+            ctx_hold = None;
+            (snap_ref, cat_ref) = (start, cat);
+        } else {
+            let ctx = f.ensure_read().await?;
+            if ops.is_empty() {
+                return Ok(ctx.snap.ts);
+            }
+            (snap_ref, cat_ref) = (ctx.snap.clone(), ctx.cat.clone());
+            ctx_hold = Some(ctx);
+        }
         let (ts, next, terminal) = if ddl {
+            let ctx = match ctx_hold {
+                Some(c) => c,
+                None => f.ensure_read().await?,
+            };
             (self.commit_catalog(&f, &ctx, tid, ops).await?, None, false)
         } else {
-            self.commit_data(&ctx, tid, ops, absent, absent_batch).await?
+            self.commit_data(&snap_ref, &cat_ref, tid, ops, absent, absent_batch)
+                .await?
         };
         let c = &self.tx.cluster;
         c.record_refresh(terminal);
         if c.optimizations.trace {
             let trace_id = TRACE_ID.try_with(Clone::clone).unwrap_or_default();
-            tracing::debug!(target:"simpledb::native_perf", %trace_id, start=ctx.snap.ts, commit=ts,
+            tracing::debug!(target:"simpledb::native_perf", %trace_id, start=snap_ref.ts, commit=ts,
                 skipped=terminal, reused=next.is_some(), "post-commit snapshot");
         }
         if terminal {
@@ -1955,7 +2353,7 @@ impl Store {
         // A later statement in a script must see its own commit. Losing the
         // following read barrier cannot revoke the already durable result.
         let refreshed = match next {
-            Some(pin) if pin.ts > ts && pin.instance == ctx.snap.instance => {
+            Some(pin) if pin.ts > ts && pin.instance == snap_ref.instance => {
                 self.bind_snapshot(pin, None).await
             }
             _ => self.snapshot(ts, None).await,

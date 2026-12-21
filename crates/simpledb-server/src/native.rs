@@ -219,15 +219,15 @@ impl Cluster {
                 map.insert(primary, tx.clone());
                 let cluster = Arc::downgrade(self);
                 tokio::spawn(async move {
-                    let mut batch = Vec::with_capacity(32);
+                    let mut batch = Vec::with_capacity(128);
                     loop {
                         let Some(first) = rx.recv().await else {
                             break;
                         };
                         batch.clear();
                         batch.push(first);
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(15);
-                        while batch.len() < 32 {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+                        while batch.len() < 128 {
                             match rx.try_recv() {
                                 Ok(next) => batch.push(next),
                                 Err(_) => {
@@ -309,8 +309,8 @@ impl Cluster {
                 map.insert(group, tx.clone());
                 let cluster = Arc::downgrade(self);
                 tokio::spawn(async move {
-                    let mut steps = Vec::with_capacity(32);
-                    let mut waiters = Vec::with_capacity(32);
+                    let mut steps = Vec::with_capacity(64);
+                    let mut waiters = Vec::with_capacity(64);
                     loop {
                         let Some((first_step, first_tx)) = rx.recv().await else {
                             break;
@@ -319,8 +319,8 @@ impl Cluster {
                         waiters.clear();
                         steps.push(first_step);
                         waiters.push(first_tx);
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(2);
-                        while steps.len() < 32 {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(4);
+                        while steps.len() < 64 {
                             match rx.try_recv() {
                                 Ok((s, w)) => {
                                     steps.push(s);

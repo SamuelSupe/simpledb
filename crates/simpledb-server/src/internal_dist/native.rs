@@ -353,7 +353,7 @@ impl Cluster {
         Ok(())
     }
     pub async fn complete_secondaries_async_primary(self: &Arc<Self>, v: &Verdict) -> DbResult<()> {
-        let Some(proofs) = self.resolve_secondaries_proofs(v).await? else {
+        let Some(proofs) = self.resolve_secondaries_proofs_batched(v).await? else {
             return Ok(());
         };
         // All secondaries have durably applied the verdict; `Step::Complete` on the primary

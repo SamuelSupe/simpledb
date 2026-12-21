@@ -358,6 +358,7 @@ impl<'a> QEnv<'a> {
                         zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
                         zonemap_blocks_skipped: Some(zm_cnt.clone()),
                         unordered: true,
+                        col_mask: None,
                     };
                     let used_pax = self.0.engine.try_visit_pax_or_kv_opts(&sk, &ek, scan_ts, &scan_opts, None, &mut |item| {
                         match item {

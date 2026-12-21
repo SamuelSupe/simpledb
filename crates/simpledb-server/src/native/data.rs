@@ -139,6 +139,37 @@ pub enum DataRead {
         min_ts: u64,
         key: Bytes,
     },
+    FastLeasePointBatch {
+        instance: Uuid,
+        schema: u64,
+        items: Vec<(u64, Bytes)>,
+    },
+    FastLeaseRangeLimit {
+        instance: Uuid,
+        schema: u64,
+        min_ts: u64,
+        start: Bytes,
+        end: Bytes,
+        limit: usize,
+        reverse: bool,
+        col_mask: Option<Vec<bool>>,
+    },
+}
+impl DataRead {
+    pub(super) fn access(&self) -> Option<&Access> {
+        match self {
+            Self::Compute { access, .. }
+            | Self::Barrier(access)
+            | Self::PointBarrier(access, _)
+            | Self::Version { access, .. }
+            | Self::Page { access, .. }
+            | Self::PointAccess { access, .. }
+            | Self::SmallPoint(access, _)
+            | Self::ConcurrentPoint(access, _)
+            | Self::MultiPoint { access, .. } => Some(access),
+            _ => None,
+        }
+    }
 }
 /// Single-shard leader-side fast write bypassing Meta TSO (Balanced mode only).
 /// Executed atomically inside the shard leader's wave sequencer (`pipeline::Worker`),
@@ -175,6 +206,8 @@ pub enum FastWriteOp {
         #[serde(default)]
         min_ts: u64,
         rows: Vec<(Bytes, Bytes)>,
+        #[serde(default)]
+        extra_writes: Vec<(Bytes, Bytes)>,
         receipt_key: Bytes,
         receipt_val: Bytes,
     },
@@ -207,9 +240,12 @@ impl FastWriteOp {
     pub fn for_each_row_key(&self, mut f: impl FnMut(&Bytes)) {
         match self {
             Self::Insert { row_key, .. } | Self::AtomicUpdate { row_key, .. } => f(row_key),
-            Self::InsertBatch { rows, .. } => {
+            Self::InsertBatch { rows, extra_writes, .. } => {
                 for (rk, _) in rows {
                     f(rk);
+                }
+                for (ek, _) in extra_writes {
+                    f(ek);
                 }
             }
         }
@@ -218,7 +254,9 @@ impl FastWriteOp {
     pub fn any_row_key(&self, mut f: impl FnMut(&Bytes) -> bool) -> bool {
         match self {
             Self::Insert { row_key, .. } | Self::AtomicUpdate { row_key, .. } => f(row_key),
-            Self::InsertBatch { rows, .. } => rows.iter().any(|(rk, _)| f(rk)),
+            Self::InsertBatch { rows, extra_writes, .. } => {
+                rows.iter().any(|(rk, _)| f(rk)) || extra_writes.iter().any(|(ek, _)| f(ek))
+            }
         }
     }
     #[inline]
@@ -234,6 +272,14 @@ impl FastWriteOp {
         matches!(self, Self::AtomicUpdate { .. })
     }
     #[inline]
+    pub fn is_insert(&self) -> bool {
+        matches!(self, Self::Insert { .. })
+    }
+    #[inline]
+    pub fn is_insert_batch(&self) -> bool {
+        matches!(self, Self::InsertBatch { .. })
+    }
+    #[inline]
     pub fn approx_bytes(&self) -> usize {
         match self {
             Self::Insert { row_key, row_val, receipt_key, receipt_val, .. } => {
@@ -242,8 +288,9 @@ impl FastWriteOp {
             Self::AtomicUpdate { row_key, receipt_key, receipt_val, patches, .. } => {
                 row_key.len() + receipt_key.len() + receipt_val.len() + patches.len() * 48 + 128
             }
-            Self::InsertBatch { rows, receipt_key, receipt_val, .. } => {
+            Self::InsertBatch { rows, extra_writes, receipt_key, receipt_val, .. } => {
                 rows.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                    + extra_writes.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
                     + receipt_key.len()
                     + receipt_val.len()
                     + 256
@@ -269,6 +316,8 @@ pub enum DataReply {
     ArchiveWitness(simpledb_storage::backup::archive::ArchiveWitness),
     MultiPoint(Vec<Option<Bytes>>),
     FastPoint(Option<(u64, Option<Bytes>)>),
+    FastPointBatch(Vec<Option<(u64, Option<Bytes>)>>),
+    FastRange(Option<(u64, Vec<(Bytes, Bytes)>)>),
     FastWrite(Option<(u64, u64)>),
 }
 impl Data {
@@ -380,12 +429,12 @@ impl Data {
         (self.cache.metrics(), self.cache.l2_resident_bytes())
     }
     pub fn sync_stats(&self) -> Option<simpledb_consensus::SyncStats> {
-        self.pool.get().map(|p| p.journal().sync_stats())
+        self.pool.get().map(|p| p.sync_stats())
     }
     pub(super) fn sizes(&self) -> BTreeMap<u64, u64> {
-        // The engine shares files across groups. Use the whole lane as a
+        // The engine shares files across groups. Use the whole pool as a
         // conservative bound on a group's uncompacted suffix when reserving.
-        let log = self.pool.get().map_or(0, |p| p.journal().bytes());
+        let log = self.pool.get().map_or(0, |p| p.bytes());
         self.slots
             .read()
             .iter()
@@ -630,7 +679,11 @@ impl Cluster {
     ) -> DbResult<DataReply> {
         let leader_only = matches!(
             q,
-            DataRead::SmallPoint(..) | DataRead::ConcurrentPoint(..) | DataRead::FastLeasePoint { .. }
+            DataRead::SmallPoint(..)
+                | DataRead::ConcurrentPoint(..)
+                | DataRead::FastLeasePoint { .. }
+                | DataRead::FastLeasePointBatch { .. }
+                | DataRead::FastLeaseRangeLimit { .. }
         );
         self.local_read_inner(id, peer, q, leader_only).await
     }
@@ -656,7 +709,7 @@ impl Cluster {
             {
                 return Ok(DataReply::FastPoint(None));
             }
-            let Some(at) = peer.try_lease_read() else {
+            let Some(at) = peer.wait_lease_read().await else {
                 return Ok(DataReply::FastPoint(None));
             };
             let m = self.local_machine(id)?;
@@ -673,6 +726,98 @@ impl Cluster {
                 return Ok(DataReply::FastPoint(None));
             }
             return Ok(DataReply::FastPoint(Some((read_ts, val))));
+        }
+        if let DataRead::FastLeasePointBatch {
+            instance,
+            schema,
+            items,
+        } = q
+        {
+            let n = items.len();
+            if n == 0 {
+                return Ok(DataReply::FastPointBatch(Vec::new()));
+            }
+            if n > 64
+                || self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+                || self.baseline.clock
+                || self.baseline.separate_point
+            {
+                return Ok(DataReply::FastPointBatch(vec![None; n]));
+            }
+            let Some(at) = peer.wait_lease_read().await else {
+                return Ok(DataReply::FastPointBatch(vec![None; n]));
+            };
+            let m = self.local_machine(id)?;
+            let Some((read_ts, view, mask)) =
+                m.try_lease_point_views(at.index, *instance, *schema, items)
+            else {
+                return Ok(DataReply::FastPointBatch(vec![None; n]));
+            };
+            let mut hit_indices = Vec::with_capacity(n);
+            let mut hit_keys = Vec::with_capacity(n);
+            for (i, (&ok, (_, k))) in mask.iter().zip(items.iter()).enumerate() {
+                if ok {
+                    hit_indices.push(i);
+                    hit_keys.push(k.clone());
+                }
+            }
+            let vals = view.multi_get_raw(&hit_keys, read_ts).await?;
+            if !peer.is_leader_fast()
+                || peer.current_term() != at.term
+                || !peer.has_valid_lease()
+            {
+                return Ok(DataReply::FastPointBatch(vec![None; n]));
+            }
+            let mut out = vec![None; n];
+            for (i, val) in hit_indices.into_iter().zip(vals) {
+                out[i] = Some((read_ts, val));
+            }
+            return Ok(DataReply::FastPointBatch(out));
+        }
+        if let DataRead::FastLeaseRangeLimit {
+            instance,
+            schema,
+            min_ts,
+            start,
+            end,
+            limit,
+            reverse,
+            col_mask,
+        } = q
+        {
+            if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+                || self.baseline.clock
+                || self.baseline.separate_point
+            {
+                return Ok(DataReply::FastRange(None));
+            }
+            let Some(at) = peer.wait_lease_read().await else {
+                return Ok(DataReply::FastRange(None));
+            };
+            let m = self.local_machine(id)?;
+            let Some((read_ts, view)) =
+                m.try_lease_range_view(at.index, *instance, *schema, *min_ts, start, end)
+            else {
+                return Ok(DataReply::FastRange(None));
+            };
+            let lim = (*limit).clamp(1, 4096);
+            let entries = view
+                .scan_raw_ordered_projected(
+                    start,
+                    end,
+                    read_ts,
+                    Some(lim),
+                    *reverse,
+                    col_mask.as_deref(),
+                )
+                .await?;
+            if !peer.is_leader_fast()
+                || peer.current_term() != at.term
+                || !peer.has_valid_lease()
+            {
+                return Ok(DataReply::FastRange(None));
+            }
+            return Ok(DataReply::FastRange(Some((read_ts, entries))));
         }
         if let DataRead::Barrier(access)
         | DataRead::PointBarrier(access, _)
@@ -961,7 +1106,9 @@ impl Cluster {
             | DataRead::PointBarrier(_, _)
             | DataRead::SmallPoint(_, _)
             | DataRead::ConcurrentPoint(..)
-            | DataRead::FastLeasePoint { .. } => {
+            | DataRead::FastLeasePoint { .. }
+            | DataRead::FastLeasePointBatch { .. }
+            | DataRead::FastLeaseRangeLimit { .. } => {
                 unreachable!()
             }
             DataRead::Progress => DataReply::Progress(at, Box::new(machine.cursor())),
@@ -1106,12 +1253,35 @@ impl Cluster {
         {
             return Ok(None);
         }
-        let reply = match self.route(id, &Call::FastWrite(id, Box::new(op))).await {
-            Ok(Reply::Data(DataReply::FastWrite(v))) => v,
-            Ok(_) => None,
-            Err(DbError::WriterFenced) => None,
-            Err(e) => return Err(e),
-        };
+        let call = Call::FastWrite(id, Box::new(op));
+        let mut reply = None;
+        for attempt in 0..2u8 {
+            if let Ok(clk) = self.local_clock()
+                && clk.sealing
+                && self.optimizations.seal_notify
+            {
+                let mut rx = self.meta.seal_updates();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(25),
+                    rx.wait_for(|round| *round >= clk.round),
+                )
+                .await;
+            }
+            let r = match self.route(id, &call).await {
+                Ok(Reply::Data(DataReply::FastWrite(v))) => v,
+                Ok(_) => None,
+                Err(DbError::WriterFenced) => None,
+                Err(e) => return Err(e),
+            };
+            if r.is_some()
+                || attempt == 1
+                || !self.optimizations.seal_notify
+                || !self.local_clock().is_ok_and(|c| c.sealing)
+            {
+                reply = r;
+                break;
+            }
+        }
         if let Some((commit_ts, affected)) = reply {
             // Preserve strict external consistency: ensure Meta M has passed `commit_ts`.
             // Once M advances to wall-clock `now_ms << 18`, the next ~200k writes satisfy
@@ -1146,7 +1316,7 @@ impl Cluster {
         let instance = self.clock.instance();
         if let (Ok(m), Some(peer)) = (self.local_machine(id), self.net.peer(id))
             && peer.is_healthy_fast()
-            && let Some(at) = peer.try_lease_read()
+            && let Some(at) = peer.wait_lease_read().await
         {
             let Some((read_ts, view)) =
                 m.try_lease_point_view(at.index, instance, schema, min_ts, &key)
@@ -1175,6 +1345,77 @@ impl Cluster {
             .await
         {
             Ok(DataReply::FastPoint(v)) => Ok(v),
+            Ok(_) => Ok(None),
+            Err(DbError::WriterFenced | DbError::ServerBusy(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// 0-hop (local leased leader) or 1-hop (remote leased leader) linearizable single-partition
+    /// ordered PK range LIMIT scan bypassing Meta TSO, `DistributedRuntime`, and `CellTask`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fast_lease_range_limit(
+        &self,
+        id: u64,
+        schema: u64,
+        min_ts: u64,
+        start: Bytes,
+        end: Bytes,
+        limit: usize,
+        reverse: bool,
+        col_mask: Option<Vec<bool>>,
+    ) -> DbResult<Option<(u64, Vec<(Bytes, Bytes)>)>> {
+        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
+            || self.baseline.clock
+            || self.baseline.separate_point
+        {
+            return Ok(None);
+        }
+        let instance = self.clock.instance();
+        let lim = limit.clamp(1, 4096);
+        if let (Ok(m), Some(peer)) = (self.local_machine(id), self.net.peer(id))
+            && peer.is_healthy_fast()
+            && let Some(at) = peer.wait_lease_read().await
+        {
+            let Some((read_ts, view)) =
+                m.try_lease_range_view(at.index, instance, schema, min_ts, &start, &end)
+            else {
+                return Ok(None);
+            };
+            let entries = view
+                .scan_raw_ordered_projected(
+                    &start,
+                    &end,
+                    read_ts,
+                    Some(lim),
+                    reverse,
+                    col_mask.as_deref(),
+                )
+                .await?;
+            if !peer.is_leader_fast()
+                || peer.current_term() != at.term
+                || !peer.has_valid_lease()
+            {
+                return Ok(None);
+            }
+            return Ok(Some((read_ts, entries)));
+        }
+        match self
+            .read_group(
+                id,
+                DataRead::FastLeaseRangeLimit {
+                    instance,
+                    schema,
+                    min_ts,
+                    start,
+                    end,
+                    limit: lim,
+                    reverse,
+                    col_mask,
+                },
+            )
+            .await
+        {
+            Ok(DataReply::FastRange(v)) => Ok(v),
             Ok(_) => Ok(None),
             Err(DbError::WriterFenced | DbError::ServerBusy(_)) => Ok(None),
             Err(e) => Err(e),
@@ -1229,7 +1470,7 @@ impl Cluster {
                     .map(|n| (n.get() / 2).clamp(4, 8))
                     .unwrap_or(4);
                 let p = Pool::open(&self.volume.path.join("data"), &self.net, false, workers)?;
-                p.journal().merge_writes(!self.baseline.sync);
+                p.merge_writes(!self.baseline.sync);
                 Ok::<_, DbError>(p)
             })
             .await?;

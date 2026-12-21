@@ -23,11 +23,16 @@ use std::{
     collections::HashSet,
     sync::{OnceLock, Weak},
 };
+type ParamSelectKey = (u64, String, u64, String);
+
 #[derive(Default)]
-pub(super) struct NativeQueries(OnceLock<Weak<SqlEngine>>);
+pub(super) struct NativeQueries {
+    sql: OnceLock<Weak<SqlEngine>>,
+    select_cache: dashmap::DashMap<ParamSelectKey, Option<Arc<cell_task::ParamRangeSelectTemplate>>>,
+}
 impl NativeQueries {
     pub(super) fn bind(&self, sql: &Arc<SqlEngine>) -> DbResult<()> {
-        self.0
+        self.sql
             .set(Arc::downgrade(sql))
             .map_err(|_| DbError::WriterFenced)
     }
@@ -89,6 +94,85 @@ impl DistributedQuery for NativeQueries {
             });
             return Ok(None);
         }
+        // Batch E-1: 0-RTT single-partition PK range LIMIT fast path bypassing Meta TSO,
+        // DistributedRuntime, and CellTask when a cached parameterized PK range template
+        // prunes to one Active partition with zero residual filters in Balanced mode.
+        if parsed.extended.is_none()
+            && opts.as_of_lsn.is_none()
+            && opts.tx_id.is_none()
+            && f.is_lazy()
+            && !params.is_empty()
+            && raw.len() <= 4096
+            && matches!(parsed.statements.as_slice(), [sqlparser::ast::Statement::Query(_)])
+            && let Some(cat) = f.cached_catalog()
+            && !cat.global.is_empty_fast()
+        {
+            let key = (
+                t.tenant_id,
+                opts.database.to_ascii_lowercase(),
+                cat.version,
+                raw.to_owned(),
+            );
+            let tmpl_opt = self
+                .select_cache
+                .get(&key)
+                .and_then(|entry| entry.value().clone());
+            if let Some(tmpl) = tmpl_opt
+                && let Some(fast) = tmpl.instantiate_single_shard_fast(t.tenant_id, params)
+            {
+                t.check_privilege(&tmpl.db, Some(&tmpl.table), Privilege::Select)?;
+                if let Ok(gid) = f.cell_group_id(&fast.cell_id)
+                    && let Some((read_ts, entries)) = f
+                        .cluster()
+                        .fast_lease_range_limit(
+                            gid,
+                            cat.version,
+                            opts.min_lsn.unwrap_or(0),
+                            fast.start_key,
+                            fast.end_key,
+                            fast.limit,
+                            fast.reverse,
+                            fast.col_mask.map(<[bool]>::to_vec),
+                        )
+                        .await?
+                {
+                    let mut rows: Vec<Row> = Vec::with_capacity(entries.len());
+                    let mut row_buf: Row = Vec::with_capacity(fast.num_schema_cols);
+                    let mut blobs = Vec::new();
+                    let mut has_blob = false;
+                    for (_, raw_val) in &entries {
+                        simpledb_common::codec::decode_row_into_slice(
+                            raw_val,
+                            fast.num_schema_cols,
+                            fast.col_mask,
+                            &mut row_buf,
+                            &mut blobs,
+                        )?;
+                        if !blobs.is_empty() {
+                            has_blob = true;
+                            break;
+                        }
+                        let mut out_row = Vec::with_capacity(fast.proj_col_indices.len());
+                        if fast.has_dup_proj {
+                            for &ci in fast.proj_col_indices {
+                                out_row.push(row_buf[ci].clone());
+                            }
+                        } else {
+                            for &ci in fast.proj_col_indices {
+                                out_row.push(std::mem::replace(&mut row_buf[ci], Datum::Null));
+                            }
+                        }
+                        rows.push(out_row);
+                    }
+                    if !has_blob {
+                        let mut out = ExecutionOutput::empty_ok(read_ts);
+                        out.columns = fast.out_cols.to_vec();
+                        out.rows = rows;
+                        return Ok(Some(out));
+                    }
+                }
+            }
+        }
         let state = match opts.as_of_lsn {
             Some(ts) => f.history(ts).await?,
             None => f.ensure_read().await?,
@@ -140,6 +224,48 @@ impl DistributedQuery for NativeQueries {
         };
         if state.cat.global.is_empty_fast() {
             return Ok(None);
+        }
+        let cache_key = (!params.is_empty() && raw.len() <= 4096)
+            .then(|| (t.tenant_id, opts.database.to_ascii_lowercase(), state.cat.version, raw.to_owned()));
+        if let Some(ref key) = cache_key
+            && let Some(entry) = self.select_cache.get(key)
+            && let Some(ref tmpl) = *entry.value()
+            && let Some((targets, pushdown)) = tmpl.instantiate(params)
+        {
+            t.check_privilege(&tmpl.db, Some(&tmpl.table), Privilege::Select)?;
+            let sql_eng = self
+                .sql
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or(DbError::WriterFenced)?;
+            let ts = state.snap.ts;
+            let rt = Arc::new(DistributedRuntime {
+                sql: sql_eng,
+                tenant: t.clone(),
+                state,
+                qos,
+                ctx_cache: Default::default(),
+                op_cache: Default::default(),
+            });
+            let plan = DistributedPlan::DistributedSelect {
+                meta: tmpl.meta.clone(),
+                targets,
+                sql: String::new(),
+                params: Vec::new(),
+                sl: Default::default(),
+            };
+            let result = rt
+                .execute_read_plan_with_select(
+                    &t.tenant_slug,
+                    plan,
+                    ts,
+                    ReadPreference::Primary,
+                    None,
+                    Some(t),
+                    Some(pushdown),
+                )
+                .await?;
+            return Ok(Some(result));
         }
         let context = (&*t.tenant_slug, &*opts.database, state.cat.global.as_ref());
         let Some(mut plan) =
@@ -206,6 +332,23 @@ impl DistributedQuery for NativeQueries {
                         sel_params,
                         sl,
                     )?;
+                    if let Some(ref key) = cache_key
+                        && !self.select_cache.contains_key(key)
+                    {
+                        let compiled = precompiled_select.as_ref().and_then(|pd| {
+                            matches!(
+                                sl.access,
+                                Some(simpledb_sql::planner::AccessPath::PkRangeScan { .. })
+                            )
+                            .then(|| cell_task::try_compile_param_range_select(meta, raw, pd))
+                            .flatten()
+                            .map(Arc::new)
+                        });
+                        if self.select_cache.len() >= 1024 {
+                            self.select_cache.clear();
+                        }
+                        self.select_cache.insert(key.clone(), compiled);
+                    }
                     targets.is_empty() || precompiled_select.is_some()
                 } else {
                     false
@@ -220,7 +363,7 @@ impl DistributedQuery for NativeQueries {
             t.check_privilege(&db, Some(&name), Privilege::Select)?;
         }
         let sql = self
-            .0
+            .sql
             .get()
             .and_then(Weak::upgrade)
             .ok_or(DbError::WriterFenced)?;

@@ -1129,7 +1129,28 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
     assert!(m.try_lease_point_view(7, inst, 1, 0, b"k1").is_none());
     assert!(m.try_lease_point_view(7, inst, 1, 0, b"k_other").is_some());
 
-    // Strict mode MUST reject Protocol::AsyncOneRtt and try_lease_point_view.
+    // Batch lease point view acquires lock once and masks out locked / stale-min_ts items cleanly.
+    let batch_items = vec![
+        (0, B::from_static(b"k1")),
+        (0, B::from_static(b"k_other")),
+        (200, B::from_static(b"k_other")),
+    ];
+    let (brts, _bview, bmask) = m
+        .try_lease_point_views(7, inst, 1, &batch_items)
+        .expect("batch lease point view");
+    assert_eq!(brts, 101);
+    assert_eq!(bmask, vec![false, true, false]);
+
+    // Lease range view rejects any range overlapping locked key k1, and allows disjoint ranges
+    // (including [k0, k1) whose exclusive upper bound excludes k1).
+    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k0", b"k9").is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k1", b"k2").is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k0", b"k1").is_some());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k2", b"k9").is_some());
+    assert!(m.try_lease_range_view(7, inst, 2, 0, b"k2", b"k9").is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 200, b"k2", b"k9").is_none());
+
+    // Strict mode MUST reject Protocol::AsyncOneRtt, try_lease_point_view, try_lease_point_views, and try_lease_range_view.
     let s_strict = spec(Mode::Strict);
     let ms = machine(&s_strict, store).await;
     init(&s_strict, &ms).await;
@@ -1137,6 +1158,8 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
     step(&ms, 3, Action::Activate { decision: act_s }).await.unwrap();
     step(&ms, 4, protect(&ms, 3)).await.unwrap();
     assert!(ms.try_lease_point_view(4, inst, 1, 0, b"k1").is_none());
+    assert!(ms.try_lease_point_views(4, inst, 1, &batch_items).is_none());
+    assert!(ms.try_lease_range_view(4, inst, 1, 0, b"k0", b"k9").is_none());
     let w_p2 = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v2") }];
     assert!(step(&ms, 5, Action::Transaction(Box::new(Step::Start {
         plan: p_async, writes: w_p2, expected_lsn: 0, min_commit: 201,
@@ -1165,6 +1188,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
     let rck3 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 3u128)));
     let rval = codec::encode_idem_value(u64::MAX, b"OK");
 
+    let rck2_folded = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 22u128)));
     let entries = vec![
         FastWaveEntry {
             tenant: 1,
@@ -1174,6 +1198,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
             row_val: Some(B::from_static(b"v1")),
             receipt_key: rck1.clone(),
             receipt_val: rval.clone(),
+            extra_receipts: Vec::new(),
         },
         FastWaveEntry {
             tenant: 1,
@@ -1183,6 +1208,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
             row_val: Some(B::from_static(b"v2")),
             receipt_key: rck2.clone(),
             receipt_val: rval.clone(),
+            extra_receipts: vec![(rck2_folded.clone(), rval.clone())],
         },
         FastWaveEntry {
             tenant: 1,
@@ -1192,6 +1218,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
             row_val: Some(B::from_static(b"other_v1")),
             receipt_key: rck3.clone(),
             receipt_val: rval.clone(),
+            extra_receipts: Vec::new(),
         },
     ];
     let ResultData::FastWave(n) = step(
@@ -1226,6 +1253,8 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
     assert_eq!(v.get_raw(&rk_other, 105).await.unwrap().unwrap(), b"other_v1".as_slice());
     assert_eq!(v.get_raw(&rck1, 105).await.unwrap().unwrap(), rval);
     assert_eq!(v.get_raw(&rck2, 105).await.unwrap().unwrap(), rval);
+    assert_eq!(v.get_raw(&rck2_folded, 101).await.unwrap(), None);
+    assert_eq!(v.get_raw(&rck2_folded, 103).await.unwrap().unwrap(), rval);
     assert_eq!(v.get_raw(&rck3, 105).await.unwrap().unwrap(), rval);
 
     // Wrong expected_lsn is fenced cleanly without mutating state.
@@ -1247,6 +1276,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
                 row_val: None,
                 receipt_key: rck1.clone(),
                 receipt_val: rval.clone(),
+                extra_receipts: Vec::new(),
             }],
         },
     )
@@ -1254,9 +1284,10 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
     assert!(err.is_err());
     assert_eq!(m.cursor().lsn, 3);
 
-    // FastBatch applies multiple rows atomically under a single commit_ts + LSN.
+    // FastBatch applies multiple rows + colocated index entries atomically under a single commit_ts + LSN.
     let rk_b1 = codec::encode_row_key_from_pk_bytes(1, 7, b"b1");
     let rk_b2 = codec::encode_row_key_from_pk_bytes(1, 7, b"b2");
+    let ik_b1 = codec::encode_index_key_ordered(1, 7, 1, &[simpledb_common::Datum::Int64(42)], &[], Some(b"b1"));
     let rck_b = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 4u128)));
     let ResultData::FastWave(bn) = step(
         &m,
@@ -1275,6 +1306,7 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
                 (rk_b1.clone(), B::from_static(b"bv1")),
                 (rk_b2.clone(), B::from_static(b"bv2")),
             ],
+            extra_writes: vec![(ik_b1.clone(), B::new())],
             receipt_key: rck_b.clone(),
             receipt_val: rval.clone(),
         },
@@ -1301,4 +1333,51 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
     assert_eq!(cv.get_raw(&rk_b2, 109).await.unwrap().unwrap(), b"bv2".as_slice());
     assert_eq!(cv.get_raw(&rck3, 109).await.unwrap().unwrap(), rval);
     assert_eq!(cv.get_raw(&rck_b, 109).await.unwrap().unwrap(), rval);
+
+    // FastBatchWave packs multiple batches (including zero-receipt batches) into 1 Raft entry.
+    let rk_w1 = codec::encode_row_key_from_pk_bytes(1, 7, b"w1");
+    let rk_w2 = codec::encode_row_key_from_pk_bytes(1, 7, b"w2");
+    assert!(!m.any_live_row_exists(&[rk_w1.as_ref(), rk_w2.as_ref()], 109).await.unwrap());
+    assert!(m.any_live_row_exists(&[rk_w1.as_ref(), rk_b1.as_ref()], 109).await.unwrap());
+    let ResultData::FastWave(wn) = step(
+        &m,
+        9,
+        Action::FastBatchWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 4,
+            created_ms: 1237,
+            batches: vec![
+                FastBatchEntry {
+                    tenant: 1,
+                    instance: inst,
+                    commit_ts: 111,
+                    rows: vec![(rk_w1.clone(), B::from_static(b"wv1"))],
+                    extra_writes: Vec::new(),
+                    receipt_key: B::new(),
+                    receipt_val: B::new(),
+                },
+                FastBatchEntry {
+                    tenant: 1,
+                    instance: inst,
+                    commit_ts: 113,
+                    rows: vec![(rk_w2.clone(), B::from_static(b"wv2"))],
+                    extra_writes: Vec::new(),
+                    receipt_key: B::new(),
+                    receipt_val: B::new(),
+                },
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected ResultData::FastWave(2)");
+    };
+    assert_eq!(wn, 2);
+    assert_eq!(m.cursor().lsn, 6);
+    assert_eq!(m.cursor().timestamp, 113);
+    assert!(m.any_live_row_exists(&[rk_w1.as_ref()], 113).await.unwrap());
+    assert!(m.any_live_row_exists(&[rk_w2.as_ref()], 113).await.unwrap());
 }

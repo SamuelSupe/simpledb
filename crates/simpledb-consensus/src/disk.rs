@@ -243,6 +243,7 @@ impl Journal {
             enable_log_recycle: true,
             prefill_for_recycle: prefill,
             prefill_limit: prefill.then_some(ReadableSize::mb(160)),
+            batch_compression_threshold: ReadableSize::kb(2),
             ..Config::default()
         };
         let lane = Arc::new(sync::Lane::default());

@@ -150,12 +150,13 @@ def start_clients(stack, path, c, sql, lsn):
     return resume
 
 
-def drill(exe, mode, retire, race=False, clients=None):
+def drill(exe, mode, case, clients=None):
     with ExitStack() as stack:
-        _drill(exe, mode, retire, race, clients, stack)
+        _drill(exe, mode, case, clients, stack)
 
 
-def _drill(exe, mode, retire, race, clients, stack):
+def _drill(exe, mode, case, clients, stack):
+    retire = case == "retire"
     c = Cluster(exe, mode=mode)
     root = c.cfg["dr"]["root"]
     url = c.cfg["nodes"][0]["sql"]
@@ -205,12 +206,31 @@ def _drill(exe, mode, retire, race, clients, stack):
             with pause_s3():
                 if mode=="balanced":
                     tail_ack = a.sql(tail,"tail")["lsn"]
+                    tail_id = a.last_receipt
                     assert tail_ack > last
                     last = tail_ack
                 else:
                     pending = pool.submit(request,c,2,"/v1/query",{"sql":tail},{"Idempotency-Key":"tail"})
                     wait_until(lambda: private_after(c, 1, commit), 20)
                     assert not pending.done()
+                kill_all(c)
+                if case == "catchup":
+                    # Restart from the original volumes while S3 is still down.
+                    # Check the write before retrying it, so a retry cannot hide loss.
+                    rows = [[k, v+100] for k, v in rows]
+                    for node in (1, 2, 3):
+                        c.start(node)
+                    c.wait()
+                    for node in c.nodes:
+                        with closing(c.connect(node)) as client:
+                            assert client.sql("SELECT k,v FROM t ORDER BY k")["rows"] == rows
+                            client.receipt(tail_id, tail_ack)
+                    with closing(c.connect(2)) as client:
+                        assert client.sql(tail, "tail")["lsn"] == tail_ack
+                        assert client.last_receipt == tail_id
+                        assert client.sql("SELECT k,v FROM t ORDER BY k")["rows"] == rows
+            if case == "catchup":
+                wait_until(lambda: covered(c, tail_ack), 45)
                 kill_all(c)
             if mode=="strict":
                 assert pending.exception(10) or pending.result()[0]!=200
@@ -222,10 +242,10 @@ def _drill(exe, mode, retire, race, clients, stack):
     c.file.unlink()
     plan = command(exe,"inspect-archive","--source",root)
     assert plan["possible_unarchived_tail"]==(mode=="balanced" and not retire)
-    if not retire:
+    if case == "destroy":
         assert plan["manifest"]==prior["manifest"]
-    print("verified from S3",mode,retire,plan["source"]["sequence"],plan["protected_delta"],flush=True)
-    target, report = restore(target, root, plan, job, race)
+    print("verified from S3",mode,case,plan["source"]["sequence"],plan["protected_delta"],flush=True)
+    target, report = restore(target, root, plan, job, race=case=="destroy")
     with target, closing(target.connect(3)) as b:
         elapsed = time.monotonic()-start
         if resume:
@@ -249,7 +269,7 @@ def _drill(exe, mode, retire, race, clients, stack):
             hashlib.sha256(json.dumps(tx).encode()).hexdigest())
         assert proof["state"] == "found" and proof["source_lsn"] == commit, proof
         recovered = current.lookup_receipt(old.cluster_identity,"query","tail",digest(tail))
-        assert recovered["state"] == ("found" if retire else "unknown"), recovered
+        assert recovered["state"] == ("unknown" if case == "destroy" else "found"), recovered
         if recovered["state"] == "found":
             assert recovered["source_lsn"] == tail_ack
         actual = b.sql("SELECT k,v FROM t ORDER BY k")["rows"]
@@ -267,7 +287,7 @@ def _drill(exe, mode, retire, race, clients, stack):
     with target, closing(target.connect(2)) as b:
         assert b.sql("SELECT k,v FROM t ORDER BY k")["rows"]==[[k,v+1] for k,v in rows]
         assert "after_restore" in str(b.sql("SHOW TABLES"))
-    print(json.dumps(dict(mode=mode,retirement=retire,rto_seconds=round(elapsed,3),
+    print(json.dumps(dict(mode=mode,case=case,retirement=retire,rto_seconds=round(elapsed,3),
         tail_ack=tail_ack is not None, tail_visible=tail_visible, tail_lookup=recovered["state"],
         confirmed_lost=int(tail_ack is not None and not tail_visible),
         unknown=int(tail_ack is None and recovered["state"]=="unknown"),
@@ -280,8 +300,15 @@ if __name__=="__main__":
     p.add_argument("exe")
     p.add_argument("--mode",choices=["strict","balanced"])
     p.add_argument("--clients",type=Path,help="directory with prebuilt SDK tests, see docs/NATIVE_CLUSTER.md")
-    p.add_argument("--case",choices=["retire","destroy"])
+    p.add_argument("--case",choices=["retire","destroy","catchup"],
+                   help="catchup tests Balanced acknowledgements across an offline restart and subsequent S3-only restore")
     args=p.parse_args()
+    if args.case == "catchup" and args.mode == "strict":
+        p.error("catchup requires Balanced acknowledgements during an S3 outage")
     for mode in ([args.mode] if args.mode else ["balanced","strict"]):
-        for case in ([args.case] if args.case else ["destroy","retire"]):
-            drill(args.exe,mode,case=="retire",race=case=="destroy",clients=args.clients)
+        cases = ["destroy", "retire"]
+        if mode == "balanced":
+            cases.append("catchup")
+        for case in cases:
+            if args.case is None or case == args.case:
+                drill(args.exe, mode, case, clients=args.clients)

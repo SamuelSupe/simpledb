@@ -1695,6 +1695,7 @@ pub(super) async fn exec_fast_int_broadcast_agg(
             let mut deferred_blobs: Vec<(Row, Vec<(usize, cd::BlobRef)>)> = Vec::new();
             let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let needed = bld.probe_needed_mask.as_deref();
+            let probe_col_mask: Option<Arc<[bool]>> = needed.map(Arc::from);
             let check_residual = !bld.filters_fully_covered;
             let mut seen = 0usize;
 
@@ -1712,6 +1713,7 @@ pub(super) async fn exec_fast_int_broadcast_agg(
                     zone_preds: zp.clone(),
                     zonemap_blocks_skipped: Some(zm_counter.clone()),
                     unordered: true,
+                    col_mask: probe_col_mask.clone(),
                 };
                 let wb_ref = wb_guard.0.as_mut().unwrap();
                 perc.mvcc_visit_pax_or_raw_opts(
@@ -2106,13 +2108,6 @@ pub(super) async fn exec_compact_int_dim_extract(
     let mut zps = crate::vec_batch::raw_preds_to_zone_preds(comp_scan.compiled.raw_preds());
     zps.extend(crate::vec_batch::raw_preds_to_zone_preds(&comp_scan.raw_rf_preds));
     let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let scan_opts = simpledb_storage::ScanOpts {
-        bypass_cache: approx >= 32_768,
-        zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
-        zonemap_blocks_skipped: Some(zm_counter.clone()),
-        unordered: true,
-    };
-
     let check_residual = !comp_scan.compiled.filters_fully_covered();
     let mut needed = vec![false; primary.columns.len()];
     needed[key_phys_col] = true;
@@ -2127,6 +2122,13 @@ pub(super) async fn exec_compact_int_dim_extract(
             *m |= e;
         }
     }
+    let scan_opts = simpledb_storage::ScanOpts {
+        bypass_cache: approx >= 32_768,
+        zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
+        zonemap_blocks_skipped: Some(zm_counter.clone()),
+        unordered: true,
+        col_mask: Some(Arc::from(needed.as_slice())),
+    };
 
     let cap = (approx as usize).min(MAX_BROADCAST_BUILD_ROWS).min(16_384);
     let mut dict = DimDict::new(primary, val_phys_cols);

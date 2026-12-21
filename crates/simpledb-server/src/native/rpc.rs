@@ -680,18 +680,47 @@ impl Cluster {
             Call::Retire(job) => Ok(Reply::Meta(Box::pin(self.begin_retirement(*job)).await?)),
             Call::Collect(request) => Ok(Reply::Collected(Box::pin(self.collect(*request)).await?)),
             Call::Time(d) => Ok(Reply::Time(self.clock.request(*d).await?)),
-            Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
-            Call::DataWrite(_, action) => Ok(Reply::Data(
-                self.local_write(id, &peer, action.clone()).await?,
-            )),
-            Call::Conditional(_, step, key) => Ok(Reply::Data(
-                self.local_conditional(id, &peer, *step.clone(), key.clone())
-                    .await?,
-            )),
-            Call::BatchConditional(_, step, keys) => Ok(Reply::Data(
-                self.local_batch_conditional(id, &peer, *step.clone(), keys.clone())
-                    .await?,
-            )),
+            Call::DataRead(_, q) => {
+                if let Some(a) = q.access()
+                    && a.proof.identity == self.spec.identity
+                {
+                    self.note_m_ts(a.ts);
+                }
+                Ok(Reply::Data(self.local_read(id, &peer, q).await?))
+            }
+            Call::DataWrite(_, action) => {
+                if let simpledb_storage::engine::native::Action::Transaction(step) = action
+                    && let Step::Start { plan, .. } = step.as_ref()
+                    && plan.guard.identity == self.spec.identity
+                {
+                    self.note_m_ts(plan.start);
+                }
+                Ok(Reply::Data(
+                    self.local_write(id, &peer, action.clone()).await?,
+                ))
+            }
+            Call::Conditional(_, step, key) => {
+                if let Step::Start { plan, .. } = step.as_ref()
+                    && plan.guard.identity == self.spec.identity
+                {
+                    self.note_m_ts(plan.start);
+                }
+                Ok(Reply::Data(
+                    self.local_conditional(id, &peer, *step.clone(), key.clone())
+                        .await?,
+                ))
+            }
+            Call::BatchConditional(_, step, keys) => {
+                if let Step::Start { plan, .. } = step.as_ref()
+                    && plan.guard.identity == self.spec.identity
+                {
+                    self.note_m_ts(plan.start);
+                }
+                Ok(Reply::Data(
+                    self.local_batch_conditional(id, &peer, *step.clone(), keys.clone())
+                        .await?,
+                ))
+            }
             Call::FastWrite(_, op) => Ok(Reply::Data(
                 self.local_fast_write(id, &peer, op.as_ref().clone()).await?,
             )),

@@ -228,6 +228,37 @@ impl ObjectVersion {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteStrategyHint {
+    Hash {
+        algo_mod_int: bool,
+        num_partitions: u32,
+    },
+    Range {
+        /// Ascending `(upper_bound_exclusive, partition_id)` for integer RANGE bounds.
+        bounds: Vec<(i64, u32)>,
+        max_partition: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRouteHint {
+    pub db: String,
+    pub table: String,
+    pub col: String,
+    pub strategy: RouteStrategyHint,
+    pub placements: Vec<(u32, String)>,
+}
+
+/// Lightweight per-tenant partition & Raft-leader routing hints for client proxies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHints {
+    pub catalog_version: u64,
+    pub nodes: BTreeMap<u64, String>,
+    pub cell_leaders: BTreeMap<String, u64>,
+    pub tables: Vec<TableRouteHint>,
+}
+
 fn invalid(reason: impl Into<String>) -> DbError {
     DbError::SemanticError(reason.into())
 }

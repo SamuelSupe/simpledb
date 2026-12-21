@@ -69,11 +69,13 @@ impl CompiledJoinScan {
         } else {
             crate::vec_batch::raw_preds_to_zone_preds(self.raw_preds())
         };
+        let needed = (!has_virt).then(|| self.needed_mask()).flatten();
         let opts = ScanOpts {
             bypass_cache: engine.approx_range_entries(&start, &end) >= 32_768,
             zone_preds: (!zps.is_empty()).then(|| std::sync::Arc::from(zps)),
             zonemap_blocks_skipped: None,
             unordered: false,
+            col_mask: needed.map(std::sync::Arc::from),
         };
         let mut rows = Vec::with_capacity(512);
         let mut row_buf = Vec::with_capacity(schema.columns.len());
@@ -82,7 +84,6 @@ impl CompiledJoinScan {
         let mut pending_blobs: Vec<PendingDirectBlob> = Vec::new();
         let mut scanned = 0usize;
         let mut next = None;
-        let needed = (!has_virt).then(|| self.needed_mask()).flatten();
 
         // Wave 5B.3/5B.4: Try direct PAX columnar page scan first (avoids full row reconstruction
         // and only decodes the single boundary key via `pax.user_key_at` when stopping a page!).

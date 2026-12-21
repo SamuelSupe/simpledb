@@ -872,6 +872,28 @@ impl Peer {
         let until = self.0.lease_until_ns.load(Ordering::Acquire);
         until != 0 && mono_now_ns() < until && self.is_serving_leader() && !self.has_outgoing()
     }
+    #[inline]
+    fn try_lease_read_target(&self, term: u64, target: u64) -> Option<Position> {
+        let applied = self.applied_index();
+        if applied == 0 || applied < target {
+            return None;
+        }
+        let until = self.0.lease_until_ns.load(Ordering::Acquire);
+        if until == 0
+            || mono_now_ns() >= until
+            || self.current_term() != term
+            || !self.is_serving_leader()
+            || self.has_outgoing()
+        {
+            return None;
+        }
+        self.0.lease_reads.fetch_add(1, Ordering::Relaxed);
+        Some(Position {
+            group: self.0.group_uuid,
+            index: applied,
+            term,
+        })
+    }
     /// Lock-free linearizable read proof while this leader holds a valid
     /// monotonic-clock quorum lease and has applied through its committed index.
     #[inline]
@@ -888,32 +910,37 @@ impl Peer {
         if term == 0 || term != self.current_term() {
             return None;
         }
-        let applied = self.applied_index();
         let committed = self.committed_index();
-        if applied == 0 || applied < committed {
+        if committed == 0 {
             return None;
         }
-        let until2 = self.0.lease_until_ns.load(Ordering::Acquire);
-        if until2 == 0
-            || mono_now_ns() >= until2
-            || self.current_term() != term
-            || !self.is_serving_leader()
-            || self.has_outgoing()
+        self.try_lease_read_target(term, committed)
+    }
+    /// Wait briefly for local apply catch-up against the `committed_index` snapshot
+    /// captured when this read entered (fixed linearizable target), avoiding starvation
+    /// behind newly arriving writes and eliminating unnecessary cross-node ReadIndex RTTs.
+    pub async fn wait_lease_read(&self) -> Option<Position> {
+        if !self.0.settings.lease_read {
+            return None;
+        }
+        let until = self.0.lease_until_ns.load(Ordering::Acquire);
+        if until == 0 || mono_now_ns() >= until || !self.is_serving_leader() || self.has_outgoing()
         {
             return None;
         }
-        self.0.lease_reads.fetch_add(1, Ordering::Relaxed);
-        Some(Position {
-            group: self.0.group_uuid,
-            index: applied,
-            term,
-        })
-    }
-    async fn wait_lease_read(&self) -> Option<Position> {
-        if let Some(pos) = self.try_lease_read() {
+        let term = self.0.lease_term.load(Ordering::Acquire);
+        if term == 0 || term != self.current_term() {
+            return None;
+        }
+        // Snapshot the linearizable ReadIndex target once while holding a valid lease.
+        let target = self.committed_index();
+        if target == 0 {
+            return None;
+        }
+        if let Some(pos) = self.try_lease_read_target(term, target) {
             return Some(pos);
         }
-        if !self.has_valid_lease() || self.0.tx.is_closed() {
+        if self.0.tx.is_closed() {
             return None;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2);
@@ -921,14 +948,14 @@ impl Peer {
             let notified = self.0.applied_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(pos) = self.try_lease_read() {
+            if let Some(pos) = self.try_lease_read_target(term, target) {
                 return Some(pos);
             }
-            if !self.has_valid_lease() || self.0.tx.is_closed() {
+            if !self.has_valid_lease() || self.current_term() != term || self.0.tx.is_closed() {
                 return None;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.try_lease_read();
+                return self.try_lease_read_target(term, target);
             }
         }
     }

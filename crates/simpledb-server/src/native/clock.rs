@@ -322,14 +322,20 @@ impl Cluster {
         self.clock.readers.confirmed.load(Acquire) != 0
             && !self.clock.readers.draining.load(Acquire)
     }
+    #[inline]
+    pub(crate) fn note_m_ts(&self, even_ts: u64) {
+        if even_ts > 0 && (even_ts & 1) == 0 {
+            self.clock
+                .max_m_ts
+                .fetch_max(even_ts, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
     fn note_m_ticket(&self, ticket: &Ticket) {
         if ticket.guard.identity == self.spec.identity && ticket.count > 0 {
             let last_even = ticket
                 .first
                 .saturating_add(u64::from(ticket.count - 1).saturating_mul(2));
-            self.clock
-                .max_m_ts
-                .fetch_max(last_even, std::sync::atomic::Ordering::AcqRel);
+            self.note_m_ts(last_even);
         }
     }
     pub async fn timestamp(&self, mut d: Demand) -> DbResult<Ticket> {
@@ -490,7 +496,7 @@ impl Cluster {
     pub async fn clock_state(&self) -> DbResult<Summary> {
         summary(self.read_meta(MetaQuery::Admission(Query::Clock)).await?)
     }
-    pub(crate) fn local_clock(&self) -> DbResult<Summary> {
+    pub fn local_clock(&self) -> DbResult<Summary> {
         summary(self.meta.query(&MetaQuery::Admission(Query::Clock))?)
     }
     async fn grant(

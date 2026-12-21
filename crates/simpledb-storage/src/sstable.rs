@@ -109,6 +109,9 @@ pub struct ScanOpts {
     /// When `true`, rows may be yielded out of PK order, enabling HTAP Delta-Overlay PAX scans
     /// over compacted bottom-level SSTs even while MemTables / L0 hold active writes.
     pub unordered: bool,
+    /// Optional per-column projection mask for SST v4.1 PAX blocks: columns set to `false`
+    /// are replaced by 1-byte `NULL` placeholders without decoding or copying their column streams.
+    pub col_mask: Option<Arc<[bool]>>,
 }
 
 /// Cross-block Percolator MVCC visibility cursor state shared across `PaxBlock` and `KvBlock`
@@ -1138,6 +1141,7 @@ struct CursorPrefetch {
     queue: std::collections::VecDeque<(usize, Pending)>,
     zone_preds: Option<Arc<[ZoneMapPred]>>,
     zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    col_mask: Option<Arc<[bool]>>,
 }
 impl CursorPrefetch {
     fn bypass() -> Self { Self::with_opts(true, None, None) }
@@ -1154,6 +1158,7 @@ impl CursorPrefetch {
             queue: std::collections::VecDeque::new(),
             zone_preds,
             zonemap_skipped,
+            col_mask: None,
         }
     }
     fn clear(&mut self) {
@@ -1212,6 +1217,11 @@ impl SstCursor {
             seq: Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))),
             prefetch: CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped),
         }
+    }
+
+    pub(crate) fn with_col_mask(mut self, col_mask: Option<Arc<[bool]>>) -> Self {
+        self.prefetch.col_mask = col_mask;
+        self
     }
 
     pub fn peek(&self) -> Option<(&[u8], &Ev)> {
@@ -1595,7 +1605,7 @@ impl SstCursor {
                     }
                     None => r.0.read_block(&r.1, &r.2, &bm).await?,
                 };
-                let mut cur = OwnedBlockCursor::new(dec);
+                let mut cur = OwnedBlockCursor::with_col_mask(dec, self.prefetch.col_mask.clone());
                 let positioned = if let Some(s) = self.seek_target.take() {
                     cur.seek_ge(&s, u64::MAX)?
                 } else {
@@ -1683,6 +1693,7 @@ pub struct SstRevCursor(
     Option<OwnedBlockRevCursor>,
     bool,
     Option<Box<SstSeq>>,
+    Option<Arc<[bool]>>,
 );
 
 impl SstRevCursor {
@@ -1705,7 +1716,13 @@ impl SstRevCursor {
             None,
             done,
             Some(Box::new(SstSeq(st, ca, sm, ssts, 0, None))),
+            None,
         )
+    }
+
+    pub(crate) fn with_col_mask(mut self, col_mask: Option<Arc<[bool]>>) -> Self {
+        self.8 = col_mask;
+        self
     }
 
     async fn next_sst(&mut self) -> R<bool> {
@@ -1751,7 +1768,10 @@ impl SstRevCursor {
                 if self.4 != Some(bi) {
                     let bm = r.0.index[bi].clone();
                     let dec = r.0.read_block(&r.1, &r.2, &bm).await?;
-                    (self.5, self.4) = (Some(OwnedBlockRevCursor::new(dec)), Some(bi));
+                    (self.5, self.4) = (
+                        Some(OwnedBlockRevCursor::with_col_mask(dec, self.8.clone())),
+                        Some(bi),
+                    );
                     if bi > 0 {
                         let prev_bm = r.0.index[bi - 1].clone();
                         let prev_key = Bck {
@@ -1788,7 +1808,7 @@ impl SstRevCursor {
                         .0
                         .as_ref()
                         .unwrap()
-                        .get_latest_visible(&ukb, self.3)
+                        .get_latest_visible_projected(&ukb, self.3, self.8.as_deref())
                         .await?;
                     when!(let Some((t, v)) = hit => return Ok(Some((ukb, t, v))));
                 }
@@ -1853,7 +1873,17 @@ impl Sfm {
         &self,
         st: &Osc,
         ca: &Tc,
+        pl: &PointLookup<'_>,
+    ) -> R<Option<(Lsn, Ev)>> {
+        self.lookup_projected(st, ca, pl, None).await
+    }
+
+    pub(crate) async fn lookup_projected(
+        &self,
+        st: &Osc,
+        ca: &Tc,
         &PointLookup(uk, ts, h): &PointLookup<'_>,
+        col_mask: Option<&[bool]>,
     ) -> R<Option<(Lsn, Ev)>> {
         ret_if!(
             uk < self.bounds.min_user_key.as_ref()
@@ -1868,7 +1898,7 @@ impl Sfm {
             .saturating_sub(1);
         for blk in self.index[idx..].iter().take(2) {
             let dec = self.read_block(st, ca, blk).await?;
-            if let Some(hit) = dec.lookup_latest(uk, ts)? {
+            if let Some(hit) = dec.lookup_latest_projected(uk, ts, col_mask)? {
                 return Ok(Some(hit));
             }
             if let Some(lk) = dec.last_key()?
@@ -1900,6 +1930,17 @@ impl SstReader {
 
     pub async fn get_latest_visible(&self, uk: &[u8], ts: Lsn) -> R<Option<(Lsn, Ev)>> {
         self.0.lookup(&self.1, &self.2, &PointLookup::new(uk, ts)).await
+    }
+
+    pub(crate) async fn get_latest_visible_projected(
+        &self,
+        uk: &[u8],
+        ts: Lsn,
+        col_mask: Option<&[bool]>,
+    ) -> R<Option<(Lsn, Ev)>> {
+        self.0
+            .lookup_projected(&self.1, &self.2, &PointLookup::new(uk, ts), col_mask)
+            .await
     }
 
     pub async fn scan_range(&self, s: &[u8], e: &[u8], ts: Lsn) -> R<Vec<(B, Lsn, Ev)>> {
@@ -1962,6 +2003,7 @@ impl SstReader {
             None,
             None,
             done,
+            None,
             None,
         )
     }
@@ -3269,5 +3311,75 @@ mod tests {
             lo: Some((b"b".to_vec(), true)),
             hi: Some((b"y".to_vec(), true)),
         }]));
+    }
+
+    #[tokio::test]
+    async fn pax_v2_projected_ordered_scan_skips_unmasked_cols_asc_and_desc() {
+        let tid = 1u64;
+        let tbl = 77u32;
+        let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Lz4, true);
+        for pk in 0..64i64 {
+            let rk = simpledb_common::codec::encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+            let cnt = if pk % 5 == 0 { Datum::Null } else { Datum::Int64(pk * 10) };
+            let row = simpledb_common::codec::encode_row_inline_datums(&[
+                Datum::Int64(pk),
+                Datum::Int64(pk % 7),
+                Datum::String(format!("wide-payload-{pk:04}-{}", "W".repeat(256))),
+                cnt,
+            ]);
+            builder.add(encode_mvcc_key(&rk, 100), Ev::Put(row)).unwrap();
+        }
+        let built = builder.finish().unwrap();
+        let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let path = "sst/pax_proj_test.sst";
+        store.put(path, built.bytes.clone()).await.unwrap();
+        let meta = mk_meta("pax_proj_test", path, &built);
+        let cache = Tc::new(4 << 20, None);
+        let reader = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+        // Verify direct PAX block projection never decodes unmasked column 2.
+        let blk = reader.0.read_block(&reader.1, &reader.2, &reader.0.index[0]).await.unwrap();
+        let pax = blk.as_pax().expect("expected PAX v2 block");
+        let mask: Arc<[bool]> = Arc::from([true, true, false, true]);
+        let proj_bytes = pax.reconstruct_row_projected(0, Some(&mask)).unwrap();
+        assert!(!pax.is_col_decoded(2), "unprojected wide column 2 must not be decoded");
+        let full_bytes = pax.reconstruct_row(0).unwrap();
+        assert!(proj_bytes.len() + 200 < full_bytes.len());
+        let (proj_row, _) = simpledb_common::codec::decode_row_datums(&proj_bytes, 4, Some(&mask)).unwrap();
+        assert_eq!(proj_row, vec![Datum::Int64(0), Datum::Int64(0), Datum::Null, Datum::Null]);
+
+        // Verify ASC forward projected cursor matches full scan on all projected columns.
+        let pfx = simpledb_common::codec::encode_table_row_prefix(tid, tbl);
+        let end = simpledb_common::codec::prefix_end(&pfx).unwrap();
+        let r_asc = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+        let mut cur = r_asc.into_cursor_range_opts(&pfx, &end, false, None, None).with_col_mask(Some(mask.clone()));
+        let mut asc_rows = Vec::new();
+        cur.visit_single_visible_seek(200, &end, |_uk, ev, _ts, _| {
+            if let Ev::Put(b) = ev {
+                assert!(b.len() < 80, "projected row must exclude 256B col 2");
+                let (r, _) = simpledb_common::codec::decode_row_datums(b, 4, Some(&mask)).unwrap();
+                asc_rows.push(r);
+            }
+            Ok(crate::VisitAction::Continue)
+        }).await.unwrap();
+        assert_eq!(asc_rows.len(), 64);
+        for (i, r) in asc_rows.iter().enumerate() {
+            let pk = i as i64;
+            let exp_cnt = if pk % 5 == 0 { Datum::Null } else { Datum::Int64(pk * 10) };
+            assert_eq!(r, &vec![Datum::Int64(pk), Datum::Int64(pk % 7), Datum::Null, exp_cnt]);
+        }
+
+        // Verify DESC reverse projected cursor matches reversed ASC rows identically.
+        let r_desc = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+        let mut rcur = r_desc.into_cursor_range_rev(&pfx, &end, 200).with_col_mask(Some(mask.clone()));
+        let mut desc_rows = Vec::new();
+        while let Some((_uk, _ts, ev)) = rcur.prev_visible(None).await.unwrap() {
+            if let Ev::Put(b) = ev {
+                assert!(b.len() < 80, "reverse projected row must exclude 256B col 2");
+                let (r, _) = simpledb_common::codec::decode_row_datums(&b, 4, Some(&mask)).unwrap();
+                desc_rows.push(r);
+            }
+        }
+        asc_rows.reverse();
+        assert_eq!(desc_rows, asc_rows);
     }
 }

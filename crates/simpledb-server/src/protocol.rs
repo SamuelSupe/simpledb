@@ -10,7 +10,7 @@ use simpledb_common::{RbacRole, TenantId, TenantQuota, TenantStatus};
 use simpledb_sql::ExecutionOutput;
 macro_rules! hdrs { ($($n:ident = $v:literal),* $(,)?) => { $(pub const $n: &str = $v;)* }; }
 hdrs! {
-    HDR_TENANT = "x-db-tenant", HDR_DATABASE = "x-db-database", HDR_TX_ID = "x-tx-id",
+    HDR_TENANT = "x-db-tenant", HDR_DATABASE = "x-db-database", HDR_TX_ID = "x-tx-id", HDR_NO_RECEIPT = "x-db-no-receipt",
     HDR_IDEMPOTENCY_KEY = "idempotency-key", HDR_MIN_LSN = "x-db-min-lsn",
     HDR_AS_OF_LSN = "x-db-as-of-lsn", HDR_READ_PREFERENCE = "x-db-read-preference",
     HDR_READONLY = "x-db-readonly", HDR_DURABILITY = "x-db-durability", HDR_LSN = "x-db-lsn",
@@ -39,7 +39,7 @@ fn de_bounded_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Datum
     d.deserialize_seq(ParamsVisitor)
 }
 dto! {
-    pub struct QueryRequest { pub sql: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub database: Option<String>, pub tx_id: Option<String>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
+    pub struct QueryRequest { pub sql: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub database: Option<String>, pub tx_id: Option<String>, #[serde(default)] pub begin_tx: Option<BeginTxRequest>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct PrepareRequest { pub sql: String, pub name: Option<String>, pub database: Option<String> }
     pub struct ExecutePreparedRequest { pub stmt_id: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub tx_id: Option<String>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct UpsertRoleRequest { pub name: String, #[serde(default)] pub grants: Vec<RbacGrant> }

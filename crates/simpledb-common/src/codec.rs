@@ -312,6 +312,86 @@ pub fn decode_datum_memcomparable_desc(input: &[u8]) -> DbResult<(Datum, &[u8])>
     let (d, rem) = decode_datum_memcomparable(&inv)?;
     Ok((d, &input[inv.len() - rem.len()..]))
 }
+fn skip_bytes_descending(mut i: &[u8]) -> DbResult<&[u8]> {
+    loop {
+        let (grp, rest) = take_arr::<9>(i, "truncated descending bytes group")?;
+        let m = !grp[8];
+        i = rest;
+        if m == 0xFF {
+            continue;
+        }
+        let pad = (0xFF - m) as usize;
+        if pad == 0 || pad > 8 || !grp[8 - pad..8].iter().all(|&b| b == 0xFF) {
+            return Err(cor("invalid descending bytes padding"));
+        }
+        return Ok(i);
+    }
+}
+pub fn skip_datum_memcomparable(input: &[u8]) -> DbResult<&[u8]> {
+    let (&tag, r) = input.split_first().ok_or_else(|| cor("empty memcomparable key"))?;
+    match tag {
+        MC_NULL => Ok(r),
+        MC_BOOL => r.get(1..).ok_or_else(|| cor("truncated bool key")),
+        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP => {
+            r.get(8..).ok_or_else(|| cor("truncated fixed-width key"))
+        }
+        MC_STRING | MC_BYTES | MC_JSONB => skip_bytes_ascending(r),
+        MC_ENUM => skip_bytes_ascending(r)?.get(2..).ok_or_else(|| cor("truncated ENUM key")),
+        MC_DECIMAL => Ok(decode_sql_decimal(r)?.1),
+        MC_JSONB_ORD => Ok(decode_jsonb_ord(r, 0)?.1),
+        other => Err(DbError::Corruption(format!("unknown memcomparable tag {other}"))),
+    }
+}
+pub fn skip_datum_memcomparable_desc(input: &[u8]) -> DbResult<&[u8]> {
+    let (&inv_tag, r) = input.split_first().ok_or_else(|| cor("empty memcomparable desc key"))?;
+    match !inv_tag {
+        MC_NULL => Ok(r),
+        MC_BOOL => r.get(1..).ok_or_else(|| cor("truncated bool desc key")),
+        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP => {
+            r.get(8..).ok_or_else(|| cor("truncated fixed-width desc key"))
+        }
+        MC_STRING | MC_BYTES | MC_JSONB => skip_bytes_descending(r),
+        MC_ENUM => skip_bytes_descending(r)?.get(2..).ok_or_else(|| cor("truncated ENUM desc key")),
+        _ => decode_datum_memcomparable_desc(input).map(|(_, rem)| rem),
+    }
+}
+/// Extract the trailing encoded PK bytes from a non-unique BTree secondary index key
+/// (`[14B header | DATA_TAG_INDEX | idx_id(4B) | col_vals... | pk_bytes]`).
+pub fn extract_pk_from_btree_index_key<'a>(
+    k: &'a [u8],
+    col_count: usize,
+    col_desc: &[bool],
+) -> DbResult<&'a [u8]> {
+    if k.len() < 19 || k[14] != DATA_TAG_INDEX {
+        return Err(cor("btree index key too short"));
+    }
+    let mut cur = &k[19..];
+    for i in 0..col_count {
+        cur = if col_desc.get(i).copied().unwrap_or(false) {
+            skip_datum_memcomparable_desc(cur)?
+        } else {
+            skip_datum_memcomparable(cur)?
+        };
+    }
+    Ok(cur)
+}
+/// True iff `[s, e)` is an exact full-column equality prefix scan on a BTree secondary index
+/// (`s = [14B header | DATA_TAG_INDEX | idx_id(4B) | exact col_count datums]`, `e = prefix_end(s)`),
+/// so all matching entries share identical bytes before their trailing `pk_bytes`.
+pub fn is_exact_btree_index_eq_prefix(
+    s: &[u8],
+    e: &[u8],
+    col_count: usize,
+    col_desc: &[bool],
+) -> bool {
+    if col_count == 0 || s.len() <= 19 || s[14] != DATA_TAG_INDEX {
+        return false;
+    }
+    let Ok(rem) = extract_pk_from_btree_index_key(s, col_count, col_desc) else {
+        return false;
+    };
+    rem.is_empty() && prefix_end(s).is_some_and(|pe| pe.as_ref() == e)
+}
 pub fn decode_datum_memcomparable(input: &[u8]) -> DbResult<(Datum, &[u8])> {
     let (&tag, r) = input.split_first().ok_or_else(|| cor("empty memcomparable key"))?; match tag {
         MC_NULL => Ok((Datum::Null, r)), MC_BOOL => r.split_first().map(|(&b, rest)| (Datum::Bool(b != 0), rest))
@@ -1408,5 +1488,38 @@ mod patch_row_tests {
         assert_eq!(dec.lsn, 12345);
         assert_eq!(dec.commit_lsn, 0);
         assert_eq!(dec.new_database.as_deref(), Some("bench"));
+    }
+
+    #[test]
+    fn btree_local_index_pk_extraction_and_eq_prefix_detection() {
+        let pk = encode_pk_suffix(&[Datum::Int64(123_456)]);
+        // Single-column VARCHAR ASC
+        let k1 = encode_index_key_ordered(1, 7, 2, &[Datum::String("Tokyo".into())], &[false], Some(&pk));
+        assert_eq!(extract_pk_from_btree_index_key(&k1, 1, &[false]).unwrap(), pk.as_ref());
+        // Exact equality prefix [pfx+val, prefix_end)
+        let mut s1 = BytesMut::new();
+        s1.extend_from_slice(&encode_index_prefix(1, 7, 2));
+        encode_datum_memcomparable(&Datum::String("Tokyo".into()), &mut s1);
+        let s1 = s1.freeze();
+        let e1 = prefix_end(&s1).unwrap();
+        assert!(is_exact_btree_index_eq_prefix(&s1, &e1, 1, &[false]));
+        // Range end != prefix_end -> false
+        assert!(!is_exact_btree_index_eq_prefix(&s1, &k1, 1, &[false]));
+        // Composite (VARCHAR DESC, BIGINT ASC, NULL)
+        let vals = [Datum::String("Osaka".into()), Datum::Int64(-99), Datum::Null];
+        let desc = [true, false, false];
+        let k2 = encode_index_key_ordered(1, 7, 3, &vals, &desc, Some(&pk));
+        assert_eq!(extract_pk_from_btree_index_key(&k2, 3, &desc).unwrap(), pk.as_ref());
+        // Partial prefix (only 1 of 3 columns) -> not exact full equality prefix
+        let mut partial = BytesMut::new();
+        partial.extend_from_slice(&encode_index_prefix(1, 7, 3));
+        encode_datum_memcomparable_desc(&Datum::String("Osaka".into()), &mut partial);
+        let partial = partial.freeze();
+        let pe = prefix_end(&partial).unwrap();
+        assert!(!is_exact_btree_index_eq_prefix(&partial, &pe, 3, &desc));
+        // Full composite equality prefix -> true
+        let full = encode_index_key_ordered(1, 7, 3, &vals, &desc, None);
+        let fe = prefix_end(&full).unwrap();
+        assert!(is_exact_btree_index_eq_prefix(&full, &fe, 3, &desc));
     }
 }

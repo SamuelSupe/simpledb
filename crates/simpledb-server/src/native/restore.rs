@@ -263,7 +263,7 @@ pub(super) async fn seed_replica(
         .ok_or(DbError::WriterFenced)?;
     let bytes = repo.get(&piece.content).await?;
     sm.stage(piece.position, &bytes).await?;
-    pool.journal().seed(rep, bytes.to_vec())
+    pool.journal_for(rep.group.id).seed(rep, bytes.to_vec())
 }
 
 impl Cluster {

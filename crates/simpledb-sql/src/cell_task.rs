@@ -1381,6 +1381,7 @@ where
                 zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
                 zonemap_blocks_skipped: Some(zm_counter.clone()),
                 unordered,
+                col_mask: None,
             };
             let mut seen = 0usize;
             let mut vector = selection::Selection::plan(schema, scan_spec, compiled, budget);
@@ -1909,7 +1910,14 @@ pub async fn execute_cell_task_ref_cached(
                 let mut seen = 0usize;
                 while rows.len() < cap && cur_start < cur_end {
                     let kvs = engine
-                        .scan_raw_ordered(&cur_start, &cur_end, snap, Some(page), desc)
+                        .scan_raw_ordered_projected(
+                            &cur_start,
+                            &cur_end,
+                            snap,
+                            Some(page),
+                            desc,
+                            comp_scan.needed_mask.as_deref(),
+                        )
                         .await
                         .map_err(InputError::at(0))?;
                     if kvs.is_empty() {
@@ -2556,6 +2564,7 @@ pub type CellBatchKeys = Vec<(String, Vec<Bytes>)>;
 /// Wave 5B.1: Compiled shard-pushdown plan for a single-table `DistributedSelect` query,
 /// optionally wiring `CellStage::TopN` so each shard returns at most `limit + offset` rows,
 /// and per-cell routed `BatchKeys` when `WHERE pk IN (...)` matches the partition key.
+#[derive(Clone)]
 pub struct NativeSelectPushdown {
     pub spec: CellTaskSpec,
     pub columns: Vec<simpledb_common::ColumnMeta>,
@@ -2884,4 +2893,698 @@ pub fn try_build_select_cell_task(
         limit: sl.limit,
         batch_keys_by_cell,
     }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PkRangeBoundOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+struct DirectPkRangeFast {
+    out_cols: Vec<simpledb_common::ColumnMeta>,
+    proj_col_indices: Vec<usize>,
+    col_mask: Option<Vec<bool>>,
+    reverse: bool,
+    limit: usize,
+    table_id: simpledb_common::TableId,
+    num_schema_cols: usize,
+    has_dup_proj: bool,
+}
+
+/// Instantiated single-partition PK range LIMIT fast scan metadata for 0-RTT leader-lease reads.
+pub struct SingleShardRangeFast<'a> {
+    pub cell_id: String,
+    pub start_key: Bytes,
+    pub end_key: Bytes,
+    pub limit: usize,
+    pub reverse: bool,
+    pub col_mask: Option<&'a [bool]>,
+    pub out_cols: &'a [simpledb_common::ColumnMeta],
+    pub proj_col_indices: &'a [usize],
+    pub num_schema_cols: usize,
+    pub has_dup_proj: bool,
+}
+
+/// Precompiled template for parameterized single-table PK range `DistributedSelect` queries
+/// (e.g. `SELECT ... FROM t WHERE id >= ? AND id < ? ORDER BY id ASC LIMIT 100`).
+/// Instantiating with concrete `params` skips `plan_distributed_sql`, AST cloning, `bind_params`,
+/// and `try_build_select_cell_task` completely while preserving exact partition pruning & filters.
+pub struct ParamRangeSelectTemplate {
+    pub meta: Arc<simpledb_catalog::GlobalTableMeta>,
+    pub db: String,
+    pub table: String,
+    pk_col_idx: usize,
+    pk_ident: String,
+    param_count: usize,
+    bounds: Vec<(PkRangeBoundOp, usize)>,
+    static_filters: Vec<String>,
+    prune_on_pk: bool,
+    base_pushdown: NativeSelectPushdown,
+    direct_fast: Option<DirectPkRangeFast>,
+}
+
+fn expr_has_placeholder(expr: &Expr) -> bool {
+    visit_expressions(expr, |e| {
+        if matches!(e, Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_))) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+fn is_bare_qmark(expr: &Expr) -> bool {
+    let mut cur = expr;
+    while let Expr::Nested(inner) = cur {
+        cur = inner;
+    }
+    matches!(cur, Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(s) if s == "?"))
+}
+
+fn tighten_pk_bound(
+    cur: &mut std::ops::Bound<Datum>,
+    cand: std::ops::Bound<Datum>,
+    is_lower: bool,
+) {
+    use simpledb_catalog::partition::cmp_partition_datum;
+    use std::cmp::Ordering;
+    use std::ops::Bound::*;
+    let replace = match (&*cur, &cand) {
+        (Unbounded, _) => true,
+        (Included(a), Included(b)) => {
+            if is_lower {
+                cmp_partition_datum(b, a) == Ordering::Greater
+            } else {
+                cmp_partition_datum(b, a) == Ordering::Less
+            }
+        }
+        (Included(a), Excluded(b)) => {
+            if is_lower {
+                cmp_partition_datum(b, a) != Ordering::Less
+            } else {
+                cmp_partition_datum(b, a) != Ordering::Greater
+            }
+        }
+        (Excluded(a), Included(b)) => {
+            if is_lower {
+                cmp_partition_datum(b, a) == Ordering::Greater
+            } else {
+                cmp_partition_datum(b, a) == Ordering::Less
+            }
+        }
+        (Excluded(a), Excluded(b)) => {
+            if is_lower {
+                cmp_partition_datum(b, a) == Ordering::Greater
+            } else {
+                cmp_partition_datum(b, a) == Ordering::Less
+            }
+        }
+        (_, Unbounded) => false,
+    };
+    if replace {
+        *cur = cand;
+    }
+}
+
+pub fn try_compile_param_range_select(
+    meta: &Arc<simpledb_catalog::GlobalTableMeta>,
+    raw_sql: &str,
+    pushdown: &NativeSelectPushdown,
+) -> Option<ParamRangeSelectTemplate> {
+    if pushdown.batch_keys_by_cell.is_some() {
+        return None;
+    }
+    let schema = &meta.schema;
+    if schema.primary_key.len() != 1 {
+        return None;
+    }
+    let pk_col_idx = schema.column_index(&schema.primary_key[0])?;
+    let pk_col = &schema.columns[pk_col_idx];
+    if !matches!(
+        pk_col.data_type,
+        DataType::TinyInt
+            | DataType::SmallInt
+            | DataType::Int
+            | DataType::BigInt
+            | DataType::UnsignedTinyInt
+            | DataType::UnsignedSmallInt
+            | DataType::UnsignedInt
+            | DataType::UnsignedBigInt
+    ) {
+        return None;
+    }
+    let spec = schema.partition.as_ref()?;
+    let stmt = dp::get_or_cache_stmt(raw_sql, true).ok()?.0;
+    let Statement::Query(q) = stmt.as_ref() else {
+        return None;
+    };
+    if q.with.is_some() {
+        return None;
+    }
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return None;
+    };
+    if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
+        return None;
+    }
+    let where_expr = sel.selection.as_ref()?;
+    // Count total `?` placeholders in the entire query vs inside WHERE so no placeholder in
+    // SELECT / ORDER BY / LIMIT / OFFSET is ever missed.
+    let mut total_ph = 0usize;
+    let _ = visit_expressions(q, |e| {
+        if matches!(e, Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_))) {
+            total_ph += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let mut where_ph = 0usize;
+    let _ = visit_expressions(where_expr, |e| {
+        if matches!(e, Expr::Value(v) if matches!(v.value, ast::Value::Placeholder(_))) {
+            where_ph += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if total_ph == 0 || total_ph != where_ph {
+        return None;
+    }
+    let ast::TableFactor::Table { alias, .. } = &sel.from[0].relation else {
+        return None;
+    };
+    let rel_alias = alias
+        .as_ref()
+        .map(|a| ex::ident_name(&a.name))
+        .unwrap_or_else(|| schema.name.clone());
+    let scope = crate::row_io::table_scope(schema, Some(&rel_alias));
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(where_expr, &mut conjuncts);
+    let mut bounds: Vec<(PkRangeBoundOp, usize)> = Vec::new();
+    let mut static_filters: Vec<String> = Vec::new();
+    let mut next_param = 0usize;
+    for conj in conjuncts {
+        if !expr_has_placeholder(conj) {
+            static_filters.push(fmt_sql(conj));
+            continue;
+        }
+        let mut cur = conj;
+        while let Expr::Nested(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            Expr::BinaryOp { left, op, right } => {
+                if ex::try_resolve_col(left, &scope) == Some(pk_col_idx) && is_bare_qmark(right) {
+                    let bop = match op {
+                        ast::BinaryOperator::GtEq => PkRangeBoundOp::Ge,
+                        ast::BinaryOperator::Gt => PkRangeBoundOp::Gt,
+                        ast::BinaryOperator::LtEq => PkRangeBoundOp::Le,
+                        ast::BinaryOperator::Lt => PkRangeBoundOp::Lt,
+                        _ => return None,
+                    };
+                    bounds.push((bop, next_param));
+                    next_param += 1;
+                } else if is_bare_qmark(left)
+                    && ex::try_resolve_col(right, &scope) == Some(pk_col_idx)
+                {
+                    let bop = match op {
+                        ast::BinaryOperator::GtEq => PkRangeBoundOp::Le,
+                        ast::BinaryOperator::Gt => PkRangeBoundOp::Lt,
+                        ast::BinaryOperator::LtEq => PkRangeBoundOp::Ge,
+                        ast::BinaryOperator::Lt => PkRangeBoundOp::Gt,
+                        _ => return None,
+                    };
+                    bounds.push((bop, next_param));
+                    next_param += 1;
+                } else {
+                    return None;
+                }
+            }
+            Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } if ex::try_resolve_col(expr, &scope) == Some(pk_col_idx)
+                && is_bare_qmark(low)
+                && is_bare_qmark(high) =>
+            {
+                bounds.push((PkRangeBoundOp::Ge, next_param));
+                bounds.push((PkRangeBoundOp::Le, next_param + 1));
+                next_param += 2;
+            }
+            _ => return None,
+        }
+    }
+    if bounds.is_empty() || next_param != total_ph {
+        return None;
+    }
+    let pcols = spec.partition_columns();
+    let prune_on_pk = pcols.len() == 1 && pcols[0].eq_ignore_ascii_case(&pk_col.name);
+    if !prune_on_pk && !static_filters.is_empty() {
+        return None;
+    }
+    let direct_fast = (prune_on_pk
+        && static_filters.is_empty()
+        && !schema.has_implicit_rowid
+        && !schema
+            .columns
+            .iter()
+            .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
+        && !pushdown.distinct
+        && pushdown.offset == 0)
+        .then(|| {
+            let limit = pushdown.limit.filter(|&l| (1..=1024).contains(&l))?;
+            let reverse = match pushdown.order_by.as_slice() {
+                [] => false,
+                [(scan_pos, desc, _)]
+                    if pushdown.spec.scan.columns.get(*scan_pos) == Some(&pk_col_idx) =>
+                {
+                    *desc
+                }
+                _ => return None,
+            };
+            let proj_col_indices: Vec<usize> = pushdown
+                .visible_remap
+                .iter()
+                .map(|&sp| pushdown.spec.scan.columns.get(sp).copied())
+                .collect::<Option<Vec<_>>>()?;
+            if proj_col_indices.len() != pushdown.columns.len() {
+                return None;
+            }
+            let num_schema_cols = schema.columns.len();
+            let mut mask = vec![false; num_schema_cols];
+            let mut has_dup_proj = false;
+            for &ci in &proj_col_indices {
+                if ci >= num_schema_cols {
+                    return None;
+                }
+                if mask[ci] {
+                    has_dup_proj = true;
+                }
+                mask[ci] = true;
+            }
+            let col_mask = mask.iter().any(|&b| !b).then_some(mask);
+            Some(DirectPkRangeFast {
+                out_cols: pushdown.columns.clone(),
+                proj_col_indices,
+                col_mask,
+                reverse,
+                limit,
+                table_id: schema.table_id,
+                num_schema_cols,
+                has_dup_proj,
+            })
+        })
+        .flatten();
+    let mut base_pushdown = pushdown.clone();
+    base_pushdown.spec.scan.filters.clear();
+    let escaped = pk_col.name.replace('`', "``");
+    Some(ParamRangeSelectTemplate {
+        meta: meta.clone(),
+        db: meta.db_name.clone(),
+        table: meta.schema.name.clone(),
+        pk_col_idx,
+        pk_ident: format!("`{escaped}`"),
+        param_count: total_ph,
+        bounds,
+        static_filters,
+        prune_on_pk,
+        base_pushdown,
+        direct_fast,
+    })
+}
+
+impl ParamRangeSelectTemplate {
+    /// Instantiate a 0-RTT direct single-partition PK range LIMIT scan when the concrete
+    /// `params` prune to exactly one `Active` partition and the query has zero residual filters.
+    pub fn instantiate_single_shard_fast(
+        &self,
+        tid: TenantId,
+        params: &[Datum],
+    ) -> Option<SingleShardRangeFast<'_>> {
+        let fast = self.direct_fast.as_ref()?;
+        if params.len() != self.param_count {
+            return None;
+        }
+        let pk_col = self.meta.schema.columns.get(self.pk_col_idx)?;
+        let spec = self.meta.schema.partition.as_ref()?;
+        let mut lo = std::ops::Bound::Unbounded;
+        let mut hi = std::ops::Bound::Unbounded;
+        for &(op, pidx) in &self.bounds {
+            let v = coerce_exact_pk_literal(params[pidx].clone(), &pk_col.data_type)?;
+            match op {
+                PkRangeBoundOp::Ge => {
+                    tighten_pk_bound(&mut lo, std::ops::Bound::Included(v), true);
+                }
+                PkRangeBoundOp::Gt => {
+                    tighten_pk_bound(&mut lo, std::ops::Bound::Excluded(v), true);
+                }
+                PkRangeBoundOp::Le => {
+                    tighten_pk_bound(&mut hi, std::ops::Bound::Included(v), false);
+                }
+                PkRangeBoundOp::Lt => {
+                    tighten_pk_bound(&mut hi, std::ops::Bound::Excluded(v), false);
+                }
+            }
+        }
+        let parts = spec.prune_range(lo.as_ref(), hi.as_ref());
+        if parts.len() != 1 {
+            return None;
+        }
+        let pl = spec.placement_for(parts[0])?;
+        if pl.state != simpledb_catalog::PartitionState::Active {
+            return None;
+        }
+        let table_prefix = cd::encode_table_row_prefix(tid, fast.table_id);
+        let table_end = cd::prefix_end(&table_prefix)?;
+        let start_key = match &lo {
+            std::ops::Bound::Unbounded => table_prefix,
+            std::ops::Bound::Included(d) => {
+                cd::encode_row_key(tid, fast.table_id, std::slice::from_ref(d))
+            }
+            std::ops::Bound::Excluded(d) => {
+                let k = cd::encode_row_key(tid, fast.table_id, std::slice::from_ref(d));
+                cd::prefix_end(&k)?
+            }
+        };
+        let end_key = match &hi {
+            std::ops::Bound::Unbounded => table_end,
+            std::ops::Bound::Excluded(d) => {
+                cd::encode_row_key(tid, fast.table_id, std::slice::from_ref(d))
+            }
+            std::ops::Bound::Included(d) => {
+                let k = cd::encode_row_key(tid, fast.table_id, std::slice::from_ref(d));
+                cd::prefix_end(&k)?
+            }
+        };
+        Some(SingleShardRangeFast {
+            cell_id: pl.cell_id.clone(),
+            start_key,
+            end_key,
+            limit: fast.limit,
+            reverse: fast.reverse,
+            col_mask: fast.col_mask.as_deref(),
+            out_cols: &fast.out_cols,
+            proj_col_indices: &fast.proj_col_indices,
+            num_schema_cols: fast.num_schema_cols,
+            has_dup_proj: fast.has_dup_proj,
+        })
+    }
+
+    pub fn instantiate(
+        &self,
+        params: &[Datum],
+    ) -> Option<(Vec<simpledb_catalog::PartitionPlacement>, NativeSelectPushdown)> {
+        if params.len() != self.param_count {
+            return None;
+        }
+        let pk_col = self.meta.schema.columns.get(self.pk_col_idx)?;
+        let spec = self.meta.schema.partition.as_ref()?;
+        let mut lo = std::ops::Bound::Unbounded;
+        let mut hi = std::ops::Bound::Unbounded;
+        let mut parts: Vec<String> =
+            Vec::with_capacity(self.bounds.len() + self.static_filters.len());
+        for &(op, pidx) in &self.bounds {
+            let v = coerce_exact_pk_literal(params[pidx].clone(), &pk_col.data_type)?;
+            let lit = match &v {
+                Datum::Int64(n) => n.to_string(),
+                Datum::UInt64(u) => u.to_string(),
+                _ => return None,
+            };
+            let op_s = match op {
+                PkRangeBoundOp::Ge => {
+                    tighten_pk_bound(&mut lo, std::ops::Bound::Included(v), true);
+                    ">="
+                }
+                PkRangeBoundOp::Gt => {
+                    tighten_pk_bound(&mut lo, std::ops::Bound::Excluded(v), true);
+                    ">"
+                }
+                PkRangeBoundOp::Le => {
+                    tighten_pk_bound(&mut hi, std::ops::Bound::Included(v), false);
+                    "<="
+                }
+                PkRangeBoundOp::Lt => {
+                    tighten_pk_bound(&mut hi, std::ops::Bound::Excluded(v), false);
+                    "<"
+                }
+            };
+            parts.push(format!("{} {op_s} {lit}", self.pk_ident));
+        }
+        for sf in &self.static_filters {
+            parts.push(format!("({sf})"));
+        }
+        let targets = if self.prune_on_pk {
+            spec.prune_range(lo.as_ref(), hi.as_ref())
+                .into_iter()
+                .filter_map(|p| spec.placement_for(p).cloned())
+                .collect()
+        } else {
+            spec.all_active_placements().into_iter().cloned().collect()
+        };
+        let mut pushdown = self.base_pushdown.clone();
+        if !parts.is_empty() {
+            pushdown.spec.scan.filters = vec![parts.join(" AND ")];
+        }
+        Some((targets, pushdown))
+    }
+}
+
+#[cfg(test)]
+mod param_range_cache_tests {
+    use super::*;
+    use simpledb_catalog::{ColumnDef, GlobalTableMeta, PartitionSpec, TableSchema};
+
+    fn range_meta() -> Arc<GlobalTableMeta> {
+        let mk_col = |col_id: u16, name: &str, data_type: DataType| ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            generated: None,
+            collation: Collation::default(),
+            comment: None,
+        };
+        let cells = vec!["c0".into(), "c1".into(), "c2".into()];
+        let spec = PartitionSpec::new_range(
+            "id".into(),
+            vec![
+                ("p0".into(), Some(Datum::Int64(1000))),
+                ("p1".into(), Some(Datum::Int64(2000))),
+                ("p2".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema = TableSchema {
+            default_collation: Collation::default(),
+            table_id: 10,
+            db_id: 1,
+            name: "bench_kv".into(),
+            columns: vec![
+                mk_col(0, "id", DataType::BigInt),
+                mk_col(1, "grp", DataType::Int),
+                mk_col(2, "val", DataType::Varchar(Some(256))),
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 3,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: Some(spec),
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        Arc::new(GlobalTableMeta {
+            tenant_slug: "default".into(),
+            tenant_id: 1,
+            db_name: "bench".into(),
+            db_id: 1,
+            schema,
+            schema_version: 1,
+            partition_epoch: 1,
+            updated_at_ms: 0,
+            state: simpledb_catalog::SchemaState::Public,
+            index_states: Default::default(),
+        })
+    }
+
+    #[test]
+    fn compiles_and_instantiates_param_pk_range_select_with_exact_pruning() {
+        let meta = range_meta();
+        let sql = "SELECT id, grp FROM bench_kv WHERE id >= ? AND id < ? ORDER BY id ASC LIMIT 100";
+        let sl = dp::SortLimit {
+            order_by: vec![("id".into(), false)],
+            limit: Some(100),
+            ..Default::default()
+        };
+        let init = try_build_select_cell_task(
+            &meta.schema,
+            sql,
+            &[Datum::Int64(10), Datum::Int64(50)],
+            &sl,
+        )
+        .unwrap()
+        .expect("should build pushdown");
+        let tmpl = try_compile_param_range_select(&meta, sql, &init)
+            .expect("should compile parameterized PK range template");
+
+        // Single-partition range [100, 500) -> only p0 (c0)
+        let (t1, p1) = tmpl
+            .instantiate(&[Datum::Int64(100), Datum::Int64(500)])
+            .expect("instantiate 1");
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].cell_id, "c0");
+        assert_eq!(p1.spec.scan.filters, vec!["`id` >= 100 AND `id` < 500"]);
+
+        // Cross-partition range [900, 1500) -> p0 (c0) and p1 (c1)
+        let (t2, p2) = tmpl
+            .instantiate(&[Datum::Int64(900), Datum::Int64(1500)])
+            .expect("instantiate 2");
+        assert_eq!(t2.len(), 2);
+        assert_eq!(t2[0].cell_id, "c0");
+        assert_eq!(t2[1].cell_id, "c1");
+        assert_eq!(p2.spec.scan.filters, vec!["`id` >= 900 AND `id` < 1500"]);
+
+        // Empty range [500, 500) -> 0 targets
+        let (t3, _) = tmpl
+            .instantiate(&[Datum::Int64(500), Datum::Int64(500)])
+            .expect("instantiate empty");
+        assert!(t3.is_empty());
+
+        // Non-integer param falls back (returns None)
+        assert!(
+            tmpl.instantiate(&[Datum::String("100".into()), Datum::Int64(500)])
+                .is_none()
+        );
+
+        // Single-partition fast path yields exact physical row keys, limit, direction, and column mask.
+        let fast = tmpl
+            .instantiate_single_shard_fast(1, &[Datum::Int64(100), Datum::Int64(500)])
+            .expect("single-shard fast range");
+        assert_eq!(fast.cell_id, "c0");
+        assert_eq!(fast.limit, 100);
+        assert!(!fast.reverse);
+        assert_eq!(fast.proj_col_indices, &[0, 1]);
+        assert_eq!(fast.col_mask, Some([true, true, false].as_slice()));
+        assert!(!fast.has_dup_proj);
+        assert_eq!(fast.start_key, cd::encode_row_key(1, 10, &[Datum::Int64(100)]));
+        assert_eq!(fast.end_key, cd::encode_row_key(1, 10, &[Datum::Int64(500)]));
+
+        // Cross-partition range [900, 1500) must fall back (returns None).
+        assert!(
+            tmpl.instantiate_single_shard_fast(1, &[Datum::Int64(900), Datum::Int64(1500)])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn single_shard_fast_handles_desc_exclusive_dup_proj_and_rejects_static_filters() {
+        let meta = range_meta();
+        // DESC with > and <= and duplicate projected column
+        let sql_desc =
+            "SELECT id, val, id FROM bench_kv WHERE id > ? AND id <= ? ORDER BY id DESC LIMIT 20";
+        let sl_desc = dp::SortLimit {
+            order_by: vec![("id".into(), true)],
+            limit: Some(20),
+            ..Default::default()
+        };
+        let init_desc = try_build_select_cell_task(
+            &meta.schema,
+            sql_desc,
+            &[Datum::Int64(1000), Datum::Int64(1500)],
+            &sl_desc,
+        )
+        .unwrap()
+        .unwrap();
+        let tmpl_desc = try_compile_param_range_select(&meta, sql_desc, &init_desc).unwrap();
+        let fast = tmpl_desc
+            .instantiate_single_shard_fast(1, &[Datum::Int64(1000), Datum::Int64(1500)])
+            .expect("DESC fast range");
+        assert_eq!(fast.cell_id, "c1");
+        assert_eq!(fast.limit, 20);
+        assert!(fast.reverse);
+        assert_eq!(fast.proj_col_indices, &[0, 2, 0]);
+        assert_eq!(fast.col_mask, Some([true, false, true].as_slice()));
+        assert!(fast.has_dup_proj);
+        // Exclusive > 1000 starts at key(1001); inclusive <= 1500 ends at key(1501).
+        assert_eq!(fast.start_key, cd::encode_row_key(1, 10, &[Datum::Int64(1001)]));
+        assert_eq!(fast.end_key, cd::encode_row_key(1, 10, &[Datum::Int64(1501)]));
+
+        // Static residual filter (`AND grp = 5`) must NOT enable direct_fast (would truncate before filtering).
+        let sql_filt = "SELECT id, grp FROM bench_kv WHERE id >= ? AND id < ? AND grp = 5 ORDER BY id ASC LIMIT 20";
+        let sl_asc = dp::SortLimit {
+            order_by: vec![("id".into(), false)],
+            limit: Some(20),
+            ..Default::default()
+        };
+        let init_filt = try_build_select_cell_task(
+            &meta.schema,
+            sql_filt,
+            &[Datum::Int64(10), Datum::Int64(50)],
+            &sl_asc,
+        )
+        .unwrap()
+        .unwrap();
+        let tmpl_filt = try_compile_param_range_select(&meta, sql_filt, &init_filt).unwrap();
+        assert!(
+            tmpl_filt
+                .instantiate_single_shard_fast(1, &[Datum::Int64(10), Datum::Int64(50)])
+                .is_none()
+        );
+
+        // Non-PK ORDER BY must NOT enable direct_fast.
+        let sql_ord = "SELECT id, grp FROM bench_kv WHERE id >= ? AND id < ? ORDER BY grp ASC LIMIT 20";
+        let sl_grp = dp::SortLimit {
+            order_by: vec![("grp".into(), false)],
+            limit: Some(20),
+            ..Default::default()
+        };
+        let init_ord = try_build_select_cell_task(
+            &meta.schema,
+            sql_ord,
+            &[Datum::Int64(10), Datum::Int64(50)],
+            &sl_grp,
+        )
+        .unwrap()
+        .unwrap();
+        let tmpl_ord = try_compile_param_range_select(&meta, sql_ord, &init_ord).unwrap();
+        assert!(
+            tmpl_ord
+                .instantiate_single_shard_fast(1, &[Datum::Int64(10), Datum::Int64(50)])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_non_pk_or_limit_placeholders() {
+        let meta = range_meta();
+        let sl = dp::SortLimit {
+            limit: Some(10),
+            ..Default::default()
+        };
+        let sql_grp = "SELECT id FROM bench_kv WHERE id >= ? AND grp = ? LIMIT 10";
+        let init = try_build_select_cell_task(
+            &meta.schema,
+            sql_grp,
+            &[Datum::Int64(1), Datum::Int64(2)],
+            &sl,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(try_compile_param_range_select(&meta, sql_grp, &init).is_none());
+    }
 }

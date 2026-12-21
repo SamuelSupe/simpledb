@@ -25,8 +25,14 @@ static int delay_journal(int fd) {
     if ((size_t)n <= base + 6 || memcmp(path, node, base)) return 0;
     char *lane = path + base;
     if (strncmp(lane,"/data/",6) && strncmp(lane,"/meta/",6)) return 0;
-    const char *suffix = strrchr(lane + 6, '.');
-    if (!suffix || strcmp(suffix, ".raftlog") || strchr(lane + 6, '/')) return 0;
+    const char *rel = lane + 6;
+    if (!strncmp(lane, "/data/lane-", 11)) {
+        const char *slash = strchr(lane + 11, '/');
+        if (!slash) return 0;
+        rel = slash + 1;
+    }
+    const char *suffix = strrchr(rel, '.');
+    if (!suffix || strcmp(suffix, ".raftlog") || strchr(rel, '/')) return 0;
     if (snprintf(file, sizeof file, "%s/%.4s.delay", node, lane+1) >= (int)sizeof file) return 0;
     int config = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (config < 0) return 0;

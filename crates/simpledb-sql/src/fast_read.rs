@@ -47,6 +47,11 @@ impl FastReadTemplate {
     pub(crate) fn is_single_col_eq(&self) -> bool {
         matches!(self.spec.2, FastKind::SingleColEq(..))
     }
+    pub(crate) fn is_pk_range_limit(&self) -> bool {
+        matches!(self.spec.2, FastKind::PkRangeLimit(..))
+            && self.spec.3 == 0
+            && self.spec.4.is_some_and(|l| (1..=1024).contains(&l))
+    }
     pub(crate) fn is_native_fast_read(&self) -> bool {
         match &self.spec.2 {
             FastKind::SingleColEq(..)
@@ -639,4 +644,88 @@ pub(crate) async fn execute_fast_lease_point_read(
     let it = raw.as_ref().into_iter().map(Some);
     let p_opt = (0, Some(1), max_scan, deadline, read_ts);
     finish_table_rows(ts, it, (0, 0), p_opt, &mut mem)
+}
+
+/// 0/1-hop linearizable leader-lease single-partition PK range LIMIT scan bypassing Meta TSO
+/// when `FastReadTemplate` already has a cached `ResolvedPlan::TableScan` for `PkRangeLimit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_fast_lease_range_read(
+    tpl: &FastReadTemplate,
+    engine: &Arc<dyn StorageEngine>,
+    catalog: &Arc<CatalogManager>,
+    tenant_mem_reg: &TenantMemRegistry,
+    tenant: &TenantContext,
+    database: &str,
+    min_lsn: Option<Lsn>,
+    params: &[Datum],
+    deadline: Instant,
+) -> DbResult<Option<ExecutionOutput>> {
+    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec;
+    let FastKind::PkRangeLimit(_, _, lo, hi, hi_inc, rev) = kind else {
+        return Ok(None);
+    };
+    let Some(limit) = (*lim).filter(|&l| (1..=1024).contains(&l)) else {
+        return Ok(None);
+    };
+    if params.len() != *min_p || *off > 0 {
+        return Ok(None);
+    }
+    let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
+    if eff_db.eq_ignore_ascii_case("information_schema")
+        || crate::session::has_temp_table(eff_db, t_nm)
+    {
+        return Ok(None);
+    }
+    let max_scan = tenant.quota.max_scan_rows as usize;
+    if max_scan == 0 || limit > max_scan {
+        return Ok(None);
+    }
+    let (ep, _) = engine.tenant_catalog_meta(tid);
+    let Some(entry) = tpl.cached(tid, ep, eff_db) else {
+        return Ok(None);
+    };
+    let ResolvedPlan::TableScan(ts) = &entry.3 else {
+        return Ok(None);
+    };
+    catalog.table_locks.check(tid, eff_db, t_nm, false)?;
+    tenant.check_privilege(eff_db, Some(&ts.0), Privilege::Select)?;
+    let Some(lv) = eval_typed(lo, params, &ts.2) else {
+        return Ok(None);
+    };
+    let Some(hv) = eval_typed(hi, params, &ts.2) else {
+        return Ok(None);
+    };
+    let sk = cd::encode_row_key(tid, ts.1, std::slice::from_ref(&lv));
+    let hk = cd::encode_row_key(tid, ts.1, std::slice::from_ref(&hv));
+    let ek = if *hi_inc {
+        let Some(pe) = cd::prefix_end(&hk) else {
+            return Ok(None);
+        };
+        pe
+    } else {
+        hk
+    };
+    if sk >= ek {
+        return Ok(None);
+    }
+    let mask_opt = ts.5.iter().any(|&b| !b).then_some(ts.5.as_slice());
+    let Some((read_ts, kvs)) = engine
+        .try_fast_lease_range_limit(&sk, &ek, limit, *rev, mask_opt, min_lsn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
+    let mut rows = Vec::with_capacity(kvs.len());
+    for (i, (_, v)) in kvs.iter().enumerate() {
+        if i & 63 == 0 && Instant::now() >= deadline {
+            return Err(to_err());
+        }
+        let Some(row) = cd::decode_projected_row(v, ts.3, &ts.4, &ts.5, ts.6)? else {
+            return Ok(None);
+        };
+        mem.charge(approx_row_bytes(&row))?;
+        rows.push(row);
+    }
+    Ok(Some(rows_out(&ts.7, rows, read_ts)))
 }

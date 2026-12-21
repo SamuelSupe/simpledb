@@ -4,13 +4,13 @@ use crate::config::{ProxyError as E, ProxyResult as Res, ProxyTraceCtx, ensure};
 use crate::interceptor::{
     ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_NO_BATCH, UP_RO, UP_SESS, UP_TX,
     classify_statement, count_placeholders, has_last_insert_id_hint, is_select_write,
-    parse_show_vars_like, parse_tx_begin, parse_use, split_sql_statements, sql_like_ci,
-    validate_prepared_sql,
+    parse_show_vars_like, parse_tx_begin, parse_tx_begin_ex, parse_use, split_sql_statements,
+    sql_like_ci, validate_prepared_sql,
 };
 use crate::protocol::*;
 use crate::upstream::{
-    BeginTxResp, CommitTxResp, PROXY_TRACEPARENT, QueryReq, RespMeta, SessionResp, UpstreamClient,
-    UpstreamQueryResult as UpRes, dur_s,
+    BeginTxResp, CommitTxResp, EndpointUrls, PROXY_TRACEPARENT, QueryReq, RespMeta, SessionResp,
+    UpstreamClient, UpstreamQueryResult as UpRes, dur_s,
 };
 use simpledb_common::observability::extract_sqlcommenter_traceparent;
 use reqwest::Method;
@@ -84,9 +84,12 @@ struct ConnState {
     lsn: Lsn,
     global_ts: u64,
     sid: Option<Uuid>,
+    sid_ep: Option<Arc<EndpointUrls>>,
     // None means an upstream expression may have changed the session value.
     sid_lid_synced: Option<u64>,
-    tx: Option<(String, bool, Iso)>,
+    tx: Option<(String, bool, Iso, Option<Arc<EndpointUrls>>)>,
+    /// Deferred 0-RTT Native `BEGIN` (`(isolation, read_only)`), piggybacked onto the first `/v1/query`.
+    pending_tx: Option<(Iso, bool)>,
     next_stmt: u32,
     stmts: HashMap<u32, PreparedStmt>,
     prep_sql_bytes: usize,
@@ -97,7 +100,7 @@ struct ConnState {
 impl Drop for ConnState {
     fn drop(&mut self) {
         let tx = self.tx.take();
-        let sid = self.clear_sid();
+        let (sid, sid_ep) = self.clear_sid();
         if tx.is_some() {
             self.ctx.metrics.dec_active_tx();
         }
@@ -111,13 +114,26 @@ impl Drop for ConnState {
         {
             let up = self.up.clone();
             rt.spawn(async move {
-                if let Some((tx_id, _, _)) = tx {
-                    let _ = rollback_tx_with_timeout(&up, &tx_id, Some(CLEANUP_TIMEOUT)).await;
+                if let Some((tx_id, _, _, tx_ep)) = tx {
+                    let _ = rollback_tx_with_timeout(
+                        &up,
+                        &tx_id,
+                        tx_ep.as_ref(),
+                        Some(CLEANUP_TIMEOUT),
+                    )
+                    .await;
                 }
                 if let Some(s) = sid {
                     let p = format!("/v1/sessions/{s}");
                     let _ = up
-                        .rpc_timeout(Method::DELETE, &p, &[], None, Some(CLEANUP_TIMEOUT))
+                        .rpc_timeout_on(
+                            sid_ep.as_ref(),
+                            Method::DELETE,
+                            &p,
+                            &[],
+                            None,
+                            Some(CLEANUP_TIMEOUT),
+                        )
                         .await;
                 }
             });
@@ -143,11 +159,13 @@ struct TxRollbackBody<'a> {
 async fn rollback_tx_with_timeout(
     up: &UpstreamClient,
     id: &str,
+    ep: Option<&Arc<EndpointUrls>>,
     timeout: Option<Duration>,
 ) -> Res<()> {
     let body = TxRollbackBody { tx_id: id };
     match up
-        .post_typed::<_, serde_json::Value>(
+        .post_typed_on::<_, serde_json::Value>(
+            ep,
             "/v1/tx/rollback",
             &[("x-tx-id", id)],
             Some(&body),
@@ -212,8 +230,10 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         lsn: 0,
         global_ts: 0,
         sid: None,
+        sid_ep: None,
         sid_lid_synced: Some(0),
         tx: None,
+        pending_tx: None,
         next_stmt: 1,
         stmts: HashMap::new(),
         prep_sql_bytes: 0,
@@ -274,6 +294,16 @@ impl ConnState {
             database: &self.vars.database,
             session_id: self.sid,
             tx_id: self.tx.as_ref().map(|t| t.0.as_str()),
+            begin_tx: if self.tx.is_none() {
+                self.pending_tx
+            } else {
+                None
+            },
+            tx_ep: self
+                .tx
+                .as_ref()
+                .and_then(|t| t.3.as_ref())
+                .or(self.sid_ep.as_ref()),
             min_lsn: self.lsn,
             min_global_ts: self.global_ts,
             durability: dur,
@@ -284,7 +314,7 @@ impl ConnState {
             is_read_only: ro,
         }
     }
-    fn observe(&mut self, m: RespMeta, body_lsn: u64) {
+    fn observe(&mut self, m: &RespMeta, body_lsn: u64) {
         if self.up.is_native() {
             return;
         }
@@ -295,7 +325,7 @@ impl ConnState {
         }
     }
     fn flags(&self, more: bool) -> u16 {
-        (u16::from(self.tx.is_some()) * SERVER_STATUS_IN_TRANS)
+        (u16::from(self.tx.is_some() || self.pending_tx.is_some()) * SERVER_STATUS_IN_TRANS)
             | (u16::from(self.vars.autocommit) * SERVER_STATUS_AUTOCOMMIT)
             | (u16::from(more) * SERVER_MORE_RESULTS_EXISTS)
     }
@@ -318,11 +348,35 @@ impl ConnState {
         ro: bool,
         dur: Dur,
         allow_sess_heal: bool,
+        allow_begin_tx: bool,
     ) -> Res<UpRes> {
-        let req = self.qreq(sql, params, ro, dur);
-        match self.up.query(&req).await {
-            Ok(r) => {
-                self.observe(r.meta, r.lsn);
+        let mut req = self.qreq(sql, params, ro, dur);
+        if !allow_begin_tx {
+            req.begin_tx = None;
+        }
+        let pending_used = req.begin_tx;
+        let query_res = if pending_used.is_some() && self.sid.is_none() && req.tx_ep.is_none() {
+            let cand = self
+                .up
+                .resolve_route_leader(&self.vars.database, sql, params);
+            self.up.query_with_begin_affinity(&req, cand).await
+        } else {
+            self.up
+                .query(&req)
+                .await
+                .map(|r| (r, self.sid_ep.clone()))
+        };
+        match query_res {
+            Ok((r, pinned_ep)) => {
+                if let Some((iso, tx_ro)) = pending_used {
+                    let Some(tid) = r.meta.tx_id.clone() else {
+                        return Err(E::proto("missing x-tx-id on piggybacked begin_tx response"));
+                    };
+                    self.pending_tx = None;
+                    self.tx = Some((tid, tx_ro, iso, pinned_ep));
+                    self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
+                }
+                self.observe(&r.meta, r.lsn);
                 Ok(r)
             }
             Err(e) => {
@@ -348,13 +402,28 @@ impl ConnState {
                                 let mode = self.vars.effective_sql_mode().to_string();
                                 let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
                                 let mut sreq = self.qreq(&ssql, &[], false, dur);
-                                (sreq.tx_id, sreq.read_pref) = (None, ReadPreference::Primary);
+                                (sreq.tx_id, sreq.begin_tx, sreq.read_pref) =
+                                    (None, None, ReadPreference::Primary);
                                 let _ = self.up.query(&sreq).await;
                             }
                         }
-                        let retry = self.qreq(sql, params, ro, dur);
+                        let mut retry = self.qreq(sql, params, ro, dur);
+                        if !allow_begin_tx {
+                            retry.begin_tx = None;
+                        }
+                        let retry_pb = retry.begin_tx;
                         let r = self.up.query(&retry).await?;
-                        self.observe(r.meta, r.lsn);
+                        if let Some((iso, tx_ro)) = retry_pb {
+                            let Some(tid) = r.meta.tx_id.clone() else {
+                                return Err(E::proto(
+                                    "missing x-tx-id on piggybacked begin_tx response",
+                                ));
+                            };
+                            self.pending_tx = None;
+                            self.tx = Some((tid, tx_ro, iso, self.sid_ep.clone()));
+                            self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
+                        }
+                        self.observe(&r.meta, r.lsn);
                         return Ok(r);
                     }
                 }
@@ -363,15 +432,24 @@ impl ConnState {
         }
     }
     async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
-        self.run_q_impl(sql, params, ro, dur, true).await
+        self.run_q_impl(sql, params, ro, dur, true, true).await
     }
-    fn drop_tx(&mut self) -> Option<(String, bool, Iso)> {
+    async fn run_q_meta(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
+        self.run_q_impl(sql, params, ro, dur, true, false).await
+    }
+    fn drop_tx(&mut self) -> Option<(String, bool, Iso, Option<Arc<EndpointUrls>>)> {
+        self.pending_tx = None;
         self.tx.take().inspect(|_| {
             self.ctx.metrics.dec_active_tx();
         })
     }
-    async fn rollback_id(&self, id: &str, timeout: Option<Duration>) -> Res<()> {
-        rollback_tx_with_timeout(&self.up, id, timeout).await
+    async fn rollback_id(
+        &self,
+        id: &str,
+        ep: Option<&Arc<EndpointUrls>>,
+        timeout: Option<Duration>,
+    ) -> Res<()> {
+        rollback_tx_with_timeout(&self.up, id, ep, timeout).await
     }
     fn clear_stmts(&mut self) {
         let n = self.stmts.len() as u64;
@@ -382,38 +460,48 @@ impl ConnState {
         self.prep_sql_bytes = 0;
         self.long_data_bytes = 0;
     }
-    fn clear_sid(&mut self) -> Option<Uuid> {
+    fn clear_sid(&mut self) -> (Option<Uuid>, Option<Arc<EndpointUrls>>) {
         let s = self.sid.take();
+        let ep = self.sid_ep.take();
         if s.is_some() {
             self.sid_lid_synced = Some(0);
             self.ctx.metrics.dec_active_session();
         }
-        s
+        (s, ep)
     }
     async fn cleanup_best_effort(&mut self) {
-        if let Some((id, _, _)) = self.drop_tx() {
-            let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
+        if let Some((id, _, _, ep)) = self.drop_tx() {
+            let _ = self.rollback_id(&id, ep.as_ref(), Some(CLEANUP_TIMEOUT)).await;
         }
-        if let Some(s) = self.clear_sid() {
+        let (s_opt, sid_ep) = self.clear_sid();
+        if let Some(s) = s_opt {
             let p = format!("/v1/sessions/{s}");
             let _ = self
                 .up
-                .rpc_timeout(Method::DELETE, &p, &[], None, Some(CLEANUP_TIMEOUT))
+                .rpc_timeout_on(
+                    sid_ep.as_ref(),
+                    Method::DELETE,
+                    &p,
+                    &[],
+                    None,
+                    Some(CLEANUP_TIMEOUT),
+                )
                 .await;
         }
         self.clear_stmts();
     }
     async fn cleanup_strict(&mut self) -> Res<()> {
-        if let Some((ref id, _, _)) = self.tx {
-            let id = id.clone();
-            self.rollback_id(&id, None).await?;
+        self.pending_tx = None;
+        if let Some((ref id, _, _, ref ep)) = self.tx {
+            let (id, ep) = (id.clone(), ep.clone());
+            self.rollback_id(&id, ep.as_ref(), None).await?;
             let _ = self.drop_tx();
         }
         if let Some(s) = self.sid {
             let p = format!("/v1/sessions/{s}");
             match self
                 .up
-                .rpc_timeout(Method::DELETE, &p, &[], None, None)
+                .rpc_timeout_on(self.sid_ep.as_ref(), Method::DELETE, &p, &[], None, None)
                 .await
             {
                 Ok(_) | Err(E::Mysql(1049, ..)) => {
@@ -429,9 +517,11 @@ impl ConnState {
         if let Some(s) = self.sid {
             return Ok(s);
         }
+        let target_ep = self.tx.as_ref().and_then(|t| t.3.clone());
         let (v, _) = self
             .up
-            .post_typed::<(), SessionResp>(
+            .post_typed_on::<(), SessionResp>(
+                target_ep.as_ref(),
                 "/v1/sessions",
                 &[("x-db-durability", "sync")],
                 None,
@@ -440,11 +530,41 @@ impl ConnState {
             .await?;
         let s = v.session_id.parse().map_err(|_| E::proto("sid"))?;
         self.sid = Some(s);
+        self.sid_ep = target_ep;
         self.ctx.metrics.inc_active_session();
         Ok(s)
     }
+    async fn begin_tx_lazy(
+        &mut self,
+        iso_ov: Option<Iso>,
+        ro_ov: Option<bool>,
+        consistent_snapshot: bool,
+    ) -> Res<()> {
+        if self.tx.is_some() || self.pending_tx.is_some() {
+            self.end_tx(true).await?;
+        }
+        let iso = iso_ov
+            .or(self.vars.next_iso.take())
+            .unwrap_or(self.vars.iso);
+        let ro = ro_ov
+            .or(self.vars.next_ro.take())
+            .unwrap_or(self.vars.tx_ro || self.id.3);
+        // Zero-RTT lazy BEGIN on Native Multi-Raft (matching MySQL/TiDB default BEGIN
+        // semantics; `WITH CONSISTENT SNAPSHOT` pins eagerly via `/v1/tx/begin`).
+        if self.up.is_native() && !consistent_snapshot {
+            self.pending_tx = Some((iso, ro));
+            return Ok(());
+        }
+        self.begin_tx(Some(iso), Some(ro)).await
+    }
+    async fn materialize_pending_tx(&mut self) -> Res<()> {
+        if let Some((iso, ro)) = self.pending_tx.take() {
+            self.begin_tx(Some(iso), Some(ro)).await?;
+        }
+        Ok(())
+    }
     async fn begin_tx(&mut self, iso_ov: Option<Iso>, ro_ov: Option<bool>) -> Res<()> {
-        if self.tx.is_some() {
+        if self.tx.is_some() || self.pending_tx.is_some() {
             self.end_tx(true).await?;
         }
         let iso = iso_ov
@@ -476,28 +596,38 @@ impl ConnState {
             isolation: iso,
             read_only: ro,
         };
+        let target_ep = self.sid_ep.clone();
         let (v, meta) = self
             .up
-            .post_typed::<_, BeginTxResp>("/v1/tx/begin", &ex, Some(&b), None)
+            .post_typed_on::<_, BeginTxResp>(
+                target_ep.as_ref(),
+                "/v1/tx/begin",
+                &ex,
+                Some(&b),
+                None,
+            )
             .await?;
-        self.observe(meta, v.read_lsn);
-        self.tx = Some((v.tx_id, ro, iso));
+        self.observe(&meta, v.read_lsn);
+        self.tx = Some((v.tx_id, ro, iso, target_ep));
         self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
         Ok(())
     }
     async fn end_tx(&mut self, commit: bool) -> Res<()> {
+        if self.tx.is_none() && self.pending_tx.take().is_some() {
+            return Ok(());
+        }
         if !commit {
-            let Some((ref id, _, _)) = self.tx else {
+            let Some((ref id, _, _, ref ep)) = self.tx else {
                 return Ok(());
             };
-            let id = id.clone();
+            let (id, ep) = (id.clone(), ep.clone());
             // Do NOT clear `self.tx` before confirming rollback succeeded (or 1305 TransactionNotFound),
             // so transient network failures never orphan upstream locks silently.
-            self.rollback_id(&id, None).await?;
+            self.rollback_id(&id, ep.as_ref(), None).await?;
             let _ = self.drop_tx();
             return Ok(());
         }
-        let Some((id, _, _)) = self.drop_tx() else {
+        let Some((id, _, _, ep)) = self.drop_tx() else {
             return Ok(());
         };
         let (dur, ik) = (self.ctx.cfg.durability, Uuid::new_v4().to_string());
@@ -512,6 +642,8 @@ impl ConnState {
         // keys for legacy single-node upstreams.
         if !self.up.is_native() {
             ex.push(("idempotency-key", &ik));
+        } else {
+            ex.push(("x-db-no-receipt", "1"));
         }
         let b = TxCommitBody {
             tx_id: &id,
@@ -519,16 +651,18 @@ impl ConnState {
         };
         match self
             .up
-            .post_typed::<_, CommitTxResp>("/v1/tx/commit", &ex, Some(&b), None)
+            .post_typed_on::<_, CommitTxResp>(ep.as_ref(), "/v1/tx/commit", &ex, Some(&b), None)
             .await
         {
             Ok((v, meta)) => {
-                self.observe(meta, v.commit_lsn);
+                self.observe(&meta, v.commit_lsn);
                 Ok(())
             }
             Err(e) => {
                 if !e.is_fatal() && !matches!(e, E::Mysql(1305 | 1180 | 2013, ..)) {
-                    let _ = self.rollback_id(&id, Some(CLEANUP_TIMEOUT)).await;
+                    let _ = self
+                        .rollback_id(&id, ep.as_ref(), Some(CLEANUP_TIMEOUT))
+                        .await;
                 }
                 Err(e)
             }
@@ -622,7 +756,7 @@ impl ConnState {
         ensure!(ok, E::mysql(1049, "42000", "Unknown database ''"));
         let sql = format!("USE `{}`", db.replace('`', "``"));
         let r = self
-            .run_q(&sql, &[], false, self.ctx.cfg.durability)
+            .run_q_meta(&sql, &[], false, self.ctx.cfg.durability)
             .await?;
         self.vars.database = r.new_database.unwrap_or_else(|| db.into());
         Ok(())
@@ -713,6 +847,7 @@ impl ConnState {
         let mut i = 0;
         while i < stmts.len() {
             if self.tx.is_none()
+                && self.pending_tx.is_none()
                 && acts[i] == A::TxBegin
                 && let Some(end) = find_tx_batch_end(&acts, i)
             {
@@ -784,6 +919,9 @@ impl ConnState {
         let need = acts
             .iter()
             .any(|a| matches!(a, A::Upstream { f } if f & UP_TX != 0));
+        if self.pending_tx.is_some() {
+            self.materialize_pending_tx().await?;
+        }
         if !self.vars.autocommit && self.tx.is_none() && need {
             self.begin_tx(None, None).await?;
         }
@@ -810,7 +948,7 @@ impl ConnState {
             .io
             .write_upstream_res(&self.vars.database, o, res)
             .await?;
-        self.observe(res.meta, lsn);
+        self.observe(&res.meta, lsn);
         if let Some(d) = ndb {
             self.vars.database = d;
         }
@@ -837,7 +975,7 @@ impl ConnState {
         {
             let sql = format!("SELECT LAST_INSERT_ID({})", self.vars.last_insert_id);
             let mut req = self.qreq(&sql, &[], false, self.ctx.cfg.durability);
-            (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+            (req.tx_id, req.begin_tx, req.read_pref) = (None, None, ReadPreference::Primary);
             self.up.query(&req).await?;
             self.sid_lid_synced = Some(self.vars.last_insert_id);
         }
@@ -853,7 +991,7 @@ impl ConnState {
             // Aliases, projections and arithmetic cannot tell us what the
             // setter stored. Read the session value only on local demand.
             let mut req = self.qreq("SELECT LAST_INSERT_ID()", &[], false, dur);
-            (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+            (req.tx_id, req.begin_tx, req.read_pref) = (None, None, ReadPreference::Primary);
             let r = self.up.query(&req).await?;
             let id = match r.rows.first().and_then(|row| row.first()) {
                 Some(D::UInt64(v)) => *v,
@@ -866,15 +1004,19 @@ impl ConnState {
         match act {
             A::Empty => self.push_ok(more, None),
             A::TxBegin => {
-                let (iso, ro) = parse_tx_begin(sql)?;
-                self.begin_tx(iso, ro).await?;
+                let (iso, ro, snap) = parse_tx_begin_ex(sql)?;
+                self.begin_tx_lazy(iso, ro, snap).await?;
                 ok_db = Some(None);
             }
             A::TxEnd(commit, chain) => {
-                let prev = self.tx.as_ref().map(|t| (t.1, t.2));
+                let prev = self
+                    .tx
+                    .as_ref()
+                    .map(|t| (t.1, t.2))
+                    .or_else(|| self.pending_tx.map(|(iso, ro)| (ro, iso)));
                 self.end_tx(commit).await?;
                 if chain && let Some((ro, iso)) = prev {
-                    self.begin_tx(Some(iso), Some(ro)).await?;
+                    self.begin_tx_lazy(Some(iso), Some(ro), false).await?;
                 }
                 ok_db = Some(None);
             }
@@ -909,10 +1051,11 @@ impl ConnState {
                     self.ensure_session().await?;
                     let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(mode));
                     let mut req = self.qreq(&ssql, &[], false, dur);
-                    (req.tx_id, req.read_pref) = (None, ReadPreference::Primary);
+                    (req.tx_id, req.begin_tx, req.read_pref) =
+                        (None, None, ReadPreference::Primary);
                     self.up.query(&req).await?;
                 }
-                if staged.commit_tx && self.tx.is_some() {
+                if staged.commit_tx && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
                 }
                 self.vars.apply_staged(staged);
@@ -928,8 +1071,8 @@ impl ConnState {
                     if has_last_insert_id_hint(sql) {
                         self.seed_insert_id().await?;
                     }
-                    if !self.vars.autocommit && self.tx.is_none() {
-                        self.begin_tx(None, None).await?;
+                    if !self.vars.autocommit && self.tx.is_none() && self.pending_tx.is_none() {
+                        self.begin_tx_lazy(None, None, false).await?;
                     }
                     let o = self.opts(bin, more);
                     self.exec_up(sql, ps, ro, dur, o).await?;
@@ -970,7 +1113,7 @@ impl ConnState {
                     .flatten();
                 let fwd_ps = if sub.is_some() { &[][..] } else { ps };
                 let mut res = self
-                    .run_q(sub.as_deref().unwrap_or(sql), fwd_ps, true, dur)
+                    .run_q_meta(sub.as_deref().unwrap_or(sql), fwd_ps, true, dur)
                     .await?;
                 self.vars
                     .overlay_show_variables(&mut res.rows, like.as_deref(), has_where);
@@ -983,17 +1126,23 @@ impl ConnState {
                 } else if f & UP_SESS != 0 {
                     self.ensure_session().await?;
                 }
-                let need = !self.vars.autocommit && self.tx.is_none() && f & UP_TX != 0;
-                if f & UP_COMMIT != 0 && self.tx.is_some() {
+                let need = !self.vars.autocommit
+                    && self.tx.is_none()
+                    && self.pending_tx.is_none()
+                    && f & UP_TX != 0;
+                if f & UP_COMMIT != 0 && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
                 } else if need && f & UP_DDL == 0 {
-                    self.begin_tx(None, None).await?;
+                    self.begin_tx_lazy(None, None, false).await?;
+                } else if self.pending_tx.is_some() && f & UP_DDL != 0 {
+                    // Temporary-table DDL inside an open transaction needs a real server tx_id first.
+                    self.materialize_pending_tx().await?;
                 }
                 let o = self.opts(bin, more);
                 // Temporary DDL shares the active snapshot without committing it.
                 let allow_heal = f & UP_SESS == 0;
                 let r = self
-                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, allow_heal)
+                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, allow_heal, true)
                     .await?;
                 if uses_insert_id && r.last_insert_id.is_none() {
                     self.sid_lid_synced = None;
@@ -1016,7 +1165,7 @@ impl ConnState {
             .trim_end_matches('\0');
         let pat = if wc.is_empty() { "%" } else { wc };
         let sql = format!("SHOW FULL COLUMNS FROM `{}`", tbl.replace('`', "``"));
-        let res = self.run_q(&sql, &[], true, self.ctx.cfg.durability).await?;
+        let res = self.run_q_meta(&sql, &[], true, self.ctx.cfg.durability).await?;
         let col_idx = |target: &str, fallback: usize| {
             res.columns
                 .iter()

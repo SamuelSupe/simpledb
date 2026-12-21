@@ -18,7 +18,10 @@ use serde::Deserialize;
 use serde_json::json;
 use simpledb_common::{
     config::{AuthConfig, TlsConfig},
-    native::{GENERATION_MISMATCH, HEADER_CLUSTER, HEADER_GENERATION, Identity},
+    native::{
+        GENERATION_MISMATCH, HEADER_CLUSTER, HEADER_GENERATION, Identity, RouteHints,
+        RouteStrategyHint, TableRouteHint,
+    },
 };
 use simpledb_server::{AppState, ServerOptions, native::Running, protocol::ApiError, server, tls};
 use std::net::SocketAddr;
@@ -38,6 +41,7 @@ fn allowed(path: &str) -> bool {
             | "/v1/auth/me"
             | "/v1/auth/oidc/config"
             | "/v1/recovery/lookup"
+            | "/v1/topology/routes"
             | "/v1/admin/tenants"
     ) || [
         "/v1/prepare/",
@@ -79,6 +83,129 @@ fn identify(mut res: Response, hdrs: &IdentityHeaders) -> Response {
     h.insert(HEADER_GENERATION, hdrs.generation.clone());
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+async fn route_hints(
+    State((app, store)): State<(AppState, Arc<Store>)>,
+    h: HeaderMap,
+) -> Result<Response, Response> {
+    let tenant = server::native_authenticate_tenant(&app, &h)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let c = &store.tx.cluster;
+    let nodes = c
+        .spec
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.sql.clone()))
+        .collect();
+    let mut cell_leaders = std::collections::BTreeMap::new();
+    for g in c.spec.groups().skip(1) {
+        if let Some(peer) = c.net.peer(g.id) {
+            let lid = peer.leader_id();
+            if lid != 0 {
+                cell_leaders.insert(g.name.clone(), lid);
+            }
+        }
+    }
+    let mut catalog_version = 0u64;
+    let mut tables = Vec::new();
+    if let Some(cat) = store.cached_catalog() {
+        catalog_version = cat.version;
+        for ((tid, _), meta) in &cat.by_id {
+            if *tid != tenant.tenant_id {
+                continue;
+            }
+            let Some(ref part) = meta.schema.partition else {
+                continue;
+            };
+            let (col, strategy) = match &part.strategy {
+                simpledb_catalog::PartitionStrategy::Hash {
+                    columns,
+                    algo,
+                    num_partitions,
+                } if columns.len() == 1 => (
+                    columns[0].clone(),
+                    RouteStrategyHint::Hash {
+                        algo_mod_int: *algo == simpledb_catalog::HashAlgo::ModInt,
+                        num_partitions: *num_partitions,
+                    },
+                ),
+                simpledb_catalog::PartitionStrategy::Key {
+                    columns,
+                    num_partitions,
+                } if columns.len() == 1 => (
+                    columns[0].clone(),
+                    RouteStrategyHint::Hash {
+                        algo_mod_int: false,
+                        num_partitions: *num_partitions,
+                    },
+                ),
+                simpledb_catalog::PartitionStrategy::Range { column, ranges } => {
+                    let mut bounds = Vec::with_capacity(ranges.len());
+                    let mut max_partition = None;
+                    let mut all_i64 = true;
+                    for r in ranges {
+                        match &r.upper_bound {
+                            Some(d) => match d.as_i64() {
+                                Some(v) => bounds.push((v, r.partition_id)),
+                                None => {
+                                    all_i64 = false;
+                                    break;
+                                }
+                            },
+                            None => max_partition = Some(r.partition_id),
+                        }
+                    }
+                    if !all_i64 {
+                        continue;
+                    }
+                    (
+                        column.clone(),
+                        RouteStrategyHint::Range {
+                            bounds,
+                            max_partition,
+                        },
+                    )
+                }
+                _ => continue,
+            };
+            let Some(ci) = meta.schema.column_index(&col) else {
+                continue;
+            };
+            if !matches!(
+                meta.schema.columns[ci].data_type,
+                simpledb_common::DataType::TinyInt
+                    | simpledb_common::DataType::SmallInt
+                    | simpledb_common::DataType::Int
+                    | simpledb_common::DataType::BigInt
+                    | simpledb_common::DataType::UnsignedTinyInt
+                    | simpledb_common::DataType::UnsignedSmallInt
+                    | simpledb_common::DataType::UnsignedInt
+                    | simpledb_common::DataType::UnsignedBigInt
+            ) {
+                continue;
+            }
+            let placements = part
+                .all_active_placements()
+                .into_iter()
+                .map(|p| (p.partition_id, p.cell_id.clone()))
+                .collect();
+            tables.push(TableRouteHint {
+                db: meta.db_name.clone(),
+                table: meta.schema.name.clone(),
+                col,
+                strategy,
+                placements,
+            });
+        }
+    }
+    Ok(Json(RouteHints {
+        catalog_version,
+        nodes,
+        cell_leaders,
+        tables,
+    })
+    .into_response())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,7 +386,11 @@ async fn gate(
         let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
         return identify(resp, &hdrs);
     }
-    let f = if path == "/v1/query" && store.can_lazy_begin() {
+    let f = if matches!(
+        path.as_str(),
+        "/v1/query" | "/v1/topology/routes" | "/v1/tx/commit" | "/v1/tx/rollback"
+    ) && store.can_lazy_begin()
+    {
         store.begin_lazy()
     } else {
         match store.begin().await {
@@ -335,6 +466,11 @@ async fn build(
     let extra = Router::new()
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
+        .merge(
+            Router::new()
+                .route("/v1/topology/routes", get(route_hints))
+                .with_state((app.clone(), store.clone())),
+        )
         .route("/v1/identity", get(move || async move { Json(id) }));
     let router = server::build_router_no_cors_with_extra(app.clone(), extra)
         .layer(middleware::from_fn_with_state((store, app.clone(), hdrs), gate))

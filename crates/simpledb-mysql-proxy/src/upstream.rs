@@ -159,19 +159,20 @@ fn de_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<Datum>>, D::Error>
     d.deserialize_seq(RowsV)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RespMeta {
     pub local_lsn: u64,
     pub global_ts: u64,
     pub is_cat: bool,
     pub is_bin: bool,
+    pub tx_id: Option<String>,
 }
 
 fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> {
-    let mut out = if meta.is_bin {
+    if meta.is_bin {
         let dec = simpledb_common::codec::decode_binary_query_resp(raw)
             .map_err(|e| E::proto(e.to_string()))?;
-        UpstreamQueryResult {
+        Ok(UpstreamQueryResult {
             columns: dec.columns,
             rows: dec.rows,
             rows_affected: dec.rows_affected,
@@ -181,12 +182,12 @@ fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> 
             new_database: dec.new_database,
             results: Vec::new(),
             meta,
-        }
+        })
     } else {
-        serde_json::from_slice::<UpstreamQueryResult>(raw).map_err(E::proto)?
-    };
-    out.meta = meta;
-    Ok(out)
+        let mut out = serde_json::from_slice::<UpstreamQueryResult>(raw).map_err(E::proto)?;
+        out.meta = meta;
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,6 +211,8 @@ pub struct QueryReq<'a> {
     pub database: &'a str,
     pub session_id: Option<Uuid>,
     pub tx_id: Option<&'a str>,
+    pub begin_tx: Option<(Iso, bool)>,
+    pub(crate) tx_ep: Option<&'a Arc<EndpointUrls>>,
     pub min_lsn: Lsn,
     pub min_global_ts: u64,
     pub durability: Durability,
@@ -246,8 +249,8 @@ pub(crate) struct AuthMeResp {
     pub grants: Vec<Value>,
 }
 
-struct EndpointUrls {
-    base: String,
+pub(crate) struct EndpointUrls {
+    pub(crate) base: String,
     query: Url,
     tx_batch: Url,
     tx_begin: Url,
@@ -259,7 +262,7 @@ struct EndpointUrls {
     sessions: Url,
 }
 impl EndpointUrls {
-    fn new(raw: &str) -> Res<Self> {
+    pub(crate) fn new(raw: &str) -> Res<Self> {
         let base = raw.trim().trim_end_matches('/').to_string();
         let mk = |p: &str| Url::parse(&format!("{base}{p}")).map_err(E::cfg);
         Ok(Self {
@@ -336,6 +339,7 @@ struct SharedPool {
     rr: AtomicUsize,
     require_native: bool,
     max_resp_bytes: usize,
+    routes: crate::route_cache::RouteCache,
 }
 
 type Ex<'a> = &'a [(&'static str, &'a str)];
@@ -400,6 +404,7 @@ impl UpstreamClient {
             .max_upstream_response_bytes
             .max(cfg.max_allowed_packet)
             .max(64 * 1024);
+        let routes = crate::route_cache::RouteCache::new(&primary.base);
         let pool = Arc::new(SharedPool {
             epoch: Instant::now(),
             primary,
@@ -408,6 +413,7 @@ impl UpstreamClient {
             rr: AtomicUsize::new(0),
             require_native: cfg.require_native,
             max_resp_bytes,
+            routes,
         });
         Ok(Self {
             http,
@@ -580,7 +586,97 @@ impl UpstreamClient {
         Ok(out)
     }
 
-    pub async fn query(&self, r: &QueryReq<'_>) -> Res<UpstreamQueryResult> {
+    pub(crate) fn resolve_route_leader(
+        &self,
+        db: &str,
+        sql: &str,
+        params: &[Datum],
+    ) -> Option<(u64, Arc<EndpointUrls>)> {
+        if !self.is_native() {
+            return None;
+        }
+        let tenant_str = self.tenant.to_str().ok()?;
+        let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+        self.maybe_spawn_route_refresh(tenant_str, now_ms);
+        self.pool
+            .routes
+            .resolve_leader(tenant_str, db, sql, params, now_ms)
+    }
+
+    fn maybe_spawn_route_refresh(&self, tenant_str: &str, now_ms: u64) {
+        if self.pool.routes.try_claim_refresh(tenant_str, now_ms) {
+            let bg = self.clone();
+            let tenant_owned = tenant_str.to_owned();
+            tokio::spawn(async move {
+                let t_now = bg.pool.epoch.elapsed().as_millis() as u64;
+                match bg.fetch_route_hints().await {
+                    Some(hints) => bg.pool.routes.update(&tenant_owned, hints, t_now),
+                    None => bg.pool.routes.finish_refresh_err(&tenant_owned, t_now),
+                }
+            });
+        }
+    }
+
+    /// Execute the first piggybacked `begin_tx` statement of a Native interactive transaction
+    /// with affinity to the target partition's Raft leader (`cand`), falling back transparently
+    /// to `primary` on connect errors so all subsequent statements + `/v1/tx/commit` stay pinned.
+    pub(crate) async fn query_with_begin_affinity(
+        &self,
+        r: &QueryReq<'_>,
+        cand: Option<(u64, Arc<EndpointUrls>)>,
+    ) -> Res<(UpstreamQueryResult, Option<Arc<EndpointUrls>>)> {
+        if let Some((leader_id, ep)) = cand {
+            let pinned = QueryReq {
+                database: r.database,
+                session_id: r.session_id,
+                tx_id: r.tx_id,
+                begin_tx: r.begin_tx,
+                tx_ep: Some(&ep),
+                min_lsn: r.min_lsn,
+                min_global_ts: r.min_global_ts,
+                durability: r.durability,
+                read_pref: r.read_pref,
+                timeout_ms: r.timeout_ms,
+                sql: r.sql,
+                params: r.params,
+                is_read_only: r.is_read_only,
+            };
+            match self.query_ep_direct(&pinned, &ep).await {
+                Ok(res) => return Ok((res, Some(ep))),
+                Err((e, is_connect)) if is_connect && !e.is_fatal() => {
+                    let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+                    self.pool
+                        .routes
+                        .mark_cooldown(leader_id, now_ms.saturating_add(5_000));
+                    if let Some(ref m) = self.metrics {
+                        m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+        let res = self.query(r).await?;
+        Ok((res, None))
+    }
+
+    async fn query_ep_direct(
+        &self,
+        r: &QueryReq<'_>,
+        ep: &EndpointUrls,
+    ) -> std::result::Result<UpstreamQueryResult, (E, bool)> {
+        let (h, body) = self.build_query_req(r, false).map_err(|e| (e, false))?;
+        let (raw, meta) = self
+            .send_ep(ep, Method::POST, "/v1/query", h, Some(body), None)
+            .await?;
+        decode_query_result(&raw, meta).map_err(|e| (e, false))
+    }
+
+    fn build_query_req(&self, r: &QueryReq<'_>, ro: bool) -> Res<(HeaderMap, Bytes)> {
+        #[derive(Serialize)]
+        struct InlineBegin {
+            isolation: Iso,
+            read_only: bool,
+        }
         #[derive(Serialize)]
         struct Body<'a> {
             sql: &'a str,
@@ -590,12 +686,13 @@ impl UpstreamClient {
             #[serde(skip_serializing_if = "Option::is_none")]
             tx_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            begin_tx: Option<InlineBegin>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             timeout_ms: Option<u64>,
         }
         fn is_empty_params(p: &WireParams<'_>) -> bool {
             p.0.is_empty()
         }
-        let ro = r.is_read_only && r.tx_id.is_none() && r.session_id.is_none();
         let pref = if ro { r.read_pref } else { Rp::Primary };
         let mut h = self.qhdrs(r, pref, ro)?;
         h.insert(
@@ -607,11 +704,83 @@ impl UpstreamClient {
             params: WireParams(r.params),
             database: r.database,
             tx_id: r.tx_id,
+            begin_tx: r
+                .tx_id
+                .is_none()
+                .then_some(r.begin_tx)
+                .flatten()
+                .map(|(isolation, read_only)| InlineBegin {
+                    isolation,
+                    read_only,
+                }),
             timeout_ms: r.timeout_ms.filter(|&m| m > 0),
         };
         let body = Bytes::from(
             serde_json::to_vec(&b).map_err(|e| E::mysql(1366, "22003", e.to_string()))?,
         );
+        Ok((h, body))
+    }
+
+    pub async fn query(&self, r: &QueryReq<'_>) -> Res<UpstreamQueryResult> {
+        let ro = r.is_read_only
+            && r.tx_id.is_none()
+            && r.begin_tx.is_none()
+            && r.session_id.is_none();
+        if let Some(ep) = r.tx_ep {
+            return self.query_ep_direct(r, ep).await.map_err(|(e, _)| e);
+        }
+        let pref = if ro { r.read_pref } else { Rp::Primary };
+        let (h, body) = self.build_query_req(r, ro)?;
+        // Native cluster partition-leader routing: for stateless auto-commit queries,
+        // refresh `/v1/topology/routes` lazily in the background and send directly to the
+        // target partition's current Raft leader when it differs from `primary`, falling
+        // back transparently to `primary` on connect errors (or retryable read errors).
+        if self.is_native()
+            && r.tx_id.is_none()
+            && r.begin_tx.is_none()
+            && r.session_id.is_none()
+            && let Ok(tenant_str) = self.tenant.to_str()
+        {
+            let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+            self.maybe_spawn_route_refresh(tenant_str, now_ms);
+            if let Some((leader_id, leader_ep)) =
+                self.pool
+                    .routes
+                    .resolve_leader(tenant_str, r.database, r.sql, r.params, now_ms)
+            {
+                match self
+                    .send_ep(
+                        &leader_ep,
+                        Method::POST,
+                        "/v1/query",
+                        h.clone(),
+                        Some(body.clone()),
+                        None,
+                    )
+                    .await
+                {
+                    Ok((raw, meta)) => return decode_query_result(&raw, meta),
+                    Err((e, is_connect)) => {
+                        if e.is_fatal() {
+                            return Err(e);
+                        }
+                        let retry_ro = ro
+                            && (matches!(&e, E::Mysql(2013 | 1226 | 1290, ..))
+                                || matches!(&e, E::Mysql(1205, s, m, _) if s == "HY000" && !m.to_ascii_lowercase().contains("lock wait timeout")));
+                        if is_connect || retry_ro {
+                            self.pool
+                                .routes
+                                .mark_cooldown(leader_id, now_ms.saturating_add(5_000));
+                            if let Some(ref m) = self.metrics {
+                                m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
         // Zero-alloc single-target fast path when no replica pool is configured or primary is required.
         if self.pool.replicas.is_empty() || pref == Rp::Primary {
             let (raw, meta) = self
@@ -671,8 +840,9 @@ impl UpstreamClient {
         Err(E::tx("no upstream"))
     }
 
-    pub(crate) async fn post_typed<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    pub(crate) async fn post_typed_on<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         &self,
+        ep: Option<&Arc<EndpointUrls>>,
         path: &str,
         ex: Ex<'_>,
         body: Option<&Req>,
@@ -688,7 +858,13 @@ impl UpstreamClient {
             }
             None => Some(Bytes::new()),
         };
-        let (raw, meta) = self.send(None, Method::POST, path, h, b, timeout).await?;
+        let (raw, meta) = match ep {
+            Some(target) => self
+                .send_ep(target, Method::POST, path, h, b, timeout)
+                .await
+                .map_err(|(e, _)| e)?,
+            None => self.send(None, Method::POST, path, h, b, timeout).await?,
+        };
         let parsed: Resp = serde_json::from_slice(&raw).map_err(E::proto)?;
         Ok((parsed, meta))
     }
@@ -703,12 +879,48 @@ impl UpstreamClient {
         Ok((parsed, meta))
     }
 
+    /// Best-effort background fetch of `/v1/topology/routes`. Never mutates or retires
+    /// the caller's `ConnBinding` if the server does not implement the endpoint (404)
+    /// or returns an error/mismatch.
+    async fn fetch_route_hints(&self) -> Option<simpledb_common::native::RouteHints> {
+        if self.binding.is_retired() {
+            return None;
+        }
+        let h = self.hdrs(&[]).ok()?;
+        let url = format!("{}/v1/topology/routes", self.pool.primary.base);
+        let resp = self
+            .http
+            .get(&url)
+            .headers(h)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() || !self.binding.matches_headers(resp.headers()) {
+            return None;
+        }
+        let raw = read_resp_bounded(resp, 1024 * 1024).await.ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     pub async fn rpc(&self, m: Method, path: &str, ex: Ex<'_>, body: Option<Value>) -> Res<Value> {
         Ok(self.rpc_timeout(m, path, ex, body, None).await?.0)
     }
 
     pub async fn rpc_timeout(
         &self,
+        m: Method,
+        path: &str,
+        ex: Ex<'_>,
+        body: Option<Value>,
+        timeout: Option<Duration>,
+    ) -> Res<(Value, RespMeta)> {
+        self.rpc_timeout_on(None, m, path, ex, body, timeout).await
+    }
+
+    pub(crate) async fn rpc_timeout_on(
+        &self,
+        ep: Option<&Arc<EndpointUrls>>,
         m: Method,
         path: &str,
         ex: Ex<'_>,
@@ -722,7 +934,13 @@ impl UpstreamClient {
         let b = (m == Method::POST).then(|| {
             Bytes::from(body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap_or_default()))
         });
-        let (raw, meta) = self.send(None, m, path, h, b, timeout).await?;
+        let (raw, meta) = match ep {
+            Some(target) => self
+                .send_ep(target, m, path, h, b, timeout)
+                .await
+                .map_err(|(e, _)| e)?,
+            None => self.send(None, m, path, h, b, timeout).await?,
+        };
         Ok((serde_json::from_slice(&raw).unwrap_or(Value::Null), meta))
     }
 
@@ -786,6 +1004,10 @@ impl UpstreamClient {
             if r.min_global_ts > 0 {
                 h.insert("x-db-min-global-ts", u64_hdr(r.min_global_ts));
             }
+        } else {
+            // MySQL protocol never queries `/v1/tx/status/:id`; skip synthetic `__txr:` receipt
+            // persistence on Native Multi-Raft to cut WAL/MemTable write amplification.
+            h.insert("x-db-no-receipt", HeaderValue::from_static("1"));
         }
         if let Some(ms) = r.timeout_ms.filter(|&v| v > 0) {
             h.insert("x-db-timeout-ms", u64_hdr(ms));
@@ -798,15 +1020,29 @@ impl UpstreamClient {
         rep: OptU,
         m: Method,
         p: &str,
-        mut h: HeaderMap,
+        h: HeaderMap,
         b: OptB,
         timeout: Option<Duration>,
     ) -> Res<(Bytes, RespMeta)> {
-        if self.binding.is_retired() {
-            return Err(generation_mismatch_err());
-        }
         let ep = rep.map_or(&self.pool.primary, |i| &self.pool.replicas[i]);
-        let url = ep.resolve(p)?;
+        self.send_ep(ep, m, p, h, b, timeout)
+            .await
+            .map_err(|(e, _)| e)
+    }
+
+    async fn send_ep(
+        &self,
+        ep: &EndpointUrls,
+        m: Method,
+        p: &str,
+        mut h: HeaderMap,
+        b: OptB,
+        timeout: Option<Duration>,
+    ) -> Result<(Bytes, RespMeta), (E, bool)> {
+        if self.binding.is_retired() {
+            return Err((generation_mismatch_err(), false));
+        }
+        let url = ep.resolve(p).map_err(|e| (e, false))?;
         let mut rb = self.http.request(m, url);
         if let Some(to) = timeout {
             rb = rb.timeout(to);
@@ -816,7 +1052,10 @@ impl UpstreamClient {
             rb = rb.body(body);
         }
         let t0 = Instant::now();
-        let resp_res = rb.headers(h).send().await.map_err(E::tx);
+        let resp_res = rb.headers(h).send().await.map_err(|err| {
+            let is_connect = err.is_connect();
+            (E::tx(err), is_connect)
+        });
         if let Some(ref m) = self.metrics {
             m.record_upstream(p, t0.elapsed().as_micros() as u64);
         }
@@ -837,6 +1076,12 @@ impl UpstreamClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
+        let tx_id = resp
+            .headers()
+            .get("x-tx-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let local_lsn = if !self.is_native() && global_ts == 0 && !is_cat {
             hdr_u64("x-db-lsn")
         } else {
@@ -852,14 +1097,16 @@ impl UpstreamClient {
         } else {
             1024 * 1024
         };
-        let bytes = read_resp_bounded(resp, max_bytes).await?;
+        let bytes = read_resp_bounded(resp, max_bytes)
+            .await
+            .map_err(|e| (e, false))?;
         let is_gen_mismatch = !hdrs_ok
             || (sc == 409
                 && serde_json::from_slice::<Value>(&bytes)
                     .is_ok_and(|v| v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)));
         if is_gen_mismatch {
             self.binding.retire();
-            return Err(generation_mismatch_err());
+            return Err((generation_mismatch_err(), false));
         }
         if (200..300).contains(&sc) {
             Ok((
@@ -869,10 +1116,11 @@ impl UpstreamClient {
                     global_ts,
                     is_cat,
                     is_bin,
+                    tx_id,
                 },
             ))
         } else {
-            Err(parse_err(sc, unknown, &bytes))
+            Err((parse_err(sc, unknown, &bytes), false))
         }
     }
 }

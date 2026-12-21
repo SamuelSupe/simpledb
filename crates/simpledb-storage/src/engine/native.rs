@@ -46,6 +46,19 @@ pub struct FastWaveEntry {
     pub row_val: Option<B>,
     pub receipt_key: B,
     pub receipt_val: B,
+    #[serde(default)]
+    pub extra_receipts: Vec<(B, B)>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FastBatchEntry {
+    pub tenant: Tid,
+    pub instance: Uuid,
+    pub commit_ts: u64,
+    pub rows: Vec<(B, B)>,
+    #[serde(default)]
+    pub extra_writes: Vec<(B, B)>,
+    pub receipt_key: B,
+    pub receipt_val: B,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
@@ -95,8 +108,19 @@ pub enum Action {
         instance: Uuid,
         commit_ts: u64,
         rows: Vec<(B, B)>,
+        #[serde(default)]
+        extra_writes: Vec<(B, B)>,
         receipt_key: B,
         receipt_val: B,
+    },
+    FastBatchWave {
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        batches: Vec<FastBatchEntry>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -501,6 +525,109 @@ impl DataMachine {
         Some((read_ts, DataView::new(g.core.clone(), read_ts)))
     }
 
+    /// Batched variant of `try_lease_point_view` acquiring `self.active.read()` and validating
+    /// shard cursor/gate state ONCE for up to 64 keys, returning `(read_ts, DataView, mask)`
+    /// where `mask[i]` is true iff item `i` satisfied `min_ts` and had zero active key locks.
+    pub fn try_lease_point_views(
+        &self,
+        applied_index: u64,
+        instance: Uuid,
+        schema: u64,
+        items: &[(u64, B)],
+    ) -> Option<(u64, DataView, Vec<bool>)> {
+        if self.mode != Mode::Balanced || items.is_empty() {
+            return None;
+        }
+        let g = self.active.read();
+        let cur = &g.state.cursor;
+        if cur.activated.is_none()
+            || cur.protected_index == 0
+            || cur.closing.is_some()
+            || applied_index < cur.last_changed
+        {
+            return None;
+        }
+        let clock = cur.clock?;
+        let read_ts = cur.visible_ts;
+        if read_ts == 0 || read_ts <= cur.gc || clock.next_commit(read_ts).is_err() {
+            return None;
+        }
+        let eff_access = gate::Access {
+            instance,
+            ts: read_ts,
+            proof: clock,
+            tables: vec![],
+            schema,
+            epoch: cur.epoch,
+        };
+        if g.state.gates.check(cur, &eff_access).is_err() {
+            return None;
+        }
+        let mut mask = Vec::with_capacity(items.len());
+        let mut any_hit = false;
+        for (min_ts, key) in items {
+            let ok = read_ts >= *min_ts && !g.state.transactions.has_any_key_lock(key);
+            any_hit |= ok;
+            mask.push(ok);
+        }
+        if !any_hit {
+            return None;
+        }
+        g.core.lock_table.observe_ts(read_ts);
+        Some((read_ts, DataView::new(g.core.clone(), read_ts), mask))
+    }
+
+    /// 0/1-hop linearizable leader-lease range read view without a Meta TSO RPC or `slot.serial` lock.
+    /// Safe in Balanced mode when the leader holds a valid quorum lease (`applied_index >= committed`)
+    /// and `[start, end)` has zero unresolved 2PC/private locks. Linearizes at `cur.visible_ts`.
+    pub fn try_lease_range_view(
+        &self,
+        applied_index: u64,
+        instance: Uuid,
+        schema: u64,
+        min_ts: u64,
+        start: &[u8],
+        end: &[u8],
+    ) -> Option<(u64, DataView)> {
+        if self.mode != Mode::Balanced {
+            return None;
+        }
+        let g = self.active.read();
+        let cur = &g.state.cursor;
+        if cur.activated.is_none()
+            || cur.protected_index == 0
+            || cur.closing.is_some()
+            || applied_index < cur.last_changed
+        {
+            return None;
+        }
+        let clock = cur.clock?;
+        let read_ts = cur.visible_ts;
+        if read_ts == 0
+            || read_ts < min_ts
+            || read_ts <= cur.gc
+            || clock.next_commit(read_ts).is_err()
+        {
+            return None;
+        }
+        let eff_access = gate::Access {
+            instance,
+            ts: read_ts,
+            proof: clock,
+            tables: vec![],
+            schema,
+            epoch: cur.epoch,
+        };
+        if g.state.gates.check(cur, &eff_access).is_err() {
+            return None;
+        }
+        if g.state.transactions.has_any_key_lock_in_range(start, end) {
+            return None;
+        }
+        g.core.lock_table.observe_ts(read_ts);
+        Some((read_ts, DataView::new(g.core.clone(), read_ts)))
+    }
+
     #[inline]
     pub fn group_id(&self) -> u64 {
         self.group.id
@@ -562,6 +689,13 @@ impl DataMachine {
             Some((_, crate::memtable::EntryValue::Put(v))) => Some(v),
             _ => None,
         })
+    }
+
+    /// Single-lock, SST-range-pruned batch check whether any key in `keys` currently has a
+    /// live `Put` value at `ts`.
+    pub async fn any_live_row_exists(&self, keys: &[&[u8]], ts: u64) -> R<bool> {
+        let core = self.active.read().core.clone();
+        core.any_live_key_exists(keys, ts).await
     }
 
     fn execute(&self, at: Position, c: Command) -> R<ResultData> {
@@ -736,6 +870,7 @@ impl DataMachine {
                 instance,
                 commit_ts,
                 rows,
+                extra_writes,
                 receipt_key,
                 receipt_val,
             } => {
@@ -753,8 +888,31 @@ impl DataMachine {
                     instance,
                     commit_ts,
                     rows,
+                    extra_writes,
                     receipt_key,
                     receipt_val,
+                );
+            }
+            Action::FastBatchWave {
+                round,
+                epoch,
+                schema,
+                guard,
+                expected_lsn,
+                created_ms,
+                batches,
+            } => {
+                return self.apply_fast_batch_wave(
+                    state,
+                    core,
+                    at,
+                    round,
+                    epoch,
+                    schema,
+                    guard,
+                    expected_lsn,
+                    created_ms,
+                    batches,
                 );
             }
             Action::Stage(b, rows) => return self.fence(state, core, at, b, None, rows),
@@ -920,7 +1078,17 @@ impl DataMachine {
                 } else {
                     instance_min_start.push((e.instance, start_ts));
                 }
-                state.transactions.check_key(&e.receipt_key, e.tenant)?;
+                if e.extra_receipts.len() > 512 {
+                    return Err(reject("too many folded receipts in fast wave entry"));
+                }
+                if !e.receipt_key.is_empty() {
+                    state.transactions.check_key(&e.receipt_key, e.tenant)?;
+                }
+                for (erk, _) in &e.extra_receipts {
+                    if !erk.is_empty() {
+                        state.transactions.check_key(erk, e.tenant)?;
+                    }
+                }
                 match (&e.row_key, &e.row_val) {
                     (Some(rk), Some(_)) => state.transactions.check_key(rk, e.tenant)?,
                     (None, None) => {}
@@ -946,18 +1114,31 @@ impl DataMachine {
         let mut total_bytes = 0u64;
         let mut records = Vec::with_capacity(entries.len());
         for e in entries {
-            let mut ops = Vec::with_capacity(if e.row_key.is_some() { 2 } else { 1 });
+            let mut ops = Vec::with_capacity(
+                usize::from(e.row_key.is_some()) + 1 + e.extra_receipts.len(),
+            );
             if let (Some(rk), Some(rv)) = (e.row_key, e.row_val) {
                 total_bytes = total_bytes
                     .saturating_add((rk.len() + rv.len()) as u64);
                 ops.push(WriteOp::Put { key: rk, value: rv });
             }
-            total_bytes = total_bytes
-                .saturating_add((e.receipt_key.len() + e.receipt_val.len()) as u64);
-            ops.push(WriteOp::Put {
-                key: e.receipt_key,
-                value: e.receipt_val,
-            });
+            if !e.receipt_key.is_empty() {
+                total_bytes = total_bytes
+                    .saturating_add((e.receipt_key.len() + e.receipt_val.len()) as u64);
+                ops.push(WriteOp::Put {
+                    key: e.receipt_key,
+                    value: e.receipt_val,
+                });
+            }
+            for (erk, erv) in e.extra_receipts {
+                if !erk.is_empty() {
+                    total_bytes = total_bytes.saturating_add((erk.len() + erv.len()) as u64);
+                    ops.push(WriteOp::Put {
+                        key: erk,
+                        value: erv,
+                    });
+                }
+            }
             records.push(TxnWalRecord {
                 commit_ts: e.commit_ts,
                 tenant_id: e.tenant,
@@ -1024,10 +1205,15 @@ impl DataMachine {
         instance: Uuid,
         commit_ts: u64,
         rows: Vec<(B, B)>,
+        extra_writes: Vec<(B, B)>,
         receipt_key: B,
         receipt_val: B,
     ) -> R<ResultData> {
-        if self.mode != Mode::Balanced || rows.is_empty() || rows.len() > 4096 {
+        if self.mode != Mode::Balanced
+            || rows.is_empty()
+            || rows.len() > 4096
+            || extra_writes.len() > 16_384
+        {
             return Err(E::WriterFenced);
         }
         {
@@ -1064,22 +1250,38 @@ impl DataMachine {
                 epoch,
             };
             state.gates.check(cur, &access)?;
-            state.transactions.check_key(&receipt_key, tenant)?;
+            if !receipt_key.is_empty() {
+                state.transactions.check_key(&receipt_key, tenant)?;
+            }
             for (rk, _) in &rows {
                 state.transactions.check_key(rk, tenant)?;
             }
+            for (ek, _) in &extra_writes {
+                state.transactions.check_key(ek, tenant)?;
+            }
         }
         let final_lsn = state.cursor.lsn + 1;
-        let mut total_bytes = (receipt_key.len() + receipt_val.len()) as u64;
-        let mut ops = Vec::with_capacity(rows.len() + 1);
+        let has_receipt = !receipt_key.is_empty();
+        let mut total_bytes = if has_receipt {
+            (receipt_key.len() + receipt_val.len()) as u64
+        } else {
+            0u64
+        };
+        let mut ops = Vec::with_capacity(rows.len() + extra_writes.len() + usize::from(has_receipt));
         for (rk, rv) in rows {
             total_bytes = total_bytes.saturating_add((rk.len() + rv.len()) as u64);
             ops.push(WriteOp::Put { key: rk, value: rv });
         }
-        ops.push(WriteOp::Put {
-            key: receipt_key,
-            value: receipt_val,
-        });
+        for (ek, ev) in extra_writes {
+            total_bytes = total_bytes.saturating_add((ek.len() + ev.len()) as u64);
+            ops.push(WriteOp::Put { key: ek, value: ev });
+        }
+        if has_receipt {
+            ops.push(WriteOp::Put {
+                key: receipt_key,
+                value: receipt_val,
+            });
+        }
         let seg = WalSegment {
             writer_epoch: at.term,
             wal_seq: final_lsn,
@@ -1126,6 +1328,165 @@ impl DataMachine {
         }
         state.strict.local(at, final_lsn);
         Ok(ResultData::FastWave(1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fast_batch_wave(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        round: u64,
+        epoch: u64,
+        schema: u64,
+        guard: simpledb_common::native::ClockGuard,
+        expected_lsn: u64,
+        created_ms: u64,
+        batches: Vec<FastBatchEntry>,
+    ) -> R<ResultData> {
+        if self.mode != Mode::Balanced || batches.is_empty() || batches.len() > 256 {
+            return Err(E::WriterFenced);
+        }
+        {
+            let cur = &state.cursor;
+            if cur.activated.is_none()
+                || cur.closing.is_some()
+                || round != cur.round
+                || epoch != cur.epoch
+                || schema != cur.schema
+                || expected_lsn != cur.lsn
+                || guard.identity != self.identity
+                || cur
+                    .clock
+                    .is_some_and(|g| g.revision == guard.revision && g != guard)
+                || (cur.clock.is_none_or(|g| g.revision < guard.revision)
+                    && cur.clock.is_some_and(|g| g.exclusive > guard.exclusive))
+            {
+                return Err(E::WriterFenced);
+            }
+            cur.lsn
+                .checked_add(batches.len() as u64)
+                .ok_or_else(|| reject("LSN exhausted"))?;
+            let mut prev_ts = cur.timestamp;
+            let mut instance_min_start: Vec<(Uuid, u64)> = Vec::new();
+            for b in &batches {
+                if b.rows.is_empty()
+                    || b.rows.len() > 4096
+                    || b.extra_writes.len() > 16_384
+                    || b.instance.is_nil()
+                    || b.commit_ts <= prev_ts
+                    || b.commit_ts <= cur.gc
+                    || b.commit_ts & 1 == 0
+                    || guard.next_commit(b.commit_ts - 1)? != b.commit_ts
+                {
+                    return Err(E::WriterFenced);
+                }
+                prev_ts = b.commit_ts;
+                let start_ts = b.commit_ts - 1;
+                if let Some(slot) = instance_min_start
+                    .iter_mut()
+                    .find(|(id, _)| *id == b.instance)
+                {
+                    slot.1 = slot.1.min(start_ts);
+                } else {
+                    instance_min_start.push((b.instance, start_ts));
+                }
+                if !b.receipt_key.is_empty() {
+                    state.transactions.check_key(&b.receipt_key, b.tenant)?;
+                }
+                for (rk, _) in &b.rows {
+                    state.transactions.check_key(rk, b.tenant)?;
+                }
+                for (ek, _) in &b.extra_writes {
+                    state.transactions.check_key(ek, b.tenant)?;
+                }
+            }
+            for (instance, min_start) in instance_min_start {
+                let access = gate::Access {
+                    instance,
+                    ts: min_start,
+                    proof: guard,
+                    tables: Vec::new(),
+                    schema,
+                    epoch,
+                };
+                state.gates.check(cur, &access)?;
+            }
+        }
+        let count = batches.len() as u32;
+        let final_lsn = state.cursor.lsn + u64::from(count);
+        let min_ts = batches[0].commit_ts;
+        let max_ts = batches[batches.len() - 1].commit_ts;
+        let mut total_bytes = 0u64;
+        let mut records = Vec::with_capacity(batches.len());
+        for b in batches {
+            let has_receipt = !b.receipt_key.is_empty();
+            let mut ops =
+                Vec::with_capacity(b.rows.len() + b.extra_writes.len() + usize::from(has_receipt));
+            for (rk, rv) in b.rows {
+                total_bytes = total_bytes.saturating_add((rk.len() + rv.len()) as u64);
+                ops.push(WriteOp::Put { key: rk, value: rv });
+            }
+            for (ek, ev) in b.extra_writes {
+                total_bytes = total_bytes.saturating_add((ek.len() + ev.len()) as u64);
+                ops.push(WriteOp::Put { key: ek, value: ev });
+            }
+            if has_receipt {
+                total_bytes = total_bytes
+                    .saturating_add((b.receipt_key.len() + b.receipt_val.len()) as u64);
+                ops.push(WriteOp::Put {
+                    key: b.receipt_key,
+                    value: b.receipt_val,
+                });
+            }
+            records.push(TxnWalRecord {
+                commit_ts: b.commit_ts,
+                tenant_id: b.tenant,
+                ops,
+            });
+        }
+        let seg = WalSegment {
+            writer_epoch: at.term,
+            wal_seq: final_lsn,
+            min_ts,
+            max_ts,
+            commit_unix_ms: created_ms,
+            records,
+            ..Default::default()
+        };
+        let cur = &mut state.cursor;
+        if cur.clock.is_none_or(|g| g.revision < guard.revision) {
+            cur.clock = Some(guard);
+        }
+        cur.last_changed = at.index;
+        cur.last_business = at.index;
+        cur.lsn = final_lsn;
+        cur.timestamp = cur.timestamp.max(max_ts);
+        cur.debt = cur.debt.saturating_add(total_bytes);
+        if state.pending.is_empty() {
+            cur.oldest_pending_ms = created_ms;
+        }
+        make_visible(core, cur, &seg);
+        match state.pending.entry(at.index) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                cur.pending_writes += 1;
+                slot.insert(Pending {
+                    lsn: final_lsn,
+                    ts: max_ts,
+                    created_ms,
+                    bytes: total_bytes,
+                    held: None,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let p = slot.get_mut();
+                p.lsn = final_lsn;
+                p.ts = p.ts.max(max_ts);
+                p.bytes = p.bytes.saturating_add(total_bytes);
+            }
+        }
+        state.strict.local(at, final_lsn);
+        Ok(ResultData::FastWave(count))
     }
 
     fn apply_batch(

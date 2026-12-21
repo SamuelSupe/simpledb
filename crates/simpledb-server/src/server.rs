@@ -254,6 +254,9 @@ impl TenantReq {
             if let Some((key, _)) = idem && !script {
                 return Some(crate::native::receipt::generate_bound(self.tenant.tenant_id, key));
             }
+            if header_str(h, HDR_NO_RECEIPT) == Some("1") {
+                return None;
+            }
             Some(crate::native::receipt::generate(!script))
         }
         fn exec_ms(&self) -> f64 { self.start.elapsed().as_secs_f64() * 1000.0 }
@@ -699,11 +702,28 @@ afns! {
         let (kind, qcost) = if let Some(p) = &parts { (classify_sql(&req.sql), Some(p.len() as u32)) } else {
             let b = classify_sql(&req.sql);
             (if b == StatementKind::Prepared { pre.2.sql.resolve_sql_exec_kind(&pre.3, &req.sql) } else { b }, Some(1))
-        }; let fin_w = if parts.is_some() { kind != StatementKind::ReadOnly } else { matches!(kind, StatementKind::Write | StatementKind::Ddl) };
+        }; let fin_w = if parts.is_some() { kind != StatementKind::ReadOnly } else { matches!(kind, StatementKind::Write | StatementKind::Ddl) }
+            || req.begin_tx.as_ref().is_some_and(|b| !b.read_only.unwrap_or_else(|| pre.3.is_read_only()));
         let mut tr = TenantReq::finalize(&s, pre, (fin_w, qcost, false)).await?;
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
+        let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w && req.begin_tx.is_none()), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
+        let mut piggyback_tx: Option<(Uuid, String)> = None;
+        if let Some(ref btx) = req.begin_tx
+            && opts.tx_id.is_none()
+            && parts.is_none()
+            && kind != StatementKind::Ddl
+        {
+            tr.rt.sql.storage().ensure_snapshot().await?;
+            let eff_ro = btx.read_only.unwrap_or_else(|| tr.tenant.is_read_only()) || tr.tenant.is_read_only();
+            let (tok, _) = tr.rt.sql.txn_manager().begin(
+                &tr.tenant,
+                btx.isolation.unwrap_or(IsolationLevel::RepeatableRead),
+                eff_ro,
+            )?;
+            opts.tx_id = Some(tok.tx_id);
+            piggyback_tx = Some((tok.tx_id, tok.encode()));
+        }
         let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_some(), &ik_pair);
         opts.tx_receipt_id = client_tx_id.clone();
         if let Some(parts) = parts {
@@ -731,10 +751,23 @@ afns! {
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
             drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
+        let pb_tok = match (&res, piggyback_tx) {
+            (Ok(_), Some((_, encoded))) => Some(encoded),
+            (Err(_), Some((pb_id, _))) => {
+                let _ = tr.rt.sql.txn_manager().rollback(tr.tenant.tenant_id, pb_id).await;
+                None
+            }
+            _ => None,
+        };
         let want_bin = header_str(&h, "accept")
             .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
         let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, want_bin, res);
         attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        if let Some(tok) = pb_tok
+            && let Ok(hv) = axum::http::HeaderValue::from_str(&tok)
+        {
+            resp.headers_mut().insert(HDR_TX_ID, hv);
+        }
         Ok(resp)
     }
     async fn handle_query_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
@@ -1568,6 +1601,13 @@ pub async fn native_authenticate(s: &AppState, headers: &HeaderMap, admin: bool)
         authenticate_tenant_fresh(s, &s.current_runtime(), headers).await?;
     }
     Ok(())
+}
+
+pub async fn native_authenticate_tenant(
+    s: &AppState,
+    headers: &HeaderMap,
+) -> Result<TenantContext, ApiError> {
+    authenticate_tenant_fresh(s, &s.current_runtime(), headers).await
 }
 
 /// Read an existing receipt without a write admission, lock acquisition, allocation

@@ -124,6 +124,13 @@ impl Plan {
     }
     pub fn validate_prepares(&self, proofs: &BTreeMap<u64, Prepared>) -> R<u64> {
         let digest = self.digest()?;
+        self.validate_prepares_with_digest(digest, proofs)
+    }
+    pub(super) fn validate_prepares_with_digest(
+        &self,
+        digest: [u8; 32],
+        proofs: &BTreeMap<u64, Prepared>,
+    ) -> R<u64> {
         if proofs.len() != self.participants.len() {
             return Err(reject("missing transaction participants"));
         }
@@ -155,10 +162,19 @@ pub struct Verdict {
 }
 impl Verdict {
     pub fn verify(&self) -> R<()> {
+        self.verify_returning_digest().map(|_| ())
+    }
+    pub(super) fn verify_returning_digest(&self) -> R<[u8; 32]> {
+        let p = &self.plan;
+        let digest = p.digest()?;
+        self.verify_with_digest(digest)?;
+        Ok(digest)
+    }
+    pub(super) fn verify_with_digest(&self, digest: [u8; 32]) -> R<()> {
         let p = &self.plan;
         if self.applied.identity != p.guard.identity
             || self.applied.round != p.round
-            || self.applied.digest != p.digest()?
+            || self.applied.digest != digest
             || self.applied.position.group
                 != p.participants.get(&p.primary).ok_or(E::WriterFenced)?.group
             || self.applied.position.index == 0
@@ -170,7 +186,9 @@ impl Verdict {
             if t <= p.start || t & 1 == 0 || p.guard.next_commit(t - 1)? != t {
                 return Err(reject("invalid commit timestamp"));
             }
-            if p.protocol != Protocol::One && t < p.validate_prepares(&self.prepared)? {
+            if p.protocol != Protocol::One
+                && t < p.validate_prepares_with_digest(digest, &self.prepared)?
+            {
                 return Err(reject("commit below participant minimum"));
             }
         } else if !self.prepared.is_empty() {
@@ -265,6 +283,25 @@ impl Transactions {
     #[inline]
     pub(super) fn has_any_key_lock(&self, key: &[u8]) -> bool {
         self.locks.contains_key(key) || self.private.contains_key(key)
+    }
+    #[inline]
+    pub(super) fn has_any_key_lock_in_range(&self, start: &[u8], end: &[u8]) -> bool {
+        use std::ops::Bound;
+        if start >= end {
+            return false;
+        }
+        (!self.locks.is_empty()
+            && self
+                .locks
+                .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                .next()
+                .is_some())
+            || (!self.private.is_empty()
+                && self
+                    .private
+                    .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+                    .next()
+                    .is_some())
     }
     pub(super) fn has_pending_for(&self, a: &Access) -> bool {
         self.redo.keys().any(|id| match &self.records[id] {
@@ -733,17 +770,22 @@ impl DataMachine {
                 .max(core.lock_table.max_read_ts()),
         )?;
         let read_ts = cur.visible_ts;
-        let checks = absent_keys.iter().map(|k| core.read_entry(k, read_ts));
-        let results = futures::future::try_join_all(checks).await?;
-        for (ts, ev) in results.into_iter().flatten() {
-            if ts > plan.start {
-                return Err(reject("key changed after transaction snapshot"));
-            }
-            if matches!(ev, Ev::Put(_)) {
+        if read_ts <= plan.start {
+            let refs: Vec<&[u8]> = absent_keys.iter().map(B::as_ref).collect();
+            if core.any_live_key_exists(&refs, read_ts).await? {
                 return Err(E::DuplicateKey("PRIMARY".into()));
             }
-        }
-        if cur.visible_ts > plan.start {
+        } else {
+            let checks = absent_keys.iter().map(|k| core.read_entry(k, read_ts));
+            let results = futures::future::try_join_all(checks).await?;
+            for (ts, ev) in results.into_iter().flatten() {
+                if ts > plan.start {
+                    return Err(reject("key changed after transaction snapshot"));
+                }
+                if matches!(ev, Ev::Put(_)) {
+                    return Err(E::DuplicateKey("PRIMARY".into()));
+                }
+            }
             for w in writes.iter() {
                 if !absent_keys.iter().any(|k| k == w.key())
                     && core
@@ -941,21 +983,6 @@ impl DataMachine {
             .1
             .lsn)
     }
-    fn local_receipt(&self, p: &Plan, at: Position) -> R<Applied> {
-        Ok(self.local_receipt_with_digest(p, at, p.digest()?))
-    }
-    fn apply_version(
-        &self,
-        state: &mut State,
-        core: &LsmCore,
-        at: Position,
-        p: &Plan,
-        writes: Vec<WriteOp>,
-        ts: u64,
-    ) -> R<u64> {
-        let digest = p.digest()?;
-        self.apply_version_with_digest(state, core, at, p, writes, ts, digest)
-    }
     pub(super) fn transaction(
         &self,
         state: &mut State,
@@ -1070,13 +1097,14 @@ impl DataMachine {
                 if commit.is_some() && p.protocol == Protocol::One {
                     return Err(reject("one phase commit requires atomic writes"));
                 }
+                let digest = p.digest()?;
                 let v = Verdict {
-                    applied: self.local_receipt(&p, at)?,
+                    applied: self.local_receipt_with_digest(&p, at, digest),
                     plan: p,
                     commit,
                     prepared,
                 };
-                self.apply_verdict(state, core, at, v)?
+                self.apply_verdict_with_digest(state, core, at, v, Some(digest))?
             }
             Step::Resolve(v) => {
                 v.plan.verify(self.mode, self.identity, &self.group)?;
@@ -1090,7 +1118,7 @@ impl DataMachine {
                 } else if v.plan.round <= state.transactions.pruned_through_round {
                     return Err(reject("transaction round already pruned"));
                 }
-                self.apply_verdict(state, core, at, v)?
+                self.apply_verdict_with_digest(state, core, at, v, None)?
             }
             Step::Complete { tx, proofs } => {
                 let mut s = state
@@ -1142,14 +1170,21 @@ impl DataMachine {
         state.transactions.note_record(tx, status.clone());
         Ok(status)
     }
-    fn apply_verdict(
+    fn apply_verdict_with_digest(
         &self,
         state: &mut State,
         core: &LsmCore,
         at: Position,
         v: Verdict,
+        precomputed_digest: Option<[u8; 32]>,
     ) -> R<Status> {
-        v.verify()?;
+        let digest = match precomputed_digest {
+            Some(d) => {
+                v.verify_with_digest(d)?;
+                d
+            }
+            None => v.verify_returning_digest()?,
+        };
         let p = &v.plan;
         let group = self.group.id;
         if let Some(old) = state.transactions.records.get(&p.id) {
@@ -1164,7 +1199,7 @@ impl DataMachine {
                 };
             }
         }
-        let local = self.local_receipt(p, at)?;
+        let local = self.local_receipt_with_digest(p, at, digest);
         let lsn = if let Some(ts) = v.commit {
             let Some(Status::Prepared(_, w)) = state.transactions.records.get(&p.id) else {
                 return Err(reject("prewrite absent"));
@@ -1182,7 +1217,7 @@ impl DataMachine {
                 .ok_or_else(|| cor("prewrite payload absent"))?
                 .writes
                 .clone();
-            self.apply_version(state, core, at, p, writes, ts)?
+            self.apply_version_with_digest(state, core, at, p, writes, ts, digest)?
         } else {
             state.cursor.lsn
         };
