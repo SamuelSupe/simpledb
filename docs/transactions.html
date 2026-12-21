@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>分区与分布式事务 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.0 开发文档 · 应用开发 · 分区与分布式事务">
+  <meta name="description" content="SimpleDB v2.5.1 开发文档 · 应用开发 · 分区与分布式事务">
   <link rel="alternate" hreflang="en" href="en/docs/transactions.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.0</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.1</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" aria-current="page">分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -87,9 +87,9 @@ EXPLAIN DISTRIBUTED <span class="hljs-keyword">SELECT</span> region, <span class
 <ul>
 <li><strong>统一隔离级别语义</strong>：单机与分布式路径统一支持 <code>ReadCommitted</code>、<code>RepeatableRead</code>（默认）与 <code>StrictSnapshot</code>，均保证读取自身写入、一致的锁定读行为与逐 Key 并发写冲突保护。</li>
 <li><strong>原子批量事务（<code>/v1/tx/batch</code>）</strong>：单分片自动走 <strong>1PC 快速路径</strong>；跨分片自动走 <strong>Percolator 2PC / Async Commit</strong>，自动附带 <code>X-SimpleDB-Tx-Id</code> 原子回执并支持 <code>Idempotency-Key</code> 幂等重放与崩溃锁恢复。</li>
-<li><strong>交互式分布式事务（<code>POST /v1/tx/begin</code>）</strong>：支持 <code>repeatable_read</code>、<code>strict_snapshot</code> 与 <code>read_committed</code>。</li>
-<li><strong>分布式关系执行与防 OOM 溢写</strong>：支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 <code>copr_cache</code>）、批量 <code>IN (...)</code> 主键查、PK 正/倒序 <code>LIMIT</code> 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。</li>
-<li><strong>高吞吐批量写入</strong>：批量 <code>INSERT</code> 经快速直写路径在分片 Leader 原子校验唯一键，支持含 <code>STORED</code> JSON 生成列与二级 B-Tree / JSON 倒排索引的表（批量预热路径字典）。</li>
+<li><strong>交互式分布式事务（<code>POST /v1/tx/begin</code>）</strong>：支持 <code>repeatable_read</code>、<code>strict_snapshot</code> 与 <code>read_committed</code>；非索引列主键点更新走零解码原地行补丁，跨分片 2PC 后台收敛自动合批。</li>
+<li><strong>分区同位 <code>LOCAL</code> 二级索引与透明全局 SQL</strong>：非唯一 <code>LOCAL</code> B-Tree 二级索引与基表行同分片路由，消除批量写入与单分区 DML 的跨分片 2PC，Range 分区精确等值索引查询按分区顺序单分片短路；支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 <code>copr_cache</code>）、批量 <code>IN (...)</code> 主键查、PK 正/倒序 <code>LIMIT</code> 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。</li>
+<li><strong>高吞吐批量写入</strong>：批量 <code>INSERT</code> 经快速直写路径（<code>FastBatchWave</code> 多批合包与单锁 SST 范围存在性裁剪）在分片 Leader 原子校验唯一键，支持含 <code>STORED</code> JSON 生成列与同位二级 B-Tree / JSON 倒排索引的表（批量预热路径字典）。</li>
 <li><strong>历史版本与 S3 灾备</strong>：历史 MVCC 水位通过 <code>simpledb cluster gc-native</code> 管理，全簇备份校验与恢复通过 <code>verify-native-base</code> / <code>inspect-archive</code> / <code>restore-native</code> 执行。</li>
 </ul>
 
@@ -103,7 +103,7 @@ EXPLAIN DISTRIBUTED <span class="hljs-keyword">SELECT</span> region, <span class
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.0</a>
+  <a href="changelog.html">v2.5.1</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">
