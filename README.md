@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.5.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.0)
+[![Release](https://img.shields.io/badge/release-v2.5.1-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.1)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -29,7 +29,7 @@
 
 ## ✨ Highlights
 
-**New in [v2.5.0](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.0)** · [Multi-Raft pipeline tuning](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12) · [MySQL proxy binary wire](https://samuelsupe.github.io/simpledb/en/docs/proxy.html) · [Read the release notes](CHANGELOG.md#250---2026-12-21)
+**New in [v2.5.1](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.1)** · [Multi-Raft pipeline & local indexes](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12) · [MySQL proxy leader routing](https://samuelsupe.github.io/simpledb/en/docs/proxy.html) · [Read the release notes](CHANGELOG.md#251---2026-12-21)
 
 <table>
   <tr>
@@ -47,7 +47,7 @@
       <ul>
         <li><b>Zero External Coordinator</b>: Native Meta Raft group (catalog, placement, TSO windows, GC floor, membership) + Data Raft groups (per-stream durable logs and LSM engines) inside one unified binary.</li>
         <li><b>3 Isolation Levels</b>: <code>ReadCommitted</code>, <code>RepeatableRead</code> (default), and <code>StrictSnapshot</code> with unified conflict semantics across single-node and distributed paths.</li>
-        <li><b>Cross-Shard 2PC &amp; 1PC Fast Path</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), single-shard 1PC &amp; <code>sync::Lane</code>-aligned wave batching, leader-lease lock-free point reads, cross-shard Percolator 2PC / Async Commit with batched <code>Decide</code> waves, atomic receipts (<code>GET /v1/tx/status/{tx_id}</code> &amp; <code>POST /v1/recovery/lookup</code>), and orphan lock recovery.</li>
+        <li><b>Cross-Shard 2PC &amp; 1PC Fast Path</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), single-shard 1PC, <code>FastBatchWave</code> &amp; hot-key folded <code>sync::Lane</code>-aligned wave batching, 2 KiB WAL batch compression, leader-lease lock-free point reads, cross-shard Percolator 2PC / Async Commit with batched <code>Decide</code>/<code>Complete</code> waves, atomic receipts (<code>GET /v1/tx/status/{tx_id}</code> &amp; <code>POST /v1/recovery/lookup</code>), and orphan lock recovery.</li>
         <li><b>S3 Disaster Recovery (<code>balanced</code> &amp; <code>strict</code>)</b>: Verifiable S3 baselines, incremental archive chains, and full cluster rebuild from S3 alone without surviving local disks.</li>
       </ul>
     </td>
@@ -56,7 +56,7 @@
     <td width="50%" valign="top">
       <h3>⚡ True CBO, Distributed SQL &amp; JSONB Engine</h3>
       <ul>
-        <li><b>Transparent Global SQL</b>: Partition pruning, batched <code>IN (...)</code> point-read pushdown, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>GROUP BY</code>/<code>HAVING</code>), compact star-schema broadcast joins, distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; shuffle <code>JOIN</code>s, and <code>EXPLAIN DISTRIBUTED</code>.</li>
+        <li><b>Transparent Global SQL</b>: Partition pruning, partition co-located <code>LOCAL</code> secondary B-tree indexes with single-shard <code>LIMIT</code> short-circuiting, batched <code>IN (...)</code> point-read pushdown, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>GROUP BY</code>/<code>HAVING</code>), compact star-schema broadcast joins, distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; shuffle <code>JOIN</code>s, and <code>EXPLAIN DISTRIBUTED</code>.</li>
         <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
         <li><b>Correlated Subquery Unnesting &amp; MySQL Parity</b>: Automatic decorrelation, multi-table <code>UPDATE/DELETE ... JOIN</code>, multi-statement SQL scripts, online <code>ALTER TABLE</code>, <code>RETURNING</code>, full <code>INFORMATION_SCHEMA</code>, and Prepared Statements.</li>
         <li><b>Semi-Structured JSONB &amp; Compiled Fast Paths</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
@@ -236,7 +236,7 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.5.0 .
+docker build -t simpledb:v2.5.1 .
 ```
 
 Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.

@@ -14,7 +14,7 @@ Meta uses group 1. Stream names determine initial Data group numbering. Each gro
 
 The consensus layer uses raft-rs and Raft Engine. Meta and Data have separate Tokio runtimes, synchronous logs and send budgets. Votes, heartbeats and ReadIndex retain reserved capacity while snapshots have their own limits.
 
-One writer owns each group in a log engine. The node persists entries, HardState and required snapshots before sending dependent responses. A storage or checksum error isolates the replica. Preserve the volume and verify the remaining voters before attempting recovery. Since v2.5.0, Data Raft journals prefill recycled WAL files by default (160 MiB recycle cap, controllable via `SIMPLEDB_RAFT_PREFILL_WAL=0`) to avoid file-allocation stalls on the write hot path while keeping Meta journals lightweight.
+One writer owns each group in a log engine. The node persists entries, HardState and required snapshots before sending dependent responses. A storage or checksum error isolates the replica. Preserve the volume and verify the remaining voters before attempting recovery. Since v2.5.0, Data Raft journals prefill recycled WAL files by default (160 MiB recycle cap, controllable via `SIMPLEDB_RAFT_PREFILL_WAL=0`) to avoid file-allocation stalls on the write hot path while keeping Meta journals lightweight. Since v2.5.1, Raft Engine also enables 2 KiB WAL batch compression (`batch_compression_threshold`), supports multi-lane Data WAL sharding, and staggers Balanced-mode L0 MemTable freeze thresholds (`86%–114%`) across Raft groups.
 
 ## Build, bootstrap and restart
 
@@ -121,7 +121,7 @@ If publication stalls, preserve the local Raft volumes and fix the storage or ow
 
 ## Pipeline and workload reconciliation
 
-Measure offered load, completed operations, queue growth, durable positions and recovery after restart. Write-wave batching tracks `sync::Lane` disk activity—dispatching immediately when idle and coalescing concurrent writes while `fdatasync` is active—while leader-lease reads await local apply catch-up without an extra quorum RTT and Balanced mode batches background `Decide` steps (Strict stays unbatched). Use an isolated benchmark environment and a new output directory. The following example runs the two-phase baseline.
+Measure offered load, completed operations, queue growth, durable positions and recovery after restart. Write-wave batching tracks `sync::Lane` disk activity—dispatching immediately when idle and coalescing concurrent writes (including hot-key folded `AtomicUpdate` waves and `FastBatchWave` multi-batch inserts with single-lock SST existence pruning) while `fdatasync` is active. Non-unique `LOCAL` B-tree secondary indexes co-locate with their owning partition shard (eliminating 2PC on bulk loads and single-partition DML) and short-circuit sequentially on exact equality Range scans. Leader-lease reads await local apply catch-up without an extra quorum RTT, Balanced mode batches background `Decide`, `Resolve` and `Complete` steps (Strict stays unbatched), and `GET /v1/topology/routes` exposes partition-leader hints for direct client and proxy routing. Use an isolated benchmark environment and a new output directory. The following example runs the two-phase baseline.
 
 ```sh
 SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py "$BINARY" \

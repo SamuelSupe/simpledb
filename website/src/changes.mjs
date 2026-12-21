@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { icon, layout, repo } from './layout.mjs'
 
 const changes = [
+  ['2.5.1', '分区同位本地二级索引、写流水线增强与代理直连路由', '非唯一 LOCAL 二级索引与基表行同分片路由并支持 Range 精确等值单分片短路，630k 批量导入提速 37%（138.7k rows/s），二级索引与 JSON 索引点查提速 31%–51%；修复热点折叠双在途流水线并引入 FastBatchWave 多批打包、512 次零分配确定性回执放置与 2 KiB WAL 压缩；MySQL 代理新增分区 Leader 路由缓存、延迟 BEGIN 亲和路由与零回执加速。', 'cluster.html#part-12', '查看 Multi-Raft 流水线与本地索引'],
   ['2.5.0', '全链路读写、星型 Join 与代理性能优化', 'Data Raft 日志预分配循环池与刷盘感知写波合批显著提升高并发写入与持续混载能力；新增星型维度压缩字典广播下推、批量 IN 主键点查、PK 正倒序 LIMIT 直扫及 STORED JSON 生成列批量直写；Leader 租约读本地唤醒大幅降低并发点查阻塞；MySQL 代理新增紧凑二进制响应协议。', 'cluster.html#part-12', '查看 Multi-Raft 流水线与性能核账'],
   ['2.4.0', 'Studio 控制台与 SQL 诊断', '在 Studio 中绑定参数、查看执行计划并导出筛选结果。按 SQL 模板查看调用次数和延迟，用 Trace ID 关联 MySQL 代理与数据库请求。本版还修复了临时表同名冲突、事务回执和备份数值精度问题。', 'operations.html#part-6', '在 Studio 中定位慢查询'],
   ['2.3.0', 'MySQL 协议代理', '新增独立的 MySQL v10 协议代理，支持 mysql 命令行、主流驱动和预处理语句。连接到原生集群时，代理会绑定集群身份和代际。本次还修复了临时表的事务行为与 S3 备份发布检查。', 'proxy.html', '连接 MySQL 客户端'],
@@ -10,6 +11,7 @@ const changes = [
   ['2.0.0', '分区表与跨分片事务', '增加 HASH、KEY 和 RANGE 分区，支持跨分片两阶段提交、分布式聚合、全局排序和分页。', 'transactions.html', '查看分布式 SQL'],
 ]
 const englishChanges = [
+  ['2.5.1', 'Co-located local secondary indexes, write pipeline & proxy leader routing', 'Non-unique LOCAL B-tree indexes now co-locate with their owning partition shard with single-shard LIMIT short-circuiting, lifting 630k-row bulk load by 37% (138.7k rows/s) and indexed lookups by 31%–51%. Restored dual-inflight hot-key folding, added FastBatchWave packing, zero-alloc deterministic receipt placement, 2 KiB WAL compression, in-place interactive UPDATE patching, and MySQL proxy partition-leader routing with lazy BEGIN affinity.', 'cluster.html#part-12', 'Explore Multi-Raft pipeline & local indexes'],
   ['2.5.0', 'End-to-end OLTP, star-join and proxy performance', 'Data Raft WAL recycle prefill and sync-aligned wave batching accelerate concurrent writes and sustained mixed workloads. Star-schema dictionary broadcast pushdown, batched IN lookups, unified ordered LIMIT scans and STORED JSON batch inserts speed up OLAP and bulk loads, while leader-lease apply-wait and compact binary proxy framing cut read latency.', 'cluster.html#part-12', 'Explore Multi-Raft pipeline tuning'],
   ['2.4.0', 'Studio console and SQL diagnostics', 'Bind parameters, inspect plans and export filtered results in Studio. Compare latency by SQL template and follow a trace from the MySQL proxy to the database. This release also fixes temporary table shadowing, transaction receipts and numeric precision in backups.', 'operations.html#part-6', 'Investigate slow queries in Studio'],
   ['2.3.0', 'MySQL protocol proxy', 'Connect the mysql CLI and common drivers through a standalone MySQL v10 proxy with prepared statement support. Each native connection binds to its cluster identity and generation. This release also fixes temporary table transactions and S3 backup publication checks.', 'proxy.html', 'Connect a MySQL client'],

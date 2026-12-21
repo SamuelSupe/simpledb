@@ -8,6 +8,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-21
+
+### Added
+
+- **Partition Co-Located `LOCAL` Secondary Indexes (`simpledb-common`, `simpledb-router`)**: Non-unique `LOCAL` B-tree secondary index keys now extract their trailing primary key (`extract_pk_from_btree_index_key`) and route to the exact same partition Raft shard as the owning base row, eliminating cross-shard 2PC during bulk loads and single-partition DML. Exact full-column equality scans on Range-partitioned tables (`is_exact_btree_index_eq_prefix`) short-circuit sequentially on the first shard satisfying `LIMIT` with same-shard base-row lookups.
+- **MySQL Proxy Partition-Leader Routing & Lazy `BEGIN` Affinity (`simpledb-mysql-proxy`, `simpledb-server`, `simpledb-router`)**: Added `GET /v1/topology/routes` and an in-proxy partition-leader route cache (`route_cache.rs`) that routes stateless PK point lookups, single-partition ranges, inserts, and piggybacked lazy `BEGIN` interactive transactions directly to the target partition's Raft leader.
+- **Optional Zero-Receipt Native Fast Path (`simpledb-server`, `simpledb-mysql-proxy`, `simpledb-router`, `simpledb-storage`)**: Added the optional `X-DB-No-Receipt: 1` request header (used automatically by `simpledb-mysql-proxy` on Native Multi-Raft clusters when no explicit `X-Client-Tx-Id` / `Idempotency-Key` is provided) to skip synthetic `__txr:` receipt generation and storage on non-idempotent MySQL protocol writes.
+- **Multi-Lane Data WAL Sharding & `Action::FastBatchWave` Packing (`simpledb-consensus`, `simpledb-storage`, `simpledb-server`)**: Added deterministic multi-lane Data Raft WAL sharding (`Pool::open_with_lanes`) and `Action::FastBatchWave` to pack contiguous `InsertBatch` requests into a single Raft log entry.
+
+### Changed
+
+- **Multi-Raft Write Pipeline, Hot-Key Folding & Existence Probing (`simpledb-server`, `simpledb-router`, `simpledb-storage`)**:
+  - Fixed `Prefix::from_planned` reply-count accounting on folded hot-key `AtomicUpdate` waves so `MAX_INFLIGHT = 2` speculative pipelining remains active under hot-key contention.
+  - Replaced heap-allocating receipt placement with zero-allocation stack-buffered 512-attempt `place_slice`, eliminating silent 1-in-261 single-shard-to-2PC fallbacks and reducing `HotKey100` OCC retries to zero.
+  - Added single-lock SST-range-pruned `LsmCore::any_live_key_exists` / `DataMachine::any_live_row_exists` for monotonic insert fast-path validation and enabled `InsertBatch` coalescing during active `fdatasync` windows (`wait_journal_idle`).
+- **Interactive 2PC, WAL Compression & Flush Tuning (`simpledb-sql`, `simpledb-storage`, `simpledb-server`, `simpledb-consensus`)**:
+  - Interactive `UPDATE ... WHERE pk = ?` on non-indexed columns now applies zero-decode in-place row patches (`codec::patch_encoded_row`) directly on locked raw row bytes.
+  - Deduplicated `Plan::digest()` SHA-256 computation across prepare/verify/verdict, switched `complete_secondaries_async_primary` to `resolve_secondaries_proofs_batched`, and widened 2PC background batching (`complete_batchers` 128/60ms, `decide`/`resolve_batchers` 64/4ms).
+  - Enabled 2 KiB Raft Engine WAL batch compression (`batch_compression_threshold: 2 KiB`, trimming post-workload local disk by ~20%) and staggered Balanced-mode L0 MemTable freeze thresholds (`86%–114%`) across Raft groups.
+- **Compiled PK Range Fast Reads & Zero-Alloc SST Scans (`simpledb-sql`, `simpledb-storage`)**: Added compiled parameterized PK range fast reads and zero-allocation SST block scanning across storage/query hot paths.
+
+### Fixed
+
+- **Native `decide_primary` Meta TSO Validation & Lazy Snapshot Lookups (`simpledb-server`, `simpledb-txn`, `simpledb-catalog`, `simpledb-sql`)**: Always validate round and sealing status via Meta TSO in `Cluster::decide_primary` so `Protocol::Async`/`Two` transactions cannot decide after Meta loss or round closure, and call `ensure_snapshot()` before `pin_read_snapshot()`/`visible_lsn()` in `lookup_idempotency_with_lsn`, `lookup_tx_receipt`, `TenantRegistry` cache misses, and `execute_create_index_online_with_receipt`.
+
 ## [2.5.0] - 2026-12-21
 
 ### Added
