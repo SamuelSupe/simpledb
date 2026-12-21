@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   
   <title>架构说明 · SimpleDB</title>
-  <meta name="description" content="比较原生 Multi-Raft 集群和单机模式，了解从 SQL 接入到持久化的完整写入路径。">
+  <meta name="description" content="从 SQL 入口追踪一次请求，了解数据如何复制、提交与恢复。">
   <link rel="alternate" hreflang="en" href="en/architecture.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="assets/site.css?v=2">
+  <link rel="stylesheet" href="assets/site.css?v=3">
   
   <script src="assets/site.js?v=2" defer></script>
+  <link rel="stylesheet" href="assets/architecture.css?v=1">
+  <script src="assets/architecture.js?v=1" defer></script>
 </head>
 <body>
 <header class="top">
@@ -28,72 +30,406 @@
 </header>
 
   <main class="wrap architecture" data-switch>
+    <svg width="0" height="0" aria-hidden="true" focusable="false" class="scene-defs">
+  <defs>
+    <linearGradient id="lid" x2=".8" y2="1"><stop stop-color="#fff1a3"/><stop offset=".5" stop-color="#ffda37"/><stop offset="1" stop-color="#ffbe05"/></linearGradient>
+    <linearGradient id="side"><stop stop-color="#ffcc14"/><stop offset=".49" stop-color="#ffb60b"/><stop offset=".51" stop-color="#ef9800"/><stop offset="1" stop-color="#eda600"/></linearGradient>
+    <linearGradient id="metal"><stop stop-color="#fffdf5"/><stop offset=".49" stop-color="#e8e4d8"/><stop offset=".51" stop-color="#cbc6b9"/><stop offset="1" stop-color="#efede6"/></linearGradient>
+    <linearGradient id="paper" x2=".85" y2="1"><stop stop-color="white"/><stop offset=".68" stop-color="#fffdf3"/><stop offset="1" stop-color="#e9e5d4"/></linearGradient>
+    <path id="top-plate" d="M-42-3-5-21Q0-23 5-21L42-3Q48 0 42 3L5 21Q0 23-5 21L-42 3Q-48 0-42-3Z"/>
+    <path id="edge-plate" d="M-45 0V12Q-45 14-42 15L-5 33Q0 35 5 33L42 15Q45 14 45 12V0"/>
+    <g id="unit" stroke="#aaa391" stroke-width="1.15">
+      <use href="#edge-plate" fill="url(#metal)"/><use href="#top-plate" fill="url(#paper)"/>
+      <path d="m-38 9 9 4m-4-2 8 4m37 6 19-9" fill="none" stroke="#9a907c" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="-12" cy="22" r="2.3" stroke="none" fill="#e7a000"/>
+    </g>
+    <g id="gold" stroke="#be8200" stroke-width="1.1">
+      <use href="#edge-plate" fill="url(#side)"/><use href="#top-plate" fill="url(#lid)"/>
+      <use href="#top-plate" transform="scale(.82)" stroke="#fff5b4" fill="none"/>
+      <path d="M-33 0 0 16 33 0 0-16Z" fill="none" stroke="#d19b12" stroke-dasharray="3 2"/>
+      <path d="m-37 10 13 6m35 6 18-9" fill="none" stroke="#965800" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="-12" cy="22" r="2.4" stroke="none" fill="#fff8d9"/>
+    </g>
+    <g id="replica">
+      <use href="#unit" y="5"/><use href="#unit" y="-10"/><use href="#unit" y="-25"/>
+      <path d="M-20-25 0-35 20-25 0-15Z" fill="#ede9da" stroke="#c0b99e"/>
+    </g>
+    <g id="primary-replica">
+      <use href="#unit" y="5"/><use href="#unit" y="-10"/><use href="#gold" y="-25"/>
+      <path d="M-15-24 0-31 15-24 0-17Z" fill="#fff2a2" stroke="#d58e00"/>
+    </g>
+    <g id="router">
+      <use href="#unit" y="2"/><use href="#gold" y="-14"/>
+      <path d="m-18-14 12-6m-12 6 11 1m-11-1 3-5m33 5-12 6m12-6-11-1m11 1-3 5" fill="none" stroke="#655022" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    </g>
+    <g id="client" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-12 19v9l-11 5h46l-11-5v-9" fill="url(#metal)" stroke="#928a77" stroke-width="1.5"/>
+      <rect x="-42" y="-33" width="84" height="56" rx="6" fill="#fff" stroke="#746f60" stroke-width="1.8"/>
+      <rect x="-37" y="-28" width="74" height="44" rx="3" fill="#2e3033"/>
+      <path d="m-24-13 8 7-8 7m15 0h14" stroke="#ffdb37" stroke-width="3" fill="none"/>
+      <path d="M-5 19h10" stroke="#8c826b" stroke-width="2"/>
+    </g>
+    <g id="archive" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-25 22a18 18 0 0 1-1-36 25 25 0 0 1 48-2 19 19 0 1 1 4 38Z" fill="url(#paper)" stroke="#938970" stroke-width="1.8"/>
+      <path d="M-25 16H27" stroke="#e4dcc2" stroke-width="2"/>
+      <path d="M0 24V-9m-12 12L0-9 12 3" stroke="#c38600" fill="none" stroke-width="4"/>
+    </g>
+    <g id="log">
+      <use href="#unit" y="3"/><use href="#gold" y="-12"/>
+      <g transform="skewY(-12)" stroke="#a69a7b" stroke-width="1.4">
+        <rect x="-19" y="-39" width="38" height="38" rx="4" fill="white"/>
+        <path d="M-11-29H11M-11-21H11M-11-13H3" stroke="#8c7335" stroke-width="2.4"/>
+      </g>
+    </g>
+    <g id="memory">
+      <use href="#unit" y="1"/>
+      <path d="M-32-19 26-45 33-42V-10L-25 17-32 13Z" fill="url(#side)" stroke="#9f7020"/>
+      <path d="M-32-19 26-45V-14L-32 13Z" fill="url(#lid)" stroke="#9f7020"/>
+      <path d="M-23-8 18-27" stroke="#504e44" stroke-width="14" stroke-dasharray="10 5"/>
+    </g>
+    <g id="verified"><circle r="13" fill="#fff" stroke="#227451" stroke-width="2"/><path d="m-6 0 4 4 8-9" fill="none" stroke="#227451" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <marker id="route-tip" markerWidth="7" markerHeight="7" orient="auto" refX="5.5" refY="3.5"><path d="M0 0 6 3.5 0 7 1.6 3.5Z" fill="#86795b"/></marker>
+  </defs>
+</svg>
     <div class="page-heading">
-      <div><h1>架构说明</h1><p>一个二进制文件，两种部署方式。</p></div>
+      <div><h1>架构说明</h1><p>从 SQL 入口追踪一次请求，了解数据如何复制、提交与恢复。</p></div>
       <div class="modes"><button data-choice aria-pressed="true">原生 Multi-Raft 集群</button><button data-choice aria-pressed="false">单机模式</button></div>
     </div>
     <section data-panel >
-      <div class="overview">
-        <div class="diagram " role="img" aria-label="原生 Multi-Raft 集群拓扑图">
-    <div class="endpoint">应用 · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg>
-    <div class="servers"><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 02</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 03</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div></div>
-    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg><div class="endpoint">S3 恢复基线与增量归档</div>
+      <div class="walkthrough">
+    <div class="scenes" role="group" aria-label="动画示例">
+      <button type="button" aria-pressed="true">单组写入</button><button type="button" aria-pressed="false">跨组转账</button>
+      <a href="#cluster-topology">完整拓扑 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+    </div>
+    <figure data-scene="raft" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="raft-title" >
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="播放演示" title="播放演示"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>播放演示</button>
+    <button type="button" data-motion-action="pause" aria-label="暂停" title="暂停"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="重播" title="重播"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → 逐步查看</span>
+    <button type="button" data-motion-action="prev" aria-label="上一步" title="上一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="下一步" title="下一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
   </div>
-        <div class="explain">
-          <h2>原生 Multi-Raft 集群</h2><p>适合需要水平扩展或容忍单个节点故障的服务。图中展示三个节点的初始部署，每个 Raft 组各有三名投票成员。</p>
-          <h3>任意节点接入</h3><p>每个节点都运行 simpledb server，负责 SQL 解析、分区裁剪和请求路由。MySQL 客户端可以通过独立代理接入。</p><h3>元数据与数据分组复制</h3><p>Meta Raft 管理目录、分片位置和时间戳窗口。各 Data Raft 组独立选举 Leader，在节点私有卷上持久化日志。</p><h3>按需选择灾备策略</h3><p>balanced 模式异步归档到 S3。strict 模式会等待恢复证明，再对外确认受保护的写入。</p>
-        </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="raft-svg-title" aria-describedby="raft-steps">
+    <title id="raft-svg-title">一次写入何时返回成功？</title>
+    <rect class="group-box" x="10" y="178" width="540" height="187" rx="17"/>
+    <text x="48" y="207" class="tag">ls-1</text>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">客户端</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><text x="175" y="52" class="tag">HTTP</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">SQL · Router</text><path class="track" d="M268 123V194" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M268 123V194" pathLength="1"/><path class="packet" d="M268 123V194" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><use href="#primary-replica" transform="translate(280 255) scale(1)"/><path class="track" d="M223 243H137" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M223 243H137" pathLength="1"/><path class="packet" d="M223 243H137" pathLength="1"/><path class="track" d="M337 243H423" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M337 243H423" pathLength="1"/><path class="packet" d="M337 243H423" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><use href="#replica" transform="translate(80 255) scale(1)"/><use href="#replica" transform="translate(480 255) scale(1)"/><path class="track" d="M137 270H223" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M137 270H223" pathLength="1"/><path class="packet" d="M137 270H223" pathLength="1"/><text x="180" y="296" class="tag">ACK</text><g class="receipt"><use href="#verified" transform="translate(115 279) scale(1)"/></g><g class="receipt"><use href="#verified" transform="translate(315 279) scale(1)"/></g></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track" d="M292 194V123" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M292 194V123" pathLength="1"/><path class="packet" d="M292 194V123" pathLength="1"/><g class="return"><path class="track" d="M220 88H130" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M220 88H130" pathLength="1"/><path class="packet" d="M220 88H130" pathLength="1"/></g><text x="175" y="113" class="tag">OK</text><path class="track background" d="M333 209Q356 150 409 150H470Q485 150 485 135V116" marker-end="url(#route-tip)"/>
+  <use href="#archive" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">S3 归档</text></g>
+    <text x="80" y="321" class="">Node 01</text><text x="80" y="346" class="note">Follower</text><text x="280" y="321" class="">Node 02</text><text x="280" y="346" class="note">Leader</text><text x="480" y="321" class="">Node 03</text><text x="480" y="346" class="note">Follower</text>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Balanced · 1PC</span><span>接收写入</span><span>定位 Leader</span><span>复制日志</span><span>多数派落盘</span><span>提交、应用并响应</span>
       </div>
-      <div class="flow">
-        <h2>一次跨分片写入</h2>
-        <div>
-          <ol><li><h3>定位分片</h3><p>SQL 引擎读取表定义，根据 HASH、KEY 或 RANGE 分区规则，将写入分配给对应的数据组。</p></li><li><h3>预写与加锁</h3><p>事务协调器确定参与本次写入的所有数据组。各组检查版本冲突，通过自己的 Raft 日志持久化预写数据和锁。</p></li><li><h3>提交并查证</h3><p>主分片核对参与组和写入内容，持久化事务决定，其他分片据此完成提交或回滚。若连接在确认前中断，客户端可用原事务 ID 查询结果。</p></li></ol>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Balanced · 1PC</span>
+      <h2 id="raft-title">一次写入何时返回成功？</h2>
+      <ol id="raft-steps">
+        <li data-motion-item data-step="1" aria-label="接收写入">
+          <strong>接收写入</strong><span>客户端通过 HTTP 提交一条更新。</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="定位 Leader">
+          <strong>定位 Leader</strong><span>写集只涉及 ls-1，入口将请求路由到节点 02。</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="复制日志">
+          <strong>复制日志</strong><span>节点 02 向 01 和 03 并行发送日志。</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="多数派落盘">
+          <strong>多数派落盘</strong><span>本例中 02 和 01 已持久化当前任期的日志，达到 2/3。</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="提交、应用并响应">
+          <strong>提交、应用并响应</strong><span>Leader 提交并应用成功后，经入口返回结果。Balanced 无需等待后台 S3 归档。</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure><figure data-scene="transfer" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="transfer-title" hidden>
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="播放演示" title="播放演示"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>播放演示</button>
+    <button type="button" data-motion-action="pause" aria-label="暂停" title="暂停"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="重播" title="重播"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → 逐步查看</span>
+    <button type="button" data-motion-action="prev" aria-label="上一步" title="上一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="下一步" title="下一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="transfer-svg-title" aria-describedby="transfer-steps">
+    <title id="transfer-svg-title">两个组如何完成一笔转账？</title>
+    <rect class="group-box" x="12" y="159" width="238" height="206" rx="17"/><text x="131" y="192" class="">ls-1 · 主组</text><rect class="group-box" x="310" y="159" width="238" height="206" rx="17"/><text x="429" y="192" class="">ls-2 · 参与组</text>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">客户端</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">TxnRouter</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" pathLength="1"/><path class="packet" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" pathLength="1"/><path class="track" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" pathLength="1"/><path class="packet" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><use href="#primary-replica" transform="translate(131 253) scale(0.95)"/><use href="#replica" transform="translate(57 277) scale(0.55)"/><use href="#replica" transform="translate(205 277) scale(0.55)"/><use href="#primary-replica" transform="translate(429 253) scale(0.95)"/><use href="#replica" transform="translate(355 277) scale(0.55)"/><use href="#replica" transform="translate(503 277) scale(0.55)"/><g class="votes" transform="translate(131 320)">
+    <circle cx="-43" r="5"/><circle cx="-28" r="5"/><circle cx="-13" r="5"/>
+    <text x="24" y="6" class="tag">2/3</text></g><g class="votes" transform="translate(429 320)">
+    <circle cx="-43" r="5"/><circle cx="-28" r="5"/><circle cx="-13" r="5"/>
+    <text x="24" y="6" class="tag">2/3</text></g></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><g class="receipt"><use href="#verified" transform="translate(163 270) scale(1)"/></g><text x="131" y="352" class="note">扣款</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><g class="receipt"><use href="#verified" transform="translate(461 270) scale(1)"/></g><text x="429" y="352" class="note">入账</text></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Balanced · 2PC</span><span>确定参与组</span><span>并行预写</span><span>等待两组就绪</span><span>主组记录决定</span><span>完成入账</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Balanced · 2PC</span>
+      <h2 id="transfer-title">两个组如何完成一笔转账？</h2>
+      <ol id="transfer-steps">
+        <li data-motion-item data-step="1" aria-label="确定参与组">
+          <strong>确定参与组</strong><span>扣款在 ls-1，入账在 ls-2。本例选 ls-1 为事务主组。</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="并行预写">
+          <strong>并行预写</strong><span>两个组各自检查冲突，记录预写数据和锁。</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="等待两组就绪">
+          <strong>等待两组就绪</strong><span>每组都需各自取得多数派。准备完成后，转账仍未提交。</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="主组记录决定">
+          <strong>主组记录决定</strong><span>校验通过后，ls-1 通过本组 Raft 持久化提交决定。</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="完成入账">
+          <strong>完成入账</strong><span>ls-2 按同一决定提交并释放锁，保证扣款和入账结果一致。</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure>
+  </div>
+      <div class="overview" id="cluster-topology">
+        <figure class="diagram">
+    <div class="branches">
+      <div>SDK · CLI · Studio<small>HTTP(S) · /v1/query</small></div>
+      <div>MySQL · JDBC<small>v10 → Proxy → HTTP(S)</small></div>
+    </div>
+    <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+    <div class="engine">
+      <strong><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> simpledb server × 3</strong>
+      <div>SQL · Router · TxnRouter<small>写入路由 · 分区 → 日志流 LS → 目标组 Leader</small></div>
+      <table class="replicas" aria-label="示例组成员与端口">
+    <thead><tr><th scope="col">节点</th><th scope="col">Node 01</th><th scope="col">Node 02</th><th scope="col">Node 03</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">SQL</th><td>:19001</td><td>:19002</td><td>:19003</td></tr><tr><th scope="row">Peer</th><td>:19101</td><td>:19102</td><td>:19103</td></tr>
+    </tbody>
+    <tbody>
+      <tr><th scope="row">Meta</th><td><span class="leader">Leader</span></td><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-0</th><td><span class="leader">Leader</span></td><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-1</th><td><span class="follower">Follower</span></td><td><span class="leader replicate">Leader</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-2</th><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td><td><span class="leader">Leader</span></td></tr>
+    </tbody>
+    <tfoot><tr><th scope="row">私有卷</th><td>WAL · SST <span>cache</span></td><td>WAL · SST <span>cache</span></td><td>WAL · SST <span>cache</span></td></tr></tfoot>
+  </table>
+    </div>
+    <div class="storage">S3 · SST 对象与灾备数据
+      <small>HEAD → 恢复清单 → 基线 + 增量</small>
+    </div>
+    <figcaption>示例中 SQL 端口接收客户端请求，Peer 端口用于节点间通信。箭头表示 ls-1 的日志复制方向，Leader 可变更。</figcaption>
+  </figure>
+        <div class="explain">
+          <h2>原生 Multi-Raft 集群</h2><p>每列代表一个节点。Meta 是元数据组，ls-0 至 ls-2 是三个数据组。每组在三个节点上各有一个投票副本，独立选举 Leader。</p>
+          <h3>从任一节点进入</h3><p>SDK、CLI 和 Studio 直接访问 HTTP API。独立的 MySQL 代理通过 /v1/topology/routes 缓存路由，能定位到单个分区时可直达其 Leader。交互事务固定在发起节点。</p><h3>从分区键找到数据组</h3><p>Meta Raft 保存目录、分片位置和时间戳窗口。SQL 引擎按 HASH、KEY 或 RANGE 裁剪分区，再由路由器找到对应的日志流（LS）。多个分区可以共用一个 Data Raft 组。</p><h3>在组内复制</h3><p>以 ls-1 为例，节点 02 向 01 和 03 复制日志。三票中至少两票持久化后，Leader 才能提交当前任期的日志。各节点分别同步 Meta 和 Data 日志，已提交的命令再应用到状态机。</p><h3>区分写入确认与灾备</h3><p>Balanced 在满足事务协议的多数派持久化条件后可返回，异步归档到 S3。Strict 还要等待 S3 恢复清单覆盖该事务，相关组安装证明后才对外发布。</p>
           <a class="more" href="docs/cluster.html">阅读集群指南 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
         </div>
       </div>
-    </section><section data-panel hidden>
-      <div class="overview">
-        <div class="diagram single" role="img" aria-label="单机模式拓扑图">
-    <div class="endpoint">应用 · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg>
-    <div class="servers"><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
-      <span>SQL · CBO</span><span>MVCC 事务</span><span>LSM 存储引擎</span>
-    </div></div>
-    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg><div class="endpoint">内存 / 本地文件 / 对象存储</div>
-  </div>
-        <div class="explain">
-          <h2>单机模式</h2><p>适合本地开发、功能验证和单机负载。一个进程就能完成查询、事务处理和数据持久化。</p>
-          <h3>启动一个进程</h3><p>用 simpledb standalone 快速启动本地服务，或用 simpledb primary 加载完整配置。Studio 和 HTTP API 共用服务端口。</p><h3>在本地执行事务</h3><p>SQL 优化器根据统计信息选择索引和连接方式。事务管理器通过 MVCC 维护不同时间点的数据视图。</p><h3>选择存储后端</h3><p>内存模式适合临时验证，重启后数据会丢失。需要持久化时可使用本地目录、S3、GCS、Azure Blob、OSS 或 R2。</p>
-        </div>
-      </div>
       <div class="flow">
-        <h2>一次单机写入</h2>
-        <div>
-          <ol><li><h3>解析与执行</h3><p>服务根据租户和数据库确定表结构，解析 SQL，校验权限和约束，再把行与索引的改动放入事务。</p></li><li><h3>提交事务</h3><p>事务通过冲突检查后进入组提交队列。多笔事务可以合并写入 WAL，同步写入等待对应的持久化水位。</p></li><li><h3>刷表与合并</h3><p>内存表达到阈值后冻结并刷成 SST 文件。后台压实任务合并不同层级的数据，读取时用布隆过滤器和块统计信息缩小扫描范围。</p></li></ol>
+    <h2>读写与恢复路径</h2>
+    <div>
+      <details open>
+        <summary>跨组转账 · 两阶段提交 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>确定参与组</h3><p>假设扣款账户在 ls-1，收款账户在 ls-2。入口节点的 TxnRouter 固定写集、参与组和主组。主组是事务的决定方，可以与 Meta Leader 位于不同节点。</p></li><li><h3>预写并加锁</h3><p>两个数据组各自检查版本冲突，用各自的 Raft 日志持久化预写、锁和重做数据。普通两阶段提交要等参与组完成准备，才能进入提交阶段。</p></li><li><h3>记录决定并完成提交</h3><p>主组核对参与集合与写集摘要，记录提交或回滚决定。其余组据此处理预写并解锁。Balanced 下，符合条件的小事务可走异步提交，在所有组持久化预写并通过时间戳等校验后，由后台完成收尾。</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-7">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>单组写入 · 本地索引与批处理 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>定位行和索引</h3><p>非唯一 LOCAL B-tree 索引根据索引键末尾的主键定位，与基表行落在同一个分区。全局索引或其他行仍可能引入额外参与组。</p></li><li><h3>在同组提交</h3><p>整个写集只涉及一个日志流时，写入与结果可在同一条 Raft 日志中应用。刷盘繁忙时，同组的批量插入可以合并为 FastBatchWave。</p></li><li><h3>核对结果</h3><p>如果 HTTP 写入返回结果未知且带有事务回执，保留原事务 ID，用 GET /v1/tx/status/{tx_id} 查证。一次 not_found 不能证明回滚。</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-12">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>快照读取 · 租约与 ReadIndex <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>固定读视图</h3><p>入口按集群 UUID 和代际校验请求，固定目录版本和读时间戳，再裁剪分区。历史查询按当时的分区定义路由。</p></li><li><h3>取得读屏障</h3><p>Leader 持有有效多数派租约时，点查可等待本地应用追平提交位置。需要重新确认多数派时走 ReadIndex，避免读到过期结果。</p></li><li><h3>汇总各分区结果</h3><p>追平读屏障的本地副本可以执行读取。远端分片使用相同的快照，入口合并结果，流式传输结束后释放快照。</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-9">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>原盘重启与整簇恢复 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>区分重启与重建</h3><p>节点保留原卷时，用原身份从检查点和日志重启。全新集群首次放流前，各组的三个初始投票者都要完成初始化，并通过首个 S3 恢复点校验。</p></li><li><h3>确认恢复边界</h3><p>用 native-status 比较可见位置 visible_lsn 与受保护位置 protected_lsn。Balanced 下，若整个集群的卷都丢失，最后一段已确认写入可能尚未归档。</p></li><li><h3>按清单恢复</h3><p>先隔离旧集群。从 S3 的 HEAD 找到已发布清单，校验基线并重放后续增量。重建集群时递增代际，客户端重新发现身份并建立连接。</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-13">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details></div>
+  </div>
+    </section><section data-panel hidden>
+      <div class="walkthrough">
+    <div class="scenes" role="group" aria-label="动画示例">
+      <button type="button" aria-pressed="true">同步提交</button><button type="button" aria-pressed="false">快照点查</button>
+      <a href="#single-topology">完整拓扑 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+    </div>
+    <figure data-scene="commit" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="commit-title" >
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="播放演示" title="播放演示"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>播放演示</button>
+    <button type="button" data-motion-action="pause" aria-label="暂停" title="暂停"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="重播" title="重播"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → 逐步查看</span>
+    <button type="button" data-motion-action="prev" aria-label="上一步" title="上一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="下一步" title="下一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="commit-svg-title" aria-describedby="commit-steps">
+    <title id="commit-svg-title">提交要等到数据刷成 SST 吗？</title>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">客户端</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">SQL · MVCC</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M340 64H426" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M340 64H426" pathLength="1"/><path class="packet" d="M340 64H426" pathLength="1"/><use href="#log" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">组提交</text></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><path class="track" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" pathLength="1"/><path class="packet" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" pathLength="1"/><path class="track" d="M497 122V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M497 122V204" pathLength="1"/><path class="packet" d="M497 122V204" pathLength="1"/><use href="#log" transform="translate(75 261) scale(1)"/><text x="75" y="328" class="">WAL</text><use href="#memory" transform="translate(485 261) scale(1)"/><text x="485" y="328" class="">MemTable</text></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><path class="track" d="M62 204V122" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M62 204V122" pathLength="1"/><path class="packet" d="M62 204V122" pathLength="1"/><g class="receipt"><use href="#verified" transform="translate(109 284) scale(1)"/></g><text x="47" y="166" class="tag">OK</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track background" d="M426 254H338" marker-end="url(#route-tip)"/>
+  <text x="382" y="241" class="tag">刷表</text><use href="#replica" transform="translate(280 261) scale(1)"/><text x="280" y="328" class="">SST</text></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Sync · WAL</span><span>执行更新</span><span>组提交</span><span>写入日志和内存表</span><span>等待 WAL 持久化</span><span>后台刷表</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Sync · WAL</span>
+      <h2 id="commit-title">提交要等到数据刷成 SST 吗？</h2>
+      <ol id="commit-steps">
+        <li data-motion-item data-step="1" aria-label="执行更新">
+          <strong>执行更新</strong><span>SQL 引擎将基表和索引的变更放入事务。</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="组提交">
+          <strong>组提交</strong><span>检查写冲突，合并多笔提交，为每笔事务分配独立的 LSN。</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="写入日志和内存表">
+          <strong>写入日志和内存表</strong><span>引擎把日志交给持久化任务，同时在内存表中保留新版本。</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="等待 WAL 持久化">
+          <strong>等待 WAL 持久化</strong><span>持久化位置覆盖本事务的 LSN 后，Sync 可以返回成功。</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="后台刷表">
+          <strong>后台刷表</strong><span>冻结的内存表随后可写成 SST。提交无需等待这一步。</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure><figure data-scene="snapshot" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="snapshot-title" hidden>
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="播放演示" title="播放演示"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>播放演示</button>
+    <button type="button" data-motion-action="pause" aria-label="暂停" title="暂停"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="重播" title="重播"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → 逐步查看</span>
+    <button type="button" data-motion-action="prev" aria-label="上一步" title="上一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="下一步" title="下一步"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="snapshot-svg-title" aria-describedby="snapshot-steps">
+    <title id="snapshot-svg-title">同一行有多个版本，读哪一个？</title>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">客户端</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">MVCC</text><text x="280" y="144" class="tag">TS = 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M340 64H426" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M340 64H426" pathLength="1"/><path class="packet" d="M340 64H426" pathLength="1"/><use href="#log" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">本事务修改</text></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><path class="track" d="M485 122V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M485 122V204" pathLength="1"/><path class="packet" d="M485 122V204" pathLength="1"/><use href="#memory" transform="translate(485 261) scale(1)"/><text x="485" y="328" class="">MemTable</text><text x="485" y="355" class="tag">48 > 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><path class="track" d="M426 254H338" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M426 254H338" pathLength="1"/><path class="packet" d="M426 254H338" pathLength="1"/><use href="#replica" transform="translate(280 261) scale(1)"/><text x="280" y="328" class="">SST</text><text x="280" y="355" class="tag">39 ≤ 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track" d="M222 254H90Q75 254 75 239V122" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M222 254H90Q75 254 75 239V122" pathLength="1"/><path class="packet" d="M222 254H90Q75 254 75 239V122" pathLength="1"/><text x="147" y="240" class="tag">版本 39</text><g class="receipt"><use href="#verified" transform="translate(110 96) scale(1)"/></g></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>MVCC · SELECT</span><span>固定快照</span><span>先看本事务</span><span>查询内存表</span><span>查找 SST</span><span>返回可见行</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">MVCC · SELECT</span>
+      <h2 id="snapshot-title">同一行有多个版本，读哪一个？</h2>
+      <ol id="snapshot-steps">
+        <li data-motion-item data-step="1" aria-label="固定快照">
+          <strong>固定快照</strong><span>示例查询按主键读取一行，快照时间戳为 42。</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="先看本事务">
+          <strong>先看本事务</strong><span>本例中，事务没有更新或删除过目标行。</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="查询内存表">
+          <strong>查询内存表</strong><span>内存表里只有版本 48，它比快照新，因此跳过。</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="查找 SST">
+          <strong>查找 SST</strong><span>在 SST 中找到不晚于快照的最新版本 39。</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="返回可见行">
+          <strong>返回可见行</strong><span>版本 39 未被删除，客户端读到该版本的值。</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure>
+  </div>
+      <div class="overview" id="single-topology">
+        <figure class="diagram">
+    <div class="branches">
+      <div>SDK · CLI · Studio<small>HTTP(S) · /v1/query</small></div>
+      <div>MySQL · JDBC<small>v10 → Proxy → HTTP(S)</small></div>
+    </div>
+    <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+    <div class="engine">
+      <strong><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> simpledb standalone / primary</strong>
+      <div>SQL · CBO · MVCC<small>生成计划 → 执行 → 写冲突检查</small></div>
+      <div class="commit">组提交 · LSN</div>
+        <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+        <div class="branches">
+          <div>WAL<small>Sync 等待持久化</small></div>
+          <div>MemTable<small>冻结 → 刷 SST → 压实</small></div>
+        </div>
+    </div>
+    <div class="storage">本地文件或对象存储
+      <small>WAL · SST · Manifest</small>
+    </div>
+    <figcaption>图中为持久化部署。WAL 和内存表是组提交的两条路径。</figcaption>
+  </figure>
+        <div class="explain">
+          <h2>单机模式</h2><p>一个进程负责 SQL、事务和存储。standalone 默认监听 127.0.0.1:8000，primary 默认使用 8080 端口，并支持完整的部署配置。</p>
+          <h3>共享一个 SQL 入口</h3><p>Studio 与 HTTP API 共用服务端口。MySQL 客户端可通过独立代理接入。服务端按租户和数据库解析表结构，校验权限，再根据统计信息选择索引和连接方式。</p><h3>读写同一份事务视图</h3><p>多版本并发控制（MVCC）按隔离级别确定快照。事务能读到自己的修改。提交时，基表与索引变更一起接受冲突检查。</p><h3>同步提交等待 WAL</h3><p>组提交为事务分配日志序号（LSN）。默认的 Sync 等待预写日志（WAL）持久化到对应位置，Async 可能更早返回。内存表刷成 SST 文件和后台压实均可稍后完成。</p><h3>选择持久化后端</h3><p>本地目录需支持文件与目录同步。对象存储支持 S3、GCS、Azure Blob、OSS 和 R2。memory:// 仅保留进程内数据，重启后无法恢复。</p>
           <a class="more" href="docs/deploy.html">阅读部署指南 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
         </div>
       </div>
+      <div class="flow">
+    <h2>读写与恢复路径</h2>
+    <div>
+      <details open>
+        <summary>事务写入与组提交 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>收集变更</h3><p>执行 SQL 时先把基表行和索引的更新放入事务。提交前检查冲突，失败时返回错误。</p></li><li><h3>分配日志序号</h3><p>提交队列可合并多笔事务，批内每笔事务都有自己的 LSN。引擎更新内存表，并将对应日志交给持久化任务。</p></li><li><h3>确认写入</h3><p>使用持久化后端时，Sync 等待 WAL 持久化水位覆盖该笔事务。Async 在持久化完成前就可能返回，进程异常退出时可能丢失尾部写入。</p></li></ol>
+        <a class="more" href="docs/deploy.html#part-1">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>快照点查与范围扫描 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>选择版本</h3><p>点查先检查本事务的更新或删除，再按快照读取活跃和已冻结的内存表。</p></li><li><h3>缩小磁盘读取范围</h3><p>需要查询 SST 时，点查使用布隆过滤器跳过不含目标键的文件。范围扫描可按块统计信息跳过无关数据。</p></li><li><h3>合并可见结果</h3><p>扫描合并各层的有序记录，按快照排除较新版本和已删除的行，再返回满足条件的数据。</p></li></ol>
+        <a class="more" href="docs/transactions.html">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>刷表、重启与时间点恢复 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>冻结内存表</h3><p>达到阈值后，新的写入切换到活跃内存表。后台把冻结的数据刷成 SST，在 Manifest 中记录文件集合和刷表位置。</p></li><li><h3>从原存储重启</h3><p>读取 Manifest 并打开已有 SST，重放刷表位置之后的 WAL，恢复尚未写入 SST 的变更。</p></li><li><h3>恢复到历史位置</h3><p>如需回到指定 LSN 或时间，离线运行 simpledb pitr，写入全新的目标目录或对象前缀，保留原始数据。</p></li></ol>
+        <a class="more" href="docs/backup.html#part-2">查看相关文档 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details></div>
+  </div>
     </section>
   </main>
 <footer><div class="wrap foot">

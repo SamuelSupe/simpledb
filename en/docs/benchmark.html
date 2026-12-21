@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="../">
+  <title>Three-node benchmarks · SimpleDB Documentation</title>
+  <meta name="description" content="SimpleDB v2.5.1 Documentation · Operations · Three-node benchmarks">
+  <link rel="alternate" hreflang="zh-CN" href="../docs/benchmark.html">
+  <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
+  <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
+  <link rel="stylesheet" href="../assets/site.css?v=3">
+  <link rel="stylesheet" href="../assets/docs.css?v=2">
+  <script src="../assets/site.js?v=2" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+    <nav aria-label="Main navigation" id="navigation"><a href="./" >Home</a><a href="architecture.html" >Architecture</a><a href="docs/" aria-current="page">Docs</a><a href="changelog.html" >Changelog</a></nav>
+    <div class="tools">
+      <button type="button" class="search-open" aria-label="Search docs" aria-haspopup="dialog"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><span>Search docs</span><kbd>⌘ K</kbd></button>
+      <a class="language" lang="zh-CN" hreflang="zh-CN" href="../docs/benchmark.html" aria-label="切换到中文"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h12M8 2v3M12 5C10.5 11 7 15 3 17M5 9c1 2.6 3.6 5 6.2 6.5M12 22l5-12 5 12m-8-4h6"/></svg><span>中文</span></a>
+      <a class="github" href="https://github.com/SamuelSupe/simpledb" target="_blank" rel="noopener" aria-label="SimpleDB on GitHub"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg><span>GitHub</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      <button type="button" class="menu" aria-expanded="false" aria-label="Main navigation" aria-controls="navigation"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button>
+    </div>
+  </div>
+</header>
+
+      <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
+      <div class="guide">
+        <aside id="sidebar" aria-label="Documentation navigation">
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.1</a></div>
+    <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a><a href="docs/benchmark.html" aria-current="page">Three-node benchmarks</a>
+    <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+  </aside>
+        <main>
+          <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Operations</div>
+          <article>
+            <h1>Three-node benchmarks</h1>
+            <p>In this <strong>MySQL v10</strong> run, <strong>SimpleDB v2.5.1</strong> delivered the highest throughput for city index lookups, JSON filters and all five aggregation queries. <strong>OceanBase CE v4.4.2.1</strong> led both range scans. <strong>TiDB v8.5.3</strong> led single-row inserts, batch inserts and both transfer workloads.</p>
+<p>For latency-sensitive applications, the write share matters. With 64 workers, raising the write share from 20% to 50% brought SimpleDB throughput down from 26,667 to 10,068 operations/s and increased P99 from 16.08 to 32.27 ms. For the 50% write mix, OceanBase and TiDB recorded P99 of 15.13 and 12.33 ms respectively.</p>
+<blockquote>
+<p>All three clusters ran at different times on one OrbStack VM, with one timed window per workload. Use these results to choose what to retest on your own hardware. They cannot predict capacity on three independent hosts. <a href="docs/BENCHMARK_V2.5.1.json">Inspect the measurements (JSON)</a></p>
+</blockquote>
+<h2 id="part-1">Test conditions</h2>
+<ul>
+<li><strong>Environment and builds</strong> — Linux ARM64 with 17 available vCPUs and approximately 31 GiB of RAM. Each logical node used four vCPUs, leaving five for the client. SimpleDB was built from tag v2.5.1 at <code>f763a87</code> and tested on December 21, 2026. The OceanBase and TiDB results are from December 20, 2026.</li>
+<li><strong>Topology</strong> — One SimpleDB server and MySQL proxy per node, one Meta Raft group and 12 three-replica Data Raft groups. The proxies used Sync with Balanced disaster recovery and local MinIO for S3. OceanBase used three OBServers. TiDB used three instances each of TiDB, TiKV and PD, with <code>sync-log = true</code> on TiKV.</li>
+<li><strong>Workload</strong> — The Go client distributed workers across three SQL endpoints. Each worker waited for completion before starting another operation. Most windows ran for 10 seconds after a 3-second warm-up. Aggregations and joins ran for 8 seconds after a 1-second warm-up. The longer mixed run lasted 30 seconds. Data generators and SQL templates matched across systems. Random key sequences could differ.</li>
+<li><strong>Reading the tables</strong> — Workload cells show <strong>successful operations/s / P99 in ms</strong>. Higher throughput and lower latency are preferable. One batch or one complete transfer counts as one operation. Elapsed time includes outstanding work at the end. P99 measures successful operations at the client, including any retries within each operation.</li>
+</ul>
+<h2 id="part-2">Initial load and writes</h2>
+<p>The five populated tables held 300,000 key-value rows, 60,000 accounts, 150,000 orders and two event sets of 90,000 and 30,000 rows. The total was 630,000 rows and 131,016,021 logical bytes. A sixth table started empty for inserts. Twelve workers loaded key ranges in batches of up to 250 rows for the first three tables and 200 for events. Timing excludes schema creation, region splitting and statistics collection.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Load</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Load">Duration (s)</td>
+<td style="text-align:right" data-label="SimpleDB">3.857</td>
+<td style="text-align:right" data-label="OceanBase">3.915</td>
+<td style="text-align:right" data-label="TiDB">5.205</td>
+</tr>
+<tr><td data-label="Load">Rows/s</td>
+<td style="text-align:right" data-label="SimpleDB">163,325</td>
+<td style="text-align:right" data-label="OceanBase">160,911</td>
+<td style="text-align:right" data-label="TiDB">121,035</td>
+</tr>
+</tbody>
+</table></div><p>Only 58 ms separated the SimpleDB and OceanBase loads. These large batches tell us little about single-row inserts.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Workload · workers (ops/s / P99 ms)</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert one row · 16</td>
+<td style="text-align:right" data-label="SimpleDB">2,769 / 20.66</td>
+<td style="text-align:right" data-label="OceanBase">1,708 / 24.07</td>
+<td style="text-align:right" data-label="TiDB">3,501 / 12.07</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert one row · 64</td>
+<td style="text-align:right" data-label="SimpleDB">7,284 / 31.03</td>
+<td style="text-align:right" data-label="OceanBase">6,488 / 20.66</td>
+<td style="text-align:right" data-label="TiDB">9,616 / 13.54</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert 50 rows · 16</td>
+<td style="text-align:right" data-label="SimpleDB">1,498 / 32.58</td>
+<td style="text-align:right" data-label="OceanBase">1,253 / 25.08</td>
+<td style="text-align:right" data-label="TiDB">1,596 / 52.79</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert 50 rows · 32</td>
+<td style="text-align:right" data-label="SimpleDB">1,353 / 174.08</td>
+<td style="text-align:right" data-label="OceanBase">2,561 / 30.53</td>
+<td style="text-align:right" data-label="TiDB">2,736 / 25.10</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Update by key · 16</td>
+<td style="text-align:right" data-label="SimpleDB">1,178 / 152.58</td>
+<td style="text-align:right" data-label="OceanBase">1,714 / 27.24</td>
+<td style="text-align:right" data-label="TiDB">2,198 / 24.77</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Update by key · 64</td>
+<td style="text-align:right" data-label="SimpleDB">3,478 / 163.86</td>
+<td style="text-align:right" data-label="OceanBase">6,374 / 19.89</td>
+<td style="text-align:right" data-label="TiDB">9,852 / 11.89</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Update one of 100 hot keys · 32</td>
+<td style="text-align:right" data-label="SimpleDB">1,878 / 163.07</td>
+<td style="text-align:right" data-label="OceanBase">3,798 / 15.15</td>
+<td style="text-align:right" data-label="TiDB">5,308 / 20.05</td>
+</tr>
+</tbody>
+</table></div><p>For 50-row batches, SimpleDB went from 74,882 to 67,662 rows/s as concurrency rose from 16 to 32. P99 for a whole batch rose from 32.58 to 174.08 ms. The hot-key test randomly updated one of 100 keys spread across the key space.</p>
+<h2 id="part-3">Point reads, ranges and JSON</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Workload · workers (ops/s / P99 ms)</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 16</td>
+<td style="text-align:right" data-label="SimpleDB">47,985 / 1.39</td>
+<td style="text-align:right" data-label="OceanBase">29,531 / 2.04</td>
+<td style="text-align:right" data-label="TiDB">37,612 / 0.97</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 64</td>
+<td style="text-align:right" data-label="SimpleDB">57,391 / 4.78</td>
+<td style="text-align:right" data-label="OceanBase">63,328 / 3.10</td>
+<td style="text-align:right" data-label="TiDB">59,808 / 3.36</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 128</td>
+<td style="text-align:right" data-label="SimpleDB">37,971 / 14.97</td>
+<td style="text-align:right" data-label="OceanBase">65,676 / 4.66</td>
+<td style="text-align:right" data-label="TiDB">71,520 / 5.35</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">PK IN (20) · 32</td>
+<td style="text-align:right" data-label="SimpleDB">2,158 / 37.12</td>
+<td style="text-align:right" data-label="OceanBase">6,094 / 12.77</td>
+<td style="text-align:right" data-label="TiDB">9,804 / 6.91</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">PK IN (50) · 32</td>
+<td style="text-align:right" data-label="SimpleDB">4,493 / 18.73</td>
+<td style="text-align:right" data-label="OceanBase">4,625 / 19.15</td>
+<td style="text-align:right" data-label="TiDB">4,978 / 14.26</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">DESC, limit 20 · 32</td>
+<td style="text-align:right" data-label="SimpleDB">24,232 / 5.53</td>
+<td style="text-align:right" data-label="OceanBase">32,576 / 3.44</td>
+<td style="text-align:right" data-label="TiDB">19,720 / 3.88</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">ASC, limit 100 · 32</td>
+<td style="text-align:right" data-label="SimpleDB">17,057 / 6.47</td>
+<td style="text-align:right" data-label="OceanBase">26,129 / 4.51</td>
+<td style="text-align:right" data-label="TiDB">15,885 / 4.89</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">City index · 32</td>
+<td style="text-align:right" data-label="SimpleDB">24,660 / 3.35</td>
+<td style="text-align:right" data-label="OceanBase">7,058 / 8.51</td>
+<td style="text-align:right" data-label="TiDB">14,237 / 5.04</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Indexed JSON city · 32</td>
+<td style="text-align:right" data-label="SimpleDB">22,639 / 3.87</td>
+<td style="text-align:right" data-label="OceanBase">7,220 / 8.09</td>
+<td style="text-align:right" data-label="TiDB">13,640 / 5.25</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">JSON expression · 16</td>
+<td style="text-align:right" data-label="SimpleDB">26,177 / 2.17</td>
+<td style="text-align:right" data-label="OceanBase">1,854 / 17.78</td>
+<td style="text-align:right" data-label="TiDB">789 / 39.21</td>
+</tr>
+</tbody>
+</table></div><p>SimpleDB point reads peaked at 64 workers among the three settings tested. Throughput dropped at 128 workers and P99 rose to 14.97 ms. IN (20) ran slower than IN (50). A single window per query cannot establish why or predict the effect of larger batches.</p>
+<p>Range scans return the first N rows in the requested order from a span of 2,000 consecutive keys. The city index and both JSON filters return at most 20 rows. The indexed generated column and raw JSON expression ran on different table sizes at different concurrency levels, so their ratio cannot measure the benefit of an index.</p>
+<h2 id="part-4">Aggregations and joins</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Workload · workers (ops/s / P99 ms)</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Group 300k rows · 1</td>
+<td style="text-align:right" data-label="SimpleDB">868.4 / 3.83</td>
+<td style="text-align:right" data-label="OceanBase">24.1 / 100.94</td>
+<td style="text-align:right" data-label="TiDB">70.8 / 20.33</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Group 300k rows · 4</td>
+<td style="text-align:right" data-label="SimpleDB">1,365.1 / 7.88</td>
+<td style="text-align:right" data-label="OceanBase">104.1 / 55.17</td>
+<td style="text-align:right" data-label="TiDB">99.3 / 57.54</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Join 50k orders · 1</td>
+<td style="text-align:right" data-label="SimpleDB">256.4 / 6.76</td>
+<td style="text-align:right" data-label="OceanBase">170.5 / 12.77</td>
+<td style="text-align:right" data-label="TiDB">66.2 / 23.09</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Join 50k orders · 4</td>
+<td style="text-align:right" data-label="SimpleDB">528.5 / 12.82</td>
+<td style="text-align:right" data-label="OceanBase">370.1 / 15.86</td>
+<td style="text-align:right" data-label="TiDB">160.8 / 38.78</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Join all 150k orders · 1</td>
+<td style="text-align:right" data-label="SimpleDB">329.6 / 3.86</td>
+<td style="text-align:right" data-label="OceanBase">124.8 / 15.99</td>
+<td style="text-align:right" data-label="TiDB">43.8 / 36.52</td>
+</tr>
+</tbody>
+</table></div><p>The 300,000-row query groups by city and computes counts, sums, averages and extrema. The joins match orders to accounts. The 50,000-order slice groups by city and order status, while the full join groups by city. Repeated query shapes can reuse cached data. These results cover only the queries and sizes shown, with no cold-cache scan measurement.</p>
+<h2 id="part-5">Mixed workloads and transfers</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Workload · workers (ops/s / P99 ms)</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">80% read, 20% write · 64</td>
+<td style="text-align:right" data-label="SimpleDB">26,667 / 16.08</td>
+<td style="text-align:right" data-label="OceanBase">22,084 / 18.07</td>
+<td style="text-align:right" data-label="TiDB">29,069 / 11.88</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">50% read, 50% write · 64</td>
+<td style="text-align:right" data-label="SimpleDB">10,068 / 32.27</td>
+<td style="text-align:right" data-label="OceanBase">12,660 / 15.13</td>
+<td style="text-align:right" data-label="TiDB">17,007 / 12.33</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Same-range transfer · 32</td>
+<td style="text-align:right" data-label="SimpleDB">1,902 / 145.52</td>
+<td style="text-align:right" data-label="OceanBase">3,203 / 20.00</td>
+<td style="text-align:right" data-label="TiDB">3,797 / 18.94</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">Cross-range transfer · 32</td>
+<td style="text-align:right" data-label="SimpleDB">2,959 / 22.44</td>
+<td style="text-align:right" data-label="OceanBase">2,896 / 19.92</td>
+<td style="text-align:right" data-label="TiDB">3,357 / 37.39</td>
+</tr>
+<tr><td data-label="Workload · workers (ops/s / P99 ms)">80% reads for 30 s · 64</td>
+<td style="text-align:right" data-label="SimpleDB">15,109 / 30.55</td>
+<td style="text-align:right" data-label="OceanBase">23,243 / 16.71</td>
+<td style="text-align:right" data-label="TiDB">29,065 / 11.49</td>
+</tr>
+</tbody>
+</table></div><p>Mixed workloads choose between a primary-key lookup and a counter increment. A transfer debits one account and credits another in a single transaction. The client divides the accounts into ranges of 5,000 and picks two distinct accounts in the same or different ranges. SimpleDB and OceanBase use 12 RANGE partitions. The driver requests 12 pre-split Regions for regular TiDB tables. Different ranges do not guarantee different physical nodes or two-phase commit on every transfer.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>30 s window</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="30 s window">Lowest ops in 1 s</td>
+<td style="text-align:right" data-label="SimpleDB">10,794</td>
+<td style="text-align:right" data-label="OceanBase">14,206</td>
+<td style="text-align:right" data-label="TiDB">24,196</td>
+</tr>
+<tr><td data-label="30 s window">Highest ops in 1 s</td>
+<td style="text-align:right" data-label="SimpleDB">20,549</td>
+<td style="text-align:right" data-label="OceanBase">29,460</td>
+<td style="text-align:right" data-label="TiDB">31,275</td>
+</tr>
+<tr><td data-label="30 s window">Throughput CV</td>
+<td style="text-align:right" data-label="SimpleDB">13.79%</td>
+<td style="text-align:right" data-label="OceanBase">20.58%</td>
+<td style="text-align:right" data-label="TiDB">6.87%</td>
+</tr>
+<tr><td data-label="30 s window">Worst 1 s P99 (ms)</td>
+<td style="text-align:right" data-label="SimpleDB">90.21</td>
+<td style="text-align:right" data-label="OceanBase">52.31</td>
+<td style="text-align:right" data-label="TiDB">17.35</td>
+</tr>
+</tbody>
+</table></div><p>The coefficient of variation (CV) divides the population standard deviation of 30 one-second completion counts by their mean. Lower values indicate less variation. The worst one-second P99 captures a spike that the overall P99 across successful operations can obscure.</p>
+<p>For the 80% read mix, SimpleDB completed 26,667 operations/s in the 10-second window and 15,109 in the separate 30-second window. The low of 10,794 operations in one second fell below both peers. Other workloads ran between these windows, so duration alone cannot explain the difference.</p>
+<h2 id="part-6">Memory, checks and recovery limits</h2>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Process RSS (MiB)</th>
+<th style="text-align:right">SimpleDB</th>
+<th style="text-align:right">OceanBase</th>
+<th style="text-align:right">TiDB</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Process RSS (MiB)">Mean</td>
+<td style="text-align:right" data-label="SimpleDB">6,724</td>
+<td style="text-align:right" data-label="OceanBase">11,463</td>
+<td style="text-align:right" data-label="TiDB">8,864</td>
+</tr>
+<tr><td data-label="Process RSS (MiB)">Sampled peak</td>
+<td style="text-align:right" data-label="SimpleDB">11,678</td>
+<td style="text-align:right" data-label="OceanBase">11,605</td>
+<td style="text-align:right" data-label="TiDB">10,190</td>
+</tr>
+</tbody>
+</table></div><p>Server process RSS was summed roughly once per second. SimpleDB includes its proxies and excludes MinIO. OceanBase covers three OBServers. TiDB includes the SQL servers, TiKV and PD. All three exclude the client. SimpleDB had the lowest mean but peaked near OceanBase. RSS can count shared pages more than once, so these numbers are unsuitable as a host memory budget.</p>
+<ul>
+<li><strong>Errors and retries</strong> — All three systems completed 27 measured windows each with zero final client errors. SimpleDB recorded 9 retries for same-range transfers and 21 for cross-range transfers. All other windows and both baselines recorded zero. Counts exclude warm-up and internal database retries.</li>
+<li><strong>Result checks</strong> — All three retained a total balance of 600,000,000 with 60,000 accounts after transfers. Global aggregation returned 50 groups covering 300,000 rows in each system. The checks did not compare every result row.</li>
+<li><strong>End snapshot</strong> — All 39 SimpleDB Raft replicas had applied through their local commit indexes. All 36 data replicas still reported pending writes and a protected position behind their business LSN. Client throughput cannot be used as an S3 archive rate. One snapshot cannot show whether the backlog was growing.</li>
+<li><strong>Restart on the original volumes</strong> — Three SimpleDB nodes restarted with matching row counts and sums for account balances and versions, insert group values and key-value counters. The check preserved local volumes and did not exercise recovery from S3 after total disk loss.</li>
+</ul>
+<p>Equivalent durability under identical failures remains unverified. One undated TiDB store listing marks all three TiKV stores as <code>Down</code>, while a post-load record shows Region leaders on all three stores. These records cannot establish replica health throughout the timed run. Retest with the intended write mix, concurrency and recovery policy, checking tail latency and whether pending work drains after clients stop.</p>
+<h2 id="part-7">Supplementary SimpleDB HTTP run</h2>
+<p>A fresh three-node cluster running the same v2.5.1 build loaded 630,000 rows over native HTTP in 5.165 seconds (121,963 rows/s). These nine windows bypass the MySQL proxy. The batch transfer sends both updates in a single <code>/v1/tx/batch</code> request.</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>Workload · workers</th>
+<th style="text-align:right">Ops/s</th>
+<th style="text-align:right">P99 (ms)</th>
+<th style="text-align:right">Retries</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="Workload · workers">Insert one row · 64</td>
+<td style="text-align:right" data-label="Ops/s">4,736</td>
+<td style="text-align:right" data-label="P99 (ms)">173.16</td>
+<td style="text-align:right" data-label="Retries">0</td>
+</tr>
+<tr><td data-label="Workload · workers">Insert 50 rows · 16</td>
+<td style="text-align:right" data-label="Ops/s">1,099</td>
+<td style="text-align:right" data-label="P99 (ms)">161.30</td>
+<td style="text-align:right" data-label="Retries">0</td>
+</tr>
+<tr><td data-label="Workload · workers">Update by key · 64</td>
+<td style="text-align:right" data-label="Ops/s">10,715</td>
+<td style="text-align:right" data-label="P99 (ms)">12.01</td>
+<td style="text-align:right" data-label="Retries">0</td>
+</tr>
+<tr><td data-label="Workload · workers">Point read · 64</td>
+<td style="text-align:right" data-label="Ops/s">51,175</td>
+<td style="text-align:right" data-label="P99 (ms)">6.34</td>
+<td style="text-align:right" data-label="Retries">0</td>
+</tr>
+<tr><td data-label="Workload · workers">80% read, 20% write · 64</td>
+<td style="text-align:right" data-label="Ops/s">19,687</td>
+<td style="text-align:right" data-label="P99 (ms)">20.02</td>
+<td style="text-align:right" data-label="Retries">0</td>
+</tr>
+<tr><td data-label="Workload · workers">Same-range transfer · 32</td>
+<td style="text-align:right" data-label="Ops/s">2,000</td>
+<td style="text-align:right" data-label="P99 (ms)">164.32</td>
+<td style="text-align:right" data-label="Retries">21</td>
+</tr>
+<tr><td data-label="Workload · workers">Cross-range transfer · 32</td>
+<td style="text-align:right" data-label="Ops/s">1,396</td>
+<td style="text-align:right" data-label="P99 (ms)">191.93</td>
+<td style="text-align:right" data-label="Retries">12</td>
+</tr>
+<tr><td data-label="Workload · workers">Same-range batch transfer · 32</td>
+<td style="text-align:right" data-label="Ops/s">1,915</td>
+<td style="text-align:right" data-label="P99 (ms)">158.79</td>
+<td style="text-align:right" data-label="Retries">11</td>
+</tr>
+<tr><td data-label="Workload · workers">Cross-range batch transfer · 32</td>
+<td style="text-align:right" data-label="Ops/s">3,330</td>
+<td style="text-align:right" data-label="P99 (ms)">19.41</td>
+<td style="text-align:right" data-label="Retries">33</td>
+</tr>
+</tbody>
+</table></div><p>All nine windows finished with zero final client errors. Account count and total balance were unchanged. Workload order, prior writes and routing differed, so the gap cannot isolate protocol overhead. In the data, <code>proxy-suite</code> names the short workload selection. The actual endpoint is identified by <code>target=simpledb-http</code> and <code>protocol=native-http</code>.</p>
+
+          </article>
+          <nav class="pager" aria-label="Page navigation">
+            <a rel="prev" href="docs/operations.html">Previous<strong>Monitoring and tenants</strong></a>
+          </nav>
+        </main>
+        <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="docs/benchmark.html#part-1">Test conditions</a><a href="docs/benchmark.html#part-2">Initial load and writes</a><a href="docs/benchmark.html#part-3">Point reads, ranges and JSON</a><a href="docs/benchmark.html#part-4">Aggregations and joins</a><a href="docs/benchmark.html#part-5">Mixed workloads and transfers</a><a href="docs/benchmark.html#part-6">Memory, checks and recovery limits</a><a href="docs/benchmark.html#part-7">Supplementary SimpleDB HTTP run</a></nav>
+      </div>
+<footer><div class="wrap foot">
+  <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
+  <a href="changelog.html">v2.5.1</a>
+  <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
+</div></footer>
+<dialog aria-label="Search docs">
+  <div class="search-row"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.5"/><path d="m16.5 16.5 4.5 4.5"/></svg><input type="search" autocomplete="off" placeholder="Search docs, commands and APIs…" aria-label="Search docs, commands and APIs" autofocus><button type="button" aria-label="Close search">Esc</button></div>
+  <p class="result-label" role="status"></p>
+  <div class="results"></div>
+  <template id="result"><a><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 12h8M8 16h6"/></svg><span><strong></strong><small></small></span><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></a></template>
+</dialog>
+<div class="notice" role="status"></div>
+</body>
+</html>

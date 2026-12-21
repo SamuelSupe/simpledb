@@ -9,7 +9,7 @@
   <link rel="alternate" hreflang="en" href="en/docs/operations.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="assets/site.css?v=2">
+  <link rel="stylesheet" href="assets/site.css?v=3">
   <link rel="stylesheet" href="assets/docs.css?v=2">
   <script src="assets/site.js?v=2" defer></script>
 </head>
@@ -31,7 +31,7 @@
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
     <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.1</a></div>
-    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" aria-current="page">监控与租户管理</a>
+    <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" aria-current="page">监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
         <main>
@@ -83,6 +83,7 @@
 <li>打开 <strong>SimpleDB Studio (<code>/ui</code>)</strong> 连接弹窗，可切换 <strong>OIDC SSO / JWT</strong> 模式一键发起 PKCE S256 登录或粘贴 JWT，顶栏自动展示当前认证主体与角色。</li>
 </ul>
 <h2 id="part-4">内置性能压测工具</h2>
+<p>如需比较三节点部署下的导入、读写、转账和聚合性能，请参阅 <a href="docs/benchmark.html">SimpleDB v2.5.1、OceanBase 与 TiDB 基准测试报告</a>。报告使用统一的 Go 客户端，以下命令用于单独测试 SimpleDB。</p>
 <h3>1. 进程内引擎微基准（测试 SQL / SST / JSON 倒排 / JSON Schema / 窗口 / 外键 / Spill / 子查询）</h3>
 <div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>./target/release/simpledb bench-inproc <span class="hljs-attr">--rows</span> 500 <span class="hljs-attr">--iters</span> 50000</code></pre></div><h3>2. 真实 HTTP 集群压测（支持 <code>point-read</code>、<code>point-write</code>、<code>oltp-rw</code>、<code>oltp-batch</code>、<code>bank-transfer</code>、<code>json-oltp</code>）</h3>
 <div class="snippet"><div class="codebar">BASH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment"># 混合 80/20 读写压测（32 并发，10 秒）</span>
@@ -129,7 +130,7 @@ LIMIT <span class="hljs-number">10</span>;</code></pre></div><p>结合 <code>cal
           </article>
           <nav class="pager" aria-label="相邻章节">
             <a rel="prev" href="docs/backup.html">上一篇<strong>备份与恢复</strong></a>
-            
+            <a rel="next" href="docs/benchmark.html">下一篇<strong>三节点性能对比</strong></a>
           </nav>
         </main>
         <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/operations.html#part-1">审计外送与 OpenTelemetry 分布式追踪</a><a href="docs/operations.html#part-2">Prometheus 监控指标</a><a href="docs/operations.html#part-3">多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO</a><a href="docs/operations.html#part-4">内置性能压测工具</a><a href="docs/operations.html#part-5">常见问题排查（FAQ）</a><a href="docs/operations.html#part-6">在 Studio 中定位慢查询</a></nav>

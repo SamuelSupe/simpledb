@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   
   <title>Architecture · SimpleDB</title>
-  <meta name="description" content="Compare single-node and Multi-Raft deployments and follow a write from SQL to durable storage.">
+  <meta name="description" content="Follow a query from the SQL endpoint to storage and recovery.">
   <link rel="alternate" hreflang="zh-CN" href="../architecture.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="../assets/site.css?v=2">
+  <link rel="stylesheet" href="../assets/site.css?v=3">
   
   <script src="../assets/site.js?v=2" defer></script>
+  <link rel="stylesheet" href="../assets/architecture.css?v=1">
+  <script src="../assets/architecture.js?v=1" defer></script>
 </head>
 <body>
 <header class="top">
@@ -28,72 +30,406 @@
 </header>
 
   <main class="wrap architecture" data-switch>
+    <svg width="0" height="0" aria-hidden="true" focusable="false" class="scene-defs">
+  <defs>
+    <linearGradient id="lid" x2=".8" y2="1"><stop stop-color="#fff1a3"/><stop offset=".5" stop-color="#ffda37"/><stop offset="1" stop-color="#ffbe05"/></linearGradient>
+    <linearGradient id="side"><stop stop-color="#ffcc14"/><stop offset=".49" stop-color="#ffb60b"/><stop offset=".51" stop-color="#ef9800"/><stop offset="1" stop-color="#eda600"/></linearGradient>
+    <linearGradient id="metal"><stop stop-color="#fffdf5"/><stop offset=".49" stop-color="#e8e4d8"/><stop offset=".51" stop-color="#cbc6b9"/><stop offset="1" stop-color="#efede6"/></linearGradient>
+    <linearGradient id="paper" x2=".85" y2="1"><stop stop-color="white"/><stop offset=".68" stop-color="#fffdf3"/><stop offset="1" stop-color="#e9e5d4"/></linearGradient>
+    <path id="top-plate" d="M-42-3-5-21Q0-23 5-21L42-3Q48 0 42 3L5 21Q0 23-5 21L-42 3Q-48 0-42-3Z"/>
+    <path id="edge-plate" d="M-45 0V12Q-45 14-42 15L-5 33Q0 35 5 33L42 15Q45 14 45 12V0"/>
+    <g id="unit" stroke="#aaa391" stroke-width="1.15">
+      <use href="#edge-plate" fill="url(#metal)"/><use href="#top-plate" fill="url(#paper)"/>
+      <path d="m-38 9 9 4m-4-2 8 4m37 6 19-9" fill="none" stroke="#9a907c" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="-12" cy="22" r="2.3" stroke="none" fill="#e7a000"/>
+    </g>
+    <g id="gold" stroke="#be8200" stroke-width="1.1">
+      <use href="#edge-plate" fill="url(#side)"/><use href="#top-plate" fill="url(#lid)"/>
+      <use href="#top-plate" transform="scale(.82)" stroke="#fff5b4" fill="none"/>
+      <path d="M-33 0 0 16 33 0 0-16Z" fill="none" stroke="#d19b12" stroke-dasharray="3 2"/>
+      <path d="m-37 10 13 6m35 6 18-9" fill="none" stroke="#965800" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="-12" cy="22" r="2.4" stroke="none" fill="#fff8d9"/>
+    </g>
+    <g id="replica">
+      <use href="#unit" y="5"/><use href="#unit" y="-10"/><use href="#unit" y="-25"/>
+      <path d="M-20-25 0-35 20-25 0-15Z" fill="#ede9da" stroke="#c0b99e"/>
+    </g>
+    <g id="primary-replica">
+      <use href="#unit" y="5"/><use href="#unit" y="-10"/><use href="#gold" y="-25"/>
+      <path d="M-15-24 0-31 15-24 0-17Z" fill="#fff2a2" stroke="#d58e00"/>
+    </g>
+    <g id="router">
+      <use href="#unit" y="2"/><use href="#gold" y="-14"/>
+      <path d="m-18-14 12-6m-12 6 11 1m-11-1 3-5m33 5-12 6m12-6-11-1m11 1-3 5" fill="none" stroke="#655022" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    </g>
+    <g id="client" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-12 19v9l-11 5h46l-11-5v-9" fill="url(#metal)" stroke="#928a77" stroke-width="1.5"/>
+      <rect x="-42" y="-33" width="84" height="56" rx="6" fill="#fff" stroke="#746f60" stroke-width="1.8"/>
+      <rect x="-37" y="-28" width="74" height="44" rx="3" fill="#2e3033"/>
+      <path d="m-24-13 8 7-8 7m15 0h14" stroke="#ffdb37" stroke-width="3" fill="none"/>
+      <path d="M-5 19h10" stroke="#8c826b" stroke-width="2"/>
+    </g>
+    <g id="archive" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-25 22a18 18 0 0 1-1-36 25 25 0 0 1 48-2 19 19 0 1 1 4 38Z" fill="url(#paper)" stroke="#938970" stroke-width="1.8"/>
+      <path d="M-25 16H27" stroke="#e4dcc2" stroke-width="2"/>
+      <path d="M0 24V-9m-12 12L0-9 12 3" stroke="#c38600" fill="none" stroke-width="4"/>
+    </g>
+    <g id="log">
+      <use href="#unit" y="3"/><use href="#gold" y="-12"/>
+      <g transform="skewY(-12)" stroke="#a69a7b" stroke-width="1.4">
+        <rect x="-19" y="-39" width="38" height="38" rx="4" fill="white"/>
+        <path d="M-11-29H11M-11-21H11M-11-13H3" stroke="#8c7335" stroke-width="2.4"/>
+      </g>
+    </g>
+    <g id="memory">
+      <use href="#unit" y="1"/>
+      <path d="M-32-19 26-45 33-42V-10L-25 17-32 13Z" fill="url(#side)" stroke="#9f7020"/>
+      <path d="M-32-19 26-45V-14L-32 13Z" fill="url(#lid)" stroke="#9f7020"/>
+      <path d="M-23-8 18-27" stroke="#504e44" stroke-width="14" stroke-dasharray="10 5"/>
+    </g>
+    <g id="verified"><circle r="13" fill="#fff" stroke="#227451" stroke-width="2"/><path d="m-6 0 4 4 8-9" fill="none" stroke="#227451" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <marker id="route-tip" markerWidth="7" markerHeight="7" orient="auto" refX="5.5" refY="3.5"><path d="M0 0 6 3.5 0 7 1.6 3.5Z" fill="#86795b"/></marker>
+  </defs>
+</svg>
     <div class="page-heading">
-      <div><h1>Architecture</h1><p>One binary supports two deployment models.</p></div>
+      <div><h1>Architecture</h1><p>Follow a query from the SQL endpoint to storage and recovery.</p></div>
       <div class="modes"><button data-choice aria-pressed="true">Multi-Raft cluster</button><button data-choice aria-pressed="false">Single node</button></div>
     </div>
     <section data-panel >
-      <div class="overview">
-        <div class="diagram " role="img" aria-label="Multi-Raft cluster topology">
-    <div class="endpoint">App · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg>
-    <div class="servers"><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 02</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 03</strong>
-      <span>SQL · 2PC</span><span>Meta Raft</span><span>Data Raft</span>
-    </div></div>
-    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48M100 48V26Q100 19 107 19H493Q500 19 500 26V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg><div class="endpoint">S3 baselines and incremental archives</div>
+      <div class="walkthrough">
+    <div class="scenes" role="group" aria-label="Animated examples">
+      <button type="button" aria-pressed="true">Raft write</button><button type="button" aria-pressed="false">2PC transfer</button>
+      <a href="#cluster-topology">Full topology <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+    </div>
+    <figure data-scene="raft" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="raft-title" >
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="Play demo" title="Play demo"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>Play demo</button>
+    <button type="button" data-motion-action="pause" aria-label="Pause" title="Pause"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="Replay" title="Replay"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → Step</span>
+    <button type="button" data-motion-action="prev" aria-label="Previous step" title="Previous step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="Next step" title="Next step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
   </div>
-        <div class="explain">
-          <h2>Multi-Raft cluster</h2><p>Use a cluster to scale horizontally or tolerate a node failure. In this three-node deployment, every Raft group has three voting members.</p>
-          <h3>Connect to any node</h3><p>Every node runs simpledb server. It parses SQL, prunes partitions and routes requests. MySQL clients can connect through a separate proxy.</p><h3>Replicate metadata and data separately</h3><p>Meta Raft manages the catalog, shard placement and timestamp windows. Each Data Raft group elects its own leader and stores logs on private node volumes.</p><h3>Choose a recovery policy</h3><p>Balanced mode archives changes to S3 asynchronously. Strict mode waits for proof of recovery before acknowledging protected writes.</p>
-        </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="raft-svg-title" aria-describedby="raft-steps">
+    <title id="raft-svg-title">When is a write acknowledged?</title>
+    <rect class="group-box" x="10" y="178" width="540" height="187" rx="17"/>
+    <text x="48" y="207" class="tag">ls-1</text>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">Client</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><text x="175" y="52" class="tag">HTTP</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">SQL · Router</text><path class="track" d="M268 123V194" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M268 123V194" pathLength="1"/><path class="packet" d="M268 123V194" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><use href="#primary-replica" transform="translate(280 255) scale(1)"/><path class="track" d="M223 243H137" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M223 243H137" pathLength="1"/><path class="packet" d="M223 243H137" pathLength="1"/><path class="track" d="M337 243H423" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M337 243H423" pathLength="1"/><path class="packet" d="M337 243H423" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><use href="#replica" transform="translate(80 255) scale(1)"/><use href="#replica" transform="translate(480 255) scale(1)"/><path class="track" d="M137 270H223" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M137 270H223" pathLength="1"/><path class="packet" d="M137 270H223" pathLength="1"/><text x="180" y="296" class="tag">ACK</text><g class="receipt"><use href="#verified" transform="translate(115 279) scale(1)"/></g><g class="receipt"><use href="#verified" transform="translate(315 279) scale(1)"/></g></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track" d="M292 194V123" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M292 194V123" pathLength="1"/><path class="packet" d="M292 194V123" pathLength="1"/><g class="return"><path class="track" d="M220 88H130" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M220 88H130" pathLength="1"/><path class="packet" d="M220 88H130" pathLength="1"/></g><text x="175" y="113" class="tag">OK</text><path class="track background" d="M333 209Q356 150 409 150H470Q485 150 485 135V116" marker-end="url(#route-tip)"/>
+  <use href="#archive" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">S3 archive</text></g>
+    <text x="80" y="321" class="">Node 01</text><text x="80" y="346" class="note">Follower</text><text x="280" y="321" class="">Node 02</text><text x="280" y="346" class="note">Leader</text><text x="480" y="321" class="">Node 03</text><text x="480" y="346" class="note">Follower</text>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Balanced · 1PC</span><span>Receive the update</span><span>Route to the leader</span><span>Replicate the log</span><span>Reach quorum</span><span>Commit, apply and reply</span>
       </div>
-      <div class="flow">
-        <h2>A cross-shard write</h2>
-        <div>
-          <ol><li><h3>Locate the shards</h3><p>The SQL engine reads the table definition and uses its HASH, KEY or RANGE partitioning rule to identify the data groups that own the rows.</p></li><li><h3>Prewrite and lock</h3><p>The coordinator fixes the set of participating groups. Each group checks for conflicting versions, then persists pending changes and locks in its Raft log.</p></li><li><h3>Commit and reconcile</h3><p>The primary verifies the participants and write set, then records the outcome. Other shards apply that decision. If the connection drops before confirmation, use the original transaction ID to check the result.</p></li></ol>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Balanced · 1PC</span>
+      <h2 id="raft-title">When is a write acknowledged?</h2>
+      <ol id="raft-steps">
+        <li data-motion-item data-step="1" aria-label="Receive the update">
+          <strong>Receive the update</strong><span>The client submits an update over HTTP.</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="Route to the leader">
+          <strong>Route to the leader</strong><span>All changes belong to ls-1, led by node 02.</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="Replicate the log">
+          <strong>Replicate the log</strong><span>Node 02 sends the entry to 01 and 03 in parallel.</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="Reach quorum">
+          <strong>Reach quorum</strong><span>Nodes 02 and 01 persist the current-term entry, giving two durable copies out of three.</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="Commit, apply and reply">
+          <strong>Commit, apply and reply</strong><span>Once the leader commits and applies the update, the entry node replies. S3 archiving runs independently.</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure><figure data-scene="transfer" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="transfer-title" hidden>
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="Play demo" title="Play demo"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>Play demo</button>
+    <button type="button" data-motion-action="pause" aria-label="Pause" title="Pause"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="Replay" title="Replay"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → Step</span>
+    <button type="button" data-motion-action="prev" aria-label="Previous step" title="Previous step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="Next step" title="Next step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="transfer-svg-title" aria-describedby="transfer-steps">
+    <title id="transfer-svg-title">How do two groups transfer funds?</title>
+    <rect class="group-box" x="12" y="159" width="238" height="206" rx="17"/><text x="131" y="192" class="">ls-1 · Primary</text><rect class="group-box" x="310" y="159" width="238" height="206" rx="17"/><text x="429" y="192" class="">ls-2 · Participant</text>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">Client</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">TxnRouter</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" pathLength="1"/><path class="packet" d="M256 118V120Q256 131 244 131H142Q131 131 131 144V158" pathLength="1"/><path class="track" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" pathLength="1"/><path class="packet" d="M304 118V120Q304 131 316 131H418Q429 131 429 144V158" pathLength="1"/></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><use href="#primary-replica" transform="translate(131 253) scale(0.95)"/><use href="#replica" transform="translate(57 277) scale(0.55)"/><use href="#replica" transform="translate(205 277) scale(0.55)"/><use href="#primary-replica" transform="translate(429 253) scale(0.95)"/><use href="#replica" transform="translate(355 277) scale(0.55)"/><use href="#replica" transform="translate(503 277) scale(0.55)"/><g class="votes" transform="translate(131 320)">
+    <circle cx="-43" r="5"/><circle cx="-28" r="5"/><circle cx="-13" r="5"/>
+    <text x="24" y="6" class="tag">2/3</text></g><g class="votes" transform="translate(429 320)">
+    <circle cx="-43" r="5"/><circle cx="-28" r="5"/><circle cx="-13" r="5"/>
+    <text x="24" y="6" class="tag">2/3</text></g></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><g class="receipt"><use href="#verified" transform="translate(163 270) scale(1)"/></g><text x="131" y="352" class="note">Debit</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><g class="receipt"><use href="#verified" transform="translate(461 270) scale(1)"/></g><text x="429" y="352" class="note">Credit</text></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Balanced · 2PC</span><span>Identify both groups</span><span>Prewrite in parallel</span><span>Wait for both groups</span><span>Record the decision</span><span>Apply the same decision</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Balanced · 2PC</span>
+      <h2 id="transfer-title">How do two groups transfer funds?</h2>
+      <ol id="transfer-steps">
+        <li data-motion-item data-step="1" aria-label="Identify both groups">
+          <strong>Identify both groups</strong><span>Debit ls-1 and credit ls-2. In this example, ls-1 is the primary group.</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="Prewrite in parallel">
+          <strong>Prewrite in parallel</strong><span>Each group checks for conflicts and records its prewrites and locks.</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="Wait for both groups">
+          <strong>Wait for both groups</strong><span>Each needs its own quorum. The transfer is prepared but still uncommitted.</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="Record the decision">
+          <strong>Record the decision</strong><span>After validation, ls-1 persists the commit decision through its own Raft group.</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="Apply the same decision">
+          <strong>Apply the same decision</strong><span>The second group commits and releases its locks. Both sides share one outcome.</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure>
+  </div>
+      <div class="overview" id="cluster-topology">
+        <figure class="diagram">
+    <div class="branches">
+      <div>SDK · CLI · Studio<small>HTTP(S) · /v1/query</small></div>
+      <div>MySQL · JDBC<small>v10 → Proxy → HTTP(S)</small></div>
+    </div>
+    <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+    <div class="engine">
+      <strong><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> simpledb server × 3</strong>
+      <div>SQL · Router · TxnRouter<small>Writes · partition → log stream → leader</small></div>
+      <table class="replicas" aria-label="Example group membership and ports">
+    <thead><tr><th scope="col">Node</th><th scope="col">Node 01</th><th scope="col">Node 02</th><th scope="col">Node 03</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">SQL</th><td>:19001</td><td>:19002</td><td>:19003</td></tr><tr><th scope="row">Peer</th><td>:19101</td><td>:19102</td><td>:19103</td></tr>
+    </tbody>
+    <tbody>
+      <tr><th scope="row">Meta</th><td><span class="leader">Leader</span></td><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-0</th><td><span class="leader">Leader</span></td><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-1</th><td><span class="follower">Follower</span></td><td><span class="leader replicate">Leader</span></td><td><span class="follower">Follower</span></td></tr><tr><th scope="row">ls-2</th><td><span class="follower">Follower</span></td><td><span class="follower">Follower</span></td><td><span class="leader">Leader</span></td></tr>
+    </tbody>
+    <tfoot><tr><th scope="row">Disk</th><td>WAL · SST <span>cache</span></td><td>WAL · SST <span>cache</span></td><td>WAL · SST <span>cache</span></td></tr></tfoot>
+  </table>
+    </div>
+    <div class="storage">S3 · SST objects and recovery data
+      <small>HEAD → manifest → baseline + deltas</small>
+    </div>
+    <figcaption>SQL ports serve clients. Peer ports carry traffic between nodes. Arrows show log replication for ls-1. Leaders can change.</figcaption>
+  </figure>
+        <div class="explain">
+          <h2>Multi-Raft cluster</h2><p>Each column is a node. Meta is the metadata group and ls-0 through ls-2 are data groups. Each group has one voter on each node and elects its own leader.</p>
+          <h3>Connect to any node</h3><p>SDKs, the CLI and Studio use HTTP directly. The separate MySQL proxy caches /v1/topology/routes and can send eligible single-partition requests to the leader. Interactive transactions stay on their initiating node.</p><h3>Map a key to a data group</h3><p>Meta Raft tracks the catalog, shard placement and timestamp windows. SQL prunes HASH, KEY or RANGE partitions. The router maps each remaining partition to a log stream (LS). Several partitions can share a Data Raft group.</p><h3>Replicate within each group</h3><p>For ls-1, node 02 replicates to 01 and 03. The leader needs durable copies on two of three voters to commit a current-term entry. Each node syncs metadata and data logs separately, then applies committed entries.</p><h3>Decide when to acknowledge</h3><p>Balanced can acknowledge once the transaction protocol meets its quorum durability requirements. S3 archiving follows asynchronously. Strict also requires the S3 recovery manifest to cover the transaction and the groups to install that proof before publication.</p>
           <a class="more" href="docs/cluster.html">Read the cluster guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
         </div>
       </div>
-    </section><section data-panel hidden>
-      <div class="overview">
-        <div class="diagram single" role="img" aria-label="Single node topology">
-    <div class="endpoint">App · SDK · CLI</div><svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg>
-    <div class="servers"><div class="server">
-      <strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Node 01</strong>
-      <span>SQL · CBO</span><span>MVCC transactions</span><span>LSM storage</span>
-    </div></div>
-    <svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg><div class="endpoint">Memory, local files or object storage</div>
-  </div>
-        <div class="explain">
-          <h2>Single node</h2><p>Use a single node for local development, testing or a workload that fits on one server. One process handles queries, transactions and storage.</p>
-          <h3>Start one process</h3><p>Run simpledb standalone for local use or simpledb primary to load a full configuration. Studio and the HTTP API share a port.</p><h3>Execute transactions locally</h3><p>The SQL optimizer uses statistics to choose indexes and join strategies. MVCC gives each transaction a consistent view of the data.</p><h3>Select a storage backend</h3><p>Memory storage loses data on restart. For persistence, choose a local directory, S3, GCS, Azure Blob, OSS or R2.</p>
-        </div>
-      </div>
       <div class="flow">
-        <h2>A single-node write</h2>
-        <div>
-          <ol><li><h3>Parse and execute</h3><p>The server resolves the schema for the tenant and database, parses the SQL and checks permissions and constraints. Row and index updates enter the same transaction.</p></li><li><h3>Commit the transaction</h3><p>After conflict checks, the transaction enters the group commit queue. A single WAL write can cover several transactions. Synchronous commits wait for the durable watermark.</p></li><li><h3>Flush and compact</h3><p>When the memtable reaches its limit, the engine freezes it and writes SST files. Background compaction merges levels. Bloom filters and block statistics reduce the amount of data read.</p></li></ol>
+    <h2>Read, write and recovery paths</h2>
+    <div>
+      <details open>
+        <summary>Cross-group transfer · two-phase commit <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Identify the participants</h3><p>Suppose the debit is in ls-1 and the credit is in ls-2. TxnRouter fixes the write set, participants and primary group. The primary owns the decision and can be on a different node from the Meta leader.</p></li><li><h3>Prewrite and lock</h3><p>Each data group checks for version conflicts and persists prewrites, locks and redo data in its own Raft log. In ordinary two-phase commit, all participants must prepare before the commit phase.</p></li><li><h3>Record and apply the decision</h3><p>The primary verifies the participants and write-set digest, then records commit or rollback. Other groups apply the decision and release locks. Eligible small transactions in Balanced mode can use async commit. After all groups persist prewrites and timestamp and other checks pass, finalization can run in the background.</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-7">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>Single-group writes · indexes and batching <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Locate the row and its indexes</h3><p>A non-unique LOCAL B-tree index uses the primary key at the end of its key to follow the base row to its partition. Global indexes or other rows can bring in more groups.</p></li><li><h3>Commit within the group</h3><p>When the entire write set maps to one log stream, a single Raft entry can apply the write and its result. During a disk sync, the group can pack batches of inserts into one FastBatchWave.</p></li><li><h3>Reconcile uncertain outcomes</h3><p>If an HTTP write returns an unknown outcome with a receipt, keep the original transaction ID and check GET /v1/tx/status/{tx_id}. A single not_found response does not prove rollback.</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-12">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>Snapshot reads · leases and ReadIndex <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Pin the read view</h3><p>The entry node checks the cluster UUID and generation, pins a catalog version and read timestamp, then prunes partitions. Historical reads use the partition map for that time.</p></li><li><h3>Establish a read barrier</h3><p>With a valid quorum lease, a point read on the leader can wait for local apply to catch up to the committed index. ReadIndex obtains a fresh quorum confirmation when needed.</p></li><li><h3>Merge results</h3><p>A local replica that has reached the barrier can serve the read. Remote shards use the same snapshot. The entry node merges results and releases the snapshot when streaming finishes.</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-9">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>Restart from disk or restore a cluster <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Choose the recovery path</h3><p>An intact node restarts with its existing identity, checkpoints and logs. On first bootstrap, all three initial voters in each group must initialize and the first S3 recovery point must verify before serving traffic.</p></li><li><h3>Check the recovery boundary</h3><p>Compare visible_lsn and protected_lsn in native-status. If all volumes are lost in Balanced mode, recent acknowledged writes may fall outside the last published archive.</p></li><li><h3>Restore from the published manifest</h3><p>Fence the old cluster first. Follow HEAD in S3 to the manifest, verify the baseline and replay subsequent deltas. Rebuild under a new generation. Clients must rediscover the identity and reconnect.</p></li></ol>
+        <a class="more" href="docs/cluster.html#part-13">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details></div>
+  </div>
+    </section><section data-panel hidden>
+      <div class="walkthrough">
+    <div class="scenes" role="group" aria-label="Animated examples">
+      <button type="button" aria-pressed="true">Sync write</button><button type="button" aria-pressed="false">Snapshot read</button>
+      <a href="#single-topology">Full topology <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
+    </div>
+    <figure data-scene="commit" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="commit-title" >
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="Play demo" title="Play demo"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>Play demo</button>
+    <button type="button" data-motion-action="pause" aria-label="Pause" title="Pause"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="Replay" title="Replay"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → Step</span>
+    <button type="button" data-motion-action="prev" aria-label="Previous step" title="Previous step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="Next step" title="Next step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="commit-svg-title" aria-describedby="commit-steps">
+    <title id="commit-svg-title">Must a commit wait for an SST?</title>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">Client</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">SQL · MVCC</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M340 64H426" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M340 64H426" pathLength="1"/><path class="packet" d="M340 64H426" pathLength="1"/><use href="#log" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">Group commit</text></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><path class="track" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" pathLength="1"/><path class="packet" d="M473 122V146Q473 160 459 160H101Q88 160 88 173V204" pathLength="1"/><path class="track" d="M497 122V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M497 122V204" pathLength="1"/><path class="packet" d="M497 122V204" pathLength="1"/><use href="#log" transform="translate(75 261) scale(1)"/><text x="75" y="328" class="">WAL</text><use href="#memory" transform="translate(485 261) scale(1)"/><text x="485" y="328" class="">MemTable</text></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><path class="track" d="M62 204V122" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M62 204V122" pathLength="1"/><path class="packet" d="M62 204V122" pathLength="1"/><g class="receipt"><use href="#verified" transform="translate(109 284) scale(1)"/></g><text x="47" y="166" class="tag">OK</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track background" d="M426 254H338" marker-end="url(#route-tip)"/>
+  <text x="382" y="241" class="tag">Flush</text><use href="#replica" transform="translate(280 261) scale(1)"/><text x="280" y="328" class="">SST</text></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>Sync · WAL</span><span>Execute the update</span><span>Batch commits</span><span>Log and buffer changes</span><span>Acknowledge the write</span><span>Flush in the background</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">Sync · WAL</span>
+      <h2 id="commit-title">Must a commit wait for an SST?</h2>
+      <ol id="commit-steps">
+        <li data-motion-item data-step="1" aria-label="Execute the update">
+          <strong>Execute the update</strong><span>SQL stages row and index changes in the transaction.</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="Batch commits">
+          <strong>Batch commits</strong><span>Check for conflicts and assign a distinct log sequence number to each transaction in the batch.</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="Log and buffer changes">
+          <strong>Log and buffer changes</strong><span>The engine sends records to the WAL writer and stores new versions in the memtable.</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="Acknowledge the write">
+          <strong>Acknowledge the write</strong><span>Sync can reply once the durable WAL position covers the transaction’s LSN.</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="Flush in the background">
+          <strong>Flush in the background</strong><span>A frozen memtable can be written to an SST later. The commit does not wait for this flush.</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure><figure data-scene="snapshot" data-motion-root data-motion-mode="step" data-frame="static" data-step-count="5" aria-labelledby="snapshot-title" hidden>
+    <div class="stage">
+      <div data-motion-controls hidden>
+    <button type="button" data-motion-action="play" aria-label="Play demo" title="Play demo"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 4.5Q6 2.5 8 3.6L21 11Q22.5 12 21 13L8 20.4Q6 21.5 6 19.5Z"/></svg>Play demo</button>
+    <button type="button" data-motion-action="pause" aria-label="Pause" title="Pause"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg></button>
+    <button type="button" data-motion-action="replay" aria-label="Replay" title="Replay"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M4 10a8.3 8.3 0 1 1 1.4 7M4 4v6h6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"/></svg></button>
+    <span class="key-hint">← → Step</span>
+    <button type="button" data-motion-action="prev" aria-label="Previous step" title="Previous step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+    <span class="position"><span data-motion-step-label>0</span> / 5</span>
+    <button type="button" data-motion-action="next" aria-label="Next step" title="Next step"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+  </div>
+      <svg class="scene-art" viewBox="0 0 560 380" role="img" aria-labelledby="snapshot-svg-title" aria-describedby="snapshot-steps">
+    <title id="snapshot-svg-title">Which row version is visible?</title>
+    <g data-motion-item data-motion-decorative data-step="1" aria-hidden="true" focusable="false"><use href="#client" transform="translate(75 75) scale(1)"/><text x="75" y="22" class="">Client</text><path class="track" d="M130 64H220" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M130 64H220" pathLength="1"/><path class="packet" d="M130 64H220" pathLength="1"/><use href="#router" transform="translate(280 75) scale(1)"/><text x="280" y="22" class="">MVCC</text><text x="280" y="144" class="tag">TS = 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="2" aria-hidden="true" focusable="false"><path class="track" d="M340 64H426" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M340 64H426" pathLength="1"/><path class="packet" d="M340 64H426" pathLength="1"/><use href="#log" transform="translate(485 75) scale(1)"/><text x="485" y="22" class="">Local writes</text></g>
+    <g data-motion-item data-motion-decorative data-step="3" aria-hidden="true" focusable="false"><path class="track" d="M485 122V204" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M485 122V204" pathLength="1"/><path class="packet" d="M485 122V204" pathLength="1"/><use href="#memory" transform="translate(485 261) scale(1)"/><text x="485" y="328" class="">MemTable</text><text x="485" y="355" class="tag">48 > 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="4" aria-hidden="true" focusable="false"><path class="track" d="M426 254H338" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M426 254H338" pathLength="1"/><path class="packet" d="M426 254H338" pathLength="1"/><use href="#replica" transform="translate(280 261) scale(1)"/><text x="280" y="328" class="">SST</text><text x="280" y="355" class="tag">39 ≤ 42</text></g>
+    <g data-motion-item data-motion-decorative data-step="5" aria-hidden="true" focusable="false"><path class="track" d="M222 254H90Q75 254 75 239V122" marker-end="url(#route-tip)"/>
+  <path class="trace" d="M222 254H90Q75 254 75 239V122" pathLength="1"/><path class="packet" d="M222 254H90Q75 254 75 239V122" pathLength="1"/><text x="147" y="240" class="tag">Ver. 39</text><g class="receipt"><use href="#verified" transform="translate(110 96) scale(1)"/></g></g>
+  </svg>
+      <div class="step-caption" aria-hidden="true">
+        <span>MVCC · SELECT</span><span>Pin a snapshot</span><span>Check local changes</span><span>Check the memtables</span><span>Search the SSTs</span><span>Return the visible row</span>
+      </div>
+      <span data-motion-status class="assist" role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <figcaption>
+      <span class="protocol">MVCC · SELECT</span>
+      <h2 id="snapshot-title">Which row version is visible?</h2>
+      <ol id="snapshot-steps">
+        <li data-motion-item data-step="1" aria-label="Pin a snapshot">
+          <strong>Pin a snapshot</strong><span>A point lookup reads one row at snapshot timestamp 42.</span>
+        </li>
+        <li data-motion-item data-step="2" aria-label="Check local changes">
+          <strong>Check local changes</strong><span>This transaction has neither updated nor deleted the row.</span>
+        </li>
+        <li data-motion-item data-step="3" aria-label="Check the memtables">
+          <strong>Check the memtables</strong><span>The only in-memory version is 48, newer than the snapshot. Skip it.</span>
+        </li>
+        <li data-motion-item data-step="4" aria-label="Search the SSTs">
+          <strong>Search the SSTs</strong><span>Version 39 is the latest stored version no newer than the snapshot.</span>
+        </li>
+        <li data-motion-item data-step="5" aria-label="Return the visible row">
+          <strong>Return the visible row</strong><span>Version 39 is not a deletion, so the client receives its value.</span>
+        </li>
+      </ol>
+    </figcaption>
+  </figure>
+  </div>
+      <div class="overview" id="single-topology">
+        <figure class="diagram">
+    <div class="branches">
+      <div>SDK · CLI · Studio<small>HTTP(S) · /v1/query</small></div>
+      <div>MySQL · JDBC<small>v10 → Proxy → HTTP(S)</small></div>
+    </div>
+    <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+    <div class="engine">
+      <strong><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> simpledb standalone / primary</strong>
+      <div>SQL · CBO · MVCC<small>Plan → execute → check write conflicts</small></div>
+      <div class="commit">Group commit · LSN</div>
+        <svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>
+        <div class="branches">
+          <div>WAL<small>Sync waits for durability</small></div>
+          <div>MemTable<small>Flush → SST → compact</small></div>
+        </div>
+    </div>
+    <div class="storage">Local files or object storage
+      <small>WAL · SST · Manifest</small>
+    </div>
+    <figcaption>Persistent deployment. Group commit feeds both the WAL and the memtable.</figcaption>
+  </figure>
+        <div class="explain">
+          <h2>Single node</h2><p>One process handles SQL, transactions and storage. By default, standalone listens on 127.0.0.1:8000. The primary command uses port 8080 and supports the full deployment configuration.</p>
+          <h3>Share one SQL endpoint</h3><p>Studio and the HTTP API share a port. MySQL clients can use a separate proxy. The server resolves the tenant and database, checks permissions and uses statistics to choose indexes and join strategies.</p><h3>Read a consistent version</h3><p>Multi-version concurrency control (MVCC) selects a snapshot according to the isolation level. Transactions see their own changes. Row and index updates go through conflict checks together.</p><h3>Wait for the write-ahead log</h3><p>Group commit assigns log sequence numbers (LSNs). Sync, the default, waits for the WAL to reach the durable position for that commit. Async may return earlier. Flushing to SST files and compacting them happen in the background.</p><h3>Choose a storage backend</h3><p>Local directories must support file and directory sync. Object storage options include S3, GCS, Azure Blob, OSS and R2. Data in memory:// disappears on restart.</p>
           <a class="more" href="docs/deploy.html">Read the deployment guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
         </div>
       </div>
+      <div class="flow">
+    <h2>Read, write and recovery paths</h2>
+    <div>
+      <details open>
+        <summary>Transaction writes and group commit <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Collect changes</h3><p>SQL execution stages row and index updates in the transaction. A failed conflict check returns an error before commit.</p></li><li><h3>Assign log sequence numbers</h3><p>The commit queue can batch several transactions while preserving an individual LSN for each. The engine updates the memtable and sends the corresponding log to the persistence task.</p></li><li><h3>Acknowledge the write</h3><p>On persistent storage, Sync waits for the durable WAL position to cover the transaction. Async can return earlier, so a crash can lose recent writes.</p></li></ol>
+        <a class="more" href="docs/deploy.html#part-1">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>Point reads and range scans <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Select a version</h3><p>Point reads check the transaction’s own updates or deletes first, then consult active and frozen memtables at the snapshot.</p></li><li><h3>Limit storage reads</h3><p>For SST point lookups, Bloom filters can rule out files that lack the key. Range scans can use block statistics to skip irrelevant data.</p></li><li><h3>Merge visible results</h3><p>Scans merge sorted records across levels, excluding deleted rows and versions newer than the snapshot before returning matches.</p></li></ol>
+        <a class="more" href="docs/transactions.html">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details>
+      <details>
+        <summary>Flush, restart and point-in-time recovery <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></summary>
+        <ol><li><h3>Freeze a memtable</h3><p>Once a memtable reaches its limit, new writes switch to an active memtable. A background flush writes SST files and records the file set and flush position in the manifest.</p></li><li><h3>Restart from the same storage</h3><p>The engine reads the manifest, opens existing SST files and replays WAL records beyond the flush position to recover changes still missing from those files.</p></li><li><h3>Recover an earlier version</h3><p>Run simpledb pitr offline with a target LSN or time. Restore to a new directory or object prefix to preserve the original data.</p></li></ol>
+        <a class="more" href="docs/backup.html#part-2">Read the related guide <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a>
+      </details></div>
+  </div>
     </section>
   </main>
 <footer><div class="wrap foot">
