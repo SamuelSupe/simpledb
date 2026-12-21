@@ -1,124 +1,135 @@
 import { icon, layout } from './layout.mjs'
+import { requestPaths } from './architecture-paths.mjs'
+import { artwork } from './architecture-graphics.mjs'
+import { walkthrough } from './architecture-scenes.mjs'
 
 const cluster = {
   title: '原生 Multi-Raft 集群',
-  description: '适合需要水平扩展或容忍单个节点故障的服务。图中展示三个节点的初始部署，每个 Raft 组各有三名投票成员。',
-  nodes: ['01', '02', '03'],
-  roles: ['SQL · 2PC', 'Meta Raft', 'Data Raft'],
-  storage: 'S3 恢复基线与增量归档',
+  description: '每列代表一个节点。Meta 是元数据组，ls-0 至 ls-2 是三个数据组。每组在三个节点上各有一个投票副本，独立选举 Leader。',
   points: [
-    ['任意节点接入', '每个节点都运行 simpledb server，负责 SQL 解析、分区裁剪和请求路由。MySQL 客户端可以通过独立代理接入。'],
-    ['元数据与数据分组复制', 'Meta Raft 管理目录、分片位置和时间戳窗口。各 Data Raft 组独立选举 Leader，在节点私有卷上持久化日志。'],
-    ['按需选择灾备策略', 'balanced 模式异步归档到 S3。strict 模式会等待恢复证明，再对外确认受保护的写入。'],
+    ['从任一节点进入', 'SDK、CLI 和 Studio 直接访问 HTTP API。独立的 MySQL 代理通过 /v1/topology/routes 缓存路由，能定位到单个分区时可直达其 Leader。交互事务固定在发起节点。'],
+    ['从分区键找到数据组', 'Meta Raft 保存目录、分片位置和时间戳窗口。SQL 引擎按 HASH、KEY 或 RANGE 裁剪分区，再由路由器找到对应的日志流（LS）。多个分区可以共用一个 Data Raft 组。'],
+    ['在组内复制', '以 ls-1 为例，节点 02 向 01 和 03 复制日志。三票中至少两票持久化后，Leader 才能提交当前任期的日志。各节点分别同步 Meta 和 Data 日志，已提交的命令再应用到状态机。'],
+    ['区分写入确认与灾备', 'Balanced 在满足事务协议的多数派持久化条件后可返回，异步归档到 S3。Strict 还要等待 S3 恢复清单覆盖该事务，相关组安装证明后才对外发布。'],
   ],
-  flow: '一次跨分片写入',
-  steps: [
-    ['定位分片', 'SQL 引擎读取表定义，根据 HASH、KEY 或 RANGE 分区规则，将写入分配给对应的数据组。'],
-    ['预写与加锁', '事务协调器确定参与本次写入的所有数据组。各组检查版本冲突，通过自己的 Raft 日志持久化预写数据和锁。'],
-    ['提交并查证', '主分片核对参与组和写入内容，持久化事务决定，其他分片据此完成提交或回滚。若连接在确认前中断，客户端可用原事务 ID 查询结果。'],
-  ],
-  doc: 'cluster', link: '阅读集群指南',
+  caption: '示例中 SQL 端口接收客户端请求，Peer 端口用于节点间通信。箭头表示 ls-1 的日志复制方向，Leader 可变更。',
+  link: '阅读集群指南', doc: 'cluster',
 }
 
 const single = {
   title: '单机模式',
-  description: '适合本地开发、功能验证和单机负载。一个进程就能完成查询、事务处理和数据持久化。',
-  nodes: ['01'],
-  roles: ['SQL · CBO', 'MVCC 事务', 'LSM 存储引擎'],
-  storage: '内存 / 本地文件 / 对象存储',
+  description: '一个进程负责 SQL、事务和存储。standalone 默认监听 127.0.0.1:8000，primary 默认使用 8080 端口，并支持完整的部署配置。',
   points: [
-    ['启动一个进程', '用 simpledb standalone 快速启动本地服务，或用 simpledb primary 加载完整配置。Studio 和 HTTP API 共用服务端口。'],
-    ['在本地执行事务', 'SQL 优化器根据统计信息选择索引和连接方式。事务管理器通过 MVCC 维护不同时间点的数据视图。'],
-    ['选择存储后端', '内存模式适合临时验证，重启后数据会丢失。需要持久化时可使用本地目录、S3、GCS、Azure Blob、OSS 或 R2。'],
+    ['共享一个 SQL 入口', 'Studio 与 HTTP API 共用服务端口。MySQL 客户端可通过独立代理接入。服务端按租户和数据库解析表结构，校验权限，再根据统计信息选择索引和连接方式。'],
+    ['读写同一份事务视图', '多版本并发控制（MVCC）按隔离级别确定快照。事务能读到自己的修改。提交时，基表与索引变更一起接受冲突检查。'],
+    ['同步提交等待 WAL', '组提交为事务分配日志序号（LSN）。默认的 Sync 等待预写日志（WAL）持久化到对应位置，Async 可能更早返回。内存表刷成 SST 文件和后台压实均可稍后完成。'],
+    ['选择持久化后端', '本地目录需支持文件与目录同步。对象存储支持 S3、GCS、Azure Blob、OSS 和 R2。memory:// 仅保留进程内数据，重启后无法恢复。'],
   ],
-  flow: '一次单机写入',
-  steps: [
-    ['解析与执行', '服务根据租户和数据库确定表结构，解析 SQL，校验权限和约束，再把行与索引的改动放入事务。'],
-    ['提交事务', '事务通过冲突检查后进入组提交队列。多笔事务可以合并写入 WAL，同步写入等待对应的持久化水位。'],
-    ['刷表与合并', '内存表达到阈值后冻结并刷成 SST 文件。后台压实任务合并不同层级的数据，读取时用布隆过滤器和块统计信息缩小扫描范围。'],
-  ],
-  doc: 'deploy', link: '阅读部署指南',
+  caption: '图中为持久化部署。WAL 和内存表是组提交的两条路径。',
+  link: '阅读部署指南', doc: 'deploy',
 }
 
 const englishCluster = {
   ...cluster,
   title: 'Multi-Raft cluster',
-  description: 'Use a cluster to scale horizontally or tolerate a node failure. In this three-node deployment, every Raft group has three voting members.',
-  storage: 'S3 baselines and incremental archives',
+  description: 'Each column is a node. Meta is the metadata group and ls-0 through ls-2 are data groups. Each group has one voter on each node and elects its own leader.',
   points: [
-    ['Connect to any node', 'Every node runs simpledb server. It parses SQL, prunes partitions and routes requests. MySQL clients can connect through a separate proxy.'],
-    ['Replicate metadata and data separately', 'Meta Raft manages the catalog, shard placement and timestamp windows. Each Data Raft group elects its own leader and stores logs on private node volumes.'],
-    ['Choose a recovery policy', 'Balanced mode archives changes to S3 asynchronously. Strict mode waits for proof of recovery before acknowledging protected writes.'],
+    ['Connect to any node', 'SDKs, the CLI and Studio use HTTP directly. The separate MySQL proxy caches /v1/topology/routes and can send eligible single-partition requests to the leader. Interactive transactions stay on their initiating node.'],
+    ['Map a key to a data group', 'Meta Raft tracks the catalog, shard placement and timestamp windows. SQL prunes HASH, KEY or RANGE partitions. The router maps each remaining partition to a log stream (LS). Several partitions can share a Data Raft group.'],
+    ['Replicate within each group', 'For ls-1, node 02 replicates to 01 and 03. The leader needs durable copies on two of three voters to commit a current-term entry. Each node syncs metadata and data logs separately, then applies committed entries.'],
+    ['Decide when to acknowledge', 'Balanced can acknowledge once the transaction protocol meets its quorum durability requirements. S3 archiving follows asynchronously. Strict also requires the S3 recovery manifest to cover the transaction and the groups to install that proof before publication.'],
   ],
-  flow: 'A cross-shard write',
-  steps: [
-    ['Locate the shards', 'The SQL engine reads the table definition and uses its HASH, KEY or RANGE partitioning rule to identify the data groups that own the rows.'],
-    ['Prewrite and lock', 'The coordinator fixes the set of participating groups. Each group checks for conflicting versions, then persists pending changes and locks in its Raft log.'],
-    ['Commit and reconcile', 'The primary verifies the participants and write set, then records the outcome. Other shards apply that decision. If the connection drops before confirmation, use the original transaction ID to check the result.'],
-  ],
+  caption: 'SQL ports serve clients. Peer ports carry traffic between nodes. Arrows show log replication for ls-1. Leaders can change.',
   link: 'Read the cluster guide',
 }
 
 const englishSingle = {
   ...single,
   title: 'Single node',
-  description: 'Use a single node for local development, testing or a workload that fits on one server. One process handles queries, transactions and storage.',
-  roles: ['SQL · CBO', 'MVCC transactions', 'LSM storage'],
-  storage: 'Memory, local files or object storage',
+  description: 'One process handles SQL, transactions and storage. By default, standalone listens on 127.0.0.1:8000. The primary command uses port 8080 and supports the full deployment configuration.',
   points: [
-    ['Start one process', 'Run simpledb standalone for local use or simpledb primary to load a full configuration. Studio and the HTTP API share a port.'],
-    ['Execute transactions locally', 'The SQL optimizer uses statistics to choose indexes and join strategies. MVCC gives each transaction a consistent view of the data.'],
-    ['Select a storage backend', 'Memory storage loses data on restart. For persistence, choose a local directory, S3, GCS, Azure Blob, OSS or R2.'],
+    ['Share one SQL endpoint', 'Studio and the HTTP API share a port. MySQL clients can use a separate proxy. The server resolves the tenant and database, checks permissions and uses statistics to choose indexes and join strategies.'],
+    ['Read a consistent version', 'Multi-version concurrency control (MVCC) selects a snapshot according to the isolation level. Transactions see their own changes. Row and index updates go through conflict checks together.'],
+    ['Wait for the write-ahead log', 'Group commit assigns log sequence numbers (LSNs). Sync, the default, waits for the WAL to reach the durable position for that commit. Async may return earlier. Flushing to SST files and compacting them happen in the background.'],
+    ['Choose a storage backend', 'Local directories must support file and directory sync. Object storage options include S3, GCS, Azure Blob, OSS and R2. Data in memory:// disappears on restart.'],
   ],
-  flow: 'A single-node write',
-  steps: [
-    ['Parse and execute', 'The server resolves the schema for the tenant and database, parses the SQL and checks permissions and constraints. Row and index updates enter the same transaction.'],
-    ['Commit the transaction', 'After conflict checks, the transaction enters the group commit queue. A single WAL write can cover several transactions. Synchronous commits wait for the durable watermark.'],
-    ['Flush and compact', 'When the memtable reaches its limit, the engine freezes it and writes SST files. Background compaction merges levels. Bloom filters and block statistics reduce the amount of data read.'],
-  ],
+  caption: 'Persistent deployment. Group commit feeds both the WAL and the memtable.',
   link: 'Read the deployment guide',
 }
 
+// Keep the topology in the document so labels reflow and the replica matrix has row and column headers.
+function replicas(en) {
+  const nodes = [1, 2, 3]
+  const groups = [['Meta', 1], ['ls-0', 1], ['ls-1', 2], ['ls-2', 3]]
+  return `<table class="replicas" aria-label="${en ? 'Example group membership and ports' : '示例组成员与端口'}">
+    <thead><tr><th scope="col">${en ? 'Node' : '节点'}</th>${nodes.map(n => `<th scope="col">Node 0${n}</th>`).join('')}</tr></thead>
+    <tbody>
+      ${[['SQL', 19000], ['Peer', 19100]].map(([label, base]) => `<tr><th scope="row">${label}</th>${nodes.map(n => `<td>:${base + n}</td>`).join('')}</tr>`).join('')}
+    </tbody>
+    <tbody>
+      ${groups.map(([name, leader]) => `<tr><th scope="row">${name}</th>${nodes.map(n => {
+        const role = n === leader ? 'Leader' : 'Follower'
+        const replicate = name === 'ls-1' && n === leader
+        return `<td><span class="${role.toLowerCase()}${replicate ? ' replicate' : ''}">${role}</span></td>`
+      }).join('')}</tr>`).join('')}
+    </tbody>
+    <tfoot><tr><th scope="row">${en ? 'Disk' : '私有卷'}</th>${nodes.map(() => '<td>WAL · SST <span>cache</span></td>').join('')}</tr></tfoot>
+  </table>`
+}
+
+const fork = `<svg class="fork" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+  <path d="M100 0V8Q100 14 106 14H294Q300 14 300 8V0M200 14V28"/>
+</svg>`
+
 function diagram(mode, en) {
-  const multi = mode.nodes.length > 1
-  const lines = `<svg class="wires" preserveAspectRatio="none" viewBox="0 0 600 48" aria-hidden="true">
-    <path d="M300 0V48${multi ? 'M100 48V26Q100 19 107 19H493Q500 19 500 26V48' : ''}"/>
-    <circle cx="300" cy="19" r="4"/>
-  </svg>`
-  return `<div class="diagram ${multi ? '' : 'single'}" role="img" aria-label="${mode.title}${en ? ' topology' : '拓扑图'}">
-    <div class="endpoint">${en ? 'App' : '应用'} · SDK · CLI</div>${lines}
-    <div class="servers">${mode.nodes.map(n => `<div class="server">
-      <strong>${icon('layers',19)} Node ${n}</strong>
-      ${mode.roles.map(role => `<span>${role}</span>`).join('')}
-    </div>`).join('')}</div>
-    ${lines}<div class="endpoint">${mode.storage}</div>
-  </div>`
+  const multi = mode.doc === 'cluster'
+  return `<figure class="diagram">
+    <div class="branches">
+      <div>SDK · CLI · Studio<small>HTTP(S) · /v1/query</small></div>
+      <div>MySQL · JDBC<small>v10 → Proxy → HTTP(S)</small></div>
+    </div>
+    ${fork}
+    <div class="engine">
+      <strong>${icon('layers', 18)} ${multi ? 'simpledb server × 3' : 'simpledb standalone / primary'}</strong>
+      <div>SQL · ${multi ? 'Router · TxnRouter' : 'CBO · MVCC'}<small>${multi
+        ? (en ? 'Writes · partition → log stream → leader' : '写入路由 · 分区 → 日志流 LS → 目标组 Leader')
+        : (en ? 'Plan → execute → check write conflicts' : '生成计划 → 执行 → 写冲突检查')}</small></div>
+      ${multi ? replicas(en) : `<div class="commit">${en ? 'Group commit' : '组提交'} · LSN</div>
+        ${fork}
+        <div class="branches">
+          <div>WAL<small>${en ? 'Sync waits for durability' : 'Sync 等待持久化'}</small></div>
+          <div>MemTable<small>${en ? 'Flush → SST → compact' : '冻结 → 刷 SST → 压实'}</small></div>
+        </div>`}
+    </div>
+    <div class="storage">${multi ? (en ? 'S3 · SST objects and recovery data' : 'S3 · SST 对象与灾备数据') : (en ? 'Local files or object storage' : '本地文件或对象存储')}
+      <small>${multi ? (en ? 'HEAD → manifest → baseline + deltas' : 'HEAD → 恢复清单 → 基线 + 增量') : 'WAL · SST · Manifest'}</small>
+    </div>
+    <figcaption>${mode.caption}</figcaption>
+  </figure>`
 }
 
 export function architecture(en) {
   const modes = en ? [englishCluster, englishSingle] : [cluster, single]
   const title = en ? 'Architecture' : '架构说明'
-  return layout(en, 'architecture.html', title + ' · SimpleDB', en ? 'Compare single-node and Multi-Raft deployments and follow a write from SQL to durable storage.' : '比较原生 Multi-Raft 集群和单机模式，了解从 SQL 接入到持久化的完整写入路径。', `
+  const intro = en ? 'Follow a query from the SQL endpoint to storage and recovery.' : '从 SQL 入口追踪一次请求，了解数据如何复制、提交与恢复。'
+  return layout(en, 'architecture.html', title + ' · SimpleDB', intro, `
   <main class="wrap architecture" data-switch>
+    ${artwork}
     <div class="page-heading">
-      <div><h1>${title}</h1><p>${en ? 'One binary supports two deployment models.' : '一个二进制文件，两种部署方式。'}</p></div>
+      <div><h1>${title}</h1><p>${intro}</p></div>
       <div class="modes">${modes.map((mode, i) => `<button data-choice aria-pressed="${i === 0}">${mode.title}</button>`).join('')}</div>
     </div>
     ${modes.map((mode, i) => `<section data-panel ${i ? 'hidden' : ''}>
-      <div class="overview">
+      ${walkthrough(i === 0, en)}
+      <div class="overview" id="${i ? 'single' : 'cluster'}-topology">
         ${diagram(mode, en)}
         <div class="explain">
           <h2>${mode.title}</h2><p>${mode.description}</p>
           ${mode.points.map(([heading, body]) => `<h3>${heading}</h3><p>${body}</p>`).join('')}
-        </div>
-      </div>
-      <div class="flow">
-        <h2>${mode.flow}</h2>
-        <div>
-          <ol>${mode.steps.map(([heading, body]) => `<li><h3>${heading}</h3><p>${body}</p></li>`).join('')}</ol>
           <a class="more" href="docs/${mode.doc}.html">${mode.link} ${icon('arrow')}</a>
         </div>
       </div>
+      ${requestPaths(mode.doc === 'cluster', en)}
     </section>`).join('')}
   </main>`)
 }

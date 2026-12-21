@@ -57,9 +57,11 @@ export function layout(en, page, title, description, content) {
   <link rel="alternate" hreflang="${altLang}" href="${other}">
   <link rel="icon" type="image/svg+xml" href="${assets}/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="${assets}/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="${assets}/site.css?v=2">
+  <link rel="stylesheet" href="${assets}/site.css?v=3">
   ${isDoc ? `<link rel="stylesheet" href="${assets}/docs.css?v=2">` : ''}
-  <script src="${assets}/site.js?v=2" defer></script>
+  <script src="${assets}/site.js?v=2" defer></script>${page === 'architecture.html' ? `
+  <link rel="stylesheet" href="${assets}/architecture.css?v=1">
+  <script src="${assets}/architecture.js?v=1" defer></script>` : ''}
 </head>
 <body>
 <header class="top">

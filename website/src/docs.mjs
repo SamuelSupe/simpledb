@@ -33,6 +33,7 @@ function documents(en) {
       ['kubernetes', 'Kubernetes 运维', 'Kubernetes operations', en ? article('kubernetes') : manual('NATIVE_OPERATIONS')],
       ['backup', '备份与恢复', 'Backup and recovery', chapters.get(7)],
       ['operations', '监控与租户管理', 'Monitoring and tenants', chapters.get(9)],
+      ['benchmark', '三节点性能对比', 'Three-node benchmarks', manual(en ? 'BENCHMARK_V2.5.1_EN' : 'BENCHMARK_V2.5.1')],
     ]],
   ]
   return groups.flatMap(([group, items]) => items.map(([id, zh, english, source]) => ({
@@ -68,6 +69,9 @@ const hrefs = {
   '#11-simpledb-studio': 'docs/studio.html',
   'NATIVE_CLUSTER.md': 'docs/cluster.html',
   'NATIVE_OPERATIONS.md': 'docs/kubernetes.html',
+  'BENCHMARK_V2.5.1.md': 'docs/benchmark.html',
+  'BENCHMARK_V2.5.1_EN.md': 'docs/benchmark.html',
+  'BENCHMARK_V2.5.1.json': 'docs/BENCHMARK_V2.5.1.json',
 }
 md.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
   const token = tokens[i]
@@ -126,8 +130,8 @@ export function buildDocs(write, en) {
             ${html}
           </article>
           <nav class="pager" aria-label="${en ? 'Page navigation' : '相邻章节'}">
-            ${prev ? `<a rel="prev" href="${prev.url}">${en ? 'Previous' : '上一篇'}<strong>${prev.title}</strong></a>` : ''}
-            ${next ? `<a rel="next" href="${next.url}">${en ? 'Next' : '下一篇'}<strong>${next.title}</strong></a>` : ''}
+            ${prev ? `<a rel="prev" href="${prev.url}">${en ? 'Previous' : '上一篇'}<strong>${prev.title}</strong></a>` : ''}${next ? `
+            <a rel="next" href="${next.url}">${en ? 'Next' : '下一篇'}<strong>${next.title}</strong></a>` : ''}
           </nav>
         </main>
         <nav class="toc" aria-label="${en ? 'On this page' : '本页目录'}"><h2>${en ? 'On this page' : '本页目录'}</h2>${toc}</nav>

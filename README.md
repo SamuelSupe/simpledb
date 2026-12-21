@@ -321,6 +321,8 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
+See the [three-node benchmark report](docs/BENCHMARK_V2.5.1_EN.md) ([中文](docs/BENCHMARK_V2.5.1.md)) for SimpleDB v2.5.1, OceanBase CE and TiDB throughput and P99 latency across 27 MySQL workloads.
+
 SimpleDB ships with comprehensive unit, property-based (`proptest`), consensus fault-injection, and end-to-end single-node & Multi-Raft test suites plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash

@@ -100,26 +100,54 @@ footer {border-top:1px solid var(--line)}
 .modes button {font-size:15px;height:40px;padding-inline:18px;border-radius:7px;font-weight:520;color:var(--muted)}
 .modes button:hover {color:var(--link)}
 .modes button[aria-pressed=true] {color:var(--ink);background:var(--accent);box-shadow:0 1px 5px #78651c25}
-.overview {display:grid;grid-template-columns:54% 1fr;gap:5.8%;align-items:center}
-.diagram {border-radius:16px;display:flex;flex-direction:column;align-items:center;padding:52px 5%;background:radial-gradient(#eee3bd .8px,transparent .9px) center/16px 16px,#fffcf1;border:1px solid #e0e8f8}
-.servers {width:100%;display:flex;justify-content:space-around}
-.server,.endpoint {border:1px solid #e0d6b9;background:white;border-radius:9px;box-shadow:0 4px 0 #eee7d4,0 8px 12px #aa810a12;z-index:1}
-.endpoint {padding:10px 22px;font-size:15px;font-weight:550}
-.wires {width:100%;height:48px;stroke:#d2a827;stroke-width:1.5;fill:none}
-.wires circle {fill:#f1bd00;stroke-width:0}
-.wires:nth-of-type(2) {transform:rotate(180deg)}
-.server {width:29%;padding:0 0 9px;overflow:hidden;text-align:center;font-size:14px}
-.server strong {display:flex;align-items:center;justify-content:center;padding:10px;gap:8px;margin-bottom:9px;background:var(--accent);color:var(--ink);font:15px var(--mono)}
-.server span {display:block;margin:auto 8px;padding:6px}
-.server span + span {border-top:1px solid var(--line)}
-.single .server {width:64%}
+.overview {display:grid;grid-template-columns:54% minmax(0,1fr);gap:5%;align-items:start}
+.diagram {margin:0;text-align:center;border-radius:14px;padding:30px 5% 22px;background:radial-gradient(#ede3c2 .8px,transparent .9px) center/16px 16px,#fffcf1;border:1px solid #eee5c9;font-size:15px;font-weight:550}
+.branches {display:grid;grid-template-columns:1fr 1fr;gap:5%}
+.branches > div,.engine,.storage {border:1px solid #d8cba7;background:white;border-radius:8px;padding:11px 5px}
+.diagram small,.diagram figcaption {display:block;color:var(--muted);font-size:13px;line-height:1.55;font-weight:400}
+.diagram small {margin-top:3px}
+.diagram figcaption {margin:16px auto 0;max-width:41em;text-wrap:balance}
+.fork {width:100%;height:28px;stroke:var(--link);stroke-width:1.4;fill:none}
+.fork path {vector-effect:non-scaling-stroke}
+.engine {padding:0 4% 16px}
+.engine > strong {display:flex;gap:8px;justify-content:center;align-items:center;background:var(--accent);margin:0 -4.35% 12px;padding:9px 3px;border-radius:7px 7px 0 0;font-weight:600}
+.engine .fork {transform:rotate(180deg)}
+.engine .branches > div {background:#fffcf1}
+.commit {border-block:1px solid var(--line);padding:9px 0;margin-top:16px;font-weight:600}
+.replicas {width:100%;border-collapse:collapse;table-layout:fixed;font-size:14px;line-height:1.55;margin-top:15px;font-weight:400}
+.replicas th,.replicas td {padding:5px 0;text-align:center}
+.replicas th {font-weight:600}
+.replicas tr > th:first-child {width:18%;padding-left:8px;text-align:left}
+.replicas thead {background:var(--mist)}
+.replicas tbody:first-of-type {font:13px var(--mono);color:var(--muted)}
+.replicas tbody:first-of-type tr + tr > * {padding-top:0}
+.replicas tbody + tbody,.replicas tfoot {border-top:1px solid var(--line)}
+.replicas tbody + tbody th {font:14px var(--mono)}
+.replicas tfoot > tr > * {font-size:12px;padding-top:12px}
+.leader,.follower {display:inline-block;font-size:13px;border-radius:5px;padding:2px 7px}
+.leader {background:#ffef9d;font-weight:600}
+.follower {color:var(--muted)}
+.replicate {position:relative}
+.replicate::before,.replicate::after {position:absolute;top:50%;transform:translateY(-50%);color:var(--link);font-size:18px}
+.replicate::before {content:'←';right:calc(100% + 5px)}
+.replicate::after {content:'→';left:calc(100% + 5px)}
+.storage {position:relative;margin:28px auto 0;width:88%}
+.storage::before {content:'';position:absolute;bottom:100%;left:50%;height:29px;border-left:1.5px dashed var(--link)}
+.explain {overflow-wrap:anywhere}
+.explain .more {margin-top:20px}
 .explain h2,.flow h2,.change h2 {font-size:clamp(24px,2vw,32px);letter-spacing:-.025em}
 .explain h3,.flow h3 {font-size:18px;margin-top:24px}
 .explain h3 + p,.flow p {margin-top:7px;font-size:15px}
 .flow,.change {display:grid;grid-template-columns:30% 1fr;gap:6%;border-top:1px solid var(--line)}
-.flow {margin-top:72px;padding-top:60px}
-.flow ol {list-style:none;counter-reset:step;padding:0;margin:0}
-.flow li {counter-increment:step;padding:0 0 36px 52px;position:relative}
+.flow {margin-top:60px;padding-top:48px;overflow-wrap:anywhere}
+.flow details {border-bottom:1px solid var(--line);padding-bottom:22px}
+.flow details + details {padding-top:22px}
+.flow summary {display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none;cursor:pointer;font-size:19px;font-weight:580}
+.flow summary::-webkit-details-marker {display:none}
+.flow summary:hover,.flow details[open] summary {color:var(--link)}
+.flow details[open] summary svg {transform:rotate(180deg)}
+.flow ol {list-style:none;counter-reset:step;padding:0;margin:28px 0 0}
+.flow li {counter-increment:step;padding:0 0 24px 52px;position:relative}
 .flow h3 {margin-top:0}
 .flow li::before {content:'0' counter(step);position:absolute;left:0;top:-2px;font:18px/1.55 var(--mono);color:var(--link)}
 .flow .more {margin-left:52px}
@@ -152,7 +180,6 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
   .features {grid-template-columns:1fr 1.1fr 1.1fr 1fr}
   .features a {padding-inline:22px}
   .overview {gap:4%}
-  .server strong {font-size:13px;gap:5px}
   .diagram {padding-inline:3%}
 }
 @media(max-width:1050px) {
@@ -161,7 +188,6 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
   .tools {gap:18px}
   .search-open {width:156px}
   .features p {font-size:14px}
-  .server span {font-size:13px;padding:6px 1px}
 }
 @media(max-width:960px) {
   .search-open {border:0;background:none;width:auto;color:var(--ink);padding:0}
@@ -182,7 +208,6 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
   .overview {grid-template-columns:1fr;gap:40px}
   .page-heading {flex-direction:column;align-items:flex-start;margin-bottom:28px}
   .diagram {padding:38px 6%}
-  .server span,.server strong {font-size:15px}
   .flow,.change {gap:32px}
   .architecture,.changes {padding-block:48px 64px}
 }
@@ -228,16 +253,22 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
   .snippet {font-size:13px}
   pre {padding:14px}
   .page-heading p {font-size:16px}
+  .diagram {padding:18px 3% 14px;font-size:13px}
+  .diagram small,.diagram figcaption {font-size:12px}
+  .branches {gap:3%}
+  .engine {padding:0 2% 12px}
+  .engine > strong {margin-inline:-2.1%}
+  .replicas,.replicas tbody + tbody th,.replicas tbody:first-of-type,.leader,.follower {font-size:12px}
+  .replicas tr > th:first-child {padding-left:3px}
+  .replicas tfoot span {display:block}
+  .leader,.follower {padding-inline:3px}
+  .replicate::before,.replicate::after {font-size:13px}
+  .replicate::before {right:100%}
+  .replicate::after {left:100%}
+  .storage {width:100%}
+  .flow summary {font-size:17px}
   .modes {width:100%}
   .modes button {flex:auto;padding:0;font-size:14px}
-  .diagram {padding:26px 1%}
-  .server {width:31%}
-  .server span,.server strong {font-size:12px;white-space:nowrap}
-  .server strong {gap:4px;padding:8px 1px}
-  .server strong svg {width:15px}
-  .server span {margin-inline:4px}
-  .endpoint {font-size:13px;padding:8px 14px}
-  .wires {height:40px}
 }
 @media(max-width:405px) {
   pre {font-size:12px}
@@ -245,7 +276,6 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
 @media(max-width:370px) {
   .actions .button {padding-inline:12px;font-size:14px}
   .codebar {gap:10px;font-size:12px;padding-left:9px}
-  .server strong svg {display:none}
   .features h2 {font-size:15px}
 }
 @media (prefers-reduced-motion:reduce) {
@@ -290,7 +320,6 @@ dialog::backdrop {background:#20202250;backdrop-filter:blur(4px)}
 @media(max-width:575px) {
   :lang(en).features h2 {font-size:16px}
   :lang(en).modes button {font-size:13px}
-  :lang(en).single .server {width:76%}
 }
 @media(max-width:385px) {
   .bar {gap:10px}
