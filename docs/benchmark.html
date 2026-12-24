@@ -38,16 +38,16 @@
           <div class="crumb"><a href="docs/">开发文档</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>部署与运维</div>
           <article>
             <h1>三节点性能对比</h1>
-            <p>在这次 <strong>MySQL v10</strong> 测试中，<strong>SimpleDB v2.5.1</strong> 在城市索引查询、JSON 过滤和五项聚合查询中吞吐最高。<strong>OceanBase CE v4.4.2.1</strong> 在两项范围查询中最快。<strong>TiDB v8.5.3</strong> 在单行写入、批量写入和两类转账中吞吐最高。</p>
-<p>在 64 并发的两组混合负载中，写入占比从 20% 增至 50% 时，SimpleDB 吞吐从 26,667 降至 10,068 次/秒，P99 从 16.08 升至 32.27 毫秒。相同的 50% 写入负载下，OceanBase 和 TiDB 的 P99 分别为 15.13 和 12.33 毫秒。</p>
+            <p>在这次同日同会话的 <strong>MySQL v10</strong> 全量复测中，<strong>SimpleDB v2.5.2</strong> 在初始导入及 27 项定时负载中共取得 <strong>19 项吞吐第一</strong>（27 项定时负载中占 18 项，两两对决分别以 22:5 领先 OceanBase、20:7 领先 TiDB），涵盖三档主键点查、主键 IN (50)、降序范围扫描、城市二级索引、两项 JSON 查询、全部五项聚合与关联、16 并发主键更新、热点键更新、同段转账以及两项 80% 读混合负载。<strong>TiDB v8.5.3</strong> 在单行插入、16 并发 50 行批插、64 并发主键更新、主键 IN (20) 和跨段转账中吞吐最高，且 30 秒持续混合负载的波动最小。<strong>OceanBase CE v4.4.2.1</strong> 在 32 并发 50 行批插、升序取 100 行和 50% 读 / 50% 写混合负载中吞吐最高。</p>
+<p>对延迟敏感的高并发纯写入和跨分片事务仍需重点关注尾延迟。64 并发单行插入中，SimpleDB 的 P99 升至 169.99 毫秒，高于 OceanBase（23.65 毫秒）和 TiDB（12.51 毫秒）。32 并发跨段转账中，SimpleDB 吞吐接近 TiDB（1,784 对 1,814 次/秒），但 P99 为 99.24 毫秒且出现 13 次客户端重试，TiDB 为 39.08 毫秒、0 次重试。</p>
 <blockquote>
-<p>三套集群在同一台 OrbStack 虚拟机上分时运行，每种负载和并发组合各测一次。结果适合筛选需要复测的业务场景，不能直接用于估算三台独立服务器的生产容量。<a href="docs/BENCHMARK_V2.5.1.json">查看逐项测试记录（JSON）</a></p>
+<p>三套集群于 2026-12-25 在同一台 OrbStack 虚拟机上连续分时现测，每种负载和并发组合各测一次，未使用历史留存结果。结果适合横向筛选需要复测的业务场景，不能直接用于估算三台独立服务器的生产容量。<a href="docs/BENCHMARK_V2.5.2.json">查看逐项测试记录（JSON）</a></p>
 </blockquote>
 <h2 id="part-1">测试口径</h2>
 <ul>
-<li><strong>环境与版本</strong>　Linux ARM64，17 个可用 vCPU，约 31 GiB 内存。每个逻辑节点分配 4 个 vCPU，客户端使用其余 5 个。SimpleDB 从 v2.5.1 标签 <code>f763a87</code> 构建，于 2026-12-21 复测。OceanBase 和 TiDB 使用 2026-12-20 留存的实测记录。</li>
-<li><strong>部署</strong>　SimpleDB 每个节点运行一个服务进程和一个 MySQL 代理，共 1 个 Meta Raft 组和 12 个三副本 Data Raft 组。代理使用 Sync，灾备为 Balanced，S3 由本机 MinIO 提供。OceanBase 使用 3 个 OBServer，TiDB 使用 3 个 TiDB、3 个 TiKV 和 3 个 PD 实例，TiKV 配置为 <code>sync-log = true</code>。</li>
-<li><strong>负载</strong>　Go 客户端将并发任务轮流分配到三个 SQL 入口，每个任务等待上次操作结束再发下一次。常规项预热 3 秒、计时 10 秒，聚合与关联预热 1 秒、计时 8 秒，持续混合读写计时 30 秒。三套系统使用相同的数据生成规则和 SQL 模板，随机键序列可以不同。</li>
+<li><strong>环境与版本</strong>　Linux ARM64，17 个可用 vCPU，约 31 GiB 内存。每个逻辑节点绑核 4 个 vCPU（<code>0-3</code>、<code>4-7</code>、<code>8-11</code>），客户端绑核其余 5 个（<code>12-16</code>）。SimpleDB 从 v2.5.2 标签 <code>a2177a3</code> 构建；OceanBase CE 为 v4.4.2.1；TiDB 为 v8.5.3。三套系统均于 2026-12-25 依次全新建库实测。</li>
+<li><strong>部署与网络</strong>　SimpleDB 每个节点运行一个服务进程和一个 MySQL 代理，共 1 个 Meta Raft 组和 12 个三副本 Data Raft 组；代理使用 Sync，灾备为 Balanced，S3 由本机 MinIO 提供。OceanBase 使用 3 个 OBServer（<code>zone1</code>–<code>zone3</code> 三副本、<code>PRIMARY_ZONE='RANDOM'</code>）。TiDB 使用 3 个 TiDB、3 个 TiKV 和 3 个 PD 实例，TiKV 配置为 <code>sync-log = true</code>。OceanBase 与 TiDB 均由客户端直连 Docker 桥接容器 IP，避免 <code>docker-proxy</code> 用户态转发开销。</li>
+<li><strong>负载</strong>　Go 客户端（<code>bench_v24</code>）将并发任务轮流分配到三个 SQL 入口，每个任务等待上次操作结束再发下一次。常规项预热 3 秒、计时 10 秒，聚合与关联预热 1 秒、计时 8 秒，持续混合读写计时 30 秒。三套系统使用相同的数据生成规则和 SQL 模板，随机键序列可以不同。</li>
 <li><strong>读表方法</strong>　下文的三库负载表按 <strong>每秒成功操作数 / P99 延迟（毫秒）</strong> 展示。前者越高越好，后者越低越好。批量写一次算一批，转账一次算一笔完整事务。吞吐按实际用时计算，含在途操作收尾。P99 统计成功操作的客户端耗时，含该操作内的重试。</li>
 </ul>
 <h2 id="part-2">初始导入和写入</h2>
@@ -61,17 +61,17 @@
 </thead>
 <tbody>
 <tr><td data-label="导入">总耗时（秒）</td>
-<td style="text-align:right" data-label="SimpleDB">3.857</td>
-<td style="text-align:right" data-label="OceanBase">3.915</td>
-<td style="text-align:right" data-label="TiDB">5.205</td>
+<td style="text-align:right" data-label="SimpleDB">4.437</td>
+<td style="text-align:right" data-label="OceanBase">4.568</td>
+<td style="text-align:right" data-label="TiDB">8.002</td>
 </tr>
 <tr><td data-label="导入">行/秒</td>
-<td style="text-align:right" data-label="SimpleDB">163,325</td>
-<td style="text-align:right" data-label="OceanBase">160,911</td>
-<td style="text-align:right" data-label="TiDB">121,035</td>
+<td style="text-align:right" data-label="SimpleDB">142,001</td>
+<td style="text-align:right" data-label="OceanBase">137,902</td>
+<td style="text-align:right" data-label="TiDB">78,732</td>
 </tr>
 </tbody>
-</table></div><p>SimpleDB 和 OceanBase 的导入耗时只相差 58 毫秒。导入使用大批次，不能据此推算单行写入的吞吐。</p>
+</table></div><p>SimpleDB 与 OceanBase 的全量导入耗时相差 131 毫秒，均明显快于开启 <code>sync-log = true</code> 的 TiDB。导入使用大批次，不能据此推算单行写入的吞吐。</p>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>负载 · 并发（次/秒 / P99 毫秒）</th>
 <th style="text-align:right">SimpleDB</th>
@@ -81,42 +81,42 @@
 </thead>
 <tbody>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">单行插入 · 16</td>
-<td style="text-align:right" data-label="SimpleDB">2,769 / 20.66</td>
-<td style="text-align:right" data-label="OceanBase">1,708 / 24.07</td>
-<td style="text-align:right" data-label="TiDB">3,501 / 12.07</td>
+<td style="text-align:right" data-label="SimpleDB">2,717 / 15.97</td>
+<td style="text-align:right" data-label="OceanBase">1,639 / 35.24</td>
+<td style="text-align:right" data-label="TiDB">3,913 / 13.22</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">单行插入 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">7,284 / 31.03</td>
-<td style="text-align:right" data-label="OceanBase">6,488 / 20.66</td>
-<td style="text-align:right" data-label="TiDB">9,616 / 13.54</td>
+<td style="text-align:right" data-label="SimpleDB">3,627 / 169.99</td>
+<td style="text-align:right" data-label="OceanBase">6,805 / 23.65</td>
+<td style="text-align:right" data-label="TiDB">9,772 / 12.51</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">每批 50 行 · 16</td>
-<td style="text-align:right" data-label="SimpleDB">1,498 / 32.58</td>
-<td style="text-align:right" data-label="OceanBase">1,253 / 25.08</td>
-<td style="text-align:right" data-label="TiDB">1,596 / 52.79</td>
+<td style="text-align:right" data-label="SimpleDB">1,177 / 45.09</td>
+<td style="text-align:right" data-label="OceanBase">1,065 / 161.71</td>
+<td style="text-align:right" data-label="TiDB">1,516 / 41.40</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">每批 50 行 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">1,353 / 174.08</td>
-<td style="text-align:right" data-label="OceanBase">2,561 / 30.53</td>
-<td style="text-align:right" data-label="TiDB">2,736 / 25.10</td>
+<td style="text-align:right" data-label="SimpleDB">1,767 / 42.31</td>
+<td style="text-align:right" data-label="OceanBase">2,298 / 47.23</td>
+<td style="text-align:right" data-label="TiDB">2,132 / 38.84</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">按主键更新 · 16</td>
-<td style="text-align:right" data-label="SimpleDB">1,178 / 152.58</td>
-<td style="text-align:right" data-label="OceanBase">1,714 / 27.24</td>
-<td style="text-align:right" data-label="TiDB">2,198 / 24.77</td>
+<td style="text-align:right" data-label="SimpleDB">2,981 / 12.44</td>
+<td style="text-align:right" data-label="OceanBase">2,184 / 22.04</td>
+<td style="text-align:right" data-label="TiDB">2,164 / 18.79</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">按主键更新 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">3,478 / 163.86</td>
-<td style="text-align:right" data-label="OceanBase">6,374 / 19.89</td>
-<td style="text-align:right" data-label="TiDB">9,852 / 11.89</td>
+<td style="text-align:right" data-label="SimpleDB">5,256 / 32.06</td>
+<td style="text-align:right" data-label="OceanBase">5,566 / 25.13</td>
+<td style="text-align:right" data-label="TiDB">6,711 / 16.65</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">100 个热点键中更新一个 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">1,878 / 163.07</td>
-<td style="text-align:right" data-label="OceanBase">3,798 / 15.15</td>
-<td style="text-align:right" data-label="TiDB">5,308 / 20.05</td>
+<td style="text-align:right" data-label="SimpleDB">3,949 / 18.73</td>
+<td style="text-align:right" data-label="OceanBase">3,448 / 29.77</td>
+<td style="text-align:right" data-label="TiDB">3,041 / 36.30</td>
 </tr>
 </tbody>
-</table></div><p>在每批 50 行的测试中，SimpleDB 从 16 并发增至 32 并发，写入速度从 74,882 降至 67,662 行/秒，整批 P99 从 32.58 升至 174.08 毫秒。并发增加没有带来吞吐收益。热点更新从分散在不同主键区间的 100 个键中随机选一个。</p>
+</table></div><p>在每批 50 行的测试中，SimpleDB 从 16 并发增至 32 并发后，写入速度由 58,851 增至 88,356 行/秒，P99 维持在 42.31 毫秒；热点更新与 16 并发主键更新均取得三库最高吞吐和最低 P99（0 重试）。但在 64 并发单行插入窗口中出现 169.99 毫秒的 P99 尖刺，吞吐受限。</p>
 <h2 id="part-3">点查、范围和 JSON</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>负载 · 并发（次/秒 / P99 毫秒）</th>
@@ -127,57 +127,57 @@
 </thead>
 <tbody>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">主键点查 · 16</td>
-<td style="text-align:right" data-label="SimpleDB">47,985 / 1.39</td>
-<td style="text-align:right" data-label="OceanBase">29,531 / 2.04</td>
-<td style="text-align:right" data-label="TiDB">37,612 / 0.97</td>
+<td style="text-align:right" data-label="SimpleDB">34,910 / 1.69</td>
+<td style="text-align:right" data-label="OceanBase">23,047 / 2.69</td>
+<td style="text-align:right" data-label="TiDB">25,282 / 2.17</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">主键点查 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">57,391 / 4.78</td>
-<td style="text-align:right" data-label="OceanBase">63,328 / 3.10</td>
-<td style="text-align:right" data-label="TiDB">59,808 / 3.36</td>
+<td style="text-align:right" data-label="SimpleDB">65,792 / 3.75</td>
+<td style="text-align:right" data-label="OceanBase">41,908 / 4.31</td>
+<td style="text-align:right" data-label="TiDB">38,559 / 6.32</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">主键点查 · 128</td>
-<td style="text-align:right" data-label="SimpleDB">37,971 / 14.97</td>
-<td style="text-align:right" data-label="OceanBase">65,676 / 4.66</td>
-<td style="text-align:right" data-label="TiDB">71,520 / 5.35</td>
+<td style="text-align:right" data-label="SimpleDB">55,844 / 8.69</td>
+<td style="text-align:right" data-label="OceanBase">41,510 / 6.63</td>
+<td style="text-align:right" data-label="TiDB">41,475 / 11.03</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">主键 IN (20) · 32</td>
-<td style="text-align:right" data-label="SimpleDB">2,158 / 37.12</td>
-<td style="text-align:right" data-label="OceanBase">6,094 / 12.77</td>
-<td style="text-align:right" data-label="TiDB">9,804 / 6.91</td>
+<td style="text-align:right" data-label="SimpleDB">4,540 / 14.83</td>
+<td style="text-align:right" data-label="OceanBase">3,057 / 28.11</td>
+<td style="text-align:right" data-label="TiDB">5,475 / 12.99</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">主键 IN (50) · 32</td>
-<td style="text-align:right" data-label="SimpleDB">4,493 / 18.73</td>
-<td style="text-align:right" data-label="OceanBase">4,625 / 19.15</td>
-<td style="text-align:right" data-label="TiDB">4,978 / 14.26</td>
+<td style="text-align:right" data-label="SimpleDB">4,111 / 15.21</td>
+<td style="text-align:right" data-label="OceanBase">2,391 / 41.99</td>
+<td style="text-align:right" data-label="TiDB">2,318 / 31.53</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">降序取 20 行 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">24,232 / 5.53</td>
-<td style="text-align:right" data-label="OceanBase">32,576 / 3.44</td>
-<td style="text-align:right" data-label="TiDB">19,720 / 3.88</td>
+<td style="text-align:right" data-label="SimpleDB">18,288 / 6.20</td>
+<td style="text-align:right" data-label="OceanBase">12,920 / 8.92</td>
+<td style="text-align:right" data-label="TiDB">10,806 / 8.26</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">升序取 100 行 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">17,057 / 6.47</td>
-<td style="text-align:right" data-label="OceanBase">26,129 / 4.51</td>
-<td style="text-align:right" data-label="TiDB">15,885 / 4.89</td>
+<td style="text-align:right" data-label="SimpleDB">11,075 / 9.12</td>
+<td style="text-align:right" data-label="OceanBase">12,201 / 8.96</td>
+<td style="text-align:right" data-label="TiDB">8,088 / 11.99</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">城市二级索引 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">24,660 / 3.35</td>
-<td style="text-align:right" data-label="OceanBase">7,058 / 8.51</td>
-<td style="text-align:right" data-label="TiDB">14,237 / 5.04</td>
+<td style="text-align:right" data-label="SimpleDB">15,066 / 5.94</td>
+<td style="text-align:right" data-label="OceanBase">2,859 / 24.27</td>
+<td style="text-align:right" data-label="TiDB">7,703 / 10.32</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">JSON 生成列索引 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">22,639 / 3.87</td>
-<td style="text-align:right" data-label="OceanBase">7,220 / 8.09</td>
-<td style="text-align:right" data-label="TiDB">13,640 / 5.25</td>
+<td style="text-align:right" data-label="SimpleDB">14,820 / 5.27</td>
+<td style="text-align:right" data-label="OceanBase">3,020 / 21.59</td>
+<td style="text-align:right" data-label="TiDB">7,699 / 9.95</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">JSON 路径表达式 · 16</td>
-<td style="text-align:right" data-label="SimpleDB">26,177 / 2.17</td>
-<td style="text-align:right" data-label="OceanBase">1,854 / 17.78</td>
-<td style="text-align:right" data-label="TiDB">789 / 39.21</td>
+<td style="text-align:right" data-label="SimpleDB">19,571 / 2.58</td>
+<td style="text-align:right" data-label="OceanBase">920 / 48.98</td>
+<td style="text-align:right" data-label="TiDB">445 / 78.13</td>
 </tr>
 </tbody>
-</table></div><p>主键点查在 SimpleDB 的三个并发档位中以 64 并发吞吐最高。128 并发时吞吐下降，P99 升至 14.97 毫秒。批量点查中 IN (20) 低于 IN (50)，单次窗口无法确定原因或推断批量越大越快。</p>
+</table></div><p>SimpleDB 在三档主键点查中均保持最高吞吐（64 并发达 65,792 次/秒），128 并发时 OceanBase 的 P99 更低（6.63 对 8.69 毫秒）。二级索引与 JSON 过滤方面，SimpleDB 在城市索引、JSON 生成列索引和原始 JSON 路径表达式中吞吐均明显领先。</p>
 <p>范围查询在 2,000 个连续主键中按指定顺序取前 N 行。城市索引及两项 JSON 查询都只取 20 行。JSON 生成列索引与直接提取路径使用的表大小和并发不同，不能用两行之间的比值估算建索引的收益。</p>
 <h2 id="part-4">聚合与关联</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
@@ -189,32 +189,32 @@
 </thead>
 <tbody>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">30 万行分组 · 1</td>
-<td style="text-align:right" data-label="SimpleDB">868.4 / 3.83</td>
-<td style="text-align:right" data-label="OceanBase">24.1 / 100.94</td>
-<td style="text-align:right" data-label="TiDB">70.8 / 20.33</td>
+<td style="text-align:right" data-label="SimpleDB">982.9 / 1.67</td>
+<td style="text-align:right" data-label="OceanBase">21.4 / 69.76</td>
+<td style="text-align:right" data-label="TiDB">460.0 / 5.63</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">30 万行分组 · 4</td>
-<td style="text-align:right" data-label="SimpleDB">1,365.1 / 7.88</td>
-<td style="text-align:right" data-label="OceanBase">104.1 / 55.17</td>
-<td style="text-align:right" data-label="TiDB">99.3 / 57.54</td>
+<td style="text-align:right" data-label="SimpleDB">1,964.8 / 4.19</td>
+<td style="text-align:right" data-label="OceanBase">39.8 / 175.43</td>
+<td style="text-align:right" data-label="TiDB">755.1 / 13.10</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">关联 5 万订单 · 1</td>
-<td style="text-align:right" data-label="SimpleDB">256.4 / 6.76</td>
-<td style="text-align:right" data-label="OceanBase">170.5 / 12.77</td>
-<td style="text-align:right" data-label="TiDB">66.2 / 23.09</td>
+<td style="text-align:right" data-label="SimpleDB">210.1 / 9.07</td>
+<td style="text-align:right" data-label="OceanBase">84.2 / 18.86</td>
+<td style="text-align:right" data-label="TiDB">46.4 / 33.61</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">关联 5 万订单 · 4</td>
-<td style="text-align:right" data-label="SimpleDB">528.5 / 12.82</td>
-<td style="text-align:right" data-label="OceanBase">370.1 / 15.86</td>
-<td style="text-align:right" data-label="TiDB">160.8 / 38.78</td>
+<td style="text-align:right" data-label="SimpleDB">427.0 / 15.29</td>
+<td style="text-align:right" data-label="OceanBase">119.2 / 93.55</td>
+<td style="text-align:right" data-label="TiDB">78.8 / 121.04</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">关联全部 15 万订单 · 1</td>
-<td style="text-align:right" data-label="SimpleDB">329.6 / 3.86</td>
-<td style="text-align:right" data-label="OceanBase">124.8 / 15.99</td>
-<td style="text-align:right" data-label="TiDB">43.8 / 36.52</td>
+<td style="text-align:right" data-label="SimpleDB">464.6 / 3.21</td>
+<td style="text-align:right" data-label="OceanBase">48.7 / 39.88</td>
+<td style="text-align:right" data-label="TiDB">31.9 / 48.92</td>
 </tr>
 </tbody>
-</table></div><p>分组查询对 30 万条记录按城市计算计数、总和、平均值和极值。关联查询把订单与账户连接，5 万行切片按城市和订单状态分组，全表按城市分组。计时窗口内会重复执行相同结构的查询，可能复用缓存。结果仅涵盖这些查询和规模，未测试冷缓存扫描。</p>
+</table></div><p>分组查询对 30 万条记录按城市计算计数、总和、平均值和极值。关联查询把订单与账户连接，5 万行切片按城市和订单状态分组，全表按城市分组。计时窗口内会重复执行相同结构的查询，各系统均可复用自身缓存。结果仅涵盖这些查询和规模，未测试冷缓存扫描。</p>
 <h2 id="part-5">混合读写与转账</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>负载 · 并发（次/秒 / P99 毫秒）</th>
@@ -225,29 +225,29 @@
 </thead>
 <tbody>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">80% 读 / 20% 写 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">26,667 / 16.08</td>
-<td style="text-align:right" data-label="OceanBase">22,084 / 18.07</td>
-<td style="text-align:right" data-label="TiDB">29,069 / 11.88</td>
+<td style="text-align:right" data-label="SimpleDB">17,604 / 24.32</td>
+<td style="text-align:right" data-label="OceanBase">11,015 / 30.35</td>
+<td style="text-align:right" data-label="TiDB">15,157 / 21.46</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">50% 读 / 50% 写 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">10,068 / 32.27</td>
-<td style="text-align:right" data-label="OceanBase">12,660 / 15.13</td>
-<td style="text-align:right" data-label="TiDB">17,007 / 12.33</td>
+<td style="text-align:right" data-label="SimpleDB">7,504 / 35.96</td>
+<td style="text-align:right" data-label="OceanBase">7,863 / 28.53</td>
+<td style="text-align:right" data-label="TiDB">6,491 / 46.46</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">同段转账 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">1,902 / 145.52</td>
-<td style="text-align:right" data-label="OceanBase">3,203 / 20.00</td>
-<td style="text-align:right" data-label="TiDB">3,797 / 18.94</td>
+<td style="text-align:right" data-label="SimpleDB">2,505 / 34.30</td>
+<td style="text-align:right" data-label="OceanBase">1,941 / 49.67</td>
+<td style="text-align:right" data-label="TiDB">1,771 / 85.17</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">跨段转账 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">2,959 / 22.44</td>
-<td style="text-align:right" data-label="OceanBase">2,896 / 19.92</td>
-<td style="text-align:right" data-label="TiDB">3,357 / 37.39</td>
+<td style="text-align:right" data-label="SimpleDB">1,784 / 99.24</td>
+<td style="text-align:right" data-label="OceanBase">1,378 / 85.92</td>
+<td style="text-align:right" data-label="TiDB">1,814 / 39.08</td>
 </tr>
 <tr><td data-label="负载 · 并发（次/秒 / P99 毫秒）">80% 读，持续 30 秒 · 64</td>
-<td style="text-align:right" data-label="SimpleDB">15,109 / 30.55</td>
-<td style="text-align:right" data-label="OceanBase">23,243 / 16.71</td>
-<td style="text-align:right" data-label="TiDB">29,065 / 11.49</td>
+<td style="text-align:right" data-label="SimpleDB">17,789 / 21.15</td>
+<td style="text-align:right" data-label="OceanBase">10,409 / 37.57</td>
+<td style="text-align:right" data-label="TiDB">13,346 / 22.77</td>
 </tr>
 </tbody>
 </table></div><p>混合负载按比例随机执行主键点查或计数器更新。转账在同一事务内扣款和入账各一次。客户端按每 5,000 个账户划一段，同段或跨段选取两个不同账户。SimpleDB 和 OceanBase 使用 12 个 RANGE 分区，TiDB 使用普通表并请求预拆 12 个 Region。跨段不保证跨物理节点，也不能证明每笔都执行了两阶段提交。</p>
@@ -260,58 +260,68 @@
 </thead>
 <tbody>
 <tr><td data-label="30 秒窗口">每秒最少完成数</td>
-<td style="text-align:right" data-label="SimpleDB">10,794</td>
-<td style="text-align:right" data-label="OceanBase">14,206</td>
-<td style="text-align:right" data-label="TiDB">24,196</td>
+<td style="text-align:right" data-label="SimpleDB">7,993</td>
+<td style="text-align:right" data-label="OceanBase">4,530</td>
+<td style="text-align:right" data-label="TiDB">10,400</td>
 </tr>
 <tr><td data-label="30 秒窗口">每秒最多完成数</td>
-<td style="text-align:right" data-label="SimpleDB">20,549</td>
-<td style="text-align:right" data-label="OceanBase">29,460</td>
-<td style="text-align:right" data-label="TiDB">31,275</td>
+<td style="text-align:right" data-label="SimpleDB">21,134</td>
+<td style="text-align:right" data-label="OceanBase">13,990</td>
+<td style="text-align:right" data-label="TiDB">15,606</td>
 </tr>
 <tr><td data-label="30 秒窗口">每秒吞吐变异系数</td>
-<td style="text-align:right" data-label="SimpleDB">13.79%</td>
-<td style="text-align:right" data-label="OceanBase">20.58%</td>
-<td style="text-align:right" data-label="TiDB">6.87%</td>
+<td style="text-align:right" data-label="SimpleDB">14.01%</td>
+<td style="text-align:right" data-label="OceanBase">23.82%</td>
+<td style="text-align:right" data-label="TiDB">8.95%</td>
 </tr>
 <tr><td data-label="30 秒窗口">最差单秒 P99（ms）</td>
-<td style="text-align:right" data-label="SimpleDB">90.21</td>
-<td style="text-align:right" data-label="OceanBase">52.31</td>
-<td style="text-align:right" data-label="TiDB">17.35</td>
+<td style="text-align:right" data-label="SimpleDB">134.50</td>
+<td style="text-align:right" data-label="OceanBase">84.11</td>
+<td style="text-align:right" data-label="TiDB">58.30</td>
 </tr>
 </tbody>
 </table></div><p>变异系数为 30 个完整秒的吞吐标准差除以均值，越小表示波动越小。最差单秒 P99 是这些秒级窗口中最高的 P99，整段 P99 则对窗口内的全部成功操作计算。</p>
-<p>同为 80% 读，SimpleDB 在 10 秒和 30 秒两个独立窗口中分别完成 26,667 和 15,109 次/秒。30 秒窗口的最低单秒吞吐为 10,794 次，低于另外两套系统。两次测试之间还执行了其他负载，不能把差异完全归因于测试时长。</p>
-<h2 id="part-6">内存、核账与恢复边界</h2>
+<p>SimpleDB 在 10 秒和 30 秒两组 80% 读混合窗口中吞吐基本一致（17,604 与 17,789 次/秒），整段 P99（21.15 毫秒）为三库最低；但单秒最差 P99（134.50 毫秒）和变异系数（14.01%）仍高于 TiDB（58.30 毫秒 / 8.95%）。</p>
+<h2 id="part-6">内存、磁盘、核账与恢复边界</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
-<tr><th>进程 RSS（MiB）</th>
+<tr><th>资源占用（三节点汇总）</th>
 <th style="text-align:right">SimpleDB</th>
 <th style="text-align:right">OceanBase</th>
 <th style="text-align:right">TiDB</th>
 </tr>
 </thead>
 <tbody>
-<tr><td data-label="进程 RSS（MiB）">平均</td>
-<td style="text-align:right" data-label="SimpleDB">6,724</td>
-<td style="text-align:right" data-label="OceanBase">11,463</td>
-<td style="text-align:right" data-label="TiDB">8,864</td>
+<tr><td data-label="资源占用（三节点汇总）">进程 RSS 平均（MiB）</td>
+<td style="text-align:right" data-label="SimpleDB">6,381</td>
+<td style="text-align:right" data-label="OceanBase">11,420</td>
+<td style="text-align:right" data-label="TiDB">9,358</td>
 </tr>
-<tr><td data-label="进程 RSS（MiB）">采样峰值</td>
-<td style="text-align:right" data-label="SimpleDB">11,678</td>
-<td style="text-align:right" data-label="OceanBase">11,605</td>
-<td style="text-align:right" data-label="TiDB">10,190</td>
+<tr><td data-label="资源占用（三节点汇总）">进程 RSS 采样峰值（MiB）</td>
+<td style="text-align:right" data-label="SimpleDB">10,003</td>
+<td style="text-align:right" data-label="OceanBase">11,588</td>
+<td style="text-align:right" data-label="TiDB">10,082</td>
+</tr>
+<tr><td data-label="资源占用（三节点汇总）">负载期平均 CPU 占用（核）</td>
+<td style="text-align:right" data-label="SimpleDB">5.08</td>
+<td style="text-align:right" data-label="OceanBase">6.07</td>
+<td style="text-align:right" data-label="TiDB">6.92</td>
+</tr>
+<tr><td data-label="资源占用（三节点汇总）">压测后本地已分配磁盘（MB）</td>
+<td style="text-align:right" data-label="SimpleDB">627.1</td>
+<td style="text-align:right" data-label="OceanBase">40,273.3</td>
+<td style="text-align:right" data-label="TiDB">43,521.9</td>
 </tr>
 </tbody>
-</table></div><p>约每秒对服务进程的常驻内存求和。SimpleDB 包含代理，不含 MinIO。OceanBase 统计三个 OBServer，TiDB 包含 SQL、TiKV 和 PD。均不计客户端。SimpleDB 的平均值最低，但峰值与 OceanBase 接近。进程 RSS 可能重复计算共享页，不能直接作为整机内存预算。</p>
+</table></div><p>约每秒对服务进程的常驻内存求和。SimpleDB 包含代理，不含 MinIO。OceanBase 统计三个 <code>observer</code> 进程，TiDB 包含 TiDB、TiKV 和 PD。均不计客户端。磁盘统计三节点数据目录的已分配字节总和：OceanBase 预分配 <code>datafile_size=5G</code> 与 <code>log_disk_size=8G</code>，TiKV 预留了 <code>space_placeholder_file</code>，SimpleDB 则按需分配本地 SST/WAL 并启用 2 KiB WAL 压缩与 S3 归档。进程 RSS 可能重复计算共享页，不能直接作为整机内存预算。</p>
 <ul>
-<li><strong>错误与重试</strong>　三个系统各完成 27 个计时窗口，均无客户端最终错误。SimpleDB 同段、跨段转账分别重试 9 次和 21 次，其他窗口与两套基线均为 0。这里统计驱动层重试，不含预热和数据库内部重试。</li>
-<li><strong>结果核对</strong>　三套系统转账前后总余额均为 600,000,000，转账后均有 60,000 个账户。全局聚合均返回 50 组，合计 300,000 行。没有逐行核对所有查询结果。</li>
-<li><strong>结束快照</strong>　SimpleDB 39 个 Raft 组副本的应用位置均追上各自的提交位置。但 36 个数据组副本均有待处理写入，且受保护位置落后于业务 LSN。客户端吞吐不能代表 S3 归档速度。单次快照无法判断积压是否持续增长。</li>
+<li><strong>错误与重试</strong>　三个系统各完成 27 个计时窗口，均无客户端最终错误。SimpleDB 同段、跨段转账分别重试 9 次和 13 次，其他窗口与两套基线均为 0。这里统计驱动层重试，不含预热和数据库内部重试。</li>
+<li><strong>结果核对与节点健康</strong>　三套系统转账前后总余额均为 600,000,000，转账后均有 60,000 个账户。全局聚合均返回 50 组，合计 300,000 行。TiDB 三个 TiKV 节点在空闲、导入后和压测后均核验处于 <code>Up</code> 状态。没有逐行核对所有查询结果。</li>
+<li><strong>结束快照</strong>　SimpleDB 39 个 Raft 组副本的应用位置均追上各自的提交位置，无故障且零同步失败。但 36 个数据组副本在压测结束瞬间仍有待处理写入，且受保护位置落后于业务 LSN。客户端吞吐不能代表 S3 归档速度。单次快照无法判断积压是否持续增长。</li>
 <li><strong>原盘重启</strong>　SimpleDB 三节点重启前后，账户表的行数、余额和版本号合计，追加表的行数与分组列合计，键值表的行数与计数器合计均一致。该检查保留了原卷，未测试全盘丢失后的 S3 恢复。</li>
 </ul>
-<p>三套系统未在相同故障下验证持久化等价性。TiDB 存档中有一份没有采样时间的存储节点列表将三个 TiKV 都标为 <code>Down</code>，另有导入后分布在三个节点的 Region Leader 记录。现有证据无法还原整个计时期间的副本健康状态。应按应用实际的写入比例、并发和容灾要求复测，尤其要检查尾延迟和停止施压后积压能否消退。</p>
+<p>三套系统未在相同故障下验证持久化等价性。应按应用实际的写入比例、并发和容灾要求复测，尤其要检查高并发单行写入和跨分片事务的尾延迟，以及停止施压后归档积压能否快速消退。</p>
 <h2 id="part-7">SimpleDB 原生 HTTP 补充测试</h2>
-<p>同一 v2.5.1 构建另起三节点集群，绕过 MySQL 代理，通过原生 HTTP 重新导入 630,000 行，用时 5.165 秒（121,963 行/秒）。下表单独列出 9 个窗口，其中批量事务将一笔转账的两条更新放在一次 <code>/v1/tx/batch</code> 请求中。</p>
+<p>同一 v2.5.2 构建另起三节点集群，绕过 MySQL 代理，通过原生 HTTP 重新导入 630,000 行，用时 4.905 秒（128,436 行/秒），负载期间进程 RSS 均值 2,867 MiB、峰值 3,437 MiB。下表单独列出 9 个窗口，其中批量事务将一笔转账的两条更新放在一次 <code>/v1/tx/batch</code> 请求中。</p>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>负载 · 并发</th>
 <th style="text-align:right">次/秒</th>
@@ -321,59 +331,59 @@
 </thead>
 <tbody>
 <tr><td data-label="负载 · 并发">单行插入 · 64</td>
-<td style="text-align:right" data-label="次/秒">4,736</td>
-<td style="text-align:right" data-label="P99 毫秒">173.16</td>
+<td style="text-align:right" data-label="次/秒">4,808</td>
+<td style="text-align:right" data-label="P99 毫秒">152.25</td>
 <td style="text-align:right" data-label="重试次数">0</td>
 </tr>
 <tr><td data-label="负载 · 并发">每批 50 行 · 16</td>
-<td style="text-align:right" data-label="次/秒">1,099</td>
-<td style="text-align:right" data-label="P99 毫秒">161.30</td>
+<td style="text-align:right" data-label="次/秒">1,241</td>
+<td style="text-align:right" data-label="P99 毫秒">90.17</td>
 <td style="text-align:right" data-label="重试次数">0</td>
 </tr>
 <tr><td data-label="负载 · 并发">按主键更新 · 64</td>
-<td style="text-align:right" data-label="次/秒">10,715</td>
-<td style="text-align:right" data-label="P99 毫秒">12.01</td>
+<td style="text-align:right" data-label="次/秒">5,178</td>
+<td style="text-align:right" data-label="P99 毫秒">82.73</td>
 <td style="text-align:right" data-label="重试次数">0</td>
 </tr>
 <tr><td data-label="负载 · 并发">主键点查 · 64</td>
-<td style="text-align:right" data-label="次/秒">51,175</td>
-<td style="text-align:right" data-label="P99 毫秒">6.34</td>
+<td style="text-align:right" data-label="次/秒">36,317</td>
+<td style="text-align:right" data-label="P99 毫秒">7.28</td>
 <td style="text-align:right" data-label="重试次数">0</td>
 </tr>
 <tr><td data-label="负载 · 并发">80% 读 / 20% 写 · 64</td>
-<td style="text-align:right" data-label="次/秒">19,687</td>
-<td style="text-align:right" data-label="P99 毫秒">20.02</td>
+<td style="text-align:right" data-label="次/秒">11,422</td>
+<td style="text-align:right" data-label="P99 毫秒">44.48</td>
 <td style="text-align:right" data-label="重试次数">0</td>
 </tr>
 <tr><td data-label="负载 · 并发">同段转账 · 32</td>
-<td style="text-align:right" data-label="次/秒">2,000</td>
-<td style="text-align:right" data-label="P99 毫秒">164.32</td>
-<td style="text-align:right" data-label="重试次数">21</td>
+<td style="text-align:right" data-label="次/秒">1,113</td>
+<td style="text-align:right" data-label="P99 毫秒">171.69</td>
+<td style="text-align:right" data-label="重试次数">6</td>
 </tr>
 <tr><td data-label="负载 · 并发">跨段转账 · 32</td>
-<td style="text-align:right" data-label="次/秒">1,396</td>
-<td style="text-align:right" data-label="P99 毫秒">191.93</td>
-<td style="text-align:right" data-label="重试次数">12</td>
+<td style="text-align:right" data-label="次/秒">954</td>
+<td style="text-align:right" data-label="P99 毫秒">239.68</td>
+<td style="text-align:right" data-label="重试次数">7</td>
 </tr>
 <tr><td data-label="负载 · 并发">同段转账（批量事务） · 32</td>
-<td style="text-align:right" data-label="次/秒">1,915</td>
-<td style="text-align:right" data-label="P99 毫秒">158.79</td>
-<td style="text-align:right" data-label="重试次数">11</td>
+<td style="text-align:right" data-label="次/秒">2,417</td>
+<td style="text-align:right" data-label="P99 毫秒">30.26</td>
+<td style="text-align:right" data-label="重试次数">13</td>
 </tr>
 <tr><td data-label="负载 · 并发">跨段转账（批量事务） · 32</td>
-<td style="text-align:right" data-label="次/秒">3,330</td>
-<td style="text-align:right" data-label="P99 毫秒">19.41</td>
-<td style="text-align:right" data-label="重试次数">33</td>
+<td style="text-align:right" data-label="次/秒">1,301</td>
+<td style="text-align:right" data-label="P99 毫秒">201.78</td>
+<td style="text-align:right" data-label="重试次数">4</td>
 </tr>
 </tbody>
-</table></div><p>9 项均无客户端最终错误，转账后账户数和总余额不变。两轮测试的执行顺序、已写入数据量和代理路由行为不同，不能将差值全部归因于协议开销。原始记录中的 <code>proxy-suite</code> 是压测程序的短测试集名称，实际入口由 <code>target=simpledb-http</code> 和 <code>protocol=native-http</code> 标识。</p>
+</table></div><p>9 项均无客户端最终错误，转账后账户数和总余额不变，原盘重启前后三张核心表校验和完全一致。两轮测试的执行顺序、已写入数据量和代理路由行为不同（MySQL 代理启用了分区 Leader 路由缓存与 <code>X-DB-No-Receipt: 1</code>），不能将差值全部归因于协议开销。原始记录中的 <code>proxy-suite</code> 是压测程序的短测试集名称，实际入口由 <code>target=simpledb-http</code> 和 <code>protocol=native-http</code> 标识。</p>
 
           </article>
           <nav class="pager" aria-label="相邻章节">
             <a rel="prev" href="docs/operations.html">上一篇<strong>监控与租户管理</strong></a>
           </nav>
         </main>
-        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/benchmark.html#part-1">测试口径</a><a href="docs/benchmark.html#part-2">初始导入和写入</a><a href="docs/benchmark.html#part-3">点查、范围和 JSON</a><a href="docs/benchmark.html#part-4">聚合与关联</a><a href="docs/benchmark.html#part-5">混合读写与转账</a><a href="docs/benchmark.html#part-6">内存、核账与恢复边界</a><a href="docs/benchmark.html#part-7">SimpleDB 原生 HTTP 补充测试</a></nav>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/benchmark.html#part-1">测试口径</a><a href="docs/benchmark.html#part-2">初始导入和写入</a><a href="docs/benchmark.html#part-3">点查、范围和 JSON</a><a href="docs/benchmark.html#part-4">聚合与关联</a><a href="docs/benchmark.html#part-5">混合读写与转账</a><a href="docs/benchmark.html#part-6">内存、磁盘、核账与恢复边界</a><a href="docs/benchmark.html#part-7">SimpleDB 原生 HTTP 补充测试</a></nav>
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
