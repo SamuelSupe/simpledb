@@ -610,7 +610,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 | `GET /v1/admin/diagnostics/audit` | 查询结构化安全与管控审计日志 |
 | `GET /v1/admin/jobs/indexes` | 查看在线 `CREATE INDEX` 异步回填任务状态 |
 
-在 Multi-Raft 模式下，管理请求需携带 `X-DB-Cluster-UUID` 和 `X-DB-Generation`。在 SQL 中，可用 `SHOW FULL PROCESSLIST` 或 `information_schema.processlist` 查看当前租户的活跃查询，用 `KILL QUERY <id>` 请求取消有权管理的查询，用 `information_schema.statement_stats` 查看当前租户的 SQL 摘要统计。
+在 Multi-Raft 模式下，管理请求需携带 `X-DB-Cluster-UUID` 和 `X-DB-Generation`。在 SQL 中，可用 `SHOW FULL PROCESSLIST` 或 `information_schema.processlist` 查看当前租户的活跃查询，用 `KILL QUERY <id>` 请求取消有权管理的查询，用 `information_schema.statement_stats` 查看当前租户的 SQL 摘要统计。自 v2.5.2 起，非租户级管理员（未获得 `*.*` 范围 `Admin` 权限的主体）在 `PROCESSLIST`、`KILL QUERY` 与 `SHOW STATUS` 中严格隔离至自身主体，在 `statement_stats` 中仅可见已授权数据库；慢查询日志与 `/v1/admin/diagnostics/slow-queries` 默认对 SQL 字面量归一化脱敏，避免泄露口令或敏感业务数据。
 
 ---
 
@@ -626,7 +626,7 @@ JSONL 每行是一条 `meta`、`ddl` 或 `row` 记录。行记录的 `columns`�
 
 `simpledb-cli dump` 通过服务端固定快照会话（`/v1/dump/sessions`）执行无损逻辑导出，具有以下保障：
 
-- **全局一致快照与防回收 Pin**：开始导出时自动选定已持久化的 `durable_lsn`（或校验显式 `--as-of-lsn` 未被 Compaction 回收，否则启动阶段立即报错），复用 `pin_snapshot` 保留快照直至导出完成或空闲超时（服务端默认 60 秒，可通过 `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS` 调整）。表结构、数据（含 `TEXT`/`BLOB`/离页 `JSON`）、自增号段上界、外键约束、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。
+- **全局一致快照与防回收 Pin**：开始导出时自动选定已持久化的 `durable_lsn`（或校验显式 `--as-of-lsn` 未被 Compaction 回收，否则启动阶段立即报错），复用 `pin_snapshot` 保留快照直至导出完成、空闲超时（默认 60 秒，可通过 `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS` 调整）或达到不可续期的会话最大生存期（默认 3600 秒，可通过 `SIMPLEDB_DUMP_SESSION_MAX_LIFETIME_SECS` 调整，防止长会话无限阻塞垃圾回收）。表结构、数据（含 `TEXT`/`BLOB`/离页 `JSON`）、自增号段上界、外键约束、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。
 - **分阶段无损恢复（自引用/循环外键 + 自增水位保护）**：备份按 **建表（不含外键，保留主键/唯一键/索引）→ 导入数据 → `ALTER TABLE ... AUTO_INCREMENT = N` 恢复序列水位 → `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...` 分批校验并恢复外键 → 视图与触发器** 顺序输出（SQL 与 JSONL 均支持）。自引用与跨表循环外键无需手工调整导入顺序，大表外键校验按列裁剪并分批读取以受控在默认 64 MiB 内存配额内，且自增水位只升不降并同步持久化，避免恢复后复用已删除的自增 ID。
 - **按主键 / `_rowid` 预算分批**：在存储扫描层限制每批行数与字节数，从上一批最后存储键继续推进（支持复合主键与无显式主键表的内部 `_rowid`），并将扫描、解码与序列化纳入每批内存预算。在默认 64 MiB 查询内存配额下大表导出仅增加批次数而不膨胀峰值内存；若单行本身超预算则明确报告表名和主键/`_rowid`。
 - **原子发布备份文件**：先写入目标路径同目录的隐藏临时文件，全部页读取、写入并 `sync_all` 成功后原子重命名为 `--output`；若中途读取失败、快照失效或磁盘写满，自动清理临时文件、释放服务端快照 Pin、保留原有备份文件完好并返回非零退出码。
@@ -854,8 +854,10 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 - **后台 Compaction I/O 限速**：启动节点时传入 `--compaction-io-limit-bps 67108864`（或环境变量 `SIMPLEDB_COMPACTION_IO_LIMIT_BPS` / JSON 配置 `storage.compaction_io_limit_bytes_per_sec`），平滑限制后台合并带宽，保障在线 P99 延迟。
 
 #### 3. 库/表级 RBAC 与 OIDC/JWT SSO
-- 在节点配置 `simpledb.json` 中启用 `oidc`（支持 `HS256`、`RS256`、`ES256` 与自动 JWKS 缓存刷新）；
-- 通过 `POST /v1/admin/tenants/{slug}/roles` 定义库/表通配权限角色（如 `public_*` 只读、`app.*` DML、`app.*` DDL 独立分离），签发绑定 `rbac_roles` 的 API Key 或通过 OIDC JWT `roles` Claim 映射权限；
+- 在节点配置 `simpledb.json` 中启用 `oidc`（支持 `HS256`、`RS256`、`ES256` 与自动 JWKS 缓存刷新）；自 v2.5.2 起，OIDC 强制要求配置 `audience` 或 `client_id` 且 JWT 携带非空 `sub`，发现文档强校验 `issuer` 匹配，外联客户端独立于集群 mTLS 且禁用 HTTP 重定向并拦截云元数据/内网 SSRF 地址；
+- 通过 `POST /v1/admin/tenants/{slug}/roles` 定义库/表通配权限角色（如 `public_*` 只读、`app.*` DML、`app.*` DDL 独立分离），签发绑定 `rbac_roles` 的 API Key 或通过 OIDC JWT `roles` Claim 映射权限；在 Multi-Raft 集群中，密钥吊销、租户停用与 RBAC 降权跨节点即时生效（含已开启交互事务的 `/v1/tx/commit`）；
+- 触发器在 `CREATE TRIGGER` 时即校验创建者对触发器体全部引用表的权限，触发执行时按 `调用者 ∩ 创建者`（`invoker ∩ definer`）权限交集运行，防止租户内存储型提权；显式 `X-SimpleDB-Tx-Id` 回执按认证主体隔离；
+- HTTP 服务端默认采用同源 CORS（不再默认开放通配 `*`；如需跨域，可通过 `SIMPLEDB_CORS_ALLOWED_ORIGINS` 指定逗号分隔源列表或 `*`），并为 `/ui` 与 `/v1/docs` 返回 `Content-Security-Policy`、`X-Frame-Options: DENY` 和 `Referrer-Policy: no-referrer` 安全响应头；
 - 打开 **SimpleDB Studio (`/ui`)** 连接弹窗，可切换 **OIDC SSO / JWT** 模式一键发起 PKCE S256 登录或粘贴 JWT，顶栏自动展示当前认证主体与角色。
 
 ### 9.4 内置性能压测工具

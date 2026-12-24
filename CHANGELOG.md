@@ -8,6 +8,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-25
+
+### Performance
+
+- **100x–1,383x SQL & Storage Hot-Path Acceleration (`simpledb-sql`, `simpledb-storage`, `simpledb-common`)**:
+  - **Composite Tuple `IN` Indexing & Hash Lookup (`simpledb-sql`)**: Multi-column tuple `IN` (`(a, b) IN ((...), ...)`) now pushes down directly to composite PK/secondary B-tree index prefix scans and uses O(1) `HashSet` lookup on unindexed paths.
+  - **PAX Direct `GROUP BY` & Top-N (`simpledb-sql`, `simpledb-storage`)**: Direct PAX columnar decoding and fast aggregation for `GROUP BY` / `HAVING` / Top-N scans, avoiding full-row materialization on unprojected columns.
+  - **`LEFT JOIN` Smaller-Left Hash Build & `FK ON DELETE CASCADE` Batch HashMap (`simpledb-sql`)**: Builds hash tables on the smaller left input for `LEFT JOIN` while preserving unmatched `NULL` rows, and replaces per-row child table scans during `ON DELETE CASCADE` with batch HashMap resolution.
+  - **Standalone `FastWrite` PK Updates & Lean Codebase (`simpledb-sql`, `simpledb-catalog`, `simpledb-router`, `simpledb-server`)**: Enabled standalone compiled fast-write PK updates (`UPDATE ... WHERE pk = ?`) and removed >4,200 lines of obsolete/dead code paths across crates while preserving full API and protocol compatibility.
+
+### Security
+
+- **Cross-Tenant & Intra-Tenant Privilege Isolation (`simpledb-common`, `simpledb-catalog`, `simpledb-sql`, `simpledb-server`, `simpledb-router`, `simpledb-sdk`)**:
+  - **Fixed `CHECK_CACHE` Cross-Tenant & Temp-Table Poisoning (`simpledb-sql`)**: Keyed `CHECK_CACHE` by full structural fingerprint (`db_id`, `table_id`, `schema_version`, table name, all column definitions/collations, and check constraint SQL) with strict structural equality verification on cache hit.
+  - **Eliminated Stored Privilege Escalation via `CREATE TRIGGER` (`simpledb-common`, `simpledb-catalog`, `simpledb-sql`)**: Validated trigger-body table privileges at `CREATE TRIGGER` time, persisted creator RBAC metadata (`definer_*`) on `TriggerSchema`, and intersected `invoker ∩ definer` via `TenantContext::with_privilege_ceiling` on every trigger invocation (including nested trigger chains).
+  - **Immediate Cross-Node Revocation, Suspension & RBAC Downgrade Enforcement (`simpledb-router`, `simpledb-catalog`, `simpledb-server`)**: Required `local_clock().is_ok()` for `can_lazy_begin()`, forced linearizable Meta snapshots after pre-auth whenever auth/OIDC is enabled or targeting non-default tenants, and re-validated live key existence, tenant status, and RBAC grants in `TenantReq::finalize` (including active interactive `/v1/tx/commit`).
+  - **Blocked All `__gidx_*` Shadow-Table Bypasses & Table-Scoped Admin Escalation (`simpledb-sql`)**: Rejected `__gidx_*` access on fast batch `INSERT`, `LOCK TABLES`, `CREATE TABLE ... LIKE`, and `FOREIGN KEY REFERENCES`; restricted `KILL QUERY` across principals and tenant-wide `PROCESSLIST`/`STATEMENT_STATS`/`SHOW STATUS` strictly to `*.*` tenant admins (`is_tenant_admin()`).
+  - **Fixed Rust SDK `SimpleDbClient::for_tenant` `admin_token` Leak (`simpledb-sdk`)**: Cleared `admin_token = None` when deriving tenant-scoped clients.
+  - **Closed Metadata Existence Oracles & Principal-Scoped `X-SimpleDB-Tx-Id` (`simpledb-sql`, `simpledb-server`)**: Authorized before table lookup in `DROP INDEX`, `ALTER INDEX`, and `stream_scan` without leaking hidden table names; scoped caller-supplied `X-SimpleDB-Tx-Id` receipts by principal hash.
+- **Transport, Protocol, OIDC, SSRF & DoS Hardening (`simpledb-consensus`, `simpledb-server`, `simpledb-mysql-proxy`, `simpledb-common`, `simpledb-sql`)**:
+  - **MySQL Proxy Conditional Comment (`/*!...*/`) Alignment (`simpledb-mysql-proxy`)**: Aligned `interceptor.rs` unconditionally with upstream `parser.rs` for all `/*!<digits> ... */` blocks, made leading comment unwrapping quote-aware, and handled mid-statement/trailing conditional comments across `EXPLAIN ANALYZE`, `FOR UPDATE`, `CREATE TEMPORARY TABLE`, and `COMMIT AND CHAIN`.
+  - **Zero-TSO Pre-Auth Anti-DoS Gate (`simpledb-router`, `simpledb-server`, `simpledb-catalog`)**: Verified admin tokens, OIDC JWTs in memory, API key syntax (`smdb_...`), and bounded per-slug/global miss-refresh rate limits before allocating Meta TSO snapshots on both bound and unbound requests.
+  - **External HTTP Client Isolation & OIDC/OTel Hardening (`simpledb-server`)**: Added `build_external_http_client` (no internal cluster mTLS client cert, redirects disabled) for OIDC/OTel/audit sinks; added `validate_oidc_url` blocking cloud metadata (`169.254.0.0/16`), link-local/private SSRF, plaintext remote HTTP, and URL credentials; enforced OIDC Discovery `issuer` matching, non-empty `sub`, and mandatory `audience`/`client_id`; redacted OIDC 401 errors and OTel export error URLs.
+  - **Internal Raft Replay Window, Sharding & Strict RPC Decoding (`simpledb-consensus`, `simpledb-server`)**: Extended `REPLAY_TTL_MS` to `2 * MAX_FRAME_SKEW_MS + 5s` (125s) with never-early-expire skew guard, expanded replay cache to `1,048,576` entries sharded by `(from, nonce)` across 16 shards with shared eviction watermarks, aligned RPC `MAX` with `FRAME_HEADER_LEN`, and enabled `.reject_trailing_bytes()` on `rpc::decode`.
+  - **Memory Accounting & Server Surface Hardening (`simpledb-sql`, `simpledb-common`, `simpledb-mysql-proxy`, `simpledb-server`)**: Charged `fast_bcast` `BuildOnly`/`ProbeStrInterner` to `CellBudget`, bounded `decode_binary_query_resp` pre-allocation, charged 64B per-entry overhead on `COM_STMT_SEND_LONG_DATA`, normalized SQL literals in slow-query logs, enforced hard non-renewable `max_lifetime_ms` on dump sessions (`SIMPLEDB_DUMP_SESSION_MAX_LIFETIME_SECS`), spawned the session/dump reaper in Native Multi-Raft mode, defaulted CORS to same-origin (`SIMPLEDB_CORS_ALLOWED_ORIGINS`), added `CSP`/`X-Frame-Options: DENY`/`Referrer-Policy: no-referrer` headers on `/ui` & `/v1/docs`, and replaced `innerHTML` with DOM `textContent` in `docs/docs.html`.
+
+### Fixed
+
+- **Native Multi-Raft DR Safety, Placement Deadlocks & Schema TOCTOU (`simpledb-server`, `simpledb-storage`, `simpledb-catalog`, `simpledb-router`, `simpledb-sql`)**:
+  - **Balanced Mode DR Archive Safety**: Stopped routing `Mode::Balanced` cuts through `strict_prefix` (preventing `Protocol::AsyncOneRtt` prepared transactions from being discarded as abandoned Strict prewrites on DR restore) and added a structural guard in `audit_archive` rejecting unsettled `AsyncOneRtt` prepares.
+  - **Cluster Placement Deadlock Recovery**: Allowed `Command::Cancel` on stalled `Intent::Join` (`Joining`) and `Intent::Maintain` (`Quiescing`/`Offline`) jobs and permitted `Command::Unavailable` for `Intent::Drain` in `Phase::Verifying` to transition cleanly to `Phase::Degraded`.
+  - **Fast-Path Schema-Version TOCTOU**: Added explicit `expected_schema: u64` validation across all 5 distributed fast read/write storage methods so concurrent DDL falls back safely instead of corrupting indexes or row projections.
+- **Distributed SQL, Vectorized Aggregation, DDL & Proxy Correctness (`simpledb-router`, `simpledb-sql`, `simpledb-server`, `simpledb-mysql-proxy`, `simpledb-consensus`, `simpledb-tso`)**:
+  - **Distributed `BatchKeys` Join on `UNSIGNED` PKs**: Aligned `UnsignedTinyInt`/`UnsignedSmallInt`/`UnsignedInt` key encoding to `Datum::Int64` (matching `Datum::cast_to`), fixing silent empty results on distributed joins.
+  - **`CellCoprCache` Isolation**: Blocked backtick-quoted volatile functions (`` `RAND`() ``, `` `NOW`() ``) from caching, keyed `CoprCacheKey` on `div_by_zero_null`, and propagated `DIV_BY_ZERO_NULL` into `olap_runtime()`.
+  - **Vectorized `PartialAgg` & Collated Operations**: Projected only referenced columns in `VecAggWorker::flush_fallback` with automatic async-blob fallback on `Unsupported`, aligned `TIME` vs `BLOB` hash-join domain to String, unified `Date`/`Timestamp`/`String` exact-comparison triggers and CI `GROUP_CONCAT(DISTINCT)` deduplication, and added periodic `budget.tick()` inside exact scans.
+  - **DDL & SQL Edge Cases**: Rejected dual `AUTO_INCREMENT` on implicit-rowid tables and `DROP PRIMARY KEY` when `AUTO_INCREMENT` is present; validated existing rows on `ADD COLUMN ... GENERATED VIRTUAL NOT NULL`; stripped non-`Ready` indexes and `is_global` on `CREATE TABLE LIKE`; validated cross-DB `RENAME` and source `SELECT` privileges before committing active interactive transactions; fixed `TRUNCATE` large-scale `u32` wrap and `SIGN` underflow on tiny `WideDecimal`; prevented `START TRANSACTION READ WRITE` from overriding `ro_user` in `simpledb-mysql-proxy`.
+  - **Additional Formal-Invariant Fixes**: Fixed multi-column `ENUM` partition pruning, `SPLIT PARTITION` logical range ordering, `UnsignedBigInt` route-hint hash parity, `EXPLAIN ANALYZE <DDL>` proxy classification, non-ASCII `StrIn` raw-predicate fallback, `patch_encoded_row` simultaneous evaluation, and added 1-to-1 property-based & 3-node Native Multi-Raft E2E tests (762 passing workspace tests, 0 clippy warnings).
+
 ## [2.5.1] - 2026-12-21
 
 ### Added

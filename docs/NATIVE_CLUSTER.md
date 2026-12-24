@@ -16,7 +16,7 @@ simpledb cluster validate-native --file deploy/native/cluster.example.json
 
 ## 共识运行时
 
-`simpledb-consensus` 使用 raft-rs 0.7 和 Raft Engine 0.4。每台节点的 Meta 与 Data 使用独立的 Tokio 运行时、同步日志引擎和发送预算。投票、心跳与 ReadIndex 保留发送并发，快照单独限流。内部请求和响应绑定清单摘要、代际、发送及接收节点、路径和随机请求标识，用集群密钥做 HMAC-SHA256 认证。HMAC 不提供内容保密，跨不可信网络须使用加密链路。认证密钥至少 32 字节，独立于 SQL 凭据。
+`simpledb-consensus` 使用 raft-rs 0.7 和 Raft Engine 0.4。每台节点的 Meta 与 Data 使用独立的 Tokio 运行时、同步日志引擎和发送预算。投票、心跳与 ReadIndex 保留发送并发，快照单独限流。内部请求和响应绑定清单摘要、代际、发送及接收节点、路径和随机请求标识，用集群密钥做 HMAC-SHA256 认证。自 v2.5.2 起，防重放窗口扩展至完整双倍偏斜窗口（125 秒，未过偏斜窗口条目永不提前过期），按 `(from, nonce)` 均匀分布到 16 分片（总容量 1,048,576 条）消除单热节点误拒，且所有生产内部 RPC 严格拒绝尾随字节（`reject_trailing_bytes`）。HMAC 不提供内容保密，跨不可信网络须使用加密链路。认证密钥至少 32 字节，独立于 SQL 凭据。
 
 同一个日志引擎中每组只能有一个写入者。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。自 v2.5.0 起，Data Raft 日志引擎默认开启 `prefill_for_recycle`（回收池上限 160 MiB、128 MiB 触发回收，可通过 `SIMPLEDB_RAFT_PREFILL_WAL=0` 关闭），减少写入热路径上的文件系统块分配抖动；Meta Raft 仍保持按需分配。自 v2.5.1 起，Raft Engine 默认启用 2 KiB WAL 批量压缩（`batch_compression_threshold`），并支持多 Data WAL 通道分片与 Balanced 模式错峰 L0 MemTable 冻结（各数据组按 `86%–114%` 错开阈值），进一步降低磁盘写入放大与刷盘毛刺。
 
@@ -273,7 +273,7 @@ SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py "
      --job-id "$JOB_ID" --isolation isolation.json > restore-report.json
    ```
 
-6. 核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 `RESTORE`，该文件只对指定部署清单有效。
+6. 核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。自 v2.5.2 起，Balanced 归档截断统一执行围栏轮次切换（`close_round` + `fence_groups`）并在 `audit_archive` 中显式拒绝未结算的 `AsyncOneRtt` 预写，避免 1-RTT 跨分片提交被误判丢弃。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 `RESTORE`，该文件只对指定部署清单有效。
 
 7. 使用新密钥和空卷按建群流程启动目标。每个初始投票副本把专属镜像、配置和 HardState 作为同一次同步写落盘。目标确认三票初始化，在 S3 发布并独立重放新基线后开放 SQL。重新执行 `inspect-archive` 校验目标前缀，再切流并让客户端显式新建会话。保留源代审计材料。丢失回执只能用原主体和原摘要查证，禁止重放猜测性的补写。
 
@@ -330,7 +330,7 @@ simpledb cluster membership "${PEER[@]}" status --job-id "$DRAIN"
 - `DRAIN` 使用另一 UUID，`LATEST` 为执行前重新读取的布局版本。预览列出组、原始和目标 peer、主机、预计字节、AZ 数及目标预留。实际执行重新校验。三个独立主机是硬约束。按整批操作预留，容量估计保守地为每个 D 计入共享日志文件体积、数据、在途写和安全余量。
 - `blocked` 是当前 Leader 最近一次探测的等待原因。通过 `job.phase`、`changes`、`completed` 和 `reserved` 区分等待进程、追平、换票和终态。`groups` 中的 `voters`、`learners`、`outgoing` 和 `config_index` 反映本机的真实配置。`epoch` 是业务路由版本，换票不改分区、默认 LS 或幂等桶。
 - 排空会摘除入口流量，保留事务收尾。快照、脱离连接的提交和次级处理结束后才封禁旧实例。原卷独占锁重新取得后，后继进程可清理该卷上一次运行的读者登记。M 先禁止旧实例登记，再由所有 D 提交围栏，最后移除保护。单纯失联不会释放读者。
-- 取消排空使用 `simpledb cluster membership "${PEER[@]}" cancel --job-id "$DRAIN" --revision "$CURRENT"`。每次重试前重读版本。进入联合配置前，目标组提交清除 learner 或阻止迟到指令的配置记录。已进入联合配置时先安全完成这一组，已完成组不回滚。
+- 取消排空或阻塞中的扩容/维护作业使用 `simpledb cluster membership "${PEER[@]}" cancel --job-id "$JOB" --revision "$CURRENT"`。每次重试前重读版本。进入联合配置前，目标组提交清除 learner 或阻止迟到指令的配置记录。已进入联合配置时先安全完成这一组，已完成组不回滚。自 v2.5.2 起，`Join`（`Joining` 阶段）与 `Maintain`（`Quiescing`/`Offline` 阶段）均支持 `cancel` 解除 `fleet.current` 占位，且 `Drain` 在 `Verifying` 阶段遇到第三副本失联时可通过健康监测自动上报 `Unavailable` 并收敛至 `Degraded`，避免调度队列永久死锁。
 - **只在 `job.phase=Completed` 且 `job.stop` 的代际、作业、节点、卷及运行实例均吻合时停机。** 排空末尾重查所有投票副本、实例保护和目标组清空，再回读对象存储的 `HEAD`，核对代际、活动根和接任发布者。M 在记录移除时再次校验同一份授权和提交任期。S3 无法验证时暂停签发，恢复后以同一作业继续。此检查只约束计划移除，Balanced 的普通提交沿用原规则。取消、超时、仅 SQL 未就绪都不能当作停机凭证。保留旧卷供诊断，禁止重用已退役节点或卷的 ID。
 
 ### 换票与日志连续性

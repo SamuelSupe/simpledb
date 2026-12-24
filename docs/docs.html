@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>SimpleDB v2.5.1 API Docs</title>
+  <title>SimpleDB v2.5.2 API Docs</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
   <style>
@@ -17,7 +17,7 @@
 </head>
 <body>
   <header>
-    <div><strong>SimpleDB v2.5.1</strong> &mdash; OpenAPI 3.1 Reference</div>
+    <div><strong>SimpleDB v2.5.2</strong> &mdash; OpenAPI 3.1 Reference</div>
     <div style="display:flex;gap:16px;align-items:center;">
       <a href="/ui">SQL Workbench (/ui)</a>
       <a href="/v1/openapi.json">Download openapi.json</a>
@@ -34,10 +34,28 @@
       const fb = document.getElementById('fallback');
       fb.style.display = 'block';
       fetch('/v1/openapi.json').then(r => r.json()).then(spec => {
-        fb.innerHTML = '<h2>' + spec.info.title + ' v' + spec.info.version + '</h2><p>' + spec.info.description + '</p>' +
-          Object.entries(spec.paths).flatMap(([p, ms]) => Object.entries(ms).map(([m, op]) =>
-            '<div class="ep"><span class="badge">' + m + '</span><code>' + p + '</code> &mdash; ' + (op.summary || '') + '</div>'
-          )).join('');
+        fb.textContent = '';
+        const h2 = document.createElement('h2');
+        h2.textContent = (spec.info && spec.info.title ? spec.info.title : 'SimpleDB API') + ' v' + (spec.info && spec.info.version ? spec.info.version : '');
+        fb.appendChild(h2);
+        const p = document.createElement('p');
+        p.textContent = (spec.info && spec.info.description) || '';
+        fb.appendChild(p);
+        Object.entries(spec.paths || {}).forEach(([path, ms]) => {
+          Object.entries(ms || {}).forEach(([m, op]) => {
+            const div = document.createElement('div');
+            div.className = 'ep';
+            const badge = document.createElement('span');
+            badge.className = 'badge';
+            badge.textContent = m;
+            const code = document.createElement('code');
+            code.textContent = path;
+            div.appendChild(badge);
+            div.appendChild(code);
+            div.appendChild(document.createTextNode(' \u2014 ' + ((op && op.summary) || '')));
+            fb.appendChild(div);
+          });
+        });
       });
     }
   </script>

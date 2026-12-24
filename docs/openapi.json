@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.5.1",
+    "version": "2.5.2",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
@@ -22,7 +22,7 @@
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
       "ClusterUuidHeader": { "name": "X-DB-Cluster-UUID", "in": "header", "required": false, "schema": { "type": "string", "format": "uuid" }, "description": "Bound Multi-Raft cluster UUID discovered from GET /v1/identity" },
       "GenerationHeader": { "name": "X-DB-Generation", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Bound Multi-Raft cluster generation discovered from GET /v1/identity (mismatch returns 409 GENERATION_MISMATCH)" },
-      "ClientTxIdHeader": { "name": "X-SimpleDB-Tx-Id", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Atomic transaction receipt ID resolvable via GET /v1/tx/status/{tx_id}" },
+      "ClientTxIdHeader": { "name": "X-SimpleDB-Tx-Id", "in": "header", "required": false, "schema": { "type": "string" }, "description": "Principal-scoped atomic transaction receipt ID resolvable via GET /v1/tx/status/{tx_id}" },
       "ReadonlyHeader": { "name": "X-DB-Readonly", "in": "header", "required": false, "schema": { "type": "string", "enum": ["1", "true"] }, "description": "Fast-path read-only hint for SELECT queries" },
       "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
       "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
