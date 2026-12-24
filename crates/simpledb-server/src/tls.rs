@@ -150,16 +150,22 @@ fns! {
             .http2_adaptive_window(true).no_gzip().no_zstd().pool_max_idle_per_host(max_idle).connect_timeout(Duration::from_secs(conn_s));
         apply_client_tls(b, ctls)?.build().map_err(|e| int_err(format!("build HTTP client: {e}")))
     }
-    pub fn build_internal_h2_client(
-        ctls: Option<&ClientTlsConfig>, max_idle: usize, conn_s: u64, req_timeout: Option<Duration>,
-    ) -> DbResult<reqwest::Client> {
-        ensure_crypto_provider(); let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15))
-            .http2_adaptive_window(true).http2_keep_alive_interval(Some(Duration::from_secs(15)))
-            .http2_keep_alive_timeout(Duration::from_secs(5)).http2_keep_alive_while_idle(true).no_gzip().no_zstd()
-            .pool_max_idle_per_host(max_idle).connect_timeout(Duration::from_secs(conn_s));
-        if ctls.is_none() { b = b.http2_prior_knowledge(); }
-        if let Some(t) = req_timeout { b = b.timeout(t); }
-        apply_client_tls(b, ctls)?.build().map_err(|e| int_err(format!("build internal H2 client: {e}")))
+    /// SEC-10: Outbound HTTP client for external integrations (OIDC, OTel, audit webhooks).
+    /// Never attaches internal cluster mTLS client certificates and disables HTTP redirects
+    /// to prevent SSRF redirect chains and cross-host credential/certificate leakage.
+    pub fn build_external_http_client(max_idle: usize, conn_s: u64) -> DbResult<reqwest::Client> {
+        ensure_crypto_provider();
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
+            .http2_adaptive_window(true)
+            .no_gzip()
+            .no_zstd()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(max_idle)
+            .connect_timeout(Duration::from_secs(conn_s))
+            .build()
+            .map_err(|e| int_err(format!("build external HTTP client: {e}")))
     }
 }
 afns! {

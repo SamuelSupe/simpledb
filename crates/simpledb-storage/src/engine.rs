@@ -113,13 +113,12 @@ def_struct! {
         fenced: Arc<AtomicBool>, apply_lock: SyncMutex<()>, locks: [AsyncMutex<()>; 3],
         flush_notify: Arc<Notify>, compact_notify: Arc<Notify>, durable_notify: Notify, atoms: [AtomicU64; 8],
         commit_queue: Arc<CommitQueue>, wal_ring: WalRingBuffer,
-        repl_tx: broadcast::Sender<ReplicationEvent>, safe_ts_hint_tx: watch::Sender<(u64, Lsn, u64)>, shutdown: AtomicBool,
+        repl_tx: broadcast::Sender<ReplicationEvent>, shutdown: AtomicBool,
         watermark_fn: RwLock<Option<WatermarkFn>>, io_limiter: CompactionIoLimiter,
         sst_refs: RwLock<Option<(String, Arc<dyn crate::split::SstRefTracker>)>>,
         mem_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
         tracked_mem_bytes: AtomicU64,
         _mem_waker: Option<Arc<dyn Fn() + Send + Sync>>,
-        bg_runtime: Option<tokio::runtime::Handle>,
         split_barrier_mid: AtomicU64,
         last_compact_scan_amp: SyncMutex<(u64, u64)>,
     }
@@ -163,6 +162,9 @@ tokio::task_local! { pub static FINAL_DML: (); }
 // Scoped only to the final commit of a terminal HTTP transaction endpoint
 // (`/v1/tx/commit`, `/v1/tx/batch`) where the request `Frame` is immediately dropped.
 tokio::task_local! { pub static FINAL_TX: (); }
+// Set on multi-statement scripts (`/v1/query`) and multi-query batches (`/v1/query/batch`)
+// so intermediate commits refresh the request `Frame` instead of poisoning it for later statements.
+tokio::task_local! { pub static MULTI_STMT: (); }
 define_storage_engine! {
     ro {
         commit_batch(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability) -> Lsn; advance_lsn_at_least(_min: Lsn) -> Lsn;
@@ -221,7 +223,12 @@ define_storage_engine! {
         /// Optional 0/1-hop linearizable leader-lease PK point read bypassing Meta TSO.
         /// Returns `Ok(Some((read_ts, value_opt)))` if satisfied directly under an active leader lease,
         /// or `Ok(None)` to fall back transparently to the standard Meta TSO snapshot path.
-        async fn try_fast_lease_point_get(&self, _uk: &[u8], _min_lsn: Option<Lsn>) -> R<Option<(Lsn, Option<B>)>> {
+        async fn try_fast_lease_point_get(
+            &self,
+            _uk: &[u8],
+            _expected_schema: u64,
+            _min_lsn: Option<Lsn>,
+        ) -> R<Option<(Lsn, Option<B>)>> {
             Ok(None)
         }
         /// Optional 0/1-hop linearizable leader-lease single-partition PK range LIMIT scan bypassing
@@ -234,6 +241,7 @@ define_storage_engine! {
             _limit: usize,
             _reverse: bool,
             _col_mask: Option<&[bool]>,
+            _expected_schema: u64,
             _min_lsn: Option<Lsn>,
         ) -> R<Option<(Lsn, Vec<(B, B)>)>> {
             Ok(None)
@@ -241,9 +249,11 @@ define_storage_engine! {
         /// Materialize a lazy request-scoped storage snapshot (if any) before general SQL execution.
         async fn ensure_snapshot(&self) -> R<()> { Ok(()) }
         /// Optional 0/1-hop single-shard fast conditional PK insert bypassing Meta TSO.
+        #[allow(clippy::too_many_arguments)]
         async fn try_fast_single_insert(
             &self,
             _tid: Tid,
+            _expected_schema: u64,
             _row_key: B,
             _row_val: B,
             _receipt_id: &str,
@@ -253,9 +263,11 @@ define_storage_engine! {
         }
         /// Optional 0/1-hop single-shard leader-side atomic PK Read-Modify-Write bypassing Meta TSO
         /// and pre-read RPCs while folding concurrent hot-key updates inside a single Raft wave.
+        #[allow(clippy::too_many_arguments)]
         async fn try_fast_atomic_update(
             &self,
             _tid: Tid,
+            _expected_schema: u64,
             _row_key: B,
             _expected_cols: u16,
             _patches: &[simpledb_common::codec::RowColPatch],
@@ -267,9 +279,11 @@ define_storage_engine! {
         /// Optional 0/1-hop single-shard leader-side multi-row conditional INSERT bypassing Meta
         /// TSO, local LockManager, and per-replica SHA-256 Plan digests when all rows route to
         /// one shard in Balanced mode.
+        #[allow(clippy::too_many_arguments)]
         async fn try_fast_single_shard_batch_insert(
             &self,
             _tid: Tid,
+            _expected_schema: u64,
             _rows: Vec<(B, B)>,
             _extra_writes: Vec<(B, B)>,
             _receipt_id: &str,
@@ -552,24 +566,24 @@ def_fns! {
     /// Phase 2.5: Exact per-key check whether ANY SST in `levels[start_li..]` could contain a
     /// version strictly newer than `hit_ts` (restores full MemTable/L0/Ln read early-exit even
     /// after zero-copy splits while preserving 100% L0/L1/L2 ts-inversion safety).
-    fn deeper_level_can_beat(m: &Mf, start_li: usize, uk: &[u8], hit_ts: Lsn) -> bool {
+    fn deeper_level_can_beat(m: &Mf, start_li: usize, uk: &[u8], hit_ts: Lsn, read_ts: Lsn) -> bool {
         if m.levels_max_ts_from(start_li) <= hit_ts { return false; }
         let cf = crate::manifest::classify_cf(uk); for (off, lvl) in m.levels.iter().skip(start_li).enumerate() {
             let li = start_li + off; if m.level_max_ts(li) <= hit_ts { continue; }
             let sl = level_slice(lvl, m.level_is_disjoint(li), uk, uk, true);
-            if sl.iter().any(|s| s.max_ts > hit_ts && s.matches_cf(cf) && sst_overlaps(s, uk, uk, true, u64::MAX) && clip_allows(m, &s.id, uk)) {
+            if sl.iter().any(|s| s.max_ts > hit_ts && s.matches_cf(cf) && sst_overlaps(s, uk, uk, true, read_ts) && clip_allows(m, &s.id, uk)) {
                 return true;
             }
         }
         false
     }
-    fn any_sst_can_beat(m: &Mf, uk: &[u8], hit_ts: Lsn) -> bool {
+    fn any_sst_can_beat(m: &Mf, uk: &[u8], hit_ts: Lsn, read_ts: Lsn) -> bool {
         if m.max_sst_ts <= hit_ts { return false; }
         let cf = crate::manifest::classify_cf(uk);
-        if m.l0_ssts.iter().any(|s| s.max_ts > hit_ts && s.matches_cf(cf) && sst_overlaps(s, uk, uk, true, u64::MAX) && clip_allows(m, &s.id, uk)) {
+        if m.l0_ssts.iter().any(|s| s.max_ts > hit_ts && s.matches_cf(cf) && sst_overlaps(s, uk, uk, true, read_ts) && clip_allows(m, &s.id, uk)) {
             return true;
         }
-        deeper_level_can_beat(m, 0, uk, hit_ts)
+        deeper_level_can_beat(m, 0, uk, hit_ts, read_ts)
     }
     async fn drop_large_mem(m: Arc<MemTable>) -> R<()> { ret_if!(m.approx_size() < 1 << 20, Ok(())); blocking("reclaim mem", move || drop(m)).await }
     fn wal_path_for(meta: &dyn Mcb, ep: Epoch, seq: u64) -> String { pick!(meta.uses_epoch_paths() => epoch_wal_path(ep, seq) ; wal_path(seq)) }
@@ -719,9 +733,9 @@ impl LsmCore {
         // after zero-copy splits while still catching any cross-level timestamp inversion.
         async fn probe_levels_into(&self, m: &Mf, uk: &[u8], ts: Lsn, pt: &Pt<'_>, best: &mut Option<Hit>) -> R<()> {
             let no_split_history = m.sst_clips.is_empty() && m.applied_split_refs.is_empty(); for (li, lvl) in m.levels.iter().enumerate() {
-                if let Some((hit_ts, _)) = *best && (no_split_history || !deeper_level_can_beat(m, li, uk, hit_ts)) { return Ok(()); }
+                if let Some((hit_ts, _)) = *best && (no_split_history || !deeper_level_can_beat(m, li, uk, hit_ts, ts)) { return Ok(()); }
                 let sl = level_slice(lvl, m.level_is_disjoint(li), uk, uk, true); self.probe_ssts_into(m, sl, uk, ts, pt, best).await?;
-                if let Some((hit_ts, _)) = *best && (no_split_history || !deeper_level_can_beat(m, li + 1, uk, hit_ts)) { return Ok(()); }
+                if let Some((hit_ts, _)) = *best && (no_split_history || !deeper_level_can_beat(m, li + 1, uk, hit_ts, ts)) { return Ok(()); }
             }
             Ok(())
         }
@@ -755,59 +769,64 @@ impl LsmCore {
                 check_gc_wm(&g.2, ts, None)?;
                 let has_ssts = g.has_ssts();
                 let has_split = !g.2.sst_clips.is_empty() || !g.2.applied_split_refs.is_empty();
-                let mut miss: Vec<usize> = Vec::new();
+                let mut miss: Vec<(usize, bool)> = Vec::new();
                 for (i, &uk) in keys.iter().enumerate() {
                     cont_if!(is_dropped(&g.2.dropped_tenants, uk, ts));
                     match g.get_mem(uk, ts) {
                         Some((hit_ts, Ev::Put(_))) => {
-                            if !has_split || !has_ssts || !any_sst_can_beat(&g.2, uk, hit_ts) {
+                            if !has_split || !has_ssts || !any_sst_can_beat(&g.2, uk, hit_ts, ts) {
                                 return Ok(true);
                             }
-                            miss.push(i);
+                            miss.push((i, true));
                         }
                         Some((hit_ts, Ev::Delete)) => {
-                            if has_split && has_ssts && any_sst_can_beat(&g.2, uk, hit_ts) {
-                                miss.push(i);
+                            if has_split && has_ssts && any_sst_can_beat(&g.2, uk, hit_ts, ts) {
+                                miss.push((i, false));
                             }
                         }
                         None => {
                             if has_ssts {
-                                miss.push(i);
+                                miss.push((i, false));
                             }
                         }
                     }
                 }
                 ret_if!(miss.is_empty(), Ok(false));
                 // Fast SST range prune over `[lo, hi]` before leaving the read lock.
-                let (lo, hi) = min_max_keys(miss.iter().map(|&i| keys[i])).unwrap();
+                let (lo, hi) = min_max_keys(miss.iter().map(|&(i, _)| keys[i])).unwrap();
                 let any_sst_overlap = g.2.l0_ssts.iter().any(|s| sst_overlaps(s, lo, hi, true, ts))
                     || g.2.levels.iter().enumerate().any(|(li, lvl)| {
                         level_slice(lvl, g.2.level_is_disjoint(li), lo, hi, true)
                             .iter()
                             .any(|s| sst_overlaps(s, lo, hi, true, ts))
                     });
-                ret_if!(!any_sst_overlap, Ok(false));
+                if !any_sst_overlap {
+                    return Ok(miss.iter().any(|&(_, is_mem_put)| is_mem_put));
+                }
                 // Narrow down to only keys that individually overlap at least one SST.
-                let filtered: Vec<usize> = miss
-                    .into_iter()
-                    .filter(|&i| {
-                        let uk = keys[i];
-                        let cf = crate::manifest::classify_cf(uk);
-                        g.2.l0_ssts.iter().any(|s| {
-                            s.matches_cf(cf)
-                                && sst_overlaps(s, uk, uk, true, ts)
-                                && clip_allows(&g.2, &s.id, uk)
-                        }) || g.2.levels.iter().enumerate().any(|(li, lvl)| {
-                            level_slice(lvl, g.2.level_is_disjoint(li), uk, uk, true)
-                                .iter()
-                                .any(|s| {
-                                    s.matches_cf(cf)
-                                        && sst_overlaps(s, uk, uk, true, ts)
-                                        && clip_allows(&g.2, &s.id, uk)
-                                })
-                        })
-                    })
-                    .collect();
+                let mut filtered: Vec<usize> = Vec::with_capacity(miss.len());
+                for (i, is_mem_put) in miss {
+                    let uk = keys[i];
+                    let cf = crate::manifest::classify_cf(uk);
+                    let overlaps = g.2.l0_ssts.iter().any(|s| {
+                        s.matches_cf(cf)
+                            && sst_overlaps(s, uk, uk, true, ts)
+                            && clip_allows(&g.2, &s.id, uk)
+                    }) || g.2.levels.iter().enumerate().any(|(li, lvl)| {
+                        level_slice(lvl, g.2.level_is_disjoint(li), uk, uk, true)
+                            .iter()
+                            .any(|s| {
+                                s.matches_cf(cf)
+                                    && sst_overlaps(s, uk, uk, true, ts)
+                                    && clip_allows(&g.2, &s.id, uk)
+                            })
+                    });
+                    if overlaps {
+                        filtered.push(i);
+                    } else if is_mem_put {
+                        return Ok(true);
+                    }
+                }
                 ret_if!(filtered.is_empty(), Ok(false));
                 (filtered, g.2.clone())
             };
@@ -892,9 +911,15 @@ impl LsmCore {
             };
             let has_upper = !active_mems.is_empty() || !eager.is_empty() || !groups.is_empty();
             type HtapShadow = Option<std::collections::HashMap<B, (u64, bool)>>;
-            let (mut shadowed, overlay_puts): (HtapShadow, Vec<(B, B, B)>) = if !has_upper {
-                (None, Vec::new())
-            } else {
+            // When `mvcc_read_ts` is present, Percolator owns the two-phase HTAP cursor:
+            // build `(htap_shadow, htap_overlay)` once over `[swk, ewk)` on Pass 1 and
+            // reuse `htap_shadow` across any `PutDataRef` pause/resume passes so bottom_run
+            // is never re-emitted and upper MemTable/L0 deltas are never dropped.
+            let reuse_mvcc_htap = mvcc_read_ts.as_ref().is_some_and(|(_, st)| st.htap_ready);
+            let (mut local_shadowed, overlay_puts): (HtapShadow, Vec<(B, B, B)>) =
+                if reuse_mvcc_htap || !has_upper {
+                    (None, Vec::new())
+                } else {
                 if !opts.unordered {
                     return Ok(false);
                 }
@@ -977,13 +1002,28 @@ impl LsmCore {
                 if bail_fallback {
                     return Ok(false);
                 }
-                if let (Some(cts), Some((_, st))) = (max_fcts, mvcc_read_ts.as_mut()) {
-                    st.max_future_cts = Some(st.max_future_cts.map_or(cts, |p| p.max(cts)));
+                if let Some((_, st)) = mvcc_read_ts.as_mut() {
+                    if let Some(cts) = max_fcts {
+                        st.max_future_cts = Some(st.max_future_cts.map_or(cts, |p| p.max(cts)));
+                    }
+                    st.htap_shadow = Some(sh);
+                    st.htap_overlay = puts;
+                    st.htap_ready = true;
+                    (None, Vec::new())
+                } else {
+                    (Some(sh), puts)
                 }
-                (Some(sh), puts)
             };
             let bypass = opts.bypass_cache;
-            let (zp, zc) = (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone());
+            // INV-LSM-1: Disable ZoneMap block skipping when split history exists (`sst_clips` or
+            // `applied_split_refs` non-empty) so a newer version in bottom_run can never be skipped
+            // to unmask an older overwritten version in an upper level.
+            let allow_zm = m.sst_clips.is_empty() && m.applied_split_refs.is_empty();
+            let (zp, zc) = if allow_zm {
+                (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone())
+            } else {
+                (None, None)
+            };
             let mut cur = SstCursor::concat_opts(
                 self.store.clone(),
                 self.cache.clone(),
@@ -996,13 +1036,33 @@ impl LsmCore {
             );
             self.scan_amp.range_scans.fetch_add(1, RLX);
             let mut stopped = false;
-            let vk = cur
-                .visit_single_pax_or_kv(
+            let vk = if let Some((rt, st)) = mvcc_read_ts.as_mut() {
+                let mut shadow = st.htap_shadow.take();
+                let res = cur
+                    .visit_single_pax_or_kv(
+                        ts,
+                        s,
+                        e,
+                        Some((*rt, &mut **st)),
+                        shadow.as_mut(),
+                        |item| {
+                            let cont = on_item(item)?;
+                            if !cont {
+                                stopped = true;
+                            }
+                            Ok(cont)
+                        },
+                    )
+                    .await;
+                st.htap_shadow = shadow;
+                res?
+            } else {
+                cur.visit_single_pax_or_kv(
                     ts,
                     s,
                     e,
-                    mvcc_read_ts.as_mut().map(|(rt, st)| (*rt, &mut **st)),
-                    shadowed.as_mut(),
+                    None,
+                    local_shadowed.as_mut(),
                     |item| {
                         let cont = on_item(item)?;
                         if !cont {
@@ -1011,19 +1071,18 @@ impl LsmCore {
                         Ok(cont)
                     },
                 )
-                .await?;
+                .await?
+            };
             if vk > 0 {
                 self.scan_amp.internal_keys.fetch_add(vk, RLX);
             }
             if !stopped && !overlay_puts.is_empty() {
-                let mut overlay_st = crate::sstable::MvccPaxState::default();
-                let sh_ref = shadowed.as_ref();
+                let sh_ref = local_shadowed.as_ref();
                 for (sh_key, uk, vb) in &overlay_puts {
                     if sh_ref.is_some_and(|sh| sh.get(sh_key).is_some_and(|&(_, bw)| bw)) {
                         continue;
                     }
-                    let st_opt = mvcc_read_ts.is_some().then_some(&mut overlay_st);
-                    if !on_item(crate::sstable::PaxOrKv::Kv(uk.as_ref(), vb.as_ref(), st_opt))? {
+                    if !on_item(crate::sstable::PaxOrKv::Kv(uk.as_ref(), vb.as_ref(), None))? {
                         break;
                     }
                 }
@@ -1083,11 +1142,11 @@ impl LsmCore {
             let (mut best, m) = {
                 let g = self.state.read(); check_gc_wm(&g.2, ts, None)?;
                 ret_if!(is_dropped(&g.2.dropped_tenants, uk, ts), Ok(None)); let hit = g.get_mem(uk, ts); if let Some((hit_ts, _)) = hit
-                    && ((g.2.sst_clips.is_empty() && g.2.applied_split_refs.is_empty()) || !any_sst_can_beat(&g.2, uk, hit_ts))
+                    && ((g.2.sst_clips.is_empty() && g.2.applied_split_refs.is_empty()) || !any_sst_can_beat(&g.2, uk, hit_ts, ts))
                 { return Ok(hit); }
                 ret_if!(!g.has_ssts(), Ok(hit)); (hit, g.2.clone())
             }; let pt = Pt::new(uk, ts); self.probe_ssts_into(&m, &m.l0_ssts, uk, ts, &pt, &mut best).await?; if let Some((hit_ts, _)) = best
-                && ((m.sst_clips.is_empty() && m.applied_split_refs.is_empty()) || !deeper_level_can_beat(&m, 0, uk, hit_ts))
+                && ((m.sst_clips.is_empty() && m.applied_split_refs.is_empty()) || !deeper_level_can_beat(&m, 0, uk, hit_ts, ts))
             { return Ok(best); }
             self.probe_levels_into(&m, uk, ts, &pt, &mut best).await?; Ok(best)
         }
@@ -1227,7 +1286,7 @@ impl LsmCore {
                 let (has_ssts, has_split) = (g.has_ssts(), !g.2.sst_clips.is_empty() || !g.2.applied_split_refs.is_empty());
                 for (i, uk) in keys.iter().enumerate() {
                     cont_if!(is_dropped(&g.2.dropped_tenants, uk, ts)); match g.get_mem(uk, ts) {
-                        Some((hit_ts, val)) if has_split && has_ssts && any_sst_can_beat(&g.2, uk, hit_ts) => { miss.push((i, Some((hit_ts, val)))); }
+                        Some((hit_ts, val)) if has_split && has_ssts && any_sst_can_beat(&g.2, uk, hit_ts, ts) => { miss.push((i, Some((hit_ts, val)))); }
                         Some((_, Ev::Put(b))) => out[i] = Some(b), None if has_ssts => miss.push((i, None)), _ => {}
                     }
                 }
@@ -1437,7 +1496,7 @@ impl LsmCore {
                     cont_if!(scf.is_some_and(|c| c != cf) || best.as_ref().is_some_and(|(t, _)| *t >= *mts) || clip.is_some_and(|c| !c.allows_key(uk)));
                     self.probe_one(f, &pt, &mut best).await?;
                 }
-                if best.is_none() || (!no_split && deeper_level_can_beat(&m, 0, uk, best.as_ref().unwrap().0)) {
+                if best.is_none() || (!no_split && deeper_level_can_beat(&m, 0, uk, best.as_ref().unwrap().0, ts)) {
                     self.probe_levels_into(&m, uk, ts, &pt, &mut best).await?;
                 }
                 when!(let Some((_, Ev::Put(b))) = best => out[i] = Some(b));
@@ -1517,9 +1576,10 @@ impl LsmCore {
                 return Ok(());
             }
             // Stage 4 MVCC ZoneMap safety: ONLY allow block skipping on the bottom-most non-overlapping
-            // SST(s) when `sst_clips` is empty, guaranteeing no upper-level update can ever be skipped
-            // to unmask an older stale version in a deeper level.
-            let bottom_ids: std::collections::HashSet<String> = if opts.zone_preds.is_some() && m.sst_clips.is_empty() {
+            // SST(s) when no split history exists (`sst_clips` and `applied_split_refs` both empty),
+            // guaranteeing no upper-level update can ever be skipped to unmask an older stale version.
+            let bottom_ids: std::collections::HashSet<String> =
+                if opts.zone_preds.is_some() && m.sst_clips.is_empty() && m.applied_split_refs.is_empty() {
                 if let Some((last_lvl, dis)) = groups.last() {
                     if last_lvl.len() == 1 || *dis {
                         last_lvl.iter().map(|x| x.id.clone()).collect()
@@ -1982,17 +2042,8 @@ impl Drop for PrimaryStorage {
 impl PrimaryStorage {
     def_fns! {
         pub async fn open(cfg: StorageConfig) -> R<Arc<Self>> { Self::open_with_lease_context(cfg, 0, None).await }
-        pub async fn open_with_lease_term(cfg: StorageConfig, term: u64) -> R<Arc<Self>> { Self::open_with_lease_context(cfg, term, None).await }
         pub fn subscribe_replication(&self) -> broadcast::Receiver<ReplicationEvent> { self.inner.repl_tx.subscribe() }
-        pub fn subscribe_safe_ts_hint(&self) -> watch::Receiver<(u64, Lsn, u64)> { self.inner.safe_ts_hint_tx.subscribe() }
-        pub fn publish_safe_ts_hint(&self, safe_ts: u64, req_lsn: Lsn, gc_sp: u64) {
-            self.inner.safe_ts_hint_tx.send_if_modified(|cur| {
-                let next = (cur.0.max(safe_ts), cur.1.max(req_lsn), cur.2.max(gc_sp)); if next != *cur { *cur = next; true } else { false }
-            });
-        }
-        pub fn get_wal_from_ring(&self, seq: u64) -> Option<B> { self.inner.wal_ring.get(seq) }
         pub(crate) fn object_store(&self) -> &Osc { &self.inner.core.store }
-        pub fn object_store_client(&self) -> Osc { self.inner.core.store.clone() }
         pub(crate) fn object_store_config(&self) -> &simpledb_common::config::ObjectStoreConfig { &self.inner.core.cfg.object_store }
         /// Attach a shared-SST reference-count tracker (Phase 2.5) for safe Zero-Copy Split S3 GC.
         pub fn set_sst_ref_tracker(&self, holder_id: impl Into<String>, tracker: Arc<dyn crate::split::SstRefTracker>) {
@@ -2007,17 +2058,11 @@ impl PrimaryStorage {
             ).await
         }
         pub fn is_fenced(&self) -> bool { self.inner.check_unfenced().is_err() }
-        pub fn admits_commits(&self) -> bool { self.admission.try_read().is_ok() && !self.is_fenced() }
         pub fn mark_fenced(&self) { self.mark_fenced_for("retired"); }
         pub fn mark_fenced_for(&self, reason: &'static str) { self.inner.fence_once(reason, None); }
         pub fn current_manifest_snapshot(&self) -> Arc<Mf> { self.inner.core.state.read().2.clone() }
-        pub async fn wait_for_wal_progress(&self) { self.inner.commit_queue.wait_for_progress().await; }
+        pub async fn any_live_key_exists(&self, keys: &[&[u8]], ts: Lsn) -> R<bool> { self.inner.core.any_live_key_exists(keys, ts).await }
         pub fn durable_wal_seq(&self) -> u64 { self.inner.p(P_DUR_WAL) }
-        /// Serializes the last enqueue with a controlled handoff, including writes that
-        /// passed the HTTP/gRPC admission checks before draining began.
-        pub async fn pause_commits(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-            self.admission.write().await
-        }
         pub async fn drain_commit_queue(&self) -> R<()> {
             let (tx, rx) = oneshot::channel();
             when!(self.commit_tx.send(CommitItem::Drain(tx)).is_err() => self.inner.fence_and_notify(); return Err(E::WriterFenced));
@@ -2096,11 +2141,6 @@ impl PrimaryStorage {
         }
         /// Expose the underlying `TieredCache` so sibling shards or warm demotion can share L1/L2 cache.
         pub fn tiered_cache(&self) -> Tc { self.inner.core.cache.clone() }
-        /// Gracefully fence this Primary and demote in-place to a live warm `ReplicaStorage`
-        /// preserving 100% of the warm L1/NVMe-Slab L2 `TieredCache` (no zombie 503 Primary).
-        pub async fn demote_to_replica(&self) -> R<Arc<ReplicaStorage>> {
-            self.demote_to_replica_with_hooks(StorageRuntimeHooks { shared_cache: Some(self.inner.core.cache.clone()), mem_budget: self.inner.mem_budget.clone(), bg_runtime: self.inner.bg_runtime.clone() }).await
-        }
         /// Close a primary whose commit queue has already been drained, or whose lease was lost.
         pub fn retire_primary(&self) {
             self.mark_fenced(); self.inner.shutdown.store(true, REL);
@@ -2195,8 +2235,8 @@ impl PrimaryStorage {
                 lease_fence: std::sync::OnceLock::new(), core, manifest_coord: mc, meta_backend: meta, writer_epoch: ep, fenced,
                 apply_lock: SyncMutex::new(()), locks: [(); 3].map(|_| AsyncMutex::new(())), flush_notify: fnf.clone(), compact_notify: cnf.clone(), durable_notify: Notify::new(),
                 atoms: [mseq, max_ts, max_ms, max_ts, max_ts, 0, 0, max_ts].map(AtomicU64::new), commit_queue: cq, wal_ring: WalRingBuffer::new(ring_b),
-                repl_tx, safe_ts_hint_tx: watch::channel((0, 0, 0)).0, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
-                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, bg_runtime: hooks.bg_runtime, split_barrier_mid: AtomicU64::new(0),
+                repl_tx, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
+                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, split_barrier_mid: AtomicU64::new(0),
                 last_compact_scan_amp: SyncMutex::new((0, 0)),
             });
             let _ = inner.core.scan_amp_waker.set(cnf.clone());
@@ -2797,7 +2837,6 @@ impl Drop for ReplicaStorage {
     }
 }
 impl ReplicaStorage {
-    pub fn applied_wal_seq(&self) -> u64 { self.last_wal_seq.load(ACQ) }
     def_fns! {
         pub async fn open(cfg: StorageConfig) -> R<Arc<Self>> { Self::open_with_shared_cache(cfg, None).await }
         pub async fn open_with_shared_cache(cfg: StorageConfig, shared_cache: Option<Tc>) -> R<Arc<Self>> {
@@ -2861,12 +2900,6 @@ impl ReplicaStorage {
             // Phase 2 (STRICTLY AFTER A_VIS advances): apply lock Deletes/updates & clear dropped tenants.
             replay_wal_lock_ops(&self.core.lock_table, seg); for &(tid, _) in &seg.dropped_tenants { self.core.lock_table.clear_tenant(tid); }
             self.flush_pending_safe_ts(); vis
-        }
-        pub fn observe_safe_ts_hint(&self, safe_ts: u64, req_lsn: Lsn, gc_sp: u64) {
-            when!(gc_sp > 0 => self.set_global_gc_safepoint(gc_sp)); ret_if!(safe_ts == 0, ()); if !self.advance_replica_safe_ts(safe_ts, req_lsn) {
-                let mut g = self.pending_safe_ts.lock(); if safe_ts > g.0 { *g = (safe_ts, req_lsn); }
-                drop(g); self.flush_pending_safe_ts();
-            }
         }
         fn flush_pending_safe_ts(&self) {
             let (ts, req) = *self.pending_safe_ts.lock(); when!(ts > 0 && self.advance_replica_safe_ts(ts, req) => {
@@ -3008,11 +3041,7 @@ impl_storage_engine! {
             }
         }
         async fn visit_raw_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
-            let mut em = false;
-            match self.core.visit_puts_seek(s, e, ts, &mut |k, v, sb| { em = true; f(k, v, sb) }).await {
-                Err(E::Storage(_)) if !em && ts >= self.min_retained_gc_ts() => { let _ = self.sync_once().await; self.core.visit_puts_seek(s, e, ts, f).await }
-                o => o,
-            }
+            self.visit_raw_puts_seek_opts(s, e, ts, &crate::sstable::ScanOpts::default(), f).await
         }
         async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
             let mut em = false;

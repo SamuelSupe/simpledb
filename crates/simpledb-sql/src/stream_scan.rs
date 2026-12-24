@@ -218,6 +218,7 @@ pub(crate) async fn try_start_stream_select(
     if args.is_some() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) { return Ok(None); }
     let (eff_db, tbl_name) = resolve_db_and_table(&opts.database, name)?;
     if eff_db.eq_ignore_ascii_case("information_schema") || eff_db.eq_ignore_ascii_case("performance_schema") { return Ok(None); }
+    tenant.check_privilege(&eff_db, Some(&tbl_name), Privilege::Select)?;
     if sel.selection.as_ref().is_some_and(is_window_or_unsafe_expr) { return Ok(None); }
     if let Some(m) = opts.min_lsn { eng.wait_for_lsn(m, lsn_wait).await?; }
     let snap_pin = txn.pin_read_snapshot_owned(); let (snap_lsn, is_as_of) = if let Some(as_of) = opts.as_of_lsn {
@@ -227,6 +228,7 @@ pub(crate) async fn try_start_stream_select(
         (as_of, true)
     } else { (snap_pin.read_ts(), false) }; eng.ensure_external_read_durable(snap_lsn).await?;
     let Some(schema) = cat.get_local_table_arc_at(tenant.tenant_id, &eff_db, &tbl_name, None, is_as_of.then_some(snap_lsn)).await? else { return Ok(None); };
+    cat.table_locks.check(tenant.tenant_id, &eff_db, &schema.name, false)?;
     tenant.check_privilege(&eff_db, Some(&schema.name), Privilege::Select)?; let table_alias = alias.as_ref().map(|a| ident_name(&a.name));
     let Some((scope, projs, columns)) = build_scope_and_cols(&schema, table_alias.as_deref(), &sel.projection) else { return Ok(None); };
     if sel.selection.as_ref().is_some_and(|p| !all_cols_in_scope(p, &scope)) { return Ok(None); }
@@ -272,7 +274,7 @@ pub(crate) async fn try_start_stream_select(
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
             Ok(StreamBatch { rows, _mem: reserve_batch_mem(&query_used, &tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
         };
-        let run_fut = STATEMENT_MICROS.scope(qos.statement_micros, async {
+        let run_fut = crate::qos::CURRENT_DATABASE.scope(eff_db_c.clone(), STATEMENT_MICROS.scope(qos.statement_micros, async {
             if limit == Some(0) { return Ok(()); }
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
             let ctx = ExecCtx {
@@ -427,7 +429,7 @@ pub(crate) async fn try_start_stream_select(
             }
             if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(batch)?)).await; }
             Ok(())
-        });
+        }));
         let outcome: DbResult<()> = if _aq_guard.cancel.load(Ordering::Acquire) {
             Err(DbError::QueryCancelled("query execution was interrupted".into()))
         } else {

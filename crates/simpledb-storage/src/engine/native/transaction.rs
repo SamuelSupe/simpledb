@@ -1261,6 +1261,12 @@ pub fn audit_archive(
             }
             match status {
                 Status::Prepared(_, receipt) => {
+                    // BUG-C1: `Protocol::AsyncOneRtt` transactions commit once all participants
+                    // are prepared without a separate coordinator verdict record; they MUST NEVER
+                    // be archived as abandoned Strict prepares.
+                    if p.protocol == Protocol::AsyncOneRtt {
+                        return Err(cor("unsettled AsyncOneRtt prepare in archive"));
+                    }
                     let redo = txs
                         .redo
                         .get(&id)

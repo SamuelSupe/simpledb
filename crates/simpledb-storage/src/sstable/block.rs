@@ -1245,6 +1245,14 @@ impl DecodedBlock {
             DecodedBlockKind::Pax(pax) => pax.lookup_latest_projected(uk, read_ts, col_mask),
         }
     }
+    /// Return whether the last internal key in this block is strictly greater than `(uk, ts)`.
+    pub fn last_key_gt(&self, uk: &[u8], ts: Lsn) -> R<bool> {
+        match &self.inner {
+            DecodedBlockKind::Empty => Ok(false),
+            DecodedBlockKind::Kv(kv) => kv.last_key_gt(uk, ts),
+            DecodedBlockKind::Pax(pax) => pax.last_key_gt(uk, ts),
+        }
+    }
     /// Return the last internal key in this block (for fast range/seek bounds checks).
     pub fn last_key(&self) -> R<Option<Vec<u8>>> {
         match &self.inner {
@@ -1255,8 +1263,59 @@ impl DecodedBlock {
     }
 }
 
+/// Zero-allocation inline key scratch buffer (64B stack fast path, spills to heap only for large keys).
+struct StackKeyBuf {
+    stack: [u8; 64],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+impl StackKeyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { stack: [0u8; 64], len: 0, heap: None }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match &self.heap {
+            Some(v) => v.as_slice(),
+            None => &self.stack[..self.len],
+        }
+    }
+}
+
+trait KeySink {
+    fn truncate(&mut self, n: usize);
+    fn extend_from_slice(&mut self, src: &[u8]);
+}
+impl KeySink for Vec<u8> {
+    #[inline(always)]
+    fn truncate(&mut self, n: usize) { Vec::truncate(self, n); }
+    #[inline(always)]
+    fn extend_from_slice(&mut self, src: &[u8]) { Vec::extend_from_slice(self, src); }
+}
+impl KeySink for StackKeyBuf {
+    #[inline(always)]
+    fn truncate(&mut self, n: usize) {
+        if let Some(v) = &mut self.heap { v.truncate(n); } else { self.len = self.len.min(n); }
+    }
+    #[inline(always)]
+    fn extend_from_slice(&mut self, src: &[u8]) {
+        if let Some(v) = &mut self.heap {
+            v.extend_from_slice(src);
+        } else if self.len + src.len() <= self.stack.len() {
+            self.stack[self.len..self.len + src.len()].copy_from_slice(src);
+            self.len += src.len();
+        } else {
+            let mut v = Vec::with_capacity(self.len + src.len());
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.extend_from_slice(src);
+            self.heap = Some(v);
+        }
+    }
+}
+
 #[inline]
-fn step_kv_entry(buf: &[u8], pos: &mut usize, key_buf: &mut Vec<u8>) -> R<(bool, usize, usize)> {
+fn step_kv_entry<K: KeySink>(buf: &[u8], pos: &mut usize, key_buf: &mut K) -> R<(bool, usize, usize)> {
     let shared = get_varu32(buf, pos)? as usize;
     let unshared = get_varu32(buf, pos)? as usize;
     let val_packed = get_varu32(buf, pos)? as usize;
@@ -1270,7 +1329,7 @@ fn step_kv_entry(buf: &[u8], pos: &mut usize, key_buf: &mut Vec<u8>) -> R<(bool,
 }
 
 #[inline]
-fn step_pax_key(buf: &[u8], pos: &mut usize, key_buf: &mut Vec<u8>) -> R<()> {
+fn step_pax_key<K: KeySink>(buf: &[u8], pos: &mut usize, key_buf: &mut K) -> R<()> {
     let shared = get_varu32(buf, pos)? as usize;
     let unshared = get_varu32(buf, pos)? as usize;
     key_buf.truncate(shared);
@@ -1313,18 +1372,29 @@ impl KvBlock {
     fn lookup_latest(&self, uk: &[u8], read_ts: Lsn) -> R<Option<(Lsn, Ev)>> {
         ret_if!(self.count == 0, Ok(None));
         let start_r = self.find_restart_group(uk, read_ts)?;
-        let (mut pos, mut idx, mut key_buf) = (self.restart_offset(start_r), start_r * self.restart_interval, Vec::with_capacity(64));
+        let (mut pos, mut idx, mut key_buf) = (self.restart_offset(start_r), start_r * self.restart_interval, StackKeyBuf::new());
         while idx < self.count && pos < self.restarts_offset {
             let (is_put, vstart, vend) = step_kv_entry(&self.buf, &mut pos, &mut key_buf)?;
             idx += 1;
-            if cmp_ik(&key_buf, uk, read_ts).is_lt() { continue; }
-            let (ek, kts) = decode_mvcc_key(&key_buf)?;
+            let kb = key_buf.as_slice();
+            if cmp_ik(kb, uk, read_ts).is_lt() { continue; }
+            let (ek, kts) = decode_mvcc_key(kb)?;
             if ek == uk && kts <= read_ts {
                 return Ok(Some((kts, if is_put { Ev::Put(self.buf.slice(vstart..vend)) } else { Ev::Delete })));
             }
             return Ok(None);
         }
         Ok(None)
+    }
+    fn last_key_gt(&self, uk: &[u8], ts: Lsn) -> R<bool> {
+        ret_if!(self.count == 0, Ok(false));
+        let last_r = self.restart_count - 1;
+        let (mut pos, mut idx, mut key_buf) = (self.restart_offset(last_r), last_r * self.restart_interval, StackKeyBuf::new());
+        while idx < self.count && pos < self.restarts_offset {
+            let _ = step_kv_entry(&self.buf, &mut pos, &mut key_buf)?;
+            idx += 1;
+        }
+        Ok(cmp_ik(key_buf.as_slice(), uk, ts).is_gt())
     }
     fn last_key(&self) -> R<Option<Vec<u8>>> {
         ret_if!(self.count == 0, Ok(None));
@@ -1473,13 +1543,6 @@ impl PaxBlock {
         Ok(())
     }
 
-    /// Reconstruct the exact bit-identical SST value bytes for row index `ri`
-    /// (raw SQL row for `PAX_MODE_DIRECT_ROW`, or full `MvccWrite::PutInline` wrapper
-    /// for `PAX_MODE_MVCC_INLINE_ROW`).
-    pub fn reconstruct_row_into(&self, ri: usize, out: &mut Vec<u8>) -> R<()> {
-        self.reconstruct_row_projected_into(ri, None, out)
-    }
-
     pub fn reconstruct_row_projected(&self, ri: usize, col_mask: Option<&[bool]>) -> R<B> {
         let cap = match col_mask {
             Some(m) => m.iter().filter(|&&b| b).count() * 12 + self.col_count + 2,
@@ -1517,13 +1580,14 @@ impl PaxBlock {
     ) -> R<Option<(Lsn, Ev)>> {
         ret_if!(self.count == 0, Ok(None));
         let start_r = self.find_key_restart_group(uk, read_ts)?;
-        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(start_r), start_r * self.key_restart_interval, Vec::with_capacity(64));
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(start_r), start_r * self.key_restart_interval, StackKeyBuf::new());
         while idx < self.count && pos < self.key_restarts_offset {
             step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
             let ri = idx;
             idx += 1;
-            if cmp_ik(&key_buf, uk, read_ts).is_lt() { continue; }
-            let (ek, kts) = decode_mvcc_key(&key_buf)?;
+            let kb = key_buf.as_slice();
+            if cmp_ik(kb, uk, read_ts).is_lt() { continue; }
+            let (ek, kts) = decode_mvcc_key(kb)?;
             return if ek == uk && kts <= read_ts {
                 Ok(Some((kts, Ev::Put(self.reconstruct_row_projected(ri, col_mask)?))))
             } else {
@@ -1531,6 +1595,16 @@ impl PaxBlock {
             };
         }
         Ok(None)
+    }
+    fn last_key_gt(&self, uk: &[u8], ts: Lsn) -> R<bool> {
+        ret_if!(self.count == 0, Ok(false));
+        let last_r = self.key_restart_count - 1;
+        let (mut pos, mut idx, mut key_buf) = (self.key_restart_offset(last_r), last_r * self.key_restart_interval, StackKeyBuf::new());
+        while idx < self.count && pos < self.key_restarts_offset {
+            step_pax_key(&self.key_buf, &mut pos, &mut key_buf)?;
+            idx += 1;
+        }
+        Ok(cmp_ik(key_buf.as_slice(), uk, ts).is_gt())
     }
     fn last_key(&self) -> R<Option<Vec<u8>>> {
         ret_if!(self.count == 0, Ok(None));

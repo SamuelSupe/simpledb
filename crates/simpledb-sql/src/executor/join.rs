@@ -63,9 +63,28 @@ fns! {
     }
     // BUG-72 + R5-Q8: Allowlist strictly non-error-raising expressions for JOIN filter pushdown.
     pub(super) fn extract_pushed_join_filter(factor: &Tf, sel: Option<&E>, uniq: &StrSet) -> Option<E> {
+        extract_pushed_join_filter_ex(factor, sel, uniq, None, None, None)
+    }
+    pub(super) fn extract_pushed_join_filter_ex(
+        factor: &Tf,
+        sel: Option<&E>,
+        uniq: &StrSet,
+        unique_cols: Option<&HashMap<String, String>>,
+        using_cols: Option<&StrSet>,
+        schema: Option<&Schema>,
+    ) -> Option<E> {
         use sqlparser::ast::UnaryOperator as Uo;
         let (we, Tf::Table { name, alias, .. }) = (sel?, factor) else { return None; };
         let eff = lc(&alias.as_ref().map_or_else(|| object_name_last(name), |a| ident_name(&a.name))); ret_if!(!uniq.contains(&eff) => None);
+        let col_is_json = |e: &E| -> bool {
+            let Some(sc) = schema else { return false; };
+            let col_name = match e {
+                E::CompoundIdentifier(ids) if ids.len() == 2 && eq_ci(&ids[0].value, &eff) => &ids[1].value,
+                E::Identifier(id) if unique_cols.and_then(|m| m.get(&lc(&id.value))).is_some_and(|o| o == &eff) => &id.value,
+                _ => return false,
+            };
+            sc.column_index(col_name).is_some_and(|ci| matches!(sc.columns[ci].data_type, Dt::Json))
+        };
         let mut conjs = Vec::new(); collect_top_and_conjuncts(we, &mut conjs); conjs.into_iter().filter(|c| {
                 ret_if!(expr_has_subquery(c) || !is_deterministic_expr(c) => false); let mut has_ref = false; visit_expressions(*c, |sub| match sub {
                     E::BinaryOp { op: Bo::And | Bo::Or | Bo::Eq | Bo::NotEq | Bo::Lt | Bo::LtEq | Bo::Gt | Bo::GtEq | Bo::Spaceship,.. }
@@ -76,8 +95,28 @@ fns! {
                     | E::Between { .. } | E::In { target: InTarget::List(_), .. }
                     | E::Like { escape_char: None, .. } | E::ILike { escape_char: None, .. }
                     | E::Nested(_) | E::Collate { .. } | E::Value(_) => Cf::Continue(()),
+                    E::TypedString { .. } if crate::planner::eval_const(sub).is_some() => Cf::Continue(()),
+                    E::Function(f) if crate::expr::parse_in_set_call(sub).is_some() => {
+                        let _ = f; Cf::Continue(())
+                    }
+                    E::Function(f) if object_name_last(&f.name).eq_ignore_ascii_case("JSON_EXTRACT") => {
+                        let args = fn_arg_exprs(&f.args);
+                        let valid_path = args.get(1).and_then(|p| crate::planner::eval_const(p))
+                            .is_some_and(|d| matches!(d, D::String(s) if simpledb_common::jsonb::JsonPath::parse(&s).is_ok()));
+                        if args.len() == 2 && col_is_json(args[0]) && valid_path { Cf::Continue(()) } else { Cf::Break(()) }
+                    }
                     E::UnaryOp { op: Uo::Plus | Uo::Minus, expr } if matches!(expr.as_ref(), E::Value(_)) => { Cf::Continue(()) }
                     E::CompoundIdentifier(ids) if ids.len() == 2 && eq_ci(&ids[0].value, &eff) => { has_ref = true; Cf::Continue(()) }
+                    E::Identifier(id) => {
+                        let k = lc(&id.value);
+                        if using_cols.is_some_and(|uc| uc.contains(&k))
+                            || unique_cols.and_then(|m| m.get(&k)).is_some_and(|owner| owner == &eff)
+                        {
+                            has_ref = true; Cf::Continue(())
+                        } else {
+                            Cf::Break(())
+                        }
+                    }
                     _ => Cf::Break(()),
                 }).is_continue() && has_ref
             }).cloned().reduce(and_expr)
@@ -146,9 +185,13 @@ pub(super) async fn estimate_filtered_rows_cbo(ctx: &Ctx<'_>, s: &Schema, filter
 items! { type CboIn<'a> = (&'a Tf, &'a [PendingJoin<'a>], Option<&'a E>, &'a StrSet, &'a StrSet); }
 afns! {
     pub(super) async fn plan_cbo_joins<'a>(cx: &Ctx<'_>, tx: OptTx<'_>, i: CboIn<'a>) -> Res<Option<CboPlan<'a>>> {
+        plan_cbo_joins_ex(cx, tx, i, false).await
+    }
+    pub(super) async fn plan_cbo_joins_ex<'a>(cx: &Ctx<'_>, tx: OptTx<'_>, i: CboIn<'a>, force_comma: bool) -> Res<Option<CboPlan<'a>>> {
         let (ctx, (first_rel, pending, sel, ual, ctes)) = (cx, i);
         ret_if!(pending.is_empty() || pending.len() > 6 || pending.iter().any(|(_, k, _)| *k != Jk::Inner)); let n = 1 + pending.len();
-        let (mut nodes, mut alias_map) = (Vec::with_capacity(n), HashMap::with_capacity(n));
+        let (mut raw_nodes, mut alias_map) = (Vec::with_capacity(n), HashMap::with_capacity(n));
+        let mut col_owners: HashMap<String, Option<String>> = HashMap::new();
         for (idx, factor) in std::iter::once(first_rel).chain(pending.iter().map(|(r, _, _)| *r)).enumerate()
         {
             let Tf::Table { name, alias, .. } = factor else { return Ok(None); }; ret_if!(is_info_schema_name(ctx, name).is_some());
@@ -157,9 +200,20 @@ afns! {
             ret_if!(!ual.contains(&eff) || (ctx.view_depth == 0 && crate::session::has_temp_table(&eff_db, &tn)));
             let Some(schema) = ctx.table_arc_at(&eff_db, &tn, tx).await? else { return Ok(None); };
             ensure!(schema.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", schema.name));
-            let pushed_filter = extract_pushed_join_filter(factor, sel, ual);
+            for col in &schema.columns {
+                if schema.has_implicit_rowid && col.name == "_rowid" { continue; }
+                let ck = lc(&col.name);
+                col_owners.entry(ck).and_modify(|v| *v = None).or_insert_with(|| Some(eff.clone()));
+            }
+            alias_map.insert(eff, idx);
+            raw_nodes.push((factor, tn, schema, al));
+        }
+        let unique_cols: HashMap<String, String> = col_owners.into_iter().filter_map(|(k, v)| v.map(|o| (k, o))).collect();
+        let mut nodes = Vec::with_capacity(n);
+        for (factor, tn, schema, al) in raw_nodes {
+            let pushed_filter = extract_pushed_join_filter_ex(factor, sel, ual, Some(&unique_cols), None, Some(&schema));
             let est_rows = estimate_filtered_rows_cbo(ctx, &schema, pushed_filter.as_ref()).await;
-            let (scope, types) = (table_scope(&schema, al.as_deref()), table_col_types(&schema)); alias_map.insert(eff, idx);
+            let (scope, types) = (table_scope(&schema, al.as_deref()), table_col_types(&schema));
             nodes.push(CboNode { factor, table_name: tn, schema, scope, types, pushed_filter, est_rows });
         }
         let mut conjuncts = Vec::new(); for &(_, _, on_opt) in pending {
@@ -176,6 +230,31 @@ afns! {
                     }
                     _ => Cf::Continue(()),
                 }).is_continue(); ret_if!(!ok); conjuncts.push((p.clone(), mask));
+            }
+        }
+        // For comma joins, also lift non-subquery multi-table WHERE join predicates into CBO edges.
+        if force_comma && let Some(we) = sel {
+            let mut wparts = Vec::new();
+            collect_top_and_conjuncts(we, &mut wparts);
+            for p in wparts {
+                if expr_has_subquery(p) { continue; }
+                let mut mask = 0u8;
+                let ok = visit_expressions(p, |sub| match sub {
+                    E::CompoundIdentifier(ids) => {
+                        if ids.len() != 2 { return Cf::Break(()); }
+                        let Some(&ti) = alias_map.get(&lc(&ids[0].value)) else { return Cf::Break(()) };
+                        if nodes[ti].schema.column_index(&ids[1].value).is_none() { return Cf::Break(()); }
+                        mask |= 1u8 << ti; Cf::Continue(())
+                    }
+                    E::Identifier(id) => {
+                        let mut hits = nodes.iter().enumerate().filter(|(_, nd)| nd.schema.column_index(&id.value).is_some());
+                        match (hits.next(), hits.next()) { (Some((ti, _)), None) => { mask |= 1u8 << ti; Cf::Continue(()) } _ => Cf::Break(()) }
+                    }
+                    _ => Cf::Continue(()),
+                }).is_continue();
+                if ok && mask.count_ones() >= 2 {
+                    conjuncts.push((p.clone(), mask));
+                }
             }
         }
         let driving_idx = (0..nodes.len()).min_by_key(|&i| (nodes[i].est_rows, i)).unwrap();
@@ -204,7 +283,7 @@ afns! {
             joined |= 1u8 << chosen; cur_sc = combine_scopes(&cur_sc, &nodes[chosen].scope, cur_ty.len());
             cur_ty.extend(nodes[chosen].types.iter().cloned()); steps.push(CboJoinStep(chosen, step_on));
         }
-        ret_if!(driving_idx == 0 && steps.iter().enumerate().all(|(i, st)| st.0 == i + 1)); Ok(Some(CboPlan { nodes, driving_idx, steps }))
+        ret_if!(!force_comma && driving_idx == 0 && steps.iter().enumerate().all(|(i, st)| st.0 == i + 1)); Ok(Some(CboPlan { nodes, driving_idx, steps }))
     }
 }
 items! {
@@ -239,6 +318,23 @@ impl<'a> FromCtx<'a> {
     fn eval_extra_comma_joins_boxed<'b>(self, tx: OptMutTx<'b>, sel: &'b Select, ual: &'b StrSet, l: Rel) -> BoxFut<'b, Res<Rel>> where 'a: 'b {
         Box::pin(self.eval_extra_comma_joins(tx, sel, ual, l))
     }
+    #[inline(never)]
+    fn eval_twj_using_boxed<'b>(self, tx: OptMutTx<'b>, item: &'b Twj, sel: Option<&'b E>, ual: &'b StrSet, join_limit: OptU) -> BoxFut<'b, Res<FromOut>> where 'a: 'b {
+        Box::pin(self.eval_twj_using(tx, item, sel, ual, join_limit))
+    }
+    #[inline(never)]
+    fn eval_cbo_joins_boxed<'b>(
+        self, tx: OptMutTx<'b>, target: (&'b Tf, &'b [PendingJoin<'b>], Option<&'b E>, &'b StrSet), final_jlim: OptU, force_comma: bool,
+    ) -> BoxFut<'b, Res<Option<FromOut>>> where 'a: 'b {
+        Box::pin(self.eval_cbo_joins(tx, target, final_jlim, force_comma))
+    }
+    #[inline(never)]
+    fn eval_comma_cbo_boxed<'b>(self, tx: OptMutTx<'b>, sel: &'b Select, ual: &'b StrSet) -> BoxFut<'b, Res<Option<FromOut>>> where 'a: 'b {
+        Box::pin(async move {
+            let pending: Vec<PendingJoin<'_>> = sel.from.iter().skip(1).map(|f| (&f.relation, Jk::Inner, None)).collect();
+            self.eval_cbo_joins(tx, (&sel.from[0].relation, &pending, sel.selection.as_ref(), ual), None, true).await
+        })
+    }
     afns! {
         async fn load_r_fast(self, tx: OptMutTx<'_>, sp: JoinStep<'_>, l: &Rel) -> Res<Option<Rel>> {
             let (rel, kind, on_expr, r_pushed) = sp; ret_if!(self.1.is_some() || !matches!(kind, Jk::Inner | Jk::Left));
@@ -246,6 +342,10 @@ impl<'a> FromCtx<'a> {
             let (l_rows, l_scope, l_types) = l; let (r_scope, r_types) = (table_scope(&rs, alias_name.as_deref()), table_col_types(&rs));
             ret_if!(l_rows.is_empty() => Ok(Some((Vec::new(), r_scope, r_types))));
             let Some(on_e) = on_expr.filter(|_| l_rows.len() <= INLJ_MAX_DRIVING_ROWS) else { return Ok(None); };
+            if l_rows.len() > 256 {
+                let (_, r_est) = table_stats_and_rows(self.0, &rs).await;
+                ret_if!(r_est < (l_rows.len() as u64).saturating_mul(4));
+            }
             ret_if!(r_pushed.is_some() && matches!(choose_access_path(&rs, r_pushed), Ap::PkPointGet { .. }));
             let cs = combine_scopes(l_scope, &r_scope, l_types.len());
             let Some(plan) = choose_inlj(&rs, (l_types, l_scope), (&r_types, &r_scope), &cs, on_e) else { return Ok(None); };
@@ -283,44 +383,103 @@ impl<'a> FromCtx<'a> {
                 Some(fast) => fast, None => { self.load_factor_boxed(t, (sp.0, sp.3, None, None)).await?.0 }
             }; exec_join(self.0, sp.1, l, r, sp.2, lim)
         }
+        async fn eval_cbo_joins(
+            self, mut tx: OptMutTx<'_>, (first_rel, pending, sel, ual): (&Tf, &[PendingJoin<'_>], Option<&E>, &StrSet), final_jlim: OptU, force_comma: bool,
+        ) -> Res<Option<FromOut>> {
+            let cte_keys: StrSet = self.3.keys().cloned().collect();
+            let Some(cbo) = plan_cbo_joins_ex(self.0, tx.as_deref(), (first_rel, pending, sel, ual, &cte_keys), force_comma).await? else {
+                return Ok(None);
+            };
+            let drv = &cbo.nodes[cbo.driving_idx];
+            let mut l = self.load_factor_boxed(tx.as_deref_mut(), (drv.factor, drv.pushed_filter.as_ref(), None, None)).await?.0;
+            let (mut offs, n_steps) = (vec![0usize; cbo.nodes.len()], cbo.steps.len());
+            for (si, step) in cbo.steps.iter().enumerate() {
+                let rn = &cbo.nodes[step.0];
+                offs[step.0] = l.2.len();
+                let step_lim = (si + 1 == n_steps).then_some(final_jlim).flatten();
+                let spec = (rn.factor, Jk::Inner, step.1.as_ref(), rn.pushed_filter.as_ref());
+                l = self.join_step(tx.as_deref_mut(), spec, step_lim, l).await?;
+            }
+            let (mut orig_b, mut orig_t, mut perm) = (Vec::new(), Vec::new(), Vec::new());
+            for (ti, n) in cbo.nodes.iter().enumerate() {
+                let (base, roff) = (orig_t.len(), offs[ti]);
+                orig_b.extend(n.scope.bindings.iter().cloned().map(|mut b| { b.index += base; b }));
+                perm.extend((0..n.types.len()).map(|c| roff + c));
+                orig_t.extend(n.types.iter().cloned());
+            }
+            let remapped = l.0.into_iter().map(|mut r| { perm.iter().map(|&s| std::mem::replace(&mut r[s], D::Null)).collect() }).collect();
+            Ok(Some(((remapped, Scope { bindings: orig_b }, orig_t), false, false)))
+        }
+        async fn eval_twj_using(self, mut tx: OptMutTx<'_>, item: &Twj, sel: Option<&E>, ual: &StrSet, join_limit: OptU) -> Res<FromOut> {
+            let final_jlim = sel.is_none().then_some(join_limit).flatten();
+            let last_right = item.joins.iter().rposition(|j| {
+                join_using_cols(&j.join_operator).map(|(k, _)| k)
+                    .or_else(|| join_kind_and_on(&j.join_operator).0)
+                    .is_some_and(Jk::preserves_right)
+            });
+            let all_inner_using = item.joins.iter().all(|j| matches!(join_using_cols(&j.join_operator), Some((Jk::Inner, _))));
+            let first_using_cols: Option<StrSet> = (last_right.is_none()).then(|| {
+                item.joins.iter()
+                    .filter_map(|j| join_using_cols(&j.join_operator))
+                    .filter(|(k, _)| matches!(k, Jk::Inner | Jk::Left))
+                    .flat_map(|(_, cs)| cs.iter().map(|c| lc(&object_name_last(c))))
+                    .collect()
+            });
+            let first_pushed = (last_right.is_none()).then(|| {
+                extract_pushed_join_filter_ex(&item.relation, sel, ual, None, first_using_cols.as_ref(), None)
+            }).flatten();
+            let (mut l, _, _) = self.load_factor_boxed(tx.as_deref_mut(), (&item.relation, first_pushed.as_ref(), None, None)).await?;
+            let n = item.joins.len();
+            for (ji, j) in item.joins.iter().enumerate() {
+                let step_lim = (ji + 1 == n).then_some(final_jlim).flatten();
+                if let Some((k, ucols)) = join_using_cols(&j.join_operator) {
+                    let u_set: Option<StrSet> = (all_inner_using && !k.preserves_left() && last_right.is_none_or(|lr| lr <= ji))
+                        .then(|| ucols.iter().map(|c| lc(&object_name_last(c))).collect());
+                    let r_pushed = (!k.preserves_left() && last_right.is_none_or(|lr| lr <= ji))
+                        .then(|| extract_pushed_join_filter_ex(&j.relation, sel, ual, None, u_set.as_ref(), None))
+                        .flatten();
+                    let r_eff = match &j.relation {
+                        Tf::Table { name, alias, .. } => Some(alias.as_ref().map_or_else(|| object_name_last(name), |a| ident_name(&a.name))),
+                        _ => None,
+                    };
+                    let synth_on = r_eff.and_then(|re| {
+                        ucols.iter().map(|uc| {
+                            let uname = object_name_last(uc);
+                            let uid = Ident::new(uname.clone());
+                            let l_bind = l.1.bindings.iter().find(|b| eq_ci(&b.col_name, &uname))?;
+                            let l_expr = match &l_bind.table_alias {
+                                Some(la) => E::CompoundIdentifier(vec![Ident::new(la.clone()), uid.clone()]),
+                                None => E::Identifier(uid.clone()),
+                            };
+                            let r_expr = E::CompoundIdentifier(vec![Ident::new(re.clone()), uid]);
+                            Some(E::BinaryOp { left: Box::new(l_expr), op: Bo::Eq, right: Box::new(r_expr) })
+                        }).collect::<Option<Vec<_>>>()?.into_iter().reduce(and_expr)
+                    });
+                    let r = match self.load_r_fast_boxed(tx.as_deref_mut(), (&j.relation, k, synth_on.as_ref(), r_pushed.as_ref()), &l).await? {
+                        Some(fast) => fast,
+                        None => self.load_factor_boxed(tx.as_deref_mut(), (&j.relation, r_pushed.as_ref(), None, None)).await?.0,
+                    };
+                    l = exec_join_using(self.0, k, l, r, ucols, step_lim)?;
+                } else {
+                    let (Some(k), on_expr) = join_kind_and_on(&j.join_operator) else { return Err(unsup!("join type: {:?}", j.join_operator)); };
+                    let r_pushed = (!k.preserves_left() && last_right.is_none_or(|lr| lr <= ji))
+                        .then(|| extract_pushed_join_filter(&j.relation, sel, ual)).flatten();
+                    l = self.join_step(tx.as_deref_mut(), (&j.relation, k, on_expr, r_pushed.as_ref()), step_lim, l).await?;
+                }
+            }
+            Ok((l, false, false))
+        }
         async fn eval_twj(self, mut tx: OptMutTx<'_>, inp: TwjIn<'_>) -> Res<FromOut> {
             let (item, sel, single, ual, (early_limit, join_limit, order_hint)) = inp;
-            let has_using = item.joins.iter().any(|j| join_using_cols(&j.join_operator).is_some());
-            if has_using {
-                let final_jlim = sel.is_none().then_some(join_limit).flatten();
-                let (mut l, _, _) = self.load_factor_boxed(tx.as_deref_mut(), (&item.relation, None, None, None)).await?;
-                let n = item.joins.len();
-                for (ji, j) in item.joins.iter().enumerate() {
-                    let step_lim = (ji + 1 == n).then_some(final_jlim).flatten();
-                    if let Some((k, ucols)) = join_using_cols(&j.join_operator) {
-                        let r = self.load_factor_boxed(tx.as_deref_mut(), (&j.relation, None, None, None)).await?.0;
-                        l = exec_join_using(self.0, k, l, r, ucols, step_lim)?;
-                    } else {
-                        let (Some(k), on_expr) = join_kind_and_on(&j.join_operator) else { return Err(unsup!("join type: {:?}", j.join_operator)); };
-                        l = self.join_step(tx.as_deref_mut(), (&j.relation, k, on_expr, None), step_lim, l).await?;
-                    }
-                }
-                return Ok((l, false, false));
+            if item.joins.iter().any(|j| join_using_cols(&j.join_operator).is_some()) {
+                return self.eval_twj_using_boxed(tx, item, sel, ual, join_limit).await;
             }
             let mut pending = Vec::new();
-            push_joins(&mut pending, &item.joins)?; let final_jlim = sel.is_none().then_some(join_limit).flatten(); if !single && self.1.is_none() {
-                let cte_keys: StrSet = self.3.keys().cloned().collect();
-                if let Some(cbo) = plan_cbo_joins(self.0, tx.as_deref(), (&item.relation, &pending, sel, ual, &cte_keys)).await? {
-                    let drv = &cbo.nodes[cbo.driving_idx];
-                    let mut l = self.load_factor_boxed(tx.as_deref_mut(), (drv.factor, drv.pushed_filter.as_ref(), None, None)).await?.0;
-                    let (mut offs, n_steps) = (vec![0usize; cbo.nodes.len()], cbo.steps.len()); for (si, step) in cbo.steps.iter().enumerate() {
-                        let rn = &cbo.nodes[step.0]; offs[step.0] = l.2.len(); let step_lim = (si + 1 == n_steps).then_some(final_jlim).flatten();
-                        let spec = (rn.factor, Jk::Inner, step.1.as_ref(), rn.pushed_filter.as_ref());
-                        l = self.join_step(tx.as_deref_mut(), spec, step_lim, l).await?;
-                    }
-                    let (mut orig_b, mut orig_t, mut perm) = (Vec::new(), Vec::new(), Vec::new()); for (ti, n) in cbo.nodes.iter().enumerate() {
-                        let (base, roff) = (orig_t.len(), offs[ti]);
-                        orig_b.extend(n.scope.bindings.iter().cloned().map(|mut b| { b.index += base; b }));
-                        perm.extend((0..n.types.len()).map(|c| roff + c)); orig_t.extend(n.types.iter().cloned());
-                    }
-                    let remapped = l.0.into_iter().map(|mut r| { perm.iter().map(|&s| std::mem::replace(&mut r[s], D::Null)).collect() }).collect();
-                    return Ok(((remapped, Scope { bindings: orig_b }, orig_t), false, false));
-                }
+            push_joins(&mut pending, &item.joins)?; let final_jlim = sel.is_none().then_some(join_limit).flatten();
+            if !single && self.1.is_none()
+                && let Some(out) = self.eval_cbo_joins_boxed(tx.as_deref_mut(), (&item.relation, &pending, sel, ual), final_jlim, false).await?
+            {
+                return Ok(out);
             }
             let last_right = pending.iter().rposition(|(_, k, _)| k.preserves_right()); let first_pushed = (!single && last_right.is_none())
                 .then(|| extract_pushed_join_filter(&item.relation, sel, ual)).flatten();
@@ -337,6 +496,11 @@ impl<'a> FromCtx<'a> {
         pub(super) async fn eval_from(self, mut tx: OptMutTx<'_>, sel: &Select, h: FromHints<'_>) -> Res<FromOut> {
             let (early_lim, join_lim, order_hint) = h; let (first, single) = (&sel.from[0], sel.from.len() == 1 && sel.from[0].joins.is_empty());
             let ual = if !single { collect_unique_table_aliases_from(&sel.from) } else { Default::default() };
+            if sel.from.len() > 1 && self.1.is_none() && sel.from.iter().all(|f| f.joins.is_empty())
+                && let Some(out) = self.eval_comma_cbo_boxed(tx.as_deref_mut(), sel, &ual).await?
+            {
+                return Ok(out);
+            }
             let oh = if single && let Some((oe, lim)) = order_hint {
                 let mut ab = Vec::new(); if let Tf::Table { name, alias, .. } = &first.relation
                     && let Ok((db, tn)) = resolve_db_and_table(self.0.database, name)
@@ -813,6 +977,20 @@ fns! {
                                 k.and_then(|k| ht.get(&k)).into_iter().flatten().enumerate()
                             { ctx.tick(mi)?; if jc.push_pair(&mut out, &lrows[lidx], &rrows[ridx])? && jc.hit_lim(&out) { break 'probe; } }
                         }
+                    } else if kind == Jk::Left && lim.is_none() && lrows.len().saturating_mul(4) < rrows.len() {
+                        // Build smaller hash table on left side and track matched left rows!
+                        let ht = build_ht(lkeys)?;
+                        let mut l_matched = vec![false; lrows.len()];
+                        for (ridx, k) in rkeys.into_iter().enumerate() {
+                            ctx.tick(ridx)?;
+                            for (mi, &lidx) in k.and_then(|k| ht.get(&k)).into_iter().flatten().enumerate() {
+                                ctx.tick(mi)?;
+                                if jc.push_pair(&mut out, &lrows[lidx], &rrows[ridx])? {
+                                    l_matched[lidx] = true;
+                                }
+                            }
+                        }
+                        jc.pad_iter(&mut out, (0..lrows.len()).filter(|&i| !l_matched[i]), true)?;
                     } else {
                         let (ht, mut rm) = (build_ht(rkeys)?, mk_rm()); for (lidx, k) in lkeys.into_iter().enumerate() {
                             ctx.tick(lidx)?; let cands = k.and_then(|k| ht.get(&k)).into_iter().flatten().map(|&ri| (ri, ri));

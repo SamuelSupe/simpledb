@@ -1,5 +1,4 @@
 pub mod catalog;
-pub mod ddl;
 pub mod global_catalog;
 pub mod native;
 pub mod partition;
@@ -17,4 +16,4 @@ pub use schema::{
     GeneratedColumnDef, HistBucket, IndexDef, IndexKind, IndexState, InvertedIndexOptions,
     ReferentialAction, TableSchema, TableStats, TenantMeta, TriggerEvent, TriggerSchema, TriggerTiming, ViewSchema,
 };
-pub use tenant::{TenantRegistry, resolve_tenant_grants};
+pub use tenant::{PrecheckKeyResult, TenantRegistry, is_valid_api_key_format, resolve_tenant_grants};

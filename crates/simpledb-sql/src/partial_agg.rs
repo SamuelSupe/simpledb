@@ -45,18 +45,24 @@ impl GroupTable {
         let mut needs_exact = false;
         for (i, d) in gv.iter().enumerate() {
             let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
-            if matches!(d, D::Bytes(_) | D::Jsonb(_)) && c.normalizes_keys() { needs_exact = true; }
-            match d { D::Bytes(_) => self.col_flags[i] |= 1, D::Enum(..) | D::Jsonb(_) => self.col_flags[i] |= 2, _ => {} }
-            if self.col_flags[i] == 3 { needs_exact = true; }
+            if ex::update_exact_datum_flag(&mut self.col_flags[i], d, c) {
+                needs_exact = true;
+            }
         }
         if !self.exact && needs_exact { self.exact = true; self.fast.clear(); }
         let idx = if self.exact {
-            self.entries.iter().position(|(eg, _)| {
-                eg.len() == gv.len() && eg.iter().zip(gv).enumerate().all(|(i, (a, b))| {
+            let mut found = None;
+            for (ei, (eg, _)) in self.entries.iter().enumerate() {
+                if (ei & 255) == 0 { budget.tick(ei)?; }
+                if eg.len() == gv.len() && eg.iter().zip(gv).enumerate().all(|(i, (a, b))| {
                     let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
                     ex::cmp_datum_collation(a, b, c) == Equal
-                })
-            })
+                }) {
+                    found = Some(ei);
+                    break;
+                }
+            }
+            found
         } else {
             gk.clear();
             for (i, v) in gv.iter().enumerate() {
@@ -262,8 +268,8 @@ impl PartialAggState {
                 const MAX_GC_BYTES: usize = 16 << 20;
                 if vs.is_empty() { return D::Null; }
                 if *distinct {
-                    let mut seen = HashSet::with_capacity(vs.len());
-                    vs.retain(|s| seen.insert(s.clone()));
+                    let mut seen: HashSet<EqKey> = HashSet::with_capacity(vs.len());
+                    vs.retain(|s| seen.insert(EqKey::from_datum(&D::String(s.clone()), coll)));
                 }
                 let mut total = 0usize;
                 for (i, s) in vs.iter().enumerate() {
@@ -307,10 +313,19 @@ impl AccState {
         match self {
             Self::Distinct(seen, vs, unj, flags) => {
                 let un = (*unj).then(|| unwrap_json_ref(v)).flatten(); let v = un.as_ref().unwrap_or(v);
-                go!(ret v.is_null() => Ok(())); match v { D::Bytes(_) => *flags |= 1, D::Enum(..) | D::Jsonb(_) => *flags |= 2, _ => {} }
-                if (*flags & 4) == 0 && ((*flags & 3) == 3 || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                { *flags |= 4; seen.clear(); }
-                let is_new = if (*flags & 4) != 0 { !vs.iter().any(|o| ex::cmp_datum_collation(o, v, coll) == Equal) } else { seen.insert(EqKey::from_datum(v, coll)) };
+                go!(ret v.is_null() => Ok(()));
+                let mut col_f = *flags & !0x80;
+                let trigger = ex::update_exact_datum_flag(&mut col_f, v, coll);
+                *flags = (*flags & 0x80) | (col_f & !0x80);
+                if (*flags & 0x80) == 0 && trigger { *flags |= 0x80; seen.clear(); }
+                let is_new = if (*flags & 0x80) != 0 {
+                    let mut dup = false;
+                    for (vi, o) in vs.iter().enumerate() {
+                        if (vi & 255) == 0 { b.tick(vi)?; }
+                        if ex::cmp_datum_collation(o, v, coll) == Equal { dup = true; break; }
+                    }
+                    !dup
+                } else { seen.insert(EqKey::from_datum(v, coll)) };
                 if is_new {
                     go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
                         format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
@@ -387,10 +402,10 @@ impl AccState {
             const MAX_GC_BYTES: usize = 16 << 20;
             let mut total = 0usize;
             if *distinct {
-                let mut seen: HashSet<&str> = HashSet::with_capacity(vs.len());
+                let mut seen: HashSet<EqKey> = HashSet::with_capacity(vs.len());
                 let mut count = 0usize;
                 for s in vs {
-                    if seen.insert(s.as_str()) {
+                    if seen.insert(EqKey::from_datum(&D::String(s.clone()), coll)) {
                         if count > 0 { total = total.saturating_add(separator.len()); }
                         total = total.saturating_add(s.len());
                         count += 1;
@@ -438,8 +453,8 @@ fns! {
         let w = if mx { Greater } else { Less }; if d.as_ref().is_none_or(|x| ex::cmp_datum_collation(&v, x, c) == w) { *d = Some(v); }
     };
     fn dedup_datums(vs: &mut Vec<D>, c: C) => {
-        let exact = (c.normalizes_keys() && vs.iter().any(|v| matches!(v, D::Bytes(_) | D::Jsonb(_))))
-            || (vs.iter().any(|v| matches!(v, D::Bytes(_))) && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_))));
+        let mut flags = 0u8;
+        let exact = vs.iter().any(|v| ex::update_exact_datum_flag(&mut flags, v, c));
         if exact {
             let mut out: Vec<D> = Vec::with_capacity(vs.len());
             for v in std::mem::take(vs) { if !v.is_null() && !out.iter().any(|o| ex::cmp_datum_collation(o, &v, c) == Equal) { out.push(v); } }
@@ -624,36 +639,17 @@ fns! {
             };
             // Wave 5B.2: Morsel-driven work-stealing over fine-grained key ranges (`8x workers`,
             // up to 64 morsels) prevents ZoneMap / skew stragglers while still merging only `W` batches.
-            let morsels = if workers > 1 {
-                let target_morsels = (workers * 8).min(64);
-                perc.split_row_ranges(tid, schema.table_id, &sk, &ek, target_morsels).await?
-            } else {
-                vec![(sk.clone(), ek.clone())]
-            };
+            let morsels = crate::cell_task::scheduler::plan_morsels(
+                &perc, tid, schema.table_id, &sk, &ek, read_ts, workers, budget.profile().map(Arc::as_ref),
+            )
+            .await?;
 
             if morsels.len() > 1 {
-                perc.check_range_read_locks(tid, schema.table_id, &sk, &ek, read_ts)?;
                 let n_workers = workers.min(morsels.len());
-                if let Some(prof) = budget.profile() {
-                    prof.scan_parallel_workers
-                        .fetch_add(n_workers as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                struct CancelPartialWorkers(Vec<tokio::task::AbortHandle>);
-                impl Drop for CancelPartialWorkers {
-                    fn drop(&mut self) {
-                        for h in &self.0 { h.abort(); }
-                    }
-                }
-                struct ReleaseBudgetOnDrop(Option<CellBudget>);
-                impl Drop for ReleaseBudgetOnDrop {
-                    fn drop(&mut self) {
-                        if let Some(wb) = self.0.take() { wb.release_partition(); }
-                    }
-                }
                 let morsels = Arc::new(morsels);
                 let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let mut handles = Vec::with_capacity(n_workers);
-                let mut cancel = CancelPartialWorkers(Vec::with_capacity(n_workers));
+                let mut cancel = crate::cell_task::scheduler::CancelWorkers(Vec::with_capacity(n_workers));
                 for _ in 0..n_workers {
                     let eng = engine.clone();
                     let sch = schema.clone();
@@ -663,7 +659,7 @@ fns! {
                     let cur = cursor.clone();
                     let wb = budget.fork_worker(n_workers);
                     let h = tokio::spawn(async move {
-                        let mut guard = ReleaseBudgetOnDrop(Some(wb));
+                        let mut guard = crate::cell_task::scheduler::ReleaseBudgetOnDrop(Some(wb));
                         let batch = exec_partial_agg_morsels(
                             &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), guard.0.as_mut().unwrap(),
                         )
@@ -673,35 +669,18 @@ fns! {
                     cancel.0.push(h.abort_handle());
                     handles.push(h);
                 }
-                let mut worker_batches = Vec::with_capacity(n_workers);
-                let mut first_err: Option<DbError> = None;
-                for h in handles {
-                    match h.await {
-                        Ok(Ok(item)) => {
-                            if first_err.is_some() {
-                                item.1.release_partition();
-                            } else {
-                                worker_batches.push(item);
-                            }
+                let worker_batches = crate::cell_task::scheduler::drain_morsel_workers(
+                    handles,
+                    &cancel,
+                    "parallel partial_agg worker panicked",
+                    |first_err, e| {
+                        if first_err.is_none() {
+                            *first_err = Some(e);
                         }
-                        Ok(Err(e)) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                                for ah in &cancel.0 { ah.abort(); }
-                            }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(DbError::Internal(format!("parallel partial_agg worker panicked: {e}")));
-                                for ah in &cancel.0 { ah.abort(); }
-                            }
-                        }
-                    }
-                }
-                if let Some(e) = first_err {
-                    for (_, wb) in worker_batches { wb.release_partition(); }
-                    return Err(e);
-                }
+                    },
+                    DbError::Internal,
+                )
+                .await?;
                 return crate::vec_batch::merge_worker_batches_releasing(schema, plan, worker_batches, &mut budget);
             }
 
@@ -859,7 +838,7 @@ async fn try_run_vec_agg_morsels(
             .await;
         match res {
             Ok(()) => {}
-            Err(DbError::DataOutOfRange(_)) => { overflowed = true; break; }
+            Err(DbError::DataOutOfRange(_) | DbError::Unsupported(_)) => { overflowed = true; break; }
             Err(e) => { vb.release_partition(); return Err(e); }
         }
     }
@@ -873,7 +852,7 @@ async fn try_run_vec_agg_morsels(
                 vb.release_partition();
                 return Ok(Ok(batch));
             }
-            Err(DbError::DataOutOfRange(_)) => {}
+            Err(DbError::DataOutOfRange(_) | DbError::Unsupported(_)) => {}
             Err(e) => { vb.release_partition(); return Err(e); }
         }
     }
@@ -971,121 +950,121 @@ async fn exec_partial_agg_subrange(
     let gb_steps: Vec<crate::collated_ops::EvalStep> = gb_es.iter().map(|e| crate::collated_ops::EvalStep::compile(e, &scope)).collect();
     let agg_steps: Vec<Option<crate::collated_ops::EvalStep>> = agg_es.iter().map(|oe| oe.as_ref().map(|e| crate::collated_ops::EvalStep::compile(e, &scope))).collect();
     let needed_mask = derive_needed_mask(schema, &scope, we.as_deref(), &gb_es, &agg_es, has_virt);
-    let (mut gmap, mut scanned, mut prefiltered, mut decoded) = (GroupTable::new(), 0u64, 0u64, 0u64);
-    let (mut row_buf, mut blob_buf, mut gv_buf, mut gk_buf) = (
-        Vec::with_capacity(schema.columns.len()),
-        Vec::new(),
-        Vec::with_capacity(gb_steps.len()),
-        Vec::with_capacity(gb_steps.len()),
-    );
+    struct RawAggCtx<'a> {
+        schema: &'a simpledb_catalog::TableSchema,
+        plan: &'a PartialAggPlan,
+        scope: &'a RowScope,
+        we: &'a Option<Arc<Expr>>,
+        cw: &'a Option<ex::CompiledPred>,
+        raw_preds: &'a crate::vec_batch::ExtractedRawPreds,
+        has_virt: bool,
+        needed_mask: &'a Option<Vec<bool>>,
+        gb_steps: &'a [crate::collated_ops::EvalStep],
+        gb_c: &'a [Collation],
+        agg_steps: &'a [Option<crate::collated_ops::EvalStep>],
+        agg_c: &'a [Collation],
+        gmap: GroupTable,
+        scanned: u64,
+        prefiltered: u64,
+        decoded: u64,
+        row_buf: Vec<D>,
+        blob_buf: Vec<(usize, cd::BlobRef)>,
+        gv_buf: Vec<D>,
+        gk_buf: Vec<crate::expr::EqKey>,
+        pending_blobs: Vec<PendingAggBlob>,
+        budget: &'a mut CellBudget,
+    }
+    impl RawAggCtx<'_> {
+        fn feed_decoded(&mut self, rb: &[D], skip_where: bool) -> DbResult<()> {
+            let ok = if skip_where {
+                true
+            } else {
+                self.cw.as_ref().map_or_else(
+                    || self.we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, rb, self.scope)),
+                    |cp| cp.eval(rb),
+                )?
+            };
+            if !ok { return Ok(()); }
+            self.gv_buf.clear();
+            for gs in self.gb_steps { self.gv_buf.push(gs.eval(rb, self.scope)?); }
+            let sts = self.gmap.get_or_insert_mut(&self.gv_buf, &mut self.gk_buf, self.gb_c, self.plan, self.budget)?;
+            for (st, (ae, &c)) in sts.iter_mut().zip(self.agg_steps.iter().zip(self.agg_c)) {
+                match (ae, st) {
+                    (Some(ae), st) => st.feed(&ae.eval(rb, self.scope)?, c, self.budget)?,
+                    (None, AccState::Wire(St::Count(n))) => *n += 1,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn process_raw(&mut self, raw: &[u8]) -> DbResult<()> {
+            self.scanned += 1;
+            self.budget.tick(self.scanned as usize)?;
+            if !self.has_virt && !self.raw_preds.is_empty() && !cd::eval_raw_row_preds(raw, &self.raw_preds.preds, self.raw_preds.max_col)? {
+                self.prefiltered += 1;
+                return Ok(());
+            }
+            self.decoded += 1;
+            self.blob_buf.clear();
+            if self.has_virt {
+                let raw_b = Bytes::copy_from_slice(raw);
+                self.row_buf = decode_row_inline(self.schema, &raw_b)?;
+            } else {
+                cd::decode_row_into_slice(raw, self.schema.columns.len(), self.needed_mask.as_deref(), &mut self.row_buf, &mut self.blob_buf)?;
+                self.row_buf.truncate(self.schema.columns.len());
+                if !self.blob_buf.is_empty() {
+                    self.budget.charge_mem(approx_row_bytes(&self.row_buf) + 64)?;
+                    self.pending_blobs.push((self.row_buf.clone(), std::mem::take(&mut self.blob_buf)));
+                    return Ok(());
+                }
+            }
+            let rb = std::mem::take(&mut self.row_buf);
+            let res = self.feed_decoded(&rb, false);
+            self.row_buf = rb;
+            res
+        }
+    }
+    let mut ctx = RawAggCtx {
+        schema,
+        plan,
+        scope: &scope,
+        we: &we,
+        cw: &cw,
+        raw_preds: &raw_preds,
+        has_virt,
+        needed_mask: &needed_mask,
+        gb_steps: &gb_steps,
+        gb_c: &gb_c,
+        agg_steps: &agg_steps,
+        agg_c: &agg_c,
+        gmap: GroupTable::new(),
+        scanned: 0,
+        prefiltered: 0,
+        decoded: 0,
+        row_buf: Vec::with_capacity(schema.columns.len()),
+        blob_buf: Vec::new(),
+        gv_buf: Vec::with_capacity(gb_steps.len()),
+        gk_buf: Vec::with_capacity(gb_steps.len()),
+        pending_blobs: Vec::new(),
+        budget,
+    };
     let mut pax_sel: Vec<u32> = Vec::with_capacity(256);
     let mut pax_fb: Vec<u32> = Vec::new();
     let mut pax_scratch: Vec<u8> = Vec::with_capacity(256);
-    let mut pending_blobs: Vec<PendingAggBlob> = Vec::new();
-    let feed_decoded = |rb: &[D],
-                        skip_where: bool,
-                        gmap: &mut GroupTable,
-                        gv_buf: &mut Vec<D>,
-                        gk_buf: &mut Vec<crate::expr::EqKey>,
-                        budget: &mut CellBudget|
-     -> DbResult<()> {
-        let ok = if skip_where {
-            true
-        } else {
-            cw.as_ref().map_or_else(
-                || we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, rb, &scope)),
-                |cp| cp.eval(rb),
-            )?
-        };
-        if !ok {
-            return Ok(());
-        }
-        gv_buf.clear();
-        for gs in &gb_steps { gv_buf.push(gs.eval(rb, &scope)?); }
-        let sts = gmap.get_or_insert_mut(gv_buf, gk_buf, &gb_c, plan, budget)?;
-        for (st, (ae, &c)) in sts.iter_mut().zip(agg_steps.iter().zip(&agg_c)) {
-            match (ae, st) {
-                (Some(ae), st) => st.feed(&ae.eval(rb, &scope)?, c, budget)?,
-                (None, AccState::Wire(St::Count(n))) => *n += 1,
-                _ => {}
-            }
-        }
-        Ok(())
-    };
-    let process_raw = |raw: &[u8],
-                           scanned: &mut u64,
-                           prefiltered: &mut u64,
-                           decoded: &mut u64,
-                           gmap: &mut GroupTable,
-                           row_buf: &mut Vec<D>,
-                           blob_buf: &mut Vec<(usize, cd::BlobRef)>,
-                           pending_blobs: &mut Vec<PendingAggBlob>,
-                           gv_buf: &mut Vec<D>,
-                           gk_buf: &mut Vec<crate::expr::EqKey>,
-                           budget: &mut CellBudget|
-     -> DbResult<()> {
-        *scanned += 1;
-        budget.tick(*scanned as usize)?;
-        if !has_virt && !raw_preds.is_empty() && !cd::eval_raw_row_preds(raw, &raw_preds.preds, raw_preds.max_col)? {
-            *prefiltered += 1;
-            return Ok(());
-        }
-        *decoded += 1;
-        blob_buf.clear();
-        if has_virt {
-            let raw_b = Bytes::copy_from_slice(raw);
-            *row_buf = decode_row_inline(schema, &raw_b)?;
-        } else {
-            cd::decode_row_into_slice(raw, schema.columns.len(), needed_mask.as_deref(), row_buf, blob_buf)?;
-            row_buf.truncate(schema.columns.len());
-            if !blob_buf.is_empty() {
-                budget.charge_mem(approx_row_bytes(row_buf) + 64)?;
-                pending_blobs.push((row_buf.clone(), std::mem::take(blob_buf)));
-                return Ok(());
-            }
-        }
-        feed_decoded(row_buf, false, gmap, gv_buf, gk_buf, budget)
-    };
     // Wave 5B.4: Wire direct PAX columnar prefilter + projected-column decoding into generic `PartialAgg`!
     perc.mvcc_visit_pax_or_raw_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |item| {
         match item {
-            simpledb_storage::PaxOrRaw::Raw(raw) => {
-                process_raw(
-                    raw,
-                    &mut scanned,
-                    &mut prefiltered,
-                    &mut decoded,
-                    &mut gmap,
-                    &mut row_buf,
-                    &mut blob_buf,
-                    &mut pending_blobs,
-                    &mut gv_buf,
-                    &mut gk_buf,
-                    budget,
-                )?;
-            }
+            simpledb_storage::PaxOrRaw::Raw(raw) => ctx.process_raw(raw)?,
             simpledb_storage::PaxOrRaw::Pax(pax, vis_rows) => {
                 if has_virt || pax.col_count() < schema.columns.len() {
                     for &ri in vis_rows {
                         pax.reconstruct_raw_row_into(ri as usize, &mut pax_scratch)?;
-                        process_raw(
-                            &pax_scratch,
-                            &mut scanned,
-                            &mut prefiltered,
-                            &mut decoded,
-                            &mut gmap,
-                            &mut row_buf,
-                            &mut blob_buf,
-                            &mut pending_blobs,
-                            &mut gv_buf,
-                            &mut gk_buf,
-                            budget,
-                        )?;
+                        ctx.process_raw(&pax_scratch)?;
                     }
                     return Ok(true);
                 }
-                scanned += vis_rows.len() as u64;
-                budget.tick(scanned as usize)?;
+                ctx.scanned += vis_rows.len() as u64;
+                ctx.budget.tick(ctx.scanned as usize)?;
                 pax_sel.clear();
                 pax_fb.clear();
                 pax_sel.extend_from_slice(vis_rows);
@@ -1096,19 +1075,19 @@ async fn exec_partial_agg_subrange(
                         &mut pax_sel,
                         &mut pax_fb,
                     )?;
-                    prefiltered += rej as u64;
+                    ctx.prefiltered += rej as u64;
                 }
                 for &r in &pax_sel {
                     let ri = r as usize;
-                    decoded += 1;
-                    row_buf.resize(schema.columns.len(), D::Null);
+                    ctx.decoded += 1;
+                    ctx.row_buf.resize(schema.columns.len(), D::Null);
                     let mut direct_ok = true;
                     for ci in 0..schema.columns.len() {
                         if needed_mask.as_deref().is_some_and(|m| !m[ci]) {
                             continue;
                         }
                         if let Some(d) = crate::cell_task::CompiledCellScan::decode_pax_cell(pax, ci, ri) {
-                            row_buf[ci] = d;
+                            ctx.row_buf[ci] = d;
                         } else {
                             direct_ok = false;
                             break;
@@ -1116,42 +1095,33 @@ async fn exec_partial_agg_subrange(
                     }
                     if !direct_ok {
                         pax.reconstruct_raw_row_into(ri, &mut pax_scratch)?;
-                        blob_buf.clear();
-                        cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
-                        row_buf.truncate(schema.columns.len());
-                        if !blob_buf.is_empty() {
-                            budget.charge_mem(approx_row_bytes(&row_buf) + 64)?;
-                            pending_blobs.push((row_buf.clone(), std::mem::take(&mut blob_buf)));
+                        ctx.blob_buf.clear();
+                        cd::decode_row_into_slice(&pax_scratch, schema.columns.len(), needed_mask.as_deref(), &mut ctx.row_buf, &mut ctx.blob_buf)?;
+                        ctx.row_buf.truncate(schema.columns.len());
+                        if !ctx.blob_buf.is_empty() {
+                            ctx.budget.charge_mem(approx_row_bytes(&ctx.row_buf) + 64)?;
+                            ctx.pending_blobs.push((ctx.row_buf.clone(), std::mem::take(&mut ctx.blob_buf)));
                             continue;
                         }
                     }
-                    feed_decoded(&row_buf, raw_preds.fully_covered, &mut gmap, &mut gv_buf, &mut gk_buf, budget)?;
+                    let rb = std::mem::take(&mut ctx.row_buf);
+                    let res = ctx.feed_decoded(&rb, raw_preds.fully_covered);
+                    ctx.row_buf = rb;
+                    res?;
                 }
                 for &r in &pax_fb {
                     pax.reconstruct_raw_row_into(r as usize, &mut pax_scratch)?;
-                    // Already counted in `scanned` above; adjust counter to avoid double-counting.
-                    scanned -= 1;
-                    process_raw(
-                        &pax_scratch,
-                        &mut scanned,
-                        &mut prefiltered,
-                        &mut decoded,
-                        &mut gmap,
-                        &mut row_buf,
-                        &mut blob_buf,
-                        &mut pending_blobs,
-                        &mut gv_buf,
-                        &mut gk_buf,
-                        budget,
-                    )?;
+                    ctx.scanned -= 1;
+                    ctx.process_raw(&pax_scratch)?;
                 }
             }
         }
         Ok(true)
     })
     .await?;
+    let pending_blobs = std::mem::take(&mut ctx.pending_blobs);
     for (pbi, (mut rb, rblobs)) in pending_blobs.into_iter().enumerate() {
-        budget.tick(pbi)?;
+        ctx.budget.tick(pbi)?;
         let epk = crate::row_io::encode_table_pk_suffix(schema, &rb);
         for (bi, br) in rblobs {
             let bk = cd::encode_blob_key(tid, schema.table_id, &epk, br.col_id);
@@ -1160,8 +1130,9 @@ async fn exec_partial_agg_subrange(
                 .await?
                 .map_or(D::Null, |b| D::Jsonb(simpledb_common::jsonb::Jsonb::from_trusted_bytes(b)));
         }
-        feed_decoded(&rb, false, &mut gmap, &mut gv_buf, &mut gk_buf, budget)?;
+        ctx.feed_decoded(&rb, false)?;
     }
+    let RawAggCtx { gmap, scanned, prefiltered, decoded, budget, .. } = ctx;
     if let Some(prof) = budget.profile() {
         prof.scan_visible_rows.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
         prof.scan_prefilter_rejected.fetch_add(prefiltered, std::sync::atomic::Ordering::Relaxed);

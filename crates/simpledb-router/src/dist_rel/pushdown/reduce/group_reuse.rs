@@ -298,7 +298,9 @@ pub(in crate::dist_rel::pushdown) async fn reuse_groups(
             .push_owned(map.iter().map(|&i| row[i].clone()).collect())?;
     }
     let mut result = ctx
-        .worker(move |b| crate::dist_rel::aggregate::project(detail, stmt, HashMap::new(), b))
+        .worker(move |b| {
+            crate::dist_rel::aggregate::project(detail, stmt, HashMap::new(), HashMap::new(), b)
+        })
         .await?;
     result.cols = RelTable {
         cols: result.cols,

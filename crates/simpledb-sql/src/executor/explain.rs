@@ -34,6 +34,7 @@ impl ExplainState {
                 }
                 Ap::MultiValuedIndexScan { index, .. } => ("range", Some(index.name.clone()), Some("Using multivalued index")),
                 Ap::InvertedIndexScan { index, .. } => ("index_merge", Some(index.name.clone()), Some("Using inverted index")),
+                Ap::IndexMerge { .. } => ("index_merge", None, Some("Using union index merge")),
                 Ap::TableScan => ("ALL", None, None),
             }; (self.acc_type, self.used_key) = (at.into(), uk);
             self.extra.extend(ex.map(String::from)); self.extra.extend((self.pruned > 0).then(|| format!("Pruned blobs={}", self.pruned)));

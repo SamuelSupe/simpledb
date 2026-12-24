@@ -90,7 +90,6 @@ pub trait MetadataCommitBackend: Send + Sync {
     async fn get_wal_ref(&self, seq: u64) -> R<Option<WalEntryRef>>;
     async fn prune_wal_index_le(&self, max_seq: u64, ep: Epoch) -> R<()>;
     async fn prune_manifest_index_le(&self, _max_id: u64, _ep: Epoch) -> R<()> { Ok(()) }
-    async fn metadata_heads(&self) -> R<Option<(u64, u64)>> { Ok(None) }
     async fn watch_metadata_notify(&self, _srx: watch::Receiver<bool>) -> R<Option<mpsc::Receiver<()>>> { Ok(None) }
 }
 def_fns! {

@@ -444,10 +444,14 @@ fns! {
                     let (cnt_op, avg) = (fname == "COUNT", fname == "AVG"); let vs = a0_vals.as_ref().ok_or_else(|| if cnt_op {
                         Syn("COUNT(DISTINCT *) is invalid".into())
                     } else { Sem(format!("{fname} requires argument")) })?; go!(cont !cnt_op && !is_dist && cx.fast_exact_prefix(avg, vs, &fmask, &mut out)?);
-                    let (mut wide, mut items) = (false, Vec::with_capacity(vs.len())); let exact_dist = is_dist
-                        && ((a0_col.normalizes_keys() && vs.iter().any(|v| matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                            || (vs.iter().any(|v| matches!(v, D::Bytes(_))) && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_))))
-                            || (vs.iter().any(|v| matches!(v, D::Date(_) | D::Timestamp(_))) && vs.iter().any(|v| matches!(v, D::String(_)))));
+                    let (mut wide, mut items) = (false, Vec::with_capacity(vs.len()));
+                    let exact_dist = if is_dist {
+                        let mut col_flags = vec![0u8; 1];
+                        let col_slice = [a0_col];
+                        vs.iter().any(|v| ex::update_exact_col_flags(std::slice::from_ref(v), &col_slice, &mut col_flags))
+                    } else {
+                        false
+                    };
                     let mut eq_classes: Vec<D> = Vec::new(); let mut class_key = |v: &D| -> DbResult<EqKey> {
                         for (ci, c) in eq_classes.iter().enumerate() {
                             if (ci & 1023) == 0 { qos.check_deadline()?; }
@@ -489,16 +493,23 @@ fns! {
                 "NTH_VALUE" => {
                     let vs = req()?;
                     let n_expr = args.get(1).ok_or_else(|| Sem("NTH_VALUE requires 2 arguments".into()))?;
-                    let n_val = ex::eval_expr(n_expr, &rows[cx.2[0]], scope)?;
-                    let n = match n_val {
-                        D::Null => 0usize,
-                        v => {
-                            let i = v.as_i64().filter(|&x| x >= 1).ok_or_else(|| Sem("NTH_VALUE N must be a positive integer".into()))?;
-                            usize::try_from(i).unwrap_or(usize::MAX)
-                        }
-                    };
-                    cx.framed(&mut out, D::Null, |l, h| {
-                        Ok(if n == 0 { D::Null } else { l.checked_add(n - 1).filter(|&idx| idx <= h).map_or(D::Null, |idx| vs[idx].clone()) })
+                    cx.run(&mut out, |pos, ri| {
+                        let Some((l, h)) = cx.bounds(pos)? else {
+                            return Ok(D::Null);
+                        };
+                        let n_val = ex::eval_expr(n_expr, &rows[ri], scope)?;
+                        let n = match n_val {
+                            D::Null => 0usize,
+                            v => {
+                                let i = v.as_i64().filter(|&x| x >= 1).ok_or_else(|| Sem("NTH_VALUE N must be a positive integer".into()))?;
+                                usize::try_from(i).unwrap_or(usize::MAX)
+                            }
+                        };
+                        Ok(if n == 0 {
+                            D::Null
+                        } else {
+                            l.checked_add(n - 1).filter(|&idx| idx <= h).map_or(D::Null, |idx| vs[idx].clone())
+                        })
                     })?;
                 }
                 "MIN" | "MAX" => {

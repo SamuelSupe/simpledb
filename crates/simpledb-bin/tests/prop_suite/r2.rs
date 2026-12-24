@@ -596,6 +596,7 @@ proptest! {
         let tr = TriggerSchema {
             db_id: 1, name: "My Update Trigger".into(), table_name: "After Delete Tbl".into(), timing: TriggerTiming::After,
             event: TriggerEvent::Delete, body_sql: format!("INSERT INTO log VALUES ('{body_phrase}')"),
+            definer_role: None, definer_enforce_rbac: false, definer_grants: Vec::new(),
         }; let ddl = format_trigger_ddl(&tr); let expected_lit = format!("'{body_phrase}'"); prop_assert!(ddl.contains("AFTER DELETE ON"));
         prop_assert!(ddl.contains(&expected_lit)); prop_assert!(ddl.contains("`My Update Trigger`"));
     }

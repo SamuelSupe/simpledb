@@ -113,6 +113,7 @@ impl CommitQueue {
                 ..Default::default()
             }
         }
+        #[cfg(test)]
         pub(crate) async fn wait_for_progress(&self) {
             let lim = some_or!(self.3 => return); let dl = tokio::time::Instant::now() + lim.min(Duration::from_secs(1)); loop {
                 let notified = self.5.notified(); tokio::pin!(notified);

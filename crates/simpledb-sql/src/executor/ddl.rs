@@ -112,6 +112,7 @@ afns! {
         let ((self_table, self_pks, self_cols), (opt_name, cols, fk)) = (s, f); let has_self = |n: &str| self_cols.iter().any(|c| eq_ci(&c.name, n));
         for fc in &cols { ensure!(has_self(fc), DbError::ColumnNotFound(fc.clone())); }
         let (fk_db, ref_table) = resolve_db_and_table(ctx.database, &fk.foreign_table)?;
+        check_not_internal_gidx(&ref_table)?;
         ensure!(eq_ci(&fk_db, ctx.database), unsup!("cross-database FOREIGN KEY is not supported"));
         ctx.priv_check(ctx.database, Some(&ref_table), P::Select)?; let is_self = eq_ci(&ref_table, self_table);
         let parent = if is_self { None } else { ctx.catalog.get_table_arc(ctx.tid(), ctx.database, &ref_table, Some(tx)).await? };
@@ -252,12 +253,15 @@ afns! {
                 sqlparser::ast::CreateTableLikeKind::Plain(l) | sqlparser::ast::CreateTableLikeKind::Parenthesized(l) => l.name,
             };
             let (src_db, src_tbl) = resolve_db_and_table(orig_ctx.database, &src_name)?;
+            check_not_internal_gidx(&src_tbl)?;
             ctx.priv_check(&src_db, Some(&src_tbl), P::Select)?;
             let mut cloned = match crate::session::get_temp_table_schema(&src_db, &src_tbl) {
                 Some(schema) => schema,
                 None => orig_ctx.table_at(&src_db, &src_tbl, Some(tx)).await?.ok_or(DbError::TableNotFound(src_tbl))?,
             };
             cloned.table_id = 0; cloned.db_id = 0; cloned.name = table_name;
+            cloned.indexes.retain(|i| i.state == Is::Ready);
+            for idx in &mut cloned.indexes { idx.is_global = false; }
             cloned.foreign_keys.clear(); cloned.has_inbound_fks = false; cloned.has_triggers = false;
             cloned.partition = None; cloned.partition_group = None; cloned.schema_version = 0;
             cloned.created_at_unix = simpledb_common::now_unix_secs();
@@ -507,8 +511,25 @@ afns! {
                         let m = format!("conflicting database qualifiers '{idb}' and '{tdb}' in DROP INDEX");
                         ensure!(eq_ci(&idb, tdb), DbError::SemanticError(m)); (tdb.clone(), Some(tn.clone()), inm)
                     } else {
-                        let (edb, inm) = resolve_db_and_table(ctx.database, &n)?; let tn = ctx.find_idx_table(&edb, &inm, tx).await?;
-                        if let Some(ref t) = tn { ctx.priv_check(&edb, Some(t), P::Ddl)?; }
+                        let (edb, inm) = resolve_db_and_table(ctx.database, &n)?;
+                        ctx.can_see_db(&edb)?;
+                        if ctx.tenant.has_custom_grants()
+                            && !ctx.tenant.grants.iter().any(|g| g.allows(P::Ddl) && g.matches_db(&edb))
+                        {
+                            return Err(DbError::Forbidden(format!(
+                                "principal '{}' lacks Ddl privilege on '{edb}.{inm}'",
+                                ctx.tenant.principal
+                            )));
+                        }
+                        let tn = ctx.find_idx_table(&edb, &inm, tx).await?;
+                        if let Some(ref t) = tn
+                            && ctx.priv_check(&edb, Some(t), P::Ddl).is_err()
+                        {
+                            return Err(DbError::Forbidden(format!(
+                                "principal '{}' lacks Ddl privilege on '{edb}.{inm}'",
+                                ctx.tenant.principal
+                            )));
+                        }
                         (edb, tn, inm)
                     }; let Some(tn) = t_opt else { ensure!(ie, DbError::IndexNotFound(inm)); continue; };
                     temp::require_persistent(&db, &tn)?;
@@ -734,6 +755,9 @@ afns! {
                     let o = parse_col_opts((&cname, &dt, dc, false, can_ai), opts, Some((&mut add_chks, &mut add_fks)))?;
                     let (is_uk, is_pk_opt, is_gen) = (o.is_uk, o.is_pk, o.generated.is_some());
                     ensure!(!is_pk_opt || schema.has_implicit_rowid, sem_err!("multiple primary key defined"));
+                    if o.auto_inc && schema.has_implicit_rowid && !is_pk_opt {
+                        return Err(sem_err!("incorrect table definition; AUTO_INCREMENT column '{cname}' must be defined as a key"));
+                    }
                     let col = make_col_def(schema.next_col_id, cname.clone(), dt, &column_def.data_type, o); validate_enum_definition(&col)?;
                     let (def_val, end, vis) = (if is_gen { D::Null } else { default_column_value(&col)? }, pend(&pfx), ctx.engine.visible_lsn());
                     if !is_gen && !col.nullable && def_val.is_null() && !col.auto_increment {
@@ -758,14 +782,23 @@ afns! {
                     schema.columns.push(col); schema.next_col_id = next_cid; reposition_col(ctx, tx, &mut schema, &cname, column_position).await?;
                     if is_gen {
                         generated_col_eval_order(&schema.columns)?;
-                        if schema.columns.iter().find(|c| eq_ci(&c.name, &cname)).is_some_and(|c| c.generated.as_ref().is_some_and(|g| g.stored)) {
+                        let added_col = schema.columns.iter().find(|c| eq_ci(&c.name, &cname)).cloned();
+                        let need_stored = added_col.as_ref().is_some_and(|c| c.generated.as_ref().is_some_and(|g| g.stored));
+                        let need_not_null_check = added_col.as_ref().is_some_and(|c| !c.nullable);
+                        if need_stored || need_not_null_check {
+                            let added_idx = schema.column_index(&cname);
                             let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
                             while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
                                 for (rk, rv) in pg {
                                     let epk = &rk[pfx.len()..];
                                     let mut r = ctx.dec_row(Some(tx), &schema, epk, &rv).await?;
                                     populate_generated_columns(&schema, &mut r)?;
-                                    write_row_and_indexes_with_epk(ctx, tx, &schema, &r, None, Some(epk)).await?;
+                                    if need_not_null_check && let Some(ci) = added_idx && r[ci].is_null() {
+                                        return Err(DbError::NotNullViolation(cname));
+                                    }
+                                    if need_stored {
+                                        write_row_and_indexes_with_epk(ctx, tx, &schema, &r, None, Some(epk)).await?;
+                                    }
                                 }
                             }
                         }
@@ -920,9 +953,9 @@ afns! {
                     ensure!(!schema.has_implicit_rowid, sem_err!("table '{}' has no explicit PRIMARY KEY", schema.name));
                     for pkc in &schema.primary_key {
                         ctx.check_refs(ctx.database, &schema.name, Some(pkc), tx, "drop PRIMARY KEY on").await?;
-                        if let Some(ci) = schema.column_index(pkc) {
-                            ensure!(!schema.columns[ci].auto_increment, sem_err!("incorrect table definition; AUTO_INCREMENT column '{pkc}' must be defined as a key"));
-                        }
+                    }
+                    if let Some(ai_col) = schema.columns.iter().find(|c| c.auto_increment) {
+                        return Err(sem_err!("incorrect table definition; AUTO_INCREMENT column '{}' must be defined as a key", ai_col.name));
                     }
                     rebuild_table_pk(ctx, tx, &mut schema, None).await?;
                 }

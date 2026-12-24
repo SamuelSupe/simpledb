@@ -27,6 +27,7 @@ pub struct CoprCacheSnapshot {
 struct CoprCacheKey {
     shard_instance_id: u64,
     op_tag: u8,
+    div_by_zero_null: bool,
     tenant_id: TenantId,
     table_id: TableId,
     schema_version: u64,
@@ -214,7 +215,9 @@ impl CellCoprCache {
         {
             let key = CoprCacheKey {
                 shard_instance_id: eng.storage_instance_id(),
-                op_tag, tenant_id: tid, table_id: sch.table_id,
+                op_tag,
+                div_by_zero_null: simpledb_sql::session::div_by_zero_returns_null(),
+                tenant_id: tid, table_id: sch.table_id,
                 schema_version: sch.schema_version,
                 partition_epoch: sch.partition.as_ref().map_or(0, |p| p.epoch),
                 table_write_gen: gen_b, global_epoch: ep_b,
@@ -239,7 +242,6 @@ impl CellCoprCache {
 fn sql_is_copr_cacheable(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let (mut i, n) = (0usize, bytes.len());
-    let (mut prev1, mut prev2): (&[u8], &[u8]) = (b"", b"");
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let skip_ws_and_comments = |mut pos: usize| -> Option<usize> {
         while pos < n {
@@ -266,6 +268,34 @@ fn sql_is_copr_cacheable(sql: &str) -> bool {
         }
         Some(pos)
     };
+    let mut prev1_buf: Vec<u8> = Vec::new();
+    let mut prev2_buf: Vec<u8> = Vec::new();
+    let check_ident_tok = |tok: &[u8], after_pos: usize, prev1: &[u8], prev2: &[u8]| -> bool {
+        let Some(j) = skip_ws_and_comments(after_pos) else { return false; };
+        let is_call = j < n && bytes[j] == b'(';
+        if (prev1.eq_ignore_ascii_case(b"FOR") && (tok.eq_ignore_ascii_case(b"UPDATE") || tok.eq_ignore_ascii_case(b"SHARE")))
+            || (prev2.eq_ignore_ascii_case(b"LOCK") && prev1.eq_ignore_ascii_case(b"IN") && tok.eq_ignore_ascii_case(b"SHARE"))
+        {
+            return false;
+        }
+        const VOLATILE_BARE: &[&[u8]] = &[
+            b"CURRENT_TIMESTAMP", b"CURRENT_DATE", b"CURRENT_TIME",
+            b"LOCALTIME", b"LOCALTIMESTAMP", b"UTC_TIMESTAMP", b"UTC_DATE", b"UTC_TIME",
+            b"CURRENT_USER", b"SESSION_USER", b"SYSTEM_USER", b"CURDATE", b"CURTIME",
+        ];
+        if VOLATILE_BARE.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
+        if is_call {
+            const VOLATILE_FNS: &[&[u8]] = &[
+                b"NOW", b"SYSDATE", b"UNIX_TIMESTAMP", b"RAND", b"RANDOM",
+                b"UUID", b"UUID_SHORT", b"SLEEP", b"CONNECTION_ID",
+                b"LAST_INSERT_ID", b"FOUND_ROWS", b"ROW_COUNT", b"VERSION",
+                b"DATABASE", b"SCHEMA", b"USER", b"BENCHMARK",
+                b"GET_LOCK", b"RELEASE_LOCK", b"IS_FREE_LOCK", b"IS_USED_LOCK", b"RELEASE_ALL_LOCKS",
+            ];
+            if VOLATILE_FNS.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
+        }
+        true
+    };
     while i < n {
         match bytes[i] {
             b'\'' | b'"' => {
@@ -280,7 +310,32 @@ fn sql_is_copr_cacheable(sql: &str) -> bool {
                     }
                     i += 1;
                 }
-                (prev2, prev1) = (prev1, b"");
+                std::mem::swap(&mut prev2_buf, &mut prev1_buf);
+                prev1_buf.clear();
+            }
+            b'`' => {
+                i += 1;
+                let mut unesc = Vec::new();
+                let mut closed = false;
+                while i < n {
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        if i < n && bytes[i] == b'`' {
+                            unesc.push(b'`');
+                            i += 1;
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    unesc.push(bytes[i]);
+                    i += 1;
+                }
+                if !closed || !check_ident_tok(&unesc, i, &prev1_buf, &prev2_buf) {
+                    return false;
+                }
+                std::mem::swap(&mut prev2_buf, &mut prev1_buf);
+                prev1_buf = unesc;
             }
             b'/' if i + 1 < n && bytes[i + 1] == b'*' => {
                 let Some(next) = skip_ws_and_comments(i) else { return false; };
@@ -299,33 +354,19 @@ fn sql_is_copr_cacheable(sql: &str) -> bool {
                 let start = i;
                 while i < n && is_id(bytes[i]) { i += 1; }
                 let tok = &bytes[start..i];
-                let Some(j) = skip_ws_and_comments(i) else { return false; };
-                let is_call = j < n && bytes[j] == b'(';
-                if (prev1.eq_ignore_ascii_case(b"FOR") && (tok.eq_ignore_ascii_case(b"UPDATE") || tok.eq_ignore_ascii_case(b"SHARE")))
-                    || (prev2.eq_ignore_ascii_case(b"LOCK") && prev1.eq_ignore_ascii_case(b"IN") && tok.eq_ignore_ascii_case(b"SHARE"))
-                {
+                if !check_ident_tok(tok, i, &prev1_buf, &prev2_buf) {
                     return false;
                 }
-                const VOLATILE_BARE: &[&[u8]] = &[
-                    b"CURRENT_TIMESTAMP", b"CURRENT_DATE", b"CURRENT_TIME",
-                    b"LOCALTIME", b"LOCALTIMESTAMP", b"UTC_TIMESTAMP", b"UTC_DATE", b"UTC_TIME",
-                    b"CURRENT_USER", b"SESSION_USER", b"SYSTEM_USER", b"CURDATE", b"CURTIME",
-                ];
-                if VOLATILE_BARE.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
-                if is_call {
-                    const VOLATILE_FNS: &[&[u8]] = &[
-                        b"NOW", b"SYSDATE", b"UNIX_TIMESTAMP", b"RAND", b"RANDOM",
-                        b"UUID", b"UUID_SHORT", b"SLEEP", b"CONNECTION_ID",
-                        b"LAST_INSERT_ID", b"FOUND_ROWS", b"ROW_COUNT", b"VERSION",
-                        b"DATABASE", b"SCHEMA", b"USER", b"BENCHMARK",
-                        b"GET_LOCK", b"RELEASE_LOCK", b"IS_FREE_LOCK", b"IS_USED_LOCK", b"RELEASE_ALL_LOCKS",
-                    ];
-                    if VOLATILE_FNS.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
-                }
-                (prev2, prev1) = (prev1, tok);
+                std::mem::swap(&mut prev2_buf, &mut prev1_buf);
+                prev1_buf.clear();
+                prev1_buf.extend_from_slice(tok);
             }
             b if b.is_ascii_whitespace() => { i += 1; }
-            _ => { i += 1; (prev2, prev1) = (prev1, b""); }
+            _ => {
+                i += 1;
+                std::mem::swap(&mut prev2_buf, &mut prev1_buf);
+                prev1_buf.clear();
+            }
         }
     }
     true
@@ -434,6 +475,11 @@ mod tests {
             "SELECT USER#hash\n() FROM t",
             "SELECT id FROM t FOR /*c*/ UPDATE",
             "SELECT /*!50000 RAND() */ FROM t",
+            "SELECT `RAND`() FROM t",
+            "SELECT `NOW` () FROM t",
+            "SELECT `CURRENT_TIMESTAMP` FROM t",
+            "SELECT id FROM t FOR `UPDATE`",
+            "SELECT `unclosed FROM t",
         ] {
             assert!(!super::sql_is_copr_cacheable(bad), "expected non-cacheable: {bad}");
         }

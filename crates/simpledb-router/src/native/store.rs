@@ -13,7 +13,7 @@ use simpledb_server::native::Demand;
 use simpledb_storage::{
     ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
     engine::{
-        COMMIT_PIN, FINAL_DML, FINAL_TX, TransactionPin,
+        COMMIT_PIN, FINAL_DML, FINAL_TX, MULTI_STMT, TransactionPin,
         native::{DataView, PointVersion, gate::Access},
     },
 };
@@ -181,10 +181,13 @@ impl Store {
     }
     pub fn can_lazy_begin(&self) -> bool {
         let c = &self.tx.cluster;
+        // SEC-2: Non-Meta nodes (`local_clock().is_err()`) cannot track Meta schema updates
+        // locally, so they must never enter lazy frames with an indefinitely stale catalog.
         c.spec.dr.mode == Mode::Balanced
             && !c.baseline.clock
             && !c.baseline.separate_point
             && c.is_registered()
+            && c.local_clock().is_ok()
             && self.catalog.read().is_some()
     }
     pub fn begin_lazy(self: &Arc<Self>) -> Arc<Frame> {
@@ -303,7 +306,9 @@ impl Store {
             }
             groups.entry(id).or_default().push(op);
         }
-        let terminal = self.tx.cluster.optimizations.lazy_refresh
+        let multi_stmt = MULTI_STMT.try_with(|_| ()).is_ok();
+        let terminal = !multi_stmt
+            && self.tx.cluster.optimizations.lazy_refresh
             && (((automatic.is_some() || generated.is_none())
                 && FINAL_DML.try_with(|_| ()).is_ok()
                 && COMMIT_PIN.try_with(|_| ()).is_err())
@@ -934,6 +939,10 @@ impl Store {
                                         && !t.schema.columns[pk_cols[0]]
                                             .collation
                                             .normalizes_keys()
+                                        && !matches!(
+                                            t.schema.columns[pk_cols[0]].data_type,
+                                            simpledb_common::DataType::Enum(_)
+                                        )
                                     {
                                         let pids = part.prune_range(
                                             std::ops::Bound::Unbounded,
@@ -961,13 +970,7 @@ impl Store {
                                         }
                                     }
                                 }
-                                let mut groups = std::collections::BTreeSet::new();
-                                for p in &part.placements {
-                                    groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
-                                }
-                                let ids: Vec<u64> = groups.into_iter().collect();
-                                let disjoint = ids.len() <= 1;
-                                return Ok((Some(ids), disjoint));
+                                return self.part_groups(part, None);
                             }
                             return Ok((Some(vec![default_group]), true));
                         }
@@ -976,27 +979,14 @@ impl Store {
                             .iter()
                             .any(|i| Self::is_local_btree_index(&t.schema, i))
                         {
-                            let mut groups = std::collections::BTreeSet::new();
-                            groups.insert(default_group);
-                            for p in &part.placements {
-                                groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
-                            }
-                            let ids: Vec<u64> = groups.into_iter().collect();
-                            let disjoint = ids.len() <= 1;
-                            return Ok((Some(ids), disjoint));
+                            return self.part_groups(part, Some(default_group));
                         }
                     }
                     return Ok((Some(vec![default_group]), true));
                 }
                 if single_tag && s[14] == codec::DATA_TAG_BLOB {
                     if let Some(part) = &t.schema.partition {
-                        let mut groups = std::collections::BTreeSet::new();
-                        for p in &part.placements {
-                            groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
-                        }
-                        let ids: Vec<u64> = groups.into_iter().collect();
-                        let disjoint = ids.len() <= 1;
-                        return Ok((Some(ids), disjoint));
+                        return self.part_groups(part, None);
                     }
                     return Ok((Some(vec![default_group]), true));
                 }
@@ -1012,6 +1002,10 @@ impl Store {
                         if !pk_cols.is_empty()
                             && t.schema.column_index(column) == Some(pk_cols[0])
                             && !t.schema.columns[pk_cols[0]].collation.normalizes_keys()
+                            && !matches!(
+                                t.schema.columns[pk_cols[0]].data_type,
+                                simpledb_common::DataType::Enum(_)
+                            )
                         {
                             let col_dt = &t.schema.columns[pk_cols[0]].data_type;
                             let matches_dt = |d: &simpledb_common::Datum| match col_dt {
@@ -1095,21 +1089,31 @@ impl Store {
                             }
                         }
                     }
-                    let mut groups = std::collections::BTreeSet::new();
-                    if !(single_tag && s[14] == codec::DATA_TAG_ROW) {
-                        groups.insert(default_group);
-                    }
-                    for p in &part.placements {
-                        groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
-                    }
-                    let ids: Vec<u64> = groups.into_iter().collect();
-                    let disjoint = ids.len() <= 1;
-                    return Ok((Some(ids), disjoint));
+                    return self.part_groups(
+                        part,
+                        (!(single_tag && s[14] == codec::DATA_TAG_ROW)).then_some(default_group),
+                    );
                 }
             }
             return Ok((Some(vec![default_group]), true));
         }
         Ok((None, false))
+    }
+    fn part_groups(
+        &self,
+        part: &simpledb_catalog::PartitionSpec,
+        extra: Option<u64>,
+    ) -> DbResult<(Option<Vec<u64>>, bool)> {
+        let mut groups = std::collections::BTreeSet::new();
+        if let Some(g) = extra {
+            groups.insert(g);
+        }
+        for p in &part.placements {
+            groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
+        }
+        let ids: Vec<u64> = groups.into_iter().collect();
+        let disjoint = ids.len() <= 1;
+        Ok((Some(ids), disjoint))
     }
     async fn shards_for_range(&self, r: &Read, s: &[u8], e: &[u8]) -> DbResult<Vec<Arc<Shard>>> {
         match self.group_ids_for_range(r, s, e)? {
@@ -1269,66 +1273,16 @@ impl Store {
                 // Streaming k-way merge across per-shard buffered cursors eliminates O(S)
                 // scan/network amplification from discarding `(S - 1) * PAGE` rows per page.
                 let page_rows = lim.min(PAGE);
-                struct ShardCur {
-                    shard: Arc<Shard>,
-                    buf: std::collections::VecDeque<(Bytes, Bytes)>,
-                    start: Vec<u8>,
-                    end: Vec<u8>,
-                    exhausted: bool,
-                }
-                async fn refill(
-                    c: &mut ShardCur,
-                    ts: u64,
-                    page_rows: usize,
-                    rev: bool,
-                ) -> DbResult<()> {
-                    if c.exhausted || c.start >= c.end {
-                        c.exhausted = true;
-                        return Ok(());
-                    }
-                    let p = c
-                        .shard
-                        .page(&c.start, &c.end, ts, page_rows, BYTES, rev)
-                        .await?;
-                    if !p.has_more || p.entries.is_empty() {
-                        c.exhausted = true;
-                    } else if let Some((last, _)) = p.entries.last() {
-                        if rev {
-                            c.end = last.to_vec();
-                        } else {
-                            c.start = last.to_vec();
-                            c.start.push(0);
-                        }
-                    }
-                    c.buf.extend(p.entries);
-                    Ok(())
-                }
-                let mut cursors: Vec<ShardCur> = try_join_all(shards.into_iter().map(|shard| async move {
-                    let mut c = ShardCur {
-                        shard,
-                        buf: std::collections::VecDeque::new(),
-                        start: s.to_vec(),
-                        end: e.to_vec(),
-                        exhausted: false,
-                    };
-                    refill(&mut c, ts, page_rows, reverse).await?;
-                    Ok::<_, DbError>(c)
-                }))
-                .await?;
+                let mut cursors =
+                    ShardCursor::open_all(shards, s, e, ts, page_rows, reverse).await?;
                 let mut out = Vec::new();
                 while out.len() < lim {
-                    let best = cursors
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, c)| c.buf.front().map(|(k, _)| (i, k)))
-                        .min_by(|(_, ka), (_, kb)| if reverse { kb.cmp(ka) } else { ka.cmp(kb) })
-                        .map(|(i, _)| i);
-                    let Some(idx) = best else { break };
+                    let Some(idx) = ShardCursor::pick_best(&cursors, reverse) else { break };
                     let item = cursors[idx].buf.pop_front().unwrap();
                     out.push(item);
                     if out.len() < lim && cursors[idx].buf.is_empty() && !cursors[idx].exhausted {
                         let rem = (lim - out.len()).min(PAGE);
-                        refill(&mut cursors[idx], ts, rem, reverse).await?;
+                        cursors[idx].refill(ts, rem, reverse).await?;
                     }
                 }
                 return Ok(out);
@@ -1352,6 +1306,105 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    fn fast_write_begin(&self) -> Option<(&Cluster, Arc<Frame>, Arc<Catalog>)> {
+        let c = &self.tx.cluster;
+        if c.spec.dr.mode != Mode::Balanced
+            || c.baseline.clock
+            || c.baseline.write
+            || !c.optimizations.conditional
+            || !c.optimizations.lazy_refresh
+            || c.local_clock().is_err()
+            || MULTI_STMT.try_with(|_| ()).is_ok()
+            || COMMIT_PIN.try_with(|_| ()).is_ok()
+        {
+            return None;
+        }
+        let f = frame().ok()?;
+        if !f.is_lazy() {
+            return None;
+        }
+        let cat = self.catalog.read().clone()?;
+        Some((c, f, cat))
+    }
+    fn fast_single_receipt(&self, tid: u64, group_id: u64, receipt_id: &str) -> Option<(Bytes, Bytes)> {
+        if receipt_id.is_empty() {
+            return simpledb_server::native::receipt::current().is_none().then(|| (Bytes::new(), Bytes::new()));
+        }
+        let generated = simpledb_server::native::receipt::current()?;
+        if generated.original_key(tid) != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id)) {
+            return None;
+        }
+        let rk = generated.place_slice(tid, |k| self.receipt_group(k) == group_id);
+        if self.receipt_group(&rk) != group_id {
+            return None;
+        }
+        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+        Some((rk, codec::encode_idem_value(exp, b"OK")))
+    }
+}
+
+struct ShardCursor {
+    shard: Arc<Shard>,
+    buf: std::collections::VecDeque<(Bytes, Bytes)>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    exhausted: bool,
+}
+impl ShardCursor {
+    fn apply_page(&mut self, p: ScanPage, rev: bool) {
+        if !p.has_more || p.entries.is_empty() {
+            self.exhausted = true;
+        } else if let Some((last, _)) = p.entries.last() {
+            if rev {
+                self.end = last.to_vec();
+            } else {
+                self.start = last.to_vec();
+                self.start.push(0);
+            }
+        }
+        self.buf.extend(p.entries);
+    }
+    async fn refill(&mut self, ts: u64, page_rows: usize, rev: bool) -> DbResult<()> {
+        if self.exhausted || self.start >= self.end {
+            self.exhausted = true;
+            return Ok(());
+        }
+        let p = self
+            .shard
+            .page(&self.start, &self.end, ts, page_rows, BYTES, rev)
+            .await?;
+        self.apply_page(p, rev);
+        Ok(())
+    }
+    async fn open_all(
+        shards: Vec<Arc<Shard>>,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        page_rows: usize,
+        rev: bool,
+    ) -> DbResult<Vec<Self>> {
+        try_join_all(shards.into_iter().map(|shard| async move {
+            let mut c = Self {
+                shard,
+                buf: std::collections::VecDeque::new(),
+                start: s.to_vec(),
+                end: e.to_vec(),
+                exhausted: false,
+            };
+            c.refill(ts, page_rows, rev).await?;
+            Ok::<_, DbError>(c)
+        }))
+        .await
+    }
+    fn pick_best(cursors: &[Self], rev: bool) -> Option<usize> {
+        cursors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.buf.front().map(|(k, _)| (i, k)))
+            .min_by(|(_, ka), (_, kb)| if rev { kb.cmp(ka) } else { ka.cmp(kb) })
+            .map(|(i, _)| i)
     }
 }
 #[async_trait]
@@ -1426,7 +1479,11 @@ impl StorageEngine for Store {
         read()
             .ok()
             .map(|r| r.cat.version)
-            .or_else(|| self.catalog.read().as_ref().map(|c| c.version))
+            .or_else(|| {
+                let cached = self.catalog.read().as_ref().map(|c| c.version).unwrap_or(0);
+                let live = self.tx.cluster.local_clock().ok().map(|s| s.schema).unwrap_or(0);
+                Some(cached.max(live))
+            })
             .unwrap_or(0)
     }
     fn catalog_meta_epoch(&self) -> u64 {
@@ -1451,9 +1508,10 @@ impl StorageEngine for Store {
     async fn try_fast_lease_point_get(
         &self,
         k: &[u8],
+        expected_schema: u64,
         min_lsn: Option<u64>,
     ) -> DbResult<Option<(u64, Option<Bytes>)>> {
-        if metadata(k) || dual_source(k) || codec::is_idem_key(k) {
+        if expected_schema == 0 || metadata(k) || dual_source(k) || codec::is_idem_key(k) {
             return Ok(None);
         }
         let Ok(f) = frame() else {
@@ -1465,6 +1523,9 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
+        if cat.version != expected_schema {
+            return Ok(None);
+        }
         let id = self.route(&cat, k)?;
         self.tx
             .cluster
@@ -1478,9 +1539,11 @@ impl StorageEngine for Store {
         limit: usize,
         reverse: bool,
         col_mask: Option<&[bool]>,
+        expected_schema: u64,
         min_lsn: Option<u64>,
     ) -> DbResult<Option<(u64, Vec<(Bytes, Bytes)>)>> {
-        if start >= end
+        if expected_schema == 0
+            || start >= end
             || limit == 0
             || limit > 1024
             || metadata(start)
@@ -1502,6 +1565,9 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
+        if cat.version != expected_schema {
+            return Ok(None);
+        }
         let (Some(ids), _) = self.group_ids_for_range_cat(&cat, start, end)? else {
             return Ok(None);
         };
@@ -1525,51 +1591,22 @@ impl StorageEngine for Store {
     async fn try_fast_single_insert(
         &self,
         tid: u64,
+        expected_schema: u64,
         row_key: Bytes,
         row_val: Bytes,
         receipt_id: &str,
         min_ts: u64,
     ) -> DbResult<Option<u64>> {
-        let c = &self.tx.cluster;
-        if c.spec.dr.mode != Mode::Balanced
-            || c.baseline.clock
-            || c.baseline.write
-            || !c.optimizations.conditional
-            || !c.optimizations.lazy_refresh
-            || COMMIT_PIN.try_with(|_| ()).is_ok()
-        {
+        if expected_schema == 0 {
             return Ok(None);
         }
-        let Ok(f) = frame() else {
-            return Ok(None);
-        };
-        if !f.is_lazy() {
+        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        if cat.version != expected_schema {
             return Ok(None);
         }
-        let Some(cat) = self.catalog.read().clone() else {
-            return Ok(None);
-        };
         let id = self.route(&cat, &row_key)?;
-        let (receipt_key, receipt_val) = if receipt_id.is_empty() {
-            if simpledb_server::native::receipt::current().is_some() {
-                return Ok(None);
-            }
-            (Bytes::new(), Bytes::new())
-        } else {
-            let Some(generated) = simpledb_server::native::receipt::current() else {
-                return Ok(None);
-            };
-            if generated.original_key(tid)
-                != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
-            {
-                return Ok(None);
-            }
-            let rk = generated.place_slice(tid, |k| self.receipt_group(k) == id);
-            if self.receipt_group(&rk) != id {
-                return Ok(None);
-            }
-            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
-            (rk, codec::encode_idem_value(exp, b"OK"))
+        let Some((receipt_key, receipt_val)) = self.fast_single_receipt(tid, id, receipt_id) else {
+            return Ok(None);
         };
         let op = simpledb_server::native::FastWriteOp::Insert {
             tenant: tid,
@@ -1593,52 +1630,23 @@ impl StorageEngine for Store {
     async fn try_fast_atomic_update(
         &self,
         tid: u64,
+        expected_schema: u64,
         row_key: Bytes,
         expected_cols: u16,
         patches: &[codec::RowColPatch],
         receipt_id: &str,
         min_ts: u64,
     ) -> DbResult<Option<(u64, u64)>> {
-        let c = &self.tx.cluster;
-        if c.spec.dr.mode != Mode::Balanced
-            || c.baseline.clock
-            || c.baseline.write
-            || !c.optimizations.conditional
-            || !c.optimizations.lazy_refresh
-            || COMMIT_PIN.try_with(|_| ()).is_ok()
-        {
+        if expected_schema == 0 {
             return Ok(None);
         }
-        let Ok(f) = frame() else {
-            return Ok(None);
-        };
-        if !f.is_lazy() {
+        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        if cat.version != expected_schema {
             return Ok(None);
         }
-        let Some(cat) = self.catalog.read().clone() else {
-            return Ok(None);
-        };
         let id = self.route(&cat, &row_key)?;
-        let (receipt_key, receipt_val) = if receipt_id.is_empty() {
-            if simpledb_server::native::receipt::current().is_some() {
-                return Ok(None);
-            }
-            (Bytes::new(), Bytes::new())
-        } else {
-            let Some(generated) = simpledb_server::native::receipt::current() else {
-                return Ok(None);
-            };
-            if generated.original_key(tid)
-                != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id))
-            {
-                return Ok(None);
-            }
-            let rk = generated.place_slice(tid, |k| self.receipt_group(k) == id);
-            if self.receipt_group(&rk) != id {
-                return Ok(None);
-            }
-            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
-            (rk, codec::encode_idem_value(exp, b"OK"))
+        let Some((receipt_key, receipt_val)) = self.fast_single_receipt(tid, id, receipt_id) else {
+            return Ok(None);
         };
         let op = simpledb_server::native::FastWriteOp::AtomicUpdate {
             tenant: tid,
@@ -1663,33 +1671,19 @@ impl StorageEngine for Store {
     async fn try_fast_single_shard_batch_insert(
         &self,
         tid: u64,
+        expected_schema: u64,
         rows: Vec<(Bytes, Bytes)>,
         extra_writes: Vec<(Bytes, Bytes)>,
         receipt_id: &str,
         min_ts: u64,
     ) -> DbResult<Option<u64>> {
-        if rows.is_empty() || rows.len() > 4096 || extra_writes.len() > 16_384 {
+        if expected_schema == 0 || rows.is_empty() || rows.len() > 4096 || extra_writes.len() > 16_384 {
             return Ok(None);
         }
-        let c = &self.tx.cluster;
-        if c.spec.dr.mode != Mode::Balanced
-            || c.baseline.clock
-            || c.baseline.write
-            || !c.optimizations.conditional
-            || !c.optimizations.lazy_refresh
-            || COMMIT_PIN.try_with(|_| ()).is_ok()
-        {
+        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        if cat.version != expected_schema {
             return Ok(None);
         }
-        let Ok(f) = frame() else {
-            return Ok(None);
-        };
-        if !f.is_lazy() {
-            return Ok(None);
-        }
-        let Some(cat) = self.catalog.read().clone() else {
-            return Ok(None);
-        };
         let generated = if receipt_id.is_empty() {
             if simpledb_server::native::receipt::current().is_some() {
                 return Ok(None);
@@ -2039,47 +2033,9 @@ impl StorageEngine for Store {
                 return Ok(());
             }
             if shards.len() > 1 {
-                struct SeekCur {
-                    shard: Arc<Shard>,
-                    buf: std::collections::VecDeque<(Bytes, Bytes)>,
-                    start: Vec<u8>,
-                    exhausted: bool,
-                }
-                async fn refill(c: &mut SeekCur, end: &[u8], ts: u64) -> DbResult<()> {
-                    if c.exhausted || c.start.as_slice() >= end {
-                        c.exhausted = true;
-                        return Ok(());
-                    }
-                    let p = c.shard.page(&c.start, end, ts, PAGE, BYTES, false).await?;
-                    if !p.has_more || p.entries.is_empty() {
-                        c.exhausted = true;
-                    } else if let Some((last, _)) = p.entries.last() {
-                        c.start = last.to_vec();
-                        c.start.push(0);
-                    }
-                    c.buf.extend(p.entries);
-                    Ok(())
-                }
-                let mut cursors: Vec<SeekCur> = try_join_all(shards.into_iter().map(|shard| async move {
-                    let mut c = SeekCur {
-                        shard,
-                        buf: std::collections::VecDeque::new(),
-                        start: s.to_vec(),
-                        exhausted: false,
-                    };
-                    refill(&mut c, e, ts).await?;
-                    Ok::<_, DbError>(c)
-                }))
-                .await?;
+                let mut cursors = ShardCursor::open_all(shards, s, e, ts, PAGE, false).await?;
                 let mut seek = Vec::new();
-                loop {
-                    let best = cursors
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, c)| c.buf.front().map(|(k, _)| (i, k)))
-                        .min_by(|(_, ka), (_, kb)| ka.cmp(kb))
-                        .map(|(i, _)| i);
-                    let Some(idx) = best else { break };
+                while let Some(idx) = ShardCursor::pick_best(&cursors, false) {
                     let (k, v) = cursors[idx].buf.pop_front().unwrap();
                     match f(&k, &v, &mut seek)? {
                         VisitAction::Stop => return Ok(()),
@@ -2111,14 +2067,7 @@ impl StorageEngine for Store {
                                 }))
                                 .await?;
                                 for (ci, p) in fetched {
-                                    let c = &mut cursors[ci];
-                                    if !p.has_more || p.entries.is_empty() {
-                                        c.exhausted = true;
-                                    } else if let Some((last, _)) = p.entries.last() {
-                                        c.start = last.to_vec();
-                                        c.start.push(0);
-                                    }
-                                    c.buf.extend(p.entries);
+                                    cursors[ci].apply_page(p, false);
                                 }
                             }
                             continue;
@@ -2126,7 +2075,7 @@ impl StorageEngine for Store {
                         _ => {}
                     }
                     if cursors[idx].buf.is_empty() && !cursors[idx].exhausted {
-                        refill(&mut cursors[idx], e, ts).await?;
+                        cursors[idx].refill(ts, PAGE, false).await?;
                     }
                 }
                 return Ok(());

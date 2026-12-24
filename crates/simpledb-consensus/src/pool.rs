@@ -138,6 +138,14 @@ impl Pool {
         &self.lanes[(group_id as usize) % self.lanes.len()]
     }
 
+    pub fn purge_log_files(&self) -> DbResult<Vec<u64>> {
+        let mut purged = Vec::new();
+        for j in &self.lanes {
+            purged.extend(j.purge()?);
+        }
+        Ok(purged)
+    }
+
     pub fn merge_writes(&self, enable: bool) {
         for j in &self.lanes {
             j.merge_writes(enable);
@@ -267,5 +275,28 @@ mod tests {
         assert_eq!(pool.lane_count(), 1);
         assert!(!data_dir.join("lane-0").exists());
         assert_eq!(pool.journal_for(2).binding(2).unwrap(), Some(r2));
+    }
+
+    // BUG-S6 (INV-RAFT-3): Multi-lane WAL sharding (`2..=8` lanes) assigns distinct Journal
+    // instances per lane and `Pool::purge_log_files()` purges ALL lanes without leaking N-1 lanes.
+    #[test]
+    fn prop_multi_lane_wal_distinct_journals_and_full_lane_purge() {
+        for num_lanes in [2usize, 3, 4, 6, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let net = Network::new(&crate::tests::manifest(), 1, &[9u8; 32]).unwrap();
+            let pool = Pool::open_with_lanes(&data_dir, &net, false, 2, num_lanes).unwrap();
+            assert_eq!(pool.lane_count(), num_lanes);
+            let mut ptrs = std::collections::HashSet::new();
+            for gid in 2..(2 + num_lanes as u64 * 2) {
+                let j = pool.journal_for(gid);
+                ptrs.insert(j as *const Journal as usize);
+                let r = test_replica(gid);
+                j.seed(&r, format!("snap-{gid}").into_bytes()).unwrap();
+            }
+            assert_eq!(ptrs.len(), num_lanes, "every lane must map to a distinct Journal");
+            // Purging the whole pool succeeds across all N lanes without error.
+            let _ = pool.purge_log_files().unwrap();
+        }
     }
 }

@@ -6,7 +6,7 @@ use crate::oidc::{OidcPublicConfig, OidcVerifier};
 use crate::openapi::{handle_docs_html, handle_openapi_json};
 use crate::otel::{OtelTracer, TraceContext};
 use crate::protocol::*;
-use crate::tls::{build_http_client, build_tls_acceptor, serve_axum_with_optional_tls};
+use crate::tls::{build_external_http_client, build_tls_acceptor, serve_axum_with_optional_tls};
 use crate::ui::{handle_ui_index, handle_ui_wildcard};
 use crate::{
     MapLockGuard, audit_sink::spawn_audit_sink, busy_err, diagnostics::DiagnosticsStore, int_err, lock_map_key, match_secret, sem_err, unauth_err,
@@ -21,7 +21,7 @@ use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use simpledb_catalog::{CatalogManager, TenantRegistry};
+use simpledb_catalog::{CatalogManager, PrecheckKeyResult, TenantRegistry};
 pub use simpledb_common::const_time_eq;
 use simpledb_common::{
     ApiKeyRole, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, IsolationLevel, Lsn, NodeRole,
@@ -214,8 +214,8 @@ impl TenantReq {
                 let g = rt.sql.txn_manager().acquire_tenant_write_gate(ten.tenant_id).await;
                 match rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
                     Some(m) => {
-                        api_bail_if!(!matches!(m.status, TenantStatus::Active | TenantStatus::MigratingReadOnly), DbError::TenantSuspended(ten.tenant_slug));
-                        (ten.migrating_read_only, ten.quota) = (m.status == TenantStatus::MigratingReadOnly, m.quota.clone());
+                        ten = rt.sql.tenants().revalidate_live_context(&m, &ten)?;
+                        api_bail_if!(ten.role == ApiKeyRole::ReadOnly, DbError::Forbidden(format!("principal '{}' is read-only", ten.principal)));
                     }
                     None if !s.auth_cfg.auth_enabled && s.oidc.is_none() && ten.tenant_slug == DEFAULT_TENANT_SLUG => {}
                     None => return Err(ApiError(DbError::TenantNotFound(ten.tenant_slug))),
@@ -246,18 +246,23 @@ impl TenantReq {
         Ok(Ok((Some((ik, eh)), Some(guard))))
     }
     fns! {
-        fn client_tx_id(&self, h: &HeaderMap, is_write: bool, script: bool, idem: &Option<(String, String)>) -> Option<String> {
+        /// Returns `(public_tx_id, storage_tx_receipt_id)`. Caller-supplied `X-SimpleDB-Tx-Id`
+        /// values are principal-scoped in storage so another principal within the same tenant
+        /// cannot probe or collide with them via `/v1/tx/status/{tx_id}`.
+        fn client_tx_id(&self, h: &HeaderMap, is_write: bool, script: bool, idem: &Option<(String, String)>) -> Option<(String, String)> {
             if !is_write { return None; }
             if let Some(id) = header_str(h, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128) {
-                return Some(id.to_owned());
+                return Some((id.to_owned(), scope_client_tx_id(&self.tenant.principal, id)));
             }
             if let Some((key, _)) = idem && !script {
-                return Some(crate::native::receipt::generate_bound(self.tenant.tenant_id, key));
+                let id = crate::native::receipt::generate_bound(self.tenant.tenant_id, key);
+                return Some((id.clone(), id));
             }
             if header_str(h, HDR_NO_RECEIPT) == Some("1") {
                 return None;
             }
-            Some(crate::native::receipt::generate(!script))
+            let id = crate::native::receipt::generate(!script);
+            Some((id.clone(), id))
         }
         fn exec_ms(&self) -> f64 { self.start.elapsed().as_secs_f64() * 1000.0 }
         fn span_attrs(&self) -> Vec<(String, String)> { vec![("db.system".into(), "simpledb".into()), ("db.tenant".into(), self.tenant.tenant_slug.clone()), ("simpledb.node_role".into(), self.rt.role.to_string())] }
@@ -329,7 +334,7 @@ afns! {
     ) -> DbResult<RunningNode> {
         let tls_acc = opts.tls.as_ref().map(build_tls_acceptor).transpose()?; let (tls_enabled, mut bg) = (tls_acc.is_some(), Vec::new());
         let rt = build_node_runtime(cell_id.clone(), role, engine, primary_storage, storage_cfg, txn_cfg.clone()).await?;
-        let obs = build_http_client(opts.client_tls.as_ref(), 4, 5)?;
+        let obs = build_external_http_client(4, 5)?;
         let audit = opts.audit_sink.and_then(|c| spawn_audit_sink(cell_id.clone(), c, obs.clone(), shutdown_rx.clone())).map(|(h, j)| { bg.push(j); h });
         let oidc = opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone())); let otel = match opts.otel {
             Some(c) => {
@@ -564,8 +569,40 @@ fns! {
         .layer(axum::middleware::from_fn_with_state(state, http_observability_mw))
         .layer(axum::middleware::from_fn(enforce_raw_wire_limit)).layer(axum::middleware::from_fn(catch_panic_mw))
     }
+    /// SEC-13: Build a CORS layer that defaults to same-origin (no wildcard `Access-Control-Allow-Origin: *`)
+    /// unless `SIMPLEDB_CORS_ALLOWED_ORIGINS` is explicitly configured (`"*"` or comma-separated origins).
+    pub fn build_cors_layer(expose: &[axum::http::HeaderName]) -> CorsLayer {
+        let mut layer = match std::env::var("SIMPLEDB_CORS_ALLOWED_ORIGINS")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) if v == "*" => CorsLayer::permissive(),
+            Some(v) => {
+                let origins: Vec<axum::http::HeaderValue> = v
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| axum::http::HeaderValue::from_str(s).ok())
+                    .collect();
+                if origins.is_empty() {
+                    CorsLayer::new()
+                } else {
+                    CorsLayer::new()
+                        .allow_origin(origins)
+                        .allow_methods(tower_http::cors::Any)
+                        .allow_headers(tower_http::cors::Any)
+                }
+            }
+            None => CorsLayer::new(),
+        };
+        if !expose.is_empty() {
+            layer = layer.expose_headers(expose.to_vec());
+        }
+        layer
+    }
     pub fn build_router(state: AppState) -> Router {
-        build_router_no_cors(state).layer(CorsLayer::permissive())
+        build_router_no_cors(state).layer(build_cors_layer(&[]))
     }
     fn validate_tx_token(s: &AppState, rt: &NodeRuntime, ten: &TenantContext, raw: &str) -> Result<TxId, ApiError> {
         let tok = TxToken::decode(raw)?;
@@ -724,8 +761,10 @@ afns! {
             opts.tx_id = Some(tok.tx_id);
             piggyback_tx = Some((tok.tx_id, tok.encode()));
         }
-        let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_some(), &ik_pair);
-        opts.tx_receipt_id = client_tx_id.clone();
+        let client_tx_pair = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), parts.is_some(), &ik_pair);
+        let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
+        let client_tx_store = client_tx_pair.map(|(_, st)| st);
+        opts.tx_receipt_id = client_tx_store;
         if let Some(parts) = parts {
             let tm = tr.rt.sql.txn_manager();
             // SRV-P0-1: Pre-check `script:0:{ik}` hash before running any prefix statement.
@@ -733,7 +772,19 @@ afns! {
                 return Err(ApiError(sem_err("Idempotency-Key reused with different request payload or privileges")));
             }
             let mut out = ExecutionOutput::empty_ok(0);
-            let res = tr.rt.sql.execute_script(&tr.tenant, opts, &parts, &req.params, ik_pair.as_ref().map(|(_, h)| h.as_str()), &mut out).await;
+            let res = simpledb_storage::engine::MULTI_STMT
+                .scope(
+                    (),
+                    tr.rt.sql.execute_script(
+                        &tr.tenant,
+                        opts,
+                        &parts,
+                        &req.params,
+                        ik_pair.as_ref().map(|(_, h)| h.as_str()),
+                        &mut out,
+                    ),
+                )
+                .await;
             let (mut cur_db, mut rows) = (db.as_str(), 0u64); for (&stmt, r) in parts.iter().zip(&out.results) {
                 when!(r.executed_ddl => tr.audit_ddl(&s, cur_db, stmt)); if let Some(ndb) = &r.new_database { cur_db = ndb; }
                 rows += r.rows.len() as u64;
@@ -742,12 +793,12 @@ afns! {
             let (lsn, resp) = (out.lsn, QueryResponse::from_output(out, tr.rt.role, tr.exec_ms()));
             // SRV-P0-1: Persist whole-script `IdemEnvelope { script_step: false }` under root `ik`.
             if let Some((ik, hash)) = ik_pair && let Ok(val) = serde_json::to_value(&resp) {
-                let id = client_tx_id.filter(|id| header_str(&h, HDR_CLIENT_TX_ID) == Some(id.as_str()));
+                let id = client_tx_pub.filter(|id| header_str(&h, HDR_CLIENT_TX_ID) == Some(id.as_str()));
                 let _ = tm.store_idempotency_receipt(tr.tenant.tenant_id, &ik, wrap_idem(&hash, val, id)).await;
             }
             return Ok(tr.finish_ok(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), (rows, lsn), Json(resp).into_response()));
         }
-        let fmt = make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_id);
+        let fmt = make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_pub);
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
             drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
@@ -762,7 +813,7 @@ afns! {
         let want_bin = header_str(&h, "accept")
             .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
         let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, want_bin, res);
-        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         if let Some(tok) = pb_tok
             && let Ok(hv) = axum::http::HeaderValue::from_str(&tok)
         {
@@ -786,7 +837,7 @@ afns! {
         let max_ms = tr.tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
         let tmo = extract_u64_header(&h, HDR_TIMEOUT_MS).filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)); let now = Instant::now();
         let timeout = Duration::from_millis(tmo); let dl = now.checked_add(timeout).unwrap_or(now);
-        let qos = QueryQos::new_with_global(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget()); let run: DbResult<()> = async {
+        let qos = QueryQos::new_with_global(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget()); let run: DbResult<()> = simpledb_storage::engine::MULTI_STMT.scope((), async {
             for q in req.queries {
                 let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
                 bail_if!(rem == 0, DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
@@ -800,7 +851,7 @@ afns! {
                 lsn = as_of.unwrap_or_else(|| tr.rt.sql.storage().visible_lsn()); tr.rt.sql.storage().ensure_external_read_durable(lsn).await?;
             }
             Ok(())
-        }.await; if let Err(e) = run { return Ok(tr.stmt_err(&s, "simpledb.query_batch", e, lsn, None)); }
+        }).await; if let Err(e) = run { return Ok(tr.stmt_err(&s, "simpledb.query_batch", e, lsn, None)); }
         let (lbl, ms) = (format!("<batch {} queries>", results.len()), tr.exec_ms()); let body = mk_qbatch_resp(results, lsn, tr.rt.role, ms);
         Ok(tr.finish_ok(&s, ("simpledb.query_batch", "/v1/query/batch"), (&db, &lbl), (rows, lsn), body))
     }
@@ -882,9 +933,11 @@ afns! {
             }
         }; let tr = TenantReq::finalize(&s, p, (!tx_ro && !missing, Some(1), true)).await?;
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_commit", !tx_ro && tr.tenant.role != ApiKeyRole::ReadOnly, &raw).await?);
-        let client_tx_id = tr.client_tx_id(&h, !tx_ro, false, &ik_pair);
+        let client_tx_pair = tr.client_tx_id(&h, !tx_ro, false, &ik_pair);
+        let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
+        let client_tx_store = client_tx_pair.map(|(_, st)| st);
         let (tx_id, prev) = (validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?, serde_json::to_value(mk_commit_tx_resp(0, 0.0)).unwrap_or_default());
-        if let Some(ref rid) = client_tx_id { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
+        if let Some(ref rid) = client_tx_store { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
         let res = simpledb_storage::engine::FINAL_TX
             .scope(
                 (),
@@ -892,7 +945,7 @@ afns! {
                     tr.tenant.tenant_id,
                     tx_id,
                     extract_durability(&h, req.durability),
-                    ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, prev, client_tx_id.clone()))),
+                    ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, prev, client_tx_pub.clone()))),
                 ),
             )
             .await;
@@ -900,7 +953,7 @@ afns! {
             Ok(lsn) => tr.ok_resp(Json(mk_commit_tx_resp(lsn, tr.exec_ms())).into_response(), lsn),
             Err(e) => tr.err_resp(&s, "simpledb.tx_commit", e),
         };
-        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         Ok(resp)
     }
     async fn handle_execute_prepared(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
@@ -912,13 +965,14 @@ afns! {
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, sql_text.as_str(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
-        let client_tx_id = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
-        opts.tx_receipt_id = client_tx_id.clone();
-        let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_id)).await;
+        let client_tx_pair = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
+        let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
+        opts.tx_receipt_id = client_tx_pair.map(|(_, st)| st);
+        let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_pub)).await;
         let want_bin = header_str(&h, "accept")
             .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
         let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, want_bin, res);
-        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         Ok(resp)
     }
     async fn handle_tx_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
@@ -928,29 +982,31 @@ afns! {
         let tr = TenantReq::finalize(&s, pre, (true, Some(req.statements.len().max(1) as u32), false)).await?;
         let db = extract_database(&h, req.database.as_deref());
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_batch", true, &(&req, &db)).await?);
-        let client_tx_id = tr.client_tx_id(&h, true, false, &ik_pair);
+        let client_tx_pair = tr.client_tx_id(&h, true, false, &ik_pair);
+        let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
+        let client_tx_store = client_tx_pair.map(|(_, st)| st);
         let (n, role) = (req.statements.len(), tr.rt.role); let stmt_sqls: Vec<_> = req.statements.iter().map(|x| x.sql.clone()).collect();
         let stmts: Vec<_> = req.statements.into_iter().map(|x| (x.sql, x.params)).collect();
         let idem_fmt = ik_pair.map(|(k, eh)| {
-            let id = client_tx_id.clone();
+            let id = client_tx_pub.clone();
             let fmt = move |outs: &[ExecutionOutput], lsn: Lsn| {
                 let results = outs.iter().cloned().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, 0.0) }).collect();
                 wrap_idem(&eh, serde_json::to_value(mk_batch_tx_resp(results, lsn, 0.0)).unwrap_or_default(), id)
             };
             (k, Box::new(fmt) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>)
         });
-        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt, client_tx_id.clone()).await {
+        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt, client_tx_store).await {
             Ok(r) => r,
             Err(e) => {
                 let mut resp = tr.err_resp(&s, "simpledb.tx_batch", e);
-                attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+                attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
                 return Ok(resp);
             }
         }; for (o, ssql) in outs.iter().zip(stmt_sqls.iter()) { when!(o.executed_ddl => tr.audit_ddl(&s, &db, ssql)); }
         let (rows, ms) = (outs.iter().map(|o| o.rows.len() as u64).sum(), tr.exec_ms());
         let results = outs.into_iter().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, ms) }).collect();
         let mut resp = tr.finish_ok(&s, ("simpledb.tx_batch", "/v1/tx/batch"), (&db, &format!("<tx_batch {n} stmts>")), (rows, lsn), Json(mk_batch_tx_resp(results, lsn, ms)).into_response());
-        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         Ok(resp)
     }
 }
@@ -1019,7 +1075,15 @@ tenant_ep! {
         tr.ok_resp(Json(RollbackTxResponse { rolled_back: true }).into_response(), tr.rt.sql.storage().visible_lsn())
     }
     handle_tx_status(Some(1), Path(tx_id): Path<String>) -> |_s, _h, tr| {
-        let receipt = tr.rt.sql.txn_manager().lookup_tx_receipt(tr.tenant.tenant_id, &tx_id).await?;
+        let scoped = scope_client_tx_id(&tr.tenant.principal, &tx_id);
+        let mut receipt = tr.rt.sql.txn_manager().lookup_tx_receipt(tr.tenant.tenant_id, &scoped).await?;
+        // Fallback to raw 32-hex server-generated 128-bit UUID receipts when not found under scoped key.
+        if matches!(receipt, simpledb_txn::TxReceiptStatus::NotFound)
+            && tx_id.len() == 32
+            && tx_id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            receipt = tr.rt.sql.txn_manager().lookup_tx_receipt(tr.tenant.tenant_id, &tx_id).await?;
+        }
         let st = tr.rt.sql.storage();
         let (status, commit_lsn) = match receipt {
             simpledb_txn::TxReceiptStatus::Committed(lsn) => ("committed", Some(lsn)),
@@ -1289,6 +1353,11 @@ pub_ep! {
     }}
 }
 
+fn scope_client_tx_id(principal: &str, raw: &str) -> String {
+    let ph = hash_req(&principal);
+    format!("p:{}:{raw}", &ph[..16])
+}
+
 fn scoped_idempotency(id: Option<simpledb_common::native::Identity>, scope: &str, principal: &str, key: &str) -> String {
     match id {
         Some(i) => format!("{scope}:{principal}:{}:{}:{key}", i.cluster_uuid, i.generation),
@@ -1531,7 +1600,7 @@ pub async fn native_sql_state_with_options(
     let rt = build_node_runtime_with_memory(cell.clone(), NodeRole::Primary, engine, None, &cfg, txn.clone(), memory, None, Some(copr_cache)).await?;
     rt.sql.distributed.set(queries).map_err(|_| int_err("duplicate SQL adapter"))?;
     let mut bg = Vec::new();
-    let obs = build_http_client(opts.client_tls.as_ref(), 4, 5)?;
+    let obs = build_external_http_client(4, 5)?;
     let audit = opts.audit_sink.and_then(|c| spawn_audit_sink(cell.clone(), c, obs.clone(), stop.clone())).map(|(h, j)| { bg.push(j); h });
     let oidc = opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone()));
     let otel = match opts.otel {
@@ -1553,12 +1622,93 @@ pub async fn native_sql_state_with_options(
         None => OtelTracer::disabled("simpledb-native"),
     };
     let mut app = make_app_state(cell, rt, cfg, opts.client_tls, auth, oidc, txn, NodeRole::Primary,
-        opts.diagnostics, audit, otel, stop);
+        opts.diagnostics, audit, otel, stop.clone());
     app.native_identity = Some(identity);
     app.native_cluster = cluster;
     app.metrics_auth_token = opts.metrics_auth_token.filter(|s| !s.trim().is_empty());
     if opts.max_prometheus_groups > 0 { app.max_prometheus_groups = opts.max_prometheus_groups; }
+    // SEC-13: Spawn session/dump/tenant-state reaper in Native Multi-Raft mode too so idle
+    // SQL sessions, temp tables, table locks, and dump pins are reclaimed automatically.
+    bg.push(spawn_dump_session_reaper(app.clone(), stop));
     Ok((app, bg))
+}
+
+/// Returns true when the request targets the default tenant (no custom `x-db-tenant` header).
+pub fn native_request_is_default_tenant(headers: &HeaderMap) -> bool {
+    extract_tenant_slug(headers) == DEFAULT_TENANT_SLUG
+}
+
+/// SEC-8: Zero-TSO async pre-authentication check run BEFORE allocating a Meta snapshot.
+/// Verifies admin tokens, OIDC JWT signatures/claims in memory, and API key format / cached
+/// membership / miss-refresh budget so unauthenticated floods never hit Meta Raft TSO.
+pub async fn native_precheck_auth_async(s: &AppState, headers: &HeaderMap, path: &str) -> Result<(), ApiError> {
+    let tok = extract_bearer_token(headers);
+    let admin = path.starts_with("/v1/admin/");
+    if admin {
+        if match_secret(s.auth_cfg.admin_token.as_deref(), tok) {
+            return Ok(());
+        }
+        if let Some(t) = tok && let Some(v) = &s.oidc && OidcVerifier::looks_like_jwt(t) {
+            return match v.verify_jwt(t).await {
+                Ok(c) if c.is_admin => Ok(()),
+                Ok(c) => {
+                    let msg = "OIDC principal lacks admin role";
+                    s.audit_denied("auth.admin", &c.subject, c.tenant, "admin", msg);
+                    Err(ApiError(DbError::Forbidden(msg.into())))
+                }
+                Err(e) => {
+                    s.audit_denied("auth.admin", "jwt", None, "admin", e.to_string());
+                    Err(ApiError(e))
+                }
+            };
+        }
+        if s.auth_cfg.admin_token.is_some() {
+            s.audit_denied("auth.admin", "unknown", None, "admin", "invalid or missing admin token");
+            return Err(ApiError(unauth_err("invalid or missing admin token")));
+        }
+        if s.auth_cfg.auth_enabled || s.oidc.is_some() {
+            s.audit_denied("auth.admin", "unknown", None, "admin", "admin_token not configured");
+            return Err(ApiError(unauth_err("admin endpoints disabled: admin_token required")));
+        }
+        return Ok(());
+    }
+    if path == "/v1/auth/me" && match_secret(s.auth_cfg.admin_token.as_deref(), tok) {
+        return Ok(());
+    }
+    if s.auth_cfg.auth_enabled || s.oidc.is_some() {
+        let slug = extract_tenant_slug(headers);
+        let Some(raw) = tok else {
+            s.audit_denied("auth.tenant", "client", Some(slug.into()), slug, "missing Authorization Bearer API key");
+            return Err(ApiError(unauth_err("missing Authorization Bearer API key")));
+        };
+        if let Some(v) = &s.oidc && OidcVerifier::looks_like_jwt(raw) {
+            let c = v.verify_jwt(raw).await.map_err(|e| {
+                s.audit_denied("auth.oidc", "jwt", Some(slug.into()), slug, e.to_string());
+                ApiError(e)
+            })?;
+            if !c.is_admin {
+                let deny = match c.tenant.as_deref() {
+                    Some(ct) if ct != slug => Some(format!("JWT tenant '{ct}' cannot access '{slug}'")),
+                    None if slug != DEFAULT_TENANT_SLUG => Some(format!("JWT missing tenant for '{slug}'")),
+                    _ => None,
+                };
+                if let Some(m) = deny {
+                    s.audit_denied("auth.oidc", &c.subject, Some(slug.into()), slug, &m);
+                    return Err(ApiError(DbError::Forbidden(m)));
+                }
+            }
+            return Ok(());
+        }
+        let rt = s.current_runtime();
+        match rt.sql.tenants().precheck_cached_api_key(slug, raw) {
+            PrecheckKeyResult::CachedHit | PrecheckKeyResult::AllowRefresh => return Ok(()),
+            PrecheckKeyResult::Invalid | PrecheckKeyResult::RateLimited => {
+                s.audit_denied("auth.tenant", "client", Some(slug.into()), slug, "invalid tenant API key");
+                return Err(ApiError(unauth_err("invalid tenant API key")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fast pre-snapshot auth rejection to avoid allocating a TSO or pinning a live

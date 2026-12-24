@@ -377,17 +377,15 @@ impl Cluster {
         if count > 0 {
             let journals = self.net.peers();
             tokio::task::spawn_blocking(move || {
-                let mut meta = false;
-                let mut data = false;
+                // INV-RAFT-3: Deduplicate by underlying Journal instance so every sharded
+                // Data WAL lane (lane-0..lane-N) is purged, not just the first data peer's lane.
+                let mut seen = std::collections::HashSet::new();
                 for peer in journals {
-                    let seen = if peer.status().group == META {
-                        &mut meta
-                    } else {
-                        &mut data
+                    let Some(jid) = peer.journal_id() else {
+                        continue;
                     };
-                    if !*seen {
+                    if seen.insert(jid) {
                         peer.purge_log_files()?;
-                        *seen = true;
                     }
                 }
                 Ok::<_, DbError>(())

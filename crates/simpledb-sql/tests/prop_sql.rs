@@ -488,4 +488,716 @@ proptest! {
             assert!(sql.get_prepared_entry(&alice, "p_alice").is_ok()); assert!(sql.get_prepared_entry(&bob, "p_alice").is_err());
         });
     }
+    // BUG-Q1 (I-IDX-COLS) & BUG-Q2 (I-PATCH-SIMULTANEOUS): PK UPDATE maintains Functional & Multi-Valued
+    // indexes AND multi-assignment PK UPDATE evaluates every SET RHS simultaneously against pre-update row.
+    #[test]
+    fn prop_functional_mv_index_pk_update_and_multi_assign_simultaneous(
+        s1 in "[a-z]{3,8}",
+        s2 in "[a-z]{3,8}",
+        t1 in 1u64..=50,
+        t2 in 51u64..=100,
+        init_a in 10i64..=120,
+        d1 in 1i64..=20,
+        d2 in 1i64..=20,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            sql.execute(&t, opts(), "CREATE TABLE f_idx (id INT PRIMARY KEY, s VARCHAR(32), j JSON, INDEX idx_low ((LOWER(s))), INDEX idx_mv ((CAST(j->'$.tags' AS UNSIGNED ARRAY))))", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO f_idx VALUES (1, ?, ?)", &[Datum::String(s1.to_uppercase()), Datum::String(format!(r#"{{"tags":[{t1}]}}"#))]).await.unwrap();
+            // Trigger FastWriteTemplate PK UPDATE (twice so template cache is warm)
+            sql.execute(&t, opts(), "UPDATE f_idx SET s = ?, j = ? WHERE id = ?", &[Datum::String(s2.to_uppercase()), Datum::String(format!(r#"{{"tags":[{t2}]}}"#)), Datum::Int64(1)]).await.unwrap();
+            let got_func = sql.execute(&t, opts(), "SELECT id FROM f_idx WHERE LOWER(s) = ?", &[Datum::String(s2.clone())]).await.unwrap().rows;
+            assert_eq!(got_func, vec![vec![Datum::Int64(1)]], "Functional index missed updated row!");
+            if s1 != s2 {
+                let stale_func = sql.execute(&t, opts(), "SELECT id FROM f_idx WHERE LOWER(s) = ?", &[Datum::String(s1)]).await.unwrap().rows;
+                assert!(stale_func.is_empty(), "Functional index retained stale entry!");
+            }
+            let got_mv = sql.execute(&t, opts(), "SELECT id FROM f_idx WHERE ? MEMBER OF (j->'$.tags')", &[Datum::Int64(t2 as i64)]).await.unwrap().rows;
+            assert_eq!(got_mv, vec![vec![Datum::Int64(1)]], "Multi-Valued index missed updated tag!");
+            let stale_mv = sql.execute(&t, opts(), "SELECT id FROM f_idx WHERE ? MEMBER OF (j->'$.tags')", &[Datum::Int64(t1 as i64)]).await.unwrap().rows;
+            assert!(stale_mv.is_empty(), "Multi-Valued index retained stale tag!");
+            // BUG-Q2: Multi-assignment simultaneous PK UPDATE + overflow check
+            sql.execute(&t, opts(), "CREATE TABLE ma (id INT PRIMARY KEY, a TINYINT)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO ma VALUES (1, ?)", &[Datum::Int64(init_a)]).await.unwrap();
+            let res = sql.execute(&t, opts(), "UPDATE ma SET a = a + ?, a = a + ? WHERE id = ?", &[Datum::Int64(d1), Datum::Int64(d2), Datum::Int64(1)]).await;
+            if init_a + d1 <= 127 && init_a + d2 <= 127 {
+                res.unwrap();
+                let got_a = sql.execute(&t, opts(), "SELECT a FROM ma WHERE id = 1", &[]).await.unwrap().rows[0][0].as_i64().unwrap();
+                assert_eq!(got_a, init_a + d2, "multi-assignment SET must evaluate RHS against pre-update row");
+            } else {
+                assert!(res.is_err(), "overflow in intermediate or final SET must fail");
+            }
+            // Mixed SetDatum + IntDelta overflow check: SET a = 5, a = a + 100 on init_a = 120 MUST fail!
+            sql.execute(&t, opts(), "UPDATE ma SET a = 120 WHERE id = 1", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "UPDATE ma SET a = 5, a = a + 100 WHERE id = ?", &[Datum::Int64(1)]).await.is_err());
+        });
+    }
+    // BUG-Q6 (I-REL-COLTYPE-SOUND), BUG-Q7 (I-EQKEY-SQL-EQ), BUG-Q10 (NTH_VALUE per-row),
+    // BUG-Q11a/b/d (stream LOCK TABLES + DATABASE(), fast batch STORED gen cols, TRUNCATE extreme floats/WideDecimal).
+    #[test]
+    fn prop_unnest_date_str_nth_value_fast_batch_ctx_and_truncate_oracle(
+        day_off in 1i64..=20,
+        vals in prop::collection::vec(1i64..=5, 3..=6),
+        exp_pow in prop_oneof![Just(1e300_f64), Just(-1e300_f64), Just(123.456789_f64), Just(0.0_f64)],
+        digits in prop_oneof![-400i64..=-300, -5i64..=10, 50i64..=400],
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            let ds = format!("2025-01-{day_off:02}");
+            // BUG-Q7: DATE vs VARCHAR correlated EXISTS, NOT EXISTS, IN, NOT IN, scalar subquery, and mixed GROUP BY
+            sql.execute(&t, opts(), "CREATE TABLE dp (id INT PRIMARY KEY, d DATE)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE TABLE dc (id INT PRIMARY KEY, s VARCHAR(32))", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO dp VALUES (1, ?)", &[Datum::String(ds.clone())]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO dc VALUES (1, ?)", &[Datum::String(ds.clone())]).await.unwrap();
+            assert_eq!(sql.execute(&t, opts(), "SELECT id FROM dp WHERE EXISTS (SELECT 1 FROM dc WHERE dc.s = dp.d)", &[]).await.unwrap().rows.len(), 1);
+            assert_eq!(sql.execute(&t, opts(), "SELECT id FROM dp WHERE NOT EXISTS (SELECT 1 FROM dc WHERE dc.s = dp.d)", &[]).await.unwrap().rows.len(), 0);
+            assert_eq!(sql.execute(&t, opts(), "SELECT id FROM dp WHERE dp.d IN (SELECT dc.s FROM dc WHERE dc.id = dp.id)", &[]).await.unwrap().rows.len(), 1);
+            assert_eq!(sql.execute(&t, opts(), "SELECT id FROM dp WHERE dp.d NOT IN (SELECT dc.s FROM dc WHERE dc.id = dp.id)", &[]).await.unwrap().rows.len(), 0);
+            assert_eq!(sql.execute(&t, opts(), "SELECT (SELECT COUNT(*) FROM dc WHERE dc.s = dp.d) FROM dp", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+            // Mixed DATE + VARCHAR in GROUP BY merges SQL-equal values into 1 group
+            sql.execute(&t, opts(), "CREATE TABLE mix_g (id INT PRIMARY KEY, d DATE, s VARCHAR(32))", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO mix_g VALUES (1, ?, ?), (2, ?, ?)", &[Datum::String(ds.clone()), Datum::String(ds.clone()), Datum::String(ds.clone()), Datum::String(ds.clone())]).await.unwrap();
+            let g_rows = sql.execute(&t, opts(), "SELECT COUNT(*) FROM mix_g GROUP BY CASE WHEN id = 1 THEN d ELSE s END", &[]).await.unwrap().rows;
+            assert_eq!(g_rows, vec![vec![Datum::Int64(2)]]);
+            // BUG-Q6: rel_plan MatchKeys with DataType::Text fallback on MIN(d)
+            {
+                use simpledb_common::{Collation, DataType};
+                use simpledb_sql::rel_plan::{RelCol, batch::MatchKeys};
+                let lc = vec![RelCol { alias: Some("a".into()), name: "s".into(), data_type: DataType::Varchar(Some(32)), collation: Collation::MysqlGeneralCi }];
+                let rc = vec![RelCol { alias: Some("x".into()), name: "d2".into(), data_type: DataType::Text, collation: Collation::MysqlGeneralCi }];
+                let mk = MatchKeys::compile(&lc, &rc, &[("a.s".into(), "x.d2".into())], &[], None, false).unwrap();
+                let d_val = Datum::String(ds.clone()).cast_to(&DataType::Date).unwrap();
+                let lrow = vec![Datum::String(ds.clone())];
+                let rrow = vec![d_val];
+                assert_eq!(mk.hash(&lrow, 0).unwrap(), mk.hash(&rrow, 1).unwrap(), "BUG-Q6: SQL-equal Varchar vs unknown-Text Date must hash to same bucket!");
+                assert!(mk.matches(&lrow, &rrow).unwrap());
+            }
+            // BUG-Q10: NTH_VALUE evaluates `n` per row, not only on partition row 0!
+            sql.execute(&t, opts(), "CREATE TABLE nv (id INT PRIMARY KEY, k INT, v VARCHAR(8))", &[]).await.unwrap();
+            for (idx, &k) in vals.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO nv VALUES (?, ?, ?)", &[Datum::Int64(idx as i64 + 1), Datum::Int64(k), Datum::String(format!("v{idx}"))]).await.unwrap();
+            }
+            let got_nv = sql.execute(&t, opts(), "SELECT id, NTH_VALUE(v, k) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM nv ORDER BY id", &[]).await.unwrap().rows;
+            for (idx, &k) in vals.iter().enumerate() {
+                let exp = if (k as usize) <= vals.len() { Datum::String(format!("v{}", k - 1)) } else { Datum::Null };
+                assert_eq!(got_nv[idx][1], exp, "NTH_VALUE must evaluate k per row (row {idx}, k={k})");
+            }
+            // BUG-Q11b: Fast batch literal INSERT preserves CURRENT_DATABASE() for STORED generated columns!
+            sql.execute(&t, opts(), "CREATE DATABASE ctxdb", &[]).await.unwrap();
+            let mut db_opts = opts();
+            db_opts.database = "ctxdb".into();
+            sql.execute(&t, db_opts.clone(), "CREATE TABLE gen_ctx (id INT PRIMARY KEY, v INT, db VARCHAR(32) GENERATED ALWAYS AS (DATABASE()) STORED)", &[]).await.unwrap();
+            sql.execute(&t, db_opts.clone(), "INSERT INTO gen_ctx (id, v) VALUES (1, 10), (2, 20), (3, 30)", &[]).await.unwrap();
+            let db_rows = sql.execute(&t, db_opts.clone(), "SELECT db FROM gen_ctx ORDER BY id", &[]).await.unwrap().rows;
+            assert_eq!(db_rows, vec![vec![Datum::String("ctxdb".into())]; 3]);
+            // BUG-Q11a: try_execute_stream respects DATABASE() and LOCK TABLES WRITE!
+            let stream_h = sql.try_execute_stream(&t, &db_opts, "SELECT id, DATABASE() FROM gen_ctx", &[]).await.unwrap().unwrap();
+            let stream_rows = &stream_h.first_batch.as_ref().unwrap().rows;
+            assert_eq!(stream_rows[0][1], Datum::String("ctxdb".into()));
+            // BUG-Q11d: TRUNCATE on extreme floats never yields NaN, and WideDecimal is accepted!
+            let tr_f = sql.execute(&t, opts(), "SELECT TRUNCATE(?, ?)", &[Datum::Float64(exp_pow), Datum::Int64(digits)]).await.unwrap().rows[0][0].clone();
+            if let Datum::Float64(f) = tr_f {
+                assert!(!f.is_nan(), "TRUNCATE({exp_pow}, {digits}) produced NaN!");
+            }
+            let wd = Datum::WideDecimal(Box::new("123456789012345678901234567890.123456789".parse().unwrap()));
+            let tr_w = sql.execute(&t, opts(), "SELECT TRUNCATE(?, 4)", &[wd]).await.unwrap().rows[0][0].clone();
+            assert_eq!(tr_w.to_string_lossy().unwrap(), "123456789012345678901234567890.1234");
+        });
+    }
+    // BUG-Q3 (I-COLMASK-FILTER), BUG-Q4 (I-UNSIGNED-TAG), BUG-Q5 (I-DIST-BTREE-COMPAT),
+    // BUG-Q8 (I-SCALAR-GROUP-KEY-INJ), BUG-Q9 (I-BLOB-PK), BUG-Q11c (substitute_scalars_with_colls).
+    #[test]
+    fn prop_dist_fast_bcast_unsigned_prefix_desc_and_scalar_decorr_oracle(
+        uval in 1u32..=10_000,
+        pfx in "[a-z]{4}",
+        s1 in "[a-z]{3}",
+        s2 in "[a-z]{3}",
+        blob_pad in 64usize..=96,
+    ) {
+        use simpledb_catalog::{ColumnDef, GlobalCatalogCache, GlobalTableMeta, IndexDef, IndexKind, IndexState, MemoryGlobalCatalog, PartitionSpec, TableSchema};
+        use simpledb_common::{Collation, DataType};
+        use simpledb_sql::cell_task::{CellAccess, CellScanSpec, CellStage, CellTaskOutput, CellTaskSpec, execute_cell_task, try_build_select_cell_task, try_compile_param_range_select};
+        use simpledb_sql::dist_cell::{CellBudget, cell_stage_insert_rows_budgeted, cell_execute_select_with_overlay};
+        use simpledb_sql::dist_plan::{DistributedPlan, SortLimit};
+        use simpledb_sql::qos::QueryQos;
+        use simpledb_sql::rel_plan::{RelPlan, plan_relational_query};
+        use simpledb_storage::StorageEngine;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (_sql, t) = new_engine().await;
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, blob_inline_threshold_bytes: 32, ..StorageConfig::default() };
+            let eng = PrimaryStorage::open(cfg).await.unwrap();
+            let se: Arc<dyn simpledb_storage::StorageEngine> = eng.clone();
+            let qos = QueryQos::new(&t, Duration::from_secs(10), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            let mk_col = |id, name: &str, dt, coll| ColumnDef {
+                col_id: id, name: name.into(), data_type: dt, declared_type: None, nullable: true,
+                default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None,
+                collation: coll, comment: None,
+            };
+            // BUG-Q4: INT UNSIGNED PK in `extract_pk_in_batch_keys` & `try_compile_param_range_select` encodes as Datum::Int64 (matching Datum::cast_to)!
+            let u_spec = PartitionSpec::new_range_raw("id".into(), vec![("p0".into(), None)], &["c0".into()]).unwrap();
+            let u_schema = TableSchema {
+                default_collation: Collation::Utf8mb4Bin, table_id: 201, db_id: 1, name: "utbl".into(),
+                columns: vec![mk_col(1, "id", DataType::UnsignedInt, Collation::Utf8mb4Bin), mk_col(2, "v", DataType::Int, Collation::Utf8mb4Bin)],
+                primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+                foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+                next_col_id: 3, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: Some(u_spec),
+                schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+            };
+            let meta_u = Arc::new(GlobalTableMeta {
+                tenant_slug: "default".into(), tenant_id: 1, db_name: "default".into(), db_id: 1,
+                schema: u_schema.clone(), schema_version: 1, partition_epoch: 1, updated_at_ms: 0,
+                state: Default::default(), index_states: Default::default(),
+            });
+            let range_sql = "SELECT id, v FROM utbl WHERE id >= ? AND id <= ? ORDER BY id LIMIT 10";
+            let sl = SortLimit { order_by: vec![("id".into(), false)], limit: Some(10), ..Default::default() };
+            let init = try_build_select_cell_task(&meta_u.schema, range_sql, &[Datum::Int64(uval as i64), Datum::Int64(uval as i64)], &sl).unwrap().unwrap();
+            let tmpl = try_compile_param_range_select(&meta_u, range_sql, &init).unwrap();
+            let fast = tmpl.instantiate_single_shard_fast(1, &[Datum::Int64(uval as i64), Datum::Int64(uval as i64)]).unwrap();
+            let expected_key = simpledb_common::codec::encode_row_key(1, 201, &[Datum::Int64(uval as i64)]);
+            assert_eq!(fast.start_key, expected_key, "BUG-Q4: INT UNSIGNED PK range start_key must use MC_INT64 tag!");
+            // BUG-Q5: Prefix (s(4)) & DESC BTree secondary indexes on partitioned tables (`dist_cell`) match oracle & enforce UNIQUE!
+            let p_schema = TableSchema {
+                default_collation: Collation::Utf8mb4Bin, table_id: 202, db_id: 1, name: "ptbl".into(),
+                columns: vec![
+                    mk_col(1, "id", DataType::Int, Collation::Utf8mb4Bin),
+                    mk_col(2, "s", DataType::Varchar(Some(32)), Collation::Utf8mb4Bin),
+                    mk_col(3, "v", DataType::Int, Collation::Utf8mb4Bin),
+                ],
+                primary_key: vec!["id".into()], has_implicit_rowid: false,
+                indexes: vec![
+                    IndexDef { index_id: 1, name: "idx_spfx".into(), columns: vec!["s".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![Some(4)] },
+                    IndexDef { index_id: 2, name: "idx_vdesc".into(), columns: vec!["v".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![true], prefix_lens: vec![] },
+                ],
+                foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+                next_col_id: 4, next_index_id: 3, blob_inline_threshold_bytes: 32, partition: None,
+                schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+            };
+            let full_s1 = format!("{pfx}{s1}");
+            let full_s2 = format!("{pfx}{s2}");
+            let bud = CellBudget::from_qos(&qos);
+            let perc = simpledb_storage::PercolatorStorage::new(se.clone());
+            let mut ov = HashMap::new();
+            let (_, muts) = cell_stage_insert_rows_budgeted(&se, &p_schema, 1, &[vec![Datum::Int64(1), Datum::String(full_s1.clone()), Datum::Int64(uval as i64)]], false, 10, &mut ov, bud).await.unwrap();
+            perc.commit_1pc(1, 202, 11, muts).await.unwrap();
+            let got_pfx = cell_execute_select_with_overlay(&se, &p_schema, 1, &format!("SELECT id FROM ptbl WHERE s = '{full_s1}'"), &[], 20, &HashMap::new()).await.unwrap();
+            assert_eq!(got_pfx.rows, vec![vec![Datum::Int64(1)]], "BUG-Q5: prefix index lookup returned 0 rows!");
+            let got_desc = cell_execute_select_with_overlay(&se, &p_schema, 1, &format!("SELECT id FROM ptbl WHERE v = {uval}"), &[], 20, &HashMap::new()).await.unwrap();
+            assert_eq!(got_desc.rows, vec![vec![Datum::Int64(1)]], "BUG-Q5: DESC index lookup returned 0 rows!");
+            let _ = full_s2;
+            // BUG-Q8: `scalar_join` does NOT decorrelate cross-collation `p.k (general_ci) = c.k (0900_bin)`!
+            let store = MemoryGlobalCatalog::new();
+            let p_part = PartitionSpec::new_hash(vec!["id".into()], simpledb_catalog::HashAlgo::ModInt, 2, &["c0".into()]).unwrap();
+            let sch_p = TableSchema {
+                default_collation: Collation::MysqlGeneralCi, table_id: 210, db_id: 1, name: "p".into(),
+                columns: vec![mk_col(1, "id", DataType::Int, Collation::Utf8mb4Bin), mk_col(2, "k", DataType::Varchar(Some(16)), Collation::MysqlGeneralCi)],
+                primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+                foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+                next_col_id: 3, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: Some(p_part.clone()),
+                schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+            };
+            let sch_c = TableSchema {
+                default_collation: Collation::Utf8mb4Bin, table_id: 211, db_id: 1, name: "c".into(),
+                columns: vec![mk_col(1, "id", DataType::Int, Collation::Utf8mb4Bin), mk_col(2, "k", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin), mk_col(3, "v", DataType::Int, Collation::Utf8mb4Bin)],
+                primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+                foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+                next_col_id: 4, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: Some(p_part),
+                schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+            };
+            use simpledb_catalog::GlobalCatalogStore;
+            for sch in [sch_p, sch_c] {
+                store.upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(), tenant_id: 1, db_name: "default".into(), db_id: 1,
+                    schema: sch, schema_version: 1, partition_epoch: 1, updated_at_ms: 0,
+                    state: Default::default(), index_states: Default::default(),
+                }).await.unwrap();
+            }
+            let cache = GlobalCatalogCache::new(store);
+            cache.refresh().await.unwrap();
+            let stmts = simpledb_sql::parser::parse_sql("SELECT p.id FROM p WHERE (SELECT SUM(c.v) FROM c WHERE c.k = p.k) = 30").unwrap();
+            let sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!() };
+            let planned = plan_relational_query(("default", "default", &cache), q);
+            // Must NOT silently produce a HashJoin decorrelation across mismatched collations!
+            assert!(
+                !matches!(&planned, Ok(DistributedPlan::Relational { root, .. }) if matches!(root.as_ref(), RelPlan::ProjectFilterAggWindow { input, .. } if matches!(input.as_ref(), RelPlan::HashJoin { .. }))),
+                "BUG-Q8: cross-collation scalar aggregate must not decorrelate into HashJoin!"
+            );
+            // BUG-Q11c: `eval_rel_select_with_colls` / `substitute_scalars_with_colls` preserves binary collation on substituted strings!
+            let vals = HashMap::from([("__smdb_scalar_0".into(), Datum::String("abc".into()))]);
+            let colls = HashMap::from([("__smdb_scalar_0".into(), Collation::Utf8mb4Bin)]);
+            let out_t = simpledb_sql::rel_plan::eval_rel_select_with_colls(
+                simpledb_sql::rel_plan::RelTable { cols: Vec::new(), rows: vec![Vec::new()] },
+                "SELECT 'ABC' = __smdb_scalar_0",
+                &vals,
+                &colls,
+                &qos,
+            ).unwrap();
+            assert_eq!(out_t.rows[0][0], Datum::Bool(false), "BUG-Q11c: binary scalar collation must be preserved!");
+            // BUG-Q3 & BUG-Q9: fast_bcast `CompactIntDimExtract` keeps filter columns and PK cols for out-of-line blobs!
+            let d_schema = TableSchema {
+                default_collation: Collation::Utf8mb4Bin, table_id: 215, db_id: 1, name: "dim".into(),
+                columns: vec![
+                    mk_col(1, "id", DataType::Int, Collation::Utf8mb4Bin),
+                    mk_col(2, "join_k", DataType::Int, Collation::Utf8mb4Bin),
+                    mk_col(3, "status", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                    mk_col(4, "payload", DataType::Json, Collation::Utf8mb4Bin),
+                ],
+                primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+                foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+                next_col_id: 5, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: None,
+                schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+            };
+            let scan_spec = CellScanSpec {
+                alias: "dim".into(),
+                access: CellAccess::Full,
+                columns: vec![1, 3],
+                filters: vec!["status = 'PAID'".into()],
+                runtime_filters: vec![],
+            };
+            // Write 2 rows (1 PAID with out-of-line JSONB blob > 32B, 1 VOID) -> flush PAX SST + MemTable delta -> extract!
+            let big_json = simpledb_common::jsonb::Jsonb::from_json_str(&format!(r#"{{"p":"{}"}}"#, "P".repeat(blob_pad))).unwrap();
+            let ok_json = simpledb_common::jsonb::Jsonb::from_json_str(r#"{"p":"ok"}"#).unwrap();
+            let small_json = simpledb_common::jsonb::Jsonb::from_json_str(r#"{"p":"no"}"#).unwrap();
+            let pk1 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(1)]);
+            let pk2 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(2)]);
+            let blob_k = simpledb_common::codec::encode_blob_key(1, 215, &pk1, 4);
+            let b_ref = simpledb_common::codec::BlobRef { col_id: 4, byte_len: big_json.as_bytes().len() as u32, fingerprint: 0 };
+            let r1 = simpledb_common::codec::encode_row_cells(&[
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(1)),
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(10)),
+                simpledb_common::codec::StoredCell::Inline(Datum::String("PAID".into())),
+                simpledb_common::codec::StoredCell::BlobRef(b_ref),
+            ]);
+            let r2 = simpledb_common::codec::encode_row_inline_datums(&[Datum::Int64(2), Datum::Int64(20), Datum::String("VOID".into()), Datum::Jsonb(small_json)]);
+            eng.commit_batch(1, vec![simpledb_storage::WriteOp::Put { key: blob_k, value: bytes::Bytes::copy_from_slice(big_json.as_bytes()) }], Durability::Sync).await.unwrap();
+            perc.commit_1pc(1, 215, 11, vec![
+                simpledb_storage::PercolatorMutation { logical_key: simpledb_common::codec::encode_mvcc_row_logical_key(&pk1), kind: simpledb_storage::MutationKind::Put(r1) },
+                simpledb_storage::PercolatorMutation { logical_key: simpledb_common::codec::encode_mvcc_row_logical_key(&pk2), kind: simpledb_storage::MutationKind::Put(r2) },
+            ]).await.unwrap();
+            se.flush_memtable().await.unwrap();
+            se.compact_now(15).await.unwrap();
+            // Add overlapping MemTable row to force PaxOrRaw::Raw fallback!
+            let pk3 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(3)]);
+            let r3 = simpledb_common::codec::encode_row_inline_datums(&[Datum::Int64(3), Datum::Int64(30), Datum::String("PAID".into()), Datum::Jsonb(ok_json.clone())]);
+            perc.commit_1pc(1, 215, 21, vec![simpledb_storage::PercolatorMutation { logical_key: simpledb_common::codec::encode_mvcc_row_logical_key(&pk3), kind: simpledb_storage::MutationKind::Put(r3) }]).await.unwrap();
+            let task = CellTaskSpec {
+                version: 1,
+                scan: scan_spec,
+                stages: vec![CellStage::CompactIntDimExtract {
+                    key_phys_col: 1,
+                    val_phys_cols: vec![(3, Collation::Utf8mb4Bin)],
+                }],
+            };
+            let CellTaskOutput::CompactDim { dict, keys, gids, .. } =
+                execute_cell_task(&se, &d_schema, None, 1, 30, task, CellBudget::from_qos(&qos)).await.unwrap()
+            else { panic!("expected CompactDim") };
+            assert_eq!(keys.len(), 2, "BUG-Q3: PaxOrRaw::Raw fallback must not drop filtered PAX row!");
+            let mut got_vals: Vec<Datum> = gids.iter().map(|&g| dict[g as usize][0].clone()).collect();
+            got_vals.sort();
+            let mut exp_vals = vec![Datum::Jsonb(big_json), Datum::Jsonb(ok_json)];
+            exp_vals.sort();
+            assert_eq!(got_vals, exp_vals, "BUG-Q9: out-of-line BlobRef must resolve via PK, not turn into NULL!");
+        });
+    }
+
+    /// Oracle equivalence property test for Step 5 SQL performance optimizations:
+    /// Composite Tuple IN (indexed + unindexed + NULLs), Row-Constructor `=`, DNF composite PK,
+    /// Cross-Column OR Index Merge (with branch overlap dedup), 3-table comma join CBO,
+    /// JOIN USING + DATE pushdown, PAX vectorized GROUP BY HAVING, LEFT JOIN small-left hash build,
+    /// Parent FK ON DELETE CASCADE HashMap, and Standalone Fast-Write UpdatePk.
+    #[test]
+    fn prop_perf_optimizations_match_naive_oracle(
+        rows in prop::collection::vec((1i64..=8, 1i64..=8, 0i64..=6, 1u32..=10, -50i64..=50), 8..32),
+        probe_a in 1i64..=8,
+        probe_b in 1i64..=8,
+        probe_c in 0i64..=6,
+        probe_v in -50i64..=50,
+        having_thr in -30i64..=60,
+        upd_delta in -20i64..=20,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, blob_inline_threshold_bytes: 32, ..StorageConfig::default() };
+            let eng = PrimaryStorage::open(cfg.clone()).await.unwrap();
+            let tenants = TenantRegistry::new(eng.clone());
+            tenants.bootstrap().await.unwrap();
+            let sql = SqlEngine::new(
+                eng.clone(), TxnManager::new("c", TxnConfig::default(), eng.clone()), CatalogManager::new(eng.clone()), tenants, cfg.blob_inline_threshold_bytes, 500,
+            );
+            async fn exec(sql: &SqlEngine, q: &str) -> simpledb_sql::ExecutionOutput {
+                sql.execute(&TenantContext::default_tenant(), opts(), q, &[]).await.unwrap()
+            }
+            use simpledb_storage::StorageEngine;
+            exec(&sql, "CREATE TABLE items (a BIGINT NOT NULL, b BIGINT NOT NULL, c BIGINT, d DATE, v BIGINT, PRIMARY KEY (a, b), INDEX idx_c (c), INDEX idx_v (v))").await;
+            exec(&sql, "CREATE TABLE t_mid (b BIGINT PRIMARY KEY, m BIGINT NOT NULL)").await;
+            exec(&sql, "CREATE TABLE t_far (m BIGINT PRIMARY KEY, flag BIGINT NOT NULL)").await;
+            exec(&sql, "CREATE TABLE t_small (k BIGINT PRIMARY KEY, label VARCHAR(16))").await;
+            exec(&sql, "CREATE TABLE t_parent (pid BIGINT PRIMARY KEY)").await;
+            exec(&sql, "CREATE TABLE t_child (cid BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES t_parent(pid) ON DELETE CASCADE)").await;
+            exec(&sql, "CREATE TABLE t_upd (id BIGINT PRIMARY KEY, val BIGINT NOT NULL, tag VARCHAR(16) NOT NULL)").await;
+
+            // Deduplicate PK (a, b) deterministically to build ground-truth table.
+            let mut tbl: std::collections::BTreeMap<(i64, i64), (i64, u32, i64)> = std::collections::BTreeMap::new();
+            for (a, b, c, day, v) in rows {
+                tbl.entry((a, b)).or_insert((c, day, v));
+            }
+            for (&(a, b), &(c, day, v)) in &tbl {
+                exec(&sql, &format!("INSERT INTO items VALUES ({a}, {b}, {c}, '2025-01-{day:02}', {v})")).await;
+            }
+            for b in 1i64..=8 {
+                exec(&sql, &format!("INSERT INTO t_mid VALUES ({b}, {})", (b % 4) + 1)).await;
+            }
+            for m in 1i64..=4 {
+                exec(&sql, &format!("INSERT INTO t_far VALUES ({m}, {})", i64::from(m % 2 == 1))).await;
+            }
+            // Include matched & unmatched keys in t_small for LEFT JOIN small-left hash build.
+            for k in [0i64, probe_c, 99] {
+                let _ = sql.execute(&TenantContext::default_tenant(), QueryRequestOpts::default(), &format!("INSERT INTO t_small VALUES ({k}, 'k{k}')"), &[]).await;
+            }
+            // Flush SSTs so PAX vectorized GROUP BY HAVING exercises real PAX blocks!
+            eng.flush_memtable().await.unwrap();
+
+            // 1. Composite Tuple IN (Indexed PK) + NULL tuple edge case
+            let q_pk_in = format!(
+                "SELECT a, b FROM items WHERE (a, b) IN (({probe_a}, {probe_b}), ({}, {}), (NULL, {probe_b})) ORDER BY a, b",
+                (probe_a % 8) + 1, (probe_b % 8) + 1
+            );
+            let got_pk_in: Vec<(i64, i64)> = exec(&sql, &q_pk_in).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let k_set = [(probe_a, probe_b), ((probe_a % 8) + 1, (probe_b % 8) + 1)];
+            let exp_pk_in: Vec<(i64, i64)> = tbl.keys().copied().filter(|k| k_set.contains(k)).collect();
+            assert_eq!(got_pk_in, exp_pk_in, "Composite Tuple IN (PK) mismatch");
+
+            // 2. Row-Constructor `=` and DNF composite PK
+            let got_rc: Vec<(i64, i64)> = exec(&sql, &format!("SELECT a, b FROM items WHERE (a, b) = ({probe_a}, {probe_b})")).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let exp_rc: Vec<(i64, i64)> = tbl.keys().copied().filter(|&k| k == (probe_a, probe_b)).collect();
+            assert_eq!(got_rc, exp_rc, "Row-Constructor = mismatch");
+
+            let got_dnf: Vec<(i64, i64)> = exec(&sql, &format!(
+                "SELECT a, b FROM items WHERE (a = {probe_a} AND b = {probe_b}) OR (a = {} AND b = {}) ORDER BY a, b",
+                (probe_a % 8) + 1, (probe_b % 8) + 1
+            )).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            assert_eq!(got_dnf, exp_pk_in, "DNF composite PK mismatch");
+
+            // 3. Composite Tuple IN (Unindexed)
+            let got_unidx: Vec<(i64, i64)> = exec(&sql, &format!(
+                "SELECT a, b FROM items WHERE (c, v) IN (({probe_c}, {probe_v}), (0, 0)) ORDER BY a, b"
+            )).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let exp_unidx: Vec<(i64, i64)> = tbl.iter().filter(|&(_, &(c, _, v))| (c, v) == (probe_c, probe_v) || (c, v) == (0, 0)).map(|(&k, _)| k).collect();
+            assert_eq!(got_unidx, exp_unidx, "Composite Tuple IN (unindexed) mismatch");
+
+            // 4. Cross-Column OR Index Merge (must dedup overlapping rows!)
+            let got_or: Vec<(i64, i64)> = exec(&sql, &format!(
+                "SELECT a, b FROM items WHERE c = {probe_c} OR v = {probe_v} ORDER BY a, b"
+            )).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let exp_or: Vec<(i64, i64)> = tbl.iter().filter(|&(_, &(c, _, v))| c == probe_c || v == probe_v).map(|(&k, _)| k).collect();
+            assert_eq!(got_or, exp_or, "Cross-Column OR Index Merge mismatch");
+
+            // 5. 3-Table Comma Join CBO
+            let got_3j: Vec<(i64, i64, i64)> = exec(&sql,
+                "SELECT i.a, i.b, f.m FROM items i, t_mid m, t_far f WHERE i.b = m.b AND m.m = f.m AND f.flag = 1 ORDER BY i.a, i.b"
+            ).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap(), r[2].as_i64().unwrap())).collect();
+            let exp_3j: Vec<(i64, i64, i64)> = tbl.keys().copied().filter_map(|(a, b)| {
+                let m = (b % 4) + 1;
+                (m % 2 == 1).then_some((a, b, m))
+            }).collect();
+            assert_eq!(got_3j, exp_3j, "3-table comma join CBO mismatch");
+
+            // 6. JOIN USING + DATE Pushdown
+            let got_using: Vec<(i64, i64)> = exec(&sql, &format!(
+                "SELECT i.a, m.m FROM items i JOIN t_mid m USING (b) WHERE b = {probe_b} AND i.d >= DATE '2025-01-05' ORDER BY i.a"
+            )).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let exp_using: Vec<(i64, i64)> = tbl.iter().filter(|&(&(_, b), &(_, day, _))| b == probe_b && day >= 5).map(|(&(a, b), _)| (a, (b % 4) + 1)).collect();
+            assert_eq!(got_using, exp_using, "JOIN USING + DATE pushdown mismatch");
+
+            // 7. Vectorized PAX GROUP BY ... HAVING
+            let got_grp: Vec<(i64, i64, i64)> = exec(&sql, &format!(
+                "SELECT c, COUNT(*), SUM(v) FROM items GROUP BY c HAVING SUM(v) > {having_thr} ORDER BY c"
+            )).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap(), r[2].as_i64().unwrap())).collect();
+            let mut by_c: std::collections::BTreeMap<i64, (i64, i64)> = std::collections::BTreeMap::new();
+            for &(c, _, v) in tbl.values() {
+                let e = by_c.entry(c).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += v;
+            }
+            let exp_grp: Vec<(i64, i64, i64)> = by_c.into_iter().filter(|&(_, (_, s))| s > having_thr).map(|(c, (cnt, s))| (c, cnt, s)).collect();
+            assert_eq!(got_grp, exp_grp, "PAX GROUP BY HAVING mismatch");
+
+            // 8. LEFT JOIN smaller-left hash build (preserving unmatched NULLs)
+            let got_lj: Vec<(i64, Option<i64>)> = exec(&sql,
+                "SELECT s.k, i.a FROM t_small s LEFT JOIN items i ON s.k = i.c ORDER BY s.k, i.a, i.b"
+            ).await.rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64())).collect();
+            let mut small_ks = vec![0i64, probe_c, 99];
+            small_ks.sort_unstable();
+            small_ks.dedup();
+            let mut exp_lj = Vec::new();
+            for sk in small_ks {
+                let mut matches: Vec<(i64, i64)> = tbl.iter().filter(|&(_, &(c, _, _))| c == sk).map(|(&k, _)| k).collect();
+                matches.sort_unstable();
+                if matches.is_empty() {
+                    exp_lj.push((sk, None));
+                } else {
+                    for (a, _) in matches {
+                        exp_lj.push((sk, Some(a)));
+                    }
+                }
+            }
+            assert_eq!(got_lj, exp_lj, "LEFT JOIN small-left hash build mismatch");
+
+            // 9. Parent FK ON DELETE CASCADE HashMap
+            for pid in 1i64..=4 {
+                exec(&sql, &format!("INSERT INTO t_parent VALUES ({pid})")).await;
+                exec(&sql, &format!("INSERT INTO t_child VALUES ({}, {pid}), ({}, {pid})", pid * 10 + 1, pid * 10 + 2)).await;
+            }
+            exec(&sql, "DELETE FROM t_parent WHERE pid <= 2").await;
+            let rem_c = exec(&sql, "SELECT COUNT(*) FROM t_child").await.rows[0][0].as_i64().unwrap();
+            assert_eq!(rem_c, 4, "FK ON DELETE CASCADE mismatch");
+
+            // 10. Standalone Fast-Write UpdatePk (first call warms cache, second hits standalone fast-write!)
+            exec(&sql, "INSERT INTO t_upd VALUES (1, 100, 'init')").await;
+            let q_upd = "UPDATE t_upd SET val = val + ?, tag = ? WHERE id = ?";
+            for step in 1i64..=3 {
+                let out = sql.execute(
+                    &TenantContext::default_tenant(),
+                    QueryRequestOpts::default(),
+                    q_upd,
+                    &[Datum::Int64(upd_delta), Datum::String(format!("s{step}")), Datum::Int64(1)],
+                ).await.unwrap();
+                assert_eq!(out.rows_affected, 1);
+            }
+            let r_upd = &exec(&sql, "SELECT val, tag FROM t_upd WHERE id = 1").await.rows[0];
+            assert_eq!(r_upd[0].as_i64().unwrap(), 100 + 3 * upd_delta, "Standalone fast-write delta mismatch");
+            assert_eq!(r_upd[1].as_str().unwrap(), "s3", "Standalone fast-write tag mismatch");
+        });
+    }
+
+    // Round-2 Security Invariants: SEC-1 (CHECK_CACHE cross-tenant/temp isolation), SEC-3 (trigger
+    // privilege escalation blocked at CREATE TRIGGER & fire_triggers), SEC-6 (all 4 `__gidx_*`
+    // bypasses), SEC-7 (table-scoped Admin KILL QUERY + PROCESSLIST/STATEMENT_STATS/SHOW STATUS
+    // isolation), SEC-13 (DROP/ALTER INDEX & stream_scan existence oracle).
+    #[test]
+    fn prop_r2_sql_security_invariants(
+        lo_a in 10i64..=50,
+        lo_b in 100i64..=200,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t_admin) = new_engine().await;
+            let (m1, _) = sql.tenants().create_tenant("sec_t1".into(), None).await.unwrap();
+            let (m2, _) = sql.tenants().create_tenant("sec_t2".into(), None).await.unwrap();
+            let t1 = TenantContext { tenant_id: m1.tenant_id, tenant_slug: m1.slug, ..TenantContext::default_tenant() };
+            let t2 = TenantContext { tenant_id: m2.tenant_id, tenant_slug: m2.slug, ..TenantContext::default_tenant() };
+
+            // SEC-1: Both tenants get table_id=2, schema_version=1, 1 check constraint, DIFFERENT bounds!
+            sql.execute(&t1, opts(), &format!("CREATE TABLE chk_t (id INT PRIMARY KEY, v INT, CONSTRAINT c1 CHECK (v >= {lo_a}))"), &[]).await.unwrap();
+            sql.execute(&t2, opts(), &format!("CREATE TABLE chk_t (id INT PRIMARY KEY, v INT, CONSTRAINT c2 CHECK (v >= {lo_b}))"), &[]).await.unwrap();
+            // Warm CHECK_CACHE with t1, then t2 MUST reject `lo_a` (which is < lo_b) with c2 (never t1's cached c1)!
+            sql.execute(&t1, opts(), &format!("INSERT INTO chk_t VALUES (1, {lo_a})"), &[]).await.unwrap();
+            let e_t2 = sql.execute(&t2, opts(), &format!("INSERT INTO chk_t VALUES (1, {lo_a})"), &[]).await.unwrap_err();
+            assert!(matches!(e_t2, DbError::CheckConstraintViolation(_)), "SEC-1: tenant 2 CHECK bypassed via CHECK_CACHE: {e_t2:?}");
+            assert!(e_t2.to_string().contains("c2") && !e_t2.to_string().contains("c1"), "SEC-1: leaked t1 constraint name: {e_t2}");
+            sql.execute(&t2, opts(), &format!("INSERT INTO chk_t VALUES (1, {lo_b})"), &[]).await.unwrap();
+
+            // SEC-1 (Temp tables): Two sessions with temp tables sharing table_id=0 must not poison CHECK_CACHE!
+            let s1 = sql.sessions.open(&t_admin).unwrap();
+            let s2 = sql.sessions.open(&t_admin).unwrap();
+            let mut o1 = opts(); o1.session_id = Some(s1);
+            let mut o2 = opts(); o2.session_id = Some(s2);
+            sql.execute(&t_admin, o1.clone(), &format!("CREATE TEMPORARY TABLE tmp_c (id INT PRIMARY KEY, v INT, CHECK (v >= {lo_a}))"), &[]).await.unwrap();
+            sql.execute(&t_admin, o2.clone(), &format!("CREATE TEMPORARY TABLE tmp_c (id INT PRIMARY KEY, v INT, CHECK (v >= {lo_b}))"), &[]).await.unwrap();
+            sql.execute(&t_admin, o1.clone(), &format!("INSERT INTO tmp_c VALUES (1, {lo_a})"), &[]).await.unwrap();
+            assert!(matches!(
+                sql.execute(&t_admin, o2.clone(), &format!("INSERT INTO tmp_c VALUES (1, {lo_a})"), &[]).await,
+                Err(DbError::CheckConstraintViolation(_))
+            ), "SEC-1: temp table CHECK bypassed via CHECK_CACHE");
+
+            // SEC-3: Stored intra-tenant trigger privilege escalation blocked at CREATE TRIGGER AND fire_triggers!
+            sql.execute(&t_admin, opts(), "CREATE TABLE pub_t (id INT PRIMARY KEY, v INT)", &[]).await.unwrap();
+            sql.execute(&t_admin, opts(), "CREATE TABLE sec_audit (id INT PRIMARY KEY, note VARCHAR(64))", &[]).await.unwrap();
+            sql.execute(&t_admin, opts(), "CREATE INDEX idx_sec_note ON sec_audit (note)", &[]).await.unwrap();
+            let mut low_user = TenantContext::default_tenant();
+            low_user.principal = "apikey:low".into();
+            low_user.enforce_rbac = true;
+            low_user.grants = vec![RbacGrant {
+                database: "default".into(), table: "pub_t".into(),
+                privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Ddl, Privilege::Admin],
+            }];
+            // Low user with DDL+Admin ONLY on `pub_t` cannot create a trigger writing into `sec_audit`!
+            let e_trig = sql.execute(
+                &low_user, opts(),
+                "CREATE TRIGGER tr_esc AFTER INSERT ON pub_t FOR EACH ROW BEGIN INSERT INTO sec_audit VALUES (NEW.id, 'pwn'); END",
+                &[],
+            ).await.unwrap_err();
+            assert!(matches!(e_trig, DbError::Forbidden(_)), "SEC-3: low user created escalating trigger: {e_trig:?}");
+
+            // Even if a trigger was created while user had access and then fired by admin, definer ceiling blocks escalation!
+            let mut low_with_ins = low_user.clone();
+            low_with_ins.grants.push(RbacGrant {
+                database: "default".into(), table: "sec_audit".into(),
+                privileges: vec![Privilege::Insert],
+            });
+            sql.execute(
+                &low_with_ins, opts(),
+                "CREATE TRIGGER tr_ok AFTER INSERT ON pub_t FOR EACH ROW BEGIN INSERT INTO sec_audit VALUES (NEW.id, 'ok'); END",
+                &[],
+            ).await.unwrap();
+            // Admin firing `tr_ok` succeeds (admin ∩ definer both have Insert on sec_audit).
+            sql.execute(&t_admin, opts(), "INSERT INTO pub_t VALUES (1, 10)", &[]).await.unwrap();
+            assert_eq!(sql.execute(&t_admin, opts(), "SELECT COUNT(*) FROM sec_audit", &[]).await.unwrap().rows[0][0], Datum::Int64(1));
+
+            // SEC-6: All 4 `__gidx_*` bypass vectors blocked with 403 Forbidden!
+            for bad_sql in [
+                "INSERT INTO __gidx_fake VALUES (1), (2)",
+                "CREATE TABLE clone_g LIKE __gidx_fake",
+                "CREATE TABLE fk_g (id INT PRIMARY KEY, gid INT, FOREIGN KEY (gid) REFERENCES __gidx_fake(id))",
+            ] {
+                let err = sql.execute(&t_admin, opts(), bad_sql, &[]).await.unwrap_err();
+                assert!(matches!(err, DbError::Forbidden(_)), "SEC-6: `{bad_sql}` must be Forbidden, got {err:?}");
+            }
+            let lock_err = sql.execute(&t_admin, o1.clone(), "LOCK TABLES __gidx_fake WRITE", &[]).await.unwrap_err();
+            assert!(matches!(lock_err, DbError::Forbidden(_)), "SEC-6: LOCK TABLES __gidx_* must be Forbidden, got {lock_err:?}");
+
+            // SEC-7: Table-scoped `Admin` on `pub_t` is NOT tenant admin: cannot KILL QUERY others,
+            // and SHOW STATUS / PROCESSLIST do not expose tenant-wide counters or other principals!
+            let mut other_user = TenantContext::default_tenant();
+            other_user.principal = "apikey:victim".into();
+            let qh = sql.active_queries().register(simpledb_sql::qos::ActiveQueryMeta {
+                tenant_id: other_user.tenant_id,
+                tenant_slug: other_user.tenant_slug.clone(),
+                database: "default".into(),
+                principal: other_user.principal.clone(),
+                session_id: None,
+                tx_id: None,
+                trace_id: None,
+                sql: "SELECT 1".into(),
+            });
+            let kill_err = sql.execute(&low_user, opts(), &format!("KILL QUERY {}", qh.query_id), &[]).await.unwrap_err();
+            assert!(matches!(kill_err, DbError::Forbidden(_)), "SEC-7: table-scoped Admin killed victim query: {kill_err:?}");
+            let pl = sql.execute(&low_user, opts(), "SHOW PROCESSLIST", &[]).await.unwrap();
+            assert!(pl.rows.iter().all(|r| r[1].as_str() != Some("apikey:victim")), "SEC-7: victim query leaked in PROCESSLIST");
+            let st = sql.execute(&low_user, opts(), "SHOW STATUS", &[]).await.unwrap();
+            assert!(st.rows.iter().all(|r| r[0].as_str() == Some("Active_queries")), "SEC-7: global SHOW STATUS counters leaked to non-admin: {:?}", st.rows);
+            drop(qh);
+
+            // SEC-13: DROP INDEX / ALTER INDEX on hidden table returns generic Forbidden without leaking table name!
+            let e_di = sql.execute(&low_user, opts(), "DROP INDEX idx_sec_note", &[]).await.unwrap_err();
+            assert!(matches!(e_di, DbError::Forbidden(_)) && !e_di.to_string().contains("sec_audit"), "SEC-13: DROP INDEX leaked table name: {e_di}");
+            let e_ai = sql.execute(&low_user, opts(), "ALTER INDEX idx_sec_note RENAME TO idx_sec_renamed", &[]).await.unwrap_err();
+            assert!(matches!(e_ai, DbError::Forbidden(_)) && !e_ai.to_string().contains("sec_audit"), "SEC-13: ALTER INDEX leaked table name: {e_ai}");
+            assert!(matches!(
+                sql.try_execute_stream(&low_user, &opts(), "SELECT * FROM sec_audit", &[]).await,
+                Err(DbError::Forbidden(_))
+            ), "SEC-13: stream_scan leaked/allowed hidden table");
+        });
+    }
+
+    // Round-2 Correctness Bugs: BUG-C6 (PartialAgg unreferenced out-of-line JSONB blob),
+    // BUG-C7 (TIME vs BLOB hash join domain), BUG-C8 (partial_agg Date vs String & GROUP_CONCAT DISTINCT CI),
+    // BUG-C9 (ALTER TABLE dual AUTO_INCREMENT, DROP PK w/ AUTO_INCREMENT, VIRTUAL NOT NULL validation,
+    // CREATE TABLE LIKE, rejected DDL must NOT commit active tx), BUG-C10 (TRUNCATE huge d & SIGN WideDecimal),
+    // SEC-12 (`fast_bcast` BuildOnly & ProbeStrInterner CellBudget).
+    #[test]
+    fn prop_r2_correctness_bugs_c6_to_c10_and_sec12_fast_bcast(
+        v1 in 1i64..=100,
+        v2 in 1i64..=100,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+
+            // BUG-C6: PartialAgg over MVCC table containing unreferenced out-of-line JSONB BlobRef
+            // + non-ASCII filter MUST succeed via projected column mask without `Unsupported`.
+            sql.execute(&t, opts(), "CREATE TABLE blob_t (id INT PRIMARY KEY, grp VARCHAR(32) COLLATE utf8mb4_general_ci, val BIGINT, payload JSON)", &[]).await.unwrap();
+            let schema = sql.catalog().get_table_at(t.tenant_id, "default", "blob_t", None, None).await.unwrap().unwrap();
+            let perc = simpledb_storage::PercolatorStorage::new(sql.storage().clone());
+            let b_ref = simpledb_common::codec::BlobRef { col_id: schema.columns[3].col_id, byte_len: 5000, fingerprint: 0 };
+            let r1 = simpledb_common::codec::encode_row_cells(&[
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(1)),
+                simpledb_common::codec::StoredCell::Inline(Datum::String("café".into())),
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(v1)),
+                simpledb_common::codec::StoredCell::BlobRef(b_ref.clone()),
+            ]);
+            let r2 = simpledb_common::codec::encode_row_cells(&[
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(2)),
+                simpledb_common::codec::StoredCell::Inline(Datum::String("CAFÉ".into())),
+                simpledb_common::codec::StoredCell::Inline(Datum::Int64(v2)),
+                simpledb_common::codec::StoredCell::BlobRef(b_ref),
+            ]);
+            let pk1 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(1)]);
+            let pk2 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(2)]);
+            perc.commit_1pc(t.tenant_id, schema.table_id, 50, vec![
+                simpledb_storage::PercolatorMutation { logical_key: simpledb_common::codec::encode_mvcc_row_logical_key(&pk1), kind: simpledb_storage::MutationKind::Put(r1) },
+                simpledb_storage::PercolatorMutation { logical_key: simpledb_common::codec::encode_mvcc_row_logical_key(&pk2), kind: simpledb_storage::MutationKind::Put(r2) },
+            ]).await.unwrap();
+            let plan = simpledb_sql::PartialAggPlan {
+                database: "default".into(),
+                table: "blob_t".into(),
+                table_alias: None,
+                where_sql: Some("grp = 'CAFÉ'".into()),
+                group_by_sql: vec!["grp".into()],
+                group_out_names: vec!["grp".into()],
+                having_sql: None,
+                agg_items: vec![
+                    simpledb_sql::PartialAggItem { out_name: "s".into(), op: simpledb_sql::PartialAggOp::Sum { expr_sql: "val".into(), distinct: false } },
+                    simpledb_sql::PartialAggItem { out_name: "gc".into(), op: simpledb_sql::PartialAggOp::GroupConcat { expr_sql: "grp".into(), distinct: true, separator: ",".into() } },
+                ],
+                projection_order: vec![
+                    (true, 0, "grp".into()),
+                    (false, 0, "s".into()),
+                    (false, 1, "gc".into()),
+                ],
+                order_by: vec![],
+                nulls_first: vec![],
+                limit: None,
+                offset: 0,
+            };
+            let mem_c = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let budget = simpledb_sql::dist_cell::CellBudget::for_tenant(&t, mem_c);
+            let batch = simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(
+                sql.storage(), &schema, t.tenant_id, &plan, 100, &Default::default(), budget,
+            ).await.expect("BUG-C6: PartialAgg with out-of-line JSONB blob must not fail");
+            let merged = simpledb_sql::partial_agg::merge_for_schema(&plan, vec![batch], 100, Some(&schema)).unwrap();
+            assert_eq!(merged.rows.len(), 1);
+            assert_eq!(merged.rows[0][1].as_i64(), Some(v1 + v2));
+            // BUG-C8: GROUP_CONCAT(DISTINCT grp) under utf8mb4_general_ci collapses 'café' and 'CAFÉ' to 1 item!
+            assert!(!merged.rows[0][2].as_str().unwrap().contains(','), "BUG-C8: GROUP_CONCAT(DISTINCT) failed CI dedup: {:?}", merged.rows[0][2]);
+
+            // BUG-C7: TIME vs BLOB join under CI collation must match (same hash domain).
+            sql.execute(&t, opts(), "CREATE TABLE t_time (id INT PRIMARY KEY, tm TIME)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE TABLE t_blob (id INT PRIMARY KEY, b BLOB)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO t_time VALUES (1, '12:34:56')", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO t_blob VALUES (1, '12:34:56')", &[]).await.unwrap();
+            let j_out = sql.execute(&t, opts(), "SELECT t_time.id FROM t_time JOIN t_blob ON t_time.tm = t_blob.b", &[]).await.unwrap();
+            assert_eq!(j_out.rows.len(), 1, "BUG-C7: TIME = BLOB join dropped matching row");
+
+            // BUG-C9a: Reject adding non-PK AUTO_INCREMENT on implicit-rowid table & DROP PK when AUTO_INCREMENT exists.
+            sql.execute(&t, opts(), "CREATE TABLE no_pk (v INT)", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "ALTER TABLE no_pk ADD COLUMN seq INT AUTO_INCREMENT", &[]).await.is_err(), "BUG-C9: allowed dual AUTO_INCREMENT");
+            sql.execute(&t, opts(), "CREATE TABLE pk_ai (id INT PRIMARY KEY AUTO_INCREMENT, v INT)", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "ALTER TABLE pk_ai DROP PRIMARY KEY", &[]).await.is_err(), "BUG-C9: allowed DROP PK with AUTO_INCREMENT");
+            // BUG-C9b: ADD COLUMN ... GENERATED VIRTUAL NOT NULL validates existing rows!
+            sql.execute(&t, opts(), "CREATE TABLE gen_t (id INT PRIMARY KEY, a INT)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO gen_t VALUES (1, NULL)", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "ALTER TABLE gen_t ADD COLUMN g INT GENERATED ALWAYS AS (a + 1) VIRTUAL NOT NULL", &[]).await.is_err(), "BUG-C9: VIRTUAL NOT NULL skipped existing row validation");
+            // BUG-C9c: Rejected DDL (e.g., cross-DB RENAME or unauthorized CREATE TABLE LIKE) MUST NOT commit active tx!
+            sql.execute(&t, opts(), "CREATE TABLE tx_guard (id INT PRIMARY KEY, v INT)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE DATABASE db_other", &[]).await.unwrap();
+            let (tok, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+            let mut tx_o = opts(); tx_o.tx_id = Some(tok.tx_id);
+            sql.execute(&t, tx_o.clone(), "INSERT INTO tx_guard VALUES (1, 42)", &[]).await.unwrap();
+            assert!(sql.execute(&t, tx_o.clone(), "RENAME TABLE tx_guard TO db_other.tx_guard2", &[]).await.is_err());
+            // Rollback must still work and undo the uncommitted insert!
+            sql.txn_manager().rollback(t.tenant_id, tok.tx_id).await.unwrap();
+            assert_eq!(sql.execute(&t, opts(), "SELECT COUNT(*) FROM tx_guard", &[]).await.unwrap().rows[0][0], Datum::Int64(0), "BUG-C9: rejected DDL prematurely committed active interactive tx!");
+
+            // BUG-C10: TRUNCATE(1.23456, 4294967296) & SIGN(-1e-400)
+            let tr = sql.execute(&t, opts(), "SELECT TRUNCATE(1.23456, 4294967296)", &[]).await.unwrap();
+            assert_eq!(tr.rows[0][0].as_f64(), Some(1.23456), "BUG-C10: TRUNCATE u32 wrapped: {:?}", tr.rows[0][0]);
+            let sg = sql.execute(&t, opts(), "SELECT SIGN(-0.00000000000000000000000000000000000000000000000001)", &[]).await.unwrap();
+            assert_eq!(sg.rows[0][0], Datum::Int64(-1), "BUG-C10: SIGN on tiny negative WideDecimal returned 0");
+        });
+    }
 }

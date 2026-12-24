@@ -83,7 +83,6 @@ impl PartitionSpec {
         pub fn physical_id(logical: u32) -> u32 => if self.storage_id == 0 { logical } else { self.storage_id };
         pub fn partition_columns() -> Vec<&str> => match &self.strategy { PartitionStrategy::Hash { columns, .. } | PartitionStrategy::Key { columns, .. } => columns.iter().map(String::as_str).collect(), PartitionStrategy::Range { column, .. } => vec![column.as_str()] };
         pub fn placement_for(pid: u32) -> Option<&PartitionPlacement> => self.placements.get(pid as usize).filter(|p| p.partition_id == pid).or_else(|| self.placements.iter().find(|p| p.partition_id == pid));
-        pub fn placement_by_name(name: &str) -> Option<&PartitionPlacement> => self.placements.iter().find(|p| p.name.eq_ignore_ascii_case(name));
         pub fn all_active_placements() -> Vec<&PartitionPlacement> => self.placements.iter().filter(|p| p.state != PartitionState::Retired).collect();
         pub fn distinct_cell_ids() -> Vec<String> => self.all_active_placements().into_iter().map(|p| p.cell_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         pub fn prune_in_set(tuples: &[Vec<Datum>]) -> DbResult<Vec<u32>> => Ok(tuples.iter().map(|t| self.route_values(t)).collect::<DbResult<BTreeSet<_>>>()?.into_iter().collect());
@@ -100,7 +99,10 @@ impl PartitionSpec {
                 }
                 out
             }; let cols = |cs: &[String]| cs.iter().map(|c| format!("`{}`", esc(c))).collect::<Vec<_>>().join(", "); match &self.strategy {
-                PartitionStrategy::Hash { columns, num_partitions: n, .. } => format!("PARTITION BY HASH ({}) PARTITIONS {n}", cols(columns)),
+                PartitionStrategy::Hash { columns, algo, num_partitions: n } => match algo {
+                    HashAlgo::ConsistentFmix => format!("PARTITION BY HASH ({}) CONSISTENT PARTITIONS {n}", cols(columns)),
+                    HashAlgo::ModInt => format!("PARTITION BY HASH ({}) PARTITIONS {n}", cols(columns)),
+                },
                 PartitionStrategy::Key { columns, num_partitions: n } => format!("PARTITION BY KEY ({}) PARTITIONS {n}", cols(columns)),
                 PartitionStrategy::Range { column, ranges } => {
                     let ds = ranges.iter().map(|r| {

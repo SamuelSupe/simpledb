@@ -20,7 +20,6 @@ const LFN: &str =
     "DATABASE|SCHEMA|USER|VERSION|ROW_COUNT|SESSION_USER|SYSTEM_USER|CURRENT_USER|CONNECTION_ID";
 const DDL_KW: &[&str] = &["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "ANALYZE"];
 const EXT_KW: &[&str] = &["SHOW", "LOCK", "UNLOCK", "DESCRIBE", "DESC", "EXPLAIN"];
-const COND_MAX_VER: u32 = 80_404;
 
 fn ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -84,14 +83,10 @@ fn body_after_kw(sql: &str) -> Cow<'_, str> {
 fn digits6(b: &[u8]) -> usize {
     b.iter().take(6).take_while(|c| c.is_ascii_digit()).count()
 }
+/// SEC-5: Align conditional comment handling with upstream `simpledb-sql/src/parser.rs`,
+/// which executes all `/*!<digits> ... */` blocks regardless of numeric version tag.
 fn cond_ver_enabled(b: &[u8]) -> (usize, bool) {
-    let d = digits6(b);
-    let enabled = d == 0
-        || std::str::from_utf8(&b[..d])
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .is_none_or(|v| v <= COND_MAX_VER);
-    (d, enabled)
+    (digits6(b), true)
 }
 fn set_tx<T>(sess: bool, cur: &mut T, nxt: &mut Option<T>, v: Option<T>) {
     if let Some(v) = v {
@@ -173,20 +168,11 @@ impl SessionVars {
             .filter(|&v| v > 0)
             .map(|v| v as u64)
     }
-    pub fn get_sys_var(&self, raw: &str) -> Option<D> {
-        let k = norm_var(raw);
-        self.get_sys_var_norm(&k)
-    }
     pub(crate) fn get_sys_var_norm(&self, k: &str) -> Option<D> {
-        let iso = match self.iso {
-            Iso::ReadCommitted => "READ-COMMITTED",
-            Iso::RepeatableRead => "REPEATABLE-READ",
-            Iso::StrictSnapshot => "SERIALIZABLE",
-        };
         Some(match k {
             "version" => D::String(self.ver.clone()),
             "autocommit" => D::Int64(i64::from(self.autocommit)),
-            "transaction_isolation" | "tx_isolation" => D::String(iso.into()),
+            "transaction_isolation" | "tx_isolation" => D::String(iso_str(self.iso).into()),
             "transaction_read_only" | "tx_read_only" => D::Int64(i64::from(self.tx_ro)),
             "max_allowed_packet" => D::Int64(self.max_pkt as i64),
             "last_insert_id" => D::UInt64(self.last_insert_id),
@@ -837,16 +823,22 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
             up(UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS))
         }
         (4..=8, b'c' | b'd' | b'a' | b't' | b'r') if eq_any(kw, DDL_KW) => {
-            if eq_any(kw, &["CREATE", "DROP"]) && ci(next_tok(after).0, "TEMPORARY") {
-                up(UP_DDL | UP_SESS)
-            } else {
-                up(UP_DDL | UP_COMMIT)
-            }
+            up(ddl_flags(kw, after))
         }
         (4 | 6, b'l' | b'u') if eq_any(kw, &["LOCK", "UNLOCK"]) => up(UP_COMMIT | UP_SESS),
         (4 | 7 | 8, b'd' | b'e') if eq_any(kw, &["DESCRIBE", "DESC", "EXPLAIN"]) => {
-            if ci(kw, "EXPLAIN") && ci(next_tok(after).0, "ANALYZE") {
-                up(UP_TX)
+            if ci(kw, "EXPLAIN") {
+                let (t1, r1) = next_tok(after);
+                if ci(t1, "ANALYZE") {
+                    let (t2, r2) = next_tok(r1);
+                    if eq_any(t2, DDL_KW) {
+                        up(ddl_flags(t2, r2))
+                    } else {
+                        up(UP_TX)
+                    }
+                } else {
+                    up(UP_RO)
+                }
             } else {
                 up(UP_RO)
             }
@@ -986,39 +978,58 @@ pub fn parse_use(sql: &str) -> Res<String> {
     Ok(db)
 }
 
+/// Return whether `s` is wrapped by a single balanced pair of outer `(...)`.
+fn is_wrapped_parens(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 || b[0] != b'(' || b[b.len() - 1] != b')' {
+        return false;
+    }
+    let (mut i, mut depth, mut tok) = (0usize, 0usize, false);
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut tok),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 && i < b.len() {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    depth == 0
+}
+
 /// Single-pass O(N) quote-aware unwrapping of balanced outer parentheses.
 fn unwrap_outer_parens(mut s: &str) -> &str {
-    const MAX_DEPTH: usize = 64;
-    for _ in 0..MAX_DEPTH {
-        let b = s.as_bytes();
-        if b.len() < 2 || b[0] != b'(' || b[b.len() - 1] != b')' {
-            break;
-        }
-        let (mut i, mut depth, mut tok, mut wraps_all) = (0usize, 0usize, false, true);
-        while i < b.len() {
-            match b[i] {
-                b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut tok),
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                    if depth == 0 && i < b.len() {
-                        wraps_all = false;
-                        break;
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-        if !wraps_all || depth != 0 {
+    for _ in 0..64 {
+        if !is_wrapped_parens(s) {
             break;
         }
         s = s[1..s.len() - 1].trim();
     }
     s
+}
+
+fn ddl_flags(kw: &str, after: &str) -> u8 {
+    if eq_any(kw, &["CREATE", "DROP"]) && ci(next_tok(after).0, "TEMPORARY") {
+        UP_DDL | UP_SESS
+    } else {
+        UP_DDL | UP_COMMIT
+    }
+}
+
+fn iso_str(iso: Iso) -> &'static str {
+    match iso {
+        Iso::ReadCommitted => "READ-COMMITTED",
+        Iso::RepeatableRead => "REPEATABLE-READ",
+        Iso::StrictSnapshot => "SERIALIZABLE",
+    }
 }
 
 fn eval_expr_with_stage(
@@ -1054,32 +1065,7 @@ fn eval_expr_inner(
     if s.len() >= 8
         && s.as_bytes()[..6].eq_ignore_ascii_case(b"CONCAT")
         && let rest = s[6..].trim_start()
-        && rest.starts_with('(')
-        && rest.ends_with(')')
-        && unwrap_outer_parens(rest).len() + 2 <= rest.len()
-        && {
-            let (mut j, mut d, mut t, mut wraps) = (0usize, 0usize, false, true);
-            let rb = rest.as_bytes();
-            while j < rb.len() {
-                match rb[j] {
-                    b'\'' | b'"' | b'`' => j = skip_non_code(rb, j, &mut t),
-                    b'(' => {
-                        d += 1;
-                        j += 1;
-                    }
-                    b')' => {
-                        d = d.saturating_sub(1);
-                        j += 1;
-                        if d == 0 && j < rb.len() {
-                            wraps = false;
-                            break;
-                        }
-                    }
-                    _ => j += 1,
-                }
-            }
-            wraps && d == 0
-        }
+        && is_wrapped_parens(rest)
     {
         let inner = &rest[1..rest.len() - 1];
         let mut out = String::new();
@@ -1164,14 +1150,9 @@ fn eval_expr_inner(
 }
 
 fn get_staged_sys_var(base: &SessionVars, st: &StagedSet, k: &str) -> Option<D> {
-    let iso = match st.iso {
-        Iso::ReadCommitted => "READ-COMMITTED",
-        Iso::RepeatableRead => "REPEATABLE-READ",
-        Iso::StrictSnapshot => "SERIALIZABLE",
-    };
     match k {
         "autocommit" => Some(D::Int64(i64::from(st.autocommit))),
-        "transaction_isolation" | "tx_isolation" => Some(D::String(iso.into())),
+        "transaction_isolation" | "tx_isolation" => Some(D::String(iso_str(st.iso).into())),
         "transaction_read_only" | "tx_read_only" => Some(D::Int64(i64::from(st.tx_ro))),
         _ => {
             if let Some((_, v)) = st.deltas.iter().rev().find(|(dk, _)| dk == k) {
@@ -1470,9 +1451,9 @@ fn split_alias(s: &str) -> (&str, Option<String>) {
     }
     (s, None)
 }
-fn unquote(s: &str, bs: bool) -> String {
+fn unquote_inner(s: &str, qs: &[u8], bs: bool, keep_like_esc: bool) -> String {
     let t = s.trim();
-    if !is_q(t, b"`\"'") {
+    if !is_q(t, qs) {
         return t.into();
     }
     let q = t.as_bytes()[0] as char;
@@ -1482,38 +1463,8 @@ fn unquote(s: &str, bs: bool) -> String {
             && c == '\\'
             && let Some(n) = cs.next()
         {
-            out.push(match n {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '0' => '\0',
-                'b' => '\x08',
-                'Z' => '\x1A',
-                other => other,
-            });
-        } else if c == q && cs.as_str().starts_with(q) {
-            out.push(q);
-            cs.next();
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-/// Unquote a SQL `LIKE` pattern literal while preserving `\%` and `\_` escape sequences.
-fn unquote_like(s: &str) -> String {
-    let t = s.trim();
-    if !is_q(t, b"'\"") {
-        return t.into();
-    }
-    let q = t.as_bytes()[0] as char;
-    let (mut out, mut cs) = (String::new(), t[1..t.len() - 1].chars());
-    while let Some(c) = cs.next() {
-        if c == '\\'
-            && let Some(n) = cs.next()
-        {
             match n {
-                '%' | '_' | '\\' => {
+                '%' | '_' | '\\' if keep_like_esc => {
                     out.push('\\');
                     out.push(n);
                 }
@@ -1521,6 +1472,8 @@ fn unquote_like(s: &str) -> String {
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 '0' => out.push('\0'),
+                'b' if !keep_like_esc => out.push('\x08'),
+                'Z' if !keep_like_esc => out.push('\x1A'),
                 other => out.push(other),
             }
         } else if c == q && cs.as_str().starts_with(q) {
@@ -1531,6 +1484,13 @@ fn unquote_like(s: &str) -> String {
         }
     }
     out
+}
+fn unquote(s: &str, bs: bool) -> String {
+    unquote_inner(s, b"`\"'", bs, false)
+}
+/// Unquote a SQL `LIKE` pattern literal while preserving `\%` and `\_` escape sequences.
+fn unquote_like(s: &str) -> String {
+    unquote_inner(s, b"'\"", true, true)
 }
 #[inline]
 fn next_ident(s: &str) -> (&str, &str) {
@@ -1547,7 +1507,7 @@ fn next_tok(s: &str) -> (&str, &str) {
     let t = if t
         .as_bytes()
         .first()
-        .is_some_and(|c| matches!(c, b'/' | b'-' | b'#'))
+        .is_some_and(|c| matches!(c, b'/' | b'-' | b'#' | b'*'))
     {
         strip_comments(t)
     } else {
@@ -1569,26 +1529,51 @@ fn next_quoted_or_ident(s: &str) -> (&str, &str) {
         next_ident(t)
     }
 }
+/// Find the closing `*/` of a conditional comment while skipping quoted string/identifier
+/// literals so `/*!80000 SELECT '*/' */ INSERT ...` cannot truncate early inside a string.
+fn find_comment_close_quote_aware(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut i, mut d) = (0usize, false);
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut d),
+            b'*' if b.get(i + 1) == Some(&b'/') => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+fn strip_plain_comments(s: &str) -> &str {
+    let mut s = s.trim_ascii_start();
+    while !s.is_empty() && !s.starts_with("/*!") && !matches!(s.as_bytes()[0], b'\'' | b'"' | b'`')
+    {
+        let mut had_tok = false;
+        let n = skip_non_code(s.as_bytes(), 0, &mut had_tok);
+        if n == 0 || had_tok {
+            break;
+        }
+        s = s[n..].trim_ascii_start();
+    }
+    s
+}
 fn strip_lead(sql: &str) -> Cow<'_, str> {
-    let mut s = strip_comments(sql);
+    let mut s = strip_plain_comments(sql);
     if !s.starts_with("/*!") {
         return Cow::Borrowed(s);
     }
     loop {
-        s = strip_comments(s);
+        s = strip_plain_comments(s);
         let Some(after_open) = s.strip_prefix("/*!") else {
             return Cow::Borrowed(s);
         };
-        let Some(close_rel) = after_open.find("*/") else {
-            return Cow::Borrowed(s);
+        let Some(close_rel) = find_comment_close_quote_aware(after_open) else {
+            // Unclosed leading conditional comment: unwrap opener so tokens remain visible.
+            let (d, _) = cond_ver_enabled(after_open.as_bytes());
+            return Cow::Borrowed(after_open[d..].trim_ascii_start());
         };
         let inner = &after_open[..close_rel];
         let rest = &after_open[close_rel + 2..];
-        let (d, enabled) = cond_ver_enabled(inner.as_bytes());
-        if !enabled {
-            s = rest;
-            continue;
-        }
+        let (d, _) = cond_ver_enabled(inner.as_bytes());
         let body = inner[d..].trim();
         let tail = rest.trim_ascii_start();
         if tail.is_empty() || tail == ";" {
@@ -1613,6 +1598,7 @@ fn strip_trail(s: &str) -> &str {
                 i = skip_non_code(b, i, &mut d);
                 end = i;
             }
+            b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
             b'#' | b'-' | b'/' => {
                 let mut had_tok = false;
                 let n = skip_non_code(b, i, &mut had_tok);
@@ -1633,8 +1619,16 @@ fn strip_trail(s: &str) -> &str {
 }
 fn strip_comments(s: &str) -> &str {
     let mut s = s.trim_ascii_start();
-    while !s.is_empty() && !s.starts_with("/*!") && !matches!(s.as_bytes()[0], b'\'' | b'"' | b'`')
-    {
+    while !s.is_empty() && !matches!(s.as_bytes()[0], b'\'' | b'"' | b'`') {
+        if let Some(after) = s.strip_prefix("/*!") {
+            let (d, _) = cond_ver_enabled(after.as_bytes());
+            s = after[d..].trim_ascii_start();
+            continue;
+        }
+        if let Some(after) = s.strip_prefix("*/") {
+            s = after.trim_ascii_start();
+            continue;
+        }
         let mut had_tok = false;
         let n = skip_non_code(s.as_bytes(), 0, &mut had_tok);
         if n == 0 || had_tok {
@@ -1748,5 +1742,24 @@ mod tx_begin_tests {
             parse_tx_begin_ex("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY").unwrap(),
             (None, Some(true), true)
         );
+    }
+
+    #[test]
+    fn sec5_conditional_comment_parser_alignment() {
+        // High-version conditional comments execute upstream in parser.rs -> MUST classify as write!
+        let a1 = classify_statement("/*!90000 INSERT INTO t VALUES (1) */ SELECT 1").unwrap();
+        assert!(matches!(a1, A::Upstream { f } if f & UP_RO == 0), "got {a1:?}");
+        // Quote-aware closing `*/` inside string literal in leading conditional comment:
+        let a2 = classify_statement("/*!80000 SELECT '*/' */ INSERT INTO t VALUES (1)").unwrap();
+        assert!(matches!(a2, A::Upstream { f } if f & UP_RO == 0), "got {a2:?}");
+        // Mid-statement conditional comments hiding ANALYZE / UPDATE / TEMPORARY:
+        let a3 = classify_statement("EXPLAIN /*!80000 ANALYZE */ DELETE FROM t").unwrap();
+        assert!(matches!(a3, A::Upstream { f } if f & UP_RO == 0), "got {a3:?}");
+        let a4 = classify_statement("SELECT * FROM t FOR /*!80000 UPDATE */").unwrap();
+        assert!(matches!(a4, A::Upstream { f } if f & UP_RO == 0), "got {a4:?}");
+        let a5 = classify_statement("CREATE /*!80000 TEMPORARY */ TABLE tmp_c (id INT)").unwrap();
+        assert_eq!(a5, A::Upstream { f: UP_DDL | UP_SESS });
+        let a6 = classify_statement("COMMIT /*!80000 AND CHAIN */").unwrap();
+        assert_eq!(a6, A::TxEnd(true, true));
     }
 }

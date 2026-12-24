@@ -65,9 +65,6 @@ impl MemTable {
         pub fn count_visible_sorted(&self, ks: &[B], ts: Lsn, skip: impl FnMut(&[u8], Lsn) -> bool) -> u64 {
             let refs: Vec<&[u8]> = ks.iter().map(B::as_ref).collect(); self.count_visible_sorted_slices(&refs, ts, skip)
         }
-        pub fn scan_puts_filtered(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>, skip: impl FnMut(&[u8], Lsn) -> bool) -> Vec<(B, B)> {
-            self.scan_range_filtered(s, e, ts, lim, true, skip).into_iter().filter_map(|(k, _, v)| pick!(let Ev::Put(b) = v => Some((k, b)) ; None)).collect()
-        }
         pub(crate) fn internal_entries(&self) -> impl Iterator<Item = (B, Ev)> + '_ { self.0.iter().map(|e| (e.key().0.clone(), e.value().clone())) }
         pub(crate) fn snapshot_clone(&self) -> Arc<Self> {
             let cp = Self::with_filter(self.2.len()); for e in self.0.iter() { cp.insert_entry(e.key().clone(), e.value().clone()); }

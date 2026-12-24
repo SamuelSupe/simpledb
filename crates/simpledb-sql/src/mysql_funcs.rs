@@ -1,7 +1,6 @@
 //! Extended MySQL 8.4 scalar functions: Date/Time, Interval, String, Regexp, Math, Hash, Utility, and JSON.
 use crate::expr::{self, RowScope, cmp_datum_collation, eval_expr, pair_col};
 use base64::Engine as _;
-use bigdecimal::ToPrimitive;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use rand::Rng;
 use rand::rngs::StdRng;
@@ -1065,13 +1064,48 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             let d = args[1].as_i64().ok_or_else(|| typ("TRUNCATE digits must be integer"))?;
             match &args[0] {
                 D::Float64(f) => {
-                    let factor = 10f64.powi(d.clamp(-308, 308) as i32);
-                    Ok(D::Float64((f * factor).trunc() / factor))
+                    if !f.is_finite() {
+                        return Ok(D::Float64(*f));
+                    }
+                    if d == 0 {
+                        return Ok(D::Float64(f.trunc()));
+                    }
+                    if d > 0 {
+                        if d > 308 {
+                            return Ok(D::Float64(*f));
+                        }
+                        let factor = 10f64.powi(d as i32);
+                        let scaled = f * factor;
+                        Ok(D::Float64(if scaled.is_finite() { scaled.trunc() / factor } else { *f }))
+                    } else {
+                        let abs_d = d.unsigned_abs();
+                        if abs_d > 308 {
+                            return Ok(D::Float64(0.0));
+                        }
+                        let factor = 10f64.powi(abs_d as i32);
+                        Ok(D::Float64((f / factor).trunc() * factor))
+                    }
+                }
+                D::WideDecimal(w) => {
+                    let out = if d >= 0 {
+                        let scale = d.min(64);
+                        w.with_scale_round(scale, bigdecimal::RoundingMode::Down)
+                    } else {
+                        let abs_d = d.unsigned_abs();
+                        if abs_d > 1000 {
+                            bigdecimal::BigDecimal::from(0)
+                        } else {
+                            let scale = -(abs_d as i64);
+                            w.with_scale_round(scale, bigdecimal::RoundingMode::Down)
+                                .with_scale(0)
+                        }
+                    };
+                    Ok(D::exact_decimal(out))
                 }
                 v => {
                     let dec = v.as_decimal().ok_or_else(|| typ("TRUNCATE expects numeric"))?;
                     if d >= 0 {
-                        Ok(D::Decimal(dec.trunc_with_scale((d as u32).min(28))))
+                        Ok(D::Decimal(dec.trunc_with_scale(d.min(28) as u32)))
                     } else {
                         let abs_d = d.unsigned_abs();
                         if abs_d >= 29 {
@@ -1108,7 +1142,11 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 D::Int64(i) => i.signum(),
                 D::UInt64(u) => if *u == 0 { 0 } else { 1 },
                 D::Decimal(d) => if d.is_zero() { 0 } else if d.is_sign_negative() { -1 } else { 1 },
-                D::WideDecimal(w) => if **w == 0 { 0 } else if w.to_f64().is_some_and(|x| x < 0.0) { -1 } else { 1 },
+                D::WideDecimal(w) => match w.sign() {
+                    bigdecimal::num_bigint::Sign::Minus => -1,
+                    bigdecimal::num_bigint::Sign::NoSign => 0,
+                    bigdecimal::num_bigint::Sign::Plus => 1,
+                },
                 v => {
                     let f = v.as_f64().ok_or_else(|| typ("SIGN expects numeric"))?;
                     if f == 0.0 { 0 } else if f < 0.0 { -1 } else { 1 }

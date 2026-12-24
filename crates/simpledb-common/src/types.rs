@@ -57,7 +57,7 @@ def_struct! {
     @d(PartialEq, Eq) pub struct RbacGrant { #[serde(default = "default_wc")] pub database: String, #[serde(default = "default_wc")] pub table: String, pub privileges: Vec<Privilege> }
     @d(PartialEq, Eq) pub struct RbacRole { pub name: String, pub grants: Vec<RbacGrant> }
     #[serde(default)] @d(PartialEq, Eq) pub struct TenantQuota { pub max_qps: u32 = 10_000_000, pub max_write_qps: u32 = 5_000_000, pub max_concurrent_queries: u32 = 1024, pub max_active_txns: u32 = 1024, pub max_query_timeout_ms: u64 = 30_000, pub max_scan_rows: u64 = 1_000_000, pub max_storage_bytes: u64 = 100 << 30, pub max_query_memory_bytes: u64 = 64 << 20, pub max_tenant_memory_bytes: u64 = 256 << 20 }
-    @d() pub struct TenantContext { pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota, pub migrating_read_only: bool, pub principal: String, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub enforce_rbac: bool }
+    @d() pub struct TenantContext { pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota, pub migrating_read_only: bool, pub principal: String, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub enforce_rbac: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub privilege_ceiling: Option<Box<TenantContext>> }
     @d() pub struct ColumnMeta { pub name: String, #[serde(rename = "type")] pub data_type: String }
 }
 impl TxToken {
@@ -101,15 +101,41 @@ pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
 }
 impl TenantContext {
     def_fns! {
-        pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new(), enforce_rbac: false } }
-        pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only }
-        pub fn has_custom_grants(&self) -> bool { self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty() }
-        pub fn can_see_database(&self, db: &str) -> bool { !self.has_custom_grants() || self.grants.iter().any(|g| g.matches_db(db) && !g.privileges.is_empty()) }
-        pub fn can_see_table(&self, db: &str, t: &str) -> bool { !self.has_custom_grants() || self.grants.iter().any(|g| g.matches_table(db, t) && !g.privileges.is_empty()) }
+        pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new(), enforce_rbac: false, privilege_ceiling: None } }
+        pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only || self.privilege_ceiling.as_ref().is_some_and(|c| c.is_read_only()) }
+        pub fn has_custom_grants(&self) -> bool { self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty() || self.privilege_ceiling.as_ref().is_some_and(|c| c.has_custom_grants()) }
+        pub fn is_tenant_admin(&self) -> bool {
+            !self.is_read_only()
+                && (!(self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty())
+                    || self.grants.iter().any(|g| is_rbac_wildcard(&g.database) && is_rbac_wildcard(&g.table) && g.allows(Privilege::Admin)))
+                && self.privilege_ceiling.as_ref().is_none_or(|c| c.is_tenant_admin())
+        }
+        pub fn can_see_database(&self, db: &str) -> bool {
+            (!(self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty()) || self.grants.iter().any(|g| g.matches_db(db) && !g.privileges.is_empty()))
+                && self.privilege_ceiling.as_ref().is_none_or(|c| c.can_see_database(db))
+        }
+        pub fn can_see_table(&self, db: &str, t: &str) -> bool {
+            (!(self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty()) || self.grants.iter().any(|g| g.matches_table(db, t) && !g.privileges.is_empty()))
+                && self.privilege_ceiling.as_ref().is_none_or(|c| c.can_see_table(db, t))
+        }
+    }
+    /// Return a copy of `self` intersected with `ceiling` (so nested trigger chains compute
+    /// `invoker ∩ definer_1 ∩ ... ∩ definer_k` with exact arbitrary-glob semantics).
+    pub fn with_privilege_ceiling(&self, mut ceiling: TenantContext) -> Self {
+        let mut out = self.clone();
+        if let Some(prev) = out.privilege_ceiling.take() {
+            ceiling.privilege_ceiling = Some(prev);
+        }
+        out.privilege_ceiling = Some(Box::new(ceiling));
+        out
     }
     pub fn check_privilege(&self, db: &str, tbl: Option<&str>, p: Privilege) -> DbResult<()> {
         ensure!(p == Privilege::Select || !self.is_read_only() => DbError::ReadOnly);
-        if (db.eq_ignore_ascii_case("information_schema") && p == Privilege::Select) || !self.has_custom_grants()
+        if let Some(ref c) = self.privilege_ceiling {
+            c.check_privilege(db, tbl, p)?;
+        }
+        let own_custom = self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty();
+        if (db.eq_ignore_ascii_case("information_schema") && p == Privilege::Select) || !own_custom
         { return Ok(()); }
         let ok = self.grants.iter().any(|g| {
             g.allows(p) && tbl.map_or_else(|| g.matches_db(db) && (p == Privilege::Select || is_rbac_wildcard(&g.table)), |t| g.matches_table(db, t))

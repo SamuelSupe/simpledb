@@ -140,10 +140,11 @@ items! {
     pub struct CompiledTupleInSet {
         pub width: usize,
         pub rhs_colls: Vec<(Collation, Coercibility)>,
-        complete_rows: Vec<Vec<Datum>>,
+        pub(crate) complete_rows: Vec<Vec<Datum>>,
         null_rows: Vec<Vec<Datum>>,
-        complete_needs_exact: bool,
+        pub(crate) complete_needs_exact: bool,
         fast_set: OnceLock<(Vec<Collation>, std::collections::HashSet<Vec<EqKey>>)>,
+        fast_i64_pair: OnceLock<Option<std::collections::HashSet<(i64, i64)>>>,
     }
     #[derive(Default)]
     pub struct InSetScope(Vec<u64>, Vec<u64>);
@@ -161,12 +162,21 @@ items! {
         Not(Box<Self>), Cmp { left: Box<Self>, op: BinaryOperator, right: Box<Self>, collation: Collation },
         And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), IsNull(Box<Self>, bool), Coalesce(Vec<Self>), IfNull(Box<Self>, Box<Self>),
     }
+    pub struct TupleInPred {
+        pub cols: Vec<usize>,
+        pub lhs_colls: Vec<(Collation, Coercibility)>,
+        pub set: Arc<CompiledTupleInSet>,
+        pub negated: bool,
+    }
     pub enum CompiledPred {
         ColCmpConst { col: usize, op: BinaryOperator, val: Datum, collation: Collation },
         ColCmpCol { left: usize, op: BinaryOperator, right: usize, collation: Collation },
         ColBetween { col: usize, low: Datum, high: Datum, negated: bool, collation: Collation },
         ColLike { col: usize, pat: CompiledLikePat, negated: bool },
-        ColInSet { col: usize, set: Arc<CompiledInSet>, negated: bool, collation: Collation }, ColIsNull { col: usize, negated: bool },
+        ColInSet { col: usize, set: Arc<CompiledInSet>, negated: bool, collation: Collation },
+        ExprInSet(Box<(CompiledExpr, Arc<CompiledInSet>, bool, Collation)>),
+        TupleInSet(Box<TupleInPred>),
+        ColIsNull { col: usize, negated: bool },
         ConstBool(Option<bool>), And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), Expr(CompiledExpr),
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -193,8 +203,6 @@ impl EqKey {
 impl CompiledInSet {
     fns! {
         pub fn new(items: Vec<Datum>) -> Arc<Self> => Self::new_with_collation_info(items, DEF_COL);
-        pub fn new_with_collation(items: Vec<Datum>, collation: Collation) -> Arc<Self> =>
-            Self::new_with_collation_info(items, (collation, Co::Column));
         pub fn new_with_collation_info(items: Vec<Datum>, (collation, coercibility): (Collation, Coercibility)) -> Arc<Self> => {
             let has_null = items.iter().any(D::is_null); let mut vals: Vec<_> = items.into_iter().filter(|d| !d.is_null()).collect();
             let n = vals.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_))); vals.sort_unstable();
@@ -351,7 +359,33 @@ impl CompiledTupleInSet {
             null_rows,
             complete_needs_exact,
             fast_set: OnceLock::new(),
+            fast_i64_pair: OnceLock::new(),
         })
+    }
+    #[inline]
+    pub fn eval_cols(&self, row: &[Datum], cols: &[usize], lhs_colls: &[(Collation, Coercibility)], negated: bool) -> Datum {
+        if self.complete_rows.is_empty() && self.null_rows.is_empty() {
+            return D::Bool(negated);
+        }
+        // Zero-allocation fast path for 2-column Int64 tuple IN (covers composite PK/FK/OLTP tuples!).
+        if cols.len() == 2 && self.width == 2 && self.null_rows.is_empty() && !self.complete_needs_exact
+            && let (Some(D::Int64(a)), Some(D::Int64(b))) = (row.get(cols[0]), row.get(cols[1]))
+        {
+            let opt = self.fast_i64_pair.get_or_init(|| {
+                let all_i64 = self.complete_rows.iter().all(|r| matches!(r.as_slice(), [D::Int64(_), D::Int64(_)]));
+                all_i64.then(|| {
+                    self.complete_rows.iter().map(|r| match r.as_slice() {
+                        [D::Int64(x), D::Int64(y)] => (*x, *y),
+                        _ => unreachable!(),
+                    }).collect()
+                })
+            });
+            if let Some(hs) = opt {
+                return D::Bool(hs.contains(&(*a, *b)) ^ negated);
+            }
+        }
+        let lhs: Vec<Datum> = cols.iter().map(|&ci| row.get(ci).cloned().unwrap_or(D::Null)).collect();
+        self.eval(&lhs, lhs_colls, negated)
     }
     pub fn eval(&self, lhs: &[Datum], lhs_colls: &[(Collation, Coercibility)], negated: bool) -> Datum {
         if self.complete_rows.is_empty() && self.null_rows.is_empty() {
@@ -422,8 +456,6 @@ impl InSetScope {
     fns! {
         pub fn new() -> Self => Self(Vec::new(), Vec::new());
         pub fn register(&mut self, items: Vec<Datum>) -> u64 => self.register_with_collation_info(items, DEF_COL);
-        pub fn register_with_collation(&mut self, items: Vec<Datum>, c: Collation) -> u64 =>
-            self.register_with_collation_info(items, (c, Co::Column));
         pub fn register_with_collation_info(&mut self, items: Vec<Datum>, info: (Collation, Coercibility)) -> u64 => {
             let map = IN_SET_MAP.get_or_init(DashMap::new); let set = CompiledInSet::new_with_collation_info(items, info); loop {
                 let id = uuid::Uuid::new_v4().as_u64_pair().0;
@@ -479,6 +511,16 @@ fns! {
         {
             let is_neg = matches!(neg, Expr::Value(v) if v.value == Value::Boolean(true));
             return Some((t, lookup_in_set(id_s.parse().ok()?)?, is_neg));
+        }
+        None
+    };
+    pub fn parse_tuple_in_set_call(expr: &Expr) -> Option<(&Expr, Arc<CompiledTupleInSet>, bool)> => {
+        let Expr::Function(f) = expr else { return None; };
+        ret_if!(!object_name_last(&f.name).eq_ignore_ascii_case("__smdb_tuple_in_set") => None);
+        let args = fn_arg_exprs(&f.args);
+        if let &[t, Expr::Value(id_vw), neg] = args.as_slice() && let Value::Number(id_s, _) = &id_vw.value {
+            let is_neg = matches!(neg, Expr::Value(v) if v.value == Value::Boolean(true));
+            return Some((t, lookup_tuple_in_set(id_s.parse().ok()?)?, is_neg));
         }
         None
     };
@@ -745,7 +787,7 @@ impl CompiledExpr {
 impl CompiledPred {
     pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<Self> {
         let (col, lit) = (|e: &Expr| resolve_plain_col(e, scope), eval_const_lit);
-        let mk_in = |col, set, negated, c| mk!(Self::ColInSet => col, set, negated, collation: c); m! { expr =>
+        m! { expr =>
             Expr::Nested(i) => Self::try_compile(i, scope), Expr::Value(v) =>
                 eval_value(&v.value).ok().map(|d| Self::ConstBool(d.as_bool())),
             Expr::IsNull(i) | Expr::IsNotNull(i) => col(i).map(|(col, _)| mk!(Self::ColIsNull => col, negated: matches!(expr, Expr::IsNotNull(_))))
@@ -773,13 +815,71 @@ impl CompiledPred {
                 };
                 Some(Self::ColLike { col, pat, negated: *negated })
             }, Expr::In { expr: t, target: InTarget::List(l), negated, .. } => {
-                let ((col, c), vs) = (col(t)?, l.iter().map(lit).collect::<Option<_>>()?); Some(mk_in(col, CompiledInSet::new(vs), *negated, c))
-            }, _ => {
-                if let Some((t, set, neg)) = parse_in_set_call(expr) && let Some((col, c)) = col(t)
-                { let eff = comb_ci((c, Co::Column), (set.collation, set.coercibility)).0; return Some(mk_in(col, set, neg, eff)); }
-                CompiledExpr::try_compile(expr, scope).map(Self::Expr)
-            },
+                Self::try_compile_in_list(t, l, *negated, scope)
+            }, _ => Self::try_compile_other(expr, scope),
         }
+    }
+    #[inline(never)]
+    fn try_compile_in_list(t: &Expr, l: &[Expr], negated: bool, scope: &RowScope) -> Option<Self> {
+        let (col, lit) = (|e: &Expr| resolve_plain_col(e, scope), eval_const_lit);
+        if let Some((col, c)) = col(t) {
+            let vs = l.iter().map(lit).collect::<Option<_>>()?;
+            return Some(Self::ColInSet { col, set: CompiledInSet::new(vs), negated, collation: c });
+        }
+        let mut inner_t = t;
+        while let Expr::Nested(n) = inner_t { inner_t = n; }
+        if let Expr::Tuple(fs) = inner_t && !fs.is_empty()
+            && let Some(rc) = fs.iter().map(|fe| col(fe).map(|(ci, c)| (ci, (c, Co::Column)))).collect::<Option<Vec<_>>>()
+        {
+            let w = rc.len();
+            let mut rows = Vec::with_capacity(l.len());
+            let mut ok = true;
+            for item in l {
+                if let Expr::Tuple(vs) = item && vs.len() == w
+                    && let Some(row) = vs.iter().map(lit).collect::<Option<Vec<_>>>()
+                {
+                    rows.push(row);
+                } else {
+                    ok = false; break;
+                }
+            }
+            if ok {
+                let (cols, lhs_colls) = rc.into_iter().unzip();
+                return Some(Self::TupleInSet(Box::new(TupleInPred { cols, lhs_colls, set: CompiledTupleInSet::new(rows, vec![DEF_COL; w]), negated })));
+            }
+        }
+        if let Some(ce) = CompiledExpr::try_compile(t, scope)
+            && let Some(vs) = l.iter().map(lit).collect::<Option<Vec<_>>>()
+        {
+            let c = expr_collation(t, scope);
+            return Some(Self::ExprInSet(Box::new((ce, CompiledInSet::new(vs), negated, c))));
+        }
+        None
+    }
+    #[inline(never)]
+    fn try_compile_other(expr: &Expr, scope: &RowScope) -> Option<Self> {
+        let col = |e: &Expr| resolve_plain_col(e, scope);
+        if let Some((t, set, neg)) = parse_in_set_call(expr) {
+            if let Some((col, c)) = col(t) {
+                let eff = comb_ci((c, Co::Column), (set.collation, set.coercibility)).0;
+                return Some(Self::ColInSet { col, set, negated: neg, collation: eff });
+            }
+            if let Some(ce) = CompiledExpr::try_compile(t, scope) {
+                let eff = comb_ci(expr_collation_info(t, scope), (set.collation, set.coercibility)).0;
+                return Some(Self::ExprInSet(Box::new((ce, set, neg, eff))));
+            }
+        }
+        if let Some((t, set, neg)) = parse_tuple_in_set_call(expr) {
+            let mut inner_t = t;
+            while let Expr::Nested(n) = inner_t { inner_t = n; }
+            if let Expr::Tuple(fs) = inner_t && fs.len() == set.width
+                && let Some(rc) = fs.iter().map(|fe| col(fe).map(|(ci, c)| (ci, (c, Co::Column)))).collect::<Option<Vec<_>>>()
+            {
+                let (cols, lhs_colls) = rc.into_iter().unzip();
+                return Some(Self::TupleInSet(Box::new(TupleInPred { cols, lhs_colls, set, negated: neg })));
+            }
+        }
+        CompiledExpr::try_compile(expr, scope).map(Self::Expr)
     }
     #[inline]
     pub fn eval_3vl(&self, row: &[Datum]) -> DbResult<Option<bool>> {
@@ -810,6 +910,8 @@ impl CompiledPred {
             Self::ColLike { col, pat, negated: n } => match nn(*col) {
                 Some(v) => Some(v.as_str().map_or_else(|| pat.try_matches(&d_str(v)), |s| pat.try_matches(s))? ^ *n), None => None,
             }, Self::ColInSet { col, set, negated: n, collation: c } => set.eval(g(*col).unwrap_or(&D::Null), *n, *c).as_bool(),
+            Self::ExprInSet(b) => b.1.eval(&b.0.eval(row)?, b.2, b.3).as_bool(),
+            Self::TupleInSet(b) => b.set.eval_cols(row, &b.cols, &b.lhs_colls, b.negated).as_bool(),
         })
     }
     #[inline]
@@ -930,8 +1032,6 @@ impl RowScope {
             bindings: it.into_iter().enumerate().map(|(index, (table_alias, col_name, collation))|
                 mk!(ColumnBinding => table_alias, col_name, index, collation)).collect(),
         };
-        pub fn from_qualified(cols: &[(Option<String>, String)]) -> Self =>
-            Self::from_iter(cols.iter().map(|(a, c)| (a.clone(), c.clone(), Col::Utf8mb4Bin)));
         pub fn from_names(ta: Option<String>, names: &[String]) -> Self =>
             Self::from_iter(names.iter().map(|n| (ta.clone(), n.clone(), Col::Utf8mb4Bin)));
         pub fn from_names_with_collations(
@@ -996,20 +1096,25 @@ fns! {
             (D::Bytes(x), D::Bytes(y)) => x.cmp(y), _ => a.cmp_sql(b),
         }
     };
+    /// Single-datum variant of [`update_exact_col_flags`].
+    #[inline] pub fn update_exact_datum_flag(mask: &mut u8, d: &Datum, c: Collation) -> bool => {
+        match d {
+            D::Bytes(_) => *mask |= 1, D::Enum(..) => *mask |= 2, D::Jsonb(_) => *mask |= 4,
+            D::String(_) => *mask |= 8, D::Date(_) => *mask |= 16, D::Timestamp(_) => *mask |= 32, _ => {}
+        }
+        let m = *mask;
+        ((m & 1) != 0 && (m & (2 | 4)) != 0)
+            || ((m & (16 | 32)) != 0 && (m & 8) != 0)
+            || (c.normalizes_keys() && (((m & 1) != 0 && (m & 8) != 0) || ((m & 4) != 0 && (m & (2 | 8)) != 0)))
+    };
     /// R6-Q4 / R6-D1: Track per-column variant bitmask and return `true` only when a column
     /// genuinely contains cross-variant combinations whose SQL equality differs from `EqKey`.
     /// Homogeneous `Bytes` or `Jsonb` columns stay on the O(N) `EqKey` hash path.
     #[inline] pub fn update_exact_col_flags(row: &[Datum], cols: &[Collation], flags: &mut Vec<u8>) -> bool => {
         if flags.len() < row.len() { flags.resize(row.len(), 0); }
         let mut hit = false; for (i, d) in row.iter().enumerate() {
-            match d {
-                D::Bytes(_) => flags[i] |= 1, D::Enum(..) => flags[i] |= 2, D::Jsonb(_) => flags[i] |= 4,
-                D::String(_) => flags[i] |= 8, D::Date(_) => flags[i] |= 16, D::Timestamp(_) => flags[i] |= 32, _ => {}
-            }
-            let m = flags[i]; let c = cols.get(i).copied().unwrap_or(Col::Utf8mb4Bin); if ((m & 1) != 0 && (m & (2 | 4)) != 0)
-                || ((m & (16 | 32)) != 0 && (m & 8) != 0)
-                || (c.normalizes_keys() && (((m & 1) != 0 && (m & 8) != 0) || ((m & 4) != 0 && (m & (2 | 8)) != 0)))
-            { hit = true; }
+            let c = cols.get(i).copied().unwrap_or(Col::Utf8mb4Bin);
+            if update_exact_datum_flag(&mut flags[i], d, c) { hit = true; }
         }
         hit
     };

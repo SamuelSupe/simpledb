@@ -278,7 +278,9 @@ impl Cluster {
         missing: &mut BTreeSet<(u64, u64)>,
     ) -> Option<Degraded> {
         let j = d.fleet.current.as_ref()?;
-        if !j.request.intent.automatic_move() || j.unavailable.is_some() {
+        let can_unavail = j.request.intent.automatic_move()
+            || (matches!(j.request.intent, Intent::Drain(_)) && j.phase == Phase::Verifying);
+        if !can_unavail || j.unavailable.is_some() {
             return None;
         }
         let m = j.current()?;

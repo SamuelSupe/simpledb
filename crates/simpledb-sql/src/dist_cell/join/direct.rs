@@ -85,6 +85,45 @@ impl CompiledJoinScan {
         let mut scanned = 0usize;
         let mut next = None;
 
+        let push_decoded = |raw: &[u8],
+                            key_fn: &mut dyn FnMut() -> DbResult<Vec<u8>>,
+                            apply_virt: bool,
+                            row_buf: &mut Vec<Datum>,
+                            blobs: &mut Vec<(usize, simpledb_common::codec::BlobRef)>,
+                            rows: &mut Vec<Row>,
+                            pending_blobs: &mut Vec<PendingDirectBlob>,
+                            charge: &mut Charge|
+         -> DbResult<()> {
+            blobs.clear();
+            simpledb_common::codec::decode_row_into_slice(
+                raw,
+                schema.columns.len(),
+                needed,
+                row_buf,
+                blobs,
+            )?;
+            row_buf.truncate(schema.columns.len());
+            if !blobs.is_empty() {
+                let uk = key_fn()?;
+                let epk = uk.get(15..).unwrap_or(&[]).to_vec();
+                charge
+                    .0
+                    .charge_mem(approx_row_bytes(row_buf) + epk.len() as u64 + 64)?;
+                let slot = rows.len();
+                rows.push(Vec::new());
+                pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(blobs)));
+            } else {
+                if apply_virt {
+                    crate::row_io::populate_generated_columns(schema, row_buf)?;
+                }
+                if let Some(projected) = self.project_out(row_buf)? {
+                    charge.0.charge_row(&projected)?;
+                    rows.push(projected);
+                }
+            }
+            Ok(())
+        };
+
         // Wave 5B.3/5B.4: Try direct PAX columnar page scan first (avoids full row reconstruction
         // and only decodes the single boundary key via `pax.user_key_at` when stopping a page!).
         let used_pax = if !has_virt {
@@ -146,51 +185,31 @@ impl CompiledJoinScan {
                                         }
                                     }
                                     pax.reconstruct_raw_row_into(ri, &mut pax_scratch)?;
-                                    blobs.clear();
-                                    simpledb_common::codec::decode_row_into_slice(
+                                    push_decoded(
                                         &pax_scratch,
-                                        schema.columns.len(),
-                                        needed,
+                                        &mut || pax.user_key_at(ri),
+                                        false,
                                         &mut row_buf,
                                         &mut blobs,
+                                        &mut rows,
+                                        &mut pending_blobs,
+                                        &mut charge,
                                     )?;
-                                    row_buf.truncate(schema.columns.len());
-                                    if !blobs.is_empty() {
-                                        let uk = pax.user_key_at(ri)?;
-                                        let epk = uk.get(15..).unwrap_or(&[]).to_vec();
-                                        charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
-                                        let slot = rows.len();
-                                        rows.push(Vec::new());
-                                        pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
-                                    } else if let Some(projected) = self.project_out(&mut row_buf)? {
-                                        charge.0.charge_row(&projected)?;
-                                        rows.push(projected);
-                                    }
                                 } else {
                                     let ri = pax_fb[fi] as usize;
                                     fi += 1;
                                     pax.reconstruct_raw_row_into(ri, &mut pax_scratch)?;
                                     if self.eval_raw(&pax_scratch)? {
-                                        blobs.clear();
-                                        simpledb_common::codec::decode_row_into_slice(
+                                        push_decoded(
                                             &pax_scratch,
-                                            schema.columns.len(),
-                                            needed,
+                                            &mut || pax.user_key_at(ri),
+                                            false,
                                             &mut row_buf,
                                             &mut blobs,
+                                            &mut rows,
+                                            &mut pending_blobs,
+                                            &mut charge,
                                         )?;
-                                        row_buf.truncate(schema.columns.len());
-                                        if !blobs.is_empty() {
-                                            let uk = pax.user_key_at(ri)?;
-                                            let epk = uk.get(15..).unwrap_or(&[]).to_vec();
-                                            charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
-                                            let slot = rows.len();
-                                            rows.push(Vec::new());
-                                            pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
-                                        } else if let Some(projected) = self.project_out(&mut row_buf)? {
-                                            charge.0.charge_row(&projected)?;
-                                            rows.push(projected);
-                                        }
                                     }
                                 }
                             }
@@ -206,25 +225,16 @@ impl CompiledJoinScan {
                         scanned += 1;
                         charge.0.tick(scanned)?;
                         if self.eval_raw(raw)? {
-                            blobs.clear();
-                            simpledb_common::codec::decode_row_into_slice(
+                            push_decoded(
                                 raw,
-                                schema.columns.len(),
-                                needed,
+                                &mut || Ok(key.to_vec()),
+                                false,
                                 &mut row_buf,
                                 &mut blobs,
+                                &mut rows,
+                                &mut pending_blobs,
+                                &mut charge,
                             )?;
-                            row_buf.truncate(schema.columns.len());
-                            if !blobs.is_empty() {
-                                let epk = key.get(15..).unwrap_or(&[]).to_vec();
-                                charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
-                                let slot = rows.len();
-                                rows.push(Vec::new());
-                                pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
-                            } else if let Some(projected) = self.project_out(&mut row_buf)? {
-                                charge.0.charge_row(&projected)?;
-                                rows.push(projected);
-                            }
                         }
                         if scanned >= MAX_SCANNED || charge.0.mem >= PROJECTED_BYTES {
                             next = Some(Bytes::copy_from_slice(key));
@@ -245,30 +255,16 @@ impl CompiledJoinScan {
                     scanned += 1;
                     charge.0.tick(scanned)?;
                     if has_virt || self.eval_raw(raw)? {
-                        blobs.clear();
-                        simpledb_common::codec::decode_row_into_slice(
+                        push_decoded(
                             raw,
-                            schema.columns.len(),
-                            needed,
+                            &mut || Ok(key.to_vec()),
+                            has_virt,
                             &mut row_buf,
                             &mut blobs,
+                            &mut rows,
+                            &mut pending_blobs,
+                            &mut charge,
                         )?;
-                        row_buf.truncate(schema.columns.len());
-                        if !blobs.is_empty() {
-                            let epk = key.get(15..).unwrap_or(&[]).to_vec();
-                            charge.0.charge_mem(approx_row_bytes(&row_buf) + epk.len() as u64 + 64)?;
-                            let slot = rows.len();
-                            rows.push(Vec::new());
-                            pending_blobs.push((slot, epk, row_buf.clone(), std::mem::take(&mut blobs)));
-                        } else {
-                            if has_virt {
-                                crate::row_io::populate_generated_columns(schema, &mut row_buf)?;
-                            }
-                            if let Some(projected) = self.project_out(&mut row_buf)? {
-                                charge.0.charge_row(&projected)?;
-                                rows.push(projected);
-                            }
-                        }
                     }
                     // A fully rejected page must still advance its cursor.
                     if scanned >= MAX_SCANNED || charge.0.mem >= PROJECTED_BYTES {

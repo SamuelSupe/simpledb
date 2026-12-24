@@ -94,7 +94,7 @@ dto! {
     #[derive(PartialEq, Eq)] ForeignKeyDef { name: String, columns: Vec<String>, ref_table: String, ref_columns: Vec<String>, #[serde(default)] on_delete: ReferentialAction, #[serde(default)] on_update: ReferentialAction };
     #[derive(PartialEq, Eq)] CheckConstraintDef { name: String, expr_sql: String };
     ViewSchema { db_id: DatabaseId, name: String, query_sql: String, #[serde(default)] columns: Vec<String> };
-    TriggerSchema { db_id: DatabaseId, name: String, table_name: String, timing: TriggerTiming, event: TriggerEvent, body_sql: String };
+    TriggerSchema { db_id: DatabaseId, name: String, table_name: String, timing: TriggerTiming, event: TriggerEvent, body_sql: String, #[serde(default)] definer_role: Option<ApiKeyRole>, #[serde(default)] definer_enforce_rbac: bool, #[serde(default)] definer_grants: Vec<RbacGrant> };
     TableSchema { #[serde(default)] default_collation: Collation, table_id: TableId, db_id: DatabaseId, name: String, columns: Vec<ColumnDef>, primary_key: Vec<String>, has_implicit_rowid: bool, indexes: Vec<IndexDef>, #[serde(default)] foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] check_constraints: Vec<CheckConstraintDef>, #[serde(default)] has_inbound_fks: bool, #[serde(default)] has_triggers: bool, next_col_id: u16, next_index_id: IndexId, blob_inline_threshold_bytes: usize, #[serde(default)] partition: Option<crate::partition::PartitionSpec>, #[serde(default)] schema_version: u64, #[serde(default)] partition_group: Option<String>, #[serde(default)] comment: Option<String>, #[serde(default)] created_at_unix: u64 };
 }
 

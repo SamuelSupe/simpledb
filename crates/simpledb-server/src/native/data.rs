@@ -214,11 +214,27 @@ pub enum FastWriteOp {
 }
 impl FastWriteOp {
     #[inline]
+    pub fn instance(&self) -> Uuid {
+        match self {
+            Self::Insert { instance, .. }
+            | Self::AtomicUpdate { instance, .. }
+            | Self::InsertBatch { instance, .. } => *instance,
+        }
+    }
+    #[inline]
     pub fn min_ts(&self) -> u64 {
         match self {
             Self::Insert { min_ts, .. }
             | Self::AtomicUpdate { min_ts, .. }
             | Self::InsertBatch { min_ts, .. } => *min_ts,
+        }
+    }
+    #[inline]
+    pub fn raise_min_ts(&mut self, floor: u64) {
+        match self {
+            Self::Insert { min_ts, .. }
+            | Self::AtomicUpdate { min_ts, .. }
+            | Self::InsertBatch { min_ts, .. } => *min_ts = (*min_ts).max(floor),
         }
     }
     #[inline]
@@ -1239,12 +1255,12 @@ impl Cluster {
             _ => Err(crate::cor_err("invalid point response")),
         }
     }
-    /// 0/1-hop single-shard leader-side fast write (`FastWriteOp::Insert` / `AtomicUpdate`)
-    /// bypassing Meta TSO in Balanced mode while preserving full external consistency.
+    /// Single-shard leader-side fast write (`FastWriteOp::Insert` / `AtomicUpdate` / `InsertBatch`)
+    /// in Balanced mode with a Meta TSO lower bound preserving Snapshot Isolation & External Consistency.
     pub async fn fast_single_write(
         &self,
         id: u64,
-        op: FastWriteOp,
+        mut op: FastWriteOp,
     ) -> DbResult<Option<(u64, u64)>> {
         if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
             || self.baseline.clock
@@ -1253,6 +1269,25 @@ impl Cluster {
         {
             return Ok(None);
         }
+        // INV-EC-1: Acquire a Meta TSO lower bound strictly above all prior snapshots and completed
+        // cross-shard writes before committing so a quiet shard can never commit behind an already-
+        // issued snapshot or earlier real-time write on another shard.
+        let ticket = match self
+            .timestamp(super::Demand {
+                instance: Some(op.instance()),
+                floor: op.min_ts(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(t) => t,
+            Err(DbError::WriterFenced) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if ticket.schema != op.schema() {
+            return Ok(None);
+        }
+        op.raise_min_ts(ticket.first);
         let call = Call::FastWrite(id, Box::new(op));
         let mut reply = None;
         for attempt in 0..2u8 {

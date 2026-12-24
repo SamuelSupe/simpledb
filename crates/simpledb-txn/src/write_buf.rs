@@ -128,7 +128,6 @@ impl TxnWriteBuffer {
         pub fn spill_file_path() -> Option<&Path> => self.spill.as_ref().map(|h| h.path.as_path());
         pub fn contains_key(key: &[u8]) -> bool => self.entries.contains_key(key);
         pub fn savepoint() -> usize => self.undo_log.len();
-        pub fn approx_memory_bytes() -> usize => self.inline_bytes() + self.entries.len().saturating_mul(64) + self.undo_log.len().saturating_mul(48);
         pub(crate) fn read_slot(s: &WriteSlot) -> DbResult<Option<Bytes>> => resolve_slot(self.spill.as_deref(), s);
         pub(crate) fn range_raw(s: &[u8], e: &[u8]) -> btree_map::Range<'_, Bytes, WriteSlot> => self.entries.range::<[u8], _>((Bound::Included(s), Bound::Excluded(e)));
         pub fn get(key: &[u8]) -> DbResult<Option<Option<Bytes>>> => self.entries.get(key).map(|s| self.read_slot(s)).transpose();

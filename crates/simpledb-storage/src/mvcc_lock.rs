@@ -254,7 +254,6 @@ impl CellLockTable {
         /// O(1) lock-free check whether `(tid, tbl)` currently has any active (persisted or tentative) lock.
         #[inline] pub fn has_any_lock(&self, tid: Tid, tbl: Tbl) -> bool { self.0.get(&(tid, tbl)).is_some_and(|s| s.nonempty()) }
         pub fn clear(&self) { self.0.clear(); self.wake_all_if_waiting(); }
-        pub fn clear_table(&self, tid: Tid, tbl: Tbl) { self.0.remove(&(tid, tbl)); self.2.remove_if(&(tid, tbl), |_, v| Arc::strong_count(v) == 1); self.wake_all_if_waiting(); }
         pub fn clear_tenant(&self, tid: Tid) {
             self.0.retain(|&(t, _), s| if t == tid { s.0.write().clear(); s.1.store(0, SC); false } else { true });
             self.2.retain(|&(t, _), v| t != tid || Arc::strong_count(v) > 1); self.wake_all_if_waiting();
@@ -325,7 +324,6 @@ impl CellLockTable {
             }
             n
         }
-        pub fn min_for_tables(&self, ids: &[(Tid, Tbl)]) -> Option<u64> { ids.iter().filter_map(|id| self.0.get(id)?.min_start_ts()).min() }
         pub fn min_active_lock_start_ts(&self) -> Option<u64> { self.0.iter().filter_map(|t| t.min_start_ts()).min() }
         pub fn compute_safe_ts(&self, latest: u64) -> u64 { self.min_active_lock_start_ts().map_or(latest, |m| latest.min(m.saturating_sub(1))) }
         pub async fn lock_one(&self, k: &[u8]) -> Omg<()> { self.tablet_latches(Self::key_tbl(k)).slot(Self::latch_idx(k)).lock_owned().await }
@@ -385,10 +383,6 @@ impl CellLockTable {
             }
             if !pruned.is_empty() && self.5.load(ACQ) > 0 { let mut w = self.4.lock(); for k in &pruned { w.wake_key(k); } }
             pruned.len()
-        }
-        pub fn expired_locks(&self, now: u64) -> Vec<(B, Arc<Ml>)> {
-            self.prune_expired_in_memory_pessimistic(now);
-            self.0.iter().filter(|s| s.nonempty()).flat_map(|s| s.0.read().locks.iter().filter(|(_, (l, _))| l.is_expired(now)).map(|(k, (l, _))| (k.clone(), l.clone())).collect::<Vec<_>>()).collect()
         }
         pub fn replace_all(&self, entries: Vec<(B, Arc<Ml>)>) {
             let mut grouped: BTreeMap<(Tid, Tbl), BTreeMap<B, LockSlot>> = BTreeMap::new();

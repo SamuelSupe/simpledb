@@ -124,7 +124,6 @@ impl PercolatorStorage {
         }
         pub async fn commit_1pc(&self, t: Tid, b: Tbl, s: u64, muts: Vec<Pm>) -> R<u64> { self.commit_1pc_for_partition(t, b, s, 0, muts).await }
         pub async fn commit_1pc_for_partition(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>) -> R<u64> { self.commit_local(t, s, vec![(b, pp, muts)]).await }
-        pub async fn commit_1pc_for_partition_at(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>, c_ts: &HashMap<B, u64>) -> R<u64> { self.commit_local_at(t, s, vec![(b, pp, muts)], &c_ts.iter().map(|(k, &v)| ((b, k.clone()), v)).collect::<HashMap<_, _>>()).await }
         pub async fn rollback_2pc(&self, t: Tid, b: Tbl, s: u64, ks: &[B]) -> R<()> {
             self.rw()?; let (_, latches) = self.lock_lks(t, b, ks).await; self.rollback_locked(t, b, s, ks, latches).await
         }
@@ -524,16 +523,16 @@ impl PercolatorStorage {
         }
         const MAX_BUF_ROWS: usize = 64;
         const MAX_BUF_BYTES: usize = 4 << 20;
+        let snap = self.0.visible_lsn();
         let sc = self.sc(t);
         let mut mvcc_st = crate::MvccPaxState::default();
         let mut total_visible = 0u64;
         let mut scr = Vec::with_capacity(64);
         type RawPutBuf = Vec<(Vec<u8>, Result<B, u64>)>;
         let (mut next_swk, mut buf): (Option<B>, RawPutBuf) = (None, Vec::new());
+        let mut user_stopped = false;
         loop {
-            let snap = self.0.visible_lsn();
             let cur = next_swk.as_deref().unwrap_or(swk);
-            let mut stopped = false;
             let mut buf_bytes = 0usize;
             let mut last_key_next: Option<B> = None;
             let mut resume: Option<B> = None;
@@ -541,16 +540,16 @@ impl PercolatorStorage {
                 .try_visit_pax_or_kv_opts(cur, ewk, snap, opts, Some((ts, &mut mvcc_st)), &mut |item| {
                     match item {
                         crate::PaxOrKv::Pax(pax, rows) => {
-                            if !buf.is_empty() {
+                            if !opts.unordered && !buf.is_empty() {
                                 // Flush pending out-of-line DataRefs before emitting subsequent PAX
-                                // blocks so rows stay strictly in key order and memory stays bounded.
+                                // blocks so ordered scans stay strictly in key order.
                                 resume = last_key_next.take();
                                 return Ok(false);
                             }
                             total_visible += rows.len() as u64;
                             let cont = on_item(crate::PaxOrRaw::Pax(pax, rows))?;
                             if !cont {
-                                stopped = true;
+                                user_stopped = true;
                             }
                             Ok(cont)
                         }
@@ -584,13 +583,13 @@ impl PercolatorStorage {
                                     Ok(true)
                                 }
                                 crate::mvcc_lock::MvccWriteRef::PutInline(raw_val)
-                                    if buf.is_empty() =>
+                                    if buf.is_empty() || opts.unordered =>
                                 {
                                     st.lk_done = true;
                                     total_visible += 1;
                                     let cont = on_item(crate::PaxOrRaw::Raw(raw_val))?;
                                     if !cont {
-                                        stopped = true;
+                                        user_stopped = true;
                                     }
                                     Ok(cont)
                                 }
@@ -626,11 +625,77 @@ impl PercolatorStorage {
                 })
                 .await?;
             if !used_pax {
+                if !buf.is_empty()
+                    && !self
+                        .flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| {
+                            on_item(crate::PaxOrRaw::Raw(v.as_ref()))
+                        })
+                        .await?
+                {
+                    user_stopped = true;
+                }
+                // If an earlier pass already emitted bottom_run for `[swk, cur)`, flush any
+                // winning upper-delta overlay entries strictly before `cur` before handing
+                // `[cur, ewk)` off to the ordered merge fallback.
+                if !user_stopped && mvcc_st.htap_ready && !mvcc_st.htap_overlay.is_empty() && cur > swk {
+                    let sh_ref = mvcc_st.htap_shadow.as_ref();
+                    let overlay = std::mem::take(&mut mvcc_st.htap_overlay);
+                    let mut obuf_bytes = 0usize;
+                    for (sh_key, uk, vb) in overlay {
+                        if uk.as_ref() >= cur {
+                            break;
+                        }
+                        if sh_ref.is_some_and(|sh| sh.get(&sh_key).is_some_and(|&(_, bw)| bw)) {
+                            continue;
+                        }
+                        match Mw::decode_ref(vb.as_ref())? {
+                            crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) => {
+                                total_visible += 1;
+                                if !on_item(crate::PaxOrRaw::Raw(raw_val))? {
+                                    user_stopped = true;
+                                    break;
+                                }
+                            }
+                            crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts) => {
+                                total_visible += 1;
+                                dec_log(uk.as_ref(), &mut scr)?;
+                                obuf_bytes += scr.len();
+                                buf.push((scr.clone(), Err(start_ts)));
+                                if buf.len() >= MAX_BUF_ROWS || obuf_bytes >= MAX_BUF_BYTES {
+                                    obuf_bytes = 0;
+                                    if !self
+                                        .flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| {
+                                            on_item(crate::PaxOrRaw::Raw(v.as_ref()))
+                                        })
+                                        .await?
+                                    {
+                                        user_stopped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !user_stopped
+                        && !buf.is_empty()
+                        && !self
+                            .flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| {
+                                on_item(crate::PaxOrRaw::Raw(v.as_ref()))
+                            })
+                            .await?
+                    {
+                        user_stopped = true;
+                    }
+                }
                 if let Some(cts) = mvcc_st.max_future_cts {
                     self.0.record_table_write_ts(t, b, cts);
                 }
                 if mvcc_st.skipped > 0 || total_visible > 0 {
                     self.0.record_mvcc_scan_amp(mvcc_st.skipped, total_visible);
+                }
+                if user_stopped {
+                    return Ok(());
                 }
                 return self
                     .mvcc_visit_raw_values_opts(t, b, cur, ewk, ts, false, opts, |raw| {
@@ -645,14 +710,62 @@ impl PercolatorStorage {
                     })
                     .await?
             {
-                stopped = true;
+                user_stopped = true;
             }
-            if stopped {
+            if user_stopped {
                 break;
             }
             match resume {
                 Some(n) if n.as_ref() < ewk => next_swk = Some(n),
                 _ => break,
+            }
+        }
+        // Phase 2 (INV-PAX-1): After bottom_run has completely scanned `[swk, ewk)` (finalizing
+        // `htap_shadow[k].bottom_won` for every key), emit winning upper MemTable/L0 overlay puts
+        // with bounded async `PutDataRef` resolution, never re-scanning `bottom_run`.
+        if !user_stopped && mvcc_st.htap_ready && !mvcc_st.htap_overlay.is_empty() {
+            let sh_ref = mvcc_st.htap_shadow.as_ref();
+            let overlay = std::mem::take(&mut mvcc_st.htap_overlay);
+            let mut obuf_bytes = 0usize;
+            for (sh_key, uk, vb) in overlay {
+                if sh_ref.is_some_and(|sh| sh.get(&sh_key).is_some_and(|&(_, bw)| bw)) {
+                    continue;
+                }
+                match Mw::decode_ref(vb.as_ref())? {
+                    crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) => {
+                        total_visible += 1;
+                        if !on_item(crate::PaxOrRaw::Raw(raw_val))? {
+                            user_stopped = true;
+                            break;
+                        }
+                    }
+                    crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts) => {
+                        total_visible += 1;
+                        dec_log(uk.as_ref(), &mut scr)?;
+                        obuf_bytes += scr.len();
+                        buf.push((scr.clone(), Err(start_ts)));
+                        if buf.len() >= MAX_BUF_ROWS || obuf_bytes >= MAX_BUF_BYTES {
+                            obuf_bytes = 0;
+                            if !self
+                                .flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| {
+                                    on_item(crate::PaxOrRaw::Raw(v.as_ref()))
+                                })
+                                .await?
+                            {
+                                user_stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !user_stopped && !buf.is_empty() {
+                let _ = self
+                    .flush_put_buf(&sc, t, b, snap, ts, &mut buf, |_, v| {
+                        on_item(crate::PaxOrRaw::Raw(v.as_ref()))
+                    })
+                    .await?;
             }
         }
         if let Some(cts) = mvcc_st.max_future_cts {

@@ -202,10 +202,6 @@ impl DiagnosticsStore {
         pub fn recent_slow_queries(&self, n: usize) -> Vec<SlowQueryRecord> { self.slow_queries.recent(n) }
         pub fn recent_audit_events(&self, n: usize) -> Vec<AuditEvent> { self.audit_events.recent(n) }
         #[allow(clippy::too_many_arguments)]
-        pub fn maybe_record_slow_query(&self, tenant: &str, database: &str, endpoint: &str, sql: &str, duration_ms: f64, rows: u64, is_write: bool, lsn: Lsn, node_role: NodeRole) -> bool {
-            self.maybe_record_slow_query_ex(tenant, database, endpoint, sql, duration_ms, rows, is_write, lsn, node_role, None, None, None, None)
-        }
-        #[allow(clippy::too_many_arguments)]
         pub fn maybe_record_slow_query_ex(
             &self,
             tenant: &str,
@@ -224,7 +220,10 @@ impl DiagnosticsStore {
         ) -> bool {
             if duration_ms < self.slow_query_threshold_ms.load(Ordering::Relaxed) as f64 { return false; }
             self.slow_queries_total.fetch_add(1, Ordering::Relaxed);
-            let snippet = truncate_chars(sql, 512);
+            // SEC-13: Normalize SQL literals before persisting/logging slow queries so passwords
+            // and PII never leak into structured logs or `/v1/admin/diagnostics/slow-queries`.
+            let (_, normalized) = normalize_sql_digest(sql);
+            let snippet = truncate_chars(&normalized, 512);
             tracing::warn!(
                 target: "simpledb::slow_query",
                 tenant,

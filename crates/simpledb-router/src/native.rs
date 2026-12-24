@@ -1,6 +1,7 @@
 //! Native transaction routing. Membership changes never rehash existing keys.
 mod catalog;
 pub(crate) mod executor;
+pub use executor::sort_range_partitions_logical;
 pub mod http;
 mod store;
 use bytes::Bytes;

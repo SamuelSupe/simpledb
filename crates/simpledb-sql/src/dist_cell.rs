@@ -229,13 +229,43 @@ fn mvcc_range_bounds<T>(base: &[u8], lo: &RangeBound<T>, hi: &RangeBound<T>, enc
         RangeBound::Excluded(v) => mk(v),
     }; Ok((start, end))
 }
+fn encode_idx_prefix_ordered(idx: &IndexDef, vals: &[D]) -> Bytes {
+    let mut b = BytesMut::with_capacity(vals.len() * 12);
+    for (slot, v) in vals.iter().enumerate() {
+        if idx.is_col_desc(slot) {
+            simpledb_common::codec::encode_datum_memcomparable_desc(v, &mut b);
+        } else {
+            encode_datum_memcomparable(v, &mut b);
+        }
+    }
+    b.freeze()
+}
+fn mvcc_idx_range_bounds(idx: &IndexDef, eq: &[D], low: &RangeBound<D>, high: &RangeBound<D>) -> DbResult<(Bytes, Bytes)> {
+    let base = encode_mvcc_index_logical_key(idx.index_id, &encode_idx_prefix_ordered(idx, eq));
+    let desc = idx.is_col_desc(eq.len());
+    let (eff_lo, eff_hi) = if desc { (high, low) } else { (low, high) };
+    mvcc_range_bounds(&base, eff_lo, eff_hi, |buf, d| {
+        if desc {
+            simpledb_common::codec::encode_datum_memcomparable_desc(d, buf);
+        } else {
+            encode_datum_memcomparable(d, buf);
+        }
+    })
+}
 fn extract_btree_non_unique_pk(idx: &IndexDef, logical_idx_key: &[u8]) -> DbResult<Bytes> {
     go!(bail logical_idx_key.len() < 5 => DbError::Corruption("truncated btree index key".into())); let mut rem = &logical_idx_key[5..];
-    for _ in 0..idx.columns.len() { let (_, next) = decode_datum_memcomparable(rem)?; rem = next; }
+    for slot in 0..idx.columns.len() {
+        let (_, next) = if idx.is_col_desc(slot) {
+            simpledb_common::codec::decode_datum_memcomparable_desc(rem)?
+        } else {
+            decode_datum_memcomparable(rem)?
+        };
+        rem = next;
+    }
     Ok(encode_mvcc_row_logical_key(rem))
 }
 fn can_cover_btree_non_unique(schema: &Schema, idx: &IndexDef, needed: Option<&[bool]>) -> bool {
-    if idx.is_unique || idx.is_global || idx.kind != IndexKind::BTree { return false; }
+    if idx.is_unique || idx.is_global || idx.kind != IndexKind::BTree || idx.has_prefix() || idx.has_desc() { return false; }
     let Some(mask) = needed else { return false }; let pk_cis = schema.pk_col_indices(); for (ci, &req) in mask.iter().enumerate() {
         if !req { continue; }
         let col = &schema.columns[ci]; let in_idx = idx.columns.iter().any(|n| n.eq_ignore_ascii_case(&col.name));
@@ -311,10 +341,22 @@ impl<'a> CellCtx<'a> {
     }
     async fn idx_muts(&self, ov: &mut LayeredOv<'_>, pair: [Option<&Row>; 2], out: &mut Muts) -> DbResult<()> {
         let enc = |idx: &IndexDef, r: &Row| -> DbResult<(Bytes, bool, Bytes)> {
-            let (mut buf, mut uniq) = (BytesMut::with_capacity(24), idx.is_unique); for c in &idx.columns {
+            let (mut buf, mut uniq) = (BytesMut::with_capacity(24), idx.is_unique);
+            for (slot, c) in idx.columns.iter().enumerate() {
                 let ci = self.1.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
-                let v = normalize_datum_for_collation(r.get(ci).unwrap_or(&D::Null), self.1.columns[ci].collation); uniq &= !v.is_null();
-                encode_datum_memcomparable(&v, &mut buf);
+                let raw_v = r.get(ci).unwrap_or(&D::Null);
+                let trunc_v = match (idx.col_prefix_len(slot), raw_v) {
+                    (Some(n), D::String(st)) => D::String(st.chars().take(n as usize).collect()),
+                    (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
+                    (_, v) => v.clone(),
+                };
+                let v = normalize_datum_for_collation(&trunc_v, self.1.columns[ci].collation);
+                uniq &= !v.is_null();
+                if idx.is_col_desc(slot) {
+                    simpledb_common::codec::encode_datum_memcomparable_desc(&v, &mut buf);
+                } else {
+                    encode_datum_memcomparable(&v, &mut buf);
+                }
             }
             let owner = pk_lk(self.1, r); buf.extend_from_slice(go!(iff uniq => &[], &owner[1..]));
             Ok((encode_mvcc_index_logical_key(idx.index_id, &buf), uniq, owner))
@@ -348,7 +390,7 @@ impl<'a> CellCtx<'a> {
     /// stream candidates in batches, batch-lookup base rows, and stop after `limit + offset` rows.
     fn index_satisfies_order(&self, idx: &IndexDef, eq_len: usize, order_by: Option<&OrderBy>, rel: &str) -> bool {
         let Some(ast::OrderByKind::Expressions(oes)) = order_by.map(|o| &o.kind) else { return false };
-        if oes.is_empty() || idx.is_global || idx.kind != IndexKind::BTree { return false; }
+        if oes.is_empty() || idx.is_global || idx.kind != IndexKind::BTree || idx.has_prefix() || idx.has_desc() { return false; }
         let mut idx_cols: Vec<usize> = Vec::with_capacity(idx.columns.len() + self.1.primary_key.len());
         for cn in &idx.columns {
             let Some(ci) = self.1.column_index(cn) else { return false };
@@ -430,8 +472,7 @@ impl<'a> CellCtx<'a> {
             && !i.is_global && i.kind == IndexKind::BTree
             && let Some(lim) = p.0.or_else(|| order_cap.filter(|_| self.index_satisfies_order(i, eq.len(), order_by, rel.unwrap_or(&self.1.name))))
         {
-            let base = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(eq));
-            let (lo_lk, hi_lk) = mvcc_range_bounds(&base, low, high, |buf, d| encode_datum_memcomparable(d, buf))?;
+            let (lo_lk, hi_lk) = mvcc_idx_range_bounds(i, eq, low, high)?;
             if lo_lk >= hi_lk { return Ok((Vec::new(), false)); }
             let mut wk_lo = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &lo_lk);
             let wk_hi = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &hi_lk);
@@ -483,12 +524,12 @@ impl<'a> CellCtx<'a> {
                     if !i.is_global && i.kind == IndexKind::BTree && o.is_empty() => {
                     let full_eq = !eq.is_empty() && eq.len() == i.columns.len()
                         && matches!(low, RangeBound::Unbounded) && matches!(high, RangeBound::Unbounded) && !eq.iter().any(D::is_null);
-                    let base = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(&eq));
+                    let base = encode_mvcc_index_logical_key(i.index_id, &encode_idx_prefix_ordered(&i, &eq));
                     if full_eq && i.is_unique {
                         used_point_get = true;
                         Some(self.get(o, &base).await?.into_iter().collect())
                     } else {
-                        let (lo_lk, hi_lk) = mvcc_range_bounds(&base, &low, &high, |buf, d| encode_datum_memcomparable(d, buf))?;
+                        let (lo_lk, hi_lk) = mvcc_idx_range_bounds(&i, &eq, &low, &high)?;
                         if lo_lk >= hi_lk { Some(Vec::new()) } else {
                             let wk_lo = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &lo_lk);
                             let wk_hi = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &hi_lk); let mut ks = Vec::new();
@@ -505,7 +546,7 @@ impl<'a> CellCtx<'a> {
                 AccessPath::IndexMultiPointScan { index: i, prefix_list }
                     if !i.is_global && i.kind == IndexKind::BTree && o.is_empty() => {
                     let mut seen_ks = BTreeSet::new(); for eq in prefix_list {
-                        let base = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(&eq));
+                        let base = encode_mvcc_index_logical_key(i.index_id, &encode_idx_prefix_ordered(&i, &eq));
                         if i.is_unique && eq.len() == i.columns.len() && !eq.iter().any(D::is_null) {
                             used_point_get = true;
                             if let Some(owner) = self.get(o, &base).await? { seen_ks.insert(owner); }
@@ -653,137 +694,6 @@ pub async fn cell_stage_insert_rows_budgeted(engine: &Arc<dyn Engine>, schema: &
         let raw = encode_row_inline(row); b.charge_mem(raw.len() as u64 + lk.len() as u64 + 64)?; muts.push(work.stage(lk, Some(raw))); aff += 1;
     }
     let delta = work.into_delta(); ov.extend(delta); Ok((aff, muts))
-}
-#[allow(clippy::too_many_arguments)]
-pub async fn cell_stage_upsert_rows_budgeted(
-    engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId, rows: &[Row],
-    replace_into: bool, on_dup_sql: Option<&str>, row_alias: Option<&str>, col_aliases: Option<&[String]>,
-    start_ts: u64, ov: &mut HashMap<Bytes, Option<Bytes>>, mut b: CellBudget,
-) -> DbResult<(u64, Vec<PercMut>, Vec<(Option<Row>, Option<Row>)>)> {
-    let ctx = CellCtx::new(engine, schema, tid, start_ts);
-    let validator = CheckedRowValidator::compile(schema)?;
-    let track_g = schema.indexes.iter().any(|i| i.is_global);
-    let assigns: Option<Vec<ast::Assignment>> = match on_dup_sql {
-        Some(sql) => {
-            let dummy = format!("UPDATE __t SET {sql}");
-            let st = parse_bound_stmt(&dummy, &[])?;
-            match st { Statement::Update(u) => Some(u.assignments), _ => return Err(sem("invalid ON DUPLICATE KEY UPDATE assignments")) }
-        }
-        None => None,
-    };
-    let sc = table_scope(schema, None);
-    let (mut muts, mut deltas, mut aff) = (Vec::with_capacity(rows.len()), Vec::new(), 0u64);
-    let mut work = LayeredOv::new(ov);
-    for (i, row) in rows.iter().enumerate() {
-        b.tick(i)?;
-        validator.validate(row)?;
-        let lk = pk_lk(schema, row);
-        // Check PK conflict first, then local unique B-Tree index conflicts.
-        let mut conflict_lks: Vec<Bytes> = Vec::new();
-        if ctx.get_layered(&work, &lk).await?.is_some() { conflict_lks.push(lk.clone()); }
-        for idx in schema.indexes.iter().filter(|i| i.is_unique && !i.is_global && matches!(i.kind, IndexKind::BTree)) {
-            let (mut buf, mut all_nn) = (BytesMut::with_capacity(24), true);
-            for c in &idx.columns {
-                let ci = schema.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
-                let v = normalize_datum_for_collation(row.get(ci).unwrap_or(&D::Null), schema.columns[ci].collation);
-                if v.is_null() { all_nn = false; break; }
-                encode_datum_memcomparable(&v, &mut buf);
-            }
-            if all_nn {
-                let ik = encode_mvcc_index_logical_key(idx.index_id, &buf);
-                if let Some(owner_lk) = ctx.get_layered(&work, &ik).await?
-                    && !conflict_lks.contains(&owner_lk)
-                {
-                    conflict_lks.push(owner_lk);
-                }
-            }
-        }
-        if conflict_lks.is_empty() {
-            ctx.idx_muts(&mut work, [None, Some(row)], &mut muts).await?;
-            let raw = encode_row_inline(row); b.charge_mem(raw.len() as u64 + lk.len() as u64 + 64)?;
-            muts.push(work.stage(lk, Some(raw)));
-            if track_g { deltas.push((None, Some(row.clone()))); }
-            aff += 1;
-        } else if replace_into {
-            for clk in conflict_lks {
-                if let Some(old_raw) = ctx.get_layered(&work, &clk).await? {
-                    let old_r = decode_row_inline(schema, &old_raw)?;
-                    muts.push(work.stage(clk, None));
-                    ctx.idx_muts(&mut work, [Some(&old_r), None], &mut muts).await?;
-                    if track_g { deltas.push((Some(old_r), None)); }
-                    aff += 1;
-                }
-            }
-            ctx.idx_muts(&mut work, [None, Some(row)], &mut muts).await?;
-            let raw = encode_row_inline(row); b.charge_mem(raw.len() as u64 + lk.len() as u64 + 64)?;
-            muts.push(work.stage(lk, Some(raw)));
-            if track_g { deltas.push((None, Some(row.clone()))); }
-            aff += 1;
-        } else if let Some(ref asgs) = assigns {
-            let clk = &conflict_lks[0];
-            let old_raw = ctx.get_layered(&work, clk).await?.ok_or_else(|| DbError::Internal("conflict row missing".into()))?;
-            let old_r = decode_row_inline(schema, &old_raw)?;
-            let mut nr = old_r.clone();
-            let mut set = vec![false; schema.columns.len()];
-            for a in asgs {
-                let ast::AssignmentTarget::ColumnName(obj) = &a.target else { return Err(unsup("tuple assignment")); };
-                let cn = object_name_last(obj);
-                let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
-                let col = &schema.columns[ci];
-                go!(bail col.generated.is_some() => sem(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
-                let mut ve = a.value.clone();
-                let res = sqlparser::ast::visit_expressions_mut(&mut ve, |e| {
-                    if let E::Function(f) = e && object_name_last(&f.name).eq_ignore_ascii_case("VALUES")
-                        && let [a0] = fn_arg_exprs(&f.args).as_slice()
-                        && let Some(c) = match a0 {
-                            E::Identifier(id) => Some(id.value.as_str()),
-                            E::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
-                            _ => None,
-                        }
-                    {
-                        let Some(vci) = schema.column_index(c) else { return ControlFlow::Break(DbError::ColumnNotFound(c.into())); };
-                        *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
-                    } else if let Some(ran) = row_alias
-                        && let E::CompoundIdentifier(ids) = e && ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(ran)
-                    {
-                        let c = &ids[1].value;
-                        let vci = if let Some(cas) = col_aliases.filter(|c| !c.is_empty()) {
-                            let Some(pos) = cas.iter().position(|x| x.eq_ignore_ascii_case(c)) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
-                            let vis: Vec<usize> = schema.visible_columns().into_iter().map(|(k, _)| k).collect();
-                            let Some(&k) = vis.get(pos) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
-                            k
-                        } else {
-                            let Some(k) = schema.column_index(c) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
-                            k
-                        };
-                        *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
-                    }
-                    ControlFlow::Continue(())
-                });
-                if let ControlFlow::Break(err) = res { return Err(err); }
-                set[ci] = true;
-                nr[ci] = cast_column(&eval_expr(&ve, &old_r, &sc)?, col)?;
-            }
-            if nr != old_r {
-                let now = chrono::Utc::now().timestamp_micros();
-                for (k, c) in schema.columns.iter().enumerate() {
-                    if !set[k] && let Some(p) = c.on_update_precision { nr[k] = D::Timestamp(now - now % 10_i64.pow(6 - u32::from(p))); }
-                }
-            }
-            rio::populate_generated_columns(schema, &mut nr)?;
-            validator.validate(&nr)?;
-            go!(bail pk_lk(schema, &nr) != *clk => unsup("ON DUPLICATE KEY UPDATE cannot change PRIMARY KEY / partition key on partitioned table"));
-            let raw = encode_row_inline(&nr); b.charge_mem(raw.len() as u64 + clk.len() as u64 + 64)?;
-            muts.push(work.stage(clk.clone(), Some(raw)));
-            ctx.idx_muts(&mut work, [Some(&old_r), Some(&nr)], &mut muts).await?;
-            if track_g { deltas.push((Some(old_r), Some(nr))); }
-            aff += 2;
-        } else {
-            return Err(DbError::DuplicateKey("PRIMARY".into()));
-        }
-    }
-    let delta = work.into_delta(); ov.extend(delta);
-    Ok((aff, muts, deltas))
 }
 pub async fn cell_stage_dml_with_overlay_and_deltas(engine: &Arc<dyn Engine>, schema: &Schema,
     tid: TenantId, sql: &str, params: &[D], start_ts: u64, ov: &mut HashMap<Bytes, Option<Bytes>>)
@@ -1008,50 +918,6 @@ pub async fn select_with_keys_budgeted_dep(engine: &Arc<dyn Engine>, schema: &Sc
     let dep = used_point_get.then(|| engine.visible_lsn());
     project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| (o, dep))
 }
-#[allow(clippy::too_many_arguments)]
-fn execute_hash_join_inner(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
-    l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
-    sql: &str, params: &[D], lsn: Lsn, budget: CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
-    let mut op = join::Join::new(left, right, la, lc, l_ki, ra, rc, r_ki, is_left, sql, params, lsn, false)?; op.budget = budget;
-    let build = op.build(r_rows)?; op.probe(&build, l_rows)?; op.finish()
-}
-#[allow(clippy::too_many_arguments)]
-pub async fn cell_execute_colocated_join_budgeted(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
-    tid: TenantId, sql: &str, ps: &[D], ts: u64, mut b: CellBudget) -> Result<ExecOut, simpledb_common::error::InputError> {
-    use simpledb_common::error::InputError;
-    use ast::{JoinConstraint::On, JoinOperator::*};
-    let (sel, _, _) = parse_select(sql, ps)?;
-    let al = |tf: &ast::TableFactor, d: &str| match tf { ast::TableFactor::Table { alias: Some(a),.. } => ident_name(&a.name), _ => d.into() };
-    let join = sel.from[0].joins.first().ok_or_else(|| sem("missing JOIN"))?;
-    let (la, ra) = (al(&sel.from[0].relation, &ls.name), al(&join.relation, &rs.name)); let (left, on) = match &join.join_operator {
-        Inner(On(x)) | Join(On(x)) => (false, x), Left(On(x)) | LeftOuter(On(x)) => (true, x), _ => return Err(unsup("JOIN requires ON").into()),
-    }; let (ln, rn) = dp::extract_equi_join_cols(on, &la, &ra).ok_or_else(|| unsup("JOIN requires table-qualified equi-join"))?;
-    let lk = ls.column_index(&ln).ok_or(DbError::ColumnNotFound(ln))?; let rk = rs.column_index(&rn).ok_or(DbError::ColumnNotFound(rn))?;
-    let lr = scan_rows_budgeted(e, ls, tid, ts, &mut b).await.map_err(InputError::at(0))?;
-    let rr = scan_rows_budgeted(e, rs, tid, ts, &mut b).await.map_err(InputError::at(1))?;
-    let (lc, rc) = (col_metas(ls, false).0, col_metas(rs, false).0);
-    execute_hash_join_inner(ls, Some(rs), &la, &lc, &lr, lk, &ra, &rc, &rr, rk, left, sql, ps, ts, b).map(|(o, _)| o).map_err(Into::into)
-}
-async fn scan_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId, read_ts: u64, b: &mut CellBudget) -> DbResult<Vec<Row>> {
-    let mut rows = Vec::new(); CellCtx::new(engine, schema, tid, read_ts).visit_rows(|_, raw| {
-        let r = decode_row_inline(schema, raw)?; b.charge_row(&r)?; rows.push(r); Ok(true)
-    }).await?; Ok(rows)
-}
-pub async fn scan_all_partition_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
-    read_ts: u64, mut b: CellBudget) -> DbResult<Vec<Row>> { scan_rows_budgeted(engine, schema, tid, read_ts, &mut b).await }
-pub async fn scan_index_owners(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
-    pfx: &[u8], n: usize, uniq: bool, read_ts: u64) -> DbResult<Vec<Row>> {
-    let (perc, mut rows, mut b) = (PercolatorStorage::new(engine.clone()), Vec::new(), CellBudget::new());
-    let mut push = |raw: &Bytes| -> DbResult<bool> {
-        b.tick(rows.len())?; let r = decode_row_inline(schema, raw)?;
-        let Some(D::Bytes(pk)) = r.get(n) else { return Err(DbError::Corruption("missing index owner".into())); };
-        let row = vec![D::Bytes(pk.clone())]; b.charge_row(&row)?; rows.push(row); Ok(true)
-    }; if uniq { if let Some(raw) = perc.mvcc_get(tid, schema.table_id, pfx, read_ts).await? { push(&raw)?; } } else {
-        let (lo, hi) = logical_bounds(tid, schema.table_id, pfx)?;
-        perc.mvcc_visit_puts(tid, schema.table_id, &lo, &hi, read_ts, |_, r| push(r)).await?;
-    }
-    Ok(rows)
-}
 fn project(t: &[ProjTbl<'_>], s: &Select, sc: &RowScope, rs: Vec<Row>, lsn: Lsn, b: &mut CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
     let plan = Projection::compile(t, s, sc)?; let mut out = Vec::with_capacity(rs.len());
     for (i, r) in rs.into_iter().enumerate() { b.tick(i)?; let pr = plan.eval(&r, sc)?; b.charge_mem(approx_row_bytes(&pr))?; out.push(pr); }
@@ -1117,26 +983,6 @@ fn collect_window_needed_cols(schema: &Schema, sel: &Select, order_by: Option<&a
         if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
         v
     }
-}
-/// Build a pruned Cell-side SQL scan query for a distributed window SELECT so each pruned Cell
-/// executes `PkRangeScan` / `IndexScan` + `WHERE` pushdown and transfers ONLY the base columns
-/// needed for window evaluation, projection, and final ordering.
-pub fn build_window_cell_scan_sql(schema: &Schema, sql: &str, params: &[D]) -> DbResult<(String, Vec<usize>)> {
-    let (sel, order_by, _) = parse_select(sql, params)?;
-    let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
-    let rel = alias.as_deref().unwrap_or(&schema.name);
-    let col_indices = collect_window_needed_cols(schema, &sel, order_by.as_ref(), rel);
-    let esc = |s: &str| format!("`{}`", s.replace('`', "``"));
-    let col_list = col_indices.iter().map(|&i| esc(&schema.columns[i].name)).collect::<Vec<_>>().join(", ");
-    let from_clause = match alias.as_deref() {
-        Some(a) if !a.eq_ignore_ascii_case(&schema.name) => format!("{} AS {}", esc(&schema.name), esc(a)),
-        _ => esc(&schema.name),
-    };
-    let scan_sql = match &sel.selection {
-        Some(w) => format!("SELECT {col_list} FROM {from_clause} WHERE {}", crate::parser::format_mysql_node(w)),
-        None => format!("SELECT {col_list} FROM {from_clause}"),
-    };
-    Ok((scan_sql, col_indices))
 }
 /// Wave 5B.1: Build a pushed-down `CellTaskSpec` for `DistributedWindow` so Native shards execute
 /// PAX + ZoneMap + filter + column projection directly on the home replica instead of full KV scans.

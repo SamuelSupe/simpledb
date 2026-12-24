@@ -122,6 +122,9 @@ pub struct MvccPaxState {
     pub lk_done: bool,
     pub skipped: u64,
     pub max_future_cts: Option<u64>,
+    pub htap_ready: bool,
+    pub htap_shadow: Option<std::collections::HashMap<bytes::Bytes, (u64, bool)>>,
+    pub htap_overlay: Vec<(bytes::Bytes, bytes::Bytes, bytes::Bytes)>,
 }
 
 /// Unified zero-copy item yielded by `try_visit_pax_or_kv_opts`.
@@ -1901,9 +1904,7 @@ impl Sfm {
             if let Some(hit) = dec.lookup_latest_projected(uk, ts, col_mask)? {
                 return Ok(Some(hit));
             }
-            if let Some(lk) = dec.last_key()?
-                && cmp_ik(&lk, uk, ts).is_gt()
-            {
+            if dec.last_key_gt(uk, ts)? {
                 break;
             }
         }

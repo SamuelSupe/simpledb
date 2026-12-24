@@ -1037,6 +1037,12 @@ impl Peer {
     pub async fn checkpoint(&self) -> DbResult<Position> {
         self.call(Action::Checkpoint).await.map(|r| r.position)
     }
+    pub fn journal_id(&self) -> Option<usize> {
+        self.0
+            .journal
+            .upgrade()
+            .map(|j| Arc::as_ptr(&j) as usize)
+    }
     pub fn purge_log_files(&self) -> DbResult<Vec<u64>> {
         self.0
             .journal

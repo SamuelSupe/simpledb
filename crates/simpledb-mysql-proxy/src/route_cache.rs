@@ -21,6 +21,7 @@ const ERROR_BACKOFF_MS: u64 = 5_000;
 
 struct TableRouteEntry {
     col_lower: String,
+    unsigned_bigint: bool,
     strategy: RouteStrategyHint,
     cell_by_part: HashMap<u32, String>,
 }
@@ -37,10 +38,20 @@ impl TableRouteEntry {
                     return None;
                 }
                 if *algo_mod_int {
-                    Some(key.rem_euclid(i64::from(n)) as u32)
+                    if self.unsigned_bigint {
+                        let u = u64::try_from(key).ok()?;
+                        Some((u % u64::from(n)) as u32)
+                    } else {
+                        Some(key.rem_euclid(i64::from(n)) as u32)
+                    }
                 } else {
                     let mut buf = BytesMut::with_capacity(16);
-                    encode_datum_memcomparable(&Datum::Int64(key), &mut buf);
+                    if self.unsigned_bigint {
+                        let u = u64::try_from(key).ok()?;
+                        encode_datum_memcomparable(&Datum::UInt64(u), &mut buf);
+                    } else {
+                        encode_datum_memcomparable(&Datum::Int64(key), &mut buf);
+                    }
                     Some((partition_hash_fmix64(&buf) % u64::from(n)) as u32)
                 }
             }
@@ -168,6 +179,7 @@ impl RouteCache {
                 (t.db.to_ascii_lowercase(), t.table.to_ascii_lowercase()),
                 TableRouteEntry {
                     col_lower: t.col.to_ascii_lowercase(),
+                    unsigned_bigint: t.unsigned_bigint,
                     strategy: t.strategy,
                     cell_by_part,
                 },
@@ -607,18 +619,21 @@ fn parse_insert_probe(
                 return None;
             }
             let saved = i;
+            let saved_pidx = pidx;
             if let Some(v) = read_int_or_param(b, &mut i, params, &mut pidx) {
                 skip_ws(b, &mut i);
                 if i < b.len() && matches!(b[i], b',' | b')') {
                     vals.push(Some(v));
                 } else {
-                    // Expression starting with int -> skip to next `,` or `)`
+                    // Expression starting with int/param -> rewind both cursor and param index
                     i = saved;
+                    pidx = saved_pidx;
                     skip_value_token(b, &mut i, &mut pidx)?;
                     vals.push(None);
                 }
             } else {
                 i = saved;
+                pidx = saved_pidx;
                 skip_value_token(b, &mut i, &mut pidx)?;
                 vals.push(None);
             }
@@ -851,6 +866,7 @@ mod tests {
                     db: "bench".into(),
                     table: "bench_kv".into(),
                     col: "id".into(),
+                    unsigned_bigint: false,
                     strategy: RouteStrategyHint::Range {
                         bounds: vec![(1000, 0), (2000, 1)],
                         max_partition: Some(2),
@@ -861,6 +877,7 @@ mod tests {
                     db: "bench".into(),
                     table: "bench_hash".into(),
                     col: "id".into(),
+                    unsigned_bigint: false,
                     strategy: RouteStrategyHint::Hash {
                         algo_mod_int: true,
                         num_partitions: 3,
@@ -1015,5 +1032,65 @@ mod tests {
             normalize_peer_url("http://10.0.0.2:8002/evil", "http"),
             None
         );
+    }
+
+    // MEDIUM-3 & HIGH-3: INSERT VALUES (? + k, ?) never double-increments `pidx`, and
+    // UnsignedBigInt HASH routing encodes with Datum::UInt64 matching PartitionSpec::route_values.
+    #[test]
+    fn insert_expr_param_rewind_and_unsigned_bigint_hash_routing() {
+        for v in [0i64, 1, 42, 999, 123_456_789] {
+            let probe = extract_route_probe(
+                "INSERT INTO t (a, id) VALUES (? + 1, ?)",
+                "bench",
+                &[Datum::Int64(7), Datum::Int64(v)],
+            );
+            assert_eq!(
+                probe,
+                Some(SqlRouteProbe::Insert {
+                    db: "bench".into(),
+                    table: "t".into(),
+                    cols: Some(vec!["a".into(), "id".into()]),
+                    rows: vec![vec![None, Some(v)]],
+                }),
+                "MEDIUM-3: pidx must rewind when `? + 1` is not a bare placeholder"
+            );
+        }
+        let cache = RouteCache::new("http://127.0.0.1:8001");
+        let hints = RouteHints {
+            catalog_version: 1,
+            nodes: BTreeMap::from([
+                (1, "http://127.0.0.1:8001".into()),
+                (2, "http://127.0.0.1:8002".into()),
+            ]),
+            cell_leaders: BTreeMap::from([("c0".into(), 1), ("c1".into(), 2)]),
+            tables: vec![TableRouteHint {
+                db: "d".into(),
+                table: "ub".into(),
+                col: "id".into(),
+                unsigned_bigint: true,
+                strategy: RouteStrategyHint::Hash {
+                    algo_mod_int: false,
+                    num_partitions: 2,
+                },
+                placements: vec![(0, "c0".into()), (1, "c1".into())],
+            }],
+        };
+        cache.update("default", hints, 100);
+        for key in 0..32i64 {
+            let mut buf = BytesMut::with_capacity(16);
+            encode_datum_memcomparable(&Datum::UInt64(key as u64), &mut buf);
+            let exp_pid = (partition_hash_fmix64(&buf) % 2) as u32;
+            let resolved = cache
+                .resolve_leader(
+                    "default",
+                    "d",
+                    "SELECT id FROM ub WHERE id = ?",
+                    &[Datum::Int64(key)],
+                    200,
+                )
+                .map(|(nid, _)| nid);
+            let exp_nid = if exp_pid == 1 { Some(2) } else { None };
+            assert_eq!(resolved, exp_nid, "HIGH-3: UnsignedBigInt route mismatch for key={key}");
+        }
     }
 }

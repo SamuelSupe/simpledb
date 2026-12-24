@@ -868,9 +868,22 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
             }
             mut other => {
                 if expr_contains_any_subquery_pub(&other) {
+                    let outer_tables: Vec<(String, Arc<simpledb_catalog::TableSchema>)> = if has_unknown_factor {
+                        Vec::new()
+                    } else {
+                        factors
+                            .iter()
+                            .filter_map(|f| match f {
+                                FactorSource::Partitioned { meta, alias } => {
+                                    Some((alias.clone(), Arc::new(meta.schema.clone())))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
                     let result = sqlparser::ast::visit_expressions_mut(&mut other, |e| {
-                        if let E::Subquery(sq) = e {
-                            match optimize::scalar_join(c, sq, &alias_set, &outer_col_names, cte_scope, grouped.len()) {
+                        if let E::Subquery(sq) = e && outer_tables.len() == factors.len() {
+                            match optimize::scalar_join(c, sq, &alias_set, &outer_col_names, &outer_tables, cte_scope, grouped.len()) {
                                 Ok(Some((join, value))) => { grouped.push(join); *e = value; }
                                 Ok(None) => {}
                                 Err(err) => return Break(err),
@@ -1419,11 +1432,21 @@ pub fn eval_rel_values_select(sql: &str, qos: &QueryQos) -> DbResult<RelTable> {
 }
 
 pub fn eval_rel_select(input: RelTable, query_sql: &str, scalar_vals: &HashMap<String, Datum>, qos: &QueryQos) -> DbResult<RelTable> {
+    eval_rel_select_with_colls(input, query_sql, scalar_vals, &HashMap::new(), qos)
+}
+
+pub fn eval_rel_select_with_colls(
+    input: RelTable,
+    query_sql: &str,
+    scalar_vals: &HashMap<String, Datum>,
+    scalar_colls: &HashMap<String, Collation>,
+    qos: &QueryQos,
+) -> DbResult<RelTable> {
     let (stmt_arc, _) = dp::get_or_cache_stmt(query_sql, true)?;
     let owned_stmt;
     let stmt: &St = if !scalar_vals.is_empty() {
         let mut s = (*stmt_arc).clone();
-        batch::substitute_scalars(&mut s, scalar_vals);
+        batch::substitute_scalars_with_colls(&mut s, scalar_vals, scalar_colls);
         owned_stmt = s;
         &owned_stmt
     } else {

@@ -70,6 +70,19 @@ fn row_absent_keys(ops: &[WriteOp]) -> Vec<bytes::Bytes> {
         .collect()
 }
 
+fn start_step(p: &Plan, writes: Vec<WriteOp>) -> Step {
+    Step::Start {
+        plan: p.clone(),
+        writes,
+        expected_lsn: 0,
+        min_commit: 0,
+    }
+}
+fn secondary_ids(v: &Verdict) -> Option<Vec<u64>> {
+    let p = &v.plan;
+    (p.participants.len() > 1).then(|| p.participants.keys().filter(|id| **id != p.primary).copied().collect())
+}
+
 impl Cluster {
     pub async fn transaction_step(&self, group: u64, step: Step) -> DbResult<Status> {
         match self
@@ -153,16 +166,16 @@ impl Cluster {
         p: &Plan,
         writes: Vec<WriteOp>,
     ) -> DbResult<Status> {
-        self.transaction_step(
-            id,
-            Step::Start {
-                plan: p.clone(),
-                writes,
-                expected_lsn: 0,
-                min_commit: 0,
-            },
-        )
-        .await
+        self.transaction_step(id, start_step(p, writes)).await
+    }
+    async fn start_participant_maybe_absent(&self, id: u64, p: &Plan, ops: Vec<WriteOp>, absent_batch: bool) -> DbResult<Status> {
+        if absent_batch {
+            let keys = row_absent_keys(&ops);
+            if !keys.is_empty() {
+                return self.batch_conditional_start(id, start_step(p, ops), keys).await;
+            }
+        }
+        self.start_participant(id, p, ops).await
     }
     pub async fn prepare_transaction(
         &self,
@@ -182,27 +195,7 @@ impl Cluster {
         }
         let receipts = stream::iter(writes)
             .map(|(id, ops)| async move {
-                let st = if absent_batch {
-                    let keys = row_absent_keys(&ops);
-                    if keys.is_empty() {
-                        self.start_participant(id, p, ops).await?
-                    } else {
-                        self.batch_conditional_start(
-                            id,
-                            Step::Start {
-                                plan: p.clone(),
-                                writes: ops,
-                                expected_lsn: 0,
-                                min_commit: 0,
-                            },
-                            keys,
-                        )
-                        .await?
-                    }
-                } else {
-                    self.start_participant(id, p, ops).await?
-                };
-                match st {
+                match self.start_participant_maybe_absent(id, p, ops, absent_batch).await? {
                     Status::Prepared(known, w) if known == *p => Ok((id, w)),
                     Status::Final { verdict, .. } if verdict.commit.is_none() => {
                         Err(DbError::TransactionAborted(p.id.to_string()))
@@ -287,21 +280,12 @@ impl Cluster {
     }
     async fn resolve_secondaries_proofs(&self, v: &Verdict) -> DbResult<Option<BTreeMap<u64, Applied>>> {
         v.verify()?;
-        let p = &v.plan;
-        if p.participants.len() == 1 {
-            return Ok(None);
-        }
-        let ids = p
-            .participants
-            .keys()
-            .filter(|id| **id != p.primary)
-            .copied()
-            .collect::<Vec<_>>();
+        let Some(ids) = secondary_ids(v) else { return Ok(None); };
         let proofs = stream::iter(ids)
             .map(|id| async move {
                 match self.transaction_step(id, Step::Resolve(v.clone())).await? {
                     Status::Final { verdict, local, .. } if verdict == *v => Ok((id, local)),
-                    _ => Err(unknown(p.id)),
+                    _ => Err(unknown(v.plan.id)),
                 }
             })
             .buffer_unordered(16)
@@ -317,16 +301,7 @@ impl Cluster {
             return self.resolve_secondaries_proofs(v).await;
         }
         v.verify()?;
-        let p = &v.plan;
-        if p.participants.len() == 1 {
-            return Ok(None);
-        }
-        let ids = p
-            .participants
-            .keys()
-            .filter(|id| **id != p.primary)
-            .copied()
-            .collect::<Vec<_>>();
+        let Some(ids) = secondary_ids(v) else { return Ok(None); };
         let proofs = stream::iter(ids)
             .map(|id| async move {
                 let res = match self.resolve_step_batched(id, Step::Resolve(v.clone())).await {
@@ -335,7 +310,7 @@ impl Cluster {
                 };
                 match res? {
                     Status::Final { verdict, local, .. } if verdict == *v => Ok((id, local)),
-                    _ => Err(unknown(p.id)),
+                    _ => Err(unknown(v.plan.id)),
                 }
             })
             .buffer_unordered(16)
@@ -630,10 +605,21 @@ impl Cluster {
                 commit: Some(min),
                 prepared,
             };
-            return match self.transaction_step(p.primary, step).await {
-                Ok(Status::Final { verdict, .. }) => Ok(verdict),
-                _ => self.read_primary(p).await,
+            let verdict = match self.transaction_step(p.primary, step).await {
+                Ok(Status::Final { verdict, .. }) => verdict,
+                _ => self.read_primary(p).await?,
             };
+            if let Some(cts) = verdict.commit
+                && cts > self.max_known_m_ts().saturating_add(1)
+            {
+                self.timestamp(super::native::Demand {
+                    floor: cts,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| DbError::CommitOutcomeUnknown(format!("settle async 1rtt {cts}")))?;
+            }
+            return Ok(verdict);
         }
         if fenced || now_unix_ms() >= p.resolve_after_ms {
             return self.abort_with_witness(p, some_witness.as_ref()).await;
@@ -659,36 +645,9 @@ impl Cluster {
         let v = if p.protocol == Protocol::One {
             let ops = writes.remove(&p.primary).ok_or(DbError::WriterFenced)?;
             let start = if let Some(key) = absent {
-                self.conditional_start(
-                    p.primary,
-                    Step::Start {
-                        plan: p.clone(),
-                        writes: ops,
-                        expected_lsn: 0,
-                        min_commit: 0,
-                    },
-                    key,
-                )
-                .await
-            } else if absent_batch {
-                let keys = row_absent_keys(&ops);
-                if keys.is_empty() {
-                    self.start_participant(p.primary, p, ops).await
-                } else {
-                    self.batch_conditional_start(
-                        p.primary,
-                        Step::Start {
-                            plan: p.clone(),
-                            writes: ops,
-                            expected_lsn: 0,
-                            min_commit: 0,
-                        },
-                        keys,
-                    )
-                    .await
-                }
+                self.conditional_start(p.primary, start_step(p, ops), key).await
             } else {
-                self.start_participant(p.primary, p, ops).await
+                self.start_participant_maybe_absent(p.primary, p, ops, absent_batch).await
             };
             match start {
                 Ok(Status::Final { verdict, .. }) => verdict,

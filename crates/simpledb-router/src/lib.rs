@@ -2,7 +2,7 @@ pub mod native;
 
 mod dist_rel;
 mod dist_txn {
-    pub(crate) use crate::native::executor::{DistributedRuntime, StagedMap, meta_target};
+    pub(crate) use crate::native::executor::{DistributedRuntime, meta_target};
 }
 mod join {
     pub(crate) mod exchange;

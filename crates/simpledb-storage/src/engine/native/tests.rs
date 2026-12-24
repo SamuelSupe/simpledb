@@ -1123,6 +1123,21 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
         plan: p_async.clone(), writes: w_p, expected_lsn: 1, min_commit: 201,
     }))).await.unwrap() else { panic!("expected prepared") };
     assert!(matches!(*st, Status::Prepared(_, _)));
+    // BUG-C1: `audit_archive` MUST reject unsettled `Protocol::AsyncOneRtt` prepared records
+    // rather than silently classifying them as abandoned Strict prepares.
+    let Status::Prepared(_, receipt) = *st else { unreachable!() };
+    let open = crate::engine::native::strict::Open::from([(
+        (m.group.id, p_async.id),
+        crate::engine::native::strict::Prewrite {
+            primary: p_async.primary,
+            receipt,
+        },
+    )]);
+    let groups_map = BTreeMap::from([(m.group.id, m.clone())]);
+    assert!(
+        crate::engine::native::transaction::audit_archive(&groups_map, Some(&open)).is_err(),
+        "BUG-C1: audit_archive must never accept unsettled AsyncOneRtt prepares as abandoned Strict prepares"
+    );
 
     // Unconditionally reject locked key k1 even though min_commit (201) > visible_ts (101),
     // while disjoint unlocked key k_other still succeeds lock-free!

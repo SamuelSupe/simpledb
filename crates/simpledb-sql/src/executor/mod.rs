@@ -121,7 +121,7 @@ struct QEnv<'a>(&'a Ctx<'a>, OptTx<'a>, &'a CteMap);
 const MAX_RECURSIVE_CTE_ITERS: usize = 1000;
 const MAX_VIEW_DEPTH: usize = if cfg!(debug_assertions) { 6 } else { 16 };
 const MAX_QUERY_DEPTH: usize = if cfg!(debug_assertions) { 6 } else { 24 };
-const INLJ_MAX_DRIVING_ROWS: usize = 256;
+const INLJ_MAX_DRIVING_ROWS: usize = 4096;
 macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
 macro_rules! ret_if { ($c:expr => $v:expr) => { if $c { return $v; } }; ($c:expr) => { if $c { return Ok(None); } }; }
 macro_rules! cont_if { ($c:expr) => { if $c { continue; } }; }
@@ -570,9 +570,7 @@ afns! {
                 let reg = ctx
                     .active_queries
                     .ok_or_else(|| unsup!("KILL QUERY is not supported in this execution context"))?;
-                let can_kill_others = !ctx.tenant.is_read_only()
-                    && (!ctx.tenant.has_custom_grants()
-                        || ctx.tenant.grants.iter().any(|g| g.allows(P::Admin)));
+                let can_kill_others = ctx.tenant.is_tenant_admin();
                 let restrict = (!can_kill_others).then_some(ctx.tenant.principal.as_str());
                 let killed = reg.kill(query_id, Some(ctx.tenant.tenant_id), restrict)?;
                 if !killed {
@@ -792,8 +790,19 @@ afns! {
                     Some(AstTriggerEvent::Delete) => TriggerEvent::Delete, o => return Err(unsup!("trigger event: {o:?}")),
                 }; let body = ct.statements.ok_or_else(|| DbError::SyntaxError("CREATE TRIGGER missing body".into()))?;
                 validate_trigger_statements(body.statements(), timing, event)?;
+                crate::triggers::authorize_trigger_statements(ctx, &eff_db, body.statements())?;
                 let body_sql = body.statements().iter().map(format_mysql_node).collect::<Vec<_>>().join("; ");
-                let tr = TriggerSchema { db_id: 0, name, table_name, timing, event, body_sql }; let rep = ct.or_replace || ct.or_alter;
+                let tr = TriggerSchema {
+                    db_id: 0,
+                    name,
+                    table_name,
+                    timing,
+                    event,
+                    body_sql,
+                    definer_role: Some(ctx.tenant.role),
+                    definer_enforce_rbac: ctx.tenant.has_custom_grants(),
+                    definer_grants: ctx.tenant.grants.clone(),
+                }; let rep = ct.or_replace || ct.or_alter;
                 ctx.catalog.create_trigger(ctx.tid(), &eff_db, tr, rep, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
             }
             Stmt::DropTrigger(dt) => {
@@ -804,7 +813,22 @@ afns! {
             Stmt::CreateIndex(ci) => execute_create_index(ctx, need_tx(tx)?, ci).await,
             Stmt::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
                 let tx = need_tx(tx)?; let (eff_db, old_name) = resolve_db_and_table(ctx.database, &name)?;
+                ctx.can_see_db(&eff_db)?;
+                if ctx.tenant.has_custom_grants()
+                    && !ctx.tenant.grants.iter().any(|g| g.allows(P::Ddl) && g.matches_db(&eff_db))
+                {
+                    return Err(DbError::Forbidden(format!(
+                        "principal '{}' lacks Ddl privilege on '{eff_db}.{old_name}'",
+                        ctx.tenant.principal
+                    )));
+                }
                 let table = ctx.find_idx_table(&eff_db, &old_name, tx).await?.ok_or_else(|| DbError::IndexNotFound(old_name.clone()))?;
+                if ctx.priv_check(&eff_db, Some(&table), P::Ddl).is_err() {
+                    return Err(DbError::Forbidden(format!(
+                        "principal '{}' lacks Ddl privilege on '{eff_db}.{old_name}'",
+                        ctx.tenant.principal
+                    )));
+                }
                 let cmd = ExtendedCommand::RenameIndex {
                     database: Some(eff_db.into_owned()), table, old_name, new_name: object_name_last(&index_name),
                 }; execute_extended_command(ctx, Some(tx), cmd).await

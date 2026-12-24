@@ -7,7 +7,7 @@ pub(super) mod compound;
 pub(super) mod reduce;
 pub(super) mod outer_count;
 use super::{Batch, BatchContext, hash};
-use crate::dist_txn::{DistributedRuntime, StagedMap, meta_target};
+use crate::dist_txn::meta_target;
 use crate::int_err;
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
@@ -32,13 +32,6 @@ pub(super) use simpledb_sql::rel_plan::physical::leaf::{LeafRef, extract_leaf, a
 use simpledb_sql::rel_plan::physical::leaf::{is_signed_int, is_unsigned_int, plan_inner};
 
 const MAX_CELL_TASK_CONCURRENCY: usize = 16;
-
-pub(super) fn has_staged_overlay(staged: Option<&StagedMap>, meta: &GlobalTableMeta) -> bool {
-    let (Some(st), Some(spec)) = (staged, meta.schema.partition.as_ref()) else { return false };
-    spec.distinct_cell_ids()
-        .iter()
-        .any(|cid| !DistributedRuntime::collect_overlay(st, &meta.db_name, &meta.schema.name, cid).is_empty())
-}
 
 fn target_cells_for_scan(meta: &GlobalTableMeta, scan: &JoinScan) -> DbResult<Vec<String>> {
     let pruned = prune_placements_for_filters(&meta.schema, scan.alias(), scan.filters())?;
@@ -80,9 +73,23 @@ pub fn coerce_exact_pk_datum(v: Datum, probe_dt: &DataType) -> Option<Datum> {
         };
     }
     if is_unsigned_int(probe_dt) {
+        if matches!(probe_dt, DataType::UnsignedBigInt) {
+            return match v {
+                Datum::UInt64(_) => Some(v),
+                Datum::Int64(i) if i >= 0 => Some(Datum::UInt64(i as u64)),
+                _ => None,
+            };
+        }
+        // `Datum::cast_to` stores TINYINT/SMALLINT/INT UNSIGNED as `Datum::Int64` (`MC_INT64`).
+        let max_v: u64 = match probe_dt {
+            DataType::UnsignedTinyInt => u8::MAX as u64,
+            DataType::UnsignedSmallInt => u16::MAX as u64,
+            DataType::UnsignedInt => u32::MAX as u64,
+            _ => return None,
+        };
         return match v {
-            Datum::UInt64(_) => Some(v),
-            Datum::Int64(i) if i >= 0 => Some(Datum::UInt64(i as u64)),
+            Datum::Int64(i) if i >= 0 && (i as u64) <= max_v => Some(Datum::Int64(i)),
+            Datum::UInt64(u) if u <= max_v => Some(Datum::Int64(u as i64)),
             _ => None,
         };
     }
@@ -316,7 +323,7 @@ async fn filtered_scalar_groups(
     let RelPlan::ProjectFilterAggWindow { input, query_sql, scalar_subs } = inner else { return Ok(None) };
     let Some(leaf) = extract_leaf(input) else { return Ok(None) };
     let Some(rows) = outer.run.mem_rows() else { return Ok(None) };
-    if rows.is_empty() || rows.len() > MAX_RUNTIME_FILTER_KEYS || !scalar_subs.is_empty() || has_staged_overlay(ctx.staged, leaf.meta) {
+    if rows.is_empty() || rows.len() > MAX_RUNTIME_FILTER_KEYS || !scalar_subs.is_empty() {
         return Ok(None);
     }
     let Some(ci) = ex::try_resolve_col(parse_single_expr(outer_key)?.as_ref(), &scope_of(&outer.cols)) else { return Ok(None) };
@@ -348,7 +355,6 @@ pub(super) async fn try_exec_streaming_leaf_agg(
     scalars: &HashMap<String, Datum>,
 ) -> DbResult<Option<Batch>> {
     let Some(leaf) = extract_leaf(leaf_node) else { return Ok(None) };
-    if has_staged_overlay(ctx.staged, leaf.meta) { return Ok(None); }
     let Some(spec) = leaf.meta.schema.partition.as_ref() else { return Ok(None) };
     let Some(fused) = try_plan_fused_agg(leaf.cols, query_sql, scalars)? else { return Ok(None) };
     let pk_indices = leaf.meta.schema.pk_col_indices();
@@ -358,11 +364,16 @@ pub(super) async fn try_exec_streaming_leaf_agg(
     let scope = scope_of(leaf.cols);
     let (mut proj_g, mut phys_g) = (Vec::with_capacity(fused.cell_spec.group_by_sql.len()), Vec::with_capacity(fused.cell_spec.group_by_sql.len()));
     for (gi, gsql) in fused.cell_spec.group_by_sql.iter().enumerate() {
-        let Some(proj_ci) = parse_single_expr(gsql).ok().and_then(|e| ex::try_resolve_col(&e, &scope)) else { return Ok(None) };
+        let Ok(ge) = parse_single_expr(gsql) else { return Ok(None) };
+        let Some(proj_ci) = ex::try_resolve_col(&ge, &scope) else { return Ok(None) };
         let Some(&phys_ci) = leaf.scan.columns().get(proj_ci) else { return Ok(None) };
         if pk_indices[gi] != phys_ci { return Ok(None); }
         let col = &leaf.meta.schema.columns[phys_ci];
-        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) && col.collation.normalizes_keys() {
+        let eff_coll = ex::expr_collation(&ge, &scope);
+        // I-6: Explicit `COLLATE` override or normalizing collation can disagree with PK byte order.
+        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+            && (col.collation.normalizes_keys() || eff_coll.normalizes_keys() || eff_coll != col.collation)
+        {
             return Ok(None);
         }
         proj_g.push(proj_ci);
@@ -397,8 +408,7 @@ pub(super) async fn execute_join_with_pushdown(
         return router_join(ctx, left, right, op).await;
     };
 
-    let clean = ctx.staged.is_none_or(|s| s.is_empty());
-    if clean && let Some((stmt, scalars)) = fused_agg_sql && scalars.is_empty()
+    if let Some((stmt, scalars)) = fused_agg_sql && scalars.is_empty()
         && let Some(batch) = reduce::filtered_local(ctx, &left, &right, &jp, stmt, scalars).await?
     {
         return Ok((batch, true));
@@ -409,7 +419,7 @@ pub(super) async fn execute_join_with_pushdown(
         && key == right_key
         && extract_leaf(&left).is_none()
     {
-        let map = if clean { reduce::reuse_map(&left, outer_key, input) } else { None };
+        let map = reduce::reuse_map(&left, outer_key, input);
         let l = ctx.eval(left).await?;
         let r = if let Some(grouped) = reduce::reuse_groups(ctx, &l, alias, map).await? {
             grouped
@@ -421,13 +431,11 @@ pub(super) async fn execute_join_with_pushdown(
         return Ok((ctx.worker(move |b| hash::execute(l, r, op, b)).await?, false));
     }
 
-    let local = if clean { reduce::local_exists(&left, &right, &jp) } else { None };
+    let local = reduce::local_exists(&left, &right, &jp);
     let (local_right, pairs) = local.as_ref().map_or((&right, &jp.equi_pairs), |(r, p)| (*r, p));
     // Strategy 1: ColocatedJoin (+ optional FusedPartialAgg) on Cells.
     if !(jp.membership && jp.kind == CellJoinKind::Anti)
         && let (Some(ll), Some(rr)) = (extract_leaf(&left), extract_leaf(local_right))
-        && !has_staged_overlay(ctx.staged, ll.meta)
-        && !has_staged_overlay(ctx.staged, rr.meta)
         && are_leaves_colocated(&ll, &rr, pairs, jp.membership)
     {
         if local.is_some() { tracing::debug!("distributed colocated EXISTS"); }
@@ -481,7 +489,7 @@ pub(super) async fn execute_join_with_pushdown(
 
     // Strategy 2/3/4: Asymmetric build-first evaluation for BatchKeys, BroadcastHashJoin, or RuntimeFilter!
     let (left_is_leaf, right_is_leaf) = (extract_leaf(&left).is_some(), extract_leaf(&right).is_some());
-    let eval_left_first = prefer_eval_left_first(&left, &right, &jp, clean);
+    let eval_left_first = prefer_eval_left_first(&left, &right, &jp, true);
     let probe_is_leaf = if eval_left_first { right_is_leaf } else { left_is_leaf };
     if (left_is_leaf || right_is_leaf) && probe_is_leaf {
         let (build_node, probe_node, local_is_left) = if eval_left_first { (left, right, false) } else { (right, left, true) };
@@ -555,7 +563,7 @@ async fn join_built(
         Ok::<_, simpledb_common::DbError>((ctx.worker(move |b| hash::execute(l_b, r_b, op, b)).await?, false))
     };
 
-    if !has_staged_overlay(ctx.staged, probe_leaf.meta) {
+    {
         // Strategy 2: Routed BatchKeys multi-point PK lookup.
         let batch_keys_safe = match jp.kind {
             CellJoinKind::Inner => true,
@@ -692,9 +700,6 @@ async fn try_exec_compact_star_join_agg(
     let (Some(ll), Some(rr)) = (extract_leaf(left), extract_leaf(right)) else {
         return Ok(None);
     };
-    if has_staged_overlay(ctx.staged, ll.meta) || has_staged_overlay(ctx.staged, rr.meta) {
-        return Ok(None);
-    }
     let has_virt = |leaf: &LeafRef<'_>| {
         leaf.meta
             .schema
@@ -822,7 +827,7 @@ async fn try_exec_compact_star_join_agg(
                 probe_gb_count += 1;
             } else {
                 let bci = ici - dim_start;
-                if !build_gb_cols.iter().any(|&(c, _)| c == bci) {
+                if !build_gb_cols.iter().any(|&(c, gc)| c == bci && gc == coll) {
                     let Some(&phys) = dim.scan.columns().get(bci) else {
                         gb_ok = false;
                         break;

@@ -4,7 +4,7 @@ mod direct;
 use crate::collated_ops::{InMemoryGroupAgg, PredStep, expand_select_aliases};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{BinaryOperator, visit_expressions};
-use std::{hash::{DefaultHasher, Hash, Hasher}, ops::ControlFlow};
+use std::ops::ControlFlow;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JoinScan { alias: String, columns: Vec<usize>, filters: Vec<String> }
 
@@ -206,7 +206,7 @@ pub struct Join {
     /// When probing left rows in strictly ascending unique PK order matching leading ORDER BY,
     /// stop after finishing the left row that reaches `ordered_cap` emitted output rows.
     ordered_cap: Option<usize>,
-    lsn: Lsn, hidden_order: usize, pub(super) budget: CellBudget,
+    lsn: Lsn, pub(super) budget: CellBudget,
 }
 
 pub struct JoinIndex<'a> { rows: &'a [Row], index: HashMap<EqKey, Vec<usize>>, slow: bool, has_enum: bool, has_bytes: bool, has_temporal: bool, has_str: bool, index_bytes: u64 }
@@ -271,11 +271,11 @@ impl Join {
         }
         let (sel, order, (limit, offset)) = parse_select(sql, params)?;
         let (li, ri): (Vec<_>, Vec<_>) = ((0..lc.len()).collect(), (lc.len()..lc.len() + rc.len()).collect());
-        let (mut projection, grouped, mut hidden_order) = if dp::query_has_agg(&sel) {
-            let (grp, cols, colls, h_ord) = InMemoryGroupAgg::compile(&sel, order.as_ref(), &scope, project_order, true)?;
-            (Projection { cols, colls, steps: Vec::new() }, Some(grp), h_ord)
+        let (mut projection, grouped) = if dp::query_has_agg(&sel) {
+            let (grp, cols, colls, _h_ord) = InMemoryGroupAgg::compile(&sel, order.as_ref(), &scope, project_order, true)?;
+            (Projection { cols, colls, steps: Vec::new() }, Some(grp))
         } else {
-            (Projection::compile(&[(la, lc, &li), (ra, rc, &ri)], &sel, &scope)?, None, 0usize)
+            (Projection::compile(&[(la, lc, &li), (ra, rc, &ri)], &sel, &scope)?, None)
         };
         if project_order && grouped.is_none() && let Some(ast::OrderByKind::Expressions(keys)) = order.as_ref().map(|o| &o.kind) {
             let orig_vis = projection.steps.len(); for (ki, k) in keys.iter().enumerate() {
@@ -288,31 +288,22 @@ impl Join {
                     (crate::collated_ops::EvalStep::compile(&ke, &scope), c)
                 }; projection.cols.push(meta(format!("__ord_{ki}"), "ANY")); projection.colls.push(coll); projection.steps.push(step);
             }
-            hidden_order = keys.len();
         }
         let filter = sel.selection.as_ref().map(|e| PredStep::compile(e, &scope));
         let cap = (order.is_none() && sel.distinct.is_none() && grouped.is_none()).then(|| limit.map(|k| k.saturating_add(offset))).flatten(); Ok(Self {
             keys: [l_ki, r_ki], collation, outer: is_left,
             slow: slow || (has_temporal && has_str) || (bytes && (collation.normalizes_keys() || has_enum || right.is_none())) || (has_enum && right.is_none()),
-            scope, filter, null_right: vec![D::Null; rc.len()], scratch_row: Vec::with_capacity(lc.len() + rc.len()), projection, grouped, out: Vec::new(), cap, ordered_cap: None, lsn, hidden_order, budget: CellBudget::new(),
+            scope, filter, null_right: vec![D::Null; rc.len()], scratch_row: Vec::with_capacity(lc.len() + rc.len()), projection, grouped, out: Vec::new(), cap, ordered_cap: None, lsn, budget: CellBudget::new(),
         })
     }
     pub fn with_qos(mut self, qos: &crate::qos::QueryQos) -> Self {
         self.budget = CellBudget::from_qos(qos);
         self
     }
-    pub fn hidden_order_cols(&self) -> usize { self.hidden_order }
     pub fn check_deadline(&self) -> DbResult<()> { self.budget.check_deadline() }
-    pub fn set_ordered_cap(&mut self, cap: usize) {
-        if self.grouped.is_none() { self.ordered_cap = Some(cap); }
-    }
     pub fn done(&self) -> bool {
         self.cap.is_some_and(|k| self.out.len() >= k)
             || self.ordered_cap.is_some_and(|k| self.out.len() >= k)
-    }
-    pub fn partition_hash(&self, row: &Row, right: bool) -> DbResult<u64> {
-        let key = row.get(self.keys[right as usize]).ok_or_else(|| DbError::Corruption("short JOIN row".into()))?; if self.slow { return Ok(0); }
-        let mut h = DefaultHasher::new(); EqKey::from_datum(key, self.collation).hash(&mut h); Ok(h.finish())
     }
     pub fn build<'a>(&self, rows: &'a [Row]) -> DbResult<JoinIndex<'a>> {
         let (mut index, mut temp, mut has_enum, mut has_bytes, mut has_json, mut has_temporal, mut has_str) =

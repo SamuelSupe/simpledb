@@ -402,6 +402,7 @@ impl SqlEngine {
                 && !opts.require_read_only
                 && let Some(batch) = ex::fast_write::try_parse_fast_batch_insert(sql)
             {
+                crate::dist_plan::check_not_internal_gidx(&batch.table)?;
                 let fast_out: DbResult<Option<ExecutionOutput>> = Box::pin(async {
                     let (e, tid, db) = (&self.eng, t.tenant_id, opts.database.as_str());
                     if self.distributed.get().is_some()
@@ -410,16 +411,24 @@ impl SqlEngine {
                     {
                         self.check_writable(t)?;
                         let rid = opts.tx_receipt_id.as_deref().unwrap_or("");
-                        if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
-                            &batch,
-                            e,
-                            &self.cat,
-                            t,
-                            db,
-                            rid,
-                            opts.min_lsn.unwrap_or(0),
-                        ))
-                        .await?
+                        let stmt_micros = chrono::Utc::now().timestamp_micros();
+                        if let Some(out) = crate::qos::CURRENT_DATABASE
+                            .scope(
+                                db.to_owned(),
+                                crate::qos::STATEMENT_MICROS.scope(
+                                    stmt_micros,
+                                    Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
+                                        &batch,
+                                        e,
+                                        &self.cat,
+                                        t,
+                                        db,
+                                        rid,
+                                        opts.min_lsn.unwrap_or(0),
+                                    )),
+                                ),
+                            )
+                            .await?
                         {
                             return Ok(Some(out));
                         }
@@ -462,7 +471,15 @@ impl SqlEngine {
                             active_queries: Some(&self.active_queries), statement_stats: self.statement_stats.get(),
                             active_txns: self.txn.active_txn_count(), plan_cache_stats: (pc_hits, pc_misses),
                         };
-                        let res = Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)).await;
+                        let res = crate::qos::CURRENT_DATABASE
+                            .scope(
+                                db.to_owned(),
+                                crate::qos::STATEMENT_MICROS.scope(
+                                    qos.statement_micros,
+                                    Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)),
+                                ),
+                            )
+                            .await;
                         tx.clear_statement_snapshot();
                         match res {
                             Ok(Some(mut out)) => {
@@ -550,7 +567,9 @@ impl SqlEngine {
         ret!(err ns => E::SemanticError("LOCK/UNLOCK TABLES requires X-DB-Session-ID".into())); let mut req = std::collections::BTreeMap::new();
         let _fence = if let St::LockTables { tables } = stmt {
             for tb in tables {
-                let name = tb.table.value.to_ascii_lowercase(); let mode = match tb.lock_type {
+                let name = tb.table.value.to_ascii_lowercase();
+                crate::dist_plan::check_not_internal_gidx(&name)?;
+                let mode = match tb.lock_type {
                     LT::Read { local: false } => LockMode::Shared, LT::Write { low_priority: false } => LockMode::Exclusive,
                     _ => return Err(E::Unsupported(format!("LOCK TABLES {tb}"))),
                 }; let d = tb.alias.is_some() || req.insert(name.clone(), mode).is_some();
@@ -567,14 +586,60 @@ impl SqlEngine {
             }).await?; Some(fence)
         } else { None }; crate::session::set_table_locks(db, req)?; Ok(self.empty_ok())
     }; @f async fn check_ddl_privs(t: &TenantContext, db: &str, p: &ParsedSql) -> DbResult<()> => {
-        use sqlparser::ast::{AlterTableOperation as Ao, ObjectName as On, ObjectType as Ot, RenameTableNameKind as Rk};
+        use sqlparser::ast::{AlterTableOperation as Ao, ColumnOption as Co, CreateTableLikeKind as Lk, ObjectName as On, ObjectType as Ot, RenameTableNameKind as Rk, TableConstraint as Tc, visit_relations};
+        use std::ops::ControlFlow::{Break, Continue};
         let (chk, obj) = (|d: &str, tb: Option<&str>| t.check_privilege(d, tb, Privilege::Ddl), |o: &On| { let (d, n) = ex::resolve_db_and_table(db, o)?; t.check_privilege(&d, Some(&n), Privilege::Ddl) });
+        let sel_obj = |base_db: &str, o: &On| -> DbResult<()> {
+            let (d, n) = ex::resolve_db_and_table(base_db, o)?;
+            t.check_privilege(&d, Some(&n), Privilege::Select)
+        };
         if let Some(EC::RenameIndex { database, table, .. } | EC::SplitPartition { database, table, .. } | EC::CreateGlobalIndex { database, table, .. }) = &p.extended { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
         match p.statements.first() {
-            Some(St::CreateTable(x)) => obj(&x.name), Some(St::CreateIndex(x)) => obj(&x.table_name), Some(St::CreateView(x)) => obj(&x.name), Some(St::CreateTrigger(x)) => obj(&x.table_name), Some(St::Truncate(x)) => obj(ex::truncate_target(x)?),
+            Some(St::CreateTable(x)) => {
+                let (eff_db, tn) = ex::resolve_db_and_table(db, &x.name)?;
+                chk(&eff_db, Some(&tn))?;
+                if let Some(lk) = &x.like {
+                    let src = match lk { Lk::Plain(l) | Lk::Parenthesized(l) => &l.name };
+                    sel_obj(db, src)?;
+                }
+                if let Some(q) = &x.query
+                    && let Break(err) = visit_relations(q.as_ref(), |n| match sel_obj(db, n) { Err(e) => Break(e), Ok(()) => Continue(()) })
+                {
+                    return Err(err);
+                }
+                for col in &x.columns {
+                    for opt in &col.options {
+                        if let Co::ForeignKey(fk) = &opt.option { sel_obj(&eff_db, &fk.foreign_table)?; }
+                    }
+                }
+                for con in &x.constraints {
+                    if let Tc::ForeignKey(fk) = con { sel_obj(&eff_db, &fk.foreign_table)?; }
+                }
+                Ok(())
+            }
+            Some(St::CreateIndex(x)) => obj(&x.table_name), Some(St::CreateView(x)) => obj(&x.name), Some(St::CreateTrigger(x)) => obj(&x.table_name), Some(St::Truncate(x)) => obj(ex::truncate_target(x)?),
             Some(St::CreateDatabase { db_name, .. }) => chk(&object_name_last(db_name), None), Some(St::DropTrigger(x)) => chk(&ex::resolve_db_and_table(db, &x.trigger_name)?.0, None), Some(St::Analyze(x)) => x.table_name.as_ref().map_or_else(|| chk(db, None), obj),
-            Some(St::RenameTable(rs)) => rs.iter().try_for_each(|r| { let ((d, o), (_, n)) = (ex::resolve_db_and_table(db, &r.old_name)?, ex::resolve_db_and_table(db, &r.new_name)?); chk(&d, Some(&o))?; chk(&d, Some(&n)) }),
-            Some(St::AlterTable(at)) => { let (d, tn) = ex::resolve_db_and_table(db, &at.name)?; chk(&d, Some(&tn))?; at.operations.iter().try_for_each(|op| match op { Ao::RenameTable { table_name: Rk::As(n) | Rk::To(n) } => { let (_, nt) = ex::resolve_db_and_table(&d, n)?; chk(&d, Some(&nt)) } _ => Ok(()) }) }
+            Some(St::RenameTable(rs)) => rs.iter().try_for_each(|r| {
+                let ((d, o), (nd, n)) = (ex::resolve_db_and_table(db, &r.old_name)?, ex::resolve_db_and_table(db, &r.new_name)?);
+                if !d.eq_ignore_ascii_case(&nd) { return Err(E::Unsupported("cross-database RENAME TABLE is not supported".into())); }
+                chk(&d, Some(&o))?; chk(&nd, Some(&n))
+            }),
+            Some(St::AlterTable(at)) => {
+                let (d, tn) = ex::resolve_db_and_table(db, &at.name)?;
+                chk(&d, Some(&tn))?;
+                at.operations.iter().try_for_each(|op| match op {
+                    Ao::RenameTable { table_name: Rk::As(n) | Rk::To(n) } => {
+                        let (nd, nt) = ex::resolve_db_and_table(&d, n)?;
+                        if !d.eq_ignore_ascii_case(&nd) { return Err(E::Unsupported("cross-database ALTER TABLE RENAME is not supported".into())); }
+                        chk(&nd, Some(&nt))
+                    }
+                    Ao::AddColumn { column_def, .. } => column_def.options.iter().try_for_each(|opt| {
+                        if let Co::ForeignKey(fk) = &opt.option { sel_obj(&d, &fk.foreign_table) } else { Ok(()) }
+                    }),
+                    Ao::AddConstraint { constraint: Tc::ForeignKey(fk), .. } => sel_obj(&d, &fk.foreign_table),
+                    _ => Ok(()),
+                })
+            }
             Some(St::Drop { object_type: Ot::Database | Ot::Schema, names, .. }) => names.iter().try_for_each(|n| chk(&object_name_last(n), None)),
             Some(St::Drop { object_type: Ot::Table | Ot::View, names, .. }) => names.iter().try_for_each(obj), Some(St::Drop { object_type: Ot::Index, table: Some(tb), .. }) => obj(tb),
             Some(s @ (St::Drop { object_type: Ot::Index, table: None, .. } | St::AlterIndex { .. })) if t.has_custom_grants() => {
@@ -593,6 +658,60 @@ impl SqlEngine {
         let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms));
         self.with_session_to(t, sid, sto, async move {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
+            ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+            ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
+            let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
+            let busy = "statement requires write admission \
+                (prepared statement changed concurrently) — retry request";
+            ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into()));
+            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
+            // Zero-alloc standalone fast paths (skip ActiveQueryRegistry 5-String/2-Arc/DashMap overhead
+            // when a sub-millisecond cached point SELECT or in-place PK UPDATE completes synchronously).
+            if self.distributed.get().is_none()
+                && opts.tx_id.is_none()
+                && opts.as_of_lsn.is_none()
+                && opts.min_lsn.is_none()
+            {
+                if plan.1 == Sk::ReadOnly
+                    && let Some(tpl) = plan.2.as_ref()
+                {
+                    let ep = e.tenant_catalog_meta(tid).0;
+                    if !tpl.needs_async_timeout(to, tid, db, ep) {
+                        let first = plan.0.statements.first();
+                        let rd = matches!(first, Some(St::Query(_)))
+                            .then(|| txm.pin_readable_snapshot(None))
+                            .flatten();
+                        let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot()));
+                        let lsn = snap.read_ts();
+                        let now = Instant::now();
+                        let dl = now.checked_add(to).unwrap_or(now);
+                        if let Some(mut out) = execute_fast_read(tpl, e, &self.cat, &self.tmem, t, db, lsn, p, dl).await? {
+                            if is_rd { e.check_readable_snapshot()?; } else { e.ensure_external_read_durable(lsn).await?; }
+                            out.lsn = lsn;
+                            let n = out.rows.len() as u64;
+                            out.exec_profile = Some(crate::qos::ExecProfileSummary {
+                                scan_visible_rows: n,
+                                scan_decoded_rows: n,
+                                ..Default::default()
+                            });
+                            return Ok(out);
+                        }
+                    }
+                } else if plan.1 == Sk::Write
+                    && idem.is_none()
+                    && opts.idempotency_key.is_none()
+                    && !plan.0.dml_ignore
+                    && plan.0.extended.is_none()
+                    && let Some(tpl) = plan.3.as_ref()
+                {
+                    self.check_writable(t)?;
+                    if let Some(out) = ex::fast_write::try_execute_fast_single_write_standalone(
+                        tpl, e, &self.cat, txm, self.auto_analyze(), t, db, p, opts.durability,
+                    ).await? {
+                        return Ok(out);
+                    }
+                }
+            }
             let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
                 tenant_id: tid,
                 tenant_slug: t.tenant_slug.clone(),
@@ -603,13 +722,6 @@ impl SqlEngine {
                 trace_id: crate::qos::current_trace_id(),
                 sql: raw.to_owned(),
             });
-            ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
-            ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
-            let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
-            let busy = "statement requires write admission \
-                (prepared statement changed concurrently) — retry request";
-            ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into()));
-            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
             if self.distributed.get().is_some()
                 && plan.1 == Sk::ReadOnly
                 && opts.tx_id.is_none()

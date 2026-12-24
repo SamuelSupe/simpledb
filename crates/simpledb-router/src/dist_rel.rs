@@ -1,14 +1,14 @@
 //! Router executor for recursive `RelPlan` distributed relational subplans.
 //!
 //! Executes every subplan under ONE shared `read_ts`, tenant-aware `QueryQos` memory/timeout
-//! budget, zero-clone single-use CTE moves, and per-`(db, table, cell)` `StagedMap` overlays.
+//! budget, and zero-clone single-use CTE moves.
 mod aggregate;
 mod hash;
 mod pushdown;
 mod spool;
 use spool::{Run,Budget};
 use crate::join::Input;
-use crate::dist_txn::{DistributedRuntime, StagedMap};
+use crate::dist_txn::DistributedRuntime;
 use crate::{int_err, sem_err};
 use parking_lot::Mutex;
 use simpledb_common::{Collation, DataType, DbResult, ReadPreference, Row, TenantContext};
@@ -41,14 +41,13 @@ impl DistributedRuntime {
         root: RelPlan,
         read_ts: u64,
         eff_pref: ReadPreference,
-        tx_staged: Option<&StagedMap>,
         auth_ctx: Option<&TenantContext>,
     ) -> DbResult<ExecutionOutput> {
         let started = std::time::Instant::now();
         let qos = self.build_query_qos(slug, auth_ctx);
         let cte_env: CteEnv = HashMap::new();
         let result = self
-            .exec_rel_node(slug, root, read_ts, eff_pref, tx_staged, auth_ctx, &cte_env, &qos)
+            .exec_rel_node(slug, root, read_ts, eff_pref, auth_ctx, &cte_env, &qos)
             .await;
         tracing::debug!(read_ts, success = result.is_ok(), elapsed_us = started.elapsed().as_micros() as u64,
             peak_reserved_bytes = qos.peak_reserved_bytes(), exchange = ?qos.profile().exchange,
@@ -65,7 +64,6 @@ impl DistributedRuntime {
         node: RelPlan,
         read_ts: u64,
         eff_pref: ReadPreference,
-        tx_staged: Option<&'a StagedMap>,
         auth_ctx: Option<&'a TenantContext>,
         cte_env: &'a CteEnv,
         qos: &'a QueryQos,
@@ -81,7 +79,7 @@ impl DistributedRuntime {
                         _ => None,
                     };
                     let out = self
-                        .execute_read_plan(slug, *plan, read_ts, eff_pref, tx_staged, auth_ctx)
+                        .execute_read_plan(slug, *plan, read_ts, eff_pref, auth_ctx)
                         .await?;
                     // BUG-T11: Charge materialized leaf rows against tenant QueryQos memory budget.
                     for r in &out.rows { qos.try_alloc(approx_row_bytes(r))?; }
@@ -134,7 +132,7 @@ impl DistributedRuntime {
                     RelTable { cols, rows }.re_alias(&alias, &[])
                 }
                 RelPlan::ReAlias { input, alias, col_aliases, .. } => {
-                    self.exec_rel_node(slug, *input, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos)
+                    self.exec_rel_node(slug, *input, read_ts, eff_pref, auth_ctx, cte_env, qos)
                         .await?
                         .re_alias(&alias, &col_aliases)
                 }
@@ -146,7 +144,7 @@ impl DistributedRuntime {
                     for (name, col_aliases, cte_plan) in ctes {
                         let low = name.to_ascii_lowercase();
                         let mut tbl = self
-                            .exec_rel_node(slug, cte_plan, read_ts, eff_pref, tx_staged, auth_ctx, &env, qos)
+                            .exec_rel_node(slug, cte_plan, read_ts, eff_pref, auth_ctx, &env, qos)
                             .await?;
                         if !col_aliases.is_empty() { tbl = tbl.re_alias(&name, &col_aliases)?; }
                         let uses = ref_counts.get(&low).copied().unwrap_or(1).max(1);
@@ -154,17 +152,17 @@ impl DistributedRuntime {
                         let shared = SharedCte { cols: tbl.cols, rows: Arc::new(tbl.rows), bytes };
                         env.insert(low, Arc::new(Mutex::new((uses, Some(shared)))));
                     }
-                    self.exec_rel_node(slug, *body, read_ts, eff_pref, tx_staged, auth_ctx, &env, qos).await
+                    self.exec_rel_node(slug, *body, read_ts, eff_pref, auth_ctx, &env, qos).await
                 }
                 RelPlan::SetOp { op, left, right, order_by_sql, limit, offset } => {
                     let (lt, rt) = tokio::try_join!(
-                        self.exec_rel_node(slug, *left, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos),
-                        self.exec_rel_node(slug, *right, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos),
+                        self.exec_rel_node(slug, *left, read_ts, eff_pref, auth_ctx, cte_env, qos),
+                        self.exec_rel_node(slug, *right, read_ts, eff_pref, auth_ctx, cte_env, qos),
                     )?;
                     eval_rel_set_op(op, lt, rt, &order_by_sql, limit, offset, qos)
                 }
                 node @ (RelPlan::HashJoin { .. } | RelPlan::SemiAntiJoin { .. } | RelPlan::ProjectFilterAggWindow { .. }) => {
-                    let ctx=BatchContext{rt:self,slug,ts:read_ts,pref:eff_pref,staged:tx_staged,auth:auth_ctx,env:cte_env,budget:Budget::new(qos)};
+                    let ctx=BatchContext{rt:self,slug,ts:read_ts,pref:eff_pref,auth:auth_ctx,env:cte_env,budget:Budget::new(qos)};
                     ctx.eval(node).await?.collect(&ctx.budget)
                 }
             }
@@ -194,7 +192,6 @@ struct BatchContext<'a>{
     slug:&'a str,
     ts:u64,
     pref:ReadPreference,
-    staged:Option<&'a StagedMap>,
     auth:Option<&'a TenantContext>,
     env:&'a CteEnv,
     budget:Budget,
@@ -232,7 +229,7 @@ impl BatchContext<'_>{
             match node{
                 RelPlan::Leaf{plan,scan:Some(scan),out_cols:Some(cols)}=>{
                     let DistributedPlan::DistributedSelect{meta,..}=*plan else{return Err(int_err("expected a projected scan"));};
-                    let (mut input,_)=Input::with_qos(self.rt,&meta,scan,self.ts,self.pref,self.staged,false,&b.qos)?;
+                    let (mut input,_)=Input::with_qos(self.rt,&meta,scan,self.ts,self.pref,false,&b.qos)?;
                     let mut batch=Batch::empty(cols,b)?;
                     while let Some(rows)=input.next().await?{
                         b.qos.check_deadline()?;
@@ -266,15 +263,19 @@ impl BatchContext<'_>{
                 }
                 RelPlan::ProjectFilterAggWindow{input,query_sql,scalar_subs}=>{
                     let mut values=HashMap::new();
+                    let mut scalar_colls=HashMap::new();
                     for (name,sp) in scalar_subs{
                         let sub=self.eval(sp).await?;
                         if sub.cols.len()!=1{return Err(sem_err(format!("Operand should contain 1 column(s), got {}",sub.cols.len())));}
                         if sub.run.count>1{return Err(sem_err("scalar subquery returned more than 1 row"));}
+                        let coll = sub.cols[0].collation;
                         let mut v=simpledb_common::Datum::Null;
                         sub.run.visit(|mut row|{if let Some(x)=row.pop(){v=x;}Ok(())})?;
+                        scalar_colls.insert(name.clone(), coll);
                         values.insert(name,v);
                     }
-                    let can_reduce = values.is_empty() && self.staged.is_none_or(|s| s.is_empty());
+                    let has_non_default_scalar_coll = scalar_colls.values().any(|&c| c != simpledb_common::Collation::MysqlGeneralCi);
+                    let can_reduce = values.is_empty();
                     if can_reduce && let Some(plan) = simpledb_sql::rel_plan::physical::plan_project(&input, &query_sql) {
                         use simpledb_sql::rel_plan::physical::PhysicalProject;
                         let started = std::time::Instant::now();
@@ -290,7 +291,7 @@ impl BatchContext<'_>{
                         pushdown::reduce::peers::try_peer_groups(self, &input, &query_sql, &values).await?
                     {
                         if aggregated { return Ok(batch); }
-                        return self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await;
+                        return self.worker(move|b|aggregate::project(batch,query_sql,values,scalar_colls,b)).await;
                     }
                     let (input, output) = if can_reduce && let Some(rewrite) =
                         pushdown::reduce::rewrite(self, &input, &query_sql)
@@ -298,34 +299,37 @@ impl BatchContext<'_>{
                         (Box::new(rewrite.input), rewrite.output)
                     } else { (input, None) };
                     // Stage 3a: Fuse `FusedPartialAgg` directly into `ColocatedJoin` / `BroadcastHashJoin`!
+                    let push_scalars = (!has_non_default_scalar_coll).then_some((&query_sql, &values));
                     match *input {
                         RelPlan::HashJoin{left,right,join_type,equi_pairs_sql,residual_on_sql}=>{
                             let op=hash::Operation::Join(join_type,equi_pairs_sql,residual_on_sql);
-                            let (batch,already_agg)=pushdown::execute_join_with_pushdown(self,*left,*right,op,Some((&query_sql,&values))).await?;
+                            let (batch,already_agg)=pushdown::execute_join_with_pushdown(self,*left,*right,op,push_scalars.map(|(q,v)|(q.as_str(),v))).await?;
                             let mut result = if already_agg { batch } else {
-                                self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await?
+                                self.worker(move|b|aggregate::project(batch,query_sql,values,scalar_colls,b)).await?
                             };
                             if let Some(cols) = output { result.cols = cols; }
                             Ok(result)
                         }
                         RelPlan::SemiAntiJoin{outer,inner,kind}=>{
                             let op=hash::Operation::Filter(kind);
-                            let (batch,already_agg)=pushdown::execute_join_with_pushdown(self,*outer,*inner,op,Some((&query_sql,&values))).await?;
+                            let (batch,already_agg)=pushdown::execute_join_with_pushdown(self,*outer,*inner,op,push_scalars.map(|(q,v)|(q.as_str(),v))).await?;
                             if already_agg { return Ok(batch); }
-                            return self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await;
+                            return self.worker(move|b|aggregate::project(batch,query_sql,values,scalar_colls,b)).await;
                         }
                         other => {
                             // Stage 3b: O(1)-RAM `StreamingGroupAgg` on PK-prefix partitioned Leaf!
-                            if let Some(batch)=pushdown::try_exec_streaming_leaf_agg(self,&other,&query_sql,&values).await? {
+                            if !has_non_default_scalar_coll
+                                && let Some(batch)=pushdown::try_exec_streaming_leaf_agg(self,&other,&query_sql,&values).await?
+                            {
                                 return Ok(batch);
                             }
                             let t=self.eval(other).await?;
-                            self.worker(move|b|aggregate::project(t,query_sql,values,b)).await
+                            self.worker(move|b|aggregate::project(t,query_sql,values,scalar_colls,b)).await
                         }
                     }
                 }
                 other=>{
-                    let t=self.rt.exec_rel_node(self.slug,other,self.ts,self.pref,self.staged,self.auth,self.env,&b.qos).await?;
+                    let t=self.rt.exec_rel_node(self.slug,other,self.ts,self.pref,self.auth,self.env,&b.qos).await?;
                     Batch::from_table(t,b)
                 }
             }

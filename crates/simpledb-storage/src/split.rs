@@ -18,7 +18,6 @@ pub trait SstRefTracker: Send + Sync {
 pub struct InMemorySstRefTracker { refs: Mutex<HashMap<String, BTreeSet<String>>> }
 impl InMemorySstRefTracker {
     pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
-    pub fn ref_count(&self, sst_path: &str) -> usize { self.refs.lock().get(sst_path).map_or(0, BTreeSet::len) }
     pub fn holders(&self, sst_path: &str) -> Vec<String> { self.refs.lock().get(sst_path).map(|s| s.iter().cloned().collect()).unwrap_or_default() }
 }
 #[async_trait]
@@ -243,29 +242,6 @@ impl PrimaryStorage {
             bail_if!(k < pfx.as_slice() || k >= &end[..elen] || k.len() <= 9 || k[9] != TENANT_NS_DATA, E::Forbidden(format!("cross-tenant or non-data split delta for {}", batch.tenant_id)));
         }
         self.commit_batch(batch.tenant_id, batch.ops, Durability::Sync).await
-    }
-    pub async fn trim_split_source_range(&self, tid: TenantId, tbl: TableId, cs: Option<&[u8]>, ce: Option<&[u8]>) -> R<usize> {
-        let (ws, ds) = (write_pfx(tid, tbl), data_pfx(tid, tbl)); let (we, de) = (prefix_end_ok(&ws)?, prefix_end_ok(&ds)?);
-        let (es, ee) = (cs.map_or(ws.as_ref(), |c| ws.as_ref().max(c)), ce.map_or(we.as_ref(), |c| we.as_ref().min(c))); ret_if!(es >= ee, Ok(0));
-        let (ds_c, de_c) = write_to_data_bounds(&ds, &de, es, ee);
-        // Phase F2: Paginate deletion in 1,024-key batches instead of materializing all partition
-        // keys into one unbounded Vec<WriteOp>.
-        let (vis, mut total) = (self.visible_lsn(), 0usize);
-        for (s, e) in [(es, ee), (ds_c.as_slice(), de_c.as_slice())] {
-            if s >= e { continue; }
-            let mut cur = s.to_vec();
-            while cur.as_slice() < e {
-                let page = self.scan_raw_limit(&cur, e, vis, 1024).await?;
-                if page.is_empty() { break; }
-                let mut next_cur = page.last().unwrap().0.to_vec();
-                next_cur.push(0);
-                let ops: Vec<WriteOp> = page.into_iter().map(|(k, _)| WriteOp::del(k)).collect();
-                total += ops.len();
-                self.commit_batch(tid, ops, Durability::Sync).await?;
-                cur = next_cur;
-            }
-        }
-        Ok(total)
     }
     }
 }

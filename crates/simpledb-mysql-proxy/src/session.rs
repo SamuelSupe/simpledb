@@ -380,6 +380,11 @@ impl ConnState {
                 Ok(r)
             }
             Err(e) => {
+                // MEDIUM-4: If a piggybacked lazy BEGIN failed, the server rolled it back;
+                // never leave stale `pending_tx` leaking `SERVER_STATUS_IN_TRANS`.
+                if pending_used.is_some() {
+                    self.pending_tx = None;
+                }
                 let gone = matches!(&e, E::Mysql(1305, s, ..) if s == "25000")
                     || matches!(&e, E::Mysql(1205, s, m, _) if s == "40001" && m.to_ascii_lowercase().contains("transaction aborted"));
                 if gone {
@@ -546,9 +551,11 @@ impl ConnState {
         let iso = iso_ov
             .or(self.vars.next_iso.take())
             .unwrap_or(self.vars.iso);
-        let ro = ro_ov
-            .or(self.vars.next_ro.take())
-            .unwrap_or(self.vars.tx_ro || self.id.3);
+        // BUG-C10: `ro_user` (`self.id.3`) must never be overridden by `START TRANSACTION READ WRITE`.
+        let ro = self.id.3
+            || ro_ov
+                .or(self.vars.next_ro.take())
+                .unwrap_or(self.vars.tx_ro);
         // Zero-RTT lazy BEGIN on Native Multi-Raft (matching MySQL/TiDB default BEGIN
         // semantics; `WITH CONSISTENT SNAPSHOT` pins eagerly via `/v1/tx/begin`).
         if self.up.is_native() && !consistent_snapshot {
@@ -570,9 +577,10 @@ impl ConnState {
         let iso = iso_ov
             .or(self.vars.next_iso.take())
             .unwrap_or(self.vars.iso);
-        let ro = ro_ov
-            .or(self.vars.next_ro.take())
-            .unwrap_or(self.vars.tx_ro || self.id.3);
+        let ro = self.id.3
+            || ro_ov
+                .or(self.vars.next_ro.take())
+                .unwrap_or(self.vars.tx_ro);
         let (ls, gs) = (self.lsn.to_string(), self.global_ts.to_string());
         let mut ex = vec![("x-db-durability", dur_s(self.ctx.cfg.durability))];
         if !self.vars.database.is_empty()
@@ -691,17 +699,20 @@ impl ConnState {
             COM_FIELD_LIST => self.handle_field_list(body).await?,
             COM_STMT_PREPARE => self.handle_prepare(utf8(body)?).await?,
             COM_STMT_SEND_LONG_DATA => {
+                const LONG_DATA_ENTRY_OVERHEAD: usize = 64;
                 ensure!(body.len() >= 6, E::proto("truncated LONG_DATA"));
                 let (sid, pid) = (u32_le(body)?, u16::from_le_bytes([body[4], body[5]]));
                 let max = self.ctx.cfg.max_allowed_packet;
-                let add = body.len() - 6;
+                let payload_len = body.len() - 6;
                 if let Some(st) = self.stmts.get_mut(&sid)
                     && usize::from(pid) < st.1
                 {
-                    let ok = self.long_data_bytes.saturating_add(add) <= max;
+                    let is_new = !st.3.contains_key(&pid);
+                    let charge = payload_len.saturating_add(if is_new { LONG_DATA_ENTRY_OVERHEAD } else { 0 });
+                    let ok = self.long_data_bytes.saturating_add(charge) <= max;
                     ensure!(ok, E::too_large(max));
                     st.3.entry(pid).or_default().extend_from_slice(&body[6..]);
-                    self.long_data_bytes = self.long_data_bytes.saturating_add(add);
+                    self.long_data_bytes = self.long_data_bytes.saturating_add(charge);
                 }
             }
             COM_STMT_EXECUTE => self.handle_execute(body).await?,
@@ -709,7 +720,7 @@ impl ConnState {
                 let id = u32_le(body)?;
                 let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
                 let st = self.stmts.get_mut(&id).ok_or_else(e)?;
-                let freed: usize = st.3.values().map(Vec::len).sum();
+                let freed: usize = st.3.values().map(|v| v.len().saturating_add(64)).sum();
                 st.3.clear();
                 self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
                 self.io.send_ok(caps, fl, None).await?;
@@ -718,7 +729,7 @@ impl ConnState {
                 if let Ok(id) = u32_le(body)
                     && let Some(st) = self.stmts.remove(&id)
                 {
-                    let freed_ld: usize = st.3.values().map(Vec::len).sum();
+                    let freed_ld: usize = st.3.values().map(|v| v.len().saturating_add(64)).sum();
                     self.prep_sql_bytes = self.prep_sql_bytes.saturating_sub(st.0.0.len());
                     self.long_data_bytes = self.long_data_bytes.saturating_sub(freed_ld);
                     self.ctx.metrics.sub(7, 1);
@@ -808,7 +819,8 @@ impl ConnState {
         let is_slow = ms >= self.ctx.cfg.slow_query_threshold_ms as f64;
         if is_slow {
             self.ctx.metrics.record_slow_query();
-            let snippet: String = t.chars().take(512).collect();
+            let (_, norm) = simpledb_common::observability::normalize_sql_digest(t);
+            let snippet: String = norm.chars().take(512).collect();
             tracing::warn!(
                 target: "simpledb_mysql_proxy::slow_query",
                 conn_id = self.vars.conn_id,
@@ -852,9 +864,8 @@ impl ConnState {
                 && let Some(end) = find_tx_batch_end(&acts, i)
             {
                 let (iso_ov, ro_ov) = parse_tx_begin(stmts[i])?;
-                let ro = ro_ov
-                    .or(self.vars.next_ro)
-                    .unwrap_or(self.vars.tx_ro || self.id.3);
+                let ro = self.id.3
+                    || ro_ov.or(self.vars.next_ro).unwrap_or(self.vars.tx_ro);
                 let iso = iso_ov.or(self.vars.next_iso).unwrap_or(self.vars.iso);
                 if !ro {
                     (self.vars.next_iso, self.vars.next_ro) = (None, None);
@@ -1254,7 +1265,7 @@ impl ConnState {
                 let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
                 let st = self.stmts.get_mut(&id).ok_or_else(e)?;
                 let (compiled, long) = (Arc::clone(&st.0), std::mem::take(&mut st.3));
-                let freed: usize = long.values().map(Vec::len).sum();
+                let freed: usize = long.values().map(|v| v.len().saturating_add(64)).sum();
                 self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
                 let params = decode_binary_params(body, &mut 9, st.1, &mut st.2, &long)?;
                 self.exec_action(&compiled.0, compiled.1, &params, true, false)
@@ -1270,7 +1281,10 @@ impl ConnState {
             self.ctx.metrics.record_slow_query();
             let stmt_sql_hint: String = stmt_id_opt
                 .and_then(|id| self.stmts.get(&id))
-                .map(|st| st.0.0.chars().take(512).collect())
+                .map(|st| {
+                    let (_, norm) = simpledb_common::observability::normalize_sql_digest(&st.0.0);
+                    norm.chars().take(512).collect()
+                })
                 .unwrap_or_default();
             tracing::warn!(
                 target: "simpledb_mysql_proxy::slow_query",

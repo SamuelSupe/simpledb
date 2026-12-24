@@ -229,7 +229,9 @@ impl Cluster {
                     // Only M may authorize a degraded finish, and only for a
                     // repair whose replacement already left joint consensus.
                     if j.unavailable == Some(peer) && peer != s.peer {
-                        if !j.request.intent.automatic_move() {
+                        if !(j.request.intent.automatic_move()
+                            || matches!(j.request.intent, Intent::Drain(_)))
+                        {
                             return Err(DbError::WriterFenced);
                         }
                         continue;

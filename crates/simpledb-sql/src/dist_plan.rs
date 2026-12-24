@@ -114,7 +114,7 @@ fn proj_expr(it: &Si) -> Option<&E> => match it {
     Si::UnnamedExpr(e) | Si::ExprWithAlias { expr: e, .. }
     | Si::ExprWithAliases { expr: e, .. } => Some(e), _ => None,
 };
-fn delete_from(d: &a::Delete) -> &[a::TableWithJoins] => match &d.from { a::FromTable::WithFromKeyword(v) | a::FromTable::WithoutKeyword(v) => v };
+pub(crate) fn delete_from(d: &a::Delete) -> &[a::TableWithJoins] => match &d.from { a::FromTable::WithFromKeyword(v) | a::FromTable::WithoutKeyword(v) => v };
 fn tbl_ref(tf: &Tf) -> Option<(&a::ObjectName, Option<&str>)> => match tf {
     Tf::Table { name: n, alias: a, .. } => Some((n, a.as_ref().map(|x| x.name.value.as_str()))), _ => None,
 };
@@ -163,11 +163,41 @@ pub(crate) fn check_parsed_not_internal_gidx(parsed: &ps::ParsedSql) -> DbResult
             St::Drop { names, table, .. } => { names.iter().try_for_each(chk)?; table.as_ref().map_or(Ok(()), chk)?; }
             St::CreateTrigger(ct) => chk(&ct.table_name)?, St::ShowCreate { obj_name, .. } => chk(obj_name)?,
             St::CreateIndex(ci) => chk(&ci.table_name)?, St::Truncate(tr) => tr.table_names.iter().try_for_each(|t| chk(&t.name))?,
-            St::Analyze(an) => an.table_name.as_ref().map_or(Ok(()), chk)?, St::AlterTable(at) => {
+            St::Analyze(an) => an.table_name.as_ref().map_or(Ok(()), chk)?,
+            St::LockTables { tables } => tables.iter().try_for_each(|tb| check_not_internal_gidx(&tb.table.value))?,
+            St::CreateTable(ct) => {
+                chk(&ct.name)?;
+                if let Some(like_kind) = &ct.like {
+                    let src = match like_kind {
+                        a::CreateTableLikeKind::Plain(l) | a::CreateTableLikeKind::Parenthesized(l) => &l.name,
+                    };
+                    chk(src)?;
+                }
+                for col in &ct.columns {
+                    for opt in &col.options {
+                        if let a::ColumnOption::ForeignKey(fk) = &opt.option { chk(&fk.foreign_table)?; }
+                    }
+                }
+                for con in &ct.constraints {
+                    if let a::TableConstraint::ForeignKey(fk) = con { chk(&fk.foreign_table)?; }
+                }
+            }
+            St::AlterTable(at) => {
                 chk(&at.name)?; for op in &at.operations {
-                    if let a::AlterTableOperation::RenameTable {
-                        table_name: a::RenameTableNameKind::As(n) | a::RenameTableNameKind::To(n),
-                    } = op { chk(n)?; }
+                    match op {
+                        a::AlterTableOperation::RenameTable {
+                            table_name: a::RenameTableNameKind::As(n) | a::RenameTableNameKind::To(n),
+                        } => chk(n)?,
+                        a::AlterTableOperation::AddColumn { column_def, .. } => {
+                            for opt in &column_def.options {
+                                if let a::ColumnOption::ForeignKey(fk) = &opt.option { chk(&fk.foreign_table)?; }
+                            }
+                        }
+                        a::AlterTableOperation::AddConstraint { constraint: a::TableConstraint::ForeignKey(fk), .. } => {
+                            chk(&fk.foreign_table)?;
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}

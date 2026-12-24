@@ -124,10 +124,14 @@ fn extended_status_preserves_legacy_fields_and_round_trips_per_group_diagnostics
     };
     let old = encode(&reply).unwrap();
     let new = encode_info(&reply, info).unwrap();
-    for decoded in [
-        decode_info(&old).unwrap(),
-        decode::<DbResult<Reply>>(&new).unwrap(),
-    ] {
+    // Simulate a pre-extension legacy reader (which allowed trailing bytes on v1 replies).
+    let legacy_decoded: DbResult<Reply> = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
+        .deserialize(&new)
+        .unwrap();
+    for decoded in [decode_info(&old).unwrap(), legacy_decoded] {
         let Reply::Info(status) = decoded.unwrap() else {
             panic!()
         };

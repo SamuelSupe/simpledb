@@ -2556,3 +2556,139 @@ async fn bug30_native_com_ping_generation_fencing_and_expired_session_self_heal(
     proxy2.shutdown().await;
     srv2.abort();
 }
+
+/// SEC-12 (Part 3) + BUG-C10 (Part 2):
+/// 1. `ro_user` (ReadOnly API key) MUST stay read-only even after `START TRANSACTION READ WRITE`.
+/// 2. 0-byte `COM_STMT_SEND_LONG_DATA` frames across distinct `param_id`s are charged per-entry
+///    overhead against `max_allowed_packet` (no unbounded `HashMap` growth).
+#[tokio::test]
+async fn sec12_long_data_zero_byte_accounting_and_bug_c10_ro_user_enforcement() {
+    let primary = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "c-sec12",
+        StorageConfig {
+            object_store: simpledb_common::config::ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..StorageConfig::default()
+        },
+        TxnConfig::default(),
+        AuthConfig {
+            auth_enabled: true,
+            admin_token: Some("adm-sec12".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, rw_key) = primary
+        .state
+        .sql()
+        .tenants()
+        .issue_api_key("default", simpledb_common::ApiKeyRole::ReadWrite)
+        .await
+        .unwrap();
+    let (_, ro_key) = primary
+        .state
+        .sql()
+        .tenants()
+        .issue_api_key("default", simpledb_common::ApiKeyRole::ReadOnly)
+        .await
+        .unwrap();
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: primary.url(),
+        max_allowed_packet: 1024,
+        static_users: vec![
+            StaticUserEntry {
+                username: "rw_user".into(),
+                password: String::new(),
+                tenant: "default".into(),
+                api_key: Some(rw_key),
+                ..Default::default()
+            },
+            StaticUserEntry {
+                username: "ro_reader".into(),
+                password: String::new(),
+                tenant: "default".into(),
+                api_key: Some(ro_key),
+                ..Default::default()
+            },
+        ],
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Setup table with rw user
+    let mut rw = RawClient::connect(proxy.addr, "rw_user", AUTH_PLUGIN_NATIVE, &[0x00])
+        .await
+        .unwrap();
+    rw.query("CREATE TABLE ro_guard (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    rw.quit().await;
+
+    // 1. BUG-C10: `ro_reader` attempting `START TRANSACTION READ WRITE` must still open a read-only
+    //    tx (and NOT fail `/v1/tx/begin` with 403 due to `read_only: false`, while rejecting writes!).
+    let mut ro = RawClient::connect(proxy.addr, "ro_reader", AUTH_PLUGIN_NATIVE, &[0x00])
+        .await
+        .unwrap();
+    ro.query("START TRANSACTION READ WRITE").await.unwrap();
+    let (_, _, rows) = ro.query("SELECT COUNT(*) FROM ro_guard").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("0"));
+    let err = ro
+        .query("INSERT INTO ro_guard VALUES (1, 10)")
+        .await
+        .expect_err("BUG-C10: ro_user overrode read-only mode via START TRANSACTION READ WRITE");
+    assert!(
+        err.0 == 1290 || err.0 == 1044,
+        "expected read-only/forbidden error (1290 or 1044), got {err:?}"
+    );
+    let _ = ro.query("ROLLBACK").await;
+    ro.quit().await;
+
+    // 2. SEC-12: Prepare a statement with 24 parameters; sending 17 zero-byte LONG_DATA entries
+    //    (17 * 64B = 1088B > max_allowed_packet=1024B) MUST reject with fatal 1153!
+    let mut c = RawClient::connect(proxy.addr, "rw_user", AUTH_PLUGIN_NATIVE, &[0x00])
+        .await
+        .unwrap();
+    let qs = vec!["?"; 24].join(", ");
+    c.seq = 0;
+    c.write_pkt(&[&[COM_STMT_PREPARE][..], format!("SELECT {qs}").as_bytes()].concat())
+        .await;
+    let ok = c.read_pkt().await.unwrap();
+    assert_eq!(ok[0], 0x00, "prepare must succeed");
+    let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    // Drain 24 param defs + 24 col defs (with CLIENT_DEPRECATE_EOF = off -> 2 EOFs? check RawClient caps!)
+    let n_cols = u16::from_le_bytes([ok[5], ok[6]]);
+    let n_params = u16::from_le_bytes([ok[7], ok[8]]);
+    for _ in 0..n_params {
+        let _ = c.read_pkt().await.unwrap();
+    }
+    for _ in 0..n_cols {
+        let _ = c.read_pkt().await.unwrap();
+    }
+    // Send 16 zero-byte LONG_DATA entries (16 * 64 = 1024 <= 1024) -> ok
+    for pid in 0u16..16 {
+        let mut p = Vec::with_capacity(7);
+        p.push(COM_STMT_SEND_LONG_DATA);
+        p.extend_from_slice(&stmt_id.to_le_bytes());
+        p.extend_from_slice(&pid.to_le_bytes());
+        c.seq = 0;
+        c.write_pkt(&p).await;
+    }
+    // 17th distinct pid (17 * 64 = 1088 > 1024) must trigger error packet (0xFF) or EOF!
+    let mut p = Vec::with_capacity(7);
+    p.push(COM_STMT_SEND_LONG_DATA);
+    p.extend_from_slice(&stmt_id.to_le_bytes());
+    p.extend_from_slice(&16u16.to_le_bytes());
+    c.seq = 0;
+    c.write_pkt(&p).await;
+    let resp = c.read_pkt().await;
+    assert!(
+        resp.is_none() || resp.as_ref().is_some_and(|b| b.first() == Some(&0xff)),
+        "SEC-12: 0-byte LONG_DATA flood bypassed max_allowed_packet: {resp:?}"
+    );
+
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}

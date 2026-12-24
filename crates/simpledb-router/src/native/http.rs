@@ -92,12 +92,21 @@ async fn route_hints(
         .await
         .map_err(IntoResponse::into_response)?;
     let c = &store.tx.cluster;
-    let nodes = c
-        .spec
-        .nodes
-        .iter()
-        .map(|n| (n.id, n.sql.clone()))
-        .collect();
+    // I-4 + HIGH-3: Use live cluster directory (falling back to bootstrap spec) so node URLs
+    // stay fresh after membership replacements.
+    let nodes = match c.directory().await {
+        Ok(dir) => dir
+            .nodes
+            .into_iter()
+            .map(|(id, n)| (id, n.sql))
+            .collect(),
+        Err(_) => c
+            .spec
+            .nodes
+            .iter()
+            .map(|n| (n.id, n.sql.clone()))
+            .collect(),
+    };
     let mut cell_leaders = std::collections::BTreeMap::new();
     for g in c.spec.groups().skip(1) {
         if let Some(peer) = c.net.peer(g.id) {
@@ -113,6 +122,13 @@ async fn route_hints(
         catalog_version = cat.version;
         for ((tid, _), meta) in &cat.by_id {
             if *tid != tenant.tenant_id {
+                continue;
+            }
+            // I-4: Enforce RBAC database/table visibility so restricted principals cannot
+            // enumerate unrelated schemas, RANGE boundaries, or partition placements.
+            if !tenant.can_see_database(&meta.db_name)
+                || !tenant.can_see_table(&meta.db_name, &meta.schema.name)
+            {
                 continue;
             }
             let Some(ref part) = meta.schema.partition else {
@@ -185,6 +201,10 @@ async fn route_hints(
             ) {
                 continue;
             }
+            let unsigned_bigint = matches!(
+                meta.schema.columns[ci].data_type,
+                simpledb_common::DataType::UnsignedBigInt
+            );
             let placements = part
                 .all_active_placements()
                 .into_iter()
@@ -194,6 +214,7 @@ async fn route_hints(
                 db: meta.db_name.clone(),
                 table: meta.schema.name.clone(),
                 col,
+                unsigned_bigint,
                 strategy,
                 placements,
             });
@@ -323,9 +344,9 @@ async fn gate(
         return identify(resp, &hdrs);
     }
     if !bound(req.headers(), id) {
-        if app.auth_cfg.auth_enabled || app.auth_cfg.admin_token.is_some() {
+        if app.auth_cfg.auth_enabled || app.auth_cfg.admin_token.is_some() || app.oidc.is_some() {
             let is_admin = path.starts_with("/v1/admin/");
-            if let Err(e) = server::native_precheck_auth(&app, req.headers(), is_admin) {
+            if let Err(e) = server::native_precheck_auth_async(&app, req.headers(), &path).await {
                 let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
                 return identify(resp, &hdrs);
             }
@@ -381,16 +402,21 @@ async fn gate(
     if path == "/v1/auth/oidc/config" {
         return identify(next.run(req).await, &hdrs);
     }
-    if let Err(e) = server::native_precheck_auth(&app, req.headers(), path.starts_with("/v1/admin/"))
-    {
+    if let Err(e) = server::native_precheck_auth_async(&app, req.headers(), &path).await {
         let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
         return identify(resp, &hdrs);
     }
-    let f = if matches!(
+    // SEC-2: Require a linearizable Meta snapshot when auth/OIDC is active or targeting a
+    // non-default tenant so API key revocations, tenant suspensions, and RBAC downgrades
+    // take effect immediately across all nodes (Meta leader, followers, and non-Meta nodes).
+    let allow_lazy = matches!(
         path.as_str(),
         "/v1/query" | "/v1/topology/routes" | "/v1/tx/commit" | "/v1/tx/rollback"
     ) && store.can_lazy_begin()
-    {
+        && !app.auth_cfg.auth_enabled
+        && app.oidc.is_none()
+        && server::native_request_is_default_tenant(req.headers());
+    let f = if allow_lazy {
         store.begin_lazy()
     } else {
         match store.begin().await {
@@ -474,24 +500,22 @@ async fn build(
         .route("/v1/identity", get(move || async move { Json(id) }));
     let router = server::build_router_no_cors_with_extra(app.clone(), extra)
         .layer(middleware::from_fn_with_state((store, app.clone(), hdrs), gate))
-        .layer(
-            tower_http::cors::CorsLayer::permissive().expose_headers(
-                [
-                    HEADER_CLUSTER,
-                    HEADER_GENERATION,
-                    "x-db-lsn",
-                    "x-db-durable-lsn",
-                    "x-db-trace-id",
-                    "traceparent",
-                    "x-tx-id",
-                    "x-simpledb-tx-id",
-                    "x-simpledb-outcome",
-                    "x-db-node-role",
-                    "x-idempotency-replayed",
-                ]
-                .map(axum::http::HeaderName::from_static),
-            ),
-        );
+        .layer(server::build_cors_layer(
+            &[
+                HEADER_CLUSTER,
+                HEADER_GENERATION,
+                "x-db-lsn",
+                "x-db-durable-lsn",
+                "x-db-trace-id",
+                "traceparent",
+                "x-tx-id",
+                "x-simpledb-tx-id",
+                "x-simpledb-outcome",
+                "x-db-node-role",
+                "x-idempotency-replayed",
+            ]
+            .map(axum::http::HeaderName::from_static),
+        ));
     Ok((router, app, bg))
 }
 pub async fn start(

@@ -2,35 +2,42 @@ use super::{
     Batch,
     spool::{Budget, Run},
 };
-use simpledb_common::{Datum, DbResult, Row};
+use simpledb_common::{Collation, Datum, DbResult, Row};
 use simpledb_sql::{
     dist_cell::CellBudget,
     qos::approx_row_bytes,
     rel_plan::{
         RelTable,
         batch::{GroupStage, page_local},
-        eval_rel_select,
+        eval_rel_select_with_colls,
     },
 };
 use std::collections::HashMap;
 
-pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>, b: &Budget) -> DbResult<Batch> {
-    let Some(mut group) = GroupStage::compile(&input.cols, &sql, &scalars)? else {
+pub(super) fn project(
+    input: Batch,
+    sql: String,
+    scalars: HashMap<String, Datum>,
+    scalar_colls: HashMap<String, Collation>,
+    b: &Budget,
+) -> DbResult<Batch> {
+    let Some(mut group) = GroupStage::compile_with_colls(&input.cols, &sql, &scalars, &scalar_colls)? else {
         if !page_local(&sql)? {
-            let tbl = eval_rel_select(input.collect(b)?, &sql, &scalars, &b.qos)?;
+            let tbl = eval_rel_select_with_colls(input.collect(b)?, &sql, &scalars, &scalar_colls, &b.qos)?;
             return Batch::from_table(tbl, b);
         }
         let mut result = Batch::empty(vec![], b)?;
         let mut page = vec![];
         let mut bytes = 0;
         let mut flush = |rows: Vec<Row>| -> DbResult<()> {
-            let tbl = eval_rel_select(
+            let tbl = eval_rel_select_with_colls(
                 RelTable {
                     cols: input.cols.clone(),
                     rows,
                 },
                 &sql,
                 &scalars,
+                &scalar_colls,
                 &b.qos,
             )?;
             result.cols = tbl.cols;
@@ -113,12 +120,13 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
         let input_cols_ref = &input.cols;
         let sql_ref = &sql;
         let scalars_ref = &scalars;
+        let scalar_colls_ref = &scalar_colls;
         let part_outputs: Vec<DbResult<(Vec<Row>, super::spool::Reservation)>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
                 let queue_ref = &queue;
                 handles.push(s.spawn(move || -> DbResult<(Vec<Row>, super::spool::Reservation)> {
-                    let mut local_group = GroupStage::compile(input_cols_ref, sql_ref, scalars_ref)?
+                    let mut local_group = GroupStage::compile_with_colls(input_cols_ref, sql_ref, scalars_ref, scalar_colls_ref)?
                         .ok_or_else(|| crate::int_err("parallel GroupStage recompile failed"))?;
                     let mut local_rows = Vec::new();
                     let mut local_mem = b.reserve(0)?;

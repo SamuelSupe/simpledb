@@ -469,15 +469,6 @@ fn parse_partition_by(tail: &str) -> DbResult<ParsedPartitionKind> => {
         _ => Err(DbError::Unsupported(format!("unsupported PARTITION BY strategy '{ks}' (expected HASH, KEY, or RANGE)"))),
     }
 };
-pub fn reject_internal_fn_in_expr(expr: &E) -> DbResult<()> => {
-    let bad = visit_expressions(expr, |e| {
-        if let E::Function(f) = e {
-            let ln = last_name(&f.name);
-            g!(r ln.len() >= 7 && ln[..7].eq_ignore_ascii_case("__smdb_") => Break(()));
-        }
-        Continue(())
-    }); g!(e bad.is_break() => DbError::Forbidden("internal function cannot be invoked directly".into())); Ok(())
-};
 fn norm_stmt(stmt: &mut S) -> DbResult<()> => {
     let bad = visit_expressions_mut(stmt, |e| {
         let ph = |s: &str| s.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));

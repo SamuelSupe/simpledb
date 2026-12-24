@@ -231,10 +231,11 @@ impl Cluster {
             return Ok(active);
         }
         let strict = self.spec.dr.mode == Mode::Strict;
-        // Non-blocking causally-closed incremental archiving eliminates the
-        // periodic Close -> Seal cluster-wide write freeze in Balanced mode too,
-        // while preserving explicit full seals for shadow_cut, DDL, force, and retirement.
-        let incremental = strict || (!self.optimizations.shadow_cut && !force);
+        // BUG-C1: `strict_prefix` treats prepared-without-verdict transactions as Strict
+        // uncommitted prepares whose redo is discarded on DR restore. In `Mode::Balanced`,
+        // `Protocol::AsyncOneRtt` commits without a prior verdict record, so Balanced cuts
+        // MUST use fenced `close_round` + `fence_groups` (which settles `AsyncOneRtt` safely).
+        let incremental = strict;
         if incremental && r.closing.is_none() {
             let publisher = self
                 .backup

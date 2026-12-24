@@ -117,4 +117,20 @@ proptest! {
             assert_eq!(ch.foreign_keys[0].ref_table, "parent_v2");
         });
     }
+    // BUG-Q11e: `show_partition_clause()` preserves `CONSISTENT` for `HashAlgo::ConsistentFmix`
+    // and omits it for `HashAlgo::ModInt`, preserving exact partition routing on DDL round-trip.
+    #[test]
+    fn prop_show_partition_clause_preserves_consistent_hash_algo(
+        col in "[a-z][a-z0-9_]{0,12}",
+        parts in 1u32..=64,
+        consistent in any::<bool>(),
+    ) {
+        use simpledb_catalog::{HashAlgo, PartitionSpec};
+        let algo = if consistent { HashAlgo::ConsistentFmix } else { HashAlgo::ModInt };
+        let spec = PartitionSpec::new_hash(vec![col.clone()], algo, parts, &["c0".into()]).unwrap();
+        let clause = spec.show_partition_clause();
+        let expected_part = format!("PARTITIONS {parts}");
+        prop_assert_eq!(clause.contains("CONSISTENT"), consistent, "clause={}", clause);
+        prop_assert!(clause.contains(&expected_part));
+    }
 }

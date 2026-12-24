@@ -600,7 +600,9 @@ impl Image {
                 cause,
             } => {
                 let mut j = d.take(job, revision)?;
-                if !j.request.intent.automatic_move()
+                let can_unavail = j.request.intent.automatic_move()
+                    || (matches!(j.request.intent, Intent::Drain(_)) && j.phase == Phase::Verifying);
+                if !can_unavail
                     || j.unavailable.is_some()
                     || term != at.term
                     || observations < 3
@@ -641,15 +643,23 @@ impl Image {
             }
             Command::Cancel { job, revision } => {
                 let mut j = d.take(job, revision)?;
-                if !matches!(j.request.intent, Intent::Drain(_)) {
-                    return Err(conflict("only evacuation may be cancelled"));
-                }
-                j.cancel = true;
-                j.phase = match j.phase {
-                    Phase::Draining => Phase::Finalizing,
-                    Phase::Adding | Phase::Catching(_) | Phase::Promoting => Phase::Cancelling,
-                    _ => j.phase,
+                // BUG-C2: Allow cancelling stalled Join/Maintain jobs in addition to Drain so
+                // an unreachable joining/quiesced node cannot permanently deadlock `fleet.current`.
+                let next_phase = match (&j.request.intent, j.phase) {
+                    (Intent::Drain(_), Phase::Draining) => Phase::Finalizing,
+                    (Intent::Drain(_), Phase::Adding | Phase::Catching(_) | Phase::Promoting) => {
+                        Phase::Cancelling
+                    }
+                    (Intent::Drain(_), p) => p,
+                    (Intent::Join(_), Phase::Joining) => Phase::Finalizing,
+                    (Intent::Join(_), Phase::Adding | Phase::Catching(_) | Phase::Promoting) => {
+                        Phase::Cancelling
+                    }
+                    (Intent::Maintain(_), Phase::Quiescing | Phase::Offline) => Phase::Finalizing,
+                    _ => return Err(conflict("job cannot be cancelled in its current phase")),
                 };
+                j.cancel = true;
+                j.phase = next_phase;
                 j
             }
         };
@@ -763,7 +773,7 @@ impl Directory {
                 let held = j.reserved.get_mut(&m.target).ok_or(DbError::WriterFenced)?;
                 *held = held.checked_sub(m.bytes).ok_or(DbError::WriterFenced)?;
                 j.completed.push(pos);
-                if j.cancel || j.current().is_none() {
+                if j.cancel || j.unavailable.is_some() || j.current().is_none() {
                     Phase::Finalizing
                 } else {
                     Phase::Adding
@@ -778,7 +788,9 @@ impl Directory {
             (Phase::Finalizing, Evidence::Finished(departure)) => {
                 j.finished = Some(at);
                 if j.unavailable.is_some() {
-                    if !j.request.intent.automatic_move() || j.completed.len() != 1 {
+                    let degraded_ok = (j.request.intent.automatic_move() && j.completed.len() == 1)
+                        || (matches!(j.request.intent, Intent::Drain(_)) && !j.completed.is_empty());
+                    if !degraded_ok {
                         return Err(DbError::WriterFenced);
                     }
                     j.phase = Phase::Degraded;
@@ -1109,6 +1121,109 @@ mod tests {
             assert!(saved.cancel && saved.reserved.is_empty() && saved.stop.is_none());
             assert_eq!(saved.completed.len(), usize::from(joint));
             assert!(image.layout.fleet.current.is_none());
+        }
+    }
+
+    #[test]
+    fn bug_c2_cancel_join_maintain_and_drain_verifying_unavailable_unblocks_fleet() {
+        // 1. Stalled Join in Phase::Joining can be cancelled and clears `fleet.current`.
+        {
+            let (s, mut image, mut at, _, resources) = fixture();
+            let join_id = Uuid::new_v4();
+            let mut new_node = s.nodes[0].clone();
+            new_node.id = 5;
+            new_node.store_id = Uuid::new_v4();
+            new_node.host = "db-5".into();
+            new_node.zone = Some("zone-5".into());
+            new_node.internal = "http://127.0.0.1:19105".into();
+            new_node.sql = "http://127.0.0.1:19005".into();
+            let req = Request {
+                job: join_id,
+                expected: image.layout.fleet.revision,
+                intent: Intent::Join(new_node),
+            };
+            image.schedule(&s, at, Command::Submit(req, resources)).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Joining);
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Cancel { job: join_id, revision: rev }).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Finalizing);
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Advance {
+                job: join_id, revision: rev, observed_ms: 200, evidence: Evidence::Finished(None),
+            }).unwrap();
+            assert!(image.layout.fleet.current.is_none());
+            assert_eq!(image.history[&join_id].phase, Phase::Cancelled);
+        }
+
+        // 2. Stalled Maintain in Phase::Quiescing can be cancelled and clears `fleet.current`.
+        {
+            let (s, mut image, mut at, _, resources) = fixture();
+            let m_id = Uuid::new_v4();
+            let n4 = &image.layout.nodes[&4];
+            let req = Request {
+                job: m_id,
+                expected: image.layout.fleet.revision,
+                intent: Intent::Maintain(Maintenance {
+                    node: 4,
+                    store: n4.store_id,
+                    instance: Uuid::new_v4(),
+                    pod: None,
+                    format: NATIVE_FORMAT,
+                }),
+            };
+            image.schedule(&s, at, Command::Submit(req, resources)).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Quiescing);
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Cancel { job: m_id, revision: rev }).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Finalizing);
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Advance {
+                job: m_id, revision: rev, observed_ms: 200, evidence: Evidence::Finished(None),
+            }).unwrap();
+            assert!(image.layout.fleet.current.is_none());
+            assert_eq!(image.history[&m_id].phase, Phase::Cancelled);
+        }
+
+        // 3. Drain stuck in Phase::Verifying with an unavailable third voter transitions via
+        // `Command::Unavailable` -> `Phase::Degraded` instead of deadlocking `fleet.current`.
+        {
+            let (s, mut image, mut at, req, resources) = fixture();
+            let id = req.job;
+            image.schedule(&s, at, Command::Submit(req, resources)).unwrap();
+            let m = image.layout.fleet.current.as_ref().unwrap().changes[0].clone();
+            let proof = Position { group: image.layout.placements[&m.group].group.uuid, index: 30, term: 2 };
+            for ev in [Evidence::Ready, Evidence::Learner(proof), Evidence::CaughtUp, Evidence::EnteredJoint, Evidence::LeftJoint] {
+                at.index += 1;
+                let rev = image.layout.fleet.revision;
+                image.schedule(&s, at, Command::Advance { job: id, revision: rev, observed_ms: 150, evidence: ev }).unwrap();
+            }
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Verifying);
+            let victim_peer = *m.after().keys().next().unwrap();
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Unavailable {
+                job: id,
+                revision: rev,
+                peer: victim_peer,
+                term: at.term,
+                observations: 3,
+                elapsed_ms: s.scheduling.offline_grace_ms,
+                cause: Failure::Offline,
+            }).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().unavailable, Some(victim_peer));
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Advance { job: id, revision: rev, observed_ms: 300, evidence: Evidence::Stable(proof) }).unwrap();
+            assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Finalizing);
+            at.index += 1;
+            let rev = image.layout.fleet.revision;
+            image.schedule(&s, at, Command::Advance { job: id, revision: rev, observed_ms: 350, evidence: Evidence::Finished(None) }).unwrap();
+            assert!(image.layout.fleet.current.is_none());
+            assert_eq!(image.history[&id].phase, Phase::Degraded);
         }
     }
 }

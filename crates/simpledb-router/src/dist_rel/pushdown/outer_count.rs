@@ -85,9 +85,6 @@ pub(in crate::dist_rel) async fn try_execute(
     let (Some(l), Some(r)) = (extract_leaf(left), extract_leaf(right)) else {
         return Ok(None);
     };
-    if has_staged_overlay(ctx.staged, l.meta) || has_staged_overlay(ctx.staged, r.meta) {
-        return Ok(None);
-    }
 
     let mut scan = scan_spec(r.scan, CellAccess::Full, Vec::new());
     scan.columns = plan.right_columns;
@@ -137,7 +134,6 @@ pub(in crate::dist_rel) async fn try_execute(
         l.scan.clone(),
         ctx.ts,
         ctx.pref,
-        ctx.staged,
         false,
         qos,
     )?;

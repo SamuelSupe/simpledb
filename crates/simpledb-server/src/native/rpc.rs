@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 mod diagnostics;
 
 const RPC: &str = "/internal/v1/cluster";
-const MAX: usize = (36 << 20) + 64;
+const MAX: usize = (36 << 20) + simpledb_consensus::transport::FRAME_HEADER_LEN;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Call {
@@ -278,13 +278,40 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> {
     use bincode::Options as _;
     bincode::options()
         .with_fixint_encoding()
-        .allow_trailing_bytes()
+        .reject_trailing_bytes()
         .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
         .deserialize(b)
         .map_err(crate::cor_err)
 }
 fn wrong() -> DbError {
     crate::cor_err("unexpected group reply")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_rpc_span(
+    tr: &crate::otel::OtelTracer,
+    tc: &crate::otel::TraceContext,
+    span_name: &'static str,
+    kind: u8,
+    node_attr: &'static str,
+    node_id: u64,
+    cmd: &Call,
+    ok: bool,
+    err_msg: Option<String>,
+) {
+    let (method, group) = (cmd.method_name(), cmd.target_group());
+    tr.record_span_with(tc, span_name, kind, ok, || {
+        let mut attrs = vec![
+            ("rpc.system".into(), "simpledb.native".into()),
+            ("rpc.method".into(), method.into()),
+            (node_attr.into(), node_id.to_string()),
+            ("raft.group_id".into(), group.to_string()),
+        ];
+        if let Some(m) = err_msg {
+            attrs.push(("error.message".into(), m));
+        }
+        attrs
+    });
 }
 
 // The outer error describes delivery. Once a peer returned a signed
@@ -358,20 +385,7 @@ pub(super) async fn remote_traced(
             Ok(Err(e)) => (false, Some(e.to_string())),
             Err(e) => (false, Some(e.to_string())),
         };
-        let method = cmd.method_name();
-        let group = cmd.target_group();
-        tr.record_span_with(tc, "simpledb.native.rpc.client", 3, ok, || {
-            let mut attrs = vec![
-                ("rpc.system".into(), "simpledb.native".into()),
-                ("rpc.method".into(), method.into()),
-                ("peer.node_id".into(), node.to_string()),
-                ("raft.group_id".into(), group.to_string()),
-            ];
-            if let Some(m) = err_msg {
-                attrs.push(("error.message".into(), m));
-            }
-            attrs
-        });
+        record_rpc_span(tr, tc, "simpledb.native.rpc.client", 3, "peer.node_id", node, cmd, ok, err_msg);
     }
     decoded
 }
@@ -429,23 +443,10 @@ async fn accept(
     if let Some(ref tc) = incoming_tc
         && cluster.otel_enabled()
     {
-        let ok = result.is_ok();
-        let err_msg = result.as_ref().err().map(ToString::to_string);
-        let method = call.method_name();
-        let group = call.target_group();
-        let local = cluster.net.local();
-        cluster.otel_tracer().record_span_with(tc, "simpledb.native.rpc.server", 2, ok, || {
-            let mut attrs = vec![
-                ("rpc.system".into(), "simpledb.native".into()),
-                ("rpc.method".into(), method.into()),
-                ("simpledb.node_id".into(), local.to_string()),
-                ("raft.group_id".into(), group.to_string()),
-            ];
-            if let Some(m) = err_msg {
-                attrs.push(("error.message".into(), m));
-            }
-            attrs
-        });
+        record_rpc_span(
+            &cluster.otel_tracer(), tc, "simpledb.native.rpc.server", 2, "simpledb.node_id",
+            cluster.net.local(), &call, result.is_ok(), result.as_ref().err().map(ToString::to_string),
+        );
     }
     match &result {
         Ok(Reply::Info(info)) => {
@@ -548,6 +549,13 @@ impl Cluster {
         self.sql_ready
             .store(ready, std::sync::atomic::Ordering::Release);
     }
+    fn note_step_start(&self, step: &Step) {
+        if let Step::Start { plan, .. } = step
+            && plan.guard.identity == self.spec.identity
+        {
+            self.note_m_ts(plan.start);
+        }
+    }
     async fn execute(&self, cmd: &Call) -> DbResult<Reply> {
         let t0 = Instant::now();
         self.dispatch.calls_total.fetch_add(1, Relaxed);
@@ -633,17 +641,7 @@ impl Cluster {
                 .await?;
             return Ok(Reply::Data(DataReply::Computed(out)));
         }
-        let id = match cmd {
-            Call::Barrier(group) | Call::Handoff { group, .. } | Call::Configuration(group, _) => {
-                *group
-            }
-            Call::DataRead(id, _)
-            | Call::DataWrite(id, _)
-            | Call::Conditional(id, ..)
-            | Call::BatchConditional(id, ..)
-            | Call::FastWrite(id, _) => *id,
-            _ => META,
-        };
+        let id = cmd.target_group();
         let Some(peer) = self.net.peer(id) else {
             return Ok(Reply::Redirect(0));
         };
@@ -689,37 +687,18 @@ impl Cluster {
                 Ok(Reply::Data(self.local_read(id, &peer, q).await?))
             }
             Call::DataWrite(_, action) => {
-                if let simpledb_storage::engine::native::Action::Transaction(step) = action
-                    && let Step::Start { plan, .. } = step.as_ref()
-                    && plan.guard.identity == self.spec.identity
-                {
-                    self.note_m_ts(plan.start);
+                if let simpledb_storage::engine::native::Action::Transaction(step) = action {
+                    self.note_step_start(step);
                 }
-                Ok(Reply::Data(
-                    self.local_write(id, &peer, action.clone()).await?,
-                ))
+                Ok(Reply::Data(self.local_write(id, &peer, action.clone()).await?))
             }
             Call::Conditional(_, step, key) => {
-                if let Step::Start { plan, .. } = step.as_ref()
-                    && plan.guard.identity == self.spec.identity
-                {
-                    self.note_m_ts(plan.start);
-                }
-                Ok(Reply::Data(
-                    self.local_conditional(id, &peer, *step.clone(), key.clone())
-                        .await?,
-                ))
+                self.note_step_start(step);
+                Ok(Reply::Data(self.local_conditional(id, &peer, *step.clone(), key.clone()).await?))
             }
             Call::BatchConditional(_, step, keys) => {
-                if let Step::Start { plan, .. } = step.as_ref()
-                    && plan.guard.identity == self.spec.identity
-                {
-                    self.note_m_ts(plan.start);
-                }
-                Ok(Reply::Data(
-                    self.local_batch_conditional(id, &peer, *step.clone(), keys.clone())
-                        .await?,
-                ))
+                self.note_step_start(step);
+                Ok(Reply::Data(self.local_batch_conditional(id, &peer, *step.clone(), keys.clone()).await?))
             }
             Call::FastWrite(_, op) => Ok(Reply::Data(
                 self.local_fast_write(id, &peer, op.as_ref().clone()).await?,

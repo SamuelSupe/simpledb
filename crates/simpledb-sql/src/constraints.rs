@@ -118,9 +118,73 @@ fns! {
         Ok(Some(decode_full(ctx, tx, s, epk, &raw).await?))
     };
     pub fn check_table_constraints(schema: &Schema, row: &Row) -> DbResult<()> => {
-        go!(ret schema.check_constraints.is_empty() => Ok(())); let scope = rio::table_scope(schema, None); for ck in &schema.check_constraints {
-            let val = ex::eval_expr(&*rio::parse_single_expr(&ck.expr_sql)?, row, &scope)?; go!(bail !val.is_null() && val.as_bool() == Some(false) =>
-                DbError::CheckConstraintViolation(format!("Check constraint '{}' is violated", ck.name)));
+        go!(ret schema.check_constraints.is_empty() => Ok(()));
+        struct CheckPlan {
+            col_sig: Vec<(u16, String, simpledb_common::Collation)>,
+            checks_sig: Vec<(String, String)>,
+            scope: ex::RowScope,
+            items: Vec<(String, Option<ex::CompiledPred>, Arc<sqlparser::ast::Expr>)>,
+        }
+        static CHECK_CACHE: std::sync::OnceLock<moka::sync::Cache<u64, Arc<CheckPlan>>> = std::sync::OnceLock::new();
+        let cache = CHECK_CACHE.get_or_init(|| moka::sync::Cache::new(512));
+        // SEC-1: Key CHECK_CACHE by full structural fingerprint (db, table, schema_version,
+        // column layout + collations, and all CHECK definitions) and verify exact equality
+        // on lookup so cross-tenant table_id collisions and temp-table ID collisions can NEVER
+        // poison or bypass CHECK constraints.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        schema.db_id.hash(&mut h);
+        schema.table_id.hash(&mut h);
+        schema.schema_version.hash(&mut h);
+        schema.name.to_ascii_lowercase().hash(&mut h);
+        for c in &schema.columns {
+            c.col_id.hash(&mut h);
+            c.name.to_ascii_lowercase().hash(&mut h);
+            c.collation.hash(&mut h);
+        }
+        for ck in &schema.check_constraints {
+            ck.name.hash(&mut h);
+            ck.expr_sql.hash(&mut h);
+        }
+        let fp = h.finish();
+        let matches_schema = |p: &CheckPlan| -> bool {
+            p.col_sig.len() == schema.columns.len()
+                && p.checks_sig.len() == schema.check_constraints.len()
+                && p.col_sig.iter().zip(&schema.columns).all(|((cid, cn, co), c)| {
+                    *cid == c.col_id && cn.eq_ignore_ascii_case(&c.name) && *co == c.collation
+                })
+                && p.checks_sig.iter().zip(&schema.check_constraints).all(|((n, e), ck)| {
+                    n == &ck.name && e == &ck.expr_sql
+                })
+        };
+        let plan = if let Some(hit) = cache.get(&fp).filter(|p| matches_schema(p)) {
+            hit
+        } else {
+            let scope = rio::table_scope(schema, None);
+            let mut items = Vec::with_capacity(schema.check_constraints.len());
+            for ck in &schema.check_constraints {
+                let expr = rio::parse_single_expr(&ck.expr_sql)?;
+                let pred = ex::CompiledPred::try_compile(&expr, &scope);
+                items.push((ck.name.clone(), pred, expr));
+            }
+            let p = Arc::new(CheckPlan {
+                col_sig: schema.columns.iter().map(|c| (c.col_id, c.name.clone(), c.collation)).collect(),
+                checks_sig: schema.check_constraints.iter().map(|ck| (ck.name.clone(), ck.expr_sql.clone())).collect(),
+                scope,
+                items,
+            });
+            cache.insert(fp, p.clone());
+            p
+        };
+        for (name, pred, expr) in &plan.items {
+            let violates = match pred {
+                Some(cp) => cp.eval_3vl(row)? == Some(false),
+                None => {
+                    let val = ex::eval_expr(expr, row, &plan.scope)?;
+                    !val.is_null() && val.as_bool() == Some(false)
+                }
+            };
+            go!(bail violates => DbError::CheckConstraintViolation(format!("Check constraint '{name}' is violated")));
         }
         Ok(())
     };
@@ -157,7 +221,7 @@ fns! {
                 let vals = pick(&cdec.2, &cidxs); let casted = cast_norm_all(parent, &lk.1, &vals).ok_or_else(|| fk_err(fk, &child.name))?;
                 let pk_sig = cd::encode_pk_suffix(&casted); go!(cont cache.contains(&pk_sig));
                 go!(bail !lk.exists(ctx, tx, (&vals, &casted, &pk_sig), Some(bb), false).await? => fk_err(fk, &child.name));
-                if cache.len() < 4096 { cache.insert(pk_sig); }
+                if cache.len() < 262_144 && ctx.qos.try_alloc((pk_sig.len() + 48) as u64).is_ok() { cache.insert(pk_sig); }
             }
             go!(brk !more); cur = next_cursor(&last_k);
         }
@@ -297,12 +361,36 @@ fns! {
             }
             go!(cont all_epks.is_empty()); let self_upd: HashMap<_, _> = if ch.table_id == parent.table_id {
                 transitions.iter().filter_map(|&(o, n)| { n.map(|nr| (rio::encode_table_pk_suffix(parent, nr), (o, nr))) }).collect()
-            } else { Default::default() }; let (mut staged, mut dels) = (Vec::new(), Vec::new()); for epk in all_epks {
+            } else { Default::default() };
+            // O(N+M) FK cascade lookup maps: avoid O(N*M) linear `sp.3.iter().find(...)` per child row!
+            let spec_maps: Vec<Option<HashMap<Vec<EqKey>, usize>>> = specs.iter().map(|sp| {
+                let safe = !sp.3.iter().any(|(ov, _)| ov.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_))))
+                    && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob | Dt::Date | Dt::DateTime | Dt::Timestamp | Dt::TimestampFsp(_)));
+                safe.then(|| {
+                    let mut m = HashMap::with_capacity(sp.3.len());
+                    for (idx, (ov, _)) in sp.3.iter().enumerate() {
+                        let k: Vec<EqKey> = ov.iter().zip(&sp.1).map(|(v, &ri)| EqKey::from_datum(v, parent.columns[ri].collation)).collect();
+                        m.entry(k).or_insert(idx);
+                    }
+                    m
+                })
+            }).collect();
+            let mut lk_buf: Vec<EqKey> = Vec::new();
+            let (mut staged, mut dels) = (Vec::new(), Vec::new()); for epk in all_epks {
                 let rk = row_key(ctx, &ch, &epk); let Some((old_c, crow)) = reload_locked(ctx, tx, &ch, rk.clone(), &epk).await?
-                else { continue }; let (mut upd, mut matched, mut do_del) = (crow.clone(), false, false); for sp in &specs {
+                else { continue }; let (mut upd, mut matched, mut do_del) = (crow.clone(), false, false); for (si, sp) in specs.iter().enumerate() {
                     if let Some(&(oo, on)) = self_upd.get(&epk) && sp.2.iter().any(|&i| !col_eq(&oo[i], &on[i], ch.columns[i].collation))
                     { continue; }
-                    let Some((_, nv_opt)) = sp.3.iter().find(|(ov, _)| fk_row_eq(&crow, &sp.2, ov, parent, &sp.1)) else { continue }; matched = true;
+                    let hit_pair = if let Some(ref map) = spec_maps[si] {
+                        if sp.2.iter().any(|&ci| crow[ci].is_null()) { None } else {
+                            lk_buf.clear();
+                            lk_buf.extend(sp.2.iter().zip(&sp.1).map(|(&ci, &ri)| EqKey::from_datum(&crow[ci], parent.columns[ri].collation)));
+                            map.get(&lk_buf).map(|&idx| &sp.3[idx]).filter(|(ov, _)| fk_row_eq(&crow, &sp.2, ov, parent, &sp.1))
+                        }
+                    } else {
+                        sp.3.iter().find(|(ov, _)| fk_row_eq(&crow, &sp.2, ov, parent, &sp.1))
+                    };
+                    let Some((_, nv_opt)) = hit_pair else { continue }; matched = true;
                     match if nv_opt.is_some() { sp.0.on_update } else { sp.0.on_delete } {
                         Ra::Restrict | Ra::NoAction => return Err(DbError::ForeignKeyReferenced(
                             format!("{} (`{}` references `{}`)", sp.0.name, ch.name, parent.name),

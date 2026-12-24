@@ -336,6 +336,17 @@ impl<'a> ExecCtx<'a> {
                     }
                     Ok(cur.unwrap_or_default())
                 }
+                Ap::IndexMerge { branches } => {
+                    let mut merged = BTreeSet::new();
+                    for br in branches {
+                        let sub_pks = Box::pin(self.scan_pks(t, s, br, (ts, None), false)).await?;
+                        for pk in sub_pks {
+                            merged.insert(pk);
+                            check_scan_limit(merged.len(), max_s)?;
+                        }
+                    }
+                    Ok(merged.into_iter().collect())
+                }
                 _ => unreachable!(),
             }
         }

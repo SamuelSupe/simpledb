@@ -120,11 +120,6 @@ impl TsoServer {
         }
         Err(g.0.saturating_add(2))
     }
-    pub fn try_allocate_batch_fast(&self, count: u32) -> Option<DbResult<(GlobalTs, u32)>> {
-        if self.is_fenced() { return Some(Err(unavail("TSO fenced"))); }
-        let mut g = self.1.lock();
-        Self::try_alloc_from_state(&mut g, self.0.1.now_ms(), count.clamp(1, 65_536)).ok().map(Ok)
-    }
     pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
         let count = count.clamp(1, 65_536);
         for _ in 0..4 {
@@ -148,7 +143,6 @@ pub struct TsoBatchClient(Arc<TsoServer>);
 impl TsoBatchClient {
     fns! {
         pub fn from_local(server: Arc<TsoServer>, _wait_us: u64) -> Self => Self(server);
-        pub fn local_server(&self) -> Option<&Arc<TsoServer>> => Some(&self.0);
         pub fn shutdown(&self) => self.0.shutdown();
         pub fn advance_at_least(&self, ts: u64) => self.0.advance_at_least(GlobalTs(ts));
         pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> => self.0.allocate_batch(count.clamp(1, 65_536)).await;

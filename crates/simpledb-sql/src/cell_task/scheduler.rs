@@ -54,11 +54,90 @@ pub(super) fn probe_workers() -> (usize, Option<SemaphorePermit<'static>>) {
 }
 
 #[derive(Default)]
-pub(super) struct CancelWorkers(pub Vec<tokio::task::AbortHandle>);
+pub(crate) struct CancelWorkers(pub Vec<tokio::task::AbortHandle>);
 impl Drop for CancelWorkers {
     fn drop(&mut self) {
         for worker in &self.0 {
             worker.abort();
         }
     }
+}
+
+pub(crate) struct ReleaseBudgetOnDrop(pub Option<CellBudget>);
+impl Drop for ReleaseBudgetOnDrop {
+    fn drop(&mut self) {
+        if let Some(wb) = self.0.take() {
+            wb.release_partition();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_morsels(
+    perc: &PercolatorStorage,
+    tid: TenantId,
+    table_id: u32,
+    sk: &Bytes,
+    ek: &Bytes,
+    read_ts: u64,
+    workers: usize,
+    prof: Option<&QueryProfileCounters>,
+) -> DbResult<Vec<(Bytes, Bytes)>> {
+    if workers > 1 {
+        let target_morsels = (workers * 8).min(64);
+        let splits = perc.split_row_ranges(tid, table_id, sk, ek, target_morsels).await?;
+        if splits.len() > 1 {
+            perc.check_range_read_locks(tid, table_id, sk, ek, read_ts)?;
+            if let Some(p) = prof {
+                p.scan_parallel_workers
+                    .fetch_add(workers.min(splits.len()) as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(splits)
+    } else {
+        Ok(vec![(sk.clone(), ek.clone())])
+    }
+}
+
+pub(crate) async fn drain_morsel_workers<T, E>(
+    handles: Vec<tokio::task::JoinHandle<Result<(T, CellBudget), E>>>,
+    cancel: &CancelWorkers,
+    panic_label: &str,
+    mut on_err: impl FnMut(&mut Option<E>, E),
+    mut on_panic: impl FnMut(String) -> E,
+) -> Result<Vec<(T, CellBudget)>, E> {
+    let mut results = Vec::with_capacity(handles.len());
+    let mut failure: Option<E> = None;
+    for h in handles {
+        match h.await {
+            Ok(Ok((val, wb))) => {
+                if failure.is_some() {
+                    wb.release_partition();
+                } else {
+                    results.push((val, wb));
+                }
+            }
+            Ok(Err(e)) => {
+                on_err(&mut failure, e);
+                for ah in &cancel.0 {
+                    ah.abort();
+                }
+            }
+            Err(e) => {
+                if failure.is_none() {
+                    failure = Some(on_panic(format!("{panic_label}: {e}")));
+                    for ah in &cancel.0 {
+                        ah.abort();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(e) = failure {
+        for (_, wb) in results {
+            wb.release_partition();
+        }
+        return Err(e);
+    }
+    Ok(results)
 }

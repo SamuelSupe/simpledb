@@ -27,7 +27,7 @@ pub enum AccessPath {
     PkPointGet { pk_vals: Vec<D> }, PkMultiPointGet { pk_vals_list: Vec<Vec<D>> },
     PkRangeScan { eq_prefix: Vec<D>, low: Rb<D>, high: Rb<D> }, IndexScan { index: Idx, eq_prefix: Vec<D>, low: Rb<D>, high: Rb<D> },
     IndexMultiPointScan { index: Idx, prefix_list: Vec<Vec<D>> }, MultiValuedIndexScan { index: Idx, low: Rb<JV>, high: Rb<JV> },
-    InvertedIndexScan { index: Idx, preds: Vec<InvertedPred> }, TableScan,
+    InvertedIndexScan { index: Idx, preds: Vec<InvertedPred> }, IndexMerge { branches: Vec<AccessPath> }, TableScan,
 }
 impl AccessPath {
     pub fn describe(&self, t: &str, pb: usize) -> String {
@@ -45,6 +45,7 @@ impl AccessPath {
             InvertedIndexScan { index: i, preds: ps } => {
                 let s = ps.first().map_or("$", ip); ("InvertedIndexScan", format!(" USING {}, path={s}", i.name))
             }
+            IndexMerge { branches } => ("IndexMerge", format!(", branches={}", branches.len())),
             TableScan if pb > 0 => ("TableScan", format!(", pruned_blobs={pb}")), TableScan => ("TableScan", String::new()),
         }; format!("{k}({t}{x})")
     }
@@ -104,7 +105,24 @@ pub(crate) fn comparison_key(c: &Col, v: &D) -> Option<D> { norm_eq(v, &c.data_t
 pub fn choose_access_path(s: &Schema, f: Option<&E>) -> AccessPath { choose_access_path_for(s, None, f) }
 pub fn choose_access_path_for(s: &Schema, r: Option<&str>, f: Option<&E>) -> AccessPath { LogicalScan::bind(s, r, f).access_path() }
 pub(crate) fn eval_const(e: &E) -> Option<D> { is_deterministic_expr(e).then(|| eval_expr(e, &[], &RowScope::default()).ok())? }
-pub(crate) fn find_col_eq_for(c: &[&E], r: Option<&str>, k: &str, cc: C) -> Option<D> { find_eq(c, |e| is_col_ref_for(e, r, k), Some(cc)) }
+pub(crate) fn find_col_eq_for(c: &[&E], r: Option<&str>, k: &str, cc: C) -> Option<D> {
+    find_eq(c, |e| is_col_ref_for(e, r, k), Some(cc)).or_else(|| {
+        c.iter().find_map(|&x| {
+            let E::BinaryOp { left, op: Op::Eq, right } = unwrap_nested(x) else { return None };
+            let (E::Tuple(ls), E::Tuple(rs)) = (unwrap_nested(left), unwrap_nested(right)) else { return None };
+            if ls.len() != rs.len() || ls.is_empty() { return None; }
+            for (a, b) in ls.iter().zip(rs) {
+                if is_col_ref_for(a, r, k) && no_conflict(&[a, b], cc)
+                    && let Some(v) = eval_const(b).filter(|v| !v.is_null())
+                { return Some(v); }
+                if is_col_ref_for(b, r, k) && no_conflict(&[a, b], cc)
+                    && let Some(v) = eval_const(a).filter(|v| !v.is_null())
+                { return Some(v); }
+            }
+            None
+        })
+    })
+}
 pub(crate) fn exact_eq_cast(d: &D, ty: &DT) -> Option<D> { exact_eq_cast_for_collation(d, ty, C::Utf8mb4Bin) }
 fn eq_pfx<'a>(s: &'a Schema, r: Option<&str>, k: &[String], pfxs: &[Option<u32>], c: &[&E], g: bool) -> EqPfx<'a> {
     let mut pfx = Vec::new(); for (slot, cn) in k.iter().enumerate() {
@@ -134,11 +152,159 @@ pub(crate) fn match_col_sequence_bounds_pfx(s: &Schema, r: Option<&str>, cols: &
 pub(crate) fn match_col_sequence_in_list(s: &Schema, r: Option<&str>, cols: &[String], cs: &[&E]) -> Option<(usize, Vec<Vec<D>>)> {
     match_col_sequence_in_list_pfx(s, r, cols, &[], cs)
 }
+fn match_tuple_in_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Option<u32>], cs: &[&E]) -> Option<(usize, Vec<Vec<D>>)> {
+    let mut best: Option<(usize, Vec<Vec<D>>)> = None;
+    let try_update = |best: &mut Option<(usize, Vec<Vec<D>>)>, w: usize, mut ts: Vec<Vec<D>>| {
+        if w == 0 || ts.len() > MAX_MULTI_POINT_KEYS { return; }
+        ts.sort(); ts.dedup();
+        if best.as_ref().is_none_or(|(bw, bt)| w > *bw || (w == *bw && ts.len() < bt.len())) {
+            *best = Some((w, ts));
+        }
+    };
+    let map_lhs = |fs: &[E]| -> Option<Vec<(usize, &Col, Option<u32>)>> {
+        let w = fs.len();
+        if w == 0 || w > cols.len() { return None; }
+        let mut perm = Vec::with_capacity(w);
+        for (slot, cn) in cols[..w].iter().enumerate() {
+            let col = &s.columns[s.column_index(cn)?];
+            if matches!(col.data_type, DT::Enum(_) | DT::Json) { return None; }
+            let pos = fs.iter().position(|fe| is_col_ref_for(fe, r, cn) && !explicit_collation_conflicts(fe, col.collation))?;
+            if perm.iter().any(|&(p, _, _)| p == pos) { return None; }
+            perm.push((pos, col, pfxs.get(slot).copied().flatten()));
+        }
+        Some(perm)
+    };
+    for &c in cs {
+        match unwrap_nested(c) {
+            E::In { expr: t, target: InTarget::List(ls), negated: false, .. } if ls.len() <= MAX_MULTI_POINT_KEYS => {
+                let E::Tuple(fs) = unwrap_nested(t) else { continue };
+                let Some(perm) = map_lhs(fs) else { continue };
+                let w = perm.len();
+                let mut out = Vec::with_capacity(ls.len());
+                let mut valid = true;
+                for item in ls {
+                    let E::Tuple(vs) = unwrap_nested(item) else { valid = false; break; };
+                    if vs.len() != w { valid = false; break; }
+                    let mut tup = Vec::with_capacity(w);
+                    let mut row_null = false;
+                    for &(pos, col, pfx_len) in &perm {
+                        if explicit_collation_conflicts(&vs[pos], col.collation) { valid = false; break; }
+                        let Some(v) = eval_const(&vs[pos]) else { valid = false; break; };
+                        if v.is_null() { row_null = true; break; }
+                        if matches!(v, D::Jsonb(_)) { valid = false; break; }
+                        let Some(nv) = norm_eq_pfx(&v, &col.data_type, col.collation, pfx_len) else { row_null = true; break; };
+                        tup.push(nv);
+                    }
+                    if !valid { break; }
+                    if !row_null { out.push(tup); }
+                }
+                if valid { try_update(&mut best, w, out); }
+            }
+            E::BinaryOp { op: Op::Or, .. } => {
+                // DNF composite keys: `(c1 = v1 AND c2 = v2) OR (c1 = v3 AND c2 = v4) ...`
+                if cols.len() >= 2 {
+                    let mut branches = Vec::new();
+                    collect_or_branches(c, &mut branches);
+                    if (2..=MAX_MULTI_POINT_KEYS).contains(&branches.len()) {
+                        // Determine max prefix width satisfied by ALL OR branches
+                        let mut b_conjs: Vec<Vec<&E>> = Vec::with_capacity(branches.len());
+                        for br in &branches {
+                            let mut v = Vec::new();
+                            collect_and_conjuncts(br, &mut v);
+                            b_conjs.push(v);
+                        }
+                        let mut w = cols.len();
+                        let mut out = Vec::new();
+                        'width: while w >= 2 {
+                            out.clear();
+                            let mut col_meta = Vec::with_capacity(w);
+                            for (slot, cn) in cols[..w].iter().enumerate() {
+                                let Some(ci) = s.column_index(cn) else { w -= 1; continue 'width; };
+                                let col = &s.columns[ci];
+                                if matches!(col.data_type, DT::Enum(_) | DT::Json) { w -= 1; continue 'width; }
+                                col_meta.push((col, pfxs.get(slot).copied().flatten()));
+                            }
+                            let mut all_ok = true;
+                            for bc in &b_conjs {
+                                let mut tup = Vec::with_capacity(w);
+                                for &(col, pfx_len) in &col_meta {
+                                    let Some(v) = find_col_eq_for(bc, r, &col.name, col.collation) else { all_ok = false; break; };
+                                    if matches!(v, D::Jsonb(_)) { all_ok = false; break; }
+                                    let Some(nv) = norm_eq_pfx(&v, &col.data_type, col.collation, pfx_len) else { tup.clear(); break; };
+                                    tup.push(nv);
+                                }
+                                if !all_ok { break; }
+                                if tup.len() == w { out.push(tup); }
+                            }
+                            if all_ok {
+                                try_update(&mut best, w, out);
+                                break;
+                            }
+                            w -= 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some((t, set, false)) = parse_tuple_in_set_call(c)
+                    && !set.complete_needs_exact
+                    && set.complete_rows.len() <= MAX_MULTI_POINT_KEYS
+                    && let E::Tuple(fs) = unwrap_nested(t)
+                    && let Some(perm) = map_lhs(fs)
+                {
+                    let coll_ok = perm.iter().all(|&(pos, col, _)| {
+                        set.rhs_colls.get(pos).is_none_or(|&(rc, rco)| {
+                            !(rco == Coercibility::Explicit && rc != col.collation) && (!rc.normalizes_keys() || rc == col.collation)
+                        })
+                    });
+                    if coll_ok {
+                        let w = perm.len();
+                        let mut out = Vec::with_capacity(set.complete_rows.len());
+                        for row in &set.complete_rows {
+                            let mut tup = Vec::with_capacity(w);
+                            let mut ok = true;
+                            for &(pos, col, pfx_len) in &perm {
+                                let Some(nv) = row.get(pos).and_then(|v| norm_eq_pfx(v, &col.data_type, col.collation, pfx_len)) else {
+                                    ok = false; break;
+                                };
+                                tup.push(nv);
+                            }
+                            if ok { out.push(tup); }
+                        }
+                        try_update(&mut best, w, out);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+pub(crate) fn collect_or_branches<'a>(expr: &'a E, out: &mut Vec<&'a E>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match unwrap_nested(cur) {
+            E::BinaryOp { left, op: Op::Or, right } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            other => out.push(other),
+        }
+    }
+}
 pub(crate) fn match_col_sequence_in_list_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Option<u32>], cs: &[&E]) -> Option<(usize, Vec<Vec<D>>)> {
-    let (pfx, c) = eq_pfx(s, r, cols, pfxs, cs, false)?; let c = c?;
-    let tail_pfx = pfxs.get(pfx.len()).copied().flatten();
-    let vs = find_col_in_list_for_pfx(cs, r, &c.name, &c.data_type, c.collation, tail_pfx)?;
-    let mut ts: Vec<_> = vs.into_iter().map(|v| [pfx.as_slice(), &[v]].concat()).collect(); ts.sort(); ts.dedup(); Some((pfx.len() + 1, ts))
+    let single = eq_pfx(s, r, cols, pfxs, cs, false).and_then(|(pfx, c)| {
+        let c = c?;
+        let tail_pfx = pfxs.get(pfx.len()).copied().flatten();
+        let vs = find_col_in_list_for_pfx(cs, r, &c.name, &c.data_type, c.collation, tail_pfx)?;
+        let mut ts: Vec<_> = vs.into_iter().map(|v| [pfx.as_slice(), &[v]].concat()).collect();
+        ts.sort(); ts.dedup();
+        Some((pfx.len() + 1, ts))
+    });
+    let tuple = match_tuple_in_pfx(s, r, cols, pfxs, cs);
+    match (single, tuple) {
+        (Some(a), Some(b)) => Some(if b.0 > a.0 || (b.0 == a.0 && b.1.len() < a.1.len()) { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 pub fn collect_referenced_col_ids(s: &Schema, es: &[&E], star: bool) -> Option<HashSet<u16>> {
     go!(req !star); let mut ids: HashSet<_> = s.pk_col_indices().into_iter().map(|i| s.columns[i].col_id).collect();

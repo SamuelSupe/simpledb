@@ -211,8 +211,6 @@ pub async fn apply_row_update(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, old_epk:
     }
     write_row_and_indexes_with_epk(c, tx, s, new_r, Some((old_r, old_c)), Some(old_epk)).await
 };
-pub async fn write_row_and_indexes(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row, old: Option<(&Row, &[Cell])>) -> DbResult<i64> =>
-    { write_row_and_indexes_with_epk(c, tx, s, r, old, None).await };
 pub async fn write_row_and_indexes_with_epk(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row,
     old: Option<(&Row, &[Cell])>, pre: Option<&[u8]>) -> DbResult<i64> => {
     let (tid, tbl) = (c.scoped.tenant_id(), s.table_id); let owned = pre.is_none().then(|| encode_table_pk_suffix(s, r));

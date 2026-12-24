@@ -11,7 +11,7 @@ struct Pair {
 }
 
 #[inline]
-fn dt_hash_domain(dt: &DataType) -> u8 {
+fn dt_hash_domain(dt: &DataType) -> Option<u8> {
     match dt {
         DataType::Boolean
         | DataType::TinyInt
@@ -26,23 +26,25 @@ fn dt_hash_domain(dt: &DataType) -> u8 {
         | DataType::Double
         | DataType::Decimal { .. }
         | DataType::Year
-        | DataType::Bit(_) => 0,
+        | DataType::Bit(_) => Some(0),
         DataType::Date
         | DataType::DateTime
         | DataType::Timestamp
         | DataType::DateTimeFsp(_)
-        | DataType::TimestampFsp(_)
-        | DataType::Time
-        | DataType::TimeFsp(_) => 1,
-        DataType::Varchar(_) | DataType::Text | DataType::Enum(_) => 2,
-        DataType::Blob => 3,
-        DataType::Json => 4,
+        | DataType::TimestampFsp(_) => Some(1),
+        // I-REL-COLTYPE-SOUND: `DataType::Text` is overloaded in `rel_plan.rs` as the fallback
+        // for unknown/computed/aggregate expressions (e.g. `MIN(date_col)`), so only concrete
+        // `Varchar`/`Enum`/`Time` columns (all stored as `Datum::String`) guarantee String domain `Some(2)`.
+        DataType::Varchar(_) | DataType::Enum(_) | DataType::Time | DataType::TimeFsp(_) => Some(2),
+        DataType::Text => None,
+        DataType::Blob => Some(3),
+        DataType::Json => Some(4),
     }
 }
 
 fn expr_hash_domain(e: &E, step: &EvalStep, cols: &[RelCol]) -> Option<u8> {
     if let EvalStep::Col(ci) = step {
-        return cols.get(*ci).map(|c| dt_hash_domain(&c.data_type));
+        return cols.get(*ci).and_then(|c| dt_hash_domain(&c.data_type));
     }
     match e {
         E::Value(v) => match &v.value {
@@ -63,7 +65,7 @@ fn expr_hash_domain(e: &E, step: &EvalStep, cols: &[RelCol]) -> Option<u8> {
                 _ => None,
             }
         }
-        E::Cast { data_type, .. } => ex::sql_type_to_data_type(data_type).ok().map(|dt| dt_hash_domain(&dt)),
+        E::Cast { data_type, .. } => ex::sql_type_to_data_type(data_type).ok().and_then(|dt| dt_hash_domain(&dt)),
         _ => None,
     }
 }
@@ -166,7 +168,7 @@ impl MatchKeys {
                 if right.len() != 1 {
                     return Err(sem(format!("Operand should contain 1 column(s), got {}", right.len())));
                 }
-                (EvalStep::Col(0), right[0].collation, Some(dt_hash_domain(&right[0].data_type)))
+                (EvalStep::Col(0), right[0].collation, dt_hash_domain(&right[0].data_type))
             } else {
                 let r = parse_single_expr(r)?;
                 let rs = EvalStep::compile(&r, &scopes[1]);
@@ -252,13 +254,22 @@ pub struct GroupStage {
     limit: Option<usize>,
     offset: usize,
     distinct: bool,
+    partition_safe: bool,
 }
 impl GroupStage {
     pub fn compile(input: &[RelCol], sql: &str, scalars: &HashMap<String, Datum>) -> DbResult<Option<Self>> {
+        Self::compile_with_colls(input, sql, scalars, &HashMap::new())
+    }
+    pub fn compile_with_colls(
+        input: &[RelCol],
+        sql: &str,
+        scalars: &HashMap<String, Datum>,
+        scalar_colls: &HashMap<String, Collation>,
+    ) -> DbResult<Option<Self>> {
         let (stmt, _) = dp::get_or_cache_stmt(sql, true)?;
         let St::Query(q) = stmt.as_ref() else { return Ok(None) };
         let mut query = q.clone();
-        substitute_scalars(&mut query, scalars);
+        substitute_scalars_with_colls(&mut query, scalars, scalar_colls);
         let Se::Select(sel) = query.body.as_ref() else {
             return Ok(None);
         };
@@ -300,6 +311,9 @@ impl GroupStage {
         };
         let (limit, offset) = dp::extract_limit_offset(&query)?;
         let distinct = sel.distinct.is_some();
+        let partition_safe = agg.group_steps.iter().all(|step| {
+            matches!(step, EvalStep::Col(ci) if input.get(*ci).and_then(|c| dt_hash_domain(&c.data_type)).is_some())
+        });
         Ok(Some(Self {
             scope,
             pred,
@@ -310,6 +324,7 @@ impl GroupStage {
             limit,
             offset,
             distinct,
+            partition_safe,
         }))
     }
     pub fn cols(&self) -> &[RelCol] {
@@ -341,6 +356,9 @@ impl GroupStage {
         }
     }
     pub fn partition(&self, row: &[Datum]) -> DbResult<u64> {
+        if !self.partition_safe {
+            return Ok(0);
+        }
         let mut h = FastKeyHasher::default();
         for (s, &c) in self.agg.group_steps.iter().zip(&self.agg.group_colls) {
             EqKey::from_datum(&s.eval(row, &self.scope)?, c).hash(&mut h);
@@ -374,6 +392,13 @@ impl GroupStage {
     }
 }
 pub fn substitute_scalars<N: a::VisitMut>(node: &mut N, values: &HashMap<String, Datum>) {
+    substitute_scalars_with_colls(node, values, &HashMap::new());
+}
+pub fn substitute_scalars_with_colls<N: a::VisitMut>(
+    node: &mut N,
+    values: &HashMap<String, Datum>,
+    colls: &HashMap<String, Collation>,
+) {
     if values.is_empty() {
         return;
     }
@@ -381,7 +406,11 @@ pub fn substitute_scalars<N: a::VisitMut>(node: &mut N, values: &HashMap<String,
         if let E::Identifier(id) = e
             && let Some(val) = values.get(&id.value)
         {
-            *e = ex::datum_to_ast_expr(val);
+            let lit = ex::datum_to_ast_expr(val);
+            *e = match (val, colls.get(&id.value).copied()) {
+                (Datum::String(_) | Datum::Enum(..), Some(coll)) => ex::wrap_column_collation(lit, coll),
+                _ => lit,
+            };
         }
         Continue(())
     });

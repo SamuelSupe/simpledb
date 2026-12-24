@@ -140,7 +140,10 @@ impl DistributedQuery for NativeQueries {
                     let mut row_buf: Row = Vec::with_capacity(fast.num_schema_cols);
                     let mut blobs = Vec::new();
                     let mut has_blob = false;
-                    for (_, raw_val) in &entries {
+                    for (idx, (_, raw_val)) in entries.iter().enumerate() {
+                        if (idx & 255) == 0 {
+                            qos.check_deadline()?;
+                        }
                         simpledb_common::codec::decode_row_into_slice(
                             raw_val,
                             fast.num_schema_cols,
@@ -162,6 +165,7 @@ impl DistributedQuery for NativeQueries {
                                 out_row.push(std::mem::replace(&mut row_buf[ci], Datum::Null));
                             }
                         }
+                        qos.try_alloc(simpledb_sql::qos::approx_row_bytes(&out_row))?;
                         rows.push(out_row);
                     }
                     if !has_blob {
@@ -260,7 +264,6 @@ impl DistributedQuery for NativeQueries {
                     plan,
                     ts,
                     ReadPreference::Primary,
-                    None,
                     Some(t),
                     Some(pushdown),
                 )
@@ -383,7 +386,6 @@ impl DistributedQuery for NativeQueries {
                     *root,
                     ts,
                     ReadPreference::Primary,
-                    None,
                     Some(t),
                 )
                 .await?
@@ -394,7 +396,6 @@ impl DistributedQuery for NativeQueries {
                     other,
                     ts,
                     ReadPreference::Primary,
-                    None,
                     Some(t),
                     precompiled_select,
                 )
@@ -419,12 +420,24 @@ pub(crate) struct DistributedRuntime {
 }
 /// Explicit transactions use the engine's own transactional overlay. The
 /// read-only relational fanout cannot be constructed with staged mutations.
-pub(crate) enum StagedMap {}
-impl StagedMap {
-    pub(crate) fn is_empty(&self) -> bool {
-        match *self {}
+/// I-3: Sort RANGE partition entries by logical upper-bound order in `ranges`,
+/// NOT by `partition_id` (which becomes non-monotonic after `SPLIT PARTITION`).
+pub fn sort_range_partitions_logical<T>(
+    entries: &mut [(u32, T)],
+    ranges: &[simpledb_catalog::RangePartitionDef],
+    desc: bool,
+) {
+    entries.sort_by_key(|(pid, _)| {
+        ranges
+            .iter()
+            .position(|r| r.partition_id == *pid)
+            .unwrap_or(usize::MAX)
+    });
+    if desc {
+        entries.reverse();
     }
 }
+
 pub(crate) fn meta_target(m: &GlobalTableMeta) -> TableTarget {
     TableTarget {
         tenant: m.tenant_slug.clone(),
@@ -439,14 +452,6 @@ pub(crate) fn meta_target(m: &GlobalTableMeta) -> TableTarget {
 }
 
 impl DistributedRuntime {
-    pub(crate) fn collect_overlay(
-        v: &StagedMap,
-        _db: &str,
-        _table: &str,
-        _cid: &str,
-    ) -> Vec<simpledb_storage::PercolatorMutation> {
-        match *v {}
-    }
     pub(crate) fn build_query_qos(&self, _slug: &str, _t: Option<&TenantContext>) -> QueryQos {
         self.qos.clone()
     }
@@ -692,16 +697,28 @@ impl DistributedRuntime {
         .buffer_unordered(16)
     }
 
+    fn push_checked_cell_rows(&self, reply: DistRpcResp, all_rows: &mut Vec<Row>) -> DbResult<()> {
+        self.qos.check_deadline()?;
+        let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows { rows, .. }) = reply else {
+            return Err(DbError::WriterFenced);
+        };
+        for r in &rows {
+            self.qos
+                .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
+        }
+        all_rows.extend(rows);
+        Ok(())
+    }
+
     pub(crate) async fn execute_read_plan(
         &self,
         slug: &str,
         p: DistributedPlan,
         ts: u64,
         pref: ReadPreference,
-        staged: Option<&StagedMap>,
         tenant: Option<&TenantContext>,
     ) -> DbResult<ExecutionOutput> {
-        self.execute_read_plan_with_select(slug, p, ts, pref, staged, tenant, None)
+        self.execute_read_plan_with_select(slug, p, ts, pref, tenant, None)
             .await
     }
     #[allow(clippy::too_many_arguments)]
@@ -711,7 +728,6 @@ impl DistributedRuntime {
         p: DistributedPlan,
         ts: u64,
         pref: ReadPreference,
-        _staged: Option<&StagedMap>,
         _tenant: Option<&TenantContext>,
         precompiled_select: Option<cell_task::NativeSelectPushdown>,
     ) -> DbResult<ExecutionOutput> {
@@ -759,18 +775,7 @@ impl DistributedRuntime {
                             })
                             .buffer_unordered(conc);
                         while let Some(reply) = results.try_next().await? {
-                            self.qos.check_deadline()?;
-                            let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
-                                rows, ..
-                            }) = reply
-                            else {
-                                return Err(DbError::WriterFenced);
-                            };
-                            for r in &rows {
-                                self.qos
-                                    .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
-                            }
-                            all_rows.extend(rows);
+                            self.push_checked_cell_rows(reply, &mut all_rows)?;
                         }
                     } else {
                         let need_cap = (!pushdown.distinct)
@@ -794,7 +799,7 @@ impl DistributedRuntime {
                             && dedup_cells.len() > 1
                             && let Some(&(proj_i, desc, _)) = pushdown.order_by.first()
                             && let Some(part) = &meta.schema.partition
-                            && let simpledb_catalog::PartitionStrategy::Range { column, .. } =
+                            && let simpledb_catalog::PartitionStrategy::Range { column, ranges } =
                                 &part.strategy
                             && let Some(col_ci) = meta.schema.column_index(column)
                             && !meta.schema.columns[col_ci].collation.normalizes_keys()
@@ -803,20 +808,15 @@ impl DistributedRuntime {
                                 DistReadOp::CellTask(_, None, spec)
                                     if spec.scan.columns.get(proj_i) == Some(&col_ci) =>
                                 {
-                                    Some(desc)
+                                    Some((desc, ranges))
                                 }
                                 _ => None,
                             }
                         } else {
                             None
                         };
-                        if let (Some(cap), Some(desc)) = (need_cap, range_order_desc) {
-                            // RANGE partitions are strictly ordered; probe in partition order
-                            // and stop as soon as `offset + limit` rows are collected.
-                            dedup_cells.sort_by_key(|(pid, _)| *pid);
-                            if desc {
-                                dedup_cells.reverse();
-                            }
+                        if let (Some(cap), Some((desc, ranges))) = (need_cap, range_order_desc) {
+                            sort_range_partitions_logical(&mut dedup_cells, ranges, desc);
                             for (_, cid) in dedup_cells {
                                 if all_rows.len() >= cap {
                                     break;
@@ -840,18 +840,7 @@ impl DistributedRuntime {
                                 let reply = self
                                     .partial_read_retry(&meta, None, &cid, ts, pref, req_op)
                                     .await?;
-                                let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
-                                    rows,
-                                    ..
-                                }) = reply
-                                else {
-                                    return Err(DbError::WriterFenced);
-                                };
-                                for r in &rows {
-                                    self.qos
-                                        .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
-                                }
-                                all_rows.extend(rows);
+                                self.push_checked_cell_rows(reply, &mut all_rows)?;
                             }
                         } else if let Some(cap) = need_cap
                             && pushdown.order_by.is_empty()
@@ -901,18 +890,7 @@ impl DistributedRuntime {
                                             op.clone(),
                                         )
                                         .await?;
-                                    let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
-                                        rows,
-                                        ..
-                                    }) = reply
-                                    else {
-                                        return Err(DbError::WriterFenced);
-                                    };
-                                    for r in &rows {
-                                        self.qos
-                                            .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
-                                    }
-                                    all_rows.extend(rows);
+                                    self.push_checked_cell_rows(reply, &mut all_rows)?;
                                 } else {
                                     let mut results = stream::iter(batch)
                                         .map(|cid| {
@@ -924,20 +902,7 @@ impl DistributedRuntime {
                                         })
                                         .buffer_unordered(16);
                                     while let Some(reply) = results.try_next().await? {
-                                        self.qos.check_deadline()?;
-                                        let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
-                                            rows,
-                                            ..
-                                        }) = reply
-                                        else {
-                                            return Err(DbError::WriterFenced);
-                                        };
-                                        for r in &rows {
-                                            self.qos.try_alloc(
-                                                simpledb_sql::qos::approx_row_bytes(r),
-                                            )?;
-                                        }
-                                        all_rows.extend(rows);
+                                        self.push_checked_cell_rows(reply, &mut all_rows)?;
                                         if all_rows.len() >= cap {
                                             break;
                                         }
@@ -947,19 +912,7 @@ impl DistributedRuntime {
                         } else {
                             let mut results = self.fanout_cells(&meta, targets, ts, pref, op);
                             while let Some(reply) = results.try_next().await? {
-                                self.qos.check_deadline()?;
-                                let DistRpcResp::CellTask(cell_task::CellTaskOutput::Rows {
-                                    rows,
-                                    ..
-                                }) = reply
-                                else {
-                                    return Err(DbError::WriterFenced);
-                                };
-                                for r in &rows {
-                                    self.qos
-                                        .try_alloc(simpledb_sql::qos::approx_row_bytes(r))?;
-                                }
-                                all_rows.extend(rows);
+                                self.push_checked_cell_rows(reply, &mut all_rows)?;
                             }
                         }
                     }
@@ -1144,7 +1097,6 @@ impl Input {
         scan: JoinScan,
         ts: u64,
         pref: ReadPreference,
-        _staged: Option<&StagedMap>,
         sequential: bool,
         qos: &QueryQos,
     ) -> DbResult<(Self, bool)> {

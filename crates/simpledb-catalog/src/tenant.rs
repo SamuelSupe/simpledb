@@ -14,12 +14,35 @@ use simpledb_common::{
 };
 use simpledb_storage::{StorageEngine, WriteOp};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub const MAX_TENANT_QUERY_TIMEOUT_MS: u64 = 86_400_000;
+const AUTH_MISS_WINDOW: Duration = Duration::from_secs(1);
+const AUTH_MISS_PER_SLUG_LIMIT: u32 = 8;
+const AUTH_MISS_GLOBAL_LIMIT: u32 = 32;
+const AUTH_MISS_MAX_SLUGS: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecheckKeyResult {
+    /// Key hash matched the cached `TenantMeta` for this slug.
+    CachedHit,
+    /// Key missed local cache, within miss-refresh budget (may refresh from Meta).
+    AllowRefresh,
+    /// Invalid tenant slug or invalid API key syntax (rejected without hitting Meta).
+    Invalid,
+    /// Key missed local cache and exceeded miss-refresh rate limit (rejected without hitting Meta).
+    RateLimited,
+}
+
 fn sanitize_quota(mut q: TenantQuota) -> TenantQuota { q.max_query_timeout_ms = q.max_query_timeout_ms.min(MAX_TENANT_QUERY_TIMEOUT_MS); q }
 pub fn hash_api_key(raw: &str) -> String { hex::encode(Sha256::digest(raw.as_bytes())) }
+pub fn is_valid_api_key_format(raw: &str) -> bool {
+    raw.starts_with("smdb_")
+        && (16..=128).contains(&raw.len())
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 pub fn is_valid_tenant_slug(slug: &str) -> bool {
     !slug.is_empty() && slug.len() <= 64 && slug.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
@@ -50,6 +73,7 @@ fn build_ctx(
     TenantContext {
         tenant_id: m.tenant_id, tenant_slug: m.slug.clone(), role, quota: m.quota.clone(),
         migrating_read_only: m.status == TenantStatus::MigratingReadOnly, principal, rbac_roles, grants, enforce_rbac,
+        privilege_ceiling: None,
     }
 }
 macro_rules! tr_fns {
@@ -66,11 +90,70 @@ macro_rules! tr_fns {
 pub struct TenantRegistry {
     engine: Arc<dyn StorageEngine>, cache_by_slug: DashMap<String, (u64, Arc<TenantMeta>)>,
     list_cache: RwLock<Option<(u64, Arc<Vec<TenantMeta>>)>>, write_mu: Mutex<()>,
+    miss_budget: DashMap<String, (Instant, u32)>,
+    global_miss: parking_lot::Mutex<(Instant, u32)>,
 }
 
 impl TenantRegistry {
     pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
-        Arc::new(Self { engine, cache_by_slug: DashMap::new(), list_cache: RwLock::new(None), write_mu: Mutex::new(()) })
+        let now = Instant::now();
+        Arc::new(Self {
+            engine,
+            cache_by_slug: DashMap::new(),
+            list_cache: RwLock::new(None),
+            write_mu: Mutex::new(()),
+            miss_budget: DashMap::new(),
+            global_miss: parking_lot::Mutex::new((now, 0)),
+        })
+    }
+    /// SEC-8: Bounded per-slug and global miss-refresh rate limiter preventing unauthenticated
+    /// invalid-key/unknown-slug floods from exhausting Meta Raft TSO capacity.
+    pub fn allow_auth_miss_refresh(&self, slug: &str) -> bool {
+        let now = Instant::now();
+        {
+            let mut g = self.global_miss.lock();
+            if now.duration_since(g.0) >= AUTH_MISS_WINDOW {
+                *g = (now, 1);
+            } else if g.1 >= AUTH_MISS_GLOBAL_LIMIT {
+                return false;
+            } else {
+                g.1 += 1;
+            }
+        }
+        if self.miss_budget.len() >= AUTH_MISS_MAX_SLUGS {
+            self.miss_budget.retain(|_, (ts, _)| now.duration_since(*ts) < AUTH_MISS_WINDOW);
+            if self.miss_budget.len() >= AUTH_MISS_MAX_SLUGS {
+                self.miss_budget.clear();
+            }
+        }
+        let mut entry = self.miss_budget.entry(slug.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) >= AUTH_MISS_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 >= AUTH_MISS_PER_SLUG_LIMIT {
+            false
+        } else {
+            entry.1 += 1;
+            true
+        }
+    }
+    /// Zero-TSO pre-authentication check for API keys prior to allocating a Meta snapshot.
+    pub fn precheck_cached_api_key(&self, slug: &str, raw_key: &str) -> PrecheckKeyResult {
+        if !is_valid_tenant_slug(slug) || !is_valid_api_key_format(raw_key) {
+            return PrecheckKeyResult::Invalid;
+        }
+        let h = hash_api_key(raw_key);
+        if let Some(entry) = self.cache_by_slug.get(slug) {
+            let meta = &entry.value().1;
+            if meta.api_keys.iter().any(|k| const_time_eq(k.key_hash.as_bytes(), h.as_bytes())) {
+                return PrecheckKeyResult::CachedHit;
+            }
+        }
+        if self.allow_auth_miss_refresh(slug) {
+            PrecheckKeyResult::AllowRefresh
+        } else {
+            PrecheckKeyResult::RateLimited
+        }
     }
     async fn mutate_tenant<R>(&self, slug: &str, f: impl FnOnce(&mut TenantMeta) -> DbResult<R>) -> DbResult<(TenantMeta, R)> {
         self.check_writable()?; let _w = self.write_mu.lock().await; let mut meta = self.load_at(slug, self.engine.visible_lsn())
@@ -106,13 +189,37 @@ impl TenantRegistry {
         pub async fn delete_tenant(slug: &str) -> DbResult<TenantId> => { self.check_writable()?; if !self.engine.supports_drop_tenant() { return Err(DbError::Unsupported("tenant deletion is not supported in native Multi-Raft mode; suspend the tenant instead".into())); } if slug == DEFAULT_TENANT_SLUG { return Err(DbError::Forbidden("cannot delete built-in default tenant".into())); } let _w = self.write_mu.lock().await; let mut meta = self.load_at(slug, self.engine.visible_lsn()).await?.ok_or_else(|| DbError::TenantNotFound(slug.into()))?; meta.status = TenantStatus::Deleting; let sk = encode_tenant_slug_key(slug); self.engine.commit_batch(0, vec![put_json(sk.clone(), &meta)?], Durability::Sync).await?; self.evict(slug); self.engine.drop_tenant(meta.tenant_id).await?; self.engine.commit_batch(0, vec![WriteOp::Delete { key: sk }], Durability::Sync).await?; self.evict(slug); Ok(meta.tenant_id) };
     }
     pub async fn authenticate(&self, slug: &str, raw_key: Option<&str>, auth_on: bool) -> DbResult<TenantContext> {
-        let meta = match self.resolve_active_meta(slug, false).await {
+        let mut meta = match self.resolve_active_meta(slug, false).await {
             Ok(m) => m, Err(DbError::TenantNotFound(_)) if !auth_on && slug == DEFAULT_TENANT_SLUG => { return Ok(TenantContext::default_tenant()); }
             Err(e) => return Err(e),
         }; let (role, principal, rbac_roles, grants) = match raw_key {
             Some(raw) => {
-                let h = hash_api_key(raw); let rec = meta.api_keys.iter().find(|k| const_time_eq(k.key_hash.as_bytes(), h.as_bytes()))
-                    .ok_or_else(|| DbError::Unauthorized("invalid tenant API key".into()))?;
+                if !is_valid_api_key_format(raw) {
+                    return Err(DbError::Unauthorized("invalid tenant API key".into()));
+                }
+                let h = hash_api_key(raw);
+                let find_rec = |m: &TenantMeta| m.api_keys.iter().find(|k| const_time_eq(k.key_hash.as_bytes(), h.as_bytes())).cloned();
+                let rec = match find_rec(&meta) {
+                    Some(r) => r,
+                    None => {
+                        // SEC-8: Guard miss-refresh against unauthenticated TSO exhaustion.
+                        if !self.allow_auth_miss_refresh(slug) {
+                            return Err(DbError::Unauthorized("invalid tenant API key".into()));
+                        }
+                        // Cross-node coherence (INV-AUTH-1): on an API key miss under a lazy/cached frame,
+                        // force a linearizable snapshot before rejecting with Unauthorized.
+                        self.engine.ensure_snapshot().await?;
+                        let (ep, rlsn, mlsn) = (self.engine.cluster_meta_epoch(), self.engine.visible_lsn(), self.engine.cluster_meta_lsn());
+                        let fresh = self.load_at(slug, rlsn).await?.map(Arc::new)
+                            .ok_or_else(|| DbError::TenantNotFound(slug.into()))?;
+                        if self.meta_cacheable(ep, rlsn, mlsn) { self.cache_insert(slug.into(), ep, fresh.clone(), false); }
+                        if !matches!(fresh.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) {
+                            return Err(DbError::TenantSuspended(slug.into()));
+                        }
+                        meta = fresh;
+                        find_rec(&meta).ok_or_else(|| DbError::Unauthorized("invalid tenant API key".into()))?
+                    }
+                };
                 let eff = if !rec.rbac_roles.is_empty() || !rec.grants.is_empty() {
                     resolve_tenant_grants(&meta, &rec.rbac_roles, &rec.grants)
                 } else { Vec::new() }; (rec.role, format!("apikey:{}", rec.key_id), rec.rbac_roles.clone(), eff)
@@ -120,6 +227,46 @@ impl TenantRegistry {
             None if auth_on => { return Err(DbError::Unauthorized("missing Authorization Bearer API key".into())); }
             None => (ApiKeyRole::ReadWrite, "anonymous".into(), Vec::new(), Vec::new()),
         }; let enforce = !rbac_roles.is_empty() || !grants.is_empty(); Ok(build_ctx(&meta, role, principal, rbac_roles, grants, enforce))
+    }
+    /// SEC-2: Re-validate an authenticated `TenantContext` against live `TenantMeta` so
+    /// suspended tenants, revoked API keys, and downgraded RBAC roles take effect immediately
+    /// (including on in-flight write finalization and interactive `/v1/tx/commit`).
+    pub fn revalidate_live_context(&self, meta: &TenantMeta, ctx: &TenantContext) -> DbResult<TenantContext> {
+        if !matches!(meta.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) {
+            return Err(DbError::TenantSuspended(meta.slug.clone()));
+        }
+        if meta.tenant_id != ctx.tenant_id {
+            return Err(DbError::Unauthorized("tenant identity mismatch".into()));
+        }
+        if let Some(kid) = ctx.principal.strip_prefix("apikey:") {
+            let rec = meta
+                .api_keys
+                .iter()
+                .find(|k| k.key_id == kid)
+                .ok_or_else(|| DbError::Unauthorized("API key has been revoked".into()))?;
+            let eff = if !rec.rbac_roles.is_empty() || !rec.grants.is_empty() {
+                resolve_tenant_grants(meta, &rec.rbac_roles, &rec.grants)
+            } else {
+                Vec::new()
+            };
+            let enforce = !rec.rbac_roles.is_empty() || !rec.grants.is_empty();
+            Ok(build_ctx(meta, rec.role, ctx.principal.clone(), rec.rbac_roles.clone(), eff, enforce))
+        } else if ctx.principal.starts_with("oidc:") {
+            let direct: Vec<RbacGrant> = if ctx.rbac_roles.is_empty() {
+                ctx.grants.clone()
+            } else {
+                let mut re = resolve_tenant_grants(meta, &ctx.rbac_roles, &[]);
+                if re.is_empty() && !ctx.grants.is_empty() {
+                    re = ctx.grants.clone();
+                }
+                re
+            };
+            let rw = direct.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select));
+            let role = if rw { ApiKeyRole::ReadWrite } else { ApiKeyRole::ReadOnly };
+            Ok(build_ctx(meta, role, ctx.principal.clone(), ctx.rbac_roles.clone(), direct, ctx.enforce_rbac))
+        } else {
+            Ok(build_ctx(meta, ctx.role, ctx.principal.clone(), ctx.rbac_roles.clone(), ctx.grants.clone(), ctx.enforce_rbac))
+        }
     }
     /// Re-validate a Router-signed `TenantContext` against live `TenantMeta`, re-deriving
     /// effective `role`, `rbac_roles`, `grants`, and `quota` so RBAC/quota mutations take effect immediately.

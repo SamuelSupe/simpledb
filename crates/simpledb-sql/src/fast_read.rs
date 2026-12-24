@@ -425,18 +425,32 @@ afns! {
         scoped.visit_puts(pfx, &end, lsn, &mut |k, v| {
             seen += 1; g!(if seen & 63 == 0 && Instant::now() >= dl => Err(to_err()));
             g!(if seen > max_s => Err(scan_err(max_s))); g!(if seen <= off => Ok(true));
-            let sfx = |m| k.get(pfx.len()..).ok_or_else(|| cor(m)); let (rem, eq_val) = match &mode {
-                CovMode::Inv(eq) => (sfx("short inverted index key")?, eq.clone()), CovMode::BTree(uniq, needs_v, norm_k, eq, norm) => {
+            let sfx = |m| k.get(pfx.len()..).ok_or_else(|| cor(m));
+            let (rem, eq_owned): (&[u8], Option<Datum>) = match &mode {
+                CovMode::Inv(_) => (sfx("short inverted index key")?, None),
+                CovMode::BTree(uniq, needs_v, norm_k, eq, norm) => {
                     let val = match (*needs_v, *norm_k, v.as_ref()) {
-                        (false, _, _) => Datum::Null, (true, false, _) => (*eq).clone(),
-                        (true, true, [1]) => (*norm).clone(), (true, true, [2, r @ ..]) => {
-                            let e = |_| cor("invalid utf8 in CI index payload"); Datum::String(std::str::from_utf8(r).map_err(e)?.into())
+                        (false, _, _) => None,
+                        (true, false, _) => Some((*eq).clone()),
+                        (true, true, [1]) => Some((*norm).clone()),
+                        (true, true, [2, r @ ..]) => {
+                            let e = |_| cor("invalid utf8 in CI index payload");
+                            Some(Datum::String(std::str::from_utf8(r).map_err(e)?.into()))
                         }
                         _ => { fb = true; return Ok(false); }
-                    }; let r = if *uniq { v.as_ref() } else { sfx("short btree index key")? }; (r, val)
+                    };
+                    let r = if *uniq { v.as_ref() } else { sfx("short btree index key")? };
+                    (r, val)
                 }
-            }; let pks = decode_pks(rem, meta.3)?;
-            let proj = |p: &Option<usize>| p.map_or_else(|| eq_val.clone(), |i| pks[i].clone()); let row: Vec<_> = meta.4.iter().map(proj).collect();
+            };
+            let eq_ref: &Datum = match (&mode, &eq_owned) {
+                (CovMode::Inv(eq), _) => eq,
+                (_, Some(v)) => v,
+                _ => &Datum::Null,
+            };
+            let pks = decode_pks(rem, meta.3)?;
+            let proj = |p: &Option<usize>| p.map_or_else(|| eq_ref.clone(), |i| pks[i].clone());
+            let row: Vec<_> = meta.4.iter().map(proj).collect();
             mem.charge(approx_row_bytes(&row))?; rows.push(row); Ok(lim.is_none_or(|l| rows.len() < l))
         }).await?; Ok((!fb).then(|| rows_out(&meta.5, rows, lsn)))
     };
@@ -467,8 +481,45 @@ afns! {
             ResolvedPlan::Unsupported => return Ok(None), ResolvedPlan::TableScan(t) | ResolvedPlan::BTreeEqLookup(t, ..) => &t.0,
             ResolvedPlan::CoveringInvEq(m, ..) | ResolvedPlan::CoveringBTreeEq(m, ..) => &m.0,
         }; tenant.check_privilege(eff_db, Some(tname), Privilege::Select)?;
+        let empty = |c: &[ColumnMeta]| Ok(Some(rows_out(c, Vec::new(), snap_lsn)));
+        // Zero-allocation fast path for single-PK point SELECT (`SELECT ... WHERE pk = ?`):
+        // avoids BytesMut key alloc, TenantScopedStorage clone, and FastMemGuard DashMap+Arc clones!
+        if let (ResolvedPlan::TableScan(ts), FastKind::SingleColEq(_, _, arg)) = (&entry.3, kind) {
+            let pk = g!(some eval_typed(arg, params, &ts.2) => Ok(None));
+            g!(if lim == Some(0) || off > 0 => empty(&ts.7));
+            let mut stack_k = [0u8; 24];
+            let heap_k: Bytes;
+            let k_slice: &[u8] = match pk {
+                Datum::Int64(v) => {
+                    stack_k[0] = cd::NS_TENANT;
+                    stack_k[1..9].copy_from_slice(&tid.to_be_bytes());
+                    stack_k[9] = cd::TENANT_NS_DATA;
+                    stack_k[10..14].copy_from_slice(&ts.1.to_be_bytes());
+                    stack_k[14] = cd::DATA_TAG_ROW;
+                    stack_k[15] = 2u8; // MC_INT64
+                    stack_k[16..24].copy_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
+                    &stack_k
+                }
+                _ => {
+                    heap_k = cd::encode_row_key(tid, ts.1, std::slice::from_ref(&pk));
+                    &heap_k
+                }
+            };
+            let raw = engine.get_raw(k_slice, snap_lsn).await?;
+            let Some(raw) = raw else { return empty(&ts.7); };
+            let r = cd::decode_projected_row(&raw, ts.3, &ts.4, &ts.5, ts.6)?;
+            let row = g!(some r => Ok(None));
+            let rb = approx_row_bytes(&row);
+            if rb > tenant.quota.max_query_memory_bytes {
+                return Err(DbError::QueryLimitExceeded(format!(
+                    "query memory quota exceeded ({rb} > {} bytes)",
+                    tenant.quota.max_query_memory_bytes
+                )));
+            }
+            return Ok(Some(rows_out(&ts.7, vec![row], snap_lsn)));
+        }
         let scoped = TenantScopedStorage::new(engine.clone(), tid); let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
-        let opt = (off, lim, max_scan, deadline, snap_lsn); let empty = |c: &[ColumnMeta]| Ok(Some(rows_out(c, Vec::new(), snap_lsn)));
+        let opt = (off, lim, max_scan, deadline, snap_lsn);
         let rk = |t, v: &Datum| cd::encode_row_key(tid, t, std::slice::from_ref(v)); match (&entry.3, kind) {
             (ResolvedPlan::TableScan(ts), FastKind::SingleColEq(_, _, arg)) => {
                 let pk = g!(some eval_typed(arg, params, &ts.2) => Ok(None)); g!(if lim == Some(0) || off > 0 => empty(&ts.7));
@@ -625,6 +676,9 @@ pub(crate) async fn execute_fast_lease_point_read(
         return Ok(None);
     }
     let (ep, _) = engine.tenant_catalog_meta(tid);
+    if ep == 0 {
+        return Ok(None);
+    }
     let Some(entry) = tpl.cached(tid, ep, eff_db) else {
         return Ok(None);
     };
@@ -637,7 +691,7 @@ pub(crate) async fn execute_fast_lease_point_read(
         return Ok(None);
     };
     let rk = cd::encode_row_key(tid, ts.1, std::slice::from_ref(&pk));
-    let Some((read_ts, raw)) = engine.try_fast_lease_point_get(&rk, min_lsn).await? else {
+    let Some((read_ts, raw)) = engine.try_fast_lease_point_get(&rk, ep, min_lsn).await? else {
         return Ok(None);
     };
     let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
@@ -681,6 +735,9 @@ pub(crate) async fn execute_fast_lease_range_read(
         return Ok(None);
     }
     let (ep, _) = engine.tenant_catalog_meta(tid);
+    if ep == 0 {
+        return Ok(None);
+    }
     let Some(entry) = tpl.cached(tid, ep, eff_db) else {
         return Ok(None);
     };
@@ -710,7 +767,7 @@ pub(crate) async fn execute_fast_lease_range_read(
     }
     let mask_opt = ts.5.iter().any(|&b| !b).then_some(ts.5.as_slice());
     let Some((read_ts, kvs)) = engine
-        .try_fast_lease_range_limit(&sk, &ek, limit, *rev, mask_opt, min_lsn)
+        .try_fast_lease_range_limit(&sk, &ek, limit, *rev, mask_opt, ep, min_lsn)
         .await?
     else {
         return Ok(None);

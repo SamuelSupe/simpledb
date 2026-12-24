@@ -196,4 +196,166 @@ proptest! {
         }
         let dcs = CompiledSchema::compile(&deep_schema); let err = dcs.validate_value(&deep_val).unwrap_err(); prop_assert_eq!(err.keyword, "maxDepth");
     }
+    // BUG-Q2 (I-PATCH-SIMULTANEOUS): Multi-assignment `codec::patch_encoded_row` evaluates every
+    // SET RHS against the pre-update row (matching simultaneous SQL semantics + exact overflow checks).
+    #[test]
+    fn prop_patch_encoded_row_simultaneous_eval_and_overflow(
+        init_a in prop_oneof![Just(None), (-128i64..=127).prop_map(Some)],
+        init_b in -1000i64..=1000,
+        ops in prop::collection::vec(
+            prop_oneof![
+                (0u16..=1, -120i64..=120, any::<bool>()).prop_map(|(c, d, sub)| (c, true, d, sub)),
+                (0u16..=1, -120i64..=120).prop_map(|(c, v)| (c, false, v, false)),
+            ],
+            1..=5,
+        ),
+    ) {
+        use simpledb_common::codec::{RowColPatch, decode_row_cells, encode_row_inline_datums, patch_encoded_row, StoredCell};
+        let a_datum = init_a.map_or(Datum::Null, Datum::Int64);
+        let orig = vec![a_datum, Datum::Int64(init_b)];
+        let raw = encode_row_inline_datums(&orig);
+        let bounds = [(i8::MIN as i64, i8::MAX as i64, false), (i64::MIN, i64::MAX, true)];
+        let patches: Vec<RowColPatch> = ops.iter().map(|&(c, is_delta, val, sub)| {
+            let (min, max, not_null) = bounds[c as usize];
+            if is_delta {
+                RowColPatch::IntDelta { col_idx: c, delta: val, sub, min, max, not_null }
+            } else {
+                RowColPatch::SetDatum { col_idx: c, value: Datum::Int64(val) }
+            }
+        }).collect();
+        // Simultaneous SQL reference oracle: every IntDelta reads from `orig[c]`, writes to `exp[c]`.
+        let mut exp = orig.clone();
+        let mut exp_err = false;
+        for &(c, is_delta, val, sub) in &ops {
+            let ci = c as usize;
+            let (min, max, not_null) = bounds[ci];
+            if is_delta {
+                match &orig[ci] {
+                    Datum::Null => {
+                        if not_null { exp_err = true; break; }
+                        exp[ci] = Datum::Null;
+                    }
+                    Datum::Int64(cur) => {
+                        let next = if sub { cur.checked_sub(val) } else { cur.checked_add(val) }
+                            .filter(|&v| v >= min && v <= max);
+                        match next {
+                            Some(n) => exp[ci] = Datum::Int64(n),
+                            None => { exp_err = true; break; }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                exp[ci] = Datum::Int64(val);
+            }
+        }
+        let got = patch_encoded_row(&raw, 2, &patches);
+        if exp_err {
+            prop_assert!(got.is_err(), "expected range/null error for orig={:?} ops={:?}, got={:?}", orig, ops, got);
+        } else {
+            let patched = got.unwrap().expect("inline row must patch");
+            let cells = decode_row_cells(&patched).unwrap();
+            let got_datums: Vec<Datum> = cells.into_iter().map(|c| match c { StoredCell::Inline(d) => d, _ => panic!() }).collect();
+            prop_assert_eq!(got_datums, exp, "patch_encoded_row diverged from simultaneous SQL oracle");
+        }
+    }
+    // BUG-Q11f (I-6): `eval_raw_cell` `StrIn` (>8 items, `ascii_ci = true`) never returns false
+    // Yes/No on non-ASCII inputs or non-ASCII literal sets, and matches case-insensitive ASCII oracle.
+    #[test]
+    fn prop_raw_str_in_non_ascii_and_ci_oracle(
+        mut vals in prop::collection::vec("[a-zA-Z0-9_\\[\\]\\^\\\\`]{1,6}", 9..16),
+        inject_non_ascii in any::<bool>(),
+        probe in prop_oneof!["[a-zA-Z0-9_\\[\\]\\^\\\\`]{1,6}", Just("café".to_string()), Just("上海".to_string())],
+        pad_space in any::<bool>(),
+    ) {
+        use simpledb_common::codec::{RawMatch, RawPredCond, encode_row_inline_datums, eval_raw_row_preds_exact, RawColPred};
+        for s in &mut vals {
+            if pad_space { *s = s.trim_end_matches(' ').to_string(); }
+            *s = s.to_ascii_uppercase();
+        }
+        if inject_non_ascii {
+            vals.push("CAFÉ".into());
+        }
+        vals.sort();
+        vals.dedup();
+        let row = encode_row_inline_datums(&[Datum::String(probe.clone())]);
+        let preds = [RawColPred {
+            col_idx: 0,
+            cond: RawPredCond::StrIn { vals: vals.clone(), ascii_ci: true, pad_space },
+        }];
+        let res = eval_raw_row_preds_exact(&row, &preds, 0).unwrap();
+        if inject_non_ascii || !probe.is_ascii() {
+            prop_assert_eq!(res, RawMatch::NeedsFallback, "non-ASCII StrIn (>8, ascii_ci) must fall back safely");
+        } else {
+            let p_norm = if pad_space { probe.trim_end_matches(' ') } else { probe.as_str() }.to_ascii_uppercase();
+            let exp = if vals.binary_search(&p_norm).is_ok() { RawMatch::ExactMatch } else { RawMatch::Reject };
+            prop_assert_eq!(res, exp);
+        }
+    }
+
+    // SEC-12: `decode_binary_query_resp` MUST reject crafted OOM-amplification headers
+    // (`col_n >> actual_columns` / tiny `rlen`) cleanly without pre-allocating gigabytes.
+    #[test]
+    fn prop_sec12_decode_binary_query_resp_rejects_oom_amplification(
+        fake_cols in 500u32..=500_000u32,
+        row_count in 1u32..=16u32,
+    ) {
+        use simpledb_common::codec::decode_binary_query_resp;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SDBR");
+        buf.push(1); // version
+        buf.push(0); // flags
+        buf.extend_from_slice(&0u64.to_le_bytes()); // rows_affected
+        buf.extend_from_slice(&0u64.to_le_bytes()); // last_insert_id
+        buf.extend_from_slice(&1u64.to_le_bytes()); // lsn
+        buf.extend_from_slice(&1u64.to_le_bytes()); // durable_lsn
+        buf.extend_from_slice(&1u16.to_le_bytes()); // 1 real column
+        buf.extend_from_slice(&1u16.to_le_bytes()); // name len = 1
+        buf.push(b'a');
+        buf.extend_from_slice(&3u16.to_le_bytes()); // type len = 3
+        buf.extend_from_slice(b"INT");
+        buf.extend_from_slice(&row_count.to_le_bytes());
+        // Crafted row: claims `rlen = 4` bytes containing `col_n = fake_cols`!
+        for _ in 0..row_count {
+            buf.extend_from_slice(&4u32.to_le_bytes()); // rlen
+            buf.extend_from_slice(&fake_cols.to_le_bytes()); // bogus cell count
+        }
+        let raw = bytes::Bytes::from(buf);
+        let res = decode_binary_query_resp(&raw);
+        prop_assert!(res.is_err(), "crafted OOM-amplification binary query resp must be rejected");
+    }
+
+    // SEC-3 + SEC-7: `TenantContext::with_privilege_ceiling` enforces exact intersection
+    // `invoker ∩ definer` and `is_tenant_admin` rejects table-scoped Admin grants.
+    #[test]
+    fn prop_sec3_sec7_privilege_ceiling_intersection_and_admin_scope(
+        inv_tbl in prop_oneof![Just("*"), Just("t1"), Just("t*")],
+        def_tbl in prop_oneof![Just("*"), Just("t1"), Just("t2")],
+        probe_tbl in prop_oneof![Just("t1"), Just("t2"), Just("other")],
+        inv_priv in prop_oneof![Just(simpledb_common::Privilege::Select), Just(simpledb_common::Privilege::Insert), Just(simpledb_common::Privilege::Admin)],
+        def_priv in prop_oneof![Just(simpledb_common::Privilege::Select), Just(simpledb_common::Privilege::Insert)],
+    ) {
+        use simpledb_common::{ApiKeyRole, Privilege, RbacGrant, TenantContext};
+        let mut inv = TenantContext::default_tenant();
+        inv.enforce_rbac = true;
+        inv.role = ApiKeyRole::ReadWrite;
+        inv.grants = vec![RbacGrant { database: "default".into(), table: inv_tbl.into(), privileges: vec![inv_priv] }];
+        let mut def = TenantContext::default_tenant();
+        def.enforce_rbac = true;
+        def.role = ApiKeyRole::ReadWrite;
+        def.grants = vec![RbacGrant { database: "default".into(), table: def_tbl.into(), privileges: vec![def_priv] }];
+
+        // SEC-7: Table-scoped Admin on `default.t1` or `default.t*` is NEVER a tenant admin.
+        if inv_priv == Privilege::Admin && inv_tbl != "*" {
+            prop_assert!(!inv.is_tenant_admin(), "table-scoped Admin must not be tenant admin");
+        }
+        // SEC-3: Intersected context grants privilege p iff BOTH invoker and definer grant p.
+        let eff = inv.with_privilege_ceiling(def.clone());
+        for p in [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Ddl] {
+            let exp = inv.check_privilege("default", Some(probe_tbl), p).is_ok()
+                && def.check_privilege("default", Some(probe_tbl), p).is_ok();
+            let got = eff.check_privilege("default", Some(probe_tbl), p).is_ok();
+            prop_assert_eq!(got, exp, "ceiling intersection mismatch for priv={:?} tbl={}", p, probe_tbl);
+        }
+    }
 }

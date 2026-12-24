@@ -246,6 +246,8 @@ pub struct TableRouteHint {
     pub db: String,
     pub table: String,
     pub col: String,
+    #[serde(default)]
+    pub unsigned_bigint: bool,
     pub strategy: RouteStrategyHint,
     pub placements: Vec<(u32, String)>,
 }

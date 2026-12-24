@@ -259,6 +259,8 @@ pub(crate) struct InMemoryGroupAgg {
     groups: GroupBuckets,
     group_count: usize,
     rows_fed: usize,
+    col_flags: Vec<u8>,
+    exact: bool,
     key_scratch: Vec<EqKey>,
     val_scratch: Vec<D>,
     post_scope: RowScope,
@@ -500,10 +502,11 @@ impl InMemoryGroupAgg {
             Vec::new()
         };
 
+        let col_flags = vec![0u8; group_colls.len()];
         Ok((
             Self {
                 group_steps, group_colls, agg_specs, groups: GroupBuckets::default(), group_count: 0,
-                rows_fed: 0, key_scratch: Vec::new(), val_scratch: Vec::new(),
+                rows_fed: 0, col_flags, exact: false, key_scratch: Vec::new(), val_scratch: Vec::new(),
                 post_scope, proj_exprs, proj_steps, having_pred, order_exprs, order_steps,
             },
             cols, colls, hidden_order,
@@ -515,13 +518,37 @@ impl InMemoryGroupAgg {
         budget.tick(self.rows_fed)?;
         self.val_scratch.clear();
         self.key_scratch.clear();
-        for (gs, &gc) in self.group_steps.iter().zip(&self.group_colls) {
-            let v = gs.eval(row, scope)?;
-            self.key_scratch.push(EqKey::from_datum(&v, gc));
-            self.val_scratch.push(v);
+        for gs in &self.group_steps {
+            self.val_scratch.push(gs.eval(row, scope)?);
+        }
+        // I-EQKEY-SQL-EQ: If mixed cross-variant values (e.g. Date vs String, Bytes vs Enum)
+        // appear in a group key, consolidate buckets so `datums_eq_collated` merges them accurately.
+        if !self.exact && ex::update_exact_col_flags(&self.val_scratch, &self.group_colls, &mut self.col_flags) {
+            self.exact = true;
+            let old = std::mem::take(&mut self.groups);
+            let mut merged = Vec::with_capacity(self.group_count);
+            for (_, bucket) in old {
+                merged.extend(bucket);
+            }
+            if !merged.is_empty() {
+                self.groups.insert(Vec::new(), merged);
+            }
+        }
+        if !self.exact {
+            for (v, &gc) in self.val_scratch.iter().zip(&self.group_colls) {
+                self.key_scratch.push(EqKey::from_datum(v, gc));
+            }
         }
         let accs = if let Some(bucket) = self.groups.get_mut(&self.key_scratch) {
-            if let Some(p) = bucket.iter().position(|(ex, _)| datums_eq_collated(ex, &self.val_scratch, &self.group_colls)) {
+            let mut found = None;
+            for (bi, (ex, _)) in bucket.iter().enumerate() {
+                if (bi & 255) == 0 { budget.tick(bi)?; }
+                if datums_eq_collated(ex, &self.val_scratch, &self.group_colls) {
+                    found = Some(bi);
+                    break;
+                }
+            }
+            if let Some(p) = found {
                 &mut bucket[p].1
             } else {
                 if self.group_count >= MAX_DIST_CELL_ROWS {
@@ -561,6 +588,8 @@ impl InMemoryGroupAgg {
     pub(crate) fn finish_and_reset_into(&mut self, budget: &mut CellBudget, out: &mut Vec<Row>) -> DbResult<()> {
         let groups = std::mem::take(&mut self.groups);
         let group_count = std::mem::take(&mut self.group_count);
+        self.col_flags.fill(0);
+        self.exact = false;
         let mut entries: Vec<(Vec<D>, Vec<AccState>)> = Vec::with_capacity(group_count.max(1));
         for (_, bucket) in groups { entries.extend(bucket); }
         if entries.is_empty() && self.group_steps.is_empty() {

@@ -33,9 +33,12 @@ use read_replies::{Probe, ReadReplies};
 const HDR_PLAIN: usize = 8 + 8 + 16 + 8;
 const FRAME: usize = 32 + HDR_PLAIN;
 const MAX_FRAME_SKEW_MS: u64 = 60_000;
-const REPLAY_TTL_MS: u64 = MAX_FRAME_SKEW_MS + 5_000;
+// SEC-11: A frame with future skew `sent_ms = now + MAX_FRAME_SKEW_MS` remains within
+// the timestamp skew window until `now + 2 * MAX_FRAME_SKEW_MS`, so replay retention
+// MUST cover at least `2 * MAX_FRAME_SKEW_MS` plus safety margin.
+const REPLAY_TTL_MS: u64 = 2 * MAX_FRAME_SKEW_MS + 5_000;
 const REPLAY_SHARDS: usize = 16;
-const MAX_REPLAY_ENTRIES: usize = 524_288;
+const MAX_REPLAY_ENTRIES: usize = 1_048_576;
 const MAX_REPLAY_ENTRIES_PER_SHARD: usize = MAX_REPLAY_ENTRIES / REPLAY_SHARDS;
 const LIMIT: usize = 64 << 20;
 const PATH: &str = "/internal/v1/raft";
@@ -102,14 +105,32 @@ impl EndpointEntry {
 struct ReplayCache {
     seen: HashMap<(u64, Uuid), u64>,
     order: VecDeque<(u64, u64, u64, Uuid)>,
-    // Per-sender `(watermark_sent_ms, expires_at_now_ms)` for capacity-evicted frames.
-    evicted_watermark: HashMap<u64, (u64, u64)>,
 }
+type EvictedWatermarks = RwLock<HashMap<u64, (u64, u64)>>;
+
+#[inline]
+fn replay_shard_idx(from: u64, nonce: Uuid) -> usize {
+    let n = nonce.as_u128();
+    let mix = from
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (n as u64)
+        ^ ((n >> 64) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (mix as usize) & (REPLAY_SHARDS - 1)
+}
+
 impl ReplayCache {
-    fn check_and_insert(&mut self, from: u64, nonce: Uuid, sent_ms: u64, now_ms: u64) -> DbResult<()> {
+    fn check_and_insert(
+        &mut self,
+        watermarks: &EvictedWatermarks,
+        from: u64,
+        nonce: Uuid,
+        sent_ms: u64,
+        now_ms: u64,
+    ) -> DbResult<()> {
         let cutoff = now_ms.saturating_sub(REPLAY_TTL_MS);
-        while let Some(&(seen_ms, _orig_sent, f, n)) = self.order.front() {
-            if seen_ms >= cutoff {
+        while let Some(&(seen_ms, orig_sent, f, n)) = self.order.front() {
+            // Never expire an entry whose original timestamp is still inside the skew window.
+            if seen_ms >= cutoff || orig_sent.saturating_add(MAX_FRAME_SKEW_MS) >= now_ms {
                 break;
             }
             self.order.pop_front();
@@ -117,9 +138,13 @@ impl ReplayCache {
                 self.seen.remove(&(f, n));
             }
         }
-        if let Some(&(wm_sent, expires_at)) = self.evicted_watermark.get(&from) {
+        let wm_hit = watermarks.read().get(&from).copied();
+        if let Some((wm_sent, expires_at)) = wm_hit {
             if now_ms > expires_at {
-                self.evicted_watermark.remove(&from);
+                let mut w = watermarks.write();
+                if w.get(&from).is_some_and(|&(_, e)| now_ms > e) {
+                    w.remove(&from);
+                }
             } else if sent_ms <= wm_sent {
                 return Err(fault("replayed internal frame"));
             }
@@ -137,7 +162,8 @@ impl ReplayCache {
                     .saturating_add(MAX_FRAME_SKEW_MS)
                     .saturating_add(5_000);
                 if now_ms <= expires_at {
-                    let entry = self.evicted_watermark.entry(f).or_insert((0, 0));
+                    let mut w = watermarks.write();
+                    let entry = w.entry(f).or_insert((0, 0));
                     if orig_sent >= entry.0 {
                         *entry = (orig_sent, expires_at.max(entry.1));
                     }
@@ -173,6 +199,7 @@ struct Inner {
     client_factory: ClientFactory,
     pinned_clients: RwLock<HashMap<[u8; 32], Arc<[reqwest::Client; 3]>>>,
     replay: [parking_lot::Mutex<ReplayCache>; REPLAY_SHARDS],
+    replay_watermarks: EvictedWatermarks,
     budget: crate::CopyBudget,
     learner: RwLock<Option<(u64, u64)>>,
     replies: ReadReplies,
@@ -281,6 +308,7 @@ impl Network {
             client_factory,
             pinned_clients: Default::default(),
             replay: Default::default(),
+            replay_watermarks: Default::default(),
             budget: crate::CopyBudget::new(spec.scheduling.recovery_bytes_per_sec),
             learner: Default::default(),
             replies: ReadReplies::default(),
@@ -515,9 +543,9 @@ impl Network {
         if now_ms.abs_diff(sent_ms) > MAX_FRAME_SKEW_MS {
             return Err(fault("stale or future internal frame"));
         }
-        self.0.replay[(req.from as usize) & (REPLAY_SHARDS - 1)]
+        self.0.replay[replay_shard_idx(req.from, req.nonce)]
             .lock()
-            .check_and_insert(req.from, req.nonce, sent_ms, now_ms)?;
+            .check_and_insert(&self.0.replay_watermarks, req.from, req.nonce, sent_ms, now_ms)?;
         Ok(req)
     }
     pub fn reply(&self, path: &str, req: &Request, body: &[u8]) -> Vec<u8> {
@@ -1489,20 +1517,46 @@ mod tests {
     #[test]
     fn a6_replay_cache_evicted_watermark_expires_after_skew_window() {
         let mut cache = ReplayCache::default();
+        let wms = EvictedWatermarks::default();
         let now0 = 1_000_000u64;
-        // Fill shard past MAX_REPLAY_ENTRIES_PER_SHARD to trigger eviction watermark.
+        // Fill shard past MAX_REPLAY_ENTRIES_PER_SHARD within the skew window to trigger eviction watermark.
         for i in 0..=(MAX_REPLAY_ENTRIES_PER_SHARD as u64) {
+            let ts = now0 + (i / 10);
             cache
-                .check_and_insert(7, Uuid::new_v4(), now0 + i, now0 + i)
+                .check_and_insert(&wms, 7, Uuid::new_v4(), ts, ts)
                 .unwrap();
         }
         // Old timestamp at or below evicted watermark is rejected while watermark is live.
-        assert!(cache.check_and_insert(7, Uuid::new_v4(), now0, now0 + 100).is_err());
+        assert!(cache.check_and_insert(&wms, 7, Uuid::new_v4(), now0, now0 + 7_000).is_err());
         // Once now advances past watermark expiration (orig_sent + MAX_FRAME_SKEW_MS + 5_000),
         // watermark is cleared and does not permanently block sender 7.
         let after_exp = now0 + MAX_FRAME_SKEW_MS + 10_000;
-        assert!(cache.check_and_insert(7, Uuid::new_v4(), now0, after_exp).is_ok());
-        assert!(!cache.evicted_watermark.contains_key(&7));
+        assert!(cache.check_and_insert(&wms, 7, Uuid::new_v4(), now0, after_exp).is_ok());
+        assert!(!wms.read().contains_key(&7));
+    }
+
+    #[test]
+    fn sec11_replay_cache_blocks_future_skew_replay_and_shards_hot_sender() {
+        let mut cache = ReplayCache::default();
+        let wms = EvictedWatermarks::default();
+        let now0 = 10_000_000u64;
+        let nonce = Uuid::new_v4();
+        // Frame stamped at +MAX_FRAME_SKEW_MS (valid at now0, still inside skew window at now0 + 110_000).
+        let future_sent = now0 + MAX_FRAME_SKEW_MS;
+        cache.check_and_insert(&wms, 1, nonce, future_sent, now0).unwrap();
+        // Replay at +66s (previously bypassed 65s REPLAY_TTL_MS) AND at +115s MUST still fail!
+        for delta in [66_000u64, 90_000, 115_000, 2 * MAX_FRAME_SKEW_MS] {
+            assert!(
+                cache.check_and_insert(&wms, 1, nonce, future_sent, now0 + delta).is_err(),
+                "future-skewed frame replayed at +{delta}ms MUST be rejected"
+            );
+        }
+        // Single hot sender's traffic distributes across all REPLAY_SHARDS (not pinned to 1 shard).
+        let mut counts = [0usize; REPLAY_SHARDS];
+        for _ in 0..4096 {
+            counts[replay_shard_idx(1, Uuid::new_v4())] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 100), "expected uniform sharding: {counts:?}");
     }
 
     #[tokio::test]

@@ -62,9 +62,6 @@ pub(in crate::dist_rel) async fn try_execute(
     ctx: &BatchContext<'_>,
     plan: CompoundPlan,
 ) -> DbResult<Option<Batch>> {
-    if ctx.staged.is_some_and(|m| !m.is_empty()) {
-        return Ok(None);
-    }
     let (Some(fact), Some(header)) = (extract_leaf(&plan.fact), extract_leaf(&plan.header)) else {
         return Ok(None);
     };

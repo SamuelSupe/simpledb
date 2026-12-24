@@ -138,14 +138,14 @@ items! {
                 gcols = ge.iter().map(|e| expr_collation(e, sc)).collect();
                 let mut fast_map: HashMap<Vec<EqKey>, usize> = HashMap::new(); let mut col_flags = vec![0u8; gcols.len()];
                 let mut exact = false; for (ridx, r) in rows.iter().enumerate() {
-                    self.0.tick(ridx)?; let (mut raw_k, mut kb, mut hit_exact) = (Vec::with_capacity(ge.len()), 96u64, false);
-                    for (ci, e) in ge.iter().enumerate() {
+                    self.0.tick(ridx)?; let (mut raw_k, mut kb) = (Vec::with_capacity(ge.len()), 96u64);
+                    for e in ge {
                         let d = eval_expr(e, r, sc)?; kb = kb.saturating_add(approx_row_bytes(std::slice::from_ref(&d)));
-                        if gcols[ci].normalizes_keys() && matches!(d, D::Bytes(_) | D::Jsonb(_)) { hit_exact = true; }
-                        match d { D::Bytes(_) => col_flags[ci] |= 1, D::Enum(..) | D::Jsonb(_) => col_flags[ci] |= 2, _ => {} }
-                        if col_flags[ci] == 3 { hit_exact = true; }
                         raw_k.push(d);
                     }
+                    // R6-Q4 + I-EQKEY-SQL-EQ: Homogeneous Jsonb/Bytes stay on O(N) EqKey hash path;
+                    // switch to exact fallback ONLY when incompatible cross-variants coexist.
+                    let hit_exact = !exact && update_exact_col_flags(&raw_k, &gcols, &mut col_flags);
                     if !exact && hit_exact {
                         exact = true; fast_map.clear(); if group_keys.is_empty() && !groups_rows.is_empty() {
                             group_keys.reserve(groups_rows.len()); for g in &groups_rows {

@@ -151,11 +151,100 @@ pub(super) struct ScalarJoin {
     pub plan: RelPlan,
 }
 
+fn same_scalar_group_domain(a: &DataType, b: &DataType) -> bool {
+    matches!(
+        (a, b),
+        (
+            DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt,
+            DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt,
+        ) | (
+            DataType::UnsignedTinyInt
+                | DataType::UnsignedSmallInt
+                | DataType::UnsignedInt
+                | DataType::UnsignedBigInt,
+            DataType::UnsignedTinyInt
+                | DataType::UnsignedSmallInt
+                | DataType::UnsignedInt
+                | DataType::UnsignedBigInt,
+        ) | (
+            DataType::Varchar(_) | DataType::Text,
+            DataType::Varchar(_) | DataType::Text
+        ) | (DataType::Date, DataType::Date)
+            | (DataType::Timestamp, DataType::Timestamp)
+            | (DataType::DateTime, DataType::DateTime)
+            | (DataType::Boolean, DataType::Boolean)
+            | (DataType::Decimal { .. }, DataType::Decimal { .. })
+            | (DataType::Blob, DataType::Blob)
+    )
+}
+
+fn resolve_col_from_tables(
+    tables: &[(String, Arc<simpledb_catalog::TableSchema>)],
+    expr: &E,
+) -> Option<(DataType, Collation)> {
+    match dp::strip_nested(expr) {
+        E::Identifier(id) => {
+            let mut found = None;
+            for (_, sch) in tables {
+                if let Some(ci) = sch.column_index(&id.value) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    let c = &sch.columns[ci];
+                    found = Some((c.data_type.clone(), c.collation));
+                }
+            }
+            found
+        }
+        E::CompoundIdentifier(parts) if parts.len() == 2 => {
+            let tbl = &parts[0].value;
+            let col = &parts[1].value;
+            let (_, sch) = tables.iter().find(|(al, _)| al.eq_ignore_ascii_case(tbl))?;
+            let ci = sch.column_index(col)?;
+            let c = &sch.columns[ci];
+            Some((c.data_type.clone(), c.collation))
+        }
+        _ => None,
+    }
+}
+
+fn collect_inner_schemas(
+    c: PlanCtx<'_>,
+    sel: &a::Select,
+    ctes: &CteScope,
+) -> Option<Vec<(String, Arc<simpledb_catalog::TableSchema>)>> {
+    let mut out = Vec::new();
+    let mut push_tf = |tf: &Tf| -> Option<()> {
+        let Tf::Table { name, alias, .. } = tf else {
+            return None;
+        };
+        if is_cte_table(name, ctes).is_some() {
+            return None;
+        }
+        let (db, tbl) = resolve_db_and_table(c.1, name).ok()?;
+        let meta = c.2.get_cached(c.0, &db, &tbl)?;
+        let al = alias
+            .as_ref()
+            .map(|a| ident_name(&a.name))
+            .unwrap_or_else(|| object_name_last(name));
+        out.push((al, Arc::new(meta.schema.clone())));
+        Some(())
+    };
+    for twj in &sel.from {
+        push_tf(&twj.relation)?;
+        for j in &twj.joins {
+            push_tf(&j.relation)?;
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn scalar_join(
     c: PlanCtx<'_>,
     sq: &a::Query,
     outer: &HashSet<String>,
     names: &HashSet<String>,
+    outer_tables: &[(String, Arc<simpledb_catalog::TableSchema>)],
     ctes: &CteScope,
     id: usize,
 ) -> DbResult<Option<(ScalarJoin, E)>> {
@@ -173,6 +262,9 @@ pub(super) fn scalar_join(
         return Ok(None);
     }
     let (ia, ic, unk) = collect_inner_aliases_and_cols(c, sel, ctes)?;
+    let Some(inner_tables) = collect_inner_schemas(c, sel, ctes) else {
+        return Ok(None);
+    };
     let Some(w) = &sel.selection else { return Ok(None) };
     let tag = format!("__smdb_group_{id}");
     if unk || outer.contains(&tag) {
@@ -198,6 +290,18 @@ pub(super) fn scalar_join(
                 .iter()
                 .all(|x| matches!(x.as_ref(), E::Identifier(_) | E::CompoundIdentifier(_)))
         {
+            return Ok(None);
+        }
+        // I-SCALAR-GROUP-KEY-INJ: Decorrelating into `LEFT JOIN (... GROUP BY c.k) ON p.k = c.k`
+        // preserves 1-to-1 scalar cardinality ONLY when inner `c.k` and outer `p.k` induce the
+        // exact same equivalence relation (identical collation and same type domain).
+        let (Some((o_dt, o_coll)), Some((i_dt, i_coll))) = (
+            resolve_col_from_tables(outer_tables, o),
+            resolve_col_from_tables(&inner_tables, i),
+        ) else {
+            return Ok(None);
+        };
+        if o_coll != i_coll || !same_scalar_group_domain(&o_dt, &i_dt) {
             return Ok(None);
         }
         keys.push(((**o).clone(), (**i).clone()));

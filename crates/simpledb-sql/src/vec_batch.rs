@@ -520,6 +520,18 @@ impl ColVec {
             _ => 0,
         }
     }
+    fn fill_nulls(&mut self, new_len: usize) {
+        match self {
+            Self::Int64 { vals, valid, has_nulls } | Self::Timestamp { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+            Self::Date { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+            Self::Dec128 { vals, valid, has_nulls, .. } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
+            Self::Bool { vals, valid, has_nulls } => { vals.resize(new_len, false); valid.resize(new_len, false); *has_nulls = true; }
+            Self::Str { arena, spans, valid, has_nulls, .. } => {
+                let off = arena.len() as u32;
+                spans.resize(new_len, (off, 0)); valid.resize(new_len, false); *has_nulls = true;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1160,13 +1172,22 @@ impl<'a> VecAggWorker<'a> {
         let fb = self.fallback.as_mut().unwrap();
         let schema = self.schema;
         let plan = self.plan;
+        // BUG-C6: Decode only referenced (group/agg/where) columns in fallback so unreferenced
+        // out-of-line JSONB blobs never trigger spurious `Unsupported` errors.
+        let fb_needed = (!fb.has_virt).then(|| {
+            let mut m = self.prog.need_mask.clone();
+            for p in &self.prog.raw_preds.preds {
+                if p.col_idx < m.len() { m[p.col_idx] = true; }
+            }
+            m
+        });
         let res = (|| -> DbResult<()> {
             for (idx, raw) in self.fallback_rows.drain(..).enumerate() {
                 budget.tick(idx)?;
                 simpledb_common::codec::decode_row_into_slice(
                     &raw,
                     schema.columns.len(),
-                    None,
+                    fb_needed.as_deref(),
                     &mut fb.row_buf,
                     &mut fb.blob_buf,
                 )?;
@@ -1306,16 +1327,7 @@ impl<'a> VecAggWorker<'a> {
                     for &(ci, slot) in &self.prog.active_cols {
                         let kind = pax.col_meta(ci).ok_or_else(|| corrupt(ci))?.kind;
                         if kind == PaxColKind::AllNull {
-                            match &mut self.cols[slot] {
-                                ColVec::Int64 { vals, valid, has_nulls } | ColVec::Timestamp { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
-                                ColVec::Date { vals, valid, has_nulls } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
-                                ColVec::Dec128 { vals, valid, has_nulls, .. } => { vals.resize(new_len, 0); valid.resize(new_len, false); *has_nulls = true; }
-                                ColVec::Bool { vals, valid, has_nulls } => { vals.resize(new_len, false); valid.resize(new_len, false); *has_nulls = true; }
-                                ColVec::Str { arena, spans, valid, has_nulls, .. } => {
-                                    let off = arena.len() as u32;
-                                    spans.resize(new_len, (off, 0)); valid.resize(new_len, false); *has_nulls = true;
-                                }
-                            }
+                            self.cols[slot].fill_nulls(new_len);
                             continue;
                         }
                         match (&mut self.cols[slot], kind) {
@@ -1909,20 +1921,15 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
                 *b = match *b { 0 => 1, 1 => 0, _ => 2 };
             }
         }
-        VecPred::And(a, b) => {
+        VecPred::And(a, b) | VecPred::Or(a, b) => {
+            let is_and = matches!(pred, VecPred::And(..));
             eval_vec_pred(a, cols, n, out)?;
             let mut rhs = Vec::with_capacity(n);
             eval_vec_pred(b, cols, n, &mut rhs)?;
             for (x, y) in out.iter_mut().zip(rhs) {
-                *x = if *x == 0 || y == 0 { 0 } else if *x == 1 && y == 1 { 1 } else { 2 };
-            }
-        }
-        VecPred::Or(a, b) => {
-            eval_vec_pred(a, cols, n, out)?;
-            let mut rhs = Vec::with_capacity(n);
-            eval_vec_pred(b, cols, n, &mut rhs)?;
-            for (x, y) in out.iter_mut().zip(rhs) {
-                *x = if *x == 1 || y == 1 { 1 } else if *x == 0 && y == 0 { 0 } else { 2 };
+                *x = if is_and {
+                    if *x == 0 || y == 0 { 0 } else if *x == 1 && y == 1 { 1 } else { 2 }
+                } else if *x == 1 || y == 1 { 1 } else if *x == 0 && y == 0 { 0 } else { 2 };
             }
         }
         VecPred::ColCol { left_slot, op, right_slot } => {
@@ -1995,30 +2002,14 @@ fn eval_vec_pred(pred: &VecPred, cols: &[ColVec], n: usize, out: &mut Vec<u8>) -
     Ok(())
 }
 
-pub fn merge_worker_batches(schema: &TableSchema, plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
-    if batches.len() == 1 { return Ok(batches.into_iter().next().unwrap()); }
-    let scope = table_scope(schema, plan.table_alias.as_deref());
-    let gb_c: Vec<Collation> = plan.group_by_sql.iter().map(|s| Ok(ex::expr_collation(parse_single_expr(s)?.as_ref(), &scope))).collect::<DbResult<_>>()?;
-    let agg_c: Vec<Collation> = plan.agg_items.iter().map(|i| Ok(match i.op.parts() {
-        Some((_, e, _)) => ex::expr_collation(parse_single_expr(e)?.as_ref(), &scope),
-        None => Collation::Utf8mb4Bin,
-    })).collect::<DbResult<_>>()?;
-    let (mut gtab, mut total_scanned) = (GroupTable::new(), 0u64);
-    for b in batches { total_scanned = total_scanned.saturating_add(gtab.merge_batch(b, &gb_c, &agg_c, &plan.agg_items, budget)?); }
-    Ok(gtab.into_batch(total_scanned))
-}
-
-/// Merge worker batches while immediately releasing each worker's `CellBudget` partition
-/// right after its batch is folded into `gtab`, eliminating W× double-charging.
-pub fn merge_worker_batches_releasing(
+fn merge_worker_batches_impl(
     schema: &TableSchema,
     plan: &PartialAggPlan,
-    mut batches: Vec<(PartialAggBatch, CellBudget)>,
+    mut batches: Vec<(PartialAggBatch, Option<CellBudget>)>,
     budget: &mut CellBudget,
 ) -> DbResult<PartialAggBatch> {
     if batches.len() == 1 {
-        let (b, _wb) = batches.pop().unwrap();
-        return Ok(b);
+        return Ok(batches.pop().unwrap().0);
     }
     let scope = table_scope(schema, plan.table_alias.as_deref());
     let gb_c: Vec<Collation> = plan.group_by_sql.iter().map(|s| Ok(ex::expr_collation(parse_single_expr(s)?.as_ref(), &scope))).collect::<DbResult<_>>()?;
@@ -2031,15 +2022,30 @@ pub fn merge_worker_batches_releasing(
     let res = (|| -> DbResult<PartialAggBatch> {
         for (b, wb) in it.by_ref() {
             let r = gtab.merge_batch(b, &gb_c, &agg_c, &plan.agg_items, budget);
-            wb.release_partition();
+            if let Some(wb) = wb { wb.release_partition(); }
             total_scanned = total_scanned.saturating_add(r?);
         }
         Ok(gtab.into_batch(total_scanned))
     })();
     if res.is_err() {
-        for (_, wb) in it { wb.release_partition(); }
+        for (_, wb) in it { if let Some(wb) = wb { wb.release_partition(); } }
     }
     res
+}
+
+pub fn merge_worker_batches(schema: &TableSchema, plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
+    merge_worker_batches_impl(schema, plan, batches.into_iter().map(|b| (b, None)).collect(), budget)
+}
+
+/// Merge worker batches while immediately releasing each worker's `CellBudget` partition
+/// right after its batch is folded into `gtab`, eliminating W× double-charging.
+pub fn merge_worker_batches_releasing(
+    schema: &TableSchema,
+    plan: &PartialAggPlan,
+    batches: Vec<(PartialAggBatch, CellBudget)>,
+    budget: &mut CellBudget,
+) -> DbResult<PartialAggBatch> {
+    merge_worker_batches_impl(schema, plan, batches.into_iter().map(|(b, wb)| (b, Some(wb))).collect(), budget)
 }
 
 #[cfg(test)]

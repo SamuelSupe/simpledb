@@ -312,7 +312,8 @@ impl<'a> QEnv<'a> {
         /// Vectorized PAX + ZoneMap + raw-byte prefilter fast path for local single-table
         /// aggregates and `GROUP BY` queries (bypassing row materialization & async `AggCtx`).
         async fn fast_vec_group_agg(self, sel: &Select, group_exprs: &[E], ob: Option<&OrderBy>, off: usize, lim: OptU) -> Res<Option<QueryOut>> {
-            ret_if!(self.1.is_some_and(|t| !t.write_buffer.is_empty()) || sel.having.is_some());
+            ret_if!(self.1.is_some_and(|t| !t.write_buffer.is_empty()));
+            ret_if!(sel.having.as_ref().is_some_and(|h| expr_has_subquery(h) || crate::expr::has_explicit_collate(h)));
             ret_if!(ob.is_some_and(|o| matches!(&o.kind, sqlparser::ast::OrderByKind::Expressions(es) if es.iter().any(|x| expr_has_subquery(&x.expr)))));
             let Some((schema, alias_name)) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await? else { return Ok(None); };
             ret_if!(schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)));
@@ -338,9 +339,39 @@ impl<'a> QEnv<'a> {
             };
             let mut bound_sel = sel.clone();
             bound_sel.group_by = GroupByExpr::Expressions(rge, Vec::new());
+            if let Some(ref hv) = bound_sel.having {
+                bound_sel.having = Some(resolve_select_aliases(hv, &sel.projection, &scope, true, "HAVING")?);
+            }
             let Some(plan) = crate::dist_plan::build_partial_agg_plan_for_select(
                 self.0.database, &schema.name, alias_name.clone(), &bound_sel, ob, off, lim,
             )? else { return Ok(None); };
+            // Verify every non-agg identifier in HAVING resolves to a group key or projected alias;
+            // otherwise fall back to `group_agg` cleanly.
+            if let Some(ref hv) = bound_sel.having {
+                let mut ok = true;
+                let mut check_hv = |e: &E| -> DbResult<bool> {
+                    if let E::Function(f) = e && crate::dist_plan::parse_agg_op(f).is_some() {
+                        return Ok(false);
+                    }
+                    match e {
+                        E::Identifier(id) => {
+                            let hit = plan.projection_order.iter().any(|(_, _, n)| eq_ci(n, &id.value))
+                                || plan.group_out_names.iter().any(|n| eq_ci(n, &id.value));
+                            if !hit { ok = false; }
+                        }
+                        E::CompoundIdentifier(ids) if ids.len() == 2 => {
+                            let hit = eq_ci(&ids[0].value, eff_rel)
+                                && plan.group_out_names.iter().any(|n| eq_ci(n, &ids[1].value));
+                            if !hit { ok = false; }
+                        }
+                        E::CompoundIdentifier(_) => { ok = false; }
+                        _ => {}
+                    }
+                    Ok(ok)
+                };
+                let _ = expr_visit_no_subquery_mut(&mut hv.clone(), &mut |sub| check_hv(sub));
+                ret_if!(!ok);
+            }
             let Some(vec_prog) = crate::vec_batch::try_compile_vec_agg(&schema, &plan) else { return Ok(None); };
 
             let scan_ts = resolve_scan_ts(self.0, self.1, false);
@@ -572,7 +603,8 @@ afns! {
         let fast_ok = is_agg && single_from && lm.is_none() && group_exprs.is_empty() && sel.having.is_none() && sel.distinct.is_none()
             && !(has_win || has_corr_where || has_proj_sq) && ob.is_none() && off == 0;
         if fast_ok && let Some(fast) = Box::pin(qe.fast_single_agg(sel, lim)).await? { return Ok(fast); }
-        let vec_agg_ok = is_agg && single_from && lm.is_none() && !with_rollup && sel.having.is_none() && sel.distinct.is_none()
+        let vec_agg_ok = is_agg && single_from && lm.is_none() && !with_rollup && sel.distinct.is_none()
+            && sel.having.as_ref().is_none_or(|h| !expr_has_subquery(h) && !crate::expr::has_explicit_collate(h))
             && !(has_win || has_corr_where || has_proj_sq);
         if vec_agg_ok && let Some(fast) = qe.fast_vec_group_agg_boxed(sel, &group_exprs, ob, off, lim).await? { return Ok(fast); }
         let simple = !(is_agg || has_win || has_corr_where || has_proj_sq || sel.having.is_some() || sel.distinct.is_some());

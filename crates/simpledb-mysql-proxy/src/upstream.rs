@@ -578,9 +578,11 @@ impl UpstreamClient {
         let h = self.qhdrs(r, Rp::Primary, false)?;
         let b =
             serde_json::to_vec(&body_req).map_err(|e| E::mysql(1366, "HY000", e.to_string()))?;
+        let ep = r.tx_ep.map_or(&self.pool.primary, |ep| ep.as_ref());
         let (raw, meta) = self
-            .send(None, Method::POST, "/v1/tx/batch", h, Some(b.into()), None)
-            .await?;
+            .send_ep(ep, Method::POST, "/v1/tx/batch", h, Some(b.into()), None)
+            .await
+            .map_err(|(e, _)| e)?;
         let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
         out.meta = meta;
         Ok(out)
@@ -727,7 +729,15 @@ impl UpstreamClient {
             && r.begin_tx.is_none()
             && r.session_id.is_none();
         if let Some(ep) = r.tx_ep {
-            return self.query_ep_direct(r, ep).await.map_err(|(e, _)| e);
+            match self.query_ep_direct(r, ep).await {
+                Ok(res) => return Ok(res),
+                Err((e, is_connect)) if is_connect && r.tx_id.is_none() => {
+                    // Pinned session endpoint became unreachable outside an active server tx:
+                    // fall back to primary so the connection doesn't stay permanently wedged.
+                    let _ = e;
+                }
+                Err((e, _)) => return Err(e),
+            }
         }
         let pref = if ro { r.read_pref } else { Rp::Primary };
         let (h, body) = self.build_query_req(r, ro)?;

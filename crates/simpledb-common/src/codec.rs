@@ -636,14 +636,20 @@ pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp>
         ensure!(pos.checked_add(rlen).is_some_and(|e| e <= buf.len()) => cor("truncated binary query row"));
         let row_slice = raw.slice(pos..pos + rlen);
         pos += rlen;
-        let mut vals = Vec::with_capacity(columns.len());
-        decode_cells_core(&row_slice, Some(&row_slice), None, |_, cell| {
+        let cell_n = if rlen >= 2 {
+            u16::from_le_bytes([row_slice[0], row_slice[1]]) as usize
+        } else {
+            0
+        };
+        let mut vals = Vec::with_capacity(cell_n.min(columns.len()).min(rlen));
+        let decoded_n = decode_cells_core(&row_slice, Some(&row_slice), None, |_, cell| {
             if let StoredCell::Inline(d) = cell {
                 vals.push(d);
             } else {
                 vals.push(Datum::Null);
             }
         })?;
+        ensure!(decoded_n == columns.len() => cor("binary query row cell count mismatch"));
         rows.push(vals);
     }
     ensure!(pos == buf.len() => cor("trailing bytes in binary query response"));
@@ -789,11 +795,9 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
                         if val_off + 8 > raw.len() {
                             return Err(cor("truncated INT64 cell in row"));
                         }
-                        let cur_bytes = match buf.as_ref() {
-                            Some(b) => &b[val_off..val_off + 8],
-                            None => &raw[val_off..val_off + 8],
-                        };
-                        let cur = i64::from_le_bytes(cur_bytes.try_into().unwrap());
+                        // I-PATCH-SIMULTANEOUS: SQL evaluates every SET RHS against the pre-update
+                        // row, so always read `cur` from immutable `raw` while writing to `buf`.
+                        let cur = i64::from_le_bytes(raw[val_off..val_off + 8].try_into().unwrap());
                         let next = if sub { cur.checked_sub(delta) } else { cur.checked_add(delta) }
                             .filter(|&v| v >= min && v <= max)
                             .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
@@ -820,21 +824,39 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
     if cells.len() < expected_cols {
         return Ok(None);
     }
+    // I-PATCH-SIMULTANEOUS: When any column appears multiple times in `patches`, evaluate
+    // `IntDelta` against the pre-update snapshot (`orig_cells`) while applying final writes to `cells`.
+    let has_dup_col = patches.iter().enumerate().any(|(i, p)| {
+        let ci = match p {
+            RowColPatch::IntDelta { col_idx, .. } | RowColPatch::SetDatum { col_idx, .. } => *col_idx,
+        };
+        patches[i + 1..].iter().any(|q| {
+            let qi = match q {
+                RowColPatch::IntDelta { col_idx, .. } | RowColPatch::SetDatum { col_idx, .. } => *col_idx,
+            };
+            qi == ci
+        })
+    });
+    let orig_cells = has_dup_col.then(|| cells.clone());
     for p in patches {
         match p {
             RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } => {
-                let Some(cell) = cells.get_mut(*col_idx as usize) else { return Ok(None); };
-                match cell {
+                let idx = *col_idx as usize;
+                let Some(src_cell) = orig_cells.as_deref().unwrap_or(&cells).get(idx) else {
+                    return Ok(None);
+                };
+                match src_cell {
                     StoredCell::Inline(Datum::Null) => {
                         if *not_null {
                             return Err(DbError::NotNullViolation(format!("col#{col_idx}")));
                         }
+                        cells[idx] = StoredCell::Inline(Datum::Null);
                     }
                     StoredCell::Inline(Datum::Int64(cur)) => {
                         let next = if *sub { cur.checked_sub(*delta) } else { cur.checked_add(*delta) }
                             .filter(|&v| v >= *min && v <= *max)
                             .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
-                        *cur = next;
+                        cells[idx] = StoredCell::Inline(Datum::Int64(next));
                     }
                     _ => return Ok(None),
                 }
@@ -1140,6 +1162,9 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                 let a = trim_pad_spaces(cell_bytes, *pad_space);
                 if vals.len() > 8 {
                     let hit = if *ascii_ci {
+                        if vals.iter().any(|v| !v.is_ascii()) {
+                            return Fb;
+                        }
                         vals.binary_search_by(|v| {
                             let vb = trim_pad_spaces(v.as_bytes(), *pad_space);
                             vb.iter()

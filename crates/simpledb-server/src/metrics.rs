@@ -8,7 +8,6 @@ use simpledb_common::{DEFAULT_TENANT_SLUG, NodeRole};
 use simpledb_sql::SqlEngine;
 use simpledb_storage::StorageMetricsSnapshot;
 use simpledb_txn::LockManager;
-use std::fmt::Write;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -559,59 +558,21 @@ impl ServerMetrics {
 
         // Process & cgroup USE metrics (cached 2s)
         let proc_res = cached_process_resources();
-        if let Some(rss) = proc_res.rss_bytes {
-            pw.write_u64(
-                "simpledb_process_resident_memory_bytes",
-                MetricType::Gauge,
-                "Process resident set size (VmRSS) in bytes.",
-                &rl,
-                rss,
-            );
-        }
-        if let Some(cg_mem) = proc_res.cgroup_memory_current_bytes {
-            pw.write_u64(
-                "simpledb_cgroup_memory_current_bytes",
-                MetricType::Gauge,
-                "Current cgroup memory usage in bytes.",
-                &rl,
-                cg_mem,
-            );
-        }
-        if let Some(fds) = proc_res.open_fds {
-            pw.write_u64(
-                "simpledb_process_open_fds",
-                MetricType::Gauge,
-                "Number of open file descriptors.",
-                &rl,
-                fds,
-            );
-        }
-        if let Some(max_fds) = proc_res.max_fds {
-            pw.write_u64(
-                "simpledb_process_max_fds",
-                MetricType::Gauge,
-                "Soft limit of open file descriptors.",
-                &rl,
-                max_fds,
-            );
+        for (name, help, opt) in [
+            ("simpledb_process_resident_memory_bytes", "Process resident set size (VmRSS) in bytes.", proc_res.rss_bytes),
+            ("simpledb_cgroup_memory_current_bytes", "Current cgroup memory usage in bytes.", proc_res.cgroup_memory_current_bytes),
+            ("simpledb_process_open_fds", "Number of open file descriptors.", proc_res.open_fds),
+            ("simpledb_process_max_fds", "Soft limit of open file descriptors.", proc_res.max_fds),
+        ] {
+            if let Some(v) = opt {
+                pw.write_u64(name, MetricType::Gauge, help, &rl, v);
+            }
         }
         if let Some(cpu_us) = proc_res.cpu_usage_us {
-            pw.write_f64(
-                "simpledb_process_cpu_usage_seconds_total",
-                MetricType::Counter,
-                "Cumulative cgroup CPU usage in seconds.",
-                &rl,
-                cpu_us as f64 / 1_000_000.0,
-            );
+            emit_secs(pw, &rl, &[("simpledb_process_cpu_usage_seconds_total", "Cumulative cgroup CPU usage in seconds.", cpu_us)]);
         }
         if let Some(cores) = proc_res.cpu_quota_cores {
-            pw.write_f64(
-                "simpledb_process_cpu_quota_cores",
-                MetricType::Gauge,
-                "Effective cgroup CPU quota in cores.",
-                &rl,
-                cores,
-            );
+            pw.write_f64("simpledb_process_cpu_quota_cores", MetricType::Gauge, "Effective cgroup CPU quota in cores.", &rl, cores);
         }
 
         // Per-tenant metrics (preserving exact legacy names & cardinality guard)
@@ -625,11 +586,13 @@ impl ServerMetrics {
 
         let emit_t = |pw: &mut PromWriter, slug: &str, m: &TenantMetrics| {
             let lbls = [("role", role_str.as_str()), ("tenant", slug)];
-            pw.write_u64("simpledb_tenant_queries_total", MetricType::Counter, "Total queries executed per tenant.", &lbls, m.sum(|s| &s.queries_total));
-            pw.write_u64("simpledb_tenant_writes_total", MetricType::Counter, "Total write queries executed per tenant.", &lbls, m.sum(|s| &s.writes_total));
-            pw.write_u64("simpledb_tenant_rate_limited_total", MetricType::Counter, "Total rate-limited requests per tenant.", &lbls, m.sum(|s| &s.rate_limited_total));
-            pw.write_u64("simpledb_tenant_rows_returned_total", MetricType::Counter, "Total result rows returned per tenant.", &lbls, m.sum(|s| &s.rows_returned_total));
-            pw.write_u64("simpledb_tenant_latency_us_sum", MetricType::Counter, "Cumulative query latency in microseconds per tenant.", &lbls, m.sum(|s| &s.latency_us_sum));
+            emit_u64s(pw, &lbls, &[
+                ("simpledb_tenant_queries_total", MetricType::Counter, "Total queries executed per tenant.", m.sum(|s| &s.queries_total)),
+                ("simpledb_tenant_writes_total", MetricType::Counter, "Total write queries executed per tenant.", m.sum(|s| &s.writes_total)),
+                ("simpledb_tenant_rate_limited_total", MetricType::Counter, "Total rate-limited requests per tenant.", m.sum(|s| &s.rate_limited_total)),
+                ("simpledb_tenant_rows_returned_total", MetricType::Counter, "Total result rows returned per tenant.", m.sum(|s| &s.rows_returned_total)),
+                ("simpledb_tenant_latency_us_sum", MetricType::Counter, "Cumulative query latency in microseconds per tenant.", m.sum(|s| &s.latency_us_sum)),
+            ]);
         };
 
         let (mut em_q, mut om_q, mut om_s) = (1usize, 0usize, 0usize);
@@ -679,21 +642,13 @@ pub fn append_copr_cache_metrics_pw(
 ) {
     let role_str = r.to_string();
     let rl = [("role", role_str.as_str())];
-    pw.write_u64("simpledb_copr_cache_hits_total", MetricType::Counter, "Total coprocessor cache hits.", &rl, c.hits);
-    pw.write_u64("simpledb_copr_cache_misses_total", MetricType::Counter, "Total coprocessor cache misses.", &rl, c.misses);
-    pw.write_u64("simpledb_copr_cache_inserts_total", MetricType::Counter, "Total coprocessor cache inserts.", &rl, c.inserts);
-    pw.write_u64("simpledb_copr_cache_coalesced_total", MetricType::Counter, "Total coprocessor cache single-flight coalesced requests.", &rl, c.coalesced);
-    pw.write_u64("simpledb_copr_cache_weighted_bytes", MetricType::Gauge, "Current coprocessor cache weighted memory bytes.", &rl, c.weighted_bytes);
-}
-
-pub fn append_copr_cache_metrics(
-    out: &mut String,
-    r: NodeRole,
-    c: crate::internal_dist::CoprCacheSnapshot,
-) {
-    let mut pw = PromWriter::with_capacity(512);
-    append_copr_cache_metrics_pw(&mut pw, r, c);
-    let _ = write!(out, "{}", pw.finish());
+    emit_u64s(pw, &rl, &[
+        ("simpledb_copr_cache_hits_total", MetricType::Counter, "Total coprocessor cache hits.", c.hits),
+        ("simpledb_copr_cache_misses_total", MetricType::Counter, "Total coprocessor cache misses.", c.misses),
+        ("simpledb_copr_cache_inserts_total", MetricType::Counter, "Total coprocessor cache inserts.", c.inserts),
+        ("simpledb_copr_cache_coalesced_total", MetricType::Counter, "Total coprocessor cache single-flight coalesced requests.", c.coalesced),
+        ("simpledb_copr_cache_weighted_bytes", MetricType::Gauge, "Current coprocessor cache weighted memory bytes.", c.weighted_bytes),
+    ]);
 }
 
 pub fn append_otel_and_runtime_metrics(
@@ -705,9 +660,27 @@ pub fn append_otel_and_runtime_metrics(
 ) {
     let role_str = r.to_string();
     let rl = [("role", role_str.as_str())];
-    pw.write_u64("simpledb_otel_spans_exported_total", MetricType::Counter, "Total OpenTelemetry spans exported.", &rl, otel_exported);
-    pw.write_u64("simpledb_otel_spans_dropped_total", MetricType::Counter, "Total OpenTelemetry spans dropped due to backpressure or export failure.", &rl, otel_dropped);
-    pw.write_u64("simpledb_active_queries", MetricType::Gauge, "Current number of actively executing SQL queries.", &rl, active_queries as u64);
+    emit_u64s(pw, &rl, &[
+        ("simpledb_otel_spans_exported_total", MetricType::Counter, "Total OpenTelemetry spans exported.", otel_exported),
+        ("simpledb_otel_spans_dropped_total", MetricType::Counter, "Total OpenTelemetry spans dropped due to backpressure or export failure.", otel_dropped),
+        ("simpledb_active_queries", MetricType::Gauge, "Current number of actively executing SQL queries.", active_queries as u64),
+    ]);
+}
+
+fn emit_u64s(
+    pw: &mut PromWriter,
+    labels: &[(&str, &str)],
+    rows: &[(&'static str, MetricType, &'static str, u64)],
+) {
+    for &(name, kind, help, val) in rows {
+        pw.write_u64(name, kind, help, labels, val);
+    }
+}
+
+fn emit_secs(pw: &mut PromWriter, labels: &[(&str, &str)], rows: &[(&'static str, &'static str, u64)]) {
+    for &(name, help, us) in rows {
+        pw.write_f64(name, MetricType::Counter, help, labels, us as f64 / 1_000_000.0);
+    }
 }
 
 /// Export full Native Multi-Raft node, Raft group, journal sync, TSO, pipeline, LSM/compaction,
@@ -717,6 +690,7 @@ pub fn append_native_cluster_metrics(
     cluster: &crate::native::Cluster,
     max_groups: usize,
 ) {
+    use MetricType::{Counter as C, Gauge as G};
     let info = cluster.info();
     let rpc = cluster.rpc_metrics();
     let node_str = info.node.to_string();
@@ -727,7 +701,7 @@ pub fn append_native_cluster_metrics(
 
     pw.write_u64(
         "simpledb_native_node_info",
-        MetricType::Gauge,
+        G,
         "Native Multi-Raft node identity and disaster recovery mode.",
         &[
             ("node_id", node_str.as_str()),
@@ -737,71 +711,59 @@ pub fn append_native_cluster_metrics(
         ],
         1,
     );
-    pw.write_u64("simpledb_native_sql_ready", MetricType::Gauge, "Whether this Native node SQL listener is ready to serve requests (0/1).", &nl, u64::from(info.sql_ready));
-    pw.write_u64("simpledb_native_meta_initialized", MetricType::Gauge, "Whether the Meta Raft directory has been initialized (0/1).", &nl, u64::from(info.meta_initialized));
-    pw.write_u64("simpledb_native_topology_revision", MetricType::Gauge, "Latest observed cluster topology directory revision.", &nl, info.revision);
-    pw.write_u64("simpledb_native_restoring_groups", MetricType::Gauge, "Number of Raft groups currently restoring from snapshot.", &nl, info.restoring.len() as u64);
-    pw.write_u64("simpledb_native_mount_errors", MetricType::Gauge, "Number of local Raft group mount errors.", &nl, info.mount_errors.len() as u64);
-    pw.write_u64("simpledb_native_scheduler_blocked", MetricType::Gauge, "Whether placement/membership scheduler is currently blocked (0/1).", &nl, u64::from(info.scheduler_blocked.is_some()));
-    pw.write_u64("simpledb_native_disk_available_bytes", MetricType::Gauge, "Available disk bytes on the local Native store volume.", &nl, info.available);
-    pw.write_u64("simpledb_native_disk_total_bytes", MetricType::Gauge, "Total disk capacity in bytes of the local Native store volume.", &nl, info.disk);
-    pw.write_u64("simpledb_native_read_replies_total", MetricType::Counter, "Total fast read-reply messages processed on this node.", &nl, info.read_replies);
+    emit_u64s(pw, &nl, &[
+        ("simpledb_native_sql_ready", G, "Whether this Native node SQL listener is ready to serve requests (0/1).", u64::from(info.sql_ready)),
+        ("simpledb_native_meta_initialized", G, "Whether the Meta Raft directory has been initialized (0/1).", u64::from(info.meta_initialized)),
+        ("simpledb_native_topology_revision", G, "Latest observed cluster topology directory revision.", info.revision),
+        ("simpledb_native_restoring_groups", G, "Number of Raft groups currently restoring from snapshot.", info.restoring.len() as u64),
+        ("simpledb_native_mount_errors", G, "Number of local Raft group mount errors.", info.mount_errors.len() as u64),
+        ("simpledb_native_scheduler_blocked", G, "Whether placement/membership scheduler is currently blocked (0/1).", u64::from(info.scheduler_blocked.is_some())),
+        ("simpledb_native_disk_available_bytes", G, "Available disk bytes on the local Native store volume.", info.available),
+        ("simpledb_native_disk_total_bytes", G, "Total disk capacity in bytes of the local Native store volume.", info.disk),
+        ("simpledb_native_read_replies_total", C, "Total fast read-reply messages processed on this node.", info.read_replies),
+    ]);
     if let Some((cpu_us, cpu_mc)) = info.cpu {
-        pw.write_f64("simpledb_native_cpu_usage_seconds_total", MetricType::Counter, "Cumulative cgroup CPU usage seconds reported by Native node.", &nl, cpu_us as f64 / 1_000_000.0);
-        pw.write_f64("simpledb_native_cpu_quota_cores", MetricType::Gauge, "Effective CPU quota cores reported by Native node.", &nl, cpu_mc as f64 / 1000.0);
+        emit_secs(pw, &nl, &[("simpledb_native_cpu_usage_seconds_total", "Cumulative cgroup CPU usage seconds reported by Native node.", cpu_us)]);
+        pw.write_f64("simpledb_native_cpu_quota_cores", G, "Effective CPU quota cores reported by Native node.", &nl, cpu_mc as f64 / 1000.0);
     }
 
     // Cluster-wide Raft summary across all local groups (always emitted)
-    let mut leaders = 0u64;
-    let mut faulted = 0u64;
-    let mut max_apply_lag = 0u64;
-    let mut max_follower_lag = 0u64;
+    let (mut leaders, mut faulted, mut max_apply_lag, mut max_follower_lag) = (0u64, 0u64, 0u64, 0u64);
+    let group_follower_lag = |g: &simpledb_consensus::Status| -> u64 {
+        if !g.is_leader() { return 0; }
+        g.matched.iter().filter(|&(pid, _)| *pid != g.peer)
+            .map(|(_, &m)| g.committed.saturating_sub(m)).max().unwrap_or(0)
+    };
     for g in &info.groups {
-        if g.is_leader() {
-            leaders += 1;
-        }
-        if g.fault.is_some() {
-            faulted += 1;
-        }
+        leaders += u64::from(g.is_leader());
+        faulted += u64::from(g.fault.is_some());
         max_apply_lag = max_apply_lag.max(g.committed.saturating_sub(g.applied));
-        if g.is_leader() {
-            for (&peer_id, &matched) in &g.matched {
-                if peer_id != g.peer {
-                    max_follower_lag = max_follower_lag.max(g.committed.saturating_sub(matched));
-                }
-            }
-        }
+        max_follower_lag = max_follower_lag.max(group_follower_lag(g));
     }
-    pw.write_u64("simpledb_raft_groups_total", MetricType::Gauge, "Total Raft groups hosted on this node.", &nl, info.groups.len() as u64);
-    pw.write_u64("simpledb_raft_leader_groups", MetricType::Gauge, "Number of Raft groups where this node is currently leader.", &nl, leaders);
-    pw.write_u64("simpledb_raft_faulted_groups", MetricType::Gauge, "Number of local Raft groups in faulted/quarantined state.", &nl, faulted);
-    pw.write_u64("simpledb_raft_max_apply_lag", MetricType::Gauge, "Maximum (committed - applied) Raft index lag across local groups.", &nl, max_apply_lag);
-    pw.write_u64("simpledb_raft_max_follower_lag", MetricType::Gauge, "Maximum follower match-index lag across local leader groups.", &nl, max_follower_lag);
+    emit_u64s(pw, &nl, &[
+        ("simpledb_raft_groups_total", G, "Total Raft groups hosted on this node.", info.groups.len() as u64),
+        ("simpledb_raft_leader_groups", G, "Number of Raft groups where this node is currently leader.", leaders),
+        ("simpledb_raft_faulted_groups", G, "Number of local Raft groups in faulted/quarantined state.", faulted),
+        ("simpledb_raft_max_apply_lag", G, "Maximum (committed - applied) Raft index lag across local groups.", max_apply_lag),
+        ("simpledb_raft_max_follower_lag", G, "Maximum follower match-index lag across local leader groups.", max_follower_lag),
+    ]);
 
     // Per-group Raft metrics with cardinality cap (prioritizing faulted / highest-lag groups if over limit)
     let cap = max_groups.max(1);
     let mut group_indices: Vec<usize> = (0..info.groups.len()).collect();
     if group_indices.len() > cap {
         group_indices.sort_by(|&a, &b| {
-            let ga = &info.groups[a];
-            let gb = &info.groups[b];
-            let ka = (
-                gb.fault.is_some(),
-                gb.group == simpledb_common::native::META,
-                gb.committed.saturating_sub(gb.applied),
-            );
-            let kb = (
-                ga.fault.is_some(),
-                ga.group == simpledb_common::native::META,
-                ga.committed.saturating_sub(ga.applied),
-            );
-            ka.cmp(&kb).then_with(|| ga.group.cmp(&gb.group))
+            let (ga, gb) = (&info.groups[a], &info.groups[b]);
+            let key = |g: &simpledb_consensus::Status| {
+                (g.fault.is_some(), g.group == simpledb_common::native::META, g.committed.saturating_sub(g.applied))
+            };
+            key(gb).cmp(&key(ga)).then_with(|| ga.group.cmp(&gb.group))
         });
         let omitted = group_indices.len() - cap;
         group_indices.truncate(cap);
         pw.write_u64(
             "simpledb_raft_groups_omitted_from_metrics",
-            MetricType::Gauge,
+            G,
             "Number of Raft groups omitted from per-group metrics due to cardinality cap.",
             &nl,
             omitted as u64,
@@ -812,175 +774,144 @@ pub fn append_native_cluster_metrics(
         let g = &info.groups[idx];
         let gstr = g.group.to_string();
         let kind = if g.group == simpledb_common::native::META { "meta" } else { "data" };
-        let gl = [
-            ("node_id", node_str.as_str()),
-            ("group", gstr.as_str()),
-            ("kind", kind),
-        ];
-        let apply_lag = g.committed.saturating_sub(g.applied);
-        let follower_lag = if g.is_leader() {
-            g.matched
-                .iter()
-                .filter(|&(pid, _)| *pid != g.peer)
-                .map(|(_, &m)| g.committed.saturating_sub(m))
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let max_ack_ms = g.last_ack_ms.values().copied().max().unwrap_or(0);
+        let gl = [("node_id", node_str.as_str()), ("group", gstr.as_str()), ("kind", kind)];
         let c = &g.counters;
-
-        pw.write_u64("simpledb_raft_is_leader", MetricType::Gauge, "Whether this node is the Raft leader for the group (0/1).", &gl, u64::from(g.is_leader()));
-        pw.write_u64("simpledb_raft_serving", MetricType::Gauge, "Whether this Raft replica is eligible to serve requests (0/1).", &gl, u64::from(g.serving));
-        pw.write_u64("simpledb_raft_term", MetricType::Gauge, "Current Raft term of the group.", &gl, g.term);
-        pw.write_u64("simpledb_raft_faulted", MetricType::Gauge, "Whether this Raft replica is faulted/quarantined (0/1).", &gl, u64::from(g.fault.is_some()));
-        pw.write_u64("simpledb_raft_voters", MetricType::Gauge, "Voter count in the Raft group.", &gl, g.voters.len() as u64);
-        pw.write_u64("simpledb_raft_learners", MetricType::Gauge, "Learner count in the Raft group.", &gl, g.learners.len() as u64);
-        pw.write_u64("simpledb_raft_committed_index", MetricType::Gauge, "Latest committed Raft log index.", &gl, g.committed);
-        pw.write_u64("simpledb_raft_applied_index", MetricType::Gauge, "Latest applied Raft log index.", &gl, g.applied);
-        pw.write_u64("simpledb_raft_apply_lag", MetricType::Gauge, "Unapplied committed Raft entries (committed - applied).", &gl, apply_lag);
-        pw.write_u64("simpledb_raft_stable_index", MetricType::Gauge, "Latest durably persisted Raft log index.", &gl, g.stable);
-        pw.write_u64("simpledb_raft_snapshot_index", MetricType::Gauge, "Latest compacted Raft snapshot index.", &gl, g.snapshot);
-        pw.write_u64("simpledb_raft_group_max_follower_lag", MetricType::Gauge, "Maximum follower replication lag on this leader group.", &gl, follower_lag);
-        pw.write_u64("simpledb_raft_max_peer_ack_age_ms", MetricType::Gauge, "Age in ms since the stalest peer acknowledged heartbeat/append.", &gl, max_ack_ms);
-        pw.write_u64("simpledb_raft_proposals_total", MetricType::Counter, "Total Raft proposals submitted to this group.", &gl, c.proposals);
-        pw.write_u64("simpledb_raft_proposal_bytes_total", MetricType::Counter, "Total Raft proposal payload bytes.", &gl, c.proposal_bytes);
-        pw.write_u64("simpledb_raft_read_requests_total", MetricType::Counter, "Total Raft ReadIndex requests handled.", &gl, c.read_requests);
-        pw.write_u64("simpledb_raft_read_rounds_total", MetricType::Counter, "Total batched Raft ReadIndex rounds.", &gl, c.read_rounds);
-        pw.write_u64("simpledb_raft_applied_commands_total", MetricType::Counter, "Total commands applied to the state machine.", &gl, c.applied_commands);
-        pw.write_u64("simpledb_raft_peak_pending", MetricType::Gauge, "Peak pending Raft proposals observed since startup.", &gl, c.peak_pending);
-        pw.write_f64("simpledb_raft_barrier_seconds_total", MetricType::Counter, "Cumulative Raft ReadIndex barrier wait seconds.", &gl, c.barrier_us as f64 / 1_000_000.0);
-        pw.write_f64("simpledb_raft_apply_seconds_total", MetricType::Counter, "Cumulative Raft state-machine apply seconds.", &gl, c.apply_us as f64 / 1_000_000.0);
-        pw.write_f64("simpledb_raft_quorum_advance_seconds_total", MetricType::Counter, "Cumulative Raft quorum commit advancement seconds.", &gl, c.quorum_advance_us as f64 / 1_000_000.0);
+        emit_u64s(pw, &gl, &[
+            ("simpledb_raft_is_leader", G, "Whether this node is the Raft leader for the group (0/1).", u64::from(g.is_leader())),
+            ("simpledb_raft_serving", G, "Whether this Raft replica is eligible to serve requests (0/1).", u64::from(g.serving)),
+            ("simpledb_raft_term", G, "Current Raft term of the group.", g.term),
+            ("simpledb_raft_faulted", G, "Whether this Raft replica is faulted/quarantined (0/1).", u64::from(g.fault.is_some())),
+            ("simpledb_raft_voters", G, "Voter count in the Raft group.", g.voters.len() as u64),
+            ("simpledb_raft_learners", G, "Learner count in the Raft group.", g.learners.len() as u64),
+            ("simpledb_raft_committed_index", G, "Latest committed Raft log index.", g.committed),
+            ("simpledb_raft_applied_index", G, "Latest applied Raft log index.", g.applied),
+            ("simpledb_raft_apply_lag", G, "Unapplied committed Raft entries (committed - applied).", g.committed.saturating_sub(g.applied)),
+            ("simpledb_raft_stable_index", G, "Latest durably persisted Raft log index.", g.stable),
+            ("simpledb_raft_snapshot_index", G, "Latest compacted Raft snapshot index.", g.snapshot),
+            ("simpledb_raft_group_max_follower_lag", G, "Maximum follower replication lag on this leader group.", group_follower_lag(g)),
+            ("simpledb_raft_max_peer_ack_age_ms", G, "Age in ms since the stalest peer acknowledged heartbeat/append.", g.last_ack_ms.values().copied().max().unwrap_or(0)),
+            ("simpledb_raft_proposals_total", C, "Total Raft proposals submitted to this group.", c.proposals),
+            ("simpledb_raft_proposal_bytes_total", C, "Total Raft proposal payload bytes.", c.proposal_bytes),
+            ("simpledb_raft_read_requests_total", C, "Total Raft ReadIndex requests handled.", c.read_requests),
+            ("simpledb_raft_read_rounds_total", C, "Total batched Raft ReadIndex rounds.", c.read_rounds),
+            ("simpledb_raft_applied_commands_total", C, "Total commands applied to the state machine.", c.applied_commands),
+            ("simpledb_raft_peak_pending", G, "Peak pending Raft proposals observed since startup.", c.peak_pending),
+        ]);
+        emit_secs(pw, &gl, &[
+            ("simpledb_raft_barrier_seconds_total", "Cumulative Raft ReadIndex barrier wait seconds.", c.barrier_us),
+            ("simpledb_raft_apply_seconds_total", "Cumulative Raft state-machine apply seconds.", c.apply_us),
+            ("simpledb_raft_quorum_advance_seconds_total", "Cumulative Raft quorum commit advancement seconds.", c.quorum_advance_us),
+        ]);
     }
 
     // Journal Sync Lanes (meta & data)
     for (lane, stats_opt) in [("meta", info.meta_sync), ("data", info.data_sync)] {
         if let Some(st) = stats_opt {
             let ll = [("node_id", node_str.as_str()), ("lane", lane)];
-            pw.write_u64("simpledb_journal_sync_requests_total", MetricType::Counter, "Total Raft journal sync requests.", &ll, st.requests);
-            pw.write_u64("simpledb_journal_sync_flushes_total", MetricType::Counter, "Total Raft journal fsync flushes.", &ll, st.flushes);
-            pw.write_u64("simpledb_journal_sync_merged_flushes_total", MetricType::Counter, "Total group-committed merged journal flushes.", &ll, st.merged_flushes);
-            pw.write_u64("simpledb_journal_sync_peak_batch", MetricType::Gauge, "Peak group-commit batch size in journal sync lane.", &ll, st.peak_batch);
-            pw.write_u64("simpledb_journal_sync_bytes_total", MetricType::Counter, "Total bytes written by journal sync lane.", &ll, st.bytes);
-            pw.write_f64("simpledb_journal_sync_wait_seconds_total", MetricType::Counter, "Cumulative journal sync queue wait seconds.", &ll, st.wait_us as f64 / 1_000_000.0);
-            pw.write_f64("simpledb_journal_sync_duration_seconds_total", MetricType::Counter, "Cumulative journal fsync I/O seconds.", &ll, st.sync_us as f64 / 1_000_000.0);
-            pw.write_u64("simpledb_journal_sync_failures_total", MetricType::Counter, "Total journal sync I/O failures.", &ll, st.failures);
+            emit_u64s(pw, &ll, &[
+                ("simpledb_journal_sync_requests_total", C, "Total Raft journal sync requests.", st.requests),
+                ("simpledb_journal_sync_flushes_total", C, "Total Raft journal fsync flushes.", st.flushes),
+                ("simpledb_journal_sync_merged_flushes_total", C, "Total group-committed merged journal flushes.", st.merged_flushes),
+                ("simpledb_journal_sync_peak_batch", G, "Peak group-commit batch size in journal sync lane.", st.peak_batch),
+                ("simpledb_journal_sync_bytes_total", C, "Total bytes written by journal sync lane.", st.bytes),
+                ("simpledb_journal_sync_failures_total", C, "Total journal sync I/O failures.", st.failures),
+            ]);
+            emit_secs(pw, &ll, &[
+                ("simpledb_journal_sync_wait_seconds_total", "Cumulative journal sync queue wait seconds.", st.wait_us),
+                ("simpledb_journal_sync_duration_seconds_total", "Cumulative journal fsync I/O seconds.", st.sync_us),
+            ]);
         }
     }
 
-    // TSO / Clock Sequencer
+    // TSO / Clock Sequencer, aggregated Native Data Transaction Pipeline, DR Archive, Recovery Copy & RPC
     let ck = &info.clock;
-    pw.write_u64("simpledb_tso_batches_total", MetricType::Counter, "Total TSO sequencer batches.", &nl, ck.batches);
-    pw.write_u64("simpledb_tso_requests_total", MetricType::Counter, "Total TSO timestamp allocation requests.", &nl, ck.requests);
-    pw.write_u64("simpledb_tso_proposals_total", MetricType::Counter, "Total TSO Meta-Raft window allocation proposals.", &nl, ck.proposals);
-    pw.write_f64("simpledb_tso_queue_seconds_total", MetricType::Counter, "Cumulative TSO queue wait seconds.", &nl, ck.queue_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_tso_wait_seconds_total", MetricType::Counter, "Cumulative TSO allocation wait seconds.", &nl, ck.wait_us as f64 / 1_000_000.0);
-    pw.write_u64("simpledb_tso_refresh_requested_total", MetricType::Counter, "Total post-commit snapshot refreshes requested.", &nl, ck.refresh_requested);
-    pw.write_u64("simpledb_tso_refresh_skipped_total", MetricType::Counter, "Total post-commit snapshot refreshes skipped (lazy optimization).", &nl, ck.refresh_skipped);
-    pw.write_u64("simpledb_tso_seal_signals_total", MetricType::Counter, "Total DR seal notification signals received.", &nl, ck.seal_signals);
-    pw.write_u64("simpledb_tso_seal_timeouts_total", MetricType::Counter, "Total DR seal notification timeouts.", &nl, ck.seal_timeouts);
-    pw.write_f64("simpledb_tso_seal_wait_seconds_total", MetricType::Counter, "Cumulative DR seal wait seconds.", &nl, ck.seal_wait_us as f64 / 1_000_000.0);
-
-    // Aggregated Native Data Transaction Pipeline metrics
-    let (
-        mut tx_reqs,
-        mut tx_starts,
-        mut tx_decides,
-        mut tx_aborted,
-        mut tx_errors,
-        mut tx_unknown,
-        mut tx_waves,
-        mut tx_queue_us,
-        mut tx_val_us,
-        mut tx_raft_us,
-        mut tx_rb_us,
-    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let ar = &info.archive;
+    let mut tx_s = [0u64; 11];
     for m in info.pipelines.values() {
-        tx_reqs = tx_reqs.saturating_add(m.requests);
-        tx_starts = tx_starts.saturating_add(m.starts);
-        tx_decides = tx_decides.saturating_add(m.decides);
-        tx_aborted = tx_aborted.saturating_add(m.aborted);
-        tx_errors = tx_errors.saturating_add(m.errors);
-        tx_unknown = tx_unknown.saturating_add(m.unknown);
-        tx_waves = tx_waves.saturating_add(m.waves);
-        tx_queue_us = tx_queue_us.saturating_add(m.queue_us);
-        tx_val_us = tx_val_us.saturating_add(m.validate_us);
-        tx_raft_us = tx_raft_us.saturating_add(m.raft_us);
-        tx_rb_us = tx_rb_us.saturating_add(m.read_barrier_us);
-    }
-    pw.write_u64("simpledb_native_tx_requests_total", MetricType::Counter, "Total Native data pipeline transaction step requests.", &nl, tx_reqs);
-    pw.write_u64("simpledb_native_tx_starts_total", MetricType::Counter, "Total Native transaction prewrite starts.", &nl, tx_starts);
-    pw.write_u64("simpledb_native_tx_decides_total", MetricType::Counter, "Total Native transaction decisions.", &nl, tx_decides);
-    pw.write_u64("simpledb_native_tx_aborted_total", MetricType::Counter, "Total Native transactions aborted.", &nl, tx_aborted);
-    pw.write_u64("simpledb_native_tx_errors_total", MetricType::Counter, "Total Native transaction pipeline errors.", &nl, tx_errors);
-    pw.write_u64("simpledb_native_tx_unknown_total", MetricType::Counter, "Total Native transactions with unknown commit outcome.", &nl, tx_unknown);
-    pw.write_u64("simpledb_native_tx_waves_total", MetricType::Counter, "Total pipelined disjoint transaction waves.", &nl, tx_waves);
-    pw.write_f64("simpledb_native_tx_queue_seconds_total", MetricType::Counter, "Cumulative Native transaction queue wait seconds.", &nl, tx_queue_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_native_tx_validate_seconds_total", MetricType::Counter, "Cumulative Native transaction validation seconds.", &nl, tx_val_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_native_tx_raft_seconds_total", MetricType::Counter, "Cumulative Native transaction Raft propose/apply seconds.", &nl, tx_raft_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_native_read_barrier_seconds_total", MetricType::Counter, "Cumulative Native read barrier seconds.", &nl, tx_rb_us as f64 / 1_000_000.0);
-
-    // Per-group LSM & Compaction metrics (bounded by cap, prioritizing failing/pending/high-L0 groups)
-    let mut comp_installed_sum = 0u64;
-    let mut comp_failed_sum = 0u64;
-    let mut comp_pending_cnt = 0u64;
-    let mut lsm_entries = Vec::with_capacity(info.lsm.len());
-    for (&gid, st) in &info.lsm {
-        comp_installed_sum = comp_installed_sum.saturating_add(st.installed);
-        comp_failed_sum = comp_failed_sum.saturating_add(st.failed);
-        if st.pending {
-            comp_pending_cnt += 1;
+        for (acc, v) in tx_s.iter_mut().zip([
+            m.requests, m.starts, m.decides, m.aborted, m.errors, m.unknown,
+            m.waves, m.queue_us, m.validate_us, m.raft_us, m.read_barrier_us,
+        ]) {
+            *acc = acc.saturating_add(v);
         }
-        lsm_entries.push((gid, st));
     }
+    let (mut comp_installed, mut comp_failed, mut comp_pending) = (0u64, 0u64, 0u64);
+    let mut lsm_entries: Vec<_> = info.lsm.iter().map(|(&gid, st)| {
+        comp_installed = comp_installed.saturating_add(st.installed);
+        comp_failed = comp_failed.saturating_add(st.failed);
+        comp_pending += u64::from(st.pending);
+        (gid, st)
+    }).collect();
     if lsm_entries.len() > cap {
         lsm_entries.sort_by(|&(ga, sa), &(gb, sb)| {
-            let ka = (sb.failed > 0, sb.pending, sb.l0, sb.retired_bytes);
-            let kb = (sa.failed > 0, sa.pending, sa.l0, sa.retired_bytes);
-            ka.cmp(&kb).then_with(|| ga.cmp(&gb))
+            (sb.failed > 0, sb.pending, sb.l0, sb.retired_bytes)
+                .cmp(&(sa.failed > 0, sa.pending, sa.l0, sa.retired_bytes))
+                .then_with(|| ga.cmp(&gb))
         });
         lsm_entries.truncate(cap);
     }
     for (gid, st) in lsm_entries {
         let gstr = gid.to_string();
         let gl = [("node_id", node_str.as_str()), ("group", gstr.as_str())];
-        pw.write_u64("simpledb_native_lsm_l0_sst_count", MetricType::Gauge, "L0 SST count per Native data group.", &gl, st.l0 as u64);
-        pw.write_u64("simpledb_native_lsm_live_bytes", MetricType::Gauge, "Live SST bytes per Native data group.", &gl, st.live_bytes);
-        pw.write_u64("simpledb_native_lsm_memtable_bytes", MetricType::Gauge, "Resident MemTable bytes per Native data group.", &gl, st.memtable_bytes);
-        pw.write_u64("simpledb_native_lsm_retired_bytes", MetricType::Gauge, "Retired SST bytes awaiting GC per Native data group.", &gl, st.retired_bytes);
-        pw.write_u64("simpledb_native_compaction_pending", MetricType::Gauge, "Whether compaction is pending for this Native group (0/1).", &gl, u64::from(st.pending));
-        pw.write_u64("simpledb_native_compaction_installed_total", MetricType::Counter, "Total compactions installed per Native data group.", &gl, st.installed);
-        pw.write_u64("simpledb_native_compaction_failed_total", MetricType::Counter, "Total compactions failed per Native data group.", &gl, st.failed);
-        pw.write_f64("simpledb_native_compaction_duration_seconds_total", MetricType::Counter, "Cumulative compaction merge seconds per Native group.", &gl, st.merges_us as f64 / 1_000_000.0);
+        emit_u64s(pw, &gl, &[
+            ("simpledb_native_lsm_l0_sst_count", G, "L0 SST count per Native data group.", st.l0 as u64),
+            ("simpledb_native_lsm_live_bytes", G, "Live SST bytes per Native data group.", st.live_bytes),
+            ("simpledb_native_lsm_memtable_bytes", G, "Resident MemTable bytes per Native data group.", st.memtable_bytes),
+            ("simpledb_native_lsm_retired_bytes", G, "Retired SST bytes awaiting GC per Native data group.", st.retired_bytes),
+            ("simpledb_native_compaction_pending", G, "Whether compaction is pending for this Native group (0/1).", u64::from(st.pending)),
+            ("simpledb_native_compaction_installed_total", C, "Total compactions installed per Native data group.", st.installed),
+            ("simpledb_native_compaction_failed_total", C, "Total compactions failed per Native data group.", st.failed),
+        ]);
+        emit_secs(pw, &gl, &[
+            ("simpledb_native_compaction_duration_seconds_total", "Cumulative compaction merge seconds per Native group.", st.merges_us),
+        ]);
     }
-    pw.write_u64("simpledb_native_compaction_pending_groups", MetricType::Gauge, "Total Native data groups with pending compaction.", &nl, comp_pending_cnt);
-    pw.write_u64("simpledb_native_compaction_installed_sum_total", MetricType::Counter, "Total compactions installed across all local Native groups.", &nl, comp_installed_sum);
-    pw.write_u64("simpledb_native_compaction_failed_sum_total", MetricType::Counter, "Total compactions failed across all local Native groups.", &nl, comp_failed_sum);
-
-    // DR Archive & Recovery Copy metrics
-    let ar = &info.archive;
-    pw.write_u64("simpledb_archive_staged_blocks_total", MetricType::Counter, "Total speculatively staged DR archive blocks.", &nl, ar.staged_blocks);
-    pw.write_u64("simpledb_archive_staged_bytes_total", MetricType::Counter, "Total compressed bytes staged for DR archive.", &nl, ar.staged_bytes);
-    pw.write_u64("simpledb_archive_reused_blocks_total", MetricType::Counter, "Total staged archive blocks reused at cut publish.", &nl, ar.reused_blocks);
-    pw.write_u64("simpledb_archive_preupload_errors_total", MetricType::Counter, "Total DR archive speculative preupload errors.", &nl, ar.preupload_errors);
-    pw.write_u64("simpledb_archive_sealed_rounds_total", MetricType::Counter, "Total DR archive rounds sealed.", &nl, ar.sealed_rounds);
-    pw.write_f64("simpledb_archive_seal_seconds_total", MetricType::Counter, "Cumulative DR cut sealing seconds.", &nl, ar.seal_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_archive_upload_seconds_total", MetricType::Counter, "Cumulative DR archive upload seconds.", &nl, ar.upload_us as f64 / 1_000_000.0);
-    pw.write_f64("simpledb_archive_publish_seconds_total", MetricType::Counter, "Cumulative DR HEAD publication seconds.", &nl, ar.publish_us as f64 / 1_000_000.0);
-    pw.write_u64("simpledb_archive_shadow_safe_ts", MetricType::Gauge, "Latest shadow-verified DR safe timestamp.", &nl, ar.shadow_safe_ts);
-    pw.write_u64("simpledb_archive_shadow_verified_total", MetricType::Counter, "Total shadow DR cut verifications completed.", &nl, ar.shadow_verified);
-    pw.write_u64("simpledb_recovery_copy_bytes_total", MetricType::Counter, "Total bytes paced through Raft snapshot/catchup copy budget.", &nl, info.copy.bytes);
-    pw.write_f64("simpledb_recovery_copy_queued_seconds_total", MetricType::Counter, "Cumulative seconds queued on Raft recovery copy rate limiter.", &nl, info.copy.queued_us as f64 / 1_000_000.0);
-
-    // Internal Native RPC permits, counters & latency histogram
-    pw.write_u64("simpledb_native_rpc_oltp_permits_available", MetricType::Gauge, "Available internal Native OLTP RPC concurrency permits.", &nl, rpc.oltp_permits_available as u64);
-    pw.write_u64("simpledb_native_rpc_olap_permits_available", MetricType::Gauge, "Available internal Native OLAP RPC concurrency permits.", &nl, rpc.olap_permits_available as u64);
-    pw.write_u64("simpledb_native_rpc_calls_total", MetricType::Counter, "Total internal Native cluster RPCs executed.", &nl, rpc.calls_total);
-    pw.write_u64("simpledb_native_rpc_errors_total", MetricType::Counter, "Total internal Native cluster RPC errors.", &nl, rpc.errors_total);
-    pw.write_u64("simpledb_native_rpc_redirects_total", MetricType::Counter, "Total internal Native cluster RPC leader redirects.", &nl, rpc.redirects_total);
-    pw.write_u64("simpledb_native_rpc_busy_rejects_total", MetricType::Counter, "Total internal Native cluster RPC busy-permit rejections.", &nl, rpc.busy_rejects_total);
+    emit_u64s(pw, &nl, &[
+        ("simpledb_tso_batches_total", C, "Total TSO sequencer batches.", ck.batches),
+        ("simpledb_tso_requests_total", C, "Total TSO timestamp allocation requests.", ck.requests),
+        ("simpledb_tso_proposals_total", C, "Total TSO Meta-Raft window allocation proposals.", ck.proposals),
+        ("simpledb_tso_refresh_requested_total", C, "Total post-commit snapshot refreshes requested.", ck.refresh_requested),
+        ("simpledb_tso_refresh_skipped_total", C, "Total post-commit snapshot refreshes skipped (lazy optimization).", ck.refresh_skipped),
+        ("simpledb_tso_seal_signals_total", C, "Total DR seal notification signals received.", ck.seal_signals),
+        ("simpledb_tso_seal_timeouts_total", C, "Total DR seal notification timeouts.", ck.seal_timeouts),
+        ("simpledb_native_tx_requests_total", C, "Total Native data pipeline transaction step requests.", tx_s[0]),
+        ("simpledb_native_tx_starts_total", C, "Total Native transaction prewrite starts.", tx_s[1]),
+        ("simpledb_native_tx_decides_total", C, "Total Native transaction decisions.", tx_s[2]),
+        ("simpledb_native_tx_aborted_total", C, "Total Native transactions aborted.", tx_s[3]),
+        ("simpledb_native_tx_errors_total", C, "Total Native transaction pipeline errors.", tx_s[4]),
+        ("simpledb_native_tx_unknown_total", C, "Total Native transactions with unknown commit outcome.", tx_s[5]),
+        ("simpledb_native_tx_waves_total", C, "Total pipelined disjoint transaction waves.", tx_s[6]),
+        ("simpledb_native_compaction_pending_groups", G, "Total Native data groups with pending compaction.", comp_pending),
+        ("simpledb_native_compaction_installed_sum_total", C, "Total compactions installed across all local Native groups.", comp_installed),
+        ("simpledb_native_compaction_failed_sum_total", C, "Total compactions failed across all local Native groups.", comp_failed),
+        ("simpledb_archive_staged_blocks_total", C, "Total speculatively staged DR archive blocks.", ar.staged_blocks),
+        ("simpledb_archive_staged_bytes_total", C, "Total compressed bytes staged for DR archive.", ar.staged_bytes),
+        ("simpledb_archive_reused_blocks_total", C, "Total staged archive blocks reused at cut publish.", ar.reused_blocks),
+        ("simpledb_archive_preupload_errors_total", C, "Total DR archive speculative preupload errors.", ar.preupload_errors),
+        ("simpledb_archive_sealed_rounds_total", C, "Total DR archive rounds sealed.", ar.sealed_rounds),
+        ("simpledb_archive_shadow_safe_ts", G, "Latest shadow-verified DR safe timestamp.", ar.shadow_safe_ts),
+        ("simpledb_archive_shadow_verified_total", C, "Total shadow DR cut verifications completed.", ar.shadow_verified),
+        ("simpledb_recovery_copy_bytes_total", C, "Total bytes paced through Raft snapshot/catchup copy budget.", info.copy.bytes),
+        ("simpledb_native_rpc_oltp_permits_available", G, "Available internal Native OLTP RPC concurrency permits.", rpc.oltp_permits_available as u64),
+        ("simpledb_native_rpc_olap_permits_available", G, "Available internal Native OLAP RPC concurrency permits.", rpc.olap_permits_available as u64),
+        ("simpledb_native_rpc_calls_total", C, "Total internal Native cluster RPCs executed.", rpc.calls_total),
+        ("simpledb_native_rpc_errors_total", C, "Total internal Native cluster RPC errors.", rpc.errors_total),
+        ("simpledb_native_rpc_redirects_total", C, "Total internal Native cluster RPC leader redirects.", rpc.redirects_total),
+        ("simpledb_native_rpc_busy_rejects_total", C, "Total internal Native cluster RPC busy-permit rejections.", rpc.busy_rejects_total),
+    ]);
+    emit_secs(pw, &nl, &[
+        ("simpledb_tso_queue_seconds_total", "Cumulative TSO queue wait seconds.", ck.queue_us),
+        ("simpledb_tso_wait_seconds_total", "Cumulative TSO allocation wait seconds.", ck.wait_us),
+        ("simpledb_tso_seal_wait_seconds_total", "Cumulative DR seal wait seconds.", ck.seal_wait_us),
+        ("simpledb_native_tx_queue_seconds_total", "Cumulative Native transaction queue wait seconds.", tx_s[7]),
+        ("simpledb_native_tx_validate_seconds_total", "Cumulative Native transaction validation seconds.", tx_s[8]),
+        ("simpledb_native_tx_raft_seconds_total", "Cumulative Native transaction Raft propose/apply seconds.", tx_s[9]),
+        ("simpledb_native_read_barrier_seconds_total", "Cumulative Native read barrier seconds.", tx_s[10]),
+        ("simpledb_archive_seal_seconds_total", "Cumulative DR cut sealing seconds.", ar.seal_us),
+        ("simpledb_archive_upload_seconds_total", "Cumulative DR archive upload seconds.", ar.upload_us),
+        ("simpledb_archive_publish_seconds_total", "Cumulative DR HEAD publication seconds.", ar.publish_us),
+        ("simpledb_recovery_copy_queued_seconds_total", "Cumulative seconds queued on Raft recovery copy rate limiter.", info.copy.queued_us),
+    ]);
     if rpc.duration.count > 0 {
         pw.write_histogram(
             "simpledb_native_rpc_duration_seconds",

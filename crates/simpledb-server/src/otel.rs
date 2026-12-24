@@ -84,12 +84,6 @@ pub fn current_trace() -> Option<TraceContext> {
     CURRENT_TRACE.try_with(Clone::clone).ok()
 }
 
-/// Returns the active task-local W3C `traceparent` string for outbound propagation.
-#[inline]
-pub fn current_traceparent() -> Option<String> {
-    CURRENT_TRACE.try_with(|tc| tc.child_traceparent()).ok()
-}
-
 #[derive(Debug, Clone)]
 pub struct TraceContext {
     trace_id: [u8; 32],
@@ -128,10 +122,6 @@ pub struct OtelTracer {
 }
 
 impl TraceContext {
-    pub fn from_headers_or_new(h: &HeaderMap) -> Self {
-        Self::from_headers_with_start(h, Instant::now(), true)
-    }
-
     pub fn from_traceparent_str(raw: &str, start_instant: Instant, wall: bool) -> Option<Self> {
         let (tid, pid, fl) = parse_traceparent_bytes(raw)?;
         Some(Self {
@@ -268,14 +258,6 @@ impl OtelTracer {
         self.inner
             .as_ref()
             .map_or(0, |i| i.dropped_total.load(Relaxed))
-    }
-
-    pub fn spawn_with_handle(
-        cfg: OtelConfig,
-        cli: reqwest::Client,
-        sd: watch::Receiver<bool>,
-    ) -> (Self, Option<JoinHandle<()>>) {
-        Self::spawn_with_resource(cfg, cli, sd, HashMap::new())
     }
 
     pub fn spawn_with_resource(
@@ -447,7 +429,8 @@ async fn export_spans(
             }
             Err(e) => {
                 if attempt == 2 {
-                    tracing::debug!("OTLP trace export failed ({url}): {e}");
+                    let safe_url = simpledb_common::config::redact_storage_uri(url);
+                    tracing::debug!(url = %safe_url, kind = ?e.without_url(), "OTLP trace export failed");
                     dropped.fetch_add(count, Relaxed);
                     return;
                 }

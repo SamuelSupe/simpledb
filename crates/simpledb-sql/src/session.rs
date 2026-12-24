@@ -133,7 +133,13 @@ impl Sessions {
         });
     }
 }
-tokio::task_local! { pub(crate) static ACTIVE: (Arc<Sessions>, Uuid, Arc<SessSlot>); }
+tokio::task_local! {
+    pub(crate) static ACTIVE: (Arc<Sessions>, Uuid, Arc<SessSlot>);
+    static DIV_BY_ZERO_OVERRIDE: bool;
+}
+pub async fn scope_div_by_zero<F: std::future::Future>(val: bool, f: F) -> F::Output {
+    DIV_BY_ZERO_OVERRIDE.scope(val, f).await
+}
 fn with_s<T>(f: impl FnOnce(&Sessions, &mut Sess, Uuid, &SessSlot) -> DbResult<T>) -> DbResult<T> {
     let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
     let r = ACTIVE.try_with(|(r, id, slot)| {
@@ -150,8 +156,10 @@ pub(crate) fn set_table_locks(db: &str, t: BTreeMap<String, LockMode>) -> DbResu
 }
 pub(crate) fn sql_mode() -> String { with_s(|_, sess, _, _| Ok(sess.sql_mode.clone())).unwrap_or_else(|_| M[..42].into()) }
 #[inline]
-pub(crate) fn div_by_zero_returns_null() -> bool {
-    ACTIVE.try_with(|(_, _, slot)| slot.div_by_zero_null.load(AO::Relaxed)).unwrap_or(false)
+pub fn div_by_zero_returns_null() -> bool {
+    DIV_BY_ZERO_OVERRIDE
+        .try_with(|&b| b)
+        .unwrap_or_else(|_| ACTIVE.try_with(|(_, _, slot)| slot.div_by_zero_null.load(AO::Relaxed)).unwrap_or(false))
 }
 pub(crate) fn set_last_insert_id(val: u64) {
     let _ = crate::qos::SCRIPT_LAST_INSERT_ID.try_with(|a| a.store(val, AO::Relaxed));

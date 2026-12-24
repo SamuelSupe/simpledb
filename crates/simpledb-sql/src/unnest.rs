@@ -148,9 +148,13 @@ fn eff_coll(l: &Expr, o: &RowScope, ic: &[C], io: &[Coercibility], k: Option<usi
     let sc = k.map_or((C::Utf8mb4Bin, DefCo), |i| { (ic.get(i).copied().unwrap_or(C::Utf8mb4Bin), io.get(i).copied().unwrap_or(ColCo)) });
     if sq_l { combine_collation_info(sc, oc).0 } else { combine_collation_info(oc, sc).0 }
 };
-fn scan_ty<'a>(mut it: impl Iterator<Item = Option<&'a D>>) -> Option<(bool, bool)> => {
-    it.try_fold((false, false), |(b, s), d| match d {
-        Some(D::Jsonb(_)) => None, Some(D::Bytes(_)) => Some((true, s)), Some(D::String(_) | D::Enum(_, _)) => Some((b, true)), _ => Some((b, s)),
+fn scan_ty<'a>(mut it: impl Iterator<Item = Option<&'a D>>) -> Option<(bool, bool, bool)> => {
+    it.try_fold((false, false, false), |(b, s, t), d| match d {
+        Some(D::Jsonb(_)) => None,
+        Some(D::Bytes(_)) => Some((true, s, t)),
+        Some(D::String(_) | D::Enum(_, _)) => Some((b, true, t)),
+        Some(D::Date(_) | D::Timestamp(_)) => Some((b, s, true)),
+        _ => Some((b, s, t)),
     })
 };
 fn feed_agg((c, acc): &mut (i64, Option<D>), k: Agg, mut v: D, cl: C) => {
@@ -239,7 +243,8 @@ pub fn has_json_corr_values(o: &[Row], i: &[Row], eqs: &[CorrEq], val: bool) -> 
     let k = eqs.len(); let ob = scan_ty(o.iter().flat_map(|r| eqs.iter().map(|c| r.get(c.outer_col_idx))));
     let ib = scan_ty(i.iter().flat_map(|r| (0..k).map(|j| r.get(j))));
     let bad = val && i.iter().any(|r| matches!(r.get(k), Some(D::Jsonb(_) | D::Bytes(_))));
-    bad || ob.zip(ib).is_none_or(|((ob, os), (ib, is))| (ob && is) || (ib && os))
+    // I-EQKEY-SQL-EQ: Reject Bytes vs String/Enum AND Date/Timestamp vs String/Enum cross-domain pairs.
+    bad || ob.zip(ib).is_none_or(|((ob, os, ot), (ib, is, it))| (ob && is) || (ib && os) || (ot && is) || (it && os))
 };
 pub fn build_scalar_proj_map(
     kind: ScalarProjKind, eqs: &[CorrEq], ir: Vec<Row>, ic: &[Collation], qos: &QueryQos,
@@ -267,12 +272,19 @@ pub fn apply_in_unnest(
     rows: Vec<Row>, outer: &RowScope, neg: bool, lhs: &Expr, eqs: &[CorrEq], ir: Vec<Row>, ic: &[Collation], ico: &[Coercibility], qos: &QueryQos,
 ) -> DbResult<Result<Vec<Row>, Vec<Row>>> => {
     let vc = eff_coll(lhs, outer, ic, ico, Some(eqs.len()), false);
+    let mut inner_has_str = false;
+    let mut inner_has_temp = false;
     let g: HashMap<_, (HashSet<EqKey>, bool)> = group_inner(ir, (eqs, ic, qos), 96, |e: &mut (HashSet<EqKey>, bool), v, _| {
+        inner_has_str |= matches!(v, D::String(_) | D::Enum(..));
+        inner_has_temp |= matches!(v, D::Date(_) | D::Timestamp(_));
         let add = !v.is_null() && e.0.insert(EqKey::from_datum(&v, vc)); e.1 |= v.is_null(); add.then(|| qos.try_alloc(48)).transpose().map(|_| ())
     })?; let mut keep = Vec::with_capacity(rows.len()); for (i, r) in rows.iter().enumerate() {
         let _ = (i & 255 == 0).then(|| qos.check_deadline()).transpose()?;
         let Some((vs, hn)) = corr_key(r, eqs, ic, true).and_then(|k| g.get(&k)) else { keep.push(neg); continue; };
-        let lv = eval_expr(lhs, r, outer)?; go!(ret matches!(lv, D::Jsonb(_) | D::Bytes(_)) => Ok(Err(rows)));
+        let lv = eval_expr(lhs, r, outer)?;
+        let temp_str_mix = (matches!(lv, D::Date(_) | D::Timestamp(_)) && inner_has_str)
+            || (matches!(lv, D::String(_) | D::Enum(..)) && inner_has_temp);
+        go!(ret matches!(lv, D::Jsonb(_) | D::Bytes(_)) || temp_str_mix => Ok(Err(rows)));
         let hit = vs.contains(&EqKey::from_datum(&lv, vc)); keep.push(!lv.is_null() && if hit { !neg } else { !*hn && neg });
     }
     Ok(Ok(rows.into_iter().zip(keep).filter_map(|(r, m)| m.then_some(r)).collect()))

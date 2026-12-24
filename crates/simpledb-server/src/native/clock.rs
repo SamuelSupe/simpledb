@@ -606,11 +606,24 @@ impl Cluster {
             .collect())
     }
     pub(super) async fn sequence(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        const MAX_BATCH_BUDGET: u64 = 1 << 20;
         let mut alloc = Allocator::default();
         let mut queue = self.clock.rx.lock().take().unwrap();
+        let mut carry = None;
         let m = &self.clock.metrics;
         loop {
-            let first = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,w=queue.recv()=>match w{Some(w)=>w,None=>break}};
+            let first = match carry.take() {
+                Some(w) => w,
+                None => tokio::select! {
+                    _ = crate::tls::wait_shutdown(&mut stop) => break,
+                    w = queue.recv() => match w {
+                        Some(w) => w,
+                        None => break,
+                    },
+                },
+            };
+            let mut sum_count = u64::from(first.0.count);
+            let mut sum_ids = u64::from(first.0.ids);
             let mut batch = vec![first];
             if !batch[0].0.logged && !self.baseline.round {
                 if queue.is_empty() && !self.net.peer(META).is_some_and(|p| p.has_valid_lease()) {
@@ -619,7 +632,15 @@ impl Cluster {
                 while batch.len() < 64
                     && let Ok(w) = queue.try_recv()
                 {
-                    batch.push(w)
+                    let next_count = sum_count.saturating_add(u64::from(w.0.count));
+                    let next_ids = sum_ids.saturating_add(u64::from(w.0.ids));
+                    if next_count > MAX_BATCH_BUDGET || next_ids > MAX_BATCH_BUDGET {
+                        carry = Some(w);
+                        break;
+                    }
+                    sum_count = next_count;
+                    sum_ids = next_ids;
+                    batch.push(w);
                 }
             }
             let start = Instant::now();

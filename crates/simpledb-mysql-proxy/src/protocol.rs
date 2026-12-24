@@ -53,7 +53,6 @@ pub const COM_SET_OPTION: u8 = 0x1B;
 pub const COM_RESET_CONNECTION: u8 = 0x1F;
 
 pub const CHARSET_UTF8MB4_GENERAL_CI: u16 = 45;
-pub const CHARSET_BINARY: u16 = 63;
 
 pub const MYSQL_TYPE_TINY: u8 = 0x01;
 pub const MYSQL_TYPE_SHORT: u8 = 0x02;

@@ -240,4 +240,303 @@ proptest! {
             assert_eq!(p.get_raw(&rk, p.visible_lsn()).await.unwrap(), None); p.graceful_shutdown().await.unwrap();
         });
     }
+    // BUG-S1 (INV-CHK-1): Empty-ops FastWaveEntry is rejected by DataMachine so visible_ts/visible_lsn
+    // can never outrun MemTable tail and corrupt Raft checkpoint/snapshot load.
+    #[test]
+    fn prop_fast_wave_rejects_empty_ops_and_preserves_checkpoint_tail(
+        vals in prop::collection::vec((1i64..=50, prop::collection::vec(any::<u8>(), 1..16)), 1..6),
+    ) {
+        use simpledb_common::native::{ClockGuard, ClusterSpec, Mode, Position, Published};
+        use simpledb_consensus::StateMachine;
+        use simpledb_storage::engine::native::{Action, DataMachine, FastWaveEntry, ResultData};
+        use simpledb_storage::store::ObjectStoreClient;
+        use uuid::Uuid;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let mut spec = ClusterSpec::parse(include_bytes!("../../../deploy/native/cluster.example.json")).unwrap();
+            spec.dr.mode = Mode::Balanced;
+            let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+            let group = spec.groups().nth(1).unwrap();
+            let meta_uuid = spec.groups().next().unwrap().uuid;
+            let m = DataMachine::new(&spec, group.clone(), StorageConfig::default(), store.clone(), None).await.unwrap();
+            let inst = Uuid::new_v4();
+            let clock = ClockGuard { identity: spec.identity, revision: 1, exclusive: 100_000 };
+            let step = |idx: u64, op: Action| {
+                let m = m.clone();
+                async move {
+                    let cmd = m.command(3, op);
+                    let pos = Position { group: m.group().uuid, index: idx, term: 3 };
+                    let bytes = m.apply(pos, &bincode::serialize(&cmd).unwrap()).await.unwrap();
+                    bincode::deserialize::<simpledb_common::DbResult<ResultData>>(&bytes).unwrap()
+                }
+            };
+            step(2, Action::Initialize { bootstrap: spec.bootstrap_id, digest: spec.digest() }).await.unwrap();
+            step(3, Action::Activate { decision: Position { group: meta_uuid, index: 4, term: 1 } }).await.unwrap();
+            step(4, Action::Protect(Published {
+                strict_delta: false, identity: spec.identity, sequence: 3, round: 1,
+                manifest: [8; 32], through: BTreeMap::from([(group.uuid, 3)]),
+            })).await.unwrap();
+            step(5, Action::ReadFloor { proof: clock, observed: 50_000 }).await.unwrap();
+            // Empty-ops FastWaveEntry (e.g. 0-row AtomicUpdate with X-DB-No-Receipt) MUST be rejected!
+            let empty_res = step(
+                6,
+                Action::FastWave {
+                    round: 1,
+                    epoch: 1,
+                    schema: 1,
+                    guard: clock,
+                    expected_lsn: 0,
+                    created_ms: 10,
+                    entries: vec![FastWaveEntry {
+                        tenant: 1,
+                        instance: inst,
+                        commit_ts: 101,
+                        row_key: None,
+                        row_val: None,
+                        receipt_key: Bytes::new(),
+                        receipt_val: Bytes::new(),
+                        extra_receipts: Vec::new(),
+                    }],
+                },
+            )
+            .await;
+            assert!(empty_res.is_err(), "empty-ops FastWaveEntry must be rejected to preserve INV-CHK-1");
+            // Valid FastWave entries apply cleanly and survive full backup + restore.
+            let mut ts = 101u64;
+            let mut entries = Vec::with_capacity(vals.len());
+            for (k, v) in &vals {
+                entries.push(FastWaveEntry {
+                    tenant: 1,
+                    instance: inst,
+                    commit_ts: ts,
+                    row_key: Some(encode_row_key(1, 7, &[Datum::Int64(*k)])),
+                    row_val: Some(Bytes::from(v.clone())),
+                    receipt_key: Bytes::new(),
+                    receipt_val: Bytes::new(),
+                    extra_receipts: Vec::new(),
+                });
+                ts += 2;
+            }
+            step(
+                7,
+                Action::FastWave {
+                    round: 1,
+                    epoch: 1,
+                    schema: 1,
+                    guard: clock,
+                    expected_lsn: 0,
+                    created_ms: 11,
+                    entries,
+                },
+            )
+            .await
+            .unwrap();
+            let pos7 = Position { group: m.group().uuid, index: 7, term: 3 };
+            let snap = m.backup(pos7).await.unwrap().expect("backup image");
+            let m2 = DataMachine::new(&spec, group, StorageConfig::default(), store, None).await.unwrap();
+            m2.restore(pos7, &snap).await.unwrap();
+            assert_eq!(m2.cursor().visible_lsn, m.cursor().visible_lsn);
+            assert_eq!(m2.cursor().visible_ts, m.cursor().visible_ts);
+        });
+    }
+    // BUG-S2 (INV-PAX-1): Unordered HTAP PAX scans (`mvcc_visit_pax_or_raw_opts`) with large
+    // PutDataRef rows (>256B) + upper MemTable/L0 deltas match the ordered merge oracle 100%
+    // (zero dropped rows, zero duplicated rows even across >64-row multi-pass resumption).
+    #[test]
+    fn prop_unordered_htap_pax_scan_with_datarefs_matches_ordered_oracle(
+        n_bottom in 70usize..=95,
+        n_upper_before in 1usize..=8,
+        n_upper_after in 66usize..=76,
+        big_every in 5usize..=11,
+    ) {
+        use simpledb_common::codec::{encode_mvcc_row_logical_key, encode_mvcc_write_subtag_prefix, encode_pk_suffix, encode_row_inline_datums, MVCC_SUBTAG_ROW, prefix_end};
+        use simpledb_storage::{MutationKind, PaxOrRaw, PercolatorMutation, PercolatorStorage, ScanOpts};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = StorageConfig {
+                object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+                group_commit_interval_ms: 1,
+                memtable_size_bytes: 512 * 1024,
+                sst_block_size_bytes: 2048,
+                gc_grace_period_secs: 0,
+                ..StorageConfig::default()
+            };
+            let eng = PrimaryStorage::open(cfg).await.unwrap();
+            let se: Arc<dyn StorageEngine> = eng.clone();
+            let perc = PercolatorStorage::new(se.clone());
+            let mk_row = |id: i64, big: bool| {
+                let s = if big { "X".repeat(320) } else { format!("s{id}") };
+                encode_row_inline_datums(&[Datum::Int64(id), Datum::String(s)])
+            };
+            // Bottom L1 PAX SST: keys [100 .. 100 + n_bottom), mixing PutDataRef (>256B) and inline rows.
+            let mut bmuts = Vec::with_capacity(n_bottom);
+            for i in 0..n_bottom {
+                let id = 100 + i as i64;
+                let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+                bmuts.push(PercolatorMutation { logical_key: lk, kind: MutationKind::Put(mk_row(id, i % big_every == 0)) });
+            }
+            perc.commit_1pc(1, 55, 11, bmuts).await.unwrap();
+            se.flush_memtable().await.unwrap();
+            se.compact_now(20).await.unwrap();
+            // Upper MemTable deltas: keys BEFORE bottom [1..=n_upper_before] (triggering loss bug if skipped)
+            // + overwrites inside bottom + >64 keys AFTER bottom [1000..1000+n_upper_after] with PutDataRefs (triggering 2x dup bug).
+            let mut umuts = Vec::new();
+            for i in 1..=n_upper_before {
+                let id = i as i64;
+                let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+                umuts.push(PercolatorMutation { logical_key: lk, kind: MutationKind::Put(mk_row(id, i == 1)) });
+            }
+            for i in 0..3 {
+                let id = 100 + i as i64;
+                let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+                umuts.push(PercolatorMutation {
+                    logical_key: lk,
+                    kind: if i == 1 { MutationKind::Delete } else { MutationKind::Put(mk_row(id, true)) },
+                });
+            }
+            for i in 0..n_upper_after {
+                let id = 1000 + i as i64;
+                let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+                umuts.push(PercolatorMutation { logical_key: lk, kind: MutationKind::Put(mk_row(id, i % 4 == 0)) });
+            }
+            perc.commit_1pc(1, 55, 31, umuts).await.unwrap();
+            let swk = encode_mvcc_write_subtag_prefix(1, 55, MVCC_SUBTAG_ROW);
+            let ewk = prefix_end(&swk).unwrap();
+            // Oracle: ordered full merge scan (`unordered = false`).
+            let mut oracle: Vec<Vec<u8>> = Vec::new();
+            perc.mvcc_visit_pax_or_raw_opts(1, 55, &swk, &ewk, 40, false, &ScanOpts::default(), |item| {
+                match item {
+                    PaxOrRaw::Raw(raw) => oracle.push(raw.to_vec()),
+                    PaxOrRaw::Pax(pax, vis) => {
+                        let mut scratch = Vec::new();
+                        for &ri in vis {
+                            scratch.clear();
+                            pax.append_raw_row_into(ri as usize, &mut scratch)?;
+                            oracle.push(scratch.clone());
+                        }
+                    }
+                }
+                Ok(true)
+            }).await.unwrap();
+            // Target under test: unordered HTAP PAX scan (`unordered = true`).
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            let uopts = ScanOpts { unordered: true, ..ScanOpts::default() };
+            perc.mvcc_visit_pax_or_raw_opts(1, 55, &swk, &ewk, 40, false, &uopts, |item| {
+                match item {
+                    PaxOrRaw::Raw(raw) => got.push(raw.to_vec()),
+                    PaxOrRaw::Pax(pax, vis) => {
+                        let mut scratch = Vec::new();
+                        for &ri in vis {
+                            scratch.clear();
+                            pax.append_raw_row_into(ri as usize, &mut scratch)?;
+                            got.push(scratch.clone());
+                        }
+                    }
+                }
+                Ok(true)
+            }).await.unwrap();
+            oracle.sort();
+            got.sort();
+            assert_eq!(got.len(), oracle.len(), "INV-PAX-1 row count mismatch (data loss or duplication)");
+            assert_eq!(got, oracle, "INV-PAX-1 row multiset mismatch");
+            eng.graceful_shutdown().await.unwrap();
+        });
+    }
+    // BUG-S5 (INV-LSM-1) & BUG-S8 (INV-MEM-1): Under zero-copy split history (`applied_split_refs`
+    // non-empty, `sst_clips` empty), ZoneMap block pruning never resurrects stale overwritten L1 rows,
+    // and `any_live_key_exists` never returns a false negative for live MemTable keys when SST min_ts > ts.
+    #[test]
+    fn prop_split_history_zonemap_and_any_live_key_exists_oracle(
+        stale_val in 1i64..=50,
+        new_val in 100i64..=500,
+    ) {
+        use simpledb_common::codec::{encode_mvcc_key, encode_row_inline_datums, prefix_end};
+        use simpledb_storage::manifest::SstMeta;
+        use simpledb_storage::memtable::EntryValue;
+        use simpledb_storage::split::SplitSnapshotDescriptor;
+        use simpledb_storage::sstable::{SstBuilder, ZoneMapPred};
+        use simpledb_storage::store::ObjectStoreClient;
+        use simpledb_storage::{ScanOpts, VisitAction};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = StorageConfig {
+                object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+                group_commit_interval_ms: 1,
+                memtable_size_bytes: 256,
+                l0_compaction_trigger: 1,
+                gc_grace_period_secs: 0,
+                ..StorageConfig::default()
+            };
+            let primary = PrimaryStorage::open(cfg.clone()).await.unwrap();
+            let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
+            let uk = encode_row_key(1, 78, &[Datum::Int64(1)]);
+            let stale_row = encode_row_inline_datums(&[Datum::Int64(1), Datum::Int64(stale_val)]);
+            let new_row = encode_row_inline_datums(&[Datum::Int64(1), Datum::Int64(new_val)]);
+            // Put newer version into L2 at high LSN (> 5).
+            primary.advance_lsn_at_least(5).await.unwrap();
+            let l2_lsn = primary.commit_batch(1, vec![WriteOp::Put { key: uk.clone(), value: new_row.clone() }], Durability::Sync).await.unwrap();
+            primary.compact_now(0).await.unwrap();
+            assert!(primary.compact_level_with_budget(0, 0, 0).await.unwrap());
+            // Install stale split SST at ts = 1 into L0, then trigger L0->L1 compaction so sst_clips empties while applied_split_refs stays non-empty.
+            let mut b = SstBuilder::new(4096, 10);
+            b.add(encode_mvcc_key(&uk, 1), EntryValue::Put(stale_row)).unwrap();
+            let built = b.finish().unwrap();
+            let sst_path = "sst/l0/prop_zm_split.sst".to_string();
+            store.put(&sst_path, built.bytes.clone()).await.unwrap();
+            let desc = SplitSnapshotDescriptor {
+                split_id: "split-prop-zm".into(),
+                source_cell_id: "src".into(),
+                tenant_id: 1,
+                table_id: 78,
+                cutover_lsn: 1,
+                clip_start: Some(encode_row_key(1, 78, &[Datum::Int64(0)])),
+                clip_end: Some(encode_row_key(1, 78, &[Datum::Int64(10)])),
+                shared_ssts: vec![SstMeta {
+                    id: "src_prop_zm".into(),
+                    path: sst_path,
+                    level: 0,
+                    file_size: built.bytes.len() as u64,
+                    meta_tail_offset: built.meta_tail_offset,
+                    entry_count: built.bounds.entry_count,
+                    min_user_key: built.bounds.min_user_key,
+                    max_user_key: built.bounds.max_user_key,
+                    min_ts: built.bounds.min_ts,
+                    max_ts: built.bounds.max_ts,
+                    tenant_bytes: BTreeMap::from([(1u64, 16u64)]),
+                }],
+                source_object_store_json: None,
+                per_sst_clips: Default::default(),
+            };
+            primary.install_zero_copy_split_ssts(&desc).await.unwrap();
+            primary.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 79, &[Datum::Int64(99)]), value: Bytes::from(vec![b'T'; 512]) }], Durability::Sync).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !primary.current_manifest_snapshot().sst_clips.is_empty() || primary.current_manifest_snapshot().levels[0].is_empty() {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // INV-LSM-1: ZoneMap scan filtering `col1 == stale_val` MUST NOT skip L2 and resurrect stale_val!
+            let end = prefix_end(&uk).unwrap();
+            let zm_opts = ScanOpts {
+                zone_preds: Some(Arc::from(vec![ZoneMapPred::I64Range { col_idx: 1, lo: Some((stale_val, true)), hi: Some((stale_val, true)) }])),
+                ..ScanOpts::default()
+            };
+            let mut visited = Vec::new();
+            primary.visit_raw_puts_seek_opts(&uk, &end, primary.visible_lsn(), &zm_opts, &mut |_, v, _| {
+                visited.push(v.clone());
+                Ok(VisitAction::Continue)
+            }).await.unwrap();
+            assert_eq!(visited, vec![new_row], "INV-LSM-1: ZoneMap pruning resurrected stale L1 split version!");
+            // INV-MEM-1: Write a MemTable key `uk2` at `mem_ts`, read at `mem_ts` (< higher-ts SSTs) -> any_live_key_exists MUST match get_raw!
+            let uk2 = encode_row_key(1, 78, &[Datum::Int64(2)]);
+            let mem_lsn = primary.commit_batch(1, vec![WriteOp::Put { key: uk2.clone(), value: Bytes::from_static(b"alive") }], Durability::Sync).await.unwrap();
+            assert!(l2_lsn > 0);
+            let exists = primary.any_live_key_exists(&[uk2.as_ref()], mem_lsn).await.unwrap();
+            let point = primary.get_raw(&uk2, mem_lsn).await.unwrap().is_some();
+            assert_eq!(exists, point, "INV-MEM-1: any_live_key_exists diverged from get_raw under split history");
+            assert!(exists);
+            primary.graceful_shutdown().await.unwrap();
+        });
+    }
 }

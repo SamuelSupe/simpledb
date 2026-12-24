@@ -33,7 +33,7 @@ dto! {
 }
 structs! {
     pub struct DumpScanOutput { pub body: Bytes, pub row_count: u64, pub as_of_lsn: Lsn, pub database: String }
-    struct DumpSession { session_id: String, pin_name: String, tenant_id: TenantId, principal: String, database: String, snap_lsn: Lsn, writer_epoch: Epoch, tables: HashMap<String, Arc<TableSchema>>, idle_ttl_ms: u64, last_active_ms: AtomicU64, in_flight: AtomicUsize, closed: AtomicBool }
+    struct DumpSession { session_id: String, pin_name: String, tenant_id: TenantId, principal: String, database: String, snap_lsn: Lsn, writer_epoch: Epoch, tables: HashMap<String, Arc<TableSchema>>, created_at_ms: u64, idle_ttl_ms: u64, max_lifetime_ms: u64, last_active_ms: AtomicU64, in_flight: AtomicUsize, closed: AtomicBool }
     #[derive(Default)] pub struct DumpSessionManager { sessions: DashMap<String, Arc<DumpSession>>, pending_unpins: Arc<DashSet<String>> }
 }
 
@@ -135,7 +135,10 @@ impl DumpSessionManager {
             }.await; let (resp, tables) = match init.and_then(|v| self.check_limits(tenant).map(|()| v)) {
                 Ok(v) => v, Err(e) => { when!(st.unpin_snapshot(&pin).await.is_ok() => pin_guard.pin = None); return Err(e); }
             };
-            let sess = DumpSession { session_id: sid.clone(), pin_name: pin, tenant_id: tenant.tenant_id, principal: tenant.principal.clone(), database, snap_lsn, writer_epoch: st.writer_epoch(), tables, idle_ttl_ms: ttl.as_millis() as u64, last_active_ms: AtomicU64::new(now_unix_ms()), in_flight: AtomicUsize::new(0), closed: AtomicBool::new(false) };
+            let now_ms = now_unix_ms();
+            let idle_ttl_ms = ttl.as_millis() as u64;
+            let max_lifetime_ms = (resolve_max_lifetime().as_millis() as u64).max(idle_ttl_ms);
+            let sess = DumpSession { session_id: sid.clone(), pin_name: pin, tenant_id: tenant.tenant_id, principal: tenant.principal.clone(), database, snap_lsn, writer_epoch: st.writer_epoch(), tables, created_at_ms: now_ms, idle_ttl_ms, max_lifetime_ms, last_active_ms: AtomicU64::new(now_ms), in_flight: AtomicUsize::new(0), closed: AtomicBool::new(false) };
             self.sessions.insert(sid, Arc::new(sess)); pin_guard.pin = None; Ok(resp)
         }
         pub async fn scan_batch(&self, rt: &NodeRuntime, tenant: &TenantContext, sid: &str, req: &DumpScanRequest) -> DbResult<DumpScanOutput> {
@@ -147,6 +150,9 @@ impl DumpSessionManager {
             }
             sess.in_flight.fetch_add(1, Ordering::AcqRel); let _guard = InFlightGuard(sess.clone());
             bail_if!(sess.closed.load(Ordering::Acquire) || !self.sessions.contains_key(sid), nf("not found or expired")); let now_ms = now_unix_ms();
+            if now_ms.saturating_sub(sess.created_at_ms) >= sess.max_lifetime_ms {
+                drop(_guard); self.remove_and_unpin(rt, sid).await; return Err(nf("expired after max session lifetime"));
+            }
             if now_ms.saturating_sub(sess.last_active_ms.load(Ordering::Acquire)) >= sess.idle_ttl_ms {
                 drop(_guard); self.remove_and_unpin(rt, sid).await; return Err(nf("expired after idle timeout"));
             }
@@ -221,7 +227,12 @@ impl DumpSessionManager {
         pub async fn close_all_sessions(&self, rt: &NodeRuntime) { self.close_where(rt, |_| true).await; }
         pub async fn reap_expired(&self, rt: &NodeRuntime) -> usize {
             let (now, ep) = (now_unix_ms(), rt.sql.storage().writer_epoch());
-            let exp = |s: &Arc<DumpSession>, ts: u64| s.in_flight.load(Ordering::Acquire) == 0 && (s.writer_epoch != ep || ts.saturating_sub(s.last_active_ms.load(Ordering::Acquire)) >= s.idle_ttl_ms);
+            let exp = |s: &Arc<DumpSession>, ts: u64| {
+                s.in_flight.load(Ordering::Acquire) == 0
+                    && (s.writer_epoch != ep
+                        || ts.saturating_sub(s.created_at_ms) >= s.max_lifetime_ms
+                        || ts.saturating_sub(s.last_active_ms.load(Ordering::Acquire)) >= s.idle_ttl_ms)
+            };
             let ids: Vec<_> = self.sessions.iter().filter(|e| exp(e.value(), now)).map(|e| e.key().clone()).collect(); let mut n = 0;
             for id in ids { if let Some((_, sess)) = self.sessions.remove_if(&id, |_, s| exp(s, now_unix_ms())) { release_pin(rt, &self.pending_unpins, sess, false).await; n += 1; } }
             if rt.role == NodeRole::Primary && !self.pending_unpins.is_empty() {
@@ -283,6 +294,10 @@ fns! {
     fn resolve_idle_ttl(req: Option<u64>) -> Duration {
         let def = std::env::var("SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         Duration::from_secs(req.unwrap_or(def).clamp(1, 3600))
+    }
+    fn resolve_max_lifetime() -> Duration {
+        let def = std::env::var("SIMPLEDB_DUMP_SESSION_MAX_LIFETIME_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+        Duration::from_secs(def.clamp(60, 86_400))
     }
     fn export_cols(s: &TableSchema) -> Vec<(usize, &simpledb_catalog::ColumnDef)> { s.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).collect() }
     fn est_datum_bytes(d: &Datum) -> u64 {

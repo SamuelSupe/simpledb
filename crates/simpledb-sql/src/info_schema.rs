@@ -218,7 +218,9 @@ pub async fn load_information_schema_table(
     if idx == 11
         && let Some(reg) = ctx.active_queries
     {
+        let is_admin = ten.is_tenant_admin();
         for q in reg.list(Some(tid)) {
+            if !is_admin && q.principal != ten.principal { continue; }
             push_is_row(
                 ctx,
                 &mut rs,
@@ -240,7 +242,9 @@ pub async fn load_information_schema_table(
     if idx == 12
         && let Some(prov) = ctx.statement_stats
     {
+        let is_admin = ten.is_tenant_admin();
         for st in prov.snapshot(Some(&ten.tenant_slug), 512) {
+            if !is_admin && !ten.can_see_database(&st.database) { continue; }
             push_is_row(
                 ctx,
                 &mut rs,
@@ -335,7 +339,9 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
 pub fn execute_show_processlist(ctx: &ExecCtx<'_>, full: bool, lsn: Lsn) -> ExecutionOutput {
     let mut rows = Vec::new();
     if let Some(reg) = ctx.active_queries {
+        let is_admin = ctx.tenant.is_tenant_admin();
         for q in reg.list(Some(ctx.tenant.tenant_id)) {
+            if !is_admin && q.principal != ctx.tenant.principal { continue; }
             let info = if full {
                 q.sql
             } else {
@@ -362,6 +368,15 @@ pub fn execute_show_processlist(ctx: &ExecCtx<'_>, full: bool, lsn: Lsn) -> Exec
     )
 }
 pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
+    if !ctx.tenant.is_tenant_admin() {
+        let active_q = ctx.active_queries.map_or(0, |r| {
+            r.list(Some(ctx.tenant.tenant_id))
+                .into_iter()
+                .filter(|q| q.principal == ctx.tenant.principal)
+                .count() as u64
+        });
+        return kv_zip("Active_queries", &[active_q], like, lsn);
+    }
     let s = ctx.engine.metrics_snapshot(); let (vl, dl, we) = (s.visible_lsn, s.durable_lsn, s.writer_epoch);
     let (mi, m) = (s.manifest_id, s.active_memtable_bytes as u64); let (l0, l1) = (s.l0_sst_count as u64, s.l1_sst_count as u64);
     let (l2, gc) = (s.l2_plus_sst_count as u64, s.group_commit_batches); let (gt, o) = (s.group_commit_txns, &s.object_store);

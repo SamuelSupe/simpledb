@@ -108,9 +108,6 @@ pub async fn compute_table_stats_storage(
     let n = go!(iff total < 131_072 => total, total.max(sc.approx_range_entries(&pfx, &end)));
     Ok(build_table_stats_from_sample(schema, n, lsn, &sample))
 };
-pub async fn analyze_table_storage(
-    eng: &Arc<dyn StorageEngine>, cat: &Arc<CatalogManager>, tid: TenantId, sc: &TableSchema, lsn: Lsn,
-) -> DbResult<Arc<TableStats>> => { cat.save_table_stats(tid, compute_table_stats_storage(eng, tid, sc, lsn, None).await?).await };
 pub fn build_table_stats_from_sample(s: &TableSchema, tr: u64, analyzed_lsn: Lsn, sample: &[Row]) -> TableStats => {
     let (sr, mut columns) = (sample.len() as u64, HashMap::with_capacity(s.columns.len())); let sc = if sr > 0 { tr as f64 / sr as f64 } else { 1.0 };
     for (ci, col) in s.visible_columns() {
@@ -293,6 +290,33 @@ pub(crate) fn choose_access_path_cbo_inner(
                 let ps = jc.map(|c| extract_inverted_preds(cs, rel, c, o)).unwrap_or_default(); if !ps.is_empty() {
                     let (k, p3) = (ps.len() as f64, ps.len().min(3) as i32); let sr = (bf * 0.08f64.powi(p3)).max(1.0);
                     let p = go!(mk InvertedIndexScan => index: idx.clone(), preds: ps); consider(p, sr, k, 4.6);
+                }
+            }
+        }
+    }
+    // Cross-column OR Index Merge: `WHERE a = 1 OR b = 2` where every OR branch resolves to an indexed path.
+    for &c in cs {
+        if matches!(c, Expr::BinaryOp { op: BinaryOperator::Or, .. }) {
+            let mut brs = Vec::new();
+            collect_or_branches(c, &mut brs);
+            if (2..=16).contains(&brs.len()) {
+                let mut paths = Vec::with_capacity(brs.len());
+                let (mut tot_rows, mut tot_cost, mut all_idx) = (0.0f64, 0.0f64, true);
+                for br in brs {
+                    let sub = choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, Some(br)), st, approx, false, &|_| false);
+                    if matches!(sub.path, TableScan | IndexMerge { .. }) {
+                        all_idx = false;
+                        break;
+                    }
+                    tot_rows += sub.est_rows as f64;
+                    tot_cost += sub.est_cost;
+                    paths.push(sub.path);
+                }
+                if all_idx && (prefer_idx || (tot_rows < bf * 0.45 && tot_cost + 1e-6 < best.est_cost)) {
+                    let r = tot_rows.min(bf).round().max(1.0) as u64;
+                    if tot_cost + 1e-6 < best.est_cost {
+                        best = mk(IndexMerge { branches: paths }, r, tot_cost);
+                    }
                 }
             }
         }
