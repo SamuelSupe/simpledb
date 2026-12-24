@@ -864,7 +864,7 @@ In addition to `memory://`, `file:///path`, and `s3://bucket/prefix`, SimpleDB n
 
 ### 9.4 Built-In Benchmarks
 
-See the [SimpleDB v2.5.1, OceanBase and TiDB benchmark report](BENCHMARK_V2.5.1_EN.md) for three-node load, read, write, transfer and aggregation results. The report uses a common Go client. The commands below test SimpleDB on its own.
+See the [SimpleDB v2.5.2, OceanBase and TiDB benchmark report](BENCHMARK_V2.5.2_EN.md) for three-node load, read, write, transfer and aggregation results. The report uses a common Go client. The commands below test SimpleDB on its own.
 
 #### 1. In-Process Engine Micro-Benchmark (Point SELECT, L1 SST, JSON Inverted, Async UPDATE, Window, FK, JSON Schema, Spill-to-Disk, Uncorrelated IN)
 

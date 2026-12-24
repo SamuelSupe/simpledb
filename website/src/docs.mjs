@@ -33,7 +33,7 @@ function documents(en) {
       ['kubernetes', 'Kubernetes 运维', 'Kubernetes operations', en ? article('kubernetes') : manual('NATIVE_OPERATIONS')],
       ['backup', '备份与恢复', 'Backup and recovery', chapters.get(7)],
       ['operations', '监控与租户管理', 'Monitoring and tenants', chapters.get(9)],
-      ['benchmark', '三节点性能对比', 'Three-node benchmarks', manual(en ? 'BENCHMARK_V2.5.1_EN' : 'BENCHMARK_V2.5.1')],
+      ['benchmark', '三节点性能对比', 'Three-node benchmarks', manual(en ? 'BENCHMARK_V2.5.2_EN' : 'BENCHMARK_V2.5.2')],
     ]],
   ]
   return groups.flatMap(([group, items]) => items.map(([id, zh, english, source]) => ({
@@ -72,6 +72,9 @@ const hrefs = {
   'BENCHMARK_V2.5.1.md': 'docs/benchmark.html',
   'BENCHMARK_V2.5.1_EN.md': 'docs/benchmark.html',
   'BENCHMARK_V2.5.1.json': 'docs/BENCHMARK_V2.5.1.json',
+  'BENCHMARK_V2.5.2.md': 'docs/benchmark.html',
+  'BENCHMARK_V2.5.2_EN.md': 'docs/benchmark.html',
+  'BENCHMARK_V2.5.2.json': 'docs/BENCHMARK_V2.5.2.json',
 }
 md.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
   const token = tokens[i]
