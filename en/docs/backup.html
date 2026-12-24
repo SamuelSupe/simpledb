@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Backup and recovery · SimpleDB Documentation</title>
-  <meta name="description" content="SimpleDB v2.5.1 Documentation · Operations · Backup and recovery">
+  <meta name="description" content="SimpleDB v2.5.2 Documentation · Operations · Backup and recovery">
   <link rel="alternate" hreflang="zh-CN" href="../docs/backup.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="Documentation navigation">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.1</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.2</a></div>
     <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" aria-current="page">Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a><a href="docs/benchmark.html" >Three-node benchmarks</a>
     <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -44,7 +44,7 @@
 <p>Each JSONL line holds a <code>meta</code>, <code>ddl</code> or <code>row</code> record. Row records require matching <code>columns</code>, <code>column_types</code> and <code>values</code> arrays. Encode binary data as an even number of hexadecimal digits, using <code>&quot;&quot;</code> for empty bytes and <code>null</code> for SQL NULL. The CLI reports the line number and stops on malformed records.</p>
 <p><code>simpledb-cli dump</code> uses server-side pinned-snapshot dump sessions (<code>/v1/dump/sessions</code>) for consistent, memory-bounded logical backups:</p>
 <ul>
-<li><strong>Pinned Durable Snapshot</strong>: Selects a durable LSN on startup (or validates an explicit <code>--as-of-lsn</code>, failing immediately if already pruned by compaction) and pins it via <code>pin_snapshot</code> until completion or idle timeout (default 60s, configurable via <code>SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS</code>). Table DDLs, row data (<code>TEXT</code>, <code>BLOB</code>, and off-page <code>JSON</code>), persisted <code>AUTO_INCREMENT</code> high watermarks, foreign keys, views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.</li>
+<li><strong>Pinned Durable Snapshot</strong>: Selects a durable LSN on startup (or validates an explicit <code>--as-of-lsn</code>, failing immediately if already pruned by compaction) and pins it via <code>pin_snapshot</code> until completion, idle timeout (default 60s, configurable via <code>SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS</code>), or the non-renewable hard lifetime cap (default 3600s, configurable via <code>SIMPLEDB_DUMP_SESSION_MAX_LIFETIME_SECS</code>, preventing indefinite GC pinning). Table DDLs, row data (<code>TEXT</code>, <code>BLOB</code>, and off-page <code>JSON</code>), persisted <code>AUTO_INCREMENT</code> high watermarks, foreign keys, views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.</li>
 <li><strong>Staged Logical Restore (Cyclic FKs &amp; Sequence Watermarks)</strong>: Emits backups in four stages — FK-free <code>CREATE TABLE</code> (preserving PKs, UNIQUE keys, and indexes) → row data (<code>INSERT</code>) → <code>ALTER TABLE ... AUTO_INCREMENT = N</code> sequence watermarks → deferred <code>ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...</code> → views and triggers (supported in both SQL and JSONL). Self-referencing and cross-table cyclic FKs restore cleanly, large-table FK validation uses column-pruned batched scans under the default 64 MiB quota, and monotonic sync-persisted <code>AUTO_INCREMENT</code> watermarks prevent reusing previously deleted IDs.</li>
 <li><strong>Primary-Key / <code>_rowid</code> Budgeted Pagination</strong>: Bounds rows and bytes directly at the storage scan layer and resumes strictly after the last emitted storage key (handling single PK, composite PK, and implicit <code>_rowid</code> tables). Per-batch memory budgets cover scanning, decoding, and serialization so large tables export safely under the default 64 MiB query memory quota without raising peak memory; oversized single rows report the exact table name and PK/<code>_rowid</code>.</li>
 <li><strong>Atomic Backup Publication</strong>: Streams output into a hidden temporary file in the same directory, flushes and <code>sync_all</code>s after all pages succeed, and atomically <code>rename</code>s onto <code>--output</code>. Any read failure, pruned snapshot, or disk-full error removes the temp file, releases the server-side pin, preserves any existing backup file, and exits non-zero.</li>
@@ -110,7 +110,7 @@
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.1</a>
+  <a href="changelog.html">v2.5.2</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">

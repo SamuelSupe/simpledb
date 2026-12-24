@@ -33,6 +33,9 @@
         <a class="button" href="https://github.com/SamuelSupe/simpledb/releases/latest"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path stroke="none" fill="currentColor" d="M12 .5a11.8 11.8 0 0 0-3.73 23c.6.11.81-.26.81-.58v-2.3c-3.29.72-3.98-1.39-3.98-1.39-.54-1.37-1.32-1.73-1.32-1.73-1.08-.74.08-.72.08-.72 1.19.08 1.82 1.22 1.82 1.22 1.06 1.82 2.78 1.3 3.46 1 .11-.77.42-1.3.76-1.6-2.63-.3-5.4-1.31-5.4-5.85 0-1.29.46-2.35 1.22-3.18-.12-.3-.53-1.5.12-3.14 0 0 1-.32 3.26 1.21a11.35 11.35 0 0 1 5.93 0c2.26-1.53 3.25-1.21 3.25-1.21.65 1.64.24 2.84.12 3.14a4.6 4.6 0 0 1 1.22 3.18c0 4.55-2.77 5.55-5.41 5.85.43.37.81 1.09.81 2.2v3.32c0 .32.22.69.82.58A11.8 11.8 0 0 0 12 .5Z"/></svg> 最新正式版 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
       </div>
       <section class="change">
+        <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.2">v2.5.2</a></strong><time>2026-12-25</time></div>
+        <div><h2>全栈安全加固、灾备/调度可靠性修复与查询热路径加速</h2><p>修复 13 项安全漏洞（CHECK_CACHE 跨租户隔离、触发器 invoker ∩ definer 权限求交、跨节点密钥吊销/停用即时生效、零 TSO 预鉴权防 DoS、OIDC SSRF/issuer/sub/aud 与外联无 mTLS 加固、MySQL 代理条件注释对齐、125s 16 分片防重放、默认同源 CORS 与慢查询脱敏）及 35 项严重正确性与丢数/死锁 Bug（Balanced 灾备围栏截断、fleet.current 取消与降级、快路径 Schema TOCTOU、UNSIGNED 主键分布式 Join、CoprCache 会话模式隔离）；同时带来 100x+ 查询热路径加速与 >4,200 行冗余代码精简。</p><a class="more" href="docs/cluster.html#part-12">查看集群安全与可靠性更新 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
+      </section><section class="change">
         <div><strong><a href="https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.1">v2.5.1</a></strong><time>2026-12-21</time></div>
         <div><h2>分区同位本地二级索引、写流水线增强与代理直连路由</h2><p>非唯一 LOCAL 二级索引与基表行同分片路由并支持 Range 精确等值单分片短路，630k 批量导入提速 37%（138.7k rows/s），二级索引与 JSON 索引点查提速 31%–51%；修复热点折叠双在途流水线并引入 FastBatchWave 多批打包、512 次零分配确定性回执放置与 2 KiB WAL 压缩；MySQL 代理新增分区 Leader 路由缓存、延迟 BEGIN 亲和路由与零回执加速。</p><a class="more" href="docs/cluster.html#part-12">查看 Multi-Raft 流水线与本地索引 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></a></div>
       </section><section class="change">
@@ -58,7 +61,7 @@
     </main>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.1</a>
+  <a href="changelog.html">v2.5.2</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">
