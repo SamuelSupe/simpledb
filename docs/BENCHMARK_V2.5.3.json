@@ -5,7 +5,7 @@
       "protocol": "mysql-v10",
       "version": "8.4.4-SimpleDB-2.5.2",
       "phase": "load",
-      "timestamp": "2026-12-25T07:07:51+08:00",
+      "timestamp": "2026-12-25T12:40:21+08:00",
       "partitions": 12,
       "nodes": 3,
       "kv_rows": 300000,
@@ -16,15 +16,15 @@
       "total_loaded_rows": 630000,
       "raw_logical_bytes": 131016021,
       "table_loads": [
-        {"table":"bench_kv","rows":300000,"raw_bytes":84816000,"duration_s":2.198,"rows_per_s":136514.42},
-        {"table":"bench_accounts","rows":60000,"raw_bytes":1843200,"duration_s":0.166,"rows_per_s":360705.79},
-        {"table":"bench_orders","rows":150000,"raw_bytes":25050000,"duration_s":0.891,"rows_per_s":168437.77},
-        {"table":"bench_events","rows":90000,"raw_bytes":14482895,"duration_s":0.916,"rows_per_s":98263.49},
-        {"table":"bench_events_raw","rows":30000,"raw_bytes":4823926,"duration_s":0.266,"rows_per_s":112731.73}
+        {"table":"bench_kv","rows":300000,"raw_bytes":84816000,"duration_s":2.113,"rows_per_s":141960.39},
+        {"table":"bench_accounts","rows":60000,"raw_bytes":1843200,"duration_s":0.135,"rows_per_s":446085.23},
+        {"table":"bench_orders","rows":150000,"raw_bytes":25050000,"duration_s":0.721,"rows_per_s":208110.86},
+        {"table":"bench_events","rows":90000,"raw_bytes":14482895,"duration_s":0.62,"rows_per_s":145122.42},
+        {"table":"bench_events_raw","rows":30000,"raw_bytes":4823926,"duration_s":0.14,"rows_per_s":214762.73}
       ],
-      "load_time_s": 4.437,
-      "load_rows_per_s": 142001.14,
-      "load_mb_per_s": 28.16,
+      "load_time_s": 3.728,
+      "load_rows_per_s": 168969.95,
+      "load_mb_per_s": 33.51,
       "results": null
     },
     "workloads": {
@@ -32,7 +32,7 @@
       "protocol": "mysql-v10",
       "version": "8.4.4-SimpleDB-2.5.2",
       "phase": "workloads",
-      "timestamp": "2026-12-25T07:07:56+08:00",
+      "timestamp": "2026-12-25T12:40:25+08:00",
       "partitions": 12,
       "nodes": 3,
       "kv_rows": 300000,
@@ -49,55 +49,56 @@
       "global_agg_groups": 50,
       "global_agg_rows": 300000,
       "results": [
-        {"dimension":"B2","workload":"Write_SingleInsert_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":27183,"rows":27183,"errors":0,"retries":0,"qps":2717.49,"rows_per_s":2717.49,"p50_ms":5.209,"p90_ms":8.595,"p95_ms":10.128,"p99_ms":15.973,"p999_ms":48.255,"avg_ms":5.885,"max_ms":109.098},
-        {"dimension":"B2","workload":"Write_SingleInsert_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":36291,"rows":36291,"errors":0,"retries":0,"qps":3626.52,"rows_per_s":3626.52,"p50_ms":14.089,"p90_ms":25.181,"p95_ms":29.372,"p99_ms":169.992,"p999_ms":205.307,"avg_ms":17.638,"max_ms":230.08},
-        {"dimension":"B3","workload":"Write_BatchInsert50_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10.01,"ops":11777,"rows":588850,"errors":0,"retries":0,"qps":1177.02,"rows_per_s":58851.03,"p50_ms":11.025,"p90_ms":19.486,"p95_ms":22.599,"p99_ms":45.086,"p999_ms":181.03,"avg_ms":13.586,"max_ms":190.241},
-        {"dimension":"B3","workload":"Write_BatchInsert50_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":17694,"rows":884700,"errors":0,"retries":0,"qps":1767.12,"rows_per_s":88356.05,"p50_ms":17.012,"p90_ms":25.419,"p95_ms":29.669,"p99_ms":42.309,"p999_ms":56.117,"avg_ms":18.076,"max_ms":71.391},
-        {"dimension":"B4","workload":"Write_PointUpdate_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":29827,"rows":29827,"errors":0,"retries":0,"qps":2981.46,"rows_per_s":2981.46,"p50_ms":4.875,"p90_ms":7.691,"p95_ms":8.926,"p99_ms":12.439,"p999_ms":43.984,"avg_ms":5.363,"max_ms":69.788},
-        {"dimension":"B4","workload":"Write_PointUpdate_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":52598,"rows":52598,"errors":0,"retries":0,"qps":5255.85,"rows_per_s":5255.85,"p50_ms":10.481,"p90_ms":17.527,"p95_ms":20.788,"p99_ms":32.059,"p999_ms":170.485,"avg_ms":12.17,"max_ms":179.767},
-        {"dimension":"B5","workload":"Write_HotKey100_Update_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":39532,"rows":39532,"errors":0,"retries":0,"qps":3949.07,"rows_per_s":3949.07,"p50_ms":7.543,"p90_ms":11.736,"p95_ms":13.443,"p99_ms":18.731,"p999_ms":33.354,"avg_ms":8.098,"max_ms":56.658},
-        {"dimension":"C1","workload":"Read_PK_Point_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":349140,"rows":349140,"errors":0,"retries":0,"qps":34909.98,"rows_per_s":34909.98,"p50_ms":0.385,"p90_ms":0.719,"p95_ms":0.912,"p99_ms":1.686,"p999_ms":3.895,"avg_ms":0.458,"max_ms":14.134},
-        {"dimension":"C1","workload":"Read_PK_Point_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10,"ops":657989,"rows":657989,"errors":0,"retries":0,"qps":65792.44,"rows_per_s":65792.44,"p50_ms":0.776,"p90_ms":1.791,"p95_ms":2.291,"p99_ms":3.749,"p999_ms":5.99,"avg_ms":0.972,"max_ms":17.218},
-        {"dimension":"C1","workload":"Read_PK_Point_c128","protocol":"mysql-v10","concurrency":128,"duration_s":10.01,"ops":558786,"rows":558786,"errors":0,"retries":0,"qps":55843.72,"rows_per_s":55843.72,"p50_ms":1.83,"p90_ms":4.157,"p95_ms":5.271,"p99_ms":8.687,"p999_ms":27.606,"avg_ms":2.29,"max_ms":55.778},
-        {"dimension":"C2","workload":"Read_Batch_IN20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":45418,"rows":908332,"errors":0,"retries":0,"qps":4539.65,"rows_per_s":90790.17,"p50_ms":6.648,"p90_ms":10.102,"p95_ms":11.416,"p99_ms":14.826,"p999_ms":24.78,"avg_ms":7.045,"max_ms":40.096},
-        {"dimension":"C2","workload":"Read_Batch_IN50_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":41128,"rows":2056214,"errors":0,"retries":0,"qps":4110.57,"rows_per_s":205509.89,"p50_ms":7.379,"p90_ms":10.881,"p95_ms":12.177,"p99_ms":15.212,"p999_ms":23.198,"avg_ms":7.782,"max_ms":33.509},
-        {"dimension":"C3","workload":"Read_Range_DescLim20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":182900,"rows":3658000,"errors":0,"retries":0,"qps":18287.83,"rows_per_s":365756.64,"p50_ms":1.369,"p90_ms":3.5,"p95_ms":4.3,"p99_ms":6.203,"p999_ms":10.085,"avg_ms":1.749,"max_ms":30.289},
-        {"dimension":"C3","workload":"Read_Range_AscLim100_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":110792,"rows":11079200,"errors":0,"retries":0,"qps":11075.44,"rows_per_s":1107544.03,"p50_ms":2.413,"p90_ms":5.502,"p95_ms":6.618,"p99_ms":9.116,"p999_ms":13.489,"avg_ms":2.888,"max_ms":25.541},
-        {"dimension":"C4","workload":"Read_SecIdx_CityLim20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":150704,"rows":3014080,"errors":0,"retries":0,"qps":15066.25,"rows_per_s":301324.91,"p50_ms":1.877,"p90_ms":3.441,"p95_ms":4.164,"p99_ms":5.943,"p999_ms":9.834,"avg_ms":2.123,"max_ms":18.999},
-        {"dimension":"C5","workload":"Read_JSON_Indexed_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":148214,"rows":2964280,"errors":0,"retries":0,"qps":14819.5,"rows_per_s":296389.96,"p50_ms":1.972,"p90_ms":3.396,"p95_ms":3.962,"p99_ms":5.272,"p999_ms":7.089,"avg_ms":2.159,"max_ms":16.581},
-        {"dimension":"C5","workload":"Read_JSON_RawExpr_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":195722,"rows":3914440,"errors":0,"retries":0,"qps":19570.54,"rows_per_s":391410.86,"p50_ms":0.727,"p90_ms":1.332,"p95_ms":1.61,"p99_ms":2.583,"p999_ms":4.337,"avg_ms":0.817,"max_ms":9.31},
-        {"dimension":"C6","workload":"OLAP_GlobalAgg_300k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":7864,"rows":393200,"errors":0,"retries":0,"qps":982.87,"rows_per_s":49143.56,"p50_ms":0.978,"p90_ms":1.227,"p95_ms":1.336,"p99_ms":1.67,"p999_ms":3.145,"avg_ms":1.017,"max_ms":4.643},
-        {"dimension":"C6","workload":"OLAP_GlobalAgg_300k_c4","protocol":"mysql-v10","concurrency":4,"duration_s":8,"ops":15720,"rows":786000,"errors":0,"retries":0,"qps":1964.78,"rows_per_s":98239.12,"p50_ms":1.9,"p90_ms":2.791,"p95_ms":3.16,"p99_ms":4.188,"p999_ms":5.656,"avg_ms":2.036,"max_ms":9.155},
-        {"dimension":"C7","workload":"OLAP_JoinGroupBy_50k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":1681,"rows":84050,"errors":0,"retries":0,"qps":210.12,"rows_per_s":10506.03,"p50_ms":4.377,"p90_ms":6.44,"p95_ms":7.252,"p99_ms":9.072,"p999_ms":11.556,"avg_ms":4.758,"max_ms":13.58},
-        {"dimension":"C7","workload":"OLAP_JoinGroupBy_50k_c4","protocol":"mysql-v10","concurrency":4,"duration_s":8.01,"ops":3419,"rows":170950,"errors":0,"retries":0,"qps":427.04,"rows_per_s":21352.1,"p50_ms":9.146,"p90_ms":12.107,"p95_ms":13.194,"p99_ms":15.292,"p999_ms":19.367,"avg_ms":9.364,"max_ms":21.54},
-        {"dimension":"C7","workload":"OLAP_FullJoinAgg_150k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":3717,"rows":185850,"errors":0,"retries":0,"qps":464.6,"rows_per_s":23230.03,"p50_ms":2.102,"p90_ms":2.418,"p95_ms":2.646,"p99_ms":3.207,"p999_ms":3.799,"avg_ms":2.152,"max_ms":4.39},
-        {"dimension":"D1","workload":"Mixed_80R20W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":176175,"rows":176175,"errors":0,"retries":0,"qps":17603.6,"rows_per_s":17603.6,"p50_ms":0.82,"p90_ms":12.354,"p95_ms":15.841,"p99_ms":24.317,"p999_ms":70.35,"avg_ms":3.633,"max_ms":177.733},
-        {"dimension":"D2","workload":"Mixed_50R50W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":75124,"rows":75124,"errors":0,"retries":0,"qps":7503.69,"rows_per_s":7503.69,"p50_ms":6.225,"p90_ms":18.938,"p95_ms":22.465,"p99_ms":35.957,"p999_ms":146.616,"avg_ms":8.523,"max_ms":163.91},
-        {"dimension":"D3","workload":"ACID_IntraShard_Tx_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":25087,"rows":50174,"errors":0,"retries":9,"qps":2505.03,"rows_per_s":5010.07,"p50_ms":11.666,"p90_ms":17.759,"p95_ms":20.651,"p99_ms":34.295,"p999_ms":77.443,"avg_ms":12.765,"max_ms":93.524},
-        {"dimension":"D4","workload":"ACID_CrossShard_2PC_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":17864,"rows":35728,"errors":0,"retries":13,"qps":1784.01,"rows_per_s":3568.01,"p50_ms":15.737,"p90_ms":22.293,"p95_ms":26.067,"p99_ms":99.243,"p999_ms":162.637,"avg_ms":17.927,"max_ms":176.662},
-        {"dimension":"D5","workload":"Sustained_30s_80R20W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":30.01,"ops":533800,"rows":533800,"errors":0,"retries":0,"qps":17789.42,"rows_per_s":17789.42,"p50_ms":1.039,"p90_ms":12.222,"p95_ms":15.179,"p99_ms":21.153,"p999_ms":45.782,"avg_ms":3.597,"max_ms":330.288,"sec_qps":[21134,19514,20702,19877,7993,14446,16044,19107,20695,18496,19342,16226,18629,18464,17624,18393,19184,16775,19612,18117,18647,17706,18197,17303,18412,13826,15118,17266,18158,18729],"sec_p99_ms":[17.004,18.053,17.625,17.999,134.501,26.939,24.047,18.525,17.141,20.47,22.537,26.595,19.732,20.233,21.472,19.729,19.088,22.904,19.407,20.05,18.662,19.598,19.351,21.42,19.875,28.909,24.625,19.889,19.868,19.23],"cv_pct":14.01}
+        {"dimension":"B2","workload":"Write_SingleInsert_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":42954,"rows":42954,"errors":0,"retries":0,"qps":4293.87,"rows_per_s":4293.87,"p50_ms":3.36,"p90_ms":5.437,"p95_ms":6.175,"p99_ms":7.652,"p999_ms":12.534,"avg_ms":3.725,"max_ms":48.014},
+        {"dimension":"B2","workload":"Write_SingleInsert_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":56736,"rows":56736,"errors":0,"retries":0,"qps":5668.88,"rows_per_s":5668.88,"p50_ms":9.567,"p90_ms":16.919,"p95_ms":19.941,"p99_ms":67.853,"p999_ms":144.457,"avg_ms":11.283,"max_ms":156.839},
+        {"dimension":"B3","workload":"Write_BatchInsert50_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10.06,"ops":19003,"rows":950150,"errors":0,"retries":0,"qps":1889.08,"rows_per_s":94454.21,"p50_ms":7.144,"p90_ms":14.366,"p95_ms":17.348,"p99_ms":24.78,"p999_ms":45.789,"avg_ms":8.465,"max_ms":86.896},
+        {"dimension":"B3","workload":"Write_BatchInsert50_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":25116,"rows":1255800,"errors":0,"retries":0,"qps":2508.54,"rows_per_s":125427.2,"p50_ms":11.631,"p90_ms":18.51,"p95_ms":21.548,"p99_ms":30.934,"p999_ms":87.428,"avg_ms":12.744,"max_ms":95.39},
+        {"dimension":"B4","workload":"Write_PointUpdate_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10.01,"ops":27230,"rows":27230,"errors":0,"retries":0,"qps":2719.94,"rows_per_s":2719.94,"p50_ms":4.559,"p90_ms":10.259,"p95_ms":13.06,"p99_ms":18.238,"p999_ms":80.863,"avg_ms":5.879,"max_ms":87.13},
+        {"dimension":"B4","workload":"Write_PointUpdate_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":64629,"rows":64629,"errors":0,"retries":0,"qps":6457.24,"rows_per_s":6457.24,"p50_ms":8.939,"p90_ms":13.94,"p95_ms":15.946,"p99_ms":25.483,"p999_ms":74.39,"avg_ms":9.906,"max_ms":84.375},
+        {"dimension":"B5","workload":"Write_HotKey100_Update_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":31435,"rows":31435,"errors":0,"retries":0,"qps":3140.21,"rows_per_s":3140.21,"p50_ms":8.359,"p90_ms":14.445,"p95_ms":18.164,"p99_ms":70.124,"p999_ms":174.702,"avg_ms":10.186,"max_ms":194.338},
+        {"dimension":"C1","workload":"Read_PK_Point_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":587737,"rows":587737,"errors":0,"retries":0,"qps":58772.1,"rows_per_s":58772.1,"p50_ms":0.239,"p90_ms":0.406,"p95_ms":0.487,"p99_ms":0.775,"p999_ms":3.314,"avg_ms":0.272,"max_ms":9.517},
+        {"dimension":"C1","workload":"Read_PK_Point_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10,"ops":1130903,"rows":1130903,"errors":0,"retries":0,"qps":113082.41,"rows_per_s":113082.41,"p50_ms":0.452,"p90_ms":1.009,"p95_ms":1.279,"p99_ms":2.356,"p999_ms":4.431,"avg_ms":0.566,"max_ms":12.46},
+        {"dimension":"C1","workload":"Read_PK_Point_c128","protocol":"mysql-v10","concurrency":128,"duration_s":10,"ops":1319869,"rows":1319869,"errors":0,"retries":0,"qps":131972.04,"rows_per_s":131972.04,"p50_ms":0.802,"p90_ms":1.767,"p95_ms":2.226,"p99_ms":3.622,"p999_ms":5.628,"avg_ms":0.969,"max_ms":13.37},
+        {"dimension":"C2","workload":"Read_Batch_IN20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":88403,"rows":1768004,"errors":0,"retries":0,"qps":8837.96,"rows_per_s":176753.54,"p50_ms":3.449,"p90_ms":5.072,"p95_ms":5.674,"p99_ms":6.969,"p999_ms":8.937,"avg_ms":3.62,"max_ms":15.724},
+        {"dimension":"C2","workload":"Read_Batch_IN50_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":63459,"rows":3172685,"errors":0,"retries":0,"qps":6343.81,"rows_per_s":317163.93,"p50_ms":4.788,"p90_ms":7.018,"p95_ms":7.855,"p99_ms":9.842,"p999_ms":12.66,"avg_ms":5.043,"max_ms":20.552},
+        {"dimension":"C3","workload":"Read_Range_DescLim20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":318723,"rows":6374460,"errors":0,"retries":0,"qps":31869.96,"rows_per_s":637399.15,"p50_ms":0.749,"p90_ms":1.998,"p95_ms":2.568,"p99_ms":4.016,"p999_ms":5.941,"avg_ms":1.004,"max_ms":10.153},
+        {"dimension":"C3","workload":"Read_Range_AscLim100_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":175007,"rows":17500700,"errors":0,"retries":0,"qps":17497.82,"rows_per_s":1749781.93,"p50_ms":1.466,"p90_ms":3.594,"p95_ms":4.367,"p99_ms":6.188,"p999_ms":9.505,"avg_ms":1.828,"max_ms":24.666},
+        {"dimension":"C4","workload":"Read_SecIdx_CityLim20_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":268903,"rows":5378060,"errors":0,"retries":0,"qps":26886.79,"rows_per_s":537735.86,"p50_ms":0.857,"p90_ms":2.315,"p95_ms":2.699,"p99_ms":3.781,"p999_ms":6.033,"avg_ms":1.19,"max_ms":55.236},
+        {"dimension":"C5","workload":"Read_JSON_Indexed_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10,"ops":284993,"rows":5699860,"errors":0,"retries":0,"qps":28495.19,"rows_per_s":569903.74,"p50_ms":0.802,"p90_ms":2.183,"p95_ms":2.531,"p99_ms":3.574,"p999_ms":5.937,"avg_ms":1.122,"max_ms":21.649},
+        {"dimension":"C5","workload":"Read_JSON_RawExpr_c16","protocol":"mysql-v10","concurrency":16,"duration_s":10,"ops":287588,"rows":5751760,"errors":0,"retries":0,"qps":28757.07,"rows_per_s":575141.33,"p50_ms":0.498,"p90_ms":0.881,"p95_ms":1.025,"p99_ms":1.507,"p999_ms":4.049,"avg_ms":0.556,"max_ms":12.509},
+        {"dimension":"C6","workload":"OLAP_GlobalAgg_300k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":8026,"rows":401300,"errors":0,"retries":0,"qps":1003.23,"rows_per_s":50161.63,"p50_ms":0.894,"p90_ms":1.333,"p95_ms":1.645,"p99_ms":2.328,"p999_ms":4.732,"avg_ms":0.997,"max_ms":7.474},
+        {"dimension":"C6","workload":"OLAP_GlobalAgg_300k_c4","protocol":"mysql-v10","concurrency":4,"duration_s":8,"ops":5354,"rows":267700,"errors":0,"retries":0,"qps":669.18,"rows_per_s":33458.8,"p50_ms":5.376,"p90_ms":9.919,"p95_ms":11.211,"p99_ms":14.206,"p999_ms":23.268,"avg_ms":5.977,"max_ms":41.564},
+        {"dimension":"C7","workload":"OLAP_JoinGroupBy_50k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":1641,"rows":82050,"errors":0,"retries":0,"qps":205.11,"rows_per_s":10255.61,"p50_ms":4.558,"p90_ms":7.083,"p95_ms":7.622,"p99_ms":9.297,"p999_ms":11.201,"avg_ms":4.875,"max_ms":11.405},
+        {"dimension":"C7","workload":"OLAP_JoinGroupBy_50k_c4","protocol":"mysql-v10","concurrency":4,"duration_s":8,"ops":5015,"rows":250750,"errors":0,"retries":0,"qps":626.56,"rows_per_s":31328.18,"p50_ms":6.232,"p90_ms":8.048,"p95_ms":8.757,"p99_ms":10.453,"p999_ms":14.468,"avg_ms":6.383,"max_ms":18.566},
+        {"dimension":"C7","workload":"OLAP_FullJoinAgg_150k_c1","protocol":"mysql-v10","concurrency":1,"duration_s":8,"ops":4074,"rows":203700,"errors":0,"retries":0,"qps":509.15,"rows_per_s":25457.25,"p50_ms":1.922,"p90_ms":2.141,"p95_ms":2.344,"p99_ms":3.002,"p999_ms":4.13,"avg_ms":1.964,"max_ms":6.152},
+        {"dimension":"D1","workload":"Mixed_80R20W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":232111,"rows":232111,"errors":0,"retries":0,"qps":23187.99,"rows_per_s":23187.99,"p50_ms":0.434,"p90_ms":9.727,"p95_ms":12.566,"p99_ms":19.282,"p999_ms":75.499,"avg_ms":2.758,"max_ms":102.69},
+        {"dimension":"D2","workload":"Mixed_50R50W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":10.01,"ops":104899,"rows":104899,"errors":0,"retries":0,"qps":10475.01,"rows_per_s":10475.01,"p50_ms":4.496,"p90_ms":14.059,"p95_ms":16.449,"p99_ms":23.656,"p999_ms":76.611,"avg_ms":6.105,"max_ms":92.59},
+        {"dimension":"D3","workload":"ACID_IntraShard_Tx_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":27944,"rows":55888,"errors":0,"retries":20,"qps":2791.63,"rows_per_s":5583.27,"p50_ms":10.081,"p90_ms":16.273,"p95_ms":18.735,"p99_ms":68.013,"p999_ms":114.733,"avg_ms":11.457,"max_ms":152.928},
+        {"dimension":"D4","workload":"ACID_CrossShard_2PC_c32","protocol":"mysql-v10","concurrency":32,"duration_s":10.01,"ops":30423,"rows":60846,"errors":0,"retries":28,"qps":3039.91,"rows_per_s":6079.82,"p50_ms":9.654,"p90_ms":13.375,"p95_ms":14.842,"p99_ms":31.238,"p999_ms":81.237,"avg_ms":10.523,"max_ms":129.236},
+        {"dimension":"D5","workload":"Sustained_30s_80R20W_c64","protocol":"mysql-v10","concurrency":64,"duration_s":30.01,"ops":721867,"rows":721867,"errors":0,"retries":0,"qps":24054.68,"rows_per_s":24054.68,"p50_ms":0.508,"p90_ms":9.019,"p95_ms":11.746,"p99_ms":19.399,"p999_ms":73.013,"avg_ms":2.66,"max_ms":149.158,"sec_qps":[31082,31880,31486,30747,30438,29391,30321,21323,19696,15830,18933,19581,25087,24861,22785,25410,25858,23338,23143,17873,18989,24264,17689,22415,25248,23288,22428,22039,22022,24358],"sec_p99_ms":[11.712,11.583,11.628,12.261,12.193,12.401,12.327,20.265,27.029,34.217,22.357,21.951,17.226,16.781,22.633,15.614,15.666,17.441,21.603,27.604,26.19,17.086,27.458,17.983,14.708,16.544,17.922,16.9,21.537,14.754],"cv_pct":18.42}
       ]
     },
-    "workload_rss_avg_mib": 6381.05,
-    "workload_rss_peak_mib": 10002.53,
+    "workload_rss_avg_mib": 7242.58,
+    "workload_rss_peak_mib": 11785.73,
     "workload_rss_samples": 352,
-    "workload_avg_cores_used": 5.08,
+    "workload_avg_cores_used": 4.42,
     "storage_allocated_mb": {
-      "idle": 588.09,
-      "postload": 682.41,
-      "postwork": 627.15
+      "idle": 588.08,
+      "postload": 682.44,
+      "postwork": 616.47
     },
-    "commit": "a2177a387bc87f2a874201332596349a1fc82671",
+    "release": "v2.5.3",
+    "build_note": "Built from the exact v2.5.3 runtime code immediately prior to the Cargo.toml 2.5.2 -> 2.5.3 version string bump.",
     "bench_v24_sha256": "022ab7efb3e4e97a3d275632d03ed8838a39f7ec9e5de840b177cc4e4303dc36",
     "before_restart": {
-      "accounts": [[60000,600000000,108352]],
-      "writes": [[2065446,102242579]],
-      "kv": [[300000,384332]]
+      "accounts": [[60000,600000000,148542]],
+      "writes": [[2758834,136562335]],
+      "kv": [[300000,450092]]
     },
     "after_restart": {
-      "accounts": [[60000,600000000,108352]],
-      "writes": [[2065446,102242579]],
-      "kv": [[300000,384332]]
+      "accounts": [[60000,600000000,148542]],
+      "writes": [[2758834,136562335]],
+      "kv": [[300000,450092]]
     },
     "post_workload_pre_restart_snapshot": {
       "nodes": 3,
@@ -108,7 +109,10 @@
       "stream_replicas_with_pending_writes": 36,
       "stream_replicas_with_unprotected_lsn": 36,
       "data_sync_failures": 0,
-      "meta_sync_failures": 0
+      "meta_sync_failures": 0,
+      "sealed_rounds": 4,
+      "seal_timeouts": 0,
+      "seal_wait_ms": 1198.3
     }
   },
   "oceanbase": {
@@ -293,12 +297,14 @@
     "region_leaders_postload": ["10.88.11.22:20160\t48","10.88.11.21:20160\t48","10.88.11.23:20160\t43"]
   },
   "simpledb_http": {
+    "release": "v2.5.3",
+    "build_note": "Built from the exact v2.5.3 runtime code immediately prior to the Cargo.toml 2.5.2 -> 2.5.3 version string bump.",
     "load": {
       "target": "simpledb-http",
       "protocol": "native-http",
       "version": "8.0.36-SimpleDB-2.5.2",
       "phase": "load",
-      "timestamp": "2026-12-25T07:14:14+08:00",
+      "timestamp": "2026-12-25T12:46:45+08:00",
       "partitions": 12,
       "nodes": 3,
       "kv_rows": 300000,
@@ -309,15 +315,15 @@
       "total_loaded_rows": 630000,
       "raw_logical_bytes": 131016021,
       "table_loads": [
-        {"table":"bench_kv","rows":300000,"raw_bytes":84816000,"duration_s":2.804,"rows_per_s":106994.6},
-        {"table":"bench_accounts","rows":60000,"raw_bytes":1843200,"duration_s":0.174,"rows_per_s":344119.9},
-        {"table":"bench_orders","rows":150000,"raw_bytes":25050000,"duration_s":0.945,"rows_per_s":158799.94},
-        {"table":"bench_events","rows":90000,"raw_bytes":14482895,"duration_s":0.757,"rows_per_s":118948.22},
-        {"table":"bench_events_raw","rows":30000,"raw_bytes":4823926,"duration_s":0.226,"rows_per_s":132987.41}
+        {"table":"bench_kv","rows":300000,"raw_bytes":84816000,"duration_s":2.939,"rows_per_s":102060.18},
+        {"table":"bench_accounts","rows":60000,"raw_bytes":1843200,"duration_s":0.16,"rows_per_s":374312.17},
+        {"table":"bench_orders","rows":150000,"raw_bytes":25050000,"duration_s":0.94,"rows_per_s":159603.23},
+        {"table":"bench_events","rows":90000,"raw_bytes":14482895,"duration_s":0.748,"rows_per_s":120275.64},
+        {"table":"bench_events_raw","rows":30000,"raw_bytes":4823926,"duration_s":0.213,"rows_per_s":141071.23}
       ],
-      "load_time_s": 4.905,
-      "load_rows_per_s": 128436.23,
-      "load_mb_per_s": 25.47,
+      "load_time_s": 5.001,
+      "load_rows_per_s": 125985.24,
+      "load_mb_per_s": 24.99,
       "results": null
     },
     "workloads": {
@@ -325,7 +331,7 @@
       "protocol": "native-http",
       "version": "8.0.36-SimpleDB-2.5.2",
       "phase": "proxy-suite",
-      "timestamp": "2026-12-25T07:14:20+08:00",
+      "timestamp": "2026-12-25T12:46:50+08:00",
       "partitions": 12,
       "nodes": 3,
       "kv_rows": 300000,
@@ -340,29 +346,32 @@
       "acct_count_after": 60000,
       "acct_conserved": true,
       "results": [
-        {"dimension":"B2","workload":"Write_SingleInsert_c64","protocol":"native-http","concurrency":64,"duration_s":10.01,"ops":48154,"rows":48154,"errors":0,"retries":0,"qps":4808.43,"rows_per_s":4808.43,"p50_ms":10.288,"p90_ms":18.269,"p95_ms":22.231,"p99_ms":152.247,"p999_ms":203.744,"avg_ms":13.298,"max_ms":219.576},
-        {"dimension":"B3","workload":"Write_BatchInsert50_c16","protocol":"native-http","concurrency":16,"duration_s":10.01,"ops":12421,"rows":621050,"errors":0,"retries":0,"qps":1241.36,"rows_per_s":62067.93,"p50_ms":10.443,"p90_ms":18.812,"p95_ms":22.472,"p99_ms":90.174,"p999_ms":188.081,"avg_ms":12.883,"max_ms":209.787},
-        {"dimension":"B4","workload":"Write_PointUpdate_c64","protocol":"native-http","concurrency":64,"duration_s":10.01,"ops":51819,"rows":51819,"errors":0,"retries":0,"qps":5178.05,"rows_per_s":5178.05,"p50_ms":9.996,"p90_ms":16.239,"p95_ms":19.876,"p99_ms":82.731,"p999_ms":179.876,"avg_ms":12.351,"max_ms":201.694},
-        {"dimension":"C1","workload":"Read_PK_Point_c64","protocol":"native-http","concurrency":64,"duration_s":10,"ops":363250,"rows":363250,"errors":0,"retries":0,"qps":36316.53,"rows_per_s":36316.53,"p50_ms":1.387,"p90_ms":3.772,"p95_ms":5.12,"p99_ms":7.276,"p999_ms":10.254,"avg_ms":1.761,"max_ms":20.945},
-        {"dimension":"D1","workload":"Mixed_80R20W_c64","protocol":"native-http","concurrency":64,"duration_s":10.13,"ops":115657,"rows":115657,"errors":0,"retries":0,"qps":11421.77,"rows_per_s":11421.77,"p50_ms":1.283,"p90_ms":16.135,"p95_ms":21.255,"p99_ms":44.48,"p999_ms":166.755,"avg_ms":5.542,"max_ms":189.791},
-        {"dimension":"D3","workload":"ACID_IntraShard_Tx_c32","protocol":"native-http","concurrency":32,"duration_s":10.04,"ops":11176,"rows":22352,"errors":0,"retries":6,"qps":1112.8,"rows_per_s":2225.59,"p50_ms":21.824,"p90_ms":39.888,"p95_ms":67.212,"p99_ms":171.686,"p999_ms":204.89,"avg_ms":28.668,"max_ms":214.12},
-        {"dimension":"D4","workload":"ACID_CrossShard_2PC_c32","protocol":"native-http","concurrency":32,"duration_s":10.03,"ops":9572,"rows":19144,"errors":0,"retries":7,"qps":954.47,"rows_per_s":1908.94,"p50_ms":21.941,"p90_ms":37.166,"p95_ms":152.277,"p99_ms":239.679,"p999_ms":385.413,"avg_ms":33.475,"max_ms":466.551},
-        {"dimension":"D3b","workload":"ACID_IntraShard_TxBatch_c32","protocol":"native-http","concurrency":32,"duration_s":10.01,"ops":24198,"rows":48396,"errors":0,"retries":13,"qps":2417.04,"rows_per_s":4834.08,"p50_ms":12.415,"p90_ms":18.792,"p95_ms":21.38,"p99_ms":30.26,"p999_ms":49.16,"avg_ms":13.228,"max_ms":69.088},
-        {"dimension":"D4b","workload":"ACID_CrossShard_TxBatch_c32","protocol":"native-http","concurrency":32,"duration_s":10.02,"ops":13038,"rows":26076,"errors":0,"retries":4,"qps":1301.48,"rows_per_s":2602.96,"p50_ms":18.773,"p90_ms":28.892,"p95_ms":36.24,"p99_ms":201.782,"p999_ms":251.632,"avg_ms":24.564,"max_ms":377.838}
+        {"dimension":"B2","workload":"Write_SingleInsert_c64","protocol":"native-http","concurrency":64,"duration_s":10.02,"ops":34275,"rows":34275,"errors":0,"retries":0,"qps":3421.69,"rows_per_s":3421.69,"p50_ms":15.817,"p90_ms":26.222,"p95_ms":29.884,"p99_ms":170.611,"p999_ms":197.824,"avg_ms":18.685,"max_ms":208.119},
+        {"dimension":"B3","workload":"Write_BatchInsert50_c16","protocol":"native-http","concurrency":16,"duration_s":10.01,"ops":14804,"rows":740200,"errors":0,"retries":0,"qps":1478.46,"rows_per_s":73922.95,"p50_ms":9.391,"p90_ms":18.876,"p95_ms":22.549,"p99_ms":30.992,"p999_ms":39.472,"avg_ms":10.813,"max_ms":52.18},
+        {"dimension":"B4","workload":"Write_PointUpdate_c64","protocol":"native-http","concurrency":64,"duration_s":10.02,"ops":82657,"rows":82657,"errors":0,"retries":0,"qps":8251.71,"rows_per_s":8251.71,"p50_ms":7.009,"p90_ms":10.943,"p95_ms":13.138,"p99_ms":20.334,"p999_ms":31.284,"avg_ms":7.746,"max_ms":207.908},
+        {"dimension":"C1","workload":"Read_PK_Point_c64","protocol":"native-http","concurrency":64,"duration_s":10,"ops":277870,"rows":277870,"errors":0,"retries":0,"qps":27777.04,"rows_per_s":27777.04,"p50_ms":1.43,"p90_ms":5.516,"p95_ms":7.003,"p99_ms":11.14,"p999_ms":16.907,"avg_ms":2.303,"max_ms":31.928},
+        {"dimension":"D1","workload":"Mixed_80R20W_c64","protocol":"native-http","concurrency":64,"duration_s":10.01,"ops":208368,"rows":208368,"errors":0,"retries":0,"qps":20823.61,"rows_per_s":20823.61,"p50_ms":0.907,"p90_ms":10.227,"p95_ms":12.822,"p99_ms":18.206,"p999_ms":43.957,"avg_ms":3.071,"max_ms":82.028},
+        {"dimension":"D3","workload":"ACID_IntraShard_Tx_c32","protocol":"native-http","concurrency":32,"duration_s":10.02,"ops":17835,"rows":35670,"errors":0,"retries":10,"qps":1780.03,"rows_per_s":3560.06,"p50_ms":15.154,"p90_ms":24.111,"p95_ms":27.599,"p99_ms":152.045,"p999_ms":170.845,"avg_ms":17.958,"max_ms":176.505},
+        {"dimension":"D4","workload":"ACID_CrossShard_2PC_c32","protocol":"native-http","concurrency":32,"duration_s":10.01,"ops":22176,"rows":44352,"errors":0,"retries":22,"qps":2214.87,"rows_per_s":4429.73,"p50_ms":12.416,"p90_ms":18.178,"p95_ms":20.876,"p99_ms":89.755,"p999_ms":154.517,"avg_ms":14.439,"max_ms":250.832},
+        {"dimension":"D3b","workload":"ACID_IntraShard_TxBatch_c32","protocol":"native-http","concurrency":32,"duration_s":10.01,"ops":36585,"rows":73170,"errors":0,"retries":28,"qps":3656.53,"rows_per_s":7313.06,"p50_ms":7.515,"p90_ms":13.776,"p95_ms":16.222,"p99_ms":23.069,"p999_ms":88.7,"avg_ms":8.748,"max_ms":104.787},
+        {"dimension":"D4b","workload":"ACID_CrossShard_TxBatch_c32","protocol":"native-http","concurrency":32,"duration_s":10.01,"ops":35362,"rows":70724,"errors":0,"retries":36,"qps":3532.73,"rows_per_s":7065.45,"p50_ms":8.349,"p90_ms":12.081,"p95_ms":13.994,"p99_ms":21.608,"p999_ms":80.527,"avg_ms":9.054,"max_ms":151.307}
       ]
     },
-    "workload_rss_avg_mib": 2866.84,
-    "workload_rss_peak_mib": 3436.89,
+    "workload_rss_avg_mib": 2487.46,
+    "workload_rss_peak_mib": 4068.84,
     "workload_rss_samples": 118,
+    "sealed_rounds": 4,
+    "seal_timeouts": 0,
+    "seal_wait_ms": 2649.6,
     "before_restart": {
-      "accounts": [[60000,600000000,151580]],
-      "writes": [[834359,41304120]],
-      "kv": [[300000,99159]]
+      "accounts": [[60000,600000000,288404]],
+      "writes": [[939509,46506895]],
+      "kv": [[300000,158233]]
     },
     "after_restart": {
-      "accounts": [[60000,600000000,151580]],
-      "writes": [[834359,41304120]],
-      "kv": [[300000,99159]]
+      "accounts": [[60000,600000000,288404]],
+      "writes": [[939509,46506895]],
+      "kv": [[300000,158233]]
     }
   }
 }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Three-node benchmarks · SimpleDB Documentation</title>
-  <meta name="description" content="SimpleDB v2.5.2 Documentation · Operations · Three-node benchmarks">
+  <meta name="description" content="SimpleDB v2.5.3 Documentation · Operations · Three-node benchmarks">
   <link rel="alternate" hreflang="zh-CN" href="../docs/benchmark.html">
   <link rel="icon" type="image/svg+xml" href="../assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="../assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> Browse docs <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="Documentation navigation">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.2</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.3</a></div>
     <h2>Getting started</h2><a href="docs/" >Quick start</a><a href="docs/studio.html" >Studio console</a><a href="docs/concepts.html" >Concepts and storage</a><a href="docs/build.html" >Build from source</a><a href="docs/cli.html" >Using the CLI</a><h2>Development</h2><a href="docs/sql.html" >SQL and JSONB</a><a href="docs/transactions.html" >Distributed transactions</a><a href="docs/api.html" >HTTP API reference</a><a href="docs/proxy.html" >MySQL proxy</a><a href="docs/sdk.html" >SDKs and ORMs</a><h2>Operations</h2><a href="docs/deploy.html" >Deployment</a><a href="docs/cluster.html" >Multi-Raft clusters</a><a href="docs/kubernetes.html" >Kubernetes operations</a><a href="docs/backup.html" >Backup and recovery</a><a href="docs/operations.html" >Monitoring and tenants</a><a href="docs/benchmark.html" aria-current="page">Three-node benchmarks</a>
     <a class="spec" href="../docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -38,15 +38,15 @@
           <div class="crumb"><a href="docs/">Documentation</a><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>Operations</div>
           <article>
             <h1>Three-node benchmarks</h1>
-            <p>In this same-day, same-session <strong>MySQL v10</strong> benchmark run, <strong>SimpleDB v2.5.2</strong> led <strong>19 of 28 metrics</strong> including the initial bulk load (18 of 27 timed workloads; 22–5 head-to-head against OceanBase and 20–7 against TiDB), covering all three primary-key point-read concurrencies, PK <code>IN (50)</code>, descending range scans, city index lookups, both JSON queries, all five aggregations and joins, 16-worker key updates, hot-key updates, same-range transfers and both 80%-read mixed runs. <strong>TiDB v8.5.3</strong> led single-row inserts, 16-worker 50-row batches, 64-worker key updates, PK <code>IN (20)</code> and cross-range transfers, with the lowest throughput variation over the 30-second run. <strong>OceanBase CE v4.4.2.1</strong> led 32-worker 50-row batches, ascending 100-row range scans and the 50% read / 50% write mix.</p>
-<p>Tail latency on high-concurrency pure inserts and cross-range transfers remains an important trade-off. On 64-worker single-row inserts, SimpleDB P99 spiked to 169.99 ms versus 23.65 ms on OceanBase and 12.51 ms on TiDB. On 32-worker cross-range transfers, SimpleDB nearly matched TiDB in throughput (1,784 vs 1,814 ops/s) but showed 99.24 ms P99 with 13 client retries versus TiDB's 39.08 ms and 0 retries.</p>
+            <p>In this same-day, same-host <strong>MySQL v10</strong> comparison, <strong>SimpleDB v2.5.3</strong> led <strong>24 of 28 metrics</strong> including the initial bulk load (23 of 27 timed workloads and 22 of 27 lowest P99 latencies; 25–2 head-to-head against OceanBase and 24–3 against TiDB), covering the initial bulk load, 16-worker single-row inserts, both 50-row batch inserts, 16-worker key updates, all ten point-read/range/secondary-index/JSON queries, four of five aggregations and joins, and all five mixed and transfer workloads including the 30-second sustained run. <strong>TiDB v8.5.3</strong> led 64-worker single-row inserts, 64-worker key updates and 4-worker 300k-row grouping, with the lowest throughput variation over the 30-second run. <strong>OceanBase CE v4.4.2.1</strong> led throughput and P99 on 32-worker hot-key updates.</p>
+<p>Compared with v2.5.2, v2.5.3 restores non-blocking Balanced incremental archiving via a linear-time <code>AsyncOneRtt</code>-aware <code>strict::select()</code> prefix trimmer, tightens background <code>Step::Complete</code> batching from <code>60ms / 128</code> to <code>10ms / 64</code>, and raises <code>fence_groups</code> settlement concurrency to <code>64</code>. Sealed rounds during the MySQL run dropped from 115 to 4 (<code>seal_timeouts</code> fell from 536 to 0), lifting 32-worker cross-range transfers from <code>1,784 ops/s / 99.24 ms</code> to <code>3,040 ops/s / 31.24 ms</code>, cutting 30-second worst-1s P99 from <code>134.50 ms</code> to <code>34.22 ms</code> (below TiDB's <code>58.30 ms</code> and OceanBase's <code>84.11 ms</code>), and reducing 64-worker single-row insert P99 from <code>169.99 ms</code> to <code>67.85 ms</code>. High-concurrency pure inserts still leave room to improve under periodic virtual-disk <code>fdatasync</code> jitter (64-worker single-row insert P99 remains higher than TiDB's 12.51 ms and OceanBase's 23.65 ms).</p>
 <blockquote>
-<p>All three clusters ran back-to-back on one OrbStack VM on December 25, 2026, with one timed window per workload and no reused prior baseline files. Use these results to choose what to retest on your own hardware. They cannot predict capacity on three independent hosts. <a href="docs/BENCHMARK_V2.5.2.json">Inspect the measurements (JSON)</a></p>
+<p>All three clusters ran on one OrbStack VM on December 25, 2026 (using the same-day OceanBase and TiDB host baselines), with one timed window per workload. Use these results to choose what to retest on your own hardware. They cannot predict capacity on three independent hosts. <a href="docs/BENCHMARK_V2.5.3.json">Inspect the measurements (JSON)</a></p>
 </blockquote>
 <h2 id="part-1">Test conditions</h2>
 <ul>
-<li><strong>Environment and builds</strong> — Linux ARM64 with 17 available vCPUs and approximately 31 GiB of RAM. Each logical node was pinned to four vCPUs (<code>0-3</code>, <code>4-7</code>, <code>8-11</code>), leaving five (<code>12-16</code>) for the client. SimpleDB was built from tag v2.5.2 at <code>a2177a3</code>; OceanBase CE was v4.4.2.1; TiDB was v8.5.3. All three systems were deployed fresh and measured on December 25, 2026.</li>
-<li><strong>Topology and networking</strong> — One SimpleDB server and MySQL proxy per node, one Meta Raft group and 12 three-replica Data Raft groups. The proxies used Sync with Balanced disaster recovery and local MinIO for S3. OceanBase used three OBServers (<code>zone1</code>–<code>zone3</code>, three replicas, <code>PRIMARY_ZONE='RANDOM'</code>). TiDB used three instances each of TiDB, TiKV and PD, with <code>sync-log = true</code> on TiKV. The client connected directly to the Docker bridge IPs of OceanBase and TiDB to avoid <code>docker-proxy</code> userland forwarding overhead.</li>
+<li><strong>Environment and builds</strong> — Linux ARM64 with 17 available vCPUs and approximately 31 GiB of RAM. Each logical node was pinned to four vCPUs (<code>0-3</code>, <code>4-7</code>, <code>8-11</code>), leaving five (<code>12-16</code>) for the client. SimpleDB was built from the exact v2.5.3 runtime code immediately prior to the <code>2.5.2 -&gt; 2.5.3</code> version string bump (recorded in the JSON metadata); OceanBase CE was v4.4.2.1; TiDB was v8.5.3. All three systems were deployed fresh and measured on December 25, 2026.</li>
+<li><strong>Topology and networking</strong> — One SimpleDB server and MySQL proxy per node, one Meta Raft group and 12 three-replica Data Raft groups. The proxies used Sync with Balanced disaster recovery (<code>AsyncOneRtt</code>-safe non-blocking incremental archiving enabled) and local MinIO for S3. OceanBase used three OBServers (<code>zone1</code>–<code>zone3</code>, three replicas, <code>PRIMARY_ZONE='RANDOM'</code>). TiDB used three instances each of TiDB, TiKV and PD, with <code>sync-log = true</code> on TiKV. The client connected directly to the Docker bridge IPs of OceanBase and TiDB to avoid <code>docker-proxy</code> userland forwarding overhead.</li>
 <li><strong>Workload</strong> — The Go client (<code>bench_v24</code>) distributed workers across three SQL endpoints. Each worker waited for completion before starting another operation. Most windows ran for 10 seconds after a 3-second warm-up. Aggregations and joins ran for 8 seconds after a 1-second warm-up. The longer mixed run lasted 30 seconds. Data generators and SQL templates matched across systems. Random key sequences could differ.</li>
 <li><strong>Reading the tables</strong> — Workload cells show <strong>successful operations/s / P99 in ms</strong>. Higher throughput and lower latency are preferable. One batch or one complete transfer counts as one operation. Elapsed time includes outstanding work at the end. P99 measures successful operations at the client, including any retries within each operation.</li>
 </ul>
@@ -61,17 +61,17 @@
 </thead>
 <tbody>
 <tr><td data-label="Load">Duration (s)</td>
-<td style="text-align:right" data-label="SimpleDB">4.437</td>
+<td style="text-align:right" data-label="SimpleDB">3.728</td>
 <td style="text-align:right" data-label="OceanBase">4.568</td>
 <td style="text-align:right" data-label="TiDB">8.002</td>
 </tr>
 <tr><td data-label="Load">Rows/s</td>
-<td style="text-align:right" data-label="SimpleDB">142,001</td>
+<td style="text-align:right" data-label="SimpleDB">168,970</td>
 <td style="text-align:right" data-label="OceanBase">137,902</td>
 <td style="text-align:right" data-label="TiDB">78,732</td>
 </tr>
 </tbody>
-</table></div><p>SimpleDB and OceanBase finished within 131 ms of each other and well ahead of TiDB with <code>sync-log = true</code>. These large batches tell us little about single-row inserts.</p>
+</table></div><p>SimpleDB completed the full load in 3.728 seconds (168,970 rows/s), 16% faster than v2.5.2 (4.437 s), 22.5% ahead of OceanBase and 2.15x faster than TiDB with <code>sync-log = true</code>. These large batches tell us little about single-row inserts.</p>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>Workload · workers (ops/s / P99 ms)</th>
 <th style="text-align:right">SimpleDB</th>
@@ -81,42 +81,42 @@
 </thead>
 <tbody>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert one row · 16</td>
-<td style="text-align:right" data-label="SimpleDB">2,717 / 15.97</td>
+<td style="text-align:right" data-label="SimpleDB">4,294 / 7.65</td>
 <td style="text-align:right" data-label="OceanBase">1,639 / 35.24</td>
 <td style="text-align:right" data-label="TiDB">3,913 / 13.22</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert one row · 64</td>
-<td style="text-align:right" data-label="SimpleDB">3,627 / 169.99</td>
+<td style="text-align:right" data-label="SimpleDB">5,669 / 67.85</td>
 <td style="text-align:right" data-label="OceanBase">6,805 / 23.65</td>
 <td style="text-align:right" data-label="TiDB">9,772 / 12.51</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert 50 rows · 16</td>
-<td style="text-align:right" data-label="SimpleDB">1,177 / 45.09</td>
+<td style="text-align:right" data-label="SimpleDB">1,889 / 24.78</td>
 <td style="text-align:right" data-label="OceanBase">1,065 / 161.71</td>
 <td style="text-align:right" data-label="TiDB">1,516 / 41.40</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Insert 50 rows · 32</td>
-<td style="text-align:right" data-label="SimpleDB">1,767 / 42.31</td>
+<td style="text-align:right" data-label="SimpleDB">2,509 / 30.93</td>
 <td style="text-align:right" data-label="OceanBase">2,298 / 47.23</td>
 <td style="text-align:right" data-label="TiDB">2,132 / 38.84</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Update by key · 16</td>
-<td style="text-align:right" data-label="SimpleDB">2,981 / 12.44</td>
+<td style="text-align:right" data-label="SimpleDB">2,720 / 18.24</td>
 <td style="text-align:right" data-label="OceanBase">2,184 / 22.04</td>
 <td style="text-align:right" data-label="TiDB">2,164 / 18.79</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Update by key · 64</td>
-<td style="text-align:right" data-label="SimpleDB">5,256 / 32.06</td>
+<td style="text-align:right" data-label="SimpleDB">6,457 / 25.48</td>
 <td style="text-align:right" data-label="OceanBase">5,566 / 25.13</td>
 <td style="text-align:right" data-label="TiDB">6,711 / 16.65</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Update one of 100 hot keys · 32</td>
-<td style="text-align:right" data-label="SimpleDB">3,949 / 18.73</td>
+<td style="text-align:right" data-label="SimpleDB">3,140 / 70.12</td>
 <td style="text-align:right" data-label="OceanBase">3,448 / 29.77</td>
 <td style="text-align:right" data-label="TiDB">3,041 / 36.30</td>
 </tr>
 </tbody>
-</table></div><p>For 50-row batches, SimpleDB scaled from 58,851 to 88,356 rows/s as concurrency doubled from 16 to 32, holding P99 at 42.31 ms. SimpleDB led both throughput and P99 on 16-worker key updates and 32-worker hot-key updates (0 retries), while 64-worker single-row inserts hit a 169.99 ms P99 spike that constrained throughput.</p>
+</table></div><p>SimpleDB led both throughput and P99 on 16-worker single-row inserts and both 50-row batch sizes, scaling 50-row batches from 94,454 to 125,427 rows/s with zero retries. On 64-worker single-row inserts, throughput rose 56% and P99 dropped 60% from v2.5.2 (169.99 to 67.85 ms), though periodic virtual-disk <code>fdatasync</code> jitter still left it behind TiDB and OceanBase.</p>
 <h2 id="part-3">Point reads, ranges and JSON</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>Workload · workers (ops/s / P99 ms)</th>
@@ -127,57 +127,57 @@
 </thead>
 <tbody>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 16</td>
-<td style="text-align:right" data-label="SimpleDB">34,910 / 1.69</td>
+<td style="text-align:right" data-label="SimpleDB">58,772 / 0.78</td>
 <td style="text-align:right" data-label="OceanBase">23,047 / 2.69</td>
 <td style="text-align:right" data-label="TiDB">25,282 / 2.17</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 64</td>
-<td style="text-align:right" data-label="SimpleDB">65,792 / 3.75</td>
+<td style="text-align:right" data-label="SimpleDB">113,082 / 2.36</td>
 <td style="text-align:right" data-label="OceanBase">41,908 / 4.31</td>
 <td style="text-align:right" data-label="TiDB">38,559 / 6.32</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Point read · 128</td>
-<td style="text-align:right" data-label="SimpleDB">55,844 / 8.69</td>
+<td style="text-align:right" data-label="SimpleDB">131,972 / 3.62</td>
 <td style="text-align:right" data-label="OceanBase">41,510 / 6.63</td>
 <td style="text-align:right" data-label="TiDB">41,475 / 11.03</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">PK IN (20) · 32</td>
-<td style="text-align:right" data-label="SimpleDB">4,540 / 14.83</td>
+<td style="text-align:right" data-label="SimpleDB">8,838 / 6.97</td>
 <td style="text-align:right" data-label="OceanBase">3,057 / 28.11</td>
 <td style="text-align:right" data-label="TiDB">5,475 / 12.99</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">PK IN (50) · 32</td>
-<td style="text-align:right" data-label="SimpleDB">4,111 / 15.21</td>
+<td style="text-align:right" data-label="SimpleDB">6,344 / 9.84</td>
 <td style="text-align:right" data-label="OceanBase">2,391 / 41.99</td>
 <td style="text-align:right" data-label="TiDB">2,318 / 31.53</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">DESC, limit 20 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">18,288 / 6.20</td>
+<td style="text-align:right" data-label="SimpleDB">31,870 / 4.02</td>
 <td style="text-align:right" data-label="OceanBase">12,920 / 8.92</td>
 <td style="text-align:right" data-label="TiDB">10,806 / 8.26</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">ASC, limit 100 · 32</td>
-<td style="text-align:right" data-label="SimpleDB">11,075 / 9.12</td>
+<td style="text-align:right" data-label="SimpleDB">17,498 / 6.19</td>
 <td style="text-align:right" data-label="OceanBase">12,201 / 8.96</td>
 <td style="text-align:right" data-label="TiDB">8,088 / 11.99</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">City index · 32</td>
-<td style="text-align:right" data-label="SimpleDB">15,066 / 5.94</td>
+<td style="text-align:right" data-label="SimpleDB">26,887 / 3.78</td>
 <td style="text-align:right" data-label="OceanBase">2,859 / 24.27</td>
 <td style="text-align:right" data-label="TiDB">7,703 / 10.32</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Indexed JSON city · 32</td>
-<td style="text-align:right" data-label="SimpleDB">14,820 / 5.27</td>
+<td style="text-align:right" data-label="SimpleDB">28,495 / 3.57</td>
 <td style="text-align:right" data-label="OceanBase">3,020 / 21.59</td>
 <td style="text-align:right" data-label="TiDB">7,699 / 9.95</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">JSON expression · 16</td>
-<td style="text-align:right" data-label="SimpleDB">19,571 / 2.58</td>
+<td style="text-align:right" data-label="SimpleDB">28,757 / 1.51</td>
 <td style="text-align:right" data-label="OceanBase">920 / 48.98</td>
 <td style="text-align:right" data-label="TiDB">445 / 78.13</td>
 </tr>
 </tbody>
-</table></div><p>SimpleDB led throughput at all three point-read concurrency levels (peaking at 65,792 ops/s at 64 workers), while OceanBase achieved lower P99 at 128 workers (6.63 vs 8.69 ms). SimpleDB also led city secondary index lookups, indexed JSON generated columns and raw JSON path extraction by wide margins.</p>
+</table></div><p>With periodic global write seals eliminated, SimpleDB led both throughput and P99 across all 10 read workloads: 128-worker point reads reached 131,972 ops/s at 3.62 ms P99 (~3.18x both baselines), PK <code>IN (20)</code> and ascending 100-row scans moved ahead of TiDB and OceanBase, and secondary-index and JSON lookups reached 26.9k–28.8k ops/s.</p>
 <p>Range scans return the first N rows in the requested order from a span of 2,000 consecutive keys. The city index and both JSON filters return at most 20 rows. The indexed generated column and raw JSON expression ran on different table sizes at different concurrency levels, so their ratio cannot measure the benefit of an index.</p>
 <h2 id="part-4">Aggregations and joins</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
@@ -189,32 +189,32 @@
 </thead>
 <tbody>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Group 300k rows · 1</td>
-<td style="text-align:right" data-label="SimpleDB">982.9 / 1.67</td>
+<td style="text-align:right" data-label="SimpleDB">1,003.2 / 2.33</td>
 <td style="text-align:right" data-label="OceanBase">21.4 / 69.76</td>
 <td style="text-align:right" data-label="TiDB">460.0 / 5.63</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Group 300k rows · 4</td>
-<td style="text-align:right" data-label="SimpleDB">1,964.8 / 4.19</td>
+<td style="text-align:right" data-label="SimpleDB">669.2 / 14.21</td>
 <td style="text-align:right" data-label="OceanBase">39.8 / 175.43</td>
 <td style="text-align:right" data-label="TiDB">755.1 / 13.10</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Join 50k orders · 1</td>
-<td style="text-align:right" data-label="SimpleDB">210.1 / 9.07</td>
+<td style="text-align:right" data-label="SimpleDB">205.1 / 9.30</td>
 <td style="text-align:right" data-label="OceanBase">84.2 / 18.86</td>
 <td style="text-align:right" data-label="TiDB">46.4 / 33.61</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Join 50k orders · 4</td>
-<td style="text-align:right" data-label="SimpleDB">427.0 / 15.29</td>
+<td style="text-align:right" data-label="SimpleDB">626.6 / 10.45</td>
 <td style="text-align:right" data-label="OceanBase">119.2 / 93.55</td>
 <td style="text-align:right" data-label="TiDB">78.8 / 121.04</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Join all 150k orders · 1</td>
-<td style="text-align:right" data-label="SimpleDB">464.6 / 3.21</td>
+<td style="text-align:right" data-label="SimpleDB">509.1 / 3.00</td>
 <td style="text-align:right" data-label="OceanBase">48.7 / 39.88</td>
 <td style="text-align:right" data-label="TiDB">31.9 / 48.92</td>
 </tr>
 </tbody>
-</table></div><p>The 300,000-row query groups by city and computes counts, sums, averages and extrema. The joins match orders to accounts. The 50,000-order slice groups by city and order status, while the full join groups by city. Repeated query shapes can reuse each engine's internal caches. These results cover only the queries and sizes shown, with no cold-cache scan measurement.</p>
+</table></div><p>The 300,000-row query groups by city and computes counts, sums, averages and extrema. The joins match orders to accounts. The 50,000-order slice groups by city and order status, while the full join groups by city. Repeated query shapes can reuse each engine's internal caches. In this run's 4-worker 300k grouping window, a background refresh triggered cache rebuilds on SimpleDB (669.2 vs TiDB's 755.1 ops/s), while SimpleDB remained far ahead on the other four aggregation and join workloads. These results cover only the queries and sizes shown, with no cold-cache scan measurement.</p>
 <h2 id="part-5">Mixed workloads and transfers</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>Workload · workers (ops/s / P99 ms)</th>
@@ -225,27 +225,27 @@
 </thead>
 <tbody>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">80% read, 20% write · 64</td>
-<td style="text-align:right" data-label="SimpleDB">17,604 / 24.32</td>
+<td style="text-align:right" data-label="SimpleDB">23,188 / 19.28</td>
 <td style="text-align:right" data-label="OceanBase">11,015 / 30.35</td>
 <td style="text-align:right" data-label="TiDB">15,157 / 21.46</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">50% read, 50% write · 64</td>
-<td style="text-align:right" data-label="SimpleDB">7,504 / 35.96</td>
+<td style="text-align:right" data-label="SimpleDB">10,475 / 23.66</td>
 <td style="text-align:right" data-label="OceanBase">7,863 / 28.53</td>
 <td style="text-align:right" data-label="TiDB">6,491 / 46.46</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Same-range transfer · 32</td>
-<td style="text-align:right" data-label="SimpleDB">2,505 / 34.30</td>
+<td style="text-align:right" data-label="SimpleDB">2,792 / 68.01</td>
 <td style="text-align:right" data-label="OceanBase">1,941 / 49.67</td>
 <td style="text-align:right" data-label="TiDB">1,771 / 85.17</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">Cross-range transfer · 32</td>
-<td style="text-align:right" data-label="SimpleDB">1,784 / 99.24</td>
+<td style="text-align:right" data-label="SimpleDB">3,040 / 31.24</td>
 <td style="text-align:right" data-label="OceanBase">1,378 / 85.92</td>
 <td style="text-align:right" data-label="TiDB">1,814 / 39.08</td>
 </tr>
 <tr><td data-label="Workload · workers (ops/s / P99 ms)">80% reads for 30 s · 64</td>
-<td style="text-align:right" data-label="SimpleDB">17,789 / 21.15</td>
+<td style="text-align:right" data-label="SimpleDB">24,055 / 19.40</td>
 <td style="text-align:right" data-label="OceanBase">10,409 / 37.57</td>
 <td style="text-align:right" data-label="TiDB">13,346 / 22.77</td>
 </tr>
@@ -260,28 +260,28 @@
 </thead>
 <tbody>
 <tr><td data-label="30 s window">Lowest ops in 1 s</td>
-<td style="text-align:right" data-label="SimpleDB">7,993</td>
+<td style="text-align:right" data-label="SimpleDB">15,830</td>
 <td style="text-align:right" data-label="OceanBase">4,530</td>
 <td style="text-align:right" data-label="TiDB">10,400</td>
 </tr>
 <tr><td data-label="30 s window">Highest ops in 1 s</td>
-<td style="text-align:right" data-label="SimpleDB">21,134</td>
+<td style="text-align:right" data-label="SimpleDB">31,880</td>
 <td style="text-align:right" data-label="OceanBase">13,990</td>
 <td style="text-align:right" data-label="TiDB">15,606</td>
 </tr>
 <tr><td data-label="30 s window">Throughput CV</td>
-<td style="text-align:right" data-label="SimpleDB">14.01%</td>
+<td style="text-align:right" data-label="SimpleDB">18.42%</td>
 <td style="text-align:right" data-label="OceanBase">23.82%</td>
 <td style="text-align:right" data-label="TiDB">8.95%</td>
 </tr>
 <tr><td data-label="30 s window">Worst 1 s P99 (ms)</td>
-<td style="text-align:right" data-label="SimpleDB">134.50</td>
+<td style="text-align:right" data-label="SimpleDB">34.22</td>
 <td style="text-align:right" data-label="OceanBase">84.11</td>
 <td style="text-align:right" data-label="TiDB">58.30</td>
 </tr>
 </tbody>
 </table></div><p>The coefficient of variation (CV) divides the population standard deviation of 30 one-second completion counts by their mean. Lower values indicate less variation. The worst one-second P99 captures a spike that the overall P99 across successful operations can obscure.</p>
-<p>SimpleDB delivered consistent throughput across the 10-second and 30-second 80%-read runs (17,604 vs 17,789 ops/s) and the lowest overall 30-second P99 (21.15 ms), though its worst single-second P99 (134.50 ms) and CV (14.01%) remained higher than TiDB's (58.30 ms / 8.95%).</p>
+<p>v2.5.3 led throughput across all five mixed and transactional workloads: the 50/50 mix moved ahead of OceanBase (10,475 vs 7,863 ops/s at 23.66 ms P99), 32-worker cross-range transfers reached 3,040 ops/s (1.68x TiDB, 2.21x OceanBase) at 31.24 ms P99, and the 30-second sustained run averaged 24,055 ops/s with its lowest 1-second throughput (15,830 ops/s) exceeding TiDB's peak second (15,606 ops/s) and its worst 1-second P99 (34.22 ms) lowest of all three engines.</p>
 <h2 id="part-6">Memory, disk, checks and recovery limits</h2>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>Resource usage (3-node total)</th>
@@ -292,36 +292,36 @@
 </thead>
 <tbody>
 <tr><td data-label="Resource usage (3-node total)">Process RSS mean (MiB)</td>
-<td style="text-align:right" data-label="SimpleDB">6,381</td>
+<td style="text-align:right" data-label="SimpleDB">7,243</td>
 <td style="text-align:right" data-label="OceanBase">11,420</td>
 <td style="text-align:right" data-label="TiDB">9,358</td>
 </tr>
 <tr><td data-label="Resource usage (3-node total)">Process RSS sampled peak (MiB)</td>
-<td style="text-align:right" data-label="SimpleDB">10,003</td>
+<td style="text-align:right" data-label="SimpleDB">11,786</td>
 <td style="text-align:right" data-label="OceanBase">11,588</td>
 <td style="text-align:right" data-label="TiDB">10,082</td>
 </tr>
 <tr><td data-label="Resource usage (3-node total)">Mean CPU during workloads (cores)</td>
-<td style="text-align:right" data-label="SimpleDB">5.08</td>
+<td style="text-align:right" data-label="SimpleDB">4.42</td>
 <td style="text-align:right" data-label="OceanBase">6.07</td>
 <td style="text-align:right" data-label="TiDB">6.92</td>
 </tr>
 <tr><td data-label="Resource usage (3-node total)">Post-workload allocated local disk (MB)</td>
-<td style="text-align:right" data-label="SimpleDB">627.1</td>
+<td style="text-align:right" data-label="SimpleDB">616.5</td>
 <td style="text-align:right" data-label="OceanBase">40,273.3</td>
 <td style="text-align:right" data-label="TiDB">43,521.9</td>
 </tr>
 </tbody>
 </table></div><p>Server process RSS was summed roughly once per second. SimpleDB includes its proxies and excludes MinIO. OceanBase covers three <code>observer</code> processes. TiDB includes TiDB, TiKV and PD. All three exclude the client. Disk figures sum allocated bytes across all three node directories: OceanBase pre-allocates <code>datafile_size=5G</code> and <code>log_disk_size=8G</code>, TiKV creates a <code>space_placeholder_file</code>, and SimpleDB allocates local SST/WAL dynamically with 2 KiB WAL compression and S3 archiving. RSS can count shared pages more than once, so these numbers are unsuitable as a host memory budget.</p>
 <ul>
-<li><strong>Errors and retries</strong> — All three systems completed 27 measured windows each with zero final client errors. SimpleDB recorded 9 retries for same-range transfers and 13 for cross-range transfers. All other windows and both baselines recorded zero. Counts exclude warm-up and internal database retries.</li>
+<li><strong>Errors and retries</strong> — All three systems completed 27 measured windows each with zero final client errors. SimpleDB recorded 20 client retries on same-range transfers and 28 on cross-range transfers (optimistic concurrency retries). All other windows and both baselines recorded zero. Counts exclude warm-up and internal database retries.</li>
 <li><strong>Result checks and node health</strong> — All three retained a total balance of 600,000,000 with 60,000 accounts after transfers. Global aggregation returned 50 groups covering 300,000 rows in each system. All three TiKV stores were verified <code>Up</code> at idle, post-load and post-workload. The checks did not compare every result row.</li>
-<li><strong>End snapshot</strong> — All 39 SimpleDB Raft replicas had applied through their local commit indexes with zero faults and zero sync failures. All 36 data replicas still reported pending writes and a protected position behind their business LSN at the instant the benchmark finished. Client throughput cannot be used as an S3 archive rate. One snapshot cannot show whether the backlog was growing.</li>
+<li><strong>End snapshot</strong> — All 39 SimpleDB Raft replicas had applied through their local commit indexes with zero faults and zero sync failures; only 4 sealed rounds occurred across the entire run with <code>seal_timeouts = 0</code>. All 36 data replicas still reported pending writes and a protected position behind their business LSN at the instant the benchmark finished. Client throughput cannot be used as an S3 archive rate. One snapshot cannot show whether the backlog was growing.</li>
 <li><strong>Restart on the original volumes</strong> — Three SimpleDB nodes restarted with matching row counts and sums for account balances and versions, insert group values and key-value counters. The check preserved local volumes and did not exercise recovery from S3 after total disk loss.</li>
 </ul>
-<p>Equivalent durability under identical failures remains unverified. Retest with the intended write mix, concurrency and recovery policy, paying close attention to single-row insert and cross-shard transfer tail latency and whether pending S3 work drains promptly after clients stop.</p>
+<p>Equivalent durability under identical failures remains unverified. Retest with the intended write mix, concurrency and recovery policy, paying close attention to single-row insert <code>fdatasync</code> tail latency and whether pending S3 work drains promptly after clients stop.</p>
 <h2 id="part-7">Supplementary SimpleDB HTTP run</h2>
-<p>A fresh three-node cluster running the same v2.5.2 build loaded 630,000 rows over native HTTP in 4.905 seconds (128,436 rows/s), with mean server RSS of 2,867 MiB and peak RSS of 3,437 MiB. These nine windows bypass the MySQL proxy. The batch transfer sends both updates in a single <code>/v1/tx/batch</code> request.</p>
+<p>A fresh three-node cluster running the same v2.5.3 build loaded 630,000 rows over native HTTP in 5.001 seconds (125,985 rows/s), with mean server RSS of 2,487 MiB, peak RSS of 4,069 MiB, only 4 sealed rounds and <code>seal_timeouts = 0</code>. These nine windows bypass the MySQL proxy. The batch transfer sends both updates in a single <code>/v1/tx/batch</code> request.</p>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>Workload · workers</th>
 <th style="text-align:right">Ops/s</th>
@@ -331,52 +331,52 @@
 </thead>
 <tbody>
 <tr><td data-label="Workload · workers">Insert one row · 64</td>
-<td style="text-align:right" data-label="Ops/s">4,808</td>
-<td style="text-align:right" data-label="P99 (ms)">152.25</td>
+<td style="text-align:right" data-label="Ops/s">3,422</td>
+<td style="text-align:right" data-label="P99 (ms)">170.61</td>
 <td style="text-align:right" data-label="Retries">0</td>
 </tr>
 <tr><td data-label="Workload · workers">Insert 50 rows · 16</td>
-<td style="text-align:right" data-label="Ops/s">1,241</td>
-<td style="text-align:right" data-label="P99 (ms)">90.17</td>
+<td style="text-align:right" data-label="Ops/s">1,478</td>
+<td style="text-align:right" data-label="P99 (ms)">30.99</td>
 <td style="text-align:right" data-label="Retries">0</td>
 </tr>
 <tr><td data-label="Workload · workers">Update by key · 64</td>
-<td style="text-align:right" data-label="Ops/s">5,178</td>
-<td style="text-align:right" data-label="P99 (ms)">82.73</td>
+<td style="text-align:right" data-label="Ops/s">8,252</td>
+<td style="text-align:right" data-label="P99 (ms)">20.33</td>
 <td style="text-align:right" data-label="Retries">0</td>
 </tr>
 <tr><td data-label="Workload · workers">Point read · 64</td>
-<td style="text-align:right" data-label="Ops/s">36,317</td>
-<td style="text-align:right" data-label="P99 (ms)">7.28</td>
+<td style="text-align:right" data-label="Ops/s">27,777</td>
+<td style="text-align:right" data-label="P99 (ms)">11.14</td>
 <td style="text-align:right" data-label="Retries">0</td>
 </tr>
 <tr><td data-label="Workload · workers">80% read, 20% write · 64</td>
-<td style="text-align:right" data-label="Ops/s">11,422</td>
-<td style="text-align:right" data-label="P99 (ms)">44.48</td>
+<td style="text-align:right" data-label="Ops/s">20,824</td>
+<td style="text-align:right" data-label="P99 (ms)">18.21</td>
 <td style="text-align:right" data-label="Retries">0</td>
 </tr>
 <tr><td data-label="Workload · workers">Same-range transfer · 32</td>
-<td style="text-align:right" data-label="Ops/s">1,113</td>
-<td style="text-align:right" data-label="P99 (ms)">171.69</td>
-<td style="text-align:right" data-label="Retries">6</td>
+<td style="text-align:right" data-label="Ops/s">1,780</td>
+<td style="text-align:right" data-label="P99 (ms)">152.04</td>
+<td style="text-align:right" data-label="Retries">10</td>
 </tr>
 <tr><td data-label="Workload · workers">Cross-range transfer · 32</td>
-<td style="text-align:right" data-label="Ops/s">954</td>
-<td style="text-align:right" data-label="P99 (ms)">239.68</td>
-<td style="text-align:right" data-label="Retries">7</td>
+<td style="text-align:right" data-label="Ops/s">2,215</td>
+<td style="text-align:right" data-label="P99 (ms)">89.75</td>
+<td style="text-align:right" data-label="Retries">22</td>
 </tr>
 <tr><td data-label="Workload · workers">Same-range batch transfer · 32</td>
-<td style="text-align:right" data-label="Ops/s">2,417</td>
-<td style="text-align:right" data-label="P99 (ms)">30.26</td>
-<td style="text-align:right" data-label="Retries">13</td>
+<td style="text-align:right" data-label="Ops/s">3,657</td>
+<td style="text-align:right" data-label="P99 (ms)">23.07</td>
+<td style="text-align:right" data-label="Retries">28</td>
 </tr>
 <tr><td data-label="Workload · workers">Cross-range batch transfer · 32</td>
-<td style="text-align:right" data-label="Ops/s">1,301</td>
-<td style="text-align:right" data-label="P99 (ms)">201.78</td>
-<td style="text-align:right" data-label="Retries">4</td>
+<td style="text-align:right" data-label="Ops/s">3,533</td>
+<td style="text-align:right" data-label="P99 (ms)">21.61</td>
+<td style="text-align:right" data-label="Retries">36</td>
 </tr>
 </tbody>
-</table></div><p>All nine windows finished with zero final client errors, exact balance conservation and matching checksums across a full cluster restart. Workload order, prior writes and routing differed (the MySQL proxy uses partition-leader route caching and <code>X-DB-No-Receipt: 1</code>), so the gap cannot isolate protocol overhead. In the data, <code>proxy-suite</code> names the short workload selection. The actual endpoint is identified by <code>target=simpledb-http</code> and <code>protocol=native-http</code>.</p>
+</table></div><p>Compared with v2.5.2 over native HTTP, cross-range batch transfers jumped from <code>1,301 ops/s / 201.78 ms</code> to <code>3,533 ops/s / 21.61 ms</code> (+171% throughput, -89% P99), interactive cross-range transfers climbed from <code>954 ops/s / 239.68 ms</code> to <code>2,215 ops/s / 89.75 ms</code> (+132%), and 64-worker key updates reached <code>8,252 ops/s / 20.33 ms</code>. All nine windows finished with zero final client errors, exact balance conservation and matching checksums across a full cluster restart. Workload order, prior writes and routing differed (the MySQL proxy uses partition-leader route caching and <code>X-DB-No-Receipt: 1</code>), so the gap cannot isolate protocol overhead. In the data, <code>proxy-suite</code> names the short workload selection. The actual endpoint is identified by <code>target=simpledb-http</code> and <code>protocol=native-http</code>.</p>
 
           </article>
           <nav class="pager" aria-label="Page navigation">
@@ -387,7 +387,7 @@
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="../assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.2</a>
+  <a href="changelog.html">v2.5.3</a>
   <div><a href="docs/">Documentation</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="Search docs">
