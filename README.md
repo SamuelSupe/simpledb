@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.5.2-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.2)
+[![Release](https://img.shields.io/badge/release-v2.5.3-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.3)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -29,7 +29,7 @@
 
 ## ✨ Highlights
 
-**New in [v2.5.2](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.2)** · [Security & Multi-Raft hardening](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12) · [MySQL proxy alignment](https://samuelsupe.github.io/simpledb/en/docs/proxy.html) · [Read the release notes](CHANGELOG.md#252---2026-12-25)
+**New in [v2.5.3](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.3)** · [Non-blocking AsyncOneRtt-safe DR archiving & tail-latency fixes](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12) · [Read the release notes](CHANGELOG.md#253---2026-12-25)
 
 <table>
   <tr>
@@ -236,7 +236,7 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.5.2 .
+docker build -t simpledb:v2.5.3 .
 ```
 
 Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.
@@ -321,7 +321,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-See the [three-node benchmark report](docs/BENCHMARK_V2.5.2_EN.md) ([中文](docs/BENCHMARK_V2.5.2.md)) for same-session SimpleDB v2.5.2, OceanBase CE and TiDB throughput, P99 latency and resource usage across 27 MySQL workloads.
+See the [three-node benchmark report](docs/BENCHMARK_V2.5.3_EN.md) ([中文](docs/BENCHMARK_V2.5.3.md)) for SimpleDB v2.5.3, OceanBase CE and TiDB throughput, P99 latency and resource usage across 27 MySQL workloads.
 
 SimpleDB ships with comprehensive unit, property-based (`proptest`), consensus fault-injection, and end-to-end single-node & Multi-Raft test suites plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 

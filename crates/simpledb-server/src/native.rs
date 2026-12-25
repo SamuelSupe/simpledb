@@ -198,8 +198,8 @@ impl Cluster {
         *self.otel.write() = tracer;
     }
     /// Coalesce background 2PC `Step::Complete` bookkeeping steps per primary group into
-    /// a single `Action::Wave` Raft entry (up to 32 items or 15ms linger), eliminating ~95%
-    /// of background `Complete` Raft proposals and fsyncs.
+    /// a single `Action::Wave` Raft entry (up to 64 items or 10ms linger), eliminating >90%
+    /// of background `Complete` Raft proposals while keeping 2PC completion latency tight.
     pub fn enqueue_complete_step(
         self: &Arc<Self>,
         primary: u64,
@@ -219,15 +219,15 @@ impl Cluster {
                 map.insert(primary, tx.clone());
                 let cluster = Arc::downgrade(self);
                 tokio::spawn(async move {
-                    let mut batch = Vec::with_capacity(128);
+                    let mut batch = Vec::with_capacity(64);
                     loop {
                         let Some(first) = rx.recv().await else {
                             break;
                         };
                         batch.clear();
                         batch.push(first);
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
-                        while batch.len() < 128 {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+                        while batch.len() < 64 {
                             match rx.try_recv() {
                                 Ok(next) => batch.push(next),
                                 Err(_) => {

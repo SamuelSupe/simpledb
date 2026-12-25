@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-25
+
+### Performance & Tail-Latency Fixes
+
+- **`AsyncOneRtt`-Aware Non-Blocking Incremental DR Archiving (`simpledb-storage`, `simpledb-server`)**:
+  - Added `#[serde(default)] pub async_1rtt: bool` to `strict::Prewrite` and updated `strict::select()` to trim any unsettled `Protocol::AsyncOneRtt` prepare before selecting prefix ends, preserving the `BUG-C1` disaster-recovery safety invariant (`chosen.open` never retains an unsettled `AsyncOneRtt` prepare, and `audit_archive` continues to strictly reject them).
+  - Rewrote `strict::select()` from an $O(N^2)$ full-rescan loop into a worklist-driven linear-time prefix-shrinking closure (verified against a naive fixed-point oracle via `proptest!` plus a 1,000-transaction cascade test).
+  - Restored non-blocking `strict_prefix` incremental archiving in `Mode::Balanced` with cluster-wide stall tracking (`stalled_since`, bounded 5s / debt-watermark fenced fallback for crashed coordinators), cutting sealed rounds during 3-node benchmarks by **94%–96.5%** (MySQL `115 → 4`, HTTP `68 → 4`) and eliminating `seal_timeouts` completely (`536 / 2,014 → 0`).
+- **2PC Completion Batching, Fast Fenced Settlement & `seal_notify` Tuning (`simpledb-server`)**:
+  - Reduced `enqueue_complete_step` (`complete_batchers`) linger from `60ms / 128` to `10ms / 64`, cutting in-flight incomplete 2PC accumulation by ~6x.
+  - Raised `fence_groups` settlement concurrency from `buffer_unordered(8)` to `buffer_unordered(64)` so concurrent `Step::Resolve`/`Step::Complete` writes coalesce into `Action::Wave` entries on legitimate cuts (DDL / rolling base / stalled-coordinator fallback).
+  - Increased `seal_notify` `watch::Receiver::wait_for` fallback timeout from `25ms` to `100ms` in `refresh_admission` and `fast_single_write`, eliminating redundant Meta TSO retry storms during cuts.
+- **3-Node Same-Session Benchmark Results (vs v2.5.2, OceanBase CE v4.4.2.1 & TiDB v8.5.3)**:
+  - **MySQL v10 (27 workloads + 630k Bulk Load)**: **24/28 QPS wins** (head-to-head `25:2` vs OceanBase, `24:3` vs TiDB) and **22/27 lowest P99** (`ACID_CrossShard_2PC_c32`: `1,784 → 3,040 QPS` / P99 `99.24 → 31.24 ms`; `Sustained_30s_80R20W_c64`: `17,789 → 24,055 QPS`, worst-1s P99 `134.50 → 34.22 ms`; `Write_SingleInsert_c64`: `3,627 → 5,669 QPS` / P99 `169.99 → 67.85 ms`; `Read_PK_Point_c128`: `55.8k → 132.0k QPS` / P99 `3.62 ms`).
+  - **Native HTTP (`proxy-suite`)**: `ACID_CrossShard_TxBatch_c32` `1,302 → 3,533 QPS` (+171%) / P99 `201.78 → 21.61 ms` (-89%); `ACID_CrossShard_2PC_c32` `955 → 2,215 QPS` (+132%) / P99 `239.68 → 89.75 ms` (-63%); `Write_PointUpdate_c64` `5,178 → 8,252 QPS` / P99 `82.73 → 20.33 ms`.
+
 ## [2.5.2] - 2026-12-25
 
 ### Performance

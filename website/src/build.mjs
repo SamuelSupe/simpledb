@@ -19,7 +19,7 @@ copyFileSync('../docs/openapi.json', 'dist/docs/openapi.json')
 let chineseTargets
 for (const en of [false, true]) {
   const write = (file, content) => writeFileSync(`dist/${en ? 'en/' : ''}${file}`, content)
-  copyFileSync('../docs/BENCHMARK_V2.5.2.json', `dist/${en ? 'en/' : ''}docs/BENCHMARK_V2.5.2.json`)
+  copyFileSync('../docs/BENCHMARK_V2.5.3.json', `dist/${en ? 'en/' : ''}docs/BENCHMARK_V2.5.3.json`)
   write('index.html', home(en))
   write('architecture.html', architecture(en))
   write('changelog.html', changelog(en))

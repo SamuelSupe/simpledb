@@ -2,13 +2,18 @@
 //! If any cross-group decision is incomplete, cut *before* that decision on
 //! every participant. The remaining prewrites are real archive data, not results.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use transaction::{Prepared, Protocol, Status};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prewrite {
     pub primary: u64,
     pub receipt: Prepared,
+    /// `true` iff this prepared record uses `Protocol::AsyncOneRtt`, which commits
+    /// once all participants prepare without a separate coordinator verdict record.
+    /// Such prepares MUST NEVER remain unsettled in `Selection.open` (BUG-C1).
+    #[serde(default)]
+    pub async_1rtt: bool,
 }
 pub type Open = BTreeMap<(u64, Uuid), Prewrite>;
 
@@ -48,7 +53,8 @@ impl Event {
     }
     fn is_local_or_prepare(&self) -> bool {
         match self {
-            Self::Local | Self::Prepare(_) => true,
+            Self::Local => true,
+            Self::Prepare(p) => !p.async_1rtt,
             Self::Wave(evs) => evs.iter().all(Self::is_local_or_prepare),
             Self::Decision(_, _) | Self::Catalog => false,
         }
@@ -97,6 +103,7 @@ impl Journal {
             Status::Prepared(_, w) => Event::Prepare(Prewrite {
                 primary: p.primary,
                 receipt: w.clone(),
+                async_1rtt: p.protocol == Protocol::AsyncOneRtt,
             }),
             Status::Final {
                 verdict,
@@ -216,6 +223,7 @@ impl DataMachine {
                     Prewrite {
                         primary: p.primary,
                         receipt: w,
+                        async_1rtt: p.protocol == Protocol::AsyncOneRtt,
                     },
                 )),
                 _ => None,
@@ -238,51 +246,60 @@ impl DataMachine {
 pub struct Selection {
     pub ends: BTreeMap<u64, (Position, u64)>,
     pub open: Open,
+    pub trimmed_async_1rtt: bool,
 }
 #[derive(Default)]
-struct Seen<'a> {
+struct TxInfo<'a> {
     decision: Option<&'a Decision>,
-    first: BTreeMap<u64, usize>,
-    complete: BTreeSet<u64>,
+    dec_first: BTreeMap<u64, usize>,
+    dec_complete: BTreeMap<u64, usize>,
+    preps: BTreeMap<u64, (usize, &'a Prewrite)>,
 }
-fn visit_event<'a>(
+
+fn index_event<'a>(
     ev: &'a Event,
     id: u64,
     mark_idx: usize,
     mark_at: Position,
-    chosen: &mut Selection,
-    txs: &mut BTreeMap<Uuid, Seen<'a>>,
+    prior: Option<&Open>,
+    txs: &mut BTreeMap<Uuid, TxInfo<'a>>,
+    mark_txs: &mut Vec<Uuid>,
 ) -> R<()> {
     match ev {
         Event::Local => Ok(()),
         Event::Catalog => Err(E::WriterFenced),
         Event::Prepare(p) => {
-            let key = (id, p.receipt.id);
             if p.receipt.applied.position != mark_at
-                || chosen.open.insert(key, p.clone()).is_some()
+                || prior.is_some_and(|o| o.contains_key(&(id, p.receipt.id)))
             {
                 return Err(cor("inconsistent Strict prewrite"));
             }
+            let info = txs.entry(p.receipt.id).or_default();
+            if info.preps.insert(id, (mark_idx, p)).is_some() {
+                return Err(cor("inconsistent Strict prewrite"));
+            }
+            mark_txs.push(p.receipt.id);
             Ok(())
         }
         Event::Decision(d, complete) => {
-            let seen = txs.entry(d.tx).or_default();
-            if seen.decision.is_some_and(|v| v != d)
+            let info = txs.entry(d.tx).or_default();
+            if info.decision.is_some_and(|v| v != d)
                 || !d.members.contains(&id)
                 || (d.primary == id && !*complete && d.applied.position != mark_at)
             {
                 return Err(cor("incompatible Strict decision"));
             }
-            seen.decision = Some(d);
-            seen.first.entry(id).or_insert(mark_idx);
+            info.decision = Some(d);
+            info.dec_first.entry(id).or_insert(mark_idx);
             if *complete {
-                seen.complete.insert(id);
+                info.dec_complete.entry(id).or_insert(mark_idx);
             }
+            mark_txs.push(d.tx);
             Ok(())
         }
         Event::Wave(evs) => {
             for sub in evs {
-                visit_event(sub, id, mark_idx, mark_at, chosen, txs)?;
+                index_event(sub, id, mark_idx, mark_at, prior, txs, mark_txs)?;
             }
             Ok(())
         }
@@ -290,50 +307,185 @@ fn visit_event<'a>(
 }
 
 /// Select the greatest closed set of available prefixes. Truncating A can
-/// remove evidence for B, so repeat until every remaining decision is whole.
-/// Each restart strictly shortens at least one prefix.
+/// remove evidence for B, so propagate trims via a worklist until every
+/// remaining decision is whole and no unsettled `Protocol::AsyncOneRtt`
+/// prepare remains open. Each mark is dropped at most once, guaranteeing
+/// O(N log N) work even under full-window 2PC cascades.
 pub fn select(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Selection> {
-    let mut sizes: BTreeMap<_, _> = windows.iter().map(|(id, w)| (*id, w.marks.len())).collect();
-    loop {
-        let mut chosen = Selection {
-            open: prior.cloned().unwrap_or_default(),
-            ..Default::default()
+    if prior.is_some_and(|open| open.values().any(|p| p.async_1rtt)) {
+        return Err(cor("unsettled AsyncOneRtt prepare in prior open set"));
+    }
+    let mut sizes: BTreeMap<u64, usize> =
+        windows.iter().map(|(id, w)| (*id, w.marks.len())).collect();
+    let mut txs = BTreeMap::<Uuid, TxInfo<'_>>::new();
+    let mut mark_txs = BTreeMap::<u64, Vec<Vec<Uuid>>>::new();
+    for (&id, w) in windows {
+        let mut per_mark = Vec::with_capacity(w.marks.len());
+        for (i, m) in w.marks.iter().enumerate() {
+            let mut touched = Vec::new();
+            index_event(&m.event, id, i, m.at, prior, &mut txs, &mut touched)?;
+            per_mark.push(touched);
+        }
+        mark_txs.insert(id, per_mark);
+    }
+
+    let check_decision_redo = |tx: Uuid,
+                               d: &Decision,
+                               info: &TxInfo<'_>,
+                               sizes: &BTreeMap<u64, usize>|
+     -> R<()> {
+        for g in &d.members {
+            let limit = sizes.get(g).copied().unwrap_or(0);
+            let active_prep = info
+                .preps
+                .get(g)
+                .and_then(|&(pi, p)| (pi < limit).then_some(p))
+                .or_else(|| prior.and_then(|o| o.get(&(*g, tx))));
+            if d.commit.is_some() && active_prep.is_none()
+                || active_prep.is_some_and(|p| {
+                    p.primary != d.primary
+                        || p.receipt.plan != d.applied.digest
+                        || p.receipt.applied.identity != d.applied.identity
+                        || p.receipt.applied.round != d.applied.round
+                })
+            {
+                return Err(cor("Strict decision lacks matching redo"));
+            }
+        }
+        Ok(())
+    };
+
+    // Pass 1: validate any decision that is already complete in the initial un-trimmed
+    // windows (preserving exact error semantics with the naive fixed-point evaluator).
+    let mut queue = VecDeque::with_capacity(txs.len());
+    let mut queued = BTreeSet::new();
+    for (&tx, info) in &txs {
+        if let Some(d) = info.decision
+            && d.members.iter().all(|g| {
+                info.dec_complete
+                    .get(g)
+                    .is_some_and(|&ci| ci < sizes.get(g).copied().unwrap_or(0))
+            })
+        {
+            check_decision_redo(tx, d, info, &sizes)?;
+        }
+        queue.push_back(tx);
+        queued.insert(tx);
+    }
+
+    let shrink = |g: u64,
+                  target: usize,
+                  sizes: &mut BTreeMap<u64, usize>,
+                  mark_txs: &BTreeMap<u64, Vec<Vec<Uuid>>>,
+                  queue: &mut VecDeque<Uuid>,
+                  queued: &mut BTreeSet<Uuid>| {
+        let Some(cur) = sizes.get_mut(&g) else {
+            return;
         };
-        let mut txs = BTreeMap::<Uuid, Seen>::new();
-        for (&id, w) in windows {
-            for (i, m) in w.marks[..sizes[&id]].iter().enumerate() {
-                visit_event(&m.event, id, i, m.at, &mut chosen, &mut txs)?;
-                chosen.ends.insert(id, (m.at, m.lsn));
-            }
+        if target >= *cur {
+            return;
         }
-        let mut trim = false;
-        for (tx, seen) in txs {
-            let d = seen.decision.unwrap();
-            if !d.members.iter().all(|g| seen.complete.contains(g)) {
-                for (g, i) in seen.first {
-                    sizes.entry(g).and_modify(|n| *n = (*n).min(i));
-                }
-                trim = true;
-                continue;
-            }
-            for g in &d.members {
-                let prep = chosen.open.remove(&(*g, tx));
-                if d.commit.is_some() && prep.is_none()
-                    || prep.is_some_and(|p| {
-                        p.primary != d.primary
-                            || p.receipt.plan != d.applied.digest
-                            || p.receipt.applied.identity != d.applied.identity
-                            || p.receipt.applied.round != d.applied.round
-                    })
-                {
-                    return Err(cor("Strict decision lacks matching redo"));
+        let old = *cur;
+        *cur = target;
+        if let Some(per_mark) = mark_txs.get(&g) {
+            for touched in &per_mark[target..old] {
+                for &tx in touched {
+                    if queued.insert(tx) {
+                        queue.push_back(tx);
+                    }
                 }
             }
         }
-        if !trim {
-            return Ok(chosen);
+    };
+
+    let mut trimmed_async_1rtt = false;
+    while let Some(tx) = queue.pop_front() {
+        queued.remove(&tx);
+        let Some(info) = txs.get(&tx) else {
+            continue;
+        };
+        let has_active_dec = info
+            .dec_first
+            .iter()
+            .any(|(g, &fi)| fi < sizes[g]);
+        let is_complete = if has_active_dec {
+            let d = info.decision.unwrap();
+            d.members.iter().all(|g| {
+                info.dec_complete
+                    .get(g)
+                    .is_some_and(|&ci| ci < sizes.get(g).copied().unwrap_or(0))
+            })
+        } else {
+            false
+        };
+        if has_active_dec && !is_complete {
+            for (&g, &fi) in &info.dec_first {
+                shrink(g, fi, &mut sizes, &mark_txs, &mut queue, &mut queued);
+            }
+        } else if is_complete {
+            check_decision_redo(tx, info.decision.unwrap(), info, &sizes)?;
+        }
+        // BUG-C1 invariant: `Protocol::AsyncOneRtt` commits without a prior verdict record,
+        // so an unsettled AsyncOneRtt prepare must NEVER remain in `chosen.open` (where DR
+        // restore would discard it as an abandoned Strict prepare). Cut before the prepare
+        // on every participant whenever `tx` is not complete within `sizes`.
+        if !is_complete {
+            for (&g, &(pi, prep)) in &info.preps {
+                if prep.async_1rtt && pi < sizes[&g] {
+                    shrink(g, pi, &mut sizes, &mark_txs, &mut queue, &mut queued);
+                }
+            }
         }
     }
+    // Canonical order-independent indicator: true iff an unsettled AsyncOneRtt prepare
+    // sits directly at a truncated window boundary (blocking further prefix progress).
+    for info in txs.values() {
+        if info
+            .preps
+            .iter()
+            .any(|(g, &(pi, prep))| prep.async_1rtt && pi == sizes[g])
+        {
+            trimmed_async_1rtt = true;
+            break;
+        }
+    }
+
+    // Assemble final Selection once from the converged prefix sizes.
+    let mut chosen = Selection {
+        open: prior.cloned().unwrap_or_default(),
+        trimmed_async_1rtt,
+        ..Default::default()
+    };
+    for (&id, w) in windows {
+        let n = sizes[&id];
+        if n > 0 {
+            let m = &w.marks[n - 1];
+            chosen.ends.insert(id, (m.at, m.lsn));
+        }
+    }
+    for (&tx, info) in &txs {
+        let has_active_dec = info.dec_first.iter().any(|(g, &fi)| fi < sizes[g]);
+        if has_active_dec {
+            let d = info.decision.unwrap();
+            debug_assert!(d.members.iter().all(|g| {
+                info.dec_complete
+                    .get(g)
+                    .is_some_and(|&ci| ci < sizes.get(g).copied().unwrap_or(0))
+            }));
+            for g in &d.members {
+                chosen.open.remove(&(*g, tx));
+            }
+        } else {
+            for (&g, &(pi, prep)) in &info.preps {
+                if pi < sizes[&g] {
+                    debug_assert!(!prep.async_1rtt);
+                    chosen.open.insert((g, tx), prep.clone());
+                }
+            }
+        }
+    }
+    debug_assert!(chosen.open.values().all(|p| !p.async_1rtt));
+    Ok(chosen)
 }
 
 /// Diagnostic unbatched publisher. Prefer one independent local operation.
@@ -515,5 +667,447 @@ mod tests {
         let sel = select(&BTreeMap::from([(2, w2_done), (3, w3_done)]), None).unwrap();
         assert_eq!(sel.ends[&2], (at(2, 3), 3));
         assert_eq!(sel.ends[&3], (at(3, 2), 3));
+    }
+
+    fn prewrite(g: u64, primary: u64, tx: u128, index: u64, async_1rtt: bool) -> Prewrite {
+        Prewrite {
+            primary,
+            receipt: Prepared {
+                id: Uuid::from_u128(tx),
+                plan: [tx as u8; 32],
+                applied: Applied {
+                    identity: Identity {
+                        cluster_uuid: Uuid::from_u128(18),
+                        generation: 1,
+                    },
+                    position: at(g, index),
+                    digest: [g as u8; 32],
+                    round: 1,
+                },
+                min_commit: 101,
+            },
+            async_1rtt,
+        }
+    }
+
+    fn commit(primary: u64, secondary: u64, tx: u128, decide_index: u64) -> Decision {
+        Decision {
+            tx: Uuid::from_u128(tx),
+            primary,
+            members: vec![primary, secondary],
+            commit: Some(101),
+            applied: Applied {
+                identity: Identity {
+                    cluster_uuid: Uuid::from_u128(18),
+                    generation: 1,
+                },
+                position: at(primary, decide_index),
+                digest: [tx as u8; 32],
+                round: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn unsettled_async_1rtt_prepare_is_trimmed_while_settled_advances_cleanly() {
+        // Group 2 & 3 have local writes at idx 1, then an AsyncOneRtt prepare at idx 2.
+        let p2 = prewrite(2, 2, 301, 2, true);
+        let p3 = prewrite(3, 2, 301, 2, true);
+        let d = commit(2, 3, 301, 3);
+
+        // Case 1: Only prepared (no Decide/Resolve/Complete yet) -> MUST trim before idx 2 on both groups.
+        let w_unsettled = BTreeMap::from([
+            (2, window(2, vec![Event::Local, Event::Prepare(p2.clone())])),
+            (3, window(3, vec![Event::Local, Event::Prepare(p3.clone())])),
+        ]);
+        let sel = select(&w_unsettled, None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 1));
+        assert_eq!(sel.ends[&3].0, at(3, 1));
+        assert!(sel.open.is_empty());
+        assert!(sel.trimmed_async_1rtt);
+
+        // Case 2: Primary decided & resolved on secondary, but Complete not yet on primary -> still unsettled!
+        let w_partial = BTreeMap::from([
+            (
+                2,
+                window(
+                    2,
+                    vec![
+                        Event::Local,
+                        Event::Prepare(p2.clone()),
+                        Event::Decision(d.clone(), false),
+                    ],
+                ),
+            ),
+            (
+                3,
+                window(
+                    3,
+                    vec![
+                        Event::Local,
+                        Event::Prepare(p3.clone()),
+                        Event::Decision(d.clone(), true),
+                    ],
+                ),
+            ),
+        ]);
+        let sel = select(&w_partial, None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 1));
+        assert_eq!(sel.ends[&3].0, at(3, 1));
+        assert!(sel.open.is_empty());
+        assert!(sel.trimmed_async_1rtt);
+
+        // Case 3: Settled (Decide + Complete on primary, Resolve on secondary) -> advances through all marks!
+        let w_settled = BTreeMap::from([
+            (
+                2,
+                window(
+                    2,
+                    vec![
+                        Event::Local,
+                        Event::Prepare(p2.clone()),
+                        Event::Decision(d.clone(), false),
+                        Event::Decision(d.clone(), true),
+                    ],
+                ),
+            ),
+            (
+                3,
+                window(
+                    3,
+                    vec![
+                        Event::Local,
+                        Event::Prepare(p3.clone()),
+                        Event::Decision(d.clone(), true),
+                    ],
+                ),
+            ),
+        ]);
+        let sel = select(&w_settled, None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 4));
+        assert_eq!(sel.ends[&3].0, at(3, 3));
+        assert!(sel.open.is_empty());
+        assert!(!sel.trimmed_async_1rtt);
+
+        // Case 4: Non-AsyncOneRtt (Protocol::Two) prepare is still allowed in `chosen.open`.
+        let two_p2 = prewrite(2, 2, 302, 2, false);
+        let w_two = BTreeMap::from([(2, window(2, vec![Event::Local, Event::Prepare(two_p2.clone())]))]);
+        let sel = select(&w_two, None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 2));
+        assert_eq!(sel.open.len(), 1);
+        assert!(!sel.open[&(2, Uuid::from_u128(302))].async_1rtt);
+        assert!(!sel.trimmed_async_1rtt);
+
+        // Case 5: `prior` containing an unsettled AsyncOneRtt prepare MUST be rejected.
+        let bad_prior = Open::from([((2, Uuid::from_u128(301)), p2)]);
+        assert!(select(&BTreeMap::new(), Some(&bad_prior)).is_err());
+
+        // Case 6: `single()` must never pick an unsettled AsyncOneRtt prepare at mark 0.
+        let w_head_async = BTreeMap::from([
+            (2, window(2, vec![Event::Prepare(prewrite(2, 2, 303, 1, true))])),
+            (3, window(3, vec![Event::Local])),
+        ]);
+        let sel = single(&w_head_async, None).unwrap();
+        assert_eq!(sel.ends.len(), 1);
+        assert_eq!(sel.ends[&3].0, at(3, 1));
+        assert!(sel.open.is_empty());
+    }
+
+    #[test]
+    fn packed_wave_with_unsettled_async_1rtt_trims_atomically_and_propagates() {
+        // Group 2 packs Local + AsyncOneRtt prepare(tx_a) at idx 2, followed by settled tx_b.
+        // Trimming tx_a at idx 2 must also trim tx_b across group 3.
+        let mut g2 = Journal::default();
+        g2.add(at(2, 1), 1, Event::Local);
+        g2.add(at(2, 2), 2, Event::Local);
+        g2.add(at(2, 2), 3, Event::Prepare(prewrite(2, 2, 401, 2, true)));
+        let tx_b = commit(2, 3, 402, 4);
+        g2.add(at(2, 3), 4, Event::Prepare(prewrite(2, 2, 402, 3, true)));
+        g2.add(at(2, 4), 5, Event::Decision(tx_b.clone(), false));
+        g2.add(at(2, 5), 6, Event::Decision(tx_b.clone(), true));
+        let w2 = Window {
+            needs_cut: false,
+            installed: 0,
+            marks: g2.0.values().cloned().collect(),
+        };
+        let w3 = window(
+            3,
+            vec![
+                Event::Local,
+                Event::Prepare(prewrite(3, 2, 402, 2, true)),
+                Event::Decision(tx_b, true),
+            ],
+        );
+        let sel = select(&BTreeMap::from([(2, w2), (3, w3)]), None).unwrap();
+        assert_eq!(sel.ends[&2].0, at(2, 1));
+        assert_eq!(sel.ends[&3].0, at(3, 1));
+        assert!(sel.open.is_empty());
+        assert!(sel.trimmed_async_1rtt);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_select_never_admits_unsettled_async_1rtt_and_is_idempotent(
+            // Up to 10 synthetic cross-shard transactions across shards {2, 3, 4}, each with
+            // independent protocol (AsyncOneRtt vs Two), abort vs commit, and completion stage.
+            specs in proptest::collection::vec(
+                (
+                    2u64..=4u64,       // primary
+                    0u8..2u8,          // secondary offset (1 or 2)
+                    proptest::bool::ANY, // async_1rtt
+                    proptest::bool::ANY, // is_commit (vs abort)
+                    0u8..5u8,          // stage: 0=prep-prim, 1=prep-both, 2=decide, 3=resolve, 4=complete
+                    0u8..3u8,          // local writes before tx
+                ),
+                1..=10,
+            )
+        ) {
+            let mut journals: BTreeMap<u64, Vec<Event>> =
+                BTreeMap::from([(2, Vec::new()), (3, Vec::new()), (4, Vec::new())]);
+            for (idx, (prim, sec_off, async_1rtt, is_commit, stage, locals)) in specs.into_iter().enumerate() {
+                let tx_num = 1000u128 + idx as u128;
+                let sec = 2 + ((prim - 2 + 1 + u64::from(sec_off)) % 3);
+                for _ in 0..locals {
+                    journals.get_mut(&prim).unwrap().push(Event::Local);
+                    journals.get_mut(&sec).unwrap().push(Event::Local);
+                }
+                let p_idx = journals[&prim].len() as u64 + 1;
+                journals.get_mut(&prim).unwrap().push(Event::Prepare(prewrite(prim, prim, tx_num, p_idx, async_1rtt)));
+                if stage >= 1 {
+                    let s_idx = journals[&sec].len() as u64 + 1;
+                    journals.get_mut(&sec).unwrap().push(Event::Prepare(prewrite(sec, prim, tx_num, s_idx, async_1rtt)));
+                }
+                if stage >= 2 {
+                    let decide_idx = journals[&prim].len() as u64 + 1;
+                    let dec = Decision {
+                        tx: Uuid::from_u128(tx_num),
+                        primary: prim,
+                        members: vec![prim, sec],
+                        commit: if is_commit { Some(101) } else { None },
+                        applied: Applied {
+                            identity: Identity {
+                                cluster_uuid: Uuid::from_u128(18),
+                                generation: 1,
+                            },
+                            position: at(prim, decide_idx),
+                            digest: [tx_num as u8; 32],
+                            round: 1,
+                        },
+                    };
+                    journals.get_mut(&prim).unwrap().push(Event::Decision(dec.clone(), false));
+                    if stage >= 3 {
+                        journals.get_mut(&sec).unwrap().push(Event::Decision(dec.clone(), true));
+                    }
+                    if stage >= 4 {
+                        journals.get_mut(&prim).unwrap().push(Event::Decision(dec, true));
+                    }
+                }
+            }
+            let windows: BTreeMap<u64, Window> = journals
+                .into_iter()
+                .map(|(g, evs)| (g, window(g, evs)))
+                .collect();
+            let sel = select(&windows, None).unwrap();
+            // INVARIANT 1 (BUG-C1): No unsettled AsyncOneRtt prepare may EVER remain in `sel.open`.
+            proptest::prop_assert!(sel.open.values().all(|p| !p.async_1rtt));
+            // INVARIANT 2 (Replay idempotence): Re-running `select()` on the truncated prefix
+            // (as `Rebuild::extend()` does during DR replay) MUST reproduce the exact same ends & open!
+            let truncated: BTreeMap<u64, Window> = sel
+                .ends
+                .iter()
+                .map(|(&g, &(pos, _))| {
+                    let w = &windows[&g];
+                    let take = pos.index as usize;
+                    (
+                        g,
+                        Window {
+                            needs_cut: false,
+                            installed: 0,
+                            marks: w.marks[..take].to_vec(),
+                        },
+                    )
+                })
+                .collect();
+            let replay = select(&truncated, None).unwrap();
+            proptest::prop_assert_eq!(&replay.ends, &sel.ends);
+            proptest::prop_assert_eq!(&replay.open, &sel.open);
+            // INVARIANT 3 (Equivalence with naive O(N^2) fixed-point specification).
+            let naive = naive_select_oracle(&windows, None).unwrap();
+            proptest::prop_assert_eq!(sel.ends, naive.ends);
+            proptest::prop_assert_eq!(sel.open, naive.open);
+            proptest::prop_assert_eq!(sel.trimmed_async_1rtt, naive.trimmed_async_1rtt);
+            // INVARIANT 4: `single()` never admits unsettled AsyncOneRtt prepares either.
+            let single_sel = single(&windows, None).unwrap();
+            proptest::prop_assert!(single_sel.open.values().all(|p| !p.async_1rtt));
+        }
+    }
+
+    #[test]
+    fn select_linear_time_under_deep_2pc_cascade() {
+        // Construct a 1,000-transaction overlapping chain across groups 2 & 3 ending in one
+        // unsettled AsyncOneRtt prepare: naive O(N^2) takes ~1,000 full scans, whereas the
+        // worklist algorithm finishes in linear time.
+        let mut g2 = Vec::new();
+        let mut g3 = Vec::new();
+        let n_tx = 1_000u128;
+        let mut prev_dec: Option<Decision> = None;
+        for i in 0..n_tx {
+            let tx_id = 50_000 + i;
+            let p2 = g2.len() as u64 + 1;
+            g2.push(Event::Prepare(prewrite(2, 2, tx_id, p2, true)));
+            let p3 = g3.len() as u64 + 1;
+            g3.push(Event::Prepare(prewrite(3, 2, tx_id, p3, true)));
+            // Interleave previous transaction's completion AFTER this transaction's prepare
+            // so trimming tx_{i} forces trimming tx_{i-1} all the way back to 0.
+            if let Some(prev) = prev_dec.take() {
+                g2.push(Event::Decision(prev.clone(), true));
+                g3.push(Event::Decision(prev, true));
+            }
+            if i + 1 < n_tx {
+                let d_idx = g2.len() as u64 + 1;
+                let dec = commit(2, 3, tx_id, d_idx);
+                g2.push(Event::Decision(dec.clone(), false));
+                prev_dec = Some(dec);
+            }
+        }
+        let windows = BTreeMap::from([(2, window(2, g2)), (3, window(3, g3))]);
+        let start = std::time::Instant::now();
+        let sel = select(&windows, None).unwrap();
+        let elapsed = start.elapsed();
+        assert!(sel.ends.is_empty());
+        assert!(sel.open.is_empty());
+        assert!(sel.trimmed_async_1rtt);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "1,000-tx cascade took too long: {elapsed:?}"
+        );
+    }
+
+    fn naive_select_oracle(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Selection> {
+        #[derive(Default)]
+        struct NaiveSeen<'a> {
+            decision: Option<&'a Decision>,
+            first: BTreeMap<u64, usize>,
+            complete: BTreeSet<u64>,
+        }
+        fn walk<'a>(
+            ev: &'a Event,
+            id: u64,
+            mark_idx: usize,
+            mark_at: Position,
+            chosen: &mut Selection,
+            txs: &mut BTreeMap<Uuid, NaiveSeen<'a>>,
+            async_preps: &mut BTreeMap<Uuid, BTreeMap<u64, usize>>,
+        ) -> R<()> {
+            match ev {
+                Event::Local => Ok(()),
+                Event::Catalog => Err(E::WriterFenced),
+                Event::Prepare(p) => {
+                    if p.receipt.applied.position != mark_at
+                        || chosen.open.insert((id, p.receipt.id), p.clone()).is_some()
+                    {
+                        return Err(cor("inconsistent Strict prewrite"));
+                    }
+                    if p.async_1rtt {
+                        async_preps
+                            .entry(p.receipt.id)
+                            .or_default()
+                            .entry(id)
+                            .or_insert(mark_idx);
+                    }
+                    Ok(())
+                }
+                Event::Decision(d, complete) => {
+                    let seen = txs.entry(d.tx).or_default();
+                    if seen.decision.is_some_and(|v| v != d)
+                        || !d.members.contains(&id)
+                        || (d.primary == id && !*complete && d.applied.position != mark_at)
+                    {
+                        return Err(cor("incompatible Strict decision"));
+                    }
+                    seen.decision = Some(d);
+                    seen.first.entry(id).or_insert(mark_idx);
+                    if *complete {
+                        seen.complete.insert(id);
+                    }
+                    Ok(())
+                }
+                Event::Wave(evs) => {
+                    for sub in evs {
+                        walk(sub, id, mark_idx, mark_at, chosen, txs, async_preps)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        if prior.is_some_and(|open| open.values().any(|p| p.async_1rtt)) {
+            return Err(cor("unsettled AsyncOneRtt prepare in prior open set"));
+        }
+        let mut sizes: BTreeMap<_, _> = windows.iter().map(|(id, w)| (*id, w.marks.len())).collect();
+        let mut trimmed_async_1rtt = false;
+        loop {
+            let mut chosen = Selection {
+                open: prior.cloned().unwrap_or_default(),
+                trimmed_async_1rtt,
+                ..Default::default()
+            };
+            let mut txs = BTreeMap::<Uuid, NaiveSeen>::new();
+            let mut async_preps = BTreeMap::<Uuid, BTreeMap<u64, usize>>::new();
+            for (&id, w) in windows {
+                for (i, m) in w.marks[..sizes[&id]].iter().enumerate() {
+                    walk(&m.event, id, i, m.at, &mut chosen, &mut txs, &mut async_preps)?;
+                    chosen.ends.insert(id, (m.at, m.lsn));
+                }
+            }
+            let mut trim = false;
+            for (tx, seen) in txs {
+                let d = seen.decision.unwrap();
+                if !d.members.iter().all(|g| seen.complete.contains(g)) {
+                    for (g, i) in seen.first {
+                        sizes.entry(g).and_modify(|n| *n = (*n).min(i));
+                    }
+                    trim = true;
+                    continue;
+                }
+                for g in &d.members {
+                    let prep = chosen.open.remove(&(*g, tx));
+                    if d.commit.is_some() && prep.is_none()
+                        || prep.is_some_and(|p| {
+                            p.primary != d.primary
+                                || p.receipt.plan != d.applied.digest
+                                || p.receipt.applied.identity != d.applied.identity
+                                || p.receipt.applied.round != d.applied.round
+                        })
+                    {
+                        return Err(cor("Strict decision lacks matching redo"));
+                    }
+                }
+            }
+            for (&(g, tx), prep) in &chosen.open {
+                if !prep.async_1rtt {
+                    continue;
+                }
+                let mark_idx = async_preps[&tx][&g];
+                sizes.entry(g).and_modify(|n| *n = (*n).min(mark_idx));
+                trim = true;
+                trimmed_async_1rtt = true;
+            }
+            if !trim {
+                chosen.trimmed_async_1rtt = windows.iter().any(|(g, w)| {
+                    let s = sizes[g];
+                    w.marks.get(s).is_some_and(|m| {
+                        fn has_async_prep(ev: &Event) -> bool {
+                            match ev {
+                                Event::Prepare(p) => p.async_1rtt,
+                                Event::Wave(evs) => evs.iter().any(has_async_prep),
+                                _ => false,
+                            }
+                        }
+                        has_async_prep(&m.event)
+                    })
+                });
+                return Ok(chosen);
+            }
+        }
     }
 }

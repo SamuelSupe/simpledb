@@ -1131,6 +1131,7 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
         crate::engine::native::strict::Prewrite {
             primary: p_async.primary,
             receipt,
+            async_1rtt: true,
         },
     )]);
     let groups_map = BTreeMap::from([(m.group.id, m.clone())]);

@@ -1297,7 +1297,7 @@ impl Cluster {
             {
                 let mut rx = self.meta.seal_updates();
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(25),
+                    Duration::from_millis(100),
                     rx.wait_for(|round| *round >= clk.round),
                 )
                 .await;

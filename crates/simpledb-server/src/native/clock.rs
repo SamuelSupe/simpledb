@@ -271,7 +271,7 @@ impl Cluster {
                 if self.optimizations.seal_notify {
                     let mut rx = self.meta.seal_updates();
                     let notified = tokio::time::timeout(
-                        Duration::from_millis(25),
+                        Duration::from_millis(100),
                         rx.wait_for(|round| *round >= prev.round),
                     )
                     .await

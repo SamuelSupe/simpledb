@@ -862,7 +862,7 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 
 ### 9.4 内置性能压测工具
 
-如需比较三节点部署下的导入、读写、转账和聚合性能，请参阅 [SimpleDB v2.5.2、OceanBase 与 TiDB 基准测试报告](BENCHMARK_V2.5.2.md)。报告使用统一的 Go 客户端，以下命令用于单独测试 SimpleDB。
+如需比较三节点部署下的导入、读写、转账和聚合性能，请参阅 [SimpleDB v2.5.3、OceanBase 与 TiDB 基准测试报告](BENCHMARK_V2.5.3.md)。报告使用统一的 Go 客户端，以下命令用于单独测试 SimpleDB。
 
 #### 1. 进程内引擎微基准（测试 SQL / SST / JSON 倒排 / JSON Schema / 窗口 / 外键 / Spill / 子查询）
 

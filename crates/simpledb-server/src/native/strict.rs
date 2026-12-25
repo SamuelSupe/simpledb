@@ -31,13 +31,16 @@ impl Cluster {
             .await?;
         Ok(proof)
     }
-    /// A None result requests a normal seal (DDL, checkpoint or explicit drain).
+    /// A `None` result requests a normal fenced seal (DDL, checkpoint, or explicit drain).
+    /// Returns `(published, stalled)` where `stalled` is `true` iff non-empty shard windows
+    /// could not advance because an unsettled transaction (e.g. `AsyncOneRtt` prepare or
+    /// incomplete decision) blocked every non-empty prefix at mark 0.
     pub(super) async fn strict_prefix(
         &self,
         r: &Recovery,
         p: &Publisher,
         force: bool,
-    ) -> DbResult<Option<Published>> {
+    ) -> DbResult<Option<(Published, bool)>> {
         let old = r.active.as_ref().ok_or(DbError::WriterFenced)?;
         let round = old.round.checked_add(1).ok_or(DbError::WriterFenced)?;
         let ids = self.spec.groups().skip(1).collect::<Vec<_>>();
@@ -63,8 +66,9 @@ impl Cluster {
         };
         let full = force || r.fast_batches >= max_fast;
         let catalog = windows.values().any(|w| w.needs_cut);
-        if !full && !catalog && windows.values().all(|w| w.is_empty()) {
-            return Ok(Some(old.clone()));
+        let any_marks = windows.values().any(|w| !w.is_empty());
+        if !full && !catalog && !any_marks {
+            return Ok(Some((old.clone(), false)));
         }
         let (head, previous) = p.latest_cached().await?;
         let tip = head.tip.clone().ok_or(DbError::WriterFenced)?;
@@ -87,7 +91,7 @@ impl Cluster {
                     manifest: previous,
                 })
                 .await
-                .map(Some);
+                .map(|p| Some((p, false)));
         }
         let chosen = if self.baseline.strict {
             simpledb_storage::engine::native::strict::single(&windows, previous.strict.as_ref())?
@@ -104,10 +108,30 @@ impl Cluster {
             }
         };
         if full || (catalog && chosen.ends.is_empty()) {
+            tracing::debug!(
+                full,
+                catalog,
+                any_marks,
+                trimmed_async_1rtt = chosen.trimmed_async_1rtt,
+                ends = chosen.ends.len(),
+                fast_batches = r.fast_batches,
+                round = old.round,
+                seq = old.sequence,
+                "strict_prefix requesting full fenced cut"
+            );
             return Ok(None);
         }
         if chosen.ends.is_empty() {
-            return Ok(Some(old.clone()));
+            if any_marks {
+                tracing::debug!(
+                    trimmed_async_1rtt = chosen.trimmed_async_1rtt,
+                    open = chosen.open.len(),
+                    round = old.round,
+                    seq = old.sequence,
+                    "strict_prefix stalled on unsettled transaction at window head"
+                );
+            }
+            return Ok(Some((old.clone(), any_marks)));
         }
         let prior = previous.pieces;
         let ends = &chosen.ends;
@@ -163,6 +187,6 @@ impl Cluster {
         let publication = p.publish(manifest, r.limits).await?;
         self.accept_publication_for(publication, Some(&dirty_groups))
             .await
-            .map(Some)
+            .map(|p| Some((p, false)))
     }
 }

@@ -101,6 +101,7 @@ impl Cluster {
             .filter(|s| s.plan().round <= cut.round)
             .map(|s| (s.plan().id, s))
             .collect::<BTreeMap<_, _>>();
+        let job_count = jobs.len();
         stream::iter(jobs.into_values())
             .map(|s| async move {
                 // Every D has fenced new starts. For `Protocol::AsyncOneRtt`, check all
@@ -117,9 +118,10 @@ impl Cluster {
                 };
                 self.complete_secondaries(&v).await
             })
-            .buffer_unordered(8)
+            .buffer_unordered(64)
             .try_collect::<Vec<_>>()
             .await?;
+        tracing::debug!(round = cut.round, settled_jobs = job_count, "fence_groups settled");
         let seals = stream::iter(ids)
             .map(|g| async move {
                 let ResultData::Progress(f) =
@@ -207,14 +209,26 @@ impl Cluster {
         p.publish(manifest, r.limits).await
     }
     pub async fn publish_round(&self, force: bool) -> DbResult<Published> {
+        self.publish_round_inner(force).await.map(|(p, _)| p)
+    }
+    async fn publish_round_inner(&self, force: bool) -> DbResult<(Published, bool)> {
         let guard = self.backup.serial.lock().await;
-        self.publish_locked(force, &guard).await
+        self.publish_locked_inner(force, &guard).await
     }
     pub(super) async fn publish_locked(
         &self,
         force: bool,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> DbResult<Published> {
+        self.publish_locked_inner(force, guard)
+            .await
+            .map(|(p, _)| p)
+    }
+    async fn publish_locked_inner(
+        &self,
+        force: bool,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> DbResult<(Published, bool)> {
         let peer = self.net.peer(META).ok_or_else(waiting)?;
         let status = peer.status();
         if !status.is_leader() {
@@ -228,14 +242,16 @@ impl Cluster {
             self.activate_proof(&active).await?;
             let (head, _) = self.backup.repo.latest().await?;
             self.backup.repo.retire(&head, job, &active).await?;
-            return Ok(active);
+            return Ok((active, false));
         }
         let strict = self.spec.dr.mode == Mode::Strict;
-        // BUG-C1: `strict_prefix` treats prepared-without-verdict transactions as Strict
-        // uncommitted prepares whose redo is discarded on DR restore. In `Mode::Balanced`,
-        // `Protocol::AsyncOneRtt` commits without a prior verdict record, so Balanced cuts
-        // MUST use fenced `close_round` + `fence_groups` (which settles `AsyncOneRtt` safely).
-        let incremental = strict;
+        // Non-blocking causally-closed incremental archiving eliminates the
+        // periodic Close -> Seal cluster-wide write freeze in Balanced mode too,
+        // while preserving explicit full seals for shadow_cut, DDL, force, and retirement.
+        // BUG-C1 safety: `strict::select()` trims before any unsettled `Protocol::AsyncOneRtt`
+        // prepare (and `audit_archive` independently rejects any unsettled AsyncOneRtt prepare),
+        // so `AsyncOneRtt` transactions are archived only once durably settled on all participants.
+        let incremental = strict || (!self.optimizations.shadow_cut && !force);
         if incremental && r.closing.is_none() {
             let publisher = self
                 .backup
@@ -244,13 +260,21 @@ impl Cluster {
                 .clone()
                 .filter(|p| p.authority().grant.term == status.term)
                 .ok_or_else(waiting)?;
-            if let Some(proof) = self.strict_prefix(&r, &publisher, force).await? {
-                return Ok(proof);
+            if let Some(res) = self.strict_prefix(&r, &publisher, force).await? {
+                return Ok(res);
             }
         }
+        tracing::debug!(
+            force,
+            strict,
+            round = active.round,
+            seq = active.sequence,
+            fast_batches = r.fast_batches,
+            "starting fenced cut"
+        );
         let started = Instant::now();
         let Some(c) = self.close_round(&r, force || strict, status.term).await? else {
-            return Ok(active);
+            return Ok((active, false));
         };
         let closed = self.fence_groups(&c).await?;
         let sealed = Instant::now();
@@ -275,7 +299,7 @@ impl Cluster {
         if let Some(job) = r.retirement {
             self.backup.repo.retire(&head, job, &proof).await?;
         }
-        Ok(proof)
+        Ok((proof, false))
     }
     pub(super) async fn archive_worker(self: Arc<Self>, stop: watch::Receiver<bool>) {
         // Keep CPU-bound offline recovery off the publication future. A
@@ -384,6 +408,8 @@ impl Cluster {
         let mut delay = normal;
         let mut idle_streak = 0u32;
         let mut busy_streak = 0u32;
+        let mut stalled_since: Option<Instant> = None;
+        let mut stalled_streak = 0u32;
         let mut last_seq = 0u64;
         loop {
             // In Strict mode wake immediately on write arrival (`strict_wake`) or immediately
@@ -452,17 +478,42 @@ impl Cluster {
                     delay = max_idle_strict;
                 }
                 busy_streak = 0;
+                stalled_since = None;
+                stalled_streak = 0;
                 continue;
             }
-            let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round(false)=>r};
+            // If incremental publishing makes zero progress for >= 5s (e.g. a crashed
+            // coordinator left an unsettled `Protocol::AsyncOneRtt` prepare at the head of
+            // a shard window) or unprotected debt reaches the watermark, fall back once to
+            // a fenced cut so `fence_groups` settles it deterministically.
+            let max_stall = Duration::from_secs(5);
+            let force_cut = !is_strict
+                && stalled_since.is_some_and(|since| {
+                    since.elapsed() >= max_stall || self.data.total_debt() >= debt_watermark
+                });
+            if force_cut {
+                tracing::debug!(
+                    stalled_ms = stalled_since.map_or(0, |s| s.elapsed().as_millis() as u64),
+                    stalled_streak,
+                    last_seq,
+                    "publish_worker forcing fenced cut after bounded incremental stall"
+                );
+                stalled_since = None;
+                stalled_streak = 0;
+            }
+            let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round_inner(force_cut)=>r};
             match outcome {
-                Ok(proof) => {
+                Ok((proof, stalled)) => {
                     if is_strict && proof.sequence > last_seq {
                         last_seq = proof.sequence;
                         idle_streak = 0;
+                        stalled_since = None;
+                        stalled_streak = 0;
                         delay = Duration::ZERO;
                     } else if coalesce_balanced && proof.sequence > last_seq {
                         last_seq = proof.sequence;
+                        stalled_since = None;
+                        stalled_streak = 0;
                         busy_streak = busy_streak.saturating_add(1).min(8);
                         let local_debt = self.data.total_debt();
                         if busy_streak >= 2 && local_debt < debt_watermark {
@@ -473,8 +524,21 @@ impl Cluster {
                             .min(max_balanced_coalesce);
                         }
                     } else {
+                        let advanced = proof.sequence > last_seq;
                         last_seq = proof.sequence;
                         busy_streak = 0;
+                        if !advanced && !is_strict && stalled {
+                            stalled_since.get_or_insert_with(Instant::now);
+                            stalled_streak = stalled_streak.saturating_add(1).min(4);
+                            let mult = 1u64 << stalled_streak.saturating_sub(1);
+                            delay = Duration::from_millis(
+                                self.spec.dr.interval_ms.saturating_mul(mult),
+                            )
+                            .min(Duration::from_secs(1));
+                        } else {
+                            stalled_since = None;
+                            stalled_streak = 0;
+                        }
                         if is_strict {
                             idle_streak = idle_streak.saturating_add(1).min(6);
                             delay = (normal * (1u32 << idle_streak.min(5))).min(max_idle_strict);
