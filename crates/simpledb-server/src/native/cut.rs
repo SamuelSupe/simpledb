@@ -409,12 +409,13 @@ impl Cluster {
             Duration::from_millis(self.spec.dr.interval_ms.max(5))
         };
         let max_idle_strict = Duration::from_millis(50);
-        // In Balanced mode with production-scale intervals (>= 150ms), adaptively
+        // In Balanced mode with production-scale intervals (150ms..2000ms), adaptively
         // coalesce consecutive delta rounds under steady write traffic up to
         // 2000ms while unprotected debt stays below the debt watermark (min(max/4, 32 MiB)),
-        // waking early whenever debt crosses the watermark, sealing starts, or traffic
-        // quiesces for >= 500ms. Strict mode and forced cuts are unaffected.
-        let coalesce_balanced = !is_strict && self.spec.dr.interval_ms >= 150;
+        // waking early (only when coalescing extended `delay > normal`) whenever debt
+        // crosses the watermark, sealing starts, or traffic quiesces for >= 500ms.
+        // Larger explicit intervals (>= 2000ms), Strict mode, and forced cuts are unaffected.
+        let coalesce_balanced = !is_strict && (150..2_000).contains(&self.spec.dr.interval_ms);
         let debt_watermark = (self.spec.dr.max_unprotected_bytes / 4).clamp(4 << 20, 32 << 20);
         let max_balanced_coalesce = Duration::from_millis(
             self.spec
@@ -442,8 +443,9 @@ impl Cluster {
                             idle_streak = 0;
                         },
                     }
-                } else if coalesce_balanced && delay > Duration::from_millis(250) {
-                    let deadline = tokio::time::Instant::now() + delay;
+                } else if coalesce_balanced && delay > normal && delay > Duration::from_millis(250) {
+                    let start = tokio::time::Instant::now();
+                    let deadline = start + delay;
                     let mut prev_debt = self.data.total_debt();
                     let mut quiet_ticks = 0u32;
                     let mut shutdown = false;
@@ -468,7 +470,7 @@ impl Cluster {
                         }
                         if cur_debt > 0 && cur_debt == prev_debt {
                             quiet_ticks += 1;
-                            if quiet_ticks >= 2 {
+                            if quiet_ticks >= 2 && start.elapsed() >= normal {
                                 break;
                             }
                         } else {
