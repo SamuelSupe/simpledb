@@ -693,20 +693,29 @@ async fn stability_panic_freedom_on_malformed_deep_and_overflow_inputs() {
         // Must NEVER panic or stack-overflow; either Ok or clean DbError is acceptable.
         let _ = sql.execute(&tenant, QueryRequestOpts::default(), q, &[]).await;
     }
-    // BUG-8 regression: flat operator chains evaluate accurately in O(1) stack depth, while
-    // over-deep chains (flat or cumulative across parens) are cleanly rejected at parse time
-    // instead of overflowing thread stacks inside Expr::clone / eval_expr!
-    let adds_100 = format!("SELECT 1{}", " + 1".repeat(100));
-    assert_eq!(exec(&sql, &tenant, &adds_100).await, vec![vec![Datum::Int64(101)]]);
-    let adds_400 = format!("SELECT 1{}", " + 1".repeat(400));
+    // BUG-8 regression: flat operator chains and 200-predicate OR chains evaluate accurately
+    // in O(1) stack depth without overflowing 2 MiB stacks, while over-deep chains (flat or
+    // cumulative across parens > MAX_SQL_EXPR_OP_CHAIN = 224) are cleanly rejected at parse time!
+    let adds_200 = format!("SELECT 1{}", " + 1".repeat(200));
+    assert_eq!(exec(&sql, &tenant, &adds_200).await, vec![vec![Datum::Int64(201)]]);
+    let adds_300 = format!("SELECT 1{}", " + 1".repeat(300));
     assert!(matches!(
-        sql.execute(&tenant, QueryRequestOpts::default(), &adds_400, &[]).await,
+        sql.execute(&tenant, QueryRequestOpts::default(), &adds_300, &[]).await,
         Err(DbError::SyntaxError(_))
     ));
-    // Cumulative depth across nested parens (20 levels x 15 adds = 300 > 128) must also be rejected!
+    // Wide 200-clause `OR` predicate (401 total tokens, true AST depth 201 <= 224) must succeed!
+    let ors_200 = (0..200)
+        .map(|i| format!("1 = {i}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    assert_eq!(
+        exec(&sql, &tenant, &format!("SELECT ({ors_200})")).await,
+        vec![vec![Datum::Bool(true)]]
+    );
+    // Cumulative depth across nested parens (20 levels x 14 adds = 300 > 224) must be rejected!
     let mut nested_adds = String::from("SELECT ");
     for _ in 0..20 {
-        nested_adds.push_str(&format!("(1{} + ", " + 1".repeat(14)));
+        nested_adds.push_str(&format!("(1{} + ", " + 1".repeat(13)));
     }
     nested_adds.push('1');
     for _ in 0..20 {

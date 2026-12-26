@@ -151,12 +151,15 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
     let prom = client.get(format!("{url}/v1/metrics")).send().await.unwrap().text().await.unwrap();
     assert!(prom.contains("simpledb_slow_queries_total{")); assert!(prom.contains("simpledb_deadlocks_total{"));
     assert!(prom.contains("simpledb_auth_failures_total{")); assert!(prom.contains("simpledb_held_locks{"));
-    // 7. Exceed storage quota (512B), compact, COLD RESTART Primary, verify quota STILL enforced!
+    // 7. Enforce hard storage quota (512B), compact, COLD RESTART Primary, verify quota STILL enforced!
     let big_note = "x".repeat(220);
-    assert_eq!(post_t("/v1/query", None, json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (3, 300, ?), (4, 400, ?)", "params": [big_note, big_note]})).await.unwrap().status(), 200);
+    // Oversized 2-row insert that would exceed the 512B hard quota must be rejected immediately with 507!
+    assert_eq!(post_t("/v1/query", None, json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (3, 300, ?), (4, 400, ?)", "params": [big_note, big_note]})).await.unwrap().status(), 507);
+    // Insert a single row that fits inside the 512B quota, then verify exact byte persistence across compaction + cold restart.
+    assert_eq!(post_t("/v1/query", None, json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (3, 300, ?)", "params": [big_note]})).await.unwrap().status(), 200);
     let summary_before: Value = client.get(format!("{url}/v1/admin/tenants/quota_t")).header("authorization", "Bearer adm-secret").send().await.unwrap().json().await
         .unwrap();
-    let bytes_before = summary_before["approx_storage_bytes"].as_u64().unwrap(); assert!(bytes_before >= 512, "expected >= 512 bytes stored, got {bytes_before}");
+    let bytes_before = summary_before["approx_storage_bytes"].as_u64().unwrap(); assert!((250..512).contains(&bytes_before), "expected 250..512 bytes stored, got {bytes_before}");
     assert_eq!(client.post(format!("{url}/v1/admin/compact")).header("authorization", "Bearer adm-secret").send().await.unwrap().status(), 200);
     primary.shutdown().await;
     // Cold restart Primary on the exact same storage directory!
@@ -164,9 +167,9 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
     let summary_after: Value = client.get(format!("{url2}/v1/admin/tenants/quota_t")).header("authorization", "Bearer adm-secret").send().await.unwrap().json().await
         .unwrap();
     assert_eq!(summary_after["approx_storage_bytes"].as_u64().unwrap(), bytes_before);
-    // Further INSERT MUST be rejected immediately with 507 StorageQuotaExceeded even right after cold restart!
+    // Further INSERT that would push past 512B MUST be rejected immediately with 507 StorageQuotaExceeded even right after cold restart!
     let over = client.post(format!("{url2}/v1/query")).header("x-db-tenant", "quota_t").header("authorization", format!("Bearer {t_key}"))
-        .json(&json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (5, 500, 'blocked')"})).send().await.unwrap();
+        .json(&json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (4, 400, ?)", "params": [big_note]})).send().await.unwrap();
     assert_eq!(over.status().as_u16(), 507);
     // Deleting tenant must purge its in-memory Prometheus metric series & quota state!
     let prom_before_del = client.get(format!("{url2}/v1/metrics")).send().await.unwrap().text().await.unwrap();

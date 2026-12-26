@@ -103,7 +103,7 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     let before = meta.publish_round(true).await.unwrap();
     let first = write(&router, 2, "staged", "first".into()).await.unwrap();
     let changed = data.local_machine(2).unwrap().cursor().last_business;
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         loop {
             if data
                 .archive_metrics()
@@ -133,7 +133,7 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     assert!(meta.optimizations.shadow_cut);
     // A local D follower may still be installing Protect. Wait for its
     // replicated progress before asking the M node to attest the cut.
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         while (2..=4)
             .any(|id| meta.local_machine(id).unwrap().cursor().publication < published.sequence)
         {

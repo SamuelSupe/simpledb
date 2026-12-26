@@ -383,6 +383,7 @@ afns! {
                     Err(e) => return Err(e),
                 }
             }
+            if wb > 0 { ctx.check_storage_quota(wb)?; }
             Ok((aff, first_gen.or(last_exp), ret_rows))
         }.await; let (a, lid, rr) = finish_sp(tx, sp, res)?; finish_dml(ctx, tx, &schema, (None, returning, (rr, a, lid))).await
     }

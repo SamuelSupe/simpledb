@@ -39,7 +39,7 @@ pub struct ParsedSql {
 pub const MAX_BATCH_STATEMENTS: usize = 4096;
 const MAX_SQL_PAREN_DEPTH: usize = 64;
 const MAX_SQL_SET_OP_CHAIN: usize = 64;
-const MAX_SQL_EXPR_OP_CHAIN: usize = 128;
+const MAX_SQL_EXPR_OP_CHAIN: usize = 224;
 const MAX_SQL_STMT_OPS: usize = 2048;
 const MAX_MEMBER_OF_REWRITES: usize = 512;
 const LHS_STOP_KW: &[&str] = &[
@@ -279,22 +279,37 @@ fn find_lhs_start(before: &str) -> usize => {
 };
 fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> => {
     use Tk::*;
-    let (mut st, mut set, mut ops) = (vec![(true, 0usize)], vec![0usize], 0usize); let (mut pop, mut pval) = (false, false);
-    let r = |s: &mut [(bool, usize)]| s.last_mut().unwrap().1 = 0; let bump = |v: &mut usize, n, l| (*v < n).then(|| *v += 1)
+    // Each stack frame tracks `(is_paren, logical_chain_ops, sub_expr_ops)`.
+    // Logical operators (`AND`/`OR`/`XOR`) terminate any prior higher-precedence
+    // comparison/arithmetic sub-chain (`sub_expr_ops = 0`), so wide predicate lists like
+    // `c0 = 0 OR c0 = 1 OR ... OR c0 = 199` reflect their true AST depth (~201) rather
+    // than double-counting `=` + `OR` (~401), while deep flat chains (`1 + 1 + ...`) and
+    // cumulative nested chains remain strictly bounded by `MAX_SQL_EXPR_OP_CHAIN`.
+    let (mut st, mut set, mut ops) = (vec![(true, 0usize, 0usize)], vec![0usize], 0usize); let (mut pop, mut pval) = (false, false);
+    let r = |s: &mut [(bool, usize, usize)]| { let top = s.last_mut().unwrap(); top.1 = 0; top.2 = 0; };
+    let bump = |v: &mut usize, n, l| (*v < n).then(|| *v += 1)
         .ok_or_else(|| syn(format!("SQL {l} exceeds limit ({n})")));
-    let ast_depth = |s: &[(bool, usize)]| (s.len() - 1).saturating_add(s.iter().map(|&(_, c)| c).sum::<usize>());
-    let b = |s: &mut [(bool, usize)], ops: &mut usize| -> DbResult<()> {
+    let ast_depth = |s: &[(bool, usize, usize)]| (s.len() - 1).saturating_add(s.iter().map(|&(_, l, sub)| l.saturating_add(sub)).sum::<usize>());
+    let b_logical = |s: &mut [(bool, usize, usize)], ops: &mut usize| -> DbResult<()> {
+        s.last_mut().unwrap().2 = 0;
         if ast_depth(s) >= MAX_SQL_EXPR_OP_CHAIN {
             return Err(syn(format!("SQL expression operator chain exceeds limit ({MAX_SQL_EXPR_OP_CHAIN})")));
         }
         bump(&mut s.last_mut().unwrap().1, MAX_SQL_EXPR_OP_CHAIN, "expression operator chain")?;
         bump(ops, MAX_SQL_STMT_OPS, "statement operator count")
-    }; let push = |st: &mut Vec<(bool, usize)>, set: &mut Vec<usize>, p: bool| -> DbResult<()> {
+    };
+    let b = |s: &mut [(bool, usize, usize)], ops: &mut usize| -> DbResult<()> {
+        if ast_depth(s) >= MAX_SQL_EXPR_OP_CHAIN {
+            return Err(syn(format!("SQL expression operator chain exceeds limit ({MAX_SQL_EXPR_OP_CHAIN})")));
+        }
+        bump(&mut s.last_mut().unwrap().2, MAX_SQL_EXPR_OP_CHAIN, "expression operator chain")?;
+        bump(ops, MAX_SQL_STMT_OPS, "statement operator count")
+    }; let push = |st: &mut Vec<(bool, usize, usize)>, set: &mut Vec<usize>, p: bool| -> DbResult<()> {
         bump(&mut (st.len() - 1), MAX_SQL_PAREN_DEPTH, "nesting depth")?;
         if ast_depth(st) >= MAX_SQL_EXPR_OP_CHAIN {
             return Err(syn(format!("SQL expression nesting depth exceeds limit ({MAX_SQL_EXPR_OP_CHAIN})")));
         }
-        st.push((p, 0)); if p { set.push(0); } Ok(())
+        st.push((p, 0, 0)); if p { set.push(0); } Ok(())
     }; for tw in tokens {
         (pop, pval) = match &tw.token {
             Whitespace(_) | EOF => continue, LParen | LBracket => { push(&mut st, &mut set, true)?; (true, false) }
@@ -303,12 +318,12 @@ fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> => {
                 let _ = (st.len() > 1).then(|| (st.pop(), set.pop())); (false, true)
             }
             Comma => (r(&mut st), (true, false)).1,
-            SemiColon => { (st.last_mut().unwrap().1, *set.last_mut().unwrap()) = (0, 0); if st.len() == 1 { ops = 0; } (false, false) }
+            SemiColon => { r(&mut st); *set.last_mut().unwrap() = 0; if st.len() == 1 { ops = 0; } (false, false) }
             Period => {
                 if ast_depth(&st) >= MAX_SQL_EXPR_OP_CHAIN {
                     return Err(syn(format!("SQL expression operator chain exceeds limit ({MAX_SQL_EXPR_OP_CHAIN})")));
                 }
-                bump(&mut st.last_mut().unwrap().1, MAX_SQL_EXPR_OP_CHAIN, "expression operator chain")?; (true, false)
+                bump(&mut st.last_mut().unwrap().2, MAX_SQL_EXPR_OP_CHAIN, "expression operator chain")?; (true, false)
             }
             LBrace | RBrace | Backslash | CopyData { .. } | Char(_) | RArrow => (false, false),
             Number(..) | Placeholder(_) | SingleQuotedString(_) | DoubleQuotedString(_)
@@ -328,7 +343,8 @@ fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> => {
                 Kw::END if !st.last().unwrap().0 => (st.pop(), (false, true)).1,
                 Kw::SELECT | Kw::FROM | Kw::WHERE | Kw::SET | Kw::VALUES | Kw::HAVING | Kw::ORDER
                 | Kw::GROUP | Kw::ON | Kw::JOIN | Kw::LIMIT | Kw::OFFSET => { let _ = (st.len() == 1 && !pop).then(|| r(&mut st)); (false, false) }
-                Kw::AND | Kw::OR | Kw::XOR | Kw::NOT | Kw::NOTNULL | Kw::LIKE | Kw::ILIKE
+                Kw::AND | Kw::OR | Kw::XOR => { b_logical(&mut st, &mut ops)?; (true, false) }
+                Kw::NOT | Kw::NOTNULL | Kw::LIKE | Kw::ILIKE
                 | Kw::BETWEEN | Kw::IS | Kw::IN | Kw::COLLATE | Kw::DIV | Kw::MOD | Kw::REGEXP
                 | Kw::RLIKE | Kw::AT | Kw::SIMILAR | Kw::OVERLAPS | Kw::MATCH | Kw::GLOB
                 | Kw::MEMBER | Kw::OPERATOR => { b(&mut st, &mut ops)?; (true, false) }
