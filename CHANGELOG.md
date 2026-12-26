@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.4] - 2026-12-26
+
+### Fixed
+
+- **Distributed Consistency, `CellCoprCache` & Native MySQL Proxy Failover (`simpledb-storage`, `simpledb-server`, `simpledb-mysql-proxy`, `simpledb-router`)**:
+  - **Eliminated Live 3-Node Native Cross-Shard Torn Reads (`simpledb-storage`, `simpledb-server`)**: Updated `apply_wal_ops` and `handle_stream_commit` to record non-Percolator `DATA_TAG_ROW` commits with their real `commit_ts` instead of `0` in `table_write_state`, and hardened `CellCoprCache::dekker_probe` to fail closed whenever `table_write_gen > 0 && max_cts == 0` and require `rts >= visible_lsn` when `wgen == 0` (preventing both lagging-snapshot torn `PartialAgg` caching and post-restart cold historical `AS OF` cache poisoning while keeping active cache hits).
+  - **Preserved Explicit Transactions & Lazy `BEGIN` Across Errors and Session Expiry (`simpledb-mysql-proxy`)**: Tracked explicit vs implicit `pending_tx` state so statement-level errors (`1062`/`1146`/`1290`/etc.) during piggybacked `BEGIN` / `START TRANSACTION [READ ONLY]` never silently downgrade subsequent statements to read-write `AUTOCOMMIT`, and ordered expired-session (`1054`) self-healing before `pending_tx` error cleanup so retries preserve lazy `begin_tx`.
+  - **Hardened Native Rolling-Restart & Primary-Down Failover (`simpledb-mysql-proxy`, `simpledb-router`)**: Replaced silent `tx_ep` -> primary redirects with direct pre-execution detection and dead/draining `sid_ep` self-healing across session statements; added an RAII `RefreshClaim` drop guard, cooldown-accelerated route refresh, pre-execution `node draining` (`503`/`1205`) and healthy cached-peer failover (preserving `GENERATION_MISMATCH` fencing and zero duplicate writes); refreshed `/v1/topology/routes` via `ensure_read()` when Meta is reachable (graceful cached fallback when unreachable) and sorted `RANGE` partition bounds defensively.
+- **Native DR Archiving, `strict::Journal` & Receipt UUIDv4 (`simpledb-storage`, `simpledb-server`, `simpledb-router`)**:
+  - **Eliminated Silent Holes on `strict::Journal` Overflow (`simpledb-storage`)**: Added a backward-compatible sticky `Event::Overflow(u64)` barrier at `MAX_JOURNAL_MARKS - 1` (65,535) that re-anchors across partial/raced `published(through)` updates, forces `full() == true`, and blocks incremental targets past the overflow point.
+  - **Prevented Partial-Shard `AsyncOneRtt` Stall & `needs_cut` Starvation (`simpledb-server`)**: Replaced `(Published, bool)` with `PrefixResult { published, stalled_groups, pending_cut }` + `classify_prefix()` and per-shard `stalled_since` tracking so active writes on unrelated shards cannot starve bounded 5s fallback or pending cuts on a stalled shard; tracked `requested_full_cut` so Balanced full-cut requests do not bounce in `close_round()`.
+  - **Fixed RFC 4122 UUIDv4 Version/Variant Bits in Native Transaction Receipts (`simpledb-server`)**: Stamped version (`0x40`) and variant (`0x80`) bits in `receipt::choose` / `choose_slice`, restoring strict UUIDv4 compliance in `native_cluster.py`.
+- **SQL Accuracy, MVCC Quotas, Memory Accounting & DoS Hardening (`simpledb-sql`)**:
+  - **Closed Cross-Type Temporal ↔ `VARCHAR` Foreign-Key & Planner Pushdown Bugs**: Fixed unindexed/indexed/PK FK enforcement (`RESTRICT`/`CASCADE`/`SET NULL`, `ParentLookup`, `ALTER TABLE`) and planner equality/`IN`/`OR`/composite-tuple-`IN` pushdowns between `DATE`/`TIMESTAMP`/`DATETIME(fsp)` and `VARCHAR`/`TEXT` (including exact-midnight timestamp strings).
+  - **Aligned `ProbeStrInterner` Collations (`utf8mb4_general_ci` & `gbk_chinese_ci`)**: Unified ASCII and non-ASCII folding to `to_ascii_uppercase` so broadcast `GROUP BY`/`JOIN` aggregations match exact collation semantics.
+  - **Hardened `FastWrite` Receipts, Storage Quotas & Batch Insert Write-Buffers**: Guarded standalone fast-write dispatch when `tx_receipt_id` is set, enforced post-patch storage delta and `max_storage_bytes == 0` checks on fast-write paths, and added `tx.write_buffer` probing plus final-row quota validation in `execute_fast_batch_insert` and DML paths.
+  - **Fixed OLTP Literal Normalizer, Vectorized JSONB Fallback, `CellBudget` Leaks & Deep-Expression Stack-Overflow DoS**: Bailed out of `normalize_oltp_literals` on `WINDOW`, `OVER`, `FETCH`, and non-`INSERT` `INTO`; fell back cleanly on `DbError::Unsupported(_)` with prior partition budget release in `fast_vec_group_agg`; eliminated single-worker and early-error `CellBudget` leaks; bounded cumulative SQL expression AST depth (`128`) and flattened left-associative operator chains iteratively in `eval_expr`/`eval_binary_op`.
+
 ## [2.5.3] - 2026-12-25
 
 ### Performance & Tail-Latency Fixes

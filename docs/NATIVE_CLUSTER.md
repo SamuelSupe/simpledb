@@ -273,7 +273,7 @@ SIMPLEDB_NATIVE_BASELINE=2pc python3 crates/simpledb-bin/tests/native_bench.py "
      --job-id "$JOB_ID" --isolation isolation.json > restore-report.json
    ```
 
-6. 核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。自 v2.5.2 起，`audit_archive` 显式拒绝任何未结算的 `AsyncOneRtt` 预写，避免 1-RTT 跨分片提交被误判丢弃；自 v2.5.3 起，Balanced 归档通过线性时间的 `AsyncOneRtt` 感知 `strict::select()` 恢复非阻塞增量发布（在未决 `AsyncOneRtt` 预写之前精确截断前缀），并在连续停滞达上限或达到未保护债水位线时自动回退至 64 并发围栏封口（`close_round` + `fence_groups`）完成确定性结算。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 `RESTORE`，该文件只对指定部署清单有效。
+6. 核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。自 v2.5.2 起，`audit_archive` 显式拒绝任何未结算的 `AsyncOneRtt` 预写，避免 1-RTT 跨分片提交被误判丢弃；自 v2.5.3 起，Balanced 归档通过线性时间的 `AsyncOneRtt` 感知 `strict::select()` 恢复非阻塞增量发布（在未决 `AsyncOneRtt` 预写之前精确截断前缀），并在连续停滞达上限或达到未保护债水位线时自动回退至 64 并发围栏封口（`close_round` + `fence_groups`）完成确定性结算；自 v2.5.4 起，进一步引入 `strict::Journal` 粘性 `Event::Overflow` 屏障（消除 65,536 条标记溢出静默丢洞）与按分片跟踪的 `stalled_since` / `pending_cut` 调度（避免活跃分片饿死停滞分片的 5s 回退与切分请求）。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 `RESTORE`，该文件只对指定部署清单有效。
 
 7. 使用新密钥和空卷按建群流程启动目标。每个初始投票副本把专属镜像、配置和 HardState 作为同一次同步写落盘。目标确认三票初始化，在 S3 发布并独立重放新基线后开放 SQL。重新执行 `inspect-archive` 校验目标前缀，再切流并让客户端显式新建会话。保留源代审计材料。丢失回执只能用原主体和原摘要查证，禁止重放猜测性的补写。
 

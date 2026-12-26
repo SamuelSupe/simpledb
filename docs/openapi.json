@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.5.3",
+    "version": "2.5.4",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [

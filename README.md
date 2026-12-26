@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.5.3-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.3)
+[![Release](https://img.shields.io/badge/release-v2.5.4-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.4)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -29,7 +29,7 @@
 
 ## ✨ Highlights
 
-**New in [v2.5.3](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.3)** · [Non-blocking AsyncOneRtt-safe DR archiving & tail-latency fixes](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12) · [Read the release notes](CHANGELOG.md#253---2026-12-25)
+**New in [v2.5.4](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.4)** · [19 accuracy, ACID isolation, DR & failover fixes](CHANGELOG.md#254---2026-12-26) · [Three-node benchmarks](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12)
 
 <table>
   <tr>
@@ -236,7 +236,7 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.5.3 .
+docker build -t simpledb:v2.5.4 .
 ```
 
 Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.

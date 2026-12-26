@@ -3454,7 +3454,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simpledb-bin"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-catalog"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-cli"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-common"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "bigdecimal",
  "bytes",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-consensus"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-mysql-proxy"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-router"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sdk"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "bytes",
  "futures",
@@ -3653,7 +3653,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-server"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3695,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sql"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-storage"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-tso"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-txn"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "bytes",
  "dashmap",
