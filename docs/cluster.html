@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Multi-Raft 集群 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.3 开发文档 · 部署与运维 · Multi-Raft 集群">
+  <meta name="description" content="SimpleDB v2.5.4 开发文档 · 部署与运维 · Multi-Raft 集群">
   <link rel="alternate" hreflang="en" href="en/docs/cluster.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.3</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.4</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" aria-current="page">Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -312,7 +312,7 @@ simpledb cluster gc-native <span class="hljs-string">&quot;<span class="hljs-var
 <div class="snippet"><div class="codebar">SH<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code>simpledb cluster restore-native <span class="hljs-attr">--source</span> <span class="hljs-string">&quot;<span class="hljs-variable">$SOURCE</span>&quot;</span> <span class="hljs-attr">--target</span> <span class="hljs-string">&quot;<span class="hljs-variable">$NEW_FILE</span>&quot;</span> \
   <span class="hljs-attr">--job-id</span> <span class="hljs-string">&quot;<span class="hljs-variable">$JOB_ID</span>&quot;</span> <span class="hljs-attr">--isolation</span> isolation.json &gt; restore-report.json</code></pre></div></li>
 <li>
-<p>核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。自 v2.5.2 起，<code>audit_archive</code> 显式拒绝任何未结算的 <code>AsyncOneRtt</code> 预写，避免 1-RTT 跨分片提交被误判丢弃；自 v2.5.3 起，Balanced 归档通过线性时间的 <code>AsyncOneRtt</code> 感知 <code>strict::select()</code> 恢复非阻塞增量发布（在未决 <code>AsyncOneRtt</code> 预写之前精确截断前缀），并在连续停滞达上限或达到未保护债水位线时自动回退至 64 并发围栏封口（<code>close_round</code> + <code>fence_groups</code>）完成确定性结算。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 <code>RESTORE</code>，该文件只对指定部署清单有效。</p>
+<p>核查报告中的逐 LS、逐表可见键数量与摘要、SST 复制量和未决预写。只有经过封定且列入 Strict 账本、各参与组均无终态的预写才可清除。自 v2.5.2 起，<code>audit_archive</code> 显式拒绝任何未结算的 <code>AsyncOneRtt</code> 预写，避免 1-RTT 跨分片提交被误判丢弃；自 v2.5.3 起，Balanced 归档通过线性时间的 <code>AsyncOneRtt</code> 感知 <code>strict::select()</code> 恢复非阻塞增量发布（在未决 <code>AsyncOneRtt</code> 预写之前精确截断前缀），并在连续停滞达上限或达到未保护债水位线时自动回退至 64 并发围栏封口（<code>close_round</code> + <code>fence_groups</code>）完成确定性结算；自 v2.5.4 起，进一步引入 <code>strict::Journal</code> 粘性 <code>Event::Overflow</code> 屏障（消除 65,536 条标记溢出静默丢洞）与按分片跟踪的 <code>stalled_since</code> / <code>pending_cut</code> 调度（避免活跃分片饿死停滞分片的 5s 回退与切分请求）。新的初始镜像保留业务 MVCC、目录、幂等结果和桶映射。成员、Raft 位置、读者保护、调度状态及删除许可重新建立。每个对象都复制到新前缀并验算。最后发布 <code>RESTORE</code>，该文件只对指定部署清单有效。</p>
 </li>
 <li>
 <p>使用新密钥和空卷按建群流程启动目标。每个初始投票副本把专属镜像、配置和 HardState 作为同一次同步写落盘。目标确认三票初始化，在 S3 发布并独立重放新基线后开放 SQL。重新执行 <code>inspect-archive</code> 校验目标前缀，再切流并让客户端显式新建会话。保留源代审计材料。丢失回执只能用原主体和原摘要查证，禁止重放猜测性的补写。</p>
@@ -503,7 +503,7 @@ simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-va
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.3</a>
+  <a href="changelog.html">v2.5.4</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog aria-label="搜索文档">
