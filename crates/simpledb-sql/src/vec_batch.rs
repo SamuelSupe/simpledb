@@ -2009,7 +2009,9 @@ fn merge_worker_batches_impl(
     budget: &mut CellBudget,
 ) -> DbResult<PartialAggBatch> {
     if batches.len() == 1 {
-        return Ok(batches.pop().unwrap().0);
+        let (batch, wb) = batches.pop().unwrap();
+        if let Some(wb) = wb { wb.release_partition(); }
+        return Ok(batch);
     }
     let scope = table_scope(schema, plan.table_alias.as_deref());
     let gb_c: Vec<Collation> = plan.group_by_sql.iter().map(|s| Ok(ex::expr_collation(parse_single_expr(s)?.as_ref(), &scope))).collect::<DbResult<_>>()?;
@@ -2139,5 +2141,86 @@ mod regression_tests {
             try_compile_vec_agg(&schema, &plan).is_none(),
             "SUM(1) has zero referenced columns and must fall back to exact scalar agg"
         );
+    }
+
+    #[test]
+    fn merge_worker_batches_releasing_frees_single_worker_budget() {
+        let schema = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 1,
+            db_id: 1,
+            name: "t".into(),
+            columns: vec![ColumnDef {
+                col_id: 1,
+                name: "id".into(),
+                data_type: DataType::BigInt,
+                declared_type: None,
+                nullable: false,
+                default_expr_sql: None,
+                on_update_precision: None,
+                auto_increment: false,
+                generated: None,
+                collation: Collation::Utf8mb4Bin,
+                comment: None,
+            }],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 2,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let plan = PartialAggPlan {
+            database: "default".into(),
+            table: "t".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec![],
+            group_out_names: vec![],
+            projection_order: vec![(false, 0, "c".into())],
+            agg_items: vec![crate::partial_agg::PartialAggItem {
+                out_name: "c".into(),
+                op: PartialAggOp::CountStar,
+            }],
+            having_sql: None,
+            order_by: vec![],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+        let tenant = simpledb_common::TenantContext::default_tenant();
+        let tenant_mem = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let qos = crate::qos::QueryQos::new(&tenant, std::time::Duration::from_secs(10), tenant_mem.clone());
+        let mut parent_budget = CellBudget::from_qos(&qos);
+        let mut worker_budget = parent_budget.fork_worker(1);
+        worker_budget.charge_mem(4096).unwrap();
+        assert_eq!(qos.used_bytes(), 4096);
+
+        let batch = PartialAggBatch { rows_scanned: 1, groups: vec![] };
+        let merged = merge_worker_batches_releasing(
+            &schema,
+            &plan,
+            vec![(batch, worker_budget)],
+            &mut parent_budget,
+        )
+        .unwrap();
+        assert_eq!(merged.rows_scanned, 1);
+        assert_eq!(
+            qos.used_bytes(),
+            0,
+            "single-worker merge must immediately release worker CellBudget partition"
+        );
+        drop(parent_budget);
+        drop(qos);
+        assert_eq!(tenant_mem.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

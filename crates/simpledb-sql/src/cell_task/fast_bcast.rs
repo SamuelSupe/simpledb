@@ -973,7 +973,11 @@ impl ProbeStrInterner {
             };
             if self.coll.is_case_insensitive() {
                 self.scratch.clear();
-                self.scratch.extend(trimmed.iter().map(u8::to_ascii_lowercase));
+                if matches!(self.coll, Collation::MysqlGeneralCi | Collation::GbkChineseCi) {
+                    self.scratch.extend(trimmed.iter().map(u8::to_ascii_uppercase));
+                } else {
+                    self.scratch.extend(trimmed.iter().map(u8::to_ascii_lowercase));
+                }
                 self.scratch.as_slice()
             } else {
                 trimmed
@@ -1821,7 +1825,8 @@ pub(super) async fn exec_fast_int_broadcast_agg(
             cancel.0.push(worker.abort_handle());
             handles.push(worker);
         } else {
-            let (batch, _wb) = fut.await?;
+            let (batch, wb) = fut.await?;
+            wb.release_partition();
             return Ok(CellTaskOutput::PartialAgg { batch, profile: prof.snapshot() });
         }
     }
@@ -2341,16 +2346,25 @@ pub fn try_exec_router_int_join_agg(
     if !build.has_keys || probe_rows.is_empty() {
         return Ok(Some(PartialAggBatch::default()));
     }
-    let mut budget = CellBudget::from_qos(qos);
-    let mut ws = WorkerState::new(&build, &mut budget)?;
+    struct ReleaseBudgetOnDrop(Option<CellBudget>);
+    impl Drop for ReleaseBudgetOnDrop {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.release_partition();
+            }
+        }
+    }
+    let mut budget_guard = ReleaseBudgetOnDrop(Some(CellBudget::from_qos(qos)));
+    let budget = budget_guard.0.as_mut().unwrap();
+    let mut ws = WorkerState::new(&build, budget)?;
     for (i, row) in probe_rows.iter().enumerate() {
         if i & 1023 == 0 {
             budget.check_deadline()?;
         }
-        ws.feed_decoded_row(row, &mut budget)?;
+        ws.feed_decoded_row(row, budget)?;
     }
     let batch = ws.into_batch();
-    budget.release_partition();
+    drop(budget_guard);
     Ok(Some(batch))
 }
 
@@ -2530,5 +2544,106 @@ mod tests {
         }
         assert!(mem.load(std::sync::atomic::Ordering::Relaxed) > 0, "SEC-12: interner must account bytes");
         assert!(hit_err, "SEC-12: ProbeStrInterner must enforce CellBudget limit");
+    }
+
+    #[test]
+    fn probe_str_interner_aligns_ascii_and_non_ascii_collation_keys() {
+        let qos = test_qos();
+        let mut budget = CellBudget::from_qos(&qos);
+
+        // MysqlGeneralCi folds both ASCII and non-ASCII via general_weight (uppercase + accent folding + PAD SPACE).
+        let mut gen_ci = ProbeStrInterner::new(Collation::MysqlGeneralCi);
+        let id1 = gen_ci.intern_bytes(b"cafe", &mut budget).unwrap().unwrap();
+        let id2 = gen_ci.intern_bytes(b"CAFE  ", &mut budget).unwrap().unwrap();
+        let id3 = gen_ci.intern_bytes("café".as_bytes(), &mut budget).unwrap().unwrap();
+        let id4 = gen_ci.intern_bytes("café   ".as_bytes(), &mut budget).unwrap().unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(id1, id3, "MysqlGeneralCi must fold 'cafe' and 'café' to the same key");
+        assert_eq!(id1, id4);
+
+        // GbkChineseCi folds ASCII to uppercase + PAD SPACE, matching gbk_key for non-ASCII.
+        let mut gbk = ProbeStrInterner::new(Collation::GbkChineseCi);
+        let g1 = gbk.intern_bytes(b"a?", &mut budget).unwrap().unwrap();
+        let g2 = gbk.intern_bytes(b"A?  ", &mut budget).unwrap().unwrap();
+        let g3 = gbk.intern_bytes("a€".as_bytes(), &mut budget).unwrap().unwrap();
+        let g4 = gbk.intern_bytes("a€  ".as_bytes(), &mut budget).unwrap().unwrap();
+        assert_eq!(g1, g2);
+        assert_eq!(g1, g3, "GbkChineseCi must fold 'a?' and 'a€' to the same key");
+        assert_eq!(g1, g4);
+
+        budget.release_partition();
+    }
+
+    #[test]
+    fn router_int_join_agg_merges_general_ci_and_releases_budget_on_error() {
+        let left_cols = vec![
+            RelCol { alias: Some("o".into()), name: "acct_id".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+            RelCol { alias: Some("o".into()), name: "tag".into(), data_type: DataType::Varchar(Some(32)), collation: Collation::MysqlGeneralCi },
+            RelCol { alias: Some("o".into()), name: "amount".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+        ];
+        let right_cols = vec![
+            RelCol { alias: Some("a".into()), name: "id".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+            RelCol { alias: Some("a".into()), name: "city".into(), data_type: DataType::Varchar(Some(32)), collation: Collation::Utf8mb4Bin },
+        ];
+        let mut input_cols = left_cols.clone();
+        input_cols.extend(right_cols.clone());
+        let agg = FusedAggSpec {
+            input_cols,
+            where_sql: None,
+            group_by_sql: vec!["a.city".into(), "o.tag".into()],
+            agg_items: vec![
+                PartialAggItem { out_name: "c".into(), op: PartialAggOp::CountStar },
+                PartialAggItem { out_name: "s".into(), op: PartialAggOp::Sum { expr_sql: "o.amount".into(), distinct: false } },
+            ],
+            col_prefix: "__f".into(),
+        };
+        let right_rows = vec![vec![Datum::Int64(1), Datum::String("Tokyo".into())]];
+        let left_rows = vec![
+            vec![Datum::Int64(1), Datum::String("cafe".into()), Datum::Int64(10)],
+            vec![Datum::Int64(1), Datum::String("café".into()), Datum::Int64(20)],
+            vec![Datum::Int64(1), Datum::String("CAFE  ".into()), Datum::Int64(30)],
+        ];
+
+        // Ok path: merges all 3 rows into 1 group AND releases all tenant memory.
+        let tmem = Arc::new(AtomicU64::new(0));
+        let qos = QueryQos::new(&TenantContext::default_tenant(), Duration::from_secs(10), tmem.clone());
+        let batch = try_exec_router_int_join_agg(
+            &left_cols,
+            &left_rows,
+            &right_cols,
+            &right_rows,
+            &[("o.acct_id".into(), "a.id".into())],
+            &agg,
+            &qos,
+        )
+        .unwrap()
+        .expect("fast join agg should execute");
+        assert_eq!(batch.groups.len(), 1, "cafe/café/CAFE must merge into 1 group");
+        assert_eq!(qos.used_bytes(), 0, "intra-query QoS bytes must drop to 0 on Ok");
+        drop(qos);
+        assert_eq!(tmem.load(Ordering::Relaxed), 0, "tenant memory must drop to 0 on Ok");
+
+        // Error path: 64 KiB floor memory budget triggers QueryLimitExceeded AND still releases intra-query QoS bytes to 0.
+        let mut tight_tenant = TenantContext::default_tenant();
+        tight_tenant.quota.max_query_memory_bytes = 64 * 1024;
+        tight_tenant.quota.max_tenant_memory_bytes = 64 * 1024;
+        let err_mem = Arc::new(AtomicU64::new(0));
+        let err_qos = QueryQos::new(&tight_tenant, Duration::from_secs(10), err_mem.clone());
+        let big_probe: Vec<Vec<Datum>> = (0..128)
+            .map(|i| vec![Datum::Int64(1), Datum::String(format!("unique_group_key_{i:04}_{}", "x".repeat(512))), Datum::Int64(1)])
+            .collect();
+        let res = try_exec_router_int_join_agg(
+            &left_cols,
+            &big_probe,
+            &right_cols,
+            &right_rows,
+            &[("o.acct_id".into(), "a.id".into())],
+            &agg,
+            &err_qos,
+        );
+        assert!(matches!(res, Err(DbError::QueryLimitExceeded(_))), "expected QueryLimitExceeded: {res:?}");
+        assert_eq!(err_qos.used_bytes(), 0, "intra-query QoS bytes must drop to 0 on early error");
+        drop(err_qos);
+        assert_eq!(err_mem.load(Ordering::Relaxed), 0, "tenant memory must drop to 0 on early error");
     }
 }

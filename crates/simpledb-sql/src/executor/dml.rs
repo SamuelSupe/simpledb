@@ -310,6 +310,7 @@ afns! {
                         aff += 1;
                         if want_ret { ret_rows.push(row); }
                     }
+                    if wb > 0 { ctx.check_storage_quota(wb)?; }
                     Ok((aff, None, ret_rows))
                 })
                 .await;

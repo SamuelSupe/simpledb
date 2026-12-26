@@ -988,7 +988,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
         return Ok(None);
     };
     let max_bytes = tenant.quota.max_storage_bytes;
-    if max_bytes > 0 && engine.tenant_storage_bytes(tid) > max_bytes {
+    if engine.tenant_storage_bytes(tid) >= max_bytes {
         return Ok(None);
     }
     let row_key = match pk_cast {
@@ -1057,6 +1057,10 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     )? else {
         return Ok(None);
     };
+    let delta = patched.len().saturating_sub(raw.len()) as u64;
+    if delta > 0 && engine.tenant_storage_bytes(tid).saturating_add(delta) >= max_bytes {
+        return Ok(None);
+    }
     let lsn = engine
         .commit_batch(
             tid,
@@ -1145,12 +1149,10 @@ pub(crate) async fn try_execute_fast_single_write_direct(
             );
             let row_val = simpledb_common::codec::try_encode_row_inline_ref(&row)?;
             let max_bytes = tenant.quota.max_storage_bytes;
-            if max_bytes > 0 {
-                let used = engine.tenant_storage_bytes(tid);
-                let delta = (row_key.len() + row_val.len()) as u64;
-                if used.saturating_add(delta) > max_bytes {
-                    return Ok(None);
-                }
+            let used = engine.tenant_storage_bytes(tid);
+            let delta = (row_key.len() + row_val.len()) as u64;
+            if used.saturating_add(delta) >= max_bytes {
+                return Ok(None);
             }
             if let Some(lsn) = engine
                 .try_fast_single_insert(tid, ep, row_key, row_val, receipt_id, min_ts)
@@ -1200,7 +1202,19 @@ pub(crate) async fn try_execute_fast_single_write_direct(
                 &epk,
             );
             let max_bytes = tenant.quota.max_storage_bytes;
-            if max_bytes > 0 && engine.tenant_storage_bytes(tid) > max_bytes {
+            let patch_upper: u64 = patches
+                .iter()
+                .map(|p| match p {
+                    simpledb_common::codec::RowColPatch::IntDelta { .. } => 16u64,
+                    simpledb_common::codec::RowColPatch::SetDatum { value, .. } => match value {
+                        D::String(s) => s.len() as u64 + 8,
+                        D::Bytes(b) => b.len() as u64 + 8,
+                        D::Jsonb(j) => j.len() as u64 + 8,
+                        _ => 32,
+                    },
+                })
+                .sum();
+            if engine.tenant_storage_bytes(tid).saturating_add(patch_upper) >= max_bytes {
                 return Ok(None);
             }
             if let Some((lsn, aff)) = engine
@@ -1725,8 +1739,17 @@ pub(crate) async fn execute_fast_batch_insert(
     for rk in sorted_rks {
         tx.acquire_lock(ctx.lock_mgr, rk, Lm::Exclusive).await?;
     }
-    let probe_keys: Vec<Bytes> = prepared.iter().map(|(_, _, rk)| rk.clone()).collect();
-    if !(all_inline && tx.defer_batch_insert_if_supported(ctx.engine, probe_keys.len())) {
+    let mut probe_keys: Vec<Bytes> = Vec::with_capacity(prepared.len());
+    for (_, _, rk) in &prepared {
+        match tx.write_buffer.get_async(rk).await? {
+            Some(Some(_)) => return Err(DbError::DuplicateKey("PRIMARY".into())),
+            Some(None) => {}
+            None => probe_keys.push(rk.clone()),
+        }
+    }
+    if !probe_keys.is_empty()
+        && !(all_inline && tx.defer_batch_insert_if_supported(ctx.engine, probe_keys.len()))
+    {
         let scan_ts = tx.dml_scan_ts(ctx.engine);
         let existing = ctx.scoped.multi_get(&probe_keys, scan_ts).await?;
         if existing.iter().any(Option::is_some) {
@@ -1812,6 +1835,7 @@ pub(crate) async fn execute_fast_batch_insert(
             wb = wb.saturating_add(d);
         }
     }
+    if wb > 0 { ctx.check_storage_quota(wb)?; }
     ctx.notify_table_write(&schema, aff);
     Ok(Some(Out::affected(aff, None, tx.read_ts)))
 }

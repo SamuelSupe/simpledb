@@ -700,6 +700,7 @@ impl SqlEngine {
                 } else if plan.1 == Sk::Write
                     && idem.is_none()
                     && opts.idempotency_key.is_none()
+                    && opts.tx_receipt_id.is_none()
                     && !plan.0.dml_ignore
                     && plan.0.extended.is_none()
                     && let Some(tpl) = plan.3.as_ref()
@@ -1223,10 +1224,11 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
             const BAIL_KW: &[&str] = &[
                 "CAST", "CONVERT", "INTERVAL", "COLLATE", "BINARY", "JSON", "DATE", "TIME",
                 "TIMESTAMP", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "EXCEPT",
-                "JOIN", "RETURNING", "DUPLICATE",
+                "JOIN", "RETURNING", "DUPLICATE", "WINDOW", "OVER", "FETCH",
             ];
             if BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
                 || (word.eq_ignore_ascii_case("SELECT") && start > 0)
+                || (word.eq_ignore_ascii_case("INTO") && mode != Mode::Insert)
             {
                 return None;
             }
@@ -1297,5 +1299,14 @@ mod literal_norm_tests {
         assert!(normalize_oltp_literals("SELECT v FROM t WHERE k = 1.25").is_none());
         assert!(normalize_oltp_literals("SELECT v FROM t WHERE k = ?").is_none());
         assert!(normalize_oltp_literals("CREATE TABLE t (id INT PRIMARY KEY)").is_none());
+        assert!(
+            normalize_oltp_literals(
+                "SELECT id, SUM(v) OVER w FROM t WHERE k = 1 WINDOW w AS (PARTITION BY g ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"
+            )
+            .is_none()
+        );
+        assert!(normalize_oltp_literals("SELECT id, ROW_NUMBER() OVER () FROM t WHERE k = 1").is_none());
+        assert!(normalize_oltp_literals("SELECT id FROM t WHERE k = 1 FETCH FIRST 1 ROWS ONLY").is_none());
+        assert!(normalize_oltp_literals("SELECT id INTO @x FROM t WHERE k = 1").is_none());
     }
 }

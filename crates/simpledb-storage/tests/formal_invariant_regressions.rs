@@ -703,3 +703,58 @@ async fn r6_s5_gc_prunes_dropped_tenants_and_mvcc_lock_tables() {
     assert!(!m.dropped_tenants.contains_key(&2), "dropped_tenants must be pruned after full compaction + GC");
     assert!(!m.mvcc_lock_tables.contains(&(2, 77)), "mvcc_lock_tables must be pruned once no SST overlaps"); eng.graceful_shutdown().await.unwrap();
 }
+/// BUG-9 (#29): Non-Percolator `DATA_TAG_ROW` commits (WAL `apply_wal_ops`, streaming L0 SST
+/// `handle_stream_commit`, and startup WAL replay) must record `commit_ts` (never `0`) in
+/// `table_write_state` so `CellCoprCache::dekker_probe` rejects lagging snapshots `rts < commit_ts`.
+#[tokio::test]
+async fn v253_table_write_state_tracks_non_percolator_commit_ts_across_wal_stream_and_replay() {
+    use simpledb_common::codec;
+    use simpledb_common::Datum;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_cfg(dir.path());
+    let eng = PrimaryStorage::open(cfg.clone()).await.unwrap();
+
+    // 1. WAL batch commit of non-Percolator DATA_TAG_ROW key (extract_data_table_and_write_ts -> wts=None).
+    let k1 = codec::encode_row_key(1, 101, &[Datum::Int64(1)]);
+    let lsn1 = eng
+        .commit_batch(
+            1,
+            vec![WriteOp::Put { key: k1, value: Bytes::from_static(b"v1") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    let (wgen1, cts1, _) = eng.table_write_state(1, 101);
+    assert!(wgen1 >= 1, "WAL commit must bump table write gen");
+    assert_eq!(cts1, lsn1, "WAL commit must record rec.commit_ts (not 0) for DATA_TAG_ROW");
+
+    // 2. Streaming L0 SST commit (`handle_stream_commit`) for another table.
+    let k2 = codec::encode_row_key(1, 202, &[Datum::Int64(2)]);
+    let stream: simpledb_storage::WriteOpStream = Box::new(std::iter::once(Ok(WriteOp::Put {
+        key: k2,
+        value: Bytes::from_static(b"v2"),
+    })));
+    let lsn2 = eng.commit_stream_elr(1, stream, Durability::Sync, None).await.unwrap();
+    let (wgen2, cts2, _) = eng.table_write_state(1, 202);
+    assert!(wgen2 >= 1, "stream commit must bump table write gen");
+    assert_eq!(cts2, lsn2, "stream commit must record stream ts (not 0) for DATA_TAG_ROW");
+
+    // 3. Reopen PrimaryStorage with un-flushed WAL segment for table 303 and verify WAL replay sets cts.
+    let k3 = codec::encode_row_key(1, 303, &[Datum::Int64(3)]);
+    let lsn3 = eng
+        .commit_batch(
+            1,
+            vec![WriteOp::Put { key: k3, value: Bytes::from_static(b"v3") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    drop(eng);
+
+    let eng2 = PrimaryStorage::open(cfg).await.unwrap();
+    let (wgen3, cts3, _) = eng2.table_write_state(1, 303);
+    assert!(wgen3 >= 1, "replayed WAL commit must bump table write gen");
+    assert!(cts3 >= lsn3, "replayed WAL commit must preserve commit_ts >= {lsn3}, got {cts3}");
+    eng2.graceful_shutdown().await.unwrap();
+}

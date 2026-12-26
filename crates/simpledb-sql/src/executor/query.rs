@@ -418,8 +418,11 @@ impl<'a> QEnv<'a> {
                 worker.finish(&mut budget)
             }.await;
             let batch = match scan_res {
-                Ok(b) => b,
-                Err(DbError::DataOutOfRange(_)) => {
+                Ok(b) => {
+                    budget.release_partition();
+                    b
+                }
+                Err(DbError::DataOutOfRange(_) | DbError::Unsupported(_)) => {
                     budget.release_partition();
                     return Ok(None);
                 }

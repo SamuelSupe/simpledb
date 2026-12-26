@@ -37,7 +37,7 @@ macro_rules! fns {
 macro_rules! items { ($($i:item)*) => { $($i)* }; }
 macro_rules! m { ($e:expr => $($p:pat $(if $g:expr)? => $r:expr),* $(,)?) => { match $e { $($p $(if $g)? => $r,)* } }; }
 items! {
-    const MAX_DEPTH: usize = 512;
+    const MAX_DEPTH: usize = 96;
     const MAX_EVAL_STRING_BYTES: usize = 16 << 20;
     pub(crate) const MAX_EVAL_JSON_BYTES: usize = MAX_EVAL_STRING_BYTES;
     const MAX_FN_ARGS_BYTES: usize = 32 << 20;
@@ -1256,8 +1256,38 @@ fn eval_neg(v: Datum) -> DbResult<Datum> {
         v => Err(typ(format!("cannot negate {v:?}"))),
     }
 }
-pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
-    let _g = EvalDepthGuard::enter()?; let ev = |e: &Expr| eval_expr(e, row, scope); m! { expr => Expr::Value(vw) => eval_value(&vw.value),
+pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
+    let _g = EvalDepthGuard::enter()?;
+    while let Expr::Nested(i) | Expr::Collate { expr: i, .. } = expr {
+        expr = i;
+    }
+    if let Expr::UnaryOp { op, expr: i } = expr {
+        let mut ops = vec![op];
+        let mut cur: &Expr = i;
+        loop {
+            match cur {
+                Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => cur = inner,
+                Expr::UnaryOp { op: next_op, expr: inner } => {
+                    ops.push(next_op);
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        let mut v = eval_expr(cur, row, scope)?;
+        while let Some(uop) = ops.pop() {
+            ret_if!(v.is_null());
+            v = m! { (uop, v) =>
+                (UO::Not | UO::BangNot, v) => D::Bool(!v.as_bool().unwrap_or(false)),
+                (UO::Plus, v) => v,
+                (UO::Minus, v) => eval_neg(v)?,
+                (UO::BitwiseNot, v) => D::UInt64(!as_bit_u64(&v, "bitwise ~ expects integer")?),
+                _ => return Err(unsup(format!("unary operator {uop}"))),
+            };
+        }
+        return Ok(v);
+    }
+    let ev = |e: &Expr| eval_expr(e, row, scope); m! { expr => Expr::Value(vw) => eval_value(&vw.value),
         Expr::TypedString(ts) => eval_value(&ts.value.value)?.cast_to(&sql_type_to_data_type(&ts.data_type)?),
         Expr::Prefixed { prefix, value } => {
             let Expr::Value(v) = value.as_ref() else { return Err(unsup("expected a character set literal")); };
@@ -1277,13 +1307,8 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             ret_if!(is_cs => Ok(D::String(crate::info_schema::CONNECTION_CHARSET.into())));
             let (t, c) = col_ref(expr, true).ok_or_else(|| sem("empty compound identifier"))?;
             Ok(row.get(scope.resolve(t, c)?).cloned().unwrap_or(D::Null))
-        }, Expr::Nested(i) | Expr::Collate { expr: i, .. } => ev(i), Expr::UnaryOp { op, expr: i } => {
-            let v = ev(i)?; ret_if!(v.is_null()); m! { (op, v) =>
-                (UO::Not | UO::BangNot, v) => Ok(D::Bool(!v.as_bool().unwrap_or(false))), (UO::Plus, v) => Ok(v),
-                (UO::Minus, v) => eval_neg(v),
-                (UO::BitwiseNot, v) => Ok(D::UInt64(!as_bit_u64(&v, "bitwise ~ expects integer")?)), _ => Err(unsup(format!("unary operator {op}"))),
-            }
-        }, Expr::BinaryOp { left, op, right } => eval_binary_op(left, op, right, row, scope),
+        }, Expr::Nested(_) | Expr::Collate { .. } | Expr::UnaryOp { .. } => unreachable!(),
+        Expr::BinaryOp { left, op, right } => eval_binary_op(left, op, right, row, scope),
         Expr::IsNull(e) | Expr::IsNotNull(e) => Ok(D::Bool(ev(e)?.is_null() ^ matches!(expr, Expr::IsNotNull(_)))),
         Expr::IsTrue(e) | Expr::IsFalse(e) => Ok(D::Bool(ev(e)?.as_bool() == Some(matches!(expr, Expr::IsTrue(_))))),
         Expr::IsNotTrue(e) => Ok(D::Bool(ev(e)?.as_bool() != Some(true))),
@@ -1438,22 +1463,22 @@ fn eval_tuple_cmp(ls: &[Expr], op: &BO, rs: &[Expr], row: &[D], s: &RowScope) ->
     if saw_null { return Ok(D::Null); }
     Ok(D::Bool(matches!(op, BO::Eq | BO::Spaceship | BO::LtEq | BO::GtEq)))
 }
-fn eval_binary_op(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
+fn apply_binary_lhs(lv: D, l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
     if matches!(op, BO::And | BO::Or) {
-        let (is_or, lv) = (matches!(op, BO::Or), eval_expr(l, row, s)?.as_bool()); ret_if!(lv == Some(is_or) => Ok(D::Bool(is_or)));
-        return Ok(logic_3vl(is_or, lv, eval_expr(r, row, s)?.as_bool()));
+        let (is_or, lb) = (matches!(op, BO::Or), lv.as_bool());
+        ret_if!(lb == Some(is_or) => Ok(D::Bool(is_or)));
+        return Ok(logic_3vl(is_or, lb, eval_expr(r, row, s)?.as_bool()));
     }
-    // Interval arithmetic: `date + INTERVAL ...`, `date - INTERVAL ...`, `INTERVAL ... + date`
-    if let (Expr::Interval(iv), BO::Plus) = (r, op) {
-        let lv = eval_expr(l, row, s)?;
+    if let (Expr::Interval(iv), BO::Plus | BO::Minus) = (r, op) {
         let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
-        return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, false);
+        return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, matches!(op, BO::Minus));
     }
-    if let (Expr::Interval(iv), BO::Minus) = (r, op) {
-        let lv = eval_expr(l, row, s)?;
-        let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
-        return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, true);
-    }
+    let rv = eval_expr(r, row, s)?;
+    // P2-3: skip AST collation walk unless both operands are strings/enums in a comparison.
+    let cmp = lv.as_str().is_some() && rv.as_str().is_some() && (is_cmp_op(op) || matches!(op, BO::Spaceship));
+    eval_binary_datum(&lv, op, &rv, iff!(cmp => pair_col(l, r, s) => Col::Utf8mb4Bin))
+}
+fn eval_binary_op_single(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
     if let (Expr::Interval(iv), BO::Plus) = (l, op) {
         let rv = eval_expr(r, row, s)?;
         let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
@@ -1463,10 +1488,37 @@ fn eval_binary_op(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbRes
     if let (Expr::Tuple(ls), Expr::Tuple(rs)) = (l, r) && (is_cmp_op(op) || matches!(op, BO::Spaceship)) {
         return eval_tuple_cmp(ls, op, rs, row, s);
     }
-    let (lv, rv) = (eval_expr(l, row, s)?, eval_expr(r, row, s)?);
-    // P2-3: skip AST collation walk unless both operands are strings/enums in a comparison.
-    let cmp = lv.as_str().is_some() && rv.as_str().is_some() && (is_cmp_op(op) || matches!(op, BO::Spaceship));
-    eval_binary_datum(&lv, op, &rv, iff!(cmp => pair_col(l, r, s) => Col::Utf8mb4Bin))
+    let lv = eval_expr(l, row, s)?;
+    apply_binary_lhs(lv, l, op, r, row, s)
+}
+fn eval_binary_op(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
+    // Fast zero-allocation path when LHS is not a nested BinaryOp (handles >99% of expressions).
+    if !matches!(l, Expr::BinaryOp { .. }) {
+        return eval_binary_op_single(l, op, r, row, s);
+    }
+    // Iteratively flatten left-associative binary operator spines (`1+1+...`, `a AND b AND ...`)
+    // so long flat operator chains evaluate in O(1) call-stack depth and never overflow 2 MiB stacks.
+    let mut spine: Vec<(&Expr, &BO, &Expr)> = Vec::with_capacity(8);
+    spine.push((l, op, r));
+    let mut cur = l;
+    while let Expr::BinaryOp { left, op: cop, right } = cur {
+        if (matches!(left.as_ref(), Expr::Interval(_)) && matches!(cop, BO::Plus))
+            || (matches!((left.as_ref(), right.as_ref()), (Expr::Tuple(_), Expr::Tuple(_)))
+                && (is_cmp_op(cop) || matches!(cop, BO::Spaceship)))
+        {
+            break;
+        }
+        spine.push((left, cop, right));
+        cur = left;
+    }
+    let mut acc = match cur {
+        Expr::BinaryOp { left, op: cop, right } => eval_binary_op_single(left, cop, right, row, s)?,
+        leaf => eval_expr(leaf, row, s)?,
+    };
+    while let Some((lhs_e, cop, rhs_e)) = spine.pop() {
+        acc = apply_binary_lhs(acc, lhs_e, cop, rhs_e, row, s)?;
+    }
+    Ok(acc)
 }
 macro_rules! chk_arith {
     ($a:expr, $b:expr, $op:expr, $v:ident, $lbl:literal, $div:expr) => {{

@@ -638,7 +638,7 @@ def_fns! {
                 let k = op.key(); let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value.clone())) ; (false, Ev::Delete));
                 record_meta_touch(k, put, &mut tc, &mut tcat, &mut tstats);
                 if let Some((tid, tbl, wts)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
-                    let cts = wts.unwrap_or(0);
+                    let cts = wts.unwrap_or(rec.commit_ts);
                     if let Some(ent) = tbls.iter_mut().find(|(t, b, _)| *t == tid && *b == tbl) {
                         ent.2 = ent.2.max(cts);
                     } else {
@@ -2314,7 +2314,7 @@ impl SeqCtx<'_> {
                             lock_ops.push((k.clone(), pick!(let WriteOp::Put { ref value, .. } = op => Some(value.clone()) ; None)));
                         }
                         if let Some((dtid, dtbl, wts)) = simpledb_common::codec::extract_data_table_and_write_ts(&k) {
-                            let cts = wts.unwrap_or(0);
+                            let cts = wts.unwrap_or(ts);
                             if let Some(e) = tbls.iter_mut().find(|(t, tb, _)| *t == dtid && *tb == dtbl) { e.2 = e.2.max(cts); }
                             else { tbls.push((dtid, dtbl, cts)); }
                         }

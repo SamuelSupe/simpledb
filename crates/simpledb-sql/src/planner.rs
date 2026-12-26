@@ -191,7 +191,7 @@ fn match_tuple_in_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Opti
                         if explicit_collation_conflicts(&vs[pos], col.collation) { valid = false; break; }
                         let Some(v) = eval_const(&vs[pos]) else { valid = false; break; };
                         if v.is_null() { row_null = true; break; }
-                        if matches!(v, D::Jsonb(_)) { valid = false; break; }
+                        if matches!(v, D::Jsonb(_)) || temporal_str_needs_scan(&col.data_type, &v) { valid = false; break; }
                         let Some(nv) = norm_eq_pfx(&v, &col.data_type, col.collation, pfx_len) else { row_null = true; break; };
                         tup.push(nv);
                     }
@@ -229,7 +229,7 @@ fn match_tuple_in_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Opti
                                 let mut tup = Vec::with_capacity(w);
                                 for &(col, pfx_len) in &col_meta {
                                     let Some(v) = find_col_eq_for(bc, r, &col.name, col.collation) else { all_ok = false; break; };
-                                    if matches!(v, D::Jsonb(_)) { all_ok = false; break; }
+                                    if matches!(v, D::Jsonb(_)) || temporal_str_needs_scan(&col.data_type, &v) { all_ok = false; break; }
                                     let Some(nv) = norm_eq_pfx(&v, &col.data_type, col.collation, pfx_len) else { tup.clear(); break; };
                                     tup.push(nv);
                                 }
@@ -260,18 +260,22 @@ fn match_tuple_in_pfx(s: &Schema, r: Option<&str>, cols: &[String], pfxs: &[Opti
                     if coll_ok {
                         let w = perm.len();
                         let mut out = Vec::with_capacity(set.complete_rows.len());
+                        let mut valid = true;
                         for row in &set.complete_rows {
                             let mut tup = Vec::with_capacity(w);
                             let mut ok = true;
                             for &(pos, col, pfx_len) in &perm {
-                                let Some(nv) = row.get(pos).and_then(|v| norm_eq_pfx(v, &col.data_type, col.collation, pfx_len)) else {
+                                let Some(v) = row.get(pos) else { ok = false; break; };
+                                if temporal_str_needs_scan(&col.data_type, v) { valid = false; break; }
+                                let Some(nv) = norm_eq_pfx(v, &col.data_type, col.collation, pfx_len) else {
                                     ok = false; break;
                                 };
                                 tup.push(nv);
                             }
+                            if !valid { break; }
                             if ok { out.push(tup); }
                         }
-                        try_update(&mut best, w, out);
+                        if valid { try_update(&mut best, w, out); }
                     }
                 }
             }
@@ -338,7 +342,7 @@ pub(crate) fn is_col_ref_for(expr: &E, rel: Option<&str>, col: &str) -> bool {
 fn or_eq_vals(e: &E, k: &ColKey<'_>, pfx_len: Option<u32>, out: &mut Vec<D>) -> bool {
     let &(rel, col, ty, cc) = k; go!(ret out.len() > MAX_MULTI_POINT_KEYS => false); let push = |x: &E, out: &mut Vec<D>| -> bool {
         let ok = !explicit_collation_conflicts(x, cc); let v = go!(some ok.then(|| eval_const(x)).flatten() => return false);
-        go!(ret matches!(v, D::Jsonb(_)) => false); out.extend(norm_eq_pfx(&v, ty, cc, pfx_len)); true
+        go!(ret matches!(v, D::Jsonb(_)) || temporal_str_needs_scan(ty, &v) => false); out.extend(norm_eq_pfx(&v, ty, cc, pfx_len)); true
     }; match unwrap_nested(e) {
         E::BinaryOp { left: l, op: Op::Or, right: r } => or_eq_vals(l, k, pfx_len, out) && or_eq_vals(r, k, pfx_len, out),
         b @ E::BinaryOp { op: Op::Eq, .. } => mbin(b, Some(cc), |x| is_col_ref_for(x, rel, col).then_some(())).is_some_and(|(_, _, r)| push(r, out)),
@@ -357,6 +361,7 @@ pub(crate) fn find_col_in_list_for_pfx(cs: &[&E], rel: Option<&str>, col: &str, 
             && is_col_ref_for(t, rel, col) && !explicit_collation_conflicts(t, cc)
             && !(set.coercibility == Coercibility::Explicit && set.collation != cc) && (!set.collation.normalizes_keys() || set.collation == cc)
             && set.vals.len() <= MAX_MULTI_POINT_KEYS
+            && !set.vals.iter().any(|v| temporal_str_needs_scan(ty, v))
         { return Some(set.vals.iter().filter_map(|v| norm_eq_pfx(v, ty, cc, pfx_len)).collect()); }
         let ok = matches!(c, E::In { negated: false, target: InTarget::List(_),.. } | E::BinaryOp { op: Op::Or,.. } | E::Nested(_));
         let mut out = Vec::new(); (ok && or_eq_vals(c, &k, pfx_len, &mut out) && out.len() <= MAX_MULTI_POINT_KEYS).then_some(out)
@@ -403,13 +408,24 @@ pub(crate) fn find_expr_sql_eq(cs: &[&E], idx_sql: &str, s: &Schema) -> Option<D
         (None, Some((ik, dt, ic))) if !ic.normalizes_keys() || *ic == cc => exact_eq_cast_for_collation(&eq(ik)?, dt, cc)?, _ => return None,
     }; Some(normalize_datum_for_collation(&canon_fn(raw), cc))
 }
+#[inline]
+fn temporal_str_needs_scan(ty: &DT, d: &D) -> bool {
+    matches!(ty, DT::Varchar(_) | DT::Text) && matches!(d, D::Date(_) | D::Timestamp(_))
+}
 // BUG-73: trim trailing ASCII spaces under PAD SPACE; BUG-100: match ENUM with column collation.
 pub fn exact_eq_cast_for_collation(d: &D, ty: &DT, col: C) -> Option<D> {
-    go!(req !d.is_null() && !matches!(ty, DT::Json) && !matches!(d, D::Jsonb(_))); if matches!(ty, DT::Varchar(_) | DT::Text) {
+    go!(req !d.is_null() && !matches!(ty, DT::Json) && !matches!(d, D::Jsonb(_)) && !temporal_str_needs_scan(ty, d));
+    if matches!(ty, DT::Varchar(_) | DT::Text) {
         let raw = match d { D::String(s) => Some(s.as_str()), D::Bytes(b) => std::str::from_utf8(b).ok(), _ => None }; if let Some(s) = raw {
             let eff = go!(iff col.pad_space() && matches!(d, D::String(_)) => s.trim_end_matches(' '), s);
             let ok = !matches!(ty, DT::Varchar(Some(l)) if eff.chars().count() > *l as usize); return ok.then(|| D::String(eff.to_owned()));
         }
+    }
+    if matches!(ty, DT::Date) && let D::String(s) = d {
+        const DAY_US: i64 = 86_400_000_000;
+        let us = simpledb_common::types::parse_timestamp_str(s).ok()?;
+        let day = i32::try_from(us.div_euclid(DAY_US)).ok()?;
+        return (us.rem_euclid(DAY_US) == 0).then_some(D::Date(day));
     }
     if let DT::Enum(ms) = ty && !matches!(d, D::Bytes(_)) && let Some((i, m)) = ms.iter().enumerate()
         .find(|(_, m)| cmp_datum_collation(&D::String((*m).clone()), d, col) == Equal)

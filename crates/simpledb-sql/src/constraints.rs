@@ -48,22 +48,29 @@ impl<'a> ParentLookup<'a> {
             let dec = PrunedDec::new(parent, &ridxs); Ok(Self(parent, ridxs, pk_m, idx, dec))
         };
         fn matches(&self, r: &[D], vals: &[D]) -> bool => self.1.iter().zip(vals).all(|(&ci, v)| {
-                let c = &self.0.columns[ci]; cast_fk_val(v, c).is_some_and(|cv| col_eq(&r[ci], &cv, c.collation))
+                let c = &self.0.columns[ci];
+                if crosses_temporal_str_datum(&c.data_type, v) {
+                    col_eq(&r[ci], v, c.collation)
+                } else {
+                    cast_fk_val(v, c).is_some_and(|cv| col_eq(&r[ci], &cv, c.collation))
+                }
             });
         // Unified parent-row lookup (locked DML checks & unlocked budgeted ALTER TABLE validation).
         async fn exists(
-            &mut self, ctx: &ExecCtx<'_>, tx: &mut Tx, (vals, casted, pk_sig): (&[D], &[D], &Bytes), bb: Option<usize>, lock_shared: bool,
+            &mut self, ctx: &ExecCtx<'_>, tx: &mut Tx, vals: &[D], casted_opt: Option<(&[D], &Bytes)>, bb: Option<usize>, lock_shared: bool,
         ) -> DbResult<bool> => {
             let (ts, lock) = (ctx.engine.visible_lsn(), lock_shared.then_some(Shared));
-            if self.2 { let rk = row_key(ctx, self.0, pk_sig); return Ok(fetch_row(ctx, tx, rk, ts, lock).await?.is_some()); }
-            let idx_ord = self.3.as_ref().map(|(i, p)| (*i, p.iter().map(|&j| casted[j].clone()).collect::<Vec<_>>()));
-            if let Some((idx, ord)) = idx_ord {
-                for epk in scan_idx_epks(ctx, tx, self.0, idx, &ord).await? {
-                    let rk = row_key(ctx, self.0, &epk); let Some(raw) = fetch_row(ctx, tx, rk, ts, lock).await? else { continue };
-                    let ok = if lock_shared { self.matches(&decode_full(ctx, tx, self.0, &epk, &raw).await?.1, vals) } else { self.4.decode(ctx, tx, self.0, &epk, &raw, ts).await?; self.matches(&self.4.2, vals) };
-                    go!(ret ok => Ok(true));
+            if let Some((casted, pk_sig)) = casted_opt {
+                if self.2 { let rk = row_key(ctx, self.0, pk_sig); return Ok(fetch_row(ctx, tx, rk, ts, lock).await?.is_some()); }
+                let idx_ord = self.3.as_ref().map(|(i, p)| (*i, p.iter().map(|&j| casted[j].clone()).collect::<Vec<_>>()));
+                if let Some((idx, ord)) = idx_ord {
+                    for epk in scan_idx_epks(ctx, tx, self.0, idx, &ord).await? {
+                        let rk = row_key(ctx, self.0, &epk); let Some(raw) = fetch_row(ctx, tx, rk, ts, lock).await? else { continue };
+                        let ok = if lock_shared { self.matches(&decode_full(ctx, tx, self.0, &epk, &raw).await?.1, vals) } else { self.4.decode(ctx, tx, self.0, &epk, &raw, ts).await?; self.matches(&self.4.2, vals) };
+                        go!(ret ok => Ok(true));
+                    }
+                    return Ok(false);
                 }
-                return Ok(false);
             }
             let pfx = row_pfx(ctx, self.0); let (end, mut cursor) = (pfx_end(&pfx), pfx.clone()); loop {
                 ctx.qos.check_deadline()?; let p = tx.scan_at_budgeted(ctx.scoped, &cursor, &end, ts, 512, bb.unwrap_or(2 << 20)).await?;
@@ -89,8 +96,20 @@ fns! {
     fn row_pfx(ctx: &ExecCtx<'_>, s: &Schema) -> Bytes => cd::encode_table_row_prefix(ctx.tenant.tenant_id, s.table_id);
     fn row_key(ctx: &ExecCtx<'_>, s: &Schema, epk: &[u8]) -> Bytes => cd::encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, s.table_id, epk);
     fn pick(r: &[D], idxs: &[usize]) -> Vec<D> => idxs.iter().map(|&i| r[i].clone()).collect();
+    fn is_temporal_dt(dt: &Dt) -> bool => matches!(dt, Dt::Date | Dt::DateTime | Dt::Timestamp | Dt::DateTimeFsp(_) | Dt::TimestampFsp(_));
+    fn is_str_dt(dt: &Dt) -> bool => matches!(dt, Dt::Varchar(_) | Dt::Text);
+    fn crosses_temporal_str(a: &Dt, b: &Dt) -> bool => (is_temporal_dt(a) && is_str_dt(b)) || (is_str_dt(a) && is_temporal_dt(b));
+    fn crosses_temporal_str_datum(col_dt: &Dt, v: &D) -> bool => is_str_dt(col_dt) && matches!(v, D::Date(_) | D::Timestamp(_));
     // Casts `v` to `col` with SQL-equal check (BUG-39d: uses `cast_column` for CI ENUM).
-    fn cast_fk_val(v: &D, col: &Col) -> Option<D> => rio::cast_column(v, col).ok().filter(|c| col_eq(c, v, col.collation));
+    fn cast_fk_val(v: &D, col: &Col) -> Option<D> => {
+        if matches!(col.data_type, Dt::Date) && let D::String(s) = v {
+            const DAY_US: i64 = 86_400_000_000;
+            let us = simpledb_common::types::parse_timestamp_str(s).ok()?;
+            let day = i32::try_from(us.div_euclid(DAY_US)).ok()?;
+            return (us.rem_euclid(DAY_US) == 0).then_some(D::Date(day));
+        }
+        rio::cast_column(v, col).ok().filter(|c| col_eq(c, v, col.collation))
+    };
     fn cast_norm(v: &D, col: &Col) -> Option<D> => cast_fk_val(v, col).map(|c| ex::normalize_datum_for_collation(&c, col.collation));
     fn cast_norm_all(s: &Schema, idxs: &[usize], vals: &[D]) -> Option<Vec<D>> =>
         idxs.iter().zip(vals).map(|(&ci, v)| cast_norm(v, &s.columns[ci])).collect();
@@ -202,8 +221,13 @@ fns! {
         Ok(())
     };
     async fn parent_exists_locked(ctx: &ExecCtx<'_>, tx: &mut Tx, parent: &Schema, ref_cols: &[String], vals: &[D]) -> DbResult<bool> => {
-        let mut lk = ParentLookup::new(parent, ref_cols)?; let Some(c) = cast_norm_all(parent, &lk.1, vals) else { return Ok(false) };
-        lk.exists(ctx, tx, (vals, &c, &cd::encode_pk_suffix(&c)), None, true).await
+        let mut lk = ParentLookup::new(parent, ref_cols)?;
+        if lk.1.iter().zip(vals).any(|(&ci, v)| crosses_temporal_str_datum(&parent.columns[ci].data_type, v)) {
+            return lk.exists(ctx, tx, vals, None, None, true).await;
+        }
+        let Some(c) = cast_norm_all(parent, &lk.1, vals) else { return Ok(false) };
+        let pk_sig = cd::encode_pk_suffix(&c);
+        lk.exists(ctx, tx, vals, Some((&c, &pk_sig)), None, true).await
     };
     pub async fn validate_fk_for_existing_rows_batched(
         ctx: &ExecCtx<'_>, tx: &mut Tx, child: &Schema, parent: &Schema, fk: &FkDef,
@@ -218,9 +242,14 @@ fns! {
             let Some((last_k, _)) = page.entries.last() else { break }; let (last_k, more) = (last_k.clone(), page.has_more);
             for (rk, rv) in &page.entries {
                 cdec.decode(ctx, tx, child, &rk[cpfx.len()..], rv, ts).await?; go!(cont cidxs.iter().any(|&ci| cdec.2[ci].is_null()));
-                let vals = pick(&cdec.2, &cidxs); let casted = cast_norm_all(parent, &lk.1, &vals).ok_or_else(|| fk_err(fk, &child.name))?;
+                let vals = pick(&cdec.2, &cidxs);
+                if lk.1.iter().zip(&vals).any(|(&ci, v)| crosses_temporal_str_datum(&parent.columns[ci].data_type, v)) {
+                    go!(bail !lk.exists(ctx, tx, &vals, None, Some(bb), false).await? => fk_err(fk, &child.name));
+                    continue;
+                }
+                let casted = cast_norm_all(parent, &lk.1, &vals).ok_or_else(|| fk_err(fk, &child.name))?;
                 let pk_sig = cd::encode_pk_suffix(&casted); go!(cont cache.contains(&pk_sig));
-                go!(bail !lk.exists(ctx, tx, (&vals, &casted, &pk_sig), Some(bb), false).await? => fk_err(fk, &child.name));
+                go!(bail !lk.exists(ctx, tx, &vals, Some((&casted, &pk_sig)), Some(bb), false).await? => fk_err(fk, &child.name));
                 if cache.len() < 262_144 && ctx.qos.try_alloc((pk_sig.len() + 48) as u64).is_ok() { cache.insert(pk_sig); }
             }
             go!(brk !more); cur = next_cursor(&last_k);
@@ -310,6 +339,10 @@ fns! {
             }
             go!(cont specs.is_empty()); let cpfx = row_pfx(ctx, &ch);
             let (mut all_epks, mut unindexed) = (BTreeSet::<Bytes>::new(), Vec::<usize>::new()); for (si, sp) in specs.iter().enumerate() {
+                if sp.1.iter().zip(&sp.2).any(|(&ri, &ci)| crosses_temporal_str(&parent.columns[ri].data_type, &ch.columns[ci].data_type)) {
+                    unindexed.push(si);
+                    continue;
+                }
                 let req_c: Vec<_> = sp.1.iter().map(|&ri| parent.columns[ri].collation).collect();
                 let btree = match_btree_idx(&ch, &sp.0.columns, &req_c); let pk_ok = btree.is_none() && !ch.has_implicit_rowid
                     && ch.primary_key.len() >= sp.0.columns.len() && ch.primary_key.iter().zip(&sp.0.columns).zip(&req_c).all(|((a, b), &rc)| {
@@ -330,12 +363,22 @@ fns! {
                 }
                 if fb { unindexed.push(si); }
             }
+            let can_hash_spec = |sp: &FkSpec<'_>| -> bool {
+                !sp.3.iter().any(|(ov, _)| ov.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_))))
+                    && sp.1.iter().all(|&ri| !matches!(parent.columns[ri].data_type, Dt::Json | Dt::Blob))
+                    && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob))
+                    && !sp.1.iter().zip(&sp.2).any(|(&ri, &ci)| crosses_temporal_str(&parent.columns[ri].data_type, &ch.columns[ci].data_type))
+                    && !sp.3.iter().any(|(ov, _)| {
+                        ov.iter().zip(&sp.2).any(|(d, &ci)| {
+                            (matches!(d, D::Date(_) | D::Timestamp(_)) && !is_temporal_dt(&ch.columns[ci].data_type))
+                                || (matches!(d, D::String(_)) && is_temporal_dt(&ch.columns[ci].data_type))
+                        })
+                    })
+            };
             if !unindexed.is_empty() {
                 let (mut mcols, mut hsets) = (Vec::new(), Vec::with_capacity(unindexed.len())); for &si in &unindexed {
                     let sp = &specs[si]; mcols.extend_from_slice(&sp.2);
-                    let can_hash = !sp.3.iter().any(|(ov, _)| ov.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_))))
-                        && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob));
-                    hsets.push(can_hash.then(|| sp.3.iter().map(|(ov, _)| {
+                    hsets.push(can_hash_spec(sp).then(|| sp.3.iter().map(|(ov, _)| {
                         ov.iter().zip(&sp.1).map(|(v, &ri)| EqKey::from_datum(v, parent.columns[ri].collation)).collect::<Vec<_>>()
                     }).collect::<HashSet<_>>()));
                 }
@@ -364,9 +407,7 @@ fns! {
             } else { Default::default() };
             // O(N+M) FK cascade lookup maps: avoid O(N*M) linear `sp.3.iter().find(...)` per child row!
             let spec_maps: Vec<Option<HashMap<Vec<EqKey>, usize>>> = specs.iter().map(|sp| {
-                let safe = !sp.3.iter().any(|(ov, _)| ov.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_))))
-                    && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob | Dt::Date | Dt::DateTime | Dt::Timestamp | Dt::TimestampFsp(_)));
-                safe.then(|| {
+                can_hash_spec(sp).then(|| {
                     let mut m = HashMap::with_capacity(sp.3.len());
                     for (idx, (ov, _)) in sp.3.iter().enumerate() {
                         let k: Vec<EqKey> = ov.iter().zip(&sp.1).map(|(v, &ri)| EqKey::from_datum(v, parent.columns[ri].collation)).collect();
