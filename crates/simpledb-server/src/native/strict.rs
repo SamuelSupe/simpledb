@@ -8,7 +8,17 @@ use simpledb_storage::{
     backup::{Manifest, Publication, Publisher},
     engine::native::{Action, strict::select},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) struct PrefixResult {
+    pub published: Published,
+    /// Data groups whose strict window was non-empty yet could not advance a single mark
+    /// (e.g. blocked at mark 0 by an unsettled `AsyncOneRtt` prepare or incomplete decision).
+    pub stalled_groups: BTreeSet<u64>,
+    /// `true` iff at least one group reported `needs_cut = true` (e.g. trailing `Catalog`
+    /// or window cap) while advancing a prefix, so the next cycle should run without coalescing.
+    pub pending_cut: bool,
+}
 
 impl Cluster {
     pub(super) async fn accept_publication(&self, publication: Publication) -> DbResult<Published> {
@@ -17,7 +27,7 @@ impl Cluster {
     pub(super) async fn accept_publication_for(
         &self,
         publication: Publication,
-        dirty_groups: Option<&std::collections::BTreeSet<u64>>,
+        dirty_groups: Option<&BTreeSet<u64>>,
     ) -> DbResult<Published> {
         let new_seal = self.optimizations.seal_notify
             && self.spec.dr.mode == simpledb_common::native::Mode::Balanced
@@ -31,16 +41,13 @@ impl Cluster {
             .await?;
         Ok(proof)
     }
-    /// A `None` result requests a normal fenced seal (DDL, checkpoint, or explicit drain).
-    /// Returns `(published, stalled)` where `stalled` is `true` iff non-empty shard windows
-    /// could not advance because an unsettled transaction (e.g. `AsyncOneRtt` prepare or
-    /// incomplete decision) blocked every non-empty prefix at mark 0.
+    /// A `None` result requests a normal fenced seal (DDL, overflow, checkpoint, or explicit drain).
     pub(super) async fn strict_prefix(
         &self,
         r: &Recovery,
         p: &Publisher,
         force: bool,
-    ) -> DbResult<Option<(Published, bool)>> {
+    ) -> DbResult<Option<PrefixResult>> {
         let old = r.active.as_ref().ok_or(DbError::WriterFenced)?;
         let round = old.round.checked_add(1).ok_or(DbError::WriterFenced)?;
         let ids = self.spec.groups().skip(1).collect::<Vec<_>>();
@@ -65,10 +72,22 @@ impl Cluster {
             1024
         };
         let full = force || r.fast_batches >= max_fast;
-        let catalog = windows.values().any(|w| w.needs_cut);
-        let any_marks = windows.values().any(|w| !w.is_empty());
+        let non_empty_groups: BTreeSet<u64> = windows
+            .iter()
+            .filter_map(|(&id, w)| (!w.is_empty()).then_some(id))
+            .collect();
+        let needs_cut_groups: BTreeSet<u64> = windows
+            .iter()
+            .filter_map(|(&id, w)| w.needs_cut.then_some(id))
+            .collect();
+        let catalog = !needs_cut_groups.is_empty();
+        let any_marks = !non_empty_groups.is_empty();
         if !full && !catalog && !any_marks {
-            return Ok(Some((old.clone(), false)));
+            return Ok(Some(PrefixResult {
+                published: old.clone(),
+                stalled_groups: BTreeSet::new(),
+                pending_cut: false,
+            }));
         }
         let (head, previous) = p.latest_cached().await?;
         let tip = head.tip.clone().ok_or(DbError::WriterFenced)?;
@@ -91,7 +110,13 @@ impl Cluster {
                     manifest: previous,
                 })
                 .await
-                .map(|p| Some((p, false)));
+                .map(|published| {
+                    Some(PrefixResult {
+                        published,
+                        stalled_groups: BTreeSet::new(),
+                        pending_cut: false,
+                    })
+                });
         }
         let chosen = if self.baseline.strict {
             simpledb_storage::engine::native::strict::single(&windows, previous.strict.as_ref())?
@@ -107,10 +132,15 @@ impl Cluster {
                 select(&windows, previous.strict.as_ref())?
             }
         };
-        if full || (catalog && chosen.ends.is_empty()) {
+        // Never allow writes on unrelated shards to starve a shard blocked at a `Catalog`,
+        // journal overflow, or prior-round rollback cut boundary.
+        let (blocked_cut, stalled_groups, pending_cut) =
+            classify_prefix(&non_empty_groups, &needs_cut_groups, &chosen.ends);
+        if full || blocked_cut {
             tracing::debug!(
                 full,
                 catalog,
+                blocked_cut,
                 any_marks,
                 trimmed_async_1rtt = chosen.trimmed_async_1rtt,
                 ends = chosen.ends.len(),
@@ -122,16 +152,21 @@ impl Cluster {
             return Ok(None);
         }
         if chosen.ends.is_empty() {
-            if any_marks {
+            if !stalled_groups.is_empty() {
                 tracing::debug!(
                     trimmed_async_1rtt = chosen.trimmed_async_1rtt,
+                    stalled_groups = stalled_groups.len(),
                     open = chosen.open.len(),
                     round = old.round,
                     seq = old.sequence,
                     "strict_prefix stalled on unsettled transaction at window head"
                 );
             }
-            return Ok(Some((old.clone(), any_marks)));
+            return Ok(Some(PrefixResult {
+                published: old.clone(),
+                stalled_groups,
+                pending_cut: false,
+            }));
         }
         let prior = previous.pieces;
         let ends = &chosen.ends;
@@ -183,10 +218,84 @@ impl Cluster {
         if !meta_peer.is_leader_fast() || meta_peer.current_term() != p.authority().grant.term {
             return Err(DbError::WriterFenced);
         }
-        let dirty_groups: std::collections::BTreeSet<u64> = chosen.ends.keys().copied().collect();
+        let dirty_groups: BTreeSet<u64> = chosen.ends.keys().copied().collect();
         let publication = p.publish(manifest, r.limits).await?;
-        self.accept_publication_for(publication, Some(&dirty_groups))
-            .await
-            .map(|p| Some((p, false)))
+        let published = self
+            .accept_publication_for(publication, Some(&dirty_groups))
+            .await?;
+        Ok(Some(PrefixResult {
+            published,
+            stalled_groups,
+            pending_cut,
+        }))
+    }
+}
+
+fn classify_prefix(
+    non_empty_groups: &BTreeSet<u64>,
+    needs_cut_groups: &BTreeSet<u64>,
+    ends: &BTreeMap<u64, (simpledb_common::native::Position, u64)>,
+) -> (bool, BTreeSet<u64>, bool) {
+    let blocked_cut = needs_cut_groups.iter().any(|id| !ends.contains_key(id));
+    let stalled_groups = non_empty_groups
+        .iter()
+        .copied()
+        .filter(|id| !ends.contains_key(id))
+        .collect();
+    let pending_cut = !needs_cut_groups.is_empty();
+    (blocked_cut, stalled_groups, pending_cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_common::native::Position;
+    use uuid::Uuid;
+
+    fn pos(idx: u64) -> (Position, u64) {
+        (
+            Position {
+                group: Uuid::from_u128(4),
+                index: idx,
+                term: 1,
+            },
+            idx,
+        )
+    }
+
+    #[test]
+    fn classify_prefix_detects_partial_shard_stall_and_blocked_cut() {
+        // Shard 2 blocked at Catalog/overflow (empty marks, needs_cut=true) while shard 4 advances:
+        // MUST report blocked_cut=true so shard 4 cannot starve shard 2's full cut.
+        let (blocked, stalled, pending) = classify_prefix(
+            &BTreeSet::from([4]),
+            &BTreeSet::from([2]),
+            &BTreeMap::from([(4, pos(10))]),
+        );
+        assert!(blocked);
+        assert!(stalled.is_empty());
+        assert!(pending);
+
+        // Shards 2 & 3 stalled at mark 0 (non-empty, omitted from ends) while shard 4 advances:
+        // MUST report stalled_groups={2, 3} so publish_worker preserves their stall timer.
+        let (blocked, stalled, pending) = classify_prefix(
+            &BTreeSet::from([2, 3, 4]),
+            &BTreeSet::new(),
+            &BTreeMap::from([(4, pos(11))]),
+        );
+        assert!(!blocked);
+        assert_eq!(stalled, BTreeSet::from([2, 3]));
+        assert!(!pending);
+
+        // Shard 2 has trailing Catalog after a Local prefix and DOES advance in ends:
+        // allows draining the safe prefix immediately while flagging pending_cut=true.
+        let (blocked, stalled, pending) = classify_prefix(
+            &BTreeSet::from([2, 4]),
+            &BTreeSet::from([2]),
+            &BTreeMap::from([(2, pos(5)), (4, pos(12))]),
+        );
+        assert!(!blocked);
+        assert!(stalled.is_empty());
+        assert!(pending);
     }
 }

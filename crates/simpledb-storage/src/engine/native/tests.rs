@@ -1397,3 +1397,137 @@ async fn fast_wave_applies_atomically_folds_hot_keys_and_survives_checkpoint() {
     assert!(m.any_live_row_exists(&[rk_w1.as_ref()], 113).await.unwrap());
     assert!(m.any_live_row_exists(&[rk_w2.as_ref()], 113).await.unwrap());
 }
+
+#[tokio::test]
+async fn strict_journal_overflow_forces_cut_and_rejects_target_past_overflow() {
+    use simpledb_common::native::ClockGuard;
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard { identity: s.identity, revision: 1, exclusive: 10_000_000 };
+    step(&m, 5, Action::ReadFloor { proof: clock, observed: 50_000 }).await.unwrap();
+
+    // Populate the strict journal directly up to the exact overflow boundary (65,535 marks)
+    // and then apply real business commands across the overflow boundary in Balanced mode.
+    {
+        let mut a = m.active.write();
+        for idx in 10u64..(10 + 65_535) {
+            a.state.strict.local(pos(&m, idx), 0);
+        }
+        a.state.cursor.last_changed = 10 + 65_534;
+        a.state.cursor.last_business = 10 + 65_534;
+    }
+    let ov_idx = 10 + 65_535;
+    let inst = Uuid::new_v4();
+    let batch_entry = |ts: u64, key: &'static [u8]| FastWaveEntry {
+        tenant: 1,
+        instance: inst,
+        commit_ts: ts,
+        row_key: Some(B::from_static(key)),
+        row_val: Some(B::from_static(b"val")),
+        receipt_key: B::new(),
+        receipt_val: B::new(),
+        extra_receipts: Vec::new(),
+    };
+    // Index `ov_idx` writes a real Balanced FastWave and trips the sticky Event::Overflow marker.
+    step(
+        &m,
+        ov_idx,
+        Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 0,
+            created_ms: 1000,
+            entries: vec![batch_entry(100_001, b"k_ov1")],
+        },
+    )
+    .await
+    .unwrap();
+    // Index `ov_idx + 1` arrives after overflow.
+    step(
+        &m,
+        ov_idx + 1,
+        Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 1,
+            created_ms: 1001,
+            entries: vec![batch_entry(100_003, b"k_ov2")],
+        },
+    )
+    .await
+    .unwrap();
+
+    // strict_window MUST demand a full cut with empty marks, and strict_target MUST reject
+    // any end >= ov_idx while still validating an already-selected prefix strictly before ov_idx.
+    let w = m.strict_window(3, 1).unwrap();
+    assert!(w.is_empty() && w.needs_cut);
+    assert!(m.strict_target(3, 1, pos(&m, 100), 0).is_ok());
+    assert!(m.strict_target(3, 1, pos(&m, ov_idx), 1).is_err());
+    assert!(m.strict_target(3, 1, pos(&m, ov_idx + 1), 2).is_err());
+
+    // Partial Protect(through = 20_000) frees 20k entries from the journal, yet sticky overflow
+    // MUST remain active so subsequent writes cannot form a silent hole.
+    step(&m, ov_idx + 2, protect(&m, 20_000)).await.unwrap();
+    step(
+        &m,
+        ov_idx + 3,
+        Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 2,
+            created_ms: 1002,
+            entries: vec![batch_entry(100_005, b"k_ov3")],
+        },
+    )
+    .await
+    .unwrap();
+    let w_after_partial = m.strict_window(20_000, 1).unwrap();
+    assert!(
+        w_after_partial.is_empty() && w_after_partial.needs_cut,
+        "partial Protect must never clear sticky journal overflow"
+    );
+    assert!(m.strict_target(20_000, 1, pos(&m, ov_idx + 3), 3).is_err());
+
+    // Full fenced cut (Close -> Seal -> Protect past all dropped indices) clears overflow cleanly.
+    let cut = crate::backup::Cut {
+        identity: s.identity,
+        at: Position { group: m.meta, index: 10, term: 1 },
+        round: 1,
+        timestamp: 200_000,
+        layout: 1,
+        schema: 1,
+        groups: BTreeMap::from([(m.group.id, m.group.uuid)]),
+    };
+    step(&m, ov_idx + 4, Action::Close(cut.clone())).await.unwrap();
+    step(&m, ov_idx + 5, Action::Seal(cut)).await.unwrap();
+    step(&m, ov_idx + 6, protect(&m, ov_idx + 5)).await.unwrap();
+    step(
+        &m,
+        ov_idx + 7,
+        Action::FastWave {
+            round: 2,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 3,
+            created_ms: 1003,
+            entries: vec![batch_entry(200_001, b"k_r2")],
+        },
+    )
+    .await
+    .unwrap();
+    let w_r2 = m.strict_window(ov_idx + 5, 2).unwrap();
+    assert_eq!(w_r2.len(), 1);
+    assert!(!w_r2.needs_cut);
+}

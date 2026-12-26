@@ -102,8 +102,16 @@ fn fill_receipt_key_prefix(tid: TenantId, buf: &mut [u8; 53]) {
 }
 
 #[inline]
-fn encode_hex_u128(v: u128, out: &mut [u8]) {
-    let bytes = v.to_be_bytes();
+fn next_fast_v4_bytes() -> [u8; 16] {
+    let mut bytes = next_fast_u128().to_be_bytes();
+    // Stamp RFC 4122 UUIDv4 version (0100) and variant (10xx) bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+#[inline]
+fn encode_hex_bytes(bytes: &[u8; 16], out: &mut [u8]) {
     for (i, &b) in bytes.iter().enumerate() {
         out[i * 2] = HEX[(b >> 4) as usize];
         out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
@@ -120,8 +128,8 @@ fn choose_slice(tid: TenantId, initial: &str, preferred: impl Fn(&[u8]) -> bool)
     let mut buf = [0u8; 53];
     fill_receipt_key_prefix(tid, &mut buf);
     for _ in 0..512 {
-        let v = next_fast_u128();
-        encode_hex_u128(v, &mut buf[21..53]);
+        let bytes = next_fast_v4_bytes();
+        encode_hex_bytes(&bytes, &mut buf[21..53]);
         if preferred(&buf) {
             let cand = std::str::from_utf8(&buf[21..53]).expect("ascii hex").to_owned();
             debug_assert_eq!(key(tid, &cand).as_ref(), &buf[..]);
@@ -135,7 +143,7 @@ fn choose(tid: TenantId, initial: &str, preferred: impl Fn(&Bytes) -> bool) -> S
     if !preferred(&key(tid, initial)) {
         for _ in 0..512 {
             let mut hex = [0u8; 32];
-            encode_hex_u128(next_fast_u128(), &mut hex);
+            encode_hex_bytes(&next_fast_v4_bytes(), &mut hex);
             let candidate = std::str::from_utf8(&hex).expect("ascii hex");
             if preferred(&key(tid, candidate)) {
                 return candidate.to_owned();
@@ -209,6 +217,65 @@ mod tests {
                 assert_eq!(placed, key(7, &final_id));
             })
             .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn placed_receipts_preserve_rfc4122_uuid_v4_bits() {
+        use sha2::{Digest, Sha256};
+        let assert_v4 = |hex_id: &str| {
+            let parsed = Uuid::parse_str(hex_id).expect("valid 32-char hex UUID");
+            assert_eq!(
+                parsed.get_version(),
+                Some(uuid::Version::Random),
+                "receipt {hex_id} must be UUIDv4"
+            );
+            assert_eq!(
+                parsed.get_variant(),
+                uuid::Variant::RFC4122,
+                "receipt {hex_id} must use RFC4122 variant"
+            );
+        };
+        for i in 0..256u16 {
+            let target = i % 12;
+            scope(async move {
+                let original = generate(true);
+                assert_v4(&original);
+                let receipt = current().unwrap();
+                let placed = receipt.place_slice(7, |k| {
+                    let h = Sha256::digest(k);
+                    (u16::from_be_bytes([h[0], h[1]]) % 12) == target
+                });
+                let final_id = response_id(&original).unwrap();
+                assert_v4(&final_id);
+                assert_eq!(placed, key(7, &final_id));
+            })
+            .await;
+            scope(async move {
+                let original = generate(true);
+                let receipt = current().unwrap();
+                let placed = receipt.place(7, |k| {
+                    let h = Sha256::digest(k);
+                    (u16::from_be_bytes([h[0], h[1]]) % 12) == target
+                });
+                let final_id = response_id(&original).unwrap();
+                assert_v4(&final_id);
+                assert_eq!(placed, key(7, &final_id));
+            })
+            .await;
+        }
+        fn shard_of(k: &[u8]) -> u64 {
+            let h = Sha256::digest(k);
+            2 + u64::from(u16::from_be_bytes([h[0], h[1]]) % 12)
+        }
+        for i in 0..64u64 {
+            let idem = format!("idem-{i}");
+            let bound = scope_with_placement(shard_of, async { generate_bound(7, &idem) }).await;
+            assert_v4(&bound);
+            assert_eq!(
+                shard_of(&codec::encode_idem_key(7, &idem)),
+                shard_of(&key(7, &bound))
+            );
         }
     }
 }

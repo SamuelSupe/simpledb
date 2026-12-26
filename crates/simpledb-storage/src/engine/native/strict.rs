@@ -34,20 +34,23 @@ enum Event {
     Wave(Vec<Event>),
     // Catalog changes require an atomic M + all-D cut.
     Catalog,
+    // Sticky journal overflow marker storing the highest Raft index dropped behind it.
+    // Appended at the end of `Event` so bincode decoding of existing snapshots remains compatible.
+    Overflow(u64),
 }
 impl Event {
     fn needs_cut(&self, round: u64) -> bool {
         match self {
             Self::Decision(d, _) => d.applied.round != round,
-            Self::Catalog => true,
+            Self::Catalog | Self::Overflow(_) => true,
             Self::Wave(evs) => evs.iter().any(|e| e.needs_cut(round)),
             Self::Local | Self::Prepare(_) => false,
         }
     }
-    fn has_catalog(&self) -> bool {
+    fn blocks_incremental(&self) -> bool {
         match self {
-            Self::Catalog => true,
-            Self::Wave(evs) => evs.iter().any(Self::has_catalog),
+            Self::Catalog | Self::Overflow(_) => true,
+            Self::Wave(evs) => evs.iter().any(Self::blocks_incremental),
             _ => false,
         }
     }
@@ -56,7 +59,7 @@ impl Event {
             Self::Local => true,
             Self::Prepare(p) => !p.async_1rtt,
             Self::Wave(evs) => evs.iter().all(Self::is_local_or_prepare),
-            Self::Decision(_, _) | Self::Catalog => false,
+            Self::Decision(_, _) | Self::Catalog | Self::Overflow(_) => false,
         }
     }
 }
@@ -66,10 +69,26 @@ struct Mark {
     lsn: u64,
     event: Event,
 }
+const MAX_JOURNAL_MARKS: usize = 65536;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Journal(BTreeMap<u64, Mark>);
 impl Journal {
+    fn has_overflow(&self) -> bool {
+        self.0
+            .last_key_value()
+            .is_some_and(|(_, m)| matches!(m.event, Event::Overflow(_)))
+    }
     fn add(&mut self, at: Position, lsn: u64, event: Event) {
+        if self.has_overflow() {
+            if let Some(mut entry) = self.0.last_entry() {
+                let m = entry.get_mut();
+                if let Event::Overflow(last_dropped) = &mut m.event {
+                    *last_dropped = (*last_dropped).max(at.index);
+                }
+                m.lsn = lsn;
+            }
+            return;
+        }
         if let Some(existing) = self.0.get_mut(&at.index) {
             existing.lsn = lsn;
             match (&mut existing.event, event) {
@@ -82,13 +101,38 @@ impl Journal {
                     *prev = Event::Wave(vec![first, ev]);
                 }
             }
-        } else if self.0.len() < 65536 {
+        } else if self.0.len() + 1 < MAX_JOURNAL_MARKS {
             self.0.insert(at.index, Mark { at, lsn, event });
+        } else {
+            // Reserve the final slot for a sticky overflow barrier so later marks
+            // cannot insert past a dropped index after partial `published()` calls.
+            self.0.insert(
+                at.index,
+                Mark {
+                    at,
+                    lsn,
+                    event: Event::Overflow(at.index),
+                },
+            );
         }
     }
     pub(super) fn published(&mut self, through: u64) {
+        let mut carried_overflow = None;
         while self.0.first_key_value().is_some_and(|(i, _)| *i <= through) {
-            self.0.pop_first();
+            let (_, mark) = self.0.pop_first().unwrap();
+            if let Event::Overflow(last_dropped) = mark.event
+                && last_dropped > through
+            {
+                carried_overflow = Some((mark, last_dropped));
+            }
+        }
+        if let Some((mut mark, last_dropped)) = carried_overflow {
+            // Preserve the sticky barrier when writes beyond `through` (e.g. next-round
+            // writes arriving between Seal and Protect) were dropped while overflowed.
+            let anchor = through.saturating_add(1);
+            mark.at.index = anchor;
+            mark.event = Event::Overflow(last_dropped);
+            self.0.insert(anchor, mark);
         }
     }
     pub(super) fn local(&mut self, at: Position, lsn: u64) {
@@ -130,7 +174,7 @@ impl Journal {
         self.add(at, lsn, event)
     }
     pub(super) fn full(&self) -> bool {
-        self.0.len() >= 65536
+        self.0.len() + 1 >= MAX_JOURNAL_MARKS || self.has_overflow()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,7 +252,7 @@ impl DataMachine {
             || s.strict
                 .0
                 .range((after + 1)..=end.index)
-                .any(|(_, m)| m.event.has_catalog())
+                .any(|(_, m)| m.event.blocks_incremental())
         {
             return Err(E::WriterFenced);
         }
@@ -267,7 +311,7 @@ fn index_event<'a>(
 ) -> R<()> {
     match ev {
         Event::Local => Ok(()),
-        Event::Catalog => Err(E::WriterFenced),
+        Event::Catalog | Event::Overflow(_) => Err(E::WriterFenced),
         Event::Prepare(p) => {
             if p.receipt.applied.position != mark_at
                 || prior.is_some_and(|o| o.contains_key(&(id, p.receipt.id)))
@@ -983,6 +1027,280 @@ mod tests {
         );
     }
 
+    #[test]
+    fn journal_overflow_stays_sticky_across_protect_without_holes() {
+        let mut j = Journal::default();
+        // Fill 65,535 valid marks (indices 1..=65535); the final slot (65536) turns into Event::Overflow.
+        for i in 1..=(MAX_JOURNAL_MARKS as u64 - 1) {
+            j.local(at(2, i), i);
+        }
+        assert_eq!(j.0.len(), MAX_JOURNAL_MARKS - 1);
+        assert!(j.full());
+        assert!(!j.has_overflow());
+
+        // Same-index Wave merge on the 65,535th mark still succeeds without overflowing.
+        j.local(at(2, MAX_JOURNAL_MARKS as u64 - 1), MAX_JOURNAL_MARKS as u64);
+        assert!(!j.has_overflow());
+
+        // Mark 65,536 triggers sticky Event::Overflow(65536).
+        let ov_idx = MAX_JOURNAL_MARKS as u64;
+        j.add(at(2, ov_idx), ov_idx, Event::Prepare(prewrite(2, 2, 701, ov_idx, true)));
+        assert!(j.has_overflow());
+        assert!(j.full());
+        assert!(matches!(j.0[&ov_idx].event, Event::Overflow(x) if x == ov_idx));
+
+        // Subsequent marks (AsyncOneRtt prepare + Catalog) are NOT inserted; last_dropped tracks them.
+        j.add(at(2, ov_idx + 1), ov_idx + 1, Event::Prepare(prewrite(2, 2, 702, ov_idx + 1, true)));
+        j.catalog(at(2, ov_idx + 2), ov_idx + 2);
+        assert!(!j.0.contains_key(&(ov_idx + 1)));
+        assert!(!j.0.contains_key(&(ov_idx + 2)));
+        assert!(matches!(j.0[&ov_idx].event, Event::Overflow(x) if x == ov_idx + 2));
+
+        // Partial Action::Protect(16384) shrinks len well below 65536, yet overflow MUST stay sticky
+        // so subsequent indices cannot insert past dropped indices (no silent hole!).
+        j.published(16_384);
+        assert!(j.0.len() < MAX_JOURNAL_MARKS);
+        assert!(j.has_overflow());
+        assert!(j.full());
+        j.local(at(2, ov_idx + 3), ov_idx + 3);
+        assert!(!j.0.contains_key(&(ov_idx + 3)));
+        assert!(matches!(j.0[&ov_idx].event, Event::Overflow(x) if x == ov_idx + 3));
+
+        // Simulate Round R Seal at ov_idx + 4 followed by a Round R+1 write at ov_idx + 5
+        // arriving BEFORE Action::Protect(ov_idx + 4): published(ov_idx + 4) MUST re-anchor
+        // the overflow at ov_idx + 5 so ov_idx + 6 cannot create a hole in Round R+1.
+        j.local(at(2, ov_idx + 5), ov_idx + 5);
+        j.published(ov_idx + 4);
+        assert!(j.has_overflow());
+        assert!(j.full());
+        assert_eq!(j.0.len(), 1);
+        assert!(matches!(j.0[&(ov_idx + 5)].event, Event::Overflow(x) if x == ov_idx + 5));
+        j.local(at(2, ov_idx + 6), ov_idx + 6);
+        assert!(!j.0.contains_key(&(ov_idx + 6)));
+        assert!(matches!(j.0[&(ov_idx + 5)].event, Event::Overflow(x) if x == ov_idx + 6));
+
+        // Full cut Protect past last_dropped clears overflow completely and normal tracking resumes.
+        j.published(ov_idx + 8);
+        assert!(!j.has_overflow());
+        assert!(!j.full());
+        assert!(j.0.is_empty());
+        j.local(at(2, ov_idx + 9), ov_idx + 9);
+        assert!(matches!(j.0[&(ov_idx + 9)].event, Event::Local));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_select_multi_delta_with_prior_and_async_1rtt_waves(
+            // Delta-1 open Protocol::Two prepares across shards {2, 3, 4} (carried in `prior`),
+            // followed by Delta-2 events that settle some prior txs (commit or abort), pack waves,
+            // and interleave settled/unsettled AsyncOneRtt & Two transactions.
+            prior_specs in proptest::collection::vec(
+                (
+                    2u64..=4u64,       // primary
+                    0u8..2u8,          // secondary offset
+                    proptest::bool::ANY, // sec_also_prepared_in_prior
+                    0u8..3u8,          // delta2_action: 0=stay open, 1=commit complete, 2=abort complete
+                ),
+                1..=4,
+            ),
+            new_specs in proptest::collection::vec(
+                (
+                    2u64..=4u64,       // primary
+                    0u8..2u8,          // secondary offset
+                    proptest::bool::ANY, // async_1rtt
+                    proptest::bool::ANY, // is_commit
+                    0u8..5u8,          // stage
+                    proptest::bool::ANY, // pack_into_wave_with_prev
+                ),
+                1..=8,
+            ),
+        ) {
+            let mut prior = Open::new();
+            let mut journals: BTreeMap<u64, Journal> =
+                BTreeMap::from([(2, Journal::default()), (3, Journal::default()), (4, Journal::default())]);
+            let mut next_idx: BTreeMap<u64, u64> = BTreeMap::from([(2, 10), (3, 10), (4, 10)]);
+
+            let push_ev = |journals: &mut BTreeMap<u64, Journal>,
+                           next_idx: &mut BTreeMap<u64, u64>,
+                           g: u64,
+                           ev: Event,
+                           same_idx: bool|
+             -> u64 {
+                let idx = if same_idx && *next_idx.get(&g).unwrap() > 10 {
+                    *next_idx.get(&g).unwrap() - 1
+                } else {
+                    let cur = *next_idx.get(&g).unwrap();
+                    *next_idx.get_mut(&g).unwrap() = cur + 1;
+                    cur
+                };
+                journals.get_mut(&g).unwrap().add(at(g, idx), idx, ev);
+                idx
+            };
+
+            // Seed `prior` with non-AsyncOneRtt prepares (indices 1..=8 in prior delta).
+            for (i, (prim, sec_off, both_prepped, action)) in prior_specs.into_iter().enumerate() {
+                let tx_num = 2000u128 + i as u128;
+                let sec = 2 + ((prim - 2 + 1 + u64::from(sec_off)) % 3);
+                prior.insert((prim, Uuid::from_u128(tx_num)), prewrite(prim, prim, tx_num, i as u64 + 1, false));
+                if both_prepped {
+                    prior.insert((sec, Uuid::from_u128(tx_num)), prewrite(sec, prim, tx_num, i as u64 + 1, false));
+                }
+                match action {
+                    0 => {}
+                    1 => {
+                        if !both_prepped {
+                            let s_idx = *next_idx.get(&sec).unwrap();
+                            *next_idx.get_mut(&sec).unwrap() = s_idx + 1;
+                            journals.get_mut(&sec).unwrap().add(
+                                at(sec, s_idx),
+                                s_idx,
+                                Event::Prepare(prewrite(sec, prim, tx_num, s_idx, false)),
+                            );
+                        }
+                        let d_idx = *next_idx.get(&prim).unwrap();
+                        *next_idx.get_mut(&prim).unwrap() = d_idx + 1;
+                        let dec = Decision {
+                            tx: Uuid::from_u128(tx_num),
+                            primary: prim,
+                            members: vec![prim, sec],
+                            commit: Some(201),
+                            applied: Applied {
+                                identity: Identity { cluster_uuid: Uuid::from_u128(18), generation: 1 },
+                                position: at(prim, d_idx),
+                                digest: [tx_num as u8; 32],
+                                round: 1,
+                            },
+                        };
+                        journals.get_mut(&prim).unwrap().add(at(prim, d_idx), d_idx, Event::Decision(dec.clone(), false));
+                        push_ev(&mut journals, &mut next_idx, sec, Event::Decision(dec.clone(), true), false);
+                        push_ev(&mut journals, &mut next_idx, prim, Event::Decision(dec, true), false);
+                    }
+                    _ => {
+                        let d_idx = *next_idx.get(&prim).unwrap();
+                        *next_idx.get_mut(&prim).unwrap() = d_idx + 1;
+                        let dec = Decision {
+                            tx: Uuid::from_u128(tx_num),
+                            primary: prim,
+                            members: vec![prim, sec],
+                            commit: None,
+                            applied: Applied {
+                                identity: Identity { cluster_uuid: Uuid::from_u128(18), generation: 1 },
+                                position: at(prim, d_idx),
+                                digest: [tx_num as u8; 32],
+                                round: 1,
+                            },
+                        };
+                        journals.get_mut(&prim).unwrap().add(at(prim, d_idx), d_idx, Event::Decision(dec.clone(), false));
+                        push_ev(&mut journals, &mut next_idx, sec, Event::Decision(dec.clone(), true), false);
+                        push_ev(&mut journals, &mut next_idx, prim, Event::Decision(dec, true), false);
+                    }
+                }
+            }
+
+            // Interleave new AsyncOneRtt & Two transactions, optionally packing marks into Wave events.
+            for (i, (prim, sec_off, async_1rtt, is_commit, stage, pack_wave)) in new_specs.into_iter().enumerate() {
+                let tx_num = 3000u128 + i as u128;
+                let sec = 2 + ((prim - 2 + 1 + u64::from(sec_off)) % 3);
+                let p_idx = if pack_wave && *next_idx.get(&prim).unwrap() > 10 {
+                    *next_idx.get(&prim).unwrap() - 1
+                } else {
+                    let cur = *next_idx.get(&prim).unwrap();
+                    *next_idx.get_mut(&prim).unwrap() = cur + 1;
+                    cur
+                };
+                journals.get_mut(&prim).unwrap().add(
+                    at(prim, p_idx),
+                    p_idx,
+                    Event::Prepare(prewrite(prim, prim, tx_num, p_idx, async_1rtt)),
+                );
+                if stage >= 1 {
+                    let s_idx = if pack_wave && *next_idx.get(&sec).unwrap() > 10 {
+                        *next_idx.get(&sec).unwrap() - 1
+                    } else {
+                        let cur = *next_idx.get(&sec).unwrap();
+                        *next_idx.get_mut(&sec).unwrap() = cur + 1;
+                        cur
+                    };
+                    journals.get_mut(&sec).unwrap().add(
+                        at(sec, s_idx),
+                        s_idx,
+                        Event::Prepare(prewrite(sec, prim, tx_num, s_idx, async_1rtt)),
+                    );
+                }
+                if stage >= 2 {
+                    let d_idx = *next_idx.get(&prim).unwrap();
+                    *next_idx.get_mut(&prim).unwrap() = d_idx + 1;
+                    let dec = Decision {
+                        tx: Uuid::from_u128(tx_num),
+                        primary: prim,
+                        members: vec![prim, sec],
+                        commit: if is_commit { Some(301) } else { None },
+                        applied: Applied {
+                            identity: Identity { cluster_uuid: Uuid::from_u128(18), generation: 1 },
+                            position: at(prim, d_idx),
+                            digest: [tx_num as u8; 32],
+                            round: 1,
+                        },
+                    };
+                    journals.get_mut(&prim).unwrap().add(at(prim, d_idx), d_idx, Event::Decision(dec.clone(), false));
+                    if stage >= 3 {
+                        push_ev(&mut journals, &mut next_idx, sec, Event::Decision(dec.clone(), true), pack_wave);
+                    }
+                    if stage >= 4 {
+                        push_ev(&mut journals, &mut next_idx, prim, Event::Decision(dec, true), pack_wave);
+                    }
+                }
+            }
+
+            let windows: BTreeMap<u64, Window> = journals
+                .into_iter()
+                .map(|(g, j)| {
+                    (
+                        g,
+                        Window {
+                            needs_cut: false,
+                            installed: 9,
+                            marks: j.0.into_values().collect(),
+                        },
+                    )
+                })
+                .collect();
+            let sel = select(&windows, Some(&prior)).unwrap();
+            // INVARIANT 1 (BUG-C1): ZERO unsettled AsyncOneRtt prepares in `sel.open`.
+            proptest::prop_assert!(sel.open.values().all(|p| !p.async_1rtt));
+            // INVARIANT 2 (`Rebuild::extend` replay with unchanged shards omitted & non-empty prior).
+            let truncated: BTreeMap<u64, Window> = sel
+                .ends
+                .iter()
+                .map(|(&g, &(pos, _))| {
+                    let w = &windows[&g];
+                    let marks: Vec<Mark> = w
+                        .marks
+                        .iter()
+                        .take_while(|m| m.at.index <= pos.index)
+                        .cloned()
+                        .collect();
+                    (
+                        g,
+                        Window {
+                            needs_cut: false,
+                            installed: 9,
+                            marks,
+                        },
+                    )
+                })
+                .collect();
+            let replay = select(&truncated, Some(&prior)).unwrap();
+            proptest::prop_assert_eq!(&replay.ends, &sel.ends);
+            proptest::prop_assert_eq!(&replay.open, &sel.open);
+            // INVARIANT 3: Exact equivalence with naive O(N^2) fixed-point oracle.
+            let naive = naive_select_oracle(&windows, Some(&prior)).unwrap();
+            proptest::prop_assert_eq!(sel.ends, naive.ends);
+            proptest::prop_assert_eq!(sel.open, naive.open);
+            proptest::prop_assert_eq!(sel.trimmed_async_1rtt, naive.trimmed_async_1rtt);
+        }
+    }
+
     fn naive_select_oracle(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Selection> {
         #[derive(Default)]
         struct NaiveSeen<'a> {
@@ -1001,7 +1319,7 @@ mod tests {
         ) -> R<()> {
             match ev {
                 Event::Local => Ok(()),
-                Event::Catalog => Err(E::WriterFenced),
+                Event::Catalog | Event::Overflow(_) => Err(E::WriterFenced),
                 Event::Prepare(p) => {
                     if p.receipt.applied.position != mark_at
                         || chosen.open.insert((id, p.receipt.id), p.clone()).is_some()

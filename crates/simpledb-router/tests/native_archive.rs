@@ -41,14 +41,14 @@ impl Drop for Pause {
 async fn write(
     c: &TxnRouter,
     id: u64,
-    k: &'static str,
+    k: &str,
     v: Bytes,
 ) -> simpledb_common::DbResult<u64> {
     let snap = c.cluster.snapshot(0, None, false).await?;
     let w = BTreeMap::from([(
         id,
         vec![WriteOp::Put {
-            key: k.into(),
+            key: k.to_owned().into(),
             value: v,
         }],
     )]);
@@ -934,5 +934,441 @@ async fn sealed_restore_copies_sst_and_discards_only_an_undecided_prewrite() {
         .unwrap();
     assert!(ts >= source.head.limits.timestamp);
     drop(router);
+    support::teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires private SIMPLEDB_TEST_S3"]
+async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_restore() {
+    use simpledb_server::{
+        internal_dist::native::CommitFastOutcome,
+        native::{self, Isolation, inspect_archive, restore_native},
+    };
+    use simpledb_storage::engine::native::transaction::Protocol;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
+        s.dr.interval_ms = 120;
+    })
+    .await;
+    let meta_leader = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let coord = nodes[&2].cluster.clone();
+
+    // Run 24 concurrent cross-shard `Protocol::AsyncOneRtt` 2PC transactions across shards
+    // {2, 3, 4} while Balanced `strict_prefix` incremental archiving runs continuously.
+    let mut expected_keys: BTreeMap<u64, Vec<(String, String)>> = BTreeMap::new();
+    let mut finalize_tasks = Vec::new();
+    let mut tx_tasks = Vec::new();
+    for i in 0..24u32 {
+        let coord = coord.clone();
+        let g_a = 2 + u64::from(i % 3);
+        let g_b = 2 + u64::from((i + 1) % 3);
+        let k_a = format!("a1rtt-{i}-a");
+        let k_b = format!("a1rtt-{i}-b");
+        let val = format!("val-{i}");
+        expected_keys.entry(g_a).or_default().push((k_a.clone(), val.clone()));
+        expected_keys.entry(g_b).or_default().push((k_b.clone(), val.clone()));
+        tx_tasks.push(tokio::spawn(async move {
+            let router = TxnRouter::new(coord.clone());
+            for _attempt in 0..10 {
+                let snap = coord.snapshot(0, None, false).await.unwrap();
+                let writes = BTreeMap::from([
+                    (
+                        g_a,
+                        vec![WriteOp::Put {
+                            key: k_a.clone().into(),
+                            value: val.clone().into(),
+                        }],
+                    ),
+                    (
+                        g_b,
+                        vec![WriteOp::Put {
+                            key: k_b.clone().into(),
+                            value: val.clone().into(),
+                        }],
+                    ),
+                ]);
+                let mut plan = router.plan(&snap, 1, g_a, vec![1], &writes).unwrap();
+                plan.protocol = Protocol::AsyncOneRtt;
+                match coord.commit_statement_1rtt(&plan, writes, false, None).await {
+                    Ok(CommitFastOutcome::AsyncOneRtt {
+                        plan,
+                        commit_ts,
+                        prepared,
+                    }) => {
+                        return Some((plan, commit_ts, prepared));
+                    }
+                    Ok(CommitFastOutcome::Decided(v, _)) if v.commit.is_some() => {
+                        return None;
+                    }
+                    Ok(CommitFastOutcome::Decided(v, _)) => {
+                        panic!("unexpected aborted AsyncOneRtt tx {i}: {v:?}");
+                    }
+                    Err(e) if e.is_retryable() => {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(e) => panic!("unexpected AsyncOneRtt error for tx {i}: {e:?}"),
+                }
+            }
+            panic!("tx {i} exhausted retries");
+        }));
+    }
+    for task in tx_tasks {
+        if let Some((plan, commit_ts, prepared)) = task.await.unwrap() {
+            let c = coord.clone();
+            finalize_tasks.push(tokio::spawn(async move {
+                c.finalize_async_1rtt(&plan, commit_ts, prepared)
+                    .await
+                    .unwrap();
+            }));
+        }
+    }
+    for f in finalize_tasks {
+        f.await.unwrap();
+    }
+
+    // Wait for Balanced incremental `strict_prefix` to publish all 24 settled AsyncOneRtt txs.
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let mut all_done = true;
+            for g in [2, 3, 4] {
+                if let Ok(DataReply::Progress(_, f)) = meta_leader.read_group(g, DataRead::Progress).await {
+                    all_done &= f.lsn >= 16 && f.protected_index >= f.last_business;
+                } else {
+                    all_done = false;
+                }
+            }
+            let r = meta_leader.recovery().await.unwrap();
+            if all_done && r.active.as_ref().is_some_and(|a| a.sequence >= 2) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Balanced incremental archiving did not advance over settled AsyncOneRtt writes");
+
+    // Verify offline replay of the multi-delta Balanced chain has ZERO BUG-C1 violations.
+    let delta_plan = inspect_archive(&s.dr.root).await.unwrap();
+    assert_eq!(delta_plan.unresolved_prepares, 0);
+    assert!(delta_plan.transactions >= 24);
+    let delta_rebuilt = replay_archive(s.clone()).await.unwrap();
+    for (&g, kvs) in &expected_keys {
+        let view = delta_rebuilt.groups[&g].view();
+        for (k, v) in kvs {
+            assert_eq!(
+                view.get_raw(k.as_bytes(), view.limit()).await.unwrap().unwrap(),
+                v.as_bytes()
+            );
+        }
+    }
+
+    // Roll a clean base, compact local logs, write one more AsyncOneRtt tail tx, and let
+    // incremental archiving cover the tail as well.
+    let base_proof = meta_leader.roll_base().await.unwrap();
+    assert!(!base_proof.strict_delta);
+    for n in nodes.values() {
+        n.cluster.compact_published().await.unwrap();
+    }
+    {
+        let router = TxnRouter::new(coord.clone());
+        let snap = coord.snapshot(0, None, false).await.unwrap();
+        let writes = BTreeMap::from([
+            (2, vec![WriteOp::Put { key: "tail-a".into(), value: "after-base".into() }]),
+            (3, vec![WriteOp::Put { key: "tail-b".into(), value: "after-base".into() }]),
+        ]);
+        let mut plan = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+        plan.protocol = Protocol::AsyncOneRtt;
+        match coord.commit_statement_1rtt(&plan, writes, false, None).await.unwrap() {
+            CommitFastOutcome::AsyncOneRtt { plan, commit_ts, prepared } => {
+                coord.finalize_async_1rtt(&plan, commit_ts, prepared).await.unwrap();
+            }
+            CommitFastOutcome::Decided(v, _) => assert!(v.commit.is_some()),
+        }
+        expected_keys.entry(2).or_default().push(("tail-a".into(), "after-base".into()));
+        expected_keys.entry(3).or_default().push(("tail-b".into(), "after-base".into()));
+    }
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let r = meta_leader.recovery().await.unwrap();
+            if r.active.as_ref().is_some_and(|a| a.sequence > base_proof.sequence)
+                && [2, 3].into_iter().all(|g| {
+                    meta_leader
+                        .local_machine(g)
+                        .is_ok_and(|m| {
+                            let f = m.cursor();
+                            f.protected_index >= f.last_business
+                        })
+                })
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("post-base AsyncOneRtt tail was not archived");
+
+    // Capture source table digests before shutting down and running DR restore.
+    let pre_restore = replay_archive(s.clone()).await.unwrap();
+    let mut source_digests = BTreeMap::new();
+    for (&g, machine) in &pre_restore.groups {
+        source_digests.insert(g, machine.audit_view().await.unwrap());
+    }
+    drop(coord);
+    drop(meta_leader);
+    support::teardown(root, nodes).await;
+
+    let report = inspect_archive(&s.dr.root).await.unwrap();
+    assert_eq!(report.unresolved_prepares, 0);
+    let mut next = (*support::spec()).clone();
+    next.nodes.truncate(3);
+    next.nodes.iter_mut().for_each(|n| n.store_id = Uuid::new_v4());
+    next.bootstrap_id = Uuid::new_v4();
+    next.identity = s.identity.successor().unwrap();
+    next.dr.mode = Mode::Balanced;
+    next.dr.root = format!("{}/{}", std::env::var("SIMPLEDB_TEST_S3").unwrap(), Uuid::new_v4());
+    let next = Arc::new(next);
+    let job = Uuid::new_v4();
+    let proof = Isolation {
+        source: s.identity,
+        job_id: job,
+        manifest: report.manifest.clone(),
+        authority: "async-1rtt dr test".into(),
+        ingress_disabled: true,
+        writers_disabled: true,
+        publishers_disabled: true,
+        deletes_disabled: true,
+    };
+    let restored = restore_native(&s.dr.root, next.clone(), job, proof)
+        .await
+        .unwrap();
+    assert_eq!(restored.tables, source_digests);
+
+    let root2 = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let mut gen2 = BTreeMap::new();
+    for i in 1..=3 {
+        gen2.insert(i, native::start(support::config(&next, &root2, i, true)).await.unwrap());
+    }
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(r) = gen2[&1].cluster.recovery().await
+                && r.active.is_some()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rebuilt2 = replay_archive(next.clone()).await.unwrap();
+    for (&g, kvs) in &expected_keys {
+        let view = rebuilt2.groups[&g].view();
+        for (k, v) in kvs {
+            assert_eq!(
+                view.get_raw(k.as_bytes(), view.limit()).await.unwrap().unwrap(),
+                v.as_bytes()
+            );
+        }
+    }
+    let router2 = TxnRouter::new(gen2[&1].cluster.clone());
+    let post_ts = write(&router2, 2, "post-dr", "live".into()).await.unwrap();
+    assert!(post_ts >= pre_restore.head.limits.timestamp);
+    drop(router2);
+    support::teardown(root2, gen2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires private SIMPLEDB_TEST_S3"]
+async fn balanced_partial_shard_stall_unsettled_async_1rtt_triggers_bounded_fallback_and_settles() {
+    use simpledb_server::native::inspect_archive;
+    use simpledb_storage::engine::native::transaction::Protocol;
+    use std::sync::Arc;
+
+    // Use production-scale Balanced interval (>= 150ms) so `coalesce_balanced = true` is also exercised.
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
+        s.dr.interval_ms = 200;
+    })
+    .await;
+    let meta_leader = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let coord = nodes[&2].cluster.clone();
+    let router = TxnRouter::new(coord.clone());
+
+    // Case A: Crashed coordinator leaves an ALL-PREPARED `AsyncOneRtt` tx on shards {2, 3}
+    // with long TTL (`+120s`) so only bounded stall fallback in `publish_worker` can settle it.
+    let snap = coord.snapshot(0, None, false).await.unwrap();
+    let writes_commit = BTreeMap::from([
+        (2, vec![WriteOp::Put { key: "stall-commit-2".into(), value: "durable".into() }]),
+        (3, vec![WriteOp::Put { key: "stall-commit-3".into(), value: "durable".into() }]),
+    ]);
+    let mut plan_commit = router.plan(&snap, 1, 2, vec![1], &writes_commit).unwrap();
+    plan_commit.protocol = Protocol::AsyncOneRtt;
+    plan_commit.resolve_after_ms += 120_000;
+    let prepared = coord
+        .prepare_transaction(&plan_commit, writes_commit)
+        .await
+        .unwrap();
+    let expected_commit_ts = plan_commit.validate_prepares(&prepared).unwrap();
+
+    // Case B: Crashed coordinator leaves a HALF-PREPARED `AsyncOneRtt` tx on shard 2 ONLY
+    // (missing shard 3) -> MUST deterministically abort on bounded stall fallback.
+    let writes_abort = BTreeMap::from([
+        (2, vec![WriteOp::Put { key: "stall-abort-2".into(), value: "rolled-back".into() }]),
+        (3, vec![WriteOp::Put { key: "stall-abort-3".into(), value: "rolled-back".into() }]),
+    ]);
+    let mut plan_abort = router.plan(&snap, 1, 2, vec![1], &writes_abort).unwrap();
+    plan_abort.protocol = Protocol::AsyncOneRtt;
+    plan_abort.resolve_after_ms += 120_000;
+    coord
+        .start_participant(2, &plan_abort, writes_abort[&2].clone())
+        .await
+        .unwrap();
+    drop(snap);
+
+    // Continuously write to UNRELATED shard 4 every 250ms while shards 2 & 3 are stalled!
+    // Before the Bug #2a fix, shard 4's advancing sequence reset `stalled_since = None` on every
+    // batch, starving shards 2 & 3's 5s stall fallback indefinitely.
+    let writer_router = TxnRouter::new(nodes[&3].cluster.clone());
+    let writer_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_done = writer_stop.clone();
+    let shard4_writer = tokio::spawn(async move {
+        let mut n = 0u64;
+        while !writer_done.load(std::sync::atomic::Ordering::Acquire) {
+            let key = format!("g4-keepalive-{n}");
+            let _ = write(&writer_router, 4, &key, format!("v{n}").into()).await;
+            n += 1;
+            sleep(Duration::from_millis(250)).await;
+        }
+        n
+    });
+
+    // Wait for `publish_worker`'s bounded 5s stall fallback to run a full fenced cut (round >= 1)
+    // and settle BOTH crashed `AsyncOneRtt` transactions despite steady shard 4 writes!
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(r) = meta_leader.recovery().await
+                && r.active.as_ref().is_some_and(|a| a.round >= 1)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("bounded stall fallback starved by unrelated shard 4 writes");
+
+    writer_stop.store(true, std::sync::atomic::Ordering::Release);
+    let shard4_writes = shard4_writer.await.unwrap();
+    assert!(shard4_writes >= 10, "expected continuous shard 4 writes during stall");
+
+    // Verify Case A committed at exact `max(min_commit)` and Case B aborted cleanly!
+    let v_commit = coord.lookup_decision(2, plan_commit.id).await.unwrap().verdict;
+    assert_eq!(v_commit.commit, Some(expected_commit_ts));
+    let v_abort = coord.lookup_decision(2, plan_abort.id).await.unwrap().verdict;
+    assert_eq!(v_abort.commit, None);
+
+    // Offline replay & audit_archive MUST succeed with ZERO BUG-C1 violations.
+    let plan = inspect_archive(&s.dr.root).await.unwrap();
+    assert_eq!(plan.unresolved_prepares, 0);
+    let rebuilt = replay_archive(s.clone()).await.unwrap();
+    for g in [2u64, 3] {
+        let view = rebuilt.groups[&g].view();
+        assert_eq!(
+            view.get_raw(format!("stall-commit-{g}").as_bytes(), view.limit())
+                .await
+                .unwrap()
+                .unwrap(),
+            "durable"
+        );
+        assert!(
+            view.get_raw(format!("stall-abort-{g}").as_bytes(), view.limit())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop((router, coord, meta_leader));
+    support::teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires private SIMPLEDB_TEST_S3"]
+async fn balanced_needs_cut_not_starved_by_concurrent_other_shard_writes() {
+    use simpledb_catalog::native::admission::{Change, Definitions};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
+        s.dr.interval_ms = 150;
+    })
+    .await;
+    let meta_leader = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    // Execute a Schema catalog barrier (writing Event::Catalog into the strict journal) while
+    // continuously hammering shard 4 with single-shard writes. Before the Bug #2b fix,
+    // `catalog && chosen.ends.is_empty()` starved the full cut indefinitely.
+    let writer_router = TxnRouter::new(nodes[&3].cluster.clone());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let writer = tokio::spawn(async move {
+        let mut n = 0u64;
+        while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let key = format!("ddl-bg-{n}");
+            let _ = write(&writer_router, 4, &key, format!("v{n}").into()).await;
+            n += 1;
+            sleep(Duration::from_millis(80)).await;
+        }
+    });
+
+    let job_id = Uuid::new_v4();
+    meta_leader
+        .begin_change_with_retry(
+            job_id,
+            Change::Schema {
+                expected: 1,
+                definitions: Definitions(BTreeMap::from([(10, Some(b"accounts".to_vec()))])),
+            },
+        )
+        .await
+        .unwrap();
+    meta_leader.finish_change(job_id, true).await.unwrap();
+
+    // `strict_prefix` MUST promptly perform a full fenced cut (advancing round >= 1)
+    // despite ongoing writes on shard 4.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(r) = meta_leader.recovery().await
+                && r.active.as_ref().is_some_and(|a| a.round >= 1)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Catalog needs_cut starved by concurrent shard writes");
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    writer.await.unwrap();
+    let rebuilt = replay_archive(s.clone()).await.unwrap();
+    assert!(rebuilt.manifest.round >= 1);
+    assert_eq!(rebuilt.groups[&2].cursor().schema, 2);
+    drop(meta_leader);
     support::teardown(root, nodes).await;
 }
