@@ -307,9 +307,13 @@ impl Store {
             groups.entry(id).or_default().push(op);
         }
         let multi_stmt = MULTI_STMT.try_with(|_| ()).is_ok();
+        // Only treat a single-statement commit as terminal (skipping the post-commit
+        // snapshot refresh) when it used either an auto-generated server receipt
+        // (`automatic.is_some()`) or explicit zero-receipt mode (`x-db-no-receipt: 1`,
+        // where both `generated` and explicit idempotency/tx-id `owner` are absent).
         let terminal = !multi_stmt
             && self.tx.cluster.optimizations.lazy_refresh
-            && (((automatic.is_some() || generated.is_none())
+            && (((automatic.is_some() || (generated.is_none() && owner.is_none()))
                 && FINAL_DML.try_with(|_| ()).is_ok()
                 && COMMIT_PIN.try_with(|_| ()).is_err())
                 || FINAL_TX.try_with(|_| ()).is_ok());

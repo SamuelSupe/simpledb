@@ -123,9 +123,7 @@ pub(in crate::dist_rel) async fn try_execute(
     };
 
     let mut post = plan.post;
-    let cols = post
-        .as_ref()
-        .map_or_else(|| plan.output, |g| g.cols().to_vec());
+    let cols = post.as_ref().map_or(plan.output, |g| g.cols().to_vec());
     let mut result = Batch::empty(cols, &ctx.budget)?;
     let mut mem = CellBudget::from_qos(qos);
     let (mut input, _) = Input::with_qos(
