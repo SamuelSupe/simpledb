@@ -2692,3 +2692,830 @@ async fn sec12_long_data_zero_byte_accounting_and_bug_c10_ro_user_enforcement() 
     proxy.shutdown().await;
     primary.shutdown().await;
 }
+
+/// BUG-PX-1: Explicit `BEGIN` / `START TRANSACTION [READ ONLY]` on Native Multi-Raft MUST NOT
+/// silently exit into AUTOCOMMIT read-write mode after a statement-level error (e.g. 1062/1290),
+/// while implicit `autocommit = 0` first-statement errors still clear `pending_tx` (MEDIUM-4).
+#[tokio::test]
+async fn bug_px1_explicit_begin_survives_statement_error_and_ro_enforcement() {
+    use axum::http::{HeaderMap, HeaderName, StatusCode};
+    use simpledb_common::native::{HEADER_CLUSTER, HEADER_GENERATION, Identity};
+    use std::sync::Mutex;
+
+    let cluster_uuid = uuid::Uuid::new_v4();
+    let hdrs = move || {
+        [
+            (HEADER_CLUSTER, cluster_uuid.to_string()),
+            (HEADER_GENERATION, "1".to_string()),
+        ]
+    };
+
+    #[derive(Default)]
+    struct MockState {
+        queries: Vec<(String, Option<bool>, Option<String>)>,
+        rolled_back: Vec<String>,
+        tx_seq: u64,
+    }
+    let st = Arc::new(Mutex::new(MockState::default()));
+    let (st_q, st_rb) = (st.clone(), st.clone());
+
+    let app = Router::new()
+        .route(
+            "/v1/identity",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    hdrs(),
+                    Json(Identity {
+                        cluster_uuid,
+                        generation: 1,
+                    }),
+                )
+            }),
+        )
+        .route(
+            "/v1/ready",
+            get(move || async move { (StatusCode::OK, hdrs(), Json(json!({"status": "ok"}))) }),
+        )
+        .route(
+            "/v1/auth/me",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    hdrs(),
+                    Json(json!({"tenant_slug":"default","role":"admin","grants":[]})),
+                )
+            }),
+        )
+        .route(
+            "/v1/tx/rollback",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let st_rb = st_rb.clone();
+                async move {
+                    if let Some(id) = body.get("tx_id").and_then(|v| v.as_str()) {
+                        st_rb.lock().unwrap().rolled_back.push(id.to_owned());
+                    }
+                    (StatusCode::OK, hdrs(), Json(json!({"ok": true})))
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post(move |h: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let st_q = st_q.clone();
+                async move {
+                    let sql = body["sql"].as_str().unwrap_or("").to_owned();
+                    let begin_ro = body
+                        .get("begin_tx")
+                        .and_then(|b| b.get("read_only"))
+                        .and_then(|v| v.as_bool());
+                    let tx_id = h
+                        .get("x-tx-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let mut g = st_q.lock().unwrap();
+                    g.queries.push((sql.clone(), begin_ro, tx_id));
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert(
+                        HeaderName::from_static(HEADER_CLUSTER),
+                        cluster_uuid.to_string().parse().unwrap(),
+                    );
+                    out_h.insert(
+                        HeaderName::from_static(HEADER_GENERATION),
+                        "1".parse().unwrap(),
+                    );
+                    if begin_ro == Some(true) && sql.to_ascii_uppercase().starts_with("INSERT") {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            out_h,
+                            Json(json!({
+                                "error": {
+                                    "code": 1290,
+                                    "sql_state": "25006",
+                                    "message": "cannot execute write in a read-only transaction"
+                                }
+                            })),
+                        );
+                    }
+                    if sql.contains("DUP_KEY") {
+                        return (
+                            StatusCode::CONFLICT,
+                            out_h,
+                            Json(json!({
+                                "error": {
+                                    "code": 1062,
+                                    "sql_state": "23000",
+                                    "message": "Duplicate entry '1' for key 'PRIMARY'"
+                                }
+                            })),
+                        );
+                    }
+                    if begin_ro.is_some() {
+                        g.tx_seq += 1;
+                        let tid = format!("tx-{}", g.tx_seq);
+                        out_h.insert("x-tx-id", tid.parse().unwrap());
+                    }
+                    (
+                        StatusCode::OK,
+                        out_h,
+                        Json(json!({"columns": [], "rows": [], "rows_affected": 1, "lsn": 1})),
+                    )
+                }
+            }),
+        );
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr}"),
+        require_native: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    // Case A: Explicit BEGIN + 1062 duplicate key -> subsequent UPDATE MUST stay in transaction!
+    let (fl_begin, _, _) = c.query("BEGIN").await.unwrap();
+    assert_ne!(fl_begin & SERVER_STATUS_IN_TRANS, 0);
+    let err = c
+        .query("INSERT INTO t VALUES (1, 'DUP_KEY')")
+        .await
+        .expect_err("dup key must fail with 1062");
+    assert_eq!(err.0, 1062);
+    let (fl_upd, _, _) = c.query("UPDATE t SET v = 2 WHERE id = 1").await.unwrap();
+    assert_ne!(
+        fl_upd & SERVER_STATUS_IN_TRANS,
+        0,
+        "BUG-PX-1: UPDATE after 1062 inside explicit BEGIN ran as AUTOCOMMIT!"
+    );
+    c.query("ROLLBACK").await.unwrap();
+
+    // Case B: START TRANSACTION READ ONLY + 1290 -> second INSERT MUST ALSO fail 1290!
+    c.query("START TRANSACTION READ ONLY").await.unwrap();
+    let err1 = c
+        .query("INSERT INTO t VALUES (2, 'ro1')")
+        .await
+        .expect_err("first RO write must fail 1290");
+    assert_eq!(err1.0, 1290);
+    let err2 = c
+        .query("INSERT INTO t VALUES (3, 'ro2')")
+        .await
+        .expect_err("BUG-PX-1: second write after 1290 bypassed READ ONLY transaction!");
+    assert_eq!(err2.0, 1290);
+    c.query("ROLLBACK").await.unwrap();
+
+    // Case C: Implicit `autocommit = 0` first-statement error clears `pending_tx` (MEDIUM-4).
+    c.query("SET autocommit = 0").await.unwrap();
+    let err_ac = c
+        .query("INSERT INTO t VALUES (4, 'DUP_KEY')")
+        .await
+        .expect_err("dup key must fail 1062");
+    assert_eq!(err_ac.0, 1062);
+    // `SELECT DATABASE()` is evaluated locally without starting a new implicit tx,
+    // exposing whether `pending_tx` was cleared after the failed first statement.
+    let (fl_local, _, _) = c.query("SELECT DATABASE()").await.unwrap();
+    assert_eq!(
+        fl_local & SERVER_STATUS_IN_TRANS,
+        0,
+        "MEDIUM-4: implicit autocommit=0 first-stmt error must not leak IN_TRANS"
+    );
+
+    {
+        let g = st.lock().unwrap();
+        assert_eq!(g.queries[1].0, "UPDATE t SET v = 2 WHERE id = 1");
+        assert_eq!(g.queries[1].1, Some(false));
+        assert_eq!(g.rolled_back, vec!["tx-1"]);
+        assert_eq!(g.queries[2].1, Some(true));
+        assert_eq!(g.queries[3].1, Some(true));
+    }
+
+    c.quit().await;
+    proxy.shutdown().await;
+    srv.abort();
+}
+
+/// BUG-PX-2: Self-healing an expired SQL session (`1054`) on statement #1 of a lazy Native
+/// `BEGIN` MUST preserve `begin_tx` on the retry instead of auto-committing statement #1.
+#[tokio::test]
+async fn bug_px2_expired_session_heal_preserves_lazy_begin_tx() {
+    use axum::http::{HeaderMap, HeaderName, StatusCode};
+    use simpledb_common::native::{HEADER_CLUSTER, HEADER_GENERATION, Identity};
+    use std::sync::Mutex;
+
+    let cluster_uuid = uuid::Uuid::new_v4();
+    let hdrs = move || {
+        [
+            (HEADER_CLUSTER, cluster_uuid.to_string()),
+            (HEADER_GENERATION, "1".to_string()),
+        ]
+    };
+
+    let expired_once = Arc::new(AtomicBool::new(true));
+    let retry_saw_begin = Arc::new(AtomicBool::new(false));
+    let rolled_back = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (ex_q, rsb_q, rb_h) = (
+        expired_once.clone(),
+        retry_saw_begin.clone(),
+        rolled_back.clone(),
+    );
+
+    let app = Router::new()
+        .route(
+            "/v1/identity",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    hdrs(),
+                    Json(Identity {
+                        cluster_uuid,
+                        generation: 1,
+                    }),
+                )
+            }),
+        )
+        .route(
+            "/v1/ready",
+            get(move || async move { (StatusCode::OK, hdrs(), Json(json!({"status": "ok"}))) }),
+        )
+        .route(
+            "/v1/auth/me",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    hdrs(),
+                    Json(json!({"tenant_slug":"default","role":"admin","grants":[]})),
+                )
+            }),
+        )
+        .route(
+            "/v1/sessions",
+            post(move || async move {
+                (
+                    StatusCode::OK,
+                    hdrs(),
+                    Json(json!({"session_id": uuid::Uuid::new_v4().to_string()})),
+                )
+            }),
+        )
+        .route(
+            "/v1/sessions/{id}",
+            delete(move || async move { (StatusCode::NO_CONTENT, hdrs()) }),
+        )
+        .route(
+            "/v1/tx/rollback",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rb_h = rb_h.clone();
+                async move {
+                    if let Some(id) = body.get("tx_id").and_then(|v| v.as_str()) {
+                        rb_h.lock().unwrap().push(id.to_owned());
+                    }
+                    (StatusCode::OK, hdrs(), Json(json!({"ok": true})))
+                }
+            }),
+        )
+        .route(
+            "/v1/query",
+            post(move |h: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let (ex_q, rsb_q) = (ex_q.clone(), rsb_q.clone());
+                async move {
+                    let mut out_h = HeaderMap::new();
+                    out_h.insert(
+                        HeaderName::from_static(HEADER_CLUSTER),
+                        cluster_uuid.to_string().parse().unwrap(),
+                    );
+                    out_h.insert(
+                        HeaderName::from_static(HEADER_GENERATION),
+                        "1".parse().unwrap(),
+                    );
+                    if h.contains_key("x-db-session-id") && ex_q.swap(false, Ordering::SeqCst) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            out_h,
+                            Json(json!({
+                                "error": {
+                                    "code": 1054,
+                                    "sql_state": "42S22",
+                                    "message": "invalid or expired SQL session"
+                                }
+                            })),
+                        );
+                    }
+                    if body.get("begin_tx").is_some() {
+                        rsb_q.store(true, Ordering::SeqCst);
+                        out_h.insert("x-tx-id", "tx-healed-1".parse().unwrap());
+                    }
+                    (
+                        StatusCode::OK,
+                        out_h,
+                        Json(json!({"columns": [], "rows": [], "rows_affected": 1, "lsn": 1})),
+                    )
+                }
+            }),
+        );
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, app).await;
+    });
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr}"),
+        require_native: true,
+        eager_sql_session: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+    c.query("BEGIN").await.unwrap();
+    let (fl, _, _) = c.query("INSERT INTO t VALUES (10)").await.unwrap();
+    assert_ne!(
+        fl & SERVER_STATUS_IN_TRANS,
+        0,
+        "BUG-PX-2: healed retry lost transaction context"
+    );
+    assert!(
+        retry_saw_begin.load(Ordering::SeqCst),
+        "BUG-PX-2: retry after 1054 session heal dropped begin_tx!"
+    );
+    c.query("ROLLBACK").await.unwrap();
+    assert_eq!(*rolled_back.lock().unwrap(), vec!["tx-healed-1"]);
+
+    c.quit().await;
+    proxy.shutdown().await;
+    srv.abort();
+}
+
+/// BUG-PX-3 & BUG-PX-4:
+/// 1. `node draining` (503/1205 HY000) on cached partition leader transparently fails over
+///    stateless writes and piggybacked lazy `BEGIN`s to a healthy node.
+/// 2. When `upstream_url` (primary) drains or shuts down on a Native cluster, stateless
+///    reads/writes, lazy `BEGIN` + pinned `COMMIT`, `COM_PING` (with generation fencing intact),
+///    and brand-new client logins all fail over transparently to cached healthy Native peers.
+/// 3. Dead/draining pinned `sid_ep` self-heals cleanly across queries, `SET sql_mode`, and
+///    eager `START TRANSACTION WITH CONSISTENT SNAPSHOT`.
+#[tokio::test]
+async fn bug_px3_and_px4_native_draining_primary_failover_and_dead_sid_ep() {
+    use axum::http::{HeaderMap, HeaderName, StatusCode};
+    use simpledb_common::native::{
+        HEADER_CLUSTER, HEADER_GENERATION, Identity, RouteHints, RouteStrategyHint, TableRouteHint,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
+
+    let cluster_uuid = uuid::Uuid::new_v4();
+
+    struct NodeCtl {
+        id: u64,
+        draining: AtomicBool,
+        gen_num: AtomicU64,
+        query_hits: AtomicUsize,
+        commit_hits: AtomicUsize,
+        begin_hits: AtomicUsize,
+    }
+    impl NodeCtl {
+        fn new(id: u64) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                draining: AtomicBool::new(false),
+                gen_num: AtomicU64::new(1),
+                query_hits: AtomicUsize::new(0),
+                commit_hits: AtomicUsize::new(0),
+                begin_hits: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = ln1.local_addr().unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    let addr3 = ln3.local_addr().unwrap();
+    let url1 = format!("http://{addr1}");
+    let url2 = format!("http://{addr2}");
+    let url3 = format!("http://{addr3}");
+    let ctl1 = NodeCtl::new(1);
+    let ctl2 = NodeCtl::new(2);
+    let ctl3 = NodeCtl::new(3);
+
+    let make_router = move |ctl: Arc<NodeCtl>, u1: String, u2: String, u3: String| {
+        let mk_hdrs = move |g: u64, tx: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                HeaderName::from_static(HEADER_CLUSTER),
+                cluster_uuid.to_string().parse().unwrap(),
+            );
+            h.insert(
+                HeaderName::from_static(HEADER_GENERATION),
+                g.to_string().parse().unwrap(),
+            );
+            if let Some(t) = tx {
+                h.insert("x-tx-id", t.parse().unwrap());
+            }
+            h
+        };
+        let drain_resp = move |g: u64| {
+            let mut h = mk_hdrs(g, None);
+            h.insert("x-simpledb-outcome", "rejected".parse().unwrap());
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                h,
+                Json(json!({
+                    "error": {
+                        "code": 1205,
+                        "sql_state": "HY000",
+                        "message": "Server busy: node draining",
+                        "retryable": true
+                    }
+                })),
+            )
+        };
+        let (c_id, c_rdy, c_me, c_rt, c_q, c_bg, c_cm, c_rb, c_ss) = (
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+            ctl.clone(),
+        );
+        Router::new()
+            .route(
+                "/v1/identity",
+                get(move || {
+                    let c = c_id.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, None),
+                            Json(Identity {
+                                cluster_uuid,
+                                generation: g,
+                            }),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/ready",
+                get(move || {
+                    let c = c_rdy.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                mk_hdrs(g, None),
+                                Json(json!({"status": "draining"})),
+                            );
+                        }
+                        (StatusCode::OK, mk_hdrs(g, None), Json(json!({"status": "ok"})))
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/me",
+                get(move || {
+                    let c = c_me.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return drain_resp(g);
+                        }
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, None),
+                            Json(json!({"tenant_slug":"default","role":"admin","grants":[]})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/topology/routes",
+                get(move || {
+                    let (c, u1, u2, u3) = (c_rt.clone(), u1.clone(), u2.clone(), u3.clone());
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return drain_resp(g);
+                        }
+                        let hints = RouteHints {
+                            catalog_version: 1,
+                            nodes: BTreeMap::from([(1, u1), (2, u2), (3, u3)]),
+                            cell_leaders: BTreeMap::from([
+                                ("c0".into(), 1),
+                                ("c1".into(), 2),
+                                ("c2".into(), 3),
+                            ]),
+                            tables: vec![TableRouteHint {
+                                db: "default".into(),
+                                table: "kv".into(),
+                                col: "id".into(),
+                                unsigned_bigint: false,
+                                strategy: RouteStrategyHint::Range {
+                                    bounds: vec![(1000, 0), (2000, 1)],
+                                    max_partition: Some(2),
+                                },
+                                placements: vec![
+                                    (0, "c0".into()),
+                                    (1, "c1".into()),
+                                    (2, "c2".into()),
+                                ],
+                            }],
+                        };
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, None),
+                            Json(serde_json::to_value(hints).unwrap()),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions",
+                post(move || {
+                    let c = c_ss.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return drain_resp(g);
+                        }
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, None),
+                            Json(json!({"session_id": uuid::Uuid::new_v4().to_string()})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(move || async move { (StatusCode::NO_CONTENT, mk_hdrs(1, None)) }),
+            )
+            .route(
+                "/v1/tx/begin",
+                post(move || {
+                    let c = c_bg.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return drain_resp(g);
+                        }
+                        let n = c.begin_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, None),
+                            Json(json!({"tx_id": format!("n{}-eager-{n}", c.id), "read_lsn": 1})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/tx/commit",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let c = c_cm.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        let tid = body["tx_id"].as_str().unwrap_or("");
+                        let expected_prefix = format!("n{}-", c.id);
+                        if !tid.starts_with(&expected_prefix) {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                mk_hdrs(g, None),
+                                Json(json!({
+                                    "error": {"code": 1305, "sql_state": "25000", "message": "wrong node for tx"}
+                                })),
+                            );
+                        }
+                        c.commit_hits.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, mk_hdrs(g, None), Json(json!({"commit_lsn": 2})))
+                    }
+                }),
+            )
+            .route(
+                "/v1/tx/rollback",
+                post(move || {
+                    let c = c_rb.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        (StatusCode::OK, mk_hdrs(g, None), Json(json!({"ok": true})))
+                    }
+                }),
+            )
+            .route(
+                "/v1/query",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let c = c_q.clone();
+                    async move {
+                        let g = c.gen_num.load(Ordering::SeqCst);
+                        if c.draining.load(Ordering::SeqCst) {
+                            return drain_resp(g);
+                        }
+                        let hit = c.query_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tx = body
+                            .get("begin_tx")
+                            .map(|_| format!("n{}-lazy-{hit}", c.id));
+                        (
+                            StatusCode::OK,
+                            mk_hdrs(g, tx.as_deref()),
+                            Json(json!({
+                                "columns": [{"name": "node", "type": "BIGINT"}],
+                                "rows": [[c.id]],
+                                "rows_affected": 1,
+                                "lsn": 1
+                            })),
+                        )
+                    }
+                }),
+            )
+    };
+
+    let r1 = make_router(ctl1.clone(), url1.clone(), url2.clone(), url3.clone());
+    let r2 = make_router(ctl2.clone(), url1.clone(), url2.clone(), url3.clone());
+    let r3 = make_router(ctl3.clone(), url1, url2, url3);
+
+    let (sd1_tx, sd1_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv1 = tokio::spawn(async move {
+        let _ = axum::serve(ln1, r1)
+            .with_graceful_shutdown(async move {
+                let _ = sd1_rx.await;
+            })
+            .await;
+    });
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(ln2, r2).await;
+    });
+    let srv3 = tokio::spawn(async move {
+        let _ = axum::serve(ln3, r3).await;
+    });
+
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr1}"),
+        require_native: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    // 1. Warm route cache until id=1500 routes directly to node 2.
+    let mut routed_to_n2 = false;
+    for _ in 0..40 {
+        let (_, _, rows) = c.query("SELECT node FROM kv WHERE id = 1500").await.unwrap();
+        if rows == vec![vec![Some("2".into())]] {
+            routed_to_n2 = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(routed_to_n2, "route cache should route id=1500 to node 2");
+
+    // 2. Drain cached leader (node 2): stateless write AND lazy BEGIN must fail over to node 1.
+    ctl2.draining.store(true, Ordering::SeqCst);
+    let (_, _, rows) = c
+        .query("UPDATE kv SET v = 1 WHERE id = 1500")
+        .await
+        .expect("BUG-PX-4: stateless write failed on draining leader");
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    c.query("BEGIN").await.unwrap();
+    let (_, _, rows) = c
+        .query("UPDATE kv SET v = 2 WHERE id = 1500")
+        .await
+        .expect("BUG-PX-4: lazy BEGIN failed on draining leader");
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    c.query("COMMIT").await.unwrap();
+    assert!(ctl1.commit_hits.load(Ordering::SeqCst) >= 1);
+
+    // 3. Drain PRIMARY (node 1) while node 3 is healthy: stateless writes, lazy BEGIN + pinned
+    //    COMMIT, and COM_PING must all fail over cleanly to node 3!
+    ctl1.draining.store(true, Ordering::SeqCst);
+    let (_, _, rows) = c
+        .query("UPDATE kv SET v = 3 WHERE id = 100")
+        .await
+        .expect("BUG-PX-4: stateless write failed while primary draining");
+    assert_eq!(rows, vec![vec![Some("3".into())]]);
+    c.query("BEGIN").await.unwrap();
+    let (_, _, rows) = c
+        .query("UPDATE kv SET v = 4 WHERE id = 100")
+        .await
+        .expect("BUG-PX-4: lazy BEGIN failed while primary draining");
+    assert_eq!(rows, vec![vec![Some("3".into())]]);
+    c.query("COMMIT")
+        .await
+        .expect("BUG-PX-4: COMMIT must stay pinned to node 3");
+    assert!(ctl3.commit_hits.load(Ordering::SeqCst) >= 1);
+    c.seq = 0;
+    c.write_pkt(&[simpledb_mysql_proxy::protocol::COM_PING])
+        .await;
+    assert_eq!(c.read_pkt().await.unwrap()[0], 0x00, "COM_PING via node 3");
+
+    // 4. BUG-PX-3: Pin SQL sessions (`sid_ep = Some(node3)`) on two connections, restore node 1,
+    //    then drain node 3 -> both normal query + `SET sql_mode` AND eager `START TRANSACTION
+    //    WITH CONSISTENT SNAPSHOT` must heal dead `sid_ep` cleanly to node 1!
+    c.query("SET sql_mode = 'STRICT_TRANS_TABLES'")
+        .await
+        .unwrap();
+    let mut c_eager = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .expect("new client login must succeed while primary draining");
+    c_eager
+        .query("SET sql_mode = 'STRICT_TRANS_TABLES'")
+        .await
+        .unwrap();
+
+    ctl1.draining.store(false, Ordering::SeqCst);
+    ctl3.draining.store(true, Ordering::SeqCst);
+
+    let (_, _, rows) = c
+        .query("SELECT node FROM kv WHERE id = 100")
+        .await
+        .expect("BUG-PX-3: query on dead sid_ep must self-heal to healthy node 1");
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    c.query("SET sql_mode = 'NO_ENGINE_SUBSTITUTION'")
+        .await
+        .expect("BUG-PX-3: SET sql_mode on dead sid_ep must self-heal");
+
+    c_eager
+        .query("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        .await
+        .expect("BUG-PX-3: eager BEGIN on dead sid_ep must self-heal to node 1");
+    let (_, _, rows) = c_eager
+        .query("SELECT node FROM kv WHERE id = 100")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    c_eager.query("COMMIT").await.unwrap();
+    c_eager.quit().await;
+
+    // 5. Completely kill primary TCP listener (node 1) while node 3 is healthy:
+    //    brand-new client login on BOTH the existing proxy (using dynamically cached peers
+    //    from `/v1/topology/routes`) AND a cold proxy with `replica_urls` must succeed via
+    //    node 3, and generation bump on node 3 must still trigger fatal 2013 GENERATION_MISMATCH!
+    ctl3.draining.store(false, Ordering::SeqCst);
+    let _ = sd1_tx.send(());
+    let _ = srv1.await;
+
+    let mut c_dyn = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .expect("BUG-PX-4: login on proxy with cached topology must survive dead primary");
+    let (_, _, rows) = c_dyn
+        .query("SELECT node FROM kv WHERE id = 100")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec![Some("3".into())]]);
+    c_dyn.quit().await;
+
+    let proxy_cold = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr1}"),
+        replica_urls: vec![format!("http://{addr3}")],
+        require_native: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut c_new = RawClient::connect(proxy_cold.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .expect("BUG-PX-4: cold login must fail over when primary is dead");
+    let (_, _, rows) = c_new
+        .query("SELECT node FROM kv WHERE id = 100")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![vec![Some("3".into())]]);
+    ctl3.gen_num.store(2, Ordering::SeqCst);
+    c_new.seq = 0;
+    c_new
+        .write_pkt(&[simpledb_mysql_proxy::protocol::COM_PING])
+        .await;
+    let rep = c_new.read_pkt().await.unwrap();
+    assert_eq!(rep[0], 0xFF);
+    let err = parse_err(&rep);
+    assert_eq!(err.0, 2013);
+    assert!(err.2.contains("GENERATION_MISMATCH"), "got: {}", err.2);
+
+    c.quit().await;
+    proxy_cold.shutdown().await;
+    proxy.shutdown().await;
+    srv2.abort();
+    srv3.abort();
+}

@@ -120,7 +120,21 @@ impl CellCoprCache {
             if lt.has_any_lock(tid, tbl) { return None; }
         }
         let st = eng.table_write_state(tid, tbl);
-        (rts >= st.1).then_some(st)
+        // Fail closed if table writes were recorded without a valid commit timestamp watermark
+        // (`st.0 > 0 && st.1 == 0`), which otherwise treats `rts >= 0` as true for lagging
+        // snapshots `rts < commit_ts` and poisons subsequent live reads with torn aggregates.
+        if st.0 > 0 && st.1 == 0 {
+            return None;
+        }
+        // After a cold restart / SST load (`st.0 == 0`), `table_write_state` has no record of
+        // pre-restart writes up to `eng.visible_lsn()`; require `rts >= visible_lsn` so
+        // historical time-travel scans cannot poison `wgen == 0` for newer live reads.
+        let min_safe_ts = if st.0 == 0 {
+            st.1.max(eng.visible_lsn())
+        } else {
+            st.1
+        };
+        (rts >= min_safe_ts).then_some(st)
     }
 
     #[inline]
@@ -489,5 +503,206 @@ mod tests {
         ] {
             assert!(super::sql_is_copr_cacheable(ok), "expected cacheable: {ok}");
         }
+    }
+
+    #[tokio::test]
+    async fn bug_copr1_dekker_probe_blocks_missing_cts_and_cold_historical_poisoning() {
+        use super::*;
+        use simpledb_catalog::{ColumnDef, TableSchema};
+        use simpledb_common::{Collation, DataType};
+        use simpledb_storage::{StorageEngine, StorageMetricsSnapshot};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct StubEngine {
+            instance_id: u64,
+            vis_lsn: AtomicU64,
+            wgen: AtomicU64,
+            max_cts: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl StorageEngine for StubEngine {
+            fn visible_lsn(&self) -> Lsn { self.vis_lsn.load(Ordering::Acquire) }
+            fn writer_epoch(&self) -> u64 { 1 }
+            fn is_read_only(&self) -> bool { false }
+            fn cluster_meta_epoch(&self) -> u64 { 1 }
+            fn catalog_meta_epoch(&self) -> u64 { 1 }
+            fn catalog_meta_lsn(&self) -> Lsn { 1 }
+            async fn get_raw_with_ts(&self, _: &[u8], _: Lsn) -> DbResult<Option<(Lsn, Bytes)>> { Ok(None) }
+            async fn get_latest_commit_ts(&self, _: &[u8], _: Lsn) -> DbResult<Option<Lsn>> { Ok(None) }
+            async fn scan_raw(&self, _: &[u8], _: &[u8], _: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> { Ok(Vec::new()) }
+            async fn scan_changes_since(&self, _: &[u8], _: &[u8], _: Lsn, _: Lsn) -> DbResult<Vec<(Bytes, Option<Bytes>)>> { Ok(Vec::new()) }
+            async fn scan_changes_since_page(&self, _: &[u8], _: &[u8], _: Lsn, _: Lsn, _: usize, _: usize) -> DbResult<(Vec<(Bytes, Option<Bytes>)>, bool)> { Ok((Vec::new(), false)) }
+            async fn wait_for_lsn(&self, _: Lsn, _: Duration) -> DbResult<Lsn> { Ok(self.visible_lsn()) }
+            fn metrics_snapshot(&self) -> StorageMetricsSnapshot { StorageMetricsSnapshot::default() }
+            fn storage_instance_id(&self) -> u64 { self.instance_id }
+            fn table_write_state(&self, _: TenantId, _: TableId) -> (u64, u64, u64) {
+                (self.wgen.load(Ordering::Acquire), self.max_cts.load(Ordering::Acquire), 0)
+            }
+        }
+
+        let cache = CellCoprCache::new(None);
+        let schema = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 7,
+            db_id: 1,
+            name: "accounts".into(),
+            columns: vec![ColumnDef {
+                col_id: 1,
+                name: "id".into(),
+                data_type: DataType::BigInt,
+                declared_type: None,
+                nullable: false,
+                default_expr_sql: None,
+                on_update_precision: None,
+                auto_increment: false,
+                generated: None,
+                collation: Collation::Utf8mb4Bin,
+                comment: None,
+            }],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 2,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 1024,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let req = Bytes::from_static(b"partial-agg-sum-balance");
+
+        // Case A (BUG-COPR-1a): Native write bumped wgen=5 but left max_cts=0.
+        // Lagging reader (rts=195) MUST NOT cache pre-commit value and poison live reader (rts=205)!
+        let stub_a = Arc::new(StubEngine {
+            instance_id: 101,
+            vis_lsn: AtomicU64::new(200),
+            wgen: AtomicU64::new(5),
+            max_cts: AtomicU64::new(0),
+        });
+        let eng_a: Arc<dyn StorageEngine> = stub_a.clone();
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let r_old = cache
+            .exec_cached_native(&eng_a, 1, &schema, 195, 11, true, &req, || {
+                let c = calls_a.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"old-599993"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(r_old, Bytes::from_static(b"old-599993"));
+        let r_new = cache
+            .exec_cached_native(&eng_a, 1, &schema, 205, 11, true, &req, || {
+                let c = calls_a.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"new-600000"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            r_new,
+            Bytes::from_static(b"new-600000"),
+            "BUG-COPR-1a: missing max_cts allowed lagging reader to poison live aggregate!"
+        );
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2);
+
+        // Case B (BUG-COPR-1b): Cold restart (`wgen == 0, max_cts == 0, vis_lsn == 200`).
+        // Historical read (`rts = 150 < 200`) MUST NOT poison live read (`rts = 250`),
+        // while live reads (`rts = 250`, then `rts = 260`) MUST cache and hit!
+        let stub_b = Arc::new(StubEngine {
+            instance_id: 102,
+            vis_lsn: AtomicU64::new(200),
+            wgen: AtomicU64::new(0),
+            max_cts: AtomicU64::new(0),
+        });
+        let eng_b: Arc<dyn StorageEngine> = stub_b.clone();
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let h_read = cache
+            .exec_cached_native(&eng_b, 1, &schema, 150, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"hist-150"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(h_read, Bytes::from_static(b"hist-150"));
+        let live1 = cache
+            .exec_cached_native(&eng_b, 1, &schema, 250, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"live-250"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            live1,
+            Bytes::from_static(b"live-250"),
+            "BUG-COPR-1b: cold-restart historical read poisoned wgen=0 live cache!"
+        );
+        let live2 = cache
+            .exec_cached_native(&eng_b, 1, &schema, 260, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"should-hit-cache"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(live2, Bytes::from_static(b"live-250"));
+        assert_eq!(calls_b.load(Ordering::SeqCst), 2, "live2 should hit cache");
+
+        // Case C: Valid watermark (`wgen == 6, max_cts == 300`): lagging `rts=295` bypasses
+        // cache, while `rts=305` and `rts=310` cache and hit cleanly!
+        stub_b.vis_lsn.store(300, Ordering::Release);
+        stub_b.wgen.store(6, Ordering::Release);
+        stub_b.max_cts.store(300, Ordering::Release);
+        let lag = cache
+            .exec_cached_native(&eng_b, 1, &schema, 295, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"lag-295"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(lag, Bytes::from_static(b"lag-295"));
+        let post1 = cache
+            .exec_cached_native(&eng_b, 1, &schema, 305, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"post-305"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(post1, Bytes::from_static(b"post-305"));
+        let post2 = cache
+            .exec_cached_native(&eng_b, 1, &schema, 310, 11, true, &req, || {
+                let c = calls_b.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(b"should-hit-post"))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(post2, Bytes::from_static(b"post-305"));
+        assert_eq!(calls_b.load(Ordering::SeqCst), 4);
     }
 }

@@ -88,8 +88,10 @@ struct ConnState {
     // None means an upstream expression may have changed the session value.
     sid_lid_synced: Option<u64>,
     tx: Option<(String, bool, Iso, Option<Arc<EndpointUrls>>)>,
-    /// Deferred 0-RTT Native `BEGIN` (`(isolation, read_only)`), piggybacked onto the first `/v1/query`.
-    pending_tx: Option<(Iso, bool)>,
+    /// Deferred 0-RTT Native `BEGIN` (`(isolation, read_only, explicit)`), piggybacked onto
+    /// the first `/v1/query`. `explicit == true` for explicit `BEGIN` / `START TRANSACTION` /
+    /// `AND CHAIN`; `false` for implicit `autocommit = 0` transaction start.
+    pending_tx: Option<(Iso, bool, bool)>,
     next_stmt: u32,
     stmts: HashMap<u32, PreparedStmt>,
     prep_sql_bytes: usize,
@@ -295,7 +297,7 @@ impl ConnState {
             session_id: self.sid,
             tx_id: self.tx.as_ref().map(|t| t.0.as_str()),
             begin_tx: if self.tx.is_none() {
-                self.pending_tx
+                self.pending_tx.map(|(iso, ro, _)| (iso, ro))
             } else {
                 None
             },
@@ -341,6 +343,92 @@ impl ConnState {
         let o = self.opts(bin, more);
         self.io.write_datum_rs("", o, cols, rows).await
     }
+    fn handle_query_err_tx_state(&mut self, pending_used: bool, pending_explicit: bool, e: &E) {
+        let gone = matches!(e, E::Mysql(1305, s, ..) if s == "25000")
+            || matches!(e, E::Mysql(1205, s, m, _) if s == "40001" && m.to_ascii_lowercase().contains("transaction aborted"));
+        let deadlock = matches!(e, E::Mysql(1213, ..));
+        // For implicit `autocommit = 0` lazy BEGINs (MEDIUM-4), clear `pending_tx` on any
+        // statement error so `SERVER_STATUS_IN_TRANS` is never leaked. For explicit `BEGIN` /
+        // `START TRANSACTION [READ ONLY]`, preserve `pending_tx` across normal statement errors
+        // (e.g. 1062/1146/1290) so subsequent statements remain inside the transaction instead
+        // of silently falling back to AUTOCOMMIT read-write.
+        if pending_used && (!pending_explicit || e.is_fatal() || gone || deadlock) {
+            self.pending_tx = None;
+        }
+        if gone {
+            let _ = self.drop_tx();
+        }
+    }
+
+    async fn heal_session_if_needed(&mut self, dur: Dur) -> Res<()> {
+        let custom_mode = !self
+            .vars
+            .effective_sql_mode()
+            .eq_ignore_ascii_case(crate::interceptor::DEFAULT_SQL_MODE);
+        if self.ctx.cfg.eager_sql_session || custom_mode {
+            self.ensure_session().await?;
+            if custom_mode {
+                let mode = self.vars.effective_sql_mode().to_string();
+                let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
+                let mut sreq = self.qreq(&ssql, &[], false, dur);
+                (sreq.tx_id, sreq.begin_tx, sreq.read_pref) =
+                    (None, None, ReadPreference::Primary);
+                let _ = self.up.query(&sreq).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_sess_cmd(&mut self, sql: &str, dur: Dur) -> Res<UpRes> {
+        for attempt in 0..2 {
+            let mut req = self.qreq(sql, &[], false, dur);
+            (req.tx_id, req.begin_tx, req.read_pref) = (None, None, ReadPreference::Primary);
+            let target_ep = self
+                .sid_ep
+                .clone()
+                .unwrap_or_else(|| self.up.primary_ep().clone());
+            match self.up.query_ep_direct(&req, &target_ep).await {
+                Ok(r) => return Ok(r),
+                Err((e, is_connect)) if attempt == 0 && self.sid.is_some() => {
+                    let sess_expired = matches!(
+                        &e,
+                        E::Mysql(1054, _, m, _)
+                            if m.to_ascii_lowercase().contains("expired sql session")
+                                || m.to_ascii_lowercase().contains("invalid or expired sql session")
+                    );
+                    let sid_ep_dead = self.tx.is_none()
+                        && !e.is_fatal()
+                        && (is_connect || crate::upstream::is_node_draining(&e))
+                        && (self.sid_ep.is_some() || self.up.is_native());
+                    if sess_expired || sid_ep_dead {
+                        if sid_ep_dead {
+                            self.up.cooldown_endpoint(&target_ep.base);
+                        }
+                        let _ = self.clear_sid();
+                        self.ensure_session().await?;
+                        if !self
+                            .vars
+                            .effective_sql_mode()
+                            .eq_ignore_ascii_case(crate::interceptor::DEFAULT_SQL_MODE)
+                            && !sql.to_ascii_uppercase().starts_with("SET SQL_MODE")
+                        {
+                            let mode = self.vars.effective_sql_mode().to_string();
+                            let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
+                            let mut sreq = self.qreq(&ssql, &[], false, dur);
+                            (sreq.tx_id, sreq.begin_tx, sreq.read_pref) =
+                                (None, None, ReadPreference::Primary);
+                            let _ = self.up.query(&sreq).await;
+                        }
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+        Err(E::tx("session command retry exhausted"))
+    }
+
     async fn run_q_impl(
         &mut self,
         sql: &str,
@@ -355,17 +443,42 @@ impl ConnState {
             req.begin_tx = None;
         }
         let pending_used = req.begin_tx;
-        let query_res = if pending_used.is_some() && self.sid.is_none() && req.tx_ep.is_none() {
-            let cand = self
-                .up
-                .resolve_route_leader(&self.vars.database, sql, params);
-            self.up.query_with_begin_affinity(&req, cand).await
-        } else {
-            self.up
-                .query(&req)
-                .await
-                .map(|r| (r, self.sid_ep.clone()))
-        };
+        let pending_explicit = self.pending_tx.is_some_and(|(_, _, exp)| exp);
+        let (query_res, failed_ep_base) =
+            if pending_used.is_some() && self.sid.is_none() && req.tx_ep.is_none() {
+                let cand = self
+                    .up
+                    .resolve_route_leader(&self.vars.database, sql, params);
+                (
+                    self.up
+                        .query_with_begin_affinity(&req, cand)
+                        .await
+                        .map_err(|e| (e, false)),
+                    None,
+                )
+            } else if self.sid.is_some() && self.tx.is_none() {
+                let ep = self
+                    .sid_ep
+                    .clone()
+                    .unwrap_or_else(|| self.up.primary_ep().clone());
+                let base = ep.base.clone();
+                (
+                    self.up
+                        .query_ep_direct(&req, &ep)
+                        .await
+                        .map(|r| (r, self.sid_ep.clone())),
+                    Some(base),
+                )
+            } else {
+                (
+                    self.up
+                        .query(&req)
+                        .await
+                        .map(|r| (r, self.sid_ep.clone()))
+                        .map_err(|e| (e, false)),
+                    None,
+                )
+            };
         match query_res {
             Ok((r, pinned_ep)) => {
                 if let Some((iso, tx_ro)) = pending_used {
@@ -379,59 +492,71 @@ impl ConnState {
                 self.observe(&r.meta, r.lsn);
                 Ok(r)
             }
-            Err(e) => {
-                // MEDIUM-4: If a piggybacked lazy BEGIN failed, the server rolled it back;
-                // never leave stale `pending_tx` leaking `SERVER_STATUS_IN_TRANS`.
-                if pending_used.is_some() {
-                    self.pending_tx = None;
-                }
-                let gone = matches!(&e, E::Mysql(1305, s, ..) if s == "25000")
-                    || matches!(&e, E::Mysql(1205, s, m, _) if s == "40001" && m.to_ascii_lowercase().contains("transaction aborted"));
-                if gone {
-                    let _ = self.drop_tx();
-                }
+            Err((e, is_connect)) => {
                 let sess_expired = self.sid.is_some()
                     && self.tx.is_none()
                     && matches!(&e, E::Mysql(1054, _, m, _) if m.to_ascii_lowercase().contains("expired sql session") || m.to_ascii_lowercase().contains("invalid or expired sql session"));
-                if sess_expired {
+                let sid_ep_dead = self.sid.is_some()
+                    && self.tx.is_none()
+                    && !e.is_fatal()
+                    && (is_connect || crate::upstream::is_node_draining(&e))
+                    && (self.sid_ep.is_some() || self.up.is_native());
+                if sess_expired || sid_ep_dead {
+                    if sid_ep_dead
+                        && let Some(ref base) = failed_ep_base
+                    {
+                        self.up.cooldown_endpoint(base);
+                    }
                     let _ = self.clear_sid();
                     if allow_sess_heal {
-                        // Self-heal long-lived pooled connections after upstream 1h session expiry.
-                        let custom_mode = !self
-                            .vars
-                            .effective_sql_mode()
-                            .eq_ignore_ascii_case(crate::interceptor::DEFAULT_SQL_MODE);
-                        if self.ctx.cfg.eager_sql_session || custom_mode {
-                            self.ensure_session().await?;
-                            if custom_mode {
-                                let mode = self.vars.effective_sql_mode().to_string();
-                                let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
-                                let mut sreq = self.qreq(&ssql, &[], false, dur);
-                                (sreq.tx_id, sreq.begin_tx, sreq.read_pref) =
-                                    (None, None, ReadPreference::Primary);
-                                let _ = self.up.query(&sreq).await;
-                            }
-                        }
+                        // Self-heal expired sessions or dead pinned session endpoints BEFORE
+                        // modifying `pending_tx`, so retry preserves `begin_tx` and never
+                        // auto-commits statement #1 of a transaction.
+                        self.heal_session_if_needed(dur).await?;
                         let mut retry = self.qreq(sql, params, ro, dur);
                         if !allow_begin_tx {
                             retry.begin_tx = None;
                         }
                         let retry_pb = retry.begin_tx;
-                        let r = self.up.query(&retry).await?;
-                        if let Some((iso, tx_ro)) = retry_pb {
-                            let Some(tid) = r.meta.tx_id.clone() else {
-                                return Err(E::proto(
-                                    "missing x-tx-id on piggybacked begin_tx response",
-                                ));
+                        let retry_res =
+                            if retry_pb.is_some() && self.sid.is_none() && retry.tx_ep.is_none() {
+                                let cand = self
+                                    .up
+                                    .resolve_route_leader(&self.vars.database, sql, params);
+                                self.up.query_with_begin_affinity(&retry, cand).await
+                            } else {
+                                self.up
+                                    .query(&retry)
+                                    .await
+                                    .map(|r| (r, self.sid_ep.clone()))
                             };
-                            self.pending_tx = None;
-                            self.tx = Some((tid, tx_ro, iso, self.sid_ep.clone()));
-                            self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
-                        }
-                        self.observe(&r.meta, r.lsn);
-                        return Ok(r);
+                        return match retry_res {
+                            Ok((r, pinned_ep)) => {
+                                if let Some((iso, tx_ro)) = retry_pb {
+                                    let Some(tid) = r.meta.tx_id.clone() else {
+                                        return Err(E::proto(
+                                            "missing x-tx-id on piggybacked begin_tx response",
+                                        ));
+                                    };
+                                    self.pending_tx = None;
+                                    self.tx = Some((tid, tx_ro, iso, pinned_ep));
+                                    self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
+                                }
+                                self.observe(&r.meta, r.lsn);
+                                Ok(r)
+                            }
+                            Err(e2) => {
+                                self.handle_query_err_tx_state(
+                                    pending_used.is_some(),
+                                    pending_explicit,
+                                    &e2,
+                                );
+                                Err(e2)
+                            }
+                        };
                     }
                 }
+                self.handle_query_err_tx_state(pending_used.is_some(), pending_explicit, &e);
                 Err(e)
             }
         }
@@ -522,20 +647,47 @@ impl ConnState {
         if let Some(s) = self.sid {
             return Ok(s);
         }
-        let target_ep = self.tx.as_ref().and_then(|t| t.3.clone());
-        let (v, _) = self
-            .up
-            .post_typed_on::<(), SessionResp>(
-                target_ep.as_ref(),
-                "/v1/sessions",
-                &[("x-db-durability", "sync")],
-                None,
-                None,
-            )
-            .await?;
+        let (v, chosen_ep) = if let Some(ref tx) = self.tx {
+            let target_ep = tx.3.clone();
+            let (v, _) = self
+                .up
+                .post_typed_on::<(), SessionResp>(
+                    target_ep.as_ref(),
+                    "/v1/sessions",
+                    &[("x-db-durability", "sync")],
+                    None,
+                    None,
+                )
+                .await?;
+            (v, target_ep)
+        } else if self.up.is_native() {
+            let (v, _, used_ep) = self
+                .up
+                .post_typed_native_failover::<(), SessionResp>(
+                    "/v1/sessions",
+                    &[("x-db-durability", "sync")],
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            (v, used_ep)
+        } else {
+            let (v, _) = self
+                .up
+                .post_typed_on::<(), SessionResp>(
+                    None,
+                    "/v1/sessions",
+                    &[("x-db-durability", "sync")],
+                    None,
+                    None,
+                )
+                .await?;
+            (v, None)
+        };
         let s = v.session_id.parse().map_err(|_| E::proto("sid"))?;
         self.sid = Some(s);
-        self.sid_ep = target_ep;
+        self.sid_ep = chosen_ep;
         self.ctx.metrics.inc_active_session();
         Ok(s)
     }
@@ -544,6 +696,7 @@ impl ConnState {
         iso_ov: Option<Iso>,
         ro_ov: Option<bool>,
         consistent_snapshot: bool,
+        explicit: bool,
     ) -> Res<()> {
         if self.tx.is_some() || self.pending_tx.is_some() {
             self.end_tx(true).await?;
@@ -559,13 +712,13 @@ impl ConnState {
         // Zero-RTT lazy BEGIN on Native Multi-Raft (matching MySQL/TiDB default BEGIN
         // semantics; `WITH CONSISTENT SNAPSHOT` pins eagerly via `/v1/tx/begin`).
         if self.up.is_native() && !consistent_snapshot {
-            self.pending_tx = Some((iso, ro));
+            self.pending_tx = Some((iso, ro, explicit));
             return Ok(());
         }
         self.begin_tx(Some(iso), Some(ro)).await
     }
     async fn materialize_pending_tx(&mut self) -> Res<()> {
-        if let Some((iso, ro)) = self.pending_tx.take() {
+        if let Some((iso, ro, _)) = self.pending_tx.take() {
             self.begin_tx(Some(iso), Some(ro)).await?;
         }
         Ok(())
@@ -582,15 +735,10 @@ impl ConnState {
                 .or(self.vars.next_ro.take())
                 .unwrap_or(self.vars.tx_ro);
         let (ls, gs) = (self.lsn.to_string(), self.global_ts.to_string());
+        let db_hdr = self.vars.database.clone();
         let mut ex = vec![("x-db-durability", dur_s(self.ctx.cfg.durability))];
-        if !self.vars.database.is_empty()
-            && self
-                .vars
-                .database
-                .bytes()
-                .all(|b| (0x20..=0x7E).contains(&b))
-        {
-            ex.push(("x-db-database", &self.vars.database));
+        if !db_hdr.is_empty() && db_hdr.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            ex.push(("x-db-database", &db_hdr));
         }
         if !self.up.is_native() {
             if self.lsn > 0 {
@@ -604,19 +752,56 @@ impl ConnState {
             isolation: iso,
             read_only: ro,
         };
-        let target_ep = self.sid_ep.clone();
-        let (v, meta) = self
-            .up
-            .post_typed_on::<_, BeginTxResp>(
-                target_ep.as_ref(),
-                "/v1/tx/begin",
-                &ex,
-                Some(&b),
-                None,
-            )
-            .await?;
+        let (v, meta, chosen_ep) = if self.sid.is_some() {
+            let target_ep = self
+                .sid_ep
+                .clone()
+                .unwrap_or_else(|| self.up.primary_ep().clone());
+            match self
+                .up
+                .post_typed_ep_direct::<_, BeginTxResp>(&target_ep, "/v1/tx/begin", &ex, Some(&b), None)
+                .await
+            {
+                Ok((v, meta)) => (v, meta, self.sid_ep.clone()),
+                Err((e, is_connect))
+                    if !e.is_fatal()
+                        && (is_connect || crate::upstream::is_node_draining(&e))
+                        && (self.sid_ep.is_some() || self.up.is_native()) =>
+                {
+                    let dead_base = target_ep.base.clone();
+                    self.up.cooldown_endpoint(&dead_base);
+                    let _ = self.clear_sid();
+                    self.up
+                        .post_typed_native_failover::<_, BeginTxResp>(
+                            "/v1/tx/begin",
+                            &ex,
+                            Some(&b),
+                            None,
+                            Some(&dead_base),
+                        )
+                        .await?
+                }
+                Err((e, _)) => return Err(e),
+            }
+        } else if self.up.is_native() {
+            self.up
+                .post_typed_native_failover::<_, BeginTxResp>(
+                    "/v1/tx/begin",
+                    &ex,
+                    Some(&b),
+                    None,
+                    None,
+                )
+                .await?
+        } else {
+            let (v, meta) = self
+                .up
+                .post_typed_on::<_, BeginTxResp>(None, "/v1/tx/begin", &ex, Some(&b), None)
+                .await?;
+            (v, meta, None)
+        };
         self.observe(&meta, v.read_lsn);
-        self.tx = Some((v.tx_id, ro, iso, target_ep));
+        self.tx = Some((v.tx_id, ro, iso, chosen_ep));
         self.ctx.metrics.active_transactions.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -985,9 +1170,7 @@ impl ConnState {
             .is_some_and(|id| id != self.vars.last_insert_id)
         {
             let sql = format!("SELECT LAST_INSERT_ID({})", self.vars.last_insert_id);
-            let mut req = self.qreq(&sql, &[], false, self.ctx.cfg.durability);
-            (req.tx_id, req.begin_tx, req.read_pref) = (None, None, ReadPreference::Primary);
-            self.up.query(&req).await?;
+            self.run_sess_cmd(&sql, self.ctx.cfg.durability).await?;
             self.sid_lid_synced = Some(self.vars.last_insert_id);
         }
         Ok(())
@@ -1001,9 +1184,7 @@ impl ConnState {
         {
             // Aliases, projections and arithmetic cannot tell us what the
             // setter stored. Read the session value only on local demand.
-            let mut req = self.qreq("SELECT LAST_INSERT_ID()", &[], false, dur);
-            (req.tx_id, req.begin_tx, req.read_pref) = (None, None, ReadPreference::Primary);
-            let r = self.up.query(&req).await?;
+            let r = self.run_sess_cmd("SELECT LAST_INSERT_ID()", dur).await?;
             let id = match r.rows.first().and_then(|row| row.first()) {
                 Some(D::UInt64(v)) => *v,
                 Some(D::Int64(v)) if *v >= 0 => *v as u64,
@@ -1016,7 +1197,7 @@ impl ConnState {
             A::Empty => self.push_ok(more, None),
             A::TxBegin => {
                 let (iso, ro, snap) = parse_tx_begin_ex(sql)?;
-                self.begin_tx_lazy(iso, ro, snap).await?;
+                self.begin_tx_lazy(iso, ro, snap, true).await?;
                 ok_db = Some(None);
             }
             A::TxEnd(commit, chain) => {
@@ -1024,10 +1205,10 @@ impl ConnState {
                     .tx
                     .as_ref()
                     .map(|t| (t.1, t.2))
-                    .or_else(|| self.pending_tx.map(|(iso, ro)| (ro, iso)));
+                    .or_else(|| self.pending_tx.map(|(iso, ro, _)| (ro, iso)));
                 self.end_tx(commit).await?;
                 if chain && let Some((ro, iso)) = prev {
-                    self.begin_tx_lazy(Some(iso), Some(ro), false).await?;
+                    self.begin_tx_lazy(Some(iso), Some(ro), false, true).await?;
                 }
                 ok_db = Some(None);
             }
@@ -1061,10 +1242,7 @@ impl ConnState {
                     // so a rejected sql_mode never partially commits the transaction.
                     self.ensure_session().await?;
                     let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(mode));
-                    let mut req = self.qreq(&ssql, &[], false, dur);
-                    (req.tx_id, req.begin_tx, req.read_pref) =
-                        (None, None, ReadPreference::Primary);
-                    self.up.query(&req).await?;
+                    self.run_sess_cmd(&ssql, dur).await?;
                 }
                 if staged.commit_tx && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
@@ -1083,7 +1261,7 @@ impl ConnState {
                         self.seed_insert_id().await?;
                     }
                     if !self.vars.autocommit && self.tx.is_none() && self.pending_tx.is_none() {
-                        self.begin_tx_lazy(None, None, false).await?;
+                        self.begin_tx_lazy(None, None, false, false).await?;
                     }
                     let o = self.opts(bin, more);
                     self.exec_up(sql, ps, ro, dur, o).await?;
@@ -1144,7 +1322,7 @@ impl ConnState {
                 if f & UP_COMMIT != 0 && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
                 } else if need && f & UP_DDL == 0 {
-                    self.begin_tx_lazy(None, None, false).await?;
+                    self.begin_tx_lazy(None, None, false, false).await?;
                 } else if self.pending_tx.is_some() && f & UP_DDL != 0 {
                     // Temporary-table DDL inside an open transaction needs a real server tx_id first.
                     self.materialize_pending_tx().await?;

@@ -99,11 +99,35 @@ impl TenantSlot {
     }
 }
 
+pub(crate) struct RefreshClaim {
+    slot: Arc<TenantSlot>,
+    completed: bool,
+}
+
+impl RefreshClaim {
+    pub(crate) fn complete_err(mut self, now_ms: u64) {
+        self.completed = true;
+        self.slot
+            .next_refresh_ms
+            .store(now_ms.saturating_add(ERROR_BACKOFF_MS), Ordering::Release);
+        self.slot.refreshing.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for RefreshClaim {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.slot.refreshing.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct RouteCache {
     primary_base: String,
     primary_scheme: String,
     tenants: RwLock<HashMap<String, Arc<TenantSlot>>>,
     cooldowns: RwLock<HashMap<u64, u64>>,
+    ep_cooldowns: RwLock<HashMap<String, u64>>,
 }
 
 impl RouteCache {
@@ -120,6 +144,7 @@ impl RouteCache {
             primary_scheme,
             tenants: RwLock::new(HashMap::new()),
             cooldowns: RwLock::new(HashMap::new()),
+            ep_cooldowns: RwLock::new(HashMap::new()),
         }
     }
 
@@ -138,31 +163,22 @@ impl RouteCache {
         )
     }
 
-    pub(crate) fn try_claim_refresh(&self, tenant: &str, now_ms: u64) -> bool {
-        let Some(slot) = self.slot_for(tenant) else {
-            return false;
-        };
+    pub(crate) fn try_claim_refresh(&self, tenant: &str, now_ms: u64) -> Option<RefreshClaim> {
+        let slot = self.slot_for(tenant)?;
         let next = slot.next_refresh_ms.load(Ordering::Acquire);
         if now_ms < next {
-            return false;
+            return None;
         }
         slot.refreshing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .ok()
+            .map(|_| RefreshClaim {
+                slot,
+                completed: false,
+            })
     }
 
-    pub(crate) fn finish_refresh_err(&self, tenant: &str, now_ms: u64) {
-        if let Some(slot) = self.slot_for(tenant) {
-            slot.next_refresh_ms
-                .store(now_ms.saturating_add(ERROR_BACKOFF_MS), Ordering::Release);
-            slot.refreshing.store(false, Ordering::Release);
-        }
-    }
-
-    pub(crate) fn update(&self, tenant: &str, hints: RouteHints, now_ms: u64) {
-        let Some(slot) = self.slot_for(tenant) else {
-            return;
-        };
+    fn update_slot(&self, slot: &TenantSlot, hints: RouteHints, now_ms: u64) {
         let mut nodes = HashMap::with_capacity(hints.nodes.len());
         for (nid, raw_url) in hints.nodes {
             if let Some(norm) = normalize_peer_url(&raw_url, &self.primary_scheme)
@@ -195,12 +211,115 @@ impl RouteCache {
         }
         slot.next_refresh_ms
             .store(now_ms.saturating_add(REFRESH_INTERVAL_MS), Ordering::Release);
+    }
+
+    pub(crate) fn apply_claimed(&self, mut claim: RefreshClaim, hints: RouteHints, now_ms: u64) {
+        self.update_slot(&claim.slot, hints, now_ms);
+        claim.completed = true;
+        claim.slot.refreshing.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update(&self, tenant: &str, hints: RouteHints, now_ms: u64) {
+        let Some(slot) = self.slot_for(tenant) else {
+            return;
+        };
+        self.update_slot(&slot, hints, now_ms);
         slot.refreshing.store(false, Ordering::Release);
+    }
+
+    fn invalidate_refresh_timers(&self) {
+        if let Ok(g) = self.tenants.read() {
+            for slot in g.values() {
+                slot.next_refresh_ms.store(0, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn mark_cooldown(&self, node_id: u64, until_ms: u64) {
         if let Ok(mut g) = self.cooldowns.write() {
             g.insert(node_id, until_ms);
+        }
+        let mut matched_base = None;
+        if let Ok(tenants) = self.tenants.read() {
+            for slot in tenants.values() {
+                if let Ok(state) = slot.state.read()
+                    && let Some(ref snap) = *state
+                    && let Some(ep) = snap.nodes.get(&node_id)
+                {
+                    matched_base = Some(ep.base.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(base) = matched_base
+            && let Ok(mut g) = self.ep_cooldowns.write()
+        {
+            g.insert(base, until_ms);
+        }
+        self.invalidate_refresh_timers();
+    }
+
+    pub(crate) fn mark_endpoint_cooldown(&self, base_url: &str, until_ms: u64) {
+        if let Ok(mut g) = self.ep_cooldowns.write() {
+            g.insert(base_url.to_owned(), until_ms);
+        }
+        let mut matched_ids = Vec::new();
+        if let Ok(tenants) = self.tenants.read() {
+            for slot in tenants.values() {
+                if let Ok(state) = slot.state.read()
+                    && let Some(ref snap) = *state
+                {
+                    for (&nid, ep) in &snap.nodes {
+                        if ep.base == base_url && !matched_ids.contains(&nid) {
+                            matched_ids.push(nid);
+                        }
+                    }
+                }
+            }
+        }
+        if !matched_ids.is_empty()
+            && let Ok(mut g) = self.cooldowns.write()
+        {
+            for nid in matched_ids {
+                g.insert(nid, until_ms);
+            }
+        }
+        self.invalidate_refresh_timers();
+    }
+
+    pub(crate) fn is_endpoint_cooled_down(&self, base_url: &str, now_ms: u64) -> bool {
+        self.ep_cooldowns
+            .read()
+            .ok()
+            .and_then(|g| g.get(base_url).copied())
+            .is_some_and(|until| now_ms < until)
+    }
+
+    pub(crate) fn clear_endpoint_cooldown(&self, base_url: &str) {
+        if let Ok(mut g) = self.ep_cooldowns.write() {
+            g.remove(base_url);
+        }
+        let mut matched_ids = Vec::new();
+        if let Ok(tenants) = self.tenants.read() {
+            for slot in tenants.values() {
+                if let Ok(state) = slot.state.read()
+                    && let Some(ref snap) = *state
+                {
+                    for (&nid, ep) in &snap.nodes {
+                        if ep.base == base_url && !matched_ids.contains(&nid) {
+                            matched_ids.push(nid);
+                        }
+                    }
+                }
+            }
+        }
+        if !matched_ids.is_empty()
+            && let Ok(mut g) = self.cooldowns.write()
+        {
+            for nid in matched_ids {
+                g.remove(&nid);
+            }
         }
     }
 
@@ -210,6 +329,76 @@ impl RouteCache {
             .ok()
             .and_then(|g| g.get(&node_id).copied())
             .is_some_and(|until| now_ms < until)
+    }
+
+    /// Return cached cluster peer endpoints (excluding `exclude_base`) split into
+    /// `(healthy_rotated, cooled_down)` so failover always tries healthy peers first
+    /// while still falling back to cooled-down peers if all healthy peers are down.
+    pub(crate) fn partition_peers(
+        &self,
+        tenant: Option<&str>,
+        exclude_base: &str,
+        now_ms: u64,
+        rr_seed: usize,
+    ) -> (Vec<Arc<EndpointUrls>>, Vec<Arc<EndpointUrls>>) {
+        let mut entries: Vec<(u64, Arc<EndpointUrls>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let collect_snap =
+            |snap: &RouteSnapshot,
+             seen: &mut std::collections::HashSet<String>,
+             entries: &mut Vec<(u64, Arc<EndpointUrls>)>| {
+                for (&nid, ep) in &snap.nodes {
+                    if ep.base == exclude_base || !seen.insert(ep.base.clone()) {
+                        continue;
+                    }
+                    entries.push((nid, ep.clone()));
+                }
+            };
+        if let Ok(tenants) = self.tenants.read() {
+            if let Some(t) = tenant
+                && let Some(slot) = tenants.get(t)
+                && let Ok(state) = slot.state.read()
+                && let Some(ref snap) = *state
+            {
+                collect_snap(snap, &mut seen, &mut entries);
+            }
+            if entries.is_empty() {
+                for slot in tenants.values() {
+                    if let Ok(state) = slot.state.read()
+                        && let Some(ref snap) = *state
+                    {
+                        collect_snap(snap, &mut seen, &mut entries);
+                    }
+                }
+            }
+        }
+        entries.sort_by_key(|(nid, _)| *nid);
+        let mut healthy = Vec::with_capacity(entries.len());
+        let mut cooled = Vec::new();
+        for (nid, ep) in entries {
+            if !self.is_cooled_down(nid, now_ms) && !self.is_endpoint_cooled_down(&ep.base, now_ms)
+            {
+                healthy.push(ep);
+            } else {
+                cooled.push(ep);
+            }
+        }
+        if healthy.len() > 1 {
+            let rot = rr_seed % healthy.len();
+            healthy.rotate_left(rot);
+        }
+        (healthy, cooled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn healthy_peers(
+        &self,
+        tenant: Option<&str>,
+        exclude_base: &str,
+        now_ms: u64,
+        rr_seed: usize,
+    ) -> Vec<Arc<EndpointUrls>> {
+        self.partition_peers(tenant, exclude_base, now_ms, rr_seed).0
     }
 
     /// Resolve a non-primary leader `EndpointUrls` for a stateless query, or `None` to use primary.
@@ -289,7 +478,7 @@ impl RouteCache {
             return None;
         }
         let ep = snap.nodes.get(&leader_id)?;
-        if ep.base == self.primary_base {
+        if ep.base == self.primary_base || self.is_endpoint_cooled_down(&ep.base, now_ms) {
             return None;
         }
         Some((leader_id, ep.clone()))
@@ -1092,5 +1281,65 @@ mod tests {
             let exp_nid = if exp_pid == 1 { Some(2) } else { None };
             assert_eq!(resolved, exp_nid, "HIGH-3: UnsignedBigInt route mismatch for key={key}");
         }
+    }
+
+    #[test]
+    fn refresh_claim_drop_guard_and_cooldown_accelerates_refresh_and_filters_peers() {
+        let cache = RouteCache::new("http://127.0.0.1:8001");
+        // Dropping an unfinished RefreshClaim (e.g. task panic/abort) must release `refreshing`.
+        let claim = cache.try_claim_refresh("default", 100).expect("claim 1");
+        assert!(cache.try_claim_refresh("default", 100).is_none());
+        drop(claim);
+        let claim2 = cache
+            .try_claim_refresh("default", 100)
+            .expect("drop guard must release refreshing flag");
+        let hints = RouteHints {
+            catalog_version: 2,
+            nodes: BTreeMap::from([
+                (1, "http://127.0.0.1:8001".into()),
+                (2, "http://127.0.0.1:8002".into()),
+                (3, "http://127.0.0.1:8003".into()),
+            ]),
+            cell_leaders: BTreeMap::from([("c0".into(), 1), ("c1".into(), 2)]),
+            tables: vec![TableRouteHint {
+                db: "d".into(),
+                table: "t".into(),
+                col: "id".into(),
+                unsigned_bigint: false,
+                strategy: RouteStrategyHint::Hash {
+                    algo_mod_int: true,
+                    num_partitions: 2,
+                },
+                placements: vec![(0, "c0".into()), (1, "c1".into())],
+            }],
+        };
+        cache.apply_claimed(claim2, hints, 100);
+        // Normal refresh window suppresses immediate re-claim (100 + 3000 = 3100).
+        assert!(cache.try_claim_refresh("default", 200).is_none());
+        // Healthy peers excluding primary should return nodes 2 and 3.
+        let peers = cache.healthy_peers(Some("default"), "http://127.0.0.1:8001", 200, 0);
+        assert_eq!(
+            peers.iter().map(|p| p.base.as_str()).collect::<Vec<_>>(),
+            vec!["http://127.0.0.1:8002", "http://127.0.0.1:8003"]
+        );
+        // Marking node 2 cooled down accelerates refresh (`next_refresh_ms = 0`) and excludes it.
+        cache.mark_cooldown(2, 5_200);
+        assert!(
+            cache.try_claim_refresh("default", 200).is_some(),
+            "cooldown must accelerate topology refresh immediately"
+        );
+        assert!(cache.is_endpoint_cooled_down("http://127.0.0.1:8002", 200));
+        let peers_after = cache.healthy_peers(Some("default"), "http://127.0.0.1:8001", 200, 0);
+        assert_eq!(
+            peers_after.iter().map(|p| p.base.as_str()).collect::<Vec<_>>(),
+            vec!["http://127.0.0.1:8003"]
+        );
+        // Endpoint cooldown by URL also blocks resolve_leader for that node.
+        cache.mark_endpoint_cooldown("http://127.0.0.1:8003", 5_200);
+        assert!(
+            cache
+                .healthy_peers(Some("default"), "http://127.0.0.1:8001", 200, 0)
+                .is_empty()
+        );
     }
 }

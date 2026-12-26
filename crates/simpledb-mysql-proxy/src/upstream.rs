@@ -333,13 +333,30 @@ impl ConnBinding {
 
 struct SharedPool {
     epoch: Instant,
-    primary: EndpointUrls,
-    replicas: Vec<EndpointUrls>,
+    primary: Arc<EndpointUrls>,
+    replicas: Vec<Arc<EndpointUrls>>,
     cooldowns: Vec<AtomicU64>,
     rr: AtomicUsize,
     require_native: bool,
     max_resp_bytes: usize,
     routes: crate::route_cache::RouteCache,
+}
+
+pub(crate) fn is_node_draining(e: &E) -> bool {
+    matches!(
+        e,
+        E::Mysql(1205, s, m, false)
+            if s == "HY000" && m.to_ascii_lowercase().contains("node draining")
+    )
+}
+
+fn is_retryable_ro_err(e: &E) -> bool {
+    matches!(e, E::Mysql(2013 | 1226 | 1290, ..))
+        || matches!(
+            e,
+            E::Mysql(1205, s, m, _)
+                if s == "HY000" && !m.to_ascii_lowercase().contains("lock wait timeout")
+        )
 }
 
 type Ex<'a> = &'a [(&'static str, &'a str)];
@@ -391,11 +408,11 @@ impl UpstreamClient {
                 b = b.identity(Identity::from_pem(&cp).map_err(E::cfg)?);
             }
         }
-        let primary = EndpointUrls::new(&cfg.upstream_url)?;
+        let primary = Arc::new(EndpointUrls::new(&cfg.upstream_url)?);
         let mut replicas = Vec::with_capacity(cfg.replica_urls.len());
         for raw in &cfg.replica_urls {
             if !raw.trim().is_empty() {
-                replicas.push(EndpointUrls::new(raw)?);
+                replicas.push(Arc::new(EndpointUrls::new(raw)?));
             }
         }
         let cooldowns = replicas.iter().map(|_| AtomicU64::new(0)).collect();
@@ -433,6 +450,87 @@ impl UpstreamClient {
     pub fn base_url(&self) -> &str {
         &self.pool.primary.base
     }
+    pub(crate) fn primary_ep(&self) -> &Arc<EndpointUrls> {
+        &self.pool.primary
+    }
+    pub(crate) fn cooldown_endpoint(&self, base_url: &str) {
+        let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+        self.pool
+            .routes
+            .mark_endpoint_cooldown(base_url, now_ms.saturating_add(5_000));
+    }
+    fn native_failover_peers(
+        &self,
+        exclude_base: &str,
+        include_replicas: bool,
+    ) -> (Vec<Arc<EndpointUrls>>, Vec<Arc<EndpointUrls>>) {
+        let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+        let tenant = self.tenant.to_str().ok();
+        let rr = self.pool.rr.fetch_add(1, Ordering::Relaxed);
+        let (mut healthy, mut cooled) =
+            self.pool
+                .routes
+                .partition_peers(tenant, exclude_base, now_ms, rr);
+        if include_replicas {
+            for r in &self.pool.replicas {
+                if r.base != exclude_base
+                    && !healthy.iter().any(|p| p.base == r.base)
+                    && !cooled.iter().any(|p| p.base == r.base)
+                {
+                    if self.pool.routes.is_endpoint_cooled_down(&r.base, now_ms) {
+                        cooled.push(r.clone());
+                    } else {
+                        healthy.push(r.clone());
+                    }
+                }
+            }
+        }
+        (healthy, cooled)
+    }
+    /// Build ordered Native failover candidates `(pinned_ep_opt, target_ep)` where `pinned_ep_opt`
+    /// is `None` for primary and `Some(ep)` for a non-primary peer. Orders healthy primary &
+    /// healthy peers first, then cooled-down primary & cooled-down peers as last resort so rapid
+    /// rolling restarts across all nodes remain available.
+    fn native_candidates(
+        &self,
+        exclude_base: Option<&str>,
+    ) -> Vec<(Option<Arc<EndpointUrls>>, Arc<EndpointUrls>)> {
+        let primary_excluded = exclude_base.is_some_and(|b| b == self.pool.primary.base);
+        if !self.is_native() {
+            return if primary_excluded {
+                Vec::new()
+            } else {
+                vec![(None, self.pool.primary.clone())]
+            };
+        }
+        let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
+        let primary_hot = !primary_excluded
+            && !self
+                .pool
+                .routes
+                .is_endpoint_cooled_down(&self.pool.primary.base, now_ms);
+        let (healthy, cooled) = self.native_failover_peers(&self.pool.primary.base, true);
+        let mut out = Vec::with_capacity(healthy.len() + cooled.len() + 1);
+        if primary_hot {
+            out.push((None, self.pool.primary.clone()));
+        }
+        for ep in healthy {
+            if exclude_base.is_some_and(|b| b == ep.base) {
+                continue;
+            }
+            out.push((Some(ep.clone()), ep));
+        }
+        if !primary_hot && !primary_excluded {
+            out.push((None, self.pool.primary.clone()));
+        }
+        for ep in cooled {
+            if exclude_base.is_some_and(|b| b == ep.base) {
+                continue;
+            }
+            out.push((Some(ep.clone()), ep));
+        }
+        out
+    }
     pub fn is_native(&self) -> bool {
         self.binding.identity.is_some()
     }
@@ -447,70 +545,133 @@ impl UpstreamClient {
 
     /// Discover current cluster identity fresh on connection open and pin it immutably for this connection.
     pub async fn bind_connection(&mut self) -> Res<()> {
-        let id = self.probe_identity(&self.pool.primary.identity).await?;
-        if self.pool.require_native && id.is_none() {
-            return Err(E::fatal(
-                2013,
-                "08S01",
-                "require_native=true but upstream is standalone",
-            ));
+        let mut last_err = match self.probe_identity(&self.pool.primary.identity).await {
+            Ok(id) => {
+                if self.pool.require_native && id.is_none() {
+                    return Err(E::fatal(
+                        2013,
+                        "08S01",
+                        "require_native=true but upstream is standalone",
+                    ));
+                }
+                self.binding = ConnBinding::from_identity(id)?;
+                return Ok(());
+            }
+            Err((e, preexec)) => {
+                if e.is_fatal() || !preexec {
+                    return Err(e);
+                }
+                e
+            }
+        };
+        let (healthy_peers, cooled_peers) =
+            self.native_failover_peers(&self.pool.primary.base, self.pool.require_native);
+        let peers: Vec<_> = healthy_peers.into_iter().chain(cooled_peers).collect();
+        if !peers.is_empty() {
+            self.cooldown_endpoint(&self.pool.primary.base);
         }
-        self.binding = ConnBinding::from_identity(id)?;
-        Ok(())
+        for ep in peers {
+            match self.probe_identity(&ep.identity).await {
+                Ok(Some(id)) => {
+                    self.pool.routes.clear_endpoint_cooldown(&ep.base);
+                    self.binding = ConnBinding::from_identity(Some(id))?;
+                    return Ok(());
+                }
+                Ok(None) => {
+                    if self.pool.require_native {
+                        return Err(E::fatal(
+                            2013,
+                            "08S01",
+                            "require_native=true but upstream is standalone",
+                        ));
+                    }
+                }
+                Err((e, _)) if e.is_fatal() => return Err(e),
+                Err((e, _)) => {
+                    self.cooldown_endpoint(&ep.base);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
     }
 
-    async fn probe_identity(&self, url: &Url) -> Res<Option<ClusterIdentity>> {
+    async fn probe_identity(&self, url: &Url) -> Result<Option<ClusterIdentity>, (E, bool)> {
         let resp = self
             .http
             .get(url.clone())
             .timeout(Duration::from_secs(5))
             .send()
             .await
-            .map_err(E::tx)?;
+            .map_err(|err| {
+                let is_connect = err.is_connect();
+                (E::tx(err), is_connect)
+            })?;
         let sc = resp.status().as_u16();
         let hdrs = resp.headers().clone();
         if !self.pool.require_native && matches!(sc, 404 | 405) {
             let standalone = ConnBinding::default();
             if !standalone.matches_headers(&hdrs) {
-                return Err(E::fatal(
-                    2013,
-                    "08S01",
-                    "GENERATION_MISMATCH: unexpected native identity headers on standalone probe",
+                return Err((
+                    E::fatal(
+                        2013,
+                        "08S01",
+                        "GENERATION_MISMATCH: unexpected native identity headers on standalone probe",
+                    ),
+                    false,
                 ));
             }
             return Ok(None);
         }
-        let raw = read_resp_bounded(resp, 4096).await?;
+        let raw = read_resp_bounded(resp, 4096)
+            .await
+            .map_err(|e| (e, false))?;
         if sc != 200 {
-            return Err(parse_err(sc, false, &raw));
+            let err = parse_err(sc, false, &raw);
+            let preexec = is_node_draining(&err);
+            return Err((err, preexec));
         }
-        let id: ClusterIdentity =
-            serde_json::from_slice(&raw).map_err(|e| E::fatal(2013, "08S01", e.to_string()))?;
+        let id: ClusterIdentity = serde_json::from_slice(&raw)
+            .map_err(|e| (E::fatal(2013, "08S01", e.to_string()), false))?;
         if id.cluster_uuid.is_nil() || id.generation == 0 {
-            return Err(E::fatal(2013, "08S01", "invalid cluster identity"));
+            return Err((E::fatal(2013, "08S01", "invalid cluster identity"), false));
         }
-        let check = ConnBinding::from_identity(Some(id))?;
+        let check = ConnBinding::from_identity(Some(id)).map_err(|e| (e, false))?;
         if !check.matches_headers(&hdrs) {
-            return Err(E::fatal(
-                2013,
-                "08S01",
-                "GENERATION_MISMATCH: discovery headers disagree with identity payload",
+            return Err((
+                E::fatal(
+                    2013,
+                    "08S01",
+                    "GENERATION_MISMATCH: discovery headers disagree with identity payload",
+                ),
+                false,
             ));
         }
         Ok(Some(id))
     }
 
     pub async fn health(&self) -> bool {
-        let r = self.http.get(self.pool.primary.ready.clone());
-        match r.timeout(Duration::from_secs(3)).send().await {
-            Ok(resp) => {
-                resp.status().is_success()
-                    && (!self.pool.require_native
-                        || (resp.headers().contains_key(HEADER_CLUSTER)
-                            && resp.headers().contains_key(HEADER_GENERATION)))
+        let mut targets = vec![self.pool.primary.clone()];
+        let (healthy, cooled) =
+            self.native_failover_peers(&self.pool.primary.base, self.pool.require_native);
+        targets.extend(healthy);
+        targets.extend(cooled);
+        for ep in targets {
+            if let Ok(resp) = self
+                .http
+                .get(ep.ready.clone())
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                && resp.status().is_success()
+                && (!self.pool.require_native
+                    || (resp.headers().contains_key(HEADER_CLUSTER)
+                        && resp.headers().contains_key(HEADER_GENERATION)))
+            {
+                return true;
             }
-            Err(_) => false,
         }
+        false
     }
 
     /// Connection-scoped health probe for `COM_PING`: enforces Native cluster generation fencing
@@ -519,22 +680,35 @@ impl UpstreamClient {
         if self.binding.is_retired() {
             return Err(generation_mismatch_err());
         }
-        let resp = self
-            .http
-            .get(self.pool.primary.ready.clone())
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .map_err(|_| E::mysql(2013, "08S01", "upstream unreachable"))?;
-        if !self.binding.matches_headers(resp.headers()) {
-            self.binding.retire();
-            return Err(generation_mismatch_err());
+        let cands = self.native_candidates(None);
+        for (_, ep) in cands {
+            match self
+                .http
+                .get(ep.ready.clone())
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if !self.binding.matches_headers(resp.headers()) {
+                        self.binding.retire();
+                        return Err(generation_mismatch_err());
+                    }
+                    if resp.status().is_success() {
+                        return Ok(());
+                    }
+                    if self.is_native() {
+                        self.cooldown_endpoint(&ep.base);
+                    }
+                }
+                Err(_) => {
+                    if self.is_native() {
+                        self.cooldown_endpoint(&ep.base);
+                    }
+                }
+            }
         }
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(E::mysql(2013, "08S01", "upstream unreachable"))
-        }
+        Err(E::mysql(2013, "08S01", "upstream unreachable"))
     }
 
     fn cands(&self, pref: Rp) -> Vec<Option<usize>> {
@@ -576,11 +750,60 @@ impl UpstreamClient {
             statements: sqls.iter().map(|&sql| Stmt { sql }).collect(),
         };
         let h = self.qhdrs(r, Rp::Primary, false)?;
-        let b =
-            serde_json::to_vec(&body_req).map_err(|e| E::mysql(1366, "HY000", e.to_string()))?;
-        let ep = r.tx_ep.map_or(&self.pool.primary, |ep| ep.as_ref());
+        let b: Bytes = serde_json::to_vec(&body_req)
+            .map_err(|e| E::mysql(1366, "HY000", e.to_string()))?
+            .into();
+        if let Some(ep) = r.tx_ep {
+            let (raw, meta) = self
+                .send_ep(ep, Method::POST, "/v1/tx/batch", h, Some(b), None)
+                .await
+                .map_err(|(e, _)| e)?;
+            let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
+            out.meta = meta;
+            return Ok(out);
+        }
+        if self.is_native() && r.session_id.is_none() && r.tx_id.is_none() {
+            let cands = self.native_candidates(None);
+            for (pos, (_, ep)) in cands.iter().enumerate() {
+                match self
+                    .send_ep(
+                        ep,
+                        Method::POST,
+                        "/v1/tx/batch",
+                        h.clone(),
+                        Some(b.clone()),
+                        None,
+                    )
+                    .await
+                {
+                    Ok((raw, meta)) => {
+                        let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
+                        out.meta = meta;
+                        return Ok(out);
+                    }
+                    Err((e, is_connect))
+                        if !e.is_fatal()
+                            && (is_connect || is_node_draining(&e))
+                            && pos + 1 < cands.len() =>
+                    {
+                        self.cooldown_endpoint(&ep.base);
+                        if let Some(ref m) = self.metrics {
+                            m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err((e, _)) => return Err(e),
+                }
+            }
+        }
         let (raw, meta) = self
-            .send_ep(ep, Method::POST, "/v1/tx/batch", h, Some(b.into()), None)
+            .send_ep(
+                &self.pool.primary,
+                Method::POST,
+                "/v1/tx/batch",
+                h,
+                Some(b),
+                None,
+            )
             .await
             .map_err(|(e, _)| e)?;
         let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
@@ -606,14 +829,13 @@ impl UpstreamClient {
     }
 
     fn maybe_spawn_route_refresh(&self, tenant_str: &str, now_ms: u64) {
-        if self.pool.routes.try_claim_refresh(tenant_str, now_ms) {
+        if let Some(claim) = self.pool.routes.try_claim_refresh(tenant_str, now_ms) {
             let bg = self.clone();
-            let tenant_owned = tenant_str.to_owned();
             tokio::spawn(async move {
                 let t_now = bg.pool.epoch.elapsed().as_millis() as u64;
                 match bg.fetch_route_hints().await {
-                    Some(hints) => bg.pool.routes.update(&tenant_owned, hints, t_now),
-                    None => bg.pool.routes.finish_refresh_err(&tenant_owned, t_now),
+                    Some(hints) => bg.pool.routes.apply_claimed(claim, hints, t_now),
+                    None => claim.complete_err(t_now),
                 }
             });
         }
@@ -621,12 +843,14 @@ impl UpstreamClient {
 
     /// Execute the first piggybacked `begin_tx` statement of a Native interactive transaction
     /// with affinity to the target partition's Raft leader (`cand`), falling back transparently
-    /// to `primary` on connect errors so all subsequent statements + `/v1/tx/commit` stay pinned.
+    /// to `primary` and healthy Native peers on connect/draining errors so all subsequent
+    /// statements + `/v1/tx/commit` stay pinned to the serving node.
     pub(crate) async fn query_with_begin_affinity(
         &self,
         r: &QueryReq<'_>,
         cand: Option<(u64, Arc<EndpointUrls>)>,
     ) -> Res<(UpstreamQueryResult, Option<Arc<EndpointUrls>>)> {
+        let mut tried_base: Option<String> = None;
         if let Some((leader_id, ep)) = cand {
             let pinned = QueryReq {
                 database: r.database,
@@ -645,11 +869,31 @@ impl UpstreamClient {
             };
             match self.query_ep_direct(&pinned, &ep).await {
                 Ok(res) => return Ok((res, Some(ep))),
-                Err((e, is_connect)) if is_connect && !e.is_fatal() => {
+                Err((e, is_connect))
+                    if !e.is_fatal() && (is_connect || is_node_draining(&e)) =>
+                {
                     let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
                     self.pool
                         .routes
                         .mark_cooldown(leader_id, now_ms.saturating_add(5_000));
+                    if let Some(ref m) = self.metrics {
+                        m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tried_base = Some(ep.base.clone());
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+        let cands = self.native_candidates(tried_base.as_deref());
+        for (pos, (pin_ep, ep)) in cands.iter().enumerate() {
+            match self.query_ep_direct(r, ep).await {
+                Ok(res) => return Ok((res, pin_ep.clone())),
+                Err((e, is_connect))
+                    if !e.is_fatal()
+                        && (is_connect || is_node_draining(&e))
+                        && pos + 1 < cands.len() =>
+                {
+                    self.cooldown_endpoint(&ep.base);
                     if let Some(ref m) = self.metrics {
                         m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
                     }
@@ -661,7 +905,7 @@ impl UpstreamClient {
         Ok((res, None))
     }
 
-    async fn query_ep_direct(
+    pub(crate) async fn query_ep_direct(
         &self,
         r: &QueryReq<'_>,
         ep: &EndpointUrls,
@@ -729,22 +973,16 @@ impl UpstreamClient {
             && r.begin_tx.is_none()
             && r.session_id.is_none();
         if let Some(ep) = r.tx_ep {
-            match self.query_ep_direct(r, ep).await {
-                Ok(res) => return Ok(res),
-                Err((e, is_connect)) if is_connect && r.tx_id.is_none() => {
-                    // Pinned session endpoint became unreachable outside an active server tx:
-                    // fall back to primary so the connection doesn't stay permanently wedged.
-                    let _ = e;
-                }
-                Err((e, _)) => return Err(e),
-            }
+            return self.query_ep_direct(r, ep).await.map_err(|(e, _)| e);
         }
         let pref = if ro { r.read_pref } else { Rp::Primary };
         let (h, body) = self.build_query_req(r, ro)?;
         // Native cluster partition-leader routing: for stateless auto-commit queries,
         // refresh `/v1/topology/routes` lazily in the background and send directly to the
         // target partition's current Raft leader when it differs from `primary`, falling
-        // back transparently to `primary` on connect errors (or retryable read errors).
+        // back transparently to `primary` and healthy Native peers on connect/draining errors
+        // (or retryable read errors).
+        let mut tried_leader: Option<String> = None;
         if self.is_native()
             && r.tx_id.is_none()
             && r.begin_tx.is_none()
@@ -774,19 +1012,58 @@ impl UpstreamClient {
                         if e.is_fatal() {
                             return Err(e);
                         }
-                        let retry_ro = ro
-                            && (matches!(&e, E::Mysql(2013 | 1226 | 1290, ..))
-                                || matches!(&e, E::Mysql(1205, s, m, _) if s == "HY000" && !m.to_ascii_lowercase().contains("lock wait timeout")));
-                        if is_connect || retry_ro {
+                        let preexec = is_connect || is_node_draining(&e);
+                        let retry_ro = ro && is_retryable_ro_err(&e);
+                        if preexec || retry_ro {
                             self.pool
                                 .routes
                                 .mark_cooldown(leader_id, now_ms.saturating_add(5_000));
                             if let Some(ref m) = self.metrics {
                                 m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
                             }
+                            tried_leader = Some(leader_ep.base.clone());
                         } else {
                             return Err(e);
                         }
+                    }
+                }
+            }
+        }
+        // Native stateless failover across primary and cached healthy peers (never for
+        // pinned tx_id or session_id requests; honor explicit Rp::Replica preference).
+        if self.is_native()
+            && r.tx_id.is_none()
+            && r.session_id.is_none()
+            && pref != Rp::Replica
+        {
+            let cands = self.native_candidates(tried_leader.as_deref());
+            for (pos, (_, ep)) in cands.iter().enumerate() {
+                match self
+                    .send_ep(
+                        ep,
+                        Method::POST,
+                        "/v1/query",
+                        h.clone(),
+                        Some(body.clone()),
+                        None,
+                    )
+                    .await
+                {
+                    Ok((raw, meta)) => return decode_query_result(&raw, meta),
+                    Err((e, is_connect)) => {
+                        if e.is_fatal() {
+                            return Err(e);
+                        }
+                        let preexec = is_connect || is_node_draining(&e);
+                        let retry_ro = ro && is_retryable_ro_err(&e);
+                        if (preexec || retry_ro) && pos + 1 < cands.len() {
+                            self.cooldown_endpoint(&ep.base);
+                            if let Some(ref m) = self.metrics {
+                                m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        return Err(e);
                     }
                 }
             }
@@ -850,6 +1127,63 @@ impl UpstreamClient {
         Err(E::tx("no upstream"))
     }
 
+    pub(crate) async fn post_typed_ep_direct<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+        &self,
+        ep: &EndpointUrls,
+        path: &str,
+        ex: Ex<'_>,
+        body: Option<&Req>,
+        timeout: Option<Duration>,
+    ) -> Result<(Resp, RespMeta), (E, bool)> {
+        let mut h = self.hdrs(ex).map_err(|e| (e, false))?;
+        h.insert("x-db-read-preference", HeaderValue::from_static("primary"));
+        let b = match body {
+            Some(v) => {
+                let raw = serde_json::to_vec(v)
+                    .map_err(|e| (E::mysql(1366, "HY000", e.to_string()), false))?;
+                Some(Bytes::from(raw))
+            }
+            None => Some(Bytes::new()),
+        };
+        let (raw, meta) = self.send_ep(ep, Method::POST, path, h, b, timeout).await?;
+        let parsed: Resp = serde_json::from_slice(&raw).map_err(|e| (E::proto(e), false))?;
+        Ok((parsed, meta))
+    }
+
+    pub(crate) async fn post_typed_native_failover<
+        Req: Serialize,
+        Resp: for<'de> Deserialize<'de>,
+    >(
+        &self,
+        path: &str,
+        ex: Ex<'_>,
+        body: Option<&Req>,
+        timeout: Option<Duration>,
+        exclude_base: Option<&str>,
+    ) -> Res<(Resp, RespMeta, Option<Arc<EndpointUrls>>)> {
+        let cands = self.native_candidates(exclude_base);
+        for (pos, (pin_ep, ep)) in cands.iter().enumerate() {
+            match self.post_typed_ep_direct(ep, path, ex, body, timeout).await {
+                Ok((parsed, meta)) => return Ok((parsed, meta, pin_ep.clone())),
+                Err((e, is_connect))
+                    if !e.is_fatal()
+                        && (is_connect || is_node_draining(&e))
+                        && pos + 1 < cands.len() =>
+                {
+                    self.cooldown_endpoint(&ep.base);
+                    if let Some(ref m) = self.metrics {
+                        m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+        let (parsed, meta) = self
+            .post_typed_on::<Req, Resp>(None, path, ex, body, timeout)
+            .await?;
+        Ok((parsed, meta, None))
+    }
+
     pub(crate) async fn post_typed_on<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         &self,
         ep: Option<&Arc<EndpointUrls>>,
@@ -858,25 +1192,10 @@ impl UpstreamClient {
         body: Option<&Req>,
         timeout: Option<Duration>,
     ) -> Res<(Resp, RespMeta)> {
-        let mut h = self.hdrs(ex)?;
-        h.insert("x-db-read-preference", HeaderValue::from_static("primary"));
-        let b = match body {
-            Some(v) => {
-                let raw =
-                    serde_json::to_vec(v).map_err(|e| E::mysql(1366, "HY000", e.to_string()))?;
-                Some(Bytes::from(raw))
-            }
-            None => Some(Bytes::new()),
-        };
-        let (raw, meta) = match ep {
-            Some(target) => self
-                .send_ep(target, Method::POST, path, h, b, timeout)
-                .await
-                .map_err(|(e, _)| e)?,
-            None => self.send(None, Method::POST, path, h, b, timeout).await?,
-        };
-        let parsed: Resp = serde_json::from_slice(&raw).map_err(E::proto)?;
-        Ok((parsed, meta))
+        let target = ep.map_or(self.pool.primary.as_ref(), |t| t.as_ref());
+        self.post_typed_ep_direct(target, path, ex, body, timeout)
+            .await
+            .map_err(|(e, _)| e)
     }
 
     pub(crate) async fn get_typed<Resp: for<'de> Deserialize<'de>>(
@@ -884,6 +1203,31 @@ impl UpstreamClient {
         path: &str,
     ) -> Res<(Resp, RespMeta)> {
         let h = self.hdrs(&[])?;
+        if self.is_native() {
+            let cands = self.native_candidates(None);
+            for (pos, (_, ep)) in cands.iter().enumerate() {
+                match self
+                    .send_ep(ep, Method::GET, path, h.clone(), None, None)
+                    .await
+                {
+                    Ok((raw, meta)) => {
+                        let parsed: Resp = serde_json::from_slice(&raw).map_err(E::proto)?;
+                        return Ok((parsed, meta));
+                    }
+                    Err((e, is_connect))
+                        if !e.is_fatal()
+                            && (is_connect || is_node_draining(&e))
+                            && pos + 1 < cands.len() =>
+                    {
+                        self.cooldown_endpoint(&ep.base);
+                        if let Some(ref m) = self.metrics {
+                            m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err((e, _)) => return Err(e),
+                }
+            }
+        }
         let (raw, meta) = self.send(None, Method::GET, path, h, None, None).await?;
         let parsed: Resp = serde_json::from_slice(&raw).map_err(E::proto)?;
         Ok((parsed, meta))
@@ -891,26 +1235,37 @@ impl UpstreamClient {
 
     /// Best-effort background fetch of `/v1/topology/routes`. Never mutates or retires
     /// the caller's `ConnBinding` if the server does not implement the endpoint (404)
-    /// or returns an error/mismatch.
+    /// or returns an error/mismatch. Fails over to healthy Native peers when primary
+    /// is restarting or draining so topology discovery stays live.
     async fn fetch_route_hints(&self) -> Option<simpledb_common::native::RouteHints> {
         if self.binding.is_retired() {
             return None;
         }
         let h = self.hdrs(&[]).ok()?;
-        let url = format!("{}/v1/topology/routes", self.pool.primary.base);
-        let resp = self
-            .http
-            .get(&url)
-            .headers(h)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() || !self.binding.matches_headers(resp.headers()) {
-            return None;
+        let cands = self.native_candidates(None);
+        for (_, ep) in cands {
+            let url = format!("{}/v1/topology/routes", ep.base);
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .headers(h.clone())
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() || !self.binding.matches_headers(resp.headers()) {
+                continue;
+            }
+            let Ok(raw) = read_resp_bounded(resp, 1024 * 1024).await else {
+                continue;
+            };
+            if let Ok(hints) = serde_json::from_slice(&raw) {
+                return Some(hints);
+            }
         }
-        let raw = read_resp_bounded(resp, 1024 * 1024).await.ok()?;
-        serde_json::from_slice(&raw).ok()
+        None
     }
 
     pub async fn rpc(&self, m: Method, path: &str, ex: Ex<'_>, body: Option<Value>) -> Res<Value> {

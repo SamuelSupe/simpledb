@@ -94,18 +94,21 @@ async fn route_hints(
     let c = &store.tx.cluster;
     // I-4 + HIGH-3: Use live cluster directory (falling back to bootstrap spec) so node URLs
     // stay fresh after membership replacements.
+    let mut meta_reachable = true;
     let nodes = match c.directory().await {
         Ok(dir) => dir
             .nodes
             .into_iter()
             .map(|(id, n)| (id, n.sql))
             .collect(),
-        Err(_) => c
-            .spec
-            .nodes
-            .iter()
-            .map(|n| (n.id, n.sql.clone()))
-            .collect(),
+        Err(_) => {
+            meta_reachable = false;
+            c.spec
+                .nodes
+                .iter()
+                .map(|n| (n.id, n.sql.clone()))
+                .collect()
+        }
     };
     let mut cell_leaders = std::collections::BTreeMap::new();
     for g in c.spec.groups().skip(1) {
@@ -118,7 +121,24 @@ async fn route_hints(
     }
     let mut catalog_version = 0u64;
     let mut tables = Vec::new();
-    if let Some(cat) = store.cached_catalog() {
+    // Refresh the catalog snapshot via the active frame when Meta is reachable so
+    // `/v1/topology/routes` never serves an indefinitely stale catalog after DDL or
+    // partition splits executed on another node (even under `allow_lazy`).
+    let cat = if let Ok(f) = store::frame() {
+        if let Ok(r) = f.read() {
+            Some(r.cat.clone())
+        } else if meta_reachable {
+            match f.ensure_read().await {
+                Ok(r) => Some(r.cat.clone()),
+                Err(_) => store.cached_catalog(),
+            }
+        } else {
+            store.cached_catalog()
+        }
+    } else {
+        store.cached_catalog()
+    };
+    if let Some(cat) = cat {
         catalog_version = cat.version;
         for ((tid, _), meta) in &cat.by_id {
             if *tid != tenant.tenant_id {
@@ -175,6 +195,7 @@ async fn route_hints(
                     if !all_i64 {
                         continue;
                     }
+                    bounds.sort_by_key(|&(ub, _)| ub);
                     (
                         column.clone(),
                         RouteStrategyHint::Range {
