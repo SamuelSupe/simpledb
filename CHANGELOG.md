@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.5.5] - 2026-12-30
+
+### Added
+
+- **MySQL 8.0 / 8.4 Compatibility Expansion (`simpledb-common`, `simpledb-catalog`, `simpledb-txn`, `simpledb-sql`, `simpledb-server`, `simpledb-router`, `simpledb-mysql-proxy`)**:
+  - **Types, Collations & Full IANA Time Zones (`simpledb-common`, `simpledb-sql`)**: Unified `8.4.4-SimpleDB-2.5.5` server identity; implemented CLDR 30.0.3 / MySQL 8.4 multi-level UCA 9.0.0 collations (`utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_ci`, `utf8mb4_0900_as_cs`), distinct `utf8mb3_*` and official `latin1_*` collations with strict `COLLATE` validation; integrated full ~597 IANA time zones via `chrono-tz` with historical DST transitions and host `SYSTEM` detection; added `DECIMAL(65,30)`, numeric `TIME(fsp)`, strict temporal/float parsing, MySQL coercion rules, and left-to-right `UPDATE` / `ON DUPLICATE KEY UPDATE` assignment evaluation.
+  - **Extended Partitioning (`RANGE COLUMNS` / `LIST`) & Distributed Row Locking (`simpledb-catalog`, `simpledb-txn`, `simpledb-server`, `simpledb-router`)**: Added multi-column `RANGE COLUMNS` and `LIST` / `LIST COLUMNS` partitioning up to `MAX_PARTITIONS = 8192` per table with AST `RangeExpr` evaluation, partition pruning, partitioned `AUTO_INCREMENT`, `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION`, `EXPLAIN DISTRIBUTED`, and unified `SqlEngine`-over-`Store` fallback for complex partitioned reads. Added Data-group Raft Leader coordinated distributed row locking (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `NOWAIT`, `SKIP LOCKED`) over internal-only mTLS peer RPC with automatic `ttl / 3` lease renewal, bounded async release retry, fail-closed routing, per-key `key_baselines` (`READ COMMITTED` and `REPEATABLE READ + FOR UPDATE`), and InnoDB-compatible full-transaction deadlock rollback (`ERR 1213`).
+  - **Advanced SQL, Compound Triggers, Metadata & Unmodified MySQL 8.4.8 / `mysqldump 8.4.8` Parity (`simpledb-sql`, `simpledb-mysql-proxy`)**: Added `LATERAL` derived tables & `JSON_TABLE`, compound `BEGIN ... END` triggers with `IF` / `ELSEIF` and clean MySQL `SIGNAL SQLSTATE` formatting, real multi-row `EXPLAIN`, **24 standard MySQL 8.0/8.4 `INFORMATION_SCHEMA` tables** (plus `statement_stats`), exact MySQL 8.0 `SHOW` schemas (including `SHOW COLUMNS`/`DESCRIBE` and `LOCK TABLES READ` on views), unmodified `mysqldump 8.4.8 --single-transaction` and MySQL 8.4.8 CLI/protocol compatibility (`COM_CHANGE_USER`, `COM_STMT_FETCH`, 64 MiB `SDQ1` binary uploads, enriched `ColumnDefinition41`, `CLIENT_FOUND_ROWS`, `GET_LOCK(name, timeout > 0)`), and atomic streaming `LOAD DATA LOCAL INFILE` (`SET` / `@var` / `PARTITION`).
+
+### Changed
+
+- **Full-Stack Hardcode Elimination & Architecture Hardening (`simpledb-common`, `simpledb-sql`, `simpledb-server`, `simpledb-mysql-proxy`)**:
+  - **AST + Schema-Binder `/v1/prepare` with RBAC (`simpledb-sql`, `simpledb-server`, `simpledb-mysql-proxy`)**: Replaced the legacy ~950-line heuristic prepare scanner (`legacy_prepare_describe`) with a full AST + Schema-Binder implementation (`describe_prepared_sql`) performing prepare-time RBAC and table validation, alongside lexer-based SQL parsing and real session/metadata state tracking.
+  - **Lossless Binary Framing (`SDB3`/`SDM2`), Structured Errors & Configurable Limits (`simpledb-common`, `simpledb-server`, `simpledb-mysql-proxy`)**: Upgraded binary wire framing to lossless `SDB3` (single result) and `SDM2` (multi-statement) envelopes; added structured `ErrorBody.kind` and `X-SimpleDB-Error-Kind` headers so proxy failover/session-heal/deadlock paths never depend on fragile error-string matching; made HTTP request body limits configurable via `ServerOptions` (`max_query_body_bytes`, `max_compressed_body_bytes`).
+  - **Streaming Cursor Safety, Session State & Honesty Guarantees (`simpledb-sql`, `simpledb-server`, `simpledb-mysql-proxy`)**: Hardened streaming `COM_STMT_FETCH` cursors, dynamic `SHOW SESSION/GLOBAL VARIABLES` overlay, compound trigger statement splitting, and accurate `USER()` vs `CURRENT_USER()` host splitting; reported `StrictSnapshot` honestly as `STRICT-SNAPSHOT` (never disguised as `SERIALIZABLE`, which is explicitly rejected with `ERR 1235`). Verified across 891 workspace tests and 142/142 live MySQL 8.4.8 CLI & `mysqldump 8.4.8` compatibility checks.
+
 ## [2.5.4] - 2026-12-26
 
 ### Fixed

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.5.4",
-    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
+    "version": "2.5.5",
+    "description": "Cloud-native multi-tenant MySQL 8.0/8.4-compatible OLTP & semi-structured JSON database over HTTP/2 JSON and lossless SDB3/SDM2 binary framing supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE/RANGE COLUMNS/LIST up to 8,192 partitions), native cross-shard Percolator 2PC & Async Commit, Data-group Raft Leader distributed row locking, AST/Schema-Binder /v1/prepare with RBAC, structured ErrorBody.kind & X-SimpleDB-Error-Kind responses, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
     { "url": "/", "description": "Current SimpleDB Server (Standalone or Multi-Raft Node)" }
@@ -69,7 +69,8 @@
               "sql_state": { "type": "string" },
               "message": { "type": "string" },
               "retryable": { "type": "boolean" },
-              "statement_index": { "type": "integer", "minimum": 1, "description": "One-based position of the failing statement in a SQL script" }
+              "statement_index": { "type": "integer", "minimum": 1, "description": "One-based position of the failing statement in a SQL script" },
+              "kind": { "type": "string", "description": "Machine-readable structured error kind (also echoed in the X-SimpleDB-Error-Kind response header)" }
             }
           }
         }
