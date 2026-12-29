@@ -1,18 +1,111 @@
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use simpledb_catalog::table_locks::{SESSION_ID, TableLocks};
-use simpledb_common::{Datum, Datum::Int64 as I, DbError as E, DbResult, Row, TenantContext, TenantId};
-use simpledb_txn::{LockMode, Transaction};
+use simpledb_common::{
+    Collation, Datum, Datum::Int64 as I, DbError as E, DbResult, Row, SqlWarning, TenantContext,
+    TenantId, TimeZoneSpec, parse_time_zone,
+};
+use simpledb_txn::{LockMode, SESSION_LOCK_WAIT_TIMEOUT_MS, Transaction};
 use std::collections::{BTreeMap, HashMap as H};
-use std::sync::atomic::{AtomicBool, Ordering as AO};
-use std::{sync::Arc, time::Duration, time::Instant};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AO};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use uuid::Uuid;
+
 const IDLE: Duration = Duration::from_secs(3600);
 const MAX_LOCKS: usize = 64;
 const MAX_MODE_BYTES: usize = 256;
+const MAX_USER_VARS: usize = 256;
+const MAX_WARNINGS: usize = 1024;
+const DEFAULT_GROUP_CONCAT_MAX_LEN: usize = 1024;
+const MAX_GROUP_CONCAT_MAX_LEN: usize = 16 << 20;
+const MAX_GET_LOCK_WAIT_SECS: f64 = 300.0;
 pub(crate) const MAX_TEMP_TABLE_BYTES: u64 = 64 << 20;
+
 const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,NO_ZERO_DATE,TRADITIONAL,NO_AUTO_VALUE_ON_ZERO,ANSI_QUOTES,NO_UNSIGNED_SUBTRACTION,PIPES_AS_CONCAT,REAL_AS_FLOAT,ANSI,HIGH_NOT_PRECEDENCE,IGNORE_SPACE,NO_BACKSLASH_ESCAPES,NO_DIR_IN_CREATE,PAD_CHAR_TO_FULL_LENGTH,TIME_TRUNCATE_FRACTIONAL,ALLOW_INVALID_DATES";
+
+const MODE_STRICT_TRANS_TABLES: u32 = 1 << 0;
+const MODE_NO_ENGINE_SUBSTITUTION: u32 = 1 << 1;
+const MODE_STRICT_ALL_TABLES: u32 = 1 << 2;
+const MODE_ERROR_FOR_DIVISION_BY_ZERO: u32 = 1 << 3;
+const MODE_DIV_BY_ZERO_NULL: u32 = 1 << 4;
+const MODE_ONLY_FULL_GROUP_BY: u32 = 1 << 5;
+const MODE_NO_ZERO_IN_DATE: u32 = 1 << 6;
+const MODE_NO_ZERO_DATE: u32 = 1 << 7;
+const MODE_TRADITIONAL: u32 = 1 << 8;
+const MODE_NO_AUTO_VALUE_ON_ZERO: u32 = 1 << 9;
+const MODE_ANSI_QUOTES: u32 = 1 << 10;
+const MODE_NO_UNSIGNED_SUBTRACTION: u32 = 1 << 11;
+const MODE_PIPES_AS_CONCAT: u32 = 1 << 12;
+const MODE_REAL_AS_FLOAT: u32 = 1 << 13;
+const MODE_ANSI: u32 = 1 << 14;
+const MODE_HIGH_NOT_PRECEDENCE: u32 = 1 << 15;
+const MODE_IGNORE_SPACE: u32 = 1 << 16;
+const MODE_NO_BACKSLASH_ESCAPES: u32 = 1 << 17;
+const MODE_NO_DIR_IN_CREATE: u32 = 1 << 18;
+const MODE_PAD_CHAR_TO_FULL_LENGTH: u32 = 1 << 19;
+const MODE_TIME_TRUNCATE_FRACTIONAL: u32 = 1 << 20;
+const MODE_ALLOW_INVALID_DATES: u32 = 1 << 21;
+
+const DEFAULT_MODE_FLAGS: u32 = MODE_STRICT_TRANS_TABLES | MODE_NO_ENGINE_SUBSTITUTION;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn mode_bit(flag: &str) -> u32 {
+    match flag.trim().to_ascii_uppercase().as_str() {
+        "STRICT_TRANS_TABLES" => MODE_STRICT_TRANS_TABLES,
+        "NO_ENGINE_SUBSTITUTION" => MODE_NO_ENGINE_SUBSTITUTION,
+        "STRICT_ALL_TABLES" => MODE_STRICT_ALL_TABLES,
+        "ERROR_FOR_DIVISION_BY_ZERO" => MODE_ERROR_FOR_DIVISION_BY_ZERO,
+        "DIV_BY_ZERO_NULL" => MODE_DIV_BY_ZERO_NULL,
+        "ONLY_FULL_GROUP_BY" => MODE_ONLY_FULL_GROUP_BY,
+        "NO_ZERO_IN_DATE" => MODE_NO_ZERO_IN_DATE,
+        "NO_ZERO_DATE" => MODE_NO_ZERO_DATE,
+        "TRADITIONAL" => MODE_TRADITIONAL,
+        "NO_AUTO_VALUE_ON_ZERO" => MODE_NO_AUTO_VALUE_ON_ZERO,
+        "ANSI_QUOTES" => MODE_ANSI_QUOTES,
+        "NO_UNSIGNED_SUBTRACTION" => MODE_NO_UNSIGNED_SUBTRACTION,
+        "PIPES_AS_CONCAT" => MODE_PIPES_AS_CONCAT,
+        "REAL_AS_FLOAT" => MODE_REAL_AS_FLOAT,
+        "ANSI" => MODE_ANSI,
+        "HIGH_NOT_PRECEDENCE" => MODE_HIGH_NOT_PRECEDENCE,
+        "IGNORE_SPACE" => MODE_IGNORE_SPACE,
+        "NO_BACKSLASH_ESCAPES" => MODE_NO_BACKSLASH_ESCAPES,
+        "NO_DIR_IN_CREATE" => MODE_NO_DIR_IN_CREATE,
+        "PAD_CHAR_TO_FULL_LENGTH" => MODE_PAD_CHAR_TO_FULL_LENGTH,
+        "TIME_TRUNCATE_FRACTIONAL" => MODE_TIME_TRUNCATE_FRACTIONAL,
+        "ALLOW_INVALID_DATES" => MODE_ALLOW_INVALID_DATES,
+        _ => 0,
+    }
+}
+
+fn flags_from_modes(modes: &[&str]) -> u32 {
+    let mut bits = 0u32;
+    for &m in modes {
+        bits |= mode_bit(m);
+    }
+    if bits & MODE_TRADITIONAL != 0 {
+        bits |= MODE_STRICT_TRANS_TABLES
+            | MODE_STRICT_ALL_TABLES
+            | MODE_NO_ZERO_IN_DATE
+            | MODE_NO_ZERO_DATE
+            | MODE_ERROR_FOR_DIVISION_BY_ZERO
+            | MODE_NO_ENGINE_SUBSTITUTION;
+    }
+    if bits & MODE_ANSI != 0 {
+        bits |= MODE_REAL_AS_FLOAT
+            | MODE_PIPES_AS_CONCAT
+            | MODE_ANSI_QUOTES
+            | MODE_IGNORE_SPACE
+            | MODE_ONLY_FULL_GROUP_BY;
+    }
+    bits
+}
+
 type TempTable = (simpledb_catalog::TableSchema, Vec<Row>);
+
 struct TempEntry {
     id: Uuid,
     revision: u64,
@@ -22,6 +115,7 @@ struct TempEntry {
     rows: Vec<Row>,
     bytes: u64,
 }
+
 struct Sess {
     mu: Arc<tokio::sync::Mutex<()>>,
     owner: (TenantId, String),
@@ -32,29 +126,102 @@ struct Sess {
     last_insert_id: u64,
     temp_tables: H<(String, String), TempEntry>,
     temp_bytes: u64,
+    foreign_key_checks: bool,
+    time_zone: TimeZoneSpec,
+    innodb_lock_wait_timeout_secs: Option<u64>,
+    group_concat_max_len: usize,
+    user_vars: H<String, Datum>,
+    warnings: Vec<SqlWarning>,
+    last_affected_rows: i64,
+    last_rows_changed: Option<u64>,
+    tx_committed_implicitly: bool,
+    conn_id: u64,
+    client_user: String,
+    collation_connection: Collation,
+    character_set_connection: String,
 }
+
 pub(crate) struct SessSlot {
     div_by_zero_null: AtomicBool,
+    foreign_key_checks: AtomicBool,
+    sql_mode_flags: AtomicU32,
     inner: Mutex<Sess>,
 }
+
 #[derive(Default)]
-pub struct Sessions(DashMap<Uuid, Arc<SessSlot>>, Arc<TableLocks>, Arc<crate::qos::TenantMemRegistry>, Mutex<()>);
+pub struct Sessions(
+    DashMap<Uuid, Arc<SessSlot>>,
+    Arc<TableLocks>,
+    Arc<crate::qos::TenantMemRegistry>,
+    Mutex<()>,
+    Arc<Notify>,
+);
+
 struct G<'a>(&'a TableLocks, Uuid, bool);
-impl Drop for G<'_> { fn drop(&mut self) { let _ = (!self.2).then(|| self.0.release(self.1)); } }
-fn invalid() -> E { E::SemanticError("invalid or expired SQL session".into()) }
+impl Drop for G<'_> {
+    fn drop(&mut self) {
+        let _ = (!self.2).then(|| self.0.release(self.1));
+    }
+}
+
+fn invalid() -> E {
+    E::SemanticError("invalid or expired SQL session".into())
+}
+
+struct SessionScopeFut<F> {
+    active: (Arc<Sessions>, Uuid, Arc<SessSlot>),
+    id: Uuid,
+    fut: std::pin::Pin<Box<F>>,
+}
+
+impl<F: Future> Future for SessionScopeFut<F> {
+    type Output = F::Output;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let active = self.active.clone();
+        let id = self.id;
+        let lock_wait_ms = active
+            .2
+            .inner
+            .lock()
+            .innodb_lock_wait_timeout_secs
+            .map(|secs| secs.saturating_mul(1000));
+        let fut = self.fut.as_mut();
+        ACTIVE.sync_scope(active, || {
+            SESSION_ID.sync_scope(id, || match lock_wait_ms {
+                Some(ms) => SESSION_LOCK_WAIT_TIMEOUT_MS.sync_scope(ms, || fut.poll(cx)),
+                None => fut.poll(cx),
+            })
+        })
+    }
+}
+
 impl Sessions {
     pub(crate) fn new(locks: Arc<TableLocks>, tmem: Arc<crate::qos::TenantMemRegistry>) -> Self {
-        Self(DashMap::new(), locks, tmem, Mutex::new(()))
+        Self(
+            DashMap::new(),
+            locks,
+            tmem,
+            Mutex::new(()),
+            Arc::new(Notify::new()),
+        )
     }
     pub fn active_count(&self) -> usize {
         self.0.len()
     }
     pub fn reap_expired(&self) {
+        let mut released_locks = false;
         self.0.retain(|id, slot| {
             let mut s = slot.inner.lock();
             if s.touched.elapsed() < IDLE {
                 true
             } else {
+                if !s.locks.is_empty() {
+                    s.locks.clear();
+                    released_locks = true;
+                }
                 let bytes = std::mem::take(&mut s.temp_bytes);
                 s.temp_tables.clear();
                 self.1.release(*id);
@@ -62,20 +229,60 @@ impl Sessions {
                 false
             }
         });
+        if released_locks {
+            self.4.notify_waiters();
+        }
     }
     pub fn open(&self, t: &TenantContext) -> DbResult<Uuid> {
         self.reap_expired();
-        let active_for_tenant = self.0.iter().filter(|e| e.value().inner.lock().owner.0 == t.tenant_id).count();
+        let active_for_tenant = self
+            .0
+            .iter()
+            .filter(|e| e.value().inner.lock().owner.0 == t.tenant_id)
+            .count();
         if active_for_tenant >= t.quota.max_active_txns as usize {
             return Err(E::QueryLimitExceeded("tenant SQL session limit reached".into()));
         }
         let (id, owner) = (Uuid::new_v4(), (t.tenant_id, t.principal.clone()));
-        let s = Sess { mu: Arc::default(), owner, tenant_mem_limit: t.quota.max_tenant_memory_bytes, touched: Instant::now(), locks: H::new(), sql_mode: M[..42].into(), last_insert_id: 0, temp_tables: H::new(), temp_bytes: 0 };
-        let slot = Arc::new(SessSlot { div_by_zero_null: AtomicBool::new(false), inner: Mutex::new(s) });
+        let conn_id = NEXT_CONN_ID.fetch_add(1, AO::Relaxed);
+        let s = Sess {
+            mu: Arc::default(),
+            owner,
+            tenant_mem_limit: t.quota.max_tenant_memory_bytes,
+            touched: Instant::now(),
+            locks: H::new(),
+            sql_mode: M[..42].into(),
+            last_insert_id: 0,
+            temp_tables: H::new(),
+            temp_bytes: 0,
+            foreign_key_checks: true,
+            time_zone: TimeZoneSpec::Utc,
+            innodb_lock_wait_timeout_secs: None,
+            group_concat_max_len: DEFAULT_GROUP_CONCAT_MAX_LEN,
+            user_vars: H::new(),
+            warnings: Vec::new(),
+            last_affected_rows: 0,
+            last_rows_changed: None,
+            tx_committed_implicitly: false,
+            conn_id,
+            client_user: t.principal.clone(),
+            collation_connection: Collation::MysqlGeneralCi,
+            character_set_connection: "utf8mb4".into(),
+        };
+        let slot = Arc::new(SessSlot {
+            div_by_zero_null: AtomicBool::new(false),
+            foreign_key_checks: AtomicBool::new(true),
+            sql_mode_flags: AtomicU32::new(DEFAULT_MODE_FLAGS),
+            inner: Mutex::new(s),
+        });
         self.0.insert(id, slot);
         Ok(id)
     }
-    fn touch(&self, t: &TenantContext, id: Uuid) -> DbResult<(Arc<tokio::sync::Mutex<()>>, Arc<SessSlot>)> {
+    fn touch(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+    ) -> DbResult<(Arc<tokio::sync::Mutex<()>>, Arc<SessSlot>)> {
         let slot = self.0.get(&id).map(|e| e.value().clone()).ok_or_else(invalid)?;
         let o = (t.tenant_id, &t.principal);
         let mut s = slot.inner.lock();
@@ -90,14 +297,34 @@ impl Sessions {
         self.1.refresh(id, exp);
         Ok((mu, slot))
     }
-    pub(crate) async fn run<T>(
-        self: &Arc<Self>, t: &TenantContext, id: Uuid, timeout: Duration, f: impl Future<Output = DbResult<T>>,
+    fn with_slot<T>(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        f: impl FnOnce(&mut Sess, &SessSlot) -> DbResult<T>,
     ) -> DbResult<T> {
-        let (s, _) = self.touch(t, id)?; let to = || E::QueryLimitExceeded("query execution timeout exceeded".into());
+        let (_, slot) = self.touch(t, id)?;
+        let mut sess = slot.inner.lock();
+        f(&mut sess, &slot)
+    }
+    pub(crate) async fn run<T>(
+        self: &Arc<Self>,
+        t: &TenantContext,
+        id: Uuid,
+        timeout: Duration,
+        f: impl Future<Output = DbResult<T>>,
+    ) -> DbResult<T> {
+        let (s, _) = self.touch(t, id)?;
+        let to = || E::QueryLimitExceeded("query execution timeout exceeded".into());
         let _r = tokio::time::timeout(timeout, s.lock()).await.map_err(|_| to())?;
-        let (_, slot) = self.touch(t, id)?; let fut = ACTIVE.scope((self.clone(), id, slot), Box::pin(f));
+        let (_, slot) = self.touch(t, id)?;
+        let fut = SessionScopeFut {
+            active: (self.clone(), id, slot),
+            id,
+            fut: Box::pin(f),
+        };
         let mut g = G(&self.1, id, false);
-        let res = SESSION_ID.scope(id, fut).await;
+        let res = fut.await;
         // Normal completion (whether Ok or Err) keeps LOCK TABLES locks; only task cancellation/panic releases them.
         g.2 = true;
         res
@@ -110,20 +337,34 @@ impl Sessions {
                 return Err(invalid());
             }
         }
+        let mut released_locks = false;
         if let Some((_, removed)) = self.0.remove(&id) {
             let mut s = removed.inner.lock();
+            if !s.locks.is_empty() {
+                s.locks.clear();
+                released_locks = true;
+            }
             let bytes = std::mem::take(&mut s.temp_bytes);
             s.temp_tables.clear();
             self.2.release_tenant(s.owner.0, bytes);
         }
-        self.1.release(id); Ok(())
+        if released_locks {
+            self.4.notify_waiters();
+        }
+        self.1.release(id);
+        Ok(())
     }
     pub fn remove_tenant(&self, tid: TenantId) {
+        let mut released_locks = false;
         self.0.retain(|id, slot| {
             let mut s = slot.inner.lock();
             if s.owner.0 != tid {
                 true
             } else {
+                if !s.locks.is_empty() {
+                    s.locks.clear();
+                    released_locks = true;
+                }
                 let bytes = std::mem::take(&mut s.temp_bytes);
                 s.temp_tables.clear();
                 self.1.release(*id);
@@ -131,15 +372,171 @@ impl Sessions {
                 false
             }
         });
+        if released_locks {
+            self.4.notify_waiters();
+        }
+    }
+
+    // Direct session configuration/inspection helpers for HTTP/server/proxy integration.
+    pub fn set_foreign_key_checks(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        enabled: bool,
+    ) -> DbResult<()> {
+        self.with_slot(t, id, |sess, slot| {
+            sess.foreign_key_checks = enabled;
+            slot.foreign_key_checks.store(enabled, AO::Relaxed);
+            Ok(())
+        })
+    }
+    pub fn foreign_key_checks(&self, t: &TenantContext, id: Uuid) -> DbResult<bool> {
+        self.with_slot(t, id, |sess, _| Ok(sess.foreign_key_checks))
+    }
+    pub fn set_time_zone(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        raw: &str,
+    ) -> DbResult<TimeZoneSpec> {
+        let tz = parse_time_zone(raw)?;
+        self.with_slot(t, id, |sess, _| {
+            sess.time_zone = tz.clone();
+            Ok(tz)
+        })
+    }
+    pub fn time_zone(&self, t: &TenantContext, id: Uuid) -> DbResult<TimeZoneSpec> {
+        self.with_slot(t, id, |sess, _| Ok(sess.time_zone.clone()))
+    }
+    pub fn set_innodb_lock_wait_timeout(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        secs: u64,
+    ) -> DbResult<()> {
+        if !(1..=107_374_182).contains(&secs) {
+            return Err(E::DataOutOfRange(format!(
+                "innodb_lock_wait_timeout {secs} out of valid range (1..=107374182)"
+            )));
+        }
+        self.with_slot(t, id, |sess, _| {
+            sess.innodb_lock_wait_timeout_secs = Some(secs);
+            Ok(())
+        })
+    }
+    pub fn set_group_concat_max_len(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        len: usize,
+    ) -> DbResult<()> {
+        if !(4..=MAX_GROUP_CONCAT_MAX_LEN).contains(&len) {
+            return Err(E::DataOutOfRange(format!(
+                "group_concat_max_len {len} out of valid range (4..={MAX_GROUP_CONCAT_MAX_LEN})"
+            )));
+        }
+        self.with_slot(t, id, |sess, _| {
+            sess.group_concat_max_len = len;
+            Ok(())
+        })
+    }
+    pub fn set_conn_id(&self, t: &TenantContext, id: Uuid, conn_id: u64) -> DbResult<()> {
+        self.with_slot(t, id, |sess, _| {
+            sess.conn_id = conn_id;
+            Ok(())
+        })
+    }
+    pub fn conn_id(&self, t: &TenantContext, id: Uuid) -> DbResult<u64> {
+        self.with_slot(t, id, |sess, _| Ok(sess.conn_id))
+    }
+    pub fn set_client_user(&self, t: &TenantContext, id: Uuid, user: String) -> DbResult<()> {
+        self.with_slot(t, id, |sess, _| {
+            sess.client_user = user;
+            Ok(())
+        })
+    }
+    pub fn set_collation_connection(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        charset: &str,
+        coll: Collation,
+    ) -> DbResult<()> {
+        self.with_slot(t, id, |sess, _| {
+            sess.character_set_connection = charset.to_ascii_lowercase();
+            sess.collation_connection = coll;
+            Ok(())
+        })
+    }
+    pub fn set_user_var(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        name: &str,
+        val: Datum,
+    ) -> DbResult<()> {
+        let key = normalize_user_var_name(name)?;
+        self.with_slot(t, id, |sess, _| {
+            if !sess.user_vars.contains_key(&key) && sess.user_vars.len() >= MAX_USER_VARS {
+                return Err(E::QueryLimitExceeded(format!(
+                    "session user variable limit exceeded (max {MAX_USER_VARS})"
+                )));
+            }
+            sess.user_vars.insert(key, val);
+            Ok(())
+        })
+    }
+    pub fn get_user_var(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        name: &str,
+    ) -> DbResult<Option<Datum>> {
+        let key = name.trim().trim_start_matches('@').to_ascii_lowercase();
+        self.with_slot(t, id, |sess, _| Ok(sess.user_vars.get(&key).cloned()))
+    }
+    pub fn get_warnings(&self, t: &TenantContext, id: Uuid) -> DbResult<Vec<SqlWarning>> {
+        self.with_slot(t, id, |sess, _| Ok(sess.warnings.clone()))
+    }
+    pub fn clear_warnings(&self, t: &TenantContext, id: Uuid) -> DbResult<()> {
+        self.with_slot(t, id, |sess, _| {
+            sess.warnings.clear();
+            Ok(())
+        })
+    }
+    pub fn take_rows_changed(&self, t: &TenantContext, id: Uuid) -> DbResult<Option<u64>> {
+        self.with_slot(t, id, |sess, _| Ok(sess.last_rows_changed.take()))
+    }
+    pub fn take_tx_committed_implicitly(&self, t: &TenantContext, id: Uuid) -> DbResult<bool> {
+        self.with_slot(t, id, |sess, _| {
+            Ok(std::mem::replace(&mut sess.tx_committed_implicitly, false))
+        })
     }
 }
+
+fn normalize_user_var_name(raw: &str) -> DbResult<String> {
+    let key = raw
+        .trim()
+        .trim_start_matches('@')
+        .trim_matches('`')
+        .to_ascii_lowercase();
+    if key.is_empty() || key.len() > 64 {
+        return Err(E::SemanticError(format!(
+            "invalid user variable name '{raw}'"
+        )));
+    }
+    Ok(key)
+}
+
 tokio::task_local! {
     pub(crate) static ACTIVE: (Arc<Sessions>, Uuid, Arc<SessSlot>);
     static DIV_BY_ZERO_OVERRIDE: bool;
 }
+
 pub async fn scope_div_by_zero<F: std::future::Future>(val: bool, f: F) -> F::Output {
     DIV_BY_ZERO_OVERRIDE.scope(val, f).await
 }
+
 fn with_s<T>(f: impl FnOnce(&Sessions, &mut Sess, Uuid, &SessSlot) -> DbResult<T>) -> DbResult<T> {
     let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
     let r = ACTIVE.try_with(|(r, id, slot)| {
@@ -151,39 +548,333 @@ fn with_s<T>(f: impl FnOnce(&Sessions, &mut Sess, Uuid, &SessSlot) -> DbResult<T
     });
     r.map_err(e)?
 }
+
 pub(crate) fn set_table_locks(db: &str, t: BTreeMap<String, LockMode>) -> DbResult<()> {
-    with_s(|r, sess, id, _| { if t.is_empty() { r.1.release(id); Ok(()) } else { r.1.install(id, sess.owner.0, db, t, sess.touched + IDLE) } })
+    with_s(|r, sess, id, _| {
+        if t.is_empty() {
+            r.1.release(id);
+            Ok(())
+        } else {
+            r.1.install(id, sess.owner.0, db, t, sess.touched + IDLE)
+        }
+    })
 }
-pub(crate) fn sql_mode() -> String { with_s(|_, sess, _, _| Ok(sess.sql_mode.clone())).unwrap_or_else(|_| M[..42].into()) }
+
+pub fn sql_mode() -> String {
+    with_s(|_, sess, _, _| Ok(sess.sql_mode.clone())).unwrap_or_else(|_| M[..42].into())
+}
+
+#[inline]
+pub fn has_sql_mode(flag: &str) -> bool {
+    let bit = mode_bit(flag);
+    if bit == 0 {
+        return false;
+    }
+    let mask = ACTIVE
+        .try_with(|(_, _, slot)| slot.sql_mode_flags.load(AO::Relaxed))
+        .unwrap_or(DEFAULT_MODE_FLAGS);
+    (mask & bit) != 0
+}
+
+#[inline]
+pub fn is_strict_sql_mode() -> bool {
+    let mask = ACTIVE
+        .try_with(|(_, _, slot)| slot.sql_mode_flags.load(AO::Relaxed))
+        .unwrap_or(DEFAULT_MODE_FLAGS);
+    (mask & (MODE_STRICT_TRANS_TABLES | MODE_STRICT_ALL_TABLES | MODE_TRADITIONAL)) != 0
+}
+
 #[inline]
 pub fn div_by_zero_returns_null() -> bool {
-    DIV_BY_ZERO_OVERRIDE
-        .try_with(|&b| b)
-        .unwrap_or_else(|_| ACTIVE.try_with(|(_, _, slot)| slot.div_by_zero_null.load(AO::Relaxed)).unwrap_or(false))
+    DIV_BY_ZERO_OVERRIDE.try_with(|&b| b).unwrap_or_else(|_| {
+        ACTIVE
+            .try_with(|(_, _, slot)| slot.div_by_zero_null.load(AO::Relaxed))
+            .unwrap_or(false)
+    })
 }
+
+#[inline]
+pub fn foreign_key_checks() -> bool {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.foreign_key_checks.load(AO::Relaxed))
+        .unwrap_or(true)
+}
+
+pub fn set_foreign_key_checks(enabled: bool) -> DbResult<()> {
+    with_s(|_, sess, _, slot| {
+        sess.foreign_key_checks = enabled;
+        slot.foreign_key_checks.store(enabled, AO::Relaxed);
+        Ok(())
+    })
+}
+
+pub fn time_zone() -> TimeZoneSpec {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().time_zone.clone())
+        .unwrap_or(TimeZoneSpec::Utc)
+}
+
+pub fn set_time_zone(raw: &str) -> DbResult<TimeZoneSpec> {
+    let tz = parse_time_zone(raw)?;
+    with_s(|_, sess, _, _| {
+        sess.time_zone = tz.clone();
+        Ok(tz)
+    })
+}
+
+pub fn innodb_lock_wait_timeout_secs() -> Option<u64> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().innodb_lock_wait_timeout_secs)
+        .ok()
+        .flatten()
+}
+
+pub fn set_innodb_lock_wait_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=107_374_182).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "innodb_lock_wait_timeout {secs} out of valid range (1..=107374182)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.innodb_lock_wait_timeout_secs = Some(secs);
+        Ok(())
+    })
+}
+
+pub fn group_concat_max_len() -> usize {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().group_concat_max_len)
+        .unwrap_or(DEFAULT_GROUP_CONCAT_MAX_LEN)
+}
+
+pub fn set_group_concat_max_len(len: usize) -> DbResult<()> {
+    if !(4..=MAX_GROUP_CONCAT_MAX_LEN).contains(&len) {
+        return Err(E::DataOutOfRange(format!(
+            "group_concat_max_len {len} out of valid range (4..={MAX_GROUP_CONCAT_MAX_LEN})"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.group_concat_max_len = len;
+        Ok(())
+    })
+}
+
+pub fn get_user_var(name: &str) -> Option<Datum> {
+    let key = name
+        .trim()
+        .trim_start_matches('@')
+        .trim_matches('`')
+        .to_ascii_lowercase();
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().user_vars.get(&key).cloned())
+        .ok()
+        .flatten()
+}
+
+pub fn set_user_var(name: &str, val: Datum) -> DbResult<()> {
+    let key = normalize_user_var_name(name)?;
+    with_s(|_, sess, _, _| {
+        if !sess.user_vars.contains_key(&key) && sess.user_vars.len() >= MAX_USER_VARS {
+            return Err(E::QueryLimitExceeded(format!(
+                "session user variable limit exceeded (max {MAX_USER_VARS})"
+            )));
+        }
+        sess.user_vars.insert(key, val);
+        Ok(())
+    })
+}
+
+pub fn push_warning(warning: SqlWarning) {
+    let _ = with_s(|_, sess, _, _| {
+        if sess.warnings.len() < MAX_WARNINGS {
+            sess.warnings.push(warning);
+        }
+        Ok(())
+    });
+}
+
+pub fn get_warnings() -> Vec<SqlWarning> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().warnings.clone())
+        .unwrap_or_default()
+}
+
+pub fn clear_warnings() {
+    let _ = with_s(|_, sess, _, _| {
+        sess.warnings.clear();
+        Ok(())
+    });
+}
+
+pub fn warning_count() -> usize {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().warnings.len())
+        .unwrap_or(0)
+}
+
+pub fn error_count() -> usize {
+    ACTIVE
+        .try_with(|(_, _, slot)| {
+            slot.inner
+                .lock()
+                .warnings
+                .iter()
+                .filter(|w| w.level.eq_ignore_ascii_case("Error"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub fn record_affected_rows(n: i64) {
+    let _ = with_s(|_, sess, _, _| {
+        sess.last_affected_rows = n;
+        Ok(())
+    });
+}
+
+pub fn last_affected_rows() -> i64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().last_affected_rows)
+        .unwrap_or(0)
+}
+
+pub fn record_rows_changed(n: u64) {
+    let _ = with_s(|_, sess, _, _| {
+        sess.last_rows_changed = Some(n);
+        Ok(())
+    });
+}
+
+pub fn last_rows_changed() -> Option<u64> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed)
+        .ok()
+        .flatten()
+}
+
+pub fn take_rows_changed() -> Option<u64> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed.take())
+        .ok()
+        .flatten()
+}
+
+pub fn set_tx_committed_implicitly(committed: bool) {
+    let _ = with_s(|_, sess, _, _| {
+        sess.tx_committed_implicitly = committed;
+        Ok(())
+    });
+}
+
+pub fn take_tx_committed_implicitly() -> bool {
+    ACTIVE
+        .try_with(|(_, _, slot)| {
+            std::mem::replace(&mut slot.inner.lock().tx_committed_implicitly, false)
+        })
+        .unwrap_or(false)
+}
+
+pub fn conn_id() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().conn_id)
+        .unwrap_or(0)
+}
+
+pub fn set_conn_id(id: u64) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.conn_id = id;
+        Ok(())
+    })
+}
+
+pub fn client_user() -> Option<String> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().client_user.clone())
+        .ok()
+}
+
+pub fn set_client_user(user: String) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.client_user = user;
+        Ok(())
+    })
+}
+
+pub fn collation_connection() -> Collation {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().collation_connection)
+        .unwrap_or(Collation::MysqlGeneralCi)
+}
+
+pub fn character_set_connection() -> String {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().character_set_connection.clone())
+        .unwrap_or_else(|_| "utf8mb4".into())
+}
+
+pub fn set_collation_connection(charset: &str, coll: Collation) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.character_set_connection = charset.to_ascii_lowercase();
+        sess.collation_connection = coll;
+        Ok(())
+    })
+}
+
 pub(crate) fn set_last_insert_id(val: u64) {
     let _ = crate::qos::SCRIPT_LAST_INSERT_ID.try_with(|a| a.store(val, AO::Relaxed));
-    let _ = with_s(|_, sess, _, _| { sess.last_insert_id = val; Ok(()) });
+    let _ = with_s(|_, sess, _, _| {
+        sess.last_insert_id = val;
+        Ok(())
+    });
 }
+
 pub(crate) fn get_last_insert_id() -> u64 {
-    if let Ok(v) = with_s(|_, sess, _, _| Ok(sess.last_insert_id)) && v > 0 { return v; }
-    crate::qos::SCRIPT_LAST_INSERT_ID.try_with(|a| a.load(AO::Relaxed)).unwrap_or(0)
+    if let Ok(v) = with_s(|_, sess, _, _| Ok(sess.last_insert_id))
+        && v > 0
+    {
+        return v;
+    }
+    crate::qos::SCRIPT_LAST_INSERT_ID
+        .try_with(|a| a.load(AO::Relaxed))
+        .unwrap_or(0)
 }
-pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema, if_not_exists: bool, start: Option<u64>) -> DbResult<bool> {
+
+pub(crate) fn create_temp_table(
+    db: &str,
+    schema: simpledb_catalog::TableSchema,
+    if_not_exists: bool,
+    start: Option<u64>,
+) -> DbResult<bool> {
     with_s(|_, sess, _, _| {
         let key = (db.to_ascii_lowercase(), schema.name.to_ascii_lowercase());
         if sess.temp_tables.contains_key(&key) {
-            return if if_not_exists { Ok(false) } else { Err(E::TableExists(schema.name)) };
+            return if if_not_exists {
+                Ok(false)
+            } else {
+                Err(E::TableExists(schema.name))
+            };
         }
         if sess.temp_tables.len() >= 64 {
-            return Err(E::QueryLimitExceeded("session temporary table limit exceeded (max 64)".into()));
+            return Err(E::QueryLimitExceeded(
+                "session temporary table limit exceeded (max 64)".into(),
+            ));
         }
-        sess.temp_tables.insert(key, TempEntry {
-            id: Uuid::new_v4(), revision: 0, writer: None, auto_inc_hi: start.unwrap_or(1).saturating_sub(1), schema, rows: Vec::new(), bytes: 0,
-        });
+        sess.temp_tables.insert(
+            key,
+            TempEntry {
+                id: Uuid::new_v4(),
+                revision: 0,
+                writer: None,
+                auto_inc_hi: start.unwrap_or(1).saturating_sub(1),
+                schema,
+                rows: Vec::new(),
+                bytes: 0,
+            },
+        );
         Ok(true)
     })
 }
+
 pub(crate) fn has_temp_table(db: &str, name: &str) -> bool {
     ACTIVE
         .try_with(|(r, id, slot)| {
@@ -192,16 +883,65 @@ pub(crate) fn has_temp_table(db: &str, name: &str) -> bool {
             }
             let sess = slot.inner.lock();
             !sess.temp_tables.is_empty()
-                && sess.temp_tables.contains_key(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+                && sess
+                    .temp_tables
+                    .contains_key(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
         })
         .unwrap_or(false)
 }
+
+pub(crate) fn find_temp_index_table(db: &str, idx_name: &str) -> Option<String> {
+    let ldb = db.to_ascii_lowercase();
+    ACTIVE
+        .try_with(|(r, id, slot)| {
+            if !r.0.contains_key(id) {
+                return None;
+            }
+            let sess = slot.inner.lock();
+            sess.temp_tables.iter().find_map(|((d, _), entry)| {
+                (*d == ldb
+                    && entry
+                        .schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(idx_name)))
+                .then(|| entry.schema.name.clone())
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn rename_temp_table(db: &str, old_name: &str, new_name: &str) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        let old_key = (db.to_ascii_lowercase(), old_name.to_ascii_lowercase());
+        let new_key = (db.to_ascii_lowercase(), new_name.to_ascii_lowercase());
+        if old_key == new_key {
+            return Ok(());
+        }
+        if !sess.temp_tables.contains_key(&old_key) {
+            return Err(E::TableNotFound(old_name.into()));
+        }
+        if sess.temp_tables.contains_key(&new_key) {
+            return Err(E::TableExists(new_name.into()));
+        }
+        let mut entry = sess.temp_tables.remove(&old_key).unwrap();
+        entry.schema.name = new_name.to_ascii_lowercase();
+        entry.revision = entry.revision.wrapping_add(1);
+        sess.temp_tables.insert(new_key, entry);
+        Ok(())
+    })
+}
+
 // Distributed plans and persisted view definitions cannot resolve session rows.
 // Inspect the current session at execution time, even for a cached statement.
 pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
     use sqlparser::ast::{ObjectName, Query, Visit, Visitor};
     use std::ops::ControlFlow::{self, Break, Continue};
-    if !ACTIVE.try_with(|(_, _, slot)| !slot.inner.lock().temp_tables.is_empty()).unwrap_or(false) {
+    if !ACTIVE
+        .try_with(|(_, _, slot)| !slot.inner.lock().temp_tables.is_empty())
+        .unwrap_or(false)
+    {
         return false;
     }
     struct References<'a> {
@@ -214,7 +954,10 @@ pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
             if let Some(w) = &q.with {
                 for cte in &w.cte_tables {
-                    self.aliases.push((cte.alias.name.value.clone(), (!w.recursive).then_some(&*cte.query)));
+                    self.aliases.push((
+                        cte.alias.name.value.clone(),
+                        (!w.recursive).then_some(&*cte.query),
+                    ));
                 }
             }
             Continue(())
@@ -224,27 +967,43 @@ pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
                 self.aliases.truncate(self.aliases.len() - w.cte_tables.len());
             }
             for (_, pending) in &mut self.aliases {
-                if pending.is_some_and(|p| std::ptr::eq(p, q)) { *pending = None; }
+                if pending.is_some_and(|p| std::ptr::eq(p, q)) {
+                    *pending = None;
+                }
             }
             Continue(())
         }
         fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<()> {
             if let Ok((db, tn)) = crate::executor::resolve_db_and_table(self.db, name)
-                && !(name.0.len() == 1 && self.aliases.iter().any(|(n, p)| p.is_none() && n.eq_ignore_ascii_case(&tn)))
+                && !(name.0.len() == 1
+                    && self
+                        .aliases
+                        .iter()
+                        .any(|(n, p)| p.is_none() && n.eq_ignore_ascii_case(&tn)))
                 && has_temp_table(&db, &tn)
-            { return Break(()); }
+            {
+                return Break(());
+            }
             Continue(())
         }
     }
-    q.visit(&mut References { db, aliases: Vec::new() }).is_break()
+    q.visit(&mut References {
+        db,
+        aliases: Vec::new(),
+    })
+    .is_break()
 }
+
 pub(crate) fn temp_table_revision(db: &str, name: &str) -> DbResult<(Uuid, u64)> {
     with_s(|_, sess, _, _| {
-        let entry = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+        let entry = sess
+            .temp_tables
+            .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .ok_or_else(|| E::TableNotFound(name.into()))?;
         Ok((entry.id, entry.revision))
     })
 }
+
 pub(crate) fn temp_table_size(db: &str, name: &str) -> Option<usize> {
     with_s(|_, sess, _, _| {
         Ok(sess
@@ -255,6 +1014,7 @@ pub(crate) fn temp_table_size(db: &str, name: &str) -> Option<usize> {
     .ok()
     .flatten()
 }
+
 pub(crate) fn get_temp_table_schema(db: &str, name: &str) -> Option<simpledb_catalog::TableSchema> {
     with_s(|_, sess, _, _| {
         Ok(sess
@@ -265,19 +1025,36 @@ pub(crate) fn get_temp_table_schema(db: &str, name: &str) -> Option<simpledb_cat
     .ok()
     .flatten()
 }
+
 pub(crate) fn inspect_temp_rows<T>(
-    db: &str, name: &str, tx: &Transaction, f: impl FnOnce(&[Row], u64) -> DbResult<T>,
+    db: &str,
+    name: &str,
+    tx: &Transaction,
+    f: impl FnOnce(&[Row], u64) -> DbResult<T>,
 ) -> DbResult<T> {
     with_s(|_, sess, _, _| {
-        let entry = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+        let entry = sess
+            .temp_tables
+            .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .ok_or_else(|| E::TableNotFound(name.into()))?;
-        if entry.writer.is_some_and(|id| id != tx.tx_id) { return Err(E::LockWaitTimeout); }
+        if entry.writer.is_some_and(|id| id != tx.tx_id) {
+            return Err(E::LockWaitTimeout);
+        }
         f(&entry.rows, entry.auto_inc_hi)
     })
 }
-pub(crate) fn get_temp_table_qos(db: &str, name: &str, qos: &crate::qos::QueryQos, tx: Option<&Transaction>) -> DbResult<Option<TempTable>> {
+
+pub(crate) fn get_temp_table_qos(
+    db: &str,
+    name: &str,
+    qos: &crate::qos::QueryQos,
+    tx: Option<&Transaction>,
+) -> DbResult<Option<TempTable>> {
     match with_s(|_, sess, _, _| {
-        let Some(e) = sess.temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase())) else {
+        let Some(e) = sess
+            .temp_tables
+            .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+        else {
             return Ok(None);
         };
         // HTTP can use the same SQL session with distinct transaction IDs.
@@ -293,6 +1070,7 @@ pub(crate) fn get_temp_table_qos(db: &str, name: &str, qos: &crate::qos::QueryQo
         Err(_) => Ok(None),
     }
 }
+
 // Retain only replaced/deleted rows. Appends need just the old length.
 pub(crate) enum TempUndo {
     Write(usize, Vec<(usize, Row)>),
@@ -304,10 +1082,18 @@ pub(crate) enum TempUndo {
 impl TempUndo {
     fn bytes(&self) -> u64 {
         match self {
-            Self::Write(_, rows) | Self::Delete(_, rows) =>
-                128 + rows.iter().map(|(_, row)| crate::qos::approx_row_bytes(row) + 32).sum::<u64>(),
+            Self::Write(_, rows) | Self::Delete(_, rows) => {
+                128 + rows
+                    .iter()
+                    .map(|(_, row)| crate::qos::approx_row_bytes(row) + 32)
+                    .sum::<u64>()
+            }
             // TRUNCATE moves the existing allocation into the undo log.
-            Self::Truncate(rows, _) => rows.iter().map(|row| crate::qos::approx_row_bytes(row)).sum::<u64>().max(128),
+            Self::Truncate(rows, _) => rows
+                .iter()
+                .map(|row| crate::qos::approx_row_bytes(row))
+                .sum::<u64>()
+                .max(128),
         }
     }
 
@@ -351,8 +1137,11 @@ pub(crate) struct TempMemGuard<'a> {
     cur_total: u64,
     reserved: u64,
 }
+
 impl TempMemGuard<'_> {
-    pub(crate) fn cur_total(&self) -> u64 { self.cur_total }
+    pub(crate) fn cur_total(&self) -> u64 {
+        self.cur_total
+    }
     pub(crate) fn set_total(&mut self, next_total: u64) -> DbResult<()> {
         if next_total > self.eff_limit {
             return Err(E::QueryLimitExceeded(format!(
@@ -369,12 +1158,17 @@ impl TempMemGuard<'_> {
         Ok(())
     }
 }
+
 pub(crate) fn with_temp_table_budgeted<T>(
     tx: Option<&mut Transaction>,
     db: &str,
     name: &str,
     limit_bytes: u64,
-    f: impl FnOnce(&mut simpledb_catalog::TableSchema, &mut Vec<Row>, &mut TempMemGuard<'_>) -> DbResult<T>,
+    f: impl FnOnce(
+        &mut simpledb_catalog::TableSchema,
+        &mut Vec<Row>,
+        &mut TempMemGuard<'_>,
+    ) -> DbResult<T>,
 ) -> Option<DbResult<T>> {
     with_s(|r, sess, _, _| {
         let tid = sess.owner.0;
@@ -384,7 +1178,9 @@ pub(crate) fn with_temp_table_budgeted<T>(
         let Some(entry) = sess.temp_tables.get_mut(&key) else {
             return Ok(None);
         };
-        if let Some(writer) = entry.writer && tx.as_ref().is_none_or(|t| t.tx_id != writer) {
+        if let Some(writer) = entry.writer
+            && tx.as_ref().is_none_or(|t| t.tx_id != writer)
+        {
             return Ok(Some(Err(E::LockWaitTimeout)));
         }
         let other_bytes = old_sess_bytes.saturating_sub(entry.bytes);
@@ -400,7 +1196,11 @@ pub(crate) fn with_temp_table_budgeted<T>(
             reserved: old_sess_bytes,
         };
         let mut res = f(&mut entry.schema, &mut entry.rows, &mut guard);
-        let mut actual_table_bytes: u64 = entry.rows.iter().map(|row| crate::qos::approx_row_bytes(row)).sum();
+        let mut actual_table_bytes: u64 = entry
+            .rows
+            .iter()
+            .map(|row| crate::qos::approx_row_bytes(row))
+            .sum();
         let mut retained = 0;
         if let (Some(tx), Some(undo)) = (tx, guard.undo.take()) {
             let bytes = undo.bytes();
@@ -411,14 +1211,17 @@ pub(crate) fn with_temp_table_budgeted<T>(
             } else {
                 retained = bytes;
                 entry.revision = entry.revision.wrapping_add(1);
-                let (id, old_bytes, prev) = (entry.id, entry.bytes, entry.writer.replace(tx.tx_id));
+                let (id, old_bytes, prev) =
+                    (entry.id, entry.bytes, entry.writer.replace(tx.tx_id));
                 let slot = ACTIVE.with(|(_, _, slot)| Arc::downgrade(slot));
                 let registry = r.2.clone();
                 tx.on_session_change(move |commit| {
                     let Some(slot) = slot.upgrade() else { return };
                     let mut s = slot.inner.lock();
                     // Closing a session already released both live and undo bytes.
-                    if s.temp_bytes == 0 { return; }
+                    if s.temp_bytes == 0 {
+                        return;
+                    }
                     let mut release = bytes;
                     if let Some(table) = s.temp_tables.get_mut(&key).filter(|t| t.id == id) {
                         table.writer = prev;
@@ -435,13 +1238,20 @@ pub(crate) fn with_temp_table_budgeted<T>(
         }
         // Ordinary row rollback leaves allocated IDs consumed. Only undoing
         // TRUNCATE restores the sequence that existed before the reset.
-        if res.is_ok() { entry.auto_inc_hi = guard.auto_inc_hi; }
-        let new_sess_bytes = other_bytes.saturating_add(actual_table_bytes).saturating_add(retained);
+        if res.is_ok() {
+            entry.auto_inc_hi = guard.auto_inc_hi;
+        }
+        let new_sess_bytes = other_bytes
+            .saturating_add(actual_table_bytes)
+            .saturating_add(retained);
         let final_reserved = if guard.reserved > new_sess_bytes {
             r.2.release_tenant(tid, guard.reserved - new_sess_bytes);
             new_sess_bytes
         } else if new_sess_bytes > guard.reserved {
-            if r.2.try_reserve_tenant(tid, tenant_lim, new_sess_bytes - guard.reserved).is_ok() {
+            if r.2
+                .try_reserve_tenant(tid, tenant_lim, new_sess_bytes - guard.reserved)
+                .is_ok()
+            {
                 new_sess_bytes
             } else {
                 // Never record unreserved bytes into `entry.bytes`/`sess.temp_bytes`, preventing
@@ -458,6 +1268,7 @@ pub(crate) fn with_temp_table_budgeted<T>(
     .ok()
     .flatten()
 }
+
 pub(crate) fn truncate_temp_table(tx: &mut Transaction, db: &str, name: &str) -> Option<DbResult<()>> {
     with_temp_table_budgeted(Some(tx), db, name, MAX_TEMP_TABLE_BYTES, |_, rows, mem| {
         if !rows.is_empty() || mem.auto_inc_hi != 0 {
@@ -467,10 +1278,14 @@ pub(crate) fn truncate_temp_table(tx: &mut Transaction, db: &str, name: &str) ->
         Ok(())
     })
 }
+
 pub(crate) fn drop_temp_table(db: &str, name: &str) -> bool {
     with_s(|r, sess, _, _| {
         let tid = sess.owner.0;
-        if let Some(removed) = sess.temp_tables.remove(&(db.to_ascii_lowercase(), name.to_ascii_lowercase())) {
+        if let Some(removed) = sess
+            .temp_tables
+            .remove(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+        {
             sess.temp_bytes = sess.temp_bytes.saturating_sub(removed.bytes);
             r.2.release_tenant(tid, removed.bytes);
             Ok(true)
@@ -480,46 +1295,477 @@ pub(crate) fn drop_temp_table(db: &str, name: &str) -> bool {
     })
     .unwrap_or(false)
 }
-pub(crate) fn set_mode(value: &str) -> DbResult<()> {
-    if value.len() > MAX_MODE_BYTES { return Err(E::SemanticError("sql_mode exceeds maximum length".into())); }
-    let mut norm = Vec::new(); for t in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(c) = M.split(',').find(|x| x.eq_ignore_ascii_case(t)) else { return Err(E::Unsupported(format!("unsupported SQL mode {value}"))); };
-        if !norm.contains(&c) { norm.push(c); }
+
+pub fn set_mode(value: &str) -> DbResult<()> {
+    if value.len() > MAX_MODE_BYTES {
+        return Err(E::SemanticError("sql_mode exceeds maximum length".into()));
     }
-    let div_null = norm.iter().any(|m| m.eq_ignore_ascii_case("DIV_BY_ZERO_NULL"));
+    let mut norm = Vec::new();
+    for t in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(c) = M.split(',').find(|x| x.eq_ignore_ascii_case(t)) else {
+            return Err(E::Unsupported(format!("unsupported SQL mode {value}")));
+        };
+        if !norm.contains(&c) {
+            norm.push(c);
+        }
+    }
+    let bits = flags_from_modes(&norm);
+    let div_null = (bits & MODE_DIV_BY_ZERO_NULL) != 0;
     with_s(|_, sess, _, slot| {
         sess.sql_mode = norm.join(",");
         slot.div_by_zero_null.store(div_null, AO::Relaxed);
+        slot.sql_mode_flags.store(bits, AO::Relaxed);
         Ok(())
     })
 }
-pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
-    let (s, u) = (E::SemanticError, E::Unsupported); let name = match (args, args.first().and_then(Datum::as_str)) {
-        _ if args.len() != 1 + acq as usize => Err(s("invalid named lock arguments".into())),
-        _ if args.iter().any(Datum::is_null) => return Ok(Datum::Null),
-        ([_, t], _) if t.as_i64() != Some(0) => Err(u("GET_LOCK supports a zero timeout".into())),
-        (_, Some(n)) if !n.is_empty() && n.chars().count() <= 64 => Ok(n.to_lowercase()),
-        _ => Err(s("lock name must contain 1 to 64 characters".into())),
-    }?;
-    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
-    ACTIVE.try_with(|(r, id, slot)| {
-        let _nl = r.3.lock();
-        if !r.0.contains_key(id) { return Err(invalid()); }
-        let owner_tid = slot.inner.lock().owner.0;
-        let busy = r.0.iter().any(|entry| {
-            if *entry.key() == *id { return false; }
-            let other = entry.value().inner.lock();
-            other.owner.0 == owner_tid && other.touched.elapsed() < IDLE && other.locks.contains_key(&name)
-        });
-        let mut sess = slot.inner.lock();
-        let l = &mut sess.locks;
-        match (busy, acq, l.get(&name).copied().unwrap_or(0)) {
-            (true, _, _) => Ok(I(0)),
-            (_, true, 0) if l.len() >= MAX_LOCKS => Err(E::QueryLimitExceeded("session named lock limit exceeded".into())),
-            (_, true, u32::MAX) => Err(E::DataOutOfRange("lock count overflow".into())),
-            (_, false, 0) => Ok(Datum::Null),
-            (_, false, 1) => Ok((l.remove(&name), I(1)).1),
-            (_, a, c) => Ok((l.insert(name, if a { c + 1 } else { c - 1 }), I(1)).1),
+
+fn parse_lock_name(arg: &Datum) -> DbResult<Option<String>> {
+    if arg.is_null() {
+        return Ok(None);
+    }
+    match arg.as_str() {
+        Some(n) if !n.is_empty() && n.chars().count() <= 64 => Ok(Some(n.to_lowercase())),
+        _ => Err(E::SemanticError(
+            "lock name must contain 1 to 64 characters".into(),
+        )),
+    }
+}
+
+fn parse_lock_timeout(arg: &Datum) -> DbResult<Option<Duration>> {
+    if arg.is_null() {
+        return Ok(None);
+    }
+    let Some(t) = arg.as_f64() else {
+        return Err(E::SemanticError("invalid GET_LOCK timeout".into()));
+    };
+    if t.is_nan() {
+        return Ok(None);
+    }
+    if t == 0.0 {
+        return Ok(Some(Duration::ZERO));
+    }
+    if t < 0.0 || t.is_infinite() {
+        return Ok(Some(Duration::from_secs_f64(MAX_GET_LOCK_WAIT_SECS)));
+    }
+    Ok(Some(Duration::from_secs_f64(t.min(MAX_GET_LOCK_WAIT_SECS))))
+}
+
+fn try_acquire_lock_once(
+    r: &Sessions,
+    id: Uuid,
+    slot: &SessSlot,
+    name: &str,
+) -> DbResult<Option<Datum>> {
+    let _nl = r.3.lock();
+    if !r.0.contains_key(&id) {
+        return Err(invalid());
+    }
+    let owner_tid = slot.inner.lock().owner.0;
+    let busy = r.0.iter().any(|entry| {
+        if *entry.key() == id {
+            return false;
         }
-    }).map_err(e)?
+        let other = entry.value().inner.lock();
+        other.owner.0 == owner_tid
+            && other.touched.elapsed() < IDLE
+            && other.locks.contains_key(name)
+    });
+    if busy {
+        return Ok(None);
+    }
+    let mut sess = slot.inner.lock();
+    let l = &mut sess.locks;
+    match l.get(name).copied().unwrap_or(0) {
+        0 if l.len() >= MAX_LOCKS => Err(E::QueryLimitExceeded(
+            "session named lock limit exceeded".into(),
+        )),
+        u32::MAX => Err(E::DataOutOfRange("lock count overflow".into())),
+        c => {
+            l.insert(name.to_owned(), c + 1);
+            Ok(Some(I(1)))
+        }
+    }
+}
+
+async fn get_lock_wait_loop(
+    r: Arc<Sessions>,
+    id: Uuid,
+    slot: Arc<SessSlot>,
+    name: String,
+    wait: Duration,
+) -> DbResult<Datum> {
+    if wait.is_zero() {
+        return Ok(try_acquire_lock_once(&r, id, &slot, &name)?.unwrap_or(I(0)));
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        let notified = r.4.notified();
+        tokio::pin!(notified);
+        // Enable waiter before checking lock state so no release notification can be missed.
+        notified.as_mut().enable();
+        if let Some(acquired) = try_acquire_lock_once(&r, id, &slot, &name)? {
+            return Ok(acquired);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(I(0));
+        }
+        let poll_slice = rem.min(Duration::from_millis(250));
+        tokio::select! {
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(poll_slice) => {}
+        }
+    }
+}
+
+pub async fn get_lock_async(args: &[Datum]) -> DbResult<Datum> {
+    if args.len() != 2 {
+        return Err(E::SemanticError("invalid named lock arguments".into()));
+    }
+    let Some(name) = parse_lock_name(&args[0])? else {
+        return Ok(Datum::Null);
+    };
+    let Some(wait) = parse_lock_timeout(&args[1])? else {
+        return Ok(Datum::Null);
+    };
+    let (r, id, slot) = ACTIVE
+        .try_with(|(r, id, slot)| (r.clone(), *id, slot.clone()))
+        .map_err(|_| E::SemanticError("this operation requires X-DB-Session-ID".into()))?;
+    get_lock_wait_loop(r, id, slot, name, wait).await
+}
+
+pub fn is_free_lock_name(name: &str) -> DbResult<Option<i64>> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(E::SemanticError(
+            "lock name must contain 1 to 64 characters".into(),
+        ));
+    }
+    let lname = name.to_lowercase();
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    ACTIVE
+        .try_with(|(r, id, slot)| {
+            let _nl = r.3.lock();
+            if !r.0.contains_key(id) {
+                return Err(invalid());
+            }
+            let owner_tid = slot.inner.lock().owner.0;
+            let held = r.0.iter().any(|entry| {
+                let other = entry.value().inner.lock();
+                other.owner.0 == owner_tid
+                    && other.touched.elapsed() < IDLE
+                    && other.locks.contains_key(&lname)
+            });
+            Ok(Some(i64::from(!held)))
+        })
+        .map_err(e)?
+}
+
+pub fn is_free_lock(args: &[Datum]) -> DbResult<Datum> {
+    if args.len() != 1 {
+        return Err(E::SemanticError("invalid IS_FREE_LOCK arguments".into()));
+    }
+    let Some(name) = parse_lock_name(&args[0])? else {
+        return Ok(Datum::Null);
+    };
+    Ok(is_free_lock_name(&name)?.map_or(Datum::Null, I))
+}
+
+pub fn is_used_lock_name(name: &str) -> DbResult<Option<u64>> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(E::SemanticError(
+            "lock name must contain 1 to 64 characters".into(),
+        ));
+    }
+    let lname = name.to_lowercase();
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    ACTIVE
+        .try_with(|(r, id, slot)| {
+            let _nl = r.3.lock();
+            if !r.0.contains_key(id) {
+                return Err(invalid());
+            }
+            let owner_tid = slot.inner.lock().owner.0;
+            let holder = r.0.iter().find_map(|entry| {
+                let other = entry.value().inner.lock();
+                (other.owner.0 == owner_tid
+                    && other.touched.elapsed() < IDLE
+                    && other.locks.contains_key(&lname))
+                .then_some(other.conn_id)
+            });
+            Ok(holder)
+        })
+        .map_err(e)?
+}
+
+pub fn is_used_lock(args: &[Datum]) -> DbResult<Datum> {
+    if args.len() != 1 {
+        return Err(E::SemanticError("invalid IS_USED_LOCK arguments".into()));
+    }
+    let Some(name) = parse_lock_name(&args[0])? else {
+        return Ok(Datum::Null);
+    };
+    Ok(is_used_lock_name(&name)?.map_or(Datum::Null, |cid| I(cid as i64)))
+}
+
+pub fn release_all_locks_count() -> DbResult<u64> {
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    ACTIVE
+        .try_with(|(r, id, slot)| {
+            let count = {
+                let _nl = r.3.lock();
+                if !r.0.contains_key(id) {
+                    return Err(invalid());
+                }
+                let mut sess = slot.inner.lock();
+                let total: u64 = sess.locks.values().map(|&c| u64::from(c)).sum();
+                sess.locks.clear();
+                total
+            };
+            if count > 0 {
+                r.4.notify_waiters();
+            }
+            Ok(count)
+        })
+        .map_err(e)?
+}
+
+pub fn release_all_locks() -> DbResult<Datum> {
+    Ok(I(release_all_locks_count()? as i64))
+}
+
+pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
+    if args.len() != 1 + acq as usize {
+        return Err(E::SemanticError("invalid named lock arguments".into()));
+    }
+    let Some(name) = parse_lock_name(&args[0])? else {
+        return Ok(Datum::Null);
+    };
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    if acq {
+        let Some(wait) = parse_lock_timeout(&args[1])? else {
+            return Ok(Datum::Null);
+        };
+        let (r, id, slot) = ACTIVE
+            .try_with(|(r, id, slot)| (r.clone(), *id, slot.clone()))
+            .map_err(e)?;
+        if let Some(acquired) = try_acquire_lock_once(&r, id, &slot, &name)? {
+            return Ok(acquired);
+        }
+        if wait.is_zero() {
+            return Ok(I(0));
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(get_lock_wait_loop(r, id, slot, name, wait))
+            });
+        }
+        // Fallback when called synchronously on a current_thread runtime (async callers should use get_lock_async).
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if let Some(acquired) = try_acquire_lock_once(&r, id, &slot, &name)? {
+                return Ok(acquired);
+            }
+            std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
+        }
+        return Ok(try_acquire_lock_once(&r, id, &slot, &name)?.unwrap_or(I(0)));
+    }
+    ACTIVE
+        .try_with(|(r, id, slot)| {
+            let mut released_fully = false;
+            let res = {
+                let _nl = r.3.lock();
+                if !r.0.contains_key(id) {
+                    return Err(invalid());
+                }
+                let owner_tid = slot.inner.lock().owner.0;
+                let busy = r.0.iter().any(|entry| {
+                    if *entry.key() == *id {
+                        return false;
+                    }
+                    let other = entry.value().inner.lock();
+                    other.owner.0 == owner_tid
+                        && other.touched.elapsed() < IDLE
+                        && other.locks.contains_key(&name)
+                });
+                let mut sess = slot.inner.lock();
+                let l = &mut sess.locks;
+                match (busy, l.get(&name).copied().unwrap_or(0)) {
+                    (true, _) => Ok(I(0)),
+                    (_, 0) => Ok(Datum::Null),
+                    (_, 1) => {
+                        l.remove(&name);
+                        released_fully = true;
+                        Ok(I(1))
+                    }
+                    (_, c) => {
+                        l.insert(name, c - 1);
+                        Ok(I(1))
+                    }
+                }
+            };
+            if released_fully {
+                r.4.notify_waiters();
+            }
+            res
+        })
+        .map_err(e)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_sessions() -> Arc<Sessions> {
+        Arc::new(Sessions::new(
+            Arc::default(),
+            crate::qos::TenantMemRegistry::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn session_vars_and_sql_mode_flags() {
+        let sessions = mk_sessions();
+        let t = TenantContext::default_tenant();
+        let sid = sessions.open(&t).unwrap();
+
+        // Default outside session
+        assert!(foreign_key_checks());
+        assert_eq!(time_zone(), TimeZoneSpec::Utc);
+        assert!(has_sql_mode("STRICT_TRANS_TABLES"));
+        assert!(!has_sql_mode("ONLY_FULL_GROUP_BY"));
+
+        sessions
+            .run(&t, sid, Duration::from_secs(5), async {
+                assert!(foreign_key_checks());
+                set_foreign_key_checks(false)?;
+                assert!(!foreign_key_checks());
+
+                assert!(set_time_zone("not_a_tz").is_err());
+                let err = set_time_zone("not_a_tz").unwrap_err();
+                assert_eq!(err.mysql_errno(), 1298);
+                set_time_zone("+08:00")?;
+                assert_eq!(time_zone(), TimeZoneSpec::FixedOffset(8 * 3600));
+
+                set_group_concat_max_len(4096)?;
+                assert_eq!(group_concat_max_len(), 4096);
+
+                set_user_var("@MyVar", Datum::Int64(42))?;
+                assert_eq!(get_user_var("myvar"), Some(Datum::Int64(42)));
+
+                push_warning(SqlWarning::warning(1265, "Data truncated"));
+                push_warning(SqlWarning::error(1366, "Incorrect integer"));
+                assert_eq!(warning_count(), 2);
+                assert_eq!(error_count(), 1);
+                clear_warnings();
+                assert_eq!(warning_count(), 0);
+
+                set_mode("ANSI,TIME_TRUNCATE_FRACTIONAL,NO_AUTO_VALUE_ON_ZERO")?;
+                assert!(has_sql_mode("PIPES_AS_CONCAT"));
+                assert!(has_sql_mode("ONLY_FULL_GROUP_BY"));
+                assert!(has_sql_mode("TIME_TRUNCATE_FRACTIONAL"));
+                assert!(has_sql_mode("NO_AUTO_VALUE_ON_ZERO"));
+                assert!(!is_strict_sql_mode());
+
+                set_mode("TRADITIONAL")?;
+                assert!(is_strict_sql_mode());
+                assert!(has_sql_mode("ERROR_FOR_DIVISION_BY_ZERO"));
+
+                set_innodb_lock_wait_timeout(3)?;
+                assert_eq!(innodb_lock_wait_timeout_secs(), Some(3));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Next `run` scopes SESSION_LOCK_WAIT_TIMEOUT_MS = 3000ms!
+        sessions
+            .run(&t, sid, Duration::from_secs(5), async {
+                let scoped = SESSION_LOCK_WAIT_TIMEOUT_MS.try_with(|v| *v).ok();
+                assert_eq!(scoped, Some(3000));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn advisory_locks_async_wait_reentrant_and_helpers() {
+        let sessions = mk_sessions();
+        let t = TenantContext::default_tenant();
+        let s1 = sessions.open(&t).unwrap();
+        let s2 = sessions.open(&t).unwrap();
+        let cid1 = sessions.conn_id(&t, s1).unwrap();
+
+        // s1 acquires lock twice (reentrant)
+        sessions
+            .run(&t, s1, Duration::from_secs(5), async {
+                assert_eq!(
+                    get_lock_async(&[Datum::String("mig".into()), Datum::Int64(5)]).await?,
+                    Datum::Int64(1)
+                );
+                assert_eq!(
+                    get_lock_async(&[Datum::String("mig".into()), Datum::Int64(0)]).await?,
+                    Datum::Int64(1)
+                );
+                assert_eq!(
+                    is_free_lock(&[Datum::String("mig".into())])?,
+                    Datum::Int64(0)
+                );
+                assert_eq!(
+                    is_used_lock(&[Datum::String("mig".into())])?,
+                    Datum::Int64(cid1 as i64)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // s2 waits with positive timeout while s1 releases both reentrant counts after 40ms
+        let sess_rel = sessions.clone();
+        let t_rel = t.clone();
+        let rel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            sess_rel
+                .run(&t_rel, s1, Duration::from_secs(5), async {
+                    assert_eq!(release_all_locks()?, Datum::Int64(2));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+
+        let got = sessions
+            .run(&t, s2, Duration::from_secs(5), async {
+                get_lock_async(&[Datum::String("mig".into()), Datum::Float64(2.0)]).await
+            })
+            .await
+            .unwrap();
+        rel_task.await.unwrap();
+        assert_eq!(got, Datum::Int64(1));
+
+        // s1 times out with short timeout while s2 holds it
+        let timed_out = sessions
+            .run(&t, s1, Duration::from_secs(5), async {
+                get_lock_async(&[Datum::String("mig".into()), Datum::Float64(0.05)]).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(timed_out, Datum::Int64(0));
+
+        // Closing s2 wakes up / frees the lock
+        sessions.close(&t, s2).unwrap();
+        sessions
+            .run(&t, s1, Duration::from_secs(5), async {
+                assert_eq!(
+                    is_free_lock(&[Datum::String("mig".into())])?,
+                    Datum::Int64(1)
+                );
+                assert_eq!(is_used_lock(&[Datum::String("mig".into())])?, Datum::Null);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }

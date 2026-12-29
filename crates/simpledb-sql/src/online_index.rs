@@ -176,12 +176,19 @@ pub(crate) async fn start_online_create_index_with_receipt(
     mut idem: IndexIdem, mut receipt: Option<String>,
 ) -> DbResult<(IndexBuildJob, Lsn)> {
     let env = Env((eng, tm, cat, ten), jobs.clone(), bi); let (tid, jid) = (tenant.tenant_id, short_id("idxjob", 12));
-    let tn = object_name_last(&ci.table_name); let (tbl, table_id, ini, idx, lsn) = {
+    let tn = object_name_last(&ci.table_name);
+    // Support CREATE INDEX on session TEMPORARY TABLE cleanly without touching persistent catalog.
+    if crate::session::has_temp_table(&db, &tn) {
+        let lsn = env.0.0.visible_lsn();
+        let name = ci.name.as_ref().map_or_else(|| "idx_tmp".into(), object_name_last);
+        crate::executor::create_temp_index(&db, &tn, &ci, inverted_index_hint)?;
+        let job = mk_job(&jid, tid, &db, &tn, &name, "ready");
+        return Ok((job, lsn));
+    }
+    let (tbl, table_id, ini, idx, lsn) = {
         let (_g, mut tx) = env.begin_tx(&tenant, false).await?; let nf = || E::TableNotFound(tn.clone());
         let mut sc = env.upd(tid, &db, &tn, &mut tx).await?.ok_or_else(nf)?;
-        if sc.partition.is_some() || env.0.0.is_table_partitioned(tid, sc.table_id) {
-            return Err(E::Unsupported(format!("partitioned table '{}' must be modified through a distributed Router", sc.name)));
-        }
+        let is_partitioned = sc.partition.is_some() || env.0.0.is_table_partitioned(tid, sc.table_id);
         let def = || format!("idx_{}", sc.next_index_id); let name = ci.name.as_ref().map_or_else(def, object_name_last);
         let dup = |i: &IndexDef| i.name.eq_ignore_ascii_case(&name); if sc.indexes.iter().any(dup) {
             if !ci.if_not_exists { return Err(E::IndexExists(name)); }
@@ -190,6 +197,39 @@ pub(crate) async fn start_online_create_index_with_receipt(
             let rts = tx.read_ts;
             let lsn = tx.commit(Sync, idem.map(|(k, f)| (k, f(&job, rts)))).await?;
             return Ok((job, lsn));
+        }
+        if is_partitioned {
+            // Partitioned tables: fall back cleanly to transactional index creation + backfill
+            // (Native Multi-Raft `Change::Rewrite` atomically commits schema + index entries across shards).
+            let idx = build_index_def(&sc, &ci, inverted_index_hint, Ready)?;
+            sc.next_index_id += 1;
+            sc.indexes.push(idx.clone());
+            if let Some(raw_part) = env.0.0.table_partition_meta_json(tid, sc.table_id)
+                && let Ok((part, _)) = serde_json::from_str::<(simpledb_catalog::PartitionSpec, Option<String>)>(&raw_part)
+            {
+                part.validate_against_schema(&sc)?;
+            } else if let Some(ref part) = sc.partition {
+                part.validate_against_schema(&sc)?;
+            }
+            env.save(tid, &sc, &mut tx).await?;
+            let ss = env.0.1.scoped_storage(tid);
+            let lm = env.0.1.lock_manager();
+            let qos = QueryQos::new(&tenant, Duration::from_secs(300), tmem.clone());
+            let ctx = ExecCtx {
+                engine: &env.0.0, scoped: &ss, lock_mgr: lm, catalog: &env.0.2, tenants: &env.0.3,
+                tenant: &tenant, database: &db, snapshot_lsn: tx.read_ts, is_as_of: false,
+                blob_inline_threshold: env.2, inverted_index_hint, dml_ignore: false,
+                view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None,
+                active_queries: None, statement_stats: None,
+                active_txns: env.0.1.active_txn_count(), plan_cache_stats: (0, 0),
+            };
+            crate::row_io::backfill_index(&ctx, &mut tx, &sc, &idx).await?;
+            let ready_job = mk_job(&jid, tid, &db, &sc.name, &name, "ready");
+            if let Some(id) = receipt { tx.set_commit_receipt(id); }
+            let rts = tx.read_ts;
+            let lsn = tx.commit(Sync, idem.map(|(k, f)| (k, f(&ready_job, rts)))).await?;
+            jobs.insert(jid.clone(), ready_job.clone());
+            return Ok((ready_job, lsn));
         }
         let idx = build_index_def(&sc, &ci, inverted_index_hint, WriteOnly)?; sc.next_index_id += 1;
         sc.indexes.push(idx.clone()); env.save(tid, &sc, &mut tx).await?;
