@@ -772,10 +772,12 @@ async fn wave3_live_verification_11_bug_regressions() {
     let (_tmp, sql, t) = setup().await;
     let sid = sql.sessions.open(&t).unwrap();
 
-    // Bug 1: information_schema_stats_expiry accepted in SET & listed in SHOW VARIABLES
+    // Bug 1: information_schema_stats_expiry defaults to 86400 and persists session SET updates in SHOW VARIABLES
+    let sv_def = exec_sess(&sql, &t, sid, "SHOW VARIABLES LIKE 'information_schema_stats_expiry'").await;
+    assert_eq!(sv_def.rows, vec![vec![Datum::String("information_schema_stats_expiry".into()), Datum::String("86400".into())]]);
     exec_sess(&sql, &t, sid, "/*!80000 SET SESSION information_schema_stats_expiry=0 */").await;
     let sv = exec_sess(&sql, &t, sid, "SHOW VARIABLES LIKE 'information_schema_stats_expiry'").await;
-    assert_eq!(sv.rows, vec![vec![Datum::String("information_schema_stats_expiry".into()), Datum::String("86400".into())]]);
+    assert_eq!(sv.rows, vec![vec![Datum::String("information_schema_stats_expiry".into()), Datum::String("0".into())]]);
 
     // Bug 2: SHOW CREATE TABLE <view> delegates to SHOW CREATE VIEW (4 columns)
     exec_sess(&sql, &t, sid, "CREATE TABLE t_src (id INT PRIMARY KEY, a INT NOT NULL, note VARCHAR(5))").await;

@@ -347,12 +347,16 @@ impl SqlEngine {
         } else {
             conn_id_for_session(sid)
         };
+        let client_host = crate::session::client_host().or_else(|| {
+            sid.and_then(|id| self.sessions.client_host(t, id).ok().flatten())
+        });
         let last_row_count = sid
             .and_then(|id| self.last_row_counts.get(&(t.tenant_id, id)).map(|v| *v))
             .or_else(|| SCRIPT_ROW_COUNT.try_with(|a| a.load(Relaxed)).ok())
             .unwrap_or_else(crate::session::last_affected_rows);
         ExprSessionCtx {
             principal: t.principal.clone(),
+            client_host,
             conn_id,
             last_row_count,
         }
@@ -415,9 +419,21 @@ impl SqlEngine {
                 let ex = parameters.iter().chain(using.iter().map(|u| &u.expr)); let (empty, mut cur) = (RowScope::default(), 0);
                 let now = chrono::Utc::now().timestamp_micros();
                 let ectx = self.expr_ctx(t, sid);
-                let mut b = EXPR_SESSION_CTX.sync_scope(ectx, || STATEMENT_MICROS.sync_scope(now, || ex.map(|e| {
-                    let mut pe = e.clone(); bind_params_in_expr(&mut pe, p, &mut cur)?; eval_expr(&pe, &[], &empty)
-                }).collect::<DbResult<Vec<_>>>()))?; if b.is_empty() { b.extend_from_slice(p); }
+                let mut b = crate::mysql_funcs::STMT_RAND_STATE.sync_scope(
+                    std::cell::RefCell::new(HashMap::new()),
+                    || {
+                        EXPR_SESSION_CTX.sync_scope(ectx, || {
+                            STATEMENT_MICROS.sync_scope(now, || {
+                                ex.map(|e| {
+                                    let mut pe = e.clone();
+                                    bind_params_in_expr(&mut pe, p, &mut cur)?;
+                                    eval_expr(&pe, &[], &empty)
+                                })
+                                .collect::<DbResult<Vec<_>>>()
+                            })
+                        })
+                    },
+                )?; if b.is_empty() { b.extend_from_slice(p); }
                 Ok(Some(Some((self.get_prepared_entry_for_session(t, sid, &pn)?, b))))
             }
             _ => Ok(None),
@@ -479,12 +495,20 @@ impl SqlEngine {
             self.eng.clone(), self.txn.clone(), self.cat.clone(), self.ten.clone(), self.jobs.clone(), self.tmem.counter_for(t.tenant_id), t.clone(),
             eff_db.into_owned(), ci, plan.0.inverted_index_hint, self.cfg.1, async_mode, mp, receipt,
         ); let (job, lsn) = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?; Ok(mk(&job, lsn))
+    }; @f pub async fn describe_prepared_sql(
+        tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>
+    ) -> DbResult<(usize, Vec<ColumnMeta>)> => {
+        crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, None).await
+    }; @f pub async fn describe_prepared_sql_with_tx(
+        tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>, tx_id: Option<TxId>
+    ) -> DbResult<(usize, Vec<ColumnMeta>)> => {
+        crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, tx_id).await
     }; @f pub async fn try_execute_stream(
         t: &TenantContext, opts: &QueryRequestOpts, sql: &str, p: &[Datum]
     ) -> DbResult<Option<crate::stream_scan::StreamSelectHandle>> => {
-        crate::stream_scan::try_start_stream_select(
+        crate::mysql_funcs::scope_stmt_rand(crate::stream_scan::try_start_stream_select(
             &self.eng, &self.txn, &self.cat, &self.ten, &self.tmem, self.cfg.1, self.cfg.2, self, t, opts, sql, p,
-        ).await
+        )).await
     }; @f pub async fn execute(t: &TenantContext, opts: QueryRequestOpts, sql: &str, p: &[Datum]) -> DbResult<ExecutionOutput> => {
         if let Some(parts) = crate::parser::split_sql_statements(sql)? {
             let mut out = ExecutionOutput::empty_ok(0); Box::pin(self.execute_script(t, opts, &parts, p, None, &mut out)).await?; return Ok(out);
@@ -570,14 +594,14 @@ impl SqlEngine {
                             active_queries: Some(&self.active_queries), statement_stats: self.statement_stats.get(),
                             active_txns: self.txn.active_txn_count(), plan_cache_stats: (pc_hits, pc_misses),
                         };
-                        let res = crate::qos::CURRENT_DATABASE
+                        let res = crate::mysql_funcs::scope_stmt_rand(crate::qos::CURRENT_DATABASE
                             .scope(
                                 db.to_owned(),
                                 crate::qos::STATEMENT_MICROS.scope(
                                     qos.statement_micros,
                                     Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)),
                                 ),
-                            )
+                            ))
                             .await;
                         tx.clear_statement_snapshot();
                         match res {
@@ -759,7 +783,7 @@ impl SqlEngine {
                 ex::execute_analyze_tables(ctx, tx, objs).await
             }
             XC::ShowGrants { for_user } => {
-                Ok(crate::info_schema::execute_show_grants(ctx, for_user.as_deref(), lsn))
+                crate::info_schema::execute_show_grants(ctx, for_user.as_deref(), lsn).await
             }
             XC::ShowProcedureStatus { like: _, where_expr } | XC::ShowFunctionStatus { like: _, where_expr } => {
                 let filt = where_expr.map(ShowStatementFilter::Where);
@@ -819,9 +843,9 @@ impl SqlEngine {
                     esc(&tr.table_name)
                 );
                 let sql_mode = crate::session::sql_mode();
-                let cs_client = crate::session::character_set_connection();
+                let cs_client = crate::session::character_set_client();
                 let coll_conn = crate::session::collation_connection().sql_name();
-                let db_coll = simpledb_common::Collation::MysqlGeneralCi.sql_name();
+                let db_coll = crate::session::DEFAULT_UTF8MB4_COLLATION.sql_name();
                 let row = vec![
                     Datum::String(tr.name),
                     Datum::String(sql_mode),
@@ -880,7 +904,7 @@ impl SqlEngine {
                         self.clear_session_prepared(ctx.tenant.tenant_id, ksid);
                     }
                     if !killed_q && killed_s.is_none() {
-                        return Err(E::SemanticError(format!("Unknown thread/query id: {query_id}")));
+                        return Err(E::UnknownThreadId(*query_id));
                     }
                     Ok(ExecutionOutput::empty_ok(tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts)))
                 }
@@ -1016,7 +1040,7 @@ impl SqlEngine {
     ) -> DbResult<ExecutionOutput> => {
         let (mut opts, mut idem) = (opts, idem);
         let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms));
-        self.with_session_to(t, sid, sto, crate::session::scope_stateless_meta(Arc::default(), async move {
+        self.with_session_to(t, sid, sto, crate::session::scope_stateless_meta(Arc::default(), crate::mysql_funcs::scope_stmt_rand(async move {
             let is_show_warnings = matches!(plan.0.extra_command, Some(XC::ShowWarnings { .. }))
                 || matches!(plan.0.statements.first(), Some(St::ShowVariable { variable })
                     if variable.iter().any(|i| i.value.eq_ignore_ascii_case("WARNINGS") || i.value.eq_ignore_ascii_case("ERRORS")));
@@ -1033,7 +1057,12 @@ impl SqlEngine {
             let busy = "statement requires write admission \
                 (prepared statement changed concurrently) — retry request";
             ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into()));
-            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
+            let sess_max_exec = crate::session::max_execution_time_ms().filter(|&m| m > 0);
+            let eff_hint_to = match (plan.0.max_execution_time_ms, sess_max_exec) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let to = clamp_to(t, opts.timeout_ms, eff_hint_to);
             // Zero-alloc standalone fast paths (skip ActiveQueryRegistry 5-String/2-Arc/DashMap overhead
             // when a sub-millisecond cached point SELECT or in-place PK UPDATE completes synchronously).
             if self.distributed.get().is_none()
@@ -1333,7 +1362,7 @@ impl SqlEngine {
                 out.tx_committed_implicitly |= crate::session::take_tx_committed_implicitly();
                 out
             })
-        })).await
+        }))).await
     }; @b t, db, iso, dur, stmts; execute_batch_tx(key: Option<String>) => {
         let id = key.map(|k| {
             let b: BatchFmt = Box::new(|_: &[ExecutionOutput], _: Lsn| { bytes::Bytes::from_static(b"{\"committed\":true}") }); (k, b)
@@ -1614,9 +1643,12 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
             const BAIL_KW: &[&str] = &[
                 "CAST", "CONVERT", "INTERVAL", "COLLATE", "BINARY", "JSON", "DATE", "TIME",
                 "TIMESTAMP", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "EXCEPT",
-                "JOIN", "RETURNING", "DUPLICATE", "WINDOW", "OVER", "FETCH",
+                "JOIN", "STRAIGHT_JOIN", "LATERAL", "MATCH", "AGAINST", "MEMBER",
+                "RETURNING", "DUPLICATE", "WINDOW", "OVER", "FETCH",
             ];
-            if BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
+            let is_json_fn = word.len() > 5 && word[..5].eq_ignore_ascii_case("JSON_");
+            if is_json_fn
+                || BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
                 || (word.eq_ignore_ascii_case("SELECT") && start > 0)
                 || (word.eq_ignore_ascii_case("INTO") && mode != Mode::Insert)
             {

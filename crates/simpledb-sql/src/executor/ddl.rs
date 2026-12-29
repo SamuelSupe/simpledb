@@ -128,26 +128,134 @@ fns! {
             other => sql_type_to_data_type(other),
         }
     }
+    fn data_type_to_ast_dt(dt: &Dt) -> AstDt {
+        use sqlparser::ast::{BinaryLength, CharacterLength, EnumMember, ExactNumberInfo, TimezoneInfo};
+        match dt {
+            Dt::Boolean => AstDt::Boolean,
+            Dt::TinyInt => AstDt::TinyInt(None),
+            Dt::SmallInt => AstDt::SmallInt(None),
+            Dt::MediumInt => AstDt::MediumInt(None),
+            Dt::Int => AstDt::Int(None),
+            Dt::BigInt => AstDt::BigInt(None),
+            Dt::UnsignedTinyInt => AstDt::TinyIntUnsigned(None),
+            Dt::UnsignedSmallInt => AstDt::SmallIntUnsigned(None),
+            Dt::UnsignedMediumInt => AstDt::MediumIntUnsigned(None),
+            Dt::UnsignedInt => AstDt::IntUnsigned(None),
+            Dt::UnsignedBigInt => AstDt::BigIntUnsigned(None),
+            Dt::Float => AstDt::Float(ExactNumberInfo::None),
+            Dt::Double => AstDt::Double(ExactNumberInfo::None),
+            Dt::Decimal { precision, scale } => {
+                AstDt::Decimal(ExactNumberInfo::PrecisionAndScale(u64::from(*precision), i64::from(*scale)))
+            }
+            Dt::Varchar(Some(n)) => AstDt::Varchar(Some(CharacterLength::IntegerLength {
+                length: u64::from(*n),
+                unit: None,
+            })),
+            Dt::Varchar(None) => AstDt::Varchar(None),
+            Dt::Text => AstDt::Text,
+            Dt::Binary(n) => AstDt::Binary(Some(u64::from(*n))),
+            Dt::Varbinary(n) => AstDt::Varbinary(Some(BinaryLength::IntegerLength { length: u64::from(*n) })),
+            Dt::Blob => AstDt::Blob(None),
+            Dt::Date => AstDt::Date,
+            Dt::DateTime => AstDt::Datetime(None),
+            Dt::DateTimeFsp(p) => AstDt::Datetime(Some(u64::from(*p))),
+            Dt::Timestamp => AstDt::Timestamp(None, TimezoneInfo::None),
+            Dt::TimestampFsp(p) => AstDt::Timestamp(Some(u64::from(*p)), TimezoneInfo::None),
+            Dt::Time => AstDt::Time(None, TimezoneInfo::None),
+            Dt::TimeFsp(p) => AstDt::Time(Some(u64::from(*p)), TimezoneInfo::None),
+            Dt::Year => AstDt::Custom(
+                ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(Ident::new("YEAR"))]),
+                Vec::new(),
+            ),
+            Dt::Bit(m) => AstDt::Bit(Some(u64::from(*m))),
+            Dt::Json => AstDt::JSON,
+            Dt::Enum(ms) if !ms.is_empty() => AstDt::Enum(
+                ms.iter().map(|s| EnumMember::Name(s.clone())).collect(),
+                None,
+            ),
+            Dt::Enum(_) => AstDt::Text,
+        }
+    }
     pub(super) fn infer_dt_from_meta_and_rows(meta_ty: &str, rows: &[Row], col_idx: usize) -> AstDt {
+        // 1. Prefer concrete type metadata from the SELECT's `ColumnMeta` (preserving exact
+        //    `DECIMAL(M,D)`, `VARCHAR(N)`, `DATE`, `TIME`, `DATETIME`, `BIGINT`, etc. even on empty results!).
+        if let Some(dt) = parse_col_meta_data_type(meta_ty) {
+            // If `ColumnMeta` carries `ENUM(...)` members, parse them cleanly; otherwise `Text`.
+            if matches!(dt, Dt::Enum(ref ms) if ms.is_empty()) {
+                if let Some(inner) = meta_ty
+                    .find('(')
+                    .and_then(|o| meta_ty.rfind(')').map(|c| &meta_ty[o + 1..c]))
+                    && !inner.trim().is_empty()
+                {
+                    let members: Vec<String> = inner
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('\'').replace("''", "'"))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !members.is_empty() {
+                        return data_type_to_ast_dt(&Dt::Enum(members));
+                    }
+                }
+                return AstDt::Text;
+            }
+            return data_type_to_ast_dt(&dt);
+        }
+        // 2. Fallback to inspecting actual result rows when `meta_ty` is empty/`ANY`/`NULL`.
+        let mut max_dec_int = 0u8;
+        let mut max_dec_scale = 0u8;
+        let mut saw_dec = false;
+        let mut first_non_dec: Option<AstDt> = None;
         for r in rows {
-            if let Some(d) = r.get(col_idx) && !d.is_null() {
-                return match d {
-                    D::Bool(_) => AstDt::Boolean, D::Int64(_) => AstDt::BigInt(None), D::UInt64(_) => AstDt::BigIntUnsigned(None),
-                    D::Float64(_) => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
-                    D::Decimal(_) | D::WideDecimal(_) => AstDt::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(38, 6)),
-                    D::Date(_) => AstDt::Date, D::Timestamp(_) => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
-                    D::Time(_) => AstDt::Time(None, sqlparser::ast::TimezoneInfo::None),
-                    D::Bytes(_) => AstDt::Blob(None), D::Jsonb(_) => AstDt::JSON,
-                    D::String(_) | D::Enum(..) => AstDt::Text, D::Null => continue,
-                };
+            let Some(d) = r.get(col_idx) else { continue };
+            match d {
+                D::Null => continue,
+                D::Decimal(dec) => {
+                    saw_dec = true;
+                    let sc = dec.scale().min(30) as u8;
+                    let s = dec.to_string();
+                    let int_len = s
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('-')
+                        .len()
+                        .min(65) as u8;
+                    max_dec_int = max_dec_int.max(int_len);
+                    max_dec_scale = max_dec_scale.max(sc);
+                }
+                D::WideDecimal(w) => {
+                    saw_dec = true;
+                    let sc = w.fractional_digit_count().clamp(0, 30) as u8;
+                    let int_d = (w.digits() as i64 - w.fractional_digit_count()).clamp(1, 65) as u8;
+                    max_dec_int = max_dec_int.max(int_d);
+                    max_dec_scale = max_dec_scale.max(sc);
+                }
+                other if first_non_dec.is_none() => {
+                    first_non_dec = Some(match other {
+                        D::Bool(_) => AstDt::Boolean,
+                        D::Int64(_) => AstDt::BigInt(None),
+                        D::UInt64(_) => AstDt::BigIntUnsigned(None),
+                        D::Float64(_) => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
+                        D::Date(_) => AstDt::Date,
+                        D::Timestamp(_) => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
+                        D::Time(_) => AstDt::Time(None, sqlparser::ast::TimezoneInfo::None),
+                        D::Bytes(_) => AstDt::Blob(None),
+                        D::Jsonb(_) => AstDt::JSON,
+                        D::String(_) | D::Enum(..) => AstDt::Text,
+                        D::Null | D::Decimal(_) | D::WideDecimal(_) => unreachable!(),
+                    });
+                }
+                _ => {}
             }
         }
-        match meta_ty.to_ascii_uppercase().as_str() {
-            "BIGINT" => AstDt::BigInt(None), "INT" | "INTEGER" => AstDt::Int(None), "BOOLEAN" | "BOOL" => AstDt::Boolean,
-            "DOUBLE" | "FLOAT" => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
-            "DATE" => AstDt::Date, "TIMESTAMP" | "DATETIME" => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
-            "JSON" => AstDt::JSON, "BLOB" => AstDt::Blob(None), _ => AstDt::Text,
+        if saw_dec {
+            let prec = max_dec_int.saturating_add(max_dec_scale).clamp(max_dec_scale + 1, 65);
+            return AstDt::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(
+                u64::from(prec),
+                i64::from(max_dec_scale),
+            ));
         }
+        first_non_dec.unwrap_or(AstDt::Text)
     }
 }
 items! {
@@ -194,7 +302,7 @@ fns! {
                 Co::Null => {}
                 Co::CharacterSet(cs) => {
                     let cs_str = cs.to_string();
-                    let def_c = Coll::default_for_charset(&cs_str)?;
+                    let def_c = crate::session::default_collation_for_charset(&cs_str)?;
                     explicit_charset = Some((cs_str, def_c));
                 }
                 Co::Comment(c) => o.comment = Some(c),
@@ -392,7 +500,7 @@ fns! {
                         }
                         "CHARSET" | "DEFAULT CHARSET" | "CHARACTER SET" | "DEFAULT CHARACTER SET" => {
                             let val_s = extract_option_str(value);
-                            let def_c = Coll::default_for_charset(&val_s)?;
+                            let def_c = crate::session::default_collation_for_charset(&val_s)?;
                             explicit_cs = Some((val_s, def_c));
                         }
                         "AUTO_INCREMENT" => {
@@ -440,7 +548,7 @@ fns! {
             }
             "CHARSET" | "DEFAULT CHARSET" | "CHARACTER SET" | "DEFAULT CHARACTER SET" => {
                 let v = value.ok_or_else(|| sem_err!("ALTER TABLE CHARSET requires a character set name"))?;
-                schema.default_collation = Coll::default_for_charset(v)?;
+                schema.default_collation = crate::session::default_collation_for_charset(v)?;
                 Ok(true)
             }
             "ENGINE" => {
@@ -452,6 +560,12 @@ fns! {
                         || eq_ci(eng, "MEMORY")
                         || eq_ci(eng, "MyISAM");
                     ensure!(ok, unsup!("unsupported storage engine '{eng}'"));
+                    if !eq_ci(eng, "SimpleDB") && !eq_ci(eng, "SimpleDB-LSM") {
+                        crate::session::push_warning(simpledb_common::SqlWarning::note(
+                            1286,
+                            format!("Storage engine '{eng}' accepted as compatibility no-op; SimpleDB-LSM remains active"),
+                        ));
+                    }
                 }
                 Ok(false)
             }
@@ -579,7 +693,7 @@ afns! {
         const MAX_TABLE_COLUMNS: usize = 4_096;
         let empty_err = || DbError::SyntaxError("CREATE TABLE must define at least one column".into()); ensure!(!ct.columns.is_empty(), empty_err());
         ensure!(ct.columns.len() <= MAX_TABLE_COLUMNS, sem_err!("too many columns in table (max {MAX_TABLE_COLUMNS})"));
-        let (mut tbl_col, mut ai_start, mut tbl_comment) = (Coll::MysqlGeneralCi, None, None::<String>);
+        let (mut tbl_col, mut ai_start, mut tbl_comment) = (crate::session::DEFAULT_UTF8MB4_COLLATION, None, None::<String>);
         if let Some(ref c) = ct.comment {
             tbl_comment = Some(match c {
                 sqlparser::ast::CommentDef::WithEq(s) | sqlparser::ast::CommentDef::WithoutEq(s) => s.clone(),
@@ -1161,7 +1275,7 @@ afns! {
                 check_charset_collation_compat(charset, parsed)?;
                 parsed
             }
-            None => Coll::default_for_charset(charset)?,
+            None => crate::session::default_collation_for_charset(charset)?,
         };
         if crate::session::has_temp_table(ctx.database, tbl) {
             let lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
@@ -1392,19 +1506,10 @@ afns! {
                         let names: Vec<String> = partitions.iter().map(|e| extract_option_str(e)).collect();
                         out = execute_alter_table_drop_partition(ctx, tx, tbl, &names, if_exists).await?;
                     }
-                    Ato::AddPartitions { if_not_exists, new_partitions } => {
-                        let mut adds = Vec::with_capacity(new_partitions.len());
-                        for p in new_partitions {
-                            let pname = match p {
-                                sqlparser::ast::Partition::Identifier(id) => ident_name(&id),
-                                sqlparser::ast::Partition::Expr(e) | sqlparser::ast::Partition::Part(e) => extract_option_str(&e),
-                                sqlparser::ast::Partition::Partitions(mut es) => {
-                                    es.pop().map_or_else(String::new, |e| extract_option_str(&e))
-                                }
-                            };
-                            adds.push((pname, PartitionAddSpec::Range(None)));
-                        }
-                        out = execute_alter_table_add_partition(ctx, tx, tbl, adds, if_not_exists).await?;
+                    Ato::AddPartitions { .. } => {
+                        return Err(unsup!(
+                            "ALTER TABLE ... ADD PARTITION requires explicit partition bounds (VALUES LESS THAN / VALUES IN)"
+                        ));
                     }
                     _ => {}
                 }

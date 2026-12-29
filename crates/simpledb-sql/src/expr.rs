@@ -60,6 +60,7 @@ items! {
 #[derive(Debug, Clone)]
 pub(crate) struct ExprSessionCtx {
     pub principal: String,
+    pub client_host: Option<String>,
     pub conn_id: u64,
     pub last_row_count: i64,
 }
@@ -161,7 +162,9 @@ pub(crate) fn schema_col_meta(
         flags |= CF::PRI_KEY;
     } else {
         for idx in &schema.indexes {
-            if idx.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&col.name)) {
+            if idx.state == simpledb_catalog::IndexState::Ready
+                && idx.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&col.name))
+            {
                 if idx.is_unique && idx.columns.len() == 1 {
                     flags |= CF::UNIQUE_KEY;
                 } else {
@@ -1650,12 +1653,35 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
             {
                 return Ok(crate::session::get_user_var(&i.value[1..]).unwrap_or(D::Null));
             }
-            const CS: &[&str] = &["character_set_client", "character_set_connection", "character_set_results"];
-            let is_v = |n: &str| CS.iter().any(|s| n.eq_ignore_ascii_case(s));
-            let is_cs = matches!(expr, Expr::Identifier(i) if i.quote_style.is_none() && i.value.strip_prefix("@@").is_some_and(is_v))
-                || matches!(expr, Expr::CompoundIdentifier(v) if matches!(v.as_slice(), [p, n]
-                    if p.quote_style.is_none() && p.value.eq_ignore_ascii_case("@@session") && is_v(&n.value)));
-            ret_if!(is_cs => Ok(D::String(crate::session::character_set_connection())));
+            let sys_cs_name: Option<&str> = match expr {
+                Expr::Identifier(i) if i.quote_style.is_none() => i.value.strip_prefix("@@"),
+                Expr::CompoundIdentifier(v) => match v.as_slice() {
+                    [p, n]
+                        if p.quote_style.is_none()
+                            && (p.value.eq_ignore_ascii_case("@@session")
+                                || p.value.eq_ignore_ascii_case("@@local")) =>
+                    {
+                        Some(n.value.as_str())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(cs_var) = sys_cs_name {
+                if cs_var.eq_ignore_ascii_case("character_set_client") {
+                    return Ok(D::String(crate::session::character_set_client()));
+                }
+                if cs_var.eq_ignore_ascii_case("character_set_connection") {
+                    return Ok(D::String(crate::session::character_set_connection()));
+                }
+                if cs_var.eq_ignore_ascii_case("character_set_results") {
+                    let r = crate::session::character_set_results();
+                    return Ok(if r.is_empty() { D::Null } else { D::String(r) });
+                }
+                if cs_var.eq_ignore_ascii_case("collation_connection") {
+                    return Ok(D::String(crate::session::collation_connection().sql_name().into()));
+                }
+            }
             let (t, c) = col_ref(expr, true).ok_or_else(|| sem("empty compound identifier"))?;
             Ok(row.get(scope.resolve(t, c)?).cloned().unwrap_or(D::Null))
         }, Expr::Nested(_) | Expr::Collate { .. } | Expr::UnaryOp { .. } => unreachable!(),
@@ -1774,10 +1800,14 @@ fns! {
     pub(crate) fn eval_value(val: &Value) -> DbResult<D> => Ok(m! { val => Value::Null => D::Null, Value::Boolean(b) => D::Bool(*b),
         Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => D::String(s.clone()),
         Value::SingleQuotedByteStringLiteral(b) => {
-            if !b.bytes().all(|c| c == b'0' || c == b'1') || b.len() > 64 {
+            if !b.bytes().all(|c| c == b'0' || c == b'1') {
                 return Err(syn(format!("invalid bit literal b'{b}'")));
             }
-            let v = if b.is_empty() { 0u64 } else { u64::from_str_radix(b, 2).map_err(|_| syn(format!("invalid bit literal b'{b}'")))? };
+            let trimmed = b.trim_start_matches('0');
+            if trimmed.len() > 64 {
+                return Err(syn(format!("invalid bit literal b'{b}'")));
+            }
+            let v = if trimmed.is_empty() { 0u64 } else { u64::from_str_radix(trimmed, 2).map_err(|_| syn(format!("invalid bit literal b'{b}'")))? };
             D::UInt64(v)
         },
         Value::HexStringLiteral(h) =>
@@ -2237,13 +2267,31 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         n if n.starts_with("JSON_") || n == "__JSON_MEMBER_OF" => eval_json_fn(n, &args),
         "VERSION" => iff!(matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty())
             => Ok(D::String(crate::info_schema::MYSQL_VERSION.into())) => Err(sem("VERSION takes no arguments"))),
-        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
+        "USER" | "SESSION_USER" | "SYSTEM_USER" => {
             if !ae.is_empty() { return Err(sem(format!("{n} takes no arguments"))); }
-            let p = crate::session::client_user()
+            let raw_u = crate::session::client_user()
                 .or_else(|| EXPR_SESSION_CTX.try_with(|c| c.principal.clone()).ok())
                 .unwrap_or_else(|| "default".into());
-            let uh = if p.contains('@') { p } else { format!("{p}@%") };
+            let uh = if raw_u.contains('@') {
+                raw_u
+            } else {
+                let host = crate::session::client_host()
+                    .or_else(|| EXPR_SESSION_CTX.try_with(|c| c.client_host.clone()).ok().flatten())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| "%".into());
+                format!("{raw_u}@{host}")
+            };
             Ok(D::String(uh))
+        },
+        "CURRENT_USER" => {
+            if !ae.is_empty() { return Err(sem(format!("{n} takes no arguments"))); }
+            let principal = EXPR_SESSION_CTX
+                .try_with(|c| c.principal.clone())
+                .ok()
+                .or_else(crate::session::client_user)
+                .unwrap_or_else(|| "default".into());
+            let acct_user = principal.split('@').next().unwrap_or(&principal);
+            Ok(D::String(format!("{acct_user}@%")))
         },
         "CONNECTION_ID" => {
             if !ae.is_empty() { return Err(sem("CONNECTION_ID takes no arguments")); }

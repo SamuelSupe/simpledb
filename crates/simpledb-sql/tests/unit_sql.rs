@@ -890,9 +890,10 @@ async fn mysql_backend_predicates_and_pagination() {
     ); let defaults = run("SHOW VARIABLES LIKE 'collation_server'").await.unwrap();
     assert_eq!(defaults.rows[0][1].as_str(), Some("utf8mb4_general_ci")); let collations = run("SHOW COLLATION LIKE 'utf8mb4_general_ci'").await.unwrap();
     assert_eq!(collations.columns.len(), 7);
+    assert_eq!(collations.rows[0][3].as_str(), Some("Yes"));
     assert_eq!(collations.rows[0][4].as_str(), Some("Yes"));
     let def_coll = run("SHOW COLLATION LIKE 'utf8mb4_0900_ai_ci'").await.unwrap();
-    assert_eq!(def_coll.rows[0][3].as_str(), Some("Yes")); run("CREATE TABLE batches(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)").await.unwrap();
+    assert_eq!(def_coll.rows[0][3].as_str(), Some("")); run("CREATE TABLE batches(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)").await.unwrap();
     assert_eq!(run("INSERT INTO batches VALUES (9),(10)").await.unwrap().last_insert_id, Some(10));
     assert_eq!(run("INSERT INTO batches VALUES (24),(NULL),(40),(NULL)").await.unwrap().last_insert_id, Some(25));
     run("CREATE TABLE flags(env VARCHAR(12), rev INT, PRIMARY KEY(env,rev))").await.unwrap();

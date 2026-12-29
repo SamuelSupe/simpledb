@@ -850,6 +850,24 @@ afns! {
                         && let Some(dt) = col_types.get(idx)
                     {
                         let (flags, cid) = crate::expr::data_type_flags_and_collation(dt, col_coll);
+                        if columns[out_idx].data_type.is_empty() || columns[out_idx].data_type.eq_ignore_ascii_case("ANY") {
+                            columns[out_idx].data_type = dt.to_string();
+                        }
+                        columns[out_idx].flags = flags;
+                        columns[out_idx].collation_id = cid;
+                    } else if (columns[out_idx].data_type.is_empty() || columns[out_idx].data_type.eq_ignore_ascii_case("ANY"))
+                        && let Some((dt, inf_coll, nullable)) = crate::describe::infer_expr_type_for_scope(e, scope, col_types)
+                    {
+                        let eff_coll = if matches!(dt, Dt::Varchar(_) | Dt::Text | Dt::Enum(_)) {
+                            col_coll
+                        } else {
+                            inf_coll
+                        };
+                        let (mut flags, cid) = crate::expr::data_type_flags_and_collation(&dt, eff_coll);
+                        if !nullable {
+                            flags |= simpledb_common::ColumnFlags::NOT_NULL;
+                        }
+                        columns[out_idx].data_type = dt.to_string();
                         columns[out_idx].flags = flags;
                         columns[out_idx].collation_id = cid;
                     } else if columns[out_idx].collation_id == 0 {

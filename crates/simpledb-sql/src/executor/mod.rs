@@ -485,49 +485,44 @@ impl<'a> ExecCtx<'a> {
             } else if let Some(s) = self.table_at(&db, &tn, tx).await? {
                 s
             } else if let Some(v) = self.view_at(&db, &tn, tx).await? {
-                let mut vq = (*parse_view_query_cached(&v.name, &v.query_sql)?).clone();
-                vq.limit_clause = Some(LimitClause::LimitOffset {
-                    limit: Some(E::Value(Value::Number("0".into(), false).into())),
-                    offset: None,
-                    limit_by: Vec::new(),
-                });
-                let mut vctx = self.with_db(&db);
-                vctx.view_depth += 1;
-                let qout = Box::pin(QEnv(&vctx, tx, &CteMap::new()).exec_ro(vq)).await?;
-                let rows = qout
-                    .out
-                    .columns
+                let bound_cols = crate::describe::describe_view_columns(self, tx, &db, &v).await?;
+                let privs = crate::info_schema::format_column_privileges(self.tenant, &db, &v.name);
+                let rows = bound_cols
                     .into_iter()
                     .enumerate()
-                    .filter_map(|(i, c)| {
-                        let col_name = v.columns.get(i).cloned().unwrap_or(c.name);
+                    .filter_map(|(i, bc)| {
+                        let col_name = v.columns.get(i).cloned().unwrap_or(bc.meta.name);
                         if !match_show_like(&col_name, lk) {
                             return None;
                         }
-                        let ty_str = if c.data_type.is_empty() || c.data_type.eq_ignore_ascii_case("ANY") {
+                        let ty_str = if bc.meta.data_type.is_empty()
+                            || bc.meta.data_type.eq_ignore_ascii_case("ANY")
+                            || bc.meta.data_type.eq_ignore_ascii_case("NULL")
+                        {
                             "VARCHAR(255)".to_owned()
                         } else {
-                            c.data_type
+                            bc.meta.data_type
                         };
-                        let nl = if c.flags & simpledb_common::ColumnFlags::NOT_NULL != 0 {
-                            "NO"
-                        } else {
-                            "YES"
-                        };
+                        let nl = if bc.nullable { "YES" } else { "NO" };
                         Some(if full {
-                            let ty_u = ty_str.to_ascii_uppercase();
-                            let is_str = ty_u.starts_with("VARCHAR")
-                                || ty_u.starts_with("CHAR")
-                                || ty_u.ends_with("TEXT")
-                                || ty_u.starts_with("ENUM");
+                            let is_str = matches!(
+                                bc.data_type,
+                                Some(Dt::Varchar(_) | Dt::Text | Dt::Enum(_))
+                            ) || {
+                                let ty_u = ty_str.to_ascii_uppercase();
+                                ty_u.starts_with("VARCHAR")
+                                    || ty_u.starts_with("CHAR")
+                                    || ty_u.ends_with("TEXT")
+                                    || ty_u.starts_with("ENUM")
+                            };
                             let coll = if is_str {
-                                dstr(qout.collations.get(i).copied().unwrap_or(Coll::MysqlGeneralCi).sql_name())
+                                dstr(bc.collation.sql_name())
                             } else {
                                 D::Null
                             };
                             vec![
                                 dstr(col_name), dstr(ty_str), coll, dstr(nl), dstr(""), D::Null,
-                                dstr(""), dstr("select,insert,update,references"), dstr(""),
+                                dstr(""), dstr(&privs), dstr(""),
                             ]
                         } else {
                             vec![dstr(col_name), dstr(ty_str), dstr(nl), dstr(""), D::Null, dstr("")]
@@ -538,6 +533,7 @@ impl<'a> ExecCtx<'a> {
             } else {
                 return Err(DbError::TableNotFound(tn));
             };
+            let privs = crate::info_schema::format_column_privileges(self.tenant, &db, &s.name);
             let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
                     let (key, extra) = col_key_and_extra(&s, c); let nl = if c.nullable { "YES" } else { "NO" };
                     let def = c.default_expr_sql.clone().map_or(D::Null, dstr);
@@ -550,7 +546,7 @@ impl<'a> ExecCtx<'a> {
                         let cm = c.comment.as_deref().unwrap_or("");
                         vec![
                             dstr(&c.name), dstr(c.sql_type()), coll, dstr(nl), dstr(key), def,
-                            dstr(extra), dstr("select,insert,update,references"), dstr(cm),
+                            dstr(extra), dstr(&privs), dstr(cm),
                         ]
                     } else {
                         vec![dstr(&c.name), dstr(c.sql_type()), dstr(nl), dstr(key), def, dstr(extra)]
@@ -770,7 +766,7 @@ afns! {
                 let restrict = (!can_kill_others).then_some(ctx.tenant.principal.as_str());
                 let killed = reg.kill(query_id, Some(ctx.tenant.tenant_id), restrict)?;
                 if !killed {
-                    return Err(DbError::SemanticError(format!("Unknown thread/query id: {query_id}")));
+                    return Err(DbError::UnknownThreadId(query_id));
                 }
                 Ok(Out::empty_ok(lsn))
             }
@@ -915,7 +911,7 @@ afns! {
             Stmt::ShowProcessList { full } => Ok(execute_show_processlist(ctx, full, ro_lsn)),
             Stmt::ShowVariable { variable } => {
                 let words: Vec<String> = variable.iter().map(|i| uc(&ident_name(i))).collect();
-                execute_show_named(ctx, &words, None, ro_lsn)
+                execute_show_named(ctx, &words, None, ro_lsn).await
             }
             Stmt::ShowCreate { obj_type, obj_name } => {
                 let (eff_db, tn) = ctx.res_priv(&obj_name, P::Select)?; check_not_internal_gidx(&tn)?;
@@ -924,7 +920,7 @@ afns! {
                     let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
                     let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
                     let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql);
-                    let cs_client = crate::session::character_set_connection();
+                    let cs_client = crate::session::character_set_client();
                     let coll_conn = crate::session::collation_connection().sql_name();
                     simple_rows_out(
                         vec![
@@ -960,9 +956,9 @@ afns! {
                             esc(&tr.table_name),
                         );
                         let sql_mode = crate::session::sql_mode();
-                        let cs_client = crate::session::character_set_connection();
+                        let cs_client = crate::session::character_set_client();
                         let coll_conn = crate::session::collation_connection().sql_name();
-                        let db_coll = Coll::MysqlGeneralCi.sql_name();
+                        let db_coll = crate::session::DEFAULT_UTF8MB4_COLLATION.sql_name();
                         Ok(simple_rows_out(
                             vec![
                                 ("Trigger", "VARCHAR"),
@@ -1052,9 +1048,7 @@ afns! {
                     sqlparser::ast::CreateTableOptions::None => &[],
                 };
                 for o in opt_slice {
-                    if uc(&o.to_string()).contains("CHECK OPTION") {
-                        return Err(unsup!("CREATE VIEW ... WITH CHECK OPTION is not supported"));
-                    }
+                    check_view_no_check_option(&o.to_string())?;
                 }
                 // Accept & sanitize MySQL DEFINER / SQL SECURITY / ALGORITHM clauses (mysqldump compat).
                 let _sanitized_params = cv.params.as_ref();
@@ -1086,7 +1080,8 @@ afns! {
                 }; let body = ct.statements.ok_or_else(|| DbError::SyntaxError("CREATE TRIGGER missing body".into()))?;
                 validate_trigger_statements(body.statements(), timing, event)?;
                 crate::triggers::authorize_trigger_statements(ctx, &eff_db, body.statements())?;
-                let body_sql = body.statements().iter().map(format_mysql_node).collect::<Vec<_>>().join("; ");
+                let raw_body_sql = body.statements().iter().map(format_mysql_node).collect::<Vec<_>>().join("; ");
+                let body_sql = crate::triggers::format_trigger_body_mysql(&raw_body_sql);
                 let tr = TriggerSchema {
                     db_id: 0,
                     name,
@@ -1154,7 +1149,7 @@ afns! {
 
 /// Dispatch `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW GRANTS`, `SHOW EVENTS`,
 /// `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS`, and `SHOW COUNT(*) WARNINGS/ERRORS`.
-pub fn execute_show_named(
+pub async fn execute_show_named(
     ctx: &Ctx<'_>,
     words: &[String],
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
@@ -1166,9 +1161,9 @@ pub fn execute_show_named(
         ["ERRORS"] => Ok(execute_show_errors(lsn)),
         ["COUNT", "WARNINGS"] => Ok(execute_show_count_warnings(lsn)),
         ["COUNT", "ERRORS"] => Ok(execute_show_count_errors(lsn)),
-        ["GRANTS"] => Ok(execute_show_grants(ctx, None, lsn)),
+        ["GRANTS"] => execute_show_grants(ctx, None, lsn).await,
         ["GRANTS", "FOR", rest @ ..] if !rest.is_empty() => {
-            Ok(execute_show_grants(ctx, Some(&rest.join(" ")), lsn))
+            execute_show_grants(ctx, Some(&rest.join(" ")), lsn).await
         }
         ["EVENTS"] => execute_show_events(filter, lsn),
         ["PROCEDURE", "STATUS"] | ["FUNCTION", "STATUS"] => {
@@ -1178,11 +1173,79 @@ pub fn execute_show_named(
     }
 }
 
-/// Reject `CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` if raw SQL includes it.
+/// Reject `CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` using SQL lexical scanning
+/// (immune to newlines/tabs/multiple spaces while ignoring string literals and comments).
 pub fn check_view_no_check_option(raw_sql: &str) -> Res<()> {
-    let up = raw_sql.to_ascii_uppercase();
-    if up.contains("CHECK OPTION") {
-        return Err(unsup!("CREATE VIEW ... WITH CHECK OPTION is not supported"));
+    let b = raw_sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_cond = false;
+    let mut prev_is_check = false;
+    let no_bs = crate::expr::no_backslash_escapes();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'#'
+            || (c == b'-'
+                && b.get(i + 1) == Some(&b'-')
+                && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control()))
+        {
+            i = raw_sql[i..].find('\n').map_or(b.len(), |p| i + p + 1);
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            if b.get(i + 2) == Some(&b'!') {
+                let d = b[i + 3..(i + 9).min(b.len())]
+                    .iter()
+                    .take_while(|x| x.is_ascii_digit())
+                    .count();
+                in_cond = true;
+                i += 3 + d;
+            } else {
+                i = raw_sql[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
+            }
+            continue;
+        }
+        if in_cond && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            in_cond = false;
+            i += 2;
+            continue;
+        }
+        if matches!(c, b'\'' | b'"' | b'`') {
+            let q = c;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' && q != b'`' && !no_bs {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == q && b.get(i + 1) == Some(&q) {
+                    i += 2;
+                } else if b[i] == q {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            prev_is_check = false;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &raw_sql[start..i];
+            if prev_is_check && word.eq_ignore_ascii_case("OPTION") {
+                return Err(unsup!("CREATE VIEW ... WITH CHECK OPTION is not supported"));
+            }
+            prev_is_check = word.eq_ignore_ascii_case("CHECK");
+            continue;
+        }
+        prev_is_check = false;
+        i += raw_sql[i..].chars().next().map_or(1, char::len_utf8);
     }
     Ok(())
 }
@@ -1317,36 +1380,79 @@ async fn apply_set_assignment(
         }
         "sql_mode" => {
             let s = if is_def {
-                ""
+                crate::session::DEFAULT_SQL_MODE
             } else {
                 val.as_str()
                     .ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?
             };
             crate::session::set_mode(s)?;
         }
-        "names" | "character_set_client" | "character_set_connection" | "character_set_results" => {
+        "names" => {
             if is_def || val.is_null() {
-                let _ = crate::session::set_collation_connection("utf8mb4", Coll::Utf8mb4GeneralCi);
+                ignore_no_session(crate::session::set_names(
+                    "utf8mb4",
+                    crate::session::DEFAULT_UTF8MB4_COLLATION,
+                ))?;
             } else {
                 let cs = val.as_str().ok_or_else(|| {
-                    DbError::TypeError(format!("{var_name} requires a character set string"))
+                    DbError::TypeError("names requires a character set string".into())
                 })?;
-                let coll = Coll::default_for_charset(cs)?;
-                let _ = crate::session::set_collation_connection(coll.charset(), coll);
+                let coll = crate::session::default_collation_for_charset(cs)?;
+                ignore_no_session(crate::session::set_names(coll.charset(), coll))?;
+            }
+        }
+        "character_set_client" => {
+            if is_def || val.is_null() {
+                ignore_no_session(crate::session::set_character_set_client("utf8mb4"))?;
+            } else {
+                let cs = val.as_str().ok_or_else(|| {
+                    DbError::TypeError("character_set_client requires a character set string".into())
+                })?;
+                let _ = crate::session::default_collation_for_charset(cs)?;
+                ignore_no_session(crate::session::set_character_set_client(cs))?;
+            }
+        }
+        "character_set_connection" => {
+            if is_def || val.is_null() {
+                ignore_no_session(crate::session::set_character_set_connection(
+                    "utf8mb4",
+                    Some(crate::session::DEFAULT_UTF8MB4_COLLATION),
+                ))?;
+            } else {
+                let cs = val.as_str().ok_or_else(|| {
+                    DbError::TypeError("character_set_connection requires a character set string".into())
+                })?;
+                let coll = crate::session::default_collation_for_charset(cs)?;
+                ignore_no_session(crate::session::set_character_set_connection(
+                    coll.charset(),
+                    Some(coll),
+                ))?;
+            }
+        }
+        "character_set_results" => {
+            if is_def {
+                ignore_no_session(crate::session::set_character_set_results("utf8mb4"))?;
+            } else if val.is_null() {
+                ignore_no_session(crate::session::set_character_set_results(""))?;
+            } else {
+                let cs = val.as_str().ok_or_else(|| {
+                    DbError::TypeError("character_set_results requires a character set string".into())
+                })?;
+                let _ = crate::session::default_collation_for_charset(cs)?;
+                ignore_no_session(crate::session::set_character_set_results(cs))?;
             }
         }
         "collation_connection" => {
             let coll = if is_def {
-                Coll::Utf8mb4GeneralCi
+                crate::session::DEFAULT_UTF8MB4_COLLATION
             } else {
                 let cn = val.as_str().ok_or_else(|| {
                     DbError::TypeError("collation_connection requires a string".into())
                 })?;
                 Coll::try_from_name(cn)?
             };
-            let _ = crate::session::set_collation_connection(coll.charset(), coll);
+            ignore_no_session(crate::session::set_collation_connection(coll.charset(), coll))?;
         }
-        // Standard mysqldump / connector session variables accepted as compatibility no-ops.
         "unique_checks" => {
             if !is_def && !parse_mysql_bool(&val, var_name)? {
                 crate::session::push_warning(simpledb_common::SqlWarning::note(
@@ -1355,33 +1461,105 @@ async fn apply_set_assignment(
                 ));
             }
         }
-        "autocommit"
-        | "sql_notes"
-        | "sql_auto_is_null"
-        | "sql_quote_show_create"
-        | "sql_require_primary_key"
-        | "sql_safe_updates"
-        | "transaction_read_only"
-        | "tx_read_only" => {
+        "autocommit" => {
+            let b = if is_def { true } else { parse_mysql_bool(&val, var_name)? };
+            ignore_no_session(crate::session::set_autocommit(b))?;
+        }
+        "transaction_read_only" | "tx_read_only" => {
+            let b = if is_def { false } else { parse_mysql_bool(&val, var_name)? };
+            ignore_no_session(crate::session::set_transaction_read_only(b))?;
+        }
+        "sql_auto_is_null" => {
+            let b = if is_def { false } else { parse_mysql_bool(&val, var_name)? };
+            ignore_no_session(crate::session::set_sql_auto_is_null(b))?;
+        }
+        "max_execution_time" => {
+            let v = if is_def {
+                None
+            } else {
+                let n = parse_mysql_u64(&val, var_name)?;
+                Some(n)
+            };
+            ignore_no_session(crate::session::set_max_execution_time_ms(v))?;
+        }
+        "information_schema_stats_expiry" => {
+            let secs = if is_def { 86_400 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_information_schema_stats_expiry(secs))?;
+        }
+        "lc_time_names" => {
+            let loc = if is_def {
+                "en_US"
+            } else {
+                val.as_str()
+                    .ok_or_else(|| DbError::TypeError("lc_time_names requires a string".into()))?
+            };
+            ignore_no_session(crate::session::set_lc_time_names(loc))?;
+        }
+        "wait_timeout" => {
+            let secs = if is_def { 28_800 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_wait_timeout(secs))?;
+        }
+        "interactive_timeout" => {
+            let secs = if is_def { 28_800 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_interactive_timeout(secs))?;
+        }
+        "net_read_timeout" => {
+            let secs = if is_def { 30 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_net_read_timeout(secs))?;
+        }
+        "net_write_timeout" => {
+            let secs = if is_def { 60 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_net_write_timeout(secs))?;
+        }
+        "lock_wait_timeout" => {
+            let secs = if is_def { 31_536_000 } else { parse_mysql_u64(&val, var_name)? };
+            ignore_no_session(crate::session::set_lock_wait_timeout(secs))?;
+        }
+        "div_precision_increment" => {
+            let inc = if is_def {
+                4u8
+            } else {
+                let n = parse_mysql_u64(&val, var_name)?;
+                ensure!(
+                    n <= 30,
+                    DbError::DataOutOfRange(format!("div_precision_increment {n} out of range (0..=30)"))
+                );
+                n as u8
+            };
+            ignore_no_session(crate::session::set_div_precision_increment(inc))?;
+        }
+        // Standard mysqldump / connector session variables accepted as compatibility no-ops.
+        "sql_notes" | "sql_quote_show_create" | "sql_require_primary_key" | "sql_safe_updates" => {
             if !is_def {
                 let _ = parse_mysql_bool(&val, var_name)?;
             }
         }
-        "information_schema_stats_expiry"
-        | "net_write_timeout"
-        | "net_read_timeout"
-        | "wait_timeout"
-        | "interactive_timeout"
-        | "max_execution_time"
-        | "lock_wait_timeout"
-        | "div_precision_increment"
-        | "character_set_database"
-        | "collation_database"
-        | "old_passwords"
-        | "lc_time_names" => {}
+        "character_set_database" | "collation_database" | "old_passwords" => {}
         _ => return Err(DbError::UnknownSystemVariable(var_name.to_owned())),
     }
     Ok(())
+}
+
+fn ignore_no_session(res: Res<()>) -> Res<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(DbError::SemanticError(_)) if crate::session::ACTIVE.try_with(|_| ()).is_err() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_mysql_u64(val: &D, var_name: &str) -> Res<u64> {
+    match val {
+        D::Int64(n) if *n >= 0 => Ok(*n as u64),
+        D::UInt64(u) => Ok(*u),
+        D::Bool(b) => Ok(u64::from(*b)),
+        D::Int64(n) => Err(DbError::DataOutOfRange(format!(
+            "Variable '{var_name}' cannot be negative ({n})"
+        ))),
+        _ => Err(DbError::TypeError(format!(
+            "Variable '{var_name}' requires a non-negative integer"
+        ))),
+    }
 }
 
 async fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Res<Out> {
@@ -1391,7 +1569,7 @@ async fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Re
             charset_name,
             collation_name,
         } => {
-            let def_coll = Coll::default_for_charset(&charset_name.value)?;
+            let def_coll = crate::session::default_collation_for_charset(&charset_name.value)?;
             let eff_coll = match collation_name {
                 Some(cn) => {
                     let parsed = Coll::try_from_name(&cn)?;
@@ -1400,11 +1578,14 @@ async fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Re
                 }
                 None => def_coll,
             };
-            let _ = crate::session::set_collation_connection(eff_coll.charset(), eff_coll);
+            ignore_no_session(crate::session::set_names(eff_coll.charset(), eff_coll))?;
             Ok(Out::empty_ok(ro_lsn))
         }
         Set::SetNamesDefault {} => {
-            let _ = crate::session::set_collation_connection("utf8mb4", Coll::Utf8mb4GeneralCi);
+            ignore_no_session(crate::session::set_names(
+                "utf8mb4",
+                crate::session::DEFAULT_UTF8MB4_COLLATION,
+            ))?;
             Ok(Out::empty_ok(ro_lsn))
         }
         Set::SetTimeZone { value, .. } => {
