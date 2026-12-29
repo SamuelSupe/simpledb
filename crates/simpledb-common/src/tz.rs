@@ -1,244 +1,231 @@
 use crate::error::{DbError, DbResult};
-use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc, Weekday};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// MySQL session / expression timezone specification.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum TimeZoneSpec {
-    /// UTC (`UTC`, `GMT`, `Etc/UTC`, `+00:00`, `SYSTEM`).
+    /// UTC (`UTC`, `GMT`, `Etc/UTC`, `+00:00`).
     #[default]
     Utc,
+    /// Host/OS system timezone (`SYSTEM`), resolved via `iana_time_zone::get_timezone()`
+    /// (falling back to UTC only when OS timezone lookup fails).
+    System,
     /// Fixed offset from UTC in seconds (MySQL valid range: `-13:59..=+14:00`).
     FixedOffset(i32),
-    /// Named IANA timezone (e.g. `Asia/Shanghai`, `America/New_York`, `Europe/London`).
+    /// Named IANA timezone (e.g. `Asia/Shanghai`, `America/New_York`, `Africa/Cairo`, `Etc/GMT+8`).
     Iana(String),
 }
 
-#[derive(Clone, Copy)]
-enum DstRule {
-    None,
-    /// US/Canada (2007+): 2nd Sunday of March 02:00 std -> 1st Sunday of November 02:00 dst (+1h).
-    Us,
-    /// EU/UK: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC (+1h).
-    Eu,
-    /// Australia (SE): 1st Sunday of October 02:00 std -> 1st Sunday of April 03:00 dst (+1h).
-    Au,
+#[derive(Deserialize)]
+enum TimeZoneSpecWire {
+    Utc,
+    System,
+    FixedOffset(i32),
+    Iana(String),
 }
 
-#[derive(Clone, Copy)]
-struct IanaEntry {
-    canonical: &'static str,
-    std_offset_secs: i32,
-    dst_rule: DstRule,
-}
-
-fn lookup_iana(name: &str) -> Option<IanaEntry> {
-    let h = |hrs: i32| hrs * 3600;
-    let hm = |hrs: i32, mins: i32| hrs * 3600 + mins * 60;
-    let e = |canonical, std_offset_secs, dst_rule| Some(IanaEntry { canonical, std_offset_secs, dst_rule });
-    // Handle Etc/GMT+N / Etc/GMT-N (POSIX inverted sign: Etc/GMT+8 == -08:00, Etc/GMT-8 == +08:00)
-    if let Some(rest) = name.strip_prefix("Etc/GMT").or_else(|| name.strip_prefix("etc/gmt")) {
-        if rest.is_empty() || rest == "0" || rest == "+0" || rest == "-0" {
-            return e("Etc/UTC", 0, DstRule::None);
+impl<'de> Deserialize<'de> for TimeZoneSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match TimeZoneSpecWire::deserialize(deserializer)? {
+            TimeZoneSpecWire::Utc => Ok(Self::Utc),
+            TimeZoneSpecWire::System => Ok(Self::System),
+            TimeZoneSpecWire::FixedOffset(secs) => {
+                if !(-50_340..=50_400).contains(&secs) {
+                    return Err(serde::de::Error::custom(format!(
+                        "timezone offset {secs} out of MySQL range (-50340..=50400)"
+                    )));
+                }
+                Ok(if secs == 0 {
+                    Self::Utc
+                } else {
+                    Self::FixedOffset(secs)
+                })
+            }
+            TimeZoneSpecWire::Iana(name) => {
+                let tz = lookup_iana_tz(&name).ok_or_else(|| {
+                    serde::de::Error::custom(format!("unknown IANA timezone '{name}'"))
+                })?;
+                Ok(Self::Iana(tz.name().to_owned()))
+            }
         }
-        if let Some(n_str) = rest.strip_prefix('+')
-            && let Ok(n) = n_str.parse::<i32>()
-            && (1..=12).contains(&n)
-        {
-            return e("Etc/GMT", -h(n), DstRule::None);
-        }
-        if let Some(n_str) = rest.strip_prefix('-')
-            && let Ok(n) = n_str.parse::<i32>()
-            && (1..=14).contains(&n)
-        {
-            return e("Etc/GMT", h(n), DstRule::None);
-        }
-    }
-    match name.to_ascii_lowercase().as_str() {
-        "utc" | "gmt" | "etc/utc" | "etc/uct" | "etc/universal" | "etc/greenwich" | "z" | "system" => {
-            e("UTC", 0, DstRule::None)
-        }
-        // Asia (non-DST)
-        "asia/shanghai" | "asia/chongqing" | "asia/harbin" | "asia/urumqi" | "prc" => {
-            e("Asia/Shanghai", h(8), DstRule::None)
-        }
-        "asia/hong_kong" | "hongkong" => e("Asia/Hong_Kong", h(8), DstRule::None),
-        "asia/taipei" | "roc" => e("Asia/Taipei", h(8), DstRule::None),
-        "asia/singapore" | "singapore" => e("Asia/Singapore", h(8), DstRule::None),
-        "asia/kuala_lumpur" => e("Asia/Kuala_Lumpur", h(8), DstRule::None),
-        "asia/manila" => e("Asia/Manila", h(8), DstRule::None),
-        "asia/tokyo" | "japan" => e("Asia/Tokyo", h(9), DstRule::None),
-        "asia/seoul" | "rok" => e("Asia/Seoul", h(9), DstRule::None),
-        "asia/kolkata" | "asia/calcutta" => e("Asia/Kolkata", hm(5, 30), DstRule::None),
-        "asia/kathmandu" | "asia/katmandu" => e("Asia/Kathmandu", hm(5, 45), DstRule::None),
-        "asia/bangkok" => e("Asia/Bangkok", h(7), DstRule::None),
-        "asia/ho_chi_minh" | "asia/saigon" => e("Asia/Ho_Chi_Minh", h(7), DstRule::None),
-        "asia/jakarta" => e("Asia/Jakarta", h(7), DstRule::None),
-        "asia/dubai" => e("Asia/Dubai", h(4), DstRule::None),
-        "asia/riyadh" => e("Asia/Riyadh", h(3), DstRule::None),
-        "asia/karachi" => e("Asia/Karachi", h(5), DstRule::None),
-        "asia/dhaka" => e("Asia/Dhaka", h(6), DstRule::None),
-        // Europe
-        "europe/london" | "gb" => e("Europe/London", 0, DstRule::Eu),
-        "europe/dublin" => e("Europe/Dublin", 0, DstRule::Eu),
-        "europe/lisbon" => e("Europe/Lisbon", 0, DstRule::Eu),
-        "europe/paris" => e("Europe/Paris", h(1), DstRule::Eu),
-        "europe/berlin" => e("Europe/Berlin", h(1), DstRule::Eu),
-        "europe/amsterdam" => e("Europe/Amsterdam", h(1), DstRule::Eu),
-        "europe/brussels" => e("Europe/Brussels", h(1), DstRule::Eu),
-        "europe/madrid" => e("Europe/Madrid", h(1), DstRule::Eu),
-        "europe/rome" => e("Europe/Rome", h(1), DstRule::Eu),
-        "europe/vienna" => e("Europe/Vienna", h(1), DstRule::Eu),
-        "europe/zurich" => e("Europe/Zurich", h(1), DstRule::Eu),
-        "europe/warsaw" => e("Europe/Warsaw", h(1), DstRule::Eu),
-        "europe/stockholm" => e("Europe/Stockholm", h(1), DstRule::Eu),
-        "europe/prague" => e("Europe/Prague", h(1), DstRule::Eu),
-        "cet" => e("CET", h(1), DstRule::Eu),
-        "europe/athens" => e("Europe/Athens", h(2), DstRule::Eu),
-        "europe/helsinki" => e("Europe/Helsinki", h(2), DstRule::Eu),
-        "europe/bucharest" => e("Europe/Bucharest", h(2), DstRule::Eu),
-        "eet" => e("EET", h(2), DstRule::Eu),
-        "europe/moscow" => e("Europe/Moscow", h(3), DstRule::None),
-        "europe/istanbul" | "asia/istanbul" | "turkey" => e("Europe/Istanbul", h(3), DstRule::None),
-        // Americas
-        "america/new_york" | "us/eastern" => e("America/New_York", -h(5), DstRule::Us),
-        "america/toronto" => e("America/Toronto", -h(5), DstRule::Us),
-        "america/chicago" | "us/central" => e("America/Chicago", -h(6), DstRule::Us),
-        "america/denver" | "us/mountain" => e("America/Denver", -h(7), DstRule::Us),
-        "america/los_angeles" | "us/pacific" => e("America/Los_Angeles", -h(8), DstRule::Us),
-        "america/vancouver" => e("America/Vancouver", -h(8), DstRule::Us),
-        "america/anchorage" | "us/alaska" => e("America/Anchorage", -h(9), DstRule::Us),
-        "america/phoenix" | "us/arizona" => e("America/Phoenix", -h(7), DstRule::None),
-        "pacific/honolulu" | "us/hawaii" => e("Pacific/Honolulu", -h(10), DstRule::None),
-        "america/sao_paulo" => e("America/Sao_Paulo", -h(3), DstRule::None),
-        "america/argentina/buenos_aires" | "america/buenos_aires" => {
-            e("America/Argentina/Buenos_Aires", -h(3), DstRule::None)
-        }
-        "america/mexico_city" => e("America/Mexico_City", -h(6), DstRule::None),
-        // Oceania
-        "australia/sydney" => e("Australia/Sydney", h(10), DstRule::Au),
-        "australia/melbourne" => e("Australia/Melbourne", h(10), DstRule::Au),
-        "australia/brisbane" => e("Australia/Brisbane", h(10), DstRule::None),
-        "australia/perth" => e("Australia/Perth", h(8), DstRule::None),
-        _ => None,
     }
 }
 
-fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> Option<NaiveDate> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
-    let offset = (7 + Weekday::Sun.num_days_from_monday() - first.weekday().num_days_from_monday()) % 7;
-    let day = 1 + offset + (nth - 1) * 7;
-    NaiveDate::from_ymd_opt(year, month, day)
+/// Case-insensitive O(1) lookup table over all ~597 IANA timezones built into `chrono-tz`.
+fn iana_insensitive_map() -> &'static HashMap<String, Tz> {
+    static MAP: OnceLock<HashMap<String, Tz>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::with_capacity(chrono_tz::TZ_VARIANTS.len());
+        for &tz in &chrono_tz::TZ_VARIANTS {
+            m.insert(tz.name().to_ascii_lowercase(), tz);
+        }
+        m
+    })
 }
 
-fn last_sunday_of_month(year: i32, month: u32) -> Option<NaiveDate> {
-    let next_first = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1)?
+/// Look up any IANA timezone name case-insensitively across the complete `chrono-tz` database.
+#[inline]
+fn lookup_iana_tz(name: &str) -> Option<Tz> {
+    if let Ok(tz) = name.parse::<Tz>() {
+        return Some(tz);
+    }
+    iana_insensitive_map()
+        .get(&name.to_ascii_lowercase())
+        .copied()
+}
+
+/// Resolve the OS/container system timezone via `TZ` (if valid IANA) or `iana_time_zone::get_timezone()`.
+/// Returns `None` (falling back to UTC) ONLY when the OS query fails or yields an unrecognized zone.
+fn resolve_system_tz() -> Option<Tz> {
+    static SYSTEM_TZ: OnceLock<Option<Tz>> = OnceLock::new();
+    *SYSTEM_TZ.get_or_init(|| {
+        if let Ok(tz_env) = std::env::var("TZ") {
+            let trimmed = tz_env.trim().trim_start_matches(':');
+            if !trimmed.is_empty()
+                && let Some(tz) = lookup_iana_tz(trimmed)
+            {
+                return Some(tz);
+            }
+        }
+        iana_time_zone::get_timezone()
+            .ok()
+            .and_then(|name| lookup_iana_tz(name.trim()))
+    })
+}
+
+/// Canonical IANA name of the host/OS system timezone if detected, or `None` if UTC fallback is used.
+pub fn system_time_zone_name() -> Option<&'static str> {
+    resolve_system_tz().map(Tz::name)
+}
+
+/// Parse an offset suffix `[+|-]H:MM` / `[+|-]HH:MM` or (when `allow_bare_hour`) `[+|-]H` / `[+|-]HH`.
+fn parse_signed_offset(s: &str, allow_bare_hour: bool) -> Option<TimeZoneSpec> {
+    let first = s.as_bytes().first().copied()?;
+    if first != b'+' && first != b'-' {
+        return None;
+    }
+    let neg = first == b'-';
+    let rest = &s[1..];
+    let (h, m) = if let Some((hs, ms)) = rest.split_once(':') {
+        if !(1..=2).contains(&hs.len())
+            || ms.len() != 2
+            || !hs.bytes().all(|b| b.is_ascii_digit())
+            || !ms.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
+    } else if allow_bare_hour
+        && (1..=2).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        (rest.parse::<i32>().ok()?, 0)
     } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)?
+        return None;
     };
-    let last = next_first.pred_opt()?;
-    let back = (7 + last.weekday().num_days_from_monday() - Weekday::Sun.num_days_from_monday()) % 7;
-    NaiveDate::from_ymd_opt(year, month, last.day() - back)
+    if m >= 60 {
+        return None;
+    }
+    let total = h * 3600 + m * 60;
+    let signed = if neg { -total } else { total };
+    // MySQL offset bounds: -13:59 (-50340s) ..= +14:00 (+50400s), and rejects `-00:00` / `-0`.
+    if (neg && total == 0) || !(-50_340..=50_400).contains(&signed) {
+        return None;
+    }
+    Some(if signed == 0 {
+        TimeZoneSpec::Utc
+    } else {
+        TimeZoneSpec::FixedOffset(signed)
+    })
 }
 
-fn is_dst_at_utc(utc_secs: i64, std_offset_secs: i32, rule: DstRule) -> bool {
-    if matches!(rule, DstRule::None) {
-        return false;
-    }
-    let Some(dt) = Utc.timestamp_opt(utc_secs, 0).single() else {
-        return false;
-    };
-    let year = dt.year();
-    match rule {
-        DstRule::None => false,
-        DstRule::Us => {
-            // 2nd Sunday of March 02:00 local std -> 1st Sunday of Nov 02:00 local dst (01:00 local std)
-            let (Some(start_d), Some(end_d)) = (nth_sunday_of_month(year, 3, 2), nth_sunday_of_month(year, 11, 1)) else {
-                return false;
-            };
-            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            let end_utc = end_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            utc_secs >= start_utc && utc_secs < end_utc
-        }
-        DstRule::Eu => {
-            // Last Sunday of March 01:00 UTC -> Last Sunday of Oct 01:00 UTC
-            let (Some(start_d), Some(end_d)) = (last_sunday_of_month(year, 3), last_sunday_of_month(year, 10)) else {
-                return false;
-            };
-            let start_utc = start_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
-            let end_utc = end_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
-            utc_secs >= start_utc && utc_secs < end_utc
-        }
-        DstRule::Au => {
-            // Southern hemisphere: DST in Jan..Apr (1st Sun Apr 03:00 dst = 02:00 std) and Oct (1st Sun Oct 02:00 std)..Dec
-            let (Some(end_d), Some(start_d)) = (nth_sunday_of_month(year, 4, 1), nth_sunday_of_month(year, 10, 1)) else {
-                return false;
-            };
-            let end_utc = end_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            utc_secs < end_utc || utc_secs >= start_utc
-        }
-    }
-}
-
-/// Strictly parse a MySQL timezone specification (`SYSTEM`, `UTC`, `±HH:MM`, or supported IANA name).
+/// Strictly parse a MySQL timezone specification (`SYSTEM`, `UTC`, `GMT`, `±HH:MM`, `UTC±H[:MM]`,
+/// `GMT±H[:MM]`, or any of the ~597 IANA timezone names case-insensitively).
 /// Returns `DbError::UnknownTimeZone` (MySQL errno `1298 / HY000`) on invalid inputs.
 pub fn parse_time_zone(raw: &str) -> DbResult<TimeZoneSpec> {
     let s = raw.trim().trim_matches(['\'', '"']);
     if s.is_empty() {
         return Err(DbError::UnknownTimeZone(raw.to_owned()));
     }
-    if s.eq_ignore_ascii_case("SYSTEM")
-        || s.eq_ignore_ascii_case("UTC")
+    if s.eq_ignore_ascii_case("SYSTEM") {
+        return Ok(TimeZoneSpec::System);
+    }
+    if s.eq_ignore_ascii_case("UTC")
         || s.eq_ignore_ascii_case("Etc/UTC")
         || s.eq_ignore_ascii_case("GMT")
+        || s.eq_ignore_ascii_case("Z")
     {
         return Ok(TimeZoneSpec::Utc);
     }
     // Numeric offset: `[+|-]H:MM` or `[+|-]HH:MM` within MySQL range `-13:59..=+14:00`
-    if let Some(first) = s.as_bytes().first().copied()
-        && (first == b'+' || first == b'-')
-    {
-        let neg = first == b'-';
-        let rest = &s[1..];
-        let Some((hs, ms)) = rest.split_once(':') else {
-            return Err(DbError::UnknownTimeZone(raw.to_owned()));
-        };
-        if !(1..=2).contains(&hs.len())
-            || ms.len() != 2
-            || !hs.bytes().all(|b| b.is_ascii_digit())
-            || !ms.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(DbError::UnknownTimeZone(raw.to_owned()));
-        }
-        let h: i32 = hs.parse().map_err(|_| DbError::UnknownTimeZone(raw.to_owned()))?;
-        let m: i32 = ms.parse().map_err(|_| DbError::UnknownTimeZone(raw.to_owned()))?;
-        if m >= 60 {
-            return Err(DbError::UnknownTimeZone(raw.to_owned()));
-        }
-        let total = h * 3600 + m * 60;
-        let signed = if neg { -total } else { total };
-        // MySQL offset bounds: -13:59 (-50340s) ..= +14:00 (+50400s), and rejects `-00:00`.
-        if (neg && total == 0) || !(-50_340..=50_400).contains(&signed) {
-            return Err(DbError::UnknownTimeZone(raw.to_owned()));
-        }
-        return Ok(if signed == 0 {
-            TimeZoneSpec::Utc
-        } else {
-            TimeZoneSpec::FixedOffset(signed)
-        });
+    if matches!(s.as_bytes().first(), Some(b'+' | b'-')) {
+        return parse_signed_offset(s, false)
+            .ok_or_else(|| DbError::UnknownTimeZone(raw.to_owned()));
     }
-    if let Some(entry) = lookup_iana(s) {
-        if entry.canonical == "UTC" {
-            return Ok(TimeZoneSpec::Utc);
-        }
-        if entry.canonical == "Etc/GMT" {
-            return Ok(TimeZoneSpec::FixedOffset(entry.std_offset_secs));
-        }
-        return Ok(TimeZoneSpec::Iana(entry.canonical.to_owned()));
+    // Offset aliases: `UTC+8`, `UTC-5`, `UTC+05:30`, `GMT+8`, `GMT-5`, `GMT+05:30`
+    if s.len() > 3
+        && (s[..3].eq_ignore_ascii_case("UTC") || s[..3].eq_ignore_ascii_case("GMT"))
+        && matches!(s.as_bytes()[3], b'+' | b'-')
+    {
+        return parse_signed_offset(&s[3..], true)
+            .ok_or_else(|| DbError::UnknownTimeZone(raw.to_owned()));
+    }
+    // Full IANA timezone database (~597 zones, case-insensitive, preserving canonical name incl. `Etc/GMT±N`)
+    if let Some(tz) = lookup_iana_tz(s) {
+        return Ok(TimeZoneSpec::Iana(tz.name().to_owned()));
     }
     Err(DbError::UnknownTimeZone(raw.to_owned()))
+}
+
+#[inline]
+fn tz_offset_secs_at_utc(tz: Tz, utc_micros: i64) -> i32 {
+    let dt_utc = DateTime::<Utc>::from_timestamp_micros(utc_micros).unwrap_or_else(|| {
+        if utc_micros < 0 {
+            DateTime::<Utc>::MIN_UTC
+        } else {
+            DateTime::<Utc>::MAX_UTC
+        }
+    });
+    tz.offset_from_utc_datetime(&dt_utc.naive_utc())
+        .fix()
+        .local_minus_utc()
+}
+
+/// Convert wall-clock local microseconds to UTC epoch microseconds for an IANA `Tz`:
+/// - `Single(dt)` -> exact UTC instant.
+/// - `Ambiguous(earliest, _)` -> first occurrence (DST before fall-back), matching MySQL.
+/// - `None` (spring-forward gap, e.g. `2024-03-10 02:30:00 America/New_York`) -> clamps to the
+///   exact transition instant (`2024-03-10 07:00:00 UTC` / `03:00:00 EDT`), matching MySQL.
+fn tz_local_to_utc_micros(tz: Tz, local_micros: i64) -> i64 {
+    let Some(naive_dt) = DateTime::<Utc>::from_timestamp_micros(local_micros).map(|d| d.naive_utc())
+    else {
+        return local_micros;
+    };
+    match tz.from_local_datetime(&naive_dt) {
+        LocalResult::Single(dt) => dt.timestamp_micros(),
+        LocalResult::Ambiguous(earliest, _) => earliest.timestamp_micros(),
+        LocalResult::None => {
+            // Binary search UTC seconds in [local_secs - 24h, local_secs + 24h] for the exact
+            // spring-forward transition instant T where T + offset(T) >= local_secs.
+            let local_secs = local_micros.div_euclid(1_000_000);
+            let mut lo = local_secs.saturating_sub(86_400);
+            let mut hi = local_secs.saturating_add(86_400);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let off = i64::from(tz_offset_secs_at_utc(tz, mid.saturating_mul(1_000_000)));
+                if mid.saturating_add(off) >= local_secs {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo.saturating_mul(1_000_000)
+        }
+    }
 }
 
 impl TimeZoneSpec {
@@ -246,23 +233,45 @@ impl TimeZoneSpec {
         parse_time_zone(raw)
     }
 
-    /// UTC offset in seconds at the given UTC epoch microseconds.
-    pub fn offset_secs_at_utc(&self, utc_micros: i64) -> i32 {
+    #[inline]
+    fn resolve_tz(&self) -> DbResult<Option<Tz>> {
         match self {
-            Self::Utc => 0,
-            Self::FixedOffset(secs) => *secs,
+            Self::Utc | Self::FixedOffset(_) => Ok(None),
+            Self::System => Ok(resolve_system_tz()),
+            Self::Iana(name) => lookup_iana_tz(name)
+                .map(Some)
+                .ok_or_else(|| DbError::UnknownTimeZone(name.clone())),
+        }
+    }
+
+    /// Fallible UTC offset lookup in seconds at the given UTC epoch microseconds.
+    /// Returns `Err(DbError::UnknownTimeZone)` if an `Iana` variant holds an unrecognized zone name.
+    pub fn try_offset_secs_at_utc(&self, utc_micros: i64) -> DbResult<i32> {
+        match self {
+            Self::Utc => Ok(0),
+            Self::FixedOffset(secs) => Ok(*secs),
+            Self::System => Ok(resolve_system_tz().map_or(0, |tz| tz_offset_secs_at_utc(tz, utc_micros))),
             Self::Iana(name) => {
-                let Some(entry) = lookup_iana(name) else {
-                    return 0;
-                };
-                let utc_secs = utc_micros.div_euclid(1_000_000);
-                if is_dst_at_utc(utc_secs, entry.std_offset_secs, entry.dst_rule) {
-                    entry.std_offset_secs + 3600
-                } else {
-                    entry.std_offset_secs
-                }
+                let tz = lookup_iana_tz(name)
+                    .ok_or_else(|| DbError::UnknownTimeZone(name.clone()))?;
+                Ok(tz_offset_secs_at_utc(tz, utc_micros))
             }
         }
+    }
+
+    /// UTC offset in seconds at the given UTC epoch microseconds.
+    /// Panics if `TimeZoneSpec::Iana` was constructed manually with an invalid IANA zone name
+    /// (never silently falls back to `0`).
+    pub fn offset_secs_at_utc(&self, utc_micros: i64) -> i32 {
+        self.try_offset_secs_at_utc(utc_micros)
+            .expect("TimeZoneSpec::Iana must contain a valid IANA timezone name")
+    }
+
+    /// Fallible UTC-to-local wall-clock conversion.
+    #[inline]
+    pub fn try_utc_to_local_micros(&self, utc_micros: i64) -> DbResult<i64> {
+        let off_us = i64::from(self.try_offset_secs_at_utc(utc_micros)?) * 1_000_000;
+        Ok(utc_micros.saturating_add(off_us))
     }
 
     /// Convert UTC epoch microseconds to wall-clock local microseconds (as if represented on UTC epoch).
@@ -272,35 +281,30 @@ impl TimeZoneSpec {
         utc_micros.saturating_add(off_us)
     }
 
+    /// Fallible local-to-UTC conversion with exact IANA DST transitions & MySQL gap clamping.
+    #[inline]
+    pub fn try_local_to_utc_micros(&self, local_micros: i64) -> DbResult<i64> {
+        match self {
+            Self::Utc => Ok(local_micros),
+            Self::FixedOffset(secs) => Ok(local_micros.saturating_sub(i64::from(*secs) * 1_000_000)),
+            Self::System | Self::Iana(_) => Ok(match self.resolve_tz()? {
+                Some(tz) => tz_local_to_utc_micros(tz, local_micros),
+                None => local_micros,
+            }),
+        }
+    }
+
     /// Convert wall-clock local microseconds (represented on UTC epoch) to UTC epoch microseconds.
+    /// Panics if `TimeZoneSpec::Iana` was constructed manually with an invalid IANA zone name.
     #[inline]
     pub fn local_to_utc_micros(&self, local_micros: i64) -> i64 {
-        match self {
-            Self::Utc => local_micros,
-            Self::FixedOffset(secs) => local_micros.saturating_sub(i64::from(*secs) * 1_000_000),
-            Self::Iana(name) => {
-                let Some(entry) = lookup_iana(name) else {
-                    return local_micros;
-                };
-                // First guess using standard offset; if that instant is in DST, adjust by DST offset.
-                let std_guess = local_micros.saturating_sub(i64::from(entry.std_offset_secs) * 1_000_000);
-                if matches!(entry.dst_rule, DstRule::None) {
-                    return std_guess;
-                }
-                let dst_guess = local_micros.saturating_sub(i64::from(entry.std_offset_secs + 3600) * 1_000_000);
-                let dst_active = is_dst_at_utc(
-                    dst_guess.div_euclid(1_000_000),
-                    entry.std_offset_secs,
-                    entry.dst_rule,
-                );
-                if dst_active { dst_guess } else { std_guess }
-            }
-        }
+        self.try_local_to_utc_micros(local_micros)
+            .expect("TimeZoneSpec::Iana must contain a valid IANA timezone name")
     }
 
     /// Format a UTC microsecond timestamp in this timezone as `"YYYY-MM-DD HH:MM:SS[.ffffff]"`.
     pub fn format_utc_micros(&self, utc_micros: i64, fsp: Option<u8>) -> Option<String> {
-        let local_us = self.utc_to_local_micros(utc_micros);
+        let local_us = self.try_utc_to_local_micros(utc_micros).ok()?;
         let dt = DateTime::<Utc>::from_timestamp_micros(local_us)?;
         let (y, mo, d) = (dt.year(), dt.month(), dt.day());
         let (h, mi, s, us) = (dt.hour(), dt.minute(), dt.second(), dt.nanosecond() / 1000);
@@ -319,6 +323,7 @@ impl TimeZoneSpec {
     pub fn canonical_name(&self) -> String {
         match self {
             Self::Utc => "UTC".into(),
+            Self::System => "SYSTEM".into(),
             Self::FixedOffset(secs) => {
                 let sign = if *secs < 0 { '-' } else { '+' };
                 let abs = secs.unsigned_abs();
@@ -339,4 +344,10 @@ pub fn utc_to_local_micros(utc_micros: i64, tz: &TimeZoneSpec) -> i64 {
 #[inline]
 pub fn local_to_utc_micros(local_micros: i64, tz: &TimeZoneSpec) -> i64 {
     tz.local_to_utc_micros(local_micros)
+}
+
+/// Convert a `NaiveDateTime` in `tz` to UTC microseconds, clamping spring-forward gaps.
+#[inline]
+pub fn naive_local_to_utc_micros(ndt: NaiveDateTime, tz: &TimeZoneSpec) -> DbResult<i64> {
+    tz.try_local_to_utc_micros(ndt.and_utc().timestamp_micros())
 }

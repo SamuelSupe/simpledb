@@ -18,8 +18,35 @@ pub enum JsonbRef<'a> { InlineNull, InlineFalse, InlineTrue, InlineInt32(i32), S
 pub struct SemanticJsonbRef<'a>(pub JsonbRef<'a>);
 impl_ord_by!(SemanticJsonbRef<'_>, |a, b| a.0.cmp_json(&b.0));
 impl Hash for SemanticJsonbRef<'_> { fn hash<H: Hasher>(&self, s: &mut H) { self.0.hash_semantic(s); } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexBound {
+    FromStart(usize),
+    FromEnd(usize),
+}
+impl IndexBound {
+    /// Resolve an inclusive MySQL JSON array range (`$[start to end]`) against an array of `len`.
+    #[inline]
+    pub fn resolve_range(start: Self, end: Self, len: usize) -> Option<std::ops::RangeInclusive<usize>> {
+        if len == 0 {
+            return None;
+        }
+        let last = (len as i128) - 1;
+        let lo = match start {
+            Self::FromStart(i) => i as i128,
+            Self::FromEnd(off) => last - (off as i128),
+        };
+        let hi = match end {
+            Self::FromStart(i) => i as i128,
+            Self::FromEnd(off) => last - (off as i128),
+        };
+        if hi < 0 || lo > last || lo > hi {
+            return None;
+        }
+        Some(lo.max(0) as usize..=hi.min(last) as usize)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject, LastIndex(usize), DoubleStar }
+pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject, LastIndex(usize), DoubleStar, Range(IndexBound, IndexBound) }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JsonPath { pub raw: String, pub segments: Vec<PathSegment>, pub has_wildcard: bool }
 def_fns! {
@@ -62,9 +89,26 @@ fn parse_quoted_key(s: &str, i: &mut usize) -> Result<String, &'static str> {
     }
     Err("unclosed quoted key in JSON path")
 }
+/// Split a MySQL JSON array range expression `<lo> to <hi>` (case-insensitive `to` flanked by whitespace).
+fn split_json_range_to(inn: &str) -> Option<(&str, &str)> {
+    let b = inn.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    for j in 1..b.len().saturating_sub(2) {
+        if b[j - 1].is_ascii_whitespace()
+            && b[j].eq_ignore_ascii_case(&b't')
+            && b[j + 1].eq_ignore_ascii_case(&b'o')
+            && b[j + 2].is_ascii_whitespace()
+        {
+            return Some((&inn[..j], &inn[j + 2..]));
+        }
+    }
+    None
+}
 impl JsonPath {
     def_fns! {
-        pub fn normalized_inverted_path(&self) -> String { let mut out = String::from("$"); for seg in &self.segments { match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray | PathSegment::LastIndex(_) => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*"), PathSegment::DoubleStar => out.push_str("**") } } out }
+        pub fn normalized_inverted_path(&self) -> String { let mut out = String::from("$"); for seg in &self.segments { match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray | PathSegment::LastIndex(_) | PathSegment::Range(_, _) => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*"), PathSegment::DoubleStar => out.push_str("**") } } out }
     }
     pub fn parse(raw: &str) -> DbResult<Self> {
         const MAX_JSON_PATH_SEGMENTS: usize = 128;
@@ -98,18 +142,41 @@ impl JsonPath {
                 b'[' => {
                     let st = i + 1; let rel = s[st..].find(']').ok_or_else(|| bad("unclosed '[' in JSON path"))?;
                     let inn = s[st..st + rel].trim(); i = st + rel + 1;
+                    let parse_bound = |tok: &str| -> DbResult<IndexBound> {
+                        let t = tok.trim();
+                        if t.eq_ignore_ascii_case("last") {
+                            Ok(IndexBound::FromEnd(0))
+                        } else if let Some(rest) = t.get(..4).filter(|p| p.eq_ignore_ascii_case("last")).and_then(|_| t.get(4..)) {
+                            let rest = rest.trim_start();
+                            let num = rest.strip_prefix('-').ok_or_else(|| bad(&format!("invalid array index '{inn}'")))?.trim();
+                            let off: usize = num.parse().map_err(|_| bad(&format!("invalid array index '{inn}'")))?;
+                            Ok(IndexBound::FromEnd(off))
+                        } else {
+                            let idx: usize = t.parse().map_err(|_| bad(&format!("invalid array index '{inn}'")))?;
+                            Ok(IndexBound::FromStart(idx))
+                        }
+                    };
                     if inn == "*" {
                         has_wildcard = true; PathSegment::WildcardArray
-                    } else if inn.eq_ignore_ascii_case("last") {
-                        PathSegment::LastIndex(0)
-                    } else if let Some(rest) = inn.get(..4).filter(|p| p.eq_ignore_ascii_case("last")).and_then(|_| inn.get(4..)) {
-                        let rest = rest.trim_start();
-                        let num = rest.strip_prefix('-').ok_or_else(|| bad(&format!("invalid array index '{inn}'")))?.trim();
-                        let off: usize = num.parse().map_err(|_| bad(&format!("invalid array index '{inn}'")))?;
-                        PathSegment::LastIndex(off)
+                    } else if let Some((lhs, rhs)) = split_json_range_to(inn) {
+                        let lo = parse_bound(lhs)?;
+                        let hi = parse_bound(rhs)?;
+                        match (lo, hi) {
+                            (IndexBound::FromStart(a), IndexBound::FromStart(b)) if a > b => {
+                                return Err(bad(&format!("invalid array range '{inn}' (start > end)")));
+                            }
+                            (IndexBound::FromEnd(a), IndexBound::FromEnd(b)) if a < b => {
+                                return Err(bad(&format!("invalid array range '{inn}' (start > end)")));
+                            }
+                            _ => {}
+                        }
+                        has_wildcard = true;
+                        PathSegment::Range(lo, hi)
                     } else {
-                        let e = |_| bad(&format!("invalid array index '{inn}'"));
-                        PathSegment::Index(inn.parse().map_err(e)?)
+                        match parse_bound(inn)? {
+                            IndexBound::FromStart(idx) => PathSegment::Index(idx),
+                            IndexBound::FromEnd(off) => PathSegment::LastIndex(off),
+                        }
                     }
                 }
                 o => { return Err(bad(&format!("unexpected char '{}' in JSON path", o as char))); }
@@ -394,6 +461,17 @@ fn collect_matches<'a>(
         PathSegment::WildcardArray => {
             for e in cur.array_iter() {
                 collect_matches(e, rest, out, steps, out_bytes)?;
+            }
+        }
+        PathSegment::Range(start, end) => {
+            if let Some(len) = cur.array_len()
+                && let Some(range) = IndexBound::resolve_range(*start, *end, len)
+            {
+                for idx in range {
+                    if let Some(n) = cur.get_index(idx) {
+                        collect_matches(n, rest, out, steps, out_bytes)?;
+                    }
+                }
             }
         }
         PathSegment::WildcardObject => {

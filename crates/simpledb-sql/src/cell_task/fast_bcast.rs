@@ -961,7 +961,13 @@ impl ProbeStrInterner {
     fn intern_bytes(&mut self, raw: &[u8], budget: &mut CellBudget) -> DbResult<Option<u32>> {
         let key: &[u8] = if self.coll == Collation::Utf8mb4Bin {
             raw
-        } else if raw.is_ascii() {
+        } else if raw.is_ascii()
+            && !self.coll.is_uca()
+            && !matches!(
+                self.coll,
+                Collation::Latin1SwedishCi | Collation::Latin1GeneralCi | Collation::Latin1GeneralCs
+            )
+        {
             let trimmed = if self.coll.pad_space() {
                 let mut end = raw.len();
                 while end > 0 && raw[end - 1] == b' ' {
@@ -973,7 +979,10 @@ impl ProbeStrInterner {
             };
             if self.coll.is_case_insensitive() {
                 self.scratch.clear();
-                if matches!(self.coll, Collation::MysqlGeneralCi | Collation::GbkChineseCi) {
+                if matches!(
+                    self.coll,
+                    Collation::MysqlGeneralCi | Collation::Utf8mb3GeneralCi | Collation::GbkChineseCi
+                ) {
                     self.scratch.extend(trimmed.iter().map(u8::to_ascii_uppercase));
                 } else {
                     self.scratch.extend(trimmed.iter().map(u8::to_ascii_lowercase));

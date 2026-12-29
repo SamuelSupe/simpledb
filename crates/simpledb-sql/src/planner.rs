@@ -588,8 +588,11 @@ pub(crate) fn find_col_range_for_pfx(cs: &[&E], rel: Option<&str>, col: &str, ty
                 _ => (raw_full.to_string(), false),
             };
             let lit = go!(iff cc.pad_space() => raw_owned.trim_end_matches(' '), raw_owned.as_str());
-            let good = !lit.is_empty() && cc != C::GbkChineseCi && (!cc.is_case_insensitive() || lit.is_ascii());
-            go!(cont !good); let s = match cc { C::MysqlGeneralCi => lit.to_ascii_uppercase(),
+            let good = !lit.is_empty()
+                && !cc.is_uca()
+                && !matches!(cc, C::GbkChineseCi | C::Latin1SwedishCi | C::Latin1GeneralCi | C::Latin1GeneralCs)
+                && (!cc.is_case_insensitive() || lit.is_ascii());
+            go!(cont !good); let s = match cc { C::MysqlGeneralCi | C::Utf8mb3GeneralCi => lit.to_ascii_uppercase(),
                 x if x.is_case_insensitive() => lit.to_ascii_lowercase(), _ => lit.to_string() };
             let hb = if truncated { Included(D::String(s.clone())) } else { next_utf8_prefix(&s).map_or(Unbounded, |h| Excluded(D::String(h))) };
             (Included(D::String(s)), hb)

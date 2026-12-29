@@ -30,7 +30,7 @@ pub mod timestamp;
 pub mod types;
 pub mod tz;
 pub use codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_LOCK, DATA_TAG_MVCC_WRITE};
-pub use error::{DbError, DbResult};
+pub use error::{DbError, DbResult, ERROR_KIND_GENERATION_MISMATCH};
 pub use isolation::{ConflictRule, IsolationPolicy, IsolationRules, ReadKind, ReadVersion};
 pub use rust_decimal::Decimal;
 use std::time::{SystemTime, UNIX_EPOCH};

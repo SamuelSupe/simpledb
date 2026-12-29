@@ -77,6 +77,10 @@ bigdecimal = "0.4"
 regex = "1"
 rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+encoding_rs = "0.8"
 
 # CLI & observability
 clap = { version = "4", features = ["derive", "env"] }
