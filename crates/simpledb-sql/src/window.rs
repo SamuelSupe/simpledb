@@ -99,7 +99,7 @@ impl<'a> PartCtx<'a> {
                     }, Bound::RangeInterval(months, micros, prec) => {
                         let cur = &self.4[pos][0]; go!(ret cur.is_null() => Ok(peer(s))); let os @ (asc, nf, _) = self.5[0]; let sub = asc == *prec;
                         if temporal_micros(cur).is_none() {
-                            return Err(Sem("INTERVAL RANGE frame requires a temporal (DATE/DATETIME/TIMESTAMP) ORDER BY expression".into()));
+                            return Err(Sem("INTERVAL RANGE frame requires a temporal (DATE/DATETIME/TIMESTAMP/TIME) ORDER BY expression".into()));
                         }
                         let tgt = match crate::mysql_funcs::add_interval_to_datum(cur, *months, *micros, sub) {
                             Ok(t) => Ok(t), Err(Oor(_)) => Err(sub), Err(e) => return Err(e),
@@ -185,6 +185,7 @@ fns! {
     fn temporal_micros(d: &D) -> Option<i128> => match d {
         D::Date(days) => Some(i128::from(*days) * 86_400_000_000),
         D::Timestamp(us) => Some(i128::from(*us)),
+        D::Time(us) => Some(i128::from(*us)),
         _ => None,
     };
     fn cmp_temporal_one(va: &D, vb: &D, os @ (asc, _, _): OrderSpec) -> Ordering => {

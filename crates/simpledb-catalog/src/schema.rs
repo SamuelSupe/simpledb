@@ -192,7 +192,7 @@ impl TableSchema {
             let enf_suffix = if ck.enforced { "" } else { " /*!80016 NOT ENFORCED */" };
             parts.push(format!("CONSTRAINT {} CHECK ({}){enf_suffix}", q_ident(&ck.name), ck.expr_sql));
         }
-        let charset = if self.default_collation == Collation::GbkChineseCi { "gbk" } else { "utf8mb4" };
+        let charset = self.default_collation.charset();
         let mut ddl = format!("CREATE TABLE {} (\n  {}\n)", q_ident(&self.name), parts.join(",\n  "));
         if let Some(next_ai) = auto_increment {
             let _ = write!(ddl, " AUTO_INCREMENT={next_ai}");

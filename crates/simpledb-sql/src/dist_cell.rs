@@ -487,7 +487,13 @@ impl<'a> CellCtx<'a> {
             };
             let Some(ci) = self.1.column_index(col_name) else { return false };
             let col = &self.1.columns[ci];
-            let mem_order_ok = matches!(col.data_type, DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt | DT::UnsignedBigInt | DT::Boolean | DT::Date | DT::DateTime | DT::Timestamp | DT::TimestampFsp(_))
+            let mem_order_ok = matches!(
+                col.data_type,
+                DT::TinyInt | DT::SmallInt | DT::MediumInt | DT::Int | DT::BigInt
+                    | DT::UnsignedTinyInt | DT::UnsignedSmallInt | DT::UnsignedMediumInt | DT::UnsignedInt | DT::UnsignedBigInt
+                    | DT::Boolean | DT::Date | DT::DateTime | DT::DateTimeFsp(_) | DT::Timestamp | DT::TimestampFsp(_)
+                    | DT::Time | DT::TimeFsp(_) | DT::Binary(_) | DT::Varbinary(_) | DT::Blob
+            )
                 || (matches!(col.data_type, DT::Varchar(_) | DT::Text) && col.collation == C::Utf8mb4Bin);
             if !mem_order_ok { return false; }
             if pinned.contains(&ci) { continue; }
@@ -994,7 +1000,7 @@ pub async fn select_with_keys_budgeted_dep(engine: &Arc<dyn Engine>, schema: &Sc
             let Some(ci) = cname.and_then(|cn| schema.column_index(cn)) else { all_int = false; break; };
             let col = &schema.columns[ci];
             if col.generated.is_some() || col.default_expr_sql.is_some()
-                || !matches!(col.data_type, DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt)
+                || !matches!(col.data_type, DT::TinyInt | DT::SmallInt | DT::MediumInt | DT::Int | DT::BigInt)
             { all_int = false; break; }
             let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
             specs.push((ci, desc, o.options.nulls_first.unwrap_or(!desc)));

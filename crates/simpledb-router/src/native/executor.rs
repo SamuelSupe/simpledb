@@ -108,10 +108,7 @@ fn explain_distributed_output(
                         let mut out = ExecutionOutput::empty_ok(ts);
                         out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
                             .into_iter()
-                            .map(|(name, data_type)| ColumnMeta {
-                                name: name.into(),
-                                data_type: data_type.into(),
-                            })
+                            .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
                             .collect();
                         out.rows = vec![
                             vec![
@@ -155,10 +152,7 @@ fn explain_distributed_output(
     let mut out = ExecutionOutput::empty_ok(ts);
     out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
         .into_iter()
-        .map(|(name, data_type)| ColumnMeta {
-            name: name.into(),
-            data_type: data_type.into(),
-        })
+        .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
         .collect();
     out.rows = summary
         .into_iter()
@@ -398,10 +392,7 @@ impl DistributedQuery for NativeQueries {
                 let mut out = ExecutionOutput::empty_ok(state.snap.ts);
                 out.columns = [("Table", "VARCHAR"), ("Create Table", "VARCHAR")]
                     .into_iter()
-                    .map(|(name, data_type)| ColumnMeta {
-                        name: name.into(),
-                        data_type: data_type.into(),
-                    })
+                    .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
                     .collect();
                 out.rows = vec![vec![
                     Datum::String(meta.schema.name.clone()),

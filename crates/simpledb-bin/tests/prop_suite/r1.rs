@@ -79,7 +79,7 @@ proptest! {
         let (e1, e2) = (Datum::Enum(r1, l1.clone()), Datum::Enum(r2, l2.clone())); let (mut b1, mut b2) = (BytesMut::new(), BytesMut::new());
         encode_datum_memcomparable(&e1, &mut b1); encode_datum_memcomparable(&e2, &mut b2);
         let (d1, rem1) = decode_datum_memcomparable(&b1).unwrap(); prop_assert!(rem1.is_empty());
-        prop_assert!(matches!(d1, Datum::Enum(rr, ref ll) if rr == r1 && ll == &l1)); prop_assert_eq!(b1.cmp(&b2), (l1.as_str(), r1).cmp(&(l2.as_str(), r2)));
+        prop_assert!(matches!(d1, Datum::Enum(rr, ref ll) if rr == r1 && ll == &l1)); prop_assert_eq!(b1.cmp(&b2), (r1, l1.as_str()).cmp(&(r2, l2.as_str())));
         let w1 = Datum::from_json_param(&json!({"$smdb_decimal": format!("{n1}.5")})); let w2 = Datum::from_json_param(&json!({"$smdb_decimal": format!("{n2}.5")}));
         let wb = Datum::from_json_param(&json!({"$smdb_decimal": big})); for (x, y) in [(&w1, &w2), (&w1, &wb), (&wb, &w2)] {
             let (mut bx, mut by) = (BytesMut::new(), BytesMut::new()); encode_datum_memcomparable(x, &mut bx);

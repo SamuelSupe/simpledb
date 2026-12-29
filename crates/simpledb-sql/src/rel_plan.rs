@@ -119,12 +119,16 @@ impl RelTable {
 
 fn parse_col_type_hint(s: &str) -> DataType {
     let u = s.to_ascii_uppercase();
-    if u.starts_with("BIGINT") || u == "INT" || u == "INTEGER" { DataType::BigInt }
+    if u.starts_with("BIGINT") && u.contains("UNSIGNED") { DataType::UnsignedBigInt }
+    else if u.starts_with("MEDIUMINT") && u.contains("UNSIGNED") { DataType::UnsignedMediumInt }
+    else if u.starts_with("MEDIUMINT") { DataType::MediumInt }
+    else if u.starts_with("BIGINT") || u == "INT" || u == "INTEGER" || u.starts_with("INT ") || u.starts_with("SMALLINT") || u.starts_with("TINYINT") { DataType::BigInt }
     else if u.starts_with("DOUBLE") || u.starts_with("FLOAT") { DataType::Double }
     else if u.starts_with("BOOL") { DataType::Boolean }
     else if u.starts_with("DECIMAL") || u.starts_with("NUMERIC") { DataType::Decimal { precision: 38, scale: 10 } }
     else if u.starts_with("DATE") && !u.starts_with("DATETIME") { DataType::Date }
     else if u.starts_with("TIMESTAMP") || u.starts_with("DATETIME") { DataType::Timestamp }
+    else if u.starts_with("TIME") { DataType::Time }
     else if u.starts_with("BLOB") || u.starts_with("VARBINARY") || u.starts_with("BINARY") { DataType::Blob }
     else if u.starts_with("JSON") { DataType::Json }
     else { DataType::Text }

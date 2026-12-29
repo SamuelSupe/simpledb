@@ -248,7 +248,7 @@ pub struct PartitionInfoRow {
 pub fn cmp_partition_datum(a: &Datum, b: &Datum) -> Ordering {
     match (a, b) {
         (Datum::Enum(oa, _), Datum::Enum(ob, _)) => oa.cmp(ob),
-        _ => a.cmp_total(b),
+        _ => simpledb_common::types::cmp_temporal_pair(a, b).unwrap_or_else(|| a.cmp_total(b)),
     }
 }
 

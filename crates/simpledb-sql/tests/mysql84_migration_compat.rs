@@ -307,7 +307,7 @@ async fn p1_join_using_nested_join_upsert_alias_show_where_and_ddl() {
     .await;
     exec(&sql, &t, "INSERT INTO typed VALUES (1, '09:30:15', 2025, b'00001111', 'hello_world'), (2, '14:00:00', 2025, b'00000011', 'hello_there')").await;
     let r = exec(&sql, &t, "SELECT id, t, y, b FROM typed WHERE tag = 'hello_world'").await;
-    assert_eq!(r.rows, vec![vec![Datum::Int64(1), Datum::String("09:30:15".into()), Datum::Int64(2025), Datum::UInt64(15)]]);
+    assert_eq!(r.rows, vec![vec![Datum::Int64(1), Datum::Time(34_215_000_000), Datum::Int64(2025), Datum::UInt64(15)]]);
 
     // DESC index order satisfaction
     let r = exec(&sql, &t, "SELECT id FROM typed ORDER BY y ASC, id DESC").await;

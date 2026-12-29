@@ -216,6 +216,9 @@ pub(crate) fn parse_time_micros(s: &str) -> DbResult<i64> {
         return Err(oor(format!("TIME '{s}' out of range")));
     }
     let total = (total_h * 3600 + m * 60 + sec) * 1_000_000 + frac_us;
+    if total > MAX_MYSQL_TIME_US {
+        return Err(oor(format!("TIME '{s}' out of range")));
+    }
     Ok(if neg { -total } else { total })
 }
 
@@ -442,6 +445,17 @@ pub(crate) fn eval_interval(iv: &Interval, row: &[D], scope: &RowScope) -> DbRes
 }
 
 pub(crate) fn add_interval_to_datum(d: &D, months: i32, micros: i64, subtract: bool) -> DbResult<D> {
+    if let D::Time(us) = d {
+        if months != 0 {
+            return Err(sem("cannot add month/year interval to TIME"));
+        }
+        let u = if subtract { micros.checked_neg().ok_or_else(|| oor("interval overflow"))? } else { micros };
+        let final_us = us.checked_add(u).ok_or_else(|| oor("TIME overflow"))?;
+        if final_us.unsigned_abs() > MAX_MYSQL_TIME_US as u64 {
+            return Err(oor("TIME overflow"));
+        }
+        return Ok(D::Time(final_us));
+    }
     let Some((ndt, is_date_only)) = datum_to_naive_dt(d)? else { return Ok(D::Null); };
     let (m, u) = if subtract { (months.checked_neg().ok_or_else(|| oor("interval overflow"))?, micros.checked_neg().ok_or_else(|| oor("interval overflow"))?) } else { (months, micros) };
     let d1 = if m != 0 { add_months_clamped(ndt.date(), m)? } else { ndt.date() };
@@ -458,9 +472,13 @@ pub(crate) fn add_interval_to_datum(d: &D, months: i32, micros: i64, subtract: b
 
 pub(crate) fn eval_extract(field: &Dtf, d: &D) -> DbResult<D> {
     if d.is_null() { return Ok(D::Null); }
-    // Allow extracting HOUR/MINUTE/SECOND/MICROSECOND from TIME strings too
-    if let D::String(s) = d && !s.contains('-') && s.contains(':') {
-        let us = parse_time_micros(s)?;
+    // Allow extracting HOUR/MINUTE/SECOND/MICROSECOND from native TIME values and TIME strings too
+    let time_us = match d {
+        D::Time(us) => Some(*us),
+        D::String(s) if is_time_only_str(s) => Some(parse_time_micros(s)?),
+        _ => None,
+    };
+    if let Some(us) = time_us {
         let abs = us.unsigned_abs();
         let sign = if us < 0 { -1i64 } else { 1i64 };
         let val = match field {
@@ -2159,11 +2177,13 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "TIME_FORMAT" => {
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
-            let us = if let D::String(s) = &args[0] && is_time_only_str(s) {
-                parse_time_micros(s)?
-            } else {
-                let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
-                (ndt.time().num_seconds_from_midnight() as i64) * 1_000_000 + (ndt.nanosecond() / 1000) as i64
+            let us = match &args[0] {
+                D::Time(us) => *us,
+                D::String(s) if is_time_only_str(s) => parse_time_micros(s)?,
+                other => {
+                    let Some((ndt, _)) = datum_to_naive_dt(other)? else { return Ok(D::Null); };
+                    (ndt.time().num_seconds_from_midnight() as i64) * 1_000_000 + (ndt.nanosecond() / 1000) as i64
+                }
             };
             Ok(D::String(format_mysql_time(us, &d_str(&args[1]))?))
         }
@@ -2195,8 +2215,16 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "ADDTIME" | "SUBTIME" => {
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
-            let delta = parse_time_micros(&d_str(&args[1]))?;
+            let delta = match &args[1] {
+                D::Time(us) => *us,
+                other => parse_time_micros(&d_str(other))?,
+            };
             let signed = if n == "SUBTIME" { -delta } else { delta };
+            if let D::Time(t1) = &args[0] {
+                let res = t1.checked_add(signed).ok_or_else(|| oor(format!("{n} overflow")))?;
+                let clamped = res.clamp(-MAX_MYSQL_TIME_US, MAX_MYSQL_TIME_US);
+                return Ok(D::Time(clamped));
+            }
             if let D::String(s1) = &args[0] && is_time_only_str(s1) {
                 let t1 = parse_time_micros(s1)?;
                 let res = t1.checked_add(signed).ok_or_else(|| oor(format!("{n} overflow")))?;
@@ -2213,12 +2241,19 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "TIMEDIFF" => {
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
-            let is_t0 = matches!(&args[0], D::String(s) if is_time_only_str(s));
-            let is_t1 = matches!(&args[1], D::String(s) if is_time_only_str(s));
-            if is_t0 != is_t1 { return Ok(D::Null); }
-            let diff: i128 = if is_t0 {
-                let (D::String(s0), D::String(s1)) = (&args[0], &args[1]) else { unreachable!() };
-                i128::from(parse_time_micros(s0)?) - i128::from(parse_time_micros(s1)?)
+            let t0 = match &args[0] {
+                D::Time(us) => Some(*us),
+                D::String(s) if is_time_only_str(s) => Some(parse_time_micros(s)?),
+                _ => None,
+            };
+            let t1 = match &args[1] {
+                D::Time(us) => Some(*us),
+                D::String(s) if is_time_only_str(s) => Some(parse_time_micros(s)?),
+                _ => None,
+            };
+            if t0.is_some() != t1.is_some() { return Ok(D::Null); }
+            let diff: i128 = if let (Some(u0), Some(u1)) = (t0, t1) {
+                i128::from(u0) - i128::from(u1)
             } else {
                 let (Some((dt0, _)), Some((dt1, _))) = (datum_to_naive_dt(&args[0])?, datum_to_naive_dt(&args[1])?) else {
                     return Ok(D::Null);
@@ -2226,7 +2261,11 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 i128::from(dt0.and_utc().timestamp_micros()) - i128::from(dt1.and_utc().timestamp_micros())
             };
             let clamped = diff.clamp(-i128::from(MAX_MYSQL_TIME_US), i128::from(MAX_MYSQL_TIME_US)) as i64;
-            Ok(D::String(format_time_micros(clamped, None)))
+            if matches!((&args[0], &args[1]), (D::Time(_), _) | (_, D::Time(_))) {
+                Ok(D::Time(clamped))
+            } else {
+                Ok(D::String(format_time_micros(clamped, None)))
+            }
         }
         "TIMESTAMP" => {
             req(1)?;
@@ -2234,7 +2273,10 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
             let mut us = ndt.and_utc().timestamp_micros();
             if let Some(t_arg) = args.get(1) {
-                let add_us = parse_time_micros(&d_str(t_arg))?;
+                let add_us = match t_arg {
+                    D::Time(t) => *t,
+                    other => parse_time_micros(&d_str(other))?,
+                };
                 us = us.checked_add(add_us).ok_or_else(|| oor("TIMESTAMP overflow"))?;
             }
             DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| oor("TIMESTAMP overflow"))?;
@@ -2249,6 +2291,9 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "TIME" => {
             req(1)?;
             if args[0].is_null() { return Ok(D::Null); }
+            if let D::Time(us) = &args[0] {
+                return Ok(D::Time(*us));
+            }
             if let D::String(s) = &args[0] && is_time_only_str(s) {
                 let us = parse_time_micros(s)?;
                 return Ok(D::String(format_time_micros(us, None)));
@@ -2341,11 +2386,13 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "TIME_TO_SEC" => {
             req(1)?;
             if args[0].is_null() { return Ok(D::Null); }
-            let us = if let D::String(s) = &args[0] && s.contains(':') && !s.contains(' ') && !s.contains('T') {
-                parse_time_micros(s)?
-            } else {
-                let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
-                (ndt.time().num_seconds_from_midnight() as i64) * 1_000_000
+            let us = match &args[0] {
+                D::Time(us) => *us,
+                D::String(s) if is_time_only_str(s) => parse_time_micros(s)?,
+                other => {
+                    let Some((ndt, _)) = datum_to_naive_dt(other)? else { return Ok(D::Null); };
+                    (ndt.time().num_seconds_from_midnight() as i64) * 1_000_000
+                }
             };
             Ok(D::Int64(us / 1_000_000))
         }
@@ -2353,10 +2400,14 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             req(1)?;
             if args[0].is_null() { return Ok(D::Null); }
             let s = args[0].as_f64().ok_or_else(|| typ("SEC_TO_TIME expects numeric"))?;
-            if !s.is_finite() || s.abs() > 3_020_399.999_999 {
+            if !s.is_finite() || s.abs() > 3_020_399.0 {
                 return Err(oor("SEC_TO_TIME out of range"));
             }
-            Ok(D::String(format_time_micros((s * 1_000_000.0).round() as i64, None)))
+            let us = (s * 1_000_000.0).round() as i64;
+            if us.unsigned_abs() > MAX_MYSQL_TIME_US as u64 {
+                return Err(oor("SEC_TO_TIME out of range"));
+            }
+            Ok(D::String(format_time_micros(us, None)))
         }
 
         // ===== String =====
@@ -3591,5 +3642,69 @@ mod tests {
         assert_eq!(r[0][3].to_string_lossy().unwrap(), r#"["x","a",{"b":[1,2]},[3,4]]"#);
         assert_eq!(r[0][4], D::Bool(true));
         assert_eq!(r[0][5], D::Null);
+    }
+
+    #[tokio::test]
+    async fn native_datum_time_column_functions_and_window_range() {
+        let (sql, t) = setup_sql().await;
+        sql.execute(
+            &t,
+            QueryRequestOpts::default(),
+            "CREATE TABLE t_sched (id INT PRIMARY KEY, tm TIME(6), v INT)",
+            &[],
+        )
+        .await
+        .unwrap();
+        sql.execute(
+            &t,
+            QueryRequestOpts::default(),
+            "INSERT INTO t_sched VALUES (1, '01:30:15.123456', 10), (2, '02:00:00', 20), (3, '04:00:00', 30)",
+            &[],
+        )
+        .await
+        .unwrap();
+        let r = query(
+            &sql,
+            &t,
+            "SELECT tm,
+                    TIME_FORMAT(tm, '%H:%i:%s'),
+                    TIME_TO_SEC(tm),
+                    SEC_TO_TIME(TIME_TO_SEC(tm)),
+                    ADDTIME(tm, '01:00:00'),
+                    SUBTIME(tm, '00:30:15.123456'),
+                    TIMEDIFF(tm, '01:00:00'),
+                    HOUR(tm), MINUTE(tm), SECOND(tm), MICROSECOND(tm),
+                    TIMESTAMP('2025-01-01', tm),
+                    TIME(tm)
+             FROM t_sched WHERE id = 1",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Time(5_415_123_456));
+        assert_eq!(r[0][1], D::String("01:30:15".into()));
+        assert_eq!(r[0][2], D::Int64(5_415));
+        assert_eq!(r[0][3], D::String("01:30:15".into()));
+        assert_eq!(r[0][4], D::Time(9_015_123_456));
+        assert_eq!(r[0][5], D::Time(3_600_000_000));
+        assert_eq!(r[0][6], D::Time(1_815_123_456));
+        assert_eq!(r[0][7], D::Int64(1));
+        assert_eq!(r[0][8], D::Int64(30));
+        assert_eq!(r[0][9], D::Int64(15));
+        assert_eq!(r[0][10], D::Int64(123_456));
+        assert_eq!(r[0][11].to_string_lossy().unwrap(), "2025-01-01 01:30:15.123456");
+        assert_eq!(r[0][12], D::Time(5_415_123_456));
+
+        // Window RANGE BETWEEN INTERVAL over native Datum::Time column
+        let w = query(
+            &sql,
+            &t,
+            "SELECT id, SUM(v) OVER (ORDER BY tm RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW)
+             FROM t_sched ORDER BY id",
+        )
+        .await;
+        assert_eq!(w, vec![
+            vec![D::Int64(1), D::Int64(10)],
+            vec![D::Int64(2), D::Int64(30)],
+            vec![D::Int64(3), D::Int64(30)],
+        ]);
     }
 }
