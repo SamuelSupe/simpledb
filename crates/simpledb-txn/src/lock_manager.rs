@@ -4,13 +4,85 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use simpledb_common::{DbError, DbResult, TxId, fnv1a_64, now_unix_ms};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 const MAX_DL_HIST: usize = 64;
 const SHARDS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum LockMode { Shared, Exclusive }
+
+/// Cluster-wide row lock coordinator hook for Multi-Raft distributed locking
+/// (`SELECT ... FOR UPDATE / FOR SHARE / SKIP LOCKED / NOWAIT`).
+pub trait DistributedLockClient: Send + Sync {
+    fn acquire<'a>(
+        &'a self,
+        tx_id: TxId,
+        key: Bytes,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>>;
+    fn try_acquire<'a>(
+        &'a self,
+        tx_id: TxId,
+        key: Bytes,
+        mode: LockMode,
+    ) -> Pin<Box<dyn Future<Output = DbResult<bool>> + Send + 'a>>;
+    fn release<'a>(
+        &'a self,
+        tx_id: TxId,
+        keys: Vec<Bytes>,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>>;
+}
+
+/// Bridges `StorageEngine`'s distributed row lock hooks into `LockManager`.
+pub struct StorageEngineLockClient {
+    engine: Arc<dyn simpledb_storage::StorageEngine>,
+}
+impl StorageEngineLockClient {
+    pub fn new(engine: Arc<dyn simpledb_storage::StorageEngine>) -> Self {
+        Self { engine }
+    }
+}
+impl DistributedLockClient for StorageEngineLockClient {
+    fn acquire<'a>(
+        &'a self,
+        tx_id: TxId,
+        key: Bytes,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+        let exclusive = mode == LockMode::Exclusive;
+        Box::pin(async move {
+            self.engine
+                .acquire_distributed_row_lock(tx_id, key, exclusive, timeout)
+                .await
+        })
+    }
+    fn try_acquire<'a>(
+        &'a self,
+        tx_id: TxId,
+        key: Bytes,
+        mode: LockMode,
+    ) -> Pin<Box<dyn Future<Output = DbResult<bool>> + Send + 'a>> {
+        let exclusive = mode == LockMode::Exclusive;
+        Box::pin(async move {
+            self.engine
+                .try_acquire_distributed_row_lock(tx_id, key, exclusive)
+                .await
+        })
+    }
+    fn release<'a>(
+        &'a self,
+        tx_id: TxId,
+        keys: Vec<Bytes>,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+        Box::pin(async move { self.engine.release_distributed_row_locks(tx_id, keys).await })
+    }
+}
 #[inline]
 fn compat(a: LockMode, b: LockMode) -> bool { matches!((a, b), (LockMode::Shared, LockMode::Shared)) }
 #[inline]
@@ -114,27 +186,142 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-pub struct LockManager { shards: [Mutex<HashMap<Bytes, LockEntry>>; SHARDS], wait_graph: Mutex<WaitGraph>, waiter_key: DashMap<TxId, Bytes> }
+struct RemoteAcquireGuard<'a> {
+    mgr: &'a LockManager,
+    tx_id: TxId,
+    key: Bytes,
+    prev_held: Option<LockMode>,
+    armed: bool,
+}
+impl Drop for RemoteAcquireGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.mgr.with_entry(&self.key, true, |e| {
+                if e.holder_mode(self.tx_id).is_some() {
+                    e.restore_holder(self.tx_id, self.prev_held);
+                }
+            });
+        }
+    }
+}
+
+pub struct LockManager {
+    shards: [Mutex<HashMap<Bytes, LockEntry>>; SHARDS],
+    wait_graph: Mutex<WaitGraph>,
+    waiter_key: DashMap<TxId, Bytes>,
+    remote: Option<Arc<dyn DistributedLockClient>>,
+}
 impl LockManager {
     pub fn new() -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())), wait_graph: Mutex::default(), waiter_key: DashMap::new() }
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            wait_graph: Mutex::default(),
+            waiter_key: DashMap::new(),
+            remote: None,
+        }
+    }
+    pub fn with_distributed(remote: Arc<dyn DistributedLockClient>) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            wait_graph: Mutex::default(),
+            waiter_key: DashMap::new(),
+            remote: Some(remote),
+        }
+    }
+    #[inline]
+    pub fn has_distributed(&self) -> bool {
+        self.remote.is_some()
+    }
+    fn release_local_all(&self, tx_id: TxId, keys: &[Bytes]) {
+        if keys.len() <= 2 {
+            keys.iter().for_each(|k| self.rel_key(&mut self.shards[s_idx(k)].lock(), tx_id, k));
+            return;
+        }
+        let mut ks: Vec<_> = keys.iter().map(|k| (s_idx(k), k)).collect();
+        ks.sort_unstable_by_key(|&(i, _)| i);
+        for grp in ks.chunk_by(|a, b| a.0 == b.0) {
+            let mut sh = self.shards[grp[0].0].lock();
+            grp.iter().for_each(|&(_, k)| self.rel_key(&mut sh, tx_id, k));
+        }
+    }
+    fn try_lock_local_returning_prev(&self, tx_id: TxId, key: Bytes, mode: LockMode) -> Option<Option<LockMode>> {
+        let mut sh = self.shards[s_idx(&key)].lock();
+        if let Some(e) = sh.get_mut(&key) {
+            let prev = e.holder_mode(tx_id);
+            e.try_grant(tx_id, mode).then_some(prev)
+        } else {
+            let mut e = LockEntry::default();
+            let ok = e.try_grant(tx_id, mode);
+            sh.insert(key, e);
+            ok.then_some(None)
+        }
     }
     lm_fns! { self;
         fn with_entry(key: &Bytes, sync: bool, f: impl FnOnce(&mut LockEntry)) => { let mut sh = self.shards[s_idx(key)].lock(); if let Some(e) = sh.get_mut(key) { f(e); } self.wake_in_shard(&mut sh, key, sync); };
         fn rel_key(sh: &mut HashMap<Bytes, LockEntry>, tx_id: TxId, key: &Bytes) => { let had = sh.get(key).is_some_and(|e| !e.waiters.is_empty()); if let Some(e) = sh.get_mut(key) { e.holders.retain(|(t, _)| *t != tx_id); self.remove_waiter(e, tx_id, false); } self.wake_in_shard(sh, key, had); };
         fn remove_waiter(e: &mut LockEntry, tx_id: TxId, killed: bool) => { let (mut rem, mut i) = (false, 0); while i < e.waiters.len() { if e.waiters[i].tx_id == tx_id { let w = e.waiters.remove(i).unwrap(); rem = true; if killed { let _ = w.wake.send(Err(DbError::TransactionNotFound(format!("transaction {tx_id} killed by admin")))); } } else { i += 1; } } if rem { self.waiter_key.remove(&tx_id); } };
         pub async fn lock(tx_id: TxId, key: Bytes, mode: LockMode, to: Duration) -> DbResult<()> => self.lock_cancellable(tx_id, key, mode, to, None).await;
+        pub async fn lock_with_timeout_ms(tx_id: TxId, key: Bytes, mode: LockMode, timeout_ms: Option<u64>, default_timeout: Duration) -> DbResult<()> => {
+            let to = timeout_ms.map(Duration::from_millis).unwrap_or(default_timeout);
+            self.lock_cancellable(tx_id, key, mode, to, None).await
+        };
+        pub async fn lock_cancellable_with_timeout_ms(tx_id: TxId, key: Bytes, mode: LockMode, timeout_ms: Option<u64>, default_timeout: Duration, kill_requested: Option<&AtomicBool>) -> DbResult<()> => {
+            let to = timeout_ms.map(Duration::from_millis).unwrap_or(default_timeout);
+            self.lock_cancellable(tx_id, key, mode, to, kill_requested).await
+        };
         pub fn try_lock(tx_id: TxId, key: Bytes, mode: LockMode) -> bool => {
-            let mut sh = self.shards[s_idx(&key)].lock();
-            if let Some(e) = sh.get_mut(&key) { e.try_grant(tx_id, mode) } else { let mut e = LockEntry::default(); let ok = e.try_grant(tx_id, mode); sh.insert(key, e); ok }
+            self.try_lock_local_returning_prev(tx_id, key, mode).is_some()
         };
         pub fn downgrade(tx_id: TxId, key: &Bytes, to_mode: LockMode) => self.with_entry(key, false, |e| if e.holder_mode(tx_id).is_some() { e.set_holder(tx_id, to_mode); });
         pub fn abort_waiters(tx_id: TxId) => if let Some((_, k)) = self.waiter_key.remove(&tx_id) { self.with_entry(&k, true, |e| self.remove_waiter(e, tx_id, true)); };
         pub fn held_entry_count() -> usize => self.shards.iter().map(|s| s.lock().len()).sum();
         pub fn deadlocks_total() -> u64 => self.wait_graph.lock().deadlocks_total;
         pub fn recent_deadlocks() -> Vec<DeadlockRecord> => self.wait_graph.lock().deadlocks.iter().cloned().collect();
-        pub fn release_all(tx_id: TxId, keys: &[Bytes]) => { if keys.len() <= 2 { keys.iter().for_each(|k| self.rel_key(&mut self.shards[s_idx(k)].lock(), tx_id, k)); return; } let mut ks: Vec<_> = keys.iter().map(|k| (s_idx(k), k)).collect(); ks.sort_unstable_by_key(|&(i, _)| i); for grp in ks.chunk_by(|a, b| a.0 == b.0) { let mut sh = self.shards[grp[0].0].lock(); grp.iter().for_each(|&(_, k)| self.rel_key(&mut sh, tx_id, k)); } };
+        pub fn release_all(tx_id: TxId, keys: &[Bytes]) => {
+            self.release_local_all(tx_id, keys);
+            if let Some(ref remote) = self.remote && !keys.is_empty() && let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let remote = remote.clone();
+                let owned = keys.to_vec();
+                handle.spawn(async move { let _ = remote.release(tx_id, owned).await; });
+            }
+        };
+        pub fn release_local_only(tx_id: TxId, keys: &[Bytes]) => self.release_local_all(tx_id, keys);
+        pub async fn release_remote_only_async(tx_id: TxId, keys: &[Bytes]) -> () => {
+            if let Some(ref remote) = self.remote && !keys.is_empty() {
+                let _ = remote.release(tx_id, keys.to_vec()).await;
+            }
+        };
+        pub async fn release_all_async(tx_id: TxId, keys: &[Bytes]) -> () => {
+            if let Some(ref remote) = self.remote && !keys.is_empty() {
+                let _ = remote.release(tx_id, keys.to_vec()).await;
+            }
+            self.release_local_all(tx_id, keys);
+        };
         pub fn snapshot_diagnostics() -> LockDiagnosticsSnapshot => { let (mut total_waiters, mut entries) = (0, Vec::new()); for sm in &self.shards { for (k, e) in sm.lock().iter() { total_waiters += e.waiters.len(); entries.push(LockEntryDiagnostic { key_hex: hex::encode(k), holders: e.holders.iter().map(|&(tx_id, mode)| LockHolderInfo { tx_id, mode }).collect(), waiters: e.waiters.iter().map(|w| LockHolderInfo { tx_id: w.tx_id, mode: w.mode }).collect() }); } } LockDiagnosticsSnapshot { held_keys: entries.len(), total_waiters, deadlocks_total: self.deadlocks_total(), entries } };
+    }
+    /// Non-blocking lock probe honoring both local `LockManager` and any distributed leader lock coordinator.
+    pub async fn try_lock_async(&self, tx_id: TxId, key: Bytes, mode: LockMode) -> DbResult<bool> {
+        let Some(prev_held) = self.try_lock_local_returning_prev(tx_id, key.clone(), mode) else {
+            return Ok(false);
+        };
+        if prev_held.is_some_and(|h| h == LockMode::Exclusive || h == mode) {
+            return Ok(true);
+        }
+        let Some(ref remote) = self.remote else {
+            return Ok(true);
+        };
+        let mut rg = RemoteAcquireGuard {
+            mgr: self,
+            tx_id,
+            key: key.clone(),
+            prev_held,
+            armed: true,
+        };
+        let ok = remote.try_acquire(tx_id, key, mode).await?;
+        if ok {
+            rg.armed = false;
+        }
+        Ok(ok)
     }
     fn wake_in_shard(&self, sh: &mut HashMap<Bytes, LockEntry>, key: &Bytes, sync: bool) {
         let had = sync || sh.get(key).is_some_and(|e| !e.waiters.is_empty()); if let Some(e) = sh.get_mut(key) {
@@ -151,31 +338,84 @@ impl LockManager {
     pub async fn lock_cancellable(
         &self, tx_id: TxId, key: Bytes, mode: LockMode, timeout: Duration, kill_requested: Option<&AtomicBool>,
     ) -> DbResult<()> {
-        let is_killed = || kill_requested.is_some_and(|k| k.load(Ordering::SeqCst)); let (rx, prev_held) = {
-            let mut sh = self.shards[s_idx(&key)].lock(); if is_killed() { return Err(DbError::TransactionNotFound(tx_id.to_string())); }
-            let e = sh.entry(key.clone()).or_default(); if e.try_grant(tx_id, mode) { return Ok(()); }
+        let deadline = Instant::now() + timeout;
+        let is_killed = || kill_requested.is_some_and(|k| k.load(Ordering::SeqCst));
+        let (wait_rx, prev_held) = {
+            let mut sh = self.shards[s_idx(&key)].lock();
+            if is_killed() { return Err(DbError::TransactionNotFound(tx_id.to_string())); }
+            let e = sh.entry(key.clone()).or_default();
             let prev_held = e.holder_mode(tx_id);
-            let (mut pre, blockers) = if prev_held.is_some() { let mut b = Vec::new(); e.hblockers(tx_id, mode, &mut b); (Vec::new(), b) } else { e.chain_edges(Some((tx_id, mode))) };
-            let (tx, rx) = oneshot::channel(); let w = Waiter { tx_id, mode, prev_held, wake: tx }; {
-                let mut wg = self.wait_graph.lock(); if let Some(cycle) = wg.find_cycle(tx_id, &blockers) {
-                    wg.deadlocks_total += 1; if wg.deadlocks.len() >= MAX_DL_HIST { wg.deadlocks.pop_front(); }
-                    wg.deadlocks.push_back(DeadlockRecord {
-                        timestamp_unix_ms: now_unix_ms(), victim_tx_id: tx_id, key_hex: hex::encode(&key), blockers, cycle,
-                    }); return Err(DbError::Deadlock);
+            if e.try_grant(tx_id, mode) {
+                (None, prev_held)
+            } else {
+                let (mut pre, blockers) = if prev_held.is_some() {
+                    let mut b = Vec::new(); e.hblockers(tx_id, mode, &mut b); (Vec::new(), b)
+                } else {
+                    e.chain_edges(Some((tx_id, mode)))
+                };
+                let (tx, rx) = oneshot::channel();
+                let w = Waiter { tx_id, mode, prev_held, wake: tx };
+                {
+                    let mut wg = self.wait_graph.lock();
+                    if let Some(cycle) = wg.find_cycle(tx_id, &blockers) {
+                        wg.deadlocks_total += 1;
+                        if wg.deadlocks.len() >= MAX_DL_HIST { wg.deadlocks.pop_front(); }
+                        wg.deadlocks.push_back(DeadlockRecord {
+                            timestamp_unix_ms: now_unix_ms(), victim_tx_id: tx_id, key_hex: hex::encode(&key), blockers, cycle,
+                        });
+                        return Err(DbError::Deadlock);
+                    }
+                    if prev_held.is_some() {
+                        e.waiters.push_front(w);
+                        wg.sync_key(&key, Some(&*e));
+                    } else {
+                        e.waiters.push_back(w);
+                        pre.extend(blockers.into_iter().map(|b| (tx_id, b)));
+                        wg.set_edges(&key, pre);
+                    }
                 }
-                if prev_held.is_some() { e.waiters.push_front(w); wg.sync_key(&key, Some(&*e)); } else { e.waiters.push_back(w); pre.extend(blockers.into_iter().map(|b| (tx_id, b))); wg.set_edges(&key, pre); }
+                self.waiter_key.insert(tx_id, key.clone());
+                // BUG-57: SeqCst fence + post-insert kill check prevents lost wakeup vs abort_waiters.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if is_killed() {
+                    self.remove_waiter(e, tx_id, false);
+                    self.wake_in_shard(&mut sh, &key, true);
+                    return Err(DbError::TransactionNotFound(tx_id.to_string()));
+                }
+                (Some(rx), prev_held)
             }
-            self.waiter_key.insert(tx_id, key.clone());
-            // BUG-57: SeqCst fence + post-insert kill check prevents lost wakeup vs abort_waiters.
-            std::sync::atomic::fence(Ordering::SeqCst); if is_killed() {
-                self.remove_waiter(e, tx_id, false); self.wake_in_shard(&mut sh, &key, true);
+        };
+        if let Some(rx) = wait_rx {
+            let mut g = CancelGuard { mgr: self, tx_id, key: key.clone(), prev_held, armed: true };
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(Ok(()))) => { g.armed = false; }
+                Ok(Ok(Err(e))) => return Err(e),
+                _ => return Err(DbError::LockWaitTimeout),
+            }
+        }
+        if prev_held.is_some_and(|h| h == LockMode::Exclusive || h == mode) {
+            return Ok(());
+        }
+        if let Some(ref remote) = self.remote {
+            let mut rg = RemoteAcquireGuard {
+                mgr: self,
+                tx_id,
+                key: key.clone(),
+                prev_held,
+                armed: true,
+            };
+            if is_killed() {
                 return Err(DbError::TransactionNotFound(tx_id.to_string()));
             }
-            (rx, prev_held)
-        }; let mut g = CancelGuard { mgr: self, tx_id, key, prev_held, armed: true }; match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(()))) => { g.armed = false; Ok(()) }
-            Ok(Ok(Err(e))) => Err(e), _ => Err(DbError::LockWaitTimeout),
+            let rem = deadline.saturating_duration_since(Instant::now());
+            remote.acquire(tx_id, key.clone(), mode, rem).await?;
+            if is_killed() {
+                let _ = remote.release(tx_id, vec![key]).await;
+                return Err(DbError::TransactionNotFound(tx_id.to_string()));
+            }
+            rg.armed = false;
         }
+        Ok(())
     }
 }
 impl Default for LockManager { fn default() -> Self { Self::new() } }

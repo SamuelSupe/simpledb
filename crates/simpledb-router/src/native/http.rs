@@ -37,6 +37,7 @@ fn allowed(path: &str) -> bool {
             | "/v1/schema"
             | "/v1/prepare"
             | "/v1/sessions"
+            | "/v1/dump/sessions"
             | "/v1/metrics"
             | "/v1/auth/me"
             | "/v1/auth/oidc/config"
@@ -47,6 +48,7 @@ fn allowed(path: &str) -> bool {
         "/v1/prepare/",
         "/v1/tx/",
         "/v1/sessions/",
+        "/v1/dump/sessions/",
         "/v1/admin/tenants/",
         "/v1/admin/diagnostics/",
         "/v1/admin/cluster/",
@@ -249,6 +251,27 @@ async fn route_hints(
     })
     .into_response())
 }
+async fn internal_locks(
+    State((cluster, lock_svc, expected_token, id)): State<(
+        Arc<Cluster>,
+        Arc<locks::LeaderLockService>,
+        String,
+        Identity,
+    )>,
+    headers: HeaderMap,
+    Json(req): Json<locks::LockRpcRequest>,
+) -> Result<Json<locks::LockRpcResponse>, StatusCode> {
+    if !bound(&headers, id) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let got_tok = headers
+        .get(locks::HEADER_LOCK_TOKEN)
+        .and_then(|v| v.to_str().ok());
+    if got_tok != Some(expected_token.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(lock_svc.handle_cluster_rpc(&cluster, req).await))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
@@ -351,6 +374,9 @@ async fn gate(
                     | "/ui"
             ) || path.starts_with("/ui/")))
     {
+        return identify(next.run(req).await, &hdrs);
+    }
+    if req.method() == Method::POST && path == locks::INTERNAL_LOCKS_PATH {
         return identify(next.run(req).await, &hdrs);
     }
     if !allowed(&path) {
@@ -490,7 +516,7 @@ async fn build(
     f.read()?.all().await?;
     let cell = format!("native-{}", c.net.local());
     let dispatcher = Arc::new(NativeQueries::default());
-    let (app, bg) = CURRENT
+    let (app, mut bg) = CURRENT
         .scope(
             f,
             server::native_sql_state_with_options(
@@ -503,16 +529,37 @@ async fn build(
                 c.query_memory(),
                 c.copr_cache(),
                 opts,
-                stop,
+                stop.clone(),
             ),
         )
         .await?;
     dispatcher.bind(&app.sql())?;
+    let lock_svc = store.lock_service();
+    let lock_token = locks::internal_lock_token(&c.spec);
+    {
+        let reaper_svc = lock_svc.clone();
+        let mut reaper_stop = stop;
+        bg.push(tokio::spawn(async move {
+            let mut tk = tokio::time::interval(Duration::from_secs(5));
+            tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = reaper_stop.changed() => break,
+                    _ = tk.tick() => { let _ = reaper_svc.reap_all_expired(); }
+                }
+            }
+        }));
+    }
     let id = c.spec.identity;
     let hdrs = IdentityHeaders::new(id);
     let extra = Router::new()
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
+        .merge(
+            Router::new()
+                .route(locks::INTERNAL_LOCKS_PATH, post(internal_locks))
+                .with_state((c.clone(), lock_svc, lock_token, id)),
+        )
         .merge(
             Router::new()
                 .route("/v1/topology/routes", get(route_hints))
@@ -644,4 +691,19 @@ pub async fn start_with_options(
         }
         Ok(())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_paths_include_dump_sessions_and_exclude_unknown() {
+        assert!(allowed("/v1/dump/sessions"));
+        assert!(allowed("/v1/dump/sessions/abc-123"));
+        assert!(allowed("/v1/dump/sessions/abc-123/scan"));
+        assert!(allowed("/v1/query"));
+        assert!(!allowed("/v1/dump"));
+        assert!(!allowed("/v1/nonexistent"));
+    }
 }

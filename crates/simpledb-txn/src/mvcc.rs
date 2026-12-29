@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AO};
 use std::time::{Duration, Instant};
+
+// Optional per-session `innodb_lock_wait_timeout` (in milliseconds) scoped by SQL/Proxy sessions.
+// Used when a transaction or lock call does not carry an explicit per-call/per-tx timeout override.
+tokio::task_local! { pub static SESSION_LOCK_WAIT_TIMEOUT_MS: u64; }
 #[derive(Debug)]
 pub(crate) struct ActiveTxnMeta {
     pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
@@ -88,8 +92,13 @@ pub struct Transaction {
     pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>,
     pub explicit_locks: HashMap<Bytes, (LockMode, Lsn)>,
     explicit_lock_log: Vec<(Bytes, Option<(LockMode, Lsn)>)>,
+    pub write_baselines: HashMap<Bytes, Lsn>,
+    write_baseline_log: Vec<(usize, Bytes, Option<Lsn>)>,
     pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
-    pub created_at: Instant, pub last_active: Instant, pub terminated: bool, lock_wait_timeout: Duration,
+    pub created_at: Instant, pub last_active: Instant, pub terminated: bool,
+    pub lock_wait_timeout: Duration,
+    default_lock_wait_timeout: Duration,
+    lock_wait_timeout_override_ms: Option<u64>,
     pub commit_receipt_id: Option<String>,
     allow_conditional_insert: bool,
     pub(crate) insert_absent: Option<Bytes>,
@@ -121,8 +130,12 @@ impl Transaction {
             tx_id, tenant_id, owner_principal, read_ts, start_pin: None, session_changes: SessionChanges::default(),
             allow_conditional_insert: false, insert_absent: None, insert_absent_batch: false,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
-            held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
-            created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
+            held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(),
+            write_baselines: HashMap::new(), write_baseline_log: Vec::new(),
+            stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
+            created_at: now, last_active: now, terminated: false,
+            lock_wait_timeout, default_lock_wait_timeout: lock_wait_timeout, lock_wait_timeout_override_ms: None,
+            commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
         }
     }
     /// Register a session-local effect. The callback receives true only after
@@ -273,6 +286,25 @@ impl Transaction {
         fn find_sp(name: &str) -> DbResult<usize> => { let l = name.to_ascii_lowercase(); self.named_savepoints.iter().rposition(|(n, _)| *n == l).ok_or_else(|| DbError::SavepointNotFound(name.into())) };
         mut async fn stage(chk: Option<(&Arc<dyn StorageEngine>, &TenantScopedStorage)>, lm: &LockManager, k: Bytes, v: Option<Bytes>, baseline: Option<Lsn>) -> DbResult<()> => {
             if self.read_only { return Err(DbError::ReadOnly); }
+            let first_write = !self.write_buffer.contains_key(&k);
+            let recorded_baseline = if first_write && let Some((eng, _)) = chk {
+                let policy = IsolationPolicy::new(self.isolation);
+                let eff = match policy.conflict_rule() {
+                    ConflictRule::TransactionSnapshot => self.read_ts,
+                    ConflictRule::FirstWrite => {
+                        let exp = baseline.or_else(|| self.explicit_locks.get(&k).map(|&(_, ts)| ts));
+                        let stmt_ts = self.stmt_read_ts.unwrap_or_else(|| eng.visible_lsn());
+                        policy.first_write_conflict_ts(self.read_ts, stmt_ts, exp)
+                    }
+                    ConflictRule::TransactionOrLockedKey => {
+                        let exp = baseline.or_else(|| self.explicit_locks.get(&k).map(|&(_, ts)| ts));
+                        policy.first_write_conflict_ts(self.read_ts, self.read_ts, exp)
+                    }
+                };
+                (eff > self.read_ts).then_some(eff)
+            } else {
+                None
+            };
             match chk {
                 Some(_)
                     if (self.insert_absent.as_ref() == Some(&k) || self.insert_absent_batch)
@@ -284,9 +316,37 @@ impl Transaction {
                 Some((eng, sc)) => self.acquire_and_check_inner(eng, sc, lm, k.clone(), LockMode::Exclusive, ConflictCheck::Write { baseline }).await?,
                 None => self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await?,
             }
+            if let Some(bl) = recorded_baseline {
+                let sp = self.savepoint();
+                let prev = self.write_baselines.insert(k.clone(), bl);
+                self.write_baseline_log.push((sp, k.clone(), prev));
+            }
             self.write_buffer.insert_async(k, v).await?;
             self.sync_hints();
             Ok(())
+        };
+        pub fn lock_wait_timeout() -> Duration => self.effective_lock_wait_timeout();
+        pub fn effective_lock_wait_timeout() -> Duration => {
+            if let Some(ms) = self.lock_wait_timeout_override_ms {
+                Duration::from_millis(ms)
+            } else if let Ok(ms) = SESSION_LOCK_WAIT_TIMEOUT_MS.try_with(|v| *v) {
+                Duration::from_millis(ms)
+            } else {
+                self.lock_wait_timeout
+            }
+        };
+        mut pub fn set_lock_wait_timeout_ms(timeout_ms: Option<u64>) => {
+            self.lock_wait_timeout_override_ms = timeout_ms;
+            self.lock_wait_timeout = timeout_ms.map(Duration::from_millis).unwrap_or(self.default_lock_wait_timeout);
+        };
+        pub fn write_conflict_baseline(k: &Bytes) -> Lsn => {
+            self.write_baselines.get(k).copied().map_or(self.read_ts, |b| b.max(self.read_ts))
+        };
+        mut pub(crate) fn take_write_baselines() -> HashMap<Bytes, Lsn> => {
+            self.write_baseline_log.clear();
+            let mut out = std::mem::take(&mut self.write_baselines);
+            out.retain(|_, ts| *ts > self.read_ts);
+            out
         };
         pub fn explicit_lock_ts(k: &Bytes) -> Option<Lsn> => self.explicit_locks.get(k).map(|&(_, ts)| ts);
         mut pub fn record_explicit_lock(k: Bytes, mode: LockMode, verified_ts: Lsn) => {
@@ -320,6 +380,13 @@ impl Transaction {
         };
         mut pub fn clear_statement_snapshot() => { self.stmt_read_ts = None; };
         mut pub fn rollback_to(sp: usize) => {
+            while self.write_baseline_log.last().is_some_and(|(pos, _, _)| *pos >= sp) {
+                let (_, k, prev) = self.write_baseline_log.pop().unwrap();
+                match prev {
+                    Some(ts) => { self.write_baselines.insert(k, ts); }
+                    None => { self.write_baselines.remove(&k); }
+                }
+            }
             self.session_changes.rollback_to(sp);
             self.write_buffer.rollback_to(sp - self.session_changes.0.len());
             self.named_savepoints.retain(|(_, p)| *p <= sp);
@@ -372,12 +439,35 @@ impl Transaction {
         pub async fn scan_at_ordered(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>, rev: bool) -> DbResult<Vec<(Bytes, Bytes)>> => Ok(self.scan_merged(sc, s, e, ts, lim.unwrap_or(usize::MAX), usize::MAX, rev).await?.entries);
         pub async fn scan_at_budgeted(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> => self.scan_merged(sc, s, e, ts, max_rows, max_bytes, false).await;
         pub async fn scan_snapshot(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, s: &[u8], e: &[u8]) -> DbResult<Vec<(Bytes, Bytes)>> => self.scan_at(sc, s, e, self.effective_read_ts(eng)).await;
-        mut pub async fn acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<()> => { if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); } let prev = self.held_locks.get(&k).copied(); if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(()); } lm.lock_cancellable(self.tx_id, k.clone(), mode, self.lock_wait_timeout, self.meta.as_deref().map(|m| &m.kill_requested)).await?; self.held_locks.insert(k.clone(), mode); self.lock_log.push((k, prev)); self.sync_hints(); Ok(()) };
+        mut pub async fn acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<()> => {
+            self.acquire_lock_with_timeout(lm, k, mode, None).await
+        };
+        mut pub async fn acquire_lock_with_timeout(lm: &LockManager, k: Bytes, mode: LockMode, timeout_ms: Option<u64>) -> DbResult<()> => {
+            if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
+            let prev = self.held_locks.get(&k).copied();
+            if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(()); }
+            let to = timeout_ms.map(Duration::from_millis).unwrap_or_else(|| self.effective_lock_wait_timeout());
+            lm.lock_cancellable(self.tx_id, k.clone(), mode, to, self.meta.as_deref().map(|m| &m.kill_requested)).await?;
+            self.held_locks.insert(k.clone(), mode);
+            self.lock_log.push((k, prev));
+            self.sync_hints();
+            Ok(())
+        };
         mut pub fn try_acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<bool> => {
             if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
             let prev = self.held_locks.get(&k).copied();
             if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(true); }
             if !lm.try_lock(self.tx_id, k.clone(), mode) { return Ok(false); }
+            self.held_locks.insert(k.clone(), mode);
+            self.lock_log.push((k, prev));
+            self.sync_hints();
+            Ok(true)
+        };
+        mut pub async fn try_acquire_lock_async(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<bool> => {
+            if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
+            let prev = self.held_locks.get(&k).copied();
+            if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(true); }
+            if !lm.try_lock_async(self.tx_id, k.clone(), mode).await? { return Ok(false); }
             self.held_locks.insert(k.clone(), mode);
             self.lock_log.push((k, prev));
             self.sync_hints();
@@ -404,7 +494,7 @@ impl Transaction {
         mut pub async fn try_lock_and_get_latest_provisional_with_ts(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<(Option<Bytes>, Lsn, bool)>> => {
             let prev = self.held_locks.get(&k).copied();
             let newly = prev.is_none() && !self.write_buffer.contains_key(&k);
-            if !self.try_acquire_lock(lm, k.clone(), mode)? { return Ok(None); }
+            if !self.try_acquire_lock_async(lm, k.clone(), mode).await? { return Ok(None); }
             let res = self.check_write_conflict(eng, sc, &k, ConflictCheck::LockingRead).await;
             if let Err(e) = res {
                 if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {

@@ -156,6 +156,9 @@ impl std::fmt::Debug for TransactionPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("TransactionPin") }
 }
 tokio::task_local! { pub static COMMIT_PIN: TransactionPin; }
+// Per-key conflict baselines (`key -> baseline_ts > tx.read_ts`) propagated from `TxnManager`
+// to Native Multi-Raft commit validation for cross-node `READ COMMITTED` and `RR + FOR UPDATE`.
+tokio::task_local! { pub static COMMIT_KEY_BASELINES: Arc<HashMap<B, Lsn>>; }
 // Scoped only to a fully materialized, standalone SQL autocommit. A request
 // backend must independently exclude scripts, interactive pins and metadata.
 tokio::task_local! { pub static FINAL_DML: (); }
@@ -183,6 +186,11 @@ define_storage_engine! {
         supports_drop_tenant() -> bool = true;
         storage_instance_id() -> u64 = 0;
         is_table_partitioned(_tid: Tid, _tbl: u32) -> bool = false;
+        // Optional JSON-encoded `(PartitionSpec, Option<String>)` for rehydrating partition
+        // metadata (`SHOW CREATE TABLE`, `INFORMATION_SCHEMA.PARTITIONS`, logical dump).
+        table_partition_meta_json(_tid: Tid, _tbl: u32) -> Option<String> = None;
+        // Whether this engine coordinates explicit row locks across cluster nodes.
+        has_distributed_row_locks() -> bool = false;
         readable_lsn() -> Option<Lsn> = None; check_readable_snapshot() -> R<()> = Ok(());
         cluster_meta_lsn() -> Lsn = 0; min_retained_gc_ts() -> Lsn = 0;
         set_snapshot_watermark(_provider: WatermarkFn) -> () = (); try_count_memtable_sorted(_keys: &[&[u8]], _ts: Lsn) -> Option<u64> = None;
@@ -212,7 +220,37 @@ define_storage_engine! {
         fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
         fn writer_epoch(&self) -> Epoch;
         fn is_read_only(&self) -> bool;
+        /// True when snapshot-pinned catalog/DDL rewrites (e.g., Native Multi-Raft `Change::Rewrite`)
+        /// validate `start..commit` atomically across shards at commit time, so callers such as
+        /// `no_concurrent_writes` can skip `scan_changes_since`.
         fn is_snapshot_catalog_fenced(&self) -> bool { false }
+        /// Acquire a leader-coordinated point-key row lock for cross-node `FOR UPDATE`/`FOR SHARE`.
+        async fn acquire_distributed_row_lock(
+            &self,
+            _tx_id: uuid::Uuid,
+            _key: B,
+            _exclusive: bool,
+            _timeout: Duration,
+        ) -> R<()> {
+            Ok(())
+        }
+        /// Non-blocking leader-coordinated point-key row lock probe for `NOWAIT`/`SKIP LOCKED`.
+        async fn try_acquire_distributed_row_lock(
+            &self,
+            _tx_id: uuid::Uuid,
+            _key: B,
+            _exclusive: bool,
+        ) -> R<bool> {
+            Ok(true)
+        }
+        /// Release leader-coordinated point-key row locks held by `_tx_id`.
+        async fn release_distributed_row_locks(
+            &self,
+            _tx_id: uuid::Uuid,
+            _keys: Vec<B>,
+        ) -> R<()> {
+            Ok(())
+        }
         fn cluster_meta_epoch(&self) -> u64;
         fn catalog_meta_epoch(&self) -> u64;
         fn catalog_meta_lsn(&self) -> Lsn;

@@ -11,15 +11,15 @@ fns! {
     }
     pub(super) fn index_refs_col(i: &Idx, col: &str) -> bool { i.columns.iter().any(|c| eq_ci(c, col)) || expr_idx_refs_col(i, col) }
     pub(super) fn mk_check(name: Option<Ident>, pfx: &str, n: usize, expr: &E) -> CheckConstraintDef {
-        let name = name.map_or_else(|| format!("chk_{pfx}_{n}"), |id| ident_name(&id)); CheckConstraintDef { name, expr_sql: format_mysql_node(expr) }
+        let name = name.map_or_else(|| format!("chk_{pfx}_{n}"), |id| ident_name(&id)); CheckConstraintDef { name, expr_sql: format_mysql_node(expr), enforced: true }
     }
     pub(super) fn mk_index(index_id: u32, name: String, columns: Vec<String>, is_unique: bool, kind: Ik) -> Idx {
-        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc: Vec::new(), prefix_lens: Vec::new() }
+        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc: Vec::new(), prefix_lens: Vec::new(), visible: true }
     }
     pub(super) fn mk_index_ext(
         index_id: u32, name: String, columns: Vec<String>, is_unique: bool, kind: Ik, col_desc: Vec<bool>, prefix_lens: Vec<Option<u32>>,
     ) -> Idx {
-        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc, prefix_lens }
+        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc, prefix_lens, visible: true }
     }
     pub(super) fn infer_dt_from_meta_and_rows(meta_ty: &str, rows: &[Row], col_idx: usize) -> AstDt {
         for r in rows {

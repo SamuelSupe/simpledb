@@ -177,6 +177,7 @@ async fn conditional_insert_binds_snapshot_row_and_receipt_before_apply() {
                 )]),
                 created_ms: 1,
                 resolve_after_ms: 60_000,
+                key_baselines: BTreeMap::new(),
             },
             writes,
             expected_lsn: 0,
@@ -533,6 +534,7 @@ async fn close_allows_only_proven_orphans_and_late_replay_requires_a_full_cut() 
             .collect(),
         created_ms: 0,
         resolve_after_ms: 60_000,
+        key_baselines: BTreeMap::new(),
     };
     let veto = |prepared| Step::Decide {
         plan: plan.clone(),
@@ -863,6 +865,7 @@ async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window
             )]),
             created_ms: 0,
             resolve_after_ms: 60_000,
+            key_baselines: BTreeMap::new(),
         };
         steps.push(Step::Start {
             plan,
@@ -948,6 +951,7 @@ async fn odd_start_ts_rejected_and_corrupt_bincode_command_bounded() {
         )]),
         created_ms: 0,
         resolve_after_ms: 60_000,
+        key_baselines: BTreeMap::new(),
     };
     let err = step(
         &m,
@@ -1031,6 +1035,7 @@ async fn a1_a2_transactions_pruned_in_round_and_on_seal_with_deferred_checkpoint
                 participants: BTreeMap::from([(m.group.id, Participant::new(m.group.uuid, 1, &writes).unwrap())]),
                 created_ms: 0,
                 resolve_after_ms: 60_000,
+                key_baselines: BTreeMap::new(),
             };
             wave.push(Step::Start {
                 plan,
@@ -1091,7 +1096,7 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
         id: Uuid::new_v4(), tenant: 1, start: 100, instance: inst, round: 1, schema: 1,
         tables: vec![], guard: clock, protocol: Protocol::One, primary: m.group.id,
         participants: BTreeMap::from([(m.group.id, Participant::new(m.group.uuid, 1, &init_writes).unwrap())]),
-        created_ms: 0, resolve_after_ms: 60_000,
+        created_ms: 0, resolve_after_ms: 60_000, key_baselines: BTreeMap::new(),
     };
     step(&m, 6, Action::Transaction(Box::new(Step::Start {
         plan: p_init, writes: init_writes, expected_lsn: 0, min_commit: 101,
@@ -1117,7 +1122,7 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
             (m.group.id, Participant::new(m.group.uuid, 1, &w_p).unwrap()),
             (3, Participant::new(g3_uuid, 1, &w_s).unwrap()),
         ]),
-        created_ms: 0, resolve_after_ms: 60_000,
+        created_ms: 0, resolve_after_ms: 60_000, key_baselines: BTreeMap::new(),
     };
     let ResultData::Transaction(st) = step(&m, 7, Action::Transaction(Box::new(Step::Start {
         plan: p_async.clone(), writes: w_p, expected_lsn: 1, min_commit: 201,
@@ -1530,4 +1535,216 @@ async fn strict_journal_overflow_forces_cut_and_rejects_target_past_overflow() {
     let w_r2 = m.strict_window(ov_idx + 5, 2).unwrap();
     assert_eq!(w_r2.len(), 1);
     assert!(!w_r2.needs_cut);
+}
+
+#[tokio::test]
+async fn cross_node_rc_and_rr_for_update_key_baselines_validation() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store).await;
+    init(&s, &m).await;
+    let decision = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision }).await.unwrap();
+    let clock = ClockGuard {
+        identity: m.identity,
+        revision: 1,
+        exclusive: 50_000,
+    };
+    let inst = Uuid::new_v4();
+    let k1 = B::from_static(b"row_k1");
+    let k2 = B::from_static(b"row_k2");
+
+    // Helper to build a single-shard Step::Start with optional per-key baselines.
+    let make_step = |start: u64, writes: Vec<WriteOp>, key_baselines: BTreeMap<B, u64>| {
+        let plan = Plan {
+            id: Uuid::new_v4(),
+            tenant: 1,
+            start,
+            instance: inst,
+            round: 1,
+            schema: 1,
+            tables: vec![1],
+            guard: clock,
+            protocol: Protocol::One,
+            primary: m.group.id,
+            participants: BTreeMap::from([(
+                m.group.id,
+                Participant::new(m.group.uuid, 1, &writes).unwrap(),
+            )]),
+            created_ms: 1,
+            resolve_after_ms: 60_000,
+            key_baselines,
+        };
+        Step::Start {
+            plan,
+            writes,
+            expected_lsn: 0,
+            min_commit: 0,
+        }
+    };
+
+    // Another SQL node commits k1 and k2 at ts = 111 (after our BEGIN at start = 100).
+    let mut b1 = batch(1);
+    b1.timestamp = 111;
+    b1.writes = vec![
+        WriteOp::Put {
+            key: k1.clone(),
+            value: B::from_static(b"node2_v1"),
+        },
+        WriteOp::Put {
+            key: k2.clone(),
+            value: B::from_static(b"node2_k2"),
+        },
+    ];
+    step(&m, 4, Action::Batch(b1)).await.unwrap();
+
+    // 1. Unlocked RR write (start = 100, no key_baselines) MUST still fail with WriteConflict.
+    let mut rr_unlocked = make_step(
+        100,
+        vec![WriteOp::Put {
+            key: k1.clone(),
+            value: B::from_static(b"rr_unlocked"),
+        }],
+        BTreeMap::new(),
+    );
+    let probe_unlocked = m.prefetch_write(&rr_unlocked).await.unwrap();
+    assert!(matches!(
+        m.validate_transaction_with_probe(&mut rr_unlocked, Some(&probe_unlocked))
+            .await,
+        Err(E::WriteConflict(_))
+    ));
+    assert!(matches!(
+        m.validate_transaction(&mut rr_unlocked).await,
+        Err(E::WriteConflict(_))
+    ));
+
+    // 2. Cross-node READ COMMITTED (start = 100, stmt_ts baseline = 112 >= 111) MUST pass
+    //    validation (both with and without WriteProbe) and commit cleanly at min_commit > 112!
+    let mut rc_step = make_step(
+        100,
+        vec![WriteOp::Put {
+            key: k1.clone(),
+            value: B::from_static(b"rc_v2"),
+        }],
+        BTreeMap::from([(k1.clone(), 112)]),
+    );
+    let probe_rc = m.prefetch_write(&rc_step).await.unwrap();
+    m.validate_transaction_with_probe(&mut rc_step, Some(&probe_rc))
+        .await
+        .expect("RC write with stmt_ts baseline >= 111 must not spuriously conflict");
+    let Step::Start { min_commit: rc_commit_ts, .. } = &rc_step else {
+        unreachable!()
+    };
+    assert!(
+        *rc_commit_ts > 112,
+        "commit ts must advance past max key_baseline"
+    );
+    let ResultData::Transaction(rc_st) = step(&m, 5, Action::Transaction(Box::new(rc_step)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transaction result")
+    };
+    let committed_rc_ts = rc_st.verdict().unwrap().commit.unwrap();
+    assert_eq!(committed_rc_ts, 113);
+
+    // 3. True conflict: another tx started at 100 with stale baseline 112 for k1 MUST abort
+    //    now that k1 was committed at 113 > 112!
+    let mut stale_rc = make_step(
+        100,
+        vec![WriteOp::Put {
+            key: k1.clone(),
+            value: B::from_static(b"stale_rc"),
+        }],
+        BTreeMap::from([(k1.clone(), 112)]),
+    );
+    let probe_stale = m.prefetch_write(&stale_rc).await.unwrap();
+    assert!(matches!(
+        m.validate_transaction_with_probe(&mut stale_rc, Some(&probe_stale))
+            .await,
+        Err(E::WriteConflict(_))
+    ));
+    assert!(matches!(
+        m.validate_transaction(&mut stale_rc).await,
+        Err(E::WriteConflict(_))
+    ));
+
+    // 4. Cross-node RR + FOR UPDATE: k1 was locked & verified at 114 (>= 113), while k2 was NOT
+    //    locked (still baseline start=100 < 111). Writing BOTH must abort because k2 conflicts!
+    let mut mixed_step = make_step(
+        100,
+        vec![
+            WriteOp::Put {
+                key: k1.clone(),
+                value: B::from_static(b"rr_locked_k1"),
+            },
+            WriteOp::Put {
+                key: k2.clone(),
+                value: B::from_static(b"rr_unlocked_k2"),
+            },
+        ],
+        BTreeMap::from([(k1.clone(), 114)]),
+    );
+    let probe_mixed = m.prefetch_write(&mixed_step).await.unwrap();
+    assert!(matches!(
+        m.validate_transaction_with_probe(&mut mixed_step, Some(&probe_mixed))
+            .await,
+        Err(E::WriteConflict(_))
+    ));
+    assert!(matches!(
+        m.validate_transaction(&mut mixed_step).await,
+        Err(E::WriteConflict(_))
+    ));
+
+    // 5. Cross-node RR + FOR UPDATE writing ONLY the locked k1 (verified_ts = 114) commits cleanly!
+    let mut rr_for_update = make_step(
+        100,
+        vec![WriteOp::Put {
+            key: k1.clone(),
+            value: B::from_static(b"rr_for_update_v3"),
+        }],
+        BTreeMap::from([(k1.clone(), 114)]),
+    );
+    let probe_rr = m.prefetch_write(&rr_for_update).await.unwrap();
+    m.validate_transaction_with_probe(&mut rr_for_update, Some(&probe_rr))
+        .await
+        .expect("RR + FOR UPDATE write with verified_ts baseline >= 113 must pass");
+    step(&m, 6, Action::Transaction(Box::new(rr_for_update)))
+        .await
+        .unwrap();
+    let vis = m.cursor().visible_ts;
+    assert_eq!(
+        m.view().get_raw(&k1, vis).await.unwrap().unwrap(),
+        B::from_static(b"rr_for_update_v3")
+    );
+
+    // 6. Serde JSON backward compatibility: Plan without key_baselines field deserializes with empty map.
+    let plan_with_bl = Plan {
+        id: Uuid::new_v4(),
+        tenant: 1,
+        start: 100,
+        instance: inst,
+        round: 1,
+        schema: 1,
+        tables: vec![1],
+        guard: clock,
+        protocol: Protocol::One,
+        primary: m.group.id,
+        participants: BTreeMap::new(),
+        created_ms: 1,
+        resolve_after_ms: 60_000,
+        key_baselines: BTreeMap::new(),
+    };
+    let mut json_val = serde_json::to_value(&plan_with_bl).unwrap();
+    json_val.as_object_mut().unwrap().remove("key_baselines");
+    let decoded: Plan = serde_json::from_value(json_val).unwrap();
+    assert!(decoded.key_baselines.is_empty());
+    assert_eq!(decoded.conflict_baseline(b"any"), 100);
 }

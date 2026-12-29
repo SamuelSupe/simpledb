@@ -5,12 +5,16 @@ pub mod partition;
 pub mod schema;
 pub mod table_locks;
 pub mod tenant;
+pub use simpledb_txn as txn;
 pub use catalog::CatalogManager;
 pub use global_catalog::{
     GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta,
     MemoryGlobalCatalog, SchemaState,
 };
-pub use partition::{HashAlgo, PartitionPlacement, PartitionSpec, PartitionState, PartitionStrategy, RangePartitionDef};
+pub use partition::{
+    HashAlgo, ListPartitionDef, PartitionInfoRow, PartitionPlacement, PartitionSpec,
+    PartitionState, PartitionStrategy, RangeColumnsPartitionDef, RangeExpr, RangePartitionDef,
+};
 pub use schema::{
     ApiKeyRecord, CheckConstraintDef, ColumnDef, ColumnStats, DatabaseSchema, ForeignKeyDef,
     GeneratedColumnDef, HistBucket, IndexDef, IndexKind, IndexState, InvertedIndexOptions,

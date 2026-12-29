@@ -61,8 +61,29 @@ pub struct Plan {
     pub participants: BTreeMap<u64, Participant>,
     pub created_ms: u64,
     pub resolve_after_ms: u64,
+    /// Optional per-key write-conflict baselines (`key -> baseline_ts >= start`) populated for
+    /// cross-node `READ COMMITTED` (`stmt_ts`) and `REPEATABLE READ` + `FOR UPDATE`/`FOR SHARE`
+    /// (`verified_ts`). Keys absent from this map default to `self.start`.
+    #[serde(default)]
+    pub key_baselines: BTreeMap<B, u64>,
 }
 impl Plan {
+    /// Effective MVCC write-conflict baseline timestamp for `key` (always `>= self.start`).
+    #[inline]
+    pub fn conflict_baseline(&self, key: &[u8]) -> u64 {
+        self.key_baselines
+            .get(key)
+            .copied()
+            .map_or(self.start, |b| b.max(self.start))
+    }
+    /// Maximum conflict baseline across all keys in this plan (at least `self.start`).
+    #[inline]
+    pub fn max_conflict_baseline(&self) -> u64 {
+        self.key_baselines
+            .values()
+            .copied()
+            .fold(self.start, u64::max)
+    }
     pub fn digest(&self) -> R<[u8; 32]> {
         Ok(sum(&bincode::serialize(self).map_err(int_err)?))
     }
@@ -99,10 +120,11 @@ impl Plan {
                 != self.participants.len()
             || (self.protocol == Protocol::One) != (self.participants.len() == 1)
             || (mode == Mode::Strict && matches!(self.protocol, Protocol::Async | Protocol::AsyncOneRtt))
+            || self.key_baselines.values().any(|&b| b < self.start)
         {
             return Err(E::WriterFenced);
         }
-        self.guard.next_commit(self.start)?;
+        self.guard.next_commit(self.max_conflict_baseline())?;
         Ok(())
     }
     fn check_prepare(&self, member: &Participant, w: &Prepared, digest: [u8; 32]) -> R<()> {
@@ -134,7 +156,7 @@ impl Plan {
         if proofs.len() != self.participants.len() {
             return Err(reject("missing transaction participants"));
         }
-        let mut min = self.guard.next_commit(self.start)?;
+        let mut min = self.guard.next_commit(self.max_conflict_baseline())?;
         for (id, p) in &self.participants {
             let w = proofs
                 .get(id)
@@ -685,26 +707,56 @@ impl DataMachine {
             (a.core.clone(), cur.visible_lsn, cur.visible_ts)
         };
         let conflict = if writes.len() == 1 {
-            core.read_entry(writes[0].key(), visible_ts)
-                .await
-                .ok()?
-                .is_some_and(|(ts, _)| ts > plan.start)
+            let baseline = plan.conflict_baseline(writes[0].key());
+            visible_ts > baseline
+                && core
+                    .read_entry(writes[0].key(), visible_ts)
+                    .await
+                    .ok()?
+                    .is_some_and(|(ts, _)| ts > baseline)
         } else if writes.len() <= 32 {
-            let checks = writes.iter().map(|w| core.read_entry(w.key(), visible_ts));
-            futures::future::try_join_all(checks)
-                .await
-                .ok()?
-                .into_iter()
-                .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
+            let to_check: Vec<(&WriteOp, u64)> = writes
+                .iter()
+                .filter_map(|w| {
+                    let b = plan.conflict_baseline(w.key());
+                    (visible_ts > b).then_some((w, b))
+                })
+                .collect();
+            if to_check.is_empty() {
+                false
+            } else {
+                let checks = to_check
+                    .iter()
+                    .map(|(w, _)| core.read_entry(w.key(), visible_ts));
+                futures::future::try_join_all(checks)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .zip(to_check.iter())
+                    .any(|(r, &(_, b))| r.is_some_and(|(ts, _)| ts > b))
+            }
         } else {
             let mut hit = false;
             for chunk in writes.chunks(32) {
-                let checks = chunk.iter().map(|w| core.read_entry(w.key(), visible_ts));
+                let to_check: Vec<(&WriteOp, u64)> = chunk
+                    .iter()
+                    .filter_map(|w| {
+                        let b = plan.conflict_baseline(w.key());
+                        (visible_ts > b).then_some((w, b))
+                    })
+                    .collect();
+                if to_check.is_empty() {
+                    continue;
+                }
+                let checks = to_check
+                    .iter()
+                    .map(|(w, _)| core.read_entry(w.key(), visible_ts));
                 if futures::future::try_join_all(checks)
                     .await
                     .ok()?
                     .into_iter()
-                    .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
+                    .zip(to_check.iter())
+                    .any(|(r, &(_, b))| r.is_some_and(|(ts, _)| ts > b))
                 {
                     hit = true;
                     break;
@@ -765,7 +817,7 @@ impl DataMachine {
         }
         *expected_lsn = cur.lsn;
         *min_commit = plan.guard.next_commit(
-            plan.start
+            plan.max_conflict_baseline()
                 .max(cur.timestamp)
                 .max(core.lock_table.max_read_ts()),
         )?;
@@ -885,7 +937,7 @@ impl DataMachine {
         }
         *expected_lsn = cur.lsn;
         *min_commit = plan.guard.next_commit(
-            plan.start
+            plan.max_conflict_baseline()
                 .max(cur.timestamp)
                 .max(core.lock_table.max_read_ts()),
         )?;
@@ -924,24 +976,36 @@ impl DataMachine {
                 }
             } else if writes.len() <= 1 {
                 for w in writes.iter() {
-                    if core
-                        .read_entry(w.key(), cur.visible_ts)
-                        .await?
-                        .is_some_and(|(ts, _)| ts > plan.start)
+                    let baseline = plan.conflict_baseline(w.key());
+                    if cur.visible_ts > baseline
+                        && core
+                            .read_entry(w.key(), cur.visible_ts)
+                            .await?
+                            .is_some_and(|(ts, _)| ts > baseline)
                     {
                         return Err(reject("key changed after transaction snapshot"));
                     }
                 }
             } else {
-                let checks = writes
+                let to_check: Vec<(&WriteOp, u64)> = writes
                     .iter()
-                    .map(|w| core.read_entry(w.key(), cur.visible_ts));
-                let results = futures::future::try_join_all(checks).await?;
-                if results
-                    .into_iter()
-                    .any(|r| r.is_some_and(|(ts, _)| ts > plan.start))
-                {
-                    return Err(reject("key changed after transaction snapshot"));
+                    .filter_map(|w| {
+                        let b = plan.conflict_baseline(w.key());
+                        (cur.visible_ts > b).then_some((w, b))
+                    })
+                    .collect();
+                if !to_check.is_empty() {
+                    let checks = to_check
+                        .iter()
+                        .map(|(w, _)| core.read_entry(w.key(), cur.visible_ts));
+                    let results = futures::future::try_join_all(checks).await?;
+                    if results
+                        .into_iter()
+                        .zip(to_check.iter())
+                        .any(|(r, &(_, b))| r.is_some_and(|(ts, _)| ts > b))
+                    {
+                        return Err(reject("key changed after transaction snapshot"));
+                    }
                 }
             }
         }
@@ -1018,7 +1082,7 @@ impl DataMachine {
                     || cur.closing.is_some()
                     || p.round != cur.round
                     || expected_lsn != cur.lsn
-                    || min_commit <= cur.timestamp.max(p.start)
+                    || min_commit <= cur.timestamp.max(p.max_conflict_baseline())
                     || p.guard.next_commit(min_commit - 1)? != min_commit
                     || cur
                         .clock
