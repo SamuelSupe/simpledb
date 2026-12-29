@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>分区与分布式事务 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.4 开发文档 · 应用开发 · 分区与分布式事务">
+  <meta name="description" content="SimpleDB v2.5.5 开发文档 · 应用开发 · 分区与分布式事务">
   <link rel="alternate" hreflang="en" href="en/docs/transactions.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.4</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.5</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" aria-current="page">分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -61,36 +61,58 @@
   <span class="hljs-attr">--file</span> deploy/native/cluster.example.json \
   <span class="hljs-attr">--node-id</span> 1 \
   <span class="hljs-attr">--peer-key</span> /tmp/peer.key</code></pre></div><p>更多关于 S3 <code>balanced</code>/<code>strict</code> 模式、mTLS、扩缩容、成员变更与灾备恢复的内容见 <a href="docs/cluster.html">NATIVE_CLUSTER.md</a> 与 <a href="docs/kubernetes.html">NATIVE_OPERATIONS.md</a>。</p>
-<h2 id="part-2">分区表 DDL 与全局唯一索引</h2>
-<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 1. HASH / RANGE 分区建表（支持 PARTITION GROUP 共置以加速同构 Join）</span>
+<h2 id="part-2">分区表 DDL、分区管理与分布式执行计划</h2>
+<div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 1. HASH / KEY / RANGE / 多列 RANGE COLUMNS / LIST 分区建表（支持分区表 AUTO_INCREMENT 与 PARTITION GROUP 共置）</span>
 <span class="hljs-keyword">CREATE TABLE</span> accounts (
-  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span> AUTO_INCREMENT,
   email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">128</span>) <span class="hljs-keyword">NOT NULL</span>,
   balance <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span>
 ) <span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> HASH(id) PARTITIONS <span class="hljs-number">12</span>;
 
 <span class="hljs-keyword">CREATE TABLE</span> orders (
-  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>,
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span>,
   region <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">32</span>) <span class="hljs-keyword">NOT NULL</span>,
-  amount <span class="hljs-type">DECIMAL</span>(<span class="hljs-number">18</span>, <span class="hljs-number">2</span>) <span class="hljs-keyword">NOT NULL</span>
-) <span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> <span class="hljs-keyword">RANGE</span>(id) (
-  <span class="hljs-keyword">PARTITION</span> p0 <span class="hljs-keyword">VALUES</span> LESS THAN (<span class="hljs-number">1000000</span>),
-  <span class="hljs-keyword">PARTITION</span> p1 <span class="hljs-keyword">VALUES</span> LESS THAN MAXVALUE
+  order_date <span class="hljs-type">DATE</span> <span class="hljs-keyword">NOT NULL</span>,
+  amount <span class="hljs-type">DECIMAL</span>(<span class="hljs-number">18</span>, <span class="hljs-number">2</span>) <span class="hljs-keyword">NOT NULL</span>,
+  <span class="hljs-keyword">PRIMARY KEY</span> (id, order_date)
+) <span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> <span class="hljs-keyword">RANGE</span>(<span class="hljs-keyword">YEAR</span>(order_date)) (
+  <span class="hljs-keyword">PARTITION</span> p2025 <span class="hljs-keyword">VALUES</span> LESS THAN (<span class="hljs-number">2026</span>),
+  <span class="hljs-keyword">PARTITION</span> p2026 <span class="hljs-keyword">VALUES</span> LESS THAN (<span class="hljs-number">2027</span>)
 );
 
-<span class="hljs-comment">-- 2. 创建全局唯一二级索引（自动在线回填，并通过 2PC 与基表原子维护）</span>
-<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">GLOBAL</span> <span class="hljs-keyword">UNIQUE</span> INDEX uq_accounts_email <span class="hljs-keyword">ON</span> accounts (email);
+<span class="hljs-keyword">CREATE TABLE</span> regional_events (
+  region <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">16</span>) <span class="hljs-keyword">NOT NULL</span>,
+  id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span>,
+  payload JSON,
+  <span class="hljs-keyword">PRIMARY KEY</span> (region, id)
+) <span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> LIST COLUMNS(region) (
+  <span class="hljs-keyword">PARTITION</span> p_east <span class="hljs-keyword">VALUES</span> <span class="hljs-keyword">IN</span> (<span class="hljs-string">&#x27;cn-east&#x27;</span>, <span class="hljs-string">&#x27;ap-east&#x27;</span>),
+  <span class="hljs-keyword">PARTITION</span> p_west <span class="hljs-keyword">VALUES</span> <span class="hljs-keyword">IN</span> (<span class="hljs-string">&#x27;us-west&#x27;</span>, <span class="hljs-string">&#x27;eu-west&#x27;</span>)
+);
 
-<span class="hljs-comment">-- 3. 查看分区分布与分布式执行计划</span>
+<span class="hljs-comment">-- 2. 创建分区同位 LOCAL 二级索引，与基表行同分片路由（支持并发流量下的安全 DDL）</span>
+<span class="hljs-keyword">CREATE</span> INDEX idx_orders_region <span class="hljs-keyword">ON</span> orders (region);
+
+<span class="hljs-comment">-- 3. 在线管理分区生命周期（ADD / TRUNCATE / DROP PARTITION）</span>
+<span class="hljs-keyword">ALTER TABLE</span> orders <span class="hljs-keyword">ADD</span> <span class="hljs-keyword">PARTITION</span> (<span class="hljs-keyword">PARTITION</span> p2027 <span class="hljs-keyword">VALUES</span> LESS THAN (<span class="hljs-number">2028</span>));
+<span class="hljs-keyword">ALTER TABLE</span> orders <span class="hljs-keyword">TRUNCATE</span> <span class="hljs-keyword">PARTITION</span> p2025;
+<span class="hljs-keyword">ALTER TABLE</span> orders <span class="hljs-keyword">DROP</span> <span class="hljs-keyword">PARTITION</span> p2025;
+
+<span class="hljs-comment">-- 4. 查看分区分布、保留 PARTITION BY 的建表语句与分布式执行计划</span>
 <span class="hljs-keyword">SHOW</span> PARTITIONS <span class="hljs-keyword">FROM</span> accounts;
-EXPLAIN DISTRIBUTED <span class="hljs-keyword">SELECT</span> region, <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>), <span class="hljs-built_in">SUM</span>(amount) <span class="hljs-keyword">FROM</span> orders <span class="hljs-keyword">GROUP</span> <span class="hljs-keyword">BY</span> region <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> <span class="hljs-built_in">SUM</span>(amount) <span class="hljs-keyword">DESC</span> LIMIT <span class="hljs-number">10</span>;</code></pre></div><h2 id="part-3">跨分片强原子 2PC / Async Commit 与透明全局 SQL</h2>
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">CREATE TABLE</span> orders;
+EXPLAIN DISTRIBUTED <span class="hljs-keyword">SELECT</span> region, <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>), <span class="hljs-built_in">SUM</span>(amount) <span class="hljs-keyword">FROM</span> orders <span class="hljs-keyword">GROUP</span> <span class="hljs-keyword">BY</span> region <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> <span class="hljs-built_in">SUM</span>(amount) <span class="hljs-keyword">DESC</span> LIMIT <span class="hljs-number">10</span>;</code></pre></div><blockquote>
+<p>[!NOTE]
+<strong>原生 Multi-Raft 未实现的遗留分区命令</strong>：<code>CREATE GLOBAL [UNIQUE] INDEX</code> 与 <code>SPLIT PARTITION</code> 在原生 Multi-Raft 集群中未实现（执行将返回 <code>ERR 1235 Unsupported</code>）。请使用分区同位 <code>LOCAL</code> 二级索引（或将分区键纳入唯一键）以及 <code>ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION</code> 管理分区；<code>EXPLAIN DISTRIBUTED</code> 已完整接线，可直接用于查看下推、透传或回退执行计划。</p>
+</blockquote>
+<h2 id="part-3">跨分片强原子 2PC / Async Commit、分布式锁与透明全局 SQL</h2>
 <ul>
-<li><strong>统一隔离级别语义</strong>：单机与分布式路径统一支持 <code>ReadCommitted</code>、<code>RepeatableRead</code>（默认）与 <code>StrictSnapshot</code>，均保证读取自身写入、一致的锁定读行为与逐 Key 并发写冲突保护。</li>
+<li><strong>隔离级别、分布式行锁与死锁语义</strong>：单机与分布式路径统一支持 <code>ReadCommitted</code>、<code>RepeatableRead</code>（默认）与 <code>StrictSnapshot</code>（汇报为 <code>STRICT-SNAPSHOT</code>），并<strong>明确拒绝 <code>SERIALIZABLE</code>（<code>ERR 1235</code>）</strong>。<code>SELECT ... FOR UPDATE</code> / <code>FOR SHARE</code> / <code>LOCK IN SHARE MODE</code> / <code>NOWAIT</code> / <code>SKIP LOCKED</code> 由目标键所属 <strong>Data Raft 组 Leader</strong> 仅通过内部 mTLS peer RPC 跨节点协调（默认 60 秒租约并按 <code>ttl / 3</code> 自动续租，未匹配分区 fail-closed 拒绝，遵循 <code>innodb_lock_wait_timeout</code>）；提交 <code>Plan</code> 携带逐键冲突基线，保障跨节点 <code>READ COMMITTED</code> 与 <code>REPEATABLE READ + FOR UPDATE</code> 的一致性。交互式事务死锁（<code>ERR 1213</code>）触发 InnoDB 兼容的全事务回滚；<code>REPEATABLE READ</code> 下无锁并发写同一行遵循 MVCC 首次提交者胜出（<code>ERR 1020</code>），不实现 InnoDB 间隙锁。</li>
 <li><strong>原子批量事务（<code>/v1/tx/batch</code>）</strong>：单分片自动走 <strong>1PC 快速路径</strong>；跨分片自动走 <strong>Percolator 2PC / Async Commit</strong>，自动附带 <code>X-SimpleDB-Tx-Id</code> 原子回执并支持 <code>Idempotency-Key</code> 幂等重放与崩溃锁恢复。</li>
 <li><strong>交互式分布式事务（<code>POST /v1/tx/begin</code>）</strong>：支持 <code>repeatable_read</code>、<code>strict_snapshot</code> 与 <code>read_committed</code>；非索引列主键点更新走零解码原地行补丁，跨分片 2PC 后台收敛自动合批。</li>
-<li><strong>分区同位 <code>LOCAL</code> 二级索引与透明全局 SQL</strong>：非唯一 <code>LOCAL</code> B-Tree 二级索引与基表行同分片路由，消除批量写入与单分区 DML 的跨分片 2PC，Range 分区精确等值索引查询按分区顺序单分片短路；支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 <code>copr_cache</code>）、批量 <code>IN (...)</code> 主键查、PK 正/倒序 <code>LIMIT</code> 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。</li>
+<li><strong>分区同位 <code>LOCAL</code> 二级索引、透明全局 SQL 与统一回退</strong>：非唯一 <code>LOCAL</code> B-Tree 二级索引与基表行同分片路由，消除批量写入与单分区 DML 的跨分片 2PC，Range 分区精确等值索引查询按分区顺序单分片短路；支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 <code>copr_cache</code>）、批量 <code>IN (...)</code> 主键查、PK 正/倒序 <code>LIMIT</code> 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束）、两阶段分布式聚合（含 <code>BIT_AND</code>/<code>BIT_OR</code>/<code>BIT_XOR</code>）与局部 Top-K 归并，以及外置大 JSONB Blob 异步解析；对于暂未下推的复杂分区表读查询，原生路由执行器自动在 QoS 配额下回退到 <code>SqlEngine</code>-over-<code>Store</code> 统一执行。</li>
 <li><strong>高吞吐批量写入</strong>：批量 <code>INSERT</code> 经快速直写路径（<code>FastBatchWave</code> 多批合包与单锁 SST 范围存在性裁剪）在分片 Leader 原子校验唯一键，支持含 <code>STORED</code> JSON 生成列与同位二级 B-Tree / JSON 倒排索引的表（批量预热路径字典）。</li>
-<li><strong>历史版本与 S3 灾备</strong>：历史 MVCC 水位通过 <code>simpledb cluster gc-native</code> 管理，全簇备份校验与恢复通过 <code>verify-native-base</code> / <code>inspect-archive</code> / <code>restore-native</code> 执行。</li>
+<li><strong>历史版本、逻辑导出与 S3 灾备</strong>：历史 MVCC 水位通过 <code>simpledb cluster gc-native</code> 管理，原生节点支持 <code>/v1/dump/sessions</code>（含分区表）与 <code>mysqldump --single-transaction</code>，全簇备份校验与重建通过 <code>verify-native-base</code> / <code>inspect-archive</code> / <code>restore-native</code> 执行。</li>
 </ul>
 
           </article>
@@ -99,11 +121,11 @@ EXPLAIN DISTRIBUTED <span class="hljs-keyword">SELECT</span> region, <span class
             <a rel="next" href="docs/api.html">下一篇<strong>HTTP API 参考</strong></a>
           </nav>
         </main>
-        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/transactions.html#part-1">启动 3 节点原生 Multi-Raft 集群</a><a href="docs/transactions.html#part-2">分区表 DDL 与全局唯一索引</a><a href="docs/transactions.html#part-3">跨分片强原子 2PC / Async Commit 与透明全局 SQL</a></nav>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/transactions.html#part-1">启动 3 节点原生 Multi-Raft 集群</a><a href="docs/transactions.html#part-2">分区表 DDL、分区管理与分布式执行计划</a><a href="docs/transactions.html#part-3">跨分片强原子 2PC / Async Commit、分布式锁与透明全局 SQL</a></nav>
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.4</a>
+  <a href="changelog.html">v2.5.5</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog class="search-dialog" aria-label="搜索文档">

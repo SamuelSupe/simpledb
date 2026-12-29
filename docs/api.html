@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>HTTP API 参考 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.4 开发文档 · 应用开发 · HTTP API 参考">
+  <meta name="description" content="SimpleDB v2.5.5 开发文档 · 应用开发 · HTTP API 参考">
   <link rel="alternate" hreflang="en" href="en/docs/api.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.4</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.5</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" aria-current="page">HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -98,9 +98,13 @@
 <td data-label="方向">请求/响应</td>
 <td data-label="说明">W3C 分布式链路追踪透传与返回 Trace ID。</td>
 </tr>
-<tr><td data-label="Header"><code>Accept: application/x-simpledb-bin</code></td>
+<tr><td data-label="Header"><code>Accept: application/vnd.simpledb.bin-v3</code> / <code>application/vnd.simpledb.multi-v2</code></td>
 <td data-label="方向">请求</td>
-<td data-label="说明">可选的紧凑二进制响应协商头。对 <code>/v1/query</code> 与 <code>/v1/execute</code> 单条成功结果返回紧凑内联编码；错误、多语句脚本或旧版服务端自动回退 JSON（<code>simpledb-mysql-proxy</code> 默认启用）。</td>
+<td data-label="说明">可选的紧凑二进制响应协商头：<code>SDB3</code>（<code>bin-v3</code>）用于 <code>/v1/query</code> 与 <code>/v1/execute</code> 单条成功结果，<code>SDM2</code>（<code>multi-v2</code>）用于多语句 <code>/v1/query</code> 与 <code>/v1/tx/batch</code> 结果，均在响应体中无损承载 <code>rows_changed</code>、任意大小 <code>warnings</code> 与 <code>tx_committed_implicitly</code>（兼容旧版 <code>application/x-simpledb-bin</code>；错误响应回退 JSON，<code>simpledb-mysql-proxy</code> 默认启用）。</td>
+</tr>
+<tr><td data-label="Header"><code>X-SimpleDB-Error-Kind</code></td>
+<td data-label="方向">响应</td>
+<td data-label="说明">机器可读的结构化错误分类标签（同步写入 JSON <code>error.kind</code> 字段，如 <code>payload_too_large</code>、<code>deadlock</code>、<code>write_conflict</code>、<code>generation_mismatch</code>）。</td>
 </tr>
 <tr><td data-label="Header"><code>X-DB-No-Receipt</code></td>
 <td data-label="方向">请求</td>
@@ -111,7 +115,8 @@
 <td data-label="说明">当前响应对应的 LSN、节点角色与耗时（ms）。</td>
 </tr>
 </tbody>
-</table></div><p>自动提交写入、预处理写入、批量事务和读写事务提交返回的 <code>X-SimpleDB-Tx-Id</code> 可用于查证原提交，即使写入匹配了 0 行。每笔独立提交应使用不同的事务 ID。命中幂等回执时，响应带有 <code>X-Idempotency-Replayed: true</code>，并沿用首次提交时记录的事务 ID。重试时传入的新 ID 不会产生第二笔提交。旧回执未保存事务 ID 时，重放响应省略该头。</p>
+</table></div><p>请求体大小上限由 <code>ServerOptions.max_query_body_bytes</code>（默认 <code>72 MiB</code>，统一覆盖 <code>/v1/query</code>、<code>/v1/query/batch</code>、<code>/v1/query/stream</code>、<code>/v1/prepare</code>、<code>/v1/execute</code> 与 <code>/v1/tx/batch</code>）与 <code>ServerOptions.max_compressed_body_bytes</code>（默认 <code>16 MiB</code>）配置，超限统一返回 HTTP <code>413</code>（<code>errno 1153</code>、<code>error.kind = &quot;payload_too_large&quot;</code>）。</p>
+<p>自动提交写入、预处理写入、批量事务和读写事务提交返回的 <code>X-SimpleDB-Tx-Id</code> 可用于查证原提交，即使写入匹配了 0 行。每笔独立提交应使用不同的事务 ID。命中幂等回执时，响应带有 <code>X-Idempotency-Replayed: true</code>，并沿用首次提交时记录的事务 ID。重试时传入的新 ID 不会产生第二笔提交。旧回执未保存事务 ID 时，重放响应省略该头。</p>
 <p>事务状态回执从生成起有效 5 分钟。遇到提交结果未知时，尽快用原 <code>X-SimpleDB-Tx-Id</code> 查证。<code>committed</code> 返回 <code>commit_lsn</code>，<code>expired</code> 表示回执已过期，<code>not_found</code> 表示当前未查到回执。后两种状态都不能证明事务已回滚。请结合原幂等键和业务数据核对，避免重复写入。</p>
 <p>单机在线建索引的同步回执对应索引进入 <code>Ready</code> 的提交。异步回执对应建索引任务被接受的提交。通过 <code>GET /v1/admin/jobs/indexes</code> 确认后台回填结果。</p>
 <p>没有绑定参数的简单单表点查、更新和删除可以复用执行计划。例如，<code>SELECT n FROM slots WHERE id=1</code> 和 <code>SELECT n FROM slots WHERE id=22</code> 仅在末尾整数等值条件上不同。解析器确认该位置是点操作的查找值后，执行器每次单独绑定本次的值，仍按租户、数据库和表结构版本校验计划。事务批次中的每条语句也适用这一优化。显式参数与预处理语句沿用原调用方式。</p>
@@ -150,7 +155,7 @@
 <td data-label="说明">固定持久化快照的分批逻辑导出会话：复用 <code>pin_snapshot</code> 防 Compaction 回收，按主键/隐式 <code>_rowid</code> 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照</td>
 </tr>
 <tr><td data-label="方法与路径"><code>POST / GET /v1/prepare</code> · <code>DELETE /v1/prepare/{stmt_id}</code></td>
-<td data-label="说明">服务端 Prepared Statement 缓存注册、列出与释放</td>
+<td data-label="说明">由 AST + Schema Binder 驱动的服务端 Prepared Statement 注册（准备阶段校验表/列与 RBAC 权限）、列出与释放</td>
 </tr>
 <tr><td data-label="方法与路径"><code>POST /v1/execute</code></td>
 <td data-label="说明">按 <code>stmt_id</code> 与 <code>params</code> 执行已缓存的 Prepared Statement</td>
@@ -322,7 +327,7 @@ curl <span class="hljs-attr">-sS</span> <span class="hljs-attr">-X</span> POST h
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.4</a>
+  <a href="changelog.html">v2.5.5</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog class="search-dialog" aria-label="搜索文档">

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>Multi-Raft 集群 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.4 开发文档 · 部署与运维 · Multi-Raft 集群">
+  <meta name="description" content="SimpleDB v2.5.5 开发文档 · 部署与运维 · Multi-Raft 集群">
   <link rel="alternate" hreflang="en" href="en/docs/cluster.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.4</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.5</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" aria-current="page">Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -91,6 +91,14 @@ simpledb cluster gc-native <span class="hljs-string">&quot;<span class="hljs-var
 <p>Balanced 小事务沿用 <code>DistributedConfig</code> 的键数及次级键字节限制。当前选择在 primary 已经同步持久化唯一决定之后异步完成次级，未决项保留到全部次级返回应用位置。这样无法用“全部参与者仍持锁”推导灾备成功。Strict 在预写前选择普通 2PC。内部 <code>Applied</code> 可驱动次级，外部结果由 <code>client_decision</code> 检查全局清单覆盖。缺证据返回结果未知，未发布写集仍阻止冲突。事务超时后须使用原事务标识或原幂等键查证。</p>
 <p><code>Replay</code> 区分租户和请求主体，路径、数据库、事务与请求体进入摘要。结果与业务数据共用提交决定，采用既有过期格式。重新绑定节点不改变归属。</p>
 <p>单独更新表统计信息时，自动采样和 <code>ANALYZE TABLE</code> 通过默认数据组提交，不推进集群表结构版本。读统计时按快照比较数据组中的值和 M 中的历史记录，兼容原有归档。表结构变更对旧统计的清理仍与 DDL 一起提交。</p>
+<h3>分布式锁、隔离级别与分区 SQL 边界</h3>
+<ul>
+<li><strong>跨节点分布式行锁</strong>：<code>SELECT ... FOR UPDATE</code>、<code>FOR SHARE</code>、<code>LOCK IN SHARE MODE</code>、<code>NOWAIT</code> 与 <code>SKIP LOCKED</code> 由目标键所属 <strong>Data Raft 组 Leader</strong> 统一协调（仅经节点内部 mTLS peer RPC 监听端口通信，<strong>不暴露</strong>于对外 SQL HTTP 监听器；本机 Leader 走零跳快路径，切主时自动重定向，未匹配分区的键按 fail-closed 报错拒绝，并受 Raft 任期围栏、60 秒默认租约、后台 <code>ttl / 3</code> 自动续租与有界异步释放重试保护，租约时长可通过 <code>SIMPLEDB_LOCK_LEASE_TTL_MS</code> 调整），并遵循会话/事务级 <code>innodb_lock_wait_timeout</code>（默认 5 秒）。<code>LOCK TABLES</code> 表锁与 <code>GET_LOCK()</code> 命名咨询锁目前仍为当前服务节点/会话局部状态。</li>
+<li><strong>跨节点逐键冲突基线与隔离语义</strong>：原生提交 <code>Plan</code> 可选携带每键冲突基线（<code>key_baselines</code>），使 <code>DataMachine</code> 按 <code>ts &gt; key_baseline.unwrap_or(plan.start)</code> 校验写冲突，从而跨节点正确支持 <strong><code>READ COMMITTED</code></strong>（按语句观测版本校验）与 <strong><code>REPEATABLE READ + FOR UPDATE</code></strong>（按显式锁定并刷新的版本校验），避免跨节点误报 <code>ERR 1020</code>。<code>REPEATABLE READ</code> 下无锁并发修改同一行仍遵循 MVCC 快照隔离首次提交者胜出（<code>ERR 1020</code>），不实现 InnoDB 间隙锁（Gap/Next-Key Lock）；<code>StrictSnapshot</code> 通过 <code>STRICT-SNAPSHOT</code> 汇报与往返设置（不再伪装为 <code>SERIALIZABLE</code>），而 <strong><code>SERIALIZABLE</code> 被显式拒绝（<code>ERR 1235</code>）</strong>，不会静默降级为快照隔离；交互式事务中途发生死锁（<code>ERR 1213</code>）时自动回滚并终止整个事务。</li>
+<li><strong>分区表能力与 <code>EXPLAIN DISTRIBUTED</code></strong>：原生集群支持 <code>HASH</code> / <code>KEY</code> / <code>RANGE</code>（含 <code>YEAR()</code>/<code>TO_DAYS()</code>/<code>UNIX_TIMESTAMP()</code>）、多列 <code>RANGE COLUMNS</code> 与 <code>LIST</code> / <code>LIST COLUMNS</code> 分区（单表统一上限 <code>MAX_PARTITIONS = 8192</code>）、分区表 <code>AUTO_INCREMENT</code>、分区同位 <code>LOCAL</code> 二级索引（<code>CREATE INDEX</code>）、<code>ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION</code>、<code>SHOW CREATE TABLE</code> 完整保留 <code>PARTITION BY</code>、以及并发读写期间的安全 DDL（借助目录快照围栏）。<code>EXPLAIN DISTRIBUTED</code> 已在原生 SQL 执行器完整接线，可展示下推、透传或回退计划；对尚不支持下推的复杂分区表只读查询，原生执行器自动在 QoS 内存限额保护下走 <code>SqlEngine</code>-over-<code>Store</code> 统一回退路径。</li>
+<li><strong>明确未实现的遗留分区命令</strong>：<code>CREATE GLOBAL [UNIQUE] INDEX</code> 与 <code>SPLIT PARTITION</code> 在原生 Multi-Raft 集群中未实现（执行将返回 <code>ERR 1235 Unsupported</code>）。请改用分区同位 <code>LOCAL</code> 二级索引（或在唯一键中包含分区键），并通过 <code>ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION</code> 管理分区生命周期。</li>
+<li><strong>逻辑导出与 <code>mysqldump</code></strong>：原生 SQL 节点已开放 <code>/v1/dump/sessions</code>（支持导出分区表并保留 <code>PARTITION BY</code> DDL），通过 <code>simpledb-mysql-proxy</code> 可运行 <code>mysqldump --single-transaction</code>；全簇灾备与跨代际重建仍以本文所述的 S3 归档链路（<code>verify-native-base</code> / <code>inspect-archive</code> / <code>restore-native</code>）为准。</li>
+</ul>
 <h2 id="part-8">Balanced 增量备份与滚动基线</h2>
 <p>每次关轮都会固定 M 的位置、逻辑时间、目录和全组集合。数据组冻结旧轮次的新操作。协调器先查清所有未决项，再逐组封闭，包括无写入的组。首版选择把完成次级也放在封闭前，减少补充记录的状态数。新轮次可在上一轮上传期间继续使用本地多数派。归档卡住时系统仅保留一个已封闭、待发布的轮次，后续增量留在 Raft 日志中。<code>dr.interval_ms</code> 是尝试间隔，不能据此承诺实际 RPO。</p>
 <ul>
@@ -503,7 +511,7 @@ simpledb cluster membership <span class="hljs-string">&quot;<span class="hljs-va
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.4</a>
+  <a href="changelog.html">v2.5.5</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog class="search-dialog" aria-label="搜索文档">

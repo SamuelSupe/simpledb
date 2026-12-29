@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>SQL 与 JSONB · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.4 开发文档 · 应用开发 · SQL 与 JSONB">
+  <meta name="description" content="SimpleDB v2.5.5 开发文档 · 应用开发 · SQL 与 JSONB">
   <link rel="alternate" hreflang="en" href="en/docs/sql.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.4</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.5</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" aria-current="page">SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" >MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -52,14 +52,27 @@
   salary <span class="hljs-type">DECIMAL</span>(<span class="hljs-number">12</span>, <span class="hljs-number">2</span>) <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">CHECK</span> (salary <span class="hljs-operator">&gt;</span> <span class="hljs-number">0</span>),
   <span class="hljs-keyword">FOREIGN KEY</span> (dept_id) <span class="hljs-keyword">REFERENCES</span> departments(id) <span class="hljs-keyword">ON</span> <span class="hljs-keyword">DELETE</span> CASCADE <span class="hljs-keyword">ON</span> <span class="hljs-keyword">UPDATE</span> RESTRICT
 );</code></pre></div><ul>
-<li>支持 <code>CHECK</code> 约束与外键 <code>RESTRICT</code> / <code>NO ACTION</code> / <code>CASCADE</code> / <code>SET NULL</code> 递归级联。</li>
-<li>支持 <code>utf8mb4_bin</code>、<code>utf8mb4_general_ci</code>、<code>utf8mb4_unicode_ci</code> 与查询内显式 <code>COLLATE</code>。</li>
+<li>支持 <code>CHECK</code> 约束（含 <code>NOT ENFORCED</code>）与外键 <code>RESTRICT</code> / <code>NO ACTION</code> / <code>CASCADE</code> / <code>SET NULL</code> 递归级联（支持会话级 <code>SET FOREIGN_KEY_CHECKS=0</code> 临时跳过外键检查，并在子表外键列上自动建立非唯一 B-Tree 索引；<code>ON DELETE/UPDATE SET DEFAULT</code> 与跨分片外键会被明确拒绝）。</li>
+<li><strong>字符集与排序规则（Collation）</strong>：
+<ul>
+<li>新建表的文本与枚举列默认采用 <code>utf8mb4_general_ci</code>（<code>PAD SPACE</code>，大小写与重音不敏感）；已有表保留元数据中存储的排序规则。</li>
+<li>支持基于 <strong>CLDR 30.0.3 / MySQL 8.4</strong> 的完整多级 <strong>UCA 9.0.0</strong> 排序引擎：<code>utf8mb4_0900_ai_ci</code>（重音+大小写不敏感、<code>NO PAD</code>，如 <code>'e' = 'é'</code>、<code>'ß' = 'ss'</code>、<code>'a' &lt;&gt; 'a '</code>）、<code>utf8mb4_0900_as_ci</code> / <code>utf8mb4_0900_as_cs</code> / <code>utf8mb4_0900_bin</code>（<code>NO PAD</code>）；</li>
+<li>支持 <code>utf8mb4_unicode_ci</code> / <code>utf8mb4_unicode_520_ci</code>（UCA 主权重重音+大小写不敏感、<code>PAD SPACE</code>）、<code>utf8mb4_bin</code>（大小写敏感、<code>PAD SPACE</code>）、独立 <code>utf8mb3</code> 排序规则（<code>utf8mb3_general_ci</code> / <code>utf8mb3_bin</code> / <code>utf8mb3_unicode_ci</code> / <code>utf8mb3_unicode_520_ci</code>）、<code>gbk_chinese_ci</code> / <code>gbk_bin</code>（中文排序，亦可用 <code>ORDER BY CONVERT(fileName USING gbk), id</code>）、官方权重表 <code>latin1_swedish_ci</code> / <code>latin1_general_ci</code> / <code>latin1_general_cs</code> / <code>latin1_bin</code>、<code>ascii_general_ci</code> / <code>ascii_bin</code> 与 <code>binary</code>。</li>
+<li>严格校验 <code>COLLATE</code> 与 <code>CHARACTER SET</code>：未知排序规则名报错 <strong>errno <code>1273 (HY000)</code></strong>（不再静默回退），不兼容的显式排序规则混用报错 <strong>errno <code>1267 (HY000)</code></strong>；表/列级 <code>DEFAULT CHARSET</code> 与 <code>COLLATE</code> 均校验兼容性。底层统一使用 UTF-8 编码存储。</li>
 </ul>
-<p>新建表的文本和枚举列默认使用 MySQL 5.7 的 <code>utf8mb4_general_ci</code> 权重进行比较、唯一性检查和排序。标识符需要区分大小写时可显式声明 <code>COLLATE utf8mb4_bin</code>。已有表沿用元数据中保存的排序规则。中文列表可用 <code>ORDER BY CONVERT(fileName USING gbk), id</code>，其中 <code>id</code> 用来固定同权重文件名的分页顺序。MySQL 的 TINY、MEDIUM 和 LONG 文本及二进制大对象声明分别映射到 SimpleDB 的 TEXT 和 BLOB 存储类型。</p>
-<p><code>ENUM('refused','completed')</code> 读回成员文本，按声明顺序排序，严格模式拒绝未声明的成员。<code>DECIMAL(p,s)</code> 支持最多 38 位有效数字；通过 HTTP 传金额时可使用字符串或带类型的十进制参数保留精度。无符号整数支持各自的完整范围，<code>BIGINT UNSIGNED</code> 最大为 <code>18446744073709551615</code>。</p>
-<p><code>ON UPDATE CURRENT_TIMESTAMP(6)</code> 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。<code>UTC_TIMESTAMP(6)</code> 提供微秒精度。<code>ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER</code> 同时调整旧行的列位置。批量插入时，<code>last_insert_id</code> 返回首个自动生成的 ID。</p>
+</li>
+<li><strong>扩展数据类型</strong>：
+<ul>
+<li><code>DECIMAL(p, s)</code> 支持精度最高 <strong>65 位</strong>、小数位最高 <strong>30 位</strong>（<code>DECIMAL(65, 30)</code>），裸 <code>DECIMAL</code> / <code>NUMERIC</code> / <code>DEC</code> / <code>FIXED</code> 按 MySQL 8.0/8.4 标准默认为 <strong><code>DECIMAL(10, 0)</code></strong>；通过 HTTP 传金额时可使用字符串或带类型十进制参数保留精度。</li>
+<li><code>TIME(fsp)</code> 采用有符号微秒数值内部存储（严格范围 <code>±838:59:59.000000</code>，支持 <code>'D HH:MM:SS[.fsp]'</code>、半入舍入与 <code>TIME_TRUNCATE_FRACTIONAL</code>）及数值保序索引编码；<code>TIMESTAMP(fsp)</code> 遵循会话 <code>time_zone</code> 做 UTC 转换（基于 <code>chrono-tz</code> 完整支持约 597 个 IANA 时区及历史夏令时、<code>Etc/GMT±N</code>、<code>UTC±H</code>/<code>GMT±H</code> 与宿主机 <code>SYSTEM</code>），而 <code>DATETIME(fsp)</code> 保持无时区墙钟语义；<code>DATE</code> 支持灵活格式（<code>YYYYMMDD</code>、<code>YYYY/MM/DD</code>）并校验 <code>1000-01-01..=9999-12-31</code>。</li>
+<li>支持 <code>MEDIUMINT [UNSIGNED]</code>（24 位范围边界）、<code>BINARY(N)</code>（<code>0x00</code> 右填充）、<code>VARBINARY(N)</code>、<code>FLOAT</code>/<code>DOUBLE</code>/<code>DECIMAL UNSIGNED</code>、<code>*ZEROFILL</code>、<code>TINY</code>/<code>MEDIUM</code>/<code>LONG</code> <code>TEXT</code>/<code>BLOB</code> 以及全范围无符号整数（<code>BIGINT UNSIGNED</code> 最大 <code>18446744073709551615</code>），并拒绝 <code>FLOAT</code>/<code>DOUBLE</code> 的 <code>NaN</code>/<code>Infinity</code>。</li>
+<li><code>ENUM('refused','completed')</code> 读回成员文本，索引与排序均按声明序号执行，严格模式拒绝未声明成员；<code>JSONB</code> 精确保留 <code>&gt; i64::MAX</code> 的 <code>u64</code> 整数。</li>
+</ul>
+</li>
+</ul>
+<p><code>ON UPDATE CURRENT_TIMESTAMP(6)</code>（含 <code>NOW()</code>/<code>LOCALTIME</code>/<code>LOCALTIMESTAMP</code>）在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。<code>UTC_TIMESTAMP(6)</code> 提供微秒精度。<code>ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER</code> 同时调整旧行的列位置。批量插入时，<code>last_insert_id</code> 返回首个自动生成的 ID；向 <code>AUTO_INCREMENT</code> 列显式插入 <code>0</code> 时按 MySQL 规则自动生成下一个序列值（启用 <code>NO_AUTO_VALUE_ON_ZERO</code> 时写入字面 <code>0</code>）。</p>
 <h3>MySQL 字符集、索引升级和建表语句</h3>
-<p>从 v1.9.2 起，可以在固定使用 <code>utf8mb4</code> 的 HTTP 连接上执行 <code>SET NAMES</code>。<code>SET NAMES utf8mb4</code> 和 <code>SET NAMES 'utf8mb4'</code> 均可用，不需要预先创建 SQL 会话。其他字符集会返回错误。下面的三个连接变量也可用 <code>SHOW VARIABLES</code> 查询。</p>
+<p>HTTP SQL 引擎与 MySQL Proxy 对 <code>SET NAMES</code> 行为保持一致：均支持 <code>utf8mb4</code>、<code>utf8</code>、<code>utf8mb3</code>、<code>latin1</code>、<code>ascii</code>、<code>binary</code>、<code>gbk</code>（及 <code>DEFAULT</code>），可附带可选 <code>COLLATE &lt;collation&gt;</code>（严格校验排序规则是否存在 <code>errno 1273</code> 以及是否与字符集兼容），未知字符集返回 <code>errno 1115</code>。下面的三个连接变量也可用 <code>SHOW VARIABLES</code> 查询。</p>
 <div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">SET</span> NAMES <span class="hljs-string">&#x27;utf8mb4&#x27;</span>;
 <span class="hljs-keyword">SELECT</span> @<span class="hljs-variable">@character_set_client</span>, @<span class="hljs-variable">@character_set_connection</span>, @<span class="hljs-variable">@character_set_results</span>;
 <span class="hljs-keyword">CREATE TABLE</span> settings (
@@ -112,7 +125,7 @@ LIMIT <span class="hljs-number">10</span>;
 
 <span class="hljs-comment">-- JSON Schema 详细错误报告</span>
 <span class="hljs-keyword">SELECT</span> JSON_SCHEMA_VALIDATION_REPORT(<span class="hljs-string">&#x27;{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;id&quot;]}&#x27;</span>, <span class="hljs-string">&#x27;{}&#x27;</span>);</code></pre></div><h2 id="part-3">在线非阻塞 <code>CREATE INDEX</code></h2>
-<p>普通单机非分区表的 <code>CREATE INDEX</code> 默认三阶段并发回填（<code>WriteOnly</code> 双写 → 分批 <code>Shared</code> 锁回填 → <code>Ready</code> 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 <code>X-DB-Async-DDL: true</code>，并通过 <code>GET /v1/admin/jobs/indexes</code> 查询回填进度。Multi-Raft 分区表需使用同步 DDL 或 <code>CREATE GLOBAL [UNIQUE] INDEX</code>（不走单机异步在线回填路径）。</p>
+<p>普通单机非分区表的 <code>CREATE INDEX</code> 默认三阶段并发回填（<code>WriteOnly</code> 双写 → 分批 <code>Shared</code> 锁回填 → <code>Ready</code> 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 <code>X-DB-Async-DDL: true</code>，并通过 <code>GET /v1/admin/jobs/indexes</code> 查询回填进度。Multi-Raft 分区表支持同步 <code>CREATE INDEX</code>（通过事务性 <code>Change::Rewrite</code> 回填分区同位 <code>LOCAL</code> 二级索引，不走单机异步回填路径）；遗留语法 <code>CREATE GLOBAL [UNIQUE] INDEX</code> 在原生 Multi-Raft 集群中未实现（执行将返回 <code>ERR 1235</code>）。</p>
 <h2 id="part-4">复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 <code>EXPLAIN</code>）</h2>
 <div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 递归 CTE</span>
 <span class="hljs-keyword">WITH</span> <span class="hljs-keyword">RECURSIVE</span> seq(n) <span class="hljs-keyword">AS</span> (
@@ -122,24 +135,42 @@ LIMIT <span class="hljs-number">10</span>;
 )
 <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> seq;
 
-<span class="hljs-comment">-- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE / 滑动聚合帧）</span>
+<span class="hljs-comment">-- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE、时间 RANGE BETWEEN INTERVAL 帧及 STD*/VAR*/BIT_*/JSON_*AGG 窗口聚合）</span>
 <span class="hljs-keyword">SELECT</span> id, dept_id, salary,
        <span class="hljs-built_in">RANK</span>() <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> salary <span class="hljs-keyword">DESC</span>) <span class="hljs-keyword">AS</span> dept_rank,
        <span class="hljs-built_in">SUM</span>(salary) <span class="hljs-keyword">OVER</span> (<span class="hljs-keyword">PARTITION</span> <span class="hljs-keyword">BY</span> dept_id <span class="hljs-keyword">ORDER</span> <span class="hljs-keyword">BY</span> id <span class="hljs-keyword">ROWS</span> <span class="hljs-keyword">BETWEEN</span> <span class="hljs-number">2</span> PRECEDING <span class="hljs-keyword">AND</span> <span class="hljs-keyword">CURRENT</span> <span class="hljs-type">ROW</span>) <span class="hljs-keyword">AS</span> moving_sum
 <span class="hljs-keyword">FROM</span> employees;
 
-<span class="hljs-comment">-- 视图与触发器</span>
+<span class="hljs-comment">-- LATERAL 派生表与 MySQL 8.0 JSON_TABLE（支持 FOR ORDINALITY、PATH、EXISTS PATH、NESTED PATH、ON EMPTY/ON ERROR）</span>
+<span class="hljs-keyword">SELECT</span> jt.ord, jt.tag
+<span class="hljs-keyword">FROM</span> <span class="hljs-built_in">JSON_TABLE</span>(<span class="hljs-string">&#x27;[&quot;rust&quot;,&quot;oltp&quot;]&#x27;</span>, <span class="hljs-string">&#x27;$[*]&#x27;</span> COLUMNS (
+  ord <span class="hljs-keyword">FOR</span> ORDINALITY,
+  tag <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">32</span>) PATH <span class="hljs-string">&#x27;$&#x27;</span>
+)) <span class="hljs-keyword">AS</span> jt;
+
+<span class="hljs-comment">-- 视图与触发器（触发器支持 IF / ELSEIF / ELSE / END IF 与 SIGNAL SQLSTATE）</span>
 <span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">OR</span> REPLACE <span class="hljs-keyword">VIEW</span> high_earners <span class="hljs-keyword">AS</span>
   <span class="hljs-keyword">SELECT</span> id, email, salary <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> salary <span class="hljs-operator">&gt;=</span> <span class="hljs-number">20000</span>;
 
-<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">TRIGGER</span> trg_audit_emp AFTER <span class="hljs-keyword">INSERT</span> <span class="hljs-keyword">ON</span> employees
+<span class="hljs-keyword">CREATE</span> <span class="hljs-keyword">TRIGGER</span> trg_audit_emp BEFORE <span class="hljs-keyword">INSERT</span> <span class="hljs-keyword">ON</span> employees
 <span class="hljs-keyword">FOR</span> <span class="hljs-keyword">EACH</span> <span class="hljs-type">ROW</span>
+<span class="hljs-keyword">BEGIN</span>
+  IF NEW.salary <span class="hljs-operator">&lt;=</span> <span class="hljs-number">0</span> <span class="hljs-keyword">THEN</span>
+    SIGNAL <span class="hljs-keyword">SQLSTATE</span> <span class="hljs-string">&#x27;45000&#x27;</span> <span class="hljs-keyword">SET</span> MESSAGE_TEXT <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;salary must be positive&#x27;</span>;
+  <span class="hljs-keyword">END</span> IF;
   <span class="hljs-keyword">INSERT INTO</span> audit_log (msg) <span class="hljs-keyword">VALUES</span> (NEW.email);
+<span class="hljs-keyword">END</span>;
 
-<span class="hljs-comment">-- 执行计划（表格格式与 JSON 格式）</span>
+<span class="hljs-comment">-- 标准 12 列 MySQL EXPLAIN（同时支持 EXPLAIN INSERT/UPDATE/DELETE 及 FORMAT=JSON / FORMAT=TREE）</span>
 EXPLAIN <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;
-EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;</code></pre></div><h2 id="part-5">显式交互式事务与嵌套 <code>SAVEPOINT</code></h2>
-<p>交互式事务支持 <code>RepeatableRead</code>（默认）、<code>StrictSnapshot</code> 等隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 <code>SAVEPOINT</code>：</p>
+EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword">SELECT</span> <span class="hljs-operator">*</span> <span class="hljs-keyword">FROM</span> employees <span class="hljs-keyword">WHERE</span> dept_id <span class="hljs-operator">=</span> <span class="hljs-number">1</span>;</code></pre></div><h2 id="part-5">显式交互式事务、锁语义与嵌套 <code>SAVEPOINT</code></h2>
+<p>交互式事务支持 <code>ReadCommitted</code>、<code>RepeatableRead</code>（默认）与 <code>StrictSnapshot</code> 三种隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 <code>SAVEPOINT</code>（自动提交模式下 <code>SAVEPOINT</code>/<code>RELEASE SAVEPOINT</code> 按 MySQL 语义视为空操作）：</p>
+<ul>
+<li><strong>明确拒绝 <code>SERIALIZABLE</code> 与 <code>STRICT-SNAPSHOT</code> 汇报</strong>：<code>StrictSnapshot</code> 在 <code>@@transaction_isolation</code> / <code>SHOW VARIABLES</code> 中如实汇报并接受 <strong><code>STRICT-SNAPSHOT</code></strong>（不再伪装为 <code>SERIALIZABLE</code>）；执行 <code>SET TRANSACTION ISOLATION LEVEL SERIALIZABLE</code> 会明确返回 <strong><code>ERR 1235 (42000)</code></strong>，绝不静默降级为快照隔离（SI），避免误导应用产生写偏斜（Write Skew）。</li>
+<li><strong>分布式行锁与跨节点冲突基线</strong>：单机与原生 Multi-Raft 集群统一支持 <code>SELECT ... FOR UPDATE</code>、<code>FOR SHARE</code>、<code>LOCK IN SHARE MODE</code>、<code>NOWAIT</code> 与 <code>SKIP LOCKED</code>（在 Multi-Raft 中由键所属 <strong>Data Raft 组 Leader</strong> 仅通过内部 mTLS peer RPC 协调，不暴露于对外 SQL 端口，具备 60 秒默认租约、后台 <code>ttl / 3</code> 自动续租与 fail-closed 路由保护，并支持会话级 <code>SET innodb_lock_wait_timeout</code>，默认 5 秒）。跨节点提交 <code>Plan</code> 携带逐键冲突基线，保证 <code>READ COMMITTED</code> 与 <code>REPEATABLE READ + FOR UPDATE</code> 均按正确基线校验，不因并发写其他版本误报 <code>1020</code>。</li>
+<li><strong><code>REPEATABLE READ</code> 与 InnoDB 当前读语义差异</strong>：在 <code>REPEATABLE READ</code> 下，普通非锁定 <code>SELECT</code> 读取事务起始快照，显式锁定读读取最新已提交版本；若未先加行锁就对同一行发起并发 <code>UPDATE</code>/<code>DELETE</code>，SimpleDB 按 MVCC 首次提交者胜出返回 <strong><code>ERR 1020 (40001)</code></strong>（不同于 InnoDB 的隐式当前读与间隙锁）。对热点并发写建议先执行 <code>SELECT ... FOR UPDATE</code> 或使用 <code>READ COMMITTED</code>，并在应用重试逻辑中同时处理 <code>1020</code>、<code>1213</code> 与 <code>1205</code>。</li>
+<li><strong>死锁全事务回滚（InnoDB 语义）</strong>：当交互式事务中途发生死锁（<code>ERR 1213</code>）时，SQL 引擎与 MySQL Proxy 均会<strong>立即回滚并终止整个事务</strong>（清除 <code>SERVER_STATUS_IN_TRANS</code>），确保死锁之前的未提交写入不会被意外提交。</li>
+</ul>
 <div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-comment">-- 通过 /v1/tx/begin 获取 tx_id 后，携带 X-Tx-Id 执行：</span>
 <span class="hljs-keyword">INSERT INTO</span> accounts (id, bal) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, <span class="hljs-number">1000</span>);
 <span class="hljs-keyword">SAVEPOINT</span> sp1;
@@ -151,13 +182,13 @@ EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword
 <p><code>CREATE TABLE ... LIKE</code> 优先复制当前会话的同名临时表结构。临时表同时检查主键和唯一索引。若多个键分别与不同的行冲突，<code>REPLACE</code> 会删除所有冲突行再插入一行。<code>INSERT ... ON DUPLICATE KEY UPDATE</code> 则更新匹配行，并检查更新后的约束。指定 <code>AUTO_INCREMENT=42</code> 时首个自动分配的 ID 为 42。删除行或回滚成功的语句不会回收已分配的 ID，<code>TRUNCATE TABLE</code> 将下一个 ID 重置为 1。自增范围耗尽时返回错误 1264。</p>
 <p>同一数据库中，当前会话的临时表优先于同名持久表。此规则适用于 Native 查询、<code>SHOW INDEX</code>、<code>SHOW PARTITIONS</code>，以及 <code>UPDATE ... JOIN ... ON</code> 和 <code>DELETE ... JOIN ... ON</code> 的源表与目标表。已有持久视图仍读取其定义中的持久表。创建持久视图时不能引用临时表。</p>
 <p>若持久表上的触发器在联表写入期间修改了同一语句使用的临时表，整条语句会回滚并返回 1235。一次联表写入也不能用多个目标别名修改同一张临时表。</p>
-<p>临时表不支持 <code>ALTER TABLE</code>、创建或删除索引、重命名索引、创建触发器和显式 <code>ANALYZE TABLE</code>。这些操作返回 1235，保留同名持久表。单独的 <code>RENAME TABLE</code> 按 MySQL 语义操作持久表。若 <code>/v1/tx/batch</code> 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。</p>
-<p>跨 HTTP 请求持有命名锁时，先调用 <code>POST /v1/sessions</code>，再把返回的 UUID 放入每次 SQL 请求的 <code>X-DB-Session-ID</code> 请求头。<code>GET_LOCK('publish',0)</code> 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 <code>RELEASE_LOCK('publish')</code>。提交或回滚事务都保留锁，调用 <code>DELETE /v1/sessions/{id}</code> 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 <code>SET SESSION sql_mode=''</code> 后，非法枚举值写作错误成员（读回空字符串）。</p>
+<p>临时表支持原子 <code>ALTER TABLE</code> 以及 <code>CREATE INDEX</code>、<code>DROP INDEX</code> 与 <code>RENAME INDEX</code>（校验现有行的唯一性并在出错时整体回滚）；不支持在临时表上创建触发器和显式 <code>ANALYZE TABLE</code>（这些操作返回 1235，保留同名持久表）。单独的 <code>RENAME TABLE</code> 按 MySQL 语义操作持久表。若 <code>/v1/tx/batch</code> 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。</p>
+<p>跨 HTTP 请求持有命名锁时，先调用 <code>POST /v1/sessions</code>，再把返回的 UUID 放入每次 SQL 请求的 <code>X-DB-Session-ID</code> 请求头（经由 MySQL Proxy 时自动绑定当前连接会话）。<code>GET_LOCK(name, timeout)</code> 支持 <code>timeout = 0</code>（非阻塞尝试）、<code>timeout &gt; 0</code>（异步阻塞等待直至获取或超时）以及负超时（封顶 300 秒），并配套提供 <code>IS_FREE_LOCK(name)</code>、<code>IS_USED_LOCK(name)</code>、<code>RELEASE_LOCK(name)</code> 与 <code>RELEASE_ALL_LOCKS()</code>。同会话可重入获取，重复获取需要对应次数的 <code>RELEASE_LOCK</code>。提交或回滚事务都保留锁，调用 <code>DELETE /v1/sessions/{id}</code> 或断开 MySQL 连接可释放该会话的全部锁。命名锁目前为当前服务节点会话内状态，会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 <code>SET SESSION sql_mode=''</code> 后，非法枚举值写作错误成员（读回空字符串）。</p>
 <h3>MySQL 备份恢复、清表和监控</h3>
 <p>从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 <code>simpledb-cli</code> 一起升级到 v1.9.1 或更高版本。</p>
-<p><code>SELECT VERSION()</code> 与 <code>SHOW VARIABLES LIKE 'version'</code> 返回相同的版本字符串，包含 SimpleDB 产品名和构建版本。</p>
-<p><code>TRUNCATE [TABLE] logs</code> 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。</p>
-<p>已有 SQL 备份可用新版 CLI 原样导入空的目标库。示例文件 <code>backup.sql</code> 包含以下内容。</p>
+<p><code>SELECT VERSION()</code>（无论是否带 <code>FROM</code> 表或 <code>FROM DUAL</code>）、<code>SHOW VARIABLES LIKE 'version'</code> 以及 HTTP <code>/v1/query</code> 在 MySQL Proxy 与 SQL 引擎两端均已统一返回 <code>8.4.4-SimpleDB-&lt;version&gt;</code> 版本串。</p>
+<p><code>TRUNCATE [TABLE] logs</code> 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。当 <code>FOREIGN_KEY_CHECKS=1</code> 且其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。</p>
+<p>已有 SQL 备份可用新版 CLI 原样导入空的目标库，或直接经由 <code>simpledb-mysql-proxy</code> 使用 <code>mysqldump --single-transaction</code> 导出与 <code>mysql</code> 导入。在无持锁状态下执行 <code>UNLOCK TABLES</code> 为空操作，不会误提交活动快照事务（保障 <code>mysqldump --single-transaction</code> 的 <code>SAVEPOINT</code> 正常生效）。示例文件 <code>backup.sql</code> 包含以下内容。</p>
 <div class="snippet"><div class="codebar">SQL<button type="button" class="copy" aria-label="复制代码" title="复制代码"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15 5.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h.5"/></svg><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg></button></div><pre tabindex="0"><code><span class="hljs-keyword">CREATE TABLE</span> logs (id <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">PRIMARY KEY</span>, msg TEXT, doc TEXT, payload <span class="hljs-type">BLOB</span>);
 LOCK TABLES `logs` WRITE;
 <span class="hljs-keyword">INSERT INTO</span> logs <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">1</span>, _utf8mb4 X<span class="hljs-string">&#x27;E4B8AD&#x27;</span>, _utf8mb4 <span class="hljs-number">0x7B7D</span>, X<span class="hljs-string">&#x27;00FF&#x27;</span>),
@@ -168,7 +199,7 @@ UNLOCK TABLES;</code></pre></div><div class="snippet"><div class="codebar">SH<bu
 <li>自行通过 HTTP 恢复时，同一会话用独立的 <code>/v1/query</code> 请求执行 <code>LOCK TABLES</code> 和 <code>UNLOCK TABLES</code>，两者均放在交互事务和 <code>/v1/tx/batch</code> 之外。每次请求都带 <code>X-DB-Session-ID</code>，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。</li>
 <li>锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前服务节点，节点切换或重启后不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一节点。</li>
 </ul>
-<p><code>SHOW TABLE STATUS [LIKE 'logs']</code> 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 <code>max_scan_rows</code> 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。</p>
+<p><code>SHOW TABLE STATUS [LIKE 'logs' | WHERE ...]</code> 返回标准 MySQL 8.0/8.4 18 列结构，分页扫描当前可见的键值对（包括事务自己的写入）。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 <code>LIKE</code> 或 <code>WHERE</code> 缩小范围。单表行数超出 <code>max_scan_rows</code> 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。</p>
 <div class="table-scroll" tabindex="0"><table><thead>
 <tr><th>字段</th>
 <th>计算口径</th>
@@ -205,36 +236,111 @@ EXPLAIN FORMAT<span class="hljs-operator">=</span>JSON <span class="hljs-keyword
 <span class="hljs-keyword">DELETE</span> e <span class="hljs-keyword">FROM</span> employees e <span class="hljs-keyword">JOIN</span> terminated_ids t <span class="hljs-keyword">ON</span> e.id <span class="hljs-operator">=</span> t.emp_id;
 <span class="hljs-keyword">INSERT INTO</span> employees (id, email, salary) <span class="hljs-keyword">VALUES</span> (<span class="hljs-number">99</span>, <span class="hljs-string">&#x27;new@corp.io&#x27;</span>, <span class="hljs-number">18000</span>) RETURNING id, email;
 
-<span class="hljs-comment">-- 4. 在线 ALTER TABLE（含只升不降 AUTO_INCREMENT 水位设置）与 RENAME TABLE</span>
+<span class="hljs-comment">-- 4. 在线 ALTER TABLE（支持 ALGORITHM/LOCK/CONVERT TO CHARSET/INVISIBLE INDEX/AUTO_INCREMENT 调高或调低至 MAX+1）与 RENAME TABLE</span>
 <span class="hljs-keyword">ALTER TABLE</span> employees MODIFY <span class="hljs-keyword">COLUMN</span> email <span class="hljs-type">VARCHAR</span>(<span class="hljs-number">255</span>) <span class="hljs-keyword">NOT NULL</span>;
 <span class="hljs-keyword">ALTER TABLE</span> employees CHANGE <span class="hljs-keyword">COLUMN</span> salary base_salary <span class="hljs-type">BIGINT</span> <span class="hljs-keyword">NOT NULL</span> <span class="hljs-keyword">DEFAULT</span> <span class="hljs-number">0</span>;
 <span class="hljs-keyword">ALTER TABLE</span> employees AUTO_INCREMENT <span class="hljs-operator">=</span> <span class="hljs-number">1001</span>;
+<span class="hljs-keyword">ALTER TABLE</span> employees <span class="hljs-keyword">ALTER</span> INDEX idx_dept INVISIBLE;
 <span class="hljs-keyword">ALTER TABLE</span> employees RENAME INDEX idx_dept <span class="hljs-keyword">TO</span> idx_dept_v2;
 <span class="hljs-keyword">ALTER TABLE</span> employees RENAME <span class="hljs-keyword">TO</span> staff;
 
-<span class="hljs-comment">-- 5. INFORMATION_SCHEMA、SHOW 视图与 SQL Prepared Statement</span>
+<span class="hljs-comment">-- 5. INFORMATION_SCHEMA、SHOW 视图与会话级 SQL Prepared Statement（支持 @user_var）</span>
 <span class="hljs-keyword">SELECT</span> TABLE_NAME, TABLE_ROWS <span class="hljs-keyword">FROM</span> INFORMATION_SCHEMA.TABLES <span class="hljs-keyword">WHERE</span> TABLE_SCHEMA <span class="hljs-operator">=</span> <span class="hljs-string">&#x27;default&#x27;</span>;
 <span class="hljs-keyword">SHOW</span> INDEX <span class="hljs-keyword">FROM</span> staff;
 <span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">TABLE</span> STATUS <span class="hljs-keyword">LIKE</span> <span class="hljs-string">&#x27;st%&#x27;</span>;
+<span class="hljs-keyword">SHOW</span> <span class="hljs-keyword">FULL</span> COLUMNS <span class="hljs-keyword">FROM</span> staff;
 <span class="hljs-keyword">DESCRIBE</span> staff;
 
+<span class="hljs-keyword">SET</span> <span class="hljs-variable">@target_id</span> <span class="hljs-operator">=</span> <span class="hljs-number">99</span>;
 <span class="hljs-keyword">PREPARE</span> find_staff <span class="hljs-keyword">FROM</span> <span class="hljs-string">&#x27;SELECT id, email FROM staff WHERE id = ?&#x27;</span>;
-<span class="hljs-keyword">EXECUTE</span> find_staff <span class="hljs-keyword">USING</span> <span class="hljs-number">99</span>;
+<span class="hljs-keyword">EXECUTE</span> find_staff <span class="hljs-keyword">USING</span> <span class="hljs-variable">@target_id</span>;
 <span class="hljs-keyword">DEALLOCATE</span> <span class="hljs-keyword">PREPARE</span> find_staff;
 
-<span class="hljs-comment">-- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）</span>
-<span class="hljs-keyword">SELECT</span> <span class="hljs-comment">/*+ MAX_EXECUTION_TIME(2000) */</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> staff;</code></pre></div>
+<span class="hljs-comment">-- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）与索引提示</span>
+<span class="hljs-keyword">SELECT</span> <span class="hljs-comment">/*+ MAX_EXECUTION_TIME(2000) */</span> <span class="hljs-built_in">COUNT</span>(<span class="hljs-operator">*</span>) <span class="hljs-keyword">FROM</span> staff USE INDEX (idx_dept_v2);</code></pre></div><h2 id="part-7">MySQL 8.0 / 8.4 兼容矩阵</h2>
+<p>SimpleDB 统一对外汇报 <code>8.4.4-SimpleDB-&lt;version&gt;</code>，在 SQL 方言、元数据与 MySQL v10 线协议代理三层提供以下核心兼容能力：</p>
+<h3>1. SQL 方言、表达式求值与 DDL 兼容</h3>
+<ul>
+<li><strong>MySQL 8.0/8.4 隐式转换与求值语义</strong>：字符串与数值比较自动按数值语义求值（<code>'123' = 123</code> 为 <code>1</code>、<code>'0' &lt; 100</code> 为 <code>1</code>）；字符串布尔语义与 MySQL 一致；<code>||</code> 默认作为逻辑 <code>OR</code>（启用 <code>PIPES_AS_CONCAT</code> 或 <code>ANSI</code> <code>sql_mode</code> 时为字符串拼接）；<code>1 / 0</code>、<code>1 % 0</code>、<code>1 DIV 0</code> 默认返回 <code>NULL</code> 且整数除法返回精确 <code>DECIMAL</code>；<code>UPDATE</code> 与 <code>INSERT ... ON DUPLICATE KEY UPDATE</code>（含 <code>AS new(...)</code> 行别名与逗号多表 <code>UPDATE</code>）严格按 MySQL <strong>从左到右</strong>顺序求值。</li>
+<li><strong>类型转换、默认值与虚拟表</strong>：完整支持 <code>CONVERT(expr, type)</code> 与 <code>CONVERT(expr USING charset)</code>、<code>CAST(str AS CHAR(N))</code> 截断、DML 中的 <code>DEFAULT</code> 与 <code>DEFAULT(col)</code>（<code>VALUES(DEFAULT)</code>、<code>SET col = DEFAULT</code>、<code>INSERT INTO t () VALUES ()</code>）、以及虚拟 <code>DUAL</code> 表（<code>SELECT ... FROM DUAL</code>）。</li>
+<li><strong>扩展 DDL</strong>：<code>ALTER TABLE</code> 支持 <code>ALGORITHM=</code>、<code>LOCK=</code>、表选项（<code>ENGINE</code>/<code>COMMENT</code>/<code>CHARSET</code>/<code>COLLATE</code>）、<code>CONVERT TO CHARACTER SET</code>、<code>ALTER INDEX ... VISIBLE|INVISIBLE</code>、<code>DISABLE/ENABLE KEYS</code>、<code>ADD/DROP/TRUNCATE PARTITION</code>，以及临时表上的原子 <code>ALTER TABLE</code> 与索引 DDL。支持 <code>PARTITION BY LIST [COLUMNS]</code>、多列 <code>RANGE COLUMNS</code>、<code>RANGE (YEAR()/TO_DAYS()/UNIX_TIMESTAMP())</code>（单表统一上限 <code>MAX_PARTITIONS = 8192</code>）与分区表 <code>AUTO_INCREMENT</code>。</li>
+<li><strong>扩展查询与内置函数</strong>：支持 <code>LATERAL</code> 派生表、<code>JSON_TABLE</code>、<code>JOIN ... USING</code>、行构造标量子查询、<code>USE</code>/<code>FORCE</code>/<code>IGNORE INDEX</code>、<code>ONLY_FULL_GROUP_BY</code>（含 <code>ANY_VALUE()</code>）、时间 <code>RANGE BETWEEN INTERVAL</code> 窗口帧、触发器 <code>IF</code>/<code>ELSEIF</code>/<code>ELSE</code> 与标准 MySQL <code>SIGNAL SQLSTATE</code>（在 <code>SHOW CREATE TRIGGER</code>、<code>SHOW TRIGGERS</code>、<code>INFORMATION_SCHEMA.TRIGGERS</code> 与 <code>mysqldump</code> 中均以干净的 <code>SIGNAL SQLSTATE</code> 语法存储与渲染），以及完整 MySQL 8.0/8.4 常用内置函数：<code>TIMESTAMPADD</code>、<code>CONVERT_TZ</code>、<code>TO_DAYS</code>/<code>FROM_DAYS</code>/<code>TO_SECONDS</code>、<code>ADDTIME</code>/<code>SUBTIME</code>/<code>TIMEDIFF</code>、<code>YEARWEEK</code>/<code>WEEKOFYEAR</code>/<code>DAYNAME</code>/<code>MONTHNAME</code>/<code>MAKEDATE</code>/<code>MAKETIME</code>/<code>TIME_FORMAT</code>、<code>IS_UUID</code>/<code>UUID_TO_BIN</code>/<code>BIN_TO_UUID</code>、<code>AES_ENCRYPT</code>/<code>AES_DECRYPT</code>/<code>RANDOM_BYTES</code>、<code>BIT_AND</code>/<code>BIT_OR</code>/<code>BIT_XOR</code>、<code>JSON_ARRAY_INSERT</code>/<code>JSON_STORAGE_SIZE</code>、<code>FORMAT</code>/<code>MID</code>/<code>INSERT</code>/<code>OCTET_LENGTH</code>/<code>BIT_LENGTH</code>/<code>BIN</code>/<code>OCT</code>/<code>CONV</code>/<code>COT</code>/<code>BIT_COUNT</code>、<code>INET_ATON</code>/<code>INET_NTOA</code>/<code>INET6_ATON</code>/<code>INET6_NTOA</code>/<code>IS_IPV4</code>/<code>IS_IPV6</code>/<code>IS_IPV4_COMPAT</code>/<code>IS_IPV4_MAPPED</code>、<code>CHARSET</code>/<code>COLLATION</code>/<code>COERCIBILITY</code>、<code>USER</code>/<code>CURRENT_USER</code>/<code>CONNECTION_ID</code>/<code>ROW_COUNT</code>、<code>GET_LOCK</code>/<code>IS_FREE_LOCK</code>/<code>IS_USED_LOCK</code>/<code>RELEASE_ALL_LOCKS</code> 等。</li>
+</ul>
+<h3>2. <code>INFORMATION_SCHEMA</code> 与 <code>SHOW</code> 精确元数据</h3>
+<ul>
+<li><strong>24 张标准 MySQL 8.0/8.4 <code>INFORMATION_SCHEMA</code> 表（另加 SimpleDB 扩展表 <code>STATEMENT_STATS</code>，共 25 张）</strong>：
+<ul>
+<li>19 张实时表：<code>TABLES</code>（21 列）、<code>COLUMNS</code>（22 列）、<code>STATISTICS</code>（18 列）、<code>TABLE_CONSTRAINTS</code>（7 列）、<code>KEY_COLUMN_USAGE</code>（12 列）、<code>REFERENTIAL_CONSTRAINTS</code>（11 列）、<code>SCHEMATA</code>（6 列，含 <code>information_schema</code>）、<code>VIEWS</code>（10 列）、<code>TRIGGERS</code>（22 列）、<code>ENGINES</code>（6 列）、<code>CHECK_CONSTRAINTS</code>（4 列）、<code>PROCESSLIST</code>（8 列）、<code>PARTITIONS</code>（25 列）、<code>CHARACTER_SETS</code>（4 列）、<code>COLLATIONS</code>（7 列）、<code>COLLATION_CHARACTER_SET_APPLICABILITY</code>（2 列）、<code>USER_PRIVILEGES</code>（4 列）、<code>SCHEMA_PRIVILEGES</code>（5 列）、<code>TABLE_PRIVILEGES</code>（6 列）；</li>
+<li>5 张标准 0 行兼容结构表（确保驱动、GUI 与 <code>mysqldump</code> 探查不报 <code>1146</code>）：<code>ROUTINES</code>、<code>PARAMETERS</code>、<code>EVENTS</code>、<code>FILES</code>、<code>COLUMN_STATISTICS</code>；</li>
+<li>另提供 SimpleDB SQL 摘要监控表 <code>INFORMATION_SCHEMA.STATEMENT_STATS</code>。</li>
+</ul>
+</li>
+<li><strong>标准 MySQL 8.0/8.4 <code>SHOW</code> 结构</strong>：<code>SHOW FULL COLUMNS</code>（9 列）、<code>SHOW INDEX</code>（15 列，支持 <code>WHERE</code>）、<code>SHOW TABLE STATUS</code>（18 列，支持 <code>LIKE</code>/<code>WHERE</code>）、<code>SHOW COLLATION</code>（7 列，含 MySQL 标准 <code>Id</code> 与 <code>Pad_attribute</code>）、<code>SHOW CHARACTER SET</code> / <code>SHOW CHARSET</code>（4 列）、<code>SHOW CREATE VIEW</code>（4 列）、<code>SHOW TRIGGERS</code>（11 列，支持 <code>WHERE</code>）、<code>SHOW CREATE TRIGGER</code>（7 列）、<code>SHOW PROCESSLIST</code>（8 列）、<code>SHOW DATABASES</code>（含 <code>information_schema</code>）、<code>SHOW GRANTS</code>、<code>SHOW WARNINGS</code> / <code>SHOW ERRORS</code> / <code>SHOW COUNT(*) WARNINGS|ERRORS</code>、<code>SHOW PROCEDURE|FUNCTION STATUS</code>（11 列，0 行）、<code>SHOW EVENTS</code>（15 列，0 行）、<code>SHOW VARIABLES</code> 与 <code>SHOW STATUS</code>。</li>
+</ul>
+<h3>3. MySQL 线协议 v10 Proxy 能力（<code>simpledb-mysql-proxy</code>）</h3>
+<ul>
+<li><strong>预处理语句与元数据</strong>：<code>COM_STMT_PREPARE</code> 调用上游由真实 AST + Schema Binder 驱动的 <code>/v1/prepare</code> 描述接口，在准备阶段完成表/列校验（缺表即报 <code>1146</code>）与 RBAC 鉴权，并返回真实列数与丰富 <code>ColumnDefinition41</code> 元数据（含 <code>table</code>、<code>org_table</code>、<code>org_name</code>、<code>NOT_NULL</code>/<code>PRI_KEY</code>/<code>AUTO_INCREMENT</code>/<code>ENUM</code>/<code>BINARY</code> 标志位及排序规则 ID）；支持 <code>COM_STMT_FETCH</code> 服务端只读游标（桥接 <code>/v1/query/stream</code>）与 <code>COM_CHANGE_USER</code>。</li>
+<li><strong>大数据与导入导出</strong>：支持流式 <code>LOAD DATA LOCAL INFILE</code> 导入（<code>autocommit=1</code> 下将多分块写入封装为单个原子事务以便出错整体回滚，并支持 <code>SET</code> 赋值、<code>@user_var</code> 列目标与 <code>PARTITION (...)</code> 子句）；通过 <code>SDQ1</code> 紧凑二进制协议上传参数消除 2 倍十六进制膨胀，配合 <code>SDB3</code>/<code>SDM2</code> 二进制响应帧干净支持 64 MiB 二进制 BLOB 参数（超限规范返回 <code>1153/08S01</code>）；完整支持 <code>mysqldump --single-transaction</code>（配合 Native <code>/v1/dump/sessions</code> 支持分区表快照导出，且触发器渲染为干净的 <code>SIGNAL SQLSTATE</code>）。</li>
+<li><strong>会话行为与安全语义</strong>：遵循握手 <code>CLIENT_FOUND_ROWS</code> 区分匹配行数与变更行数；端到端透传 <code>SET FOREIGN_KEY_CHECKS=0</code>、<code>SET time_zone</code>（基于 <code>chrono-tz</code> 完整支持约 597 个 IANA 时区及历史 DST、<code>Etc/GMT±N</code>、<code>UTC±H</code>/<code>GMT±H</code> 与 <code>SYSTEM</code>，非法时区报 errno <code>1298</code>，<code>TIMESTAMP</code> 按时区换算而 <code>DATETIME</code> 保持无时区）、<code>SET innodb_lock_wait_timeout</code>、<code>SET group_concat_max_len</code> 与上游求值的 <code>@user_var</code>；接受 <code>SET unique_checks=0|1</code>（作为安全兼容空操作并产生 <code>Note</code> 告警，LSM 唯一约束始终保持强校验以保障数据一致性并支持无修改 <code>mysqldump</code> 恢复）、<code>SET information_schema_stats_expiry</code> 与 <code>LOCK TABLES ... READ LOCAL</code>；拒绝 <code>SET GLOBAL</code>（<code>1227</code>）与未知系统变量（<code>1193</code>）；透传真实 <code>warning_count</code> 与 <code>SHOW WARNINGS</code>；语法错误的 DDL 不会在解析前误提交未决 DML。</li>
+</ul>
+<h2 id="part-8">云原生边界与明确不支持的特性（Cloud-Native Non-Goals）</h2>
+<p>为保持云原生多租户 Multi-Raft + 对象存储 LSM + OIDC/RBAC 架构的简洁性、高吞吐与安全隔离，SimpleDB <strong>刻意不支持</strong>以下传统单机 MySQL 机制，并提供对应的云原生替代方案：</p>
+<div class="table-scroll" tabindex="0"><table><thead>
+<tr><th>明确不支持的特性</th>
+<th>架构原因 / 行为</th>
+<th>SimpleDB 云原生替代方案</th>
+</tr>
+</thead>
+<tbody>
+<tr><td data-label="明确不支持的特性"><strong>MySQL 物理 Binlog 复制协议</strong>（<code>COM_BINLOG_DUMP*</code>、GTID 复制、<code>SHOW MASTER/REPLICA STATUS</code>）</td>
+<td data-label="架构原因 / 行为">单一全局物理 Binlog 与多组 Multi-Raft + S3 LSM 架构冲突</td>
+<td data-label="SimpleDB 云原生替代方案">高可用由 <strong>Native Multi-Raft</strong> 保障；灾备由 <strong>S3 <code>balanced</code>/<code>strict</code> 归档与 <code>restore-native</code></strong> 承担</td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>InnoDB Gap Lock / Next-Key Lock</strong></td>
+<td data-label="架构原因 / 行为">分布式范围间隙锁严重损害 Multi-Raft + LSM 写吞吐与扩展性</td>
+<td data-label="SimpleDB 云原生替代方案">MVCC 快照读 + Data-group Raft Leader 协调的点行锁（<code>FOR UPDATE</code>/<code>FOR SHARE</code>/<code>NOWAIT</code>/<code>SKIP LOCKED</code>）</td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong><code>SERIALIZABLE</code> 隔离级别</strong></td>
+<td data-label="架构原因 / 行为">明确返回 <strong><code>ERR 1235</code></strong> 拒绝，不静默回退为 SI（防止写偏斜误判）</td>
+<td data-label="SimpleDB 云原生替代方案">使用 <code>REPEATABLE READ</code>（默认）、<code>READ COMMITTED</code> 或 <code>StrictSnapshot</code></td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>存储过程、存储函数与事件调度</strong>（<code>CREATE PROCEDURE</code>/<code>FUNCTION</code>/<code>EVENT</code>、<code>CALL</code>）</td>
+<td data-label="架构原因 / 行为">有状态过程式 VM 与云原生无状态计算及多租户隔离边界冲突（对应 <code>I_S</code>/<code>SHOW</code> 返回 0 行兼容结构）</td>
+<td data-label="SimpleDB 云原生替代方案">应用层编排 / Kubernetes CronJob + 触发器（支持 <code>IF</code>/<code>ELSEIF</code>/<code>ELSE</code> 与 <code>SIGNAL</code>）与内置函数</td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>服务端本地文件访问与 DoS 函数</strong>（非 <code>LOCAL</code> 的 <code>LOAD DATA INFILE</code>、<code>INTO OUTFILE</code>、<code>LOAD_FILE()</code>、<code>BENCHMARK()</code>）</td>
+<td data-label="架构原因 / 行为">多租户云数据库的严重越权读写与 CPU DoS 风险</td>
+<td data-label="SimpleDB 云原生替代方案">客户端 <strong><code>LOAD DATA LOCAL INFILE</code></strong>、对象存储（OpenDAL）或 <code>simpledb-cli dump/load</code></td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong><code>XA</code> 外部分布式事务与 <code>FLUSH TABLES WITH READ LOCK</code>（FTWRL）</strong></td>
+<td data-label="架构原因 / 行为">长持有跨系统 2PC 锁与全局写冻结破坏 Multi-Raft 租约与多租户 SLA</td>
+<td data-label="SimpleDB 云原生替代方案">内置跨分片 <strong>Percolator 2PC / Async Commit</strong>、应用层 Outbox/Saga、MVCC 一致性快照与 <code>/v1/dump/sessions</code></td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>可写 <code>mysql.*</code> 系统表与 <code>'user'@'host'</code> 主机 ACL</strong></td>
+<td data-label="架构原因 / 行为">传统单机静态授权模型与多租户零信任管控不匹配</td>
+<td data-label="SimpleDB 云原生替代方案">多租户 <strong>REST API Key + 库/表级 RBAC + OIDC/JWT SSO</strong>（SQL 侧提供只读 <code>SHOW GRANTS</code> 与 <code>I_S.*_PRIVILEGES</code>）</td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>完整 <code>performance_schema</code> 与 <code>sys</code> 库</strong></td>
+<td data-label="架构原因 / 行为">重型 InnoDB 内部观测表</td>
+<td data-label="SimpleDB 云原生替代方案"><strong>Prometheus <code>/v1/metrics</code></strong>、<strong>OpenTelemetry Tracing</strong>、<code>/v1/admin/diagnostics/*</code> 与 <code>INFORMATION_SCHEMA.STATEMENT_STATS</code></td>
+</tr>
+<tr><td data-label="明确不支持的特性"><strong>空间类型（<code>SPATIAL</code>/<code>GEOMETRY</code>）、复合子分区（<code>SUBPARTITION</code>）、跨分片外键、零日期（<code>0000-00-00</code>）与非 UTF-8 磁盘编码</strong></td>
+<td data-label="架构原因 / 行为">维护与分布式一致代价极高或已被 MySQL 8.4 严格模式弃用</td>
+<td data-label="SimpleDB 云原生替代方案"><code>HASH</code>/<code>KEY</code>/<code>RANGE</code>/<code>RANGE COLUMNS</code>/<code>LIST</code> 单层分区、非分区表外键、标准 <code>DATE</code>（<code>1000-01-01..=9999-12-31</code>）与统一 UTF-8 存储</td>
+</tr>
+</tbody>
+</table></div>
           </article>
           <nav class="pager" aria-label="相邻章节">
             <a rel="prev" href="docs/cli.html">上一篇<strong>命令行入门</strong></a>
             <a rel="next" href="docs/transactions.html">下一篇<strong>分区与分布式事务</strong></a>
           </nav>
         </main>
-        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/sql.html#part-1">表定义、约束与大小写不敏感 Collation</a><a href="docs/sql.html#part-2">半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验</a><a href="docs/sql.html#part-3">在线非阻塞 CREATE INDEX</a><a href="docs/sql.html#part-4">复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 EXPLAIN）</a><a href="docs/sql.html#part-5">显式交互式事务与嵌套 SAVEPOINT</a><a href="docs/sql.html#part-6">CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法</a></nav>
+        <nav class="toc" aria-label="本页目录"><h2>本页目录</h2><a href="docs/sql.html#part-1">表定义、约束与大小写不敏感 Collation</a><a href="docs/sql.html#part-2">半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验</a><a href="docs/sql.html#part-3">在线非阻塞 CREATE INDEX</a><a href="docs/sql.html#part-4">复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 EXPLAIN）</a><a href="docs/sql.html#part-5">显式交互式事务、锁语义与嵌套 SAVEPOINT</a><a href="docs/sql.html#part-6">CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法</a><a href="docs/sql.html#part-7">MySQL 8.0 / 8.4 兼容矩阵</a><a href="docs/sql.html#part-8">云原生边界与明确不支持的特性（Cloud-Native Non-Goals）</a></nav>
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.4</a>
+  <a href="changelog.html">v2.5.5</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog class="search-dialog" aria-label="搜索文档">
