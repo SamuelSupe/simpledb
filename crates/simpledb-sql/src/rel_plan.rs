@@ -357,7 +357,14 @@ fn esc_id(s: &str) -> String { format!("`{}`", s.replace('`', "``")) }
 
 pub(crate) fn expr_contains_any_subquery_pub(node: &impl Visit) -> bool {
     visit_expressions(node, |e| {
-        if matches!(e, E::Subquery(_) | E::Exists { .. } | E::In { target: a::InTarget::Subquery(_), .. }) {
+        if matches!(
+            e,
+            E::Subquery(_)
+                | E::Exists { .. }
+                | E::In { target: a::InTarget::Subquery(_), .. }
+                | E::AnyOp { .. }
+                | E::AllOp { .. }
+        ) {
             Break(())
         } else { Continue(()) }
     }).is_break()
@@ -703,6 +710,19 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     if sel.qualify.is_some() || sel.top.is_some() || !matches!(&sel.group_by, a::GroupByExpr::Expressions(_, m) if m.is_empty()) {
         return Err(unsup("unsupported SELECT clause (QUALIFY / TOP / GROUP BY modifiers) in distributed SQL"));
     }
+    // Resolve named `WINDOW w AS (...)` definitions upfront so both the single-table fast path
+    // (`dp::plan_simple_query_leaf`), column pruning, and `validate_window_projection` see inline specs.
+    let owned_resolved_q;
+    let (q, sel) = if !sel.named_window.is_empty() {
+        let mut q_res = q.clone();
+        let Se::Select(ref mut s_res) = *q_res.body else { unreachable!() };
+        crate::window::resolve_named_windows(s_res, q_res.order_by.as_mut())?;
+        owned_resolved_q = q_res;
+        let Se::Select(ref s_ref) = *owned_resolved_q.body else { unreachable!() };
+        (&owned_resolved_q, s_ref.as_ref())
+    } else {
+        (q, sel)
+    };
     if sel.from.is_empty() {
         let mut scalar_subs = Vec::new();
         let mut q_mut = q.clone();
@@ -1127,6 +1147,10 @@ fn extract_uncorr_scalars_in_node<N: sqlparser::ast::VisitMut>(
     let mut err: Option<DbError> = None;
     let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
         if err.is_some() { return Break(()); }
+        if matches!(e, E::AnyOp { .. } | E::AllOp { .. }) {
+            err = Some(unsup("ANY / ALL quantified subquery is not supported in distributed SQL"));
+            return Break(());
+        }
         if let E::Subquery(sq) = e {
             match query_references_outer(c, sq, outer_aliases, outer_cols, cte_scope) {
                 Ok(false) => match plan_rel_query(c, sq, cte_scope) {
@@ -1453,6 +1477,16 @@ pub fn eval_rel_select_with_colls(
         stmt_arc.as_ref()
     };
     let St::Query(q) = stmt else { return Err(sem("expected SELECT")); };
+    let owned_win_q;
+    let q = if let Se::Select(s) = q.body.as_ref() && !s.named_window.is_empty() {
+        let mut q_res = (**q).clone();
+        let Se::Select(ref mut s_res) = *q_res.body else { unreachable!() };
+        crate::window::resolve_named_windows(s_res, q_res.order_by.as_mut())?;
+        owned_win_q = q_res;
+        &owned_win_q
+    } else {
+        q.as_ref()
+    };
     let (limit, offset) = dp::extract_limit_offset(q)?;
     let Se::Select(sel) = q.body.as_ref() else { return Err(unsup("expected SELECT body")); };
 
@@ -1620,4 +1654,109 @@ fn finish_rel_project_order(
     sort_dedup_slice_collated(&mut out_rows, vis, distinct, &ord_spec, offset, limit, &eff_colls, Some(qos))?;
     if !extra_ord_steps.is_empty() { for r in &mut out_rows { r.truncate(vis); } }
     Ok(RelTable { cols: out_cols, rows: out_rows })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_catalog::{ColumnDef, GlobalCatalogStore, HashAlgo, MemoryGlobalCatalog, PartitionSpec, TableSchema};
+
+    fn mk_col(col_id: u16, name: &str, data_type: DataType) -> ColumnDef {
+        ColumnDef {
+            col_id, name: name.into(), data_type, declared_type: None, nullable: true, default_expr_sql: None,
+            auto_increment: false, collation: Collation::Utf8mb4Bin, generated: None,
+            on_update_precision: None, comment: None,
+        }
+    }
+
+    async fn setup_part_cache() -> Arc<GlobalCatalogCache> {
+        let store = MemoryGlobalCatalog::new();
+        let part = PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 2, &["c0".into()]).unwrap();
+        let sch_a = TableSchema {
+            default_collation: Collation::Utf8mb4Bin, table_id: 301, db_id: 1, name: "t1".into(),
+            columns: vec![mk_col(1, "id", DataType::Int), mk_col(2, "grp", DataType::Int), mk_col(3, "v", DataType::Int)],
+            primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+            foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+            next_col_id: 4, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: Some(part.clone()),
+            schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+        };
+        let sch_b = TableSchema {
+            default_collation: Collation::Utf8mb4Bin, table_id: 302, db_id: 1, name: "t2".into(),
+            columns: vec![mk_col(1, "id", DataType::Int), mk_col(2, "x", DataType::Int)],
+            primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
+            foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+            next_col_id: 3, next_index_id: 1, blob_inline_threshold_bytes: 32, partition: Some(part),
+            schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
+        };
+        for sch in [sch_a, sch_b] {
+            store.upsert_table(GlobalTableMeta {
+                tenant_slug: "default".into(), tenant_id: 1, db_name: "default".into(), db_id: 1,
+                schema: sch, schema_version: 1, partition_epoch: 1, updated_at_ms: 0,
+                state: Default::default(), index_states: Default::default(),
+            }).await.unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        cache
+    }
+
+    #[tokio::test]
+    async fn any_all_subqueries_detected_and_rejected_cleanly() {
+        let cache = setup_part_cache().await;
+        for sql in [
+            "SELECT id FROM t1 WHERE v > ANY (SELECT x FROM t2)",
+            "SELECT id FROM t1 WHERE v >= ALL (SELECT x FROM t2)",
+            "SELECT id FROM t1 WHERE v = SOME (SELECT x FROM t2)",
+        ] {
+            let stmts = ps::parse_sql(sql).unwrap();
+            let St::Query(q) = &stmts[0] else { panic!() };
+            assert!(expr_contains_any_subquery_pub(q.as_ref()), "must detect ANY/ALL in {sql}");
+            let err = plan_relational_query(("default", "default", &cache), q).unwrap_err();
+            assert!(matches!(err, DbError::Unsupported(_)), "expected clean Unsupported for {sql}, got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn named_window_resolved_in_rel_plan_and_eval_rel_select() {
+        let cache = setup_part_cache().await;
+        // 1. Single-table partitioned query with named WINDOW
+        let sql1 = "SELECT id, SUM(v) OVER w, ROW_NUMBER() OVER w FROM t1 WINDOW w AS (PARTITION BY grp ORDER BY id)";
+        let stmts = ps::parse_sql(sql1).unwrap();
+        let St::Query(q1) = &stmts[0] else { panic!() };
+        assert!(plan_relational_query(("default", "default", &cache), q1).is_ok());
+
+        // 2. Join query with named WINDOW + inheritance
+        let sql2 = "SELECT t1.id, SUM(t1.v) OVER w2 FROM t1 JOIN t2 ON t1.id = t2.id WINDOW w1 AS (PARTITION BY t1.grp), w2 AS (w1 ORDER BY t1.id)";
+        let stmts = ps::parse_sql(sql2).unwrap();
+        let St::Query(q2) = &stmts[0] else { panic!() };
+        let plan = plan_relational_query(("default", "default", &cache), q2).unwrap();
+        assert!(matches!(plan, DistributedPlan::Relational { .. }));
+
+        // 3. Direct eval_rel_select with named WINDOW
+        let tenant = simpledb_common::TenantContext::default_tenant();
+        let qos = QueryQos::new(&tenant, std::time::Duration::from_secs(10), Default::default());
+        let input = RelTable {
+            cols: vec![
+                RelCol { alias: None, name: "id".into(), data_type: DataType::Int, collation: Collation::Utf8mb4Bin },
+                RelCol { alias: None, name: "grp".into(), data_type: DataType::Int, collation: Collation::Utf8mb4Bin },
+                RelCol { alias: None, name: "v".into(), data_type: DataType::Int, collation: Collation::Utf8mb4Bin },
+            ],
+            rows: vec![
+                vec![Datum::Int64(1), Datum::Int64(10), Datum::Int64(5)],
+                vec![Datum::Int64(2), Datum::Int64(10), Datum::Int64(7)],
+                vec![Datum::Int64(3), Datum::Int64(20), Datum::Int64(9)],
+            ],
+        };
+        let res = eval_rel_select(
+            input,
+            "SELECT id, SUM(v) OVER w FROM __rel WINDOW w AS (PARTITION BY grp ORDER BY id) ORDER BY id",
+            &HashMap::new(),
+            &qos,
+        ).unwrap();
+        assert_eq!(res.rows, vec![
+            vec![Datum::Int64(1), Datum::Int64(5)],
+            vec![Datum::Int64(2), Datum::Int64(12)],
+            vec![Datum::Int64(3), Datum::Int64(9)],
+        ]);
+    }
 }
