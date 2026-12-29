@@ -1,6 +1,6 @@
 //! Two-Stage Distributed Partial/Final Aggregation Engine (P2).
 use self::{NumSum as Ns, PartialAggOp as Op, PartialAggState as St};
-use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, MAX_DIST_DISTINCT, decode_row_inline, sort_and_slice_collated_nf};
+use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, MAX_DIST_DISTINCT, sort_and_slice_collated_nf};
 use crate::qos::approx_row_bytes;
 use crate::row_io::{parse_single_expr, table_scope};
 use crate::{executor::ExecutionOutput, expr::{self as ex, EqKey, RowScope}};
@@ -123,6 +123,7 @@ pub enum PartialAggOp {
     CountStar, CountExpr { expr_sql: String, distinct: bool }, Sum { expr_sql: String, distinct: bool }, Avg { expr_sql: String, distinct: bool },
     Min { expr_sql: String }, Max { expr_sql: String },
     GroupConcat { expr_sql: String, distinct: bool, separator: String },
+    BitAnd { expr_sql: String }, BitOr { expr_sql: String }, BitXor { expr_sql: String },
 }
 impl PartialAggOp {
     fns! {
@@ -132,6 +133,9 @@ impl PartialAggOp {
             Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)), Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
             Self::Max { expr_sql } => Some(("MAX", expr_sql, false)),
             Self::GroupConcat { expr_sql, distinct, .. } => Some(("GROUP_CONCAT", expr_sql, *distinct)),
+            Self::BitAnd { expr_sql } => Some(("BIT_AND", expr_sql, false)),
+            Self::BitOr { expr_sql } => Some(("BIT_OR", expr_sql, false)),
+            Self::BitXor { expr_sql } => Some(("BIT_XOR", expr_sql, false)),
         };
         pub fn expr_sql(&self) -> Option<&str> => self.parts().map(|(_, e, _)| e);
     }
@@ -196,22 +200,41 @@ impl NumSum {
         };
     }
 }
+fn datum_to_bit_u64(v: &D) -> u64 {
+    match v {
+        D::UInt64(u) => *u,
+        D::Int64(i) => *i as u64,
+        D::Bool(b) => u64::from(*b),
+        D::Decimal(d) => d.trunc().to_u64().or_else(|| d.trunc().to_i64().map(|x| x as u64)).unwrap_or(0),
+        D::WideDecimal(w) => {
+            use bigdecimal::ToPrimitive as _;
+            let t = w.with_scale(0);
+            t.to_u64().or_else(|| t.to_i64().map(|x| x as u64)).unwrap_or(0)
+        }
+        D::Float64(f) if f.is_finite() => f.trunc() as i64 as u64,
+        other => other.as_i64().map(|x| x as u64).or_else(|| other.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64 as u64)).unwrap_or(0),
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PartialAggState {
     Count(u64), SumAvg { sum: Option<NumSum>, count: u64 }, Ext { val: Option<D>, is_max: bool }, Distinct(Vec<D>),
-    Concat(Vec<String>),
+    Concat(Vec<String>), BitAnd(u64), BitOr(u64), BitXor(u64),
 }
 impl PartialAggState {
     fns! {
         pub fn empty_for(op: &Op) -> Self => match op {
             Op::GroupConcat { .. } => Self::Concat(Vec::new()),
+            Op::BitAnd { .. } => Self::BitAnd(u64::MAX),
+            Op::BitOr { .. } => Self::BitOr(0),
+            Op::BitXor { .. } => Self::BitXor(0),
             _ => match op.parts() {
                 None | Some(("COUNT", _, false)) => Self::Count(0), Some((_, _, true)) => Self::Distinct(Vec::new()),
                 Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 }, Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
             },
         };
         pub(crate) fn approx_bytes(&self) -> u64 => match self {
-            Self::Count(_) | Self::SumAvg { sum: None | Some(Ns::Int(_) | Ns::Dec(_) | Ns::F64(_)), .. } => 48,
+            Self::Count(_) | Self::BitAnd(_) | Self::BitOr(_) | Self::BitXor(_)
+            | Self::SumAvg { sum: None | Some(Ns::Int(_) | Ns::Dec(_) | Ns::F64(_)), .. } => 48,
             Self::SumAvg { sum: Some(Ns::Wide(w)), .. } => 48 + w.len() as u64,
             Self::Ext { val, .. } => 48 + val.as_ref().map_or(0, |d| approx_row_bytes(std::slice::from_ref(d))),
             Self::Distinct(vs) => 48 + approx_row_bytes(vs),
@@ -224,6 +247,9 @@ impl PartialAggState {
                 Self::Count(c) => *c += 1, Self::Distinct(vs) => vs.push(v.clone()),
                 Self::SumAvg { sum, count } => add_sum(sum, Some(Ns::from_datum(v)), count, 1),
                 Self::Ext { val, is_max } => keep_ext(val, v.clone(), coll, *is_max),
+                Self::BitAnd(a) => *a &= datum_to_bit_u64(v),
+                Self::BitOr(a) => *a |= datum_to_bit_u64(v),
+                Self::BitXor(a) => *a ^= datum_to_bit_u64(v),
                 Self::Concat(vs) => {
                     let s = match v {
                         D::String(s) | D::Enum(_, s) => s.clone(),
@@ -241,12 +267,17 @@ impl PartialAggState {
             (Self::Ext { val: a, is_max: m }, Self::Ext { val: Some(b), is_max: n })
                 if *m == n => keep_ext(a, b, coll, *m),
             (Self::Distinct(a), Self::Distinct(b)) => a.extend(b),
-            (Self::Concat(a), Self::Concat(b)) => a.extend(b), _ => {}
+            (Self::Concat(a), Self::Concat(b)) => a.extend(b),
+            (Self::BitAnd(a), Self::BitAnd(b)) => *a &= b,
+            (Self::BitOr(a), Self::BitOr(b)) => *a |= b,
+            (Self::BitXor(a), Self::BitXor(b)) => *a ^= b,
+            _ => {}
         };
         pub fn finalize(self, op: &Op) -> D => self.finalize_collated(op, C::Utf8mb4Bin);
         pub fn finalize_collated(self, op: &Op, coll: C) -> D => self.finalize_collated_inner(op, coll, false);
         pub(crate) fn finalize_collated_inner(self, op: &Op, coll: C, sum_int_as_decimal: bool) -> D => match (self, op) {
             (Self::Count(c), _) => D::Int64(c as i64), (Self::Ext { val, .. }, _) => val.unwrap_or(D::Null),
+            (Self::BitAnd(v), _) | (Self::BitOr(v), _) | (Self::BitXor(v), _) => D::UInt64(v),
             (Self::SumAvg { sum: Some(s), .. }, Op::Sum { .. }) => match s {
                 Ns::Int(n) => if sum_int_as_decimal {
                     Dec::try_from_i128_with_scale(n, 0).map(D::Decimal).unwrap_or_else(|_| D::exact_decimal(Bd::from(n)))
@@ -1006,17 +1037,16 @@ async fn exec_partial_agg_subrange(
             }
             self.decoded += 1;
             self.blob_buf.clear();
+            let mask = (!self.has_virt).then_some(self.needed_mask.as_deref()).flatten();
+            cd::decode_row_into_slice(raw, self.schema.columns.len(), mask, &mut self.row_buf, &mut self.blob_buf)?;
+            self.row_buf.truncate(self.schema.columns.len());
+            if !self.blob_buf.is_empty() {
+                self.budget.charge_mem(approx_row_bytes(&self.row_buf) + 64)?;
+                self.pending_blobs.push((self.row_buf.clone(), std::mem::take(&mut self.blob_buf)));
+                return Ok(());
+            }
             if self.has_virt {
-                let raw_b = Bytes::copy_from_slice(raw);
-                self.row_buf = decode_row_inline(self.schema, &raw_b)?;
-            } else {
-                cd::decode_row_into_slice(raw, self.schema.columns.len(), self.needed_mask.as_deref(), &mut self.row_buf, &mut self.blob_buf)?;
-                self.row_buf.truncate(self.schema.columns.len());
-                if !self.blob_buf.is_empty() {
-                    self.budget.charge_mem(approx_row_bytes(&self.row_buf) + 64)?;
-                    self.pending_blobs.push((self.row_buf.clone(), std::mem::take(&mut self.blob_buf)));
-                    return Ok(());
-                }
+                crate::row_io::populate_generated_columns(self.schema, &mut self.row_buf)?;
             }
             let rb = std::mem::take(&mut self.row_buf);
             let res = self.feed_decoded(&rb, false);
@@ -1130,6 +1160,9 @@ async fn exec_partial_agg_subrange(
                 .await?
                 .map_or(D::Null, |b| D::Jsonb(simpledb_common::jsonb::Jsonb::from_trusted_bytes(b)));
         }
+        if has_virt {
+            crate::row_io::populate_generated_columns(schema, &mut rb)?;
+        }
         ctx.feed_decoded(&rb, false)?;
     }
     let RawAggCtx { gmap, scanned, prefiltered, decoded, budget, .. } = ctx;
@@ -1155,5 +1188,77 @@ mod tests {
         let huge = format!("1{}", "0".repeat(400)); let neg_huge = format!("-1{}", "0".repeat(400));
         let pos = NumSum::Wide(huge).merge(NumSum::F64(1.0)); assert_eq!(pos, NumSum::F64(f64::INFINITY));
         let neg = NumSum::Wide(neg_huge).merge(NumSum::F64(1.0)); assert_eq!(neg, NumSum::F64(f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn partial_agg_bit_and_or_xor_merge_and_empty() {
+        let op_and = PartialAggOp::BitAnd { expr_sql: "v".into() };
+        let op_or = PartialAggOp::BitOr { expr_sql: "v".into() };
+        let op_xor = PartialAggOp::BitXor { expr_sql: "v".into() };
+
+        // Empty states match MySQL identities
+        assert_eq!(PartialAggState::empty_for(&op_and).finalize(&op_and), D::UInt64(u64::MAX));
+        assert_eq!(PartialAggState::empty_for(&op_or).finalize(&op_or), D::UInt64(0));
+        assert_eq!(PartialAggState::empty_for(&op_xor).finalize(&op_xor), D::UInt64(0));
+
+        // Two shards feeding values + NULLs, then merging
+        let mut a1 = PartialAggState::empty_for(&op_and);
+        let mut a2 = PartialAggState::empty_for(&op_and);
+        a1.feed_datum(&D::Int64(0b1110)).unwrap();
+        a1.feed_datum(&D::Null).unwrap();
+        a2.feed_datum(&D::Int64(0b1011)).unwrap();
+        a1.merge_from(a2);
+        assert_eq!(a1.finalize(&op_and), D::UInt64(0b1010));
+
+        let mut o1 = PartialAggState::empty_for(&op_or);
+        let mut o2 = PartialAggState::empty_for(&op_or);
+        o1.feed_datum(&D::Int64(0b0101)).unwrap();
+        o2.feed_datum(&D::Int64(0b1010)).unwrap();
+        o2.feed_datum(&D::Null).unwrap();
+        o1.merge_from(o2);
+        assert_eq!(o1.finalize(&op_or), D::UInt64(0b1111));
+
+        let mut x1 = PartialAggState::empty_for(&op_xor);
+        let mut x2 = PartialAggState::empty_for(&op_xor);
+        x1.feed_datum(&D::Int64(0b1100)).unwrap();
+        x1.feed_datum(&D::Int64(0b1010)).unwrap();
+        x2.feed_datum(&D::Int64(0b0011)).unwrap();
+        x1.merge_from(x2);
+        assert_eq!(x1.finalize(&op_xor), D::UInt64(0b1100 ^ 0b1010 ^ 0b0011));
+
+        // End-to-end PartialAggMerger across 2 batches
+        let plan = PartialAggPlan {
+            database: "default".into(),
+            table: "t".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec![],
+            group_out_names: vec![],
+            projection_order: vec![
+                (false, 0, "ba".into()),
+                (false, 1, "bo".into()),
+                (false, 2, "bx".into()),
+            ],
+            agg_items: vec![
+                PartialAggItem { out_name: "ba".into(), op: op_and },
+                PartialAggItem { out_name: "bo".into(), op: op_or },
+                PartialAggItem { out_name: "bx".into(), op: op_xor },
+            ],
+            having_sql: None,
+            order_by: vec![],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+        let b1 = PartialAggBatch {
+            groups: vec![(vec![], vec![PartialAggState::BitAnd(0b1110), PartialAggState::BitOr(0b0011), PartialAggState::BitXor(0b1010)])],
+            rows_scanned: 2,
+        };
+        let b2 = PartialAggBatch {
+            groups: vec![(vec![], vec![PartialAggState::BitAnd(0b1011), PartialAggState::BitOr(0b1100), PartialAggState::BitXor(0b1100)])],
+            rows_scanned: 2,
+        };
+        let merged = merge_partial_agg_batches(&plan, vec![b1, b2], 1).unwrap();
+        assert_eq!(merged.rows, vec![vec![D::UInt64(0b1010), D::UInt64(0b1111), D::UInt64(0b0110)]]);
     }
 }

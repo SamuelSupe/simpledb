@@ -192,6 +192,52 @@ pub fn decode_row_inline_pruned(schema: &Schema, raw: &Bytes, needed: Option<&[b
     r.truncate(schema.columns.len());
     go!(do has_v => rio::populate_generated_columns(schema, &mut r)?); Ok(r)
 }
+/// Resolve out-of-line JSONB blobs asynchronously from `engine` (at `read_ts`) and finish row decoding.
+pub async fn decode_row_async_pruned(
+    engine: &Arc<dyn Engine>,
+    tid: TenantId,
+    schema: &Schema,
+    read_ts: u64,
+    lk: Option<&[u8]>,
+    raw: &Bytes,
+    needed: Option<&[bool]>,
+) -> DbResult<Row> {
+    let has_v = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+    let eff = (!has_v).then_some(needed).flatten();
+    let (mut r, blobs) = decode_row_datums(raw, schema.columns.len(), eff)?;
+    r.truncate(schema.columns.len());
+    if !blobs.is_empty() {
+        let owned_epk: Option<Bytes>;
+        let epk: &[u8] = if let Some(k) = lk && k.first() == Some(&MVCC_SUBTAG_ROW) {
+            &k[1..]
+        } else if eff.is_some() {
+            let mut pk_mask = vec![false; schema.columns.len()];
+            for ci in schema.pk_col_indices() {
+                if ci < pk_mask.len() { pk_mask[ci] = true; }
+            }
+            let (mut pk_row, _) = decode_row_datums(raw, schema.columns.len(), Some(&pk_mask))?;
+            pk_row.truncate(schema.columns.len());
+            owned_epk = Some(rio::encode_table_pk_suffix(schema, &pk_row));
+            owned_epk.as_deref().unwrap()
+        } else {
+            owned_epk = Some(rio::encode_table_pk_suffix(schema, &r));
+            owned_epk.as_deref().unwrap()
+        };
+        for (col_idx, br) in blobs {
+            let bk = encode_blob_key(tid, schema.table_id, epk, br.col_id);
+            let val = engine
+                .get_raw(&bk, read_ts)
+                .await?
+                .map_or(D::Null, |b| D::Jsonb(Jsonb::from_trusted_bytes(b)));
+            if col_idx < r.len() {
+                r[col_idx] = val;
+            }
+        }
+    }
+    go!(do has_v => rio::populate_generated_columns(schema, &mut r)?);
+    Ok(r)
+}
+type PendingCellBlob = (Bytes, Bytes, Row, Vec<(usize, BlobRef)>);
 fn select_needed_mask(schema: &Schema, sel: &Select, order_by: Option<&OrderBy>, alias: Option<&str>) -> Option<Vec<bool>> {
     if schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) { return None; }
     let rel = alias.unwrap_or(&schema.name);
@@ -315,9 +361,37 @@ pub fn logical_bounds(tid: TenantId, table: u32, pfx: &[u8]) -> DbResult<(Bytes,
     let end = prefix_end(pfx).ok_or_else(|| DbError::Corruption("unbounded index prefix".into()))?;
     let w = |p: &[u8]| encode_mvcc_write_key_prefix(tid, table, p); Ok((w(pfx), w(&end)))
 }
-struct CellCtx<'a>(PercolatorStorage, &'a Schema, TenantId, u64);
+struct CellCtx<'a>(PercolatorStorage, &'a Schema, TenantId, u64, &'a Arc<dyn Engine>);
 impl<'a> CellCtx<'a> {
-    fn new(e: &Arc<dyn Engine>, s: &'a Schema, t: TenantId, ts: u64) -> Self { Self(PercolatorStorage::new(e.clone()), s, t, ts) }
+    fn new(e: &'a Arc<dyn Engine>, s: &'a Schema, t: TenantId, ts: u64) -> Self { Self(PercolatorStorage::new(e.clone()), s, t, ts, e) }
+    async fn decode_row_pruned(&self, lk: Option<&[u8]>, raw: &Bytes, needed: Option<&[bool]>) -> DbResult<Row> {
+        decode_row_async_pruned(self.4, self.2, self.1, self.3, lk, raw, needed).await
+    }
+    async fn resolve_pending_blobs(
+        &self,
+        pending: Vec<PendingCellBlob>,
+        has_v: bool,
+        lim: Option<usize>,
+        hit: &impl Fn(&Row) -> DbResult<bool>,
+        b: &mut CellBudget,
+        out: &mut KeyRows,
+    ) -> DbResult<()> {
+        for (pbi, (lkb, epk, mut r, blobs)) in pending.into_iter().enumerate() {
+            if lim.is_some_and(|l| out.len() >= l) { break; }
+            b.tick(pbi)?;
+            for (col_idx, br) in blobs {
+                let bk = encode_blob_key(self.2, self.1.table_id, &epk, br.col_id);
+                let val = self.4
+                    .get_raw(&bk, self.3)
+                    .await?
+                    .map_or(D::Null, |bytes| D::Jsonb(Jsonb::from_trusted_bytes(bytes)));
+                if col_idx < r.len() { r[col_idx] = val; }
+            }
+            go!(do has_v => rio::populate_generated_columns(self.1, &mut r)?);
+            if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
+        }
+        Ok(())
+    }
     async fn get(&self, ov: &Ov, lk: &Bytes) -> DbResult<Option<Bytes>> {
         go!(ret let Some(o) = ov.get(lk) => Ok(o.clone())); self.0.mvcc_get(self.2, self.1.table_id, lk, self.3).await
     }
@@ -435,17 +509,33 @@ impl<'a> CellCtx<'a> {
             let wk_lo = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &lo_lk);
             let wk_hi = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &hi_lk);
             let (mut out, mut seen, mut scanned) = (Vec::new(), HashSet::new(), 0usize);
+            let has_v = self.1.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+            let eff_mask = (!has_v).then_some(needed).flatten();
+            let mut pending_blobs: Vec<PendingCellBlob> = Vec::new();
             self.0.mvcc_visit_puts(self.2, self.1.table_id, &wk_lo, &wk_hi, self.3, |lk, raw| {
                 scanned += 1; b.tick(scanned)?;
                 let (lkb, eff) = if !o.is_empty() {
                     let k = Bytes::copy_from_slice(lk);
                     if let Some(ov) = o.get(&k) { seen.insert(k.clone()); (k, go!(some ov => return Ok(true))) } else { (k, raw) }
                 } else { (if need_keys { Bytes::copy_from_slice(lk) } else { Bytes::new() }, raw) };
-                let r = decode_row_inline_pruned(self.1, eff, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
-                Ok(!(o.is_empty() && p.0.is_some_and(|lim| out.len() >= lim)))
-            }).await?; for (i, (k, v)) in o.iter().enumerate() {
+                let (mut r, blobs) = decode_row_datums(eff, self.1.columns.len(), eff_mask)?;
+                r.truncate(self.1.columns.len());
+                if !blobs.is_empty() {
+                    let epk = if lk.first() == Some(&MVCC_SUBTAG_ROW) { Bytes::copy_from_slice(&lk[1..]) } else { rio::encode_table_pk_suffix(self.1, &r) };
+                    b.charge_mem(approx_row_bytes(&r) + epk.len() as u64 + 64)?;
+                    pending_blobs.push((lkb, epk, r, blobs));
+                    return Ok(true);
+                }
+                go!(do has_v => rio::populate_generated_columns(self.1, &mut r)?);
+                if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
+                Ok(!(o.is_empty() && pending_blobs.is_empty() && p.0.is_some_and(|lim| out.len() >= lim)))
+            }).await?;
+            if !pending_blobs.is_empty() {
+                self.resolve_pending_blobs(pending_blobs, has_v, o.is_empty().then_some(p.0).flatten(), &hit, b, &mut out).await?;
+            }
+            for (i, (k, v)) in o.iter().enumerate() {
                 b.tick(i)?; if !seen.contains(k) && k.as_ref() >= lo_lk.as_ref() && k.as_ref() < hi_lk.as_ref() && let Some(raw) = v {
-                    let r = decode_row_inline_pruned(self.1, raw, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((k.clone(), r)); }
+                    let r = self.decode_row_pruned(Some(k), raw, needed).await?; if hit(&r)? { b.charge_row(&r)?; out.push((k.clone(), r)); }
                 }
             }
             return Ok((out, false));
@@ -494,7 +584,7 @@ impl<'a> CellCtx<'a> {
                 let fetched = self.0.mvcc_multi_get(self.2, self.1.table_id, &batch_ks, self.3).await?;
                 for (lk, raw_opt) in batch_ks.into_iter().zip(fetched) {
                     if let Some(raw) = raw_opt {
-                        let r = decode_row_inline_pruned(self.1, &raw, needed)?;
+                        let r = self.decode_row_pruned(Some(&lk), &raw, needed).await?;
                         if hit(&r)? {
                             b.charge_row(&r)?;
                             out.push((lk, r));
@@ -611,7 +701,7 @@ impl<'a> CellCtx<'a> {
                     let fetched = self.0.mvcc_multi_get(self.2, self.1.table_id, chunk, self.3).await?;
                     for (lk, raw_opt) in chunk.iter().zip(fetched) {
                         if let Some(raw) = raw_opt {
-                            let r = decode_row_inline_pruned(self.1, &raw, needed)?;
+                            let r = self.decode_row_pruned(Some(lk), &raw, needed).await?;
                             if hit(&r)? { b.charge_row(&r)?; out.push((lk.clone(), r)); }
                         }
                     }
@@ -620,23 +710,40 @@ impl<'a> CellCtx<'a> {
                 if !keys.is_empty() { used_point_get = true; }
                 for (i, lk) in keys.into_iter().enumerate() {
                     b.tick(i)?; if let Some(raw) = self.get(o, &lk).await? {
-                        let r = decode_row_inline_pruned(self.1, &raw, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((lk, r)); }
+                        let r = self.decode_row_pruned(Some(&lk), &raw, needed).await?; if hit(&r)? { b.charge_row(&r)?; out.push((lk, r)); }
                     }
                 }
             }
             return Ok((out, used_point_get));
         }
-        let mut seen = HashSet::new(); self.visit_rows(|lk, raw| {
+        let mut seen = HashSet::new();
+        let has_v = self.1.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+        let eff_mask = (!has_v).then_some(needed).flatten();
+        let mut pending_blobs: Vec<PendingCellBlob> = Vec::new();
+        self.visit_rows(|lk, raw| {
             scanned += 1; b.tick(scanned)?;
             let (lkb, eff) = if !o.is_empty() {
                 let k = Bytes::copy_from_slice(lk);
                 if let Some(ov) = o.get(&k) { seen.insert(k.clone()); (k, go!(some ov => return Ok(true))) } else { (k, raw) }
             } else { (if need_keys { Bytes::copy_from_slice(lk) } else { Bytes::new() }, raw) };
-            let r = decode_row_inline_pruned(self.1, eff, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
-            Ok(!(o.is_empty() && p.0.is_some_and(|lim| out.len() >= lim)))
-        }).await?; for (i, (k, v)) in o.iter().enumerate() {
+            let (mut r, blobs) = decode_row_datums(eff, self.1.columns.len(), eff_mask)?;
+            r.truncate(self.1.columns.len());
+            if !blobs.is_empty() {
+                let epk = if lk.first() == Some(&MVCC_SUBTAG_ROW) { Bytes::copy_from_slice(&lk[1..]) } else { rio::encode_table_pk_suffix(self.1, &r) };
+                b.charge_mem(approx_row_bytes(&r) + epk.len() as u64 + 64)?;
+                pending_blobs.push((lkb, epk, r, blobs));
+                return Ok(true);
+            }
+            go!(do has_v => rio::populate_generated_columns(self.1, &mut r)?);
+            if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
+            Ok(!(o.is_empty() && pending_blobs.is_empty() && p.0.is_some_and(|lim| out.len() >= lim)))
+        }).await?;
+        if !pending_blobs.is_empty() {
+            self.resolve_pending_blobs(pending_blobs, has_v, o.is_empty().then_some(p.0).flatten(), &hit, b, &mut out).await?;
+        }
+        for (i, (k, v)) in o.iter().enumerate() {
             b.tick(i)?; if !seen.contains(k) && k.first() == Some(&MVCC_SUBTAG_ROW) && let Some(raw) = v {
-                let r = decode_row_inline_pruned(self.1, raw, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((k.clone(), r)); }
+                let r = self.decode_row_pruned(Some(k), raw, needed).await?; if hit(&r)? { b.charge_row(&r)?; out.push((k.clone(), r)); }
             }
         }
         Ok((out, false))
@@ -667,7 +774,7 @@ impl<'a> CellCtx<'a> {
             Ok(true)
         }).await?; go!(ret fb => Ok(None));
         let mut out = Vec::with_capacity(h.len()); for (i, (_, _, raw)) in h.into_sorted_vec().into_iter().enumerate() {
-            b.tick(i)?; let r = decode_row_inline_pruned(self.1, &raw, needed)?; b.charge_row(&r)?; out.push(r);
+            b.tick(i)?; let r = self.decode_row_pruned(None, &raw, needed).await?; b.charge_row(&r)?; out.push(r);
         }
         Ok(Some(out))
     }
@@ -713,7 +820,7 @@ pub async fn cell_stage_dml_budgeted(engine: &Arc<dyn Engine>, schema: &Schema,
         && let Some(vv) = match fv { FastSetVal::Param(vp) => params.get(*vp), FastSetVal::Const(c) => Some(c) }
     {
         let raw = go!(some ctx.get(ov, &lk).await? => return Ok((ExecOut::affected(0, None, start_ts), vec![], vec![])));
-        let mut row = decode_row_inline(schema, &raw)?; let nv = match (*sign, &row[sci], vv) {
+        let mut row = ctx.decode_row_pruned(Some(&lk), &raw, None).await?; let nv = match (*sign, &row[sci], vv) {
             (0, _, v) => Some(v.clone()), (1, D::Int64(a), D::Int64(b)) => a.checked_add(*b).map(D::Int64),
             (-1, D::Int64(a), D::Int64(b)) => a.checked_sub(*b).map(D::Int64), (1, D::Float64(a), D::Float64(b)) => Some(D::Float64(a + b)),
             (-1, D::Float64(a), D::Float64(b)) => Some(D::Float64(a - b)), _ => None,
@@ -857,7 +964,7 @@ pub async fn select_with_keys_budgeted_dep(engine: &Arc<dyn Engine>, schema: &Sc
                     let out_row = if p.simple_inline
                         && let Some(pr) = simpledb_common::codec::decode_projected_row(&raw, schema.columns.len(), &p.idxs, &p.mask, p.ascending)?
                     { pr } else {
-                        let needed = p.mask.iter().any(|&v| !v).then_some(p.mask.as_slice()); let r = decode_row_inline_pruned(schema, &raw, needed)?;
+                        let needed = p.mask.iter().any(|&v| !v).then_some(p.mask.as_slice()); let r = ctx.decode_row_pruned(Some(&lk), &raw, needed).await?;
                         p.idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(D::Null)).collect()
                     }; b.charge_row(&out_row)?; rows.push(out_row);
                 }
@@ -995,11 +1102,7 @@ pub fn build_window_cell_task(
     let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
     let rel = alias.as_deref().unwrap_or(&schema.name);
     if let Some(w) = &sel.selection {
-        let has_subq = visit_expressions(w, |e| {
-            if matches!(e, E::Subquery(_) | E::Exists { .. } | E::In { target: ast::InTarget::Subquery(_), .. }) {
-                ControlFlow::Break(())
-            } else { ControlFlow::Continue(()) }
-        }).is_break();
+        let has_subq = crate::rel_plan::expr_contains_any_subquery_pub(w);
         if has_subq { return Ok(None); }
     }
     if schema.has_implicit_rowid && schema.columns.iter().any(|c| c.data_type == DT::Json) {
@@ -1022,7 +1125,10 @@ pub fn build_window_cell_task(
 pub fn eval_distributed_window(
     schema: &Schema, sql: &str, params: &[D], mut rows: Vec<Row>, read_ts: u64, qos: &crate::qos::QueryQos,
 ) -> DbResult<ExecOut> {
-    let (mut sel, order_by, (limit, offset)) = parse_select(sql, params)?;
+    let (mut sel, mut order_by, (limit, offset)) = parse_select(sql, params)?;
+    if !sel.named_window.is_empty() {
+        crate::window::resolve_named_windows(&mut sel, order_by.as_mut())?;
+    }
     let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
     let rel_name = alias.as_deref().unwrap_or(&schema.name);
     let mut sc = table_scope(schema, alias.as_deref());
@@ -1060,4 +1166,141 @@ pub fn eval_distributed_window(
     }
     Ok(rows_out(plan.cols, out_rows, read_ts))
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_catalog::ColumnDef;
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+    use simpledb_storage::{PrimaryStorage, StorageEngine};
+
+    #[tokio::test]
+    async fn dist_cell_resolves_out_of_line_jsonb_blobs_and_named_windows() {
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            blob_inline_threshold_bytes: 16,
+            ..Default::default()
+        };
+        let primary = PrimaryStorage::open(cfg).await.unwrap();
+        let engine: Arc<dyn StorageEngine> = primary.clone();
+        let schema = Schema {
+            default_collation: C::Utf8mb4Bin,
+            table_id: 401,
+            db_id: 1,
+            name: "docs".into(),
+            columns: vec![
+                ColumnDef {
+                    col_id: 1, name: "id".into(), data_type: DT::Int, declared_type: None, nullable: false,
+                    default_expr_sql: None, auto_increment: false, collation: C::Utf8mb4Bin,
+                    generated: None, on_update_precision: None, comment: None,
+                },
+                ColumnDef {
+                    col_id: 2, name: "tag".into(), data_type: DT::Int, declared_type: None, nullable: true,
+                    default_expr_sql: None, auto_increment: false, collation: C::Utf8mb4Bin,
+                    generated: None, on_update_precision: None, comment: None,
+                },
+                ColumnDef {
+                    col_id: 3, name: "payload".into(), data_type: DT::Json, declared_type: None, nullable: true,
+                    default_expr_sql: None, auto_increment: false, collation: C::Utf8mb4Bin,
+                    generated: None, on_update_precision: None, comment: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 4,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 16,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+
+        let tid: TenantId = 1;
+        let perc = PercolatorStorage::new(engine.clone());
+        let big_json_1 = Jsonb::from_json_str(r#"{"k":"big","data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).unwrap();
+        let big_json_2 = Jsonb::from_json_str(r#"{"k":"other","data":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#).unwrap();
+        for (id, tag, jb) in [(1i64, 10i64, &big_json_1), (2i64, 20i64, &big_json_2)] {
+            let epk = encode_pk_suffix(&[D::Int64(id)]);
+            let bk = encode_blob_key(tid, schema.table_id, &epk, 3);
+            engine.commit_batch(tid, vec![simpledb_storage::WriteOp::Put { key: bk, value: jb.as_bytes().clone() }], Durability::Sync).await.unwrap();
+            let cells = vec![
+                StoredCell::Inline(D::Int64(id)),
+                StoredCell::Inline(D::Int64(tag)),
+                StoredCell::BlobRef(BlobRef {
+                    col_id: 3,
+                    byte_len: jb.len() as u32,
+                    fingerprint: jb.fingerprint(),
+                }),
+            ];
+            let raw_row = try_encode_row_cells(&cells).unwrap();
+            let lk = encode_mvcc_row_logical_key(&epk);
+            perc.commit_1pc(
+                tid,
+                schema.table_id,
+                11,
+                vec![PercMut { logical_key: lk, kind: MutationKind::Put(raw_row) }],
+            )
+            .await
+            .unwrap();
+        }
+
+        // 1. Full table scan resolving out-of-line JSONB blobs
+        let full = cell_execute_select_with_overlay(&engine, &schema, tid, "SELECT id, payload FROM docs ORDER BY id", &[], 20, &HashMap::new()).await.unwrap();
+        assert_eq!(full.rows.len(), 2);
+        assert_eq!(full.rows[0][1], D::Jsonb(big_json_1.clone()));
+        assert_eq!(full.rows[1][1], D::Jsonb(big_json_2.clone()));
+
+        // 2. PK point-get fast path (parameterized) resolving out-of-line JSONB blob!
+        let pt = cell_execute_select_with_overlay(&engine, &schema, tid, "SELECT payload FROM docs WHERE id = $1", &[D::Int64(1)], 20, &HashMap::new()).await.unwrap();
+        assert_eq!(pt.rows, vec![vec![D::Jsonb(big_json_1.clone())]]);
+
+        // 3. PK range scan + JSON_EXTRACT filter over out-of-line JSONB blob
+        let rng = cell_execute_select_with_overlay(
+            &engine, &schema, tid,
+            "SELECT id, JSON_UNQUOTE(JSON_EXTRACT(payload, '$.k')) FROM docs WHERE id >= 1 AND id <= 2 AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.k')) = 'big'",
+            &[], 20, &HashMap::new(),
+        ).await.unwrap();
+        assert_eq!(rng.rows, vec![vec![D::Int64(1), D::String("big".into())]]);
+
+        // 4. Multi-col TopK fast path (`ORDER BY id LIMIT 1`) with out-of-line JSONB blob
+        let topk = cell_execute_select_with_overlay(&engine, &schema, tid, "SELECT id, payload FROM docs ORDER BY id LIMIT 1", &[], 20, &HashMap::new()).await.unwrap();
+        assert_eq!(topk.rows, vec![vec![D::Int64(1), D::Jsonb(big_json_1.clone())]]);
+
+        // 5. Fast-path PK UPDATE on a row containing an out-of-line JSONB blob
+        let mut ov = HashMap::new();
+        let (dml_out, muts, _) = cell_stage_dml_budgeted(
+            &engine, &schema, tid, "UPDATE docs SET tag = $1 WHERE id = $2",
+            &[D::Int64(99), D::Int64(1)], 20, &mut ov, CellBudget::new(),
+        ).await.unwrap();
+        assert_eq!(dml_out.rows_affected, 1);
+        assert_eq!(muts.len(), 1);
+
+        // 6. eval_distributed_window with named WINDOW w AS (...)
+        let tenant = TenantContext::default_tenant();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+        let wout = eval_distributed_window(
+            &schema,
+            "SELECT id, SUM(tag) OVER w FROM docs WINDOW w AS (ORDER BY id) ORDER BY id",
+            &[],
+            vec![
+                vec![D::Int64(1), D::Int64(10), D::Null],
+                vec![D::Int64(2), D::Int64(20), D::Null],
+            ],
+            20,
+            &qos,
+        ).unwrap();
+        assert_eq!(wout.rows, vec![
+            vec![D::Int64(1), D::Int64(10)],
+            vec![D::Int64(2), D::Int64(30)],
+        ]);
+    }
 }

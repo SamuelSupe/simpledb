@@ -1,23 +1,126 @@
 //! Extended MySQL 8.4 scalar functions: Date/Time, Interval, String, Regexp, Math, Hash, Utility, and JSON.
 use crate::expr::{self, RowScope, cmp_datum_collation, eval_expr, pair_col};
 use base64::Engine as _;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
-use rand::Rng;
-use rand::rngs::StdRng;
-use rand::SeedableRng;
+use bigdecimal::{BigDecimal, RoundingMode};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc, Weekday};
+use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value as Jv;
 use sha2::Digest;
-use simpledb_common::jsonb::Jsonb;
+use simpledb_common::jsonb::{Jsonb, PathSegment};
 use simpledb_common::types::{days_since_epoch, parse_timestamp_str};
 use simpledb_common::{Collation, DataType as DT, Datum as D, DbError, DbResult};
 use sqlparser::ast::{DateTimeField as Dtf, Expr, Interval};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 
 const MAX_STR_BYTES: usize = 16 << 20;
 const MAX_REGEX_PAT_BYTES: usize = 64 << 10;
 const MAX_JSON_MERGE_DEPTH: usize = 128;
 const MAX_JSON_MERGE_NODES: usize = 100_000;
 const DAY_US: i64 = 86_400_000_000;
+const MAX_MYSQL_TIME_US: i64 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
+const CE_TO_MYSQL_DAYS_OFFSET: i64 = 365;
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+];
+const MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const DAYS: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+tokio::task_local! {
+    /// Per-statement PRNG state for seeded `RAND(seed)` calls (keyed by `(expr_site_ptr, seed)`).
+    /// Wave 2 executors may wrap statement execution in [`scope_stmt_rand`] for strict task-local isolation.
+    pub(crate) static STMT_RAND_STATE: RefCell<HashMap<(usize, u64), StdRng>>;
+}
+
+/// Scope a fresh per-statement `RAND(seed)` PRNG table for `fut`.
+#[allow(dead_code)]
+pub(crate) async fn scope_stmt_rand<F: std::future::Future>(fut: F) -> F::Output {
+    STMT_RAND_STATE.scope(RefCell::new(HashMap::new()), fut).await
+}
+
+/// Advance a stateful seeded PRNG slot (initializing from `seed` on first use).
+#[allow(dead_code)]
+pub(crate) fn eval_rand_seeded(seed: u64, slot: &mut Option<StdRng>) -> f64 {
+    slot.get_or_insert_with(|| StdRng::seed_from_u64(seed)).random::<f64>()
+}
+
+type RandFallbackTable = Vec<((i64, usize), HashMap<(usize, u64), StdRng>)>;
+
+fn rand_fallback_cache() -> &'static parking_lot::Mutex<RandFallbackTable> {
+    static CACHE: OnceLock<parking_lot::Mutex<RandFallbackTable>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rand_fallback_state() {
+    rand_fallback_cache().lock().clear();
+}
+
+fn expr_contains_col_ref(e: &Expr) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    sqlparser::ast::visit_expressions(e, |sub| {
+        if matches!(sub, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            Break(())
+        } else {
+            Continue(())
+        }
+    })
+    .is_break()
+}
+
+fn next_seeded_rand(seed: u64, ae: &[&Expr]) -> f64 {
+    // Non-constant argument (e.g. `RAND(col)`): MySQL re-seeds per row.
+    if ae.first().is_some_and(|e| expr_contains_col_ref(e)) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        return rng.random::<f64>();
+    }
+    let expr_site = ae.first().map_or(0usize, |e| *e as *const Expr as usize);
+    let key = (expr_site, seed);
+    if let Ok(v) = STMT_RAND_STATE.try_with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.entry(key)
+            .or_insert_with(|| StdRng::seed_from_u64(seed))
+            .random::<f64>()
+    }) {
+        return v;
+    }
+    // Fallback when `STMT_RAND_STATE` is not explicitly scoped: key by the active statement's
+    // `(statement_micros, task_local_slot_addr)` so repeated row evaluations within the same
+    // statement advance the PRNG deterministically while new statements start fresh.
+    let stmt_key = crate::qos::STATEMENT_MICROS
+        .try_with(|u| (*u, u as *const i64 as usize))
+        .unwrap_or((0, 0));
+    let mut cache = rand_fallback_cache().lock();
+    if let Some(pos) = cache.iter().position(|(k, _)| *k == stmt_key) {
+        let entry = &mut cache[pos].1;
+        return entry
+            .entry(key)
+            .or_insert_with(|| StdRng::seed_from_u64(seed))
+            .random::<f64>();
+    }
+    const MAX_CACHED_STMTS: usize = 32;
+    if cache.len() >= MAX_CACHED_STMTS {
+        cache.remove(0);
+    }
+    let mut map = HashMap::new();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let val = rng.random::<f64>();
+    map.insert(key, rng);
+    cache.push((stmt_key, map));
+    val
+}
 
 fn sem(m: impl Into<String>) -> DbError { DbError::SemanticError(m.into()) }
 fn typ(m: impl Into<String>) -> DbError { DbError::TypeError(m.into()) }
@@ -65,16 +168,32 @@ pub(crate) fn datum_to_naive_dt(d: &D) -> DbResult<Option<(NaiveDateTime, bool)>
     }
 }
 
-/// Parses `TIME` strings (`[-]HHH:MM:SS[.f]`) into signed microseconds.
+/// Parses `TIME` strings (`[-][D ]HHH:MM[:SS[.f]]`) into signed microseconds.
 pub(crate) fn parse_time_micros(s: &str) -> DbResult<i64> {
     let t = s.trim();
-    let (neg, rest) = if let Some(r) = t.strip_prefix('-') { (true, r) } else { (false, t) };
-    let parts: Vec<&str> = rest.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') { (true, r.trim_start()) } else { (false, t) };
+    let (days, time_part) = if let Some((dp, tp)) = rest.split_once(char::is_whitespace) {
+        let d: i64 = dp.parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?;
+        if d < 0 {
+            return Err(typ(format!("invalid TIME '{s}'")));
+        }
+        (d, tp.trim_start())
+    } else {
+        (0i64, rest)
+    };
+    let parts: Vec<&str> = time_part.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 || (days == 0 && parts.len() < 2) {
         return Err(typ(format!("invalid TIME '{s}'")));
     }
-    let h: i64 = parts[0].parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?;
-    let m: i64 = parts[1].parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?;
+    if parts.iter().any(|p| p.starts_with('-') || p.starts_with('+')) {
+        return Err(typ(format!("invalid TIME '{s}'")));
+    }
+    let h_raw: i64 = parts[0].parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?;
+    let m: i64 = if parts.len() >= 2 {
+        parts[1].parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?
+    } else {
+        0
+    };
     let (sec, frac_us) = if parts.len() == 3 {
         if let Some((sp, fp)) = parts[2].split_once('.') {
             let sv: i64 = sp.parse().map_err(|_| typ(format!("invalid TIME '{s}'")))?;
@@ -91,11 +210,30 @@ pub(crate) fn parse_time_micros(s: &str) -> DbResult<i64> {
     } else {
         (0, 0)
     };
-    if !(0..=838).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+    let total_h = days.checked_mul(24).and_then(|d| d.checked_add(h_raw))
+        .ok_or_else(|| oor(format!("TIME '{s}' out of range")))?;
+    if !(0..=838).contains(&total_h) || !(0..60).contains(&m) || !(0..60).contains(&sec) {
         return Err(oor(format!("TIME '{s}' out of range")));
     }
-    let total = (h * 3600 + m * 60 + sec) * 1_000_000 + frac_us;
+    let total = (total_h * 3600 + m * 60 + sec) * 1_000_000 + frac_us;
     Ok(if neg { -total } else { total })
+}
+
+fn is_time_only_str(s: &str) -> bool {
+    let t = s.trim();
+    let rest = t.strip_prefix('-').unwrap_or(t).trim_start();
+    if !rest.contains(':') {
+        return false;
+    }
+    if rest.contains('T') || rest.contains('/') {
+        return false;
+    }
+    // Date-time strings have '-' in the date prefix (e.g. `2024-01-01 10:00:00`).
+    if let Some((prefix, _)) = rest.split_once(char::is_whitespace) {
+        !prefix.contains('-') && !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        !rest.contains('-')
+    }
 }
 
 pub(crate) fn format_time_micros(us: i64, fsp: Option<u8>) -> String {
@@ -139,30 +277,137 @@ fn add_months_clamped(nd: NaiveDate, delta_months: i32) -> DbResult<NaiveDate> {
     NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| oor("date overflow"))
 }
 
+/// Parse a MySQL compound interval string into right-aligned component values.
+/// `weights` gives the microsecond multiplier for each slot from most-significant to least-significant.
+/// When `has_frac_us` is true, the last weight is `1` (microseconds) and a `.` delimiter triggers
+/// fractional right-padding to 6 digits (e.g. `'1.5'` -> `1` sec + `500_000` us).
+fn parse_compound_micros(raw: &str, weights: &[i128], has_frac_us: bool, unit_name: &str) -> DbResult<i64> {
+    let trimmed = raw.trim();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r.trim_start())
+    } else {
+        (false, trimmed)
+    };
+    if rest.is_empty() {
+        return Err(typ(format!("invalid {unit_name} interval '{raw}'")));
+    }
+    fn extract_digits(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push(&s[start..i]);
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+    let mut vals: Vec<i128> = vec![0; weights.len()];
+    if has_frac_us && let Some((int_part, frac_part)) = rest.split_once('.') {
+        if !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(typ(format!("invalid {unit_name} interval '{raw}'")));
+        }
+        let mut f = frac_part.chars().take(6).collect::<String>();
+        while f.len() < 6 { f.push('0'); }
+        let us: i128 = if f.is_empty() {
+            0
+        } else {
+            f.parse().map_err(|_| typ(format!("invalid {unit_name} interval '{raw}'")))?
+        };
+        vals[weights.len() - 1] = us;
+        let int_parts = extract_digits(int_part);
+        let int_slots = weights.len() - 1;
+        if int_parts.len() > int_slots {
+            return Err(typ(format!("invalid {unit_name} interval '{raw}'")));
+        }
+        let off = int_slots - int_parts.len();
+        for (i, p) in int_parts.iter().enumerate() {
+            vals[off + i] = p.parse().map_err(|_| typ(format!("invalid {unit_name} interval '{raw}'")))?;
+        }
+    } else {
+        let parts = extract_digits(rest);
+        if parts.is_empty() || parts.len() > weights.len() {
+            return Err(typ(format!("invalid {unit_name} interval '{raw}'")));
+        }
+        let off = weights.len() - parts.len();
+        for (i, p) in parts.iter().enumerate() {
+            let v: i128 = p.parse().map_err(|_| typ(format!("invalid {unit_name} interval '{raw}'")))?;
+            vals[off + i] = v;
+        }
+    }
+    let mut total = 0i128;
+    for (v, &w) in vals.into_iter().zip(weights.iter()) {
+        let term = v.checked_mul(w).ok_or_else(|| oor("interval overflow"))?;
+        total = total.checked_add(term).ok_or_else(|| oor("interval overflow"))?;
+    }
+    if neg {
+        total = total.checked_neg().ok_or_else(|| oor("interval overflow"))?;
+    }
+    i64::try_from(total).map_err(|_| oor("interval overflow"))
+}
+
+fn parse_year_month_months(raw: &str) -> DbResult<i32> {
+    let (neg, rest) = raw.trim().strip_prefix('-').map_or((false, raw.trim()), |r| (true, r));
+    let parts: Vec<&str> = rest.split(['-', ' ', ':']).filter(|p| !p.is_empty()).collect();
+    let (y, m) = match parts.as_slice() {
+        [y, m] => (
+            y.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?,
+            m.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?,
+        ),
+        [m] => (0, m.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?),
+        _ => return Err(typ("invalid YEAR_MONTH interval")),
+    };
+    if y < 0 || m < 0 { return Err(typ("invalid YEAR_MONTH interval")); }
+    let tot = y.checked_mul(12).and_then(|x| x.checked_add(m)).ok_or_else(|| oor("interval overflow"))?;
+    if neg { tot.checked_neg().ok_or_else(|| oor("interval overflow")) } else { Ok(tot) }
+}
+
 /// Evaluates an `INTERVAL` expression into `(months, micros)`.
 pub(crate) fn eval_interval(iv: &Interval, row: &[D], scope: &RowScope) -> DbResult<Option<(i32, i64)>> {
     let v = eval_expr(&iv.value, row, scope)?;
     if v.is_null() { return Ok(None); }
     let unit = iv.leading_field.as_ref().ok_or_else(|| sem("INTERVAL missing unit"))?;
-    // Handle string compound intervals like `'1 02:03:04'` or simple numeric values
     let parse_num = |d: &D| -> DbResult<i64> {
         d.as_i64().ok_or_else(|| typ(format!("invalid INTERVAL value {d:?}")))
     };
+    const DAY_W: i128 = 86_400_000_000;
+    const HOUR_W: i128 = 3_600_000_000;
+    const MIN_W: i128 = 60_000_000;
+    const SEC_W: i128 = 1_000_000;
     let (months, micros): (i32, i64) = match (unit, &iv.last_field) {
-        (Dtf::Year, Some(Dtf::Month)) => {
-            let s = d_str(&v);
-            let (neg, rest) = s.trim().strip_prefix('-').map_or((false, s.trim()), |r| (true, r));
-            let parts: Vec<&str> = rest.split(['-', ' ']).filter(|p| !p.is_empty()).collect();
-            let (y, m) = match parts.as_slice() {
-                [y, m] => (y.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?, m.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?),
-                [m] => (0, m.parse::<i32>().map_err(|_| typ("invalid YEAR_MONTH interval"))?),
-                _ => return Err(typ("invalid YEAR_MONTH interval")),
-            };
-            if y < 0 || m < 0 { return Err(typ("invalid YEAR_MONTH interval")); }
-            let tot = y.checked_mul(12).and_then(|x| x.checked_add(m)).ok_or_else(|| oor("interval overflow"))?;
-            let signed = if neg { tot.checked_neg().ok_or_else(|| oor("interval overflow"))? } else { tot };
-            (signed, 0)
-        }
+        (Dtf::Year, Some(Dtf::Month)) => (parse_year_month_months(&d_str(&v))?, 0),
+        (Dtf::Day, Some(Dtf::Hour)) => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W], false, "DAY_HOUR")?),
+        (Dtf::Day, Some(Dtf::Minute)) => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W], false, "DAY_MINUTE")?),
+        (Dtf::Day, Some(Dtf::Second)) => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W, SEC_W], false, "DAY_SECOND")?),
+        (Dtf::Day, Some(Dtf::Microsecond)) => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W, SEC_W, 1], true, "DAY_MICROSECOND")?),
+        (Dtf::Hour, Some(Dtf::Minute)) => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W], false, "HOUR_MINUTE")?),
+        (Dtf::Hour, Some(Dtf::Second)) => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W, SEC_W], false, "HOUR_SECOND")?),
+        (Dtf::Hour, Some(Dtf::Microsecond)) => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W, SEC_W, 1], true, "HOUR_MICROSECOND")?),
+        (Dtf::Minute, Some(Dtf::Second)) => (0, parse_compound_micros(&d_str(&v), &[MIN_W, SEC_W], false, "MINUTE_SECOND")?),
+        (Dtf::Minute, Some(Dtf::Microsecond)) => (0, parse_compound_micros(&d_str(&v), &[MIN_W, SEC_W, 1], true, "MINUTE_MICROSECOND")?),
+        (Dtf::Second, Some(Dtf::Microsecond)) => (0, parse_compound_micros(&d_str(&v), &[SEC_W, 1], true, "SECOND_MICROSECOND")?),
+        (Dtf::Custom(id), None) => match id.value.to_ascii_uppercase().as_str() {
+            "YEAR_MONTH" => (parse_year_month_months(&d_str(&v))?, 0),
+            "DAY_HOUR" => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W], false, "DAY_HOUR")?),
+            "DAY_MINUTE" => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W], false, "DAY_MINUTE")?),
+            "DAY_SECOND" => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W, SEC_W], false, "DAY_SECOND")?),
+            "DAY_MICROSECOND" => (0, parse_compound_micros(&d_str(&v), &[DAY_W, HOUR_W, MIN_W, SEC_W, 1], true, "DAY_MICROSECOND")?),
+            "HOUR_MINUTE" => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W], false, "HOUR_MINUTE")?),
+            "HOUR_SECOND" => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W, SEC_W], false, "HOUR_SECOND")?),
+            "HOUR_MICROSECOND" => (0, parse_compound_micros(&d_str(&v), &[HOUR_W, MIN_W, SEC_W, 1], true, "HOUR_MICROSECOND")?),
+            "MINUTE_SECOND" => (0, parse_compound_micros(&d_str(&v), &[MIN_W, SEC_W], false, "MINUTE_SECOND")?),
+            "MINUTE_MICROSECOND" => (0, parse_compound_micros(&d_str(&v), &[MIN_W, SEC_W, 1], true, "MINUTE_MICROSECOND")?),
+            "SECOND_MICROSECOND" => (0, parse_compound_micros(&d_str(&v), &[SEC_W, 1], true, "SECOND_MICROSECOND")?),
+            other => return Err(unsup(format!("INTERVAL unit {other} is not supported"))),
+        },
         (Dtf::Year | Dtf::Years, None) => {
             let n = parse_num(&v)?;
             let m = i32::try_from(n.checked_mul(12).ok_or_else(|| oor("interval overflow"))?).map_err(|_| oor("interval overflow"))?;
@@ -296,6 +541,40 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
             };
             Ok(D::Int64(res))
         })()),
+        "TIMESTAMPADD" => Some((|| {
+            if ae.len() != 3 { return Err(sem("TIMESTAMPADD requires 3 arguments")); }
+            let unit = match ae[0] {
+                Expr::Identifier(id) => id.value.to_ascii_uppercase(),
+                other => other.to_string().trim_matches('`').to_ascii_uppercase(),
+            };
+            let (iv_d, dt_d) = (eval_expr(ae[1], row, scope)?, eval_expr(ae[2], row, scope)?);
+            if iv_d.is_null() || dt_d.is_null() { return Ok(D::Null); }
+            let n = iv_d.as_i64().ok_or_else(|| typ("TIMESTAMPADD interval must be integer"))?;
+            let unit_norm = unit.strip_prefix("SQL_TSI_").unwrap_or(&unit);
+            let (months, micros): (i32, i64) = match unit_norm {
+                "MICROSECOND" | "FRAC_SECOND" => (0, n),
+                "SECOND" => (0, n.checked_mul(1_000_000).ok_or_else(|| oor("TIMESTAMPADD overflow"))?),
+                "MINUTE" => (0, n.checked_mul(60_000_000).ok_or_else(|| oor("TIMESTAMPADD overflow"))?),
+                "HOUR" => (0, n.checked_mul(3_600_000_000).ok_or_else(|| oor("TIMESTAMPADD overflow"))?),
+                "DAY" => (0, n.checked_mul(DAY_US).ok_or_else(|| oor("TIMESTAMPADD overflow"))?),
+                "WEEK" => (0, n.checked_mul(7 * DAY_US).ok_or_else(|| oor("TIMESTAMPADD overflow"))?),
+                "MONTH" => (i32::try_from(n).map_err(|_| oor("TIMESTAMPADD overflow"))?, 0),
+                "QUARTER" => (i32::try_from(n.checked_mul(3).ok_or_else(|| oor("TIMESTAMPADD overflow"))?).map_err(|_| oor("TIMESTAMPADD overflow"))?, 0),
+                "YEAR" => (i32::try_from(n.checked_mul(12).ok_or_else(|| oor("TIMESTAMPADD overflow"))?).map_err(|_| oor("TIMESTAMPADD overflow"))?, 0),
+                _ => return Err(unsup(format!("TIMESTAMPADD unit '{unit}'"))),
+            };
+            add_interval_to_datum(&dt_d, months, micros, false)
+        })()),
+        "JSON_ARRAY_INSERT" => Some((|| {
+            let mut vals = Vec::with_capacity(ae.len());
+            for &e in ae { vals.push(eval_expr(e, row, scope)?); }
+            eval_json_array_insert(&vals)
+        })()),
+        "JSON_STORAGE_SIZE" => Some((|| {
+            let mut vals = Vec::with_capacity(ae.len());
+            for &e in ae { vals.push(eval_expr(e, row, scope)?); }
+            eval_json_storage_size(&vals)
+        })()),
         "JSON_VALUE" => Some((|| {
             if ae.len() != 2 { return Err(sem("JSON_VALUE requires 2 arguments")); }
             let (doc_d, path_d) = (eval_expr(ae[0], row, scope)?, eval_expr(ae[1], row, scope)?);
@@ -314,14 +593,73 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
     }
 }
 
+fn week1_start_daynr(year: i32, monday_first: bool, use_4_days: bool) -> Option<i32> {
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)?;
+    let jan1_daynr = jan1.num_days_from_ce();
+    let w1_wd = if monday_first {
+        jan1.weekday().num_days_from_monday() as i32
+    } else {
+        jan1.weekday().num_days_from_sunday() as i32
+    };
+    let start = if use_4_days {
+        if w1_wd <= 3 { jan1_daynr - w1_wd } else { jan1_daynr + (7 - w1_wd) }
+    } else if w1_wd == 0 {
+        jan1_daynr
+    } else {
+        jan1_daynr + (7 - w1_wd)
+    };
+    Some(start)
+}
+
+/// Exact MySQL 8.0/8.4 `calc_week(date, mode)` for all 8 modes `0..=7`.
+/// Returns `(week_year, week_number)`.
+pub(crate) fn calc_week(nd: NaiveDate, mode: u8) -> (i32, u32) {
+    let monday_first = (mode & 1) != 0;
+    let week_year = (mode & 2) != 0;
+    let first_weekday = (mode & 4) != 0;
+    let use_4_days = monday_first ^ first_weekday;
+    let year = nd.year();
+    let daynr = nd.num_days_from_ce();
+    let Some(w1_start) = week1_start_daynr(year, monday_first, use_4_days) else {
+        return (year, 0);
+    };
+    if daynr < w1_start {
+        if !week_year {
+            return (year, 0);
+        }
+        let prev_year = year - 1;
+        if let Some(prev_start) = week1_start_daynr(prev_year, monday_first, use_4_days) {
+            return (prev_year, ((daynr - prev_start) / 7 + 1) as u32);
+        }
+        return (year, 0);
+    }
+    if week_year
+        && let Some(next_start) = week1_start_daynr(year + 1, monday_first, use_4_days)
+        && daynr >= next_start
+    {
+        return (year + 1, 1);
+    }
+    (year, ((daynr - w1_start) / 7 + 1) as u32)
+}
+
+fn day_ordinal_suffix(day: u32) -> &'static str {
+    if (11..=13).contains(&(day % 100)) {
+        "th"
+    } else {
+        match day % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    }
+}
+
 fn format_mysql_datetime(ndt: NaiveDateTime, fmt: &str) -> DbResult<String> {
     chk_len(fmt.len(), "DATE_FORMAT")?;
     let mut out = String::with_capacity(fmt.len().min(4096) + 16);
     let mut cs = fmt.chars();
-    const MONTHS: [&str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-    const MONTHS_SHORT: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    const DAYS: [&str; 7] = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-    const DAYS_SHORT: [&str; 7] = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    let nd = ndt.date();
     while let Some(c) = cs.next() {
         if out.len() > MAX_STR_BYTES {
             return Err(lim(format!("DATE_FORMAT result exceeds max string length ({MAX_STR_BYTES} bytes)")));
@@ -340,6 +678,7 @@ fn format_mysql_datetime(ndt: NaiveDateTime, fmt: &str) -> DbResult<String> {
             'c' => out.push_str(&ndt.month().to_string()),
             'd' => out.push_str(&format!("{:02}", ndt.day())),
             'e' => out.push_str(&ndt.day().to_string()),
+            'D' => out.push_str(&format!("{}{}", ndt.day(), day_ordinal_suffix(ndt.day()))),
             'H' => out.push_str(&format!("{h24:02}")),
             'k' => out.push_str(&h24.to_string()),
             'h' | 'I' => out.push_str(&format!("{h12:02}")),
@@ -356,8 +695,12 @@ fn format_mysql_datetime(ndt: NaiveDateTime, fmt: &str) -> DbResult<String> {
             'j' => out.push_str(&format!("{:03}", ndt.ordinal())),
             'T' => out.push_str(&format!("{:02}:{:02}:{:02}", h24, ndt.minute(), ndt.second())),
             'r' => out.push_str(&format!("{h12:02}:{:02}:{:02} {ampm}", ndt.minute(), ndt.second())),
-            'u' => out.push_str(&format!("{:02}", ndt.iso_week().week())),
-            'U' => out.push_str(&format!("{:02}", ndt.format("%U"))),
+            'U' => out.push_str(&format!("{:02}", calc_week(nd, 0).1)),
+            'u' => out.push_str(&format!("{:02}", calc_week(nd, 1).1)),
+            'V' => out.push_str(&format!("{:02}", calc_week(nd, 2).1)),
+            'v' => out.push_str(&format!("{:02}", calc_week(nd, 3).1)),
+            'X' => out.push_str(&format!("{:04}", calc_week(nd, 2).0)),
+            'x' => out.push_str(&format!("{:04}", calc_week(nd, 3).0)),
             '%' => out.push('%'),
             other => out.push(other),
         }
@@ -366,32 +709,662 @@ fn format_mysql_datetime(ndt: NaiveDateTime, fmt: &str) -> DbResult<String> {
     Ok(out)
 }
 
-fn mysql_fmt_to_chrono(fmt: &str) -> (String, bool, bool) {
-    let (mut out, mut has_date, mut has_time) = (String::with_capacity(fmt.len() + 8), false, false);
+fn format_mysql_time(us: i64, fmt: &str) -> DbResult<String> {
+    chk_len(fmt.len(), "TIME_FORMAT")?;
+    let neg = us < 0;
+    let abs = us.unsigned_abs();
+    let total_secs = abs / 1_000_000;
+    let frac = (abs % 1_000_000) as u32;
+    let h_total = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    let h24 = (h_total % 24) as u32;
+    let h12 = match h24 % 12 { 0 => 12, x => x };
+    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let sign = if neg { "-" } else { "" };
+    let mut out = String::with_capacity(fmt.len().min(4096) + 16);
     let mut cs = fmt.chars();
     while let Some(c) = cs.next() {
+        if out.len() > MAX_STR_BYTES {
+            return Err(lim(format!("TIME_FORMAT result exceeds max string length ({MAX_STR_BYTES} bytes)")));
+        }
         if c != '%' { out.push(c); continue; }
-        let Some(s) = cs.next() else { out.push('%'); break; };
-        match s {
-            'Y' => { has_date = true; out.push_str("%Y"); }
-            'y' => { has_date = true; out.push_str("%y"); }
-            'm' | 'c' => { has_date = true; out.push_str("%m"); }
-            'M' => { has_date = true; out.push_str("%B"); }
-            'b' => { has_date = true; out.push_str("%b"); }
-            'd' | 'e' => { has_date = true; out.push_str("%d"); }
-            'j' => { has_date = true; out.push_str("%j"); }
-            'H' | 'k' => { has_time = true; out.push_str("%H"); }
-            'h' | 'I' | 'l' => { has_time = true; out.push_str("%I"); }
-            'i' => { has_time = true; out.push_str("%M"); }
-            'S' | 's' => { has_time = true; out.push_str("%S"); }
-            'f' => { has_time = true; out.push_str("%6f"); }
-            'p' => { has_time = true; out.push_str("%p"); }
-            'T' => { has_time = true; out.push_str("%H:%M:%S"); }
-            '%' => out.push_str("%%"),
+        let Some(spec) = cs.next() else { out.push('%'); break; };
+        match spec {
+            'H' => out.push_str(&format!("{sign}{h_total:02}")),
+            'k' => out.push_str(&format!("{sign}{h_total}")),
+            'h' | 'I' => out.push_str(&format!("{h12:02}")),
+            'l' => out.push_str(&h12.to_string()),
+            'i' => out.push_str(&format!("{m:02}")),
+            'S' | 's' => out.push_str(&format!("{s:02}")),
+            'f' => out.push_str(&format!("{frac:06}")),
+            'p' => out.push_str(ampm),
+            'T' => out.push_str(&format!("{sign}{h_total:02}:{m:02}:{s:02}")),
+            'r' => out.push_str(&format!("{h12:02}:{m:02}:{s:02} {ampm}")),
+            'Y' | 'X' | 'x' => out.push_str("0000"),
+            'y' | 'm' | 'd' | 'U' | 'u' | 'V' | 'v' => out.push_str("00"),
+            'c' | 'e' | 'w' => out.push('0'),
+            'j' => out.push_str("000"),
+            '%' => out.push('%'),
             other => out.push(other),
         }
     }
-    (out, has_date, has_time)
+    chk_len(out.len(), "TIME_FORMAT")?;
+    Ok(out)
+}
+
+fn parse_mysql_str_to_date(input: &str, fmt: &str) -> D {
+    struct State<'a> {
+        s: &'a str,
+        pos: usize,
+        year: Option<i32>,
+        month: Option<u32>,
+        day: Option<u32>,
+        doy: Option<u32>,
+        week_year_sun: Option<i32>,
+        week_year_mon: Option<i32>,
+        week: Option<(u32, u8)>, // (week_num, mode 0..=3)
+        weekday_sun0: Option<u32>, // 0=Sun..6=Sat
+        hour: Option<u32>,
+        is_12h: bool,
+        pm: Option<bool>,
+        minute: Option<u32>,
+        second: Option<u32>,
+        micro: Option<u32>,
+        has_date: bool,
+        has_time: bool,
+    }
+    impl<'a> State<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(c) = self.s[self.pos..].chars().next() {
+                if c.is_ascii_whitespace() { self.pos += c.len_utf8(); } else { break; }
+            }
+        }
+        fn take_uint(&mut self, max_digits: usize) -> Option<u32> {
+            self.skip_ws();
+            let start = self.pos;
+            let bytes = self.s.as_bytes();
+            let mut end = start;
+            while end < bytes.len() && end - start < max_digits && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == start { return None; }
+            let val = self.s[start..end].parse::<u32>().ok()?;
+            self.pos = end;
+            Some(val)
+        }
+        fn take_alpha(&mut self) -> &'a str {
+            self.skip_ws();
+            let start = self.pos;
+            let bytes = self.s.as_bytes();
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            self.pos = end;
+            &self.s[start..end]
+        }
+        fn take_word_ci(&mut self, words: &[&str]) -> Option<usize> {
+            self.skip_ws();
+            let rem = &self.s[self.pos..];
+            for (idx, w) in words.iter().enumerate() {
+                if rem.len() >= w.len() && rem.is_char_boundary(w.len()) && rem[..w.len()].eq_ignore_ascii_case(w) {
+                    self.pos += w.len();
+                    return Some(idx);
+                }
+            }
+            None
+        }
+        fn expect_char(&mut self, expected: char) -> bool {
+            let Some(c) = self.s[self.pos..].chars().next() else { return false; };
+            if c == expected { self.pos += c.len_utf8(); true } else { false }
+        }
+    }
+
+    let mut st = State {
+        s: input.trim(),
+        pos: 0,
+        year: None,
+        month: None,
+        day: None,
+        doy: None,
+        week_year_sun: None,
+        week_year_mon: None,
+        week: None,
+        weekday_sun0: None,
+        hour: None,
+        is_12h: false,
+        pm: None,
+        minute: None,
+        second: None,
+        micro: None,
+        has_date: false,
+        has_time: false,
+    };
+
+    let mut fchars = fmt.chars();
+    while let Some(fc) = fchars.next() {
+        if fc.is_ascii_whitespace() {
+            st.skip_ws();
+            continue;
+        }
+        if fc != '%' {
+            st.skip_ws();
+            if !st.expect_char(fc) { return D::Null; }
+            continue;
+        }
+        let Some(spec) = fchars.next() else { break; };
+        match spec {
+            '%' => {
+                st.skip_ws();
+                if !st.expect_char('%') { return D::Null; }
+            }
+            'Y' => {
+                st.has_date = true;
+                let Some(y) = st.take_uint(4) else { return D::Null; };
+                st.year = Some(y as i32);
+            }
+            'y' => {
+                st.has_date = true;
+                let Some(y) = st.take_uint(2) else { return D::Null; };
+                st.year = Some(if y <= 69 { 2000 + y as i32 } else { 1900 + y as i32 });
+            }
+            'm' | 'c' => {
+                st.has_date = true;
+                let Some(m) = st.take_uint(2) else { return D::Null; };
+                if !(1..=12).contains(&m) { return D::Null; }
+                st.month = Some(m);
+            }
+            'M' => {
+                st.has_date = true;
+                let Some(mi) = st.take_word_ci(&MONTHS) else { return D::Null; };
+                st.month = Some((mi + 1) as u32);
+            }
+            'b' => {
+                st.has_date = true;
+                let Some(mi) = st.take_word_ci(&MONTHS_SHORT) else { return D::Null; };
+                st.month = Some((mi + 1) as u32);
+            }
+            'd' | 'e' => {
+                st.has_date = true;
+                let Some(d) = st.take_uint(2) else { return D::Null; };
+                if !(1..=31).contains(&d) { return D::Null; }
+                st.day = Some(d);
+            }
+            'D' => {
+                st.has_date = true;
+                let Some(d) = st.take_uint(2) else { return D::Null; };
+                if !(1..=31).contains(&d) { return D::Null; };
+                let suf = st.take_alpha();
+                if suf.len() != 2 || !matches!(suf.to_ascii_lowercase().as_str(), "st" | "nd" | "rd" | "th") {
+                    return D::Null;
+                }
+                st.day = Some(d);
+            }
+            'j' => {
+                st.has_date = true;
+                let Some(j) = st.take_uint(3) else { return D::Null; };
+                if !(1..=366).contains(&j) { return D::Null; }
+                st.doy = Some(j);
+            }
+            'W' => {
+                st.has_date = true;
+                let Some(wi) = st.take_word_ci(&DAYS) else { return D::Null; };
+                st.weekday_sun0 = Some(wi as u32);
+            }
+            'a' => {
+                st.has_date = true;
+                let Some(wi) = st.take_word_ci(&DAYS_SHORT) else { return D::Null; };
+                st.weekday_sun0 = Some(wi as u32);
+            }
+            'w' => {
+                st.has_date = true;
+                let Some(w) = st.take_uint(1) else { return D::Null; };
+                if w > 6 { return D::Null; }
+                st.weekday_sun0 = Some(w);
+            }
+            'X' => {
+                st.has_date = true;
+                let Some(y) = st.take_uint(4) else { return D::Null; };
+                st.week_year_sun = Some(y as i32);
+            }
+            'x' => {
+                st.has_date = true;
+                let Some(y) = st.take_uint(4) else { return D::Null; };
+                st.week_year_mon = Some(y as i32);
+            }
+            'U' | 'u' | 'V' | 'v' => {
+                st.has_date = true;
+                let Some(wk) = st.take_uint(2) else { return D::Null; };
+                let mode = match spec { 'U' => 0, 'u' => 1, 'V' => 2, _ => 3 };
+                let min_wk = if mode >= 2 { 1 } else { 0 };
+                if wk < min_wk || wk > 53 { return D::Null; }
+                st.week = Some((wk, mode));
+            }
+            'H' | 'k' => {
+                st.has_time = true;
+                let Some(h) = st.take_uint(2) else { return D::Null; };
+                if h > 23 { return D::Null; }
+                st.hour = Some(h);
+                st.is_12h = false;
+            }
+            'h' | 'I' | 'l' => {
+                st.has_time = true;
+                let Some(h) = st.take_uint(2) else { return D::Null; };
+                if !(1..=12).contains(&h) { return D::Null; }
+                st.hour = Some(h);
+                st.is_12h = true;
+            }
+            'i' => {
+                st.has_time = true;
+                let Some(m) = st.take_uint(2) else { return D::Null; };
+                if m > 59 { return D::Null; }
+                st.minute = Some(m);
+            }
+            'S' | 's' => {
+                st.has_time = true;
+                let Some(s) = st.take_uint(2) else { return D::Null; };
+                if s > 59 { return D::Null; }
+                st.second = Some(s);
+            }
+            'f' => {
+                st.has_time = true;
+                st.skip_ws();
+                let start = st.pos;
+                let bytes = st.s.as_bytes();
+                let mut end = start;
+                while end < bytes.len() && end - start < 6 && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == start { return D::Null; }
+                let mut digits = st.s[start..end].to_string();
+                st.pos = end;
+                while digits.len() < 6 { digits.push('0'); }
+                let Ok(us) = digits.parse::<u32>() else { return D::Null; };
+                st.micro = Some(us);
+            }
+            'p' => {
+                st.has_time = true;
+                let Some(idx) = st.take_word_ci(&["AM", "PM"]) else { return D::Null; };
+                st.pm = Some(idx == 1);
+            }
+            'T' => {
+                st.has_time = true;
+                let Some(h) = st.take_uint(2) else { return D::Null; };
+                if h > 23 || !st.expect_char(':') { return D::Null; }
+                let Some(m) = st.take_uint(2) else { return D::Null; };
+                if m > 59 || !st.expect_char(':') { return D::Null; }
+                let Some(s) = st.take_uint(2) else { return D::Null; };
+                if s > 59 { return D::Null; }
+                st.hour = Some(h);
+                st.is_12h = false;
+                st.minute = Some(m);
+                st.second = Some(s);
+            }
+            'r' => {
+                st.has_time = true;
+                let Some(h) = st.take_uint(2) else { return D::Null; };
+                if !(1..=12).contains(&h) || !st.expect_char(':') { return D::Null; }
+                let Some(m) = st.take_uint(2) else { return D::Null; };
+                if m > 59 || !st.expect_char(':') { return D::Null; }
+                let Some(s) = st.take_uint(2) else { return D::Null; };
+                if s > 59 { return D::Null; }
+                let Some(idx) = st.take_word_ci(&["AM", "PM"]) else { return D::Null; };
+                st.hour = Some(h);
+                st.is_12h = true;
+                st.pm = Some(idx == 1);
+                st.minute = Some(m);
+                st.second = Some(s);
+            }
+            other => {
+                st.skip_ws();
+                if !st.expect_char(other) { return D::Null; }
+            }
+        }
+    }
+
+    if !st.has_date && !st.has_time {
+        return D::Null;
+    }
+
+    let resolved_date = if st.has_date {
+        let nd_opt = if let (Some(y), Some(m), Some(d)) = (st.year, st.month, st.day) {
+            NaiveDate::from_ymd_opt(y, m, d)
+        } else if let (Some(y), Some(j)) = (st.year, st.doy) {
+            NaiveDate::from_yo_opt(y, j)
+        } else if let Some((wk, mode)) = st.week {
+            let y_opt = match mode {
+                0 | 1 => st.year,
+                2 => st.week_year_sun.or(st.year),
+                _ => st.week_year_mon.or(st.year),
+            };
+            y_opt.and_then(|y| {
+                let monday_first = (mode & 1) != 0;
+                let use_4_days = monday_first ^ ((mode & 4) != 0);
+                let w1_start = week1_start_daynr(y, monday_first, use_4_days)?;
+                let off_in_week = match st.weekday_sun0 {
+                    None => 0i32,
+                    Some(wd_sun0) => if monday_first { ((wd_sun0 + 6) % 7) as i32 } else { wd_sun0 as i32 },
+                };
+                let target_daynr = w1_start + (wk as i32 - 1) * 7 + off_in_week;
+                let nd = NaiveDate::from_num_days_from_ce_opt(target_daynr)?;
+                let (cy, cw) = calc_week(nd, mode);
+                if cy == y && cw == wk { Some(nd) } else { None }
+            })
+        } else {
+            None
+        };
+        let Some(nd) = nd_opt else { return D::Null; };
+        Some(nd)
+    } else {
+        None
+    };
+
+    let resolved_time = if st.has_time {
+        let mut h = st.hour.unwrap_or(0);
+        if st.is_12h {
+            let Some(is_pm) = st.pm else {
+                // In MySQL, %h/%I/%l without %p defaults to AM (12 -> 0, 1..11 -> 1..11)
+                let h24 = if h == 12 { 0 } else { h };
+                let Some(nt) = NaiveTime::from_hms_micro_opt(h24, st.minute.unwrap_or(0), st.second.unwrap_or(0), st.micro.unwrap_or(0)) else {
+                    return D::Null;
+                };
+                return match resolved_date {
+                    Some(nd) => D::Timestamp(nd.and_time(nt).and_utc().timestamp_micros()),
+                    None => {
+                        let us = (nt.num_seconds_from_midnight() as i64) * 1_000_000 + (nt.nanosecond() / 1000) as i64;
+                        D::String(format_time_micros(us, None))
+                    }
+                };
+            };
+            h = match (h, is_pm) {
+                (12, false) => 0,
+                (12, true) => 12,
+                (x, true) => x + 12,
+                (x, false) => x,
+            };
+        } else if st.pm.is_some() {
+            // In MySQL, %p with 24-hour %H is invalid -> NULL
+            if st.hour.is_some() { return D::Null; }
+        }
+        let Some(nt) = NaiveTime::from_hms_micro_opt(h, st.minute.unwrap_or(0), st.second.unwrap_or(0), st.micro.unwrap_or(0)) else {
+            return D::Null;
+        };
+        Some(nt)
+    } else {
+        None
+    };
+
+    match (resolved_date, resolved_time) {
+        (Some(nd), Some(nt)) => D::Timestamp(nd.and_time(nt).and_utc().timestamp_micros()),
+        (Some(nd), None) => D::Date(days_since_epoch(nd)),
+        (None, Some(nt)) => {
+            let us = (nt.num_seconds_from_midnight() as i64) * 1_000_000 + (nt.nanosecond() / 1000) as i64;
+            D::String(format_time_micros(us, None))
+        }
+        (None, None) => D::Null,
+    }
+}
+
+/// Nth weekday of a given month (1-indexed `nth`), e.g. 2nd Sunday of March.
+fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> Option<NaiveDate> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let diff = (weekday.num_days_from_monday() as i32 - first.weekday().num_days_from_monday() as i32).rem_euclid(7) as u32;
+    let day = 1 + diff + (nth - 1) * 7;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// Last weekday of a given month, e.g. last Sunday of March or October.
+fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> Option<NaiveDate> {
+    let last = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))?;
+    let diff = (last.weekday().num_days_from_monday() as i32 - weekday.num_days_from_monday() as i32).rem_euclid(7) as u32;
+    NaiveDate::from_ymd_opt(year, month, last.day() - diff)
+}
+
+#[derive(Clone, Copy)]
+enum DstRule {
+    None,
+    /// US/Canada DST (since 2007): 2nd Sun Mar 02:00 std -> 1st Sun Nov 02:00 dst
+    Us,
+    /// EU/UK DST: last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC
+    Eu,
+    /// Australia (Sydney/Melbourne): 1st Sun Oct 02:00 std -> 1st Sun Apr 03:00 dst
+    Au,
+    /// New Zealand (Auckland): last Sun Sep 02:00 std -> 1st Sun Apr 03:00 dst
+    Nz,
+}
+
+fn is_dst_at_utc(utc_secs: i64, std_offset_secs: i32, rule: DstRule) -> bool {
+    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(utc_secs, 0) else { return false; };
+    let year = dt_utc.year();
+    match rule {
+        DstRule::None => false,
+        DstRule::Us => {
+            let (Some(start_d), Some(end_d)) = (
+                nth_weekday_of_month(year, 3, Weekday::Sun, 2),
+                nth_weekday_of_month(year, 11, Weekday::Sun, 1),
+            ) else { return false; };
+            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
+            let end_utc = end_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
+            utc_secs >= start_utc && utc_secs < end_utc
+        }
+        DstRule::Eu => {
+            let (Some(start_d), Some(end_d)) = (
+                last_weekday_of_month(year, 3, Weekday::Sun),
+                last_weekday_of_month(year, 10, Weekday::Sun),
+            ) else { return false; };
+            let start_utc = start_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
+            let end_utc = end_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
+            utc_secs >= start_utc && utc_secs < end_utc
+        }
+        DstRule::Au => {
+            let (Some(end_d), Some(start_d)) = (
+                nth_weekday_of_month(year, 4, Weekday::Sun, 1),
+                nth_weekday_of_month(year, 10, Weekday::Sun, 1),
+            ) else { return false; };
+            let end_utc = end_d.and_hms_opt(3, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
+            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
+            utc_secs < end_utc || utc_secs >= start_utc
+        }
+        DstRule::Nz => {
+            let (Some(end_d), Some(start_d)) = (
+                nth_weekday_of_month(year, 4, Weekday::Sun, 1),
+                last_weekday_of_month(year, 9, Weekday::Sun),
+            ) else { return false; };
+            let end_utc = end_d.and_hms_opt(3, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
+            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
+            utc_secs < end_utc || utc_secs >= start_utc
+        }
+    }
+}
+
+fn lookup_tz_spec(tz: &str) -> Option<(i32, DstRule)> {
+    let t = tz.trim();
+    if t.is_empty() { return None; }
+    // Numeric offset `[+-]HH:MM` (MySQL range -13:59..=+14:00)
+    if let Some(first) = t.as_bytes().first().copied() && (first == b'+' || first == b'-') {
+        let sign = if first == b'-' { -1i32 } else { 1i32 };
+        let (hh_s, mm_s) = t[1..].split_once(':')?;
+        if hh_s.is_empty() || hh_s.len() > 2 || mm_s.len() != 2
+            || !hh_s.bytes().all(|b| b.is_ascii_digit())
+            || !mm_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let hh: i32 = hh_s.parse().ok()?;
+        let mm: i32 = mm_s.parse().ok()?;
+        if mm > 59 || hh > 14 || (hh == 14 && mm > 0) || (sign < 0 && hh == 14) {
+            return None;
+        }
+        return Some((sign * (hh * 3600 + mm * 60), DstRule::None));
+    }
+    let up = t.to_ascii_uppercase();
+    // POSIX `Etc/GMT+N` / `Etc/GMT-N` (note POSIX inverted sign convention!)
+    if let Some(rest) = up.strip_prefix("ETC/GMT") {
+        if rest.is_empty() || rest == "+0" || rest == "-0" {
+            return Some((0, DstRule::None));
+        }
+        if let Some(n_s) = rest.strip_prefix('+')
+            && let Ok(n) = n_s.parse::<i32>() && (1..=12).contains(&n)
+        {
+            return Some((-n * 3600, DstRule::None));
+        }
+        if let Some(n_s) = rest.strip_prefix('-')
+            && let Ok(n) = n_s.parse::<i32>() && (1..=14).contains(&n)
+        {
+            return Some((n * 3600, DstRule::None));
+        }
+        return None;
+    }
+    match up.as_str() {
+        "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/UNIVERSAL" | "UNIVERSAL" | "SYSTEM" => Some((0, DstRule::None)),
+        // Asia / Oceania (fixed)
+        "ASIA/SHANGHAI" | "ASIA/CHONGQING" | "ASIA/HARBIN" | "ASIA/HONG_KONG" | "ASIA/TAIPEI"
+        | "ASIA/SINGAPORE" | "ASIA/KUALA_LUMPUR" | "ASIA/MANILA" | "ASIA/MACAU"
+        | "AUSTRALIA/PERTH" | "PRC" | "ROC" | "SGT" | "HKT" => Some((8 * 3600, DstRule::None)),
+        "ASIA/TOKYO" | "ASIA/SEOUL" | "JAPAN" | "ROK" | "JST" | "KST" => Some((9 * 3600, DstRule::None)),
+        "ASIA/KOLKATA" | "ASIA/CALCUTTA" | "IST" => Some((5 * 3600 + 1800, DstRule::None)),
+        "ASIA/DUBAI" | "ASIA/MUSCAT" => Some((4 * 3600, DstRule::None)),
+        "ASIA/BANGKOK" | "ASIA/JAKARTA" | "ASIA/HO_CHI_MINH" | "ASIA/SAIGON" => Some((7 * 3600, DstRule::None)),
+        "ASIA/KARACHI" => Some((5 * 3600, DstRule::None)),
+        "ASIA/DHAKA" => Some((6 * 3600, DstRule::None)),
+        "ASIA/RIYADH" | "EUROPE/MOSCOW" | "EUROPE/ISTANBUL" | "ASIA/ISTANBUL" => Some((3 * 3600, DstRule::None)),
+        "PACIFIC/HONOLULU" | "US/HAWAII" => Some((-10 * 3600, DstRule::None)),
+        "AMERICA/PHOENIX" => Some((-7 * 3600, DstRule::None)),
+        "AMERICA/SAO_PAULO" | "AMERICA/ARGENTINA/BUENOS_AIRES" => Some((-3 * 3600, DstRule::None)),
+        // US / Canada (DST-aware)
+        "AMERICA/NEW_YORK" | "AMERICA/TORONTO" | "AMERICA/DETROIT" | "US/EASTERN" => Some((-5 * 3600, DstRule::Us)),
+        "AMERICA/CHICAGO" | "AMERICA/WINNIPEG" | "US/CENTRAL" => Some((-6 * 3600, DstRule::Us)),
+        "AMERICA/DENVER" | "AMERICA/EDMONTON" | "US/MOUNTAIN" => Some((-7 * 3600, DstRule::Us)),
+        "AMERICA/LOS_ANGELES" | "AMERICA/VANCOUVER" | "US/PACIFIC" => Some((-8 * 3600, DstRule::Us)),
+        "AMERICA/ANCHORAGE" | "US/ALASKA" => Some((-9 * 3600, DstRule::Us)),
+        // Fixed US abbreviations
+        "EST" => Some((-5 * 3600, DstRule::None)),
+        "EDT" => Some((-4 * 3600, DstRule::None)),
+        "MST" => Some((-7 * 3600, DstRule::None)),
+        "MDT" => Some((-6 * 3600, DstRule::None)),
+        "PST" => Some((-8 * 3600, DstRule::None)),
+        "PDT" => Some((-7 * 3600, DstRule::None)),
+        // Europe / UK (DST-aware)
+        "EUROPE/LONDON" | "EUROPE/DUBLIN" | "EUROPE/LISBON" | "GB" => Some((0, DstRule::Eu)),
+        "EUROPE/PARIS" | "EUROPE/BERLIN" | "EUROPE/AMSTERDAM" | "EUROPE/MADRID"
+        | "EUROPE/ROME" | "EUROPE/ZURICH" | "EUROPE/BRUSSELS" | "EUROPE/VIENNA"
+        | "EUROPE/WARSAW" | "EUROPE/STOCKHOLM" | "EUROPE/PRAGUE" | "EUROPE/OSLO"
+        | "EUROPE/COPENHAGEN" | "CET" => Some((3600, DstRule::Eu)),
+        "EUROPE/ATHENS" | "EUROPE/HELSINKI" | "EUROPE/BUCHAREST" | "EUROPE/SOFIA" | "EET" => Some((2 * 3600, DstRule::Eu)),
+        // Australia / NZ (DST-aware)
+        "AUSTRALIA/SYDNEY" | "AUSTRALIA/MELBOURNE" | "AUSTRALIA/CANBERRA" => Some((10 * 3600, DstRule::Au)),
+        "AUSTRALIA/BRISBANE" => Some((10 * 3600, DstRule::None)),
+        "PACIFIC/AUCKLAND" => Some((12 * 3600, DstRule::Nz)),
+        _ => None,
+    }
+}
+
+/// Parses a MySQL timezone specification (`±HH:MM`, `UTC`, `SYSTEM`, or common IANA timezone)
+/// into its UTC offset in seconds (optionally evaluating DST at `at_utc_secs`).
+pub(crate) fn parse_tz_offset_secs(tz: &str, at_utc_secs: Option<i64>) -> Option<i32> {
+    let (std_off, rule) = lookup_tz_spec(tz)?;
+    let dst = match (rule, at_utc_secs) {
+        (DstRule::None, _) => 0,
+        (_, Some(ts)) => if is_dst_at_utc(ts, std_off, rule) { 3600 } else { 0 },
+        (_, None) => if is_dst_at_utc(stmt_micros().div_euclid(1_000_000), std_off, rule) { 3600 } else { 0 },
+    };
+    Some(std_off + dst)
+}
+
+fn local_dt_to_utc_us(ndt: NaiveDateTime, from_tz: &str) -> Option<i64> {
+    let (std_off, rule) = lookup_tz_spec(from_tz)?;
+    let naive_us = ndt.and_utc().timestamp_micros();
+    let naive_s = naive_us.div_euclid(1_000_000);
+    // Estimate UTC assuming standard offset, then refine if DST applies at that instant.
+    let cand_std = naive_s - i64::from(std_off);
+    let eff_off = if !matches!(rule, DstRule::None) && is_dst_at_utc(cand_std, std_off, rule) {
+        // Double-check against DST-shifted instant
+        let cand_dst = naive_s - i64::from(std_off + 3600);
+        if is_dst_at_utc(cand_dst, std_off, rule) { std_off + 3600 } else { std_off }
+    } else {
+        std_off
+    };
+    naive_us.checked_sub(i64::from(eff_off) * 1_000_000)
+}
+
+/// Timezone-aware `UNIX_TIMESTAMP([dt])` preserving fractional seconds as `Decimal` when non-zero
+/// and `Int64` when whole seconds.
+pub(crate) fn eval_unix_timestamp_tz(arg: Option<&D>, tz_offset_secs: i32) -> DbResult<D> {
+    let Some(v) = arg else {
+        return Ok(D::Int64(stmt_micros().div_euclid(1_000_000)));
+    };
+    if v.is_null() {
+        return Ok(D::Null);
+    }
+    let Some((ndt, _)) = datum_to_naive_dt(v)? else {
+        return Ok(D::Null);
+    };
+    let tz_us = i64::from(tz_offset_secs)
+        .checked_mul(1_000_000)
+        .ok_or_else(|| oor("UNIX_TIMESTAMP overflow"))?;
+    let utc_us = ndt
+        .and_utc()
+        .timestamp_micros()
+        .checked_sub(tz_us)
+        .ok_or_else(|| oor("UNIX_TIMESTAMP overflow"))?;
+    if utc_us.rem_euclid(1_000_000) == 0 {
+        Ok(D::Int64(utc_us.div_euclid(1_000_000)))
+    } else {
+        let dec = Decimal::try_from_i128_with_scale(i128::from(utc_us), 6)
+            .map_err(|_| oor("UNIX_TIMESTAMP overflow"))?
+            .normalize();
+        Ok(D::Decimal(dec))
+    }
+}
+
+/// UTC `UNIX_TIMESTAMP([dt])` helper preserving fractional seconds.
+pub(crate) fn eval_unix_timestamp(arg: Option<&D>) -> DbResult<D> {
+    eval_unix_timestamp_tz(arg, 0)
+}
+
+/// Timezone-aware `FROM_UNIXTIME(unix_timestamp [, format])` preserving exact microsecond precision.
+pub(crate) fn eval_from_unixtime_tz(args: &[D], tz_offset_secs: i32) -> DbResult<D> {
+    if args.is_empty() {
+        return Err(sem("FROM_UNIXTIME requires at least 1 argument(s)"));
+    }
+    if args[0].is_null() || args.get(1).is_some_and(D::is_null) {
+        return Ok(D::Null);
+    }
+    const MAX_UNIX_SECS: i64 = 253_402_300_799;
+    let us: i64 = match &args[0] {
+        D::Int64(s) => {
+            if *s < 0 || *s > MAX_UNIX_SECS { return Ok(D::Null); }
+            *s * 1_000_000
+        }
+        D::UInt64(s) => {
+            if *s > MAX_UNIX_SECS as u64 { return Ok(D::Null); }
+            (*s as i64) * 1_000_000
+        }
+        D::Decimal(dec) => {
+            let scaled = (*dec * Decimal::from(1_000_000)).round();
+            let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
+            if u < 0 || u > MAX_UNIX_SECS * 1_000_000 + 999_999 { return Ok(D::Null); }
+            u
+        }
+        other => {
+            let secs_f = other.as_f64().ok_or_else(|| typ("FROM_UNIXTIME expects numeric timestamp"))?;
+            if !secs_f.is_finite() || secs_f < 0.0 || secs_f > 253_402_300_799.999_999 {
+                return Ok(D::Null);
+            }
+            (secs_f * 1_000_000.0).round() as i64
+        }
+    };
+    let tz_us = i64::from(tz_offset_secs)
+        .checked_mul(1_000_000)
+        .ok_or_else(|| oor("FROM_UNIXTIME out of range"))?;
+    let local_us = us.checked_add(tz_us).ok_or_else(|| oor("FROM_UNIXTIME out of range"))?;
+    let dt = DateTime::<Utc>::from_timestamp_micros(local_us).ok_or_else(|| oor("FROM_UNIXTIME out of range"))?;
+    if let Some(fmt) = args.get(1) {
+        Ok(D::String(format_mysql_datetime(dt.naive_utc(), &d_str(fmt))?))
+    } else {
+        Ok(D::Timestamp(local_us))
+    }
 }
 
 fn compile_mysql_regex(pat: &str, match_type: Option<&str>, default_ci: bool) -> DbResult<std::sync::Arc<regex::Regex>> {
@@ -441,6 +1414,37 @@ fn compile_mysql_regex(pat: &str, match_type: Option<&str>, default_ci: bool) ->
         regex::RegexBuilder::new(&p).size_limit(2 << 20).dfa_size_limit(2 << 20).build()
             .map_err(|e| sem(format!("invalid regular expression: {e}")))?,
     ))
+}
+
+/// Translates MySQL 8.0/8.4 `REGEXP_REPLACE` backreferences (`\0`..`\9`, `\\`) into Rust regex
+/// replacement syntax (`${0}`..`${9}`, `\`) while escaping literal `$` as `$$`.
+fn translate_mysql_regex_repl(repl: &str) -> String {
+    let mut out = String::with_capacity(repl.len());
+    let mut chars = repl.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' => out.push_str("$$"),
+            '\\' => match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some(d @ '0'..='9') => {
+                    out.push_str("${");
+                    out.push(d);
+                    out.push('}');
+                }
+                Some('$') => {
+                    out.push('\\');
+                    out.push_str("$$");
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn expand_regex_repl_bounded(
@@ -636,6 +1640,476 @@ fn json_merge_preserve_val(a: Jv, b: Jv, depth: usize, nodes: &mut usize) -> DbR
     }
 }
 
+// ===== Pure-Rust FIPS-197 AES-128 (ECB & CBC + PKCS#7, MySQL key XOR-fold) =====
+const AES_SBOX: [u8; 256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
+
+const fn build_aes_inv_sbox() -> [u8; 256] {
+    let mut inv = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        inv[AES_SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    inv
+}
+const AES_INV_SBOX: [u8; 256] = build_aes_inv_sbox();
+const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+#[inline]
+fn gf_xtime(x: u8) -> u8 {
+    (x << 1) ^ (if (x & 0x80) != 0 { 0x1b } else { 0 })
+}
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut res = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 { res ^= a; }
+        a = gf_xtime(a);
+        b >>= 1;
+    }
+    res
+}
+
+fn mysql_aes128_key(key: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, &b) in key.iter().enumerate() {
+        out[i % 16] ^= b;
+    }
+    out
+}
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut w = [[0u8; 4]; 44];
+    for i in 0..4 {
+        w[i] = [key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]];
+    }
+    for i in 4..44 {
+        let mut t = w[i - 1];
+        if i % 4 == 0 {
+            t = [
+                AES_SBOX[t[1] as usize] ^ AES_RCON[i / 4 - 1],
+                AES_SBOX[t[2] as usize],
+                AES_SBOX[t[3] as usize],
+                AES_SBOX[t[0] as usize],
+            ];
+        }
+        for j in 0..4 {
+            w[i][j] = w[i - 4][j] ^ t[j];
+        }
+    }
+    let mut rks = [[0u8; 16]; 11];
+    for r in 0..11 {
+        for c in 0..4 {
+            rks[r][4 * c..4 * c + 4].copy_from_slice(&w[4 * r + c]);
+        }
+    }
+    rks
+}
+
+fn aes128_encrypt_block(block: &[u8; 16], rks: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut s = *block;
+    for i in 0..16 { s[i] ^= rks[0][i]; }
+    for round in 1..=10 {
+        // SubBytes
+        for b in &mut s { *b = AES_SBOX[*b as usize]; }
+        // ShiftRows (column-major state)
+        let t = s;
+        s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
+        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+        s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
+        // MixColumns (skip on final round)
+        if round < 10 {
+            for c in 0..4 {
+                let i = 4 * c;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                let x = a0 ^ a1 ^ a2 ^ a3;
+                s[i] = a0 ^ x ^ gf_xtime(a0 ^ a1);
+                s[i + 1] = a1 ^ x ^ gf_xtime(a1 ^ a2);
+                s[i + 2] = a2 ^ x ^ gf_xtime(a2 ^ a3);
+                s[i + 3] = a3 ^ x ^ gf_xtime(a3 ^ a0);
+            }
+        }
+        // AddRoundKey
+        for i in 0..16 { s[i] ^= rks[round][i]; }
+    }
+    s
+}
+
+fn aes128_decrypt_block(block: &[u8; 16], rks: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut s = *block;
+    for i in 0..16 { s[i] ^= rks[10][i]; }
+    for round in (0..10).rev() {
+        // InvShiftRows
+        let t = s;
+        s[1] = t[13]; s[5] = t[1]; s[9] = t[5]; s[13] = t[9];
+        s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
+        s[3] = t[7]; s[7] = t[11]; s[11] = t[15]; s[15] = t[3];
+        // InvSubBytes
+        for b in &mut s { *b = AES_INV_SBOX[*b as usize]; }
+        // AddRoundKey
+        for i in 0..16 { s[i] ^= rks[round][i]; }
+        // InvMixColumns (skip after round 0)
+        if round > 0 {
+            for c in 0..4 {
+                let i = 4 * c;
+                let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                s[i] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+                s[i + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+                s[i + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+                s[i + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+            }
+        }
+    }
+    s
+}
+
+fn aes128_encrypt_mysql(plaintext: &[u8], key: &[u8], iv: Option<&[u8; 16]>) -> Vec<u8> {
+    let k = mysql_aes128_key(key);
+    let rks = aes128_expand_key(&k);
+    let pad = 16 - (plaintext.len() % 16);
+    let total = plaintext.len() + pad;
+    let mut padded = Vec::with_capacity(total);
+    padded.extend_from_slice(plaintext);
+    padded.resize(total, pad as u8);
+    let mut out = Vec::with_capacity(total);
+    let mut prev = iv.copied().unwrap_or([0u8; 16]);
+    for chunk in padded.as_chunks::<16>().0 {
+        let mut blk = *chunk;
+        if iv.is_some() {
+            for i in 0..16 { blk[i] ^= prev[i]; }
+        }
+        let ct = aes128_encrypt_block(&blk, &rks);
+        if iv.is_some() { prev = ct; }
+        out.extend_from_slice(&ct);
+    }
+    out
+}
+
+fn aes128_decrypt_mysql(ciphertext: &[u8], key: &[u8], iv: Option<&[u8; 16]>) -> Option<Vec<u8>> {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return None;
+    }
+    let k = mysql_aes128_key(key);
+    let rks = aes128_expand_key(&k);
+    let mut plain = Vec::with_capacity(ciphertext.len());
+    let mut prev = iv.copied().unwrap_or([0u8; 16]);
+    for chunk in ciphertext.as_chunks::<16>().0 {
+        let mut dec = aes128_decrypt_block(chunk, &rks);
+        if iv.is_some() {
+            for i in 0..16 { dec[i] ^= prev[i]; }
+            prev = *chunk;
+        }
+        plain.extend_from_slice(&dec);
+    }
+    let pad = *plain.last()? as usize;
+    if pad == 0 || pad > 16 || pad > plain.len() {
+        return None;
+    }
+    if !plain[plain.len() - pad..].iter().all(|&b| b == pad as u8) {
+        return None;
+    }
+    plain.truncate(plain.len() - pad);
+    Some(plain)
+}
+
+fn datum_as_raw_bytes<'a>(d: &'a D, owned: &'a mut String) -> &'a [u8] {
+    match d {
+        D::Bytes(b) => b.as_ref(),
+        _ => {
+            *owned = d_str(d);
+            owned.as_bytes()
+        }
+    }
+}
+
+/// Strictly validates and parses MySQL UUID formats:
+/// - `aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee` (36 chars)
+/// - `{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}` (38 chars)
+/// - `aaaaaaaabbbbccccddddeeeeeeeeeeee` (32 hex chars)
+fn parse_mysql_uuid(s: &str) -> Option<uuid::Uuid> {
+    let b = s.as_bytes();
+    let ok_shape = match b.len() {
+        32 => b.iter().all(u8::is_ascii_hexdigit),
+        36 => b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-',
+        38 => b[0] == b'{' && b[37] == b'}' && b[9] == b'-' && b[14] == b'-' && b[19] == b'-' && b[24] == b'-',
+        _ => false,
+    };
+    if !ok_shape { return None; }
+    uuid::Uuid::parse_str(s).ok()
+}
+
+fn datum_to_u64_mysql(d: &D) -> DbResult<u64> {
+    match d {
+        D::UInt64(u) => Ok(*u),
+        D::Int64(i) => Ok(*i as u64),
+        D::Bool(b) => Ok(u64::from(*b)),
+        D::Decimal(dec) => {
+            let t = dec.trunc();
+            t.to_u64().or_else(|| t.to_i64().map(|x| x as u64))
+                .ok_or_else(|| oor("numeric value out of 64-bit integer range"))
+        }
+        D::WideDecimal(w) => {
+            use bigdecimal::ToPrimitive as _;
+            let t = w.with_scale(0);
+            t.to_u64().or_else(|| t.to_i64().map(|x| x as u64))
+                .ok_or_else(|| oor("numeric value out of 64-bit integer range"))
+        }
+        D::Float64(f) => {
+            if !f.is_finite() { return Err(oor("non-finite float")); }
+            Ok(f.trunc() as i64 as u64)
+        }
+        D::String(s) => {
+            let t = s.trim();
+            if let Ok(u) = t.parse::<u64>() { return Ok(u); }
+            if let Ok(i) = t.parse::<i64>() { return Ok(i as u64); }
+            if let Ok(f) = t.parse::<f64>() && f.is_finite() { return Ok(f.trunc() as i64 as u64); }
+            Ok(0)
+        }
+        _ => d.as_i64().map(|x| x as u64).ok_or_else(|| typ("expected integer value")),
+    }
+}
+
+fn eval_format_fn(args: &[D]) -> DbResult<D> {
+    if args.len() < 2 { return Err(sem("FORMAT requires at least 2 argument(s)")); }
+    if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
+    let d_raw = args[1].as_i64().ok_or_else(|| typ("FORMAT decimal places must be integer"))?;
+    let dp = d_raw.clamp(0, 30);
+    let bd: BigDecimal = match &args[0] {
+        D::Int64(i) => BigDecimal::from(*i),
+        D::UInt64(u) => BigDecimal::from(*u),
+        D::Bool(b) => BigDecimal::from(i64::from(*b)),
+        D::Decimal(dec) => dec.to_string().parse().unwrap_or_default(),
+        D::WideDecimal(w) => (**w).clone(),
+        D::Float64(f) => {
+            if !f.is_finite() { return Err(oor("FORMAT non-finite number")); }
+            BigDecimal::try_from(*f).unwrap_or_default()
+        }
+        other => other.as_big_decimal()
+            .or_else(|| other.as_f64().filter(|f| f.is_finite()).and_then(|f| BigDecimal::try_from(f).ok()))
+            .unwrap_or_default(),
+    };
+    let locale = args.get(2).filter(|a| !a.is_null()).map(d_str);
+    let (thousands_sep, dec_point) = match locale.as_deref().map(str::trim) {
+        Some(l) if matches!(
+            l.to_ascii_lowercase().as_str(),
+            "de_de" | "es_es" | "it_it" | "nl_nl" | "pt_br" | "pt_pt" | "tr_tr" | "da_dk" | "el_gr" | "vi_vn" | "id_id"
+        ) => (".", ","),
+        Some(l) if matches!(
+            l.to_ascii_lowercase().as_str(),
+            "fr_fr" | "ru_ru" | "pl_pl" | "sv_se" | "fi_fi" | "cs_cz" | "uk_ua"
+        ) => (" ", ","),
+        Some(l) if matches!(l.to_ascii_lowercase().as_str(), "de_ch" | "fr_ch") => ("'", "."),
+        _ => (",", "."),
+    };
+    let rounded = bd.with_scale_round(dp, RoundingMode::HalfUp);
+    let plain = rounded.to_plain_string();
+    let (neg, unsigned) = match plain.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, plain.as_str()),
+    };
+    let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let is_zero = int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0');
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 4);
+    if neg && !is_zero { grouped.push('-'); }
+    let ib = int_part.as_bytes();
+    for (idx, &ch) in ib.iter().enumerate() {
+        let rem = ib.len() - idx;
+        if idx > 0 && rem.is_multiple_of(3) {
+            grouped.push_str(thousands_sep);
+        }
+        grouped.push(ch as char);
+    }
+    if dp > 0 {
+        grouped.push_str(dec_point);
+        grouped.push_str(frac_part);
+        for _ in frac_part.len()..(dp as usize) {
+            grouped.push('0');
+        }
+    }
+    chk_len(grouped.len(), "FORMAT")?;
+    Ok(D::String(grouped))
+}
+
+fn eval_conv_fn(args: &[D]) -> DbResult<D> {
+    if args.len() < 3 { return Err(sem("CONV requires 3 arguments")); }
+    if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
+    let from_base = args[1].as_i64().ok_or_else(|| typ("CONV from_base must be integer"))?;
+    let to_base = args[2].as_i64().ok_or_else(|| typ("CONV to_base must be integer"))?;
+    let fb_abs = from_base.unsigned_abs();
+    let tb_abs = to_base.unsigned_abs();
+    if !(2..=36).contains(&fb_abs) || !(2..=36).contains(&tb_abs) {
+        return Ok(D::Null);
+    }
+    let fb = fb_abs as u32;
+    let tb = tb_abs as u32;
+    let s = d_str(&args[0]);
+    let trimmed = s.trim();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    for ch in rest.chars() {
+        let Some(digit) = ch.to_digit(fb) else { break; };
+        match acc.checked_mul(u64::from(fb)).and_then(|x| x.checked_add(u64::from(digit))) {
+            Some(next) => acc = next,
+            None => { overflow = true; break; }
+        }
+    }
+    let val: u64 = if overflow {
+        if neg { i64::MIN as u64 } else { u64::MAX }
+    } else if neg {
+        (acc as i64).wrapping_neg() as u64
+    } else {
+        acc
+    };
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let (out_neg, mut mag) = if to_base < 0 {
+        let signed = val as i64;
+        (signed < 0, signed.unsigned_abs())
+    } else {
+        (false, val)
+    };
+    if mag == 0 {
+        return Ok(D::String("0".into()));
+    }
+    let mut buf = Vec::with_capacity(65);
+    while mag > 0 {
+        buf.push(DIGITS[(mag % u64::from(tb)) as usize]);
+        mag /= u64::from(tb);
+    }
+    if out_neg { buf.push(b'-'); }
+    buf.reverse();
+    Ok(D::String(String::from_utf8(buf).unwrap()))
+}
+
+fn parse_inet_aton(s: &str) -> Option<u32> {
+    if s.is_empty() || s.bytes().any(|b| !(b.is_ascii_digit() || b == b'.')) {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let nums: Option<Vec<u64>> = parts.iter().map(|p| p.parse::<u64>().ok()).collect();
+    let nums = nums?;
+    match nums.as_slice() {
+        [a] if *a <= 0xFFFF_FFFF => Some(*a as u32),
+        [a, b] if *a <= 255 && *b <= 0x00FF_FFFF => Some(((*a << 24) | *b) as u32),
+        [a, b, c] if *a <= 255 && *b <= 255 && *c <= 0xFFFF => Some(((*a << 24) | (*b << 16) | *c) as u32),
+        [a, b, c, d] if *a <= 255 && *b <= 255 && *c <= 255 && *d <= 255 => {
+            Some(((*a << 24) | (*b << 16) | (*c << 8) | *d) as u32)
+        }
+        _ => None,
+    }
+}
+
+fn datum_to_serde_json_val(d: &D) -> Jv {
+    match d {
+        D::Null => Jv::Null,
+        D::Bool(b) => Jv::Bool(*b),
+        D::Int64(i) => Jv::from(*i),
+        D::UInt64(u) => Jv::from(*u),
+        D::Float64(f) => serde_json::Number::from_f64(*f).map_or(Jv::Null, Jv::Number),
+        D::Decimal(dec) => dec.to_f64().and_then(serde_json::Number::from_f64).map_or_else(|| Jv::String(dec.to_string()), Jv::Number),
+        D::WideDecimal(w) => {
+            use bigdecimal::ToPrimitive as _;
+            w.to_f64().and_then(serde_json::Number::from_f64).map_or_else(|| Jv::String(w.to_plain_string()), Jv::Number)
+        }
+        D::String(s) | D::Enum(_, s) => Jv::String(s.clone()),
+        D::Jsonb(j) => j.as_ref().to_serde_value(),
+        other => Jv::String(d_str(other)),
+    }
+}
+
+/// Evaluates MySQL 8.0/8.4 `JSON_ARRAY_INSERT(json_doc, path, val [, path, val] ...)`.
+pub(crate) fn eval_json_array_insert(args: &[D]) -> DbResult<D> {
+    if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
+        return Err(sem("JSON_ARRAY_INSERT requires (doc, path, val, ...)"));
+    }
+    if args[0].is_null() { return Ok(D::Null); }
+    for pair in args[1..].as_chunks::<2>().0 {
+        if pair[0].is_null() { return Ok(D::Null); }
+    }
+    let mut doc = expr::datum_to_jsonb(&args[0])?.as_ref().to_serde_value();
+    for [path_d, val_d] in args[1..].as_chunks::<2>().0 {
+        let ps = path_d.as_str().ok_or_else(|| typ("JSON_ARRAY_INSERT path must be a string"))?;
+        let path = expr::get_compiled_json_path(ps)?;
+        if path.has_wildcard {
+            return Err(DbError::InvalidJson(format!("wildcards disallowed in JSON_ARRAY_INSERT: {ps}")));
+        }
+        let Some((last, parent_segs)) = path.segments.split_last() else {
+            return Err(DbError::InvalidJson("A path expression is not a path to a cell in an array".into()));
+        };
+        if !matches!(last, PathSegment::Index(_) | PathSegment::LastIndex(_)) {
+            return Err(DbError::InvalidJson("A path expression is not a path to a cell in an array".into()));
+        }
+        let mut cur: Option<&mut Jv> = Some(&mut doc);
+        for seg in parent_segs {
+            cur = match (seg, cur) {
+                (PathSegment::Field(k), Some(Jv::Object(map))) => map.get_mut(k),
+                (PathSegment::Index(idx), Some(Jv::Array(arr))) => arr.get_mut(*idx),
+                (PathSegment::LastIndex(off), Some(Jv::Array(arr))) => {
+                    arr.len().checked_sub(1 + *off).and_then(|pos| arr.get_mut(pos))
+                }
+                _ => None,
+            };
+            if cur.is_none() { break; }
+        }
+        if let Some(Jv::Array(arr)) = cur {
+            let insert_pos = match last {
+                PathSegment::Index(idx) => (*idx).min(arr.len()),
+                PathSegment::LastIndex(off) => {
+                    if arr.is_empty() { 0 } else { arr.len().saturating_sub(1 + *off) }
+                }
+                _ => unreachable!(),
+            };
+            arr.insert(insert_pos, datum_to_serde_json_val(val_d));
+        }
+    }
+    let jb = Jsonb::try_from_serde_value(&doc)?;
+    chk_len(jb.as_bytes().len(), "JSON_ARRAY_INSERT")?;
+    Ok(D::Jsonb(jb))
+}
+
+/// Evaluates MySQL 8.0/8.4 `JSON_STORAGE_SIZE(json_val)`.
+pub(crate) fn eval_json_storage_size(args: &[D]) -> DbResult<D> {
+    if args.len() != 1 {
+        return Err(sem("JSON_STORAGE_SIZE requires 1 argument"));
+    }
+    if args[0].is_null() { return Ok(D::Null); }
+    let jb = expr::datum_to_jsonb(&args[0])?;
+    Ok(D::Int64(jb.as_bytes().len() as i64))
+}
+
+/// Alias entry point for Wave 2 `expr.rs` dispatch.
+#[allow(dead_code)]
+pub(crate) fn eval_mysql_func(n: &str, args: &[D], ae: &[&Expr], scope: &RowScope) -> DbResult<D> {
+    eval_extended_fn(n, args, ae, scope)
+}
+
 pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowScope) -> DbResult<D> {
     let req = |min: usize| -> DbResult<()> {
         if args.len() < min { Err(sem(format!("{n} requires at least {min} argument(s)"))) } else { Ok(()) }
@@ -668,19 +2142,8 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             let u = 10_i64.pow(6 - p);
             Ok(D::Timestamp(Utc::now().timestamp_micros() / u * u))
         }
-        "FROM_UNIXTIME" => {
-            req(1)?;
-            if args[0].is_null() || args.get(1).is_some_and(D::is_null) { return Ok(D::Null); }
-            let secs_f = args[0].as_f64().ok_or_else(|| typ("FROM_UNIXTIME expects numeric timestamp"))?;
-            if !secs_f.is_finite() || secs_f < 0.0 || secs_f > 253_402_300_799.999_999 { return Ok(D::Null); }
-            let us = (secs_f * 1_000_000.0).round() as i64;
-            let dt = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| oor("FROM_UNIXTIME out of range"))?;
-            if let Some(fmt) = args.get(1) {
-                Ok(D::String(format_mysql_datetime(dt.naive_utc(), &d_str(fmt))?))
-            } else {
-                Ok(D::Timestamp(us))
-            }
-        }
+        "UNIX_TIMESTAMP" => eval_unix_timestamp(args.first()),
+        "FROM_UNIXTIME" => eval_from_unixtime_tz(args, 0),
         "DATE_FORMAT" => {
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
@@ -691,22 +2154,91 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
             let (s, fmt) = (d_str(&args[0]), d_str(&args[1]));
-            let (cfmt, has_date, has_time) = mysql_fmt_to_chrono(&fmt);
-            if has_date && has_time {
-                Ok(NaiveDateTime::parse_from_str(s.trim(), &cfmt)
-                    .map(|ndt| D::Timestamp(ndt.and_utc().timestamp_micros())).unwrap_or(D::Null))
-            } else if has_date {
-                Ok(NaiveDate::parse_from_str(s.trim(), &cfmt)
-                    .map(|nd| D::Date(days_since_epoch(nd))).unwrap_or(D::Null))
-            } else if has_time {
-                Ok(NaiveTime::parse_from_str(s.trim(), &cfmt)
-                    .map(|nt| {
-                        let us = (nt.num_seconds_from_midnight() as i64) * 1_000_000 + (nt.nanosecond() / 1000) as i64;
-                        D::String(format_time_micros(us, None))
-                    }).unwrap_or(D::Null))
+            Ok(parse_mysql_str_to_date(&s, &fmt))
+        }
+        "TIME_FORMAT" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
+            let us = if let D::String(s) = &args[0] && is_time_only_str(s) {
+                parse_time_micros(s)?
             } else {
-                Ok(D::Null)
+                let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
+                (ndt.time().num_seconds_from_midnight() as i64) * 1_000_000 + (ndt.nanosecond() / 1000) as i64
+            };
+            Ok(D::String(format_mysql_time(us, &d_str(&args[1]))?))
+        }
+        "CONVERT_TZ" => {
+            req(3)?;
+            if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
+            let Ok(Some((ndt, _))) = datum_to_naive_dt(&args[0]) else { return Ok(D::Null); };
+            let (from_tz, to_tz) = (d_str(&args[1]), d_str(&args[2]));
+            let Some(utc_us) = local_dt_to_utc_us(ndt, &from_tz) else { return Ok(D::Null); };
+            let Some(to_off) = parse_tz_offset_secs(&to_tz, Some(utc_us.div_euclid(1_000_000))) else { return Ok(D::Null); };
+            let Some(dst_us) = utc_us.checked_add(i64::from(to_off) * 1_000_000) else { return Ok(D::Null); };
+            if DateTime::<Utc>::from_timestamp_micros(dst_us).is_none() { return Ok(D::Null); }
+            Ok(D::Timestamp(dst_us))
+        }
+        "TO_DAYS" => unary_dt(|ndt| D::Int64(i64::from(ndt.date().num_days_from_ce()) + CE_TO_MYSQL_DAYS_OFFSET)),
+        "FROM_DAYS" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let n = args[0].as_i64().ok_or_else(|| typ("FROM_DAYS expects integer"))?;
+            let ce = n - CE_TO_MYSQL_DAYS_OFFSET;
+            if ce < 1 || ce > 3_652_059 { return Ok(D::Null); }
+            let Some(nd) = NaiveDate::from_num_days_from_ce_opt(ce as i32) else { return Ok(D::Null); };
+            Ok(D::Date(days_since_epoch(nd)))
+        }
+        "TO_SECONDS" => unary_dt(|ndt| {
+            let days = i64::from(ndt.date().num_days_from_ce()) + CE_TO_MYSQL_DAYS_OFFSET;
+            D::Int64(days * 86_400 + i64::from(ndt.time().num_seconds_from_midnight()))
+        }),
+        "ADDTIME" | "SUBTIME" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
+            let delta = parse_time_micros(&d_str(&args[1]))?;
+            let signed = if n == "SUBTIME" { -delta } else { delta };
+            if let D::String(s1) = &args[0] && is_time_only_str(s1) {
+                let t1 = parse_time_micros(s1)?;
+                let res = t1.checked_add(signed).ok_or_else(|| oor(format!("{n} overflow")))?;
+                let clamped = res.clamp(-MAX_MYSQL_TIME_US, MAX_MYSQL_TIME_US);
+                return Ok(D::String(format_time_micros(clamped, None)));
             }
+            let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
+            let final_us = ndt.and_utc().timestamp_micros()
+                .checked_add(signed)
+                .ok_or_else(|| oor(format!("{n} overflow")))?;
+            DateTime::<Utc>::from_timestamp_micros(final_us).ok_or_else(|| oor(format!("{n} overflow")))?;
+            Ok(D::Timestamp(final_us))
+        }
+        "TIMEDIFF" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
+            let is_t0 = matches!(&args[0], D::String(s) if is_time_only_str(s));
+            let is_t1 = matches!(&args[1], D::String(s) if is_time_only_str(s));
+            if is_t0 != is_t1 { return Ok(D::Null); }
+            let diff: i128 = if is_t0 {
+                let (D::String(s0), D::String(s1)) = (&args[0], &args[1]) else { unreachable!() };
+                i128::from(parse_time_micros(s0)?) - i128::from(parse_time_micros(s1)?)
+            } else {
+                let (Some((dt0, _)), Some((dt1, _))) = (datum_to_naive_dt(&args[0])?, datum_to_naive_dt(&args[1])?) else {
+                    return Ok(D::Null);
+                };
+                i128::from(dt0.and_utc().timestamp_micros()) - i128::from(dt1.and_utc().timestamp_micros())
+            };
+            let clamped = diff.clamp(-i128::from(MAX_MYSQL_TIME_US), i128::from(MAX_MYSQL_TIME_US)) as i64;
+            Ok(D::String(format_time_micros(clamped, None)))
+        }
+        "TIMESTAMP" => {
+            req(1)?;
+            if args[0].is_null() || args.get(1).is_some_and(D::is_null) { return Ok(D::Null); }
+            let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
+            let mut us = ndt.and_utc().timestamp_micros();
+            if let Some(t_arg) = args.get(1) {
+                let add_us = parse_time_micros(&d_str(t_arg))?;
+                us = us.checked_add(add_us).ok_or_else(|| oor("TIMESTAMP overflow"))?;
+            }
+            DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| oor("TIMESTAMP overflow"))?;
+            Ok(D::Timestamp(us))
         }
         "DATEDIFF" => {
             req(2)?;
@@ -717,7 +2249,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "TIME" => {
             req(1)?;
             if args[0].is_null() { return Ok(D::Null); }
-            if let D::String(s) = &args[0] && !s.contains('-') && s.contains(':') {
+            if let D::String(s) = &args[0] && is_time_only_str(s) {
                 let us = parse_time_micros(s)?;
                 return Ok(D::String(format_time_micros(us, None)));
             }
@@ -729,16 +2261,70 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "YEAR" => unary_dt(|ndt| D::Int64(ndt.year() as i64)),
         "QUARTER" => unary_dt(|ndt| D::Int64(((ndt.month() - 1) / 3 + 1) as i64)),
         "MONTH" => unary_dt(|ndt| D::Int64(ndt.month() as i64)),
+        "MONTHNAME" => unary_dt(|ndt| D::String(MONTHS[(ndt.month() - 1) as usize].into())),
         "DAY" | "DAYOFMONTH" => unary_dt(|ndt| D::Int64(ndt.day() as i64)),
+        "DAYNAME" => unary_dt(|ndt| D::String(DAYS[ndt.weekday().num_days_from_sunday() as usize].into())),
         "DAYOFWEEK" => unary_dt(|ndt| D::Int64(ndt.weekday().num_days_from_sunday() as i64 + 1)),
         "DAYOFYEAR" => unary_dt(|ndt| D::Int64(ndt.ordinal() as i64)),
         "WEEKDAY" => unary_dt(|ndt| D::Int64(ndt.weekday().num_days_from_monday() as i64)),
         "WEEK" => {
             req(1)?;
+            if args[0].is_null() || args.get(1).is_some_and(D::is_null) { return Ok(D::Null); }
             let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
-            let mode = args.get(1).and_then(D::as_i64).unwrap_or(0);
-            let w = if mode & 1 != 0 { ndt.iso_week().week() as i64 } else { ndt.format("%U").to_string().parse::<i64>().unwrap_or(0) };
-            Ok(D::Int64(w))
+            let mode = args.get(1).and_then(D::as_i64).unwrap_or(0).rem_euclid(8) as u8;
+            Ok(D::Int64(i64::from(calc_week(ndt.date(), mode).1)))
+        }
+        "YEARWEEK" => {
+            req(1)?;
+            if args[0].is_null() || args.get(1).is_some_and(D::is_null) { return Ok(D::Null); }
+            let Some((ndt, _)) = datum_to_naive_dt(&args[0])? else { return Ok(D::Null); };
+            let mode = (args.get(1).and_then(D::as_i64).unwrap_or(0).rem_euclid(8) as u8) | 2;
+            let (wy, wk) = calc_week(ndt.date(), mode);
+            Ok(D::Int64(i64::from(wy) * 100 + i64::from(wk)))
+        }
+        "WEEKOFYEAR" => unary_dt(|ndt| D::Int64(i64::from(calc_week(ndt.date(), 3).1))),
+        "MAKEDATE" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
+            let year = args[0].as_i64().ok_or_else(|| typ("MAKEDATE year must be integer"))?;
+            let doy = args[1].as_i64().ok_or_else(|| typ("MAKEDATE dayofyear must be integer"))?;
+            if !(0..=9999).contains(&year) || doy <= 0 { return Ok(D::Null); }
+            let Some(jan1) = NaiveDate::from_ymd_opt(year as i32, 1, 1) else { return Ok(D::Null); };
+            let Some(nd) = jan1.checked_add_signed(ChronoDuration::days(doy - 1)) else { return Ok(D::Null); };
+            if nd.year() > 9999 { return Ok(D::Null); }
+            Ok(D::Date(days_since_epoch(nd)))
+        }
+        "MAKETIME" => {
+            req(3)?;
+            if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
+            let h = args[0].as_i64().ok_or_else(|| typ("MAKETIME hour must be integer"))?;
+            let m = args[1].as_i64().ok_or_else(|| typ("MAKETIME minute must be integer"))?;
+            if !(0..60).contains(&m) { return Ok(D::Null); }
+            let sec_us: i64 = match &args[2] {
+                D::Int64(s) => {
+                    if !(0..60).contains(s) { return Ok(D::Null); }
+                    *s * 1_000_000
+                }
+                D::UInt64(s) => {
+                    if *s >= 60 { return Ok(D::Null); }
+                    (*s as i64) * 1_000_000
+                }
+                D::Decimal(dec) => {
+                    if dec.is_sign_negative() || *dec >= Decimal::from(60) { return Ok(D::Null); }
+                    (*dec * Decimal::from(1_000_000)).round().to_i64().unwrap_or(0)
+                }
+                other => {
+                    let s = other.as_f64().ok_or_else(|| typ("MAKETIME second must be numeric"))?;
+                    if !s.is_finite() || !(0.0..60.0).contains(&s) { return Ok(D::Null); }
+                    (s * 1_000_000.0).round() as i64
+                }
+            };
+            if sec_us >= 60_000_000 { return Ok(D::Null); }
+            let neg = h < 0;
+            let abs_h = i128::from(h.unsigned_abs());
+            let total = (abs_h * 3600 + i128::from(m) * 60) * 1_000_000 + i128::from(sec_us);
+            let clamped = total.min(i128::from(MAX_MYSQL_TIME_US)) as i64;
+            Ok(D::String(format_time_micros(if neg { -clamped } else { clamped }, None)))
         }
         "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" => {
             req(1)?;
@@ -807,12 +2393,11 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
             let (s, pad) = (d_str(&args[0]), d_str(&args[2]));
             let target = args[1].as_i64().ok_or_else(|| typ(format!("{n} length must be integer")))?;
-            if target < 0 { return Ok(D::Null); }
+            if target < 0 || pad.is_empty() { return Ok(D::Null); }
             let target = target as usize;
             chk_len(target.saturating_mul(4), n)?;
             let cs: Vec<char> = s.chars().collect();
             if cs.len() >= target { return Ok(D::String(cs[..target].iter().collect())); }
-            if pad.is_empty() { return Ok(D::String(String::new())); }
             let pcs: Vec<char> = pad.chars().collect();
             let need = target - cs.len();
             let fill: String = (0..need).map(|i| pcs[i % pcs.len()]).collect();
@@ -820,6 +2405,78 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             chk_len(out.len(), n)?;
             Ok(D::String(out))
         }
+        "MID" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() || args.get(2).is_some_and(D::is_null) {
+                return Ok(D::Null);
+            }
+            let cs: Vec<char> = d_str(&args[0]).chars().collect();
+            let pos = args[1].as_i64().unwrap_or(1);
+            let len_chars = cs.len();
+            let start = match pos.cmp(&0) {
+                std::cmp::Ordering::Equal => return Ok(D::String(String::new())),
+                std::cmp::Ordering::Greater => usize::try_from(pos - 1).unwrap_or(len_chars),
+                std::cmp::Ordering::Less => match (len_chars as u64).checked_sub(pos.unsigned_abs()) {
+                    Some(k) => k as usize,
+                    None => return Ok(D::String(String::new())),
+                },
+            };
+            if start >= len_chars { return Ok(D::String(String::new())); }
+            let end = args.get(2).map_or(len_chars, |l| {
+                let take = usize::try_from(l.as_i64().unwrap_or(0).max(0)).unwrap_or(len_chars);
+                start.saturating_add(take).min(len_chars)
+            });
+            Ok(D::String(cs[start..end].iter().collect()))
+        }
+        "FORMAT" => eval_format_fn(args),
+        "OCTET_LENGTH" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let bytes = match &args[0] { D::Bytes(b) => b.len(), other => d_str(other).len() };
+            Ok(D::Int64(bytes as i64))
+        }
+        "BIT_LENGTH" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let bytes = match &args[0] { D::Bytes(b) => b.len(), other => d_str(other).len() };
+            Ok(D::Int64((bytes as i64).saturating_mul(8)))
+        }
+        "INSERT" => {
+            req(4)?;
+            if args[0].is_null() || args[1].is_null() || args[2].is_null() || args[3].is_null() {
+                return Ok(D::Null);
+            }
+            let (s, newstr) = (d_str(&args[0]), d_str(&args[3]));
+            let pos = args[1].as_i64().ok_or_else(|| typ("INSERT position must be integer"))?;
+            let len = args[2].as_i64().ok_or_else(|| typ("INSERT length must be integer"))?;
+            let cs: Vec<char> = s.chars().collect();
+            let slen = cs.len();
+            if pos < 1 || (pos as usize) > slen {
+                return Ok(D::String(s));
+            }
+            let start = (pos - 1) as usize;
+            let cut = if len < 0 { slen - start } else { (len as usize).min(slen - start) };
+            chk_len(s.len().saturating_add(newstr.len()), n)?;
+            let mut out = String::with_capacity(s.len().saturating_add(newstr.len()));
+            for &ch in &cs[..start] { out.push(ch); }
+            out.push_str(&newstr);
+            for &ch in &cs[start + cut..] { out.push(ch); }
+            chk_len(out.len(), n)?;
+            Ok(D::String(out))
+        }
+        "BIN" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let u = datum_to_u64_mysql(&args[0])?;
+            Ok(D::String(format!("{u:b}")))
+        }
+        "OCT" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let u = datum_to_u64_mysql(&args[0])?;
+            Ok(D::String(format!("{u:o}")))
+        }
+        "CONV" => eval_conv_fn(args),
         "SUBSTRING_INDEX" => {
             req(3)?;
             if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
@@ -982,7 +2639,9 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "REGEXP_REPLACE" => {
             req(3)?;
             if args.iter().any(D::is_null) { return Ok(D::Null); }
-            let (s, pat, repl) = (d_str(&args[0]), d_str(&args[1]), d_str(&args[2]));
+            let (s, pat, repl_raw) = (d_str(&args[0]), d_str(&args[1]), d_str(&args[2]));
+            chk_len(repl_raw.len(), n)?;
+            let repl = translate_mysql_regex_repl(&repl_raw);
             let pos = args.get(3).and_then(D::as_i64).unwrap_or(1);
             if pos < 1 { return Err(sem("REGEXP_REPLACE position must be >= 1")); }
             let occ = args.get(4).and_then(D::as_i64).unwrap_or(0);
@@ -1156,15 +2815,32 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         }
         "RAND" => {
             let val: f64 = match args.first() {
-                None => rand::rng().random::<f64>(),
-                Some(D::Null) => rand::rng().random::<f64>(),
+                None | Some(D::Null) => rand::rng().random::<f64>(),
                 Some(v) => {
-                    let seed = v.as_i64().unwrap_or(0) as u64;
-                    let mut rng = StdRng::seed_from_u64(seed);
-                    rng.random::<f64>()
+                    let seed = datum_to_u64_mysql(v).unwrap_or(0);
+                    next_seeded_rand(seed, ae)
                 }
             };
             Ok(D::Float64(val))
+        }
+        "COT" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let x = args[0].as_f64().ok_or_else(|| typ("COT expects numeric"))?;
+            let t = x.tan();
+            if t == 0.0 || !t.is_finite() { return Err(oor("COT result out of range")); }
+            let r = 1.0 / t;
+            if !r.is_finite() { return Err(oor("COT result out of range")); }
+            Ok(D::Float64(r))
+        }
+        "BIT_COUNT" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let cnt: i64 = match &args[0] {
+                D::Bytes(b) => b.iter().map(|byte| i64::from(byte.count_ones())).sum(),
+                other => i64::from(datum_to_u64_mysql(other)?.count_ones()),
+            };
+            Ok(D::Int64(cnt))
         }
         "PI" => Ok(D::Float64(std::f64::consts::PI)),
         "EXP" | "LN" | "LOG2" | "LOG10" | "SIN" | "COS" | "TAN" | "ASIN" | "ACOS" | "DEGREES" | "RADIANS" => {
@@ -1247,8 +2923,166 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             Ok(D::String(h))
         }
 
-        // ===== Context & Utility =====
+        // ===== UUID, Crypto & Network =====
         "UUID" => Ok(D::String(uuid::Uuid::new_v4().to_string())),
+        "IS_UUID" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            Ok(D::Int64(i64::from(parse_mysql_uuid(&d_str(&args[0])).is_some())))
+        }
+        "UUID_TO_BIN" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let u = parse_mysql_uuid(&d_str(&args[0]))
+                .ok_or_else(|| typ("Incorrect string value for UUID_TO_BIN"))?;
+            let swap = args.get(1).and_then(D::as_i64).unwrap_or(0) != 0;
+            let b = u.as_bytes();
+            let out: [u8; 16] = if swap {
+                [
+                    b[6], b[7], b[4], b[5], b[0], b[1], b[2], b[3],
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+                ]
+            } else {
+                *b
+            };
+            Ok(D::Bytes(bytes::Bytes::copy_from_slice(&out)))
+        }
+        "BIN_TO_UUID" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let mut owned = String::new();
+            let raw = datum_as_raw_bytes(&args[0], &mut owned);
+            if raw.len() != 16 {
+                return Err(typ("Incorrect string value for BIN_TO_UUID (expected 16 bytes)"));
+            }
+            let swap = args.get(1).and_then(D::as_i64).unwrap_or(0) != 0;
+            let arr: [u8; 16] = if swap {
+                [
+                    raw[4], raw[5], raw[6], raw[7], raw[2], raw[3], raw[0], raw[1],
+                    raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+                ]
+            } else {
+                raw.try_into().unwrap()
+            };
+            Ok(D::String(uuid::Uuid::from_bytes(arr).to_string()))
+        }
+        "AES_ENCRYPT" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() || args.get(2).is_some_and(D::is_null) {
+                return Ok(D::Null);
+            }
+            let (mut o_pt, mut o_key, mut o_iv) = (String::new(), String::new(), String::new());
+            let pt = datum_as_raw_bytes(&args[0], &mut o_pt);
+            let key = datum_as_raw_bytes(&args[1], &mut o_key);
+            chk_len(pt.len().saturating_add(16), n)?;
+            let iv_arr: Option<[u8; 16]> = if let Some(iv_arg) = args.get(2) {
+                let iv_b = datum_as_raw_bytes(iv_arg, &mut o_iv);
+                if iv_b.len() < 16 {
+                    return Err(sem("AES_ENCRYPT init_vector must be at least 16 bytes"));
+                }
+                Some(iv_b[..16].try_into().unwrap())
+            } else {
+                None
+            };
+            Ok(D::Bytes(aes128_encrypt_mysql(pt, key, iv_arr.as_ref()).into()))
+        }
+        "AES_DECRYPT" => {
+            req(2)?;
+            if args[0].is_null() || args[1].is_null() || args.get(2).is_some_and(D::is_null) {
+                return Ok(D::Null);
+            }
+            let (mut o_ct, mut o_key, mut o_iv) = (String::new(), String::new(), String::new());
+            let ct = datum_as_raw_bytes(&args[0], &mut o_ct);
+            let key = datum_as_raw_bytes(&args[1], &mut o_key);
+            chk_len(ct.len(), n)?;
+            let iv_arr: Option<[u8; 16]> = if let Some(iv_arg) = args.get(2) {
+                let iv_b = datum_as_raw_bytes(iv_arg, &mut o_iv);
+                if iv_b.len() < 16 {
+                    return Err(sem("AES_DECRYPT init_vector must be at least 16 bytes"));
+                }
+                Some(iv_b[..16].try_into().unwrap())
+            } else {
+                None
+            };
+            Ok(aes128_decrypt_mysql(ct, key, iv_arr.as_ref()).map_or(D::Null, |p| D::Bytes(p.into())))
+        }
+        "RANDOM_BYTES" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let len = args[0].as_i64().ok_or_else(|| typ("RANDOM_BYTES length must be integer"))?;
+            if !(1..=1024).contains(&len) {
+                return Err(oor("RANDOM_BYTES length must be between 1 and 1024"));
+            }
+            let mut buf = vec![0u8; len as usize];
+            rand::rng().fill_bytes(&mut buf);
+            Ok(D::Bytes(buf.into()))
+        }
+        "INET_ATON" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            Ok(parse_inet_aton(&d_str(&args[0])).map_or(D::Null, |v| D::Int64(i64::from(v))))
+        }
+        "INET_NTOA" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let v: i64 = match &args[0] {
+                D::UInt64(u) => if *u > u64::from(u32::MAX) { return Ok(D::Null); } else { *u as i64 },
+                other => match other.as_i64() {
+                    Some(x) if (0..=i64::from(u32::MAX)).contains(&x) => x,
+                    _ => return Ok(D::Null),
+                },
+            };
+            Ok(D::String(Ipv4Addr::from(v as u32).to_string()))
+        }
+        "INET6_ATON" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let s = d_str(&args[0]);
+            if let Ok(v4) = s.parse::<Ipv4Addr>() {
+                Ok(D::Bytes(bytes::Bytes::copy_from_slice(&v4.octets())))
+            } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
+                Ok(D::Bytes(bytes::Bytes::copy_from_slice(&v6.octets())))
+            } else {
+                Ok(D::Null)
+            }
+        }
+        "INET6_NTOA" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Null); }
+            let mut owned = String::new();
+            let raw = datum_as_raw_bytes(&args[0], &mut owned);
+            match raw.len() {
+                4 => Ok(D::String(Ipv4Addr::from(<[u8; 4]>::try_from(raw).unwrap()).to_string())),
+                16 => Ok(D::String(Ipv6Addr::from(<[u8; 16]>::try_from(raw).unwrap()).to_string())),
+                _ => Ok(D::Null),
+            }
+        }
+        "IS_IPV4" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Int64(0)); }
+            Ok(D::Int64(i64::from(d_str(&args[0]).parse::<Ipv4Addr>().is_ok())))
+        }
+        "IS_IPV6" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Int64(0)); }
+            Ok(D::Int64(i64::from(d_str(&args[0]).parse::<Ipv6Addr>().is_ok())))
+        }
+        "IS_IPV4_COMPAT" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Int64(0)); }
+            let mut owned = String::new();
+            let raw = datum_as_raw_bytes(&args[0], &mut owned);
+            Ok(D::Int64(i64::from(raw.len() == 16 && raw[..12] == [0u8; 12])))
+        }
+        "IS_IPV4_MAPPED" => {
+            req(1)?;
+            if args[0].is_null() { return Ok(D::Int64(0)); }
+            let mut owned = String::new();
+            let raw = datum_as_raw_bytes(&args[0], &mut owned);
+            Ok(D::Int64(i64::from(raw.len() == 16 && raw[..10] == [0u8; 10] && raw[10] == 0xff && raw[11] == 0xff)))
+        }
+
+        // ===== Context & Utility =====
         "DATABASE" | "SCHEMA" => {
             let db = crate::qos::CURRENT_DATABASE.try_with(Clone::clone).unwrap_or_else(|_| simpledb_common::DEFAULT_DATABASE.into());
             Ok(D::String(db))
@@ -1256,7 +3090,23 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "LAST_INSERT_ID" => {
             if let Some(v) = args.first() {
                 if v.is_null() { return Ok(D::Null); }
-                let id = v.as_i64().and_then(|x| u64::try_from(x).ok()).ok_or_else(|| typ("LAST_INSERT_ID expects non-negative integer"))?;
+                let id = match v {
+                    D::UInt64(u) => *u,
+                    D::Int64(i) if *i >= 0 => *i as u64,
+                    D::Bool(b) => u64::from(*b),
+                    D::Decimal(d) => d.trunc().to_u64()
+                        .ok_or_else(|| typ("LAST_INSERT_ID expects non-negative integer"))?,
+                    D::WideDecimal(w) => {
+                        use bigdecimal::ToPrimitive as _;
+                        w.with_scale(0).to_u64()
+                            .ok_or_else(|| typ("LAST_INSERT_ID expects non-negative integer"))?
+                    }
+                    D::String(s) => s.trim().parse::<u64>().ok()
+                        .or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok()))
+                        .ok_or_else(|| typ("LAST_INSERT_ID expects non-negative integer"))?,
+                    _ => v.as_i64().and_then(|x| u64::try_from(x).ok())
+                        .ok_or_else(|| typ("LAST_INSERT_ID expects non-negative integer"))?,
+                };
                 crate::session::set_last_insert_id(id);
                 Ok(D::UInt64(id))
             } else {
@@ -1265,6 +3115,8 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         }
 
         // ===== Extended JSON (P2) =====
+        "JSON_ARRAY_INSERT" => eval_json_array_insert(args),
+        "JSON_STORAGE_SIZE" => eval_json_storage_size(args),
         "JSON_MERGE_PRESERVE" => {
             req(2)?;
             if args.iter().any(D::is_null) { return Ok(D::Null); }
@@ -1309,5 +3161,435 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             Ok(D::String(pretty))
         }
         _ => Err(unsup(format!("unsupported SQL function '{n}'"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QueryRequestOpts, SqlEngine};
+    use simpledb_catalog::{CatalogManager, TenantRegistry};
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+    use simpledb_common::TenantContext;
+    use simpledb_storage::PrimaryStorage;
+    use simpledb_txn::TxnManager;
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    async fn setup_sql() -> (Arc<SqlEngine>, TenantContext) {
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..Default::default()
+        };
+        let engine = PrimaryStorage::open(scfg).await.unwrap();
+        let tenants = TenantRegistry::new(engine.clone());
+        tenants.bootstrap().await.unwrap();
+        let (_, key) = tenants.create_tenant("mfuncs".into(), None).await.unwrap();
+        let tenant = tenants.authenticate("mfuncs", Some(&key), true).await.unwrap();
+        let catalog = CatalogManager::new(engine.clone());
+        let txn_mgr = TxnManager::new("c1", TxnConfig::default(), engine.clone());
+        let sql = SqlEngine::new(engine, txn_mgr, catalog, tenants, 8192, 500);
+        (sql, tenant)
+    }
+
+    async fn query(sql: &SqlEngine, t: &TenantContext, q: &str) -> Vec<Vec<D>> {
+        sql.execute(t, QueryRequestOpts::default(), q, &[])
+            .await
+            .unwrap_or_else(|e| panic!("SQL failed: {q}\nerr: {e}"))
+            .rows
+    }
+
+    #[tokio::test]
+    async fn bugfix_regexp_replace_lpad_rand_last_insert_id() {
+        let (sql, t) = setup_sql().await;
+
+        // 1. REGEXP_REPLACE backreferences (\1..\9, \0, \\) + literal $ escaping
+        let r = query(
+            &sql,
+            &t,
+            r"SELECT REGEXP_REPLACE('abc', '(b)', '\\1\\1'),
+                     REGEXP_REPLACE('foo-bar', '([a-z]+)-([a-z]+)', '\\2:\\1'),
+                     REGEXP_REPLACE('abc', '(b)', '[\\0]'),
+                     REGEXP_REPLACE('abc', '(b)', '\\\\1'),
+                     REGEXP_REPLACE('abc', '(b)', '$1')",
+        )
+        .await;
+        assert_eq!(r[0][0], D::String("abbc".into()));
+        assert_eq!(r[0][1], D::String("bar:foo".into()));
+        assert_eq!(r[0][2], D::String("a[b]c".into()));
+        assert_eq!(r[0][3], D::String("a\\1c".into()));
+        assert_eq!(r[0][4], D::String("a$1c".into()));
+
+        // 2. LPAD / RPAD empty padstr -> NULL per MySQL 8.0/8.4
+        let r = query(
+            &sql,
+            &t,
+            "SELECT LPAD('hi', 4, ''), LPAD('hi', 1, ''), RPAD('hi', 4, ''), RPAD('hi', 0, ''), LPAD('hi', 4, 'x'), RPAD('hi', 4, 'x')",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Null);
+        assert_eq!(r[0][1], D::Null);
+        assert_eq!(r[0][2], D::Null);
+        assert_eq!(r[0][3], D::Null);
+        assert_eq!(r[0][4], D::String("xxhi".into()));
+        assert_eq!(r[0][5], D::String("hixx".into()));
+
+        // 3. RAND(seed) produces distinct deterministic floats across rows in one statement
+        //    and repeats the exact same sequence on a subsequent statement!
+        reset_rand_fallback_state();
+        let r1 = query(&sql, &t, "SELECT RAND(42) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) t").await;
+        assert_eq!(r1.len(), 3);
+        let v0 = r1[0][0].as_f64().unwrap();
+        let v1 = r1[1][0].as_f64().unwrap();
+        let v2 = r1[2][0].as_f64().unwrap();
+        assert_ne!(v0, v1, "RAND(42) must produce distinct values across rows");
+        assert_ne!(v1, v2);
+        assert_ne!(v0, v2);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let r2 = query(&sql, &t, "SELECT RAND(42) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) t").await;
+        assert_eq!(r1, r2, "RAND(42) must be reproducible across separate statements");
+
+        // Also verify explicit task-local `scope_stmt_rand` + `eval_rand_seeded`
+        let s_out = scope_stmt_rand(async {
+            let a = eval_mysql_func("RAND", &[D::Int64(7)], &[], &RowScope::default()).unwrap();
+            let b = eval_mysql_func("RAND", &[D::Int64(7)], &[], &RowScope::default()).unwrap();
+            (a, b)
+        })
+        .await;
+        assert_ne!(s_out.0, s_out.1);
+        let mut slot = None;
+        let x1 = eval_rand_seeded(7, &mut slot);
+        let x2 = eval_rand_seeded(7, &mut slot);
+        assert_eq!(s_out.0, D::Float64(x1));
+        assert_eq!(s_out.1, D::Float64(x2));
+
+        // 4. LAST_INSERT_ID(expr) preserves UInt64 > i64::MAX
+        let big_u64 = u64::MAX - 7;
+        let lid = eval_extended_fn("LAST_INSERT_ID", &[D::UInt64(big_u64)], &[], &RowScope::default()).unwrap();
+        assert_eq!(lid, D::UInt64(big_u64));
+        let r = query(&sql, &t, "SELECT LAST_INSERT_ID(18446744073709551615)").await;
+        assert_eq!(r[0][0], D::UInt64(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn bugfix_week_modes_date_format_str_to_date_intervals_and_unix_ts() {
+        let (sql, t) = setup_sql().await;
+
+        // WEEK(date, mode) across all 8 MySQL modes 0..=7
+        let r = query(
+            &sql,
+            &t,
+            "SELECT WEEK('2008-02-20', 0), WEEK('2008-02-20', 1),
+                    WEEK('2008-12-31', 1), WEEK('2008-12-31', 3),
+                    WEEK('2000-01-01', 0), WEEK('2000-01-01', 2),
+                    WEEK('2008-01-01', 4), WEEK('2008-01-01', 5),
+                    WEEK('2008-01-01', 6), WEEK('2008-01-01', 7)",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Int64(7));
+        assert_eq!(r[0][1], D::Int64(8));
+        assert_eq!(r[0][2], D::Int64(53));
+        assert_eq!(r[0][3], D::Int64(1));
+        assert_eq!(r[0][4], D::Int64(0));
+        assert_eq!(r[0][5], D::Int64(52));
+        assert_eq!(r[0][6], D::Int64(1)); // 2008-01-01 Tue, Sun-first >=4 days in 2008 (Tue..Sat = 5 days) -> week 1
+        assert_eq!(r[0][7], D::Int64(0)); // 2008-01-01 Tue, Mon-first first Monday is Jan 7 -> week 0
+        assert_eq!(r[0][8], D::Int64(1)); // mode 6: Sun-first >=4 days -> week 1
+        assert_eq!(r[0][9], D::Int64(53)); // mode 7: wraps to 2007's last week (2007 had 53 Mondays!)
+
+        // DATE_FORMAT %D, %V/%X, %v/%x, %U/%u
+        let r = query(
+            &sql,
+            &t,
+            "SELECT DATE_FORMAT('2024-01-01', '%D'), DATE_FORMAT('2024-01-02', '%D'),
+                    DATE_FORMAT('2024-01-03', '%D'), DATE_FORMAT('2024-01-11', '%D'),
+                    DATE_FORMAT('2024-01-21', '%D'), DATE_FORMAT('2000-01-01', '%X %V'),
+                    DATE_FORMAT('2008-12-31', '%x %v'), DATE_FORMAT('2008-12-31', '%Y %u')",
+        )
+        .await;
+        assert_eq!(r[0][0], D::String("1st".into()));
+        assert_eq!(r[0][1], D::String("2nd".into()));
+        assert_eq!(r[0][2], D::String("3rd".into()));
+        assert_eq!(r[0][3], D::String("11th".into()));
+        assert_eq!(r[0][4], D::String("21st".into()));
+        assert_eq!(r[0][5], D::String("1999 52".into()));
+        assert_eq!(r[0][6], D::String("2009 01".into()));
+        assert_eq!(r[0][7], D::String("2008 53".into()));
+
+        // STR_TO_DATE %r, %D, %W, %a, %U/%u/%V/%v/%X/%x
+        let r = query(
+            &sql,
+            &t,
+            "SELECT STR_TO_DATE('May 1st, 2013', '%M %D, %Y'),
+                    STR_TO_DATE('09:30:17 PM', '%r'),
+                    STR_TO_DATE('200442 Monday', '%X%V %W'),
+                    STR_TO_DATE('200442 Monday', '%x%v %W'),
+                    STR_TO_DATE('2024 01 Sun', '%Y %U %a'),
+                    STR_TO_DATE('2024 01 Mon', '%Y %u %a')",
+        )
+        .await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2013-05-01");
+        assert_eq!(r[0][1], D::String("21:30:17".into()));
+        assert_eq!(r[0][2].to_string_lossy().unwrap(), "2004-10-18");
+        assert_eq!(r[0][3].to_string_lossy().unwrap(), "2004-10-11");
+        assert_eq!(r[0][4].to_string_lossy().unwrap(), "2024-01-07");
+        assert_eq!(r[0][5].to_string_lossy().unwrap(), "2024-01-01");
+
+        // All 10 compound INTERVAL units (both `A TO B` and `Custom("A_B")` AST forms)
+        let mk_iv = |val: &str, lead: Dtf, last: Option<Dtf>| Interval {
+            value: Box::new(Expr::Value(sqlparser::ast::Value::SingleQuotedString(val.into()).into())),
+            leading_field: Some(lead),
+            leading_precision: None,
+            last_field: last,
+            fractional_seconds_precision: None,
+        };
+        let empty = RowScope::default();
+        assert_eq!(eval_interval(&mk_iv("1 2", Dtf::Day, Some(Dtf::Hour)), &[], &empty).unwrap(), Some((0, (86400 + 7200) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("1 2:3", Dtf::Day, Some(Dtf::Minute)), &[], &empty).unwrap(), Some((0, (86400 + 7200 + 180) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("1 2:3:4", Dtf::Day, Some(Dtf::Second)), &[], &empty).unwrap(), Some((0, (86400 + 7200 + 184) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("1 2:3:4.5", Dtf::Day, Some(Dtf::Microsecond)), &[], &empty).unwrap(), Some((0, (86400 + 7200 + 184) * 1_000_000 + 500_000)));
+        assert_eq!(eval_interval(&mk_iv("2:3", Dtf::Hour, Some(Dtf::Minute)), &[], &empty).unwrap(), Some((0, (7200 + 180) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("2:3:4", Dtf::Hour, Some(Dtf::Second)), &[], &empty).unwrap(), Some((0, (7200 + 184) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("2:3:4.000250", Dtf::Hour, Some(Dtf::Microsecond)), &[], &empty).unwrap(), Some((0, (7200 + 184) * 1_000_000 + 250)));
+        assert_eq!(eval_interval(&mk_iv("3:4", Dtf::Minute, Some(Dtf::Second)), &[], &empty).unwrap(), Some((0, 184 * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("3:4.25", Dtf::Minute, Some(Dtf::Microsecond)), &[], &empty).unwrap(), Some((0, 184 * 1_000_000 + 250_000)));
+        assert_eq!(eval_interval(&mk_iv("4.5", Dtf::Second, Some(Dtf::Microsecond)), &[], &empty).unwrap(), Some((0, 4_500_000)));
+        assert_eq!(eval_interval(&mk_iv("-1 2:3:4", Dtf::Custom(sqlparser::ast::Ident::new("DAY_SECOND")), None), &[], &empty).unwrap(), Some((0, -(86400 + 7200 + 184) * 1_000_000)));
+        assert_eq!(eval_interval(&mk_iv("1.999999", Dtf::Custom(sqlparser::ast::Ident::new("SECOND_MICROSECOND")), None), &[], &empty).unwrap(), Some((0, 1_999_999)));
+
+        // Also test SQL `DAY TO SECOND` directly through SqlEngine
+        let r = query(&sql, &t, "SELECT DATE_ADD('2024-01-01 00:00:00', INTERVAL '1 02:03:04' DAY TO SECOND)").await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2024-01-02 02:03:04.000000");
+
+        // UNIX_TIMESTAMP / FROM_UNIXTIME fractional & timezone helpers
+        assert_eq!(eval_unix_timestamp(Some(&D::String("2024-01-01 00:00:00".into()))).unwrap(), D::Int64(1_704_067_200));
+        assert_eq!(
+            eval_unix_timestamp(Some(&D::String("2024-01-01 00:00:00.123456".into()))).unwrap(),
+            D::Decimal(Decimal::from_str("1704067200.123456").unwrap())
+        );
+        // +08:00: local 2024-01-01 08:00:00 is UTC 2024-01-01 00:00:00 (1704067200)
+        assert_eq!(
+            eval_unix_timestamp_tz(Some(&D::String("2024-01-01 08:00:00".into())), 8 * 3600).unwrap(),
+            D::Int64(1_704_067_200)
+        );
+        let fu = eval_from_unixtime_tz(&[D::Int64(1_704_067_200)], 8 * 3600).unwrap();
+        assert_eq!(fu.to_string_lossy().unwrap(), "2024-01-01 08:00:00.000000");
+        assert_eq!(parse_tz_offset_secs("Asia/Shanghai", None), Some(8 * 3600));
+        assert_eq!(parse_tz_offset_secs("+05:30", None), Some(5 * 3600 + 1800));
+        assert_eq!(parse_tz_offset_secs("not_a_tz", None), None);
+    }
+
+    #[tokio::test]
+    async fn new_datetime_functions_end_to_end() {
+        let (sql, t) = setup_sql().await;
+        let r = query(
+            &sql,
+            &t,
+            "SELECT TIMESTAMPADD(MINUTE, 1, '2003-01-02'),
+                    TIMESTAMPADD(WEEK, 1, '2003-01-02'),
+                    CONVERT_TZ('2024-01-15 12:00:00', 'UTC', 'Asia/Shanghai'),
+                    CONVERT_TZ('2024-01-15 12:00:00', 'UTC', 'America/New_York'),
+                    CONVERT_TZ('2024-07-15 12:00:00', 'UTC', 'America/New_York'),
+                    CONVERT_TZ('2024-07-15 12:00:00', '+00:00', 'Europe/London'),
+                    CONVERT_TZ('2024-01-15 12:00:00', 'UTC', 'Asia/Tokyo'),
+                    CONVERT_TZ('2024-01-15 12:00:00', 'UTC', 'Invalid/Zone')",
+        )
+        .await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2003-01-02 00:01:00.000000");
+        assert_eq!(r[0][1].to_string_lossy().unwrap(), "2003-01-09");
+        assert_eq!(r[0][2].to_string_lossy().unwrap(), "2024-01-15 20:00:00.000000");
+        assert_eq!(r[0][3].to_string_lossy().unwrap(), "2024-01-15 07:00:00.000000"); // EST -05:00
+        assert_eq!(r[0][4].to_string_lossy().unwrap(), "2024-07-15 08:00:00.000000"); // EDT -04:00
+        assert_eq!(r[0][5].to_string_lossy().unwrap(), "2024-07-15 13:00:00.000000"); // BST +01:00
+        assert_eq!(r[0][6].to_string_lossy().unwrap(), "2024-01-15 21:00:00.000000");
+        assert_eq!(r[0][7], D::Null);
+
+        let r = query(
+            &sql,
+            &t,
+            "SELECT TO_DAYS('2007-10-07'), FROM_DAYS(730669),
+                    TO_SECONDS('2009-11-29 13:43:32'),
+                    ADDTIME('2007-12-31 23:59:59.999999', '1 1:1:1.000002'),
+                    SUBTIME('2007-12-31 23:59:59.999999', '1 1:1:1.000002'),
+                    ADDTIME('01:00:00.999999', '02:00:00.999998'),
+                    SUBTIME('01:00:00.999999', '02:00:00.999998'),
+                    TIMEDIFF('2000-01-01 00:00:00', '2000-01-01 00:00:00.000001'),
+                    TIMEDIFF('02:30:00', '01:00:00')",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Int64(733_321));
+        assert_eq!(r[0][1].to_string_lossy().unwrap(), "2000-07-03");
+        assert_eq!(r[0][2], D::Int64(63_426_721_412));
+        assert_eq!(r[0][3].to_string_lossy().unwrap(), "2008-01-02 01:01:01.000001");
+        assert_eq!(r[0][4].to_string_lossy().unwrap(), "2007-12-30 22:58:58.999997");
+        assert_eq!(r[0][5], D::String("03:00:01.999997".into()));
+        assert_eq!(r[0][6], D::String("-00:59:59.999999".into()));
+        assert_eq!(r[0][7], D::String("-00:00:00.000001".into()));
+        assert_eq!(r[0][8], D::String("01:30:00".into()));
+
+        let r = query(
+            &sql,
+            &t,
+            "SELECT TIMESTAMP('2003-12-31'), TIMESTAMP('2003-12-31 12:00:00', '12:00:00'),
+                    YEARWEEK('1987-01-01'), WEEKOFYEAR('2008-02-20'),
+                    DAYNAME('2007-02-03'), MONTHNAME('2008-02-03'),
+                    MAKEDATE(2011, 31), MAKEDATE(2011, 366), MAKEDATE(2011, 0),
+                    MAKETIME(12, 15, 30), MAKETIME(-12, 15, 30), MAKETIME(12, 60, 0),
+                    TIME_FORMAT('100:00:00', '%H %k %h %I %l'),
+                    TIME_FORMAT('22:23:00', '%H %k %h %I %l %i %s %p %r %T')",
+        )
+        .await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2003-12-31 00:00:00.000000");
+        assert_eq!(r[0][1].to_string_lossy().unwrap(), "2004-01-01 00:00:00.000000");
+        assert_eq!(r[0][2], D::Int64(198652));
+        assert_eq!(r[0][3], D::Int64(8));
+        assert_eq!(r[0][4], D::String("Saturday".into()));
+        assert_eq!(r[0][5], D::String("February".into()));
+        assert_eq!(r[0][6].to_string_lossy().unwrap(), "2011-01-31");
+        assert_eq!(r[0][7].to_string_lossy().unwrap(), "2012-01-01");
+        assert_eq!(r[0][8], D::Null);
+        assert_eq!(r[0][9], D::String("12:15:30".into()));
+        assert_eq!(r[0][10], D::String("-12:15:30".into()));
+        assert_eq!(r[0][11], D::Null);
+        assert_eq!(r[0][12], D::String("100 100 04 04 4".into()));
+        assert_eq!(r[0][13], D::String("22 22 10 10 10 23 00 PM 10:23:00 PM 22:23:00".into()));
+    }
+
+    #[tokio::test]
+    async fn new_uuid_crypto_string_numeric_network_json_functions() {
+        let (sql, t) = setup_sql().await;
+
+        // Verify FIPS-197 Appendix C.1 AES-128 block cipher test vector & NIST SP 800-38A CBC vector!
+        for i in 0..256 {
+            assert_eq!(AES_INV_SBOX[AES_SBOX[i] as usize], i as u8);
+        }
+        let nist_key: [u8; 16] = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap().try_into().unwrap();
+        let nist_pt: [u8; 16] = hex::decode("00112233445566778899aabbccddeeff").unwrap().try_into().unwrap();
+        let nist_ct_exp: [u8; 16] = hex::decode("69c4e0d86a7b0430d8cdb78070b4c55a").unwrap().try_into().unwrap();
+        let rks = aes128_expand_key(&nist_key);
+        assert_eq!(aes128_encrypt_block(&nist_pt, &rks), nist_ct_exp);
+        assert_eq!(aes128_decrypt_block(&nist_ct_exp, &rks), nist_pt);
+
+        let cbc_key: [u8; 16] = hex::decode("2b7e151628aed2a6abf7158809cf4f3c").unwrap().try_into().unwrap();
+        let cbc_iv: [u8; 16] = hex::decode("000102030405060708090a0b0c0d0e0f").unwrap().try_into().unwrap();
+        let cbc_pt = hex::decode("6bc1bee22e409f96e93d7e117393172a").unwrap();
+        let cbc_ct = aes128_encrypt_mysql(&cbc_pt, &cbc_key, Some(&cbc_iv));
+        assert_eq!(hex::encode(&cbc_ct[..16]), "7649abac8119b246cee98e9b12e9197d");
+        assert_eq!(aes128_decrypt_mysql(&cbc_ct, &cbc_key, Some(&cbc_iv)).unwrap(), cbc_pt);
+
+        // UUID_TO_BIN / BIN_TO_UUID / IS_UUID + AES_ENCRYPT / AES_DECRYPT + RANDOM_BYTES via SQL
+        let r = query(
+            &sql,
+            &t,
+            "SELECT IS_UUID('6f9619ff-8b86-d011-b42d-00c04fc964ff'),
+                    IS_UUID('{6f9619ff-8b86-d011-b42d-00c04fc964ff}'),
+                    IS_UUID('6f9619ff8b86d011b42d00c04fc964ff'),
+                    IS_UUID('not-a-uuid'),
+                    IS_UUID(NULL),
+                    HEX(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1)),
+                    BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1),
+                    BIN_TO_UUID(UUID_TO_BIN('6ccd780c-baba-1026-9564-5b8c656024db')),
+                    AES_DECRYPT(AES_ENCRYPT('hello world!', 'super_secret_key_longer_than_16_bytes'), 'super_secret_key_longer_than_16_bytes'),
+                    AES_DECRYPT(AES_ENCRYPT('hello cbc!', 'mykey', '0123456789abcdef'), 'mykey', '0123456789abcdef'),
+                    AES_DECRYPT(AES_ENCRYPT('secret', 'key1'), 'wrong_key'),
+                    LENGTH(RANDOM_BYTES(32))",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Int64(1));
+        assert_eq!(r[0][1], D::Int64(1));
+        assert_eq!(r[0][2], D::Int64(1));
+        assert_eq!(r[0][3], D::Int64(0));
+        assert_eq!(r[0][4], D::Null);
+        assert_eq!(r[0][5], D::String("1026BABA6CCD780C95645B8C656024DB".into()));
+        assert_eq!(r[0][6], D::String("6ccd780c-baba-1026-9564-5b8c656024db".into()));
+        assert_eq!(r[0][7], D::String("6ccd780c-baba-1026-9564-5b8c656024db".into()));
+        assert_eq!(r[0][8], D::Bytes(bytes::Bytes::from_static(b"hello world!")));
+        assert_eq!(r[0][9], D::Bytes(bytes::Bytes::from_static(b"hello cbc!")));
+        assert_eq!(r[0][10], D::Null);
+        assert_eq!(r[0][11], D::Int64(32));
+
+        // RANDOM_BYTES out-of-range check
+        assert!(sql.execute(&t, QueryRequestOpts::default(), "SELECT RANDOM_BYTES(0)", &[]).await.is_err());
+        assert!(sql.execute(&t, QueryRequestOpts::default(), "SELECT RANDOM_BYTES(1025)", &[]).await.is_err());
+
+        // String & Numeric functions
+        let r = query(
+            &sql,
+            &t,
+            "SELECT MID('Quadratically', 5, 6),
+                    FORMAT(12332.123456, 4), FORMAT(12332.2, 0), FORMAT(12332.2, 2, 'de_DE'),
+                    OCTET_LENGTH('text'), BIT_LENGTH('text'),
+                    INSERT('Quadratic', 3, 4, 'What'), INSERT('Quadratic', -1, 4, 'What'), INSERT('Quadratic', 3, 100, 'What'),
+                    BIN(12), OCT(12), CONV('a', 16, 2), CONV('6E', 18, 8), CONV(-17, 10, -18),
+                    BIT_COUNT(29), BIT_COUNT(b'101010'), COT(12)",
+        )
+        .await;
+        assert_eq!(r[0][0], D::String("ratica".into()));
+        assert_eq!(r[0][1], D::String("12,332.1235".into()));
+        assert_eq!(r[0][2], D::String("12,332".into()));
+        assert_eq!(r[0][3], D::String("12.332,20".into()));
+        assert_eq!(r[0][4], D::Int64(4));
+        assert_eq!(r[0][5], D::Int64(32));
+        assert_eq!(r[0][6], D::String("QuWhattic".into()));
+        assert_eq!(r[0][7], D::String("Quadratic".into()));
+        assert_eq!(r[0][8], D::String("QuWhat".into()));
+        assert_eq!(r[0][9], D::String("1100".into()));
+        assert_eq!(r[0][10], D::String("14".into()));
+        assert_eq!(r[0][11], D::String("1010".into()));
+        assert_eq!(r[0][12], D::String("172".into()));
+        assert_eq!(r[0][13], D::String("-H".into()));
+        assert_eq!(r[0][14], D::Int64(4));
+        assert_eq!(r[0][15], D::Int64(3));
+        assert!((r[0][16].as_f64().unwrap() - (-1.5726734063976893)).abs() < 1e-12);
+
+        // Network functions
+        let r = query(
+            &sql,
+            &t,
+            "SELECT INET_ATON('10.0.5.9'), INET_ATON('127.1'), INET_NTOA(167773449),
+                    HEX(INET6_ATON('fdfe::5a55:caff:fefa:9089')),
+                    INET6_NTOA(INET6_ATON('fdfe::5a55:caff:fefa:9089')),
+                    INET6_NTOA(INET6_ATON('10.0.5.9')),
+                    IS_IPV4('10.0.5.9'), IS_IPV4('10.0.5.256'), IS_IPV4('::1'),
+                    IS_IPV6('::1'), IS_IPV6('10.0.5.9'),
+                    IS_IPV4_COMPAT(INET6_ATON('::10.0.5.9')), IS_IPV4_COMPAT(INET6_ATON('::ffff:10.0.5.9')),
+                    IS_IPV4_MAPPED(INET6_ATON('::ffff:10.0.5.9')), IS_IPV4_MAPPED(INET6_ATON('::10.0.5.9'))",
+        )
+        .await;
+        assert_eq!(r[0][0], D::Int64(167_773_449));
+        assert_eq!(r[0][1], D::Int64(2_130_706_433));
+        assert_eq!(r[0][2], D::String("10.0.5.9".into()));
+        assert_eq!(r[0][3], D::String("FDFE0000000000005A55CAFFFEFA9089".into()));
+        assert_eq!(r[0][4], D::String("fdfe::5a55:caff:fefa:9089".into()));
+        assert_eq!(r[0][5], D::String("10.0.5.9".into()));
+        assert_eq!(r[0][6], D::Int64(1));
+        assert_eq!(r[0][7], D::Int64(0));
+        assert_eq!(r[0][8], D::Int64(0));
+        assert_eq!(r[0][9], D::Int64(1));
+        assert_eq!(r[0][10], D::Int64(0));
+        assert_eq!(r[0][11], D::Int64(1));
+        assert_eq!(r[0][12], D::Int64(0));
+        assert_eq!(r[0][13], D::Int64(1));
+        assert_eq!(r[0][14], D::Int64(0));
+
+        // JSON_ARRAY_INSERT & JSON_STORAGE_SIZE (work immediately via SQL!)
+        let r = query(
+            &sql,
+            &t,
+            r#"SELECT JSON_ARRAY_INSERT('["a", {"b": [1, 2]}, [3, 4]]', '$[1]', 'x'),
+                      JSON_ARRAY_INSERT('["a", {"b": [1, 2]}, [3, 4]]', '$[100]', 'x'),
+                      JSON_ARRAY_INSERT('["a", {"b": [1, 2]}, [3, 4]]', '$[1].b[0]', 'x'),
+                      JSON_ARRAY_INSERT('["a", {"b": [1, 2]}, [3, 4]]', '$[0]', 'x', '$[2][1]', 'y'),
+                      JSON_STORAGE_SIZE('{"a": 1, "b": [2, 3]}') > 0,
+                      JSON_STORAGE_SIZE(NULL)"#,
+        )
+        .await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), r#"["a","x",{"b":[1,2]},[3,4]]"#);
+        assert_eq!(r[0][1].to_string_lossy().unwrap(), r#"["a",{"b":[1,2]},[3,4],"x"]"#);
+        assert_eq!(r[0][2].to_string_lossy().unwrap(), r#"["a",{"b":["x",1,2]},[3,4]]"#);
+        assert_eq!(r[0][3].to_string_lossy().unwrap(), r#"["x","a",{"b":[1,2]},[3,4]]"#);
+        assert_eq!(r[0][4], D::Bool(true));
+        assert_eq!(r[0][5], D::Null);
     }
 }

@@ -2,21 +2,22 @@ use crate::expr::{self as ex, ColumnBinding, EqKey, RowScope};
 use crate::qos::{QueryQos, approx_row_bytes};
 use bigdecimal::{BigDecimal as Bd, RoundingMode, num_bigint::Sign};
 use rust_decimal::{Decimal as Dec, prelude::ToPrimitive};
-use simpledb_common::DbError::{DataOutOfRange as Oor, SemanticError as Sem, SyntaxError as Syn, Unsupported as Unsup};
+use simpledb_common::DbError::{DataOutOfRange as Oor, InvalidJson, SemanticError as Sem, SyntaxError as Syn, Unsupported as Unsup};
 use simpledb_common::{Collation as C, DataType as Dt, Datum as D, DbResult, Row};
 use sqlparser::ast::{
-    BinaryOperator::{Minus, Plus}, DuplicateTreatment, Expr, Function, FunctionArguments, Ident, NullTreatment, OrderBySort,
-    SelectItem::{self, ExprWithAlias, ExprWithAliases, UnnamedExpr}, WindowFrameBound as Wfb, WindowFrameUnits as Wfu, WindowSpec, WindowType,
+    BinaryOperator::{Minus, Plus}, DuplicateTreatment, Expr, Function, FunctionArguments, Ident, NamedWindowExpr, NullTreatment,
+    OrderBy, OrderByKind, OrderBySort, Select, SelectItem::{self, ExprWithAlias, ExprWithAliases, UnnamedExpr},
+    WindowFrameBound as Wfb, WindowFrameUnits as Wfu, WindowSpec, WindowType,
 };
 use std::cmp::Ordering::{self, Equal, Greater, Less};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 type OrderSpec = (bool, Option<bool>, C);
 type Frame = (Wfu, Bound, Bound);
 type WinItem = Option<(EqKey, WinNum)>;
 type Peers = (Vec<(usize, usize)>, Vec<usize>);
 macro_rules! go { (ret $c:expr => $v:expr) => { if $c { return $v; } }; (cont $c:expr) => { if $c { continue; } }; }
 macro_rules! fns { ($($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => { $($v fn $n($($p)*) $(-> $r)? { $b })* }; }
-enum Bound { Unb(bool), Off(isize), Range(D, bool) }
+enum Bound { Unb(bool), Off(isize), Range(D, bool), RangeInterval(i32, i64, bool) }
 enum WinNum { CountOnly, Float(f64), Exact(Bd, bool) }
 /// Bench #01, R2-05 & BUG-98: O(N) sliding accumulator for COUNT(DISTINCT) and exact/float SUM/AVG.
 #[derive(Default)]
@@ -95,6 +96,20 @@ impl<'a> PartCtx<'a> {
                             (k, _) if k.is_null() => nf.unwrap_or(asc), (k, Ok(t)) => cmp_one(k, t, os) < if s { Equal } else { Greater },
                             (_, Err(uf)) => asc != *uf,
                         }) as isize; pp - isize::from(!s)
+                    }, Bound::RangeInterval(months, micros, prec) => {
+                        let cur = &self.4[pos][0]; go!(ret cur.is_null() => Ok(peer(s))); let os @ (asc, nf, _) = self.5[0]; let sub = asc == *prec;
+                        if temporal_micros(cur).is_none() {
+                            return Err(Sem("INTERVAL RANGE frame requires a temporal (DATE/DATETIME/TIMESTAMP) ORDER BY expression".into()));
+                        }
+                        let tgt = match crate::mysql_funcs::add_interval_to_datum(cur, *months, *micros, sub) {
+                            Ok(t) => Ok(t), Err(Oor(_)) => Err(sub), Err(e) => return Err(e),
+                        };
+                        let pp = self.4.partition_point(|rk| match (&rk[0], &tgt) {
+                            (k, _) if k.is_null() => nf.unwrap_or(asc),
+                            (k, Ok(t)) => cmp_temporal_one(k, t, os) < if s { Equal } else { Greater },
+                            (_, Err(uf)) => asc != *uf,
+                        }) as isize;
+                        pp - isize::from(!s)
                     }
                 })
             }; let (lo, hi) = (resolve(&self.1.1, true)?.max(0) as usize, resolve(&self.1.2, false)?);
@@ -167,6 +182,153 @@ impl<'a> PartCtx<'a> {
     }
 }
 fns! {
+    fn temporal_micros(d: &D) -> Option<i128> => match d {
+        D::Date(days) => Some(i128::from(*days) * 86_400_000_000),
+        D::Timestamp(us) => Some(i128::from(*us)),
+        _ => None,
+    };
+    fn cmp_temporal_one(va: &D, vb: &D, os @ (asc, _, _): OrderSpec) -> Ordering => {
+        if let (Some(a), Some(b)) = (temporal_micros(va), temporal_micros(vb)) {
+            let o = a.cmp(&b);
+            if asc { o } else { o.reverse() }
+        } else {
+            cmp_one(va, vb, os)
+        }
+    };
+    fn datum_to_u64_bit(d: &D) -> u64 => match d {
+        D::UInt64(u) => *u,
+        D::Int64(i) => *i as u64,
+        D::Bool(b) => u64::from(*b),
+        D::Decimal(dec) => dec.trunc().to_u64().or_else(|| dec.trunc().to_i64().map(|x| x as u64)).unwrap_or(0),
+        D::WideDecimal(w) => {
+            use bigdecimal::ToPrimitive as _;
+            let t = w.with_scale(0);
+            t.to_u64().or_else(|| t.to_i64().map(|x| x as u64)).unwrap_or(0)
+        }
+        D::Float64(f) if f.is_finite() => f.trunc() as i64 as u64,
+        other => other.as_i64().map(|x| x as u64).or_else(|| other.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64 as u64)).unwrap_or(0),
+    };
+    pub(crate) fn resolve_named_windows(sel: &mut Select, ob: Option<&mut OrderBy>) -> DbResult<()> => {
+        if sel.named_window.is_empty() { return Ok(()); }
+        const MAX_NAMED_WINDOWS: usize = 256;
+        const MAX_WINDOW_CHAIN_DEPTH: usize = 64;
+        if sel.named_window.len() > MAX_NAMED_WINDOWS {
+            return Err(simpledb_common::DbError::QueryLimitExceeded(format!(
+                "query exceeds maximum named WINDOW definitions ({MAX_NAMED_WINDOWS})"
+            )));
+        }
+        let mut raw: HashMap<String, NamedWindowExpr> = HashMap::with_capacity(sel.named_window.len());
+        for def in &sel.named_window {
+            let k = ex::ident_name(&def.0).to_ascii_lowercase();
+            if raw.contains_key(&k) { return Err(Sem(format!("duplicate window name '{}'", def.0))); }
+            raw.insert(k, def.1.clone());
+        }
+        let mut resolved: HashMap<String, (WindowSpec, usize)> = HashMap::with_capacity(raw.len());
+        let keys: Vec<String> = raw.keys().cloned().collect();
+        for start in &keys {
+            if resolved.contains_key(start) { continue; }
+            let mut chain: Vec<(String, Option<WindowSpec>)> = Vec::new();
+            let mut visiting: HashSet<String> = HashSet::new();
+            let mut cur = start.clone();
+            let (mut base_spec, mut cur_depth) = loop {
+                if let Some((s, d)) = resolved.get(&cur) { break (s.clone(), *d); }
+                if !visiting.insert(cur.clone()) { return Err(Sem(format!("cyclic window definition '{cur}'"))); }
+                if chain.len() >= MAX_WINDOW_CHAIN_DEPTH {
+                    return Err(simpledb_common::DbError::QueryLimitExceeded(format!(
+                        "WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"
+                    )));
+                }
+                match raw.get(&cur).cloned().ok_or_else(|| Sem(format!("unknown window '{cur}'")))? {
+                    NamedWindowExpr::NamedWindow(base) => {
+                        let next = ex::ident_name(&base).to_ascii_lowercase();
+                        chain.push((cur, None));
+                        cur = next;
+                    }
+                    NamedWindowExpr::WindowSpec(mut ws) => {
+                        if let Some(base_id) = ws.window_name.take() {
+                            let next = ex::ident_name(&base_id).to_ascii_lowercase();
+                            chain.push((cur, Some(ws)));
+                            cur = next;
+                        } else {
+                            resolved.insert(cur, (ws.clone(), 0));
+                            break (ws, 0);
+                        }
+                    }
+                }
+            };
+            while let Some((name, opt_ws)) = chain.pop() {
+                cur_depth += 1;
+                if cur_depth > MAX_WINDOW_CHAIN_DEPTH {
+                    return Err(simpledb_common::DbError::QueryLimitExceeded(format!(
+                        "WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"
+                    )));
+                }
+                if let Some(mut ws) = opt_ws {
+                    if !ws.partition_by.is_empty() && !base_spec.partition_by.is_empty() {
+                        return Err(Sem("window cannot override PARTITION BY".into()));
+                    }
+                    if base_spec.window_frame.is_some() {
+                        return Err(Sem("cannot inherit from window with frame specification".into()));
+                    }
+                    if ws.partition_by.is_empty() { ws.partition_by = base_spec.partition_by; }
+                    if ws.order_by.is_empty() { ws.order_by = base_spec.order_by; }
+                    base_spec = ws;
+                }
+                resolved.insert(name, (base_spec.clone(), cur_depth));
+            }
+        }
+        let patch = |expr: &mut Expr| -> DbResult<()> {
+            ex::expr_visit_no_subquery_mut(expr, &mut |sub| {
+                if let Expr::Function(f) = sub && let Some(over) = f.over.as_mut() {
+                    match over {
+                        WindowType::NamedWindow(id) => {
+                            let k = ex::ident_name(id).to_ascii_lowercase();
+                            let (ws, _) = resolved.get(&k).cloned().ok_or_else(|| Sem(format!("unknown window '{id}'")))?;
+                            *over = WindowType::WindowSpec(ws);
+                        }
+                        WindowType::WindowSpec(ws) => {
+                            if let Some(base_id) = ws.window_name.take() {
+                                let k = ex::ident_name(&base_id).to_ascii_lowercase();
+                                let (base, base_depth) = resolved.get(&k).cloned().ok_or_else(|| Sem(format!("unknown window '{base_id}'")))?;
+                                if base_depth >= MAX_WINDOW_CHAIN_DEPTH {
+                                    return Err(simpledb_common::DbError::QueryLimitExceeded(format!(
+                                        "WINDOW inheritance chain exceeds max depth ({MAX_WINDOW_CHAIN_DEPTH})"
+                                    )));
+                                }
+                                if !ws.partition_by.is_empty() && !base.partition_by.is_empty() {
+                                    return Err(Sem("window cannot override PARTITION BY".into()));
+                                }
+                                if base.window_frame.is_some() {
+                                    return Err(Sem("cannot inherit from window with frame specification".into()));
+                                }
+                                if ws.partition_by.is_empty() { ws.partition_by = base.partition_by; }
+                                if ws.order_by.is_empty() { ws.order_by = base.order_by; }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })
+        };
+        for item in &mut sel.projection {
+            if let UnnamedExpr(e) | ExprWithAlias { expr: e, .. } | ExprWithAliases { expr: e, .. } = item {
+                patch(e)?;
+            }
+        }
+        if let Some(ob) = ob && let OrderByKind::Expressions(es) = &mut ob.kind {
+            for o in es { patch(&mut o.expr)?; }
+        }
+        sel.named_window.clear();
+        Ok(())
+    };
+    fn is_window_agg_fn(fname: &str) -> bool => matches!(
+        fname,
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+            | "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+            | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+            | "BIT_AND" | "BIT_OR" | "BIT_XOR"
+            | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+    );
     fn dbytes(d: &D) -> u64 => approx_row_bytes(std::slice::from_ref(d));
     fn eq_key_bytes(k: &EqKey) -> u64 => match k { EqKey::Val(d) => dbytes(d), EqKey::Gbk(b) => 56 + b.len() as u64 };
     pub fn projection_has_window(items: &[SelectItem]) -> bool => items.iter().any(|i| match i {
@@ -182,10 +344,9 @@ fns! {
                     match over {
                         WindowType::WindowSpec(spec) => {
                             let fname = ex::object_name_last(&f.name).to_ascii_uppercase();
-                            let ok_fn = matches!(
+                            let ok_fn = is_window_agg_fn(&fname) || matches!(
                                 fname.as_str(),
                                 "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LAG" | "LEAD"
-                                    | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
                                     | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
                                     | "PERCENT_RANK" | "CUME_DIST"
                             );
@@ -213,7 +374,15 @@ fns! {
     pub fn evaluate_windows(
         projection: &mut [SelectItem], rows: &mut [Row], scope: &mut RowScope, col_types: &mut Vec<Dt>, qos: &QueryQos,
     ) -> DbResult<()> => {
-        let mut win_funcs = Vec::new(); for item in projection.iter_mut() {
+        let mut win_funcs = Vec::new();
+        for item in projection.iter_mut() {
+            // Preserve the original SQL text as the column header for unnamed window expressions
+            // instead of leaking internal synthetic `__win_N` column names.
+            let orig_unnamed_header = if let UnnamedExpr(e) = item && expr_has_window(e) {
+                Some(e.to_string())
+            } else {
+                None
+            };
             let (UnnamedExpr(e) | ExprWithAlias { expr: e, .. } | ExprWithAliases { expr: e, .. }) = item else { continue };
             let _ = ex::expr_visit_no_subquery_mut(e, &mut |sub| {
                 if let Expr::Function(f) = sub && f.over.is_some() {
@@ -222,6 +391,10 @@ fns! {
                 }
                 Ok(true)
             });
+            if let Some(header) = orig_unnamed_header && let UnnamedExpr(expr) = item {
+                let moved = std::mem::replace(expr, Expr::Identifier(Ident::new("")));
+                *item = ExprWithAlias { expr: moved, alias: Ident::new(header) };
+            }
         }
         let mut part_cache: HashMap<PartCacheKey, Vec<CachedPart>> = HashMap::new();
         for (col_name, func) in win_funcs {
@@ -242,7 +415,20 @@ fns! {
             let (prec, e) = match b {
                 Wfb::CurrentRow => return Ok(Bound::Off(0)), Wfb::Preceding(None) => return Ok(Bound::Unb(true)),
                 Wfb::Following(None) => return Ok(Bound::Unb(false)), Wfb::Preceding(Some(e)) => (true, e), Wfb::Following(Some(e)) => (false, e),
-            }; let d = ex::eval_expr(e, &[], &RowScope::default())?;
+            };
+            if matches!(u, Wfu::Range) {
+                let mut inner = e.as_ref();
+                while let Expr::Nested(x) = inner { inner = x.as_ref(); }
+                if let Expr::Interval(iv) = inner {
+                    go!(ret spec.order_by.len() != 1 => Err(sem("RANGE frame requires exactly one ORDER BY expression")));
+                    let Some((months, micros)) = crate::mysql_funcs::eval_interval(iv, &[], &RowScope::default())? else {
+                        return Err(sem("window frame bound cannot be NULL"));
+                    };
+                    go!(ret months < 0 || micros < 0 => Err(sem("RANGE frame INTERVAL offset must be non-negative")));
+                    return Ok(Bound::RangeInterval(months, micros, prec));
+                }
+            }
+            let d = ex::eval_expr(e, &[], &RowScope::default())?;
             go!(ret d.is_null() => Err(sem("window frame bound cannot be NULL"))); if matches!(u, Wfu::Range) {
                 go!(ret spec.order_by.len() != 1 => Err(sem("numeric RANGE frame requires exactly one ORDER BY expression")));
                 go!(ret d.as_f64().is_none_or(|x| x < 0.0 || !x.is_finite()) => Err(sem("RANGE frame offset must be a non-negative number")));
@@ -283,7 +469,7 @@ fns! {
     ) -> DbResult<(Vec<D>, C, Dt)> => {
         let (n, fname) = (rows.len(), ex::object_name_last(&func.name).to_ascii_uppercase()); let args = ex::fn_arg_exprs(&func.args);
         let is_dist = matches!(&func.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
-        let is_agg = matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX");
+        let is_agg = is_window_agg_fn(&fname);
         go!(ret (is_dist || func.filter.is_some()) && !is_agg => Err(Unsup(format!(
             "{} is not supported for window function '{fname}'", if is_dist { "DISTINCT" } else { "FILTER" }
         )))); go!(ret func.null_treatment == Some(NullTreatment::IgnoreNulls) =>
@@ -296,6 +482,8 @@ fns! {
         let keeps = matches!(fname.as_str(), "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD");
         let out_col = if keeps { a0_col } else { C::Utf8mb4Bin }; let wty = match fname.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => Dt::BigInt,
+            "BIT_AND" | "BIT_OR" | "BIT_XOR" => Dt::UnsignedBigInt,
+            "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Dt::Json,
             _ if keeps => a0_fast.and_then(|ci| col_types.get(ci).cloned()).unwrap_or(Dt::Double), _ => Dt::Double,
         }; let mut out = vec![D::Null; n]; go!(ret n == 0 => Ok((out, out_col, wty))); let frame = compile_frame(spec)?;
         let os: Vec<OrderSpec> = spec.order_by.iter().map(|o| (
@@ -303,7 +491,8 @@ fns! {
         )).collect();
         let need_peers = matches!(frame.0, Wfu::Range | Wfu::Groups)
             || matches!(fname.as_str(), "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST");
-        let need_range_keys = matches!(frame.1, Bound::Range(..)) || matches!(frame.2, Bound::Range(..));
+        let need_range_keys = matches!(frame.1, Bound::Range(..) | Bound::RangeInterval(..))
+            || matches!(frame.2, Bound::Range(..) | Bound::RangeInterval(..));
         let cache_key: PartCacheKey = (
             spec.partition_by.iter().map(ToString::to_string).collect(),
             spec.order_by.iter().map(|o| (o.expr.to_string(), matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first)).collect(),
@@ -527,6 +716,114 @@ fns! {
                         Ok(dq.front().map_or(D::Null, |&i| vs[i].clone()))
                     })?;
                 }
+                "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
+                    let vs = req()?;
+                    let is_samp = matches!(fname.as_str(), "STDDEV_SAMP" | "VAR_SAMP");
+                    let is_std = matches!(fname.as_str(), "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP");
+                    cx.framed(&mut out, D::Null, |lo, hi| {
+                        let (mut cnt, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
+                        let mut seen: Option<HashSet<u64>> = is_dist.then(HashSet::new);
+                        for (idx, p) in (lo..=hi).enumerate() {
+                            (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                            go!(cont !inc(p));
+                            let raw = &vs[p];
+                            go!(cont raw.is_null());
+                            let un = match raw {
+                                D::Jsonb(j) if j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() => Some(j.as_ref().to_datum()),
+                                _ => None,
+                            };
+                            let eff = un.as_ref().unwrap_or(raw);
+                            go!(cont eff.is_null());
+                            if let Some(x) = eff.as_f64() {
+                                if let Some(ref mut sb) = seen {
+                                    let norm = if x == 0.0 { 0.0f64 } else { x };
+                                    let bits = if norm.is_nan() { f64::NAN.to_bits() } else { norm.to_bits() };
+                                    go!(cont !sb.insert(bits));
+                                }
+                                cnt += 1;
+                                let delta = x - mean;
+                                mean += delta / (cnt as f64);
+                                let delta2 = x - mean;
+                                m2 += delta * delta2;
+                            }
+                        }
+                        if cnt == 0 || (is_samp && cnt < 2) { return Ok(D::Null); }
+                        let raw_var = m2 / if is_samp { (cnt - 1) as f64 } else { cnt as f64 };
+                        let var = if raw_var < 0.0 { 0.0 } else { raw_var };
+                        Ok(D::Float64(if is_std { var.sqrt() } else { var }))
+                    })?;
+                }
+                "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+                    let vs = req()?;
+                    let empty = if fname == "BIT_AND" { D::UInt64(u64::MAX) } else { D::UInt64(0) };
+                    cx.framed(&mut out, empty, |lo, hi| {
+                        let mut acc = if fname == "BIT_AND" { u64::MAX } else { 0u64 };
+                        let mut seen: Option<HashSet<u64>> = is_dist.then(HashSet::new);
+                        for (idx, p) in (lo..=hi).enumerate() {
+                            (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                            go!(cont !inc(p) || vs[p].is_null());
+                            let v = datum_to_u64_bit(&vs[p]);
+                            if let Some(ref mut sb) = seen { go!(cont !sb.insert(v)); }
+                            match fname.as_str() {
+                                "BIT_AND" => acc &= v,
+                                "BIT_OR" => acc |= v,
+                                _ => acc ^= v,
+                            }
+                        }
+                        Ok(D::UInt64(acc))
+                    })?;
+                }
+                "JSON_ARRAYAGG" => {
+                    let vs = req()?;
+                    cx.framed(&mut out, D::Null, |lo, hi| {
+                        let mut arr = Vec::with_capacity((hi - lo + 1).min(256));
+                        let mut seen: Option<HashSet<EqKey>> = is_dist.then(HashSet::new);
+                        for (idx, p) in (lo..=hi).enumerate() {
+                            (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                            go!(cont !inc(p));
+                            if let Some(ref mut sb) = seen {
+                                go!(cont !sb.insert(EqKey::from_datum(&vs[p], a0_col)));
+                            }
+                            // Preserve SQL NULL as JSON `null` per MySQL 8.0/8.4!
+                            arr.push(ex::datum_to_jsonb_value(&vs[p]).as_ref().to_serde_value());
+                        }
+                        if arr.is_empty() { return Ok(D::Null); }
+                        let jb = simpledb_common::jsonb::Jsonb::try_from_serde_value(&serde_json::Value::Array(arr))?;
+                        qos.try_alloc(jb.as_bytes().len() as u64)?;
+                        Ok(D::Jsonb(jb))
+                    })?;
+                }
+                "JSON_OBJECTAGG" => {
+                    let ks = req()?;
+                    let val_expr = args.get(1).ok_or_else(|| Sem("JSON_OBJECTAGG requires 2 arguments".into()))?;
+                    let mut v_vals = Vec::with_capacity(part.len());
+                    for (i, &ri) in part.iter().enumerate() {
+                        (i & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                        let v = ex::eval_expr(val_expr, &rows[ri], scope)?;
+                        qos.try_alloc(dbytes(&v))?;
+                        v_vals.push(v);
+                    }
+                    cx.framed(&mut out, D::Null, |lo, hi| {
+                        let mut map = serde_json::Map::new();
+                        for (idx, p) in (lo..=hi).enumerate() {
+                            (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
+                            go!(cont !inc(p));
+                            let k = &ks[p];
+                            if k.is_null() {
+                                return Err(InvalidJson("JSON documents may not contain NULL member names".into()));
+                            }
+                            let key_s = match k {
+                                D::String(s) | D::Enum(_, s) => s.clone(),
+                                _ => k.cast_to(&Dt::Text).ok().and_then(|d| if let D::String(s) = d { Some(s) } else { None }).unwrap_or_default(),
+                            };
+                            map.insert(key_s, ex::datum_to_jsonb_value(&v_vals[p]).as_ref().to_serde_value());
+                        }
+                        if map.is_empty() { return Ok(D::Null); }
+                        let jb = simpledb_common::jsonb::Jsonb::try_from_serde_value(&serde_json::Value::Object(map))?;
+                        qos.try_alloc(jb.as_bytes().len() as u64)?;
+                        Ok(D::Jsonb(jb))
+                    })?;
+                }
                 other => return Err(Unsup(format!("window function '{other}'"))),
             }
         }
@@ -554,5 +851,127 @@ mod tests {
         assert!(matches!(f("SUM", &acc2, 2, false, false), Err(Oor(_)))); assert_eq!(f("AVG", &acc2, 2, false, false).unwrap(), D::Decimal(d5));
         let big = 9007199254740993i64; assert_eq!(f("AVG", &Bd::from(big), 1, true, false).unwrap(), D::Decimal(Dec::from(big)));
         let s = Bd::from_str("50000000000000000000000000000.0000").unwrap(); assert_eq!(f("SUM", &s, 1, false, false).unwrap(), D::Decimal(d5));
+    }
+
+    #[tokio::test]
+    async fn unnamed_window_headers_temporal_range_and_new_window_aggs() {
+        use crate::{QueryRequestOpts, SqlEngine};
+        use simpledb_catalog::{CatalogManager, TenantRegistry};
+        use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+        use simpledb_storage::PrimaryStorage;
+        use simpledb_txn::TxnManager;
+        use std::sync::Arc;
+
+        let scfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, ..Default::default() };
+        let engine = PrimaryStorage::open(scfg).await.unwrap();
+        let tenants = TenantRegistry::new(engine.clone());
+        tenants.bootstrap().await.unwrap();
+        let (_, key) = tenants.create_tenant("win_t".into(), None).await.unwrap();
+        let tenant = tenants.authenticate("win_t", Some(&key), true).await.unwrap();
+        let sql = SqlEngine::new(engine.clone(), TxnManager::new("c1", TxnConfig::default(), engine.clone()), CatalogManager::new(engine), tenants, 8192, 500);
+        let run = |q: &str| {
+            let sql = Arc::clone(&sql);
+            let tenant = tenant.clone();
+            let q = q.to_string();
+            async move { sql.execute(&tenant, QueryRequestOpts::default(), &q, &[]).await }
+        };
+
+        run("CREATE TABLE metrics (id INT PRIMARY KEY, grp VARCHAR(8), d DATE, ts DATETIME, v INT, k VARCHAR(8))").await.unwrap();
+        run("INSERT INTO metrics VALUES
+            (1, 'a', '2024-01-01', '2024-01-01 00:00:00', 10, 'k1'),
+            (2, 'a', '2024-01-05', '2024-01-05 12:00:00', 20, 'k2'),
+            (3, 'a', '2024-01-10', '2024-01-10 00:00:00', NULL, 'k3'),
+            (4, 'a', '2024-01-20', '2024-01-20 00:00:00', 40, 'k4')").await.unwrap();
+
+        // 1. Unnamed window expressions preserve SQL header text (no `__win_0` leakage!)
+        let out = run("SELECT id, ROW_NUMBER() OVER (ORDER BY id), SUM(v) OVER (ORDER BY id) + 1 FROM metrics ORDER BY id").await.unwrap();
+        assert_eq!(out.columns[0].name, "id");
+        assert!(!out.columns[1].name.contains("__win_"), "leaked synthetic column name: {}", out.columns[1].name);
+        assert!(out.columns[1].name.to_ascii_uppercase().contains("ROW_NUMBER"), "unexpected header: {}", out.columns[1].name);
+        assert!(!out.columns[2].name.contains("__win_"), "leaked synthetic column name: {}", out.columns[2].name);
+        assert!(out.columns[2].name.to_ascii_uppercase().contains("SUM"), "unexpected header: {}", out.columns[2].name);
+
+        // 2. Temporal RANGE BETWEEN INTERVAL ... PRECEDING AND CURRENT ROW (Date ASC, Date DESC, Timestamp, sub-day on Date)
+        let out = run(
+            "SELECT id,
+                    SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW),
+                    SUM(v) OVER (ORDER BY d DESC RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW),
+                    COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '5 00:00:00' DAY TO SECOND PRECEDING AND CURRENT ROW),
+                    COUNT(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 12 HOUR PRECEDING AND CURRENT ROW)
+             FROM metrics ORDER BY id",
+        ).await.unwrap();
+        // ASC 7-day rolling sum:
+        // id=1 (Jan 01): [Jan 01] -> 10
+        // id=2 (Jan 05): [Jan 01, Jan 05] -> 30
+        // id=3 (Jan 10): [Jan 05, Jan 10] -> 20 (v=NULL)
+        // id=4 (Jan 20): [Jan 20] -> 40
+        assert_eq!(out.rows[0][1], D::Int64(10));
+        assert_eq!(out.rows[1][1], D::Int64(30));
+        assert_eq!(out.rows[2][1], D::Int64(20));
+        assert_eq!(out.rows[3][1], D::Int64(40));
+        // DESC 7-day preceding = [d, d + 7 days]:
+        // id=1 (Jan 01): [Jan 01, Jan 05] -> 30
+        // id=2 (Jan 05): [Jan 05, Jan 10] -> 20
+        // id=3 (Jan 10): [Jan 10] -> NULL
+        // id=4 (Jan 20): [Jan 20] -> 40
+        assert_eq!(out.rows[0][2], D::Int64(30));
+        assert_eq!(out.rows[1][2], D::Int64(20));
+        assert_eq!(out.rows[2][2], D::Null);
+        assert_eq!(out.rows[3][2], D::Int64(40));
+        // Timestamp 5-day preceding:
+        // id=1: 1; id=2 (Jan 05 12:00, -5d = Dec 31 12:00): 2; id=3 (Jan 10 00:00, -5d = Jan 05 00:00): 2 (id=2,3); id=4: 1
+        assert_eq!(out.rows[0][3], D::Int64(1));
+        assert_eq!(out.rows[1][3], D::Int64(2));
+        assert_eq!(out.rows[2][3], D::Int64(2));
+        assert_eq!(out.rows[3][3], D::Int64(1));
+        // Sub-day (12 HOUR) on DATE column: only same day matches each row!
+        assert_eq!(out.rows[0][4], D::Int64(1));
+        assert_eq!(out.rows[1][4], D::Int64(1));
+        assert_eq!(out.rows[2][4], D::Int64(1));
+        assert_eq!(out.rows[3][4], D::Int64(1));
+
+        // Negative INTERVAL in RANGE frame must be rejected
+        assert!(run("SELECT SUM(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL -1 DAY PRECEDING AND CURRENT ROW) FROM metrics").await.is_err());
+
+        // 3. New windowable aggregates: STD/STDDEV/STDDEV_POP/STDDEV_SAMP/VARIANCE/VAR_POP/VAR_SAMP,
+        //    BIT_AND/BIT_OR/BIT_XOR, JSON_ARRAYAGG (preserving NULL!), JSON_OBJECTAGG
+        let out = run(
+            "SELECT id,
+                    VAR_POP(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    STDDEV_SAMP(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    BIT_AND(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    BIT_OR(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    BIT_XOR(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    JSON_ARRAYAGG(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                    JSON_OBJECTAGG(k, v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+             FROM metrics ORDER BY id",
+        ).await.unwrap();
+        // Row 0 (v=[10]): VAR_POP=0, STDDEV_SAMP=NULL, BIT_AND=10, BIT_OR=10, BIT_XOR=10, JSON_ARRAYAGG=[10], JSON_OBJECTAGG={"k1":10}
+        assert!((out.rows[0][1].as_f64().unwrap() - 0.0).abs() < 1e-9);
+        assert_eq!(out.rows[0][2], D::Null);
+        assert_eq!(out.rows[0][3], D::UInt64(10));
+        assert_eq!(out.rows[0][4], D::UInt64(10));
+        assert_eq!(out.rows[0][5], D::UInt64(10));
+        assert_eq!(out.rows[0][6].to_string_lossy().unwrap(), "[10]");
+        assert_eq!(out.rows[0][7].to_string_lossy().unwrap(), r#"{"k1":10}"#);
+        // Row 2 (v=[10, 20, NULL]): VAR_POP(10,20)=25, STDDEV_SAMP(10,20)=sqrt(50),
+        // BIT_AND=10&20=0, BIT_OR=10|20=30, BIT_XOR=10^20=30, JSON_ARRAYAGG=[10,20,null], JSON_OBJECTAGG={"k1":10,"k2":20,"k3":null}
+        assert!((out.rows[2][1].as_f64().unwrap() - 25.0).abs() < 1e-9);
+        assert!((out.rows[2][2].as_f64().unwrap() - 50.0f64.sqrt()).abs() < 1e-9);
+        assert_eq!(out.rows[2][3], D::UInt64(0));
+        assert_eq!(out.rows[2][4], D::UInt64(30));
+        assert_eq!(out.rows[2][5], D::UInt64(30));
+        assert_eq!(out.rows[2][6].to_string_lossy().unwrap(), "[10,20,null]");
+        assert_eq!(out.rows[2][7].to_string_lossy().unwrap(), r#"{"k1":10,"k2":20,"k3":null}"#);
+
+        // Empty frame for BIT_AND returns u64::MAX, BIT_OR/BIT_XOR return 0, JSON_ARRAYAGG returns SQL NULL
+        let emp = run(
+            "SELECT BIT_AND(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+                    BIT_OR(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+                    BIT_XOR(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+                    JSON_ARRAYAGG(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)
+             FROM metrics WHERE id = 1",
+        ).await.unwrap();
+        assert_eq!(emp.rows[0], vec![D::UInt64(u64::MAX), D::UInt64(0), D::UInt64(0), D::Null]);
     }
 }
