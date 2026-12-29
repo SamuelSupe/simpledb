@@ -350,8 +350,8 @@ proptest! {
             }
             let in_csv: String = b_list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             let q = format!("SELECT id FROM cb WHERE a = {target_a} AND b IN ({in_csv}) ORDER BY id");
-            let exp_plan = sql.execute(&t, opts(), &format!("EXPLAIN {q}"), &[]).await.unwrap().rows; let plan_txt = format!("{exp_plan:?}");
-            assert!(plan_txt.contains("IndexMultiPointScan") || plan_txt.contains("IndexScan"), "expected index plan, got {plan_txt}");
+            let exp_plan = sql.execute(&t, opts(), &format!("EXPLAIN {q}"), &[]).await.unwrap().rows;
+            assert_eq!(exp_plan[0][6], Datum::String("idx_ab".into()), "expected idx_ab index plan, got {exp_plan:?}");
             let got: Vec<i64> = sql.execute(&t, opts(), &q, &[]).await.unwrap().rows.into_iter().map(|r| r[0].as_i64().unwrap()).collect();
             let exp: Vec<i64> = rows.iter().enumerate().filter(|&(_, &(a, b))| a == target_a && b_list.contains(&b)).map(|(i, _)| i as i64 + 1).collect();
             assert_eq!(got, exp);
@@ -517,20 +517,22 @@ proptest! {
             assert_eq!(got_mv, vec![vec![Datum::Int64(1)]], "Multi-Valued index missed updated tag!");
             let stale_mv = sql.execute(&t, opts(), "SELECT id FROM f_idx WHERE ? MEMBER OF (j->'$.tags')", &[Datum::Int64(t1 as i64)]).await.unwrap().rows;
             assert!(stale_mv.is_empty(), "Multi-Valued index retained stale tag!");
-            // BUG-Q2: Multi-assignment simultaneous PK UPDATE + overflow check
+            // MySQL 8.0/8.4 left-to-right multi-assignment PK UPDATE + overflow check
             sql.execute(&t, opts(), "CREATE TABLE ma (id INT PRIMARY KEY, a TINYINT)", &[]).await.unwrap();
             sql.execute(&t, opts(), "INSERT INTO ma VALUES (1, ?)", &[Datum::Int64(init_a)]).await.unwrap();
             let res = sql.execute(&t, opts(), "UPDATE ma SET a = a + ?, a = a + ? WHERE id = ?", &[Datum::Int64(d1), Datum::Int64(d2), Datum::Int64(1)]).await;
-            if init_a + d1 <= 127 && init_a + d2 <= 127 {
+            if init_a + d1 <= 127 && init_a + d1 + d2 <= 127 {
                 res.unwrap();
                 let got_a = sql.execute(&t, opts(), "SELECT a FROM ma WHERE id = 1", &[]).await.unwrap().rows[0][0].as_i64().unwrap();
-                assert_eq!(got_a, init_a + d2, "multi-assignment SET must evaluate RHS against pre-update row");
+                assert_eq!(got_a, init_a + d1 + d2, "MySQL left-to-right SET evaluates each RHS against progressively updated row");
             } else {
                 assert!(res.is_err(), "overflow in intermediate or final SET must fail");
             }
-            // Mixed SetDatum + IntDelta overflow check: SET a = 5, a = a + 100 on init_a = 120 MUST fail!
+            // Mixed SetDatum + IntDelta left-to-right: SET a = 5, a = a + 100 yields 105; SET a = 50, a = a + 100 overflows!
             sql.execute(&t, opts(), "UPDATE ma SET a = 120 WHERE id = 1", &[]).await.unwrap();
-            assert!(sql.execute(&t, opts(), "UPDATE ma SET a = 5, a = a + 100 WHERE id = ?", &[Datum::Int64(1)]).await.is_err());
+            sql.execute(&t, opts(), "UPDATE ma SET a = 5, a = a + 100 WHERE id = ?", &[Datum::Int64(1)]).await.unwrap();
+            assert_eq!(sql.execute(&t, opts(), "SELECT a FROM ma WHERE id = 1", &[]).await.unwrap().rows[0][0].as_i64().unwrap(), 105);
+            assert!(sql.execute(&t, opts(), "UPDATE ma SET a = 50, a = a + 100 WHERE id = ?", &[Datum::Int64(1)]).await.is_err());
         });
     }
     // BUG-Q6 (I-REL-COLTYPE-SOUND), BUG-Q7 (I-EQKEY-SQL-EQ), BUG-Q10 (NTH_VALUE per-row),

@@ -12,10 +12,11 @@ use simpledb_common::{
     json_schema::{CompiledSchema, SchemaValidationError}, jsonb::{JsonPath, Jsonb, JsonbRef},
 };
 use sqlparser::ast::{
-    BinaryOperator, BinaryOperator as BO, CastKind, CharacterLength as CL, DataType as SqlDataType,
-    DataType as SDT, EnumMember as EM, ExactNumberInfo as ENI, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, ObjectNamePart as ONP,
-    TimezoneInfo, TrimWhereField as TW, UnaryOperator as UO, Value, VisitMut, WindowType, visit_expressions, visit_expressions_mut,
+    BinaryLength, BinaryOperator, BinaryOperator as BO, CastKind, CharacterLength as CL,
+    DataType as SqlDataType, DataType as SDT, EnumMember as EM, ExactNumberInfo as ENI, Expr,
+    Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName,
+    ObjectNamePart as ONP, TimezoneInfo, TrimWhereField as TW, UnaryOperator as UO, Value,
+    VisitMut, WindowType, visit_expressions, visit_expressions_mut,
 };
 use std::{borrow::Cow, cell::Cell, cmp::{Ordering, Ordering as O}, ops::ControlFlow, sync::{Arc, OnceLock}};
 macro_rules! err_fns { ($($f:ident => $v:ident),*) => { $(fn $f(m: impl Into<String>) -> DbError { DbError::$v(m.into()) })* }; }
@@ -55,6 +56,132 @@ items! {
     static FN_TEMPLATE: OnceLock<Function> = OnceLock::new();
     type EvalCtx<'a> = (&'a [Datum], &'a RowScope);
 }
+#[derive(Debug, Clone)]
+pub(crate) struct ExprSessionCtx {
+    pub principal: String,
+    pub conn_id: u64,
+    pub last_row_count: i64,
+}
+tokio::task_local! {
+    pub(crate) static EXPR_SESSION_CTX: ExprSessionCtx;
+}
+#[inline]
+pub(crate) fn sql_mode_has(flag: &str) -> bool {
+    let mode = crate::session::sql_mode();
+    mode.split(',').any(|t| t.trim().eq_ignore_ascii_case(flag))
+}
+#[inline]
+pub(crate) fn pipes_as_concat() -> bool {
+    let mode = crate::session::sql_mode();
+    mode.split(',').any(|t| {
+        let t = t.trim();
+        t.eq_ignore_ascii_case("PIPES_AS_CONCAT") || t.eq_ignore_ascii_case("ANSI")
+    })
+}
+#[inline]
+pub(crate) fn no_backslash_escapes() -> bool { sql_mode_has("NO_BACKSLASH_ESCAPES") }
+#[inline]
+pub(crate) fn no_unsigned_subtraction() -> bool { sql_mode_has("NO_UNSIGNED_SUBTRACTION") }
+#[inline]
+pub(crate) fn no_auto_value_on_zero() -> bool { sql_mode_has("NO_AUTO_VALUE_ON_ZERO") }
+#[inline]
+pub(crate) fn pad_char_to_full_length() -> bool { sql_mode_has("PAD_CHAR_TO_FULL_LENGTH") }
+#[inline]
+pub(crate) fn only_full_group_by() -> bool {
+    let mode = crate::session::sql_mode();
+    mode.split(',').any(|t| {
+        let t = t.trim();
+        t.eq_ignore_ascii_case("ONLY_FULL_GROUP_BY") || t.eq_ignore_ascii_case("ANSI")
+    })
+}
+pub(crate) fn data_type_flags_and_collation(dt: &DataType, col: Collation) -> (u16, u16) {
+    use simpledb_common::ColumnFlags as CF;
+    let mut flags = 0u16;
+    let mut coll_id = 63u16;
+    match dt {
+        DT::TinyInt | DT::SmallInt | DT::MediumInt | DT::Int | DT::BigInt
+        | DT::Float | DT::Double | DT::Decimal { .. } | DT::Boolean | DT::Year => {
+            flags |= CF::NUM;
+        }
+        DT::UnsignedTinyInt | DT::UnsignedSmallInt | DT::UnsignedMediumInt
+        | DT::UnsignedInt | DT::UnsignedBigInt => {
+            flags |= CF::NUM | CF::UNSIGNED;
+        }
+        DT::Bit(_) => {
+            flags |= CF::UNSIGNED;
+        }
+        DT::Blob | DT::Binary(_) | DT::Varbinary(_) => {
+            flags |= CF::BINARY;
+            if matches!(dt, DT::Blob) { flags |= CF::BLOB; }
+        }
+        DT::Json => {
+            flags |= CF::BLOB | CF::BINARY;
+        }
+        DT::Text => {
+            flags |= CF::BLOB;
+            coll_id = col.id();
+        }
+        DT::Varchar(_) => {
+            coll_id = col.id();
+        }
+        DT::Enum(_) => {
+            flags |= CF::ENUM;
+            coll_id = col.id();
+        }
+        DT::Timestamp | DT::TimestampFsp(_) => {
+            flags |= CF::TIMESTAMP;
+        }
+        DT::Date | DT::DateTime | DT::DateTimeFsp(_) | DT::Time | DT::TimeFsp(_) => {}
+    }
+    (flags, coll_id)
+}
+pub(crate) fn schema_col_meta(
+    schema: &simpledb_catalog::TableSchema,
+    ci: usize,
+    table_alias: Option<&str>,
+    out_name: impl Into<String>,
+) -> simpledb_common::ColumnMeta {
+    use simpledb_common::ColumnFlags as CF;
+    let col = &schema.columns[ci];
+    let (mut flags, collation_id) = data_type_flags_and_collation(&col.data_type, col.collation);
+    if !col.nullable { flags |= CF::NOT_NULL; }
+    if col.auto_increment { flags |= CF::AUTO_INCREMENT; }
+    if schema.primary_key.iter().any(|k| k.eq_ignore_ascii_case(&col.name)) {
+        flags |= CF::PRI_KEY;
+    } else {
+        for idx in &schema.indexes {
+            if idx.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&col.name)) {
+                if idx.is_unique && idx.columns.len() == 1 {
+                    flags |= CF::UNIQUE_KEY;
+                } else {
+                    flags |= CF::MULTIPLE_KEY;
+                }
+            }
+        }
+    }
+    simpledb_common::ColumnMeta {
+        name: out_name.into(),
+        data_type: col.data_type.to_string(),
+        table: Some(table_alias.unwrap_or(&schema.name).to_owned()),
+        org_table: Some(schema.name.clone()),
+        org_name: Some(col.name.clone()),
+        flags,
+        collation_id,
+    }
+}
+#[allow(dead_code)]
+pub(crate) fn expr_col_meta(name: impl Into<String>, dt: &DataType, col: Collation) -> simpledb_common::ColumnMeta {
+    let (flags, collation_id) = data_type_flags_and_collation(dt, col);
+    simpledb_common::ColumnMeta {
+        name: name.into(),
+        data_type: dt.to_string(),
+        table: None,
+        org_table: None,
+        org_name: None,
+        flags,
+        collation_id,
+    }
+}
 impl EvalDepthGuard {
     fns! {
         fn enter() -> DbResult<Self> => EVAL_EXPR_DEPTH.with(|d| {
@@ -84,7 +211,6 @@ fns! {
         => Err(oor(format!("{op} numeric precision/scale exceeds limit ({MAX_WIDE_DECIMAL_DIGITS})"))) => Ok(()));
     fn val_e(v: Value) -> Expr => Expr::Value(v.into());
     pub(crate) fn pair_col(a: &Expr, b: &Expr, s: &RowScope) -> Col => comb_ci(expr_ci(a, s), expr_ci(b, s)).0;
-    fn fold_ci(es: &[&Expr], s: &RowScope) -> (Col, Co) => es.iter().fold(DEF_COL, |a, e| comb_ci(a, expr_ci(e, s)));
     fn parse_one_all(d: &D) -> Option<bool> => ["all", "one"].iter().position(|m| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(m)))
             .map(|i| i == 1);
     fn is_cmp_op(op: &BO) -> bool => matches!(op, BO::Eq | BO::NotEq | BO::Lt | BO::LtEq | BO::Gt | BO::GtEq);
@@ -193,6 +319,7 @@ impl EqKey {
             D::Jsonb(j) if matches!(j.as_ref().tag(), 1 | 2) => Self::Val(D::Int64(i64::from(j.as_ref().tag() == 2))),
             D::Bytes(b) if !col.normalizes_keys() => Self::Val(std::str::from_utf8(b).map_or_else(|_| D::Bytes(b.clone()), |s| D::String(s.into()))),
             _ if col == Col::GbkChineseCi && d.as_str().is_some() => Self::Gbk(crate::collations::gbk_key(d.as_str().unwrap())),
+            D::Enum(_, s) => Self::Val(crate::collations::normalize_str_for_collation(s, col)),
             _ => Self::Val(norm_d(d, col)),
         };
         #[inline] pub fn cmp_key(&self, o: &Self) -> Ordering => m! { (self, o) => (Self::Val(a), Self::Val(b)) => a.cmp_total(b),
@@ -267,7 +394,7 @@ impl CompiledInSet {
                 _ => {}
             }
             let lin = || self.vals.iter().any(|v| cmp_d(tv, v, col) == O::Equal); let sql = self.needs_sql_comparison
-                || matches!(tv, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_));
+                || matches!(tv, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_) | D::Enum(..));
             let hit = iff!(sql => lin() => iff!(col.normalizes_keys() && tv.as_str().is_some() => {
                 let (cc, ci) = self.ci_set.get_or_init(|| {
                     let mut vs: Vec<_> = self.vals.iter().map(|d| norm_d(d, col)).collect(); vs.sort_unstable(); vs.dedup(); (col, vs)
@@ -680,7 +807,7 @@ impl CompiledExpr {
                     BO::Plus => Some(Self::Add(l, r)), BO::Minus => Some(Self::Sub(l, r)),
                     BO::Multiply => Some(Self::Mul(l, r)), BO::Divide => Some(Self::Div(l, r)),
                     BO::Modulo => Some(Self::Mod(l, r)), BO::And => Some(Self::And(l, r)), BO::Or => Some(Self::Or(l, r)), _ if is_cmp_op(op) => {
-                        let collation = pair_col(left, right, scope); Some(Self::Cmp { left: l, op: op.clone(), right: r, collation })
+                        let collation = try_pair_col(left, right, scope).ok()?; Some(Self::Cmp { left: l, op: op.clone(), right: r, collation })
                     }
                     _ => None,
                 }
@@ -808,10 +935,11 @@ impl CompiledPred {
             | Expr::ILike { negated, expr: t, pattern: p, escape_char: None, .. } => {
                 let ((col, c), D::String(ps)) = (col(t)?, lit(p)?) else { return None; };
                 let ci = matches!(expr, Expr::ILike { .. }) || c.is_case_insensitive();
+                let esc = if no_backslash_escapes() { None } else { Some('\\') };
                 let pat = if c == Col::MysqlGeneralCi {
-                    CompiledLikePat::compile_general_ci(&ps, Some('\\'))
+                    CompiledLikePat::compile_general_ci(&ps, esc)
                 } else {
-                    CompiledLikePat::compile(&ps, ci, Some('\\'))
+                    CompiledLikePat::compile(&ps, ci, esc)
                 };
                 Some(Self::ColLike { col, pat, negated: *negated })
             }, Expr::In { expr: t, target: InTarget::List(l), negated, .. } => {
@@ -922,7 +1050,7 @@ fns! {
         s,
         "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
             | "GROUP_CONCAT" | "ANY_VALUE" | "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP"
-            | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+            | "VARIANCE" | "VAR_POP" | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
     );
     #[inline] pub fn try_resolve_col(e: &Expr, s: &RowScope) -> Option<usize> => col_ref(e, false).and_then(|(t, c)| s.resolve(t, c).ok());
     fn expr_any_all(e: &Expr, mut p: impl FnMut(&Expr) -> bool) -> bool => visit_expressions(e,
@@ -935,10 +1063,12 @@ fns! {
         Expr::Function(f) if f.over.is_none() && is_agg_fn_name(&object_name_last(&f.name).to_ascii_uppercase())));
     pub fn is_deterministic_expr(e: &Expr) -> bool => !expr_any_all(e, |sub| {
         const ND: &[&str] = &[
-            "GET_LOCK", "RELEASE_LOCK", "UTC_TIMESTAMP", "NOW", "CURRENT_TIMESTAMP", "LOCALTIME",
+            "GET_LOCK", "RELEASE_LOCK", "IS_FREE_LOCK", "IS_USED_LOCK", "RELEASE_ALL_LOCKS",
+            "UTC_TIMESTAMP", "NOW", "CURRENT_TIMESTAMP", "LOCALTIME",
             "LOCALTIMESTAMP", "CURDATE", "CURRENT_DATE", "UTC_DATE", "CURTIME", "CURRENT_TIME",
-            "UTC_TIME", "SYSDATE", "UUID", "RAND", "RANDOM", "DATABASE", "SCHEMA", "CONNECTION_ID",
-            "USER", "LAST_INSERT_ID",
+            "UTC_TIME", "SYSDATE", "UUID", "RAND", "RANDOM", "RANDOM_BYTES", "DATABASE", "SCHEMA",
+            "CONNECTION_ID", "USER", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "ROW_COUNT",
+            "LAST_INSERT_ID",
         ]; let Expr::Function(f) = sub else { return false; }; let u = object_name_last(&f.name).to_ascii_uppercase();
         ND.contains(&u.as_str()) || (u == "UNIX_TIMESTAMP" && fn_arg_exprs(&f.args).is_empty())
     });
@@ -1037,13 +1167,19 @@ impl RowScope {
         pub fn from_names_with_collations(
             ta: Option<String>, cols: &[(String, Collation)],
         ) -> Self => Self::from_iter(cols.iter().map(|(n, c)| (ta.clone(), n.clone(), *c)));
-        fn matches(b: &ColumnBinding, table: Option<&str>, col: &str) -> bool =>
-            b.col_name.eq_ignore_ascii_case(col) && table.is_none_or(|t| b.table_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(t)));
+        fn matches(b: &ColumnBinding, table: Option<&str>, col: &str) -> bool => {
+            if let Some(t) = table {
+                let bn = b.col_name.strip_prefix('\0').unwrap_or(&b.col_name);
+                bn.eq_ignore_ascii_case(col) && b.table_alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(t))
+            } else {
+                !b.col_name.starts_with('\0') && b.col_name.eq_ignore_ascii_case(col)
+            }
+        };
         pub fn collation_of(&self, table: Option<&str>, col: &str) -> Option<Collation> =>
             self.bindings.iter().find(|b| Self::matches(b, table, col)).map(|b| b.collation);
         pub fn resolve(&self, table: Option<&str>, col: &str) -> DbResult<usize> => {
             let mut found = None; for b in &self.bindings {
-                if Self::matches(b, table, col) { ret_if!(found.is_some() => Err(sem(format!("ambiguous column '{col}'")))); found = Some(b.index); }
+                if Self::matches(b, table, col) { ret_if!(found.is_some() => Err(DbError::AmbiguousColumn(col.to_owned()))); found = Some(b.index); }
             }
             let nf = || table.map_or_else(|| col.to_owned(), |t| format!("{t}.{col}")); found.ok_or_else(|| DbError::ColumnNotFound(nf()))
         };
@@ -1055,13 +1191,45 @@ fns! {
     #[inline] pub fn combine_collation_info(
         a: (Collation, Coercibility), b: (Collation, Coercibility),
     ) -> (Collation, Coercibility) => m! { a.1.cmp(&b.1) => O::Less => a, O::Greater => b, O::Equal => (combine_collation(a.0, b.0), a.1) };
-    #[inline] pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum => m! { d.as_str() =>
-            Some(s) => crate::collations::normalize_str_for_collation(s, col),
-            None => d.clone(),
+    #[inline] pub fn try_combine_collation_info(
+        a: (Collation, Coercibility), b: (Collation, Coercibility),
+    ) -> DbResult<(Collation, Coercibility)> => {
+        if a.1 == Co::Explicit && b.1 == Co::Explicit && a.0 != b.0 {
+            return Err(DbError::IllegalMixOfCollations(format!(
+                "Illegal mix of collations ({},EXPLICIT) and ({},EXPLICIT)",
+                a.0.sql_name(), b.0.sql_name()
+            )));
+        }
+        Ok(combine_collation_info(a, b))
+    };
+    #[inline] pub(crate) fn try_pair_col(a: &Expr, b: &Expr, s: &RowScope) -> DbResult<Col> =>
+        Ok(try_combine_collation_info(try_expr_collation_info(a, s)?, try_expr_collation_info(b, s)?)?.0);
+    fn try_fold_ci(es: &[&Expr], s: &RowScope) -> DbResult<(Col, Co)> =>
+        es.iter().try_fold(DEF_COL, |a, e| try_combine_collation_info(a, try_expr_collation_info(e, s)?));
+    #[inline] pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum => m! { d =>
+            D::String(s) => crate::collations::normalize_str_for_collation(s, col),
+            _ => d.clone(),
         };
     fn cmp_str_with_collation(a: &str, b: &str, col: Col) -> Ordering => crate::collations::cmp_str_for_collation(a, b, col);
     #[inline] pub fn cmp_datum_collation(a: &Datum, b: &Datum, col: Collation) -> Ordering => {
         if let Some(o) = simpledb_common::types::cmp_temporal_pair(a, b) { return o; }
+        match (a, b) {
+            (D::Date(_) | D::Timestamp(_) | D::Time(_), D::Bytes(bs)) => {
+                if let Ok(s) = std::str::from_utf8(bs)
+                    && let Some(o) = simpledb_common::types::cmp_temporal_pair(a, &D::String(s.to_owned()))
+                {
+                    return o;
+                }
+            }
+            (D::Bytes(bs), D::Date(_) | D::Timestamp(_) | D::Time(_)) => {
+                if let Ok(s) = std::str::from_utf8(bs)
+                    && let Some(o) = simpledb_common::types::cmp_temporal_pair(&D::String(s.to_owned()), b)
+                {
+                    return o;
+                }
+            }
+            _ => {}
+        }
         m! { (a, b) =>
             (D::Enum(oa, la), D::Enum(ob, lb)) => m! { cmp_str_with_collation(la, lb, col) =>
                 O::Equal => O::Equal, s if oa == ob => s, _ => oa.cmp(ob),
@@ -1134,29 +1302,48 @@ fns! {
     fn logic_3vl(is_or: bool, l: Option<bool>, r: Option<bool>) -> D =>
         iff!(l == Some(is_or) || r == Some(is_or) => D::Bool(is_or) => iff!(l == Some(!is_or) && r == Some(!is_or) => D::Bool(!is_or) => D::Null));
 }
-pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercibility) {
+pub fn try_expr_collation_info(expr: &Expr, scope: &RowScope) -> DbResult<(Collation, Coercibility)> {
     const PASS: &[&str] = &[
         "COALESCE", "IFNULL", "IF", "NULLIF", "LOWER", "UPPER", "LCASE", "UCASE",
-        "TRIM", "SUBSTRING", "SUBSTR", "MIN", "MAX", "GREATEST", "LEAST", "CONCAT", "CONCAT_WS",
-    ]; let exp = |c: &ObjectName| (Col::from_name(&c.to_string()), Co::Explicit); m! { expr => Expr::BinaryOp { op: BO::LongArrow, right, .. } =>
-            iff!(let Expr::Collate { collation,.. } = right.as_ref() => exp(collation) => (Col::Utf8mb4Bin, Co::Column)),
-        Expr::Cast { data_type: SDT::Binary(_) | SDT::Varbinary(_), .. } => (Col::Utf8mb4Bin, Co::Explicit),
-        Expr::Convert { charset: Some(c), .. } if object_name_last(c).eq_ignore_ascii_case("gbk") => (Col::GbkChineseCi, Co::Column), Expr::Value(v)
+        "TRIM", "SUBSTRING", "SUBSTR", "MID", "MIN", "MAX", "GREATEST", "LEAST", "CONCAT", "CONCAT_WS",
+    ];
+    let exp = |c: &ObjectName| -> DbResult<(Col, Co)> { Ok((Col::try_from_name(&c.to_string())?, Co::Explicit)) };
+    Ok(m! { expr =>
+        Expr::BinaryOp { op: BO::LongArrow, right, .. } =>
+            iff!(let Expr::Collate { collation, .. } = right.as_ref() => exp(collation)? => (Col::Utf8mb4Bin, Co::Column)),
+        Expr::Cast { data_type: SDT::Binary(_) | SDT::Varbinary(_), .. } => (Col::Binary, Co::Column),
+        Expr::Convert { charset: Some(c), .. } => (Col::default_for_charset(&object_name_last(c))?, Co::Column),
+        Expr::Prefixed { prefix, .. } => {
+            let cs = prefix.value.trim_start_matches('_');
+            (Col::default_for_charset(cs)?, Co::Default)
+        },
+        Expr::Value(v)
             if matches!(v.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)) => (Col::MysqlGeneralCi, Co::Default),
-        Expr::Collate { collation, .. } => exp(collation), Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col_ref(expr, true)
+        Expr::Value(v) if matches!(v.value, Value::HexStringLiteral(_)) => (Col::Binary, Co::Default),
+        Expr::Collate { collation, .. } => exp(collation)?,
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col_ref(expr, true)
             .and_then(|(t, c)| scope.collation_of(t, c)).map_or(DEF_COL, |c| (c, Co::Column)),
-        Expr::Nested(i) | Expr::Trim { expr: i, .. } | Expr::Substring { expr: i, .. } => expr_ci(i, scope), Expr::Function(f) => {
+        Expr::Nested(i) | Expr::Trim { expr: i, .. } | Expr::Substring { expr: i, .. } => try_expr_collation_info(i, scope)?,
+        Expr::Function(f) => {
             let (u, args) = (object_name_last(&f.name).to_ascii_uppercase(), fn_arg_exprs(&f.args));
-            ret_if!(u == "JSON_UNQUOTE" => (Col::Utf8mb4Bin, Co::Column)); if u == "__SMDB_COL_CI" {
+            ret_if!(u == "JSON_UNQUOTE" => Ok((Col::Utf8mb4Bin, Co::Column)));
+            if u == "__SMDB_COL_CI" {
                 let s = args.get(1).copied().and_then(|e| m! { e =>
                     Expr::Value(v) => iff!(let Value::SingleQuotedString(s) = &v.value => Some(s.as_str()) => None), _ => None });
-                return (s.map_or(Col::Utf8mb4GeneralCi, Col::from_name), Co::Column);
+                return Ok((s.map_or(Col::Utf8mb4GeneralCi, Col::from_name), Co::Column));
             }
-            ret_if!(!PASS.contains(&u.as_str()) => DEF_COL); fold_ci(iff!(u == "IF" && args.len() >= 3 => &args[1..3] => &args[..]), scope)
-        }, Expr::Case { conditions, else_result, .. } => conditions.iter().fold(
-            else_result.as_deref().map_or(DEF_COL, |e| expr_ci(e, scope)), |a, cw| comb_ci(a, expr_ci(&cw.result, scope))),
+            ret_if!(!PASS.contains(&u.as_str()) => Ok(DEF_COL));
+            try_fold_ci(iff!(u == "IF" && args.len() >= 3 => &args[1..3] => &args[..]), scope)?
+        },
+        Expr::Case { conditions, else_result, .. } => {
+            let init = else_result.as_deref().map_or(Ok(DEF_COL), |e| try_expr_collation_info(e, scope))?;
+            conditions.iter().try_fold(init, |a, cw| try_combine_collation_info(a, try_expr_collation_info(&cw.result, scope)?))?
+        },
         _ => DEF_COL,
-    }
+    })
+}
+pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercibility) {
+    try_expr_collation_info(expr, scope).unwrap_or(DEF_COL)
 }
 pub fn bind_params<T: VisitMut>(t: &mut T, params: &[Datum], cur: &mut usize) -> DbResult<()> {
     let mut bound_bytes = 0usize; let res = visit_expressions_mut(t, |e| {
@@ -1194,50 +1381,178 @@ pub fn datum_to_ast_expr(d: &Datum) -> Expr {
         D::Jsonb(j) => make_fn_expr("__smdb_jsonb", vec![val_e(Value::HexStringLiteral(hex::encode(j.as_bytes())))]),
     }
 }
+fn parse_decimal_info(i: &ENI, dt: &SqlDataType) -> DbResult<DataType> {
+    let dec = |precision, scale| mk!(DT::Decimal => precision, scale);
+    Ok(m! { i =>
+        ENI::None => dec(10, 0),
+        ENI::Precision(p) if (1..=65).contains(p) => dec(*p as u8, 0),
+        ENI::PrecisionAndScale(p, s) if (1..=65).contains(p) && (0..=30).contains(s) && (*s as u64) <= *p => dec(*p as u8, *s as u8),
+        _ => return Err(sem(format!("invalid DECIMAL precision/scale: {dt}"))),
+    })
+}
+fn is_unsigned_float_or_dec(dt: &SqlDataType) -> bool {
+    match dt {
+        SDT::FloatUnsigned(_) | SDT::RealUnsigned | SDT::DoubleUnsigned(_)
+        | SDT::DoublePrecisionUnsigned | SDT::DecimalUnsigned(_) | SDT::DecUnsigned(_) => true,
+        SDT::Zerofill(inner) => matches!(
+            inner.as_ref(),
+            SDT::Float(_) | SDT::Real | SDT::FloatUnsigned(_) | SDT::RealUnsigned
+                | SDT::Double(_) | SDT::DoublePrecision | SDT::Float64 | SDT::DoubleUnsigned(_)
+                | SDT::DoublePrecisionUnsigned | SDT::Decimal(_) | SDT::Numeric(_) | SDT::Dec(_)
+                | SDT::DecimalUnsigned(_) | SDT::DecUnsigned(_)
+        ),
+        _ => false,
+    }
+}
 pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> {
-    let dec = |precision, scale| mk!(DT::Decimal => precision, scale); Ok(m! { dt =>
-        SDT::Boolean | SDT::Bool => DT::Boolean, SDT::TinyInt(_) => DT::TinyInt,
-        SDT::SmallInt(_) | SDT::Int2(_) => DT::SmallInt, SDT::Date => DT::Date,
-        SDT::Int(_) | SDT::Integer(_) | SDT::Int4(_) | SDT::MediumInt(_) => DT::Int, SDT::BigInt(_) | SDT::Int8(_) | SDT::Int64 => DT::BigInt,
-        SDT::TinyIntUnsigned(_) => DT::UnsignedTinyInt, SDT::JSON | SDT::JSONB => DT::Json,
-        SDT::SmallIntUnsigned(_) => DT::UnsignedSmallInt, SDT::Float(_) | SDT::Real => DT::Float,
-        SDT::IntUnsigned(_) | SDT::IntegerUnsigned(_) => DT::UnsignedInt,
-        SDT::BigIntUnsigned(_) => DT::UnsignedBigInt, SDT::Datetime(None) => DT::DateTime,
-        SDT::Double(_) | SDT::DoublePrecision | SDT::Float64 => DT::Double, SDT::Timestamp(None, _) => DT::Timestamp,
+    Ok(m! { dt =>
+        SDT::Boolean | SDT::Bool => DT::Boolean,
+        SDT::TinyInt(_) => DT::TinyInt,
+        SDT::SmallInt(_) | SDT::Int2(_) => DT::SmallInt,
+        SDT::MediumInt(_) => DT::MediumInt,
+        SDT::Int(_) | SDT::Integer(_) | SDT::Int4(_) => DT::Int,
+        SDT::BigInt(_) | SDT::Int8(_) | SDT::Int64 => DT::BigInt,
+        SDT::TinyIntUnsigned(_) | SDT::UTinyInt => DT::UnsignedTinyInt,
+        SDT::SmallIntUnsigned(_) | SDT::Int2Unsigned(_) | SDT::USmallInt => DT::UnsignedSmallInt,
+        SDT::MediumIntUnsigned(_) => DT::UnsignedMediumInt,
+        SDT::IntUnsigned(_) | SDT::IntegerUnsigned(_) | SDT::Int4Unsigned(_) => DT::UnsignedInt,
+        SDT::BigIntUnsigned(_) | SDT::Int8Unsigned(_) | SDT::Unsigned | SDT::UnsignedInteger => DT::UnsignedBigInt,
+        SDT::Zerofill(inner) => match inner.as_ref() {
+            SDT::TinyInt(_) | SDT::TinyIntUnsigned(_) | SDT::UTinyInt => DT::UnsignedTinyInt,
+            SDT::SmallInt(_) | SDT::Int2(_) | SDT::SmallIntUnsigned(_) | SDT::Int2Unsigned(_) | SDT::USmallInt => DT::UnsignedSmallInt,
+            SDT::MediumInt(_) | SDT::MediumIntUnsigned(_) => DT::UnsignedMediumInt,
+            SDT::Int(_) | SDT::Integer(_) | SDT::Int4(_) | SDT::IntUnsigned(_) | SDT::IntegerUnsigned(_) | SDT::Int4Unsigned(_) => DT::UnsignedInt,
+            SDT::BigInt(_) | SDT::Int8(_) | SDT::Int64 | SDT::BigIntUnsigned(_) | SDT::Int8Unsigned(_) => DT::UnsignedBigInt,
+            other => sql_type_to_data_type(other)?,
+        },
+        SDT::Date => DT::Date,
+        SDT::JSON | SDT::JSONB => DT::Json,
+        SDT::Float(_) | SDT::Real | SDT::FloatUnsigned(_) | SDT::RealUnsigned => DT::Float,
+        SDT::Double(_) | SDT::DoublePrecision | SDT::Float64 | SDT::DoubleUnsigned(_) | SDT::DoublePrecisionUnsigned => DT::Double,
+        SDT::Datetime(None) => DT::DateTime,
+        SDT::Timestamp(None, _) => DT::Timestamp,
         SDT::Text | SDT::TinyText | SDT::MediumText | SDT::LongText | SDT::String(_) => DT::Text,
-        SDT::Blob(_) | SDT::TinyBlob | SDT::MediumBlob | SDT::LongBlob | SDT::Binary(_)
-        | SDT::Varbinary(_) | SDT::Bytea => DT::Blob, SDT::Enum(vals, None) => {
+        SDT::Blob(_) | SDT::TinyBlob | SDT::MediumBlob | SDT::LongBlob | SDT::Bytea => DT::Blob,
+        SDT::Binary(opt_n) => {
+            let n = opt_n.unwrap_or(1);
+            let n32 = u32::try_from(n).map_err(|_| sem(format!("BINARY length out of range: {n}")))?;
+            DT::Binary(n32)
+        },
+        SDT::Varbinary(opt_len) => match opt_len {
+            Some(BinaryLength::IntegerLength { length }) => {
+                let n32 = u32::try_from(*length).map_err(|_| sem(format!("VARBINARY length out of range: {length}")))?;
+                DT::Varbinary(n32)
+            }
+            None | Some(BinaryLength::Max) => DT::Blob,
+        },
+        SDT::Enum(vals, None) => {
             let m: Vec<_> = vals.iter().map(|v| iff!(let EM::Name(s) = v => Ok(s.trim_end_matches(' ').into()) => Err(sem("invalid ENUM member"))))
                 .collect::<DbResult<_>>()?;
             ret_if!(m.is_empty() || m.len() > u16::MAX as usize => Err(sem("ENUM must have 1 to 65535 members"))); DT::Enum(m)
-        }, SDT::Decimal(i) | SDT::Numeric(i) | SDT::Dec(i) => m! { i =>
-            ENI::None => dec(18, 2), ENI::Precision(p) if (1..=38).contains(p) => dec(*p as u8, 0),
-            ENI::PrecisionAndScale(p, s) if (1..=38).contains(p) && *s >= 0 && (*s as u64) <= *p => dec(*p as u8, *s as u8),
-            _ => return Err(sem(format!("invalid DECIMAL precision/scale: {dt}"))),
-        }, SDT::Varchar(l) | SDT::Char(l) | SDT::CharacterVarying(l) | SDT::CharVarying(l) =>
-            DT::Varchar(l.and_then(|c| iff!(let CL::IntegerLength { length,.. } = c => Some(length as u32) => None))),
+        },
+        SDT::Decimal(i) | SDT::Numeric(i) | SDT::Dec(i) | SDT::DecimalUnsigned(i) | SDT::DecUnsigned(i) => {
+            parse_decimal_info(i, dt)?
+        },
+        SDT::Char(None) | SDT::Character(None) => DT::Varchar(Some(1)),
+        SDT::Varchar(l) | SDT::Char(l) | SDT::Character(l) | SDT::CharacterVarying(l) | SDT::CharVarying(l) =>
+            DT::Varchar(l.and_then(|c| iff!(let CL::IntegerLength { length, .. } = c => Some(length as u32) => None))),
         SDT::Timestamp(Some(p), _) | SDT::Datetime(Some(p)) => {
             let p = u8::try_from(*p).ok().filter(|&v| v <= 6).ok_or_else(|| sem("timestamp precision must be 0..6"))?;
             iff!(matches!(dt, SDT::Datetime(_)) => DT::DateTimeFsp(p) => DT::TimestampFsp(p))
-        }, SDT::Time(None, _) => DT::Time,
+        },
+        SDT::Time(None, _) => DT::Time,
         SDT::Time(Some(p), _) => {
             let p = u8::try_from(*p).ok().filter(|&v| v <= 6).ok_or_else(|| sem("TIME precision must be 0..6"))?;
             DT::TimeFsp(p)
-        }, SDT::Bit(m) | SDT::BitVarying(m) => {
+        },
+        SDT::Bit(m) | SDT::BitVarying(m) => {
             let b = m.unwrap_or(1);
             ret_if!(!(1..=64).contains(&b) => Err(sem(format!("BIT length must be 1..64, got {b}"))));
             DT::Bit(b as u8)
-        }, SDT::Custom(name, _) => m! { object_name_last(name).to_ascii_uppercase().as_str() =>
+        },
+        SDT::Custom(name, mods) => m! { object_name_last(name).to_ascii_uppercase().as_str() =>
             "SIGNED" => DT::BigInt, "UNSIGNED" => DT::UnsignedBigInt, "JSON" | "JSONB" => DT::Json,
             "YEAR" => DT::Year,
+            "FIXED" => match mods.as_slice() {
+                [] => DT::Decimal { precision: 10, scale: 0 },
+                [p] => {
+                    let pv: u64 = p.to_string().trim().parse().map_err(|_| sem(format!("invalid FIXED precision: {dt}")))?;
+                    parse_decimal_info(&ENI::Precision(pv), dt)?
+                }
+                [p, s] => {
+                    let pv: u64 = p.to_string().trim().parse().map_err(|_| sem(format!("invalid FIXED precision: {dt}")))?;
+                    let sv: i64 = s.to_string().trim().parse().map_err(|_| sem(format!("invalid FIXED scale: {dt}")))?;
+                    parse_decimal_info(&ENI::PrecisionAndScale(pv, sv), dt)?
+                }
+                _ => return Err(sem(format!("invalid FIXED precision/scale: {dt}"))),
+            },
             "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => DT::Text, "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DT::Blob,
             _ => return Err(unsup(format!("unsupported SQL data type: {dt}"))),
-        }, other => m! { other.to_string().to_ascii_uppercase() =>
+        },
+        other => m! { other.to_string().to_ascii_uppercase() =>
             s if s.starts_with("YEAR") => DT::Year,
             s if s.starts_with("UNSIGNED") => DT::UnsignedBigInt, s if s.starts_with("SIGNED") => DT::BigInt,
             s if s.starts_with("CHAR") => DT::Varchar(None), _ => return Err(unsup(format!("unsupported SQL data type: {other}"))),
         },
     })
+}
+fn eval_cast(v: Datum, data_type: &SqlDataType) -> DbResult<Datum> {
+    ret_if!(v.is_null());
+    match data_type {
+        // MySQL CAST(x AS CHAR) without length is unbounded; CAST(x AS CHAR(N)) truncates to N chars.
+        SDT::Char(None) | SDT::Character(None) => return v.cast_to(&DT::Varchar(None)),
+        SDT::Char(Some(CL::IntegerLength { length, .. }))
+        | SDT::Character(Some(CL::IntegerLength { length, .. }))
+        | SDT::Varchar(Some(CL::IntegerLength { length, .. }))
+        | SDT::CharacterVarying(Some(CL::IntegerLength { length, .. }))
+        | SDT::CharVarying(Some(CL::IntegerLength { length, .. })) => {
+            let D::String(s) = v.cast_to(&DT::Varchar(None))? else { unreachable!() };
+            let lim = *length as usize;
+            if s.chars().count() > lim {
+                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect CHAR({lim}) value")))
+                return Ok(D::String(s.chars().take(lim).collect()));
+            }
+            return Ok(D::String(s));
+        }
+        // `BINARY expr` parses as `CAST(expr AS BINARY)` without length -> unbounded bytes.
+        SDT::Binary(None) => return v.cast_to(&DT::Blob),
+        SDT::Binary(Some(n)) => {
+            let lim = *n as usize;
+            let D::Bytes(b) = v.cast_to(&DT::Blob)? else { unreachable!() };
+            let mut out = if b.len() > lim {
+                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect BINARY({lim}) value")))
+                b[..lim].to_vec()
+            } else {
+                b.to_vec()
+            };
+            out.resize(lim, 0u8);
+            return Ok(D::Bytes(out.into()));
+        }
+        SDT::Varbinary(Some(BinaryLength::IntegerLength { length })) => {
+            let lim = *length as usize;
+            let D::Bytes(b) = v.cast_to(&DT::Blob)? else { unreachable!() };
+            if b.len() > lim {
+                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect VARBINARY({lim}) value")))
+                return Ok(D::Bytes(b.slice(..lim)));
+            }
+            return Ok(D::Bytes(b));
+        }
+        SDT::Varbinary(None | Some(BinaryLength::Max)) => return v.cast_to(&DT::Blob),
+        _ => {}
+    }
+    let out = v.cast_to(&sql_type_to_data_type(data_type)?)?;
+    if is_unsigned_float_or_dec(data_type) {
+        let neg = match &out {
+            D::Float64(f) => *f < 0.0,
+            D::Decimal(d) => d.is_sign_negative(),
+            D::WideDecimal(w) => w.sign() == bigdecimal::num_bigint::Sign::Minus,
+            _ => false,
+        };
+        if neg {
+            return Err(oor(format!("unsigned value out of range for {data_type}")));
+        }
+    }
+    Ok(out)
 }
 fn eval_neg(v: Datum) -> DbResult<Datum> {
     ret_if!(v.is_null()); let ov = |s| oor(format!("{s} negation overflow")); m! { v =>
@@ -1251,6 +1566,9 @@ fn eval_neg(v: Datum) -> DbResult<Datum> {
 pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let _g = EvalDepthGuard::enter()?;
     while let Expr::Nested(i) | Expr::Collate { expr: i, .. } = expr {
+        if let Expr::Collate { collation, .. } = expr {
+            let _ = Col::try_from_name(&collation.to_string())?;
+        }
         expr = i;
     }
     if let Expr::UnaryOp { op, expr: i } = expr {
@@ -1258,7 +1576,11 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
         let mut cur: &Expr = i;
         loop {
             match cur {
-                Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => cur = inner,
+                Expr::Nested(inner) => cur = inner,
+                Expr::Collate { expr: inner, collation } => {
+                    let _ = Col::try_from_name(&collation.to_string())?;
+                    cur = inner;
+                }
                 Expr::UnaryOp { op: next_op, expr: inner } => {
                     ops.push(next_op);
                     cur = inner;
@@ -1286,11 +1608,22 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
             let cs = prefix.value.to_ascii_lowercase();
             let bytes = m! { eval_value(&v.value)? => D::Bytes(b) => b, D::String(s) => s.into(), _ => return Err(typ("expected a string literal")) };
             ret_if!(cs == "_binary" => Ok(D::Bytes(bytes)));
-            ret_if!(!matches!(cs.as_str(), "_utf8" | "_utf8mb3" | "_utf8mb4" | "_ascii") => Err(unsup(format!("character set {cs}"))));
+            let cs_bare = cs.trim_start_matches('_');
+            let _ = Col::default_for_charset(cs_bare)?;
             let err = |e| typ(format!("invalid {cs} literal: {e}")); let s = std::str::from_utf8(&bytes).map_err(err)?;
-            let bad = (cs == "_ascii" && !s.is_ascii()) || (cs != "_utf8mb4" && cs != "_ascii" && s.chars().any(|c| c > '\u{ffff}'));
-            ret_if!(bad => Err(typ(format!("invalid {cs} literal")))); Ok(D::String(s.into()))
+            let bad = (cs == "_ascii" && !s.is_ascii())
+                || (matches!(cs.as_str(), "_utf8" | "_utf8mb3") && s.chars().any(|c| c > '\u{ffff}'));
+            ret_if!(bad => Err(typ(format!("invalid {cs} literal"))));
+            Ok(D::String(if cs == "_gbk" { crate::collations::gbk_text(s) } else { s.into() }))
         }, Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            if let Expr::Identifier(i) = expr
+                && i.quote_style.is_none()
+                && i.value.starts_with('@')
+                && !i.value.starts_with("@@")
+            {
+                // WAVE2_HOOK: return `Ok(crate::session::get_user_var(&i.value[1..]))` once sql-ddl-meta merges.
+                return Ok(D::Null);
+            }
             const CS: &[&str] = &["character_set_client", "character_set_connection", "character_set_results"];
             let is_v = |n: &str| CS.iter().any(|s| n.eq_ignore_ascii_case(s));
             let is_cs = matches!(expr, Expr::Identifier(i) if i.quote_style.is_none() && i.value.strip_prefix("@@").is_some_and(is_v))
@@ -1308,27 +1641,40 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
         Expr::IsUnknown(e) => Ok(D::Bool(ev(e)?.as_bool().is_none())),
         Expr::IsNotUnknown(e) => Ok(D::Bool(ev(e)?.as_bool().is_some())),
         Expr::Position { expr: sub, r#in: hay } => {
+            let col = try_pair_col(sub, hay, scope)?;
             let (sv, hv) = (ev(sub)?, ev(hay)?);
-            mysql::locate(&[sv, hv], pair_col(sub, hay, scope).is_case_insensitive())
+            mysql::locate(&[sv, hv], col.is_case_insensitive())
         },
         Expr::Extract { field, expr: i, .. } => crate::mysql_funcs::eval_extract(field, &ev(i)?),
         Expr::In { expr: t, target: InTarget::List(ls), negated: neg, .. } => {
-            ret_if!(let Expr::Tuple(f) = t.as_ref() => mysql::tuple_in(f, ls, *neg, (row, scope))); ret_if!(ls.is_empty() => Ok(D::Bool(*neg)));
-            let tv = ev(t)?; ret_if!(tv.is_null()); let (tc, mut has_null) = (expr_ci(t, scope), false); for item in ls {
-                let iv = ev(item)?; let eq = !iv.is_null() && cmp_d(&tv, &iv, comb_ci(tc, expr_ci(item, scope)).0) == O::Equal;
+            if let Expr::Tuple(f) = t.as_ref() {
+                for item in ls {
+                    if let Expr::Tuple(vals) = item && vals.len() == f.len() {
+                        for (fe, e) in f.iter().zip(vals) {
+                            let _ = try_pair_col(fe, e, scope)?;
+                        }
+                    }
+                }
+                return mysql::tuple_in(f, ls, *neg, (row, scope));
+            }
+            ret_if!(ls.is_empty() => Ok(D::Bool(*neg)));
+            let tv = ev(t)?; ret_if!(tv.is_null()); let (tc, mut has_null) = (try_expr_collation_info(t, scope)?, false); for item in ls {
+                let col = try_combine_collation_info(tc, try_expr_collation_info(item, scope)?)?.0;
+                let iv = ev(item)?; let eq = !iv.is_null() && cmp_d(&tv, &iv, col) == O::Equal;
                 ret_if!(eq => Ok(D::Bool(!*neg))); has_null |= iv.is_null();
             }
             Ok(iff!(has_null => D::Null => D::Bool(*neg)))
         }, Expr::In { .. } => Err(unsup("unmaterialized IN target")), Expr::Between { expr: t, negated, low: l, high: h } => {
-            let (tv, lv, hv) = (ev(t)?, ev(l)?, ev(h)?); let c = fold_ci(&[&**t, &**l, &**h], scope).0;
+            let c = try_fold_ci(&[&**t, &**l, &**h], scope)?.0;
+            let (tv, lv, hv) = (ev(t)?, ev(l)?, ev(h)?);
             let ge = (!tv.is_null() && !lv.is_null()).then(|| cmp_d(&tv, &lv, c) != O::Less);
             let le = (!tv.is_null() && !hv.is_null()).then(|| cmp_d(&tv, &hv, c) != O::Greater); Ok(m! { (ge, le) =>
                 (Some(false), _) | (_, Some(false)) => D::Bool(*negated), (Some(true), Some(true)) => D::Bool(!*negated), _ => D::Null,
             })
         }, Expr::Like { negated, expr: t, pattern: p, escape_char, .. }
         | Expr::ILike { negated, expr: t, pattern: p, escape_char, .. } => {
-            let col = pair_col(t, p, scope); let ci = matches!(expr, Expr::ILike { .. }) || col.is_case_insensitive();
-            let esc = m! { escape_char => None => Some('\\'), Some(ee) => {
+            let col = try_pair_col(t, p, scope)?; let ci = matches!(expr, Expr::ILike { .. }) || col.is_case_insensitive();
+            let esc = m! { escape_char => None => if no_backslash_escapes() { None } else { Some('\\') }, Some(ee) => {
                 let ed = ev(ee)?; ret_if!(ed.is_null());
                 let mut cs: Vec<char> = d_str(&ed).chars().collect(); ret_if!(cs.len() > 1 => Err(syn("ESCAPE argument must be a single character")));
                 cs.pop()
@@ -1338,18 +1684,51 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
                 let gw = crate::collations::general_weight; let txt: Vec<char> = ts.chars().map(gw).collect();
                 let pat = compile_like(ps.chars(), ('_', '%', esc), |o, c| o.push(LP::Lit(gw(c)))); like_loop_checked(&txt, &pat, |a, b| a == b)?
             } => sql_like_match_escape_checked(&ts, &ps, ci, esc)?); Ok(D::Bool(hit ^ *negated))
-        }, Expr::Convert { expr, charset: Some(cs), .. }
-            if object_name_last(cs).eq_ignore_ascii_case("gbk") => Ok(ev(expr)?
-            .to_string_lossy().map_or(D::Null, |t| D::String(crate::collations::gbk_text(&t)))),
-        Expr::RLike { negated, expr: e, pattern: p, .. } => {
+        }, Expr::Convert { expr, data_type, charset, .. } => {
+            if let Some(cs) = charset {
+                let _ = Col::default_for_charset(&object_name_last(cs))?;
+            }
+            let v = ev(expr)?;
+            if let Some(dt) = data_type {
+                eval_cast(v, dt)
+            } else if let Some(cs) = charset {
+                ret_if!(v.is_null());
+                let cs_name = object_name_last(cs);
+                let col = Col::default_for_charset(&cs_name)?;
+                Ok(match col.charset() {
+                    "binary" => v.cast_to(&DT::Blob)?,
+                    "gbk" => D::String(crate::collations::gbk_text(&d_str(&v))),
+                    "ascii" => D::String(d_str(&v).chars().map(|c| if c.is_ascii() { c } else { '?' }).collect()),
+                    "latin1" => D::String(d_str(&v).chars().map(|c| if (c as u32) <= 0xFF { c } else { '?' }).collect()),
+                    "utf8mb4" => {
+                        let s = match v {
+                            D::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
+                            other => d_str(&other),
+                        };
+                        if cs_name.eq_ignore_ascii_case("utf8") || cs_name.eq_ignore_ascii_case("utf8mb3") {
+                            D::String(s.chars().map(|c| if c <= '\u{FFFF}' { c } else { '?' }).collect())
+                        } else {
+                            D::String(s)
+                        }
+                    }
+                    _ => D::String(d_str(&v)),
+                })
+            } else {
+                Ok(v)
+            }
+        }, Expr::RLike { negated, expr: e, pattern: p, .. } => {
+            let ci = try_pair_col(e, p, scope)?.is_case_insensitive();
             let (Some(v), Some(pat)) = (ev(e)?.to_string_lossy(), ev(p)?.to_string_lossy()) else { return Ok(D::Null); };
-            let ci = pair_col(e, p, scope).is_case_insensitive(); Ok(D::Bool(mysql::compiled_regex(pat, ci)?.is_match(&v) ^ *negated))
-        }, Expr::Cast { expr: i, data_type, .. } => ev(i)?.cast_to(&sql_type_to_data_type(data_type)?),
+            Ok(D::Bool(mysql::compiled_regex(pat, ci)?.is_match(&v) ^ *negated))
+        }, Expr::Cast { expr: i, data_type, .. } => eval_cast(ev(i)?, data_type),
         Expr::Case { operand, conditions, else_result, .. } => {
-            let op = operand.as_deref().map(|o| ev(o).map(|v| (v, expr_ci(o, scope)))).transpose()?; for cw in conditions {
+            let op = operand.as_deref().map(|o| Ok::<_, DbError>((ev(o)?, try_expr_collation_info(o, scope)?))).transpose()?;
+            for cw in conditions {
                 let cv = ev(&cw.condition)?; let hit = m! { &op =>
-                    Some((ov, oc)) => !ov.is_null() && !cv.is_null() && cmp_d(ov, &cv, comb_ci(*oc, expr_ci(&cw.condition, scope)).0)
-                            == O::Equal,
+                    Some((ov, oc)) => {
+                        let col = try_combine_collation_info(*oc, try_expr_collation_info(&cw.condition, scope)?)?.0;
+                        !ov.is_null() && !cv.is_null() && cmp_d(ov, &cv, col) == O::Equal
+                    },
                     None => cv.as_bool() == Some(true),
                 }; ret_if!(hit => ev(&cw.result));
             }
@@ -1360,8 +1739,8 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
         Expr::Ceil { expr: i, .. } => eval_floor_ceil(&ev(i)?, false, "CEIL"), Expr::Trim { expr: i, trim_where: tw, trim_what: what, .. } => {
             let v = ev(i)?; ret_if!(v.is_null()); let w = what.as_deref().map(ev).transpose()?; ret_if!(w.as_ref().is_some_and(D::is_null));
             let (s, ws) = (d_str(&v), w.as_ref().map(d_str)); let p = ws.as_deref();
-            let o = iff!(matches!(tw, Some(TW::Trailing)) => s.as_str() => p.map_or_else(|| s.trim_start(), |p| s.trim_start_matches(p)));
-            let o = iff!(matches!(tw, Some(TW::Leading)) => o => p.map_or_else(|| o.trim_end(), |p| o.trim_end_matches(p))); Ok(D::String(o.into()))
+            let o = iff!(matches!(tw, Some(TW::Trailing)) => s.as_str() => p.map_or_else(|| s.trim_start_matches(' '), |p| s.trim_start_matches(p)));
+            let o = iff!(matches!(tw, Some(TW::Leading)) => o => p.map_or_else(|| o.trim_end_matches(' '), |p| o.trim_end_matches(p))); Ok(D::String(o.into()))
         }, Expr::Function(func) => eval_function(func, row, scope), other => Err(unsup(format!("unsupported expression: {other}"))),
     }
 }
@@ -1400,6 +1779,7 @@ fns! {
 }
 pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: Collation) -> DbResult<Datum> {
     m! { op => BO::And | BO::Or => return Ok(logic_3vl(matches!(op, BO::Or), lv.as_bool(), rv.as_bool())),
+        BO::StringConcat if !pipes_as_concat() => return Ok(logic_3vl(true, lv.as_bool(), rv.as_bool())),
         BO::Spaceship => return Ok(D::Bool((lv.is_null() && rv.is_null())
             || (!lv.is_null() && !rv.is_null() && try_cmp_json_array_scalar(lv, &BO::Eq, rv).unwrap_or_else(|| cmp_d(lv, rv, eff_col) == O::Equal)))),
         BO::Arrow | BO::LongArrow => return eval_json_arrow(lv, rv, matches!(op, BO::LongArrow)), _ => {},
@@ -1409,7 +1789,10 @@ pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: C
         BO::Plus | BO::Minus | BO::Multiply | BO::Divide | BO::Modulo => eval_arithmetic(lv, op, rv), BO::MyIntegerDivide => {
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("DIV expects numeric operand")); let (a, b) = (bd(lv)?, bd(rv)?);
             chk_wdec(&a, "DIV")?; chk_wdec(&b, "DIV")?;
-            if b == 0 { return if crate::session::div_by_zero_returns_null() { Ok(D::Null) } else { Err(DbError::DivisionByZero) }; }
+            if b == 0 {
+                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1365, "Division by 0"))
+                return Ok(D::Null);
+            }
             ret_if!(a == 0 => Ok(D::Int64(0)));
             let id = |x: &BigDecimal| x.digits() as i128 - i128::from(x.fractional_digit_count()); let est = id(&a) - id(&b);
             ret_if!(est > 22 => Err(oor("DIV result out of range"))); ret_if!(est < -1 => Ok(D::Int64(0)));
@@ -1433,6 +1816,11 @@ fn eval_tuple_cmp(ls: &[Expr], op: &BO, rs: &[Expr], row: &[D], s: &RowScope) ->
     let mut saw_null = false;
     for (le, re) in ls.iter().zip(rs.iter()) {
         let (lv, rv) = (eval_expr(le, row, s)?, eval_expr(re, row, s)?);
+        let col = if (lv.as_str().is_some() && rv.as_str().is_some()) || (has_explicit_collate(le) && has_explicit_collate(re)) {
+            try_pair_col(le, re, s)?
+        } else {
+            Col::Utf8mb4Bin
+        };
         if lv.is_null() || rv.is_null() {
             if null_safe {
                 if lv.is_null() && rv.is_null() { continue; }
@@ -1442,7 +1830,6 @@ fn eval_tuple_cmp(ls: &[Expr], op: &BO, rs: &[Expr], row: &[D], s: &RowScope) ->
             if matches!(op, BO::Lt | BO::LtEq | BO::Gt | BO::GtEq) { return Ok(D::Null); }
             continue;
         }
-        let col = if lv.as_str().is_some() && rv.as_str().is_some() { pair_col(le, re, s) } else { Col::Utf8mb4Bin };
         let ord = cmp_d(&lv, &rv, col);
         if ord != O::Equal {
             return Ok(match op {
@@ -1456,19 +1843,22 @@ fn eval_tuple_cmp(ls: &[Expr], op: &BO, rs: &[Expr], row: &[D], s: &RowScope) ->
     Ok(D::Bool(matches!(op, BO::Eq | BO::Spaceship | BO::LtEq | BO::GtEq)))
 }
 fn apply_binary_lhs(lv: D, l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
-    if matches!(op, BO::And | BO::Or) {
-        let (is_or, lb) = (matches!(op, BO::Or), lv.as_bool());
-        ret_if!(lb == Some(is_or) => Ok(D::Bool(is_or)));
-        return Ok(logic_3vl(is_or, lb, eval_expr(r, row, s)?.as_bool()));
+    let is_logic_or = matches!(op, BO::Or) || (matches!(op, BO::StringConcat) && !pipes_as_concat());
+    if matches!(op, BO::And) || is_logic_or {
+        let lb = lv.as_bool();
+        ret_if!(lb == Some(is_logic_or) => Ok(D::Bool(is_logic_or)));
+        return Ok(logic_3vl(is_logic_or, lb, eval_expr(r, row, s)?.as_bool()));
     }
     if let (Expr::Interval(iv), BO::Plus | BO::Minus) = (r, op) {
         let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
         return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, matches!(op, BO::Minus));
     }
     let rv = eval_expr(r, row, s)?;
-    // P2-3: skip AST collation walk unless both operands are strings/enums in a comparison.
-    let cmp = lv.as_str().is_some() && rv.as_str().is_some() && (is_cmp_op(op) || matches!(op, BO::Spaceship));
-    eval_binary_datum(&lv, op, &rv, iff!(cmp => pair_col(l, r, s) => Col::Utf8mb4Bin))
+    // P2-3: skip AST collation walk unless both operands are strings/enums or explicitly collated in a comparison.
+    let cmp = (is_cmp_op(op) || matches!(op, BO::Spaceship))
+        && ((lv.as_str().is_some() && rv.as_str().is_some()) || (has_explicit_collate(l) && has_explicit_collate(r)));
+    let eff_col = if cmp { try_pair_col(l, r, s)? } else { Col::Utf8mb4Bin };
+    eval_binary_datum(&lv, op, &rv, eff_col)
 }
 fn eval_binary_op_single(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
     if let (Expr::Interval(iv), BO::Plus) = (l, op) {
@@ -1521,15 +1911,51 @@ macro_rules! chk_arith {
     }};
 }
 pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<Datum> {
-    let div0 = || if crate::session::div_by_zero_returns_null() { Ok(D::Null) } else { Err(DbError::DivisionByZero) };
+    let div0 = || -> DbResult<Datum> {
+        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1365, "Division by 0"))
+        Ok(D::Null)
+    };
     let as_f = |d: &D| { d.as_f64().ok_or_else(|| typ(format!("non-numeric operand {d:?}"))) }; let fop = |a: f64, b: f64| {
         m! { op => BO::Plus => Ok(D::Float64(a + b)), BO::Minus => Ok(D::Float64(a - b)),
             BO::Multiply => Ok(D::Float64(a * b)), BO::Divide if b != 0.0 => Ok(D::Float64(a / b)), BO::Modulo if b != 0.0 => Ok(D::Float64(a % b)),
             BO::Divide | BO::Modulo => div0(), _ => unreachable!(),
         }
     }; let is_dm = matches!(op, BO::Divide | BO::Modulo); m! { (lv, rv) => (D::Int64(a), D::Int64(b)) => {
-            ret_if!(*b == 0 && is_dm => div0()); chk_arith!(a, *b, op, Int64, "BIGINT", Ok(D::Float64(*a as f64 / *b as f64)))
-        }, (D::Float64(_), _) | (_, D::Float64(_)) => fop(as_f(lv)?, as_f(rv)?), (D::WideDecimal(_), _) | (_, D::WideDecimal(_))
+            ret_if!(*b == 0 && is_dm => div0());
+            if matches!(op, BO::Modulo) && *a == i64::MIN && *b == -1 {
+                return Ok(D::Int64(0));
+            }
+            chk_arith!(a, *b, op, Int64, "BIGINT", {
+                let da = Decimal::from(*a);
+                let db = Decimal::from(*b);
+                if let Some(q) = da.checked_div(db) {
+                    let mut rounded = q.round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+                    rounded.rescale(4);
+                    Ok(D::Decimal(rounded))
+                } else {
+                    let q = (BigDecimal::from(*a) / BigDecimal::from(*b)).with_scale_round(4, RM::HalfUp);
+                    Ok(D::exact_decimal(q))
+                }
+            })
+        }, (D::Float64(_), _) | (_, D::Float64(_)) => fop(as_f(lv)?, as_f(rv)?),
+        (D::UInt64(_), D::UInt64(_) | D::Int64(_) | D::Bool(_)) | (D::Int64(_) | D::Bool(_), D::UInt64(_))
+            if matches!(op, BO::Minus) => {
+            let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required"));
+            let (a, b) = (bd(lv)?, bd(rv)?);
+            chk_wdec(&a, "DECIMAL")?; chk_wdec(&b, "DECIMAL")?;
+            let out = a - b;
+            if !no_unsigned_subtraction() {
+                if out < BigDecimal::from(0) {
+                    return Err(oor("BIGINT UNSIGNED value is out of range"));
+                }
+                if let Some(u) = out.to_u64() {
+                    return Ok(D::UInt64(u));
+                }
+            } else if let Some(i) = out.to_i64() {
+                return Ok(D::Int64(i));
+            }
+            Ok(D::exact_decimal(out))
+        }, (D::WideDecimal(_), _) | (_, D::WideDecimal(_))
         | (D::UInt64(_), _) | (_, D::UInt64(_)) => {
             const MAX_W: u64 = 100;
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required")); let (a, b) = (bd(lv)?, bd(rv)?);
@@ -1780,20 +2206,70 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         args.push(v);
     }
     let micros = || { crate::qos::STATEMENT_MICROS.try_with(|&u| u).unwrap_or_else(|_| Utc::now().timestamp_micros()) }; let n = name.as_str();
-    m! { n => "JSON_MERGE_PRESERVE" | "JSON_PRETTY" => crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
+    m! { n => "JSON_MERGE_PRESERVE" | "JSON_PRETTY" | "JSON_ARRAY_INSERT" | "JSON_STORAGE_SIZE" =>
+            crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
         n if n.starts_with("JSON_") || n == "__JSON_MEMBER_OF" => eval_json_fn(n, &args),
         "VERSION" => iff!(matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty())
             => Ok(D::String(crate::info_schema::MYSQL_VERSION.into())) => Err(sem("VERSION takes no arguments"))),
+        "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
+            if !ae.is_empty() { return Err(sem(format!("{n} takes no arguments"))); }
+            // WAVE2_HOOK: read `session::client_user()` when available in session.rs.
+            let p = EXPR_SESSION_CTX.try_with(|c| c.principal.clone()).unwrap_or_else(|_| "default".into());
+            let uh = if p.contains('@') { p } else { format!("{p}@%") };
+            Ok(D::String(uh))
+        },
+        "CONNECTION_ID" => {
+            if !ae.is_empty() { return Err(sem("CONNECTION_ID takes no arguments")); }
+            // WAVE2_HOOK: read `session::conn_id()` when available in session.rs.
+            let cid = EXPR_SESSION_CTX.try_with(|c| c.conn_id).unwrap_or(1);
+            Ok(D::UInt64(cid))
+        },
+        "ROW_COUNT" => {
+            if !ae.is_empty() { return Err(sem("ROW_COUNT takes no arguments")); }
+            // WAVE2_HOOK: read `session::last_affected_rows()` when available in session.rs.
+            let rc = EXPR_SESSION_CTX.try_with(|c| c.last_row_count).unwrap_or(-1);
+            Ok(D::Int64(rc))
+        },
+        "CHARSET" | "COLLATION" | "COERCIBILITY" => {
+            req_args(&args, 1, n)?;
+            let (col, co) = try_expr_collation_info(ae[0], scope)?;
+            if n == "COERCIBILITY" {
+                let is_null_lit = matches!(ae[0], Expr::Value(v) if matches!(v.value, Value::Null));
+                let is_sys_fn = matches!(ae[0], Expr::Function(f) if matches!(
+                    object_name_last(&f.name).to_ascii_uppercase().as_str(),
+                    "VERSION" | "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE" | "SCHEMA"
+                ));
+                let code: i64 = if is_null_lit {
+                    6
+                } else if co == Co::Explicit {
+                    0
+                } else if co == Co::Column {
+                    2
+                } else if is_sys_fn {
+                    3
+                } else if matches!(&args[0], D::String(_) | D::Enum(..) | D::Bytes(_)) {
+                    4
+                } else {
+                    5
+                };
+                return Ok(D::Int64(code));
+            }
+            let is_bin_val = matches!(&args[0], D::Bytes(_))
+                || (co == Co::Default && !matches!(&args[0], D::String(_) | D::Enum(..)));
+            let eff = if is_bin_val { Col::Binary } else { col };
+            Ok(D::String(if n == "CHARSET" { eff.charset() } else { eff.sql_name() }.into()))
+        },
+        // WAVE2_HOOK: wire `session::get_lock_async()` for timeout > 0 and `session::is_free_lock`/`is_used_lock`/`release_all_locks`.
         "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(n == "GET_LOCK", &args), "HEX" => m! { args.as_slice() =>
             [D::Null] => Ok(D::Null), [D::Bytes(b)] => chk_str_len(b.len().saturating_mul(2), "HEX").map(|()| D::String(hex::encode_upper(b))),
             [D::String(s)] => chk_str_len(s.len().saturating_mul(2), "HEX").map(|()| D::String(hex::encode_upper(s))),
             [v] => v.as_i64().map(|x| x as u64).or_else(|| v.as_decimal()?.to_u64())
                 .map(|x| D::String(format!("{x:X}"))).ok_or_else(|| typ("invalid HEX argument")),
             _ => Err(sem("HEX requires one argument")),
-        }, "LOCATE" => req_args(&args, 2, n).and_then(|()| mysql::locate(&args, pair_col(ae[0], ae[1], scope).is_case_insensitive())),
-        "NULLIF" => req_args(&args, 2, n).map(|()| {
-            let (c, a, b) = (pair_col(ae[0], ae[1], scope), &args[0], &args[1]); let eq = !a.is_null() && !b.is_null() && cmp_d(a, b, c) == O::Equal;
-            iff!(eq => D::Null => a.clone())
+        }, "LOCATE" => req_args(&args, 2, n).and_then(|()| mysql::locate(&args, try_pair_col(ae[0], ae[1], scope)?.is_case_insensitive())),
+        "NULLIF" => req_args(&args, 2, n).and_then(|()| {
+            let (c, a, b) = (try_pair_col(ae[0], ae[1], scope)?, &args[0], &args[1]); let eq = !a.is_null() && !b.is_null() && cmp_d(a, b, c) == O::Equal;
+            Ok(iff!(eq => D::Null => a.clone()))
         }), "CONCAT" => iff!(args.iter().any(D::is_null) => Ok(D::Null) => eval_concat(&args, None, n)),
         "CONCAT_WS" => iff!(args.first().is_none_or(D::is_null) => Ok(D::Null) => {
             let sep = d_cow(&args[0]).unwrap_or_default(); eval_concat(&args[1..], Some(&sep), n)
@@ -1803,7 +2279,7 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
             } as i64)))),
         "LOWER" | "LCASE" => unary_nn(&args, |a| Ok(D::String(d_str(a).to_lowercase()))),
         "UPPER" | "UCASE" => unary_nn(&args, |a| Ok(D::String(d_str(a).to_uppercase()))),
-        "TRIM" => unary_nn(&args, |a| Ok(D::String(d_str(a).trim().into()))), "SUBSTRING" | "SUBSTR" => req_args(&args, 2, n)
+        "TRIM" => unary_nn(&args, |a| Ok(D::String(d_str(a).trim_matches(' ').into()))), "SUBSTRING" | "SUBSTR" => req_args(&args, 2, n)
             .and_then(|()| eval_substring(&args[0], &args[1], args.get(2))),
         "ABS" => unary_nn(&args, |a| m! { a => D::Int64(i) => i.checked_abs().map(D::Int64).ok_or_else(|| oor("ABS(BIGINT) overflow")),
             D::WideDecimal(d) => Ok(D::WideDecimal(Box::new(d.abs()))), D::UInt64(u) => Ok(D::UInt64(*u)),
@@ -1811,13 +2287,15 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         }), "ROUND" => eval_round(&args),
         "FLOOR" | "CEIL" | "CEILING" => req_args(&args, 1, n).and_then(|()| eval_floor_ceil(&args[0], n == "FLOOR", n)),
         "NOW" | "CURRENT_TIMESTAMP" | "UTC_TIMESTAMP" => {
+            // WAVE2_HOOK: apply `session::time_zone()` offset for NOW()/CURRENT_TIMESTAMP() (UTC_TIMESTAMP stays UTC).
             let p = m! { args.as_slice() => [] => 0u32, [D::Int64(x @ 0..=6)] => *x as u32,
                 _ => return Err(sem(format!("{n} precision must be 0..6"))) };
             let u = 10_i64.pow(6 - p); Ok(D::Timestamp(micros() / u * u))
-        }, "UNIX_TIMESTAMP" => m! { args.first() => None => Ok(D::Int64(micros().div_euclid(1_000_000))), Some(D::Null) => Ok(D::Null),
-            Some(v) => v.cast_to(&DT::Timestamp).map(|t| iff!(let D::Timestamp(u) = t => D::Int64(u.div_euclid(1_000_000)) => unreachable!())),
+        }, "UNIX_TIMESTAMP" => {
+            // WAVE2_HOOK: pass `session::time_zone()` offset to `mysql_funcs::eval_unix_timestamp_tz` when session TZ is wired.
+            crate::mysql_funcs::eval_unix_timestamp(args.first())
         }, "GREATEST" | "LEAST" => {
-            ret_if!(args.iter().any(D::is_null)); let (c, it) = (fold_ci(&ae, scope).0, args.into_iter());
+            ret_if!(args.iter().any(D::is_null)); let (c, it) = (try_fold_ci(&ae, scope)?.0, args.into_iter());
             let f = |a: &D, b: &D| cmp_d(a, b, c); Ok(iff!(n == "GREATEST" => it.max_by(f) => it.min_by(f)).unwrap_or(D::Null))
         }, _ => crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
     }

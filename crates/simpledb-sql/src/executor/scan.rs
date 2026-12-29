@@ -5,7 +5,7 @@ pub(super) type CovMap = (Vec<OptU>, Vec<OptU>);
 fns! {
     pub(super) fn is_covering_lossless_col(col: &Col) -> bool {
         !col.generated.as_ref().is_some_and(|g| !g.stored) && match &col.data_type {
-                Dt::TinyInt | Dt::SmallInt | Dt::Int | Dt::BigInt
+                Dt::TinyInt | Dt::SmallInt | Dt::MediumInt | Dt::Int | Dt::BigInt
                 | Dt::UnsignedBigInt | Dt::Boolean | Dt::Date | Dt::DateTime
                 | Dt::Timestamp | Dt::TimestampFsp(_) => true, Dt::Varchar(_) | Dt::Text => !col.collation.normalizes_keys(), _ => false,
             }
@@ -88,19 +88,31 @@ fns! {
 }
 pub(super) type OrdIn<'a> = (Option<&'a [Obe]>, &'a StrSet, bool);
 fns! {
-    pub(super) fn ordered_ap(s: &Schema, sc: &Scope, base: Ap, (oe, sh, has_lim): OrdIn<'_>) -> (Ap, bool, bool) {
+    pub(super) fn ordered_ap(s: &Schema, sc: &Scope, base: Ap, ord_in: OrdIn<'_>) -> (Ap, bool, bool) {
+        ordered_ap_with_hints(s, sc, base, ord_in, None)
+    }
+    pub(super) fn ordered_ap_with_hints(
+        s: &Schema, sc: &Scope, base: Ap, (oe, sh, has_lim): OrdIn<'_>, hints: Option<&crate::planner::IndexHintFilter>,
+    ) -> (Ap, bool, bool) {
         let Some(oe) = oe.filter(|oe| !oe.is_empty()) else { return (base, false, false); };
         let Some(order_cols) = oe.iter().map(|o| {
                 let want_desc = matches!(o.options.sort, Some(OrderBySort::Desc));
                 let asc = !want_desc;
                 ret_if!(matches!(&o.expr, E::Identifier(id) if sh.contains(&lc(&id.value))) => None); let ci = try_resolve_col(&o.expr, sc)?;
-                let col = s.columns.get(ci)?; (!(matches!(col.data_type, Dt::Json | Dt::Enum(_))
+                let col = s.columns.get(ci)?; (!(matches!(col.data_type, Dt::Json)
                     || explicit_collation_conflicts(&o.expr, col.collation)
                     || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc))).then_some((ci, want_desc))
             }).collect::<Option<Vec<_>>>() else { return (base, false, false); };
         if let Some(reverse) = access_path_satisfies_order_dirs(s, &base, &order_cols) { return (base, reverse, true); }
         if has_lim && matches!(base, Ap::TableScan) {
-            for idx in s.indexes.iter().filter(|i| { i.state == Is::Ready && matches!(i.kind, Ik::BTree) && !i.has_prefix() && unique_btree_null_complete(s, i, 0) }) {
+            for idx in s.indexes.iter().filter(|i| {
+                i.state == Is::Ready
+                    && i.visible
+                    && hints.is_none_or(|h| h.allows_index(&i.name))
+                    && matches!(i.kind, Ik::BTree)
+                    && !i.has_prefix()
+                    && unique_btree_null_complete(s, i, 0)
+            }) {
                 let cand = Ap::IndexScan { index: idx.clone(), eq_prefix: Vec::new(), low: Rb::Unbounded, high: Rb::Unbounded };
                 if let Some(reverse) = access_path_satisfies_order_dirs(s, &cand, &order_cols) { return (cand, reverse, true); }
             }

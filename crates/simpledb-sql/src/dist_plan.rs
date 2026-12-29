@@ -137,6 +137,9 @@ fn has_unsup_sel_clause(q: &a::Query, sel: &a::Select) -> bool => q.fetch.is_som
     || !matches!(&sel.group_by, a::GroupByExpr::Expressions(_, m) if m.is_empty());
 pub(crate) fn query_has_agg(sel: &a::Select) -> bool => sel.projection.iter().filter_map(proj_expr).any(ex::expr_contains_agg)
     || sel.having.as_ref().is_some_and(ex::expr_contains_agg) || !matches!(sel.group_by, a::GroupByExpr::Expressions(ref v, _) if v.is_empty());
+/// Guard for the single-key `CompiledPointSql` fast path (called by `compile_point` and `dist_cell.rs`).
+/// General multi-partition DML (`ORDER BY`/`LIMIT`/`ON DUPLICATE KEY UPDATE`/`REPLACE`) is handled by
+/// `plan_inner` -> `DistributedUpsert` / `DistributedLimitedDml` / `DistributedInsertSelect`.
 pub(crate) fn check_write_shape(stmt: &St) -> DbResult<()> => {
     g!(e match stmt {
         St::Update(u) => u.limit.is_some() || !u.order_by.is_empty() || !u.table.joins.is_empty() || u.from.is_some() || u.returning.is_some(),
@@ -232,6 +235,9 @@ pub(crate) fn parse_agg_op(f: &a::Function) -> Option<Ao> => {
             ("COUNT", expr_sql) => Some(g!(m Ao::CountExpr => expr_sql, distinct: d)),
             ("SUM", expr_sql) => Some(g!(m Ao::Sum => expr_sql, distinct: d)), ("AVG", expr_sql) => Some(g!(m Ao::Avg => expr_sql, distinct: d)),
             ("MIN", expr_sql) if !d => Some(Ao::Min { expr_sql }), ("MAX", expr_sql) if !d => Some(Ao::Max { expr_sql }),
+            ("BIT_AND", expr_sql) if !d => Some(Ao::BitAnd { expr_sql }),
+            ("BIT_OR", expr_sql) if !d => Some(Ao::BitOr { expr_sql }),
+            ("BIT_XOR", expr_sql) if !d => Some(Ao::BitXor { expr_sql }),
             ("GROUP_CONCAT", expr_sql) => {
                 let mut sep = ",".to_string();
                 for cl in &l.clauses {

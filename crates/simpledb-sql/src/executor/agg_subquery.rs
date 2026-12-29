@@ -7,8 +7,78 @@ fns! {
     }
     pub(super) fn vis_binds<'a>(sc: &'a Scope, q: Option<&'a str>) -> impl Iterator<Item = &'a ColumnBinding> {
         sc.bindings.iter().filter(move |b| {
-            b.col_name != "_rowid" && !b.col_name.starts_with("__win_") && q.is_none_or(|t| b.table_alias.as_deref().is_some_and(|a| eq_ci(a, t)))
+            let hidden_using = b.col_name.starts_with('\0');
+            b.col_name != "_rowid"
+                && !b.col_name.starts_with("__win_")
+                && match q {
+                    None => !hidden_using,
+                    Some(t) => b.table_alias.as_deref().is_some_and(|a| eq_ci(a, t)),
+                }
         })
+    }
+    pub(super) fn validate_only_full_group_by(
+        sel: &Select,
+        ge: &[E],
+        pexprs: &[E],
+        oe: Option<&[Obe]>,
+        sc: &Scope,
+        fd_cols: &HashSet<usize>,
+    ) -> Res<()> {
+        if !crate::expr::only_full_group_by() {
+            return Ok(());
+        }
+        let mut grouped_cols: HashSet<usize> = fd_cols.clone();
+        let mut grouped_strs: HashSet<String> = HashSet::new();
+        for g in ge {
+            if let Some(ci) = try_resolve_col(g, sc) {
+                grouped_cols.insert(ci);
+            }
+            grouped_strs.insert(g.to_string().to_ascii_lowercase());
+        }
+        let check_expr = |expr: &E| -> Res<()> {
+            let mut clone = expr.clone();
+            expr_visit_no_subquery_mut(&mut clone, &mut |sub| {
+                if let E::Function(f) = sub && f.over.is_none() {
+                    let u = obj_uc(&f.name);
+                    if is_agg_fn_name(&u) || u == "GROUPING" {
+                        return Ok(false);
+                    }
+                }
+                if ge.iter().any(|g| g == sub)
+                    || (!ge.is_empty() && grouped_strs.contains(&sub.to_string().to_ascii_lowercase()))
+                {
+                    return Ok(false);
+                }
+                if matches!(sub, E::Identifier(_) | E::CompoundIdentifier(_))
+                    && let Some(ci) = try_resolve_col(sub, sc)
+                    && !grouped_cols.contains(&ci)
+                {
+                    return Err(sem_err!(
+                        "Expression '{sub}' is not in GROUP BY clause and contains nonaggregated column '{sub}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+                    ));
+                }
+                Ok(true)
+            })
+        };
+        for pe in pexprs {
+            check_expr(pe)?;
+        }
+        if let Some(hv) = &sel.having {
+            check_expr(hv)?;
+        }
+        if let Some(obs) = oe {
+            for o in obs {
+                if order_pos(&o.expr).is_some() { continue; }
+                // Skip pure alias references already checked in projection.
+                if let E::Identifier(id) = &o.expr
+                    && sel.projection.iter().any(|it| select_item_name(it).is_some_and(|n| eq_ci(&n, &id.value)))
+                {
+                    continue;
+                }
+                check_expr(&o.expr)?;
+            }
+        }
+        Ok(())
     }
 }
 items! {
@@ -32,8 +102,9 @@ items! {
                         let q = match item {
                             Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(o), _) => Some(object_name_last(o)), _ => None,
                         }; for b in vis_binds(sc, q.as_deref()) {
-                            ob.push(ColumnBinding { index: cols.len(), ..b.clone() }); coercs.push(Coerc::Column);
-                            let dt = ts.get(b.index).map_or_else(|| "VARCHAR".into(), ToString::to_string); cols.push(col_meta(&b.col_name, dt));
+                            let clean_name = b.col_name.strip_prefix('\0').unwrap_or(&b.col_name).to_owned();
+                            ob.push(ColumnBinding { index: cols.len(), col_name: clean_name.clone(), ..b.clone() }); coercs.push(Coerc::Column);
+                            let dt = ts.get(b.index).map_or_else(|| "VARCHAR".into(), ToString::to_string); cols.push(col_meta(clean_name, dt));
                             specs.push(Spec::Col(b.index));
                         }
                     }
@@ -109,6 +180,21 @@ items! {
                 coercs.push(coerc); cols.push(col_meta(n, "ANY")); pexprs.push(e);
             }
             let out_sc = Scope { bindings: ob };
+            // Enforce ONLY_FULL_GROUP_BY when enabled in sql_mode (supporting PK functional dependency).
+            if crate::expr::only_full_group_by() {
+                let mut fd_cols: HashSet<usize> = HashSet::new();
+                if sel.from.len() == 1 && sel.from[0].joins.is_empty()
+                    && let Ok(Some((schema, _))) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await
+                    && !schema.has_implicit_rowid && !schema.primary_key.is_empty()
+                {
+                    let pk_indices = schema.pk_col_indices();
+                    let g_set: HashSet<usize> = ge.iter().filter_map(|g| try_resolve_col(g, sc)).collect();
+                    if pk_indices.iter().all(|pi| g_set.contains(pi)) {
+                        for i in 0..schema.columns.len() { fd_cols.insert(i); }
+                    }
+                }
+                validate_only_full_group_by(sel, ge, &pexprs, oe, sc, &fd_cols)?;
+            }
             // BUG-116: Even when `rows` is empty under GROUP BY, validate column references in scope.
             if rows.is_empty() && !ge.is_empty() && !sc.bindings.is_empty() {
                 for e in ge.iter().chain(&pexprs) {
@@ -294,6 +380,9 @@ items! {
                         if let Some(a) = alias && !a.columns.is_empty()
                         { cols.extend(table_alias_cols(a)); } else { cols.extend(self.query_cols(subquery, ectes, depth + 1).await); }
                     }
+                    Tf::JsonTable { columns, .. } => {
+                        cols.extend(json_table_col_names(columns).into_iter().map(|c| lc(&c)));
+                    }
                     _ => {}
                 }
             }
@@ -408,9 +497,67 @@ items! {
                     E::Exists { subquery, negated } => {
                         let q = self.exec_sq(*subquery, o, true).await?; Ok(E::Value(Value::Boolean(!q.out.rows.is_empty() ^ negated).into()))
                     }
+                    E::BinaryOp { left, op, right }
+                        if matches!(op, Bo::Eq | Bo::NotEq | Bo::Lt | Bo::LtEq | Bo::Gt | Bo::GtEq | Bo::Spaceship)
+                            && ((matches!(left.as_ref(), E::Tuple(_)) && matches!(right.as_ref(), E::Subquery(_)))
+                                || (matches!(right.as_ref(), E::Tuple(_)) && matches!(left.as_ref(), E::Subquery(_)))
+                                || (matches!(left.as_ref(), E::Subquery(_)) && matches!(right.as_ref(), E::Subquery(_)))) =>
+                    {
+                        let mat_row_sq = |sq: Box<Query>, want_w: Option<usize>| async move {
+                            let q = self.exec_sq(*sq, o, false).await?;
+                            let w = q.out.columns.len();
+                            if let Some(ew) = want_w {
+                                ensure!(w == ew, sem_err!("Operand should contain {ew} column(s)"));
+                            }
+                            ensure!(q.out.rows.len() <= 1, DbError::SubqueryMoreThanOneRow);
+                            if w == 1 && want_w.is_none() {
+                                let (c, k) = qcol(&q, 0);
+                                Ok(wrap_scalar_lit(q.out.rows.first().and_then(|r| r.first()).unwrap_or(&D::Null), c, k))
+                            } else {
+                                let elems: Vec<E> = if let Some(row) = q.out.rows.first() {
+                                    (0..w).map(|j| {
+                                        let (c, k) = qcol(&q, j);
+                                        wrap_scalar_lit(row.get(j).unwrap_or(&D::Null), c, k)
+                                    }).collect()
+                                } else {
+                                    vec![null_expr(); w]
+                                };
+                                Ok(E::Tuple(elems))
+                            }
+                        };
+                        let (ml, mr) = match (*left, *right) {
+                            (E::Tuple(ls), E::Subquery(sq)) => {
+                                let w = ls.len();
+                                let mut mls = Vec::with_capacity(w);
+                                for le in ls { mls.push(self.mat_sq(le, o, is).await?); }
+                                let r_tup = mat_row_sq(sq, Some(w)).await?;
+                                (E::Tuple(mls), r_tup)
+                            }
+                            (E::Subquery(sq), E::Tuple(rs)) => {
+                                let w = rs.len();
+                                let l_tup = mat_row_sq(sq, Some(w)).await?;
+                                let mut mrs = Vec::with_capacity(w);
+                                for re in rs { mrs.push(self.mat_sq(re, o, is).await?); }
+                                (l_tup, E::Tuple(mrs))
+                            }
+                            (E::Subquery(lsq), E::Subquery(rsq)) => {
+                                let l_res = mat_row_sq(lsq, None).await?;
+                                let lw = match &l_res { E::Tuple(v) => Some(v.len()), _ => Some(1) };
+                                let r_res = mat_row_sq(rsq, lw).await?;
+                                let r_eff = match (&l_res, r_res) {
+                                    (E::Tuple(_), r) => r,
+                                    (_, E::Tuple(mut v)) if v.len() == 1 => v.pop().unwrap(),
+                                    (_, r) => r,
+                                };
+                                (l_res, r_eff)
+                            }
+                            _ => unreachable!(),
+                        };
+                        Ok(E::BinaryOp { left: Box::new(ml), op, right: Box::new(mr) })
+                    }
                     E::Subquery(sq) => {
                         let q = self.exec_sq(*sq, o, false).await?; ensure!(q.out.columns.len() == 1, sem_err!("Operand should contain 1 column(s)"));
-                        ensure!(q.out.rows.len() <= 1, sem_err!("scalar subquery returned more than 1 row")); let (c, k) = qcol(&q, 0);
+                        ensure!(q.out.rows.len() <= 1, DbError::SubqueryMoreThanOneRow); let (c, k) = qcol(&q, 0);
                         Ok(wrap_scalar_lit(q.out.rows.first().and_then(|r| r.first()).unwrap_or(&D::Null), c, k))
                     }
                     E::Case { case_token, end_token, operand, conditions, else_result } => {
@@ -469,7 +616,15 @@ items! {
                     }
                     _ => {
                         let mut slots = Vec::new(); extract_tagged(&mut e, "__smdb_mat_", &mut slots, |s| {
-                            let t = matches!(
+                            let is_row_sq_cmp = matches!(
+                                s,
+                                E::BinaryOp { left, op, right }
+                                    if matches!(op, Bo::Eq | Bo::NotEq | Bo::Lt | Bo::LtEq | Bo::Gt | Bo::GtEq | Bo::Spaceship)
+                                        && ((matches!(left.as_ref(), E::Tuple(_)) && matches!(right.as_ref(), E::Subquery(_)))
+                                            || (matches!(right.as_ref(), E::Tuple(_)) && matches!(left.as_ref(), E::Subquery(_)))
+                                            || (matches!(left.as_ref(), E::Subquery(_)) && matches!(right.as_ref(), E::Subquery(_))))
+                            );
+                            let t = is_row_sq_cmp || matches!(
                                 s, E::Subquery(_) | E::Exists { .. } | E::Case { .. } | E::In { target: InTarget::Subquery(_),.. }
                                     | E::AnyOp { .. } | E::AllOp { .. }
                             ) || matches!(s, E::Function(f) if is_short_circuit_fn(f))
@@ -627,12 +782,42 @@ items! {
                 fname.as_str(),
                 "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
                     | "GROUP_CONCAT" | "ANY_VALUE" | "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP"
-                    | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+                    | "VARIANCE" | "VAR_POP" | "VAR_SAMP" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
             );
             ensure!(ok, unsup!("aggregate {fname}")); if is_wc {
                 ensure!(fname == "COUNT" && !distinct && raw_len == 1, DbError::SyntaxError(format!("invalid wildcard argument in {fname}()")));
             }
             let filter = f.filter.as_deref();
+            if matches!(fname.as_str(), "BIT_AND" | "BIT_OR" | "BIT_XOR") {
+                ensure!(arg_exprs.len() == 1 && raw_len == 1, DbError::SyntaxError(format!("{fname}() requires 1 argument")));
+                let mut acc: u64 = if fname == "BIT_AND" { u64::MAX } else { 0 };
+                let mut seen: Option<HashSet<u64>> = distinct.then(HashSet::new);
+                for (idx, r) in self.1.iter().enumerate() {
+                    self.0.0.tick(idx)?;
+                    if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
+                    let v = self.0.eval_mat(arg_exprs[0], r, self.2).await?;
+                    cont_if!(v.is_null());
+                    let u = match &v {
+                        D::UInt64(u) => *u,
+                        D::Int64(i) => *i as u64,
+                        D::Bool(b) => u64::from(*b),
+                        other => other.as_i64().map(|i| i as u64)
+                            .or_else(|| other.as_f64().map(|f| f.round() as i64 as u64))
+                            .unwrap_or(0),
+                    };
+                    if let Some(ref mut s) = seen {
+                        if !s.insert(u) { continue; }
+                        self.0.0.charge_mem(16)?;
+                    }
+                    match fname.as_str() {
+                        "BIT_AND" => acc &= u,
+                        "BIT_OR" => acc |= u,
+                        "BIT_XOR" => acc ^= u,
+                        _ => unreachable!(),
+                    }
+                }
+                return Ok(D::UInt64(acc));
+            }
             if fname == "GROUP_CONCAT" {
                 ensure!(!arg_exprs.is_empty() && arg_exprs.len() == raw_len, DbError::SyntaxError("GROUP_CONCAT() requires at least 1 argument".into()));
                 let (mut sep, mut ob_exprs) = (",".to_string(), Vec::<&Obe>::new());
@@ -650,8 +835,9 @@ items! {
                 }
                 let ob_colls: Vec<Coll> = ob_exprs.iter().map(|o| expr_collation(&o.expr, self.2)).collect();
                 let ob_dirs: Vec<(bool, Option<bool>)> = ob_exprs.iter().map(|o| (!matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first)).collect();
+                let gc_col = arg_exprs.iter().fold((Coll::Utf8mb4Bin, Coerc::Default), |a, e| combine_collation_info(a, expr_collation_info(e, self.2))).0;
                 let mut entries: Vec<(String, Vec<D>)> = Vec::new();
-                let mut seen: HashSet<String> = HashSet::new();
+                let mut seen: HashSet<EqKey> = HashSet::new();
                 let d_to_str = |v: &D| -> String {
                     match v {
                         D::String(s) | D::Enum(_, s) => s.clone(),
@@ -670,7 +856,8 @@ items! {
                     }
                     cont_if!(any_null);
                     if distinct {
-                        if !seen.insert(piece.clone()) { continue; }
+                        let dk = EqKey::from_datum(&D::String(piece.clone()), gc_col);
+                        if !seen.insert(dk) { continue; }
                         self.0.0.charge_mem(piece.len() as u64 + 32)?;
                     }
                     let mut ok_vals = Vec::with_capacity(ob_exprs.len());
@@ -684,6 +871,7 @@ items! {
                     entries.sort_by(|a, b| cmp_key_vecs(&a.1, &b.1, &ob_dirs, &ob_colls));
                 }
                 let mut res = String::new();
+                // WAVE2_HOOK: cap result length to `session::group_concat_max_len()` with warning 1260.
                 for (i, (s, _)) in entries.into_iter().enumerate() {
                     let add_len = (if i > 0 { sep.len() } else { 0 }).saturating_add(s.len());
                     ensure!(res.len().saturating_add(add_len) <= 16 * 1024 * 1024, DbError::QueryLimitExceeded("GROUP_CONCAT exceeded 16 MiB limit".into()));
@@ -811,7 +999,7 @@ items! {
                 let mut v = self.0.eval_mat(arg.unwrap(), r, self.2).await?; if matches!(fname.as_str(), "SUM" | "AVG") && let D::Jsonb(ref j) = v
                     && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none()
                 { v = j.as_ref().to_datum(); }
-                cont_if!(v.is_null()); if distinct && !matches!(fname.as_str(), "MIN" | "MAX") {
+                cont_if!(v.is_null() && fname != "JSON_ARRAYAGG"); if distinct && !matches!(fname.as_str(), "MIN" | "MAX") {
                     let hit_exact = update_exact_col_flags(std::slice::from_ref(&v), &[arg_col], &mut dflags);
                     if !exact_single && hit_exact {
                         exact_single = true; seen = None;
@@ -945,7 +1133,7 @@ fns! {
 }
 items! {
     #[derive(Clone, Copy)]
-    pub(super) struct OuterBind<'a>(QEnv<'a>, &'a [D], &'a Scope, &'a std::sync::atomic::AtomicUsize); impl<'a> OuterBind<'a> {
+    pub(super) struct OuterBind<'a>(pub(super) QEnv<'a>, pub(super) &'a [D], pub(super) &'a Scope, pub(super) &'a std::sync::atomic::AtomicUsize); impl<'a> OuterBind<'a> {
         fn resolve(self, tbl: Option<&str>, col: &str) -> Res<Option<E>> {
             let Some(idx) = self.2.resolve(tbl, col).ok() else { return Ok(None); }; let Some(v) = self.1.get(idx) else { return Ok(None); };
             let add = datum_ast_bytes(v); let next = self.3.load(std::sync::atomic::Ordering::Relaxed).saturating_add(add); ensure!(
@@ -995,9 +1183,23 @@ items! {
                         cols.extend(self.0.from_cols(&sel.from, ec, 0).await);
                         // BUG-104: derived tables live in outer query's scope (pa, pc).
                         for twj in &mut sel.from {
-                            if let Tf::Derived { subquery, .. } = &mut twj.relation { self.query(subquery, (ec, pa, pc)).await?; }
+                            match &mut twj.relation {
+                                Tf::Derived { subquery, .. } => self.query(subquery, (ec, pa, pc)).await?,
+                                Tf::JsonTable { json_expr, .. } => self.expr(json_expr, (ec, pa, pc)).await?,
+                                _ => {}
+                            }
                             for j in &mut twj.joins {
-                                if let Tf::Derived { subquery, .. } = &mut j.relation { self.query(subquery, (ec, pa, pc)).await?; }
+                                match &mut j.relation {
+                                    Tf::Derived { subquery, lateral, .. } => {
+                                        if *lateral {
+                                            self.query(subquery, (ec, &aliases, &cols)).await?;
+                                        } else {
+                                            self.query(subquery, (ec, pa, pc)).await?;
+                                        }
+                                    }
+                                    Tf::JsonTable { json_expr, .. } => self.expr(json_expr, (ec, &aliases, &cols)).await?,
+                                    _ => {}
+                                }
                                 if let Some(e) = join_on_mut(&mut j.join_operator) { self.expr(e, (ec, &aliases, &cols)).await?; }
                             }
                         }
@@ -1015,7 +1217,7 @@ items! {
                 Ok(())
             })
         }
-        fn query<'b>(self, query: &'b mut Query, (ec, pa, pc): BindScope<'b>) -> BoxFut<'b, Res<()>>
+        pub(super) fn query<'b>(self, query: &'b mut Query, (ec, pa, pc): BindScope<'b>) -> BoxFut<'b, Res<()>>
         where
             'a: 'b,
         {

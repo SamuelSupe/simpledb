@@ -238,7 +238,8 @@ fns! {
         let mut counts = HashMap::new(); for f in from_factors(from) {
             let key = match f {
                 Tf::Table { name, alias, .. } => alias.as_ref().map_or_else(|| object_name_last(name), |a| ident_name(&a.name)),
-                Tf::Derived { alias: Some(a), .. } => ident_name(&a.name), _ => continue,
+                Tf::Derived { alias: Some(a), .. } | Tf::JsonTable { alias: Some(a), .. } => ident_name(&a.name),
+                _ => continue,
             }; *counts.entry(lc(&key)).or_insert(0) += 1;
         }
         counts
@@ -281,7 +282,11 @@ impl<'a> QEnv<'a> {
     afns! {
         /// Fast path for O(1) unfiltered single-table index MIN/MAX.
         async fn fast_single_agg(self, sel: &Select, lim: OptU) -> Res<Option<QueryOut>> {
-            ret_if!(sel.selection.is_some()); let Some((schema, alias_name)) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await?
+            ret_if!(sel.selection.is_some());
+            if let Tf::Table { index_directives, .. } = &sel.from[0].relation && !index_directives.is_empty() {
+                return Ok(None);
+            }
+            let Some((schema, alias_name)) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await?
             else { return Ok(None); }; let scope = table_scope(&schema, alias_name.as_deref());
             let (mut cols, mut ocols, mut ops) = (Vec::new(), Vec::new(), Vec::new()); for item in &sel.projection {
                 let (Some(E::Function(f)), Some(name)) = (select_item_expr(item), select_item_name(item)) else { return Ok(None); };
@@ -297,7 +302,7 @@ impl<'a> QEnv<'a> {
                 check_scan_limit(1, max_scan)?; let (pfx, s, e) = if pk0 == Some(ci) {
                     let p = self.0.row_pfx(schema.table_id); let end = pend(&p); (p.clone(), p, end)
                 } else if let Some(idx) = schema.indexes.iter().find(|i| {
-                    i.state == Is::Ready && matches!(i.kind, Ik::BTree) && !i.has_desc() && !i.has_prefix()
+                    i.state == Is::Ready && i.visible && matches!(i.kind, Ik::BTree) && !i.has_desc() && !i.has_prefix()
                         && unique_btree_null_complete(&schema, i, 1)
                         && i.columns.first().and_then(|c| schema.column_index(c)) == Some(ci)
                 }) {
@@ -313,6 +318,10 @@ impl<'a> QEnv<'a> {
         /// aggregates and `GROUP BY` queries (bypassing row materialization & async `AggCtx`).
         async fn fast_vec_group_agg(self, sel: &Select, group_exprs: &[E], ob: Option<&OrderBy>, off: usize, lim: OptU) -> Res<Option<QueryOut>> {
             ret_if!(self.1.is_some_and(|t| !t.write_buffer.is_empty()));
+            ret_if!(crate::expr::pad_char_to_full_length());
+            if let Tf::Table { index_directives, .. } = &sel.from[0].relation && !index_directives.is_empty() {
+                return Ok(None);
+            }
             ret_if!(sel.having.as_ref().is_some_and(|h| expr_has_subquery(h) || crate::expr::has_explicit_collate(h)));
             ret_if!(ob.is_some_and(|o| matches!(&o.kind, sqlparser::ast::OrderByKind::Expressions(es) if es.iter().any(|x| expr_has_subquery(&x.expr)))));
             let Some((schema, alias_name)) = self.0.base_table(self.1, &sel.from[0].relation, self.2).await? else { return Ok(None); };
@@ -337,6 +346,18 @@ impl<'a> QEnv<'a> {
             } else {
                 resolve_group_by_exprs(group_exprs, &sel.projection, &scope)?
             };
+            if crate::expr::only_full_group_by() {
+                let pexprs: Vec<E> = sel.projection.iter().filter_map(select_item_expr).cloned().collect();
+                let mut fd_cols = HashSet::new();
+                if !schema.has_implicit_rowid && !schema.primary_key.is_empty() {
+                    let pk_indices = schema.pk_col_indices();
+                    let g_set: HashSet<usize> = rge.iter().filter_map(|g| try_resolve_col(g, &scope)).collect();
+                    if pk_indices.iter().all(|pi| g_set.contains(pi)) {
+                        for i in 0..schema.columns.len() { fd_cols.insert(i); }
+                    }
+                }
+                validate_only_full_group_by(sel, &rge, &pexprs, order_by_exprs(ob), &scope, &fd_cols)?;
+            }
             let mut bound_sel = sel.clone();
             bound_sel.group_by = GroupByExpr::Expressions(rge, Vec::new());
             if let Some(ref hv) = bound_sel.having {
@@ -580,6 +601,35 @@ afns! {
         if !sel.named_window.is_empty() {
             resolve_named_windows(sel, resolved_ob.as_mut())?;
         }
+        // Support `DEFAULT(col)` in SELECT queries over base tables.
+        let has_default_fn = sel.projection.iter().filter_map(select_item_expr)
+            .chain(sel.selection.iter())
+            .chain(sel.having.iter())
+            .any(|e| expr_any_no_subquery(e, &|sub| matches!(sub, E::Function(f) if eq_ci(&object_name_last(&f.name), "DEFAULT"))));
+        if has_default_fn && !sel.from.is_empty() {
+            let mut tbl_schemas: Vec<(Option<String>, ArcSchema)> = Vec::new();
+            for f in from_factors(&sel.from) {
+                if let Tf::Table { name, alias, .. } = f
+                    && is_info_schema_name(ctx, name).is_none()
+                    && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
+                {
+                    let al = alias.as_ref().map(|a| ident_name(&a.name));
+                    if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
+                        tbl_schemas.push((al, Arc::new(ts)));
+                    } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx.as_deref()).await {
+                        tbl_schemas.push((al, s));
+                    }
+                }
+            }
+            if !tbl_schemas.is_empty() {
+                let srefs: Vec<(Option<&str>, &Schema)> = tbl_schemas.iter().map(|(a, s)| (a.as_deref(), s.as_ref())).collect();
+                for item in &mut sel.projection {
+                    if let Some(e) = select_item_expr_mut(item) { rewrite_default_fn_multi(e, &srefs)?; }
+                }
+                if let Some(we) = &mut sel.selection { rewrite_default_fn_multi(we, &srefs)?; }
+                if let Some(hv) = &mut sel.having { rewrite_default_fn_multi(hv, &srefs)?; }
+            }
+        }
         let ob = resolved_ob.as_ref();
         let (group_exprs, with_rollup) = match &sel.group_by {
             GroupByExpr::Expressions(e, mods) if mods.is_empty() => (e.clone(), false),
@@ -636,7 +686,7 @@ afns! {
             None | Some(Distinct::All) => false, Some(Distinct::Distinct) => true, Some(o) => return Err(unsup!("SELECT {o:?} is not supported")),
         }; let eff_ord = (!order_sat).then_some(oe).flatten();
         let (exp_al, page) = (collect_explicit_alias_map(&sel.projection, &scope), (distinct, off, lim));
-        let (columns, out_rows, out_colls, out_coercs) = if is_agg && has_win {
+        let (mut columns, out_rows, out_colls, out_coercs) = if is_agg && has_win {
             let (mut extra_aggs, mut post_proj, mut agg_sel) = (Vec::new(), sel.projection.clone(), sel.clone());
             // BUG-35: Replace window-bearing items with NULL placeholders during aggregation.
             let win_flags: Vec<bool> = post_proj.iter_mut().zip(&mut agg_sel.projection).map(|(pi, ai)| {
@@ -708,7 +758,99 @@ afns! {
             let (c, pr, os, ocoercs) = Box::pin(qe.project(&sel.projection, (in_r, &scope, &col_types), &oa)).await?;
             let ocols = scope_colls(&os); let res = finish_sel_rows(ctx, eff_ord, (pr, None), (&scope, pre_r, &os, &ocols, &exp_al), page)?;
             (c, res, ocols, ocoercs)
-        }; Ok(QueryOut::new(columns, out_rows, out_colls, out_coercs, ctx.snapshot_lsn))
+        };
+        enrich_select_columns(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls).await;
+        Ok(QueryOut::new(columns, out_rows, out_colls, out_coercs, ctx.snapshot_lsn))
+    }
+    async fn enrich_select_columns(
+        ctx: &Ctx<'_>,
+        tx: OptTx<'_>,
+        sel: &Select,
+        scope: &Scope,
+        col_types: &[Dt],
+        columns: &mut [ColumnMeta],
+        out_colls: &[Coll],
+    ) {
+        if columns.is_empty() {
+            return;
+        }
+        let mut base_tables: Vec<(String, Option<String>, ArcSchema)> = Vec::new();
+        for f in from_factors(&sel.from) {
+            if let Tf::Table { name, alias, .. } = f
+                && is_info_schema_name(ctx, name).is_none()
+                && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
+            {
+                let al = alias.as_ref().map(|a| ident_name(&a.name));
+                let eff_lc = lc(al.as_deref().unwrap_or(&tn));
+                if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
+                    base_tables.push((eff_lc, al, Arc::new(ts)));
+                } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await {
+                    base_tables.push((eff_lc, al, s));
+                }
+            }
+        }
+        let find_schema_col = |table_alias: Option<&str>, col_name: &str| -> Option<(Option<&str>, &Schema, usize)> {
+            let clean = col_name.strip_prefix('\0').unwrap_or(col_name);
+            if let Some(ta) = table_alias {
+                let ta_lc = lc(ta);
+                for (eff_lc, al, s) in &base_tables {
+                    if *eff_lc == ta_lc || eq_ci(&s.name, ta) {
+                        if let Some(ci) = s.column_index(clean) {
+                            return Some((al.as_deref().or(Some(s.name.as_str())), s.as_ref(), ci));
+                        }
+                    }
+                }
+            } else if base_tables.len() == 1 {
+                let (_, al, s) = &base_tables[0];
+                if let Some(ci) = s.column_index(clean) {
+                    return Some((al.as_deref(), s.as_ref(), ci));
+                }
+            }
+            None
+        };
+        let mut out_idx = 0usize;
+        for item in &sel.projection {
+            if out_idx >= columns.len() { break; }
+            match item {
+                Si::Wildcard(_) | Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(_), _) => {
+                    let q = match item {
+                        Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(o), _) => Some(object_name_last(o)),
+                        _ => None,
+                    };
+                    for b in vis_binds(scope, q.as_deref()) {
+                        if out_idx >= columns.len() { break; }
+                        if let Some((ta, s, ci)) = find_schema_col(b.table_alias.as_deref(), &b.col_name) {
+                            columns[out_idx] = crate::expr::schema_col_meta(s, ci, ta, columns[out_idx].name.clone());
+                        } else if let Some(dt) = col_types.get(b.index) {
+                            let (flags, cid) = crate::expr::data_type_flags_and_collation(dt, b.collation);
+                            columns[out_idx].flags = flags;
+                            columns[out_idx].collation_id = cid;
+                        }
+                        out_idx += 1;
+                    }
+                }
+                _ if select_item_expr(item).is_some() => {
+                    let e = select_item_expr(item).unwrap();
+                    let col_coll = out_colls.get(out_idx).copied().unwrap_or(Coll::Utf8mb4Bin);
+                    if let Some(idx) = try_resolve_col(e, scope)
+                        && let Some(b) = scope.bindings.iter().find(|b| b.index == idx)
+                        && let Some((ta, s, ci)) = find_schema_col(b.table_alias.as_deref(), &b.col_name)
+                    {
+                        columns[out_idx] = crate::expr::schema_col_meta(s, ci, ta, columns[out_idx].name.clone());
+                    } else if let Some(idx) = try_resolve_col(e, scope)
+                        && let Some(dt) = col_types.get(idx)
+                    {
+                        let (flags, cid) = crate::expr::data_type_flags_and_collation(dt, col_coll);
+                        columns[out_idx].flags = flags;
+                        columns[out_idx].collation_id = cid;
+                    } else if columns[out_idx].collation_id == 0 {
+                        columns[out_idx].collation_id = col_coll.id();
+                    }
+                    out_idx += 1;
+                }
+                _ => { out_idx += 1; }
+            }
+        }
     }
 }
 fns! {

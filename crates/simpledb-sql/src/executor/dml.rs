@@ -1,6 +1,126 @@
 //! DML execution: INSERT, UPDATE, DELETE, multi-table DML, and row triggers.
 use super::*;
 
+pub(super) fn is_fixed_char_col(col: &Col) -> bool {
+    let Some(decl) = col.declared_type.as_deref() else { return false; };
+    let u = decl.trim().to_ascii_uppercase();
+    (u == "CHAR" || u.starts_with("CHAR(") || u.starts_with("CHAR ")
+        || u == "CHARACTER" || u.starts_with("CHARACTER("))
+        && !u.contains("VARYING")
+}
+pub(super) fn fixed_char_len(col: &Col) -> Option<usize> {
+    if !is_fixed_char_col(col) { return None; }
+    match col.data_type {
+        Dt::Varchar(Some(n)) => Some(n as usize),
+        _ => None,
+    }
+}
+pub(super) fn cast_column_dml(val: &D, col: &Col) -> Res<D> {
+    if val.is_null() {
+        return cast_column(val, col);
+    }
+    if is_fixed_char_col(col) {
+        let s = match val {
+            D::Jsonb(j) => j.as_ref().unquote(),
+            o => o.to_string_lossy().unwrap_or_default(),
+        };
+        let trimmed = s.trim_end_matches(' ').to_owned();
+        return cast_column(&D::String(trimmed), col);
+    }
+    let out = if matches!(col.data_type, Dt::TimestampFsp(_) | Dt::DateTimeFsp(_) | Dt::TimeFsp(_)) {
+        val.cast_to_with_options(&col.data_type, crate::expr::sql_mode_has("TIME_TRUNCATE_FRACTIONAL"))?
+    } else {
+        cast_column(val, col)?
+    };
+    if let Some(decl) = col.declared_type.as_deref()
+        && matches!(col.data_type, Dt::Float | Dt::Double | Dt::Decimal { .. })
+    {
+        let u = decl.to_ascii_uppercase();
+        if u.contains("UNSIGNED") || u.contains("ZEROFILL") {
+            let neg = match &out {
+                D::Float64(f) => *f < 0.0,
+                D::Decimal(d) => d.is_sign_negative(),
+                D::WideDecimal(w) => w.sign() == bigdecimal::num_bigint::Sign::Minus,
+                _ => false,
+            };
+            if neg {
+                return Err(DbError::DataOutOfRange(format!("unsigned column '{}' cannot be negative", col.name)));
+            }
+        }
+    }
+    Ok(out)
+}
+pub(super) fn is_auto_inc_trigger(val: &D) -> bool {
+    if val.is_null() {
+        return true;
+    }
+    if !crate::expr::no_auto_value_on_zero() {
+        return match val {
+            D::Int64(0) | D::UInt64(0) | D::Bool(false) => true,
+            D::Decimal(d) if d.is_zero() => true,
+            _ => false,
+        };
+    }
+    false
+}
+pub(super) fn is_default_keyword(e: &E) -> bool {
+    matches!(e, E::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
+}
+pub(super) fn eval_default_for_col(col: &Col, for_insert: bool) -> Res<D> {
+    if col.default_expr_sql.is_some() {
+        let v = default_column_value(col)?;
+        return cast_column_dml(&v, col);
+    }
+    if col.auto_increment {
+        return if for_insert { Ok(D::Null) } else { Ok(D::Int64(0)) };
+    }
+    if col.nullable || matches!(col.data_type, Dt::Enum(_)) {
+        return default_column_value(col);
+    }
+    Err(DbError::NoDefaultForField(col.name.clone()))
+}
+pub(super) fn rewrite_default_fn_multi(expr: &mut E, schemas: &[(Option<&str>, &Schema)]) -> Res<()> {
+    expr_visit_no_subquery_mut(expr, &mut |e| {
+        if let E::Function(f) = e && eq_ci(&object_name_last(&f.name), "DEFAULT") {
+            let args = fn_arg_exprs(&f.args);
+            ensure!(args.len() == 1, sem_err!("DEFAULT() requires exactly 1 column argument"));
+            let (tbl_opt, col_nm): (Option<&str>, &str) = match args[0] {
+                E::Identifier(id) => (None, id.value.as_str()),
+                E::CompoundIdentifier(ids) if ids.len() >= 2 => {
+                    (Some(ids[ids.len() - 2].value.as_str()), ids[ids.len() - 1].value.as_str())
+                }
+                E::CompoundIdentifier(ids) if !ids.is_empty() => (None, ids[0].value.as_str()),
+                _ => return Err(sem_err!("DEFAULT() argument must be a column reference")),
+            };
+            let mut found: Option<&Col> = None;
+            for &(alias_opt, schema) in schemas {
+                if let Some(t) = tbl_opt
+                    && !eq_ci(alias_opt.unwrap_or(&schema.name), t)
+                    && !eq_ci(&schema.name, t)
+                {
+                    continue;
+                }
+                if let Some(ci) = schema.column_index(col_nm) {
+                    if found.is_some() {
+                        return Err(DbError::AmbiguousColumn(col_nm.to_owned()));
+                    }
+                    found = Some(&schema.columns[ci]);
+                }
+            }
+            let Some(col) = found else {
+                let nf = tbl_opt.map_or_else(|| col_nm.to_owned(), |t| format!("{t}.{col_nm}"));
+                return Err(DbError::ColumnNotFound(nf));
+            };
+            let v = eval_default_for_col(col, false)?;
+            *e = wrap_column_collation(datum_to_ast_expr(&v), col.collation);
+            return Ok(false);
+        }
+        Ok(true)
+    })
+}
+pub(super) fn rewrite_default_fn(expr: &mut E, schema: &Schema, alias: Option<&str>) -> Res<()> {
+    rewrite_default_fn_multi(expr, &[(alias, schema)])
+}
 pub(super) type TrigKind = (TriggerTiming, TriggerEvent);
 #[derive(Clone, Copy)]
 pub(super) struct RowMut<'a>(pub(super) &'a Ctx<'a>, pub(super) &'a Schema);
@@ -16,7 +136,7 @@ impl RowMut<'_> {
         }
     }
     pub(super) async fn duplicate_row(
-        self, tx: &Tx, old: &Row, row: &Row, assigns: &[Assignment],
+        self, tx: &Tx, old: &Row, row: &Row, targets: &[usize], assigns: &[Assignment],
         insert_alias: Option<&sqlparser::ast::InsertAliases>, ctes: &CteMap,
     ) -> Res<Row> {
         let schema = self.1;
@@ -24,7 +144,13 @@ impl RowMut<'_> {
         for a in assigns {
             let cn = assignment_col(&a.target, None)?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
             reject_generated_write(schema, ci)?; exp[ci] = true;
+            if is_default_keyword(&a.value) {
+                let v = eval_default_for_col(&schema.columns[ci], false)?;
+                upd[ci] = cast_column_dml(&v, &schema.columns[ci])?;
+                continue;
+            }
             let mut ve = a.value.clone();
+            rewrite_default_fn(&mut ve, schema, None)?;
             let row_alias_name = insert_alias.as_ref().map(|ia| object_name_last(&ia.row_alias));
             let col_aliases = insert_alias.as_ref().and_then(|ia| ia.col_aliases.as_ref()).filter(|c| !c.is_empty());
             let res = visit_expressions_mut(&mut ve, |e| {
@@ -42,12 +168,16 @@ impl RowMut<'_> {
                 {
                     let col_nm = &ids[1].value;
                     let vci = if let Some(cas) = col_aliases {
+                        if cas.len() != targets.len() {
+                            return Cf::Break(DbError::ColumnCountMismatch(format!(
+                                "INSERT alias column count ({}) != INSERT target column count ({})",
+                                cas.len(), targets.len()
+                            )));
+                        }
                         let Some(pos) = cas.iter().position(|id| eq_ci(&id.value, col_nm)) else {
                             return Cf::Break(DbError::ColumnNotFound(col_nm.clone()));
                         };
-                        let vis: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect();
-                        let Some(&ci) = vis.get(pos) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
-                        ci
+                        targets[pos]
                     } else {
                         let Some(ci) = schema.column_index(col_nm) else { return Cf::Break(DbError::ColumnNotFound(col_nm.clone())); };
                         ci
@@ -56,7 +186,8 @@ impl RowMut<'_> {
                 }
                 Cf::Continue(())
             }); if let Cf::Break(err) = res { return Err(err); }
-            let val = self.0.eval_mat(Some(tx), &ve, old, &scope, ctes).await?; upd[ci] = cast_column(&val, &schema.columns[ci])?;
+            let val = self.0.eval_mat(Some(tx), &ve, &upd, &scope, ctes).await?;
+            upd[ci] = cast_column_dml(&val, &schema.columns[ci])?;
         }
         self.refresh_ts(old, &mut upd, |i| exp[i]);
         Ok(upd)
@@ -107,7 +238,8 @@ impl RowMut<'_> {
 pub(super) type DmlOut = (Vec<Row>, u64, Option<u64>);
 pub(super) fn ignorable_insert_error(e: &DbError) -> bool {
     matches!(e, DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_)
-        | DbError::ForeignKeyViolation(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_))
+        | DbError::ForeignKeyViolation(_) | DbError::DataOutOfRange(_) | DbError::DataTooLong(_)
+        | DbError::NoDefaultForField(_) | DbError::TypeError(_))
 }
 pub(super) type DmlRet<'a> = (Option<&'a str>, Option<Vec<Si>>, DmlOut);
 afns! {
@@ -143,20 +275,45 @@ afns! {
             ensure!(ins.columns.is_empty(), DbError::SyntaxError("INSERT ... SET cannot specify column list".into()));
             let (mut ts, mut row_vals, mut seen_cols) = (Vec::with_capacity(ins.assignments.len()), Vec::with_capacity(ins.assignments.len()), HashSet::with_capacity(ins.assignments.len()));
             let mut isets = InSetScope::new();
+            let mut eval_row = vec![D::Null; schema.columns.len()];
+            for (i, col) in schema.columns.iter().enumerate() {
+                if col.generated.is_none() && !col.auto_increment && col.default_expr_sql.is_some() {
+                    if let Ok(v) = default_column_value(col) {
+                        eval_row[i] = v;
+                    }
+                }
+            }
+            let set_scope = table_scope(&schema, None);
             for a in ins.assignments {
                 let cn = assignment_col(&a.target, None)?;
                 let ci = schema.column_index(&cn).ok_or_else(|| DbError::ColumnNotFound(cn.clone()))?;
                 ensure!(seen_cols.insert(ci), sem_err!("column '{cn}' specified twice"));
                 reject_generated_write(&schema, ci)?;
-                let mut ve = a.value;
-                if expr_has_subquery(&ve) { ve = QEnv(orig_ctx, Some(tx), ctes).mat_sq(ve, None, &mut isets).await?; }
-                row_vals.push(eval_expr(&ve, &[], &Scope::default())?);
+                let v = if is_default_keyword(&a.value) {
+                    eval_default_for_col(&schema.columns[ci], true)?
+                } else {
+                    let mut ve = a.value;
+                    rewrite_default_fn(&mut ve, &schema, None)?;
+                    if expr_has_subquery(&ve) { ve = QEnv(orig_ctx, Some(tx), ctes).mat_sq(ve, None, &mut isets).await?; }
+                    eval_expr(&ve, &eval_row, &set_scope)?
+                };
+                match cast_column_dml(&v, &schema.columns[ci]) {
+                    Ok(cv) => { eval_row[ci] = cv; }
+                    Err(ref e) if ignore_errs && ignorable_insert_error(e) => { eval_row[ci] = v.clone(); }
+                    Err(e) => return Err(e),
+                }
+                row_vals.push(v);
                 ts.push(ci);
             }
             ctx.charge_row(&row_vals)?;
             (ts, vec![row_vals])
         } else {
-            let targets: Vec<usize> = if ins.columns.is_empty() {
+            let src = ins.source.ok_or_else(|| DbError::SyntaxError("INSERT missing source".into()))?;
+            let empty_values_only = ins.columns.is_empty()
+                && matches!(&*src.body, Se::Values(v) if !v.rows.is_empty() && v.rows.iter().all(|rp| rp.content.is_empty()));
+            let targets: Vec<usize> = if empty_values_only {
+                Vec::new()
+            } else if ins.columns.is_empty() {
                 schema.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect()
             } else {
                 let mut seen_cols = HashSet::with_capacity(ins.columns.len()); ins.columns.iter().map(|c| {
@@ -164,7 +321,6 @@ afns! {
                         ensure!(seen_cols.insert(ci), sem_err!("column '{cn}' specified twice")); reject_generated_write(&schema, ci)?; Ok(ci)
                     }).collect::<Res<_>>()?
             };
-            let src = ins.source.ok_or_else(|| DbError::SyntaxError("INSERT missing source".into()))?;
             let raw_rows: Vec<Vec<D>> = match *src.body {
                 Se::Values(v) => {
                     if v.rows.len() == 1 && v.rows[0].content.iter().all(|e| matches!(e, E::Value(_))) {
@@ -178,7 +334,16 @@ afns! {
                     } else {
                         let (mut isets, mut cache) = (InSetScope::new(), HashMap::<String, E>::new());
                         let (multi, mut out) = (v.rows.len() > 1, Vec::with_capacity(v.rows.len())); for (i, rp) in v.rows.into_iter().enumerate() {
-                            ctx.tick(i)?; let mut r = Vec::with_capacity(rp.content.len()); for mut e in rp.content {
+                            ctx.tick(i)?; let mut r = Vec::with_capacity(rp.content.len());
+                            for (pos, mut e) in rp.content.into_iter().enumerate() {
+                                if is_default_keyword(&e) {
+                                    let Some(&ci) = targets.get(pos) else {
+                                        return Err(sem_err!("column count ({}) != value count", targets.len()));
+                                    };
+                                    r.push(eval_default_for_col(&schema.columns[ci], true)?);
+                                    continue;
+                                }
+                                rewrite_default_fn(&mut e, &schema, None)?;
                                 if expr_has_subquery(&e) {
                                     let k = (multi && is_deterministic_expr(&e)).then(|| e.to_string());
                                     if let Some(c) = k.as_deref().and_then(|k| cache.get(k)) { e = c.clone(); } else {
@@ -197,6 +362,16 @@ afns! {
             };
             (targets, raw_rows)
         };
+        if let Some(ref ia) = insert_alias
+            && let Some(ref cas) = ia.col_aliases
+            && !cas.is_empty()
+            && cas.len() != targets.len()
+        {
+            return Err(DbError::ColumnCountMismatch(format!(
+                "INSERT alias column count ({}) != INSERT target column count ({})",
+                cas.len(), targets.len()
+            )));
+        }
         if temp_opt.is_some() {
             let plan = temp::InsertPlan {
                 targets, replace: replace_into, ignore: ignore_errs, returning: returning.is_some(),
@@ -217,7 +392,7 @@ afns! {
                 let det_val = match &col.default_expr_sql {
                     Some(sql) => {
                         let ast = parse_single_expr(sql)?;
-                        if is_deterministic_expr(&ast) { Some(cast_column(&eval_expr(&ast, &[], &Scope::default())?, col)?) } else { None }
+                        if is_deterministic_expr(&ast) { Some(cast_column_dml(&eval_expr(&ast, &[], &Scope::default())?, col)?) } else { None }
                     }
                     None => Some(default_column_value(col)?),
                 }; missing_defaults.push((i, det_val));
@@ -250,12 +425,12 @@ afns! {
                         ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                         let mut row = vec![D::Null; ncols];
                         for (&ci, val) in targets.iter().zip(in_row) {
-                            row[ci] = cast_column(&val, &schema.columns[ci])?;
+                            row[ci] = cast_column_dml(&val, &schema.columns[ci])?;
                         }
                         for (i, det_val) in &missing_defaults {
                             row[*i] = match det_val {
                                 Some(v) => v.clone(),
-                                None => default_column_value(&schema.columns[*i])?,
+                                None => cast_column_dml(&default_column_value(&schema.columns[*i])?, &schema.columns[*i])?,
                             };
                         }
                         validate_row(&schema, &row)?;
@@ -320,19 +495,28 @@ afns! {
                 let (tl, rl) = (targets.len(), in_row.len()); ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                 let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: Res<_> = async {
                     let (mut row, mut ids) = (vec![D::Null; ncols], (None, None));
-                    for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &schema.columns[ci])?; }
+                    for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column_dml(&val, &schema.columns[ci])?; }
                     for (i, det_val) in &missing_defaults {
-                        row[*i] = match det_val { Some(v) => v.clone(), None => default_column_value(&schema.columns[*i])? };
+                        row[*i] = match det_val {
+                            Some(v) => v.clone(),
+                            None => cast_column_dml(&default_column_value(&schema.columns[*i])?, &schema.columns[*i])?,
+                        };
                     }
                     rm.trig(tx, (TriggerTiming::Before, TriggerEvent::Insert), None, Some(&mut row)).await?;
                     let null_ai = has_ai && schema.columns.iter().enumerate().any(|(i, c)| {
-                            c.generated.is_none() && c.auto_increment && row[i].is_null()
+                            c.generated.is_none() && c.auto_increment && is_auto_inc_trigger(&row[i])
                         });
                     let pre_dup = if !replace_into && on_dup.is_some() && null_ai {
-                        let mut probe = row.clone(); populate_generated_columns_best_effort(&schema, &mut probe); rm.conflict(tx, &probe, true).await?
+                        let mut probe = row.clone();
+                        for (i, c) in schema.columns.iter().enumerate() {
+                            if c.generated.is_none() && c.auto_increment && is_auto_inc_trigger(&probe[i]) {
+                                probe[i] = D::Null;
+                            }
+                        }
+                        populate_generated_columns_best_effort(&schema, &mut probe); rm.conflict(tx, &probe, true).await?
                     } else { None }; if pre_dup.is_none() {
                         for (i, col) in schema.columns.iter().enumerate() {
-                            cont_if!(col.generated.is_some() || !col.auto_increment); if row[i].is_null() {
+                            cont_if!(col.generated.is_some() || !col.auto_increment); if is_auto_inc_trigger(&row[i]) {
                                 let next = alloc_auto_inc(ctx, tx, schema.table_id, None).await?; row[i] = D::UInt64(next).cast_to(&col.data_type)?;
                                 ids.0.get_or_insert(next);
                             } else if let Some(exp) = row[i].as_decimal().and_then(|d| d.to_u64()) && exp > 0
@@ -367,9 +551,14 @@ afns! {
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
                         let (oc, or) = ctx.dec_cells(Some(tx), &schema, &cpk, &old_raw).await?;
-                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, &or, &row, assigns, insert_alias.as_ref(), ctes).await?;
+                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, &or, &row, &targets, assigns, insert_alias.as_ref(), ctes).await?;
+                        if !schema.has_triggers && upd == or {
+                            return Ok((0, 0, (None, None), want_ret.then_some(upd)));
+                        }
+                        let orig_or = or.clone();
                         let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
-                        return Ok((u64::from(d.is_some()) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
+                        let changed = d.is_some() && upd != orig_or;
+                        return Ok((u64::from(changed) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
                     } else if pre_epk.is_none() { validate_row(&schema, &row)?; }
                     let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
                     validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
@@ -379,7 +568,10 @@ afns! {
                     Ok((a, d, (fg, le), rr)) => {
                         (wb, aff, first_gen, last_exp) = (wb.saturating_add(d), aff + a, first_gen.or(fg), le.or(last_exp)); ret_rows.extend(rr);
                     }
-                    Err(ref e) if ignore_errs && ignorable_insert_error(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                    Err(ref e) if ignore_errs && ignorable_insert_error(e) => {
+                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -400,7 +592,8 @@ fn compile_update(schema: &Schema, eff_rel: &str, scope: &Scope, assigns: &[Assi
         reject_generated_write(schema, ci)?; exp[ci] = true; key_hit |= is_pk_col(schema, &cn) || schema.indexes.iter().any(|i| {
                 i.is_unique && matches!(i.state, Is::Ready | Is::WriteOnly) && index_refs_col(i, &cn)
             });
-        let has_sq = expr_has_subquery(&a.value); let ce = (!has_sq).then(|| CompiledExpr::try_compile(&a.value, scope)).flatten();
+        let has_sq = expr_has_subquery(&a.value);
+        let ce = (!has_sq && !is_default_keyword(&a.value)).then(|| CompiledExpr::try_compile(&a.value, scope)).flatten();
         items.push((ci, has_sq, ce));
     }
     // BEFORE UPDATE triggers / PK / UNIQUE / generated / inbound FKs require staged swap.
@@ -461,8 +654,20 @@ impl DmlCtx<'_> {
         }
         async fn eval_set(self, a: &[Assignment], (comp, exp): &AssignPlan, old: &Row) -> Res<Row> {
             let mut nr = old.clone(); for (a, (ci, has_sq, cexpr)) in a.iter().zip(comp) {
-                let val = if *has_sq { self.1.eval_mat(self.2, &a.value, old, self.5, self.7).await? } else if let Some(ce) = cexpr { ce.eval(old)? } else { eval_expr(&a.value, old, self.5)? };
-                nr[*ci] = cast_column(&val, &self.3.columns[*ci])?;
+                let val = if is_default_keyword(&a.value) {
+                    eval_default_for_col(&self.3.columns[*ci], false)?
+                } else if *has_sq {
+                    let mut ve = a.value.clone();
+                    rewrite_default_fn(&mut ve, self.3, Some(self.4))?;
+                    self.1.eval_mat(self.2, &ve, &nr, self.5, self.7).await?
+                } else if let Some(ce) = cexpr {
+                    ce.eval(&nr)?
+                } else {
+                    let mut ve = a.value.clone();
+                    rewrite_default_fn(&mut ve, self.3, Some(self.4))?;
+                    eval_expr(&ve, &nr, self.5)?
+                };
+                nr[*ci] = cast_column_dml(&val, &self.3.columns[*ci])?;
             }
             RowMut(self.0, self.3).refresh_ts(old, &mut nr, |i| exp[i]); Ok(nr)
         }
@@ -520,7 +725,10 @@ afns! {
                         Ok(nr)
                     });
                     let nr = match candidate {
-                        Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => continue,
+                        Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => {
+                            // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                            continue;
+                        }
                         other => other?,
                     };
                     ctx.charge_row(&nr)?;
@@ -573,36 +781,44 @@ afns! {
         let is_ignorable = |e: &DbError| matches!(
             e,
             DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_)
-            | DbError::ForeignKeyViolation(_) | DbError::ForeignKeyReferenced(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_)
+            | DbError::ForeignKeyViolation(_) | DbError::ForeignKeyReferenced(_) | DbError::DataOutOfRange(_)
+            | DbError::DataTooLong(_) | DbError::NoDefaultForField(_) | DbError::TypeError(_)
         );
         if order_by.is_empty() && limit_n != Some(0)
             && pre_tx.is_none() && let Ap::PkPointGet { pk_vals } = choose_access_path_for(&schema, Some(eff_rel), selection.as_ref())
         {
-            let pk_bytes = encode_pk_suffix(&pk_vals); let sp = tx.savepoint(); let res: Res<(u64, Vec<Row>)> = async {
-                let Some((oc, or)) = dml.lock_row(tx, &pk_bytes, lock_fp.as_ref()).await? else { return Ok((0, Vec::new())); };
-                let row_res: Res<(u64, Vec<Row>)> = async {
+            let pk_bytes = encode_pk_suffix(&pk_vals); let sp = tx.savepoint(); let res: Res<(u64, u64, Vec<Row>)> = async {
+                let Some((oc, or)) = dml.lock_row(tx, &pk_bytes, lock_fp.as_ref()).await? else { return Ok((0, 0, Vec::new())); };
+                let row_res: Res<(u64, u64, Vec<Row>)> = async {
                     if let DmlOp::Update(ref assigns) = op {
                         let mut nr = dml.eval_set(assigns, compiled.as_ref().unwrap(), &or).await?;
+                        let orig_or = or.clone();
                         if let Some(d) = Box::pin(rm.commit_upd(tx, &pk_bytes, (oc, or), &mut nr)).await? {
                             if d > 0 { ctx.check_storage_quota(d)?; }
-                            return Ok((1, want_ret.then_some(nr).into_iter().collect()));
+                            let changed = u64::from(nr != orig_or);
+                            return Ok((1, changed, want_ret.then_some(nr).into_iter().collect()));
                         }
-                        Ok((0, Vec::new()))
+                        Ok((0, 0, Vec::new()))
                     } else {
                         let rc = want_ret.then(|| or.clone());
-                        if Box::pin(rm.delete(tx, &pk_bytes, (oc, or))).await? { Ok((1, rc.into_iter().collect())) } else { Ok((0, Vec::new())) }
+                        if Box::pin(rm.delete(tx, &pk_bytes, (oc, or))).await? { Ok((1, 1, rc.into_iter().collect())) } else { Ok((0, 0, Vec::new())) }
                     }
                 }.await;
                 match row_res {
                     Ok(v) => Ok(v),
-                    Err(ref e) if ignore_errs && is_ignorable(e) => { tx.rollback_to(sp); Ok((0, Vec::new())) }
+                    Err(ref e) if ignore_errs && is_ignorable(e) => {
+                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        tx.rollback_to(sp); Ok((0, 0, Vec::new()))
+                    }
                     Err(e) => Err(e),
                 }
-            }.await; let (c, rr) = finish_sp(tx, sp, res)?; return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
+            }.await; let (c, _changed, rr) = finish_sp(tx, sp, res)?;
+            // WAVE2_HOOK: if is_upd { session::record_rows_changed(_changed); }
+            return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
         }
         let (mut pks, mut truncated) = Box::pin(dml.pks(tx, &order_by, limit_n)).await?; for pass in 0..2 {
-            let sp = tx.savepoint(); let res: Res<(u64, Vec<Row>, bool)> = async {
-                let (mut cnt, mut ret_rows, mut skipped_any) = (0u64, Vec::new(), false); let multi_ok = pks.len() > 1 && limit_n != Some(1);
+            let sp = tx.savepoint(); let res: Res<(u64, u64, Vec<Row>, bool)> = async {
+                let (mut cnt, mut changed_cnt, mut ret_rows, mut skipped_any) = (0u64, 0u64, Vec::new(), false); let multi_ok = pks.len() > 1 && limit_n != Some(1);
                 if let DmlOp::Update(ref assigns) = op && multi_ok && need_stage && !ignore_errs
                 {
                     let (plan, mut staged) = (compiled.as_ref().unwrap(), Vec::with_capacity(pks.len())); for epk in &pks {
@@ -634,8 +850,11 @@ afns! {
                         let trans: Vec<_> = live.iter().map(|(o, n)| (o, n)).collect();
                         enforce_parent_foreign_keys_batch(ctx, tx, &schema, &trans, 0).await?;
                     }
-                    for (or, mut nr) in live { rm.post_upd(tx, &or, &mut nr).await?; cnt += 1; ret_rows.extend(want_ret.then_some(nr)); }
-                    return Ok((cnt, ret_rows, skipped_any));
+                    for (or, mut nr) in live {
+                        if nr != or { changed_cnt += 1; }
+                        rm.post_upd(tx, &or, &mut nr).await?; cnt += 1; ret_rows.extend(want_ret.then_some(nr));
+                    }
+                    return Ok((cnt, changed_cnt, ret_rows, skipped_any));
                 }
                 let batch_del = !is_upd && multi_ok && schema.has_inbound_fks && !schema.has_triggers && !ignore_errs;
                 let (mut batch_deleted, mut wb) = (Vec::new(), 0u64); for epk in &pks {
@@ -645,38 +864,51 @@ afns! {
                         delete_row_and_indexes(ctx, tx, &schema, &or, &oc).await?; ctx.charge_row(&or)?; batch_deleted.push(or);
                     } else if let DmlOp::Update(ref assigns) = op {
                         let row_sp = ignore_errs.then(|| tx.savepoint());
-                        let row_res: Res<Option<(u64, Row)>> = async {
+                        let row_res: Res<Option<(u64, bool, Row)>> = async {
                             let mut nr = dml.eval_set(assigns, compiled.as_ref().unwrap(), &or).await?;
+                            let orig_or = or.clone();
                             if let Some(d) = Box::pin(rm.commit_upd(tx, epk, (oc, or), &mut nr)).await? {
-                                Ok(Some((d, nr)))
+                                Ok(Some((d, nr != orig_or, nr)))
                             } else { Ok(None) }
                         }.await;
                         match row_res {
-                            Ok(Some((d, nr))) => { if d > 0 { ctx.add_quota(&mut wb, d)?; } cnt += 1; ret_rows.extend(want_ret.then_some(nr)); }
+                            Ok(Some((d, ch, nr))) => {
+                                if d > 0 { ctx.add_quota(&mut wb, d)?; }
+                                cnt += 1; if ch { changed_cnt += 1; }
+                                ret_rows.extend(want_ret.then_some(nr));
+                            }
                             Ok(None) => {}
-                            Err(ref e) if ignore_errs && is_ignorable(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                            Err(ref e) if ignore_errs && is_ignorable(e) => {
+                                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
+                            }
                             Err(e) => return Err(e),
                         }
                     } else {
                         let row_sp = ignore_errs.then(|| tx.savepoint());
                         let rc = want_ret.then(|| or.clone());
                         match Box::pin(rm.delete(tx, epk, (oc, or))).await {
-                            Ok(true) => { cnt += 1; ret_rows.extend(rc); }
+                            Ok(true) => { cnt += 1; changed_cnt += 1; ret_rows.extend(rc); }
                             Ok(false) => {}
-                            Err(ref e) if ignore_errs && is_ignorable(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                            Err(ref e) if ignore_errs && is_ignorable(e) => {
+                                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
+                            }
                             Err(e) => return Err(e),
                         }
                     }
                 }
                 if batch_del {
                     if !batch_deleted.is_empty() { enforce_parent_foreign_keys_delete_batch(ctx, tx, &schema, &batch_deleted, 0).await?; }
-                    let c = batch_deleted.len() as u64; return Ok((c, if want_ret { batch_deleted } else { Default::default() }, skipped_any));
+                    let c = batch_deleted.len() as u64; return Ok((c, c, if want_ret { batch_deleted } else { Default::default() }, skipped_any));
                 }
-                Ok((cnt, ret_rows, skipped_any))
-            }.await; if let Ok((c, _, true)) = res && pass == 0 && truncated && limit_n.is_some_and(|l| (c as usize) < l)
+                Ok((cnt, changed_cnt, ret_rows, skipped_any))
+            }.await; if let Ok((c, _, _, true)) = res && pass == 0 && truncated && limit_n.is_some_and(|l| (c as usize) < l)
             { tx.rollback_to(sp); pks = Box::pin(dml.pks(tx, &order_by, None)).await?.0; truncated = false; continue; }
             if let Some(ref pt) = pre_tx { tx.observe_read_ts(pt.max_observed_read_ts()); }
-            let (c, rr, _) = finish_sp(tx, sp, res)?; return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
+            let (c, _changed, rr, _) = finish_sp(tx, sp, res)?;
+            // WAVE2_HOOK: if is_upd { session::record_rows_changed(_changed); }
+            return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
         }
         unreachable!()
     }
@@ -908,10 +1140,19 @@ async fn stage_temp_join(ctx: &Ctx<'_>, tx: &Tx, pt: OptTx<'_>, input: TempJoin<
         let old = &row[part.3..part.4];
         let candidate: Res<Row> = async {
             let mut new = old.to_vec();
+            let mut eval_row = row.clone();
             for (target, ci, expr) in assignments {
                 if *target == pi {
-                    let value = ctx.eval_mat(pt.or(Some(tx)), expr, row, scope, ctes).await?;
-                    new[*ci] = cast_column(&value, &s.columns[*ci])?;
+                    let value = if is_default_keyword(expr) {
+                        eval_default_for_col(&s.columns[*ci], false)?
+                    } else {
+                        let mut ve = expr.clone();
+                        rewrite_default_fn(&mut ve, s, Some(&part.2))?;
+                        ctx.eval_mat(pt.or(Some(tx)), &ve, &eval_row, scope, ctes).await?
+                    };
+                    let cv = cast_column_dml(&value, &s.columns[*ci])?;
+                    new[*ci] = cv.clone();
+                    eval_row[part.3 + *ci] = cv;
                 }
             }
             RowMut(ctx, s).refresh_ts(old, &mut new, |i| assignments.iter().any(|(t, ci, _)| *t == pi && *ci == i));
@@ -924,7 +1165,10 @@ async fn stage_temp_join(ctx: &Ctx<'_>, tx: &Tx, pt: OptTx<'_>, input: TempJoin<
             Ok(new)
         }.await;
         let new = match candidate {
-            Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => continue,
+            Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => {
+                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                continue;
+            }
             other => other?,
         };
         ctx.charge_row(&new)?;
@@ -977,8 +1221,10 @@ afns! {
                     let is_ignorable = |e: &DbError| matches!(
                         e,
                         DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_)
-                        | DbError::ForeignKeyViolation(_) | DbError::ForeignKeyReferenced(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_)
+                        | DbError::ForeignKeyViolation(_) | DbError::ForeignKeyReferenced(_) | DbError::DataOutOfRange(_)
+                        | DbError::DataTooLong(_) | DbError::NoDefaultForField(_) | DbError::TypeError(_)
                     );
+                    let part_schemas: Vec<(Option<&str>, &Schema)> = parts.iter().map(|p| (Some(p.2.as_str()), p.1.as_ref())).collect();
                     let need_stage = !ignore_errs && !any_trig && valid_tuples.len() > 1 && targets.iter().any(|&pi| {
                             let schema = &parts[pi].1; let key_hit = grouped.iter().any(|(tpi, ci, _)| {
                                 *tpi == pi && {
@@ -989,6 +1235,7 @@ afns! {
                         });
                     if need_stage {
                         let mut staged: Vec<(usize, Bytes, RowCells, Row)> = Vec::with_capacity(valid_tuples.len());
+                        let mut _changed = 0u64;
                         for (mut jrow, pks) in valid_tuples {
                             ctx.check_timeout()?; let pending: Vec<usize> = targets.iter()
                                 .copied().filter(|&pi| pks[pi].as_ref().is_some_and(|k| !touched.contains(k))).collect();
@@ -997,9 +1244,25 @@ afns! {
                                 { jrow[parts[pi].3..parts[pi].3 + row.len()].clone_from_slice(row); }
                             }
                             let mut eval_vals = Vec::with_capacity(grouped.len()); for (tpi, ci, ve) in &grouped {
-                                cont_if!(!pending.contains(tpi)); let val = ctx.eval_mat(pre_tx.as_ref().or(Some(tx)), ve, &jrow, &scope, ctes)
-                                    .await?;
-                                eval_vals.push((*tpi, *ci, cast_column(&val, &parts[*tpi].1.columns[*ci])?));
+                                cont_if!(!pending.contains(tpi));
+                                let val = if is_default_keyword(ve) {
+                                    eval_default_for_col(&parts[*tpi].1.columns[*ci], false)?
+                                } else {
+                                    let mut vexpr = ve.clone();
+                                    rewrite_default_fn_multi(&mut vexpr, &part_schemas)?;
+                                    ctx.eval_mat(pre_tx.as_ref().or(Some(tx)), &vexpr, &jrow, &scope, ctes).await?
+                                };
+                                let cv = cast_column_dml(&val, &parts[*tpi].1.columns[*ci])?;
+                                // Left-to-right MySQL SET semantics: immediately reflect written value in `jrow`.
+                                jrow[parts[*tpi].3 + *ci] = cv.clone();
+                                if let Some(ref tk) = pks[*tpi] {
+                                    for &opi in &pending {
+                                        if opi != *tpi && pks[opi].as_ref() == Some(tk) {
+                                            jrow[parts[opi].3 + *ci] = cv.clone();
+                                        }
+                                    }
+                                }
+                                eval_vals.push((*tpi, *ci, cv));
                             }
                             let mut physical: Vec<(TableId, Bytes, usize, Vec<usize>)> = Vec::with_capacity(pending.len()); for pi in pending {
                                 let Some((tid_k, oepk)) = pks[pi].clone() else { continue; };
@@ -1014,6 +1277,7 @@ afns! {
                                 let pctx = ctx.with_db(&parts[primary_pi].0); let rm = RowMut(&pctx, schema);
                                 rm.refresh_ts(&or, &mut nr, |i| { eval_vals.iter().any(|(pi, ci, _)| pis.contains(pi) && *ci == i) });
                                 let Some((ec, er)) = rm.prep_upd(tx, &oepk, (oc, or), &mut nr).await? else { continue; };
+                                if nr != er { _changed += 1; }
                                 ctx.charge_mem(approx_row_bytes(&nr) + approx_row_bytes(&er) + oepk.len() as u64 + 64)?;
                                 live_data.insert(k.clone(), (Vec::new(), nr.clone())); touched.insert(k);
                                 staged.push((primary_pi, oepk, (ec, er), nr));
@@ -1044,8 +1308,10 @@ afns! {
                             }
                             RowMut(&pctx, schema).post_upd(tx, &or, &mut nr).await?;
                         }
+                        // WAVE2_HOOK: session::record_rows_changed(_changed);
                         return Ok(touched.len() as u64);
                     }
+                    let mut _changed = 0u64;
                     for (mut jrow, pks) in valid_tuples {
                         ctx.check_timeout()?; let pending: Vec<usize> = targets.iter()
                             .copied().filter(|&pi| pks[pi].as_ref().is_some_and(|k| !touched.contains(k))).collect();
@@ -1058,8 +1324,24 @@ afns! {
                             }
                         }
                         let mut eval_vals = Vec::with_capacity(grouped.len()); for (tpi, ci, ve) in &grouped {
-                            cont_if!(!pending.contains(tpi)); let val = ctx.eval_mat(pre_tx.as_ref().or(Some(tx)), ve, &jrow, &scope, ctes).await?;
-                            eval_vals.push((*tpi, *ci, cast_column(&val, &parts[*tpi].1.columns[*ci])?));
+                            cont_if!(!pending.contains(tpi));
+                            let val = if is_default_keyword(ve) {
+                                eval_default_for_col(&parts[*tpi].1.columns[*ci], false)?
+                            } else {
+                                let mut vexpr = ve.clone();
+                                rewrite_default_fn_multi(&mut vexpr, &part_schemas)?;
+                                ctx.eval_mat(pre_tx.as_ref().or(Some(tx)), &vexpr, &jrow, &scope, ctes).await?
+                            };
+                            let cv = cast_column_dml(&val, &parts[*tpi].1.columns[*ci])?;
+                            jrow[parts[*tpi].3 + *ci] = cv.clone();
+                            if let Some(ref tk) = pks[*tpi] {
+                                for &opi in &pending {
+                                    if opi != *tpi && pks[opi].as_ref() == Some(tk) {
+                                        jrow[parts[opi].3 + *ci] = cv.clone();
+                                    }
+                                }
+                            }
+                            eval_vals.push((*tpi, *ci, cv));
                         }
                         let mut physical: Vec<(TableId, Bytes, usize, Vec<usize>)> = Vec::with_capacity(pending.len()); for pi in pending {
                             let Some((tid_k, oepk)) = pks[pi].clone() else { continue; };
@@ -1075,20 +1357,26 @@ afns! {
                             let mut nr = or.clone(); for (tpi, ci, v) in &eval_vals { if pis.contains(tpi) { nr[*ci] = v.clone(); } }
                             let pctx = ctx.with_db(&parts[primary_pi].0); let rm = RowMut(&pctx, schema);
                             rm.refresh_ts(&or, &mut nr, |i| { eval_vals.iter().any(|(pi, ci, _)| pis.contains(pi) && *ci == i) });
+                            let orig_or = or.clone();
                             let row_sp = ignore_errs.then(|| tx.savepoint());
                             match rm.commit_upd(tx, &cepk, (oc, or), &mut nr).await {
                                 Ok(Some(d)) => {
                                     if d > 0 { ctx.add_quota(&mut wb, d)?; }
+                                    if nr != orig_or { _changed += 1; }
                                     let nepk = encode_table_pk_suffix(schema, &nr);
                                     if let Some(cr) = ctx.get_full(tx, schema, &nepk).await? { live_data.insert(k.clone(), cr); }
                                     live_pk.insert(k.clone(), nepk); touched.insert(k);
                                 }
                                 Ok(None) => {}
-                                Err(ref e) if ignore_errs && is_ignorable(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                                Err(ref e) if ignore_errs && is_ignorable(e) => {
+                                    // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                    if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
+                                }
                                 Err(e) => return Err(e),
                             }
                         }
                     }
+                    // WAVE2_HOOK: session::record_rows_changed(_changed);
                     Ok(touched.len() as u64)
                 }
                 MultiDmlOp::Delete => {
@@ -1109,7 +1397,10 @@ afns! {
                                     match rm.delete(tx, &epk, old).await {
                                         Ok(true) => { cnt += 1; }
                                         Ok(false) => {}
-                                        Err(ref e) if ignore_errs && is_ignorable(e) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
+                                        Err(ref e) if ignore_errs && is_ignorable(e) => {
+                                            // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                            if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
+                                        }
                                         Err(e) => return Err(e),
                                     }
                                 }

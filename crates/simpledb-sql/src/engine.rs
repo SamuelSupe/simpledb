@@ -1,27 +1,27 @@
 use crate::cbo::AutoAnalyzeTracker;
 use crate::executor::{self as ex, ExecCtx, ExecutionOutput};
-use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
+use crate::expr::{EXPR_SESSION_CTX, ExprSessionCtx, RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
 use crate::fast_read::{
     FastReadTemplate, compile_fast_read, execute_fast_lease_point_read,
     execute_fast_lease_range_read, execute_fast_read,
 };
 use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index_with_receipt};
 use crate::parser::classify_statement;
-use crate::parser::{ExtendedCommand as EC, ParsedSql, StatementKind, classify_sql};
+use crate::parser::{ExtendedCommand as EC, ExtraCommand as XC, ParsedSql, StatementKind, classify_sql};
 use crate::qos::{QueryQos, STATEMENT_MICROS, TenantMemRegistry};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use simpledb_catalog::{CatalogManager, IndexState, TableSchema, TenantRegistry};
+use simpledb_catalog::{CatalogManager, IndexState, TableSchema, TenantRegistry, TriggerEvent, TriggerTiming};
 use simpledb_common::{
     ColumnMeta, DEFAULT_DATABASE, Datum, DbError as E, DbResult, Durability, IsolationLevel, Lsn,
     Privilege, TenantContext, TenantId, TxId, now_unix_secs, short_id,
 };
 use simpledb_storage::StorageEngine;
 use simpledb_txn::{EphemeralTxGuard, LockManager, LockMode, Transaction, TxnManager};
-use sqlparser::ast::{Expr, LockTableType as LT, Statement as St, Value, visit_expressions};
+use sqlparser::ast::{Expr, LockTableType as LT, ShowStatementFilter, Statement as St, Value, visit_expressions};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedMutexGuard;
 macro_rules! ret { (err $c:expr => $e:expr) => { if $c { return Err($e); } }; ($c:expr => $v:expr) => { if $c { return $v; } }; }
@@ -79,6 +79,9 @@ pub struct PreparedStmtInfo {
     pub stmt_id: String, pub database: String, pub param_count: usize, pub statement_kind: String, pub created_at_unix: u64, pub exec_count: u64,
 }
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+tokio::task_local! {
+    pub(crate) static SCRIPT_ROW_COUNT: Arc<AtomicI64>;
+}
 pub(crate) struct CachedPlan(
     pub(crate) ParsedSql,
     pub(crate) StatementKind,
@@ -108,20 +111,60 @@ impl Drop for StmtGuard<'_> {
 }
 helpers! {
     fn cached_plan(p: ParsedSql) -> Arc<CachedPlan> => {
-        let k = match &p.extended {
-            Some(EC::RenameIndex { .. } | EC::SplitPartition { .. })
-            | Some(EC::CreateGlobalIndex { .. }) => Sk::Ddl, Some(_) => Sk::ReadOnly,
-            None => p.statements.first().map_or(Sk::ReadOnly, classify_statement),
-        }; let fast = (k == Sk::ReadOnly).then(|| compile_fast_read(&p)).flatten();
-        let fast_w = (k == Sk::Write).then(|| crate::executor::fast_write::compile_fast_write(&p)).flatten();
+        let k = match (&p.extended, &p.extra_command) {
+            (Some(EC::RenameIndex { .. } | EC::SplitPartition { .. } | EC::CreateGlobalIndex { .. }), _)
+            | (_, Some(XC::AlterTableKeys { .. })) => Sk::Ddl,
+            (Some(_), _) | (_, Some(_)) => Sk::ReadOnly,
+            (None, None) => p.statements.first().map_or(Sk::ReadOnly, classify_statement),
+        };
+        let fast = (k == Sk::ReadOnly && p.extended.is_none() && p.extra_command.is_none() && p.show_where.is_none())
+            .then(|| compile_fast_read(&p)).flatten();
+        let fast_w = (k == Sk::Write && p.extended.is_none() && p.extra_command.is_none())
+            .then(|| crate::executor::fast_write::compile_fast_write(&p)).flatten();
         Arc::new(CachedPlan(p, k, fast, fast_w))
     };
-    fn pkey(t: &TenantContext, id: &str) -> (TenantId, String, String) => (t.tenant_id, t.principal.clone(), id.to_ascii_lowercase());
+    fn active_session_id(opts_sid: Option<uuid::Uuid>) -> Option<uuid::Uuid> =>
+        opts_sid.or_else(|| crate::session::ACTIVE.try_with(|(_, id, _)| *id).ok());
+    fn conn_id_for_session(sid: Option<uuid::Uuid>) -> u64 =>
+        sid.map(|id| { let (hi, lo) = id.as_u64_pair(); (hi ^ lo).max(1) }).unwrap_or(1);
+    fn pkey(t: &TenantContext, sid: Option<uuid::Uuid>, id: &str) -> (TenantId, String, Option<uuid::Uuid>, String) =>
+        (t.tenant_id, t.principal.clone(), sid, id.to_ascii_lowercase());
     fn no_prep(id: &str) -> E => E::SemanticError(format!("prepared statement '{id}' does not exist"));
     fn to_err() -> E => E::QueryLimitExceeded("query execution timeout exceeded".into());
     fn step_env<T>(h: String, b: T) -> IdemEnvelope<T> => IdemEnvelope { h, b, script_step: true };
     fn check_single(p: &CachedPlan, msg: &str) -> DbResult<bool> => (p.0.statements.len() <= 1)
-            .then_some(p.0.extended.is_some() || !p.0.statements.is_empty()).ok_or_else(|| E::SemanticError(msg.into()));
+            .then_some(p.0.extended.is_some() || p.0.extra_command.is_some() || !p.0.statements.is_empty())
+            .ok_or_else(|| E::SemanticError(msg.into()));
+    fn apply_parsed_show_where(out: ExecutionOutput, we: Option<&Expr>) -> DbResult<ExecutionOutput> => {
+        match we {
+            Some(expr) => crate::info_schema::apply_show_where(out, Some(&ShowStatementFilter::Where(expr.clone()))),
+            None => Ok(out),
+        }
+    };
+    fn execute_show_charset(filter: &Option<ShowStatementFilter>, lsn: Lsn) -> DbResult<ExecutionOutput> => {
+        let like = crate::info_schema::extract_show_like_pattern(filter);
+        let rows_spec: [(&str, &str, &str, i64); 6] = [
+            ("utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", 4),
+            ("utf8mb3", "UTF-8 Unicode", "utf8mb3_general_ci", 3),
+            ("latin1", "cp1252 West European", "latin1_swedish_ci", 1),
+            ("ascii", "US ASCII", "ascii_general_ci", 1),
+            ("binary", "Binary pseudo charset", "binary", 1),
+            ("gbk", "GBK Simplified Chinese", "gbk_chinese_ci", 2),
+        ];
+        let rows = rows_spec
+            .into_iter()
+            .filter(|(cs, _, _, _)| crate::info_schema::match_show_like(cs, like.as_deref()))
+            .map(|(cs, desc, def_coll, maxlen)| {
+                vec![Datum::String(cs.into()), Datum::String(desc.into()), Datum::String(def_coll.into()), Datum::Int64(maxlen)]
+            })
+            .collect();
+        let out = crate::info_schema::simple_out(
+            vec![("Charset", "VARCHAR"), ("Description", "VARCHAR"), ("Default collation", "VARCHAR"), ("Maxlen", "BIGINT")],
+            rows,
+            lsn,
+        );
+        crate::info_schema::apply_show_where(out, filter.as_ref())
+    };
     fn count_placeholders(stmt: &St) -> usize => {
         let (mut mx, mut qm) = (0usize, 0usize); let _ = visit_expressions(stmt, |e| {
             if let Expr::Value(v) = e && let Value::Placeholder(p) = &v.value {
@@ -206,7 +249,8 @@ pub struct SqlEngine {
     pub statement_stats: std::sync::OnceLock<Arc<dyn crate::qos::StatementStatsProvider>>,
     pub sessions: Arc<crate::session::Sessions>, cfg: (u64, usize, Duration), eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>,
     cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
-    plans: SharedPlanCache, prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
+    plans: SharedPlanCache, prep: DashMap<(TenantId, String, Option<uuid::Uuid>, String), Arc<PreparedStmtEntry>>,
+    last_row_counts: DashMap<(TenantId, uuid::Uuid), i64>,
     tmem: Arc<TenantMemRegistry>, auto: Arc<AutoAnalyzeTracker>, jobs: Arc<IndexJobRegistry>,
     active_queries: Arc<crate::qos::ActiveQueryRegistry>,
 }
@@ -227,9 +271,9 @@ impl SqlEngine {
         let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone(), tmem.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
-        let (prep, jobs, active_queries) = (DashMap::new(), Arc::default(), crate::qos::ActiveQueryRegistry::new());
+        let (prep, last_row_counts, jobs, active_queries) = (DashMap::new(), DashMap::new(), Arc::default(), crate::qos::ActiveQueryRegistry::new());
         Arc::new(Self {
-            sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs, active_queries,
+            sessions, cfg, eng, txn, cat, ten, plans, prep, last_row_counts, tmem, auto, jobs, active_queries,
             distributed: Default::default(), statement_stats: Default::default(),
         })
     }
@@ -256,27 +300,53 @@ impl SqlEngine {
     @s pub fn global_mem_budget() -> Option<Arc<simpledb_common::GlobalMemoryBudget>> => self.tmem.global_budget();
     @s pub fn cancel_tenant_index_jobs(tid: TenantId) => for e in self.jobs.iter() {
         if e.tenant_id == tid { e.cancel.store(true, std::sync::atomic::Ordering::Release); }
-    }; @s pub fn remove_tenant_sessions(tid: TenantId) => { self.prep.retain(|(t, _, _), _| *t != tid); self.sessions.remove_tenant(tid); };
+    }; @s pub fn clear_session_prepared(tid: TenantId, session_id: uuid::Uuid) => {
+        self.prep.retain(|(t, _, sid, _), _| !(*t == tid && *sid == Some(session_id)));
+        self.last_row_counts.remove(&(tid, session_id));
+    }; @s pub fn close_session(t: &TenantContext, session_id: uuid::Uuid) -> DbResult<()> => {
+        // WAVE2_HOOK: also invoke `clear_session_prepared` on COM_RESET_CONNECTION / session reap.
+        self.sessions.close(t, session_id)?;
+        self.clear_session_prepared(t.tenant_id, session_id);
+        Ok(())
+    }; @s pub fn remove_tenant_sessions(tid: TenantId) => {
+        self.prep.retain(|(t, _, _, _), _| *t != tid);
+        self.last_row_counts.retain(|(t, _), _| *t != tid);
+        self.sessions.remove_tenant(tid);
+    };
     @s pub fn remove_tenant_state(tid: TenantId) => {
         self.cancel_tenant_queries(tid);
         self.cancel_tenant_index_jobs(tid); self.jobs.retain(|_, j| j.tenant_id != tid);
-        self.sessions.remove_tenant(tid); self.tmem.remove_tenant(tid); self.prep.retain(|(t, _, _), _| *t != tid);
+        self.sessions.remove_tenant(tid); self.tmem.remove_tenant(tid);
+        self.prep.retain(|(t, _, _, _), _| *t != tid);
+        self.last_row_counts.retain(|(t, _), _| *t != tid);
         self.cat.invalidate_tenant_caches(tid); self.auto.remove_tenant(tid); self.txn.remove_tenant(tid);
     }; @s pub fn list_index_jobs() -> Vec<IndexBuildJob> => self.jobs.iter().map(|e| e.value().clone()).collect();
-    @s pub fn deallocate_prepared(t: &TenantContext, id: &str) -> DbResult<bool> => Ok(self.prep.remove(&pkey(t, id)).is_some());
+    @s pub fn deallocate_prepared(t: &TenantContext, id: &str) -> DbResult<bool> =>
+        self.deallocate_prepared_for_session(t, active_session_id(None), id);
+    @s pub fn deallocate_prepared_for_session(t: &TenantContext, sid: Option<uuid::Uuid>, id: &str) -> DbResult<bool> =>
+        Ok(self.prep.remove(&pkey(t, sid, id)).is_some());
     @s pub fn get_prepared_entry(t: &TenantContext, id: &str) -> DbResult<Arc<PreparedStmtEntry>> =>
-        self.prep.get(&pkey(t, id)).map(|e| e.value().clone()).ok_or_else(|| no_prep(id));
-    @s pub fn get_prepared_kind(t: &TenantContext, id: &str) -> Option<StatementKind> => self.prep.get(&pkey(t, id)).map(|e| e.value().3.1);
+        self.get_prepared_entry_for_session(t, active_session_id(None), id);
+    @s pub fn get_prepared_entry_for_session(t: &TenantContext, sid: Option<uuid::Uuid>, id: &str) -> DbResult<Arc<PreparedStmtEntry>> =>
+        self.prep.get(&pkey(t, sid, id)).map(|e| e.value().clone()).ok_or_else(|| no_prep(id));
+    @s pub fn get_prepared_kind(t: &TenantContext, id: &str) -> Option<StatementKind> =>
+        self.get_prepared_kind_for_session(t, active_session_id(None), id);
+    @s pub fn get_prepared_kind_for_session(t: &TenantContext, sid: Option<uuid::Uuid>, id: &str) -> Option<StatementKind> =>
+        self.prep.get(&pkey(t, sid, id)).map(|e| e.value().3.1);
     @s pub fn list_prepared_statements(t: &TenantContext) -> Vec<PreparedStmtInfo> =>
-        self.prep.iter().filter(|e| e.key().0 == t.tenant_id && e.key().1 == t.principal).map(|e| e.value().info()).collect();
+        self.list_prepared_statements_for_session(t, active_session_id(None));
+    @s pub fn list_prepared_statements_for_session(t: &TenantContext, sid: Option<uuid::Uuid>) -> Vec<PreparedStmtInfo> =>
+        self.prep.iter().filter(|e| e.key().0 == t.tenant_id && e.key().1 == t.principal && e.key().2 == sid).map(|e| e.value().info()).collect();
     @s pub fn is_create_index_sql(sql: &str) -> bool => self.parse_cached(sql).ok()
         .is_some_and(|p| matches!(p.0.statements.as_slice(), [St::CreateIndex(_)]));
-    @s pub fn prepare_statement(t: &TenantContext, db: &str, name: Option<String>, sql: &str) -> DbResult<PreparedStmtInfo> => {
-        let plan = self.parse_cached(sql)?; let bad = plan.0.extended.is_none() && plan.0.statements.len() != 1;
-        ret!(err bad => E::SemanticError("PREPARE expects a single SQL statement".into())); self.store_prep(t, db, name, sql.into(), plan)
-    }; @s fn store_prep(t: &TenantContext, db: &str, name: Option<String>, sql: String, plan: Arc<CachedPlan>) -> DbResult<PreparedStmtInfo> => {
+    @s pub fn prepare_statement(t: &TenantContext, db: &str, name: Option<String>, sql: &str) -> DbResult<PreparedStmtInfo> =>
+        self.prepare_statement_for_session(t, active_session_id(None), db, name, sql);
+    @s pub fn prepare_statement_for_session(t: &TenantContext, sid: Option<uuid::Uuid>, db: &str, name: Option<String>, sql: &str) -> DbResult<PreparedStmtInfo> => {
+        let plan = self.parse_cached(sql)?; let bad = plan.0.extended.is_none() && plan.0.extra_command.is_none() && plan.0.statements.len() != 1;
+        ret!(err bad => E::SemanticError("PREPARE expects a single SQL statement".into())); self.store_prep(t, sid, db, name, sql.into(), plan)
+    }; @s fn store_prep(t: &TenantContext, sid: Option<uuid::Uuid>, db: &str, name: Option<String>, sql: String, plan: Arc<CachedPlan>) -> DbResult<PreparedStmtInfo> => {
         const MAX_PREP_BYTES_PER_TENANT: usize = 16 << 20;
-        let id = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| short_id("ps_", 12)); let (key, tid) = (pkey(t, &id), t.tenant_id);
+        let id = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| short_id("ps_", 12)); let (key, tid) = (pkey(t, sid, &id), t.tenant_id);
         let (mut cnt, mut bytes) = (0usize, 0usize); let replacing = self.prep.contains_key(&key); for e in self.prep.iter() {
             if e.key().0 == tid { cnt += 1; if e.key() != &key { bytes = bytes.saturating_add(e.value().2.len().saturating_add(256)); } }
         }
@@ -287,6 +357,35 @@ impl SqlEngine {
         ret!(err new_bytes > MAX_PREP_BYTES_PER_TENANT => E::QueryLimitExceeded(bm));
         let e = PreparedStmtEntry(id, db.into(), sql, plan, pc, now_unix_secs(), 0u64.into()); let info = e.info();
         self.prep.insert(key, Arc::new(e)); Ok(info)
+    }; @s fn expr_ctx(t: &TenantContext, sid: Option<uuid::Uuid>) -> ExprSessionCtx => {
+        // WAVE2_HOOK: read `session::conn_id()` and `session::last_affected_rows()` when sql-ddl-meta merges.
+        let last_row_count = sid
+            .and_then(|id| self.last_row_counts.get(&(t.tenant_id, id)).map(|v| *v))
+            .or_else(|| SCRIPT_ROW_COUNT.try_with(|a| a.load(Relaxed)).ok())
+            .unwrap_or(-1);
+        ExprSessionCtx {
+            principal: t.principal.clone(),
+            conn_id: conn_id_for_session(sid),
+            last_row_count,
+        }
+    }; @s fn record_row_count(t: &TenantContext, sid: Option<uuid::Uuid>, plan: &CachedPlan, out: &ExecutionOutput) => {
+        let rc = match plan.1 {
+            Sk::Write => Some(out.rows_affected as i64),
+            Sk::Ddl => Some(0),
+            Sk::ReadOnly if matches!(plan.0.statements.first(), Some(St::Query(_))) => Some(-1),
+            _ => None,
+        };
+        if let Some(rc) = rc {
+            if let Some(id) = sid {
+                self.last_row_counts.insert((t.tenant_id, id), rc);
+            }
+            let _ = SCRIPT_ROW_COUNT.try_with(|a| a.store(rc, Relaxed));
+        }
+    }; @s fn record_raw_row_count(t: &TenantContext, sid: Option<uuid::Uuid>, rc: i64) => {
+        if let Some(id) = sid {
+            self.last_row_counts.insert((t.tenant_id, id), rc);
+        }
+        let _ = SCRIPT_ROW_COUNT.try_with(|a| a.store(rc, Relaxed));
     }; @s pub fn resolve_sql_exec_kind(t: &TenantContext, sql: &str) -> StatementKind => self.eff_kind(t, sql, &mut HashMap::new());
     @s pub fn resolve_batch_has_write(t: &TenantContext, sqls: &[&str]) -> bool => {
         let mut loc = HashMap::new(); sqls.iter().any(|&s| matches!(self.eff_kind(t, s, &mut loc), Sk::Write | Sk::Ddl))
@@ -309,21 +408,27 @@ impl SqlEngine {
         }
         worst
     }; @s fn dispatch_prep(t: &TenantContext, db: &str, as_of: bool, plan: &CachedPlan, p: &[Datum]) -> DbResult<PrepDisp> => {
-        let [stmt] = plan.0.statements.as_slice() else { return Ok(None); }; match stmt {
+        let [stmt] = plan.0.statements.as_slice() else { return Ok(None); };
+        let sid = active_session_id(None);
+        match stmt {
             St::Prepare { .. } | St::Deallocate { .. } if as_of => Err(E::ReadOnly), St::Prepare { name, statement, .. } => {
-                let mut ps = plan.0.clone(); (ps.statements, ps.extended, ps.partition_clause) = (vec![(**statement).clone()], None, None);
-                self.store_prep(t, db, Some(ident_name(name)), statement.to_string(), cached_plan(ps))?; Ok(Some(None))
+                let mut ps = plan.0.clone();
+                (ps.statements, ps.extended, ps.partition_clause, ps.show_where, ps.extra_command, ps.extended_partition) =
+                    (vec![(**statement).clone()], None, None, None, None, None);
+                self.store_prep(t, sid, db, Some(ident_name(name)), statement.to_string(), cached_plan(ps))?; Ok(Some(None))
             }
             St::Deallocate { name, .. } => {
-                let pn = ident_name(name); self.prep.remove(&pkey(t, &pn)).map(|_| Some(None)).ok_or_else(|| no_prep(&pn))
+                let pn = ident_name(name); self.prep.remove(&pkey(t, sid, &pn)).map(|_| Some(None)).ok_or_else(|| no_prep(&pn))
             }
             St::Execute { name, parameters, using, .. } => {
                 let pn = name.as_ref().map(object_name_last).ok_or_else(|| E::SyntaxError("EXECUTE missing statement name".into()))?;
                 let ex = parameters.iter().chain(using.iter().map(|u| &u.expr)); let (empty, mut cur) = (RowScope::default(), 0);
-                let now = chrono::Utc::now().timestamp_micros(); let mut b = STATEMENT_MICROS.sync_scope(now, || ex.map(|e| {
+                let now = chrono::Utc::now().timestamp_micros();
+                let ectx = self.expr_ctx(t, sid);
+                let mut b = EXPR_SESSION_CTX.sync_scope(ectx, || STATEMENT_MICROS.sync_scope(now, || ex.map(|e| {
                     let mut pe = e.clone(); bind_params_in_expr(&mut pe, p, &mut cur)?; eval_expr(&pe, &[], &empty)
-                }).collect::<DbResult<Vec<_>>>())?; if b.is_empty() { b.extend_from_slice(p); }
-                Ok(Some(Some((self.get_prepared_entry(t, &pn)?, b))))
+                }).collect::<DbResult<Vec<_>>>()))?; if b.is_empty() { b.extend_from_slice(p); }
+                Ok(Some(Some((self.get_prepared_entry_for_session(t, sid, &pn)?, b))))
             }
             _ => Ok(None),
         }
@@ -349,8 +454,12 @@ impl SqlEngine {
     }; @f pub async fn recover_orphan_write_only_indexes() -> DbResult<usize> =>
         crate::online_index::recover_orphan_write_only_indexes(self.eng.clone(), self.txn.clone(),
             self.cat.clone(), self.ten.clone(), self.jobs.clone(), self.tmem.clone(), self.cfg.1).await;
-    @f pub async fn execute_prepared(t: &TenantContext, o: QueryRequestOpts, id: &str, p: &[Datum]) -> DbResult<ExecutionOutput> =>
-        self.execute_prepared_entry_with_idem(t, o, self.get_prepared_entry(t, id)?, p, None).await;
+    @f pub async fn execute_prepared(t: &TenantContext, o: QueryRequestOpts, id: &str, p: &[Datum]) -> DbResult<ExecutionOutput> => {
+        let sid = active_session_id(o.session_id);
+        let entry = self.get_prepared_entry_for_session(t, sid, id)
+            .or_else(|e| if sid.is_some() { self.get_prepared_entry_for_session(t, None, id) } else { Err(e) })?;
+        self.execute_prepared_entry_with_idem(t, o, entry, p, None).await
+    };
     @f pub async fn execute_prepared_entry_with_idem(
         t: &TenantContext, opts: QueryRequestOpts, e: Arc<PreparedStmtEntry>, p: &[Datum], idem: OutIdem
     ) -> DbResult<ExecutionOutput> => {
@@ -506,6 +615,7 @@ impl SqlEngine {
                 })
                 .await;
                 if let Some(out) = fast_out? {
+                    self.record_raw_row_count(t, active_session_id(None), out.rows_affected as i64);
                     return Ok(out);
                 }
             }
@@ -529,6 +639,146 @@ impl SqlEngine {
     @f #[allow(clippy::too_many_arguments)] async fn run_tx(t: &TenantContext, db: &str, tx: &mut Transaction, p: &CachedPlan, ps: &[Datum], d: Duration, aq: Option<&crate::qos::ActiveQueryHandle>) -> DbResult<ExecutionOutput> => {
         let ts = tx.begin_statement_snapshot(&self.eng); let res = self.exec(t, db, (ts, false, d), Some(tx), p, ps, aq).await;
         tx.clear_statement_snapshot(); res
+    }; @f async fn exec_extra(
+        ctx: &ExecCtx<'_>, tx: Option<&Transaction>, cmd: XC
+    ) -> DbResult<ExecutionOutput> => {
+        let lsn = tx.map_or(ctx.snapshot_lsn, |t| t.read_ts);
+        let cat_lsn = ctx.catalog_lsn(tx);
+        match cmd {
+            XC::AlterTableKeys { database, table, enable: _ } => {
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                ctx.tenant.check_privilege(eff_db, Some(&table), Privilege::Ddl)?;
+                let exists = crate::session::has_temp_table(eff_db, &table)
+                    || self.cat.get_table_at(ctx.tenant.tenant_id, eff_db, &table, tx, cat_lsn).await?.is_some();
+                if !exists {
+                    return Err(E::TableNotFound(table));
+                }
+                Ok(ExecutionOutput::empty_ok(lsn))
+            }
+            XC::ShowGrants { for_user } => {
+                let target = for_user.unwrap_or_else(|| format!("'{}'@'%'", ctx.tenant.principal));
+                let col_name = format!("Grants for {target}");
+                let rows = if !ctx.tenant.has_custom_grants() {
+                    vec![vec![Datum::String(format!("GRANT ALL PRIVILEGES ON *.* TO {target}"))]]
+                } else if ctx.tenant.grants.is_empty() {
+                    vec![vec![Datum::String(format!("GRANT USAGE ON *.* TO {target}"))]]
+                } else {
+                    ctx.tenant.grants.iter().map(|g| {
+                        let privs = if g.privileges.is_empty() {
+                            "USAGE".to_owned()
+                        } else {
+                            g.privileges.iter().map(|p| format!("{p:?}").to_ascii_uppercase()).collect::<Vec<_>>().join(", ")
+                        };
+                        let db_part = if g.database == "*" { "*".to_owned() } else { format!("`{}`", g.database) };
+                        let tb_part = if g.table == "*" { "*".to_owned() } else { format!("`{}`", g.table) };
+                        vec![Datum::String(format!("GRANT {privs} ON {db_part}.{tb_part} TO {target}"))]
+                    }).collect()
+                };
+                Ok(crate::info_schema::simple_out(vec![(&col_name, "VARCHAR")], rows, lsn))
+            }
+            XC::ShowProcedureStatus { like: _, where_expr } | XC::ShowFunctionStatus { like: _, where_expr } => {
+                let out = crate::info_schema::simple_out(
+                    vec![
+                        ("Db", "VARCHAR"), ("Name", "VARCHAR"), ("Type", "VARCHAR"), ("Definer", "VARCHAR"),
+                        ("Modified", "VARCHAR"), ("Created", "VARCHAR"), ("Security_type", "VARCHAR"),
+                        ("Comment", "VARCHAR"), ("character_set_client", "VARCHAR"),
+                        ("collation_connection", "VARCHAR"), ("Database Collation", "VARCHAR"),
+                    ],
+                    Vec::new(),
+                    lsn,
+                );
+                apply_parsed_show_where(out, where_expr.as_ref())
+            }
+            XC::ShowEvents { database, like: _, where_expr } => {
+                if let Some(ref d) = database && !ctx.tenant.can_see_database(d) {
+                    return Err(E::Forbidden(format!("access denied to database '{d}'")));
+                }
+                let out = crate::info_schema::simple_out(
+                    vec![
+                        ("Db", "VARCHAR"), ("Name", "VARCHAR"), ("Definer", "VARCHAR"), ("Time zone", "VARCHAR"),
+                        ("Type", "VARCHAR"), ("Execute at", "VARCHAR"), ("Interval value", "VARCHAR"),
+                        ("Interval field", "VARCHAR"), ("Starts", "VARCHAR"), ("Ends", "VARCHAR"),
+                        ("Status", "VARCHAR"), ("Originator", "BIGINT"), ("character_set_client", "VARCHAR"),
+                        ("collation_connection", "VARCHAR"), ("Database Collation", "VARCHAR"),
+                    ],
+                    Vec::new(),
+                    lsn,
+                );
+                apply_parsed_show_where(out, where_expr.as_ref())
+            }
+            XC::ShowWarnings { errors_only, count_only, limit, offset } => {
+                // WAVE2_HOOK: read warnings from `crate::session::get_warnings()` once sql-ddl-meta merges.
+                let warnings: Vec<(String, u16, String)> = Vec::new();
+                let filtered: Vec<_> = warnings
+                    .into_iter()
+                    .filter(|(lvl, _, _)| !errors_only || lvl.eq_ignore_ascii_case("Error"))
+                    .collect();
+                if count_only {
+                    let col = if errors_only { "@@error_count" } else { "@@warning_count" };
+                    Ok(crate::info_schema::simple_out(
+                        vec![(col, "BIGINT")],
+                        vec![vec![Datum::Int64(filtered.len() as i64)]],
+                        lsn,
+                    ))
+                } else {
+                    let iter = filtered.into_iter().skip(offset);
+                    let rows: Vec<Vec<Datum>> = match limit {
+                        Some(n) => iter.take(n).map(|(l, c, m)| vec![Datum::String(l), Datum::Int64(c as i64), Datum::String(m)]).collect(),
+                        None => iter.map(|(l, c, m)| vec![Datum::String(l), Datum::Int64(c as i64), Datum::String(m)]).collect(),
+                    };
+                    Ok(crate::info_schema::simple_out(
+                        vec![("Level", "VARCHAR"), ("Code", "BIGINT"), ("Message", "VARCHAR")],
+                        rows,
+                        lsn,
+                    ))
+                }
+            }
+            XC::ShowCreateTrigger { database, name } => {
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                if !ctx.tenant.can_see_database(eff_db) {
+                    return Err(E::Forbidden(format!("access denied to database '{eff_db}'")));
+                }
+                let trs = self.cat.list_triggers_at(ctx.tenant.tenant_id, eff_db, tx, cat_lsn).await?;
+                let tr = trs
+                    .into_iter()
+                    .find(|x| x.name.eq_ignore_ascii_case(&name))
+                    .ok_or_else(|| E::SemanticError(format!("Trigger '{name}' does not exist")))?;
+                ctx.tenant.check_privilege(eff_db, Some(&tr.table_name), Privilege::Select)?;
+                let timing = match tr.timing { TriggerTiming::Before => "BEFORE", TriggerTiming::After => "AFTER" };
+                let event = match tr.event { TriggerEvent::Insert => "INSERT", TriggerEvent::Update => "UPDATE", TriggerEvent::Delete => "DELETE" };
+                let esc = |s: &str| s.replace('`', "``");
+                let body_trim = tr.body_sql.trim();
+                let body_clause = if body_trim.len() >= 5 && body_trim[..5].eq_ignore_ascii_case("BEGIN") {
+                    body_trim.to_owned()
+                } else {
+                    format!("BEGIN {body_trim} END")
+                };
+                let ddl = format!(
+                    "CREATE TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW {body_clause}",
+                    esc(&tr.name),
+                    esc(&tr.table_name)
+                );
+                let sql_mode = crate::session::sql_mode();
+                let row = vec![
+                    Datum::String(tr.name),
+                    Datum::String(sql_mode),
+                    Datum::String(ddl),
+                    Datum::String(crate::info_schema::CONNECTION_CHARSET.into()),
+                    Datum::String(simpledb_common::Collation::MysqlGeneralCi.sql_name().into()),
+                    Datum::String(simpledb_common::Collation::MysqlGeneralCi.sql_name().into()),
+                    Datum::Null,
+                ];
+                Ok(crate::info_schema::simple_out(
+                    vec![
+                        ("Trigger", "VARCHAR"), ("sql_mode", "VARCHAR"), ("SQL Original Statement", "TEXT"),
+                        ("character_set_client", "VARCHAR"), ("collation_connection", "VARCHAR"),
+                        ("Database Collation", "VARCHAR"), ("Created", "VARCHAR"),
+                    ],
+                    vec![row],
+                    lsn,
+                ))
+            }
+        }
     }; @f #[allow(clippy::too_many_arguments)] async fn exec(
         t: &TenantContext, db: &str, mode: (Lsn, bool, Duration), tx: Option<&mut Transaction>, plan: &CachedPlan, p: &[Datum], aq: Option<&crate::qos::ActiveQueryHandle>
     ) -> DbResult<ExecutionOutput> => {
@@ -548,10 +798,25 @@ impl SqlEngine {
             statement_stats: self.statement_stats.get(),
             active_txns: self.txn.active_txn_count(),
             plan_cache_stats: (pc_hits, pc_misses),
-        }; let mut tx = tx; let fut = crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
+        };
+        let sid = active_session_id(None);
+        let ectx = self.expr_ctx(t, sid);
+        let mut tx = tx;
+        let fut = crate::mysql_funcs::scope_stmt_rand(EXPR_SESSION_CTX.scope(ectx, crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
+            if let Some(xc) = &plan.0.extra_command {
+                return Box::pin(self.exec_extra(&ctx, tx.as_deref(), xc.clone())).await;
+            }
             match &plan.0.extended {
-                Some(x) => Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await,
+                Some(x) => {
+                    let out = Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await?;
+                    apply_parsed_show_where(out, plan.0.show_where.as_ref())
+                }
                 None => {
+                    // WAVE2_HOOK: sql-ddl-meta may also handle St::ShowCharset in executor/mod.rs.
+                    if let Some(St::ShowCharset(sc)) = plan.0.statements.first() {
+                        let ro_lsn = tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts);
+                        return execute_show_charset(&sc.filter, ro_lsn);
+                    }
                     if let Some(tpl) = plan.3.as_ref()
                         && let Some(tx_mut) = tx.as_deref_mut()
                         && let Some(out) = ex::fast_write::execute_fast_write(&ctx, tx_mut, tpl, p).await?
@@ -561,7 +826,9 @@ impl SqlEngine {
                     ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await
                 }
             }
-        }))); let mut out = with_timeout_or_cancel(to, aq, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; out.exec_profile = Some(qos.summary()); Ok(out)
+        }))))); let mut out = with_timeout_or_cancel(to, aq, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; out.exec_profile = Some(qos.summary());
+        self.record_row_count(t, sid, plan, &out);
+        Ok(out)
     }; @f async fn change_table_locks(t: &TenantContext, db: &str, stmt: &St) -> DbResult<ExecutionOutput> => {
         let ns = crate::session::ACTIVE.try_with(|_| ()).is_err();
         ret!(err ns => E::SemanticError("LOCK/UNLOCK TABLES requires X-DB-Session-ID".into())); let mut req = std::collections::BTreeMap::new();
@@ -594,6 +861,7 @@ impl SqlEngine {
             t.check_privilege(&d, Some(&n), Privilege::Select)
         };
         if let Some(EC::RenameIndex { database, table, .. } | EC::SplitPartition { database, table, .. } | EC::CreateGlobalIndex { database, table, .. }) = &p.extended { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
+        if let Some(XC::AlterTableKeys { database, table, .. }) = &p.extra_command { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
         match p.statements.first() {
             Some(St::CreateTable(x)) => {
                 let (eff_db, tn) = ex::resolve_db_and_table(db, &x.name)?;
@@ -659,7 +927,7 @@ impl SqlEngine {
         self.with_session_to(t, sid, sto, async move {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
-            ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
+            ret!(err (plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some()) && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
             let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
             let busy = "statement requires write admission \
                 (prepared statement changed concurrently) — retry request";
@@ -694,6 +962,7 @@ impl SqlEngine {
                                 scan_decoded_rows: n,
                                 ..Default::default()
                             });
+                            self.record_raw_row_count(t, active_session_id(None), -1);
                             return Ok(out);
                         }
                     }
@@ -703,12 +972,14 @@ impl SqlEngine {
                     && opts.tx_receipt_id.is_none()
                     && !plan.0.dml_ignore
                     && plan.0.extended.is_none()
+                    && plan.0.extra_command.is_none()
                     && let Some(tpl) = plan.3.as_ref()
                 {
                     self.check_writable(t)?;
                     if let Some(out) = ex::fast_write::try_execute_fast_single_write_standalone(
                         tpl, e, &self.cat, txm, self.auto_analyze(), t, db, p, opts.durability,
                     ).await? {
+                        self.record_raw_row_count(t, active_session_id(None), out.rows_affected as i64);
                         return Ok(out);
                     }
                 }
@@ -832,7 +1103,7 @@ impl SqlEngine {
                     (_, Some(St::Query(query))) => crate::session::query_uses_temp(db, query),
                     _ => false,
                 };
-                if plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none() && !session_read) {
+                if plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none() && !session_read && plan.0.extra_command.is_none() && !matches!(plan.0.statements.first(), Some(St::ShowCharset(_)))) {
                     let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget())
                         .with_cancel(aq.cancel.clone());
                     aq.attach_mem(qos.mem_tracker());
@@ -878,7 +1149,11 @@ impl SqlEngine {
                         ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
                         let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p, Some(&aq)).await; let dur = g.0.max_observed_read_ts().max(ts);
-                        g.3 = r.is_ok(); drop(g); if r.is_ok() { e.ensure_external_read_durable(dur).await?; }
+                        g.3 = r.is_ok(); drop(g);
+                        if matches!(r, Err(E::Deadlock)) {
+                            let _ = txm.rollback(tid, tx_id).await;
+                        }
+                        if r.is_ok() { e.ensure_external_read_durable(dur).await?; }
                         r
                     }).await;
                 }
@@ -1035,7 +1310,7 @@ impl SqlEngine {
                         let mut eff_db = cur_db.clone();
                         if let Some(Some((e, b))) = other { e.6.fetch_add(1, Relaxed); (p, eff_db, plan) = (b, e.1.clone(), e.3.clone()); }
                         if let Err(e) = crate::dist_plan::check_parsed_not_internal_gidx(&plan.0) { attempt_err = Some(e); break; }
-                        if plan.0.partition_clause.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
+                        if plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
                         let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
                         let to = match remaining_time(qos.deadline) { Ok(r) => r.min(sm), Err(e) => { attempt_err = Some(e); break; } };
                         let out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to, Some(&aq)).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };

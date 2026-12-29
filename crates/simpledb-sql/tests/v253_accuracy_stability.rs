@@ -751,6 +751,11 @@ async fn concurrent_mvcc_acid_deadlock_savepoint_and_abort_preserves_conservatio
     for i in 1..=6 {
         exec(&sql, &tenant, &format!("INSERT INTO accts VALUES ({i}, 1000)")).await;
     }
+    let share_ok = sql
+        .execute(&tenant, QueryRequestOpts::default(), "SELECT bal FROM accts WHERE id = 1 LOCK IN SHARE MODE", &[])
+        .await;
+    assert!(share_ok.is_ok(), "LOCK IN SHARE MODE must return Ok: {share_ok:?}");
+    assert_eq!(share_ok.unwrap().rows, vec![vec![Datum::Int64(1000)]]);
 
     let mut handles = Vec::new();
     for worker in 0..8usize {
@@ -802,6 +807,10 @@ async fn concurrent_mvcc_acid_deadlock_savepoint_and_abort_preserves_conservatio
                 let r3 = sql
                     .execute(&tenant, opts.clone(), &format!("SELECT bal FROM accts WHERE id = {b} LOCK IN SHARE MODE"), &[])
                     .await;
+                assert!(
+                    !matches!(r3, Err(DbError::SyntaxError(_))),
+                    "LOCK IN SHARE MODE must parse without SyntaxError: {r3:?}"
+                );
                 let r4 = if r3.is_ok() {
                     sql.execute(&tenant, opts.clone(), &format!("UPDATE accts SET bal = bal + 10 WHERE id = {b}"), &[])
                         .await

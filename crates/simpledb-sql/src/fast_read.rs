@@ -36,7 +36,7 @@ enum FastKind {
     SingleColEq(RawProj, String, FastArg), PkMultiGet(RawProj, String, Vec<FastArg>),
     PkRangeLimit(RawProj, String, FastArg, FastArg, bool, bool), CoveringInvEq(Vec<(Option<String>, String)>, String, String, usize, FastArg),
 }
-struct TemplateSpec(Option<String>, String, FastKind, usize, Option<usize>, usize);
+struct TemplateSpec(Option<String>, String, FastKind, usize, Option<usize>, usize, String);
 pub(crate) struct FastReadTemplate { spec: TemplateSpec, cache: RwLock<Vec<Arc<ResolvedCacheEntry>>> }
 impl FastReadTemplate {
     fn cached(&self, tid: TenantId, ep: u64, db: &str) -> Option<Arc<ResolvedCacheEntry>> {
@@ -156,6 +156,7 @@ fns! {
     };
     fn find_idx<'a>(s: &'a TableSchema, c: &str, f: impl Fn(&IndexKind) -> bool) -> Option<&'a IndexDef> => s.indexes.iter().find(|ix| {
             ix.state == IndexState::Ready
+                && ix.visible
                 && f(&ix.kind)
                 && ix.columns.len() == 1
                 && ix.columns[0].eq_ignore_ascii_case(c)
@@ -249,7 +250,8 @@ fns! {
     }; pub(crate) fn compile_fast_read(parsed: &ParsedSql) -> Option<FastReadTemplate> => {
         g!([ast::Statement::Query(q)] = parsed.statements.as_slice()); g!(ast::SetExpr::Select(sel) = q.body.as_ref());
         g!([from] = sel.from.as_slice()); g!(ast::GroupByExpr::Expressions(gr, md) = &sel.group_by);
-        g!(ast::TableFactor::Table { name, alias, .. } = &from.relation); let bad = parsed.extended.is_some() || q.with.is_some() || q.fetch.is_some()
+        g!(ast::TableFactor::Table { name, alias, index_directives, .. } = &from.relation);
+        let bad = parsed.extended.is_some() || !index_directives.is_empty() || q.with.is_some() || q.fetch.is_some()
             || q.for_clause.is_some() || q.settings.is_some() || q.format_clause.is_some()
             || sel.distinct.is_some() || sel.having.is_some() || sel.qualify.is_some()
             || sel.top.is_some() || sel.prewhere.is_some() || sel.into.is_some() || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
@@ -269,7 +271,7 @@ fns! {
                 match offset { Some(o) => static_usize(&o.value)?, None => 0 }, match limit { Some(l) => Some(static_usize(l)?), None => None },
             ), Some(LC::OffsetCommaLimit { offset, limit }) => (static_usize(offset)?, Some(static_usize(limit)?)), _ => return None,
         }; let we = sel.selection.as_ref()?; if q.order_by.is_none() && let Some((k, mp)) = try_inv_kind(&sel.projection, we, &rel) {
-            return mk_tpl(TemplateSpec(db, tbl, k, off, lim, mp));
+            return mk_tpl(TemplateSpec(db, tbl, k, off, lim, mp, rel));
         }
         let proj = if matches!(sel.projection.as_slice(), [SelectItem::Wildcard(_)]) { None } else {
             let mut cols = Vec::with_capacity(sel.projection.len());
@@ -341,25 +343,25 @@ fns! {
                 (FastKind::PkRangeLimit(proj, wc, lo, hi, hi_inc, rev), mp)
             }
             _ => return None,
-        }; mk_tpl(TemplateSpec(db, tbl, kind, off, lim, mp))
+        }; mk_tpl(TemplateSpec(db, tbl, kind, off, lim, mp, rel))
     };
-    fn build_proj_scan(s: &TableSchema, proj: &RawProj, dt: DataType) -> Option<TableScan> => {
+    fn build_proj_scan(s: &TableSchema, rel: &str, proj: &RawProj, dt: DataType) -> Option<TableScan> => {
         g!(if s.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) => None);
         let (mut pc, mut cols, mut need) = (Vec::new(), Vec::new(), vec![false; s.columns.len()]);
-        let mut add = |ci: usize, out: String| { pc.push(ci); need[ci] = true; cols.push(cm(out, &s.columns[ci].data_type.to_string())); };
+        let mut add = |ci: usize, out: String| { pc.push(ci); need[ci] = true; cols.push(crate::expr::schema_col_meta(s, ci, Some(rel), out)); };
         if let Some(list) = proj { for (c, o) in list { add(s.column_index(c)?, o.clone()); } } else {
             for (i, c) in s.columns.iter().enumerate() { if !(s.has_implicit_rowid && c.name == "_rowid") { add(i, c.name.clone()); } }
         }
         let id_pfx = pc.windows(2).all(|w| w[0] < w[1]); let (nm, tid, n) = (s.name.clone(), s.table_id, s.columns.len());
         Some(TableScan(nm, tid, dt, n, pc, need, id_pfx, cols))
     };
-    fn build_table_scan(s: &TableSchema, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
+    fn build_table_scan(s: &TableSchema, rel: &str, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
         g!(if s.primary_key.len() != 1 => None);
         let pk = &s.columns[s.pk_col_indices()[0]]; g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_fast_pk_col(pk) => None);
-        build_proj_scan(s, proj, pk.data_type.clone())
+        build_proj_scan(s, rel, proj, pk.data_type.clone())
     };
     fn build_cov<'a>(
-        s: &TableSchema, idx: (u32, Option<usize>), pks: &[usize], items: impl Iterator<Item = (Option<&'a str>, &'a str)>
+        s: &TableSchema, rel: &str, idx: (u32, Option<usize>), pks: &[usize], items: impl Iterator<Item = (Option<&'a str>, &'a str)>
     ) -> Option<(CovMeta, bool)> => {
         let ((iid, eq_ci), mut projs, mut cols, mut nv) = (idx, Vec::new(), Vec::new(), false); for (col_opt, out) in items {
             let Some(cn) = col_opt else { projs.push(None); cols.push(cm(out.into(), "TEXT")); continue; }; let ci = s.column_index(cn)?;
@@ -367,19 +369,20 @@ fns! {
                 Some(pos) => projs.push(Some(pos)), None if eq_ci == Some(ci) => { projs.push(None); nv = true; }
                 None => return None,
             }
-            cols.push(cm(out.into(), &s.columns[ci].data_type.to_string()));
+            cols.push(crate::expr::schema_col_meta(s, ci, Some(rel), out));
         }
         Some((CovMeta(s.name.clone(), s.table_id, iid, pks.len(), projs, cols), nv))
     };
     fn resolve_plan(tpl: &FastReadTemplate, s: &TableSchema) -> Option<ResolvedPlan> => match &tpl.spec.2 {
             FastKind::SingleColEq(p, w, _) => {
-                if let Some(ts) = build_table_scan(s, p, w) { return Some(ResolvedPlan::TableScan(ts)); }
+                let rel = tpl.spec.6.as_str();
+                if let Some(ts) = build_table_scan(s, rel, p, w) { return Some(ResolvedPlan::TableScan(ts)); }
                 let idx_ci = s.column_index(w)?; let ic = &s.columns[idx_ci];
                 g!(if ic.generated.as_ref().is_some_and(|g| !g.stored) => None);
                 let ix = find_idx(s, w, |k| matches!(k, IndexKind::BTree))?;
                 if let Some(list) = p.as_ref()
                     && let Some(pks) = lossless_pks(s)
-                    && let Some((meta, nv)) = build_cov(s, (ix.index_id, Some(idx_ci)), &pks, list.iter().map(|(c, o)| (Some(c.as_str()), o.as_str())))
+                    && let Some((meta, nv)) = build_cov(s, rel, (ix.index_id, Some(idx_ci)), &pks, list.iter().map(|(c, o)| (Some(c.as_str()), o.as_str())))
                 {
                     let norm_ok = matches!(ic.data_type, DataType::Varchar(_) | DataType::Text)
                         && ic.collation.normalizes_keys() && (!nv || !ix.is_unique);
@@ -392,13 +395,13 @@ fns! {
                     || is_plain_uint(&ic.data_type)
                     || (matches!(ic.data_type, DataType::Varchar(_) | DataType::Text) && ic.collation != Collation::GbkChineseCi);
                 g!(if !bounded || !dt_ok || s.has_implicit_rowid => None);
-                let ts = build_proj_scan(s, p, ic.data_type.clone())?;
+                let ts = build_proj_scan(s, rel, p, ic.data_type.clone())?;
                 Some(ResolvedPlan::BTreeEqLookup(ts, ix.index_id, ix.is_unique, ic.data_type.clone(), ic.collation))
             }
-            FastKind::PkMultiGet(p, w, _) | FastKind::PkRangeLimit(p, w, ..) => build_table_scan(s, p, w).map(ResolvedPlan::TableScan),
+            FastKind::PkMultiGet(p, w, _) | FastKind::PkRangeLimit(p, w, ..) => build_table_scan(s, tpl.spec.6.as_str(), p, w).map(ResolvedPlan::TableScan),
             FastKind::CoveringInvEq(rp, jc, np, d, _) => {
                 let pks = lossless_pks(s)?; let ix = find_idx(s, jc, |k| { matches!(k, IndexKind::Inverted(o) if path_covered(np, *d, o)) })?;
-                let it = rp.iter().map(|(c, o)| (c.as_deref(), o.as_str())); let (meta, _) = build_cov(s, (ix.index_id, None), &pks, it)?;
+                let it = rp.iter().map(|(c, o)| (c.as_deref(), o.as_str())); let (meta, _) = build_cov(s, tpl.spec.6.as_str(), (ix.index_id, None), &pks, it)?;
                 Some(ResolvedPlan::CoveringInvEq(meta, np.clone(), AtomicU64::new(0)))
             }
         };
@@ -459,8 +462,8 @@ afns! {
         tpl: &FastReadTemplate, engine: &Arc<dyn StorageEngine>, catalog: &Arc<CatalogManager>,
         tenant_mem_reg: &TenantMemRegistry, tenant: &TenantContext, database: &str, snap_lsn: Lsn, params: &[Datum], deadline: Instant
     ) -> DbResult<Option<ExecutionOutput>> => {
-        let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec; let (off, lim) = (*off, *lim);
-        g!(if params.len() != *min_p => Ok(None)); let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
+        let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p, _) = &tpl.spec; let (off, lim) = (*off, *lim);
+        g!(if params.len() != *min_p || crate::expr::pad_char_to_full_length() => Ok(None)); let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
         g!(if eff_db.eq_ignore_ascii_case("information_schema") || crate::session::has_temp_table(eff_db, t_nm) => Ok(None)); catalog.table_locks.check(tid, eff_db, t_nm, false)?;
         let max_scan = tenant.quota.max_scan_rows as usize; let (ep, clsn) = engine.tenant_catalog_meta(tid);
         g!(if max_scan == 0 || snap_lsn < clsn => Ok(None)); let entry = match tpl.cached(tid, ep, eff_db) {
@@ -658,11 +661,11 @@ pub(crate) async fn execute_fast_lease_point_read(
     params: &[Datum],
     deadline: Instant,
 ) -> DbResult<Option<ExecutionOutput>> {
-    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec;
+    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p, _) = &tpl.spec;
     let FastKind::SingleColEq(_, _, arg) = kind else {
         return Ok(None);
     };
-    if params.len() != *min_p || *off > 0 || *lim == Some(0) {
+    if params.len() != *min_p || *off > 0 || *lim == Some(0) || crate::expr::pad_char_to_full_length() {
         return Ok(None);
     }
     let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
@@ -714,14 +717,14 @@ pub(crate) async fn execute_fast_lease_range_read(
     params: &[Datum],
     deadline: Instant,
 ) -> DbResult<Option<ExecutionOutput>> {
-    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec;
+    let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p, _) = &tpl.spec;
     let FastKind::PkRangeLimit(_, _, lo, hi, hi_inc, rev) = kind else {
         return Ok(None);
     };
     let Some(limit) = (*lim).filter(|&l| (1..=1024).contains(&l)) else {
         return Ok(None);
     };
-    if params.len() != *min_p || *off > 0 {
+    if params.len() != *min_p || *off > 0 || crate::expr::pad_char_to_full_length() {
         return Ok(None);
     }
     let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
