@@ -555,8 +555,13 @@ pub fn try_encode_row_inline_ref(row: &[Datum]) -> DbResult<Bytes> {
 }
 
 pub const WIRE_QUERY_BIN_CONTENT_TYPE: &str = "application/x-simpledb-bin";
+pub const WIRE_QUERY_BIN_CONTENT_TYPE_V3: &str = "application/vnd.simpledb.bin-v3";
+pub const WIRE_MULTI_BIN_CONTENT_TYPE_V2: &str = "application/vnd.simpledb.multi-v2";
 const WIRE_QUERY_BIN_MAGIC: [u8; 4] = *b"SDB1";
 const WIRE_QUERY_BIN_MAGIC_V2: [u8; 4] = *b"SDB2";
+pub const WIRE_QUERY_BIN_MAGIC_V3: [u8; 4] = *b"SDB3";
+const WIRE_MULTI_BIN_MAGIC_V1: [u8; 4] = *b"SDM1";
+pub const WIRE_MULTI_BIN_MAGIC_V2: [u8; 4] = *b"SDM2";
 
 #[derive(Debug, Clone)]
 pub struct DecodedBinaryQueryResp {
@@ -567,6 +572,81 @@ pub struct DecodedBinaryQueryResp {
     pub lsn: u64,
     pub commit_lsn: u64,
     pub new_database: Option<String>,
+    pub rows_changed: Option<u64>,
+    pub warnings: Vec<crate::SqlWarning>,
+    pub tx_committed_implicitly: bool,
+}
+
+/// Borrowed per-statement result payload for `SDM2` multi-statement binary framing.
+#[derive(Debug, Clone)]
+pub struct BinaryMultiSubResp<'a> {
+    pub columns: &'a [crate::ColumnMeta],
+    pub rows: &'a [Vec<Datum>],
+    pub rows_affected: u64,
+    pub last_insert_id: Option<u64>,
+    pub lsn: u64,
+    pub commit_lsn: u64,
+    pub new_database: Option<&'a str>,
+    pub rows_changed: Option<u64>,
+    pub warnings: &'a [crate::SqlWarning],
+    pub tx_committed_implicitly: bool,
+}
+
+/// Decoded `SDM1`/`SDM2` multi-statement binary response.
+#[derive(Debug, Clone)]
+pub struct DecodedBinaryMultiResp {
+    pub lsn: u64,
+    pub commit_lsn: u64,
+    pub results: Vec<DecodedBinaryQueryResp>,
+}
+
+fn put_wire_str(out: &mut BytesMut, s: &str, msg: &str) -> DbResult<()> {
+    let l = u32::try_from(s.len()).map_err(|_| cor(msg))?;
+    out.put_u32_le(l);
+    out.put_slice(s.as_bytes());
+    Ok(())
+}
+
+fn encode_binary_query_cols_and_rows(
+    out: &mut BytesMut,
+    columns: &[crate::ColumnMeta],
+    rows: &[Vec<Datum>],
+    rich_cols: bool,
+) -> DbResult<()> {
+    let col_n = u32::try_from(columns.len()).map_err(|_| cor("too many columns"))?;
+    out.put_u32_le(col_n);
+    for c in columns {
+        put_wire_str(out, &c.name, "column name too long")?;
+        put_wire_str(out, &c.data_type, "column type too long")?;
+        if rich_cols {
+            let mask = u8::from(c.table.is_some())
+                | (u8::from(c.org_table.is_some()) << 1)
+                | (u8::from(c.org_name.is_some()) << 2)
+                | (u8::from(c.flags != 0) << 3)
+                | (u8::from(c.collation_id != 0) << 4);
+            out.put_u8(mask);
+            if let Some(ref t) = c.table { put_wire_str(out, t, "column table too long")?; }
+            if let Some(ref ot) = c.org_table { put_wire_str(out, ot, "column org_table too long")?; }
+            if let Some(ref on) = c.org_name { put_wire_str(out, on, "column org_name too long")?; }
+            if c.flags != 0 { out.put_u16_le(c.flags); }
+            if c.collation_id != 0 { out.put_u16_le(c.collation_id); }
+        }
+    }
+    let row_n = u32::try_from(rows.len()).map_err(|_| cor("too many rows"))?;
+    out.put_u32_le(row_n);
+    for row in rows {
+        let count = u16::try_from(row.len()).map_err(|_| cor("row column count exceeds u16::MAX"))?;
+        let len_pos = out.len();
+        out.put_u32_le(0);
+        let start = out.len();
+        out.put_u16_le(count);
+        for d in row {
+            encode_inline_datum(d, out);
+        }
+        let body_len = u32::try_from(out.len() - start).map_err(|_| cor("encoded row exceeds u32::MAX"))?;
+        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// Compact binary `/v1/query` response encoder for internal Proxy <-> Server transport.
@@ -593,60 +673,74 @@ pub fn encode_binary_query_resp(
         out.put_u64_le(lid);
     }
     if let Some(db) = new_database {
-        let len = u32::try_from(db.len()).map_err(|_| cor("database name too long"))?;
-        out.put_u32_le(len);
-        out.put_slice(db.as_bytes());
+        put_wire_str(&mut out, db, "database name too long")?;
     }
-    let col_n = u32::try_from(columns.len()).map_err(|_| cor("too many columns"))?;
-    out.put_u32_le(col_n);
-    let put_str = |out: &mut BytesMut, s: &str, msg: &str| -> DbResult<()> {
-        let l = u32::try_from(s.len()).map_err(|_| cor(msg))?;
-        out.put_u32_le(l);
-        out.put_slice(s.as_bytes());
-        Ok(())
-    };
-    for c in columns {
-        put_str(&mut out, &c.name, "column name too long")?;
-        put_str(&mut out, &c.data_type, "column type too long")?;
-        if v2 {
-            let mask = u8::from(c.table.is_some())
-                | (u8::from(c.org_table.is_some()) << 1)
-                | (u8::from(c.org_name.is_some()) << 2)
-                | (u8::from(c.flags != 0) << 3)
-                | (u8::from(c.collation_id != 0) << 4);
-            out.put_u8(mask);
-            if let Some(ref t) = c.table { put_str(&mut out, t, "column table too long")?; }
-            if let Some(ref ot) = c.org_table { put_str(&mut out, ot, "column org_table too long")?; }
-            if let Some(ref on) = c.org_name { put_str(&mut out, on, "column org_name too long")?; }
-            if c.flags != 0 { out.put_u16_le(c.flags); }
-            if c.collation_id != 0 { out.put_u16_le(c.collation_id); }
-        }
-    }
-    let row_n = u32::try_from(rows.len()).map_err(|_| cor("too many rows"))?;
-    out.put_u32_le(row_n);
-    for row in rows {
-        let count = u16::try_from(row.len()).map_err(|_| cor("row column count exceeds u16::MAX"))?;
-        let len_pos = out.len();
-        out.put_u32_le(0);
-        let start = out.len();
-        out.put_u16_le(count);
-        for d in row {
-            encode_inline_datum(d, &mut out);
-        }
-        let body_len = u32::try_from(out.len() - start).map_err(|_| cor("encoded row exceeds u32::MAX"))?;
-        out[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
-    }
+    encode_binary_query_cols_and_rows(&mut out, columns, rows, v2)?;
     Ok(out.freeze())
 }
 
+/// Structured v3 (`SDB3`) binary `/v1/query` response encoder embedding `rows_changed`,
+/// arbitrary-size `warnings` (no 8 KiB HTTP header limit), and `tx_committed_implicitly`
+/// alongside enriched `ColumnMeta` and inline rows.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_binary_query_resp_v3(
+    columns: &[crate::ColumnMeta],
+    rows: &[Vec<Datum>],
+    rows_affected: u64,
+    last_insert_id: Option<u64>,
+    lsn: u64,
+    commit_lsn: u64,
+    new_database: Option<&str>,
+    rows_changed: Option<u64>,
+    warnings: &[crate::SqlWarning],
+    tx_committed_implicitly: bool,
+) -> DbResult<Bytes> {
+    let mut out = BytesMut::with_capacity(
+        80 + columns.len() * 40 + rows.len() * 64 + warnings.len() * 48,
+    );
+    out.put_slice(&WIRE_QUERY_BIN_MAGIC_V3);
+    let flags = u8::from(last_insert_id.is_some())
+        | (u8::from(new_database.is_some()) << 1)
+        | (u8::from(rows_changed.is_some()) << 2)
+        | (u8::from(tx_committed_implicitly) << 3)
+        | (u8::from(!warnings.is_empty()) << 4);
+    out.put_u8(flags);
+    out.put_u64_le(lsn);
+    out.put_u64_le(commit_lsn);
+    out.put_u64_le(rows_affected);
+    if let Some(lid) = last_insert_id {
+        out.put_u64_le(lid);
+    }
+    if let Some(db) = new_database {
+        put_wire_str(&mut out, db, "database name too long")?;
+    }
+    if let Some(rc) = rows_changed {
+        out.put_u64_le(rc);
+    }
+    if !warnings.is_empty() {
+        let wn = u32::try_from(warnings.len()).map_err(|_| cor("too many warnings"))?;
+        out.put_u32_le(wn);
+        for w in warnings {
+            put_wire_str(&mut out, &w.level, "warning level too long")?;
+            out.put_u16_le(w.code);
+            put_wire_str(&mut out, &w.message, "warning message too long")?;
+        }
+    }
+    encode_binary_query_cols_and_rows(&mut out, columns, rows, true)?;
+    Ok(out.freeze())
+}
+
+/// Decode `SDB1`, `SDB2`, or `SDB3` binary query response frames seamlessly.
 pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp> {
     let buf = raw.as_ref();
     let mut pos = 0usize;
     let magic = take(buf, &mut pos, 4)?;
-    let v2 = if magic == WIRE_QUERY_BIN_MAGIC {
-        false
+    let version = if magic == WIRE_QUERY_BIN_MAGIC {
+        1u8
     } else if magic == WIRE_QUERY_BIN_MAGIC_V2 {
-        true
+        2u8
+    } else if magic == WIRE_QUERY_BIN_MAGIC_V3 {
+        3u8
     } else {
         return Err(cor("invalid binary query response magic"));
     };
@@ -664,12 +758,37 @@ pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp>
     } else {
         None
     };
+    let (rows_changed, tx_committed_implicitly, warnings) = if version >= 3 {
+        let rc = if (flags & 4) != 0 {
+            Some(rd_le!(buf, &mut pos, u64))
+        } else {
+            None
+        };
+        let implicit = (flags & 8) != 0;
+        let ws = if (flags & 16) != 0 {
+            let wn = rd_le!(buf, &mut pos, u32) as usize;
+            let mut out = Vec::with_capacity(wn.min(1024));
+            for _ in 0..wn {
+                let level = take_s(buf, &mut pos)?.to_owned();
+                let code = rd_le!(buf, &mut pos, u16);
+                let message = take_s(buf, &mut pos)?.to_owned();
+                out.push(crate::SqlWarning { level, code, message });
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        (rc, implicit, ws)
+    } else {
+        (None, false, Vec::new())
+    };
+    let rich_cols = version >= 2;
     let col_n = rd_le!(buf, &mut pos, u32) as usize;
     let mut columns = Vec::with_capacity(col_n.min(256));
     for _ in 0..col_n {
         let name = take_s(buf, &mut pos)?.to_owned();
         let data_type = take_s(buf, &mut pos)?.to_owned();
-        if v2 {
+        if rich_cols {
             let mask = take(buf, &mut pos, 1)?[0];
             let table = if (mask & 1) != 0 { Some(take_s(buf, &mut pos)?.to_owned()) } else { None };
             let org_table = if (mask & 2) != 0 { Some(take_s(buf, &mut pos)?.to_owned()) } else { None };
@@ -721,7 +840,74 @@ pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp>
         lsn,
         commit_lsn,
         new_database,
+        rows_changed,
+        warnings,
+        tx_committed_implicitly,
     })
+}
+
+/// Decode `SDB3` (or backward-compatible `SDB1`/`SDB2`) binary query response frames.
+#[inline]
+pub fn decode_binary_query_resp_v3(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp> {
+    decode_binary_query_resp(raw)
+}
+
+/// Encode multi-statement or `/v1/tx/batch` results using `SDM2` framing, where every
+/// sub-result uses `SDB3` so per-statement `rows_changed`, `warnings`, and
+/// `tx_committed_implicitly` are preserved losslessly without HTTP header truncation.
+pub fn encode_binary_multi_resp_v2(
+    results: &[BinaryMultiSubResp<'_>],
+    lsn: u64,
+    commit_lsn: u64,
+) -> DbResult<Bytes> {
+    let mut out = BytesMut::with_capacity(32 + results.len() * 96);
+    out.put_slice(&WIRE_MULTI_BIN_MAGIC_V2);
+    out.put_u64_le(lsn);
+    out.put_u64_le(commit_lsn);
+    let n = u32::try_from(results.len()).map_err(|_| cor("too many multi-statement results"))?;
+    out.put_u32_le(n);
+    for r in results {
+        let sub_lsn = if r.lsn > 0 { r.lsn } else { lsn };
+        let sub = encode_binary_query_resp_v3(
+            r.columns,
+            r.rows,
+            r.rows_affected,
+            r.last_insert_id,
+            sub_lsn,
+            r.commit_lsn,
+            r.new_database,
+            r.rows_changed,
+            r.warnings,
+            r.tx_committed_implicitly,
+        )?;
+        let len = u32::try_from(sub.len()).map_err(|_| cor("binary sub-result exceeds u32"))?;
+        out.put_u32_le(len);
+        out.put_slice(&sub);
+    }
+    Ok(out.freeze())
+}
+
+/// Decode `SDM2` (or backward-compatible `SDM1`) multi-statement binary responses.
+pub fn decode_binary_multi_resp_v2(raw: &Bytes) -> DbResult<DecodedBinaryMultiResp> {
+    let buf = raw.as_ref();
+    let mut pos = 0usize;
+    let magic = take(buf, &mut pos, 4)?;
+    if magic != WIRE_MULTI_BIN_MAGIC_V2 && magic != WIRE_MULTI_BIN_MAGIC_V1 {
+        return Err(cor("invalid binary multi response magic"));
+    }
+    let lsn = rd_le!(buf, &mut pos, u64);
+    let commit_lsn = rd_le!(buf, &mut pos, u64);
+    let count = rd_le!(buf, &mut pos, u32) as usize;
+    let mut results = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let sub_len = rd_le!(buf, &mut pos, u32) as usize;
+        ensure!(pos.checked_add(sub_len).is_some_and(|e| e <= buf.len()) => cor("truncated binary multi sub-result"));
+        let sub_slice = raw.slice(pos..pos + sub_len);
+        pos += sub_len;
+        results.push(decode_binary_query_resp(&sub_slice)?);
+    }
+    ensure!(pos == buf.len() => cor("trailing bytes in binary multi response"));
+    Ok(DecodedBinaryMultiResp { lsn, commit_lsn, results })
 }
 pub fn encode_row_cells(cells: &[StoredCell]) -> Bytes { try_encode_row_cells(cells).expect("row cell count exceeds u16::MAX") }
 pub type DecodedRowDatums = (Vec<Datum>, Vec<(usize, BlobRef)>);
@@ -1020,6 +1206,22 @@ pub enum RawPredCond {
     },
 }
 
+impl RawPredCond {
+    /// Construct a canonically normalized, sorted, and deduplicated `StrIn` predicate.
+    pub fn str_in(vals: Vec<String>, ascii_ci: bool, pad_space: bool) -> Self {
+        let mut norm: Vec<String> = vals
+            .into_iter()
+            .map(|s| {
+                let t = if pad_space { s.trim_end_matches(' ') } else { s.as_str() };
+                if ascii_ci { t.to_ascii_uppercase() } else { t.to_owned() }
+            })
+            .collect();
+        norm.sort_unstable();
+        norm.dedup();
+        Self::StrIn { vals: norm, ascii_ci, pad_space }
+    }
+}
+
 /// Conjunctive single-column predicate evaluated directly on raw encoded row bytes.
 ///
 /// Safety invariant: May ONLY return `false` when the SQL predicate is guaranteed FALSE or UNKNOWN
@@ -1197,18 +1399,27 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                 }
                 let a = trim_pad_spaces(cell_bytes, *pad_space);
                 let b = trim_pad_spaces(val.as_bytes(), *pad_space);
-                // PAD SPACE CI collations differ on bytes 0x5B..=0x60 (`[\]^_``) between
-                // uppercase-weight `utf8mb4_general_ci` and lowercase-weight UCA/latin1/ascii CI.
+                // Control bytes (`< 0x20` or `0x7F`) are primary-ignorable under UCA 9.0.0,
+                // so conservatively delegate to the full collation evaluator.
                 if *ascii_ci
-                    && *pad_space
-                    && !matches!(op, RawCmpOp::Eq | RawCmpOp::NotEq)
-                    && (a.iter().any(|&x| (0x5B..=0x60).contains(&x))
-                        || b.iter().any(|&x| (0x5B..=0x60).contains(&x)))
+                    && (a.iter().any(|&x| x < 0x20 || x == 0x7F)
+                        || b.iter().any(|&x| x < 0x20 || x == 0x7F))
                 {
                     return Fb;
                 }
-                // MysqlGeneralCi (pad_space + ascii_ci) maps ASCII letters to uppercase weights;
-                // non-pad CI collations (e.g. utf8mb4_0900_ai_ci) fold to lowercase.
+                if matches!(op, RawCmpOp::Eq | RawCmpOp::NotEq) {
+                    let eq = if *ascii_ci { a.eq_ignore_ascii_case(b) } else { a == b };
+                    return b2m(if *op == RawCmpOp::Eq { eq } else { !eq });
+                }
+                // Ordering comparisons under CI collations only agree across UCA 9.0.0, general_ci,
+                // latin1_*_ci, and ascii_general_ci on pure ASCII alphanumerics (`0-9` < `a-z`);
+                // punctuation/symbols differ (e.g. UCA 9.0.0 sorts `{` and `_` before `0` and `a`).
+                if *ascii_ci
+                    && (!a.iter().all(u8::is_ascii_alphanumeric)
+                        || !b.iter().all(u8::is_ascii_alphanumeric))
+                {
+                    return Fb;
+                }
                 b2m(op.matches_ord(cmp_ascii_bytes(a, b, *ascii_ci, *pad_space)))
             }
             _ => Fb,
@@ -1219,9 +1430,25 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                     return Fb;
                 }
                 let a = trim_pad_spaces(cell_bytes, *pad_space);
-                if vals.len() > 8 {
+                if *ascii_ci && a.iter().any(|&x| x < 0x20 || x == 0x7F) {
+                    return Fb;
+                }
+                // Only use binary search when `vals` satisfies the canonical sorted invariant
+                // (never silently miss rows if a caller supplies lowercase- or unsorted `vals`).
+                let can_bsearch = vals.len() > 8 && {
+                    let first = trim_pad_spaces(vals[0].as_bytes(), *pad_space);
+                    let mid = trim_pad_spaces(vals[vals.len() / 2].as_bytes(), *pad_space);
+                    let last = trim_pad_spaces(vals[vals.len() - 1].as_bytes(), *pad_space);
+                    if *ascii_ci {
+                        let no_lower = |s: &[u8]| !s.iter().any(u8::is_ascii_lowercase);
+                        no_lower(first) && no_lower(mid) && no_lower(last) && first <= mid && mid <= last
+                    } else {
+                        first <= mid && mid <= last
+                    }
+                };
+                if can_bsearch {
                     let hit = if *ascii_ci {
-                        if vals.iter().any(|v| !v.is_ascii()) {
+                        if vals.iter().any(|v| !v.is_ascii() || v.as_bytes().iter().any(|&x| x < 0x20 || x == 0x7F)) {
                             return Fb;
                         }
                         vals.binary_search_by(|v| {
@@ -1235,12 +1462,29 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                         vals.binary_search_by(|v| trim_pad_spaces(v.as_bytes(), *pad_space).cmp(a))
                             .is_ok()
                     };
-                    return b2m(hit);
+                    if hit {
+                        return Yes;
+                    }
+                    // Verify sorted invariant before returning Reject if any edge case could exist.
+                    let strictly_sorted = if *ascii_ci {
+                        vals.windows(2).all(|w| {
+                            let x = trim_pad_spaces(w[0].as_bytes(), *pad_space);
+                            let y = trim_pad_spaces(w[1].as_bytes(), *pad_space);
+                            x.iter().map(u8::to_ascii_uppercase).cmp(y.iter().map(u8::to_ascii_uppercase)) != Ordering::Greater
+                        })
+                    } else {
+                        vals.windows(2).all(|w| {
+                            trim_pad_spaces(w[0].as_bytes(), *pad_space) <= trim_pad_spaces(w[1].as_bytes(), *pad_space)
+                        })
+                    };
+                    if strictly_sorted {
+                        return No;
+                    }
                 }
                 for v in vals {
                     let vb = trim_pad_spaces(v.as_bytes(), *pad_space);
                     if *ascii_ci {
-                        if !v.is_ascii() {
+                        if !v.is_ascii() || vb.iter().any(|&x| x < 0x20 || x == 0x7F) {
                             return Fb;
                         }
                         if a.eq_ignore_ascii_case(vb) {

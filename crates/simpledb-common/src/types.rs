@@ -2,7 +2,7 @@ use crate::error::{DbError, DbResult};
 use crate::jsonb::{Jsonb, SemanticJsonbRef};
 use bigdecimal::BigDecimal;
 use bytes::Bytes;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
@@ -51,11 +51,16 @@ def_enum! {
         Utf8mb4Unicode520Ci,
         Latin1SwedishCi,
         Latin1GeneralCi,
+        Latin1GeneralCs,
         Latin1Bin,
         AsciiGeneralCi,
         AsciiBin,
         Binary,
         GbkBin,
+        Utf8mb3GeneralCi,
+        Utf8mb3Bin,
+        Utf8mb3UnicodeCi,
+        Utf8mb3Unicode520Ci,
     }
 }
 impl fmt::Display for NodeRole {
@@ -248,14 +253,19 @@ impl Collation {
             "utf8mb4_0900_ai_ci" => Ok(Self::Utf8mb4GeneralCi),
             "utf8mb4_0900_as_ci" => Ok(Self::Utf8mb40900AsCi),
             "utf8mb4_0900_as_cs" => Ok(Self::Utf8mb40900AsCs),
-            "utf8mb4_unicode_ci" | "utf8_unicode_ci" | "utf8mb3_unicode_ci" => Ok(Self::Utf8mb4UnicodeCi),
-            "utf8mb4_unicode_520_ci" | "utf8_unicode_520_ci" | "utf8mb3_unicode_520_ci" => Ok(Self::Utf8mb4Unicode520Ci),
-            "utf8mb4_general_ci" | "utf8_general_ci" | "utf8mb3_general_ci" => Ok(Self::MysqlGeneralCi),
-            "utf8mb4_bin" | "utf8_bin" | "utf8mb3_bin" => Ok(Self::MysqlBin),
+            "utf8mb4_unicode_ci" => Ok(Self::Utf8mb4UnicodeCi),
+            "utf8mb4_unicode_520_ci" => Ok(Self::Utf8mb4Unicode520Ci),
+            "utf8mb4_general_ci" => Ok(Self::MysqlGeneralCi),
+            "utf8mb4_bin" => Ok(Self::MysqlBin),
+            "utf8_general_ci" | "utf8mb3_general_ci" => Ok(Self::Utf8mb3GeneralCi),
+            "utf8_bin" | "utf8mb3_bin" => Ok(Self::Utf8mb3Bin),
+            "utf8_unicode_ci" | "utf8mb3_unicode_ci" => Ok(Self::Utf8mb3UnicodeCi),
+            "utf8_unicode_520_ci" | "utf8mb3_unicode_520_ci" => Ok(Self::Utf8mb3Unicode520Ci),
             "gbk_chinese_ci" => Ok(Self::GbkChineseCi),
             "gbk_bin" => Ok(Self::GbkBin),
             "latin1_swedish_ci" => Ok(Self::Latin1SwedishCi),
             "latin1_general_ci" => Ok(Self::Latin1GeneralCi),
+            "latin1_general_cs" => Ok(Self::Latin1GeneralCs),
             "latin1_bin" => Ok(Self::Latin1Bin),
             "ascii_general_ci" => Ok(Self::AsciiGeneralCi),
             "ascii_bin" => Ok(Self::AsciiBin),
@@ -270,7 +280,7 @@ impl Collation {
         let stripped = charset.trim().trim_matches(['`', '\'']);
         match stripped.to_ascii_lowercase().as_str() {
             "utf8mb4" => Ok(Self::Utf8mb4GeneralCi),
-            "utf8" | "utf8mb3" => Ok(Self::MysqlGeneralCi),
+            "utf8" | "utf8mb3" => Ok(Self::Utf8mb3GeneralCi),
             "latin1" => Ok(Self::Latin1SwedishCi),
             "ascii" => Ok(Self::AsciiGeneralCi),
             "binary" => Ok(Self::Binary),
@@ -286,6 +296,9 @@ impl Collation {
                 | Self::Utf8mb4UnicodeCi
                 | Self::Utf8mb4Unicode520Ci
                 | Self::MysqlGeneralCi
+                | Self::Utf8mb3GeneralCi
+                | Self::Utf8mb3UnicodeCi
+                | Self::Utf8mb3Unicode520Ci
                 | Self::GbkChineseCi
                 | Self::Utf8mb40900AsCi
                 | Self::Latin1SwedishCi
@@ -301,6 +314,9 @@ impl Collation {
                 | Self::Utf8mb4UnicodeCi
                 | Self::Utf8mb4Unicode520Ci
                 | Self::MysqlGeneralCi
+                | Self::Utf8mb3GeneralCi
+                | Self::Utf8mb3UnicodeCi
+                | Self::Utf8mb3Unicode520Ci
                 | Self::Latin1SwedishCi
                 | Self::Latin1GeneralCi
                 | Self::AsciiGeneralCi
@@ -313,10 +329,15 @@ impl Collation {
             Self::Utf8mb4UnicodeCi
                 | Self::Utf8mb4Unicode520Ci
                 | Self::MysqlGeneralCi
+                | Self::Utf8mb3GeneralCi
+                | Self::Utf8mb3Bin
+                | Self::Utf8mb3UnicodeCi
+                | Self::Utf8mb3Unicode520Ci
                 | Self::GbkChineseCi
                 | Self::MysqlBin
                 | Self::Latin1SwedishCi
                 | Self::Latin1GeneralCi
+                | Self::Latin1GeneralCs
                 | Self::Latin1Bin
                 | Self::AsciiGeneralCi
                 | Self::AsciiBin
@@ -330,6 +351,8 @@ impl Collation {
             Self::Utf8mb4GeneralCi
                 | Self::Utf8mb4UnicodeCi
                 | Self::Utf8mb4Unicode520Ci
+                | Self::Utf8mb3UnicodeCi
+                | Self::Utf8mb3Unicode520Ci
                 | Self::Utf8mb40900AsCi
                 | Self::Utf8mb40900AsCs
         )
@@ -352,11 +375,16 @@ impl Collation {
             Self::Utf8mb4Unicode520Ci => "utf8mb4_unicode_520_ci",
             Self::Latin1SwedishCi => "latin1_swedish_ci",
             Self::Latin1GeneralCi => "latin1_general_ci",
+            Self::Latin1GeneralCs => "latin1_general_cs",
             Self::Latin1Bin => "latin1_bin",
             Self::AsciiGeneralCi => "ascii_general_ci",
             Self::AsciiBin => "ascii_bin",
             Self::Binary => "binary",
             Self::GbkBin => "gbk_bin",
+            Self::Utf8mb3GeneralCi => "utf8mb3_general_ci",
+            Self::Utf8mb3Bin => "utf8mb3_bin",
+            Self::Utf8mb3UnicodeCi => "utf8mb3_unicode_ci",
+            Self::Utf8mb3Unicode520Ci => "utf8mb3_unicode_520_ci",
         }
     }
     /// Standard MySQL 8.0/8.4 collation ID (matching `INFORMATION_SCHEMA.COLLATIONS.ID`).
@@ -373,11 +401,16 @@ impl Collation {
             Self::Utf8mb4Unicode520Ci => 246,
             Self::Latin1SwedishCi => 8,
             Self::Latin1GeneralCi => 48,
+            Self::Latin1GeneralCs => 49,
             Self::Latin1Bin => 47,
             Self::AsciiGeneralCi => 11,
             Self::AsciiBin => 65,
             Self::Binary => 63,
             Self::GbkBin => 87,
+            Self::Utf8mb3GeneralCi => 33,
+            Self::Utf8mb3Bin => 83,
+            Self::Utf8mb3UnicodeCi => 192,
+            Self::Utf8mb3Unicode520Ci => 214,
         }
     }
     pub fn from_id(id: u16) -> Option<Self> {
@@ -385,14 +418,19 @@ impl Collation {
             8 => Some(Self::Latin1SwedishCi),
             11 => Some(Self::AsciiGeneralCi),
             28 => Some(Self::GbkChineseCi),
-            33 | 45 => Some(Self::MysqlGeneralCi),
-            46 | 83 => Some(Self::MysqlBin),
+            33 => Some(Self::Utf8mb3GeneralCi),
+            45 => Some(Self::MysqlGeneralCi),
+            46 => Some(Self::MysqlBin),
             47 => Some(Self::Latin1Bin),
             48 => Some(Self::Latin1GeneralCi),
+            49 => Some(Self::Latin1GeneralCs),
             63 => Some(Self::Binary),
             65 => Some(Self::AsciiBin),
+            83 => Some(Self::Utf8mb3Bin),
             87 => Some(Self::GbkBin),
-            192 | 224 => Some(Self::Utf8mb4UnicodeCi),
+            192 => Some(Self::Utf8mb3UnicodeCi),
+            214 => Some(Self::Utf8mb3Unicode520Ci),
+            224 => Some(Self::Utf8mb4UnicodeCi),
             246 => Some(Self::Utf8mb4Unicode520Ci),
             255 => Some(Self::Utf8mb4GeneralCi),
             278 => Some(Self::Utf8mb40900AsCs),
@@ -412,8 +450,15 @@ impl Collation {
             | Self::MysqlBin
             | Self::Utf8mb40900AsCi
             | Self::Utf8mb40900AsCs => "utf8mb4",
+            Self::Utf8mb3GeneralCi
+            | Self::Utf8mb3Bin
+            | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci => "utf8mb3",
             Self::GbkChineseCi | Self::GbkBin => "gbk",
-            Self::Latin1SwedishCi | Self::Latin1GeneralCi | Self::Latin1Bin => "latin1",
+            Self::Latin1SwedishCi
+            | Self::Latin1GeneralCi
+            | Self::Latin1GeneralCs
+            | Self::Latin1Bin => "latin1",
             Self::AsciiGeneralCi | Self::AsciiBin => "ascii",
             Self::Binary => "binary",
         }
@@ -421,6 +466,14 @@ impl Collation {
     #[inline]
     pub fn cmp_str(self, a: &str, b: &str) -> Ordering {
         crate::collation::cmp_str_common(a, b, self)
+    }
+    #[inline]
+    pub fn normalize_str(self, s: &str) -> Datum {
+        crate::collation::normalize_str_datum(s, self)
+    }
+    #[inline]
+    pub fn sort_key(self, s: &str) -> Vec<u8> {
+        crate::collation::normalize_str_bytes(s, self)
     }
 }
 macro_rules! def_data_types {
@@ -551,14 +604,16 @@ pub fn mysql_str_numeric_prefix(s: &str) -> Option<&str> {
 }
 
 /// MySQL string-to-double numeric prefix coercion (`my_strntod`):
-/// leading numeric prefix -> `f64`, non-numeric -> `0.0`.
+/// leading numeric prefix -> finite `f64` (clamping overflows to `±f64::MAX`, never `±Infinity`),
+/// non-numeric -> `0.0`.
 #[inline]
 pub fn mysql_str_to_f64(s: &str) -> f64 {
     let Some(pfx) = mysql_str_numeric_prefix(s) else {
         return 0.0;
     };
     match pfx.parse::<f64>() {
-        Ok(f) if !f.is_nan() => if f == 0.0 { 0.0 } else { f },
+        Ok(f) if f.is_finite() => if f == 0.0 { 0.0 } else { f },
+        Ok(f) if f.is_infinite() => if f.is_sign_negative() { -f64::MAX } else { f64::MAX },
         _ => 0.0,
     }
 }
@@ -720,9 +775,21 @@ impl Datum {
                 }
             }
             DataType::Boolean => match src {
-                Self::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" => Ok(Self::Bool(true)), "false" | "0" | "no" => Ok(Self::Bool(false)), _ => Err(te()),
-                }, o => o.as_bool().map(Self::Bool).ok_or_else(te),
+                Self::String(s) => {
+                    let t = s.trim();
+                    match t.to_ascii_lowercase().as_str() {
+                        "true" | "yes" => Ok(Self::Bool(true)),
+                        "false" | "no" => Ok(Self::Bool(false)),
+                        _ => {
+                            if let Some(pfx) = mysql_str_numeric_prefix(t) && pfx.len() == t.len() {
+                                Ok(Self::Bool(mysql_str_to_f64(t) != 0.0))
+                            } else {
+                                Err(te())
+                            }
+                        }
+                    }
+                }
+                o => o.as_bool().map(Self::Bool).ok_or_else(te),
             }, DataType::TinyInt | DataType::SmallInt | DataType::MediumInt | DataType::Int | DataType::BigInt => {
                 let v = match src {
                     Self::Int64(i) => *i, Self::Bool(b) => i64::from(*b), Self::Float64(f) => {
@@ -738,7 +805,14 @@ impl Datum {
                     _ => (i64::MIN, i64::MAX),
                 }; (lo..=hi).contains(&v).then_some(Self::Int64(v)).ok_or_else(|| oor(format!("{v} out of {ty} range")))
             }
-            DataType::Float | DataType::Double => {
+            DataType::Float => {
+                let f = src.as_f64().ok_or_else(te)?;
+                ensure!(f.is_finite() => oor_src());
+                let f32_val = f as f32;
+                ensure!(f32_val.is_finite() => oor_src());
+                Ok(Self::Float64(f64::from(f32_val)))
+            }
+            DataType::Double => {
                 let f = src.as_f64().ok_or_else(te)?;
                 ensure!(f.is_finite() => oor_src());
                 Ok(Self::Float64(f))
@@ -819,6 +893,17 @@ impl Datum {
             },
             DataType::Year => {
                 let raw = match src {
+                    Self::Date(d) => {
+                        let nd = NaiveDate::from_ymd_opt(1970, 1, 1)
+                            .and_then(|e| e.checked_add_signed(chrono::Duration::days(i64::from(*d))))
+                            .ok_or_else(|| oor("invalid DATE for YEAR".into()))?;
+                        i64::from(nd.year())
+                    }
+                    Self::Timestamp(us) => {
+                        let dt = DateTime::<Utc>::from_timestamp_micros(*us)
+                            .ok_or_else(|| oor("invalid TIMESTAMP for YEAR".into()))?;
+                        i64::from(dt.year())
+                    }
                     Self::String(s) => {
                         let t = s.trim();
                         if t.len() <= 2 && let Ok(v) = t.parse::<i64>() {
@@ -836,7 +921,8 @@ impl Datum {
                 Ok(Self::Int64(y))
             }
             DataType::Bit(m) => {
-                let bits = (*m).clamp(1, 64);
+                ensure!((1..=64).contains(m) => oor(format!("BIT width {m} out of range (1..=64)")));
+                let bits = *m;
                 let u: u64 = match src {
                     Self::UInt64(u) => *u,
                     Self::Bool(b) => u64::from(*b),
@@ -846,13 +932,9 @@ impl Datum {
                         b.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
                     }
                     Self::String(s) => {
-                        let t = s.trim();
-                        if let Ok(v) = t.parse::<u64>() { v }
-                        else {
-                            let bs = t.as_bytes();
-                            ensure!(bs.len() <= 8 => oor("BIT value exceeds 64 bits".into()));
-                            bs.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
-                        }
+                        let bs = s.as_bytes();
+                        ensure!(bs.len() <= 8 => oor("BIT value exceeds 64 bits".into()));
+                        bs.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
                     }
                     _ => return Err(te()),
                 };
@@ -884,6 +966,27 @@ impl Datum {
                         let tot = (h as i64 * 3600 + m as i64 * 60 + s as i64) * 1_000_000;
                         ensure!(tot <= MAX_TIME_US => oor(format!("TIME {n} out of range")));
                         if neg { -tot } else { tot }
+                    }
+                    Self::UInt64(u) => {
+                        let (h, m, s) = (*u / 10000, (*u / 100) % 100, *u % 100);
+                        ensure!(h <= 838 && m < 60 && s < 60 => oor(format!("TIME {u} out of range")));
+                        let tot = (h as i64 * 3600 + m as i64 * 60 + s as i64) * 1_000_000;
+                        ensure!(tot <= MAX_TIME_US => oor(format!("TIME {u} out of range")));
+                        tot
+                    }
+                    Self::Decimal(d) => {
+                        ensure!(d.abs() < Decimal::from(10_000_000i64) => oor(format!("TIME {d} out of range")));
+                        parse_time_str_us_fsp(&d.to_string(), fsp, truncate_fractional)?
+                    }
+                    Self::WideDecimal(bd) => {
+                        let plain = bd.to_plain_string();
+                        ensure!(bd_int_digits(bd) <= 7 => oor(format!("TIME {plain} out of range")));
+                        parse_time_str_us_fsp(&plain, fsp, truncate_fractional)?
+                    }
+                    Self::Float64(f) => {
+                        ensure!(f.is_finite() && f.abs() < 10_000_000.0 => oor(format!("TIME {f} out of range")));
+                        let s = format!("{f:.9}");
+                        parse_time_str_us_fsp(&s, fsp, truncate_fractional)?
                     }
                     _ => return Err(te()),
                 };
@@ -1033,21 +1136,51 @@ fn validate_date_days(days: i32) -> DbResult<()> {
     ensure!((min_days..=max_days).contains(&days) => DbError::DataOutOfRange("DATE out of range (1000-01-01..=9999-12-31)".into()));
     Ok(())
 }
-/// Parse a MySQL `DATE` string (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYYMMDD`) and enforce `1000-01-01..=9999-12-31`.
+/// Parse a MySQL `DATE` string (`YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY.MM.DD`, `YYYYMMDD`)
+/// and enforce `1000-01-01..=9999-12-31`.
 pub fn parse_date_str(s: &str) -> DbResult<i32> {
     let t = s.trim();
-    let nd = NaiveDate::parse_from_str(t, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(t, "%Y/%m/%d"))
-        .or_else(|_| {
+    let nd = parse_relaxed_ymd(t)
+        .or_else(|| {
             if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
-                NaiveDate::parse_from_str(t, "%Y%m%d")
+                let y = t[0..4].parse::<i32>().ok()?;
+                let mo = t[4..6].parse::<u32>().ok()?;
+                let d = t[6..8].parse::<u32>().ok()?;
+                NaiveDate::from_ymd_opt(y, mo, d)
             } else {
-                Err(NaiveDate::parse_from_str("", "%Y-%m-%d").unwrap_err())
+                None
             }
         })
-        .map_err(|_| DbError::TypeError(format!("invalid DATE '{s}'")))?;
+        .ok_or_else(|| DbError::TypeError(format!("invalid DATE '{s}'")))?;
     ensure!((1000..=9999).contains(&nd.year()) => DbError::DataOutOfRange(format!("DATE '{s}' out of range (1000-01-01..=9999-12-31)")));
     Ok(days_since_epoch(nd))
+}
+fn parse_relaxed_ymd(s: &str) -> Option<NaiveDate> {
+    let sep = if s.contains('-') {
+        '-'
+    } else if s.contains('/') {
+        '/'
+    } else if s.contains('.') {
+        '.'
+    } else {
+        return None;
+    };
+    let mut parts = s.split(sep);
+    let (ys, ms, ds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || ys.len() != 4
+        || !(1..=2).contains(&ms.len())
+        || !(1..=2).contains(&ds.len())
+        || !ys.bytes().all(|b| b.is_ascii_digit())
+        || !ms.bytes().all(|b| b.is_ascii_digit())
+        || !ds.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let y = ys.parse::<i32>().ok()?;
+    let mo = ms.parse::<u32>().ok()?;
+    let d = ds.parse::<u32>().ok()?;
+    NaiveDate::from_ymd_opt(y, mo, d)
 }
 /// Round or truncate a UTC/DATETIME microsecond timestamp to `fsp` (`0..=6`) fractional digits.
 pub fn round_timestamp_us_fsp(us: i64, fsp: u8, truncate: bool) -> DbResult<i64> {
@@ -1092,25 +1225,122 @@ fn round_secs_nanos_fsp(secs: i64, nanos: u32, fsp: u8, truncate: bool) -> DbRes
     ensure!(DateTime::<Utc>::from_timestamp_micros(us).is_some() => DbError::DataOutOfRange("TIMESTAMP out of range".into()));
     Ok(us)
 }
-/// Parse a timestamp/datetime string with direct `fsp` (`0..=6`) half-up rounding (or truncation).
+fn finish_ts_parts(
+    nd: NaiveDate,
+    h: u32,
+    mi: u32,
+    sec: u32,
+    frac_str: Option<&str>,
+    fsp: u8,
+    truncate: bool,
+    orig: &str,
+) -> DbResult<i64> {
+    let bad = || DbError::TypeError(format!("invalid TIMESTAMP '{orig}'"));
+    let oor = || DbError::DataOutOfRange(format!("TIMESTAMP '{orig}' out of range (1000-01-01..=9999-12-31)"));
+    ensure!((1000..=9999).contains(&nd.year()) => oor());
+    let nt = NaiveTime::from_hms_opt(h, mi, sec).ok_or_else(bad)?;
+    let mut secs = nd.and_time(nt).and_utc().timestamp();
+    let mut frac_us: i64 = 0;
+    if let Some(fp) = frac_str {
+        ensure!(!fp.is_empty() && fp.bytes().all(|b| b.is_ascii_digit()) => bad());
+        let fb = fp.as_bytes();
+        let take_n = fb.len().min(usize::from(fsp));
+        let mut scaled = 0i64;
+        for &b in &fb[..take_n] {
+            scaled = scaled * 10 + i64::from(b - b'0');
+        }
+        for _ in take_n..usize::from(fsp) {
+            scaled *= 10;
+        }
+        let unit = 10_i64.pow(6 - u32::from(fsp));
+        frac_us = scaled * unit;
+        if !truncate && fb.get(usize::from(fsp)).is_some_and(|&d| d >= b'5') {
+            frac_us += unit;
+            if frac_us >= 1_000_000 {
+                frac_us -= 1_000_000;
+                secs = secs.checked_add(1).ok_or_else(oor)?;
+            }
+        }
+    }
+    let us = secs
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(frac_us))
+        .ok_or_else(oor)?;
+    let dt = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(oor)?;
+    ensure!((1000..=9999).contains(&dt.year()) => oor());
+    Ok(us)
+}
+/// Parse a MySQL timestamp/datetime string with direct `fsp` (`0..=6`) half-up rounding (or truncation).
+/// Supports RFC3339, relaxed date delimiters (`-`/`/`/`.`), space/`T` separator, and compact
+/// 8-digit (`YYYYMMDD`) / 14-digit (`YYYYMMDDHHMMSS[.frac]`) strings, enforcing `1000-01-01..=9999-12-31`.
 pub fn parse_timestamp_str_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64> {
     ensure!(fsp <= 6 => DbError::SemanticError(format!("fsp {fsp} exceeds max 6")));
     let t = s.trim();
+    let bad = || DbError::TypeError(format!("invalid TIMESTAMP '{s}'"));
+    let oor = || DbError::DataOutOfRange(format!("TIMESTAMP '{s}' out of range (1000-01-01..=9999-12-31)"));
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         let utc = dt.with_timezone(&Utc);
-        return round_secs_nanos_fsp(utc.timestamp(), utc.timestamp_subsec_nanos(), fsp, truncate);
+        ensure!((1000..=9999).contains(&utc.year()) => oor());
+        let us = round_secs_nanos_fsp(utc.timestamp(), utc.timestamp_subsec_nanos(), fsp, truncate)?;
+        let out_dt = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(oor)?;
+        ensure!((1000..=9999).contains(&out_dt.year()) => oor());
+        return Ok(us);
     }
-    const FMTS: [&str; 4] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"];
-    for fmt in FMTS {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
-            let utc = ndt.and_utc();
-            return round_secs_nanos_fsp(utc.timestamp(), utc.timestamp_subsec_nanos(), fsp, truncate);
+    // Compact 14-digit `YYYYMMDDHHMMSS[.frac]` or 8-digit `YYYYMMDD`
+    let (main_part, compact_frac) = match t.split_once('.') {
+        Some((m, f)) if m.len() == 14 && m.bytes().all(|b| b.is_ascii_digit()) => (m, Some(f)),
+        _ => (t, None),
+    };
+    if main_part.len() == 14 && main_part.bytes().all(|b| b.is_ascii_digit()) {
+        let y = main_part[0..4].parse::<i32>().map_err(|_| bad())?;
+        let mo = main_part[4..6].parse::<u32>().map_err(|_| bad())?;
+        let d = main_part[6..8].parse::<u32>().map_err(|_| bad())?;
+        let h = main_part[8..10].parse::<u32>().map_err(|_| bad())?;
+        let mi = main_part[10..12].parse::<u32>().map_err(|_| bad())?;
+        let sec = main_part[12..14].parse::<u32>().map_err(|_| bad())?;
+        let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(bad)?;
+        return finish_ts_parts(nd, h, mi, sec, compact_frac, fsp, truncate, s);
+    }
+    if compact_frac.is_none() && t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
+        let y = t[0..4].parse::<i32>().map_err(|_| bad())?;
+        let mo = t[4..6].parse::<u32>().map_err(|_| bad())?;
+        let d = t[6..8].parse::<u32>().map_err(|_| bad())?;
+        let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(bad)?;
+        return finish_ts_parts(nd, 0, 0, 0, None, fsp, truncate, s);
+    }
+    // Delimited `YYYY[-/.]MM[-/.]DD[( |T|t)HH:MM[:SS[.frac]]]`
+    let split_pos = t.find(|c: char| c.is_ascii_whitespace() || c == 'T' || c == 't');
+    let (date_str, time_opt) = match split_pos {
+        Some(idx) => (&t[..idx], Some(t[idx + 1..].trim_start())),
+        None => (t, None),
+    };
+    let nd = parse_relaxed_ymd(date_str).ok_or_else(bad)?;
+    match time_opt {
+        None => finish_ts_parts(nd, 0, 0, 0, None, fsp, truncate, s),
+        Some(tp) => {
+            if tp.is_empty() {
+                return Err(bad());
+            }
+            let parts: Vec<&str> = tp.split(':').collect();
+            ensure!(parts.len() == 2 || parts.len() == 3 => bad());
+            let parse_u32_12 = |p: &str| -> DbResult<u32> {
+                ensure!((1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()) => bad());
+                p.parse::<u32>().map_err(|_| bad())
+            };
+            let h = parse_u32_12(parts[0])?;
+            let mi = parse_u32_12(parts[1])?;
+            let (sec, frac_str) = if parts.len() == 3 {
+                if let Some((sp, fp)) = parts[2].split_once('.') {
+                    (parse_u32_12(sp)?, Some(fp))
+                } else {
+                    (parse_u32_12(parts[2])?, None)
+                }
+            } else {
+                (0, None)
+            };
+            finish_ts_parts(nd, h, mi, sec, frac_str, fsp, truncate, s)
         }
     }
-    NaiveDate::parse_from_str(t, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(t, "%Y/%m/%d"))
-        .map(|nd| nd.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_micros())
-        .map_err(|_| DbError::TypeError(format!("invalid TIMESTAMP '{s}'")))
 }
 pub fn parse_timestamp_str(s: &str) -> DbResult<i64> {
     parse_timestamp_str_fsp(s, 6, false)
@@ -1131,18 +1361,35 @@ pub fn round_time_us_fsp(us: i64, fsp: u8, truncate: bool) -> DbResult<i64> {
             ((abs + u / 2) / u) * u
         }
     };
-    ensure!(rounded_abs <= MAX_TIME_US as u64 => DbError::DataOutOfRange(format!("TIME out of range (±838:59:59.000000)")));
+    ensure!(rounded_abs <= MAX_TIME_US as u64 => DbError::DataOutOfRange("TIME out of range (±838:59:59.000000)".into()));
     Ok(if neg && rounded_abs > 0 { -(rounded_abs as i64) } else { rounded_abs as i64 })
 }
-/// Parse a MySQL `TIME` string (`[-]HH:MM[:SS[.fsp]]` or `[-]D HH[:MM[:SS[.fsp]]]`) with
-/// half-up fractional rounding to `fsp` (`0..=6`) or truncation (`TIME_TRUNCATE_FRACTIONAL`),
+/// Parse a MySQL `TIME` string (`[+|-]HH:MM[:SS[.fsp]]`, `[+|-]D HH[:MM[:SS[.fsp]]]`,
+/// compact colon-less `[+|-][H]HHMMSS[.fsp]` / `MMSS` / `SS`, or DATETIME time extraction
+/// `'YYYY-MM-DD HH:MM:SS[.fsp]'`) with half-up fractional rounding to `fsp` (`0..=6`) or truncation,
 /// enforcing the strict MySQL cap of `±838:59:59.000000`.
 pub fn parse_time_str_us_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64> {
     ensure!(fsp <= 6 => DbError::SemanticError(format!("fsp {fsp} exceeds max 6")));
     let t = s.trim();
     let bad = || DbError::TypeError(format!("invalid TIME '{s}'"));
     let oor = || DbError::DataOutOfRange(format!("TIME '{s}' out of range"));
-    let (neg, rest) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+    ensure!(!t.is_empty() => bad());
+    // DATETIME string extraction (e.g. `'2024-01-15 12:34:56'`, `'2024/01/15 12:34:56.5'`, `'2024-01-15T12:34:56'`)
+    if !t.starts_with(['-', '+'])
+        && let Some(sp) = t.find(|c: char| c.is_ascii_whitespace() || c == 'T' || c == 't')
+        && t[..sp].contains(['-', '/', '.'])
+    {
+        let ts_us = parse_timestamp_str_fsp(t, fsp, truncate)?;
+        return Ok(ts_us.rem_euclid(86_400_000_000));
+    }
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    ensure!(!rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() => bad());
     let mut ws = rest.split_ascii_whitespace();
     let first = ws.next().ok_or_else(bad)?;
     let (days, time_part) = match (ws.next(), ws.next()) {
@@ -1154,34 +1401,49 @@ pub fn parse_time_str_us_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64> 
         }
         _ => return Err(bad()),
     };
-    let parts: Vec<&str> = time_part.split(':').collect();
-    let valid_part_count = if days.is_some() {
-        (1..=3).contains(&parts.len())
+    let (h, m, sec, frac_str) = if days.is_none() && !time_part.contains(':') {
+        // Compact colon-less format: `[H]HHMMSS[.frac]` / `MMSS[.frac]` / `SS[.frac]`
+        let (digits, fp) = match time_part.split_once('.') {
+            Some((dp, fp)) => {
+                ensure!(!fp.is_empty() && fp.bytes().all(|b| b.is_ascii_digit()) => bad());
+                (dp, Some(fp))
+            }
+            None => (time_part, None),
+        };
+        ensure!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => bad());
+        let n: u64 = digits.parse().map_err(|_| oor())?;
+        (n / 10000, (n / 100) % 100, n % 100, fp)
     } else {
-        parts.len() == 2 || parts.len() == 3
-    };
-    ensure!(valid_part_count => bad());
-    let parse_u64_digits = |p: &str| -> DbResult<u64> {
-        ensure!(!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => bad());
-        p.parse::<u64>().map_err(|_| oor())
-    };
-    let h_raw = parse_u64_digits(parts[0])?;
-    let m = if parts.len() >= 2 { parse_u64_digits(parts[1])? } else { 0 };
-    let (sec, frac_str) = if parts.len() == 3 {
-        if let Some((sp, fp)) = parts[2].split_once('.') {
-            ensure!(!fp.is_empty() && fp.bytes().all(|b| b.is_ascii_digit()) => bad());
-            (parse_u64_digits(sp)?, Some(fp))
+        let parts: Vec<&str> = time_part.split(':').collect();
+        let valid_part_count = if days.is_some() {
+            (1..=3).contains(&parts.len())
         } else {
-            (parse_u64_digits(parts[2])?, None)
-        }
-    } else {
-        (0, None)
-    };
-    let h = if let Some(d) = days {
-        ensure!(h_raw < 24 => oor());
-        d.checked_mul(24).and_then(|v| v.checked_add(h_raw)).ok_or_else(oor)?
-    } else {
-        h_raw
+            parts.len() == 2 || parts.len() == 3
+        };
+        ensure!(valid_part_count => bad());
+        let parse_u64_digits = |p: &str| -> DbResult<u64> {
+            ensure!(!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => bad());
+            p.parse::<u64>().map_err(|_| oor())
+        };
+        let h_raw = parse_u64_digits(parts[0])?;
+        let m = if parts.len() >= 2 { parse_u64_digits(parts[1])? } else { 0 };
+        let (sec, frac_str) = if parts.len() == 3 {
+            if let Some((sp, fp)) = parts[2].split_once('.') {
+                ensure!(!fp.is_empty() && fp.bytes().all(|b| b.is_ascii_digit()) => bad());
+                (parse_u64_digits(sp)?, Some(fp))
+            } else {
+                (parse_u64_digits(parts[2])?, None)
+            }
+        } else {
+            (0, None)
+        };
+        let h = if let Some(d) = days {
+            ensure!(h_raw < 24 => oor());
+            d.checked_mul(24).and_then(|v| v.checked_add(h_raw)).ok_or_else(oor)?
+        } else {
+            h_raw
+        };
+        (h, m, sec, frac_str)
     };
     ensure!(h <= 838 && m < 60 && sec < 60 => oor());
     let mut total_abs = (h * 3600 + m * 60 + sec) * 1_000_000;

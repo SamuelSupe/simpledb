@@ -7,7 +7,11 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
+encoding_rs.workspace = true
 hex.workspace = true
+iana-time-zone.workspace = true
+icu_normalizer.workspace = true
 bigdecimal.workspace = true
 regex.workspace = true
 rust_decimal.workspace = true

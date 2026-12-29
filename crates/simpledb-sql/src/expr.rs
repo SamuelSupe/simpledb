@@ -947,7 +947,7 @@ impl CompiledPred {
                 let ((col, c), D::String(ps)) = (col(t)?, lit(p)?) else { return None; };
                 let ci = matches!(expr, Expr::ILike { .. }) || c.is_case_insensitive();
                 let esc = if no_backslash_escapes() { None } else { Some('\\') };
-                let pat = if c == Col::MysqlGeneralCi {
+                let pat = if matches!(c, Col::MysqlGeneralCi | Col::Utf8mb3GeneralCi) {
                     CompiledLikePat::compile_general_ci(&ps, esc)
                 } else {
                     CompiledLikePat::compile(&ps, ci, esc)
@@ -1706,7 +1706,7 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
                 cs.pop()
             }}; let (tv, pv) = (ev(t)?, ev(p)?); ret_if!(tv.is_null() || pv.is_null()); let (ts, ps) = (d_str(&tv), d_str(&pv));
             // PERF-26: fast zero-alloc ASCII path for MysqlGeneralCi.
-            let hit = iff!(col == Col::MysqlGeneralCi && !(ts.is_ascii() && ps.is_ascii()) => {
+            let hit = iff!(matches!(col, Col::MysqlGeneralCi | Col::Utf8mb3GeneralCi) && !(ts.is_ascii() && ps.is_ascii()) => {
                 let gw = crate::collations::general_weight; let txt: Vec<char> = ts.chars().map(gw).collect();
                 let pat = compile_like(ps.chars(), ('_', '%', esc), |o, c| o.push(LP::Lit(gw(c)))); like_loop_checked(&txt, &pat, |a, b| a == b)?
             } => sql_like_match_escape_checked(&ts, &ps, ci, esc)?); Ok(D::Bool(hit ^ *negated))
@@ -1726,7 +1726,7 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
                     "gbk" => D::String(crate::collations::gbk_text(&d_str(&v))),
                     "ascii" => D::String(d_str(&v).chars().map(|c| if c.is_ascii() { c } else { '?' }).collect()),
                     "latin1" => D::String(d_str(&v).chars().map(|c| if (c as u32) <= 0xFF { c } else { '?' }).collect()),
-                    "utf8mb4" => {
+                    "utf8mb4" | "utf8mb3" => {
                         let s = match v {
                             D::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
                             other => d_str(&other),
