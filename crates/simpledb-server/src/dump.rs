@@ -817,6 +817,57 @@ mod tests {
         assert_eq!(ok_prep_v["columns"][1]["name"], "v");
         assert_eq!(ok_prep_v["columns"][1]["type"], "INT");
 
+        // 6. B5-12: Stateless `/v1/query`, `/v1/query/batch`, and `/v1/tx/batch` (no `x-db-session-id`)
+        //    must honor `x-db-client-host` and `x-db-conn-id` via ephemeral session headers.
+        let stateless_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-client-host", "192.0.2.77")
+            .header("x-db-conn-id", "4242")
+            .json(&serde_json::json!({"sql": "SELECT USER(), CURRENT_USER(), CONNECTION_ID()"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stateless_q["rows"][0][0], "anonymous@192.0.2.77");
+        assert_eq!(stateless_q["rows"][0][1], "anonymous@%");
+        assert_eq!(stateless_q["rows"][0][2], 4242);
+
+        let stateless_qb: serde_json::Value = client
+            .post(format!("{base}/v1/query/batch"))
+            .header("x-db-client-host", "198.51.100.9")
+            .header("x-db-conn-id", "5151")
+            .json(&serde_json::json!({
+                "queries": [{"sql": "SELECT USER(), CURRENT_USER(), CONNECTION_ID()"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stateless_qb["results"][0]["rows"][0][0], "anonymous@198.51.100.9");
+        assert_eq!(stateless_qb["results"][0]["rows"][0][1], "anonymous@%");
+        assert_eq!(stateless_qb["results"][0]["rows"][0][2], 5151);
+
+        let stateless_txb: serde_json::Value = client
+            .post(format!("{base}/v1/tx/batch"))
+            .header("x-db-client-host", "203.0.113.88")
+            .header("x-db-conn-id", "7777")
+            .json(&serde_json::json!({
+                "statements": [{"sql": "SELECT USER(), CURRENT_USER(), CONNECTION_ID()"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stateless_txb["results"][0]["rows"][0][0], "anonymous@203.0.113.88");
+        assert_eq!(stateless_txb["results"][0]["rows"][0][1], "anonymous@%");
+        assert_eq!(stateless_txb["results"][0]["rows"][0][2], 7777);
+
         node.shutdown().await;
     }
 }

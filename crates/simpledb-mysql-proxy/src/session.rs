@@ -258,6 +258,7 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
     let peer_ip = p.ip().to_string();
     let vars = SessionVars {
         conn_id: cid,
+        user: id.0.clone(),
         user_host: format!("{}@{}", id.0, peer_ip),
         ver: c.server_version.clone(),
         max_pkt: c.max_allowed_packet,
@@ -1770,6 +1771,7 @@ impl ConnState {
             entry.0 = new_id.4.clone();
         }
         self.vars.reset(&new_db);
+        self.vars.user = new_id.0.clone();
         self.vars.user_host = format!("{}@{}", new_id.0, self.peer_ip);
         self.vars.ro_user = new_id.3;
         self.id = new_id;

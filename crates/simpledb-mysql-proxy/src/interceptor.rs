@@ -109,7 +109,6 @@ const COMPAT_SESSION_HINTS: &[&str] = &[
     "query_cache_size",
     "init_connect",
 ];
-const OVERLAY: &str = "version|version_comment|version_compile_os|version_compile_machine|autocommit|transaction_isolation|tx_isolation|sql_mode|time_zone|system_time_zone|max_allowed_packet|character_set_client|character_set_connection|character_set_results|collation_connection|foreign_key_checks|unique_checks|information_schema_stats_expiry|innodb_lock_wait_timeout|group_concat_max_len|gtid_mode|gtid_executed|gtid_purged|innodb_version|max_connections|log_bin|binlog_format|explicit_defaults_for_timestamp|default_collation_for_utf8mb4|character_set_database|collation_database|hostname|port|server_id|sql_require_primary_key|local_infile|wait_timeout|net_read_timeout|net_write_timeout";
 const LFN: &str =
     "DATABASE|SCHEMA|USER|VERSION|ROW_COUNT|SESSION_USER|SYSTEM_USER|CURRENT_USER|CONNECTION_ID";
 const DDL_KW: &[&str] = &["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "ANALYZE"];
@@ -245,6 +244,7 @@ fn datum_mem_bytes(d: &D) -> usize {
 #[derive(Debug, Clone)]
 pub struct SessionVars {
     pub conn_id: u32,
+    pub user: String,
     pub user_host: String,
     pub ver: String,
     pub max_pkt: usize,
@@ -282,6 +282,7 @@ impl Default for SessionVars {
     fn default() -> Self {
         Self {
             conn_id: 0,
+            user: String::new(),
             user_host: String::new(),
             ver: String::new(),
             max_pkt: 64 * 1024 * 1024,
@@ -367,6 +368,15 @@ impl SessionVars {
         self.bag.clear();
         self.bag_bytes = 0;
         self.user_var_count = 0;
+    }
+    pub fn current_user_account(&self) -> String {
+        let raw = if !self.user.is_empty() {
+            self.user.as_str()
+        } else {
+            self.user_host.as_str()
+        };
+        let acct = raw.split('@').next().unwrap_or(raw);
+        format!("{acct}@%")
     }
     pub fn effective_sql_mode(&self) -> &str {
         self.bag
@@ -1419,47 +1429,110 @@ impl SessionVars {
         Ok(Some(out))
     }
 
-    pub fn overlay_show_variables(
-        &self,
+    pub fn overlay_show_variables<'a>(
+        &'a self,
         rows: &mut Vec<Vec<D>>,
         like: Option<&str>,
         has_where: bool,
         is_global: bool,
     ) {
-        for key in OVERLAY.split('|') {
-            if like.is_some_and(|p| !sql_like_ci(key, p)) {
+        let mut present: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(rows.len() + 32);
+        // 1. Dynamically overlay every row already returned by upstream in-place.
+        for r in rows.iter_mut() {
+            let Some(raw_k) = r.first().and_then(D::as_str) else {
                 continue;
+            };
+            let k = raw_k.to_ascii_lowercase();
+            let datum = if is_global {
+                self.get_global_sys_var_norm(&k)
+            } else {
+                self.get_sys_var_norm(&k)
+            };
+            if let Some(d) = datum
+                && r.len() >= 2
+            {
+                r[1] = D::String(format_show_var_val(&k, &d));
+            }
+            present.insert(k);
+        }
+        if has_where {
+            return;
+        }
+        // 2. Append any proxy-managed system variables (and, for SESSION scope, all dynamic
+        //    non-user entries stored in `self.bag`) not already returned by upstream.
+        const TYPED_SYS_VARS: &[&str] = &[
+            "version",
+            "innodb_version",
+            "version_compile_os",
+            "version_compile_machine",
+            "autocommit",
+            "transaction_isolation",
+            "tx_isolation",
+            "transaction_read_only",
+            "tx_read_only",
+            "max_allowed_packet",
+            "hostname",
+            "port",
+            "sql_select_limit",
+        ];
+        let mut extra: std::collections::BTreeMap<&'a str, String> =
+            std::collections::BTreeMap::new();
+        let mut consider = |key: &'a str| {
+            if present.contains(key)
+                || extra.contains_key(key)
+                || like.is_some_and(|p| !sql_like_ci(key, p))
+            {
+                return;
             }
             let datum = if is_global {
                 self.get_global_sys_var_norm(key)
             } else {
                 self.get_sys_var_norm(key)
             };
-            let val = match datum {
-                Some(d) if BOOL_SHOW_VARS.contains(&key) => {
-                    let is_on = match d {
-                        D::Bool(b) => b,
-                        D::Int64(n) => n != 0,
-                        D::UInt64(n) => n != 0,
-                        D::String(ref s) => {
-                            !matches!(s.trim().to_ascii_uppercase().as_str(), "0" | "OFF" | "FALSE" | "")
-                        }
-                        _ => false,
-                    };
-                    if is_on { "ON" } else { "OFF" }.into()
+            if let Some(d) = datum {
+                extra.insert(key, format_show_var_val(key, &d));
+            }
+        };
+        for &key in TYPED_SYS_VARS {
+            consider(key);
+        }
+        for key in DEF_STR
+            .split('|')
+            .chain(DEF_INT.split('|'))
+            .filter_map(|p| p.split_once('=').map(|(k, _)| k))
+        {
+            consider(key);
+        }
+        if !is_global {
+            consider("last_insert_id");
+            for key in self.bag.keys() {
+                if !key.starts_with('@') {
+                    consider(key.as_str());
                 }
-                Some(d) => d.to_string_lossy().unwrap_or_default(),
-                None => String::new(),
-            };
-            let is_k = |r: &&mut Vec<D>| r.first().and_then(D::as_str).is_some_and(|k| ci(k, key));
-            if let Some(r) = rows.iter_mut().find(is_k) {
-                if r.len() >= 2 {
-                    r[1] = D::String(val);
-                }
-            } else if !has_where {
-                rows.push(vec![D::String(key.into()), D::String(val)]);
             }
         }
+        for (k, v) in extra {
+            rows.push(vec![D::String(k.to_owned()), D::String(v)]);
+        }
+    }
+}
+
+fn format_show_var_val(key: &str, d: &D) -> String {
+    if BOOL_SHOW_VARS.contains(&key) {
+        let is_on = match d {
+            D::Bool(b) => *b,
+            D::Int64(n) => *n != 0,
+            D::UInt64(n) => *n != 0,
+            D::String(s) => !matches!(
+                s.trim().to_ascii_uppercase().as_str(),
+                "0" | "OFF" | "FALSE" | ""
+            ),
+            _ => false,
+        };
+        if is_on { "ON" } else { "OFF" }.into()
+    } else {
+        d.to_string_lossy().unwrap_or_default()
     }
 }
 
@@ -1617,148 +1690,540 @@ fn split_assign_ext(p: &str, bs: bool) -> Res<(&str, &str)> {
     eq.ok_or_else(|| E::syntax(format!("invalid SET: '{p}'")))
 }
 
-/// Check whether `seg` starts (outside leading comments/quotes) with a compound-body DDL
-/// (`CREATE [DEFINER=...] TRIGGER ... FOR EACH ROW BEGIN` or
-/// `CREATE [DEFINER=...] PROCEDURE|FUNCTION|EVENT ... BEGIN`).
-fn is_create_compound_begin(seg: &str) -> bool {
-    let lead = strip_lead(seg);
-    let (w1, mut r) = next_tok(&lead);
-    if !ci(w1, "CREATE") {
-        return false;
-    }
-    let (mut kind_kw, mut nr) = next_tok(r);
-    if ci(kind_kw, "OR") {
-        let (w_rep, r_rep) = next_tok(nr);
-        if ci(w_rep, "REPLACE") {
-            (kind_kw, nr) = next_tok(r_rep);
-        }
-    }
-    if ci(kind_kw, "DEFINER") {
-        let mut found = None;
-        let b = nr.as_bytes();
-        let (mut i, mut d) = (0, false);
-        while i < b.len() {
-            if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-                let n = skip_non_code(b, i, &mut d);
-                if n > i {
-                    i = n;
-                    continue;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitTok {
+    Word(usize, usize),
+    Quoted(usize, u8),
+    Punct(u8, usize),
+}
+
+fn next_split_tok(s: &str, mut i: usize) -> Option<(SplitTok, usize)> {
+    let b = s.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                if b.get(i + 2) == Some(&b'!') {
+                    let (d, enabled) = cond_ver_enabled(&b[i + 3..]);
+                    if enabled {
+                        i += 3 + d;
+                        continue;
+                    }
                 }
+                let mut dummy = false;
+                i = skip_non_code(b, i, &mut dummy);
             }
-            if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            b'#' => {
+                let mut dummy = false;
+                i = skip_non_code(b, i, &mut dummy);
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c <= b' ') => {
+                let mut dummy = false;
+                i = skip_non_code(b, i, &mut dummy);
+            }
+            q @ (b'\'' | b'"' | b'`') => {
                 let st = i;
+                let mut dummy = false;
+                i = skip_non_code(b, i, &mut dummy);
+                return Some((SplitTok::Quoted(st, q), i));
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let st = i;
+                i += 1;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
-                let word = &nr[st..i];
-                if eq_any(word, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) {
-                    found = Some((word, &nr[i..]));
-                    break;
-                }
-                continue;
+                return Some((SplitTok::Word(st, i), i));
             }
-            i += 1;
-        }
-        let Some((k, rest)) = found else {
-            return false;
-        };
-        kind_kw = k;
-        r = rest;
-    } else if eq_any(kind_kw, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) {
-        r = nr;
-    } else {
-        return false;
-    }
-    let need_for_each_row = ci(kind_kw, "TRIGGER");
-    let b = r.as_bytes();
-    let (mut i, mut d, mut stage) = (0, false, if need_for_each_row { 0u8 } else { 3u8 });
-    while i < b.len() {
-        if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-            let n = skip_non_code(b, i, &mut d);
-            if n > i {
-                i = n;
-                continue;
-            }
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            c => {
                 i += 1;
+                return Some((SplitTok::Punct(c, i), i));
             }
-            let tok = &b[st..i];
-            match stage {
-                0 if tok.eq_ignore_ascii_case(b"FOR") => stage = 1,
-                1 if tok.eq_ignore_ascii_case(b"EACH") => stage = 2,
-                2 if tok.eq_ignore_ascii_case(b"ROW") => stage = 3,
-                1 | 2 => stage = u8::from(tok.eq_ignore_ascii_case(b"FOR")),
-                3 if tok.eq_ignore_ascii_case(b"BEGIN") => return true,
-                _ => {}
-            }
-            continue;
         }
-        i += 1;
     }
-    false
+    None
 }
 
-/// Update compound-statement nesting depth inside a trigger body (`BEGIN`/`IF`/`CASE`/`LOOP`/`WHILE`/`REPEAT` vs `END`).
-fn trigger_depth_delta(seg: &str) -> i32 {
-    let b = seg.as_bytes();
-    let (mut i, mut d, mut delta, mut after_end) = (0, false, 0i32, false);
-    while i < b.len() {
-        if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-            let n = skip_non_code(b, i, &mut d);
-            if n > i {
-                i = n;
+fn skip_balanced_split_parens(s: &str, mut pos: usize) -> Option<usize> {
+    let Some((SplitTok::Punct(b'(', next), _)) = next_split_tok(s, pos) else {
+        return None;
+    };
+    pos = next;
+    let mut depth = 1usize;
+    while let Some((tok, next_pos)) = next_split_tok(s, pos) {
+        pos = next_pos;
+        match tok {
+            SplitTok::Punct(b'(', _) => depth += 1,
+            SplitTok::Punct(b')', _) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_opt_if_not_exists(s: &str, pos: usize) -> usize {
+    if let Some((SplitTok::Word(s1, e1), p1)) = next_split_tok(s, pos)
+        && ci(&s[s1..e1], "IF")
+        && let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+        && ci(&s[s2..e2], "NOT")
+        && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2)
+        && ci(&s[s3..e3], "EXISTS")
+    {
+        return p3;
+    }
+    pos
+}
+
+fn skip_qualified_name(s: &str, pos: usize) -> Option<usize> {
+    let (tok, mut after) = next_split_tok(s, pos)?;
+    if !matches!(tok, SplitTok::Word(_, _) | SplitTok::Quoted(_, b'`')) {
+        return None;
+    }
+    if let Some((SplitTok::Punct(b'.', _), after_dot)) = next_split_tok(s, after)
+        && let Some((SplitTok::Word(_, _) | SplitTok::Quoted(_, b'`'), after2)) =
+            next_split_tok(s, after_dot)
+    {
+        after = after2;
+    }
+    Some(after)
+}
+
+/// Check if the SQL at `pos` starts a MySQL compound statement (`BEGIN`, `IF`, `CASE`, `LOOP`,
+/// `WHILE`, `REPEAT`, or `<label>: BEGIN|LOOP|WHILE|REPEAT`) and return its starting byte offset.
+fn check_compound_body_at(s: &str, pos: usize) -> Option<usize> {
+    let (tok1, after1) = next_split_tok(s, pos)?;
+    match tok1 {
+        SplitTok::Word(st1, en1) => {
+            let w1 = &s[st1..en1];
+            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1)
+                && s.as_bytes().get(after_colon) != Some(&b'=')
+                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon)
+                && eq_any(&s[st2..en2], &["BEGIN", "LOOP", "WHILE", "REPEAT"])
+            {
+                return Some(st1);
+            }
+            eq_any(w1, &["BEGIN", "IF", "CASE", "LOOP", "WHILE", "REPEAT"]).then_some(st1)
+        }
+        SplitTok::Quoted(st1, b'`') => {
+            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1)
+                && s.as_bytes().get(after_colon) != Some(&b'=')
+                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon)
+                && eq_any(&s[st2..en2], &["BEGIN", "LOOP", "WHILE", "REPEAT"])
+            {
+                Some(st1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
+    loop {
+        let Some((SplitTok::Word(st, en), p1)) = next_split_tok(s, pos) else {
+            break;
+        };
+        let w = &s[st..en];
+        if ci(w, "COMMENT") {
+            if let Some((SplitTok::Quoted(_, _), p2)) = next_split_tok(s, p1) {
+                pos = p2;
                 continue;
             }
-        }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
+            break;
+        } else if ci(w, "LANGUAGE") {
+            if let Some((SplitTok::Word(_, _), p2)) = next_split_tok(s, p1) {
+                pos = p2;
+                continue;
             }
-            let tok = &b[st..i];
-            if after_end {
-                after_end = false;
-                if tok.eq_ignore_ascii_case(b"IF")
-                    || tok.eq_ignore_ascii_case(b"CASE")
-                    || tok.eq_ignore_ascii_case(b"LOOP")
-                    || tok.eq_ignore_ascii_case(b"WHILE")
-                    || tok.eq_ignore_ascii_case(b"REPEAT")
-                {
-                    continue;
-                }
-            }
-            if tok.eq_ignore_ascii_case(b"IF") {
-                // Scalar `IF(cond, a, b)` and `IF [NOT] EXISTS` are NOT compound `IF ... THEN ... END IF` blocks.
-                let after_ws = strip_comments(&seg[i..]);
-                let (nxt, _) = next_tok(after_ws);
-                if after_ws.starts_with('(') || ci(nxt, "EXISTS") || ci(nxt, "NOT") {
-                    continue;
-                }
-                delta += 1;
-            } else if tok.eq_ignore_ascii_case(b"BEGIN")
-                || tok.eq_ignore_ascii_case(b"CASE")
-                || tok.eq_ignore_ascii_case(b"LOOP")
-                || tok.eq_ignore_ascii_case(b"WHILE")
-                || tok.eq_ignore_ascii_case(b"REPEAT")
+            break;
+        } else if ci(w, "DETERMINISTIC") {
+            pos = p1;
+        } else if ci(w, "NOT") {
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+                && ci(&s[s2..e2], "DETERMINISTIC")
             {
-                delta += 1;
-            } else if tok.eq_ignore_ascii_case(b"END") {
-                delta -= 1;
-                after_end = true;
+                pos = p2;
+                continue;
             }
-            continue;
+            break;
+        } else if ci(w, "CONTAINS") || ci(w, "NO") {
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+                && ci(&s[s2..e2], "SQL")
+            {
+                pos = p2;
+                continue;
+            }
+            break;
+        } else if ci(w, "READS") || ci(w, "MODIFIES") {
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+                && ci(&s[s2..e2], "SQL")
+                && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2)
+                && ci(&s[s3..e3], "DATA")
+            {
+                pos = p3;
+                continue;
+            }
+            break;
+        } else if ci(w, "SQL") {
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+                && ci(&s[s2..e2], "SECURITY")
+                && let Some((SplitTok::Word(_, _), p3)) = next_split_tok(s, p2)
+            {
+                pos = p3;
+                continue;
+            }
+            break;
+        } else {
+            break;
         }
-        i += 1;
     }
-    delta
+    pos
+}
+
+/// Return the starting byte offset of a compound statement body for `CREATE [OR REPLACE]
+/// [DEFINER=...] TRIGGER|PROCEDURE|FUNCTION|EVENT`, or `None` for non-compound statements.
+fn compound_body_start(seg: &str) -> Option<usize> {
+    let (SplitTok::Word(s1, e1), mut pos) = next_split_tok(seg, 0)? else {
+        return None;
+    };
+    if !ci(&seg[s1..e1], "CREATE") {
+        return None;
+    }
+    let (mut tok, mut next_pos) = next_split_tok(seg, pos)?;
+    if let SplitTok::Word(st, en) = tok
+        && ci(&seg[st..en], "OR")
+    {
+        let (SplitTok::Word(rs, re), p_rep) = next_split_tok(seg, next_pos)? else {
+            return None;
+        };
+        if !ci(&seg[rs..re], "REPLACE") {
+            return None;
+        }
+        (tok, next_pos) = next_split_tok(seg, p_rep)?;
+    }
+    let kind_kw = match tok {
+        SplitTok::Word(st, en) if ci(&seg[st..en], "DEFINER") => {
+            let mut scan = next_pos;
+            let mut found = None;
+            while let Some((t, np)) = next_split_tok(seg, scan) {
+                scan = np;
+                if let SplitTok::Word(ws, we) = t {
+                    let word = &seg[ws..we];
+                    if eq_any(word, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) {
+                        found = Some((word, scan));
+                        break;
+                    }
+                    if eq_any(word, &["VIEW", "TABLE", "INDEX", "DATABASE", "SCHEMA"]) {
+                        return None;
+                    }
+                }
+            }
+            let (k, after_k) = found?;
+            pos = after_k;
+            k
+        }
+        SplitTok::Word(st, en)
+            if eq_any(&seg[st..en], &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) =>
+        {
+            pos = next_pos;
+            &seg[st..en]
+        }
+        _ => return None,
+    };
+
+    if ci(kind_kw, "TRIGGER") {
+        let mut stage = 0u8;
+        while let Some((t, np)) = next_split_tok(seg, pos) {
+            pos = np;
+            if let SplitTok::Word(ws, we) = t {
+                let w = &seg[ws..we];
+                match stage {
+                    0 if ci(w, "FOR") => stage = 1,
+                    1 if ci(w, "EACH") => stage = 2,
+                    2 if ci(w, "ROW") => {
+                        stage = 3;
+                        break;
+                    }
+                    1 | 2 => stage = u8::from(ci(w, "FOR")),
+                    _ => {}
+                }
+            } else if stage != 0 {
+                stage = 0;
+            }
+        }
+        if stage != 3 {
+            return None;
+        }
+        // Optional MySQL trigger order clause: `{FOLLOWS | PRECEDES} other_trigger_name`.
+        if let Some((SplitTok::Word(ws, we), after_ord)) = next_split_tok(seg, pos)
+            && eq_any(&seg[ws..we], &["FOLLOWS", "PRECEDES"])
+            && let Some(after_name) = skip_qualified_name(seg, after_ord)
+        {
+            pos = after_name;
+        }
+        return check_compound_body_at(seg, pos);
+    }
+
+    if ci(kind_kw, "EVENT") {
+        pos = skip_opt_if_not_exists(seg, pos);
+        pos = skip_qualified_name(seg, pos)?;
+        let mut paren_depth = 0usize;
+        while let Some((t, np)) = next_split_tok(seg, pos) {
+            pos = np;
+            match t {
+                SplitTok::Punct(b'(', _) => paren_depth += 1,
+                SplitTok::Punct(b')', _) => paren_depth = paren_depth.saturating_sub(1),
+                SplitTok::Word(ws, we) if paren_depth == 0 && ci(&seg[ws..we], "DO") => {
+                    return check_compound_body_at(seg, pos);
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+
+    // `PROCEDURE` or `FUNCTION`:
+    pos = skip_opt_if_not_exists(seg, pos);
+    pos = skip_qualified_name(seg, pos)?;
+    pos = skip_balanced_split_parens(seg, pos)?;
+    if ci(kind_kw, "FUNCTION") {
+        let (SplitTok::Word(rs, re), after_ret) = next_split_tok(seg, pos)? else {
+            return None;
+        };
+        if !ci(&seg[rs..re], "RETURNS") {
+            return None;
+        }
+        // Consume return type name, optional `(len[,scale])`, and optional type modifiers.
+        let (SplitTok::Word(_, _), mut p) = next_split_tok(seg, after_ret)? else {
+            return None;
+        };
+        loop {
+            if let Some(after_p) = skip_balanced_split_parens(seg, p) {
+                p = after_p;
+                continue;
+            }
+            if check_compound_body_at(seg, p).is_some() {
+                break;
+            }
+            let Some((SplitTok::Word(ws, we), p1)) = next_split_tok(seg, p) else {
+                break;
+            };
+            let w = &seg[ws..we];
+            if ci(w, "CHARACTER") {
+                if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(seg, p1)
+                    && ci(&seg[s2..e2], "SET")
+                    && let Some((_, p3)) = next_split_tok(seg, p2)
+                {
+                    p = p3;
+                    continue;
+                }
+                break;
+            } else if ci(w, "CHARSET") || ci(w, "COLLATE") {
+                if let Some((_, p2)) = next_split_tok(seg, p1) {
+                    p = p2;
+                    continue;
+                }
+                break;
+            } else if eq_any(
+                w,
+                &[
+                    "PRECISION",
+                    "VARYING",
+                    "UNSIGNED",
+                    "SIGNED",
+                    "ZEROFILL",
+                    "BINARY",
+                    "ASCII",
+                    "UNICODE",
+                    "BYTE",
+                    "CHAR",
+                    "VARCHAR",
+                    "VARBINARY",
+                    "TEXT",
+                    "BLOB",
+                    "INT",
+                    "INTEGER",
+                ],
+            ) {
+                p = p1;
+            } else {
+                break;
+            }
+        }
+        pos = p;
+    }
+    pos = skip_routine_characteristics(seg, pos);
+    check_compound_body_at(seg, pos)
+}
+
+#[cfg(test)]
+fn is_create_compound_begin(seg: &str) -> bool {
+    compound_body_start(seg).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompoundBlock {
+    Begin,
+    If,
+    CaseStmt,
+    CaseExpr,
+    Loop,
+    While,
+    Repeat,
+}
+
+/// Track compound-statement nesting depth inside a trigger/routine/event body across `;` boundaries.
+struct CompoundDepthState {
+    stack: Vec<CompoundBlock>,
+    at_stmt_start: bool,
+}
+
+impl CompoundDepthState {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            at_stmt_start: true,
+        }
+    }
+
+    fn feed_piece(&mut self, piece: &str) {
+        let mut pos = 0usize;
+        let mut prev_dot = false;
+        while let Some((tok, next_pos)) = next_split_tok(piece, pos) {
+            pos = next_pos;
+            match tok {
+                SplitTok::Punct(b'.', _) => {
+                    prev_dot = true;
+                    self.at_stmt_start = false;
+                }
+                SplitTok::Punct(b':', end_colon) => {
+                    prev_dot = false;
+                    if piece.as_bytes().get(end_colon) == Some(&b'=') {
+                        self.at_stmt_start = false;
+                    }
+                }
+                SplitTok::Quoted(_, b'`') => {
+                    if !prev_dot
+                        && self.at_stmt_start
+                        && let Some((SplitTok::Punct(b':', end_colon), after_colon)) =
+                            next_split_tok(piece, pos)
+                        && piece.as_bytes().get(end_colon) != Some(&b'=')
+                    {
+                        pos = after_colon;
+                        prev_dot = false;
+                        continue;
+                    }
+                    prev_dot = false;
+                    self.at_stmt_start = false;
+                }
+                SplitTok::Quoted(_, _) | SplitTok::Punct(_, _) => {
+                    prev_dot = false;
+                    self.at_stmt_start = false;
+                }
+                SplitTok::Word(st, en) => {
+                    let was_dot = prev_dot;
+                    prev_dot = false;
+                    if was_dot {
+                        self.at_stmt_start = false;
+                        continue;
+                    }
+                    let cur = &piece[st..en];
+                    // Labeled block (`lbl: BEGIN|LOOP|WHILE|REPEAT`) keeps `at_stmt_start = true`.
+                    if self.at_stmt_start
+                        && let Some((SplitTok::Punct(b':', end_colon), after_colon)) =
+                            next_split_tok(piece, pos)
+                        && piece.as_bytes().get(end_colon) != Some(&b'=')
+                    {
+                        pos = after_colon;
+                        continue;
+                    }
+                    if ci(cur, "BEGIN") {
+                        self.stack.push(CompoundBlock::Begin);
+                        self.at_stmt_start = true;
+                    } else if ci(cur, "IF") && self.at_stmt_start {
+                        self.stack.push(CompoundBlock::If);
+                        self.at_stmt_start = false;
+                    } else if ci(cur, "LOOP") && self.at_stmt_start {
+                        self.stack.push(CompoundBlock::Loop);
+                        self.at_stmt_start = true;
+                    } else if ci(cur, "WHILE") && self.at_stmt_start {
+                        self.stack.push(CompoundBlock::While);
+                        self.at_stmt_start = false;
+                    } else if ci(cur, "REPEAT") && self.at_stmt_start {
+                        self.stack.push(CompoundBlock::Repeat);
+                        self.at_stmt_start = true;
+                    } else if ci(cur, "CASE") {
+                        self.stack.push(if self.at_stmt_start {
+                            CompoundBlock::CaseStmt
+                        } else {
+                            CompoundBlock::CaseExpr
+                        });
+                        self.at_stmt_start = false;
+                    } else if ci(cur, "END") {
+                        if let Some((SplitTok::Word(nst, nen), after_nw)) =
+                            next_split_tok(piece, pos)
+                        {
+                            let nw = &piece[nst..nen];
+                            let target = if ci(nw, "IF") {
+                                Some(CompoundBlock::If)
+                            } else if ci(nw, "CASE") {
+                                Some(CompoundBlock::CaseStmt)
+                            } else if ci(nw, "LOOP") {
+                                Some(CompoundBlock::Loop)
+                            } else if ci(nw, "WHILE") {
+                                Some(CompoundBlock::While)
+                            } else if ci(nw, "REPEAT") {
+                                Some(CompoundBlock::Repeat)
+                            } else {
+                                None
+                            };
+                            if let Some(tb) = target {
+                                if let Some(p) = self.stack.iter().rposition(|&b| b == tb) {
+                                    self.stack.truncate(p);
+                                }
+                                pos = after_nw;
+                                self.at_stmt_start = false;
+                                continue;
+                            }
+                        }
+                        if matches!(self.stack.last(), Some(CompoundBlock::CaseExpr)) {
+                            self.stack.pop();
+                        } else if let Some(p) =
+                            self.stack.iter().rposition(|&b| b == CompoundBlock::Begin)
+                        {
+                            self.stack.truncate(p);
+                        } else {
+                            let _ = self.stack.pop();
+                        }
+                        self.at_stmt_start = false;
+                    } else if ci(cur, "THEN") || ci(cur, "ELSE") || ci(cur, "DO") {
+                        self.at_stmt_start =
+                            !matches!(self.stack.last(), Some(CompoundBlock::CaseExpr));
+                    } else {
+                        self.at_stmt_start = false;
+                    }
+                }
+            }
+        }
+        self.at_stmt_start = true;
+    }
+
+    fn is_open(&self) -> bool {
+        !self.stack.is_empty()
+    }
 }
 
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
-    let (b, mut out, mut i, mut st, mut tok, mut trig_depth, mut sub_st) =
-        (sql.as_bytes(), vec![], 0, 0, false, 0i32, 0usize);
+    let (b, mut out, mut i, mut st, mut tok, mut sub_st) =
+        (sql.as_bytes(), vec![], 0, 0, false, 0usize);
+    let mut compound: Option<CompoundDepthState> = None;
     while i < b.len() {
         let n = skip_non_code(b, i, &mut tok);
         if n > i {
@@ -1769,7 +2234,8 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
             b';' => {
-                let seg = sql[st..i].trim();
+                let raw_seg = &sql[st..i];
+                let seg = raw_seg.trim();
                 let piece = &sql[sub_st..i];
                 i += 1;
                 sub_st = i;
@@ -1777,20 +2243,19 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
                     st = i;
                     continue;
                 }
-                if trig_depth == 0 {
-                    if is_create_compound_begin(seg) {
-                        trig_depth = trigger_depth_delta(piece);
-                        if trig_depth > 0 {
-                            continue;
-                        }
-                        trig_depth = 0;
-                    }
-                } else {
-                    trig_depth += trigger_depth_delta(piece);
-                    if trig_depth > 0 {
+                if let Some(state) = compound.as_mut() {
+                    state.feed_piece(piece);
+                    if state.is_open() {
                         continue;
                     }
-                    trig_depth = 0;
+                    compound = None;
+                } else if let Some(body_off) = compound_body_start(raw_seg) {
+                    let mut state = CompoundDepthState::new();
+                    state.feed_piece(&raw_seg[body_off..]);
+                    if state.is_open() {
+                        compound = Some(state);
+                        continue;
+                    }
                 }
                 if !seg.is_empty() {
                     out.push(seg);
@@ -2416,8 +2881,8 @@ fn eval_expr_inner(
         ("FALSE", false) => D::Bool(false),
         ("DATABASE" | "SCHEMA", true) if v.database.is_empty() => D::Null,
         ("DATABASE" | "SCHEMA", true) => D::String(v.database.clone()),
-        ("USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER", true)
-        | ("CURRENT_USER", false) => D::String(v.user_host.clone()),
+        ("USER" | "SESSION_USER" | "SYSTEM_USER", true) => D::String(v.user_host.clone()),
+        ("CURRENT_USER", true | false) => D::String(v.current_user_account()),
         ("CONNECTION_ID", true) => D::UInt64(u64::from(v.conn_id)),
         ("LAST_INSERT_ID", true) => D::UInt64(v.last_insert_id),
         ("ROW_COUNT", true) => D::Int64(v.last_affected),
@@ -4038,5 +4503,137 @@ mod tx_begin_tests {
         assert_eq!(a5, A::Upstream { f: UP_DDL | UP_SESS });
         let a6 = classify_statement("COMMIT /*!80000 AND CHAIN */").unwrap();
         assert_eq!(a6, A::TxEnd(true, true));
+    }
+
+    #[test]
+    fn b4_07b_compound_trigger_routine_event_splitter() {
+        // Trigger bodies without outer BEGIN: IF, CASE, LOOP, WHILE, REPEAT, and labeled forms.
+        for sql in [
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'x'; END IF",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW IF (NEW.v < 0) THEN SIGNAL SQLSTATE '45000'; END IF",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW IF NOT (NEW.v >= 0) THEN SIGNAL SQLSTATE '45000'; END IF",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW /* c */ CASE NEW.x WHEN 1 THEN SET NEW.y = 1; ELSE SET NEW.y = 2; END CASE",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW lbl: LOOP SET @i = @i + 1; LEAVE lbl; END LOOP lbl",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW /* c */ lbl /* c2 */ : /* c3 */ WHILE @i < 3 DO SET @i = @i + 1; END WHILE",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW REPEAT SET @i = @i + 1; UNTIL @i > 3 END REPEAT",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW FOLLOWS other_tr IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000'; END IF",
+            "CREATE DEFINER='root'@'localhost' PROCEDURE p(IN x INT) IF x > 0 THEN INSERT INTO t VALUES (x); END IF",
+            "CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC IF x > 0 THEN RETURN 1; END IF",
+            "CREATE EVENT IF NOT EXISTS ev ON SCHEDULE EVERY 1 HOUR DO BEGIN INSERT INTO t VALUES (1); END",
+        ] {
+            assert!(is_create_compound_begin(sql), "expected compound: {sql}");
+            let stmts = split_sql_statements(sql);
+            assert_eq!(stmts.len(), 1, "must not split compound body: {stmts:?}");
+            let with_next = format!("{sql}; SELECT 1;");
+            let stmts2 = split_sql_statements(&with_next);
+            assert_eq!(
+                stmts2.len(),
+                2,
+                "must split trailing statement after compound body: {stmts2:?}"
+            );
+            assert_eq!(stmts2[1], "SELECT 1");
+        }
+
+        // Non-compound single-statement DDL/DML must still split cleanly at semicolons.
+        for sql in [
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.y = IF(NEW.x > 0, 1, 0); SELECT 1;",
+            "CREATE EVENT IF NOT EXISTS ev ON SCHEDULE EVERY 1 HOUR DO INSERT INTO t VALUES (1); SELECT 1;",
+            "CREATE PROCEDURE p() SELECT CASE WHEN 1 THEN 2 END; SELECT 1;",
+            "CREATE FUNCTION f() RETURNS INT RETURN 1; SELECT 1;",
+            "SELECT 1; SELECT 2;",
+        ] {
+            let stmts = split_sql_statements(sql);
+            assert_eq!(
+                stmts.len(),
+                2,
+                "non-compound statements must split cleanly: {stmts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b5_12_local_select_user_vs_current_user() {
+        let v = SessionVars {
+            user: "alice".into(),
+            user_host: "alice@127.0.0.1".into(),
+            ..Default::default()
+        };
+        let (_, rows) = v
+            .eval_local_select(
+                "SELECT USER(), SESSION_USER(), SYSTEM_USER(), CURRENT_USER, CURRENT_USER()",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rows[0],
+            vec![
+                D::String("alice@127.0.0.1".into()),
+                D::String("alice@127.0.0.1".into()),
+                D::String("alice@127.0.0.1".into()),
+                D::String("alice@%".into()),
+                D::String("alice@%".into()),
+            ]
+        );
+        // Fallback when only `user_host` is populated.
+        let v_fallback = SessionVars {
+            user_host: "bob@10.0.0.5".into(),
+            ..Default::default()
+        };
+        assert_eq!(v_fallback.current_user_account(), "bob@%");
+    }
+
+    #[test]
+    fn b6_12_dynamic_overlay_show_variables_session_vs_global() {
+        let mut v = SessionVars::default();
+        v.autocommit = false;
+        v.tx_ro = true;
+        v.last_insert_id = 77;
+        v.bag.insert("max_execution_time".into(), D::Int64(9999));
+        v.bag.insert("interactive_timeout".into(), D::Int64(123));
+        v.bag.insert("sql_safe_updates".into(), D::Int64(1));
+        v.bag.insert("div_precision_increment".into(), D::Int64(8));
+        v.bag.insert("@secret_uvar".into(), D::Int64(42));
+
+        let base_rows = || {
+            vec![
+                vec![D::String("autocommit".into()), D::String("ON".into())],
+                vec![D::String("max_execution_time".into()), D::String("30000".into())],
+                vec![D::String("interactive_timeout".into()), D::String("28800".into())],
+                vec![D::String("div_precision_increment".into()), D::String("4".into())],
+                vec![D::String("transaction_read_only".into()), D::String("OFF".into())],
+            ]
+        };
+
+        let mut sess_rows = base_rows();
+        v.overlay_show_variables(&mut sess_rows, None, false, false);
+        let sess_map: HashMap<&str, &str> = sess_rows
+            .iter()
+            .filter_map(|r| Some((r[0].as_str()?, r[1].as_str()?)))
+            .collect();
+        assert_eq!(sess_map.get("autocommit"), Some(&"OFF"));
+        assert_eq!(sess_map.get("max_execution_time"), Some(&"9999"));
+        assert_eq!(sess_map.get("interactive_timeout"), Some(&"123"));
+        assert_eq!(sess_map.get("div_precision_increment"), Some(&"8"));
+        assert_eq!(sess_map.get("transaction_read_only"), Some(&"ON"));
+        assert_eq!(sess_map.get("sql_safe_updates"), Some(&"ON"));
+        assert_eq!(sess_map.get("last_insert_id"), Some(&"77"));
+        assert!(!sess_map.contains_key("@secret_uvar"));
+
+        // SHOW GLOBAL VARIABLES must NEVER leak any session override or session-only var.
+        let mut glob_rows = base_rows();
+        v.overlay_show_variables(&mut glob_rows, None, false, true);
+        let glob_map: HashMap<&str, &str> = glob_rows
+            .iter()
+            .filter_map(|r| Some((r[0].as_str()?, r[1].as_str()?)))
+            .collect();
+        assert_eq!(glob_map.get("autocommit"), Some(&"ON"));
+        assert_eq!(glob_map.get("max_execution_time"), Some(&"30000"));
+        assert_eq!(glob_map.get("interactive_timeout"), Some(&"28800"));
+        assert_eq!(glob_map.get("div_precision_increment"), Some(&"4"));
+        assert_eq!(glob_map.get("transaction_read_only"), Some(&"OFF"));
+        assert_eq!(glob_map.get("sql_safe_updates"), Some(&"OFF"));
+        assert!(!glob_map.contains_key("last_insert_id"));
+        assert!(!glob_map.contains_key("@secret_uvar"));
     }
 }

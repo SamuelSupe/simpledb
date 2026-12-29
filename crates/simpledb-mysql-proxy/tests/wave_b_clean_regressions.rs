@@ -1641,3 +1641,144 @@ async fn waveb_h14_m1_m3_m5_m6_global_vars_bool_fmt_local_infile_change_user_enu
     proxy.shutdown().await;
     primary.shutdown().await;
 }
+
+/// Final polish regressions (B4-07b, B5-12, B6-12):
+/// - Single-`IF` trigger without outer `BEGIN` works over proxy with `CLIENT_MULTI_STATEMENTS` OFF
+/// - `USER()` vs `CURRENT_USER()` return distinct hosts on BOTH local-select and stateless upstream queries,
+///   and `CONNECTION_ID()` matches across local and stateless upstream queries
+/// - `SHOW SESSION VARIABLES` dynamically reflects `SET SESSION` mutations (`max_execution_time`,
+///   `interactive_timeout`, `sql_safe_updates`) without leaking into `SHOW GLOBAL VARIABLES` or leaking `@user` vars
+#[tokio::test]
+async fn wave_c_final_polish_trigger_if_user_host_and_dynamic_show_session_vars() {
+    let primary = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "default",
+        StorageConfig::default(),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: primary.url(),
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Connect with multi-statements OFF (`caps = 0`) and NO prior SET (stateless upstream path).
+    let mut c = TestClient::connect(proxy.addr, 0).await;
+
+    // B4-07b: Single-`IF` trigger without outer `BEGIN` must NOT be split into 2 statements.
+    c.query("CREATE TABLE trig_if_t (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    c.query(
+        "CREATE TRIGGER tr_if_only BEFORE INSERT ON trig_if_t FOR EACH ROW IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'neg_forbidden'; END IF",
+    )
+    .await
+    .expect("IF-only trigger without outer BEGIN must succeed with multi-stmt OFF");
+
+    let err = c
+        .query("INSERT INTO trig_if_t VALUES (1, -5)")
+        .await
+        .unwrap_err();
+    assert_eq!(err.1, "45000");
+    assert!(err.2.contains("neg_forbidden"), "unexpected err: {err:?}");
+    c.query("INSERT INTO trig_if_t VALUES (1, 10)").await.unwrap();
+
+    // B5-12 (local-select): USER()/SESSION_USER()/SYSTEM_USER() include client host; CURRENT_USER() uses @%.
+    let (_, _, loc_u) = c
+        .query("SELECT USER(), SESSION_USER(), SYSTEM_USER(), CURRENT_USER, CURRENT_USER(), CONNECTION_ID()")
+        .await
+        .unwrap();
+    assert_eq!(loc_u[0][0].as_deref(), Some("root@127.0.0.1"));
+    assert_eq!(loc_u[0][1].as_deref(), Some("root@127.0.0.1"));
+    assert_eq!(loc_u[0][2].as_deref(), Some("root@127.0.0.1"));
+    assert_eq!(loc_u[0][3].as_deref(), Some("root@%"));
+    assert_eq!(loc_u[0][4].as_deref(), Some("root@%"));
+    let local_cid = loc_u[0][5].clone();
+
+    // B5-12 (stateless upstream `/v1/query`): still NO open upstream session yet!
+    let (_, _, up_u) = c
+        .query("SELECT USER(), CURRENT_USER(), CONNECTION_ID() FROM trig_if_t LIMIT 1")
+        .await
+        .unwrap();
+    assert!(
+        up_u[0][0].as_deref().unwrap().ends_with("@127.0.0.1"),
+        "stateless upstream USER() must preserve client host, got {:?}",
+        up_u[0][0]
+    );
+    assert!(
+        up_u[0][1].as_deref().unwrap().ends_with("@%"),
+        "stateless upstream CURRENT_USER() must use @%, got {:?}",
+        up_u[0][1]
+    );
+    assert_ne!(up_u[0][0], up_u[0][1]);
+    assert_eq!(
+        up_u[0][2], local_cid,
+        "stateless upstream CONNECTION_ID() must match proxy conn_id"
+    );
+
+    // B6-12: Dynamic `SHOW SESSION VARIABLES` reflects ALL bag/session mutations; `SHOW GLOBAL VARIABLES` stays isolated.
+    c.query("SET SESSION max_execution_time = 9999").await.unwrap();
+    c.query("SET SESSION interactive_timeout = 123").await.unwrap();
+    c.query("SET SESSION sql_safe_updates = 1").await.unwrap();
+    c.query("SET @hidden_uvar = 42").await.unwrap();
+
+    let (_, _, met_sel) = c
+        .query("SELECT @@max_execution_time, @@GLOBAL.max_execution_time")
+        .await
+        .unwrap();
+    assert_eq!(met_sel[0][0].as_deref(), Some("9999"));
+    assert_eq!(met_sel[0][1].as_deref(), Some("30000"));
+
+    let (_, _, met_sess) = c
+        .query("SHOW SESSION VARIABLES LIKE 'max_execution_time'")
+        .await
+        .unwrap();
+    assert_eq!(met_sess[0][1].as_deref(), Some("9999"));
+    let (_, _, met_def) = c
+        .query("SHOW VARIABLES LIKE 'max_execution_time'")
+        .await
+        .unwrap();
+    assert_eq!(met_def[0][1].as_deref(), Some("9999"));
+    let (_, _, met_glob) = c
+        .query("SHOW GLOBAL VARIABLES LIKE 'max_execution_time'")
+        .await
+        .unwrap();
+    assert_eq!(met_glob[0][1].as_deref(), Some("30000"));
+
+    let (_, _, it_sess) = c
+        .query("SHOW SESSION VARIABLES LIKE 'interactive_timeout'")
+        .await
+        .unwrap();
+    assert_eq!(it_sess[0][1].as_deref(), Some("123"));
+    let (_, _, it_glob) = c
+        .query("SHOW GLOBAL VARIABLES LIKE 'interactive_timeout'")
+        .await
+        .unwrap();
+    assert_ne!(it_glob[0][1].as_deref(), Some("123"));
+
+    let (_, _, su_sess) = c
+        .query("SHOW SESSION VARIABLES LIKE 'sql_safe_updates'")
+        .await
+        .unwrap();
+    assert_eq!(su_sess[0][1].as_deref(), Some("ON"));
+    let (_, _, su_glob) = c
+        .query("SHOW GLOBAL VARIABLES LIKE 'sql_safe_updates'")
+        .await
+        .unwrap();
+    assert_eq!(su_glob[0][1].as_deref(), Some("OFF"));
+
+    let (_, _, uvar_show) = c
+        .query("SHOW SESSION VARIABLES LIKE '%hidden_uvar%'")
+        .await
+        .unwrap();
+    assert!(uvar_show.is_empty(), "user vars must never appear in SHOW VARIABLES");
+
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}

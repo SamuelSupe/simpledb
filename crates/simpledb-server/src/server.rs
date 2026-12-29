@@ -844,6 +844,7 @@ afns! {
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w && req.begin_tx.is_none()), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
+        let had_explicit_session = opts.session_id.is_some();
         let _ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut opts.session_id, &sess_hdrs)?;
         let mut piggyback_tx: Option<(Uuid, String)> = None;
         if let Some(ref btx) = req.begin_tx
@@ -928,7 +929,7 @@ afns! {
             return Ok(tr.finish_ok(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), (rows, lsn), http_resp));
         }
         let fmt = make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_pub);
-        let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
+        let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && !had_explicit_session && tr.rt.sql.is_create_index_sql(&req.sql) {
             drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
         let pb_tok = match (&res, piggyback_tx) {
@@ -951,6 +952,7 @@ afns! {
     }
     async fn handle_query_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut pre = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
+        let sess_hdrs = parse_session_headers(&h)?;
         let req: QueryBatchRequest = match read_json_body(body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         check_batch_len(req.queries.len(), "query batch")?;
         let has_w = req.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Write | StatementKind::Ddl));
@@ -960,7 +962,8 @@ afns! {
         TenantReq::wait_lsn(&s, &mut pre, min_req, &h).await?; let is_w = if has_p {
             let sqls: Vec<_> = req.queries.iter().map(|q| q.sql.as_str()).collect(); pre.2.sql.resolve_batch_has_write(&pre.3, &sqls)
         } else { has_w }; let tr = TenantReq::finalize(&s, pre, (is_w, qcost, false)).await?;
-        let (mut db, dur, sess_id) = (extract_database(&h, req.database.as_deref()), extract_durability(&h, req.durability), sql_session_hdr(&h)?);
+        let (mut db, dur, mut sess_id) = (extract_database(&h, req.database.as_deref()), extract_durability(&h, req.durability), sql_session_hdr(&h)?);
+        let _ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut sess_id, &sess_hdrs)?;
         let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or(0), 0u64);
         let max_ms = tr.tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
         let tmo = extract_u64_header(&h, HDR_TIMEOUT_MS).filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)); let now = Instant::now();
@@ -1220,9 +1223,19 @@ tenant_ep! {
         // HTTP/1 body can close the connection before the next SQL request.
         if let Err(status) = read_body_limited(body, s.max_query_body_bytes).await { return Ok(map_body_read_err(status, s.max_query_body_bytes)); }
         let client_host = parse_client_host_hdr(&h)?;
+        let conn_id = match header_str(&h, HDR_CONN_ID).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .map_err(|_| ApiError(sem_err(format!("invalid {HDR_CONN_ID}: '{raw}'"))))?,
+            ),
+            None => None,
+        };
         let sid = tr.rt.sql.sessions.open(&tr.tenant)?;
         if let Some(host) = client_host {
             tr.rt.sql.sessions.set_client_host(&tr.tenant, sid, Some(host))?;
+        }
+        if let Some(cid) = conn_id {
+            tr.rt.sql.sessions.set_conn_id(&tr.tenant, sid, u64::from(cid))?;
         }
         Json(json!({"session_id": sid})).into_response()
     }
@@ -2066,6 +2079,8 @@ impl ParsedSessionHeaders {
             || self.time_zone.is_some()
             || self.lock_wait_timeout_ms.is_some()
             || self.group_concat_max_len.is_some()
+            || self.conn_id.is_some()
+            || self.client_host.is_some()
     }
 }
 
