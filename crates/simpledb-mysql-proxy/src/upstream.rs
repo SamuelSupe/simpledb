@@ -1,5 +1,5 @@
 use crate::config::{MysqlProxyConfig, ProxyError as E, ProxyMetrics, ProxyResult as Res};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Certificate, Client, Identity, Method, Url, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -9,8 +9,13 @@ use simpledb_common::native::{
 };
 use simpledb_common::observability::HDR_TRACEPARENT;
 use simpledb_common::{
-    ColumnMeta, Datum, Durability, IsolationLevel as Iso, Lsn, ReadPreference as Rp,
+    ColumnMeta, Datum, Durability, IsolationLevel as Iso, Lsn, ReadPreference as Rp, SqlWarning,
 };
+
+pub const WIRE_QUERY_REQ_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.query-v1";
+pub const WIRE_MULTI_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.multi-v1";
+const WIRE_QUERY_REQ_MAGIC: [u8; 4] = *b"SDQ1";
+const WIRE_MULTI_BIN_MAGIC: [u8; 4] = *b"SDM1";
 
 tokio::task_local! {
     pub(crate) static PROXY_TRACEPARENT: String;
@@ -44,6 +49,7 @@ impl Serialize for WireDatum<'_> {
             Datum::Float64(f) => s.serialize_f64(*f),
             Datum::Date(_) => tag(s, "$smdb_date", ls()?),
             Datum::Timestamp(_) => tag(s, "$smdb_timestamp", ls()?),
+            Datum::Time(_) => tag(s, "$smdb_time", ls()?),
             Datum::Jsonb(j) => tag(s, "$smdb_json", j.as_ref().to_serde_value()),
             other => other.serialize(s),
         }
@@ -165,11 +171,78 @@ pub struct RespMeta {
     pub global_ts: u64,
     pub is_cat: bool,
     pub is_bin: bool,
+    pub is_multi_bin: bool,
     pub tx_id: Option<String>,
+    pub rows_changed: Option<u64>,
+    pub tx_committed_implicitly: bool,
+    pub warnings: Vec<SqlWarning>,
+}
+
+fn decode_binary_multi_resp(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> {
+    let buf = raw.as_ref();
+    let mut pos = 0usize;
+    let bad = |m: &str| E::proto(format!("invalid binary multi response: {m}"));
+    let take_n = |p: &mut usize, n: usize| -> Res<&[u8]> {
+        let end = p.checked_add(n).ok_or_else(|| bad("overflow"))?;
+        let s = buf.get(*p..end).ok_or_else(|| bad("truncated"))?;
+        *p = end;
+        Ok(s)
+    };
+    if take_n(&mut pos, 4)? != WIRE_MULTI_BIN_MAGIC {
+        return Err(bad("bad magic"));
+    }
+    let lsn = u64::from_le_bytes(take_n(&mut pos, 8)?.try_into().unwrap());
+    let commit_lsn = u64::from_le_bytes(take_n(&mut pos, 8)?.try_into().unwrap());
+    let count = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
+    let mut results = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let sub_len = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
+        let end = pos.checked_add(sub_len).ok_or_else(|| bad("sub overflow"))?;
+        if end > buf.len() {
+            return Err(bad("truncated sub-result"));
+        }
+        let sub_slice = raw.slice(pos..end);
+        pos = end;
+        let dec = simpledb_common::codec::decode_binary_query_resp(&sub_slice)
+            .map_err(|e| E::proto(e.to_string()))?;
+        results.push(UpstreamQueryResult {
+            columns: dec.columns,
+            rows: dec.rows,
+            rows_affected: dec.rows_affected,
+            last_insert_id: dec.last_insert_id,
+            lsn: dec.lsn,
+            commit_lsn: dec.commit_lsn,
+            new_database: dec.new_database,
+            results: Vec::new(),
+            rows_changed: None,
+            warnings: Vec::new(),
+            tx_committed_implicitly: false,
+            meta: RespMeta::default(),
+        });
+    }
+    if pos != buf.len() {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(UpstreamQueryResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected: 0,
+        last_insert_id: None,
+        lsn,
+        commit_lsn,
+        new_database: None,
+        results,
+        rows_changed: meta.rows_changed,
+        warnings: meta.warnings.clone(),
+        tx_committed_implicitly: meta.tx_committed_implicitly,
+        meta,
+    })
 }
 
 fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> {
-    if meta.is_bin {
+    if meta.is_multi_bin {
+        decode_binary_multi_resp(raw, meta)
+    } else if meta.is_bin {
         let dec = simpledb_common::codec::decode_binary_query_resp(raw)
             .map_err(|e| E::proto(e.to_string()))?;
         Ok(UpstreamQueryResult {
@@ -181,10 +254,20 @@ fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> 
             commit_lsn: dec.commit_lsn,
             new_database: dec.new_database,
             results: Vec::new(),
+            rows_changed: meta.rows_changed,
+            warnings: meta.warnings.clone(),
+            tx_committed_implicitly: meta.tx_committed_implicitly,
             meta,
         })
     } else {
         let mut out = serde_json::from_slice::<UpstreamQueryResult>(raw).map_err(E::proto)?;
+        if out.rows_changed.is_none() {
+            out.rows_changed = meta.rows_changed;
+        }
+        if out.warnings.is_empty() && !meta.warnings.is_empty() {
+            out.warnings = meta.warnings.clone();
+        }
+        out.tx_committed_implicitly |= meta.tx_committed_implicitly;
         out.meta = meta;
         Ok(out)
     }
@@ -202,6 +285,9 @@ pub struct UpstreamQueryResult {
     pub commit_lsn: Lsn,
     pub new_database: Option<String>,
     pub results: Vec<UpstreamQueryResult>,
+    pub rows_changed: Option<u64>,
+    pub warnings: Vec<SqlWarning>,
+    pub tx_committed_implicitly: bool,
     #[serde(skip)]
     pub meta: RespMeta,
 }
@@ -218,9 +304,126 @@ pub struct QueryReq<'a> {
     pub durability: Durability,
     pub read_pref: Rp,
     pub timeout_ms: Option<u64>,
+    pub fk_checks: Option<bool>,
+    pub time_zone: Option<&'a str>,
+    pub lock_wait_timeout_ms: Option<u64>,
+    pub group_concat_max_len: Option<u64>,
+    pub conn_id: Option<u32>,
     pub sql: &'a str,
     pub params: &'a [Datum],
     pub is_read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PrepareDescribeResp {
+    pub columns: Vec<ColumnMeta>,
+    pub param_count: usize,
+    pub statement_kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct SessionConfigReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foreign_key_checks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub innodb_lock_wait_timeout: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_concat_max_len: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conn_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct StreamHeader {
+    #[serde(default)]
+    columns: Vec<ColumnMeta>,
+    #[serde(default)]
+    lsn: u64,
+    #[serde(default)]
+    rows_affected: u64,
+}
+
+pub(crate) struct StreamCursorReader {
+    resp: reqwest::Response,
+    buf: Vec<u8>,
+    eof: bool,
+    peeked: Option<Vec<Datum>>,
+    pub columns: Vec<ColumnMeta>,
+    pub lsn: u64,
+    pub rows_affected: u64,
+    pub meta: RespMeta,
+}
+
+impl StreamCursorReader {
+    async fn read_line_raw(&mut self) -> Res<Option<Vec<u8>>> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                return Ok(Some(line));
+            }
+            if self.eof {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let line = std::mem::take(&mut self.buf);
+                return Ok(Some(line));
+            }
+            match self.resp.chunk().await.map_err(E::tx)? {
+                Some(chunk) => {
+                    if self.buf.len().saturating_add(chunk.len()) > 64 * 1024 * 1024 {
+                        return Err(E::mysql(1153, "08S01", "streamed row exceeds max line limit"));
+                    }
+                    self.buf.extend_from_slice(&chunk);
+                }
+                None => self.eof = true,
+            }
+        }
+    }
+
+    async fn decode_next_row(&mut self) -> Res<Option<Vec<Datum>>> {
+        let Some(line) = self.read_line_raw().await? else {
+            return Ok(None);
+        };
+        let cells: Vec<Cell> = serde_json::from_slice(&line).map_err(E::proto)?;
+        Ok(Some(cells.into_iter().map(|c| c.0).collect()))
+    }
+
+    pub async fn peek_first(&mut self) -> Res<Option<&[Datum]>> {
+        if self.peeked.is_none() {
+            self.peeked = self.decode_next_row().await?;
+        }
+        Ok(self.peeked.as_deref())
+    }
+
+    pub async fn fetch_rows(&mut self, max_rows: usize) -> Res<(Vec<Vec<Datum>>, bool)> {
+        let mut out = Vec::with_capacity(max_rows.min(1024));
+        if max_rows > 0 && let Some(row) = self.peeked.take() {
+            out.push(row);
+        }
+        while out.len() < max_rows {
+            match self.decode_next_row().await? {
+                Some(row) => out.push(row),
+                None => return Ok((out, true)),
+            }
+        }
+        if self.peeked.is_none() {
+            self.peeked = self.decode_next_row().await?;
+        }
+        let exhausted = self.peeked.is_none();
+        Ok((out, exhausted))
+    }
 }
 
 #[derive(Deserialize)]
@@ -252,6 +455,8 @@ pub(crate) struct AuthMeResp {
 pub(crate) struct EndpointUrls {
     pub(crate) base: String,
     query: Url,
+    query_stream: Url,
+    prepare: Url,
     tx_batch: Url,
     tx_begin: Url,
     tx_commit: Url,
@@ -267,6 +472,8 @@ impl EndpointUrls {
         let mk = |p: &str| Url::parse(&format!("{base}{p}")).map_err(E::cfg);
         Ok(Self {
             query: mk("/v1/query")?,
+            query_stream: mk("/v1/query/stream")?,
+            prepare: mk("/v1/prepare")?,
             tx_batch: mk("/v1/tx/batch")?,
             tx_begin: mk("/v1/tx/begin")?,
             tx_commit: mk("/v1/tx/commit")?,
@@ -281,6 +488,8 @@ impl EndpointUrls {
     fn resolve(&self, path: &str) -> Res<Url> {
         match path {
             "/v1/query" => Ok(self.query.clone()),
+            "/v1/query/stream" => Ok(self.query_stream.clone()),
+            "/v1/prepare" => Ok(self.prepare.clone()),
             "/v1/tx/batch" => Ok(self.tx_batch.clone()),
             "/v1/tx/begin" => Ok(self.tx_begin.clone()),
             "/v1/tx/commit" => Ok(self.tx_commit.clone()),
@@ -749,7 +958,11 @@ impl UpstreamClient {
             durability: r.durability,
             statements: sqls.iter().map(|&sql| Stmt { sql }).collect(),
         };
-        let h = self.qhdrs(r, Rp::Primary, false)?;
+        let mut h = self.qhdrs(r, Rp::Primary, false)?;
+        h.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static(WIRE_MULTI_BIN_CONTENT_TYPE),
+        );
         let b: Bytes = serde_json::to_vec(&body_req)
             .map_err(|e| E::mysql(1366, "HY000", e.to_string()))?
             .into();
@@ -758,9 +971,7 @@ impl UpstreamClient {
                 .send_ep(ep, Method::POST, "/v1/tx/batch", h, Some(b), None)
                 .await
                 .map_err(|(e, _)| e)?;
-            let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
-            out.meta = meta;
-            return Ok(out);
+            return decode_query_result(&raw, meta);
         }
         if self.is_native() && r.session_id.is_none() && r.tx_id.is_none() {
             let cands = self.native_candidates(None);
@@ -776,11 +987,7 @@ impl UpstreamClient {
                     )
                     .await
                 {
-                    Ok((raw, meta)) => {
-                        let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
-                        out.meta = meta;
-                        return Ok(out);
-                    }
+                    Ok((raw, meta)) => return decode_query_result(&raw, meta),
                     Err((e, is_connect))
                         if !e.is_fatal()
                             && (is_connect || is_node_draining(&e))
@@ -806,9 +1013,7 @@ impl UpstreamClient {
             )
             .await
             .map_err(|(e, _)| e)?;
-        let mut out: UpRes = serde_json::from_slice(&raw).map_err(E::proto)?;
-        out.meta = meta;
-        Ok(out)
+        decode_query_result(&raw, meta)
     }
 
     pub(crate) fn resolve_route_leader(
@@ -863,6 +1068,11 @@ impl UpstreamClient {
                 durability: r.durability,
                 read_pref: r.read_pref,
                 timeout_ms: r.timeout_ms,
+                fk_checks: r.fk_checks,
+                time_zone: r.time_zone,
+                lock_wait_timeout_ms: r.lock_wait_timeout_ms,
+                group_concat_max_len: r.group_concat_max_len,
+                conn_id: r.conn_id,
                 sql: r.sql,
                 params: r.params,
                 is_read_only: r.is_read_only,
@@ -917,6 +1127,53 @@ impl UpstreamClient {
         decode_query_result(&raw, meta).map_err(|e| (e, false))
     }
 
+    fn encode_binary_query_req(r: &QueryReq<'_>) -> Res<Bytes> {
+        let mut out = BytesMut::with_capacity(64 + r.sql.len());
+        out.put_slice(&WIRE_QUERY_REQ_MAGIC);
+        let begin_tx = r.tx_id.is_none().then_some(r.begin_tx).flatten();
+        let timeout_ms = r.timeout_ms.filter(|&m| m > 0);
+        let has_params = !r.params.is_empty();
+        let flags = u8::from(!r.database.is_empty())
+            | (u8::from(r.tx_id.is_some()) << 1)
+            | (u8::from(begin_tx.is_some()) << 2)
+            | (u8::from(timeout_ms.is_some()) << 6)
+            | (u8::from(has_params) << 7);
+        out.put_u8(flags);
+        let put_s = |o: &mut BytesMut, s: &str| -> Res<()> {
+            let l = u32::try_from(s.len()).map_err(|_| E::too_large(u32::MAX as usize))?;
+            o.put_u32_le(l);
+            o.put_slice(s.as_bytes());
+            Ok(())
+        };
+        put_s(&mut out, r.sql)?;
+        if !r.database.is_empty() {
+            put_s(&mut out, r.database)?;
+        }
+        if let Some(tx) = r.tx_id {
+            put_s(&mut out, tx)?;
+        }
+        if let Some((iso, ro)) = begin_tx {
+            let iso_tag = match iso {
+                Iso::RepeatableRead => 0u8,
+                Iso::StrictSnapshot => 1u8,
+                Iso::ReadCommitted => 2u8,
+            };
+            out.put_u8(iso_tag);
+            out.put_u8(if ro { 2u8 } else { 1u8 });
+        }
+        if let Some(ms) = timeout_ms {
+            out.put_u64_le(ms);
+        }
+        if has_params {
+            let encoded = simpledb_common::codec::try_encode_row_inline_ref(r.params)
+                .map_err(|e| E::mysql(1366, "22003", e.to_string()))?;
+            let len = u32::try_from(encoded.len()).map_err(|_| E::too_large(u32::MAX as usize))?;
+            out.put_u32_le(len);
+            out.put_slice(&encoded);
+        }
+        Ok(out.freeze())
+    }
+
     fn build_query_req(&self, r: &QueryReq<'_>, ro: bool) -> Res<(HeaderMap, Bytes)> {
         #[derive(Serialize)]
         struct InlineBegin {
@@ -945,6 +1202,21 @@ impl UpstreamClient {
             reqwest::header::ACCEPT,
             HeaderValue::from_static(simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE),
         );
+        // Use compact binary request framing whenever BLOB/TIME params are present (up to u16::MAX)
+        // to eliminate `$smdb_hex` 2x wire inflation on large BLOB uploads.
+        let use_bin_req = !r.params.is_empty()
+            && r.params.len() <= u16::MAX as usize
+            && r.params
+                .iter()
+                .any(|d| matches!(d, Datum::Bytes(_) | Datum::Time(_)));
+        if use_bin_req {
+            h.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static(WIRE_QUERY_REQ_BIN_CONTENT_TYPE),
+            );
+            let body = Self::encode_binary_query_req(r)?;
+            return Ok((h, body));
+        }
         let b = Body {
             sql: r.sql,
             params: WireParams(r.params),
@@ -1377,7 +1649,292 @@ impl UpstreamClient {
         if let Some(ms) = r.timeout_ms.filter(|&v| v > 0) {
             h.insert("x-db-timeout-ms", u64_hdr(ms));
         }
+        if let Some(fk) = r.fk_checks {
+            h.insert(
+                "x-db-fk-checks",
+                HeaderValue::from_static(if fk { "1" } else { "0" }),
+            );
+        }
+        if let Some(tz) = r.time_zone
+            && !tz.is_empty()
+            && let Ok(hv) = HeaderValue::from_str(tz)
+        {
+            h.insert("x-db-time-zone", hv);
+        }
+        if let Some(ms) = r.lock_wait_timeout_ms {
+            h.insert("x-db-lock-wait-timeout-ms", u64_hdr(ms));
+        }
+        if let Some(len) = r.group_concat_max_len {
+            h.insert("x-db-group-concat-max-len", u64_hdr(len));
+        }
+        if let Some(cid) = r.conn_id {
+            h.insert("x-db-conn-id", u64_hdr(u64::from(cid)));
+        }
         Ok(h)
+    }
+
+    /// Best-effort call to optional Wave 2 endpoints (`/v1/prepare`, `/v1/sessions/{id}/config`)
+    /// that may return bare HTTP 404/405 (without cluster headers or JSON error body) on older
+    /// or mock upstreams. Never retires `ConnBinding` on bare 404/405.
+    async fn send_optional_ep(
+        &self,
+        ep: &EndpointUrls,
+        m: Method,
+        p: &str,
+        mut h: HeaderMap,
+        b: OptB,
+    ) -> Result<Option<(Bytes, RespMeta)>, (E, bool)> {
+        if self.binding.is_retired() {
+            return Err((generation_mismatch_err(), false));
+        }
+        let url = ep.resolve(p).map_err(|e| (e, false))?;
+        let mut rb = self.http.request(m, url);
+        if let Some(body) = b {
+            if !h.contains_key(CONTENT_TYPE) {
+                h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            }
+            rb = rb.body(body);
+        }
+        let resp = rb
+            .headers(h)
+            .send()
+            .await
+            .map_err(|err| {
+                let is_connect = err.is_connect();
+                (E::tx(err), is_connect)
+            })?;
+        let sc = resp.status().as_u16();
+        let hdrs_ok = self.binding.matches_headers(resp.headers());
+        let meta = self.extract_resp_meta(resp.headers());
+        let unknown = resp
+            .headers()
+            .get("x-simpledb-outcome")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
+        let max_bytes = if (200..300).contains(&sc) {
+            self.pool.max_resp_bytes
+        } else {
+            1024 * 1024
+        };
+        let bytes = read_resp_bounded(resp, max_bytes)
+            .await
+            .map_err(|e| (e, false))?;
+        if matches!(sc, 404 | 405) && serde_json::from_slice::<Value>(&bytes).is_err() {
+            return Ok(None);
+        }
+        let is_gen_mismatch = !hdrs_ok
+            || (sc == 409
+                && serde_json::from_slice::<Value>(&bytes)
+                    .is_ok_and(|v| v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)));
+        if is_gen_mismatch {
+            self.binding.retire();
+            return Err((generation_mismatch_err(), false));
+        }
+        if (200..300).contains(&sc) {
+            Ok(Some((bytes, meta)))
+        } else {
+            Err((parse_err(sc, unknown, &bytes), false))
+        }
+    }
+
+    /// Call upstream `POST /v1/prepare` with `describe_only: true` to validate table existence
+    /// and fetch output `ColumnMeta`. Returns `Ok(None)` ONLY when talking to an older/mock
+    /// upstream without `/v1/prepare` (bare HTTP 404/405).
+    pub(crate) async fn prepare_describe(
+        &self,
+        db: &str,
+        sid: Option<Uuid>,
+        tx_id: Option<&str>,
+        tx_ep: Option<&Arc<EndpointUrls>>,
+        sql: &str,
+    ) -> Res<Option<PrepareDescribeResp>> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            sql: &'a str,
+            database: &'a str,
+            describe_only: bool,
+        }
+        let mut h = self.hdrs(&[])?;
+        h.insert("x-db-read-preference", HeaderValue::from_static("primary"));
+        if !db.is_empty() && db.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            h.insert("x-db-database", hdr(db)?);
+        }
+        if let Some(s) = sid {
+            let mut buf = [0u8; 36];
+            let ss = s.hyphenated().encode_lower(&mut buf);
+            h.insert(
+                "x-db-session-id",
+                HeaderValue::from_bytes(ss.as_bytes()).unwrap(),
+            );
+        }
+        if let Some(tx) = tx_id {
+            h.insert("x-tx-id", hdr(tx)?);
+        }
+        let body = Bytes::from(
+            serde_json::to_vec(&Req {
+                sql,
+                database: db,
+                describe_only: true,
+            })
+            .map_err(|e| E::mysql(1366, "HY000", e.to_string()))?,
+        );
+        let ep = tx_ep.map_or(&self.pool.primary, |e| e);
+        match self
+            .send_optional_ep(ep, Method::POST, "/v1/prepare", h, Some(body))
+            .await
+        {
+            Ok(Some((raw, _))) => {
+                let parsed: PrepareDescribeResp = serde_json::from_slice(&raw).map_err(E::proto)?;
+                Ok(Some(parsed))
+            }
+            Ok(None) => Ok(None),
+            Err((e, _)) => Err(e),
+        }
+    }
+
+    pub(crate) async fn configure_session(
+        &self,
+        sid: Uuid,
+        sid_ep: Option<&Arc<EndpointUrls>>,
+        cfg: &SessionConfigReq,
+    ) -> Res<()> {
+        let path = format!("/v1/sessions/{sid}/config");
+        let mut h = self.hdrs(&[])?;
+        h.insert("x-db-read-preference", HeaderValue::from_static("primary"));
+        let body = Bytes::from(
+            serde_json::to_vec(cfg).map_err(|e| E::mysql(1366, "HY000", e.to_string()))?,
+        );
+        let ep = sid_ep.map_or(&self.pool.primary, |e| e);
+        match self
+            .send_optional_ep(ep, Method::POST, &path, h, Some(body))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err((e, _)) => Err(e),
+        }
+    }
+
+    /// Open a streaming NDJSON cursor via `POST /v1/query/stream` for `COM_STMT_FETCH`.
+    /// Returns `Ok(None)` if the upstream is a minimal mock server without `/v1/query/stream`.
+    pub(crate) async fn query_stream(&self, r: &QueryReq<'_>) -> Res<Option<StreamCursorReader>> {
+        if self.binding.is_retired() {
+            return Err(generation_mismatch_err());
+        }
+        let ro = r.is_read_only
+            && r.tx_id.is_none()
+            && r.begin_tx.is_none()
+            && r.session_id.is_none();
+        let (mut h, body) = self.build_query_req(r, ro)?;
+        h.insert(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("application/x-ndjson"),
+        );
+        if !h.contains_key(CONTENT_TYPE) {
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let ep = r.tx_ep.map_or(&self.pool.primary, |e| e);
+        let url = ep.resolve("/v1/query/stream")?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(h)
+            .body(body)
+            .send()
+            .await
+            .map_err(E::tx)?;
+        let sc = resp.status().as_u16();
+        let hdrs_ok = self.binding.matches_headers(resp.headers());
+        let meta = self.extract_resp_meta(resp.headers());
+        let unknown = resp
+            .headers()
+            .get("x-simpledb-outcome")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
+        if !(200..300).contains(&sc) {
+            let bytes = read_resp_bounded(resp, 1024 * 1024).await?;
+            if matches!(sc, 404 | 405) && serde_json::from_slice::<Value>(&bytes).is_err() {
+                return Ok(None);
+            }
+            if !hdrs_ok {
+                self.binding.retire();
+                return Err(generation_mismatch_err());
+            }
+            return Err(parse_err(sc, unknown, &bytes));
+        }
+        if !hdrs_ok {
+            self.binding.retire();
+            return Err(generation_mismatch_err());
+        }
+        let mut reader = StreamCursorReader {
+            resp,
+            buf: Vec::with_capacity(8192),
+            eof: false,
+            peeked: None,
+            columns: Vec::new(),
+            lsn: 0,
+            rows_affected: 0,
+            meta,
+        };
+        let Some(first_line) = reader.read_line_raw().await? else {
+            return Err(E::proto("empty /v1/query/stream response"));
+        };
+        let hdr_parsed: StreamHeader = serde_json::from_slice(&first_line).map_err(E::proto)?;
+        reader.columns = hdr_parsed.columns;
+        reader.lsn = hdr_parsed.lsn;
+        reader.rows_affected = hdr_parsed.rows_affected;
+        Ok(Some(reader))
+    }
+
+    fn extract_resp_meta(&self, headers: &HeaderMap) -> RespMeta {
+        let hdr_u64 = |k| {
+            headers
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let global_ts = hdr_u64("x-db-global-ts");
+        let is_cat = headers.contains_key("x-db-catalog-version");
+        let ct = headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let is_bin = ct == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE;
+        let is_multi_bin = ct == WIRE_MULTI_BIN_CONTENT_TYPE;
+        let tx_id = headers
+            .get("x-tx-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let local_lsn = if !self.is_native() && global_ts == 0 && !is_cat {
+            hdr_u64("x-db-lsn")
+        } else {
+            0
+        };
+        let rows_changed = headers
+            .get("x-db-rows-changed")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let tx_committed_implicitly = headers
+            .get("x-db-tx-committed-implicitly")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let warnings = headers
+            .get("x-db-warnings")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_str::<Vec<SqlWarning>>(s).ok())
+            .unwrap_or_default();
+        RespMeta {
+            local_lsn,
+            global_ts,
+            is_cat,
+            is_bin,
+            is_multi_bin,
+            tx_id,
+            rows_changed,
+            tx_committed_implicitly,
+            warnings,
+        }
     }
 
     async fn send(
@@ -1412,14 +1969,21 @@ impl UpstreamClient {
         if let Some(to) = timeout {
             rb = rb.timeout(to);
         }
+        let body_len = b.as_ref().map_or(0, Bytes::len);
         if let Some(body) = b {
-            h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if !h.contains_key(CONTENT_TYPE) {
+                h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            }
             rb = rb.body(body);
         }
         let t0 = Instant::now();
         let resp_res = rb.headers(h).send().await.map_err(|err| {
             let is_connect = err.is_connect();
-            (E::tx(err), is_connect)
+            if !is_connect && body_len > 64 * 1024 * 1024 {
+                (E::mysql(1153, "08S01", format!("got a packet bigger than 'max_allowed_packet' bytes: {err}")), false)
+            } else {
+                (E::tx(err), is_connect)
+            }
         });
         if let Some(ref m) = self.metrics {
             m.record_upstream(p, t0.elapsed().as_micros() as u64);
@@ -1427,31 +1991,7 @@ impl UpstreamClient {
         let resp = resp_res?;
         let sc = resp.status().as_u16();
         let hdrs_ok = self.binding.matches_headers(resp.headers());
-        let hdr_u64 = |k| {
-            resp.headers()
-                .get(k)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        let global_ts = hdr_u64("x-db-global-ts");
-        let is_cat = resp.headers().contains_key("x-db-catalog-version");
-        let is_bin = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
-        let tx_id = resp
-            .headers()
-            .get("x-tx-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let local_lsn = if !self.is_native() && global_ts == 0 && !is_cat {
-            hdr_u64("x-db-lsn")
-        } else {
-            0
-        };
+        let meta = self.extract_resp_meta(resp.headers());
         let unknown = resp
             .headers()
             .get("x-simpledb-outcome")
@@ -1474,16 +2014,7 @@ impl UpstreamClient {
             return Err((generation_mismatch_err(), false));
         }
         if (200..300).contains(&sc) {
-            Ok((
-                bytes,
-                RespMeta {
-                    local_lsn,
-                    global_ts,
-                    is_cat,
-                    is_bin,
-                    tx_id,
-                },
-            ))
+            Ok((bytes, meta))
         } else {
             Err((parse_err(sc, unknown, &bytes), false))
         }
@@ -1589,6 +2120,7 @@ fn parse_err(sc: u16, unknown: bool, raw: &[u8]) -> E {
         403 => (1044, "42000"),
         404 => (1049, "42000"),
         409 => (1205, "40001"),
+        413 => (1153, "08S01"),
         429 => (1226, "42000"),
         502..=504 => (1205, "HY000"),
         _ => (1105, "HY000"),

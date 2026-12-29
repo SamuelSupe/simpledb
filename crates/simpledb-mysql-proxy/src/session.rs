@@ -1,22 +1,25 @@
 use crate::ServerCtx;
-use crate::auth::{AuthenticatedIdentity, MysqlStream, perform_handshake};
+use crate::auth::{AuthenticatedIdentity, MysqlStream, perform_change_user, perform_handshake};
 use crate::config::{ProxyError as E, ProxyResult as Res, ProxyTraceCtx, ensure};
 use crate::interceptor::{
     ProxyAction as A, SessionVars, UP_COMMIT, UP_DDL, UP_NO_BATCH, UP_RO, UP_SESS, UP_TX,
     classify_statement, count_placeholders, has_last_insert_id_hint, is_select_write,
-    parse_show_vars_like, parse_tx_begin, parse_tx_begin_ex, parse_use, split_sql_statements,
-    sql_like_ci, validate_prepared_sql,
+    parse_load_data_local, parse_delimited_rows, parse_show_vars_like, parse_tx_begin,
+    parse_tx_begin_ex, parse_use, split_sql_statements, sql_like_ci, validate_ddl_syntax,
+    validate_prepared_sql,
 };
 use crate::protocol::*;
 use crate::upstream::{
-    BeginTxResp, CommitTxResp, EndpointUrls, PROXY_TRACEPARENT, QueryReq, RespMeta, SessionResp,
-    UpstreamClient, UpstreamQueryResult as UpRes, dur_s,
+    BeginTxResp, CommitTxResp, EndpointUrls, PROXY_TRACEPARENT, QueryReq, RespMeta,
+    SessionConfigReq, SessionResp, StreamCursorReader, UpstreamClient,
+    UpstreamQueryResult as UpRes, dur_s,
 };
 use simpledb_common::observability::extract_sqlcommenter_traceparent;
 use reqwest::Method;
 use serde::Serialize;
 use simpledb_common::{
     ColumnMeta, Datum as D, Durability as Dur, IsolationLevel as Iso, Lsn, ReadPreference,
+    SqlWarning, TimeZoneSpec,
 };
 use std::{
     collections::HashMap,
@@ -67,17 +70,31 @@ impl Drop for ConnActiveGuard {
     }
 }
 
+enum CursorSource {
+    Stream(StreamCursorReader),
+    Buffered { rows: Vec<Vec<D>>, pos: usize },
+}
+
+struct StmtCursor {
+    defs: Vec<ColTy>,
+    source: CursorSource,
+    exhausted: bool,
+}
+
 struct PreparedStmt(
     Arc<(String, A)>,
     usize,
     Vec<(u8, u8)>,
     HashMap<u16, Vec<u8>>,
+    Option<StmtCursor>,
 );
 struct ConnState {
     io: PacketIo<MysqlStream>,
     ctx: Arc<ServerCtx>,
     up: UpstreamClient,
     id: AuthenticatedIdentity,
+    auth_nonce: [u8; 20],
+    peer_ip: String,
     caps: u32,
     multi: bool,
     vars: SessionVars,
@@ -87,6 +104,8 @@ struct ConnState {
     sid_ep: Option<Arc<EndpointUrls>>,
     // None means an upstream expression may have changed the session value.
     sid_lid_synced: Option<u64>,
+    has_table_locks: bool,
+    last_warnings: Vec<SqlWarning>,
     tx: Option<(String, bool, Iso, Option<Arc<EndpointUrls>>)>,
     /// Deferred 0-RTT Native `BEGIN` (`(isolation, read_only, explicit)`), piggybacked onto
     /// the first `/v1/query`. `explicit == true` for explicit `BEGIN` / `START TRANSACTION` /
@@ -101,6 +120,9 @@ struct ConnState {
 /// Safety-net Drop guard: guarantees metrics never drift and open tx/sessions are torn down even on panic/abort.
 impl Drop for ConnState {
     fn drop(&mut self) {
+        if let Ok(mut g) = self.ctx.conns.lock() {
+            g.remove(&self.vars.conn_id);
+        }
         let tx = self.tx.take();
         let (sid, sid_ep) = self.clear_sid();
         if tx.is_some() {
@@ -192,7 +214,7 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         r = tokio::time::timeout(Duration::from_secs(15), hs) => r,
         _ = sd.changed() => return,
     };
-    let (io, id, caps, db) = match hs_res {
+    let (io, id, caps, db, auth_nonce) = match hs_res {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             ctx.metrics.add(2, 1);
@@ -207,12 +229,18 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         }
     };
     tracing::debug!(cid, peer = %p, user = %id.0, tenant = %id.4, database = %db, "MySQL client connected");
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    if let Ok(mut g) = ctx.conns.lock() {
+        g.insert(cid, (id.4.clone(), kill_tx));
+    }
     let c = &ctx.cfg;
+    let peer_ip = p.ip().to_string();
     let vars = SessionVars {
         conn_id: cid,
-        user_host: format!("{}@{}", id.0, p.ip()),
+        user_host: format!("{}@{}", id.0, peer_ip),
         ver: c.server_version.clone(),
         max_pkt: c.max_allowed_packet,
+        port: ctx.listen_port,
         database: db,
         idle: c.idle_timeout_secs,
         autocommit: true,
@@ -226,6 +254,8 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         ctx: ctx.clone(),
         up,
         id,
+        auth_nonce,
+        peer_ip,
         caps,
         multi: caps & CLIENT_MULTI_STATEMENTS != 0,
         vars,
@@ -234,6 +264,8 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
         sid: None,
         sid_ep: None,
         sid_lid_synced: Some(0),
+        has_table_locks: false,
+        last_warnings: Vec::new(),
         tx: None,
         pending_tx: None,
         next_stmt: 1,
@@ -250,6 +282,9 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
     let idle_sleep = tokio::time::sleep(idle);
     tokio::pin!(idle_sleep);
     loop {
+        if *kill_rx.borrow() {
+            break;
+        }
         st.io.w.seq = 0;
         idle_sleep
             .as_mut()
@@ -266,16 +301,30 @@ pub(crate) async fn handle_connection(t: TcpStream, p: SocketAddr, cid: u32, ctx
                 }
             },
             _ = &mut idle_sleep => break,
+            k = kill_rx.changed() => { if k.is_err() || *kill_rx.borrow() { break; } continue; }
             ch = sd.changed() => { if ch.is_err() || *sd.borrow() { break; } continue; }
         };
         let res = match pkt.split_first() {
-            Some((&cmd, body)) => st.dispatch(cmd, body).await,
+            Some((&cmd, body)) => tokio::select! {
+                r = st.dispatch(cmd, body) => r,
+                k = kill_rx.changed() => {
+                    if k.is_ok() && *kill_rx.borrow() {
+                        Err(E::fatal(1317, "70100", "Query execution was interrupted"))
+                    } else {
+                        Ok(false)
+                    }
+                }
+            },
             None => Err(E::mysql(1047, "08S01", "empty command")),
         };
         match res {
             Ok(true) => {}
             Ok(false) | Err(E::ConnectionClosed | E::Io(_)) => break,
             Err(e) => {
+                let (code, _, msg) = e.to_mysql_err();
+                st.last_warnings = vec![SqlWarning::error(code, msg)];
+                st.vars.warning_count = 1;
+                st.vars.error_count = 1;
                 st.ctx.metrics.record_error(&e);
                 if e.is_fatal() {
                     tracing::warn!(cid, user = %st.id.0, tenant = %st.id.4, error = %e, "fatal MySQL session error");
@@ -311,6 +360,14 @@ impl ConnState {
             durability: dur,
             read_pref: self.id.2.unwrap_or(self.ctx.cfg.read_preference),
             timeout_ms: self.vars.max_exec_ms(),
+            fk_checks: (!self.vars.fk_checks).then_some(false),
+            time_zone: (self.vars.tz_spec != TimeZoneSpec::Utc)
+                .then(|| self.vars.effective_time_zone_str()),
+            lock_wait_timeout_ms: (self.vars.lock_wait_timeout_secs != 50)
+                .then(|| self.vars.lock_wait_timeout_secs.saturating_mul(1000)),
+            group_concat_max_len: (self.vars.group_concat_max_len != 1024)
+                .then_some(self.vars.group_concat_max_len),
+            conn_id: Some(self.vars.conn_id),
             sql,
             params,
             is_read_only: ro,
@@ -330,20 +387,27 @@ impl ConnState {
         (u16::from(self.tx.is_some() || self.pending_tx.is_some()) * SERVER_STATUS_IN_TRANS)
             | (u16::from(self.vars.autocommit) * SERVER_STATUS_AUTOCOMMIT)
             | (u16::from(more) * SERVER_MORE_RESULTS_EXISTS)
+            | (u16::from(self.vars.has_no_backslash_escapes()) * SERVER_STATUS_NO_BACKSLASH_ESCAPES)
     }
     fn opts(&self, bin: bool, more: bool) -> WireOpts {
         WireOpts(self.caps, self.flags(false), bin, more)
     }
     fn push_ok(&mut self, more: bool, db: Option<&str>) {
         let f = self.flags(more);
-        self.io.w.ok(self.caps, 0, 0, f, db);
+        let w = self.last_warnings.len().min(u16::MAX as usize) as u16;
+        self.io.w.ok_ex(self.caps, 0, 0, f, w, db);
+    }
+    fn clear_diagnostics(&mut self) {
+        self.last_warnings.clear();
+        self.vars.warning_count = 0;
+        self.vars.error_count = 0;
     }
     async fn rs(&mut self, cols: &[ColumnMeta], rows: &[Vec<D>], bin: bool, more: bool) -> Res<()> {
         self.vars.last_affected = -1;
         let o = self.opts(bin, more);
         self.io.write_datum_rs("", o, cols, rows).await
     }
-    fn handle_query_err_tx_state(&mut self, pending_used: bool, pending_explicit: bool, e: &E) {
+    async fn handle_query_err_tx_state(&mut self, pending_used: bool, pending_explicit: bool, e: &E) {
         let gone = matches!(e, E::Mysql(1305, s, ..) if s == "25000")
             || matches!(e, E::Mysql(1205, s, m, _) if s == "40001" && m.to_ascii_lowercase().contains("transaction aborted"));
         let deadlock = matches!(e, E::Mysql(1213, ..));
@@ -355,8 +419,28 @@ impl ConnState {
         if pending_used && (!pending_explicit || e.is_fatal() || gone || deadlock) {
             self.pending_tx = None;
         }
-        if gone {
-            let _ = self.drop_tx();
+        // On mid-transaction deadlock (`1213`), InnoDB rolls back the entire victim transaction:
+        // clear BOTH `pending_tx` and `self.tx` (clearing `SERVER_STATUS_IN_TRANS`) and ensure
+        // the upstream transaction is rolled back idempotently.
+        if gone || deadlock {
+            if let Some((tx_id, _, _, ep)) = self.drop_tx()
+                && deadlock
+            {
+                let _ = self
+                    .rollback_id(&tx_id, ep.as_ref(), Some(CLEANUP_TIMEOUT))
+                    .await;
+            }
+        }
+    }
+
+    fn current_session_config_req(&self, include_sql_mode: bool) -> SessionConfigReq {
+        SessionConfigReq {
+            sql_mode: include_sql_mode.then(|| self.vars.effective_sql_mode().to_owned()),
+            foreign_key_checks: Some(self.vars.fk_checks),
+            time_zone: Some(self.vars.effective_time_zone_str().to_owned()),
+            innodb_lock_wait_timeout: Some(self.vars.lock_wait_timeout_secs),
+            group_concat_max_len: Some(self.vars.group_concat_max_len),
+            conn_id: Some(self.vars.conn_id),
         }
     }
 
@@ -365,8 +449,12 @@ impl ConnState {
             .vars
             .effective_sql_mode()
             .eq_ignore_ascii_case(crate::interceptor::DEFAULT_SQL_MODE);
-        if self.ctx.cfg.eager_sql_session || custom_mode {
-            self.ensure_session().await?;
+        let custom_extra_cfg = !self.vars.fk_checks
+            || self.vars.tz_spec != TimeZoneSpec::Utc
+            || self.vars.lock_wait_timeout_secs != 50
+            || self.vars.group_concat_max_len != 1024;
+        if self.ctx.cfg.eager_sql_session || custom_mode || custom_extra_cfg {
+            let sid = self.ensure_session().await?;
             if custom_mode {
                 let mode = self.vars.effective_sql_mode().to_string();
                 let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(&mode));
@@ -374,6 +462,10 @@ impl ConnState {
                 (sreq.tx_id, sreq.begin_tx, sreq.read_pref) =
                     (None, None, ReadPreference::Primary);
                 let _ = self.up.query(&sreq).await;
+            }
+            if custom_extra_cfg {
+                let cfg = self.current_session_config_req(false);
+                let _ = self.up.configure_session(sid, self.sid_ep.as_ref(), &cfg).await;
             }
         }
         Ok(())
@@ -550,13 +642,15 @@ impl ConnState {
                                     pending_used.is_some(),
                                     pending_explicit,
                                     &e2,
-                                );
+                                )
+                                .await;
                                 Err(e2)
                             }
                         };
                     }
                 }
-                self.handle_query_err_tx_state(pending_used.is_some(), pending_explicit, &e);
+                self.handle_query_err_tx_state(pending_used.is_some(), pending_explicit, &e)
+                    .await;
                 Err(e)
             }
         }
@@ -593,6 +687,7 @@ impl ConnState {
     fn clear_sid(&mut self) -> (Option<Uuid>, Option<Arc<EndpointUrls>>) {
         let s = self.sid.take();
         let ep = self.sid_ep.take();
+        self.has_table_locks = false;
         if s.is_some() {
             self.sid_lid_synced = Some(0);
             self.ctx.metrics.dec_active_session();
@@ -875,6 +970,12 @@ impl ConnState {
                 self.io.w.frame(s.as_bytes());
                 self.io.flush().await?;
             }
+            COM_PROCESS_KILL => {
+                let target_id = u32_le(body)?;
+                self.handle_process_kill(target_id, false).await?;
+                self.io.flush().await?;
+            }
+            COM_CHANGE_USER => self.handle_change_user(body).await?,
             COM_INIT_DB => {
                 self.use_db(utf8(body)?.trim()).await?;
                 let d = self.vars.database.clone();
@@ -901,12 +1002,14 @@ impl ConnState {
                 }
             }
             COM_STMT_EXECUTE => self.handle_execute(body).await?,
+            COM_STMT_FETCH => self.handle_stmt_fetch(body).await?,
             COM_STMT_RESET => {
                 let id = u32_le(body)?;
                 let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
                 let st = self.stmts.get_mut(&id).ok_or_else(e)?;
                 let freed: usize = st.3.values().map(|v| v.len().saturating_add(64)).sum();
                 st.3.clear();
+                st.4 = None;
                 self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
                 self.io.send_ok(caps, fl, None).await?;
             }
@@ -936,6 +1039,9 @@ impl ConnState {
                 self.cleanup_strict().await?;
                 let cur_db = self.vars.database.clone();
                 self.vars.reset(&cur_db);
+                self.io.w.tz = TimeZoneSpec::Utc;
+                self.has_table_locks = false;
+                self.clear_diagnostics();
                 self.multi = self.caps & CLIENT_MULTI_STATEMENTS != 0;
                 if self.ctx.cfg.eager_sql_session {
                     self.ensure_session().await?;
@@ -1140,9 +1246,16 @@ impl ConnState {
     }
 
     async fn apply_res(&mut self, res: &UpRes, o: WireOpts) -> Res<()> {
+        if res.tx_committed_implicitly {
+            let _ = self.drop_tx();
+        }
+        self.last_warnings = res.warnings.clone();
+        self.vars.warning_count = res.warnings.len() as u64;
+        self.vars.error_count = 0;
+        let eff_o = WireOpts(o.0, self.flags(false), o.2, o.3);
         let (lsn, lid, ndb, aff) = self
             .io
-            .write_upstream_res(&self.vars.database, o, res)
+            .write_upstream_res(&self.vars.database, eff_o, res)
             .await?;
         self.observe(&res.meta, lsn);
         if let Some(d) = ndb {
@@ -1194,10 +1307,14 @@ impl ConnState {
             self.sid_lid_synced = Some(id);
         }
         match act {
-            A::Empty => self.push_ok(more, None),
+            A::Empty => {
+                self.clear_diagnostics();
+                self.push_ok(more, None);
+            }
             A::TxBegin => {
                 let (iso, ro, snap) = parse_tx_begin_ex(sql)?;
                 self.begin_tx_lazy(iso, ro, snap, true).await?;
+                self.clear_diagnostics();
                 ok_db = Some(None);
             }
             A::TxEnd(commit, chain) => {
@@ -1210,19 +1327,82 @@ impl ConnState {
                 if chain && let Some((ro, iso)) = prev {
                     self.begin_tx_lazy(Some(iso), Some(ro), false, true).await?;
                 }
+                self.clear_diagnostics();
                 ok_db = Some(None);
             }
             A::UseDb => {
                 self.use_db(&parse_use(sql)?).await?;
+                self.clear_diagnostics();
                 ok_db = Some(Some(self.vars.database.clone()));
             }
+            A::LockTables => {
+                if self.tx.is_some() || self.pending_tx.is_some() {
+                    self.end_tx(true).await?;
+                }
+                self.ensure_session().await?;
+                let o = self.opts(bin, more);
+                let r = self.run_q_impl(sql, ps, false, dur, false, true).await?;
+                self.has_table_locks = true;
+                self.apply_res(&r, o).await?;
+            }
+            A::UnlockTables => {
+                // Per MySQL 8.0/8.4 spec, `UNLOCK TABLES` only implicitly commits an active
+                // transaction when the session actually holds table locks (`has_table_locks == true`).
+                // When no table locks are held (e.g. `mysqldump --single-transaction` before
+                // `SAVEPOINT sp`), it is a no-op that preserves `SERVER_STATUS_IN_TRANS`!
+                if self.has_table_locks {
+                    if self.tx.is_some() || self.pending_tx.is_some() {
+                        self.end_tx(true).await?;
+                    }
+                    self.ensure_session().await?;
+                    let o = self.opts(bin, more);
+                    let r = self.run_q_impl(sql, ps, false, dur, false, true).await?;
+                    self.has_table_locks = false;
+                    self.apply_res(&r, o).await?;
+                } else {
+                    self.clear_diagnostics();
+                    ok_db = Some(None);
+                }
+            }
+            A::LoadDataLocal => {
+                self.handle_load_data_local(sql, more).await?;
+            }
+            A::Kill(target_id, is_query) => {
+                self.handle_process_kill(target_id, is_query).await?;
+            }
             A::Set => {
-                let staged = self.vars.stage_set(
+                let mut staged = self.vars.stage_set(
                     sql,
                     ps,
                     self.ctx.cfg.max_user_vars,
                     self.ctx.cfg.max_user_vars_bytes,
                 )?;
+                // Evaluate complex `SET @var = <expr>` assignments upstream so expressions like
+                // `SET @x = 1 + 2` or `SET @x = NOW()` NEVER silently store raw SQL text!
+                if !staged.pending_user_evals.is_empty() {
+                    let pending = std::mem::take(&mut staged.pending_user_evals);
+                    for (k, rhs_expr) in pending {
+                        let base_q = format!("SELECT ({rhs_expr})");
+                        let eval_sql = self
+                            .vars
+                            .rewrite_proxy_vars_in_sql(&base_q)?
+                            .unwrap_or(base_q);
+                        let r = self.run_q(&eval_sql, ps, true, dur).await?;
+                        let val = r
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .cloned()
+                            .unwrap_or(D::Null);
+                        self.vars.stage_resolved_user_var(
+                            &mut staged,
+                            k,
+                            val,
+                            self.ctx.cfg.max_user_vars,
+                            self.ctx.cfg.max_user_vars_bytes,
+                        )?;
+                    }
+                }
                 let mode_changed = staged.sql_mode.as_ref().is_some_and(|m| {
                     !m.trim()
                         .eq_ignore_ascii_case(self.vars.effective_sql_mode())
@@ -1244,30 +1424,51 @@ impl ConnState {
                     let ssql = format!("SET sql_mode = '{}'", escape_mysql_str(mode));
                     self.run_sess_cmd(&ssql, dur).await?;
                 }
+                let sess_cfg_changed = staged.fk_checks.is_some()
+                    || staged.time_zone.is_some()
+                    || staged.innodb_lock_wait_timeout.is_some()
+                    || staged.group_concat_max_len.is_some();
+                if sess_cfg_changed {
+                    let sid = self.ensure_session().await?;
+                    let cfg = SessionConfigReq {
+                        sql_mode: None,
+                        foreign_key_checks: staged.fk_checks,
+                        time_zone: staged.time_zone.as_ref().map(|(s, _)| s.clone()),
+                        innodb_lock_wait_timeout: staged.innodb_lock_wait_timeout,
+                        group_concat_max_len: staged.group_concat_max_len,
+                        conn_id: Some(self.vars.conn_id),
+                    };
+                    self.up.configure_session(sid, self.sid_ep.as_ref(), &cfg).await?;
+                }
                 if staged.commit_tx && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
                 }
                 self.vars.apply_staged(staged);
+                self.io.w.tz = self.vars.tz_spec.clone();
+                self.clear_diagnostics();
                 ok_db = Some(None);
             }
             A::LocalSelect => match self.vars.eval_local_select(sql, ps)? {
                 Some((m, rows)) => {
+                    self.clear_diagnostics();
                     self.vars.last_affected = -1;
                     self.rs(&m, &rows, bin, more).await?;
                 }
                 None => {
-                    let ro = !is_select_write(sql);
-                    if has_last_insert_id_hint(sql) {
+                    let rewritten = self.vars.rewrite_proxy_vars_in_sql(sql)?;
+                    let eff_sql = rewritten.as_deref().unwrap_or(sql);
+                    let ro = !is_select_write(eff_sql);
+                    if has_last_insert_id_hint(eff_sql) {
                         self.seed_insert_id().await?;
                     }
                     if !self.vars.autocommit && self.tx.is_none() && self.pending_tx.is_none() {
                         self.begin_tx_lazy(None, None, false, false).await?;
                     }
                     let o = self.opts(bin, more);
-                    self.exec_up(sql, ps, ro, dur, o).await?;
+                    self.exec_up(eff_sql, ps, ro, dur, o).await?;
                 }
             },
-            A::ShowWarnings => {
+            A::ShowWarnings(errors_only) => {
                 let cols: Vec<_> = "Level:VARCHAR|Code:INT UNSIGNED|Message:VARCHAR"
                     .split('|')
                     .map(|p| {
@@ -1275,16 +1476,28 @@ impl ConnState {
                         ColumnMeta::simple(n, t)
                     })
                     .collect();
-                self.rs(&cols, &[], bin, more).await?;
+                let rows: Vec<Vec<D>> = self
+                    .last_warnings
+                    .iter()
+                    .filter(|w| !errors_only || w.level.eq_ignore_ascii_case("Error"))
+                    .map(|w| {
+                        vec![
+                            D::String(w.level.clone()),
+                            D::UInt64(u64::from(w.code)),
+                            D::String(w.message.clone()),
+                        ]
+                    })
+                    .collect();
+                self.rs(&cols, &rows, bin, more).await?;
             }
             A::ShowCount(err) => {
-                let n = if err {
-                    "@@session.error_count"
+                let (n, cnt) = if err {
+                    ("@@session.error_count", self.vars.error_count)
                 } else {
-                    "@@session.warning_count"
+                    ("@@session.warning_count", self.vars.warning_count)
                 };
                 let c = [ColumnMeta::simple(n, "")];
-                self.rs(&c, &[vec![D::UInt64(0)]], bin, more).await?;
+                self.rs(&c, &[vec![D::UInt64(cnt)]], bin, more).await?;
             }
             A::ShowVars(has_where) => {
                 let like = parse_show_vars_like(sql, ps);
@@ -1300,10 +1513,13 @@ impl ConnState {
                     .await?;
                 self.vars
                     .overlay_show_variables(&mut res.rows, like.as_deref(), has_where);
+                self.clear_diagnostics();
                 self.rs(&res.columns, &res.rows, bin, more).await?;
             }
             A::Upstream { f } => {
-                let uses_insert_id = f & UP_SESS != 0 && has_last_insert_id_hint(sql);
+                let rewritten = self.vars.rewrite_proxy_vars_in_sql(sql)?;
+                let eff_sql = rewritten.as_deref().unwrap_or(sql);
+                let uses_insert_id = f & UP_SESS != 0 && has_last_insert_id_hint(eff_sql);
                 if uses_insert_id {
                     self.seed_insert_id().await?;
                 } else if f & UP_SESS != 0 {
@@ -1314,6 +1530,22 @@ impl ConnState {
                     && self.pending_tx.is_none()
                     && f & UP_TX != 0;
                 if f & UP_COMMIT != 0 && (self.tx.is_some() || self.pending_tx.is_some()) {
+                    // Validate DDL syntax BEFORE implicitly committing any active transaction so
+                    // malformed DDL (`1064`) NEVER commits prior uncommitted DML!
+                    if f & UP_DDL != 0 {
+                        validate_ddl_syntax(eff_sql)?;
+                        let tx_ep = self.tx.as_ref().and_then(|t| t.3.as_ref());
+                        let _ = self
+                            .up
+                            .prepare_describe(
+                                &self.vars.database,
+                                self.sid,
+                                self.tx.as_ref().map(|t| t.0.as_str()),
+                                tx_ep,
+                                eff_sql,
+                            )
+                            .await?;
+                    }
                     self.end_tx(true).await?;
                 } else if need && f & UP_DDL == 0 {
                     self.begin_tx_lazy(None, None, false, false).await?;
@@ -1325,7 +1557,7 @@ impl ConnState {
                 // Temporary DDL shares the active snapshot without committing it.
                 let allow_heal = f & UP_SESS == 0;
                 let r = self
-                    .run_q_impl(sql, ps, f & UP_RO != 0, dur, allow_heal, true)
+                    .run_q_impl(eff_sql, ps, f & UP_RO != 0, dur, allow_heal, true)
                     .await?;
                 if uses_insert_id && r.last_insert_id.is_none() {
                     self.sid_lid_synced = None;
@@ -1337,6 +1569,185 @@ impl ConnState {
             self.vars.last_affected = 0;
             self.push_ok(more, db.as_deref());
         }
+        Ok(())
+    }
+
+    async fn handle_change_user(&mut self, body: &[u8]) -> Res<()> {
+        self.cleanup_strict().await?;
+        let (new_id, new_db) = perform_change_user(
+            &mut self.io,
+            body,
+            &self.auth_nonce,
+            self.caps,
+            &self.ctx,
+            &mut self.up,
+        )
+        .await?;
+        if let Ok(mut g) = self.ctx.conns.lock()
+            && let Some(entry) = g.get_mut(&self.vars.conn_id)
+        {
+            entry.0 = new_id.4.clone();
+        }
+        self.vars.reset(&new_db);
+        self.vars.user_host = format!("{}@{}", new_id.0, self.peer_ip);
+        self.vars.ro_user = new_id.3;
+        self.id = new_id;
+        self.lsn = 0;
+        self.global_ts = 0;
+        self.io.w.tz = TimeZoneSpec::Utc;
+        self.has_table_locks = false;
+        self.clear_diagnostics();
+        self.multi = self.caps & CLIENT_MULTI_STATEMENTS != 0;
+        if self.ctx.cfg.eager_sql_session {
+            self.ensure_session().await?;
+        }
+        let db = self.vars.database.clone();
+        self.io.send_ok(self.caps, self.flags(false), Some(&db)).await
+    }
+
+    async fn handle_process_kill(&mut self, target_id: u32, is_query: bool) -> Res<()> {
+        // Check local proxy connection registry for same-tenant connections first.
+        let local_tx = if !is_query {
+            self.ctx
+                .conns
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.get(&target_id)
+                        .filter(|(ten, _)| ten == &self.id.4)
+                        .map(|(_, tx)| tx.clone())
+                })
+        } else {
+            None
+        };
+        if let Some(kill_tx) = local_tx {
+            let _ = kill_tx.send(true);
+            // Best-effort also signal upstream in case an active query has matching ID.
+            let _ = self
+                .run_q_meta(&format!("KILL {target_id}"), &[], false, self.ctx.cfg.durability)
+                .await;
+            self.clear_diagnostics();
+            self.vars.last_affected = 0;
+            self.push_ok(false, None);
+            return Ok(());
+        }
+        // Fallback: route to upstream SQL `KILL [QUERY] <id>`.
+        let sql = if is_query {
+            format!("KILL QUERY {target_id}")
+        } else {
+            format!("KILL {target_id}")
+        };
+        match self
+            .run_q_meta(&sql, &[], false, self.ctx.cfg.durability)
+            .await
+        {
+            Ok(_) => {
+                self.clear_diagnostics();
+                self.vars.last_affected = 0;
+                self.push_ok(false, None);
+                Ok(())
+            }
+            Err(E::Mysql(1054, _, ref m, _)) if m.to_ascii_lowercase().contains("unknown") => {
+                Err(E::mysql(1094, "HY000", format!("Unknown thread id: {target_id}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn handle_load_data_local(&mut self, sql: &str, more: bool) -> Res<()> {
+        ensure!(
+            self.caps & CLIENT_LOCAL_FILES != 0,
+            E::mysql(
+                3948,
+                "42000",
+                "Loading local data is disabled; CLIENT_LOCAL_FILES not negotiated"
+            )
+        );
+        let spec = parse_load_data_local(sql)?;
+        // Send LOCAL INFILE Request (`0xFB <filename>`) to client and flush immediately.
+        self.io.w.write_local_infile_req(&spec.filename);
+        self.io.flush().await?;
+        // Read client file chunks until empty packet.
+        let max = self.ctx.cfg.max_allowed_packet;
+        let mut raw_data = Vec::new();
+        loop {
+            let chunk = self.io.read_packet(max).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            ensure!(
+                raw_data.len().saturating_add(chunk.len()) <= max,
+                E::too_large(max)
+            );
+            raw_data.extend_from_slice(&chunk);
+        }
+        let rows = parse_delimited_rows(&raw_data, &spec)?;
+        if rows.is_empty() {
+            self.clear_diagnostics();
+            self.vars.last_affected = 0;
+            self.push_ok(more, None);
+            return Ok(());
+        }
+        let ncols = rows[0].len();
+        ensure!(ncols > 0, E::syntax("LOAD DATA row has zero columns"));
+        for r in &rows {
+            ensure!(
+                r.len() == ncols,
+                E::mysql(1261, "01000", format!("Row column count mismatch: expected {ncols}, got {}", r.len()))
+            );
+        }
+        if !self.vars.autocommit && self.tx.is_none() && self.pending_tx.is_none() {
+            self.begin_tx_lazy(None, None, false, false).await?;
+        }
+        let verb = if spec.replace {
+            "REPLACE INTO"
+        } else if spec.ignore {
+            "INSERT IGNORE INTO"
+        } else {
+            "INSERT INTO"
+        };
+        let col_list = if spec.columns.is_empty() {
+            String::new()
+        } else {
+            let qs: Vec<String> = spec
+                .columns
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
+            format!(" ({})", qs.join(", "))
+        };
+        let max_rows_per_chunk = (1024usize / ncols.max(1)).clamp(1, 256);
+        let dur = self.ctx.cfg.durability;
+        let mut total_affected = 0u64;
+        let mut last_lid = 0u64;
+        for chunk in rows.chunks(max_rows_per_chunk) {
+            let mut ins_sql = format!("{verb} {}{col_list} VALUES ", spec.table);
+            let mut params = Vec::with_capacity(chunk.len() * ncols);
+            for (ri, row) in chunk.iter().enumerate() {
+                if ri > 0 {
+                    ins_sql.push(',');
+                }
+                ins_sql.push('(');
+                for (ci, val) in row.iter().enumerate() {
+                    if ci > 0 {
+                        ins_sql.push(',');
+                    }
+                    ins_sql.push('?');
+                    params.push(val.clone());
+                }
+                ins_sql.push(')');
+            }
+            let r = self.run_q(&ins_sql, &params, false, dur).await?;
+            total_affected = total_affected.saturating_add(r.rows_affected);
+            if let Some(lid) = r.last_insert_id {
+                last_lid = lid;
+                self.vars.last_insert_id = lid;
+            }
+        }
+        self.clear_diagnostics();
+        self.vars.last_affected = total_affected as i64;
+        let f = self.flags(more);
+        self.io.w.ok_ex(self.caps, total_affected, last_lid, f, 0, None);
         Ok(())
     }
 
@@ -1355,10 +1766,13 @@ impl ConnState {
                 .position(|c| c.name.eq_ignore_ascii_case(target))
                 .unwrap_or(fallback)
         };
-        let (i_field, i_type, i_def) = (
+        let (i_field, i_type, i_null, i_key, i_def, i_extra) = (
             col_idx("Field", 0),
             col_idx("Type", 1),
+            col_idx("Null", 2),
+            col_idx("Key", 3),
             col_idx("Default", 4),
+            col_idx("Extra", 5),
         );
         let (f, schema) = (self.flags(false), self.vars.database.clone());
         for row in &res.rows {
@@ -1371,7 +1785,27 @@ impl ConnState {
                 .get(i_def)
                 .filter(|d| !d.is_null())
                 .and_then(D::to_string_lossy);
-            let ty = col_ty_from_simpledb(ct, &[], 0);
+            let mut ty = col_ty_from_simpledb(ct, &[], 0);
+            if row
+                .get(i_null)
+                .and_then(D::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("NO"))
+            {
+                ty.1 |= NOT_NULL_FLAG;
+            }
+            match row.get(i_key).and_then(D::as_str).unwrap_or("") {
+                k if k.eq_ignore_ascii_case("PRI") => ty.1 |= PRI_KEY_FLAG,
+                k if k.eq_ignore_ascii_case("UNI") => ty.1 |= UNIQUE_KEY_FLAG,
+                k if k.eq_ignore_ascii_case("MUL") => ty.1 |= MULTIPLE_KEY_FLAG,
+                _ => {}
+            }
+            if row
+                .get(i_extra)
+                .and_then(D::as_str)
+                .is_some_and(|s| s.to_ascii_lowercase().contains("auto_increment"))
+            {
+                ty.1 |= AUTO_INCREMENT_FLAG;
+            }
             self.io.w.col((&schema, tbl, cn), ty, Some(def.as_deref()));
         }
         self.io.w.rowset_eof(self.caps, f);
@@ -1393,28 +1827,244 @@ impl ConnState {
                 "prepared statement SQL memory limit exceeded"
             )
         );
-        let (plan, np) = (validate_prepared_sql(&single)?, count_placeholders(&single));
+        let act = classify_statement(&single)?;
+        let np = count_placeholders(&single);
         let ok = np <= u16::MAX as usize;
         ensure!(ok, E::mysql(1390, "HY000", "too many ?"));
+        let (plan, columns) = match act {
+            A::Upstream { .. } => {
+                let rewritten = self.vars.rewrite_proxy_vars_in_sql(&single)?;
+                let desc_sql = rewritten.as_deref().unwrap_or(&single);
+                let tx_ep = self.tx.as_ref().and_then(|t| t.3.as_ref());
+                match self
+                    .up
+                    .prepare_describe(
+                        &self.vars.database,
+                        self.sid,
+                        self.tx.as_ref().map(|t| t.0.as_str()),
+                        tx_ep,
+                        desc_sql,
+                    )
+                    .await?
+                {
+                    Some(desc) => (act, desc.columns),
+                    None => (validate_prepared_sql(&single)?, Vec::new()),
+                }
+            }
+            A::LocalSelect => (act, self.vars.describe_local_select_cols(&single)),
+            A::ShowVars(_) => (
+                act,
+                vec![
+                    ColumnMeta::simple("Variable_name", "VARCHAR"),
+                    ColumnMeta::simple("Value", "VARCHAR"),
+                ],
+            ),
+            A::ShowWarnings(_) => (
+                act,
+                vec![
+                    ColumnMeta::simple("Level", "VARCHAR"),
+                    ColumnMeta::simple("Code", "INT UNSIGNED"),
+                    ColumnMeta::simple("Message", "VARCHAR"),
+                ],
+            ),
+            A::ShowCount(err) => (
+                act,
+                vec![ColumnMeta::simple(
+                    if err {
+                        "@@session.error_count"
+                    } else {
+                        "@@session.warning_count"
+                    },
+                    "BIGINT UNSIGNED",
+                )],
+            ),
+            other => (other, Vec::new()),
+        };
         let mut id = self.next_stmt.max(1);
         while self.stmts.contains_key(&id) {
             id = id.wrapping_add(1).max(1);
         }
         self.next_stmt = id.wrapping_add(1).max(1);
         self.prep_sql_bytes = self.prep_sql_bytes.saturating_add(single.len());
-        let ps = PreparedStmt(Arc::new((single, plan)), np, vec![], HashMap::new());
+        let ps = PreparedStmt(Arc::new((single, plan)), np, vec![], HashMap::new(), None);
         self.stmts.insert(id, ps);
         self.ctx.metrics.add(7, 1);
-        let (i, p) = (id.to_le_bytes(), (np as u16).to_le_bytes());
-        let f = [0, i[0], i[1], i[2], i[3], 0, 0, p[0], p[1], 0, 0, 0];
+        let nc = columns.len().min(u16::MAX as usize) as u16;
+        let (i, c, p) = (id.to_le_bytes(), nc.to_le_bytes(), (np as u16).to_le_bytes());
+        let f = [0, i[0], i[1], i[2], i[3], c[0], c[1], p[0], p[1], 0, 0, 0];
         self.io.w.frame(&f);
+        let fl = self.flags(false);
         if np > 0 {
-            let (ty, f) = ((MYSQL_TYPE_VAR_STRING, 0, 1020, 0), self.flags(false));
+            let ty = (MYSQL_TYPE_VAR_STRING, 0, 1020, 0);
             for _ in 0..np {
                 self.io.w.col(("", "", "?"), ty, None);
             }
-            self.io.w.eof_if(self.caps, f);
+            self.io.w.eof_if(self.caps, fl);
         }
+        if nc > 0 {
+            let db = self.vars.database.clone();
+            for col in columns.iter().take(nc as usize) {
+                let mut ty = col_ty_from_simpledb(&col.data_type, &[], 0);
+                if ty.0 == MYSQL_TYPE_NULL {
+                    ty = (MYSQL_TYPE_VAR_STRING, 0, 1020, 0);
+                }
+                self.io.w.col_rich(&db, col, ty, None);
+            }
+            self.io.w.eof_if(self.caps, fl);
+        }
+        self.io.flush().await
+    }
+
+    async fn exec_cursor_open(
+        &mut self,
+        stmt_id: u32,
+        sql: &str,
+        act: A,
+        params: &[D],
+    ) -> Res<()> {
+        let dur = self.ctx.cfg.durability;
+        // Local selects -> buffered cursor directly
+        if matches!(act, A::LocalSelect)
+            && let Some((cols, rows)) = self.vars.eval_local_select(sql, params)?
+        {
+            self.clear_diagnostics();
+            self.vars.last_affected = -1;
+            let fl = self.flags(false);
+            let defs = self
+                .io
+                .w
+                .write_cursor_header("", self.caps, fl, 0, &cols, &rows);
+            let exhausted = rows.is_empty();
+            if let Some(st) = self.stmts.get_mut(&stmt_id) {
+                st.4 = Some(StmtCursor {
+                    defs,
+                    source: CursorSource::Buffered { rows, pos: 0 },
+                    exhausted,
+                });
+            }
+            return Ok(());
+        }
+        let rewritten = self.vars.rewrite_proxy_vars_in_sql(sql)?;
+        let eff_sql = rewritten.as_deref().unwrap_or(sql);
+        let ro = match act {
+            A::Upstream { f } => f & UP_RO != 0,
+            A::LocalSelect => !is_select_write(eff_sql),
+            _ => false,
+        };
+        if !self.vars.autocommit && self.tx.is_none() && self.pending_tx.is_none() {
+            self.begin_tx_lazy(None, None, false, false).await?;
+        }
+        if self.pending_tx.is_some() {
+            self.materialize_pending_tx().await?;
+        }
+        // Try backpressured streaming `/v1/query/stream` first when read-only!
+        if ro {
+            let req = self.qreq(eff_sql, params, true, dur);
+            if let Some(mut reader) = self.up.query_stream(&req).await? {
+                self.observe(&reader.meta, reader.lsn);
+                if reader.columns.is_empty() {
+                    self.clear_diagnostics();
+                    self.vars.last_affected = reader.rows_affected as i64;
+                    let fl = self.flags(false);
+                    self.io
+                        .w
+                        .ok_ex(self.caps, reader.rows_affected, 0, fl, 0, None);
+                    return Ok(());
+                }
+                let sample: Vec<Vec<D>> = reader
+                    .peek_first()
+                    .await?
+                    .map(|r| vec![r.to_vec()])
+                    .unwrap_or_default();
+                let exhausted = sample.is_empty();
+                self.clear_diagnostics();
+                self.vars.last_affected = -1;
+                let db = self.vars.database.clone();
+                let fl = self.flags(false);
+                let defs = self
+                    .io
+                    .w
+                    .write_cursor_header(&db, self.caps, fl, 0, &reader.columns, &sample);
+                if let Some(st) = self.stmts.get_mut(&stmt_id) {
+                    st.4 = Some(StmtCursor {
+                        defs,
+                        source: CursorSource::Stream(reader),
+                        exhausted,
+                    });
+                }
+                return Ok(());
+            }
+        }
+        // Fallback: buffered upstream cursor via `/v1/query`
+        let r = self.run_q(eff_sql, params, ro, dur).await?;
+        if r.columns.is_empty() {
+            let o = self.opts(true, false);
+            return self.apply_res(&r, o).await;
+        }
+        self.last_warnings = r.warnings.clone();
+        self.vars.warning_count = r.warnings.len() as u64;
+        self.vars.error_count = 0;
+        self.vars.last_affected = -1;
+        let db = self.vars.database.clone();
+        let fl = self.flags(false);
+        let warn_cnt = r.warnings.len().min(u16::MAX as usize) as u16;
+        let defs = self
+            .io
+            .w
+            .write_cursor_header(&db, self.caps, fl, warn_cnt, &r.columns, &r.rows);
+        let exhausted = r.rows.is_empty();
+        if let Some(st) = self.stmts.get_mut(&stmt_id) {
+            st.4 = Some(StmtCursor {
+                defs,
+                source: CursorSource::Buffered {
+                    rows: r.rows,
+                    pos: 0,
+                },
+                exhausted,
+            });
+        }
+        Ok(())
+    }
+
+    async fn handle_stmt_fetch(&mut self, body: &[u8]) -> Res<()> {
+        ensure!(body.len() >= 8, E::proto("truncated COM_STMT_FETCH"));
+        let stmt_id = u32_le(&body[0..4])?;
+        let num_rows = u32_le(&body[4..8])? as usize;
+        let mut cursor = {
+            let st = self
+                .stmts
+                .get_mut(&stmt_id)
+                .ok_or_else(|| E::mysql(1243, "HY000", format!("Unknown stmt ({stmt_id})")))?;
+            st.4.take()
+                .ok_or_else(|| E::mysql(1325, "24000", format!("Cursor is not open for stmt ({stmt_id})")))?
+        };
+        let fetch_res: Res<bool> = async {
+            if cursor.exhausted || num_rows == 0 {
+                return Ok(cursor.exhausted);
+            }
+            let (rows, exhausted) = match &mut cursor.source {
+                CursorSource::Stream(reader) => reader.fetch_rows(num_rows).await?,
+                CursorSource::Buffered { rows, pos } => {
+                    let end = (*pos).saturating_add(num_rows).min(rows.len());
+                    let slice = rows[*pos..end].to_vec();
+                    *pos = end;
+                    let ex = *pos >= rows.len();
+                    (slice, ex)
+                }
+            };
+            cursor.exhausted = exhausted;
+            for row in &rows {
+                self.io.w.write_cursor_row(&cursor.defs, row)?;
+            }
+            Ok(exhausted)
+        }
+        .await;
+        if let Some(st) = self.stmts.get_mut(&stmt_id) {
+            st.4 = Some(cursor);
+        }
+        let exhausted = fetch_res?;
+        let fl = self.flags(false) | if exhausted { SERVER_STATUS_LAST_ROW_SENT } else { 0 };
+        self.io.w.rowset_eof_ex(self.caps, fl, 0);
         self.io.flush().await
     }
 
@@ -1434,14 +2084,28 @@ impl ConnState {
             .scope(child_tp, async {
                 ensure!(body.len() >= 9, E::proto("truncated EXECUTE"));
                 let id = u32_le(body)?;
+                let exec_flags = body[4];
                 let e = || E::mysql(1243, "HY000", format!("Unknown stmt ({id})"));
                 let st = self.stmts.get_mut(&id).ok_or_else(e)?;
+                st.4 = None; // Close any previous cursor on re-execute.
                 let (compiled, long) = (Arc::clone(&st.0), std::mem::take(&mut st.3));
                 let freed: usize = long.values().map(|v| v.len().saturating_add(64)).sum();
                 self.long_data_bytes = self.long_data_bytes.saturating_sub(freed);
-                let params = decode_binary_params(body, &mut 9, st.1, &mut st.2, &long)?;
-                self.exec_action(&compiled.0, compiled.1, &params, true, false)
-                    .await?;
+                let params = decode_binary_params_with_tz(
+                    body,
+                    &mut 9,
+                    st.1,
+                    &mut st.2,
+                    &long,
+                    &self.vars.tz_spec,
+                )?;
+                if exec_flags & CURSOR_TYPE_READ_ONLY != 0 {
+                    self.exec_cursor_open(id, &compiled.0, compiled.1, &params)
+                        .await?;
+                } else {
+                    self.exec_action(&compiled.0, compiled.1, &params, true, false)
+                        .await?;
+                }
                 self.io.flush().await
             })
             .await;

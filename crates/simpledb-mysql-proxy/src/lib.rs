@@ -14,7 +14,7 @@ use session::handle_connection;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU32, Ordering::Relaxed},
 };
 use std::time::Duration;
@@ -28,6 +28,7 @@ use upstream::UpstreamClient;
 
 pub(crate) struct ServerCtx {
     pub cfg: MysqlProxyConfig,
+    pub listen_port: u16,
     pub tls: Option<TlsAcceptor>,
     pub rsa: Arc<RsaKeyPair>,
     pub users: HashMap<String, StaticUserEntry>,
@@ -35,6 +36,7 @@ pub(crate) struct ServerCtx {
     pub metrics: Arc<ProxyMetrics>,
     pub otel: ProxyOtelTracer,
     pub pre_auth_sem: Arc<Semaphore>,
+    pub conns: Mutex<HashMap<u32, (String, watch::Sender<bool>)>>,
 }
 
 pub struct RunningMysqlProxy {
@@ -87,6 +89,7 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
     let pre_auth_limit = ((max_c as usize) / 4).clamp(1, 256).min(max_c as usize);
     let ctx = Arc::new(ServerCtx {
         cfg,
+        listen_port: addr.port(),
         tls,
         rsa,
         users,
@@ -94,6 +97,7 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
         metrics: metrics.clone(),
         otel,
         pre_auth_sem: Arc::new(Semaphore::new(pre_auth_limit)),
+        conns: Mutex::new(HashMap::new()),
     });
     let mut sd = sd_rx.clone();
     let accept_handle = tokio::spawn(async move {
