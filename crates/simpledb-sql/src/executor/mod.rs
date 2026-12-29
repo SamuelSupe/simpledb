@@ -606,6 +606,21 @@ fns! {
         for (i, c) in schema.columns.iter().enumerate() { ensure!(c.nullable || !row[i].is_null(), DbError::NotNullViolation(c.name.clone())); }
         check_table_constraints(schema, row)
     }
+    fn validate_insert_row(schema: &Schema, row: &Row, provided: &[bool]) -> Res<()> {
+        for (i, c) in schema.columns.iter().enumerate() {
+            if !c.nullable && row[i].is_null() {
+                if !provided.get(i).copied().unwrap_or(true)
+                    && c.default_expr_sql.is_none()
+                    && !c.auto_increment
+                    && c.generated.is_none()
+                {
+                    return Err(DbError::NoDefaultForField(c.name.clone()));
+                }
+                return Err(DbError::NotNullViolation(c.name.clone()));
+            }
+        }
+        check_table_constraints(schema, row)
+    }
     fn show_out(spec: &str, rows: Vec<Row>, lsn: Lsn) -> Out {
         let cols = spec.split_whitespace().map(|s| s.split_once(':').unwrap_or((s, "VARCHAR"))); simple_rows_out(cols.collect(), rows, lsn)
     }
@@ -849,25 +864,28 @@ afns! {
             }
             Stmt::ShowCreate { obj_type, obj_name } => {
                 let (eff_db, tn) = ctx.res_priv(&obj_name, P::Select)?; check_not_internal_gidx(&tn)?;
+                let render_view = |v: ViewSchema| {
+                    let esc = |s: &str| s.replace('`', "``");
+                    let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
+                    let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
+                    let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql);
+                    let cs_client = crate::session::character_set_connection();
+                    let coll_conn = crate::session::collation_connection().sql_name();
+                    simple_rows_out(
+                        vec![
+                            ("View", "VARCHAR"),
+                            ("Create View", "TEXT"),
+                            ("character_set_client", "VARCHAR"),
+                            ("collation_connection", "VARCHAR"),
+                        ],
+                        vec![vec![dstr(v.name), dstr(sql), dstr(cs_client), dstr(coll_conn)]],
+                        ro_lsn,
+                    )
+                };
                 match obj_type {
                     ShowCreateObject::View => {
                         let v = ctx.view_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?;
-                        let esc = |s: &str| s.replace('`', "``");
-                        let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
-                        let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
-                        let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql);
-                        let cs_client = crate::session::character_set_connection();
-                        let coll_conn = crate::session::collation_connection().sql_name();
-                        Ok(simple_rows_out(
-                            vec![
-                                ("View", "VARCHAR"),
-                                ("Create View", "TEXT"),
-                                ("character_set_client", "VARCHAR"),
-                                ("collation_connection", "VARCHAR"),
-                            ],
-                            vec![vec![dstr(v.name), dstr(sql), dstr(cs_client), dstr(coll_conn)]],
-                            ro_lsn,
-                        ))
+                        Ok(render_view(v))
                     }
                     ShowCreateObject::Trigger => {
                         let trs = ctx.catalog.list_triggers_at(ctx.tid(), &eff_db, tx.as_deref(), cat_lsn).await?;
@@ -879,12 +897,12 @@ afns! {
                         let esc = |s: &str| s.replace('`', "``");
                         let timing = format!("{:?}", tr.timing).to_ascii_uppercase();
                         let event = format!("{:?}", tr.event).to_ascii_uppercase();
+                        let body_clause = crate::triggers::format_trigger_body_compound(&tr.body_sql);
                         let orig_sql = format!(
-                            "CREATE DEFINER=`{}`@`%` TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW BEGIN {}; END",
+                            "CREATE DEFINER=`{}`@`%` TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW {body_clause}",
                             esc(&ctx.tenant.principal),
                             esc(&tr.name),
                             esc(&tr.table_name),
-                            tr.body_sql.trim_end_matches(';'),
                         );
                         let sql_mode = crate::session::sql_mode();
                         let cs_client = crate::session::character_set_connection();
@@ -913,15 +931,14 @@ afns! {
                         ))
                     }
                     _ => {
-                        let (nm, ddl) = if let Some(s) = crate::session::get_temp_table_schema(&eff_db, &tn) {
+                        if let Some(s) = crate::session::get_temp_table_schema(&eff_db, &tn) {
                             let ddl = s.show_create_table().replacen("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1);
-                            (s.name, ddl)
-                        } else {
-                            let s = ctx
-                                .catalog
-                                .get_table_with_partition_at(ctx.tid(), &eff_db, &tn, tx.as_deref(), cat_lsn)
-                                .await?
-                                .ok_or(DbError::TableNotFound(tn))?;
+                            Ok(ddl_out("Table", "Create Table", s.name, ddl, ro_lsn))
+                        } else if let Some(s) = ctx
+                            .catalog
+                            .get_table_with_partition_at(ctx.tid(), &eff_db, &tn, tx.as_deref(), cat_lsn)
+                            .await?
+                        {
                             let next_ai = if s.has_visible_auto_increment() {
                                 let (t, a) = (tx.as_deref(), ctx.catalog_as_of());
                                 Some(ctx.catalog.show_next_auto_increment(ctx.tid(), s.table_id, t, a).await?)
@@ -929,9 +946,12 @@ afns! {
                                 None
                             };
                             let ddl = s.show_create_table_with_auto_increment(next_ai);
-                            (s.name, ddl)
-                        };
-                        Ok(ddl_out("Table", "Create Table", nm, ddl, ro_lsn))
+                            Ok(ddl_out("Table", "Create Table", s.name, ddl, ro_lsn))
+                        } else if let Some(v) = ctx.view_at(&eff_db, &tn, tx.as_deref()).await? {
+                            Ok(render_view(v))
+                        } else {
+                            Err(DbError::TableNotFound(tn))
+                        }
                     }
                 }
             }
@@ -1272,8 +1292,15 @@ async fn apply_set_assignment(
             let _ = crate::session::set_collation_connection(coll.charset(), coll);
         }
         // Standard mysqldump / connector session variables accepted as compatibility no-ops.
-        "unique_checks"
-        | "autocommit"
+        "unique_checks" => {
+            if !is_def && !parse_mysql_bool(&val, var_name)? {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    "SET unique_checks = 0 accepted as compatibility no-op; unique constraints remain enforced",
+                ));
+            }
+        }
+        "autocommit"
         | "sql_notes"
         | "sql_auto_is_null"
         | "sql_quote_show_create"
@@ -1285,7 +1312,8 @@ async fn apply_set_assignment(
                 let _ = parse_mysql_bool(&val, var_name)?;
             }
         }
-        "net_write_timeout"
+        "information_schema_stats_expiry"
+        | "net_write_timeout"
         | "net_read_timeout"
         | "wait_timeout"
         | "interactive_timeout"

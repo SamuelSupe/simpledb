@@ -510,6 +510,20 @@ pub(crate) fn eval_extract(field: &Dtf, d: &D) -> DbResult<D> {
     Ok(D::Int64(v))
 }
 
+fn format_dt_result_for_input(input: &D, res: D) -> D {
+    if matches!(input, D::String(_))
+        && let D::Timestamp(us) = res
+        && let Some(dt) = DateTime::<Utc>::from_timestamp_micros(us)
+    {
+        return D::String(if us.rem_euclid(1_000_000) == 0 {
+            dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        } else {
+            dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+        });
+    }
+    res
+}
+
 /// Evaluates special-syntax functions whose arguments include raw AST nodes (`INTERVAL` or unit keywords).
 pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &RowScope) -> Option<DbResult<D>> {
     match name {
@@ -518,17 +532,18 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
             let base = eval_expr(ae[0], row, scope)?;
             if base.is_null() { return Ok(D::Null); }
             let sub = matches!(name, "DATE_SUB" | "SUBDATE");
-            if let Expr::Interval(iv) = ae[1] {
+            let res = if let Expr::Interval(iv) = ae[1] {
                 let Some((m, u)) = eval_interval(iv, row, scope)? else { return Ok(D::Null); };
-                add_interval_to_datum(&base, m, u, sub)
+                add_interval_to_datum(&base, m, u, sub)?
             } else {
                 // ADDDATE(d, days) / SUBDATE(d, days)
                 let dv = eval_expr(ae[1], row, scope)?;
                 if dv.is_null() { return Ok(D::Null); }
                 let days = dv.as_i64().ok_or_else(|| typ(format!("{name} second argument must be INTERVAL or integer days")))?;
                 let us = days.checked_mul(DAY_US).ok_or_else(|| oor("date overflow"))?;
-                add_interval_to_datum(&base, 0, us, sub)
-            }
+                add_interval_to_datum(&base, 0, us, sub)?
+            };
+            Ok(format_dt_result_for_input(&base, res))
         })()),
         "TIMESTAMPDIFF" => Some((|| {
             if ae.len() != 3 { return Err(sem("TIMESTAMPDIFF requires 3 arguments")); }
@@ -581,7 +596,8 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
                 "YEAR" => (i32::try_from(n.checked_mul(12).ok_or_else(|| oor("TIMESTAMPADD overflow"))?).map_err(|_| oor("TIMESTAMPADD overflow"))?, 0),
                 _ => return Err(unsup(format!("TIMESTAMPADD unit '{unit}'"))),
             };
-            add_interval_to_datum(&dt_d, months, micros, false)
+            let res = add_interval_to_datum(&dt_d, months, micros, false)?;
+            Ok(format_dt_result_for_input(&dt_d, res))
         })()),
         "JSON_ARRAY_INSERT" => Some((|| {
             let mut vals = Vec::with_capacity(ae.len());
@@ -2275,7 +2291,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             let Some(to_off) = parse_tz_offset_secs(&to_tz, Some(utc_us.div_euclid(1_000_000))) else { return Ok(D::Null); };
             let Some(dst_us) = utc_us.checked_add(i64::from(to_off) * 1_000_000) else { return Ok(D::Null); };
             if DateTime::<Utc>::from_timestamp_micros(dst_us).is_none() { return Ok(D::Null); }
-            Ok(D::Timestamp(dst_us))
+            Ok(format_dt_result_for_input(&args[0], D::Timestamp(dst_us)))
         }
         "TO_DAYS" => unary_dt(|ndt| D::Int64(i64::from(ndt.date().num_days_from_ce()) + CE_TO_MYSQL_DAYS_OFFSET)),
         "FROM_DAYS" => {
@@ -2315,7 +2331,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 .checked_add(signed)
                 .ok_or_else(|| oor(format!("{n} overflow")))?;
             DateTime::<Utc>::from_timestamp_micros(final_us).ok_or_else(|| oor(format!("{n} overflow")))?;
-            Ok(D::Timestamp(final_us))
+            Ok(format_dt_result_for_input(&args[0], D::Timestamp(final_us)))
         }
         "TIMEDIFF" => {
             req(2)?;
@@ -3490,7 +3506,7 @@ mod tests {
 
         // Also test SQL `DAY TO SECOND` directly through SqlEngine
         let r = query(&sql, &t, "SELECT DATE_ADD('2024-01-01 00:00:00', INTERVAL '1 02:03:04' DAY TO SECOND)").await;
-        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2024-01-02 02:03:04.000000");
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2024-01-02 02:03:04");
 
         // UNIX_TIMESTAMP / FROM_UNIXTIME fractional & timezone helpers
         assert_eq!(eval_unix_timestamp(Some(&D::String("2024-01-01 00:00:00".into()))).unwrap(), D::Int64(1_704_067_200));
@@ -3526,13 +3542,13 @@ mod tests {
                     CONVERT_TZ('2024-01-15 12:00:00', 'UTC', 'Invalid/Zone')",
         )
         .await;
-        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2003-01-02 00:01:00.000000");
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2003-01-02 00:01:00");
         assert_eq!(r[0][1].to_string_lossy().unwrap(), "2003-01-09");
-        assert_eq!(r[0][2].to_string_lossy().unwrap(), "2024-01-15 20:00:00.000000");
-        assert_eq!(r[0][3].to_string_lossy().unwrap(), "2024-01-15 07:00:00.000000"); // EST -05:00
-        assert_eq!(r[0][4].to_string_lossy().unwrap(), "2024-07-15 08:00:00.000000"); // EDT -04:00
-        assert_eq!(r[0][5].to_string_lossy().unwrap(), "2024-07-15 13:00:00.000000"); // BST +01:00
-        assert_eq!(r[0][6].to_string_lossy().unwrap(), "2024-01-15 21:00:00.000000");
+        assert_eq!(r[0][2].to_string_lossy().unwrap(), "2024-01-15 20:00:00");
+        assert_eq!(r[0][3].to_string_lossy().unwrap(), "2024-01-15 07:00:00"); // EST -05:00
+        assert_eq!(r[0][4].to_string_lossy().unwrap(), "2024-07-15 08:00:00"); // EDT -04:00
+        assert_eq!(r[0][5].to_string_lossy().unwrap(), "2024-07-15 13:00:00"); // BST +01:00
+        assert_eq!(r[0][6].to_string_lossy().unwrap(), "2024-01-15 21:00:00");
         assert_eq!(r[0][7], D::Null);
 
         let r = query(

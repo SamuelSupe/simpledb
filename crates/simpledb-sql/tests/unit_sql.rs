@@ -641,8 +641,8 @@ async fn deep_audit_sql_correctness_regressions() {
     // 1. FastPlan::PkPointSelect with FOR UPDATE / FOR SHARE MUST be rejected in BEGIN READ ONLY!
     let (ro_tok, _) = sql.txn_manager().begin(&tenant, IsolationLevel::RepeatableRead, true).unwrap();
     let mut ro_opts = default_opts(); ro_opts.tx_id = Some(ro_tok.tx_id);
-    assert!(matches!(sql.execute(&tenant, ro_opts.clone(), "SELECT id, a FROM audit_t WHERE id = 1 FOR UPDATE", &[]).await, Err(DbError::ReadOnly)));
-    assert!(matches!(sql.execute(&tenant, ro_opts, "SELECT id, a FROM audit_t WHERE id = 1 FOR SHARE", &[]).await, Err(DbError::ReadOnly))); sql.txn_manager()
+    assert!(matches!(sql.execute(&tenant, ro_opts.clone(), "SELECT id, a FROM audit_t WHERE id = 1 FOR UPDATE", &[]).await, Err(DbError::ReadOnlyTx)));
+    assert!(matches!(sql.execute(&tenant, ro_opts, "SELECT id, a FROM audit_t WHERE id = 1 FOR SHARE", &[]).await, Err(DbError::ReadOnlyTx))); sql.txn_manager()
         .rollback(tenant.tenant_id, ro_tok.tx_id).await.unwrap();
     // 2. DROP DATABASE default MUST fail WITHOUT deleting tables or rows in default!
     assert!(matches!(sql.execute(&tenant, default_opts(), "DROP DATABASE default", &[]).await, Err(DbError::Forbidden(_))));

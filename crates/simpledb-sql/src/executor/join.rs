@@ -989,7 +989,12 @@ impl<'a> FromCtx<'a> {
                     }
                     let eff_lock = self.1.filter(|rl| rl.applies_to(&tn, alias_name.as_deref()));
                     let table_opt = if eff_lock.is_some() {
-                        let t = tx.as_deref_mut().filter(|t| !t.read_only).ok_or(DbError::ReadOnly)?; ctx.table_for_dml(&eff_db, &tn, t).await?
+                        let t = match tx.as_deref_mut() {
+                            Some(t) if !t.read_only => t,
+                            Some(_) => return Err(DbError::ReadOnlyTx),
+                            None => return Err(DbError::ReadOnly),
+                        };
+                        ctx.table_for_dml(&eff_db, &tn, t).await?
                     } else { ctx.table_arc_at(&eff_db, &tn, tx.as_deref()).await? }; if let Some(s) = table_opt {
                         ensure!(s.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
                         ctx.priv_check(&eff_db, Some(&s.name), P::Select)?; let eff_rel = alias_name.as_deref().unwrap_or(&s.name);

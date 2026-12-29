@@ -760,3 +760,220 @@ async fn wave2_merged_hooks_async_locks_user_vars_tz_warnings_and_ddl() {
 
     sql.close_session(&t, s1).unwrap();
 }
+
+#[tokio::test]
+async fn wave3_live_verification_11_bug_regressions() {
+    let (_tmp, sql, t) = setup().await;
+    let sid = sql.sessions.open(&t).unwrap();
+
+    // Bug 1: information_schema_stats_expiry accepted in SET & listed in SHOW VARIABLES
+    exec_sess(&sql, &t, sid, "/*!80000 SET SESSION information_schema_stats_expiry=0 */").await;
+    let sv = exec_sess(&sql, &t, sid, "SHOW VARIABLES LIKE 'information_schema_stats_expiry'").await;
+    assert_eq!(sv.rows, vec![vec![Datum::String("information_schema_stats_expiry".into()), Datum::String("86400".into())]]);
+
+    // Bug 2: SHOW CREATE TABLE <view> delegates to SHOW CREATE VIEW (4 columns)
+    exec_sess(&sql, &t, sid, "CREATE TABLE t_src (id INT PRIMARY KEY, a INT NOT NULL, note VARCHAR(5))").await;
+    exec_sess(&sql, &t, sid, "INSERT INTO t_src VALUES (1, 10, 'hi'), (2, 20, 'ok')").await;
+    exec_sess(&sql, &t, sid, "CREATE VIEW v_src AS SELECT id, a FROM t_src").await;
+    let sct_v = exec_sess(&sql, &t, sid, "SHOW CREATE TABLE v_src").await;
+    let scv_v = exec_sess(&sql, &t, sid, "SHOW CREATE VIEW v_src").await;
+    assert_eq!(sct_v.columns.len(), 4);
+    assert_eq!(sct_v.columns[0].name, "View");
+    assert_eq!(sct_v.columns[1].name, "Create View");
+    assert_eq!(sct_v.rows, scv_v.rows);
+
+    // Bug 3: SET unique_checks=0 emits Note warning while enforcing unique constraints + LOCK TABLES READ LOCAL
+    let uc0 = exec_sess(&sql, &t, sid, "SET unique_checks = 0").await;
+    assert!(uc0.warnings.iter().any(|w| w.code == 1235), "expected Note(1235), got {:?}", uc0.warnings);
+    let dup_err = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_src VALUES (1, 99, 'dup')",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!(dup_err.mysql_errno(), 1062);
+    exec_sess(&sql, &t, sid, "SET unique_checks = 1").await;
+    exec_sess(&sql, &t, sid, "LOCK TABLES t_src READ LOCAL").await;
+    assert_eq!(exec_sess(&sql, &t, sid, "SELECT COUNT(*) FROM t_src").await.rows, vec![vec![Datum::Int64(2)]]);
+    exec_sess(&sql, &t, sid, "UNLOCK TABLES").await;
+
+    // Bug 4: SHOW TRIGGERS & SHOW CREATE TRIGGER include trailing `;` before END and restore cleanly
+    exec_sess(&sql, &t, sid, "CREATE TABLE t_log (msg VARCHAR(64))").await;
+    exec_sess(
+        &sql,
+        &t,
+        sid,
+        "CREATE TRIGGER trg_ins AFTER INSERT ON t_src FOR EACH ROW BEGIN INSERT INTO t_log (msg) VALUES (CONCAT('id:', NEW.id)); END",
+    ).await;
+    let st = exec_sess(&sql, &t, sid, "SHOW TRIGGERS").await;
+    let stmt_col = st.rows[0][3].as_str().unwrap();
+    assert!(stmt_col.starts_with("BEGIN ") && stmt_col.ends_with("; END"), "bad SHOW TRIGGERS Statement: {stmt_col}");
+    let sct = exec_sess(&sql, &t, sid, "SHOW CREATE TRIGGER trg_ins").await;
+    let orig_ddl = sct.rows[0][2].as_str().unwrap().to_owned();
+    assert!(orig_ddl.ends_with("; END"), "bad SHOW CREATE TRIGGER DDL: {orig_ddl}");
+    // Replay dumped DDL after dropping trigger
+    exec_sess(&sql, &t, sid, "DROP TRIGGER trg_ins").await;
+    exec_sess(&sql, &t, sid, &orig_ddl).await;
+
+    // Bug 6: FROM-less LATERAL evaluating non-projected outer column `s.a` (comma, CROSS JOIN, JOIN ON TRUE)
+    for q in [
+        "SELECT s.id, d.doubled FROM t_src s, LATERAL (SELECT s.a * 2 AS doubled) d ORDER BY s.id",
+        "SELECT s.id, d.doubled FROM t_src s CROSS JOIN LATERAL (SELECT s.a * 2 AS doubled) d ORDER BY s.id",
+        "SELECT s.id, d.doubled FROM t_src s JOIN LATERAL (SELECT s.a * 2 AS doubled) d ON TRUE ORDER BY s.id",
+    ] {
+        let out = exec_sess(&sql, &t, sid, q).await;
+        assert_eq!(
+            out.rows,
+            vec![
+                vec![Datum::Int64(1), Datum::Int64(20)],
+                vec![Datum::Int64(2), Datum::Int64(40)],
+            ],
+            "failed for {q}"
+        );
+    }
+
+    // Bug 7: ALTER TABLE table options (COMMENT, ENGINE, DEFAULT CHARSET, COLLATE, combined + ADD COLUMN)
+    exec_sess(&sql, &t, sid, "CREATE TABLE t_opt (id INT PRIMARY KEY)").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt COMMENT='ok'").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt ENGINE=InnoDB").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt DEFAULT CHARSET=utf8mb4").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt COLLATE=utf8mb4_0900_ai_ci").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='combo'").await;
+    exec_sess(&sql, &t, sid, "ALTER TABLE t_opt ADD COLUMN x INT, COMMENT='with_add'").await;
+    let opt_ddl = exec_sess(&sql, &t, sid, "SHOW CREATE TABLE t_opt").await;
+    assert!(opt_ddl.rows[0][1].as_str().unwrap().contains("COMMENT='with_add'"));
+    let bad_opt = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "ALTER TABLE t_opt NOT_A_REAL_CLAUSE 123",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!(bad_opt.mysql_errno(), 1064);
+
+    // Bug 8: FLOAT UNSIGNED, DOUBLE UNSIGNED, DECIMAL(5,2) UNSIGNED reject negatives with 1264 (22003)
+    exec_sess(
+        &sql,
+        &t,
+        sid,
+        "CREATE TABLE t_uns (id INT PRIMARY KEY, fu FLOAT UNSIGNED, du DOUBLE UNSIGNED, decu DECIMAL(5,2) UNSIGNED)",
+    ).await;
+    exec_sess(&sql, &t, sid, "INSERT INTO t_uns VALUES (1, 1.5, 2.5, 999.99), (2, 0, -0.0, 0.00)").await;
+    for bad_sql in [
+        "INSERT INTO t_uns VALUES (3, -1.5, 1.0, 1.00)",
+        "INSERT INTO t_uns VALUES (4, 1.5, -0.1, 1.00)",
+        "INSERT INTO t_uns VALUES (5, 1.5, 1.0, -0.01)",
+        "UPDATE t_uns SET fu = -2.0 WHERE id = 1",
+        "UPDATE t_uns SET decu = -0.01 WHERE id = 1",
+    ] {
+        let e = sql.execute(
+            &t,
+            QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+            bad_sql,
+            &[],
+        ).await.unwrap_err();
+        assert_eq!((e.mysql_errno(), e.sql_state()), (1264, "22003"), "expected 1264 for {bad_sql}, got {e:?}");
+    }
+
+    // Bug 9: Trigger SIGNAL SQLSTATE returns exact errno (1644 default or custom MYSQL_ERRNO) & SQLSTATE
+    exec_sess(&sql, &t, sid, "CREATE TABLE t_sig (id INT PRIMARY KEY, v INT)").await;
+    exec_sess(
+        &sql,
+        &t,
+        sid,
+        "CREATE TRIGGER trg_sig BEFORE INSERT ON t_sig FOR EACH ROW \
+         BEGIN \
+           IF NEW.v < -10 THEN SIGNAL SQLSTATE '45001' SET MESSAGE_TEXT = 'too_low', MYSQL_ERRNO = 5001; \
+           ELSEIF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'neg'; \
+           END IF; \
+         END",
+    ).await;
+    let e1 = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_sig VALUES (1, -5)",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e1.mysql_errno(), e1.sql_state(), e1.to_string().as_str()), (1644, "45000", "neg"));
+    let e2 = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_sig VALUES (2, -50)",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e2.mysql_errno(), e2.sql_state(), e2.to_string().as_str()), (5001, "45001", "too_low"));
+
+    // Bug 10: ONLY_FULL_GROUP_BY returns 1055 (42000)
+    exec_sess(&sql, &t, sid, "SET sql_mode = 'ONLY_FULL_GROUP_BY'").await;
+    let e_ofgb = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "SELECT a, note FROM t_src GROUP BY a",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e_ofgb.mysql_errno(), e_ofgb.sql_state()), (1055, "42000"));
+
+    // Bug 11: CHAR(5) metadata, omitted NOT NULL -> 1364, explicit NULL -> 1048, VARCHAR(5) overflow -> 1406,
+    //         READ ONLY tx write -> 1792, whole-second DATETIME formatting without .000000
+    exec_sess(&sql, &t, sid, "CREATE TABLE t_ch (id INT PRIMARY KEY, ch CHAR(5), vc VARCHAR(5))").await;
+    exec_sess(&sql, &t, sid, "INSERT INTO t_ch VALUES (1, 'abc  ', 'hello')").await;
+    let r_ch = exec_sess(&sql, &t, sid, "SELECT ch, vc FROM t_ch WHERE id = 1").await;
+    assert_eq!(r_ch.columns[0].data_type, "CHAR(5)");
+    assert_eq!(r_ch.columns[1].data_type, "VARCHAR(5)");
+    assert_eq!(r_ch.rows[0][0], Datum::String("abc".into()));
+
+    let e_nodef = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_src (id) VALUES (99)",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e_nodef.mysql_errno(), e_nodef.sql_state()), (1364, "HY000"));
+
+    let e_null = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_src (id, a) VALUES (99, NULL)",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e_null.mysql_errno(), e_null.sql_state()), (1048, "23000"));
+
+    let e_long = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+        "INSERT INTO t_ch VALUES (2, 'ok', '1234567890')",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e_long.mysql_errno(), e_long.sql_state()), (1406, "22001"));
+
+    let (ro_tok, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, true).unwrap();
+    let e_ro = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(sid), tx_id: Some(ro_tok.tx_id), ..Default::default() },
+        "INSERT INTO t_ch VALUES (3, 'x', 'y')",
+        &[],
+    ).await.unwrap_err();
+    assert_eq!((e_ro.mysql_errno(), e_ro.sql_state()), (1792, "25006"));
+    sql.txn_manager().rollback(t.tenant_id, ro_tok.tx_id).await.unwrap();
+
+    let r_dt = exec_sess(
+        &sql,
+        &t,
+        sid,
+        "SELECT TIMESTAMPADD(HOUR, 2, '2026-01-01 10:00:00'), \
+                CONVERT_TZ('2026-01-01 10:00:00', 'UTC', '+08:00'), \
+                ADDTIME('2026-01-01 10:00:00', '01:00:00'), \
+                SUBTIME('2026-01-01 10:00:00', '01:00:00'), \
+                DATE_ADD('2026-01-01 10:00:00', INTERVAL 2 HOUR), \
+                DATE_SUB('2026-01-01 10:00:00', INTERVAL 2 HOUR), \
+                TIMESTAMPADD(MICROSECOND, 5, '2026-01-01 10:00:00')",
+    ).await;
+    assert_eq!(r_dt.rows[0][0], Datum::String("2026-01-01 12:00:00".into()));
+    assert_eq!(r_dt.rows[0][1], Datum::String("2026-01-01 18:00:00".into()));
+    assert_eq!(r_dt.rows[0][2], Datum::String("2026-01-01 11:00:00".into()));
+    assert_eq!(r_dt.rows[0][3], Datum::String("2026-01-01 09:00:00".into()));
+    assert_eq!(r_dt.rows[0][4], Datum::String("2026-01-01 12:00:00".into()));
+    assert_eq!(r_dt.rows[0][5], Datum::String("2026-01-01 08:00:00".into()));
+    assert_eq!(r_dt.rows[0][6], Datum::String("2026-01-01 10:00:00.000005".into()));
+
+    sql.close_session(&t, sid).unwrap();
+}

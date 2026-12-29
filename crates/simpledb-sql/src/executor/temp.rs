@@ -234,7 +234,7 @@ impl InsertPlan<'_> {
                 populate_generated_columns(s, &mut row)?;
                 let incoming = keys(s, &row)?;
                 if self.on_dup.is_none() || !incoming.iter().any(|k| index.0.contains_key(k)) {
-                    validate_row(s, &row)?;
+                    validate_insert_row(s, &row, &provided)?;
                 }
                 Ok((row, generated, incoming))
             });

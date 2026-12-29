@@ -16,6 +16,30 @@ macro_rules! sem {
     ($($t:tt)*) => { Err(E::SemanticError(format!($($t)*))) };
 }
 
+/// Format a stored trigger body as a valid MySQL compound `BEGIN ...; END` block
+/// so `SHOW TRIGGERS`, `SHOW CREATE TRIGGER`, and `INFORMATION_SCHEMA.TRIGGERS` always
+/// emit syntactically valid SQL that restores cleanly via `mysqldump` / `mysql`.
+pub fn format_trigger_body_compound(body_sql: &str) -> String {
+    let mut inner = body_sql.trim();
+    if inner.len() >= 5
+        && inner[..5].eq_ignore_ascii_case("BEGIN")
+        && inner.as_bytes().get(5).is_none_or(|b| b.is_ascii_whitespace())
+    {
+        let after_begin = inner[5..].trim();
+        if after_begin.len() >= 3
+            && after_begin[after_begin.len() - 3..].eq_ignore_ascii_case("END")
+            && after_begin
+                .as_bytes()
+                .get(after_begin.len().saturating_sub(4))
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b';')
+        {
+            inner = after_begin[..after_begin.len() - 3].trim();
+        }
+    }
+    let inner = inner.trim_end_matches(';').trim_end();
+    format!("BEGIN {inner}; END")
+}
+
 fn is_signal_call(f: &Function) -> bool {
     expr::object_name_last(&f.name).eq_ignore_ascii_case(TRIGGER_SIGNAL_FN)
 }
@@ -595,18 +619,18 @@ fn exec_trigger_signal(
         return Ok(());
     }
 
-    let text = msg.unwrap_or_else(|| {
-        if state.starts_with("02") {
-            "Unhandled user-defined not found condition".into()
-        } else {
-            "Unhandled user-defined exception condition".into()
-        }
-    });
-    if let Some(code) = custom_errno {
-        sem!("SIGNAL SQLSTATE '{state}' (errno {code}): {text}")
+    let (default_errno, default_msg) = if state.starts_with("02") {
+        (1643u16, "Unhandled user-defined not found condition")
     } else {
-        sem!("SIGNAL SQLSTATE '{state}': {text}")
-    }
+        (1644u16, "Unhandled user-defined exception condition")
+    };
+    let errno = custom_errno.unwrap_or(default_errno);
+    let message = msg.unwrap_or_else(|| default_msg.to_owned());
+    Err(E::SqlSignal {
+        errno,
+        sql_state: state.into(),
+        message: message.into_boxed_str(),
+    })
 }
 
 fn eval_trigger_expr(

@@ -147,7 +147,7 @@ fns! {
                     (qout.out.columns, qout.collations, qout.out.rows)
                 }; ctes.insert(cn, Arc::new((cols, colls, rows)));
             }
-            ensure!(query.locks.is_empty() || !tx.as_ref().is_some_and(|t| t.read_only), DbError::ReadOnly);
+            ensure!(query.locks.is_empty() || !tx.as_ref().is_some_and(|t| t.read_only), DbError::ReadOnlyTx);
             ensure!(query.locks.len() <= 1, unsup!("multiple locking clauses in a single SELECT are not supported"));
             let lm = query.locks.first().map(|l| {
                 let mode = match l.lock_type { LockType::Update => Lm::Exclusive, LockType::Share => Lm::Shared };

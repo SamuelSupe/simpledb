@@ -811,12 +811,7 @@ impl SqlEngine {
                 let timing = match tr.timing { TriggerTiming::Before => "BEFORE", TriggerTiming::After => "AFTER" };
                 let event = match tr.event { TriggerEvent::Insert => "INSERT", TriggerEvent::Update => "UPDATE", TriggerEvent::Delete => "DELETE" };
                 let esc = |s: &str| s.replace('`', "``");
-                let body_trim = tr.body_sql.trim();
-                let body_clause = if body_trim.len() >= 5 && body_trim[..5].eq_ignore_ascii_case("BEGIN") {
-                    body_trim.to_owned()
-                } else {
-                    format!("BEGIN {body_trim} END")
-                };
+                let body_clause = crate::triggers::format_trigger_body_compound(&tr.body_sql);
                 let ddl = format!(
                     "CREATE DEFINER=`{}`@`%` TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW {body_clause}",
                     esc(&ctx.tenant.principal),
@@ -913,7 +908,7 @@ impl SqlEngine {
                 let name = tb.table.value.to_ascii_lowercase();
                 crate::dist_plan::check_not_internal_gidx(&name)?;
                 let mode = match tb.lock_type {
-                    LT::Read { local: false } => LockMode::Shared, LT::Write { low_priority: false } => LockMode::Exclusive,
+                    LT::Read { .. } => LockMode::Shared, LT::Write { low_priority: false } => LockMode::Exclusive,
                     _ => return Err(E::Unsupported(format!("LOCK TABLES {tb}"))),
                 }; let d = tb.alias.is_some() || req.insert(name.clone(), mode).is_some();
                 ret!(err d => E::Unsupported("LOCK TABLES aliases or repeated tables".into()));
@@ -1242,13 +1237,13 @@ impl SqlEngine {
                 let is_temp_ddl = matches!(first, Some(St::CreateTable(ct)) if ct.temporary)
                     || matches!(first, Some(St::Drop { object_type: sqlparser::ast::ObjectType::Table, temporary: true, .. }));
                 if plan.1 == Sk::Ddl && !is_temp_ddl {
-                    ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnly); self.check_ddl_privs(t, db, &plan.0).await?;
+                    ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnlyTx); self.check_ddl_privs(t, db, &plan.0).await?;
                     txm.commit(tid, tx_id, opts.durability, None).await?;
                     crate::session::set_tx_committed_implicitly(true);
                 } else {
                     return Box::pin(async {
                         let mut tx = with_timeout_or_cancel(to, Some(&aq), txm.lock_tx(tid, tx_id)).await?;
-                        ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
+                        ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnlyTx); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
                         let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p, Some(&aq)).await; let dur = g.0.max_observed_read_ts().max(ts);
                         g.3 = r.is_ok(); drop(g);

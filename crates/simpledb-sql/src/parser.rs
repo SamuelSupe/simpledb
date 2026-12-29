@@ -915,11 +915,134 @@ fn strip_dml_ignore(sql: &mut String) -> bool => {
         false
     }
 };
+fn parse_alter_table_option_clause(clause: &str) -> Option<String> => {
+    let mut lex = SqlLexer(clause, 0, 1);
+    let mut toks: Vec<(u8, &str)> = Vec::new();
+    while let Some((k, s, e)) = lex.next_raw() {
+        if k == b'h' { continue; }
+        toks.push((k, &clause[s..e]));
+    }
+    if toks.is_empty() { return None; }
+    let mut i = 0usize;
+    let mut props: Vec<String> = Vec::new();
+    while i < toks.len() {
+        let (k, w) = toks[i];
+        if k != b'w' { return None; }
+        let up = w.to_ascii_uppercase();
+        let (norm_key, need_val) = match up.as_str() {
+            "DEFAULT" => {
+                i += 1;
+                let (k2, w2) = *toks.get(i)?;
+                if k2 != b'w' { return None; }
+                match w2.to_ascii_uppercase().as_str() {
+                    "CHARSET" => ("DEFAULT CHARSET", true),
+                    "COLLATE" => ("DEFAULT COLLATE", true),
+                    "CHARACTER" => {
+                        i += 1;
+                        let (k3, w3) = *toks.get(i)?;
+                        if k3 != b'w' || !w3.eq_ignore_ascii_case("SET") { return None; }
+                        ("DEFAULT CHARACTER SET", true)
+                    }
+                    _ => return None,
+                }
+            }
+            "CHARACTER" => {
+                i += 1;
+                let (k2, w2) = *toks.get(i)?;
+                if k2 != b'w' || !w2.eq_ignore_ascii_case("SET") { return None; }
+                ("CHARACTER SET", true)
+            }
+            "CHARSET" => ("CHARSET", true),
+            "COLLATE" => ("COLLATE", true),
+            "COMMENT" => ("COMMENT", true),
+            "ENGINE" => ("ENGINE", true),
+            "ROW_FORMAT" => ("ROW_FORMAT", true),
+            "STATS_PERSISTENT" => ("STATS_PERSISTENT", true),
+            "STATS_AUTO_RECALC" => ("STATS_AUTO_RECALC", true),
+            "STATS_SAMPLE_PAGES" => ("STATS_SAMPLE_PAGES", true),
+            "PACK_KEYS" => ("PACK_KEYS", true),
+            "CHECKSUM" => ("CHECKSUM", true),
+            "DELAY_KEY_WRITE" => ("DELAY_KEY_WRITE", true),
+            "COMPRESSION" => ("COMPRESSION", true),
+            "ENCRYPTION" => ("ENCRYPTION", true),
+            "KEY_BLOCK_SIZE" => ("KEY_BLOCK_SIZE", true),
+            "AVG_ROW_LENGTH" => ("AVG_ROW_LENGTH", true),
+            "MIN_ROWS" => ("MIN_ROWS", true),
+            "MAX_ROWS" => ("MAX_ROWS", true),
+            "AUTO_INCREMENT" if !props.is_empty() => ("AUTO_INCREMENT", true),
+            "FORCE" => ("FORCE", false),
+            _ => return None,
+        };
+        i += 1;
+        if !need_val {
+            props.push(format!("`{norm_key}` = '1'"));
+            continue;
+        }
+        if toks.get(i).is_some_and(|&(tk, _)| tk == b'=') {
+            i += 1;
+        }
+        let (vk, vw) = *toks.get(i)?;
+        if norm_key == "COMMENT" {
+            if vk != b'q' || !(vw.starts_with('\'') || vw.starts_with('"')) { return None; }
+        } else if vk != b'w' && vk != b'q' {
+            return None;
+        }
+        let val_str = unquote_any(vw);
+        if norm_key == "AUTO_INCREMENT" {
+            if !val_str.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            props.push(format!("`AUTO_INCREMENT` = {val_str}"));
+        } else {
+            props.push(format!("`{norm_key}` = {}", quote_mysql_string(&val_str, '\'')));
+        }
+        i += 1;
+    }
+    (!props.is_empty()).then(|| format!("SET TBLPROPERTIES ({})", props.join(", ")))
+};
+fn rewrite_alter_table_options(sql: &str) -> String => {
+    let mut lex = SqlLexer(sql, 0, 1);
+    let next_non_hint = |l: &mut SqlLexer<'_>| -> Option<(u8, usize, usize)> {
+        while let Some((k, s, e)) = l.next_raw() {
+            if k != b'h' { return Some((k, s, e)); }
+        }
+        None
+    };
+    let Some((b'w', s1, e1)) = next_non_hint(&mut lex) else { return sql.to_owned(); };
+    if !sql[s1..e1].eq_ignore_ascii_case("ALTER") { return sql.to_owned(); }
+    let Some((b'w', s2, e2)) = next_non_hint(&mut lex) else { return sql.to_owned(); };
+    if !sql[s2..e2].eq_ignore_ascii_case("TABLE") { return sql.to_owned(); }
+    let Some((kt, _, mut tbl_end)) = next_non_hint(&mut lex) else { return sql.to_owned(); };
+    if kt != b'w' && kt != b'q' { return sql.to_owned(); }
+    if let Some((b'.', _, _)) = next_non_hint(&mut lex) {
+        if let Some((kt2, _, e_t2)) = next_non_hint(&mut lex) && (kt2 == b'w' || kt2 == b'q') {
+            tbl_end = e_t2;
+        } else {
+            return sql.to_owned();
+        }
+    }
+    let tail_raw = &sql[tbl_end..];
+    let tail_trimmed = trim_sql(tail_raw);
+    if tail_trimmed.is_empty() { return sql.to_owned(); }
+    let clauses = scan_parens(tail_trimmed, 0, false).1;
+    if clauses.is_empty() { return sql.to_owned(); }
+    let mut any_changed = false;
+    let mut rewritten: Vec<String> = Vec::with_capacity(clauses.len());
+    for cl in clauses {
+        if let Some(rep) = parse_alter_table_option_clause(cl) {
+            rewritten.push(rep);
+            any_changed = true;
+        } else {
+            rewritten.push(cl.to_owned());
+        }
+    }
+    if !any_changed { return sql.to_owned(); }
+    format!("{} {}", &sql[..tbl_end], rewritten.join(", "))
+};
 fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
     let body = |raw: &str| -> DbResult<(String, bool, bool)> {
         let (mut hint, mut out) = (false, raw.trim().to_string());
         let dml_ignore = strip_dml_ignore(&mut out);
         // Rewrite ALL `ALTER TABLE ... DROP CHECK <name>` to `DROP CONSTRAINT <name>`
+        // and MySQL table-option clauses (`COMMENT=`, `ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=`, ...).
         if has_kw(&out, &["ALTER", "TABLE"]) {
             let mut pos = 0usize;
             while let Some((ds, de)) = find_kw_span(&out[pos..], &["DROP", "CHECK"]) {
@@ -927,6 +1050,7 @@ fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
                 out.replace_range(as_..ae, "DROP CONSTRAINT");
                 pos = as_ + "DROP CONSTRAINT".len();
             }
+            out = rewrite_alter_table_options(&out);
         }
         // Rewrite ALL `LOCK IN SHARE MODE` -> `FOR SHARE` outside quotes/comments
         {

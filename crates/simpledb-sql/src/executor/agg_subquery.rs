@@ -53,9 +53,9 @@ fns! {
                     && let Some(ci) = try_resolve_col(sub, sc)
                     && !grouped_cols.contains(&ci)
                 {
-                    return Err(sem_err!(
+                    return Err(DbError::OnlyFullGroupBy(format!(
                         "Expression '{sub}' is not in GROUP BY clause and contains nonaggregated column '{sub}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
-                    ));
+                    )));
                 }
                 Ok(true)
             })
@@ -1331,9 +1331,12 @@ fns! {
         let (mut star, mut exprs) = (false, Vec::new());
         for it in &sel.projection { if let Some(e) = select_item_expr(it) { exprs.push(e); } else { star = true; } }
         for t in &sel.from {
-            if matches!(t.relation, Tf::NestedJoin { .. }) { star = true; }
+            if matches!(t.relation, Tf::NestedJoin { .. }) || is_correlated_factor(&t.relation) { star = true; }
             for j in &t.joins {
-                if matches!(j.relation, Tf::NestedJoin { .. }) || join_using_cols(&j.join_operator).is_some() {
+                if matches!(j.relation, Tf::NestedJoin { .. })
+                    || is_correlated_factor(&j.relation)
+                    || join_using_cols(&j.join_operator).is_some()
+                {
                     star = true;
                 }
                 if let Some(on_e) = join_kind_and_on(&j.join_operator).1 {

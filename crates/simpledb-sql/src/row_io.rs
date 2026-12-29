@@ -345,6 +345,11 @@ pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<E>> => {
 };
 // BUG-39d: column-aware cast supporting CI ENUM matching, CHAR(N) trailing-space trim,
 // TIMESTAMP session timezone conversion, TIME_TRUNCATE_FRACTIONAL & non-strict SQL mode.
+pub(crate) fn is_unsigned_declared(col: &Col) -> bool => {
+    let Some(decl) = col.declared_type.as_deref() else { return false; };
+    let u = decl.to_ascii_uppercase();
+    u.contains("UNSIGNED") || u.contains("ZEROFILL")
+};
 pub(crate) fn is_char_col(col: &Col) -> bool => {
     let Some(dt) = col.declared_type.as_deref() else { return false; };
     let u = dt.trim().to_ascii_uppercase();
@@ -408,7 +413,24 @@ pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
         }
         return Ok(casted);
     }
-    val.cast_to_with_options(&col.data_type, trunc)
+    let out = val.cast_to_with_options(&col.data_type, trunc)?;
+    if matches!(col.data_type, DT::Float | DT::Double | DT::Decimal { .. }) && is_unsigned_declared(col) {
+        let neg = match &out {
+            D::Float64(f) => *f < 0.0,
+            D::Decimal(d) => d.is_sign_negative() && !d.is_zero(),
+            D::WideDecimal(w) => w.sign() == bigdecimal::num_bigint::Sign::Minus && !bigdecimal::Zero::is_zero(w.as_ref()),
+            _ => false,
+        };
+        if neg {
+            return Err(DbError::DataOutOfRange(format!("unsigned column '{}' cannot be negative", col.name)));
+        }
+        return Ok(match out {
+            D::Float64(f) if f == 0.0 => D::Float64(0.0),
+            D::Decimal(mut d) if d.is_zero() => { d.set_sign_positive(true); D::Decimal(d) }
+            other => other,
+        });
+    }
+    Ok(out)
 };
 pub fn generated_col_eval_order(cols: &[Col]) -> DbResult<Vec<usize>> => {
     let gcols: Vec<_> = (0..cols.len()).filter(|&i| cols[i].generated.is_some()).collect();

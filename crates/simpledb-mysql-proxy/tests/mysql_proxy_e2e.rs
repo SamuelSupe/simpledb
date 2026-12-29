@@ -1294,7 +1294,7 @@ async fn e2e_transactions_autocommit_savepoints_and_disconnect_rollback() {
     ));
     assert!(matches!(
         c1.query("INSERT INTO accounts VALUES (4, 400)").await,
-        QueryOutcome::Err { code: 1290, .. }
+        QueryOutcome::Err { code: 1792, .. }
     ));
     assert!(matches!(
         c1.query("ROLLBACK").await,

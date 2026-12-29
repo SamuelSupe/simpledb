@@ -497,7 +497,7 @@ fn resolve_insert_targets_and_provided(
     Some((targets, provided))
 }
 
-type BatchInsertTargets = (Vec<usize>, Vec<(usize, D)>);
+type BatchInsertTargets = (Vec<usize>, Vec<bool>, Vec<(usize, D)>);
 
 fn resolve_batch_targets_and_defaults(
     schema: &Schema,
@@ -513,7 +513,7 @@ fn resolve_batch_targets_and_defaults(
             missing_defaults.push((i, default_column_value(col)?));
         }
     }
-    Ok(Some((targets, missing_defaults)))
+    Ok(Some((targets, provided, missing_defaults)))
 }
 
 fn build_single_insert_row(
@@ -742,7 +742,7 @@ pub(crate) async fn execute_fast_write(
             let Some(row) = build_single_insert_row(&schema, &targets, &provided, values, params)? else {
                 return Ok(None);
             };
-            validate_row(&schema, &row)?;
+            validate_insert_row(&schema, &row, &provided)?;
             let epk = encode_table_pk_suffix(&schema, &row);
             let row_key = ctx.row_key(schema.table_id, &epk);
             let conditional = !schema.has_implicit_rowid
@@ -1149,7 +1149,7 @@ pub(crate) async fn try_execute_fast_single_write_direct(
             {
                 return Ok(None);
             }
-            validate_row(&schema, &row)?;
+            validate_insert_row(&schema, &row, &provided)?;
             let epk = encode_table_pk_suffix(&schema, &row);
             let row_key = simpledb_common::codec::encode_row_key_from_pk_bytes(
                 tid,
@@ -1561,7 +1561,7 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
     catalog.table_locks.check(tid, eff_db, &batch.table, true)?;
     tenant.check_privilege(eff_db, Some(&batch.table), P::Insert)?;
     let has_gen = schema.has_generated_columns();
-    let Some((targets, missing_defaults)) =
+    let Some((targets, provided, missing_defaults)) =
         resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len())?
     else {
         return Ok(None);
@@ -1608,7 +1608,7 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
         {
             return Ok(None);
         }
-        validate_row(&schema, &row)?;
+        validate_insert_row(&schema, &row, &provided)?;
         if pk_cols.iter().any(|&pi| row[pi].is_null()) {
             return Err(DbError::NotNullViolation("PRIMARY".into()));
         }
@@ -1704,7 +1704,7 @@ pub(crate) async fn execute_fast_batch_insert(
         return Ok(None);
     }
     let has_gen = schema.has_generated_columns();
-    let Some((targets, missing_defaults)) =
+    let Some((targets, provided, missing_defaults)) =
         resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len())?
     else {
         return Ok(None);
@@ -1732,7 +1732,7 @@ pub(crate) async fn execute_fast_batch_insert(
                 .iter()
                 .any(|v| datum_exceeds_inline(v, schema.blob_inline_threshold_bytes));
         }
-        validate_row(&schema, &row)?;
+        validate_insert_row(&schema, &row, &provided)?;
         if pk_cols.iter().any(|&pi| row[pi].is_null()) {
             return Err(DbError::NotNullViolation("PRIMARY".into()));
         }

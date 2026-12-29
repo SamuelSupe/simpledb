@@ -15,7 +15,18 @@ macro_rules! define_db_errors {
         impl DbError {
             fn meta(&self) -> (u16, &'static str, u16, bool) {
                 match self { $( define_db_errors!(@p $v $( ( $ty ) )? $( { $( $fn ),* } )?) => ($e, $st, $h, $r), )* } }
-            pub fn mysql_errno(&self) -> u16 { self.meta().0 } pub fn sql_state(&self) -> &'static str { self.meta().1 }
+            pub fn mysql_errno(&self) -> u16 {
+                match self {
+                    Self::SqlSignal { errno, .. } => *errno,
+                    _ => self.meta().0,
+                }
+            }
+            pub fn sql_state(&self) -> &str {
+                match self {
+                    Self::SqlSignal { sql_state, .. } => sql_state.as_ref(),
+                    _ => self.meta().1,
+                }
+            }
             pub fn http_status(&self) -> u16 { self.meta().2 } pub fn is_retryable(&self) -> bool { self.meta().3 }
             pub fn is_outcome_unknown(&self) -> bool { matches!(self, Self::CommitOutcomeUnknown(_)) }
             pub fn metric_category(&self) -> &'static str {
@@ -24,7 +35,8 @@ macro_rules! define_db_errors {
                     Self::SemanticError(_) | Self::ColumnNotFound(_) | Self::SavepointNotFound(_)
                     | Self::UnknownCollation(_) | Self::IllegalMixOfCollations(_) | Self::UnknownTimeZone(_)
                     | Self::UnknownSystemVariable(_) | Self::ColumnCountMismatch(_) | Self::AmbiguousColumn(_)
-                    | Self::SubqueryMoreThanOneRow | Self::DuplicateColumn(_) => "semantic",
+                    | Self::SubqueryMoreThanOneRow | Self::DuplicateColumn(_)
+                    | Self::OnlyFullGroupBy(_) | Self::SqlSignal { .. } => "semantic",
                     Self::TypeError(_) | Self::DivisionByZero | Self::DataOutOfRange(_) | Self::DataTooLong(_)
                     | Self::InvalidJson(_) => "type_error",
                     Self::DatabaseNotFound(_) | Self::TableNotFound(_) | Self::IndexNotFound(_)
@@ -115,4 +127,6 @@ ColumnCountMismatch(String) => ("column count doesn't match value count: {0}", 1
 AmbiguousColumn(String) => ("column '{0}' is ambiguous", 1052, "23000", 400, false),
 SubqueryMoreThanOneRow => ("subquery returns more than 1 row", 1242, "21000", 400, false),
 DuplicateColumn(String) => ("duplicate column name '{0}'", 1060, "42S21", 400, false),
-KeyNotFound(String) => ("key '{0}' doesn't exist in table", 1176, "42000", 400, false), }
+KeyNotFound(String) => ("key '{0}' doesn't exist in table", 1176, "42000", 400, false),
+OnlyFullGroupBy(String) => ("{0}", 1055, "42000", 400, false),
+SqlSignal { errno: u16, sql_state: Box<str>, message: Box<str> } => ("{message}", 1644, "45000", 400, false), }

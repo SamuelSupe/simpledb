@@ -746,7 +746,7 @@ impl Datum {
             DataType::Varchar(_) | DataType::Text => {
                 let s = match self { Self::Jsonb(j) => j.as_ref().unquote(), o => o.to_string_lossy().unwrap_or_default() };
                 if let DataType::Varchar(Some(lim)) = ty {
-                    let ok = s.chars().count() <= *lim as usize; ensure!(ok => oor(format!("string exceeds VARCHAR({lim})")));
+                    let ok = s.chars().count() <= *lim as usize; ensure!(ok => DbError::DataTooLong(format!("string exceeds VARCHAR({lim})")));
                 }
                 Ok(Self::String(s))
             }

@@ -1,6 +1,7 @@
 use crate::config::{ProxyError as E, ProxyResult as Res, ensure};
 use simpledb_common::{
-    Collation, ColumnMeta, Datum as D, IsolationLevel as Iso, TimeZoneSpec, parse_time_zone,
+    Collation, ColumnMeta, Datum as D, IsolationLevel as Iso, SqlWarning, TimeZoneSpec,
+    parse_time_zone,
 };
 use sqlparser::{dialect::MySqlDialect, parser::Parser};
 use std::borrow::Cow;
@@ -16,7 +17,7 @@ pub const UP_NO_BATCH: u8 = 32;
 type LocalRs = (Vec<ColumnMeta>, Vec<Vec<D>>);
 
 const DEF_STR: &str = "version_comment=SimpleDB MySQL-Compatible Proxy|sql_mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION|version_compile_os=Linux|version_compile_machine=x86_64|license=Apache-2.0|system_time_zone=UTC|time_zone=UTC|character_set_server=utf8mb4|character_set_database=utf8mb4|character_set_system=utf8mb4|character_set_filesystem=binary|character_set_client=utf8mb4|character_set_connection=utf8mb4|character_set_results=utf8mb4|collation_server=utf8mb4_general_ci|collation_database=utf8mb4_general_ci|collation_connection=utf8mb4_general_ci|default_collation_for_utf8mb4=utf8mb4_general_ci|init_connect=|default_storage_engine=SimpleDB|storage_engine=SimpleDB|query_cache_type=OFF|gtid_mode=OFF|gtid_executed=|gtid_purged=|binlog_format=ROW|innodb_version=8.4.4";
-const DEF_INT: &str = "lower_case_table_names=1|auto_increment_increment=1|auto_increment_offset=1|performance_schema=0|sql_auto_is_null=0|query_cache_size=0|net_buffer_length=16384|div_precision_increment=4|net_write_timeout=60|net_read_timeout=30|foreign_key_checks=1|unique_checks=1|sql_notes=1|sql_quote_show_create=1|sql_big_selects=1|sql_buffer_result=0|sql_safe_updates=0|sql_log_bin=0|sql_warnings=0|sql_require_primary_key=0|max_execution_time=30000|wait_timeout=0|interactive_timeout=0|read_only=0|super_read_only=0|innodb_read_only=0|warning_count=0|error_count=0|log_bin=0|max_connections=1000|innodb_lock_wait_timeout=50|group_concat_max_len=1024|explicit_defaults_for_timestamp=1|server_id=1";
+const DEF_INT: &str = "lower_case_table_names=1|auto_increment_increment=1|auto_increment_offset=1|performance_schema=0|sql_auto_is_null=0|query_cache_size=0|net_buffer_length=16384|div_precision_increment=4|net_write_timeout=60|net_read_timeout=30|foreign_key_checks=1|unique_checks=1|information_schema_stats_expiry=86400|sql_notes=1|sql_quote_show_create=1|sql_big_selects=1|sql_buffer_result=0|sql_safe_updates=0|sql_log_bin=0|sql_warnings=0|sql_require_primary_key=0|max_execution_time=30000|wait_timeout=0|interactive_timeout=0|read_only=0|super_read_only=0|innodb_read_only=0|warning_count=0|error_count=0|log_bin=0|max_connections=1000|innodb_lock_wait_timeout=50|group_concat_max_len=1024|explicit_defaults_for_timestamp=1|server_id=1";
 const READONLY_VARS: &[&str] = &[
     "version",
     "version_comment",
@@ -49,6 +50,7 @@ const READONLY_VARS: &[&str] = &[
     "innodb_read_only",
 ];
 const COMPAT_SESSION_HINTS: &[&str] = &[
+    "information_schema_stats_expiry",
     "sql_quote_show_create",
     "sql_notes",
     "sql_auto_is_null",
@@ -81,7 +83,7 @@ const COMPAT_SESSION_HINTS: &[&str] = &[
     "last_insert_id",
     "timestamp",
 ];
-const OVERLAY: &str = "version|version_comment|autocommit|transaction_isolation|tx_isolation|sql_mode|time_zone|system_time_zone|max_allowed_packet|character_set_client|character_set_connection|character_set_results|collation_connection|foreign_key_checks|innodb_lock_wait_timeout|group_concat_max_len|gtid_mode|gtid_executed|gtid_purged|innodb_version|max_connections|log_bin|binlog_format|explicit_defaults_for_timestamp|default_collation_for_utf8mb4|character_set_database|collation_database|hostname|port|server_id|sql_require_primary_key";
+const OVERLAY: &str = "version|version_comment|autocommit|transaction_isolation|tx_isolation|sql_mode|time_zone|system_time_zone|max_allowed_packet|character_set_client|character_set_connection|character_set_results|collation_connection|foreign_key_checks|unique_checks|information_schema_stats_expiry|innodb_lock_wait_timeout|group_concat_max_len|gtid_mode|gtid_executed|gtid_purged|innodb_version|max_connections|log_bin|binlog_format|explicit_defaults_for_timestamp|default_collation_for_utf8mb4|character_set_database|collation_database|hostname|port|server_id|sql_require_primary_key";
 const LFN: &str =
     "DATABASE|SCHEMA|USER|VERSION|ROW_COUNT|SESSION_USER|SYSTEM_USER|CURRENT_USER|CONNECTION_ID";
 const DDL_KW: &[&str] = &["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "ANALYZE"];
@@ -246,6 +248,7 @@ pub struct StagedSet {
     pub innodb_lock_wait_timeout: Option<u64>,
     pub group_concat_max_len: Option<u64>,
     pub pending_user_evals: Vec<(String, String)>,
+    pub warnings: Vec<SqlWarning>,
     deltas: Vec<(String, Option<D>)>,
     new_bag_bytes: usize,
     new_user_var_count: usize,
@@ -404,6 +407,7 @@ impl SessionVars {
             innodb_lock_wait_timeout: None,
             group_concat_max_len: None,
             pending_user_evals: Vec::new(),
+            warnings: Vec::new(),
             deltas: Vec::new(),
             new_bag_bytes: self.bag_bytes,
             new_user_var_count: self.user_var_count,
@@ -557,15 +561,17 @@ impl SessionVars {
                 }
                 "unique_checks" => {
                     let on = def || to_bool(&val)?;
-                    ensure!(
-                        on,
-                        E::mysql(1235, "42000", "SET unique_checks = 0 is not supported")
-                    );
+                    if !on {
+                        out.warnings.push(SqlWarning::note(
+                            1235,
+                            "SET unique_checks = 0 accepted as compatibility no-op; unique constraints remain enforced",
+                        ));
+                    }
                     stage_bag_put(
                         self,
                         &mut out,
                         key,
-                        Some(D::Int64(1)),
+                        Some(D::Int64(i64::from(on))),
                         max_user_vars,
                         max_user_vars_bytes,
                     )?;
@@ -1339,7 +1345,11 @@ pub fn validate_prepared_sql(sql: &str) -> Res<A> {
                 let u = rest.to_ascii_uppercase();
                 let ex_ddl = "TRIGGER|INDEX|INVERTED|VECTOR|PARTITION|GLOBAL|DROP CHECK"
                     .split('|')
-                    .any(|k| u.contains(k));
+                    .any(|k| u.contains(k))
+                    || (ci(w1, "ALTER")
+                        && "COMMENT|ENGINE|CHARSET|CHARACTER|COLLATE|ROW_FORMAT|DISABLE|ENABLE|CONVERT|FORCE"
+                            .split('|')
+                            .any(|k| u.contains(k)));
                 let ex_expr = u.contains("MEMBER OF")
                     || u.contains("FILTER")
                     || u.contains(" MOD ")
@@ -2507,8 +2517,10 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
                 }
             }
             if tok.len() >= 4 && follows_paren {
-                if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK"]) {
+                if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"]) {
                     (sess, wr) = (true, true);
+                } else if eq_any(word_slice, &["IS_FREE_LOCK", "IS_USED_LOCK"]) {
+                    sess = true;
                 } else if ci(word_slice, "LAST_INSERT_ID") {
                     let after_p = strip_comments(&after[i..])
                         .strip_prefix('(')

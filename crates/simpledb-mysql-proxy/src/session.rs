@@ -1443,9 +1443,16 @@ impl ConnState {
                 if staged.commit_tx && (self.tx.is_some() || self.pending_tx.is_some()) {
                     self.end_tx(true).await?;
                 }
+                let set_warnings = std::mem::take(&mut staged.warnings);
                 self.vars.apply_staged(staged);
                 self.io.w.tz = self.vars.tz_spec.clone();
-                self.clear_diagnostics();
+                if set_warnings.is_empty() {
+                    self.clear_diagnostics();
+                } else {
+                    self.vars.warning_count = set_warnings.len() as u64;
+                    self.vars.error_count = 0;
+                    self.last_warnings = set_warnings;
+                }
                 ok_db = Some(None);
             }
             A::LocalSelect => match self.vars.eval_local_select(sql, ps)? {

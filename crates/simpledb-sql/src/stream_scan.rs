@@ -157,19 +157,33 @@ fn build_scope_and_cols(schema: &TableSchema, table_alias: Option<&str>, project
     let scope = crate::row_io::table_scope(schema, table_alias); let eff_name = table_alias.unwrap_or(&schema.name);
     let (mut projs, mut cols) = (Vec::new(), Vec::new()); let push_all = |projs: &mut Vec<StreamProj>, cols: &mut Vec<ColumnMeta>| {
         projs.push(StreamProj::AllVisible);
-        cols.extend(schema.visible_columns().into_iter().map(|(_, c)| ColumnMeta::simple(c.name.clone(), c.data_type.to_string())));
+        cols.extend(
+            schema
+                .visible_columns()
+                .into_iter()
+                .map(|(i, c)| crate::expr::schema_col_meta(schema, i, Some(eff_name), c.name.clone())),
+        );
     }; for item in projection {
         match item {
             SelectItem::Wildcard(_) => push_all(&mut projs, &mut cols),
             SelectItem::QualifiedWildcard(sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n), _)
                 if crate::expr::object_name_last(n).eq_ignore_ascii_case(eff_name) => push_all(&mut projs, &mut cols),
             SelectItem::UnnamedExpr(e) => {
-                projs.push(compile_proj_expr(e, &scope)?); let (name, data_type) = infer_expr_col(e, schema);
-                cols.push(ColumnMeta::simple(name, data_type));
+                projs.push(compile_proj_expr(e, &scope)?);
+                if let Some(ci) = crate::expr::try_resolve_col(e, &scope) {
+                    cols.push(crate::expr::schema_col_meta(schema, ci, Some(eff_name), schema.columns[ci].name.clone()));
+                } else {
+                    let (name, data_type) = infer_expr_col(e, schema);
+                    cols.push(ColumnMeta::simple(name, data_type));
+                }
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 projs.push(compile_proj_expr(expr, &scope)?);
-                cols.push(ColumnMeta::simple(alias.value.clone(), infer_expr_col(expr, schema).1));
+                if let Some(ci) = crate::expr::try_resolve_col(expr, &scope) {
+                    cols.push(crate::expr::schema_col_meta(schema, ci, Some(eff_name), alias.value.clone()));
+                } else {
+                    cols.push(ColumnMeta::simple(alias.value.clone(), infer_expr_col(expr, schema).1));
+                }
             }
             _ => return None,
         }
@@ -181,7 +195,7 @@ fn infer_expr_col(mut expr: &Expr, schema: &TableSchema) -> (String, String) {
     while let Expr::Nested(inner) = expr { expr = inner; }
     let col_str = match expr { Expr::Identifier(id) => Some(id.value.as_str()), Expr::CompoundIdentifier(p) => p.last().map(|x| x.value.as_str()), _ => None };
     if let Some(name) = col_str {
-        if let Some(i) = schema.column_index(name) { let c = &schema.columns[i]; return (c.name.clone(), c.data_type.to_string()); }
+        if let Some(i) = schema.column_index(name) { let c = &schema.columns[i]; return (c.name.clone(), c.sql_type()); }
         return (name.to_owned(), "ANY".into());
     }
     (expr.to_string(), "ANY".into())

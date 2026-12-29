@@ -39,8 +39,8 @@ pub(super) fn cast_column_dml(val: &D, col: &Col) -> Res<D> {
         if u.contains("UNSIGNED") || u.contains("ZEROFILL") {
             let neg = match &out {
                 D::Float64(f) => *f < 0.0,
-                D::Decimal(d) => d.is_sign_negative(),
-                D::WideDecimal(w) => w.sign() == bigdecimal::num_bigint::Sign::Minus,
+                D::Decimal(d) => d.is_sign_negative() && !d.is_zero(),
+                D::WideDecimal(w) => w.sign() == bigdecimal::num_bigint::Sign::Minus && !bigdecimal::Zero::is_zero(w.as_ref()),
                 _ => false,
             };
             if neg {
@@ -439,7 +439,7 @@ afns! {
                                 None => cast_column_dml(&default_column_value(&schema.columns[*i])?, &schema.columns[*i])?,
                             };
                         }
-                        validate_row(&schema, &row)?;
+                        validate_insert_row(&schema, &row, &prov_tmpl)?;
                         if pk_cols.iter().any(|&pi| row[pi].is_null()) {
                             return Err(DbError::NotNullViolation("PRIMARY".into()));
                         }
@@ -533,7 +533,7 @@ afns! {
                     let mut row_aff = 0u64;
                     let mut pre_epk: Option<Bytes> = None;
                     if replace_into {
-                        validate_row(&schema, &row)?; let mut cpks: Vec<Bytes> = rm.conflict(tx, &row, false).await?.into_iter()
+                        validate_insert_row(&schema, &row, &prov_tmpl)?; let mut cpks: Vec<Bytes> = rm.conflict(tx, &row, false).await?.into_iter()
                             .map(|(p, _)| p).collect();
                         for upk in find_all_unique_conflict_pks(ctx, tx, &schema, &row).await? { if !cpks.contains(&upk) { cpks.push(upk); } }
                         for cpk in cpks { if let Some(old) = rm.reload(tx, &cpk).await? && rm.delete(tx, &cpk, old).await? { row_aff += 1; } }
@@ -543,7 +543,7 @@ afns! {
                             && schema.pk_col_indices().into_iter().all(|pi| !row[pi].is_null())
                             && row.iter().all(|v| !matches!(v, D::Jsonb(jb) if jb.len() > schema.blob_inline_threshold_bytes)) =>
                         {
-                            validate_row(&schema, &row)?;
+                            validate_insert_row(&schema, &row, &prov_tmpl)?;
                             let epk = encode_table_pk_suffix(&schema, &row);
                             let deferred = tx.defer_insert_if_supported(
                                 ctx.engine,
@@ -565,7 +565,7 @@ afns! {
                         let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
                         let changed = d.is_some() && upd != orig_or;
                         return Ok((u64::from(changed) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
-                    } else if pre_epk.is_none() { validate_row(&schema, &row)?; }
+                    } else if pre_epk.is_none() { validate_insert_row(&schema, &row, &prov_tmpl)?; }
                     let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
                     validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
                     rm.trig(tx, (TriggerTiming::After, TriggerEvent::Insert), None, Some(&mut row)).await?;

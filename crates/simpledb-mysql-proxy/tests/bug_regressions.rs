@@ -1125,7 +1125,7 @@ async fn bug13_tx_batch_no_double_exec_and_read_only_and_savepoint() {
         .query_multi("BEGIN; INSERT INTO b13 VALUES (1); COMMIT;")
         .await
         .expect_err("SET TRANSACTION READ ONLY must block write in BEGIN..COMMIT multi-stmt");
-    assert_eq!(err.0, 1290);
+    assert_eq!(err.0, 1792);
     // Clean up open interactive tx after error inside multi-stmt
     c.query("ROLLBACK").await.unwrap();
 
@@ -1228,7 +1228,7 @@ async fn bug15_trailing_and_inline_sql_comments_and_leading_cond_comment() {
         .query("INSERT INTO b15 VALUES (3)")
         .await
         .expect_err("READ ONLY must be preserved with inline/trailing comments");
-    assert_eq!(err.0, 1290);
+    assert_eq!(err.0, 1792);
     c.query("ROLLBACK /* done */").await.unwrap();
 
     // SET, USE, SELECT @@..., and leading comment before /*!40101 ... */
@@ -2822,7 +2822,7 @@ async fn bug_px1_explicit_begin_survives_statement_error_and_ro_enforcement() {
                             out_h,
                             Json(json!({
                                 "error": {
-                                    "code": 1290,
+                                    "code": 1792,
                                     "sql_state": "25006",
                                     "message": "cannot execute write in a read-only transaction"
                                 }
@@ -2890,18 +2890,18 @@ async fn bug_px1_explicit_begin_survives_statement_error_and_ro_enforcement() {
     );
     c.query("ROLLBACK").await.unwrap();
 
-    // Case B: START TRANSACTION READ ONLY + 1290 -> second INSERT MUST ALSO fail 1290!
+    // Case B: START TRANSACTION READ ONLY + 1792 -> second INSERT MUST ALSO fail 1792!
     c.query("START TRANSACTION READ ONLY").await.unwrap();
     let err1 = c
         .query("INSERT INTO t VALUES (2, 'ro1')")
         .await
-        .expect_err("first RO write must fail 1290");
-    assert_eq!(err1.0, 1290);
+        .expect_err("first RO write must fail 1792");
+    assert_eq!(err1.0, 1792);
     let err2 = c
         .query("INSERT INTO t VALUES (3, 'ro2')")
         .await
-        .expect_err("BUG-PX-1: second write after 1290 bypassed READ ONLY transaction!");
-    assert_eq!(err2.0, 1290);
+        .expect_err("BUG-PX-1: second write after 1792 bypassed READ ONLY transaction!");
+    assert_eq!(err2.0, 1792);
     c.query("ROLLBACK").await.unwrap();
 
     // Case C: Implicit `autocommit = 0` first-statement error clears `pending_tx` (MEDIUM-4).

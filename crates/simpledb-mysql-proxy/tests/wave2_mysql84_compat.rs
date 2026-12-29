@@ -5,7 +5,7 @@
 //! - `UNLOCK TABLES` preserving tx + `SAVEPOINT` (`mysqldump --single-transaction`), bad DDL syntax not committing tx, `1213` deadlock tx clear
 //! - Interceptor fixes: `SERIALIZABLE` -> `1235`, `SET time_zone` validation (`1298`) & `TIMESTAMP` TZ conversion (naive `DATETIME`),
 //!   `SET GLOBAL` -> `1227`, `@@GLOBAL.*` static defaults, `SET @var = <expr>` eval, `FROM DUAL`, `REPLACE(@@sql_mode, ...)`,
-//!   `SET max_allowed_packet` -> `1621`, `SET unique_checks=0` -> `1235`, unknown `SET` -> `1193`, driver sysvars,
+//!   `SET max_allowed_packet` -> `1621`, `SET unique_checks=0` -> OK+Note, unknown `SET` -> `1193`, driver sysvars,
 //!   `SERVER_STATUS_NO_BACKSLASH_ESCAPES`, `SRV_CAPS` (`CLIENT_LOCAL_FILES` on, `CLIENT_PS_MULTI_RESULTS` off), `CLIENT_FOUND_ROWS`, `SHOW WARNINGS`
 //! - `COM_CHANGE_USER` (`0x11`), `COM_STMT_FETCH` (`0x1C`) + `CURSOR_TYPE_READ_ONLY`, `COM_PROCESS_KILL` (`0x0C`), `LOAD DATA LOCAL INFILE` (`0xFB`)
 //! - Partitioned table dump (`POST /v1/dump/sessions` + scan)
@@ -877,19 +877,38 @@ async fn wave2_interceptor_tz_global_serializable_user_vars_sysvars_and_found_ro
     assert_eq!(rows[0][1].as_deref(), Some("1"));
     c.query("SET SESSION autocommit = 1").await.unwrap();
 
-    // 3. Read-only max_allowed_packet (1621), unique_checks=0 (1235), unknown SET (1193), compat allowlist OK.
+    // 3. Read-only max_allowed_packet (1621), unique_checks=0 (safe compat no-op + Note warning), unknown SET (1193), compat allowlist OK.
     assert_eq!(
         c.query("SET SESSION max_allowed_packet = 1048576").await.unwrap_err().0,
         1621
     );
-    assert_eq!(
-        c.query("SET unique_checks = 0").await.unwrap_err().0,
-        1235
+    c.query("/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */")
+        .await
+        .unwrap();
+    let (_, _, warns) = c.query("SHOW WARNINGS").await.unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|r| r.get(1).and_then(|v| v.as_deref()) == Some("1235")),
+        "expected Note(1235) for unique_checks=0, got {warns:?}"
     );
+    c.query("/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */")
+        .await
+        .unwrap();
+    let (_, _, rows) = c.query("SELECT @@unique_checks").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
     assert_eq!(
         c.query("SET totally_unknown_var_xyz = 1").await.unwrap_err().0,
         1193
     );
+    c.query("/*!80000 SET SESSION information_schema_stats_expiry=0 */")
+        .await
+        .unwrap();
+    let (_, _, rows) = c
+        .query("SELECT @@information_schema_stats_expiry")
+        .await
+        .unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("0"));
     c.query("SET SQL_NOTES = 0, SQL_QUOTE_SHOW_CREATE = 1")
         .await
         .unwrap();
@@ -1343,6 +1362,127 @@ async fn wave2_change_user_cursors_kill_and_load_data_local() {
     assert_eq!(waiter_task.await.unwrap(), vec![vec![Some("1".into())]]);
 
     c_found.quit().await;
+    c.quit().await;
+    proxy.shutdown().await;
+    primary.shutdown().await;
+}
+
+/// End-to-end wire verification of all 11 live MySQL 8.4 verification fixes over real proxy + server.
+#[tokio::test]
+async fn wave3_live_proxy_11_bug_regressions() {
+    let (primary, proxy) = start_primary_and_proxy(|_| {}).await;
+
+    // Bug 5: Fresh connections executing IS_FREE_LOCK / IS_USED_LOCK / RELEASE_ALL_LOCKS as query #1!
+    for q in [
+        "SELECT IS_FREE_LOCK('fresh_k')",
+        "SELECT IS_USED_LOCK('fresh_k')",
+        "SELECT RELEASE_ALL_LOCKS()",
+    ] {
+        let mut fresh = WireClient::connect(proxy.addr, "root", "", Some("default"), 0, true)
+            .await
+            .unwrap();
+        let (_, _, rows) = fresh.query(q).await.unwrap_or_else(|e| panic!("{q} failed on fresh conn: {e:?}"));
+        assert_eq!(rows.len(), 1);
+        fresh.quit().await;
+    }
+
+    let mut c = WireClient::connect(proxy.addr, "root", "", Some("default"), 0, true)
+        .await
+        .unwrap();
+
+    // Bug 1 & 3: mysqldump query #1 (`information_schema_stats_expiry`), `UNIQUE_CHECKS=0/1`, `LOCK TABLES READ LOCAL`
+    c.query("/*!80000 SET SESSION information_schema_stats_expiry=0 */").await.unwrap();
+    c.query("/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */").await.unwrap();
+    c.query("/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */").await.unwrap();
+
+    // Bug 2: SHOW CREATE TABLE <view> returns 4 cols
+    c.query("CREATE TABLE p_src (id INT PRIMARY KEY, a INT NOT NULL, ch CHAR(5), vc VARCHAR(5))").await.unwrap();
+    c.query("INSERT INTO p_src VALUES (1, 10, 'abc  ', 'ok'), (2, 20, 'xy', 'hi')").await.unwrap();
+    c.query("CREATE VIEW v_p_src AS SELECT id, a FROM p_src").await.unwrap();
+    let (_, _, _, cols_v, rows_v) = c.query_raw("SHOW CREATE TABLE v_p_src").await.unwrap();
+    assert_eq!(cols_v.len(), 4);
+    assert_eq!(cols_v[0].name, "View");
+    assert_eq!(rows_v.len(), 1);
+
+    // Bug 3b: LOCK TABLES ... READ LOCAL
+    c.query("LOCK TABLES p_src READ LOCAL").await.unwrap();
+    let (_, _, rows) = c.query("SELECT COUNT(*) FROM p_src").await.unwrap();
+    assert_eq!(rows[0][0].as_deref(), Some("2"));
+    c.query("UNLOCK TABLES").await.unwrap();
+
+    // Bug 4: SHOW TRIGGERS & SHOW CREATE TRIGGER emit `; END` and restore cleanly
+    c.query("CREATE TABLE p_log (msg VARCHAR(64))").await.unwrap();
+    c.query("CREATE TRIGGER trg_p AFTER INSERT ON p_src FOR EACH ROW BEGIN INSERT INTO p_log (msg) VALUES (CONCAT('id:', NEW.id)); END").await.unwrap();
+    let (_, _, st_rows) = c.query("SHOW TRIGGERS").await.unwrap();
+    assert!(st_rows[0][3].as_deref().unwrap().ends_with("; END"));
+    let (_, _, sct_rows) = c.query("SHOW CREATE TRIGGER trg_p").await.unwrap();
+    let dumped_trg = sct_rows[0][2].as_deref().unwrap().to_owned();
+    assert!(dumped_trg.ends_with("; END"));
+    c.query("DROP TRIGGER trg_p").await.unwrap();
+    c.query(&dumped_trg).await.unwrap();
+
+    // Bug 6: FROM-less LATERAL over wire
+    let (_, _, lat_rows) = c
+        .query("SELECT s.id, d.doubled FROM p_src s, LATERAL (SELECT s.a * 2 AS doubled) d ORDER BY s.id")
+        .await
+        .unwrap();
+    assert_eq!(
+        lat_rows,
+        vec![
+            vec![Some("1".into()), Some("20".into())],
+            vec![Some("2".into()), Some("40".into())],
+        ]
+    );
+
+    // Bug 7: ALTER TABLE options (including inside open tx)
+    c.query("ALTER TABLE p_src COMMENT='ok'").await.unwrap();
+    c.query("ALTER TABLE p_src ENGINE=InnoDB").await.unwrap();
+    c.query("ALTER TABLE p_src DEFAULT CHARSET=utf8mb4").await.unwrap();
+    c.query("BEGIN").await.unwrap();
+    c.query("ALTER TABLE p_src COLLATE=utf8mb4_0900_ai_ci").await.unwrap();
+
+    // Bug 8: FLOAT UNSIGNED & DECIMAL(5,2) UNSIGNED reject negatives with 1264 (22003)
+    c.query("CREATE TABLE p_uns (id INT PRIMARY KEY, fu FLOAT UNSIGNED, du DECIMAL(5,2) UNSIGNED)").await.unwrap();
+    let e_fu = c.query("INSERT INTO p_uns VALUES (1, -1.5, 1.00)").await.unwrap_err();
+    assert_eq!((e_fu.0, e_fu.1.as_str()), (1264, "22003"));
+    let e_du = c.query("INSERT INTO p_uns VALUES (2, 1.5, -0.01)").await.unwrap_err();
+    assert_eq!((e_du.0, e_du.1.as_str()), (1264, "22003"));
+
+    // Bug 9: Trigger SIGNAL SQLSTATE returns exact wire 1644 (45000)
+    c.query("CREATE TABLE p_sig (id INT PRIMARY KEY, v INT)").await.unwrap();
+    c.query("CREATE TRIGGER trg_p_sig BEFORE INSERT ON p_sig FOR EACH ROW BEGIN IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'neg'; END IF; END").await.unwrap();
+    let e_sig = c.query("INSERT INTO p_sig VALUES (1, -5)").await.unwrap_err();
+    assert_eq!((e_sig.0, e_sig.1.as_str()), (1644, "45000"));
+    assert_eq!(e_sig.2, "neg");
+
+    // Bug 10: ONLY_FULL_GROUP_BY returns wire 1055 (42000)
+    c.query("SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'").await.unwrap();
+    let e_ofgb = c.query("SELECT a, vc FROM p_src GROUP BY a").await.unwrap_err();
+    assert_eq!((e_ofgb.0, e_ofgb.1.as_str()), (1055, "42000"));
+
+    // Bug 11: CHAR(5) wire 0xFE (MYSQL_TYPE_STRING), 1364/1406/1792 errnos, and whole-second DATETIME formatting
+    let (_, _, _, cols_ch, rows_ch) = c.query_raw("SELECT ch, vc FROM p_src WHERE id = 1").await.unwrap();
+    assert_eq!(cols_ch[0].field_type, MYSQL_TYPE_STRING, "CHAR(5) must wire as 0xFE (MYSQL_TYPE_STRING)");
+    assert_eq!(cols_ch[1].field_type, MYSQL_TYPE_VAR_STRING, "VARCHAR(5) must wire as 0xFD");
+    assert_eq!(rows_ch[0][0].as_deref(), Some(b"abc".as_slice()));
+
+    let e_nodef = c.query("INSERT INTO p_src (id) VALUES (99)").await.unwrap_err();
+    assert_eq!((e_nodef.0, e_nodef.1.as_str()), (1364, "HY000"));
+    let e_long = c.query("INSERT INTO p_src VALUES (98, 1, 'a', '1234567890')").await.unwrap_err();
+    assert_eq!((e_long.0, e_long.1.as_str()), (1406, "22001"));
+    c.query("START TRANSACTION READ ONLY").await.unwrap();
+    let e_ro = c.query("INSERT INTO p_src VALUES (97, 1, 'a', 'b')").await.unwrap_err();
+    assert_eq!((e_ro.0, e_ro.1.as_str()), (1792, "25006"));
+    c.query("ROLLBACK").await.unwrap();
+
+    let (_, _, dt_rows) = c
+        .query("SELECT TIMESTAMPADD(HOUR, 2, '2026-01-01 10:00:00'), CONVERT_TZ('2026-01-01 10:00:00', 'UTC', '+08:00'), ADDTIME('2026-01-01 10:00:00', '01:00:00')")
+        .await
+        .unwrap();
+    assert_eq!(dt_rows[0][0].as_deref(), Some("2026-01-01 12:00:00"));
+    assert_eq!(dt_rows[0][1].as_deref(), Some("2026-01-01 18:00:00"));
+    assert_eq!(dt_rows[0][2].as_deref(), Some("2026-01-01 11:00:00"));
+
     c.quit().await;
     proxy.shutdown().await;
     primary.shutdown().await;

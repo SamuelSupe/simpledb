@@ -154,6 +154,7 @@ pub(crate) fn schema_col_meta(
     use simpledb_common::ColumnFlags as CF;
     let col = &schema.columns[ci];
     let (mut flags, collation_id) = data_type_flags_and_collation(&col.data_type, col.collation);
+    if crate::row_io::is_unsigned_declared(col) { flags |= CF::UNSIGNED; }
     if !col.nullable { flags |= CF::NOT_NULL; }
     if col.auto_increment { flags |= CF::AUTO_INCREMENT; }
     if schema.primary_key.iter().any(|k| k.eq_ignore_ascii_case(&col.name)) {
@@ -171,7 +172,7 @@ pub(crate) fn schema_col_meta(
     }
     simpledb_common::ColumnMeta {
         name: out_name.into(),
-        data_type: col.data_type.to_string(),
+        data_type: col.sql_type(),
         table: Some(table_alias.unwrap_or(&schema.name).to_owned()),
         org_table: Some(schema.name.clone()),
         org_name: Some(col.name.clone()),

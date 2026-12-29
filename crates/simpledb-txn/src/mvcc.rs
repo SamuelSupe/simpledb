@@ -285,7 +285,7 @@ impl Transaction {
         fn sync_hints() => if let Some(ref m) = self.meta { m.held_locks_hint.store(self.held_locks.len(), AO::Relaxed); m.staged_writes_hint.store(self.write_buffer.len(), AO::Relaxed); };
         fn find_sp(name: &str) -> DbResult<usize> => { let l = name.to_ascii_lowercase(); self.named_savepoints.iter().rposition(|(n, _)| *n == l).ok_or_else(|| DbError::SavepointNotFound(name.into())) };
         mut async fn stage(chk: Option<(&Arc<dyn StorageEngine>, &TenantScopedStorage)>, lm: &LockManager, k: Bytes, v: Option<Bytes>, baseline: Option<Lsn>) -> DbResult<()> => {
-            if self.read_only { return Err(DbError::ReadOnly); }
+            if self.read_only { return Err(DbError::ReadOnlyTx); }
             let first_write = !self.write_buffer.contains_key(&k);
             let recorded_baseline = if first_write && let Some((eng, _)) = chk {
                 let policy = IsolationPolicy::new(self.isolation);

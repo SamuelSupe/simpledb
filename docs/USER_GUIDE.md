@@ -488,7 +488,7 @@ SimpleDB 统一对外汇报 `8.4.4-SimpleDB-<version>`，在 SQL 方言、元数
 #### 3. MySQL 线协议 v10 Proxy 能力（`simpledb-mysql-proxy`）
 - **预处理语句与元数据**：`COM_STMT_PREPARE` 调用上游描述接口，在准备阶段校验表存在性（缺表即报 `1146`）并返回真实列数与丰富 `ColumnDefinition41` 元数据（含 `table`、`org_table`、`org_name`、`NOT_NULL`/`PRI_KEY`/`AUTO_INCREMENT`/`ENUM`/`BINARY` 标志位及排序规则 ID）；支持 `COM_STMT_FETCH` 服务端只读游标（桥接 `/v1/query/stream`）与 `COM_CHANGE_USER`。
 - **大数据与导入导出**：支持 `LOAD DATA LOCAL INFILE` 流式导入；通过 `SDQ1` 紧凑二进制协议上传参数消除 2 倍十六进制膨胀，干净支持 64 MiB 二进制 BLOB 参数（超限规范返回 `1153/08S01`）；完整支持 `mysqldump --single-transaction`（配合 Native `/v1/dump/sessions` 支持分区表快照导出）。
-- **会话行为与安全语义**：遵循握手 `CLIENT_FOUND_ROWS` 区分匹配行数与变更行数；端到端透传 `SET FOREIGN_KEY_CHECKS=0`、`SET time_zone`（严格校验 errno `1298`，`TIMESTAMP` 按时区换算而 `DATETIME` 保持无时区）、`SET innodb_lock_wait_timeout`、`SET group_concat_max_len` 与上游求值的 `@user_var`；拒绝 `SET GLOBAL`（`1227`）、`SET unique_checks=0`（`1235`）与未知系统变量（`1193`）；透传真实 `warning_count` 与 `SHOW WARNINGS`；语法错误的 DDL 不会在解析前误提交未决 DML。
+- **会话行为与安全语义**：遵循握手 `CLIENT_FOUND_ROWS` 区分匹配行数与变更行数；端到端透传 `SET FOREIGN_KEY_CHECKS=0`、`SET time_zone`（严格校验 errno `1298`，`TIMESTAMP` 按时区换算而 `DATETIME` 保持无时区）、`SET innodb_lock_wait_timeout`、`SET group_concat_max_len` 与上游求值的 `@user_var`；接受 `SET unique_checks=0|1`（作为安全兼容空操作并产生 `Note` 告警，LSM 唯一约束始终保持强校验以保障数据一致性并支持无修改 `mysqldump` 恢复）、`SET information_schema_stats_expiry` 与 `LOCK TABLES ... READ LOCAL`；拒绝 `SET GLOBAL`（`1227`）与未知系统变量（`1193`）；透传真实 `warning_count` 与 `SHOW WARNINGS`；语法错误的 DDL 不会在解析前误提交未决 DML。
 
 ### 5.8 云原生边界与明确不支持的特性（Cloud-Native Non-Goals）
 

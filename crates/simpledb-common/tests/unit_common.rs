@@ -577,10 +577,13 @@ fn mysql84_coercion_as_bool_tz_column_meta_warnings_and_errors() {
         (DbError::SubqueryMoreThanOneRow, 1242, "21000"),
         (DbError::DuplicateColumn("x".into()), 1060, "42S21"),
         (DbError::KeyNotFound("k".into()), 1176, "42000"),
+        (DbError::OnlyFullGroupBy("x".into()), 1055, "42000"),
+        (DbError::SqlSignal { errno: 1644, sql_state: "45000".into(), message: "neg".into() }, 1644, "45000"),
     ];
     for (err, errno, state) in cases {
         assert_eq!((err.mysql_errno(), err.sql_state()), (*errno, *state), "mismatch for {err:?}");
     }
+    assert!(std::mem::size_of::<DbError>() <= 48, "DbError grew to {} bytes", std::mem::size_of::<DbError>());
 }
 
 #[test]

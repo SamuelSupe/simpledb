@@ -948,14 +948,26 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
                 Some(D::Decimal(_) | D::WideDecimal(_)) => (0xF6, NUM_FLAG, 40, 6),
                 Some(D::Bytes(_)) => (0xFC, BLOB_FLAG | BINARY_FLAG, 65_535, 0),
                 Some(D::Date(_)) => (0x0A, BINARY_FLAG, 10, 0),
-                Some(D::Timestamp(_)) => (0x0C, BINARY_FLAG, 26, 6),
-                Some(D::Time(_)) => (MYSQL_TYPE_TIME, BINARY_FLAG, 17, 6),
+                Some(D::Timestamp(us)) => {
+                    if us.rem_euclid(1_000_000) == 0 {
+                        (0x0C, BINARY_FLAG, 19, 0)
+                    } else {
+                        (0x0C, BINARY_FLAG, 26, 6)
+                    }
+                }
+                Some(D::Time(us)) => {
+                    if us.rem_euclid(1_000_000) == 0 {
+                        (MYSQL_TYPE_TIME, BINARY_FLAG, 10, 0)
+                    } else {
+                        (MYSQL_TYPE_TIME, BINARY_FLAG, 17, 6)
+                    }
+                }
                 Some(D::Jsonb(_)) => (0xF5, BLOB_FLAG, u32::MAX, 0),
                 _ => (0xFD, 0, 1020, 0),
             };
             cur = match cur {
                 None => Some(n),
-                Some(p) if (p.0, p.1) == (n.0, n.1) => Some(p),
+                Some(p) if (p.0, p.1) == (n.0, n.1) => Some((p.0, p.1, p.2.max(n.2), p.3.max(n.3))),
                 Some((0x08, ..)) if n.0 == 0x05 => Some(n),
                 Some(p @ (0x05, ..)) if n.0 == 0x08 => Some(p),
                 _ => return (0xFD, 0, 1020, 0),
@@ -963,7 +975,7 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
         }
         return cur.unwrap_or((0x06, 0, 0, 0));
     }
-    let u = contains_ascii_ci(trimmed, b"UNSIGNED");
+    let u = contains_ascii_ci(trimmed, b"UNSIGNED") || contains_ascii_ci(trimmed, b"ZEROFILL");
     let (head, rest) = trimmed.split_once('(').unwrap_or((trimmed, ""));
     let base = head.split_whitespace().next().unwrap_or("");
     let arg = rest.split_once(')').map_or("", |x| x.0);
@@ -1024,7 +1036,10 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
         };
         let fl = BINARY_FLAG | (u16::from(is_ts) * TIMESTAMP_FLAG);
         (ft, fl, 19 + u32::from(f > 0) * (1 + u32::from(f)), f)
-    } else if base.eq_ignore_ascii_case("CHAR") || base.eq_ignore_ascii_case("NCHAR") {
+    } else if base.eq_ignore_ascii_case("CHAR")
+        || base.eq_ignore_ascii_case("NCHAR")
+        || (base.eq_ignore_ascii_case("CHARACTER") && !contains_ascii_ci(trimmed, b"VARYING"))
+    {
         (MYSQL_TYPE_STRING, 0, n1.unwrap_or(1).saturating_mul(4), 0)
     } else if base.eq_ignore_ascii_case("BINARY") {
         (MYSQL_TYPE_STRING, BINARY_FLAG, n1.unwrap_or(1), 0)

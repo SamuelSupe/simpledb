@@ -142,9 +142,9 @@ async fn test_v16_sql_dml_ddl_fk_indexes_triggers_and_locking() {
     .unwrap(); sql.execute(&tc, qopt(None), "INSERT INTO lk_t VALUES (1, 10), (2, 20)", &[]).await.unwrap();
     // 1. SELECT ... FOR UPDATE / FOR SHARE & ANALYZE rejected in read_only tx
     let (ro_tok, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, true).unwrap();
-    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "SELECT * FROM lk_t WHERE id = 1 FOR UPDATE", &[]).await, Err(DbError::ReadOnly)));
-    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "SELECT * FROM lk_t WHERE id = 1 FOR SHARE", &[]).await, Err(DbError::ReadOnly)));
-    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "ANALYZE TABLE lk_t", &[]).await, Err(DbError::ReadOnly)));
+    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "SELECT * FROM lk_t WHERE id = 1 FOR UPDATE", &[]).await, Err(DbError::ReadOnlyTx)));
+    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "SELECT * FROM lk_t WHERE id = 1 FOR SHARE", &[]).await, Err(DbError::ReadOnlyTx)));
+    assert!(matches!(sql.execute(&tc, qopt(Some(ro_tok.tx_id)), "ANALYZE TABLE lk_t", &[]).await, Err(DbError::ReadOnlyTx)));
     txn_mgr.rollback(tc.tenant_id, ro_tok.tx_id).await.unwrap();
     // 2. SELECT ... FOR UPDATE acquires table Shared schema lock, blocking concurrent DROP TABLE
     let (rw_tok, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();

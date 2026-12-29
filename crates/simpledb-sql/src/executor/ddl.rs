@@ -257,9 +257,26 @@ fns! {
     }
     pub(super) fn make_col_def(col_id: u16, name: String, data_type: Dt, sdt: &AstDt, o: ParsedColOpts) -> Col {
         let declared_type = matches!(
-            sdt, AstDt::Char(_) | AstDt::TinyText | AstDt::MediumText | AstDt::LongText
-                | AstDt::TinyBlob | AstDt::MediumBlob | AstDt::LongBlob | AstDt::Binary(_) | AstDt::Varbinary(_)
-        ).then(|| sdt.to_string()); Col {
+            sdt,
+            AstDt::Char(_)
+                | AstDt::Character(_)
+                | AstDt::TinyText
+                | AstDt::MediumText
+                | AstDt::LongText
+                | AstDt::TinyBlob
+                | AstDt::MediumBlob
+                | AstDt::LongBlob
+                | AstDt::Binary(_)
+                | AstDt::Varbinary(_)
+                | AstDt::FloatUnsigned(_)
+                | AstDt::RealUnsigned
+                | AstDt::DoubleUnsigned(_)
+                | AstDt::DoublePrecisionUnsigned
+                | AstDt::DecimalUnsigned(_)
+                | AstDt::DecUnsigned(_)
+                | AstDt::Zerofill(_)
+        )
+        .then(|| sdt.to_string()); Col {
             col_id, name, data_type, declared_type,
             nullable: o.nullable, default_expr_sql: o.def_sql, on_update_precision: o.on_upd, auto_increment: o.auto_inc,
             generated: o.generated, collation: o.collation, comment: o.comment,
@@ -982,7 +999,18 @@ afns! {
             );
         }
         let old_dt = s.columns[pos].data_type.clone();
-        let tc_changed = old_dt != new_dt || old_coll != collation; let pk_chg = is_pk && tc_changed;
+        let old_unsigned = crate::row_io::is_unsigned_declared(&s.columns[pos]);
+        let new_unsigned = matches!(
+            declared_dt,
+            AstDt::FloatUnsigned(_)
+                | AstDt::RealUnsigned
+                | AstDt::DoubleUnsigned(_)
+                | AstDt::DoublePrecisionUnsigned
+                | AstDt::DecimalUnsigned(_)
+                | AstDt::DecUnsigned(_)
+                | AstDt::Zerofill(_)
+        );
+        let tc_changed = old_dt != new_dt || old_coll != collation || old_unsigned != new_unsigned; let pk_chg = is_pk && tc_changed;
         ensure!(!pk_chg, sem_err!("cannot change data type or collation of PRIMARY KEY column '{old_name}'"));
         // BUG-38b: Reject changing a JSON column to non-JSON while an inverted index references it.
         let inv_hit = new_dt != Dt::Json && s.indexes.iter().any(|i| matches!(i.kind, Ik::Inverted(_)) && index_refs_col(i, old_name));
@@ -1775,10 +1803,22 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                 Ato::Algorithm { .. } | Ato::Lock { .. } => {}
                 Ato::SetTblProperties { table_properties } => {
                     for opt in table_properties {
-                        if let sqlparser::ast::SqlOption::KeyValue { key, value } = opt {
-                            let k = uc(&key.to_string()).replace('`', "");
-                            let v = extract_option_str(&value);
-                            apply_alter_table_option(&mut s, &k, Some(&v))?;
+                        match opt {
+                            sqlparser::ast::SqlOption::KeyValue { key, value } => {
+                                let k = uc(&key.to_string()).replace('`', "");
+                                let v = extract_option_str(&value);
+                                apply_alter_table_option(&mut s, &k, Some(&v))?;
+                            }
+                            sqlparser::ast::SqlOption::Comment(c) => {
+                                let sv = match c {
+                                    sqlparser::ast::CommentDef::WithEq(x) | sqlparser::ast::CommentDef::WithoutEq(x) => x,
+                                };
+                                apply_alter_table_option(&mut s, "COMMENT", Some(&sv))?;
+                            }
+                            sqlparser::ast::SqlOption::Ident(id) => {
+                                apply_alter_table_option(&mut s, &id.to_string(), None)?;
+                            }
+                            other => return Err(unsup!("ALTER TABLE option: {other}")),
                         }
                     }
                 }

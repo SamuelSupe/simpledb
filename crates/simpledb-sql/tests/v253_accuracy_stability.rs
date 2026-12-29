@@ -522,7 +522,7 @@ async fn standalone_fast_write_receipt_quota_and_invariants() {
     // VARCHAR(4) overflow in strict mode
     assert!(matches!(
         sql.execute(&tenant, QueryRequestOpts::default(), "UPDATE fw_guard SET s = 'toolong' WHERE id = 1", &[]).await,
-        Err(DbError::DataOutOfRange(_))
+        Err(DbError::DataTooLong(_))
     ));
     // Valid update must update generated column + secondary index
     exec(&sql, &tenant, "UPDATE fw_guard SET a = 7 WHERE id = 1").await;
