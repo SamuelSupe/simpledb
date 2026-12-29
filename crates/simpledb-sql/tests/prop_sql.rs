@@ -670,8 +670,8 @@ proptest! {
                 ],
                 primary_key: vec!["id".into()], has_implicit_rowid: false,
                 indexes: vec![
-                    IndexDef { index_id: 1, name: "idx_spfx".into(), columns: vec!["s".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![Some(4)] },
-                    IndexDef { index_id: 2, name: "idx_vdesc".into(), columns: vec!["v".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![true], prefix_lens: vec![] },
+                    IndexDef { index_id: 1, name: "idx_spfx".into(), columns: vec!["s".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![Some(4)], visible: true },
+                    IndexDef { index_id: 2, name: "idx_vdesc".into(), columns: vec!["v".into()], is_unique: false, is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![true], prefix_lens: vec![], visible: true },
                 ],
                 foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
                 next_col_id: 4, next_index_id: 3, blob_inline_threshold_bytes: 32, partition: None,

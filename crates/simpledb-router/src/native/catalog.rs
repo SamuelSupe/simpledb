@@ -3,14 +3,52 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use simpledb_catalog::{
-    GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog, PartitionSpec, TableSchema,
+    GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog, PartitionSpec, RangeExpr, TableSchema,
     native::admission::{Change, Definitions, Query, Reply},
 };
+use simpledb_common::Datum;
 use simpledb_sql::{
     dist_plan,
     parser::{ParsedPartitionClause, ParsedPartitionKind},
 };
 use std::collections::HashMap;
+
+/// Partition DDL mutations (`ADD PARTITION`, `DROP PARTITION`, `TRUNCATE PARTITION`) applied
+/// atomically to a partitioned table's logical `GlobalTableMeta` in Meta-Raft.
+#[derive(Clone, Debug)]
+pub enum PartitionMutation {
+    AddRange {
+        name: String,
+        upper_bound: Option<Datum>,
+        cell_id: Option<String>,
+    },
+    AddRangeColumns {
+        name: String,
+        upper_bounds: Vec<Option<Datum>>,
+        cell_id: Option<String>,
+    },
+    AddList {
+        name: String,
+        values: Vec<Vec<Datum>>,
+        is_default: bool,
+        cell_id: Option<String>,
+    },
+    Drop {
+        name: String,
+    },
+    Truncate {
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionMutationResult {
+    pub partition_id: u32,
+    pub name: String,
+    pub cell_id: String,
+    pub new_epoch: u64,
+    pub new_schema_version: u64,
+}
 
 fn corrupt(c: impl std::fmt::Display) -> DbError {
     DbError::Corruption(c.to_string())
@@ -70,21 +108,52 @@ impl Draft {
                 num_partitions,
             } => PartitionSpec::new_key(columns, num_partitions, cells)?,
             ParsedPartitionKind::Range { column, ranges } => {
-                let ci = schema
-                    .column_index(&column)
-                    .ok_or_else(|| DbError::ColumnNotFound(column.clone()))?;
-                let defs = ranges
-                    .into_iter()
-                    .map(|(name, upper)| {
-                        Ok((
-                            name,
-                            upper
-                                .map(|e| dist_plan::eval_range_bound_sql(&e, &schema.columns[ci]))
-                                .transpose()?,
-                        ))
-                    })
-                    .collect::<DbResult<Vec<_>>>()?;
-                PartitionSpec::new_range(column, defs, cells)?
+                if let Some((expr_kind, inner_col)) = RangeExpr::parse_column_expr(&column) {
+                    let _ci = schema
+                        .column_index(&inner_col)
+                        .ok_or_else(|| DbError::ColumnNotFound(inner_col.clone()))?;
+                    let int_col = simpledb_catalog::ColumnDef {
+                        col_id: 0,
+                        name: inner_col.clone(),
+                        data_type: simpledb_common::DataType::BigInt,
+                        declared_type: None,
+                        nullable: false,
+                        default_expr_sql: None,
+                        on_update_precision: None,
+                        auto_increment: false,
+                        generated: None,
+                        collation: simpledb_common::Collation::Utf8mb4Bin,
+                        comment: None,
+                    };
+                    let defs = ranges
+                        .into_iter()
+                        .map(|(name, upper)| {
+                            Ok((
+                                name,
+                                upper
+                                    .map(|e| dist_plan::eval_range_bound_sql(&e, &int_col))
+                                    .transpose()?,
+                            ))
+                        })
+                        .collect::<DbResult<Vec<_>>>()?;
+                    PartitionSpec::new_range_expr(inner_col, expr_kind, defs, cells)?
+                } else {
+                    let ci = schema
+                        .column_index(&column)
+                        .ok_or_else(|| DbError::ColumnNotFound(column.clone()))?;
+                    let defs = ranges
+                        .into_iter()
+                        .map(|(name, upper)| {
+                            Ok((
+                                name,
+                                upper
+                                    .map(|e| dist_plan::eval_range_bound_sql(&e, &schema.columns[ci]))
+                                    .transpose()?,
+                            ))
+                        })
+                        .collect::<DbResult<Vec<_>>>()?;
+                    PartitionSpec::new_range(column, defs, cells)?
+                }
             }
         };
         part.validate_against_schema(&schema)?;
@@ -317,6 +386,147 @@ impl Catalog {
             .range::<[u8], _>((std::ops::Bound::Included(s), std::ops::Bound::Excluded(e)))
             .filter_map(|(k, _)| self.get(k, ts)?.1.map(|v| (k.clone(), v)))
             .collect()
+    }
+    pub fn get_logical_table(
+        &self,
+        tid: TenantId,
+        db: &str,
+        table: &str,
+    ) -> Option<&GlobalTableMeta> {
+        self.by_id.values().find(|m| {
+            m.tenant_id == tid
+                && m.db_name.eq_ignore_ascii_case(db)
+                && m.schema.name.eq_ignore_ascii_case(table)
+        })
+    }
+    #[allow(dead_code)] // Wave 2 catalog lookup hook by table_id
+    pub fn get_logical_table_by_id(&self, tid: TenantId, table_id: u32) -> Option<&GlobalTableMeta> {
+        self.by_id.get(&(tid, table_id))
+    }
+    /// Render `SHOW CREATE TABLE` from the logical `GlobalTableMeta` so `PARTITION BY ...`
+    /// is never dropped on Native Multi-Raft partitioned tables.
+    pub fn show_create_table_sql(
+        &self,
+        tid: TenantId,
+        db: &str,
+        table: &str,
+        auto_increment: Option<u64>,
+    ) -> Option<String> {
+        let meta = self.get_logical_table(tid, db, table)?;
+        Some(meta.schema.show_create_table_with_auto_increment(auto_increment))
+    }
+    /// Apply `ADD PARTITION`, `DROP PARTITION`, or `TRUNCATE PARTITION` to an existing
+    /// partitioned table's Meta-Raft catalog entry atomically.
+    #[allow(dead_code)] // Wave 2 ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION hook
+    pub fn apply_partition_mutation(
+        &self,
+        tid: TenantId,
+        db_id: u32,
+        table: &str,
+        mutation: PartitionMutation,
+        ts: u64,
+        cells: &[String],
+    ) -> DbResult<(Change, PartitionMutationResult)> {
+        if ts <= self.latest {
+            return Err(DbError::WriterFenced);
+        }
+        if cells.is_empty() {
+            return Err(DbError::SemanticError("no cluster cells available".into()));
+        }
+        let tbl_key = codec::encode_table_key(tid, db_id, &table.to_ascii_lowercase());
+        let mut entry = self
+            .entries
+            .get(&tbl_key)
+            .map(|e| (**e).clone())
+            .ok_or_else(|| DbError::TableNotFound(table.to_owned()))?;
+        let mut history = entry.history()?;
+        let mut meta = history
+            .last()
+            .and_then(|(_, m)| m.clone())
+            .ok_or_else(|| {
+                DbError::Unsupported(format!("table '{table}' is not partitioned"))
+            })?;
+        let part = meta
+            .schema
+            .partition
+            .as_mut()
+            .ok_or_else(|| DbError::Unsupported(format!("table '{table}' is not partitioned")))?;
+        let pick_cell = |explicit: Option<String>, count: usize| -> String {
+            explicit.unwrap_or_else(|| cells[count % cells.len()].clone())
+        };
+        let (partition_id, part_name, cell_id) = match mutation {
+            PartitionMutation::AddRange {
+                name,
+                upper_bound,
+                cell_id,
+            } => {
+                let target_cell = pick_cell(cell_id, part.placements.len());
+                let pid = part.add_range_partition(name.clone(), upper_bound, target_cell.clone())?;
+                (pid, name, target_cell)
+            }
+            PartitionMutation::AddRangeColumns {
+                name,
+                upper_bounds,
+                cell_id,
+            } => {
+                let target_cell = pick_cell(cell_id, part.placements.len());
+                let pid =
+                    part.add_range_columns_partition(name.clone(), upper_bounds, target_cell.clone())?;
+                (pid, name, target_cell)
+            }
+            PartitionMutation::AddList {
+                name,
+                values,
+                is_default,
+                cell_id,
+            } => {
+                let target_cell = pick_cell(cell_id, part.placements.len());
+                let pid =
+                    part.add_list_partition(name.clone(), values, is_default, target_cell.clone())?;
+                (pid, name, target_cell)
+            }
+            PartitionMutation::Drop { name } => {
+                let removed = part.drop_partition(&name)?;
+                (removed.partition_id, removed.name, removed.cell_id)
+            }
+            PartitionMutation::Truncate { name } => {
+                let pl = part.truncate_partition(&name)?;
+                (pl.partition_id, pl.name, pl.cell_id)
+            }
+        };
+        let new_epoch = part.epoch;
+        let check_part = part.clone();
+        check_part.validate_against_schema(&meta.schema)?;
+        let new_schema_version = self.version + 1;
+        meta.partition_epoch = new_epoch;
+        meta.schema_version = new_schema_version;
+        meta.schema.schema_version = new_schema_version;
+        meta.updated_at_ms = now_unix_ms();
+
+        // Keep physical `entry.versions` with `partition: None` while bumping `schema_version`.
+        let mut phys_schema = meta.schema.clone();
+        phys_schema.partition = None;
+        phys_schema.partition_group = None;
+        let phys_bytes = Bytes::from(serde_json::to_vec(&phys_schema).map_err(corrupt)?);
+        entry.versions.push((ts, Some(phys_bytes)));
+        history.push((ts, Some(meta)));
+        entry.logical = Some(serde_json::to_vec(&history).map_err(corrupt)?);
+
+        let mut deltas = BTreeMap::new();
+        deltas.insert(slot(&tbl_key), Some(bincode::serialize(&entry).map_err(corrupt)?));
+        Ok((
+            Change::Schema {
+                expected: self.version,
+                definitions: Definitions(deltas),
+            },
+            PartitionMutationResult {
+                partition_id,
+                name: part_name,
+                cell_id,
+                new_epoch,
+                new_schema_version,
+            },
+        ))
     }
     pub fn change(
         &self,
@@ -698,5 +908,191 @@ mod tests {
         assert_eq!(renamed_meta.schema.name, "new_t");
         assert!(renamed_meta.schema.partition.is_some(), "B4: RENAME must preserve PartitionSpec");
         assert_eq!(renamed_meta.schema.schema_version, 3, "B2: RENAME must bump schema_version");
+    }
+
+    #[test]
+    fn show_create_table_preserves_partition_by_auto_inc_and_partition_ddl() {
+        let tid = 1u64;
+        let db_key = codec::encode_db_key(tid, "default");
+        let db_val = serde_json::to_vec(&DatabaseSchema { db_id: 1, name: "default".into() }).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            db_key.clone(),
+            Arc::new(Entry {
+                key: db_key,
+                versions: vec![(10, Some(Bytes::from(db_val)))],
+                logical: None,
+            }),
+        );
+        let cat = Catalog {
+            version: 1,
+            latest: 10,
+            entries: Arc::new(entries),
+            by_id: HashMap::new(),
+            global: GlobalCatalogCache::new(MemoryGlobalCatalog::new()),
+        };
+
+        // Partitioned table WITH AUTO_INCREMENT + RANGE(YEAR(created_at)) or RANGE(id).
+        let mut tbl = mk_table(1, 77, "orders");
+        tbl.columns[0].auto_increment = true;
+        let tbl_key = codec::encode_table_key(tid, 1, "orders");
+        let draft = Draft {
+            slug: "default".into(),
+            tenant_id: tid,
+            db: "default".into(),
+            table: "orders".into(),
+            spec: ParsedPartitionClause {
+                kind: ParsedPartitionKind::Range {
+                    column: "id".into(),
+                    ranges: vec![
+                        ("p0".into(), Some("100".into())),
+                        ("p1".into(), Some("200".into())),
+                    ],
+                },
+                partition_group: None,
+            },
+        };
+        let cells = vec!["c1".into(), "c2".into()];
+        let Change::Schema { definitions: def1, .. } = cat
+            .change(
+                vec![WriteOp::Put {
+                    key: tbl_key.clone(),
+                    value: Bytes::from(serde_json::to_vec(&tbl).unwrap()),
+                }],
+                20,
+                &cells,
+                Some(draft),
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat2 = Catalog::apply_deltas(2, [def1], Some(&cat)).unwrap();
+
+        // SHOW CREATE TABLE via logical catalog preserves PARTITION BY, DEFAULT CHARSET, AUTO_INCREMENT.
+        let ddl = cat2
+            .show_create_table_sql(tid, "default", "orders", Some(50))
+            .expect("logical SHOW CREATE TABLE");
+        assert!(ddl.contains("AUTO_INCREMENT=50"), "{ddl}");
+        assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"), "{ddl}");
+        assert!(
+            ddl.contains("PARTITION BY RANGE (`id`) (PARTITION `p0` VALUES LESS THAN (100), PARTITION `p1` VALUES LESS THAN (200))"),
+            "{ddl}"
+        );
+
+        // ADD PARTITION p2 VALUES LESS THAN (300)
+        let (Change::Schema { definitions: def_add, .. }, add_res) = cat2
+            .apply_partition_mutation(
+                tid,
+                1,
+                "orders",
+                PartitionMutation::AddRange {
+                    name: "p2".into(),
+                    upper_bound: Some(Datum::Int64(300)),
+                    cell_id: None,
+                },
+                30,
+                &cells,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        assert_eq!(add_res.name, "p2");
+        assert_eq!(add_res.new_epoch, 2);
+        let cat3 = Catalog::apply_deltas(3, [def_add], Some(&cat2)).unwrap();
+        let ddl3 = cat3.show_create_table_sql(tid, "default", "orders", None).unwrap();
+        assert!(ddl3.contains("PARTITION `p2` VALUES LESS THAN (300)"), "{ddl3}");
+
+        // TRUNCATE PARTITION p1
+        let (Change::Schema { definitions: def_tr, .. }, tr_res) = cat3
+            .apply_partition_mutation(
+                tid,
+                1,
+                "orders",
+                PartitionMutation::Truncate { name: "p1".into() },
+                40,
+                &cells,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        assert_eq!(tr_res.name, "p1");
+        assert_eq!(tr_res.new_epoch, 3);
+        let cat4 = Catalog::apply_deltas(4, [def_tr], Some(&cat3)).unwrap();
+
+        // DROP PARTITION p0
+        let (Change::Schema { definitions: def_dr, .. }, dr_res) = cat4
+            .apply_partition_mutation(
+                tid,
+                1,
+                "orders",
+                PartitionMutation::Drop { name: "p0".into() },
+                50,
+                &cells,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        assert_eq!(dr_res.name, "p0");
+        assert_eq!(dr_res.new_epoch, 4);
+        let cat5 = Catalog::apply_deltas(5, [def_dr], Some(&cat4)).unwrap();
+        let ddl5 = cat5.show_create_table_sql(tid, "default", "orders", None).unwrap();
+        assert!(!ddl5.contains("PARTITION `p0`"), "{ddl5}");
+        assert!(ddl5.contains("PARTITION `p1`"), "{ddl5}");
+        assert!(ddl5.contains("PARTITION `p2`"), "{ddl5}");
+
+        // RangeExpr YEAR(dt) via Draft::complete!
+        let mut ts_tbl = mk_table(1, 78, "events_y");
+        ts_tbl.columns[0] = ColumnDef {
+            col_id: 1,
+            name: "created_at".into(),
+            data_type: DataType::Date,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            collation: Collation::Utf8mb4Bin,
+            generated: None,
+            comment: None,
+        };
+        ts_tbl.primary_key = vec!["created_at".into()];
+        let ts_key = codec::encode_table_key(tid, 1, "events_y");
+        let y_draft = Draft {
+            slug: "default".into(),
+            tenant_id: tid,
+            db: "default".into(),
+            table: "events_y".into(),
+            spec: ParsedPartitionClause {
+                kind: ParsedPartitionKind::Range {
+                    column: "YEAR(created_at)".into(),
+                    ranges: vec![
+                        ("p2024".into(), Some("2025".into())),
+                        ("pmax".into(), None),
+                    ],
+                },
+                partition_group: None,
+            },
+        };
+        let Change::Schema { definitions: def_y, .. } = cat5
+            .change(
+                vec![WriteOp::Put {
+                    key: ts_key,
+                    value: Bytes::from(serde_json::to_vec(&ts_tbl).unwrap()),
+                }],
+                60,
+                &cells,
+                Some(y_draft),
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat6 = Catalog::apply_deltas(6, [def_y], Some(&cat5)).unwrap();
+        let ddl_y = cat6.show_create_table_sql(tid, "default", "events_y", None).unwrap();
+        assert!(ddl_y.contains("PARTITION BY RANGE (YEAR(`created_at`))"), "{ddl_y}");
     }
 }

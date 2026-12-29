@@ -14,6 +14,7 @@ macro_rules! dto {
     };
 }
 macro_rules! ts_fns { ($s:ident; $($n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => { $(pub fn $n(&$s $(, $a: $t)*) -> $r { $b })* }; }
+fn default_true() -> bool { true }
 pub(crate) mod typed_datum {
     use bytes::BytesMut;
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -90,9 +91,9 @@ dto! {
     #[derive(PartialEq, Eq)] GeneratedColumnDef { expr_sql: String, stored: bool };
     #[derive(PartialEq, Eq)] ColumnDef { col_id: u16, name: String, data_type: DataType, #[serde(default)] declared_type: Option<String>, nullable: bool, default_expr_sql: Option<String>, #[serde(default)] on_update_precision: Option<u8>, auto_increment: bool, generated: Option<GeneratedColumnDef>, #[serde(default)] collation: Collation, #[serde(default)] comment: Option<String> };
     #[derive(PartialEq, Eq)] #[serde(default)] InvertedIndexOptions { max_depth: usize, exclude_paths: Vec<String> };
-    #[derive(PartialEq, Eq)] IndexDef { index_id: IndexId, name: String, columns: Vec<String>, is_unique: bool, #[serde(default)] is_global: bool, kind: IndexKind, #[serde(default)] state: IndexState, #[serde(default)] col_desc: Vec<bool>, #[serde(default)] prefix_lens: Vec<Option<u32>> };
+    #[derive(PartialEq, Eq)] IndexDef { index_id: IndexId, name: String, columns: Vec<String>, is_unique: bool, #[serde(default)] is_global: bool, kind: IndexKind, #[serde(default)] state: IndexState, #[serde(default)] col_desc: Vec<bool>, #[serde(default)] prefix_lens: Vec<Option<u32>>, #[serde(default = "default_true")] visible: bool };
     #[derive(PartialEq, Eq)] ForeignKeyDef { name: String, columns: Vec<String>, ref_table: String, ref_columns: Vec<String>, #[serde(default)] on_delete: ReferentialAction, #[serde(default)] on_update: ReferentialAction };
-    #[derive(PartialEq, Eq)] CheckConstraintDef { name: String, expr_sql: String };
+    #[derive(PartialEq, Eq)] CheckConstraintDef { name: String, expr_sql: String, #[serde(default = "default_true")] enforced: bool };
     ViewSchema { db_id: DatabaseId, name: String, query_sql: String, #[serde(default)] columns: Vec<String> };
     TriggerSchema { db_id: DatabaseId, name: String, table_name: String, timing: TriggerTiming, event: TriggerEvent, body_sql: String, #[serde(default)] definer_role: Option<ApiKeyRole>, #[serde(default)] definer_enforce_rbac: bool, #[serde(default)] definer_grants: Vec<RbacGrant> };
     TableSchema { #[serde(default)] default_collation: Collation, table_id: TableId, db_id: DatabaseId, name: String, columns: Vec<ColumnDef>, primary_key: Vec<String>, has_implicit_rowid: bool, indexes: Vec<IndexDef>, #[serde(default)] foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] check_constraints: Vec<CheckConstraintDef>, #[serde(default)] has_inbound_fks: bool, #[serde(default)] has_triggers: bool, next_col_id: u16, next_index_id: IndexId, blob_inline_threshold_bytes: usize, #[serde(default)] partition: Option<crate::partition::PartitionSpec>, #[serde(default)] schema_version: u64, #[serde(default)] partition_group: Option<String>, #[serde(default)] comment: Option<String>, #[serde(default)] created_at_unix: u64 };
@@ -133,11 +134,13 @@ impl TableSchema {
         is_partitioned() -> bool => self.partition.is_some();
         has_visible_auto_increment() -> bool => self.columns.iter().any(|c| c.auto_increment && !(self.has_implicit_rowid && c.name == "_rowid"));
         has_normalized_pk() -> bool => self.pk_col_indices().into_iter().any(|i| self.columns[i].collation.normalizes_keys());
-        show_create_table() -> String => self.show_create_table_opts(true);
-        show_create_table_without_fks() -> String => self.show_create_table_opts(false);
+        show_create_table() -> String => self.show_create_table_opts_ext(true, None);
+        show_create_table_with_auto_increment(auto_increment: Option<u64>) -> String => self.show_create_table_opts_ext(true, auto_increment);
+        show_create_table_without_fks() -> String => self.show_create_table_opts_ext(false, None);
         show_add_foreign_key_ddls() -> Vec<String> => self.foreign_keys.iter().map(|fk| format!("ALTER TABLE {} ADD {}", q_ident(&self.name), fmt_fk(fk))).collect();
+        partition_info_rows() -> Vec<crate::partition::PartitionInfoRow> => self.partition.as_ref().map_or_else(Vec::new, crate::partition::PartitionSpec::info_rows);
     }
-    fn show_create_table_opts(&self, include_fks: bool) -> String {
+    fn show_create_table_opts_ext(&self, include_fks: bool, auto_increment: Option<u64>) -> String {
         let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| {
                 let mut s = format!("{} {}", q_ident(&c.name), c.sql_type());
                 if matches!(c.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) && c.collation != self.default_collation
@@ -148,13 +151,21 @@ impl TableSchema {
                 if !c.nullable { s.push_str(" NOT NULL"); }
                 if c.auto_increment { s.push_str(" AUTO_INCREMENT"); }
                 if let Some(d) = &c.default_expr_sql { let _ = write!(s, " DEFAULT {d}"); }
-                if let Some(p) = c.on_update_precision { let _ = write!(s, " ON UPDATE CURRENT_TIMESTAMP({p})"); }
+                if let Some(p) = c.on_update_precision {
+                    if p == 0 {
+                        s.push_str(" ON UPDATE CURRENT_TIMESTAMP");
+                    } else {
+                        let _ = write!(s, " ON UPDATE CURRENT_TIMESTAMP({p})");
+                    }
+                }
                 if let Some(ref cm) = c.comment { let _ = write!(s, " COMMENT '{}'", cm.replace('\\', "\\\\").replace('\'', "''")); }
                 s
             }).collect();
         if !self.has_implicit_rowid && !self.primary_key.is_empty() { parts.push(format!("PRIMARY KEY ({})", fmt_cols(&self.primary_key))); }
         for idx in self.indexes.iter().filter(|i| i.state == IndexState::Ready) {
-            let (u, nm) = (if idx.is_unique { "UNIQUE " } else { "" }, q_ident(&idx.name)); parts.push(match &idx.kind {
+            let (u, nm) = (if idx.is_unique { "UNIQUE " } else { "" }, q_ident(&idx.name));
+            let vis_suffix = if idx.visible { "" } else { " /*!80000 INVISIBLE */" };
+            parts.push(match &idx.kind {
                 IndexKind::BTree => {
                     let cols = idx.columns.iter().enumerate().map(|(i, c)| {
                         let mut s = q_ident(c);
@@ -162,26 +173,159 @@ impl TableSchema {
                         if idx.is_col_desc(i) { s.push_str(" DESC"); }
                         s
                     }).collect::<Vec<_>>().join(", ");
-                    format!("{u}KEY {nm} ({cols})")
+                    format!("{u}KEY {nm} ({cols}){vis_suffix}")
                 }
-                IndexKind::Functional { expr_sql } => format!("{u}KEY {nm} (({expr_sql}))"),
-                IndexKind::MultiValued { expr_sql, elem_type } => { format!("{u}KEY {nm} ((CAST({expr_sql} AS {elem_type} ARRAY)))") }
+                IndexKind::Functional { expr_sql } => format!("{u}KEY {nm} (({expr_sql})){vis_suffix}"),
+                IndexKind::MultiValued { expr_sql, elem_type } => { format!("{u}KEY {nm} ((CAST({expr_sql} AS {elem_type} ARRAY))){vis_suffix}") }
                 // BUG-63 + BUG-106a: preserve non-default InvertedIndexOptions with \\ & '' esc.
                 IndexKind::Inverted(opts) => {
                     let base = format!("KEY {nm} ({}) USING INVERTED", fmt_cols(&idx.columns));
-                    if *opts == InvertedIndexOptions::default() { base } else {
+                    if *opts == InvertedIndexOptions::default() { format!("{base}{vis_suffix}") } else {
                         let js = serde_json::to_string(opts).unwrap_or_default().replace('\\', "\\\\").replace('\'', "''");
-                        format!("{base} COMMENT 'smdb_inv:{js}'")
+                        format!("{base} COMMENT 'smdb_inv:{js}'{vis_suffix}")
                     }
                 }
             });
         }
         if include_fks { parts.extend(self.foreign_keys.iter().map(fmt_fk)); }
-        for ck in &self.check_constraints { parts.push(format!("CONSTRAINT {} CHECK ({})", q_ident(&ck.name), ck.expr_sql)); }
-        let mut ddl = format!("CREATE TABLE {} (\n  {}\n) COLLATE={}", q_ident(&self.name), parts.join(",\n  "), self.default_collation.sql_name());
+        for ck in &self.check_constraints {
+            let enf_suffix = if ck.enforced { "" } else { " /*!80016 NOT ENFORCED */" };
+            parts.push(format!("CONSTRAINT {} CHECK ({}){enf_suffix}", q_ident(&ck.name), ck.expr_sql));
+        }
+        let charset = if self.default_collation == Collation::GbkChineseCi { "gbk" } else { "utf8mb4" };
+        let mut ddl = format!("CREATE TABLE {} (\n  {}\n)", q_ident(&self.name), parts.join(",\n  "));
+        if let Some(next_ai) = auto_increment {
+            let _ = write!(ddl, " AUTO_INCREMENT={next_ai}");
+        }
+        let _ = write!(ddl, " DEFAULT CHARSET={charset} COLLATE={}", self.default_collation.sql_name());
         if let Some(ref cm) = self.comment { let _ = write!(ddl, " COMMENT='{}'", cm.replace('\\', "\\\\").replace('\'', "''")); }
         if let Some(ref pg) = self.partition_group { let _ = write!(ddl, " PARTITION GROUP {}", q_ident(pg)); }
         if let Some(ref p) = self.partition { let _ = write!(ddl, " {}", p.show_partition_clause()); }
         ddl
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_schema() -> TableSchema {
+        TableSchema {
+            default_collation: Collation::MysqlGeneralCi,
+            table_id: 10,
+            db_id: 1,
+            name: "events".into(),
+            columns: vec![
+                ColumnDef {
+                    col_id: 1,
+                    name: "id".into(),
+                    data_type: DataType::BigInt,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: true,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                },
+                ColumnDef {
+                    col_id: 2,
+                    name: "updated_at".into(),
+                    data_type: DataType::Timestamp,
+                    declared_type: None,
+                    nullable: true,
+                    default_expr_sql: Some("CURRENT_TIMESTAMP".into()),
+                    on_update_precision: Some(0),
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                },
+                ColumnDef {
+                    col_id: 3,
+                    name: "precise_at".into(),
+                    data_type: DataType::TimestampFsp(3),
+                    declared_type: None,
+                    nullable: true,
+                    default_expr_sql: None,
+                    on_update_precision: Some(3),
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![IndexDef {
+                index_id: 1,
+                name: "idx_inv".into(),
+                columns: vec!["updated_at".into()],
+                is_unique: false,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: false,
+            }],
+            foreign_keys: vec![],
+            check_constraints: vec![CheckConstraintDef {
+                name: "chk_id".into(),
+                expr_sql: "id > 0".into(),
+                enforced: false,
+            }],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 4,
+            next_index_id: 2,
+            blob_inline_threshold_bytes: 4096,
+            partition: Some(
+                crate::partition::PartitionSpec::new_hash(
+                    vec!["id".into()],
+                    crate::partition::HashAlgo::ModInt,
+                    4,
+                    &["c1".into(), "c2".into()],
+                )
+                .unwrap(),
+            ),
+            schema_version: 1,
+            partition_group: None,
+            comment: Some("audit log".into()),
+            created_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn show_create_table_mysql8_formatting_and_serde_defaults() {
+        let s = base_schema();
+        let ddl = s.show_create_table_with_auto_increment(Some(42));
+        assert!(ddl.contains("ON UPDATE CURRENT_TIMESTAMP,"), "must strip (0): {ddl}");
+        assert!(!ddl.contains("CURRENT_TIMESTAMP(0)"), "must not emit (0): {ddl}");
+        assert!(ddl.contains("ON UPDATE CURRENT_TIMESTAMP(3)"), "must preserve >0 fsp: {ddl}");
+        assert!(ddl.contains("DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"), "{ddl}");
+        assert!(ddl.contains("/*!80000 INVISIBLE */"), "{ddl}");
+        assert!(ddl.contains("/*!80016 NOT ENFORCED */"), "{ddl}");
+        let ai_pos = ddl.find("AUTO_INCREMENT=42").expect("AUTO_INCREMENT=42");
+        let cs_pos = ddl.find("DEFAULT CHARSET=utf8mb4").expect("DEFAULT CHARSET");
+        let cm_pos = ddl.find("COMMENT='audit log'").expect("COMMENT");
+        let pt_pos = ddl.find("PARTITION BY HASH").expect("PARTITION BY");
+        assert!(ai_pos < cs_pos && cs_pos < cm_pos && cm_pos < pt_pos, "wrong option order: {ddl}");
+
+        // Backward-compatible serde defaults for visible & enforced when omitted from legacy JSON.
+        let legacy_idx = r#"{"index_id":1,"name":"i","columns":["a"],"is_unique":false,"kind":"BTree"}"#;
+        let idx: IndexDef = serde_json::from_str(legacy_idx).unwrap();
+        assert!(idx.visible);
+        let legacy_chk = r#"{"name":"c","expr_sql":"a > 0"}"#;
+        let chk: CheckConstraintDef = serde_json::from_str(legacy_chk).unwrap();
+        assert!(chk.enforced);
+
+        // partition_info_rows exposes 4 rows with 1-based ordinal positions.
+        let info = s.partition_info_rows();
+        assert_eq!(info.len(), 4);
+        assert_eq!(info[0].partition_ordinal_position, 1);
+        assert_eq!(info[0].partition_method, "HASH");
+        assert_eq!(info[0].partition_expression, "`id`");
     }
 }

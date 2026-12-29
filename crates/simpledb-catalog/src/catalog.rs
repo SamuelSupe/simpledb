@@ -190,6 +190,27 @@ impl CatalogManager {
         pub async fn get_table_arc_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<Arc<TableSchema>>> => { let (ldb, lt) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase()); self.table_locks.check(tid, &ldb, &lt, false)?; cached_val!(self, tid, tx, as_of, CatKey::Tbl(tid, ldb.clone(), lt.clone()), Tbl, || async { let Some(d) = self.get_database_at(tid, &ldb, tx, as_of).await? else { return Ok(None); }; self.read_key(tid, &encode_table_key(tid, d.db_id, &lt), tx, as_of).await?.map(|b| dec_json(&b).map(Arc::new)).transpose() }) };
         pub async fn get_table(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>) -> DbResult<Option<TableSchema>> => self.get_table_at(tid, db, tbl, tx, None).await;
         pub async fn get_table_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<TableSchema>> => Ok(self.get_table_arc_at(tid, db, tbl, tx, as_of).await?.map(|a| (*a).clone()));
+        pub async fn get_table_with_partition_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<TableSchema>> => {
+            let Some(mut s) = self.get_table_at(tid, db, tbl, tx, as_of).await? else { return Ok(None); };
+            self.rehydrate_partition(tid, &mut s);
+            Ok(Some(s))
+        };
+        pub async fn list_tables_with_partition_at(tid: TenantId, db: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Vec<TableSchema>> => {
+            let mut tables = self.list_tables_at(tid, db, tx, as_of).await?;
+            for s in &mut tables { self.rehydrate_partition(tid, s); }
+            Ok(tables)
+        };
+        fn rehydrate_partition(tid: TenantId, schema: &mut TableSchema) => {
+            if schema.partition.is_none()
+                && let Some(raw) = self.engine.table_partition_meta_json(tid, schema.table_id)
+                && let Ok((part, pg)) = serde_json::from_str::<(crate::partition::PartitionSpec, Option<String>)>(&raw)
+            {
+                schema.partition = Some(part);
+                if schema.partition_group.is_none() {
+                    schema.partition_group = pg;
+                }
+            }
+        };
         pub async fn get_table_for_update(tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager) -> DbResult<Option<TableSchema>> => self.lock_table_schema(tid, db, tbl, tx, lm, true).await;
         pub async fn lock_table_schema(tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager, write: bool) -> DbResult<Option<TableSchema>> => { let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else { return Ok(None); }; let raw = self.lock_ex(tid, encode_table_key(tid, d.db_id, &tbl.to_ascii_lowercase()), tx, lm).await?; self.table_locks.check(tid, db, tbl, write)?; check_local(raw.map(|b| dec_json::<TableSchema>(&b)).transpose()?) };
         pub async fn list_tables(tid: TenantId, db: &str, tx: Option<&Transaction>) -> DbResult<Vec<TableSchema>> => self.list_tables_at(tid, db, tx, None).await;

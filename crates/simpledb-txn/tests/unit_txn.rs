@@ -328,3 +328,222 @@ async fn a7_default_tenant_quota_shard_leasing_and_dynamic_shrink() {
         mgr.rollback(t.tenant_id, id).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn per_session_and_per_call_lock_wait_timeout_overrides() {
+    use simpledb_txn::SESSION_LOCK_WAIT_TIMEOUT_MS;
+    let (_tmp, mgr) = make_mgr(30).await;
+    assert_eq!(mgr.default_lock_wait_timeout_ms(), 2000);
+    let t = TenantContext::default_tenant();
+    let k = encode_row_key(1, 77, &[Datum::Int64(1)]);
+    let (holder, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    {
+        let mut tx = mgr.lock_tx(1, holder.tx_id).await.unwrap();
+        tx.acquire_lock(mgr.lock_manager(), k.clone(), LockMode::Exclusive).await.unwrap();
+    }
+
+    // 1. Per-transaction override via begin_with_lock_timeout(Some(45ms)) times out fast (< 500ms),
+    //    instead of waiting the 2000ms server default.
+    let (waiter_tok, _) = mgr
+        .begin_with_lock_timeout(&t, IsolationLevel::RepeatableRead, false, Some(45))
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    {
+        let mut tx = mgr.lock_tx(1, waiter_tok.tx_id).await.unwrap();
+        assert_eq!(tx.lock_wait_timeout(), Duration::from_millis(45));
+        let err = tx
+            .acquire_lock(mgr.lock_manager(), k.clone(), LockMode::Exclusive)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::LockWaitTimeout));
+    }
+    assert!(t0.elapsed() < Duration::from_millis(600));
+
+    // 2. Updating timeout on an active interactive tx via set_tx_lock_wait_timeout_ms(None)
+    //    resets back to default; per-call override acquire_lock_with_timeout(Some(35)) overrides it.
+    mgr.set_tx_lock_wait_timeout_ms(1, waiter_tok.tx_id, None).await.unwrap();
+    let t1 = std::time::Instant::now();
+    {
+        let mut tx = mgr.lock_tx(1, waiter_tok.tx_id).await.unwrap();
+        assert_eq!(tx.lock_wait_timeout(), Duration::from_millis(2000));
+        let err = tx
+            .acquire_lock_with_timeout(mgr.lock_manager(), k.clone(), LockMode::Exclusive, Some(35))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::LockWaitTimeout));
+    }
+    assert!(t1.elapsed() < Duration::from_millis(500));
+    mgr.rollback(1, waiter_tok.tx_id).await.unwrap();
+
+    // 3. Task-local SESSION_LOCK_WAIT_TIMEOUT_MS applies cleanly to ephemeral & interactive txns
+    //    when no explicit per-tx override is set.
+    let t2 = std::time::Instant::now();
+    SESSION_LOCK_WAIT_TIMEOUT_MS
+        .scope(40, async {
+            let mut eph = mgr.begin_ephemeral(&t, IsolationLevel::RepeatableRead, false).unwrap();
+            assert_eq!(eph.lock_wait_timeout(), Duration::from_millis(40));
+            let err = eph
+                .acquire_lock(mgr.lock_manager(), k.clone(), LockMode::Exclusive)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DbError::LockWaitTimeout));
+            mgr.rollback_ephemeral(eph);
+        })
+        .await;
+    assert!(t2.elapsed() < Duration::from_millis(500));
+
+    // 4. LockManager::lock_with_timeout_ms honors Some(ms) and falls back to default when None.
+    let t3 = std::time::Instant::now();
+    let err = mgr
+        .lock_manager()
+        .lock_with_timeout_ms(
+            uuid::Uuid::new_v4(),
+            k.clone(),
+            LockMode::Exclusive,
+            Some(30),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DbError::LockWaitTimeout));
+    assert!(t3.elapsed() < Duration::from_millis(500));
+
+    mgr.rollback(1, holder.tx_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn write_baselines_track_rc_and_rr_for_update_and_rewind_on_savepoint() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let t = TenantContext::default_tenant();
+    let sc = mgr.scoped_storage(1);
+    let k1 = encode_row_key(1, 88, &[Datum::Int64(1)]);
+    let k2 = encode_row_key(1, 88, &[Datum::Int64(2)]);
+
+    // 1. READ COMMITTED records stmt_ts > read_ts per key and rewinds on ROLLBACK TO SAVEPOINT.
+    let (tok_rc, rc_start) = mgr.begin(&t, IsolationLevel::ReadCommitted, false).unwrap();
+    let newer_lsn = sc
+        .commit_ops(
+            vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"v1") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(newer_lsn > rc_start);
+    {
+        let mut tx = mgr.lock_tx(1, tok_rc.tx_id).await.unwrap();
+        let stmt_ts = tx.begin_statement_snapshot(mgr.engine());
+        assert_eq!(stmt_ts, newer_lsn);
+        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), Bytes::from_static(b"v2"))
+            .await
+            .unwrap();
+        assert_eq!(tx.write_conflict_baseline(&k1), newer_lsn);
+        tx.set_named_savepoint("sp1".into());
+        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), Bytes::from_static(b"v2"))
+            .await
+            .unwrap();
+        assert_eq!(tx.write_conflict_baseline(&k2), newer_lsn);
+        tx.rollback_to_named_savepoint("sp1").unwrap();
+        assert_eq!(tx.write_conflict_baseline(&k1), newer_lsn);
+        assert_eq!(tx.write_conflict_baseline(&k2), rc_start);
+    }
+    mgr.commit(1, tok_rc.tx_id, Durability::Sync, None).await.unwrap();
+
+    // 2. REPEATABLE READ + FOR UPDATE records verified_ts > read_ts only for explicitly locked key.
+    let (tok_rr, rr_start) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let after_rr = sc
+        .commit_ops(
+            vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"v3") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(after_rr > rr_start);
+    {
+        let mut tx = mgr.lock_tx(1, tok_rr.tx_id).await.unwrap();
+        let got = tx
+            .explicit_lock_and_get(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), LockMode::Exclusive)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(Bytes::from_static(b"v3")));
+        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), Bytes::from_static(b"v4"))
+            .await
+            .unwrap();
+        assert_eq!(tx.write_conflict_baseline(&k1), after_rr);
+        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), Bytes::from_static(b"new_k2"))
+            .await
+            .unwrap();
+        assert_eq!(tx.write_conflict_baseline(&k2), rr_start);
+    }
+    mgr.commit(1, tok_rr.tx_id, Durability::Sync, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn distributed_lock_client_enforces_cross_node_mutex_and_skip_locked() {
+    use simpledb_txn::{DistributedLockClient, LockManager};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct SharedLeaderClient(Arc<LockManager>);
+    impl DistributedLockClient for SharedLeaderClient {
+        fn acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<()>> + Send + 'a>> {
+            Box::pin(async move { self.0.lock(tx_id, key, mode, timeout).await })
+        }
+        fn try_acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<bool>> + Send + 'a>> {
+            Box::pin(async move { Ok(self.0.try_lock(tx_id, key, mode)) })
+        }
+        fn release<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            keys: Vec<Bytes>,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.0.release_all(tx_id, &keys);
+                Ok(())
+            })
+        }
+    }
+
+    let leader = Arc::new(LockManager::new());
+    let node_a = Arc::new(LockManager::with_distributed(Arc::new(SharedLeaderClient(leader.clone()))));
+    let node_b = Arc::new(LockManager::with_distributed(Arc::new(SharedLeaderClient(leader.clone()))));
+    let tx_a = uuid::Uuid::new_v4();
+    let tx_b = uuid::Uuid::new_v4();
+    let k1 = encode_row_key(1, 5, &[Datum::Int64(1)]);
+    let k2 = encode_row_key(1, 5, &[Datum::Int64(2)]);
+
+    // Node A acquires FOR UPDATE on k1.
+    node_a.lock(tx_a, k1.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+
+    // Node B's SKIP LOCKED (try_lock_async) skips k1 and does not leak a local lock on Node B!
+    assert!(!node_b.try_lock_async(tx_b, k1.clone(), LockMode::Exclusive).await.unwrap());
+    assert_eq!(node_b.held_entry_count(), 0);
+    // Node B can immediately claim unlocked k2.
+    assert!(node_b.try_lock_async(tx_b, k2.clone(), LockMode::Exclusive).await.unwrap());
+
+    // Node B's blocking FOR UPDATE on k1 waits until Node A releases.
+    let node_b_clone = node_b.clone();
+    let k1_clone = k1.clone();
+    let waiter = tokio::spawn(async move {
+        node_b_clone.lock(tx_b, k1_clone, LockMode::Exclusive, Duration::from_secs(2)).await
+    });
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert!(!waiter.is_finished(), "Node B must remain blocked while Node A holds leader lock");
+
+    node_a.release_all_async(tx_a, std::slice::from_ref(&k1)).await;
+    waiter.await.unwrap().unwrap();
+    node_b.release_all_async(tx_b, &[k1, k2]).await;
+    assert_eq!(leader.held_entry_count(), 0);
+    assert_eq!(node_a.held_entry_count(), 0);
+    assert_eq!(node_b.held_entry_count(), 0);
+}

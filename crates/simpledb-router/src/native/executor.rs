@@ -38,6 +38,135 @@ impl NativeQueries {
     }
 }
 tokio::task_local! {static PHYSICAL_LEAF: ();}
+fn extract_db_table(default_db: &str, obj: &sqlparser::ast::ObjectName) -> DbResult<(String, String)> {
+    let part_name = |p: &sqlparser::ast::ObjectNamePart| match p {
+        sqlparser::ast::ObjectNamePart::Identifier(id) => id.value.clone(),
+        other => other.to_string().trim_matches('`').to_owned(),
+    };
+    match obj.0.as_slice() {
+        [tbl] => Ok((
+            default_db.to_ascii_lowercase(),
+            part_name(tbl).to_ascii_lowercase(),
+        )),
+        [db, tbl] => Ok((
+            part_name(db).to_ascii_lowercase(),
+            part_name(tbl).to_ascii_lowercase(),
+        )),
+        _ => Err(DbError::SyntaxError(format!(
+            "unsupported multi-part object name '{obj}'"
+        ))),
+    }
+}
+
+/// Build an `EXPLAIN DISTRIBUTED` output for `inner_sql`, upgrading `DistributedJoin` to
+/// `RelPlan` so the displayed plan matches what Native Multi-Raft actually executes.
+fn explain_distributed_output(
+    t: &TenantContext,
+    default_db: &str,
+    inner_sql: &str,
+    params: &[Datum],
+    global: &simpledb_catalog::GlobalCatalogCache,
+    ts: u64,
+) -> DbResult<ExecutionOutput> {
+    let inner_parsed = simpledb_sql::parser::parse_mysql_sql(inner_sql)?;
+    if matches!(
+        inner_parsed.extended,
+        Some(ExtendedCommand::ExplainDistributed { .. })
+    ) {
+        return Err(DbError::SyntaxError(
+            "nested EXPLAIN DISTRIBUTED is not supported".into(),
+        ));
+    }
+    let is_query = matches!(
+        inner_parsed.statements.as_slice(),
+        [sqlparser::ast::Statement::Query(_)]
+    );
+    let context = (&*t.tenant_slug, default_db, global);
+    let summary: Vec<(String, String)> = match simpledb_sql::plan_distributed_sql(
+        context.0, context.1, inner_sql, params, context.2,
+    ) {
+        Ok(Some(mut plan)) => {
+            if matches!(plan, DistributedPlan::DistributedJoin { .. })
+                && let [sqlparser::ast::Statement::Query(query)] = inner_parsed.statements.as_slice()
+            {
+                let bound_q = if params.is_empty() {
+                    std::borrow::Cow::Borrowed(query)
+                } else {
+                    let mut st = sqlparser::ast::Statement::Query(query.clone());
+                    simpledb_sql::expr::bind_params(&mut st, params, &mut 0)?;
+                    let sqlparser::ast::Statement::Query(bq) = st else {
+                        unreachable!()
+                    };
+                    std::borrow::Cow::Owned(bq)
+                };
+                match simpledb_sql::rel_plan::plan_relational_query(context, &bound_q) {
+                    Ok(rel) => plan = rel,
+                    Err(DbError::Unsupported(reason)) => {
+                        for (db, name) in plan.referenced_tables() {
+                            t.check_privilege(&db, Some(&name), Privilege::Select)?;
+                        }
+                        let mut out = ExecutionOutput::empty_ok(ts);
+                        out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
+                            .into_iter()
+                            .map(|(name, data_type)| ColumnMeta {
+                                name: name.into(),
+                                data_type: data_type.into(),
+                            })
+                            .collect();
+                        out.rows = vec![
+                            vec![
+                                Datum::String("plan_type".into()),
+                                Datum::String("SqlEngineStoreFallback (unified partitioned read)".into()),
+                            ],
+                            vec![
+                                Datum::String("detail".into()),
+                                Datum::String(format!("fallback from distributed pushdown: {reason}")),
+                            ],
+                        ];
+                        return Ok(out);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            for (db, name) in plan.referenced_tables() {
+                t.check_privilege(&db, Some(&name), Privilege::Select)?;
+            }
+            plan.describe()
+        }
+        Ok(None) => vec![
+            (
+                "plan_type".into(),
+                "SingleCellPassthrough (non-partitioned fast-path)".into(),
+            ),
+            ("detail".into(), inner_sql.trim().to_owned()),
+        ],
+        Err(DbError::Unsupported(reason)) if is_query => vec![
+            (
+                "plan_type".into(),
+                "SqlEngineStoreFallback (unified partitioned read)".into(),
+            ),
+            (
+                "detail".into(),
+                format!("fallback from distributed pushdown: {reason}"),
+            ),
+        ],
+        Err(e) => return Err(e),
+    };
+    let mut out = ExecutionOutput::empty_ok(ts);
+    out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
+        .into_iter()
+        .map(|(name, data_type)| ColumnMeta {
+            name: name.into(),
+            data_type: data_type.into(),
+        })
+        .collect();
+    out.rows = summary
+        .into_iter()
+        .map(|(k, v)| vec![Datum::String(k), Datum::String(v)])
+        .collect();
+    Ok(out)
+}
+
 #[async_trait::async_trait]
 impl DistributedQuery for NativeQueries {
     async fn dispatch(
@@ -220,6 +349,68 @@ impl DistributedQuery for NativeQueries {
                 .collect();
             return Ok(Some(out));
         }
+        if let Some(ExtendedCommand::ExplainDistributed { inner_sql }) = &parsed.extended {
+            return Ok(Some(explain_distributed_output(
+                t,
+                &opts.database,
+                inner_sql,
+                params,
+                state.cat.global.as_ref(),
+                state.snap.ts,
+            )?));
+        }
+        if let [
+            sqlparser::ast::Statement::ShowCreate {
+                obj_type: sqlparser::ast::ShowCreateObject::Table,
+                obj_name,
+            },
+        ] = parsed.statements.as_slice()
+        {
+            let (eff_db, table) = extract_db_table(&opts.database, obj_name)?;
+            if let Some(meta) = state.cat.global.get_cached(&t.tenant_slug, &eff_db, &table)
+                && meta.schema.partition.is_some()
+            {
+                t.check_privilege(&eff_db, Some(&table), Privilege::Select)?;
+                let next_ai = if meta.schema.has_visible_auto_increment() {
+                    let sql_eng = self
+                        .sql
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .ok_or(DbError::WriterFenced)?;
+                    Some(
+                        sql_eng
+                            .catalog()
+                            .show_next_auto_increment(
+                                t.tenant_id,
+                                meta.schema.table_id,
+                                None,
+                                opts.as_of_lsn,
+                            )
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+                let ddl = state
+                    .cat
+                    .show_create_table_sql(t.tenant_id, &eff_db, &table, next_ai)
+                    .unwrap_or_else(|| meta.schema.show_create_table_with_auto_increment(next_ai));
+                let mut out = ExecutionOutput::empty_ok(state.snap.ts);
+                out.columns = [("Table", "VARCHAR"), ("Create Table", "VARCHAR")]
+                    .into_iter()
+                    .map(|(name, data_type)| ColumnMeta {
+                        name: name.into(),
+                        data_type: data_type.into(),
+                    })
+                    .collect();
+                out.rows = vec![vec![
+                    Datum::String(meta.schema.name.clone()),
+                    Datum::String(ddl),
+                ]];
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
         let [sqlparser::ast::Statement::Query(query)] = parsed.statements.as_slice() else {
             return Ok(None);
         };
@@ -268,9 +459,19 @@ impl DistributedQuery for NativeQueries {
             return Ok(Some(result));
         }
         let context = (&*t.tenant_slug, &*opts.database, state.cat.global.as_ref());
-        let Some(mut plan) =
-            simpledb_sql::plan_distributed_sql(context.0, context.1, raw, params, context.2)?
-        else {
+        let Some(mut plan) = (match simpledb_sql::plan_distributed_sql(
+            context.0, context.1, raw, params, context.2,
+        ) {
+            Ok(p) => p,
+            Err(DbError::Unsupported(reason)) => {
+                tracing::debug!(
+                    %reason,
+                    "falling back partitioned query from dist_plan to SqlEngine over Store"
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }) else {
             return Ok(None);
         };
         if matches!(plan, DistributedPlan::DistributedJoin { .. }) {
@@ -284,7 +485,17 @@ impl DistributedQuery for NativeQueries {
                 };
                 std::borrow::Cow::Owned(bq)
             };
-            plan = simpledb_sql::rel_plan::plan_relational_query(context, &bound_q)?;
+            plan = match simpledb_sql::rel_plan::plan_relational_query(context, &bound_q) {
+                Ok(rel) => rel,
+                Err(DbError::Unsupported(reason)) => {
+                    tracing::debug!(
+                        %reason,
+                        "falling back partitioned join query from rel_plan to SqlEngine over Store"
+                    );
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
         }
         let mut precompiled_select: Option<cell_task::NativeSelectPushdown> = None;
         let native_dispatchable = match &plan {
@@ -326,12 +537,22 @@ impl DistributedQuery for NativeQueries {
                 };
                 if !sl.lock_for_update && !sl.lock_for_share && !is_oltp_pk_point && !is_oltp_index
                 {
-                    precompiled_select = cell_task::try_build_select_cell_task(
+                    precompiled_select = match cell_task::try_build_select_cell_task(
                         &meta.schema,
                         sql,
                         sel_params,
                         sl,
-                    )?;
+                    ) {
+                        Ok(pd) => pd,
+                        Err(DbError::Unsupported(reason)) => {
+                            tracing::debug!(
+                                %reason,
+                                "falling back partitioned SELECT from cell_task to SqlEngine over Store"
+                            );
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if let Some(ref key) = cache_key
                         && !self.select_cache.contains_key(key)
                     {
@@ -385,7 +606,7 @@ impl DistributedQuery for NativeQueries {
                     ReadPreference::Primary,
                     Some(t),
                 )
-                .await?
+                .await
             }
             other => {
                 rt.execute_read_plan_with_select(
@@ -396,10 +617,20 @@ impl DistributedQuery for NativeQueries {
                     Some(t),
                     precompiled_select,
                 )
-                .await?
+                .await
             }
         };
-        Ok(Some(result))
+        match result {
+            Ok(out) => Ok(Some(out)),
+            Err(DbError::Unsupported(reason)) => {
+                tracing::debug!(
+                    %reason,
+                    "falling back partitioned query execution to SqlEngine over Store"
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1197,5 +1428,207 @@ impl Input {
             driver.await.map_err(crate::int_err)??;
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_catalog::{
+        ColumnDef, GlobalCatalogCache, HashAlgo, MemoryGlobalCatalog, PartitionSpec, TableSchema,
+    };
+    use simpledb_common::{Collation, DataType};
+
+    fn make_global_with_orders() -> Arc<GlobalCatalogCache> {
+        let cells = vec!["c1".into(), "c2".into()];
+        let part = PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ConsistentFmix, 2, &cells)
+            .unwrap();
+        let schema = TableSchema {
+            default_collation: Collation::MysqlGeneralCi,
+            table_id: 10,
+            db_id: 1,
+            name: "orders".into(),
+            columns: vec![
+                ColumnDef {
+                    col_id: 1,
+                    name: "id".into(),
+                    data_type: DataType::BigInt,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                },
+                ColumnDef {
+                    col_id: 2,
+                    name: "region".into(),
+                    data_type: DataType::Varchar(Some(32)),
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::MysqlGeneralCi,
+                    comment: None,
+                },
+                ColumnDef {
+                    col_id: 3,
+                    name: "amount".into(),
+                    data_type: DataType::BigInt,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 4,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: Some(part),
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let meta = GlobalTableMeta {
+            tenant_slug: "default".into(),
+            tenant_id: 1,
+            db_name: "default".into(),
+            db_id: 1,
+            schema,
+            schema_version: 1,
+            partition_epoch: 1,
+            updated_at_ms: 0,
+            state: Default::default(),
+            index_states: Default::default(),
+        };
+        let g = GlobalCatalogCache::new(MemoryGlobalCatalog::new());
+        g.replace_snapshot(1, vec![meta]);
+        g
+    }
+
+    #[test]
+    fn explain_distributed_formats_pushdown_and_unified_fallback_plans() {
+        let t = TenantContext::default_tenant();
+        let g = make_global_with_orders();
+
+        // 1. Pruned single-partition SELECT
+        let out = explain_distributed_output(
+            &t,
+            "default",
+            "SELECT * FROM orders WHERE id = 42",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert_eq!(out.columns.len(), 2);
+        assert_eq!(out.columns[0].name, "property");
+        assert_eq!(out.columns[1].name, "value");
+        assert!(
+            out.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SinglePartitionRead"),
+            "unexpected plan: {:?}",
+            out.rows
+        );
+
+        // 2. Two-stage distributed aggregate
+        let out_agg = explain_distributed_output(
+            &t,
+            "default",
+            "SELECT region, SUM(amount) FROM orders GROUP BY region",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert!(
+            out_agg.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("TwoStagePartialFinalAgg"),
+            "unexpected agg plan: {:?}",
+            out_agg.rows
+        );
+
+        // 3. Unsupported partitioned query shape (WITH RECURSIVE / WITH ROLLUP) reports fallback cleanly!
+        let out_rec = explain_distributed_output(
+            &t,
+            "default",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT o.id FROM orders o JOIN r ON o.id = r.n",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert!(
+            out_rec.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SqlEngineStoreFallback"),
+            "WITH RECURSIVE must report unified fallback: {:?}",
+            out_rec.rows
+        );
+
+        let out_rollup = explain_distributed_output(
+            &t,
+            "default",
+            "SELECT region, SUM(amount) FROM orders GROUP BY region WITH ROLLUP",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert!(
+            out_rollup.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SqlEngineStoreFallback"),
+            "WITH ROLLUP must report unified fallback: {:?}",
+            out_rollup.rows
+        );
+
+        // 4. Unpartitioned table reports SingleCellPassthrough
+        let out_unpart =
+            explain_distributed_output(&t, "default", "SELECT * FROM other_tbl", &[], &g, 100)
+                .unwrap();
+        assert!(
+            out_unpart.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SingleCellPassthrough"),
+            "{:?}",
+            out_unpart.rows
+        );
+
+        // 5. Nested EXPLAIN DISTRIBUTED is cleanly rejected with SyntaxError
+        assert!(matches!(
+            explain_distributed_output(
+                &t,
+                "default",
+                "EXPLAIN DISTRIBUTED SELECT * FROM orders",
+                &[],
+                &g,
+                100,
+            ),
+            Err(DbError::SyntaxError(_))
+        ));
     }
 }

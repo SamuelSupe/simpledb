@@ -13,7 +13,7 @@ use simpledb_server::native::Demand;
 use simpledb_storage::{
     ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
     engine::{
-        COMMIT_PIN, FINAL_DML, FINAL_TX, MULTI_STMT, TransactionPin,
+        COMMIT_KEY_BASELINES, COMMIT_PIN, FINAL_DML, FINAL_TX, MULTI_STMT, TransactionPin,
         native::{DataView, PointVersion, gate::Access},
     },
 };
@@ -44,6 +44,8 @@ pub(super) struct Store {
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_refresh: tokio::sync::Mutex<()>,
     self_arc: std::sync::OnceLock<std::sync::Weak<Store>>,
+    lock_service: Arc<locks::LeaderLockService>,
+    lock_coord: Arc<locks::NativeLockCoordinator>,
 }
 pub(super) struct Frame {
     store: Arc<Store>,
@@ -107,6 +109,10 @@ impl Store {
         {
             return Err(stale());
         }
+        let lock_service = locks::LeaderLockService::new();
+        let lock_transport = locks::HttpLeaderLockTransport::new(cluster.clone(), lock_service.clone());
+        let lock_coord =
+            locks::NativeLockCoordinator::new(lock_transport, locks::DEFAULT_LOCK_LEASE_TTL);
         let arc = Arc::new(Self {
             tx: TxnRouter::new(cluster),
             cells,
@@ -114,9 +120,23 @@ impl Store {
             catalog: Default::default(),
             catalog_refresh: Default::default(),
             self_arc: std::sync::OnceLock::new(),
+            lock_service,
+            lock_coord,
         });
         let _ = arc.self_arc.set(Arc::downgrade(&arc));
         Ok(arc)
+    }
+    pub(super) fn lock_service(&self) -> Arc<locks::LeaderLockService> {
+        self.lock_service.clone()
+    }
+    fn route_key_best_effort(&self, k: &[u8]) -> Option<u64> {
+        if let Ok(r) = read() {
+            return self.route(&r.cat, k).ok();
+        }
+        if let Some(cat) = self.catalog.read().clone() {
+            return self.route(&cat, k).ok();
+        }
+        None
     }
     pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
         let c = &self.tx.cluster;
@@ -335,6 +355,26 @@ impl Store {
         let primary = owner
             .or_else(|| groups.keys().next().copied())
             .ok_or_else(stale)?;
+        // Propagate per-key conflict baselines (RC stmt_ts / RR+FOR UPDATE verified_ts) so
+        // DataMachine::validate_transaction_inner compares `ts > baseline` instead of `plan.start`.
+        let key_baselines: BTreeMap<Bytes, u64> = COMMIT_KEY_BASELINES
+            .try_with(Clone::clone)
+            .ok()
+            .map(|all| {
+                let mut filtered = BTreeMap::new();
+                for writes in groups.values() {
+                    for op in writes {
+                        if let Some(&b) = all.get(op.key())
+                            && b > start.ts
+                        {
+                            filtered.insert(op.key().clone(), b);
+                        }
+                    }
+                }
+                filtered
+            })
+            .unwrap_or_default();
+        let max_baseline = key_baselines.values().copied().fold(start.ts, u64::max);
         let mut ticket = snap.ticket;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         loop {
@@ -351,10 +391,31 @@ impl Store {
                     .refresh_admission(&start, ticket, deadline)
                     .await?;
             }
+            if max_baseline > start.ts && ticket.guard.next_commit(max_baseline).is_err() {
+                ticket = self
+                    .tx
+                    .cluster
+                    .timestamp(Demand {
+                        floor: max_baseline,
+                        instance: Some(start.instance),
+                        ..Default::default()
+                    })
+                    .await?;
+                if ticket.sealing {
+                    continue;
+                }
+            }
             if ticket.schema != start.ticket.schema {
                 return Err(stale());
             }
-            let mut plan = self.tx.plan(&start, tid, primary, vec![], &groups)?;
+            let mut plan = self.tx.plan_with_baselines(
+                &start,
+                tid,
+                primary,
+                vec![],
+                &groups,
+                key_baselines.clone(),
+            )?;
             if plan.protocol == Protocol::Async
                 && self.tx.cluster.spec.dr.mode == Mode::Balanced
                 && !self.tx.cluster.baseline.clock
@@ -1448,6 +1509,75 @@ impl StorageEngine for Store {
             .as_ref()
             .is_some_and(|c| c.by_id.contains_key(&(tid, tbl)))
     }
+    fn table_partition_meta_json(&self, tid: u64, tbl: u32) -> Option<String> {
+        let encode = |cat: &Catalog| -> Option<String> {
+            let meta = cat.by_id.get(&(tid, tbl))?;
+            let part = meta.schema.partition.as_ref()?;
+            serde_json::to_string(&(part, &meta.schema.partition_group)).ok()
+        };
+        if let Ok(r) = read() {
+            return encode(&r.cat);
+        }
+        self.catalog.read().as_ref().and_then(|c| encode(c))
+    }
+    fn has_distributed_row_locks(&self) -> bool {
+        true
+    }
+    async fn acquire_distributed_row_lock(
+        &self,
+        tx_id: Uuid,
+        key: Bytes,
+        exclusive: bool,
+        timeout: Duration,
+    ) -> DbResult<()> {
+        if metadata(&key) || codec::is_idem_key(&key) {
+            return Ok(());
+        }
+        let Some(gid) = self.route_key_best_effort(&key) else {
+            return Ok(());
+        };
+        self.lock_coord
+            .acquire(gid, tx_id, key, exclusive, timeout)
+            .await
+    }
+    async fn try_acquire_distributed_row_lock(
+        &self,
+        tx_id: Uuid,
+        key: Bytes,
+        exclusive: bool,
+    ) -> DbResult<bool> {
+        if metadata(&key) || codec::is_idem_key(&key) {
+            return Ok(true);
+        }
+        let Some(gid) = self.route_key_best_effort(&key) else {
+            return Ok(true);
+        };
+        self.lock_coord
+            .try_acquire(gid, tx_id, key, exclusive)
+            .await
+    }
+    async fn release_distributed_row_locks(&self, tx_id: Uuid, keys: Vec<Bytes>) -> DbResult<()> {
+        let mut grouped: std::collections::HashMap<u64, Vec<Bytes>> =
+            std::collections::HashMap::new();
+        let mut unrouted = false;
+        for k in keys {
+            if metadata(&k) || codec::is_idem_key(&k) {
+                continue;
+            }
+            if let Some(gid) = self.route_key_best_effort(&k) {
+                grouped.entry(gid).or_default().push(k);
+            } else {
+                unrouted = true;
+            }
+        }
+        if unrouted {
+            return self.lock_coord.release_tx_all_groups(tx_id).await;
+        }
+        if grouped.is_empty() {
+            return Ok(());
+        }
+        self.lock_coord.release_grouped(tx_id, grouped).await
+    }
     fn supports_partitioned_fast_read(&self) -> bool {
         true
     }
@@ -2247,6 +2377,9 @@ impl Store {
         // from `BEGIN`, reuse `start` + `cached_catalog()` whenever `local_clock()` confirms
         // the round/schema is current and not sealing — saving 1 full Meta TSO RTT per commit!
         let pinned_fast = if !ddl && f.is_lazy() {
+            let max_bl = COMMIT_KEY_BASELINES
+                .try_with(|m| m.values().copied().max().unwrap_or(0))
+                .unwrap_or(0);
             COMMIT_PIN
                 .try_with(|pin| pin.0.clone().downcast::<Snapshot>().ok())
                 .ok()
@@ -2259,7 +2392,8 @@ impl Store {
                         && cat.version == start.ticket.schema
                         && !clk.sealing
                         && clk.round == start.ticket.round
-                        && clk.schema == start.ticket.schema)
+                        && clk.schema == start.ticket.schema
+                        && (max_bl <= start.ts || start.ticket.guard.next_commit(max_bl).is_ok()))
                         .then_some((start, cat))
                 })
         } else {

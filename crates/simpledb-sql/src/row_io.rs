@@ -168,7 +168,7 @@ pub fn build_index_def(s: &Schema, ci: &CreateIdx, inv: bool, st: IS) -> DbResul
         (go!(iff is_inv => IK::Inverted(InvOpts::default()), IK::BTree), cols, col_desc, prefix_lens)
     }; let no_u = ci.unique && matches!(kind, IK::Inverted(_) | IK::MultiValued { .. });
     let um = "UNIQUE is not supported on inverted or multi-valued indexes"; go!(bail no_u => DbError::Unsupported(um.into()));
-    Ok(Idx { index_id: id, name, columns, is_unique: ci.unique, is_global: false, kind, state: st, col_desc, prefix_lens })
+    Ok(Idx { index_id: id, name, columns, is_unique: ci.unique, is_global: false, kind, state: st, col_desc, prefix_lens, visible: true })
 };
 pub async fn decode_row_from_cells(c: &ExecCtx<'_>, tx: Option<&Tx>, s: &Schema, epk: &[u8],
     cs: &[Cell], need: Option<&HashSet<u16>>, mode: impl Into<BlobReadMode>) -> DbResult<Row> => {

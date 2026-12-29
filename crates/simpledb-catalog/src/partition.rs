@@ -1,207 +1,2020 @@
-//! Distributed table partitioning specification, deterministic routing, pruning, and online split.
+//! Distributed table partitioning specification, deterministic routing, pruning, and online split/DDL.
 use crate::TableSchema;
 use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
-use simpledb_common::codec::{encode_datum_memcomparable, partition_hash_fmix64};
+use simpledb_common::codec::{
+    decode_datum_memcomparable, encode_datum_memcomparable, partition_hash_fmix64,
+};
 use simpledb_common::{Datum, DbError, DbResult};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Bound;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HashAlgo {
     #[default]
-    ConsistentFmix, ModInt,
+    ConsistentFmix,
+    ModInt,
 }
+
+/// Monotonic range-partitioning functions supported over a single column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RangeExpr {
+    /// `YEAR(col)` -> integer calendar year (e.g. `2024`).
+    Year,
+    /// `TO_DAYS(col)` -> MySQL day number since year 0 (`1970-01-01` => `719528`).
+    ToDays,
+    /// `UNIX_TIMESTAMP(col)` -> integer seconds since `1970-01-01 00:00:00 UTC`.
+    UnixTimestamp,
+}
+
+const MYSQL_TO_DAYS_UNIX_EPOCH: i64 = 719_528;
+
+fn civil_from_unix_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn unix_days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+fn parse_temporal_string(s: &str) -> Option<(i64, i64)> {
+    let s = s.trim();
+    let (date_part, time_part) = match s.find([' ', 'T']) {
+        Some(i) => (&s[..i], Some(s[i + 1..].trim())),
+        None => (s, None),
+    };
+    let mut dp = date_part.split(['-', '/']);
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() {
+        return None;
+    }
+    let days = unix_days_from_civil(y, m, d)?;
+    let (hh, mm, ss) = if let Some(tp) = time_part {
+        let tp = tp.trim_end_matches('Z');
+        let tp = tp.split('.').next().unwrap_or(tp);
+        let mut t = tp.split(':');
+        let hh: i64 = t.next()?.parse().ok()?;
+        let mm: i64 = t.next()?.parse().ok()?;
+        let ss: i64 = t.next().unwrap_or("0").parse().ok()?;
+        if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
+            return None;
+        }
+        (hh, mm, ss)
+    } else {
+        (0, 0, 0)
+    };
+    Some((days, days * 86_400 + hh * 3600 + mm * 60 + ss))
+}
+
+impl RangeExpr {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "YEAR" => Some(Self::Year),
+            "TO_DAYS" => Some(Self::ToDays),
+            "UNIX_TIMESTAMP" => Some(Self::UnixTimestamp),
+            _ => None,
+        }
+    }
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            Self::Year => "YEAR",
+            Self::ToDays => "TO_DAYS",
+            Self::UnixTimestamp => "UNIX_TIMESTAMP",
+        }
+    }
+    pub fn sql_expr(self, col: &str) -> String {
+        format!("{}(`{}`)", self.sql_name(), col.replace('`', "``"))
+    }
+    /// Parse a simple monotonic function expression such as `YEAR(created_at)`,
+    /// `TO_DAYS(\`dt\`)`, or `UNIX_TIMESTAMP(ts)` into `(RangeExpr, column_name)`.
+    pub fn parse_column_expr(expr: &str) -> Option<(Self, String)> {
+        let trimmed = expr.trim();
+        let open = trimmed.find('(')?;
+        if !trimmed.ends_with(')') {
+            return None;
+        }
+        let kind = Self::from_name(&trimmed[..open])?;
+        let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+        if inner.is_empty() || inner.contains([',', '(', ')']) {
+            return None;
+        }
+        let col = inner
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .map(|s| s.replace("``", "`"))
+            .unwrap_or_else(|| inner.to_owned());
+        (!col.is_empty()).then_some((kind, col))
+    }
+    pub fn eval(self, v: &Datum) -> DbResult<Datum> {
+        match v {
+            Datum::Null => Ok(Datum::Null),
+            Datum::Date(days) => {
+                let d = i64::from(*days);
+                Ok(Datum::Int64(match self {
+                    Self::Year => civil_from_unix_days(d).0,
+                    Self::ToDays => d + MYSQL_TO_DAYS_UNIX_EPOCH,
+                    Self::UnixTimestamp => d * 86_400,
+                }))
+            }
+            Datum::Timestamp(micros) => {
+                let secs = micros.div_euclid(1_000_000);
+                let days = secs.div_euclid(86_400);
+                Ok(Datum::Int64(match self {
+                    Self::Year => civil_from_unix_days(days).0,
+                    Self::ToDays => days + MYSQL_TO_DAYS_UNIX_EPOCH,
+                    Self::UnixTimestamp => secs,
+                }))
+            }
+            Datum::String(s) => {
+                let (days, secs) = parse_temporal_string(s).ok_or_else(|| {
+                    sem(format!(
+                        "cannot evaluate {} on non-temporal string '{s}'",
+                        self.sql_name()
+                    ))
+                })?;
+                Ok(Datum::Int64(match self {
+                    Self::Year => civil_from_unix_days(days).0,
+                    Self::ToDays => days + MYSQL_TO_DAYS_UNIX_EPOCH,
+                    Self::UnixTimestamp => secs,
+                }))
+            }
+            Datum::Int64(n) if self == Self::Year => Ok(Datum::Int64(*n)),
+            Datum::UInt64(n) if self == Self::Year => {
+                Ok(Datum::Int64(i64::try_from(*n).map_err(|_| sem("YEAR out of range"))?))
+            }
+            other => Err(sem(format!(
+                "cannot evaluate {} on datum {other:?}",
+                self.sql_name()
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartitionStrategy {
-    Hash { columns: Vec<String>, algo: HashAlgo, num_partitions: u32 }, Key { columns: Vec<String>, num_partitions: u32 },
-    Range { column: String, ranges: Vec<RangePartitionDef> },
+    Hash {
+        columns: Vec<String>,
+        algo: HashAlgo,
+        num_partitions: u32,
+    },
+    Key {
+        columns: Vec<String>,
+        num_partitions: u32,
+    },
+    Range {
+        column: String,
+        ranges: Vec<RangePartitionDef>,
+    },
+    RangeExpr {
+        column: String,
+        expr: RangeExpr,
+        ranges: Vec<RangePartitionDef>,
+    },
+    RangeColumns {
+        columns: Vec<String>,
+        ranges: Vec<RangeColumnsPartitionDef>,
+    },
+    List {
+        columns: Vec<String>,
+        #[serde(default)]
+        is_columns: bool,
+        lists: Vec<ListPartitionDef>,
+    },
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PartitionState {
     #[default]
-    Active, Splitting, CatchingUp, Retired,
+    Active,
+    Splitting,
+    CatchingUp,
+    Retired,
 }
+
 macro_rules! p_dto {
-    ($($n:ident { $($(#[$a:meta])* $f:ident: $t:ty),* };)*) => {
+    ($($n:ident { $($(#[$a:meta])* $f:ident: $t:ty),* $(,)? };)*) => {
         $(
             #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
             pub struct $n { $( $(#[$a])* pub $f: $t, )* }
         )*
     };
 }
+
 p_dto! {
     RangePartitionDef { partition_id: u32, name: String, upper_bound: Option<Datum> };
+    RangeColumnsPartitionDef { partition_id: u32, name: String, upper_bounds: Vec<Option<Datum>> };
+    ListPartitionDef { partition_id: u32, name: String, values: Vec<Vec<Datum>>, #[serde(default)] is_default: bool };
     PartitionPlacement { partition_id: u32, name: String, cell_id: String, #[serde(default)] state: PartitionState };
     PartitionSpec { strategy: PartitionStrategy, placements: Vec<PartitionPlacement>, epoch: u64, #[serde(default)] storage_id: u32, #[serde(default)] previous_storage_id: u32, #[serde(default)] readable_since: u64 };
 }
+
+/// Structured partition metadata row for `INFORMATION_SCHEMA.PARTITIONS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionInfoRow {
+    pub partition_name: String,
+    pub partition_ordinal_position: u32,
+    pub partition_method: String,
+    pub partition_expression: String,
+    pub partition_description: Option<String>,
+    pub partition_id: u32,
+    pub cell_id: String,
+    pub state: PartitionState,
+    pub epoch: u64,
+}
+
 #[inline]
-pub fn cmp_partition_datum(a: &Datum, b: &Datum) -> std::cmp::Ordering {
-    match (a, b) { (Datum::Enum(oa, _), Datum::Enum(ob, _)) => oa.cmp(ob), _ => a.cmp_total(b) }
+pub fn cmp_partition_datum(a: &Datum, b: &Datum) -> Ordering {
+    match (a, b) {
+        (Datum::Enum(oa, _), Datum::Enum(ob, _)) => oa.cmp(ob),
+        _ => a.cmp_total(b),
+    }
 }
-fn sem(m: impl Into<String>) -> DbError { DbError::SemanticError(m.into()) }
+
+fn cmp_opt_bound(a: &Option<Datum>, b: &Option<Datum>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater, // MAXVALUE > any concrete value
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => cmp_partition_datum(x, y),
+    }
+}
+
+fn cmp_bound_tuples(a: &[Option<Datum>], b: &[Option<Datum>]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_opt_bound(x, y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn cmp_val_tuple_vs_upper(vals: &[Datum], upper: &[Option<Datum>]) -> Ordering {
+    for (v, u) in vals.iter().zip(upper.iter()) {
+        let ord = match u {
+            None => Ordering::Less, // every concrete datum (including NULL) < MAXVALUE
+            Some(ub) => cmp_partition_datum(v, ub),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    vals.len().cmp(&upper.len())
+}
+
+fn datum_tuple_eq(a: &[Datum], b: &[Datum]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| cmp_partition_datum(x, y).is_eq())
+}
+
+fn sem(m: impl Into<String>) -> DbError {
+    DbError::SemanticError(m.into())
+}
+
 fn build_uniform(cols: &[String], n: u32, cells: &[String]) -> DbResult<Vec<PartitionPlacement>> {
-    let mut seen = BTreeSet::new(); if cols.is_empty() || cols.iter().any(|c| !seen.insert(c.to_ascii_lowercase())) || n == 0
-        || n > 4096 || cells.is_empty()
-    { return Err(sem("invalid partition columns, count, or cells")); }
-    Ok((0..n).map(|i| PartitionPlacement {
-            partition_id: i, name: format!("p{i}"), cell_id: cells[(i as usize) % cells.len()].clone(), state: PartitionState::Active,
-        }).collect())
+    let mut seen = BTreeSet::new();
+    if cols.is_empty()
+        || cols.iter().any(|c| !seen.insert(c.to_ascii_lowercase()))
+        || n == 0
+        || n > 4096
+        || cells.is_empty()
+    {
+        return Err(sem("invalid partition columns, count, or cells"));
+    }
+    Ok((0..n)
+        .map(|i| PartitionPlacement {
+            partition_id: i,
+            name: format!("p{i}"),
+            cell_id: cells[(i as usize) % cells.len()].clone(),
+            state: PartitionState::Active,
+        })
+        .collect())
 }
+
 fn validate_range_order(ranges: &[RangePartitionDef]) -> DbResult<()> {
-    if ranges.is_empty() { return Err(sem("invalid RANGE partition count")); }
-    let (mut saw_max, mut prev) = (false, None::<&Datum>); for r in ranges {
-        if saw_max { return Err(sem(format!("invalid/dup RANGE '{}'", r.name))); }
+    if ranges.is_empty() {
+        return Err(sem("invalid RANGE partition count"));
+    }
+    let (mut saw_max, mut prev) = (false, None::<&Datum>);
+    for r in ranges {
+        if saw_max {
+            return Err(sem(format!("invalid/dup RANGE '{}'", r.name)));
+        }
         match &r.upper_bound {
             Some(b) if b.is_null() || prev.is_some_and(|p| cmp_partition_datum(b, p).is_le()) => {
                 return Err(sem(format!("bad RANGE bound on '{}'", r.name)));
             }
-            Some(b) => prev = Some(b), None => saw_max = true,
+            Some(b) => prev = Some(b),
+            None => saw_max = true,
         }
     }
     Ok(())
 }
+
+fn validate_range_columns_order(arity: usize, ranges: &[RangeColumnsPartitionDef]) -> DbResult<()> {
+    if arity == 0 || ranges.is_empty() {
+        return Err(sem("invalid RANGE COLUMNS partition count or columns"));
+    }
+    let mut prev: Option<&[Option<Datum>]> = None;
+    for r in ranges {
+        if r.upper_bounds.len() != arity {
+            return Err(sem(format!(
+                "RANGE COLUMNS partition '{}' bound arity {} != {arity}",
+                r.name,
+                r.upper_bounds.len()
+            )));
+        }
+        if r.upper_bounds
+            .iter()
+            .any(|b| b.as_ref().is_some_and(Datum::is_null))
+        {
+            return Err(sem(format!("NULL not allowed in RANGE COLUMNS bound '{}'", r.name)));
+        }
+        if let Some(p) = prev {
+            if cmp_bound_tuples(&r.upper_bounds, p).is_le() {
+                return Err(sem(format!("bad RANGE COLUMNS bound order on '{}'", r.name)));
+            }
+        }
+        prev = Some(&r.upper_bounds);
+    }
+    Ok(())
+}
+
+fn validate_list_defs(arity: usize, lists: &[ListPartitionDef]) -> DbResult<()> {
+    if arity == 0 || lists.is_empty() || lists.len() > 4096 {
+        return Err(sem("invalid LIST partition count or columns"));
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut seen_tuples: Vec<&[Datum]> = Vec::new();
+    let mut default_count = 0usize;
+    for l in lists {
+        if l.name.trim().is_empty() || !seen_names.insert(l.name.to_ascii_lowercase()) {
+            return Err(sem(format!("invalid/dup LIST '{}'", l.name)));
+        }
+        if l.is_default {
+            default_count += 1;
+            if default_count > 1 {
+                return Err(sem("at most one DEFAULT LIST partition is allowed"));
+            }
+        } else if l.values.is_empty() {
+            return Err(sem(format!("LIST partition '{}' must specify at least one value", l.name)));
+        }
+        for tup in &l.values {
+            if tup.len() != arity {
+                return Err(sem(format!(
+                    "LIST partition '{}' value arity {} != {arity}",
+                    l.name,
+                    tup.len()
+                )));
+            }
+            if seen_tuples.iter().any(|prev| datum_tuple_eq(prev, tup)) {
+                return Err(sem(format!(
+                    "duplicate value {:?} in LIST partition '{}'",
+                    tup, l.name
+                )));
+            }
+            seen_tuples.push(tup.as_slice());
+        }
+    }
+    Ok(())
+}
+
 fn hash_datums(vals: &[Datum], n: u32) -> DbResult<u32> {
-    if n == 0 { return Err(sem("invalid partition count 0")); }
-    let mut buf = BytesMut::with_capacity(vals.len() * 16); vals.iter().for_each(|v| encode_datum_memcomparable(v, &mut buf));
+    if n == 0 {
+        return Err(sem("invalid partition count 0"));
+    }
+    let mut buf = BytesMut::with_capacity(vals.len() * 16);
+    vals.iter().for_each(|v| encode_datum_memcomparable(v, &mut buf));
     Ok((partition_hash_fmix64(&buf) % (n as u64)) as u32)
 }
-macro_rules! part_fns {
-    ($s:ident;) => {}; ($s:ident; static $v:vis fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
-        $v fn $n($($a: $t),*) -> $r { $b }
-        part_fns!($s; $($rest)*);
-    }; ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
-        #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) -> $r { $b }
-        part_fns!($s; $($rest)*);
-    };
+
+fn esc_ident(s: &str) -> String {
+    s.replace('`', "``")
+}
+
+fn esc_sql_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn fmt_datum_literal(d: &Datum) -> String {
+    match d {
+        Datum::Null => "NULL".into(),
+        Datum::Int64(n) => n.to_string(),
+        Datum::UInt64(n) => n.to_string(),
+        Datum::Float64(f) => f.to_string(),
+        Datum::Decimal(d) => d.to_string(),
+        Datum::WideDecimal(d) => d.to_string(),
+        Datum::Bool(b) => i32::from(*b).to_string(),
+        Datum::String(s) | Datum::Enum(_, s) => format!("'{}'", esc_sql_str(s)),
+        Datum::Bytes(b) => {
+            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            format!("X'{hex}'")
+        }
+        other => format!("'{}'", esc_sql_str(&other.to_string_lossy().unwrap_or_default())),
+    }
+}
+
+fn fmt_opt_bound(ub: &Option<Datum>) -> String {
+    match ub {
+        Some(d) => fmt_datum_literal(d),
+        None => "MAXVALUE".into(),
+    }
+}
+
+fn fmt_cols_backtick(cs: &[String]) -> String {
+    cs.iter()
+        .map(|c| format!("`{}`", esc_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn prune_single_range_defs(
+    ranges: &[RangePartitionDef],
+    lower: Bound<&Datum>,
+    upper: Bound<&Datum>,
+) -> Vec<u32> {
+    let (mut out, mut lo_p) = (Vec::new(), None::<&Datum>);
+    for r in ranges {
+        let below = matches!(
+            (&r.upper_bound, lower),
+            (Some(ub), Bound::Included(l) | Bound::Excluded(l))
+                if cmp_partition_datum(ub, l).is_le()
+        );
+        let above = matches!((lo_p, upper), (Some(p), Bound::Included(h)) if cmp_partition_datum(p, h).is_gt())
+            || matches!((lo_p, upper), (Some(p), Bound::Excluded(h)) if cmp_partition_datum(p, h).is_ge());
+        if !below && !above {
+            out.push(r.partition_id);
+        }
+        lo_p = r.upper_bound.as_ref();
+    }
+    out
 }
 
 impl PartitionSpec {
-    part_fns! { self;
-        static fn init(strategy: PartitionStrategy, placements: Vec<PartitionPlacement>) -> Self => Self { strategy, placements, epoch: 1, storage_id: 0, previous_storage_id: 0, readable_since: 0 };
-        static pub fn new_hash(columns: Vec<String>, algo: HashAlgo, num_partitions: u32, cells: &[String]) -> DbResult<Self> => { let p = build_uniform(&columns, num_partitions, cells)?; Ok(Self::init(PartitionStrategy::Hash { columns, algo, num_partitions }, p)) };
-        static pub fn new_key(columns: Vec<String>, num_partitions: u32, cells: &[String]) -> DbResult<Self> => { let p = build_uniform(&columns, num_partitions, cells)?; Ok(Self::init(PartitionStrategy::Key { columns, num_partitions }, p)) };
-        pub fn physical_id(logical: u32) -> u32 => if self.storage_id == 0 { logical } else { self.storage_id };
-        pub fn partition_columns() -> Vec<&str> => match &self.strategy { PartitionStrategy::Hash { columns, .. } | PartitionStrategy::Key { columns, .. } => columns.iter().map(String::as_str).collect(), PartitionStrategy::Range { column, .. } => vec![column.as_str()] };
-        pub fn placement_for(pid: u32) -> Option<&PartitionPlacement> => self.placements.get(pid as usize).filter(|p| p.partition_id == pid).or_else(|| self.placements.iter().find(|p| p.partition_id == pid));
-        pub fn all_active_placements() -> Vec<&PartitionPlacement> => self.placements.iter().filter(|p| p.state != PartitionState::Retired).collect();
-        pub fn distinct_cell_ids() -> Vec<String> => self.all_active_placements().into_iter().map(|p| p.cell_id.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        pub fn prune_in_set(tuples: &[Vec<Datum>]) -> DbResult<Vec<u32>> => Ok(tuples.iter().map(|t| self.route_values(t)).collect::<DbResult<BTreeSet<_>>>()?.into_iter().collect());
-        pub fn validate_against_schema(schema: &TableSchema) -> DbResult<()> => { if !schema.foreign_keys.is_empty() { return Err(DbError::Unsupported("FOREIGN KEY not supported on partitioned tables".into())); } if schema.columns.iter().any(|c| c.auto_increment) { return Err(DbError::Unsupported("AUTO_INCREMENT not supported on partitioned tables".into())); } if let Some(bad) = schema.indexes.iter().find(|i| !matches!(i.kind, crate::IndexKind::BTree) && !(!i.is_global && matches!(i.kind, crate::IndexKind::Inverted(_)))) { return Err(DbError::Unsupported(format!("index '{}' kind is not supported on partitioned tables", bad.name))); } if schema.has_implicit_rowid { return Err(sem("partitioned table requires explicit PRIMARY KEY")); } let (pcols, pk) = (self.partition_columns(), schema.pk_col_indices()); if pcols.is_empty() { return Err(sem("partition specification requires at least one column")); } let mut seen_cols = BTreeSet::new(); for pc in &pcols { if !seen_cols.insert(pc.to_ascii_lowercase()) { return Err(sem(format!("duplicate partition column '{pc}'"))); } let ci = schema.column_index(pc).ok_or_else(|| DbError::ColumnNotFound((*pc).into()))?; if !pk.contains(&ci) { return Err(sem(format!("PRIMARY KEY must include '{pc}'"))); } } for idx in schema.indexes.iter().filter(|i| i.is_unique && !i.is_global) { if let Some(m) = pcols.iter().find(|pc| !idx.columns.iter().any(|c| c.eq_ignore_ascii_case(pc))) { return Err(sem(format!("local UNIQUE '{}' must include '{m}'", idx.name))); } } if self.placements.is_empty() { return Err(sem("partition specification requires at least one placement")); } let mut seen_pids = BTreeSet::new(); for pl in &self.placements { if !seen_pids.insert(pl.partition_id) { return Err(sem(format!("duplicate placement for partition {}", pl.partition_id))); } if pl.cell_id.trim().is_empty() { return Err(sem(format!("empty cell_id for partition {}", pl.partition_id))); } } match &self.strategy { PartitionStrategy::Hash { num_partitions: n, .. } | PartitionStrategy::Key { num_partitions: n, .. } => { if *n == 0 || *n > 4096 { return Err(sem("invalid partition count")); } for pid in 0..*n { if !self.placement_for(pid).is_some_and(|p| p.state != PartitionState::Retired) { return Err(sem(format!("missing active placement for partition {pid}"))); } } } PartitionStrategy::Range { ranges, .. } => { if ranges.len() > 4096 { return Err(sem("invalid RANGE partition count")); } validate_range_order(ranges)?; let mut seen_names = BTreeSet::new(); for r in ranges { if r.name.trim().is_empty() || !seen_names.insert(r.name.to_ascii_lowercase()) { return Err(sem(format!("invalid/dup RANGE '{}'", r.name))); } if !self.placement_for(r.partition_id).is_some_and(|p| p.state != PartitionState::Retired) { return Err(sem(format!("missing active placement for RANGE partition '{}'", r.name))); } } } } Ok(()) };
-        pub fn is_colocated_with(o: &Self) -> bool => self.placements.len() == o.placements.len() && self.placements.iter().zip(&o.placements).all(|(a, b)| a.partition_id == b.partition_id && a.cell_id == b.cell_id) && match (&self.strategy, &o.strategy) { (PartitionStrategy::Hash { algo: a1, num_partitions: n1, .. }, PartitionStrategy::Hash { algo: a2, num_partitions: n2, .. }) => a1 == a2 && n1 == n2, (PartitionStrategy::Key { num_partitions: n1, .. }, PartitionStrategy::Key { num_partitions: n2, .. }) => n1 == n2, (PartitionStrategy::Range { ranges: r1, .. }, PartitionStrategy::Range { ranges: r2, .. }) => r1.len() == r2.len() && r1.iter().zip(r2).all(|(x, y)| x.partition_id == y.partition_id && x.upper_bound == y.upper_bound), _ => false };
-        pub fn route_row(schema: &TableSchema, row: &[Datum]) -> DbResult<u32> => { let cols = self.partition_columns(); let val = |pc: &str| -> DbResult<&Datum> { let ci = schema.column_index(pc).ok_or_else(|| DbError::ColumnNotFound(pc.into()))?; Ok(row.get(ci).unwrap_or(&Datum::Null)) }; if cols.len() == 1 { return self.route_values(std::slice::from_ref(val(cols[0])?)); } let vs: Vec<_> = cols.into_iter().map(|pc| val(pc).cloned()).collect::<DbResult<_>>()?; self.route_values(&vs) };
-        pub fn show_partition_clause() -> String => {
-            let esc = |s: &str| s.replace('`', "``"); let esc_str = |s: &str| {
-                let mut out = String::with_capacity(s.len()); for ch in s.chars() {
-                    match ch {
-                        '\\' => out.push_str("\\\\"), '\'' => out.push_str("\\'"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
-                        '\0' => out.push_str("\\0"), _ => out.push(ch),
-                    }
-                }
-                out
-            }; let cols = |cs: &[String]| cs.iter().map(|c| format!("`{}`", esc(c))).collect::<Vec<_>>().join(", "); match &self.strategy {
-                PartitionStrategy::Hash { columns, algo, num_partitions: n } => match algo {
-                    HashAlgo::ConsistentFmix => format!("PARTITION BY HASH ({}) CONSISTENT PARTITIONS {n}", cols(columns)),
-                    HashAlgo::ModInt => format!("PARTITION BY HASH ({}) PARTITIONS {n}", cols(columns)),
-                },
-                PartitionStrategy::Key { columns, num_partitions: n } => format!("PARTITION BY KEY ({}) PARTITIONS {n}", cols(columns)),
-                PartitionStrategy::Range { column, ranges } => {
-                    let ds = ranges.iter().map(|r| {
-                        let v = match &r.upper_bound {
-                            Some(Datum::Int64(n)) => format!("({n})"), Some(Datum::UInt64(n)) => format!("({n})"),
-                            Some(Datum::Float64(f)) => format!("({f})"), Some(Datum::Decimal(d)) => format!("({d})"),
-                            Some(Datum::WideDecimal(d)) => format!("({d})"), Some(Datum::Bool(b)) => format!("({})", i32::from(*b)),
-                            Some(Datum::String(s) | Datum::Enum(_, s)) => format!("('{}')", esc_str(s)),
-                            Some(Datum::Bytes(b)) => { let hex: String = b.iter().map(|x| format!("{x:02x}")).collect(); format!("(X'{hex}')") }
-                            Some(d) => format!("('{}')", esc_str(&d.to_string_lossy().unwrap_or_default())), None => "MAXVALUE".into(),
-                        }; format!("PARTITION `{}` VALUES LESS THAN {v}", esc(&r.name))
-                    }).collect::<Vec<_>>().join(", "); format!("PARTITION BY RANGE (`{}`) ({ds})", esc(column))
-                }
-            }
-        };
+    fn init(strategy: PartitionStrategy, placements: Vec<PartitionPlacement>) -> Self {
+        Self {
+            strategy,
+            placements,
+            epoch: 1,
+            storage_id: 0,
+            previous_storage_id: 0,
+            readable_since: 0,
+        }
     }
-    pub fn new_range_raw(column: String, defs: Vec<(String, Option<Datum>)>, cells: &[String]) -> DbResult<Self> {
-        if defs.is_empty() || defs.len() > 4096 || cells.is_empty() { return Err(sem("invalid RANGE partition count or cells")); }
+
+    pub fn new_hash(
+        columns: Vec<String>,
+        algo: HashAlgo,
+        num_partitions: u32,
+        cells: &[String],
+    ) -> DbResult<Self> {
+        let p = build_uniform(&columns, num_partitions, cells)?;
+        Ok(Self::init(
+            PartitionStrategy::Hash {
+                columns,
+                algo,
+                num_partitions,
+            },
+            p,
+        ))
+    }
+
+    pub fn new_key(columns: Vec<String>, num_partitions: u32, cells: &[String]) -> DbResult<Self> {
+        let p = build_uniform(&columns, num_partitions, cells)?;
+        Ok(Self::init(
+            PartitionStrategy::Key {
+                columns,
+                num_partitions,
+            },
+            p,
+        ))
+    }
+
+    pub fn new_range_raw(
+        column: String,
+        defs: Vec<(String, Option<Datum>)>,
+        cells: &[String],
+    ) -> DbResult<Self> {
+        if defs.is_empty() || defs.len() > 4096 || cells.is_empty() {
+            return Err(sem("invalid RANGE partition count or cells"));
+        }
         let (mut ranges, mut placements, mut seen, mut saw_max) = (
-            Vec::with_capacity(defs.len()), Vec::with_capacity(defs.len()), BTreeSet::new(), false,
-        ); for (i, (name, ub)) in defs.into_iter().enumerate() {
+            Vec::with_capacity(defs.len()),
+            Vec::with_capacity(defs.len()),
+            BTreeSet::new(),
+            false,
+        );
+        for (i, (name, ub)) in defs.into_iter().enumerate() {
             if name.trim().is_empty() || !seen.insert(name.to_ascii_lowercase()) || saw_max {
                 return Err(sem(format!("invalid/dup RANGE '{name}'")));
             }
-            match &ub { Some(b) if b.is_null() => return Err(sem(format!("bad RANGE bound on '{name}'"))), None => saw_max = true, _ => {} }
-            let pid = i as u32; placements.push(PartitionPlacement {
-                partition_id: pid, name: name.clone(), cell_id: cells[i % cells.len()].clone(), state: PartitionState::Active,
-            }); ranges.push(RangePartitionDef { partition_id: pid, name, upper_bound: ub });
+            match &ub {
+                Some(b) if b.is_null() => return Err(sem(format!("bad RANGE bound on '{name}'"))),
+                None => saw_max = true,
+                _ => {}
+            }
+            let pid = i as u32;
+            placements.push(PartitionPlacement {
+                partition_id: pid,
+                name: name.clone(),
+                cell_id: cells[i % cells.len()].clone(),
+                state: PartitionState::Active,
+            });
+            ranges.push(RangePartitionDef {
+                partition_id: pid,
+                name,
+                upper_bound: ub,
+            });
         }
-        Ok(Self::init(PartitionStrategy::Range { column, ranges }, placements))
+        Ok(Self::init(
+            PartitionStrategy::Range { column, ranges },
+            placements,
+        ))
     }
-    pub fn new_range(column: String, defs: Vec<(String, Option<Datum>)>, cells: &[String]) -> DbResult<Self> {
+
+    pub fn new_range(
+        column: String,
+        defs: Vec<(String, Option<Datum>)>,
+        cells: &[String],
+    ) -> DbResult<Self> {
         let spec = Self::new_range_raw(column, defs, cells)?;
-        if let PartitionStrategy::Range { ref ranges, .. } = spec.strategy { validate_range_order(ranges)?; }
+        if let PartitionStrategy::Range { ref ranges, .. } = spec.strategy {
+            validate_range_order(ranges)?;
+        }
         Ok(spec)
     }
+
+    pub fn new_range_expr(
+        column: String,
+        expr: RangeExpr,
+        defs: Vec<(String, Option<Datum>)>,
+        cells: &[String],
+    ) -> DbResult<Self> {
+        let base = Self::new_range(column.clone(), defs, cells)?;
+        let PartitionStrategy::Range { ranges, .. } = base.strategy else {
+            unreachable!()
+        };
+        Ok(Self::init(
+            PartitionStrategy::RangeExpr {
+                column,
+                expr,
+                ranges,
+            },
+            base.placements,
+        ))
+    }
+
+    pub fn new_range_columns(
+        columns: Vec<String>,
+        defs: Vec<(String, Vec<Option<Datum>>)>,
+        cells: &[String],
+    ) -> DbResult<Self> {
+        let mut seen_cols = BTreeSet::new();
+        if columns.is_empty()
+            || columns.iter().any(|c| !seen_cols.insert(c.to_ascii_lowercase()))
+            || defs.is_empty()
+            || defs.len() > 4096
+            || cells.is_empty()
+        {
+            return Err(sem("invalid RANGE COLUMNS partition definition"));
+        }
+        let mut ranges = Vec::with_capacity(defs.len());
+        let mut placements = Vec::with_capacity(defs.len());
+        let mut seen_names = BTreeSet::new();
+        for (i, (name, upper_bounds)) in defs.into_iter().enumerate() {
+            if name.trim().is_empty() || !seen_names.insert(name.to_ascii_lowercase()) {
+                return Err(sem(format!("invalid/dup RANGE COLUMNS '{name}'")));
+            }
+            let pid = i as u32;
+            placements.push(PartitionPlacement {
+                partition_id: pid,
+                name: name.clone(),
+                cell_id: cells[i % cells.len()].clone(),
+                state: PartitionState::Active,
+            });
+            ranges.push(RangeColumnsPartitionDef {
+                partition_id: pid,
+                name,
+                upper_bounds,
+            });
+        }
+        validate_range_columns_order(columns.len(), &ranges)?;
+        Ok(Self::init(
+            PartitionStrategy::RangeColumns { columns, ranges },
+            placements,
+        ))
+    }
+
+    pub fn new_list(
+        columns: Vec<String>,
+        is_columns: bool,
+        defs: Vec<(String, Vec<Vec<Datum>>, bool)>,
+        cells: &[String],
+    ) -> DbResult<Self> {
+        let mut seen_cols = BTreeSet::new();
+        if columns.is_empty()
+            || (!is_columns && columns.len() != 1)
+            || columns.iter().any(|c| !seen_cols.insert(c.to_ascii_lowercase()))
+            || defs.is_empty()
+            || defs.len() > 4096
+            || cells.is_empty()
+        {
+            return Err(sem("invalid LIST partition definition"));
+        }
+        let mut lists = Vec::with_capacity(defs.len());
+        let mut placements = Vec::with_capacity(defs.len());
+        for (i, (name, values, is_default)) in defs.into_iter().enumerate() {
+            let pid = i as u32;
+            placements.push(PartitionPlacement {
+                partition_id: pid,
+                name: name.clone(),
+                cell_id: cells[i % cells.len()].clone(),
+                state: PartitionState::Active,
+            });
+            lists.push(ListPartitionDef {
+                partition_id: pid,
+                name,
+                values,
+                is_default,
+            });
+        }
+        validate_list_defs(columns.len(), &lists)?;
+        Ok(Self::init(
+            PartitionStrategy::List {
+                columns,
+                is_columns,
+                lists,
+            },
+            placements,
+        ))
+    }
+
+    pub fn physical_id(&self, logical: u32) -> u32 {
+        if self.storage_id == 0 {
+            logical
+        } else {
+            self.storage_id
+        }
+    }
+
+    pub fn partition_columns(&self) -> Vec<&str> {
+        match &self.strategy {
+            PartitionStrategy::Hash { columns, .. }
+            | PartitionStrategy::Key { columns, .. }
+            | PartitionStrategy::RangeColumns { columns, .. }
+            | PartitionStrategy::List { columns, .. } => {
+                columns.iter().map(String::as_str).collect()
+            }
+            PartitionStrategy::Range { column, .. }
+            | PartitionStrategy::RangeExpr { column, .. } => vec![column.as_str()],
+        }
+    }
+
+    pub fn placement_for(&self, pid: u32) -> Option<&PartitionPlacement> {
+        self.placements
+            .get(pid as usize)
+            .filter(|p| p.partition_id == pid)
+            .or_else(|| self.placements.iter().find(|p| p.partition_id == pid))
+    }
+
+    pub fn find_partition(&self, name: &str) -> Option<&PartitionPlacement> {
+        self.placements
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name) && p.state != PartitionState::Retired)
+    }
+
+    pub fn all_active_placements(&self) -> Vec<&PartitionPlacement> {
+        self.placements
+            .iter()
+            .filter(|p| p.state != PartitionState::Retired)
+            .collect()
+    }
+
+    pub fn distinct_cell_ids(&self) -> Vec<String> {
+        self.all_active_placements()
+            .into_iter()
+            .map(|p| p.cell_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn prune_in_set(&self, tuples: &[Vec<Datum>]) -> DbResult<Vec<u32>> {
+        Ok(tuples
+            .iter()
+            .map(|t| self.route_values(t))
+            .collect::<DbResult<BTreeSet<_>>>()?
+            .into_iter()
+            .collect())
+    }
+
+    pub fn validate_against_schema(&self, schema: &TableSchema) -> DbResult<()> {
+        if !schema.foreign_keys.is_empty() {
+            return Err(DbError::Unsupported(
+                "FOREIGN KEY not supported on partitioned tables".into(),
+            ));
+        }
+        if let Some(bad) = schema.indexes.iter().find(|i| {
+            !matches!(i.kind, crate::IndexKind::BTree)
+                && !(!i.is_global && matches!(i.kind, crate::IndexKind::Inverted(_)))
+        }) {
+            return Err(DbError::Unsupported(format!(
+                "index '{}' kind is not supported on partitioned tables",
+                bad.name
+            )));
+        }
+        if schema.has_implicit_rowid {
+            return Err(sem("partitioned table requires explicit PRIMARY KEY"));
+        }
+        let (pcols, pk) = (self.partition_columns(), schema.pk_col_indices());
+        if pcols.is_empty() {
+            return Err(sem("partition specification requires at least one column"));
+        }
+        let mut seen_cols = BTreeSet::new();
+        for pc in &pcols {
+            if !seen_cols.insert(pc.to_ascii_lowercase()) {
+                return Err(sem(format!("duplicate partition column '{pc}'")));
+            }
+            let ci = schema
+                .column_index(pc)
+                .ok_or_else(|| DbError::ColumnNotFound((*pc).into()))?;
+            if !pk.contains(&ci) {
+                return Err(sem(format!("PRIMARY KEY must include '{pc}'")));
+            }
+        }
+        for idx in schema.indexes.iter().filter(|i| i.is_unique && !i.is_global) {
+            if let Some(m) = pcols
+                .iter()
+                .find(|pc| !idx.columns.iter().any(|c| c.eq_ignore_ascii_case(pc)))
+            {
+                return Err(sem(format!(
+                    "local UNIQUE '{}' must include '{m}'",
+                    idx.name
+                )));
+            }
+        }
+        if self.placements.is_empty() {
+            return Err(sem("partition specification requires at least one placement"));
+        }
+        let mut seen_pids = BTreeSet::new();
+        for pl in &self.placements {
+            if !seen_pids.insert(pl.partition_id) {
+                return Err(sem(format!(
+                    "duplicate placement for partition {}",
+                    pl.partition_id
+                )));
+            }
+            if pl.cell_id.trim().is_empty() {
+                return Err(sem(format!(
+                    "empty cell_id for partition {}",
+                    pl.partition_id
+                )));
+            }
+        }
+        match &self.strategy {
+            PartitionStrategy::Hash {
+                num_partitions: n, ..
+            }
+            | PartitionStrategy::Key {
+                num_partitions: n, ..
+            } => {
+                if *n == 0 || *n > 4096 {
+                    return Err(sem("invalid partition count"));
+                }
+                for pid in 0..*n {
+                    if !self
+                        .placement_for(pid)
+                        .is_some_and(|p| p.state != PartitionState::Retired)
+                    {
+                        return Err(sem(format!(
+                            "missing active placement for partition {pid}"
+                        )));
+                    }
+                }
+            }
+            PartitionStrategy::Range { ranges, .. }
+            | PartitionStrategy::RangeExpr { ranges, .. } => {
+                if ranges.len() > 4096 {
+                    return Err(sem("invalid RANGE partition count"));
+                }
+                validate_range_order(ranges)?;
+                let mut seen_names = BTreeSet::new();
+                for r in ranges {
+                    if r.name.trim().is_empty() || !seen_names.insert(r.name.to_ascii_lowercase()) {
+                        return Err(sem(format!("invalid/dup RANGE '{}'", r.name)));
+                    }
+                    if !self
+                        .placement_for(r.partition_id)
+                        .is_some_and(|p| p.state != PartitionState::Retired)
+                    {
+                        return Err(sem(format!(
+                            "missing active placement for RANGE partition '{}'",
+                            r.name
+                        )));
+                    }
+                }
+            }
+            PartitionStrategy::RangeColumns { columns, ranges } => {
+                if ranges.len() > 4096 {
+                    return Err(sem("invalid RANGE COLUMNS partition count"));
+                }
+                validate_range_columns_order(columns.len(), ranges)?;
+                let mut seen_names = BTreeSet::new();
+                for r in ranges {
+                    if r.name.trim().is_empty() || !seen_names.insert(r.name.to_ascii_lowercase()) {
+                        return Err(sem(format!("invalid/dup RANGE COLUMNS '{}'", r.name)));
+                    }
+                    if !self
+                        .placement_for(r.partition_id)
+                        .is_some_and(|p| p.state != PartitionState::Retired)
+                    {
+                        return Err(sem(format!(
+                            "missing active placement for RANGE COLUMNS partition '{}'",
+                            r.name
+                        )));
+                    }
+                }
+            }
+            PartitionStrategy::List { columns, lists, .. } => {
+                validate_list_defs(columns.len(), lists)?;
+                for l in lists {
+                    if !self
+                        .placement_for(l.partition_id)
+                        .is_some_and(|p| p.state != PartitionState::Retired)
+                    {
+                        return Err(sem(format!(
+                            "missing active placement for LIST partition '{}'",
+                            l.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_colocated_with(&self, o: &Self) -> bool {
+        self.placements.len() == o.placements.len()
+            && self
+                .placements
+                .iter()
+                .zip(&o.placements)
+                .all(|(a, b)| a.partition_id == b.partition_id && a.cell_id == b.cell_id)
+            && match (&self.strategy, &o.strategy) {
+                (
+                    PartitionStrategy::Hash {
+                        algo: a1,
+                        num_partitions: n1,
+                        ..
+                    },
+                    PartitionStrategy::Hash {
+                        algo: a2,
+                        num_partitions: n2,
+                        ..
+                    },
+                ) => a1 == a2 && n1 == n2,
+                (
+                    PartitionStrategy::Key {
+                        num_partitions: n1, ..
+                    },
+                    PartitionStrategy::Key {
+                        num_partitions: n2, ..
+                    },
+                ) => n1 == n2,
+                (
+                    PartitionStrategy::Range { ranges: r1, .. },
+                    PartitionStrategy::Range { ranges: r2, .. },
+                ) => {
+                    r1.len() == r2.len()
+                        && r1.iter().zip(r2).all(|(x, y)| {
+                            x.partition_id == y.partition_id && x.upper_bound == y.upper_bound
+                        })
+                }
+                (
+                    PartitionStrategy::RangeExpr {
+                        expr: e1,
+                        ranges: r1,
+                        ..
+                    },
+                    PartitionStrategy::RangeExpr {
+                        expr: e2,
+                        ranges: r2,
+                        ..
+                    },
+                ) => {
+                    e1 == e2
+                        && r1.len() == r2.len()
+                        && r1.iter().zip(r2).all(|(x, y)| {
+                            x.partition_id == y.partition_id && x.upper_bound == y.upper_bound
+                        })
+                }
+                (
+                    PartitionStrategy::RangeColumns { ranges: r1, .. },
+                    PartitionStrategy::RangeColumns { ranges: r2, .. },
+                ) => {
+                    r1.len() == r2.len()
+                        && r1.iter().zip(r2).all(|(x, y)| {
+                            x.partition_id == y.partition_id && x.upper_bounds == y.upper_bounds
+                        })
+                }
+                (
+                    PartitionStrategy::List { lists: l1, .. },
+                    PartitionStrategy::List { lists: l2, .. },
+                ) => {
+                    l1.len() == l2.len()
+                        && l1.iter().zip(l2).all(|(x, y)| {
+                            x.partition_id == y.partition_id
+                                && x.is_default == y.is_default
+                                && x.values == y.values
+                        })
+                }
+                _ => false,
+            }
+    }
+
+    pub fn route_row(&self, schema: &TableSchema, row: &[Datum]) -> DbResult<u32> {
+        let cols = self.partition_columns();
+        let val = |pc: &str| -> DbResult<&Datum> {
+            let ci = schema
+                .column_index(pc)
+                .ok_or_else(|| DbError::ColumnNotFound(pc.into()))?;
+            Ok(row.get(ci).unwrap_or(&Datum::Null))
+        };
+        if cols.len() == 1 {
+            return self.route_values(std::slice::from_ref(val(cols[0])?));
+        }
+        let vs: Vec<_> = cols
+            .into_iter()
+            .map(|pc| val(pc).cloned())
+            .collect::<DbResult<_>>()?;
+        self.route_values(&vs)
+    }
+
+    /// Decode a memcomparable primary-key suffix directly and route it to its partition ID.
+    pub fn route_pk_bytes(&self, schema: &TableSchema, mut pk_bytes: &[u8]) -> DbResult<u32> {
+        let mut row = vec![Datum::Null; schema.columns.len()];
+        for ci in schema.pk_col_indices() {
+            let (d, rem) = decode_datum_memcomparable(pk_bytes)?;
+            row[ci] = d;
+            pk_bytes = rem;
+        }
+        if !pk_bytes.is_empty() {
+            return Err(DbError::Corruption("invalid primary key suffix".into()));
+        }
+        self.route_row(schema, &row)
+    }
+
     pub fn route_values(&self, vals: &[Datum]) -> DbResult<u32> {
         match &self.strategy {
-            PartitionStrategy::Hash { columns, algo, num_partitions: n } => {
-                if *n == 0 || vals.len() != columns.len() { return Err(sem("invalid HASH partition count or arity mismatch")); }
-                if *algo == HashAlgo::ModInt && vals.len() == 1 && let Some(v) = vals[0].as_i64()
-                { return Ok(v.rem_euclid(*n as i64) as u32); }
+            PartitionStrategy::Hash {
+                columns,
+                algo,
+                num_partitions: n,
+            } => {
+                if *n == 0 || vals.len() != columns.len() {
+                    return Err(sem("invalid HASH partition count or arity mismatch"));
+                }
+                if *algo == HashAlgo::ModInt
+                    && vals.len() == 1
+                    && let Some(v) = vals[0].as_i64()
+                {
+                    return Ok(v.rem_euclid(*n as i64) as u32);
+                }
                 hash_datums(vals, *n)
             }
-            PartitionStrategy::Key { columns, num_partitions: n } => {
-                if *n == 0 || vals.len() != columns.len() { return Err(sem("invalid KEY partition count or arity mismatch")); }
+            PartitionStrategy::Key {
+                columns,
+                num_partitions: n,
+            } => {
+                if *n == 0 || vals.len() != columns.len() {
+                    return Err(sem("invalid KEY partition count or arity mismatch"));
+                }
                 hash_datums(vals, *n)
             }
             PartitionStrategy::Range { ranges, .. } => {
-                let first = ranges.first().ok_or_else(|| sem("empty RANGE spec"))?; let v = vals.first().ok_or_else(|| sem("missing RANGE value"))?;
-                if v.is_null() { return Ok(first.partition_id); }
-                let i = ranges.partition_point(|r| { r.upper_bound.as_ref().is_some_and(|u| cmp_partition_datum(u, v).is_le()) }); ranges
-                    .get(i).map(|r| r.partition_id).ok_or_else(|| sem(format!("no RANGE partition covers {v:?}")))
+                let first = ranges.first().ok_or_else(|| sem("empty RANGE spec"))?;
+                let v = vals.first().ok_or_else(|| sem("missing RANGE value"))?;
+                if v.is_null() {
+                    return Ok(first.partition_id);
+                }
+                let i = ranges.partition_point(|r| {
+                    r.upper_bound
+                        .as_ref()
+                        .is_some_and(|u| cmp_partition_datum(u, v).is_le())
+                });
+                ranges
+                    .get(i)
+                    .map(|r| r.partition_id)
+                    .ok_or_else(|| sem(format!("no RANGE partition covers {v:?}")))
+            }
+            PartitionStrategy::RangeExpr { expr, ranges, .. } => {
+                let first = ranges.first().ok_or_else(|| sem("empty RANGE spec"))?;
+                let raw = vals.first().ok_or_else(|| sem("missing RANGE value"))?;
+                let v = expr.eval(raw)?;
+                if v.is_null() {
+                    return Ok(first.partition_id);
+                }
+                let i = ranges.partition_point(|r| {
+                    r.upper_bound
+                        .as_ref()
+                        .is_some_and(|u| cmp_partition_datum(u, &v).is_le())
+                });
+                ranges
+                    .get(i)
+                    .map(|r| r.partition_id)
+                    .ok_or_else(|| sem(format!("no RANGE partition covers {v:?}")))
+            }
+            PartitionStrategy::RangeColumns { columns, ranges } => {
+                if vals.len() != columns.len() {
+                    return Err(sem(format!(
+                        "RANGE COLUMNS arity mismatch: got {}, expected {}",
+                        vals.len(),
+                        columns.len()
+                    )));
+                }
+                let i = ranges.partition_point(|r| {
+                    cmp_val_tuple_vs_upper(vals, &r.upper_bounds).is_ge()
+                });
+                ranges
+                    .get(i)
+                    .map(|r| r.partition_id)
+                    .ok_or_else(|| sem(format!("no RANGE COLUMNS partition covers {vals:?}")))
+            }
+            PartitionStrategy::List { columns, lists, .. } => {
+                if vals.len() != columns.len() {
+                    return Err(sem(format!(
+                        "LIST arity mismatch: got {}, expected {}",
+                        vals.len(),
+                        columns.len()
+                    )));
+                }
+                let mut default_pid = None;
+                for l in lists {
+                    if l.values.iter().any(|t| datum_tuple_eq(t, vals)) {
+                        return Ok(l.partition_id);
+                    }
+                    if l.is_default {
+                        default_pid = Some(l.partition_id);
+                    }
+                }
+                default_pid.ok_or_else(|| sem(format!("no LIST partition covers {vals:?}")))
             }
         }
     }
+
     pub fn prune_range(&self, lower: Bound<&Datum>, upper: Bound<&Datum>) -> Vec<u32> {
         let empty = match (lower, upper) {
             (Bound::Included(lo), Bound::Included(hi)) => cmp_partition_datum(lo, hi).is_gt(),
-            (Bound::Included(lo) | Bound::Excluded(lo), Bound::Included(hi) | Bound::Excluded(hi)) => cmp_partition_datum(lo, hi).is_ge(), _ => false,
-        }; if empty { return Vec::new(); }
+            (
+                Bound::Included(lo) | Bound::Excluded(lo),
+                Bound::Included(hi) | Bound::Excluded(hi),
+            ) => cmp_partition_datum(lo, hi).is_ge(),
+            _ => false,
+        };
+        if empty {
+            return Vec::new();
+        }
         match &self.strategy {
             PartitionStrategy::Hash { .. } | PartitionStrategy::Key { .. } => {
-                if let (Bound::Included(lo), Bound::Included(hi)) = (lower, upper) && cmp_partition_datum(lo, hi).is_eq()
+                if let (Bound::Included(lo), Bound::Included(hi)) = (lower, upper)
+                    && cmp_partition_datum(lo, hi).is_eq()
                     && let Ok(pid) = self.route_values(std::slice::from_ref(lo))
-                { return vec![pid]; }
-                self.all_active_placements().into_iter().map(|p| p.partition_id).collect()
+                {
+                    return vec![pid];
+                }
+                self.all_active_placements()
+                    .into_iter()
+                    .map(|p| p.partition_id)
+                    .collect()
             }
             PartitionStrategy::Range { ranges, .. } => {
-                let (mut out, mut lo_p) = (Vec::new(), None::<&Datum>); for r in ranges {
-                    let below = matches!(
-                        (&r.upper_bound, lower), (Some(ub), Bound::Included(l) | Bound::Excluded(l))
-                            if cmp_partition_datum(ub, l).is_le()
-                    ); let above = matches!((lo_p, upper), (Some(p), Bound::Included(h)) if cmp_partition_datum(p, h).is_gt())
-                        || matches!((lo_p, upper), (Some(p), Bound::Excluded(h)) if cmp_partition_datum(p, h).is_ge());
-                    if !below && !above { out.push(r.partition_id); }
-                    lo_p = r.upper_bound.as_ref();
+                prune_single_range_defs(ranges, lower, upper)
+            }
+            PartitionStrategy::RangeExpr { expr, ranges, .. } => {
+                // Monotonic non-decreasing function f(x): both Included and Excluded raw bounds
+                // map conservatively to Included(f(x)) so equal-bucket boundary values are never pruned.
+                let lo_val = match lower {
+                    Bound::Included(l) | Bound::Excluded(l) => expr.eval(l).ok(),
+                    Bound::Unbounded => None,
+                };
+                let hi_val = match upper {
+                    Bound::Included(h) | Bound::Excluded(h) => expr.eval(h).ok(),
+                    Bound::Unbounded => None,
+                };
+                let lo_b = lo_val
+                    .as_ref()
+                    .filter(|d| !d.is_null())
+                    .map_or(Bound::Unbounded, Bound::Included);
+                let hi_b = hi_val
+                    .as_ref()
+                    .filter(|d| !d.is_null())
+                    .map_or(Bound::Unbounded, Bound::Included);
+                prune_single_range_defs(ranges, lo_b, hi_b)
+            }
+            PartitionStrategy::RangeColumns { columns, ranges } => {
+                let single_col = columns.len() == 1;
+                let (mut out, mut prev_first) = (Vec::new(), None::<&Datum>);
+                for r in ranges {
+                    let cur_first = r.upper_bounds.first().and_then(Option::as_ref);
+                    let below = match (cur_first, lower) {
+                        (Some(ub), Bound::Included(l)) if single_col => {
+                            cmp_partition_datum(ub, l).is_le()
+                        }
+                        (Some(ub), Bound::Included(l)) => cmp_partition_datum(ub, l).is_lt(),
+                        (Some(ub), Bound::Excluded(l)) => cmp_partition_datum(ub, l).is_le(),
+                        _ => false,
+                    };
+                    let above = match (prev_first, upper) {
+                        (Some(p), Bound::Included(h)) => cmp_partition_datum(p, h).is_gt(),
+                        (Some(p), Bound::Excluded(h)) => cmp_partition_datum(p, h).is_ge(),
+                        _ => false,
+                    };
+                    if !below && !above {
+                        out.push(r.partition_id);
+                    }
+                    prev_first = cur_first;
                 }
                 out
             }
+            PartitionStrategy::List { columns, lists, .. } => {
+                if columns.len() != 1 {
+                    return self
+                        .all_active_placements()
+                        .into_iter()
+                        .map(|p| p.partition_id)
+                        .collect();
+                }
+                let in_bounds = |v: &Datum| {
+                    let lo_ok = match lower {
+                        Bound::Unbounded => true,
+                        Bound::Included(l) => cmp_partition_datum(v, l).is_ge(),
+                        Bound::Excluded(l) => cmp_partition_datum(v, l).is_gt(),
+                    };
+                    let hi_ok = match upper {
+                        Bound::Unbounded => true,
+                        Bound::Included(h) => cmp_partition_datum(v, h).is_le(),
+                        Bound::Excluded(h) => cmp_partition_datum(v, h).is_lt(),
+                    };
+                    lo_ok && hi_ok
+                };
+                lists
+                    .iter()
+                    .filter(|l| l.is_default || l.values.iter().any(|t| in_bounds(&t[0])))
+                    .map(|l| l.partition_id)
+                    .collect()
+            }
         }
     }
-    pub fn split_range_partition(&mut self, target: &str, bound: Datum, left: String, right: String, dst: String) -> DbResult<(u32, u32)> {
-        if bound.is_null() || left.trim().is_empty() || right.trim().is_empty() || dst.trim().is_empty() || left.eq_ignore_ascii_case(&right)
-        { return Err(sem("invalid SPLIT bound/names")); }
-        let PartitionStrategy::Range { ref mut ranges, .. } = self.strategy else { return Err(DbError::Unsupported("SPLIT requires RANGE".into())); };
-        if ranges.len() >= 4096 { return Err(sem("invalid RANGE partition count")); }
-        let pos = ranges.iter().position(|r| r.name.eq_ignore_ascii_case(target)).ok_or_else(|| sem(format!("partition '{target}' not found")))?;
-        let dup = ranges.iter().enumerate().any(|(i, r)| { i != pos && (r.name.eq_ignore_ascii_case(&left) || r.name.eq_ignore_ascii_case(&right)) });
-        if dup { return Err(sem("child name collides")); }
-        let lo_bad = pos > 0 && ranges[pos - 1].upper_bound.as_ref().is_some_and(|p| cmp_partition_datum(&bound, p).is_le());
-        let hi_bad = ranges[pos].upper_bound.as_ref().is_some_and(|u| cmp_partition_datum(&bound, u).is_ge());
-        if lo_bad || hi_bad { return Err(sem("split point out of bounds")); }
-        let lpid = ranges[pos].partition_id; let rpid = self.placements.iter().map(|p| p.partition_id).max().unwrap_or(0).checked_add(1)
-            .ok_or_else(|| sem("partition id overflow"))?;
-        let orig = ranges[pos].upper_bound.replace(bound); ranges[pos].name = left.clone();
-        ranges.insert(pos + 1, RangePartitionDef { partition_id: rpid, name: right.clone(), upper_bound: orig });
-        if let Some(pl) = self.placements.iter_mut().find(|p| p.partition_id == lpid) { (pl.name, pl.state) = (left, PartitionState::Active); }
-        self.placements.push(PartitionPlacement { partition_id: rpid, name: right, cell_id: dst, state: PartitionState::Active });
-        self.epoch = self.epoch.saturating_add(1); Ok((lpid, rpid))
+
+    /// Multi-column tuple range pruning for `RANGE COLUMNS (c1, c2, ...)`.
+    pub fn prune_range_columns(
+        &self,
+        lower: Bound<&[Datum]>,
+        upper: Bound<&[Datum]>,
+    ) -> Vec<u32> {
+        let PartitionStrategy::RangeColumns { columns, ranges } = &self.strategy else {
+            return self
+                .all_active_placements()
+                .into_iter()
+                .map(|p| p.partition_id)
+                .collect();
+        };
+        let arity = columns.len();
+        let valid = |b: Bound<&[Datum]>| match b {
+            Bound::Unbounded => true,
+            Bound::Included(s) | Bound::Excluded(s) => s.len() == arity,
+        };
+        if !valid(lower) || !valid(upper) {
+            return self
+                .all_active_placements()
+                .into_iter()
+                .map(|p| p.partition_id)
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut prev_upper: Option<&[Option<Datum>]> = None;
+        for r in ranges {
+            let below = match lower {
+                Bound::Included(l) | Bound::Excluded(l) => {
+                    cmp_val_tuple_vs_upper(l, &r.upper_bounds).is_ge()
+                }
+                Bound::Unbounded => false,
+            };
+            let above = match (prev_upper, upper) {
+                (Some(p), Bound::Included(h)) => cmp_val_tuple_vs_upper(h, p).is_lt(),
+                (Some(p), Bound::Excluded(h)) => cmp_val_tuple_vs_upper(h, p).is_le(),
+                _ => false,
+            };
+            if !below && !above {
+                out.push(r.partition_id);
+            }
+            prev_upper = Some(&r.upper_bounds);
+        }
+        out
+    }
+
+    fn next_partition_id(&self) -> DbResult<u32> {
+        self.placements
+            .iter()
+            .map(|p| p.partition_id)
+            .max()
+            .map_or(Some(0), |m| m.checked_add(1))
+            .ok_or_else(|| sem("partition id overflow"))
+    }
+
+    fn ensure_new_partition_name(&self, name: &str, cell_id: &str) -> DbResult<()> {
+        if name.trim().is_empty() || cell_id.trim().is_empty() {
+            return Err(sem("partition name and cell_id must be non-empty"));
+        }
+        if self
+            .placements
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name) && p.state != PartitionState::Retired)
+        {
+            return Err(sem(format!("duplicate partition name '{name}'")));
+        }
+        Ok(())
+    }
+
+    /// `ALTER TABLE ... ADD PARTITION (PARTITION name VALUES LESS THAN (...))`
+    pub fn add_range_partition(
+        &mut self,
+        name: String,
+        upper_bound: Option<Datum>,
+        cell_id: String,
+    ) -> DbResult<u32> {
+        self.ensure_new_partition_name(&name, &cell_id)?;
+        if upper_bound.as_ref().is_some_and(Datum::is_null) {
+            return Err(sem(format!("bad RANGE bound on '{name}'")));
+        }
+        let pid = self.next_partition_id()?;
+        let ranges = match &mut self.strategy {
+            PartitionStrategy::Range { ranges, .. }
+            | PartitionStrategy::RangeExpr { ranges, .. } => ranges,
+            _ => {
+                return Err(DbError::Unsupported(
+                    "ADD RANGE PARTITION requires a RANGE partitioned table".into(),
+                ));
+            }
+        };
+        if ranges.len() >= 4096 {
+            return Err(sem("maximum partition count (4096) exceeded"));
+        }
+        if let Some(last) = ranges.last() {
+            match (&last.upper_bound, &upper_bound) {
+                (None, _) => {
+                    return Err(sem(
+                        "MAXVALUE can only be used in last partition definition",
+                    ));
+                }
+                (Some(prev), Some(next)) if cmp_partition_datum(next, prev).is_le() => {
+                    return Err(sem(format!(
+                        "VALUES LESS THAN value for '{name}' must be strictly increasing"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        ranges.push(RangePartitionDef {
+            partition_id: pid,
+            name: name.clone(),
+            upper_bound,
+        });
+        self.placements.push(PartitionPlacement {
+            partition_id: pid,
+            name,
+            cell_id,
+            state: PartitionState::Active,
+        });
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(pid)
+    }
+
+    /// `ALTER TABLE ... ADD PARTITION (PARTITION name VALUES LESS THAN (v1, v2, ...))` for `RANGE COLUMNS`.
+    pub fn add_range_columns_partition(
+        &mut self,
+        name: String,
+        upper_bounds: Vec<Option<Datum>>,
+        cell_id: String,
+    ) -> DbResult<u32> {
+        self.ensure_new_partition_name(&name, &cell_id)?;
+        let pid = self.next_partition_id()?;
+        let PartitionStrategy::RangeColumns { columns, ranges } = &mut self.strategy else {
+            return Err(DbError::Unsupported(
+                "ADD RANGE COLUMNS PARTITION requires a RANGE COLUMNS partitioned table".into(),
+            ));
+        };
+        if ranges.len() >= 4096 {
+            return Err(sem("maximum partition count (4096) exceeded"));
+        }
+        if upper_bounds.len() != columns.len() {
+            return Err(sem(format!(
+                "RANGE COLUMNS partition '{name}' bound arity {} != {}",
+                upper_bounds.len(),
+                columns.len()
+            )));
+        }
+        if upper_bounds
+            .iter()
+            .any(|b| b.as_ref().is_some_and(Datum::is_null))
+        {
+            return Err(sem(format!("NULL not allowed in RANGE COLUMNS bound '{name}'")));
+        }
+        if let Some(last) = ranges.last() {
+            if cmp_bound_tuples(&upper_bounds, &last.upper_bounds).is_le() {
+                return Err(sem(format!(
+                    "VALUES LESS THAN tuple for '{name}' must be strictly increasing"
+                )));
+            }
+        }
+        ranges.push(RangeColumnsPartitionDef {
+            partition_id: pid,
+            name: name.clone(),
+            upper_bounds,
+        });
+        self.placements.push(PartitionPlacement {
+            partition_id: pid,
+            name,
+            cell_id,
+            state: PartitionState::Active,
+        });
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(pid)
+    }
+
+    /// `ALTER TABLE ... ADD PARTITION (PARTITION name VALUES IN (...))` for `LIST` / `LIST COLUMNS`.
+    pub fn add_list_partition(
+        &mut self,
+        name: String,
+        values: Vec<Vec<Datum>>,
+        is_default: bool,
+        cell_id: String,
+    ) -> DbResult<u32> {
+        self.ensure_new_partition_name(&name, &cell_id)?;
+        let pid = self.next_partition_id()?;
+        let PartitionStrategy::List { columns, lists, .. } = &mut self.strategy else {
+            return Err(DbError::Unsupported(
+                "ADD LIST PARTITION requires a LIST partitioned table".into(),
+            ));
+        };
+        if lists.len() >= 4096 {
+            return Err(sem("maximum partition count (4096) exceeded"));
+        }
+        if is_default && lists.iter().any(|l| l.is_default) {
+            return Err(sem("DEFAULT LIST partition already exists"));
+        }
+        if !is_default && values.is_empty() {
+            return Err(sem(format!("LIST partition '{name}' requires at least one value")));
+        }
+        for tup in &values {
+            if tup.len() != columns.len() {
+                return Err(sem(format!(
+                    "LIST partition '{name}' value arity {} != {}",
+                    tup.len(),
+                    columns.len()
+                )));
+            }
+            if lists
+                .iter()
+                .any(|l| l.values.iter().any(|prev| datum_tuple_eq(prev, tup)))
+            {
+                return Err(sem(format!(
+                    "duplicate value {:?} already belongs to another LIST partition",
+                    tup
+                )));
+            }
+        }
+        // Check intra-partition duplicates as well.
+        for i in 0..values.len() {
+            for j in (i + 1)..values.len() {
+                if datum_tuple_eq(&values[i], &values[j]) {
+                    return Err(sem(format!(
+                        "duplicate value {:?} in LIST partition '{name}'",
+                        values[i]
+                    )));
+                }
+            }
+        }
+        lists.push(ListPartitionDef {
+            partition_id: pid,
+            name: name.clone(),
+            values,
+            is_default,
+        });
+        self.placements.push(PartitionPlacement {
+            partition_id: pid,
+            name,
+            cell_id,
+            state: PartitionState::Active,
+        });
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(pid)
+    }
+
+    /// `ALTER TABLE ... DROP PARTITION <name>` for `RANGE` / `RANGE COLUMNS` / `LIST`.
+    /// Returns the removed [`PartitionPlacement`] so callers can purge rows on its shard.
+    pub fn drop_partition(&mut self, name: &str) -> DbResult<PartitionPlacement> {
+        let pid = match &mut self.strategy {
+            PartitionStrategy::Hash { .. } | PartitionStrategy::Key { .. } => {
+                return Err(DbError::Unsupported(
+                    "DROP PARTITION can only be used on RANGE/LIST partitioned tables".into(),
+                ));
+            }
+            PartitionStrategy::Range { ranges, .. }
+            | PartitionStrategy::RangeExpr { ranges, .. } => {
+                if ranges.len() <= 1 {
+                    return Err(sem("cannot remove all partitions, use DROP TABLE instead"));
+                }
+                let pos = ranges
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| sem(format!("partition '{name}' not found")))?;
+                ranges.remove(pos).partition_id
+            }
+            PartitionStrategy::RangeColumns { ranges, .. } => {
+                if ranges.len() <= 1 {
+                    return Err(sem("cannot remove all partitions, use DROP TABLE instead"));
+                }
+                let pos = ranges
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| sem(format!("partition '{name}' not found")))?;
+                ranges.remove(pos).partition_id
+            }
+            PartitionStrategy::List { lists, .. } => {
+                if lists.len() <= 1 {
+                    return Err(sem("cannot remove all partitions, use DROP TABLE instead"));
+                }
+                let pos = lists
+                    .iter()
+                    .position(|l| l.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| sem(format!("partition '{name}' not found")))?;
+                lists.remove(pos).partition_id
+            }
+        };
+        let ppos = self
+            .placements
+            .iter()
+            .position(|p| p.partition_id == pid)
+            .ok_or_else(|| sem(format!("placement for partition '{name}' not found")))?;
+        let removed = self.placements.remove(ppos);
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(removed)
+    }
+
+    /// `ALTER TABLE ... TRUNCATE PARTITION <name>`: validates target partition, bumps epoch,
+    /// and returns its [`PartitionPlacement`] so callers can delete all rows belonging to `pid`.
+    pub fn truncate_partition(&mut self, name: &str) -> DbResult<PartitionPlacement> {
+        let pl = self
+            .find_partition(name)
+            .cloned()
+            .ok_or_else(|| sem(format!("partition '{name}' not found")))?;
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(pl)
+    }
+
+    pub fn split_range_partition(
+        &mut self,
+        target: &str,
+        bound: Datum,
+        left: String,
+        right: String,
+        dst: String,
+    ) -> DbResult<(u32, u32)> {
+        if bound.is_null()
+            || left.trim().is_empty()
+            || right.trim().is_empty()
+            || dst.trim().is_empty()
+            || left.eq_ignore_ascii_case(&right)
+        {
+            return Err(sem("invalid SPLIT bound/names"));
+        }
+        let rpid = self.next_partition_id()?;
+        let ranges = match &mut self.strategy {
+            PartitionStrategy::Range { ranges, .. }
+            | PartitionStrategy::RangeExpr { ranges, .. } => ranges,
+            _ => return Err(DbError::Unsupported("SPLIT requires RANGE".into())),
+        };
+        if ranges.len() >= 4096 {
+            return Err(sem("invalid RANGE partition count"));
+        }
+        let pos = ranges
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(target))
+            .ok_or_else(|| sem(format!("partition '{target}' not found")))?;
+        let dup = ranges.iter().enumerate().any(|(i, r)| {
+            i != pos && (r.name.eq_ignore_ascii_case(&left) || r.name.eq_ignore_ascii_case(&right))
+        });
+        if dup {
+            return Err(sem("child name collides"));
+        }
+        let lo_bad = pos > 0
+            && ranges[pos - 1]
+                .upper_bound
+                .as_ref()
+                .is_some_and(|p| cmp_partition_datum(&bound, p).is_le());
+        let hi_bad = ranges[pos]
+            .upper_bound
+            .as_ref()
+            .is_some_and(|u| cmp_partition_datum(&bound, u).is_ge());
+        if lo_bad || hi_bad {
+            return Err(sem("split point out of bounds"));
+        }
+        let lpid = ranges[pos].partition_id;
+        let orig = ranges[pos].upper_bound.replace(bound);
+        ranges[pos].name = left.clone();
+        ranges.insert(
+            pos + 1,
+            RangePartitionDef {
+                partition_id: rpid,
+                name: right.clone(),
+                upper_bound: orig,
+            },
+        );
+        if let Some(pl) = self.placements.iter_mut().find(|p| p.partition_id == lpid) {
+            (pl.name, pl.state) = (left, PartitionState::Active);
+        }
+        self.placements.push(PartitionPlacement {
+            partition_id: rpid,
+            name: right,
+            cell_id: dst,
+            state: PartitionState::Active,
+        });
+        self.epoch = self.epoch.saturating_add(1);
+        Ok((lpid, rpid))
+    }
+
+    pub fn show_partition_clause(&self) -> String {
+        match &self.strategy {
+            PartitionStrategy::Hash {
+                columns,
+                algo,
+                num_partitions: n,
+            } => match algo {
+                HashAlgo::ConsistentFmix => format!(
+                    "PARTITION BY HASH ({}) CONSISTENT PARTITIONS {n}",
+                    fmt_cols_backtick(columns)
+                ),
+                HashAlgo::ModInt => format!(
+                    "PARTITION BY HASH ({}) PARTITIONS {n}",
+                    fmt_cols_backtick(columns)
+                ),
+            },
+            PartitionStrategy::Key {
+                columns,
+                num_partitions: n,
+            } => format!(
+                "PARTITION BY KEY ({}) PARTITIONS {n}",
+                fmt_cols_backtick(columns)
+            ),
+            PartitionStrategy::Range { column, ranges } => {
+                let ds = ranges
+                    .iter()
+                    .map(|r| {
+                        let v = match &r.upper_bound {
+                            Some(d) => format!("({})", fmt_datum_literal(d)),
+                            None => "MAXVALUE".into(),
+                        };
+                        format!("PARTITION `{}` VALUES LESS THAN {v}", esc_ident(&r.name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("PARTITION BY RANGE (`{}`) ({ds})", esc_ident(column))
+            }
+            PartitionStrategy::RangeExpr {
+                column,
+                expr,
+                ranges,
+            } => {
+                let ds = ranges
+                    .iter()
+                    .map(|r| {
+                        let v = match &r.upper_bound {
+                            Some(d) => format!("({})", fmt_datum_literal(d)),
+                            None => "MAXVALUE".into(),
+                        };
+                        format!("PARTITION `{}` VALUES LESS THAN {v}", esc_ident(&r.name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("PARTITION BY RANGE ({}) ({ds})", expr.sql_expr(column))
+            }
+            PartitionStrategy::RangeColumns { columns, ranges } => {
+                let ds = ranges
+                    .iter()
+                    .map(|r| {
+                        let tup = r
+                            .upper_bounds
+                            .iter()
+                            .map(fmt_opt_bound)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "PARTITION `{}` VALUES LESS THAN ({tup})",
+                            esc_ident(&r.name)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "PARTITION BY RANGE COLUMNS ({}) ({ds})",
+                    fmt_cols_backtick(columns)
+                )
+            }
+            PartitionStrategy::List {
+                columns,
+                is_columns,
+                lists,
+            } => {
+                let ds = lists
+                    .iter()
+                    .map(|l| {
+                        if l.is_default {
+                            format!("PARTITION `{}` VALUES IN (DEFAULT)", esc_ident(&l.name))
+                        } else {
+                            let vals = l
+                                .values
+                                .iter()
+                                .map(|t| {
+                                    if t.len() == 1 {
+                                        fmt_datum_literal(&t[0])
+                                    } else {
+                                        let inner = t
+                                            .iter()
+                                            .map(fmt_datum_literal)
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        format!("({inner})")
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("PARTITION `{}` VALUES IN ({vals})", esc_ident(&l.name))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let kind = if *is_columns { "LIST COLUMNS" } else { "LIST" };
+                format!(
+                    "PARTITION BY {kind} ({}) ({ds})",
+                    fmt_cols_backtick(columns)
+                )
+            }
+        }
+    }
+
+    /// Build MySQL 8.0 `INFORMATION_SCHEMA.PARTITIONS`-aligned metadata rows.
+    pub fn info_rows(&self) -> Vec<PartitionInfoRow> {
+        let (method, expr) = match &self.strategy {
+            PartitionStrategy::Hash { columns, .. } => ("HASH", fmt_cols_backtick(columns)),
+            PartitionStrategy::Key { columns, .. } => ("KEY", fmt_cols_backtick(columns)),
+            PartitionStrategy::Range { column, .. } => ("RANGE", format!("`{}`", esc_ident(column))),
+            PartitionStrategy::RangeExpr { column, expr, .. } => ("RANGE", expr.sql_expr(column)),
+            PartitionStrategy::RangeColumns { columns, .. } => {
+                ("RANGE COLUMNS", fmt_cols_backtick(columns))
+            }
+            PartitionStrategy::List {
+                columns,
+                is_columns,
+                ..
+            } => (
+                if *is_columns { "LIST COLUMNS" } else { "LIST" },
+                fmt_cols_backtick(columns),
+            ),
+        };
+        let desc_for = |pid: u32| -> Option<String> {
+            match &self.strategy {
+                PartitionStrategy::Hash { .. } | PartitionStrategy::Key { .. } => None,
+                PartitionStrategy::Range { ranges, .. }
+                | PartitionStrategy::RangeExpr { ranges, .. } => ranges
+                    .iter()
+                    .find(|r| r.partition_id == pid)
+                    .map(|r| fmt_opt_bound(&r.upper_bound)),
+                PartitionStrategy::RangeColumns { ranges, .. } => ranges
+                    .iter()
+                    .find(|r| r.partition_id == pid)
+                    .map(|r| {
+                        r.upper_bounds
+                            .iter()
+                            .map(fmt_opt_bound)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }),
+                PartitionStrategy::List { lists, .. } => lists
+                    .iter()
+                    .find(|l| l.partition_id == pid)
+                    .map(|l| {
+                        if l.is_default {
+                            "DEFAULT".into()
+                        } else {
+                            l.values
+                                .iter()
+                                .map(|t| {
+                                    if t.len() == 1 {
+                                        fmt_datum_literal(&t[0])
+                                    } else {
+                                        format!(
+                                            "({})",
+                                            t.iter()
+                                                .map(fmt_datum_literal)
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        )
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    }),
+            }
+        };
+        self.all_active_placements()
+            .into_iter()
+            .enumerate()
+            .map(|(i, pl)| PartitionInfoRow {
+                partition_name: pl.name.clone(),
+                partition_ordinal_position: (i + 1) as u32,
+                partition_method: method.into(),
+                partition_expression: expr.clone(),
+                partition_description: desc_for(pl.partition_id),
+                partition_id: pl.partition_id,
+                cell_id: pl.cell_id.clone(),
+                state: pl.state,
+                epoch: self.epoch,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ColumnDef;
+    use simpledb_common::{Collation, DataType};
+
+    fn mk_col(col_id: u16, name: &str, data_type: DataType, auto_increment: bool) -> ColumnDef {
+        ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment,
+            generated: None,
+            collation: Collation::Utf8mb4Bin,
+            comment: None,
+        }
+    }
+
+    fn mk_schema(cols: Vec<ColumnDef>, pk: Vec<&str>) -> TableSchema {
+        TableSchema {
+            default_collation: Collation::MysqlGeneralCi,
+            table_id: 1,
+            db_id: 1,
+            name: "t".into(),
+            next_col_id: (cols.len() as u16) + 1,
+            columns: cols,
+            primary_key: pk.into_iter().map(String::from).collect(),
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn auto_increment_allowed_on_partitioned_tables() {
+        let cells = vec!["c1".into(), "c2".into()];
+        let spec = PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 4, &cells).unwrap();
+        let schema = mk_schema(vec![mk_col(1, "id", DataType::BigInt, true)], vec!["id"]);
+        spec.validate_against_schema(&schema)
+            .expect("AUTO_INCREMENT must be allowed on partitioned tables");
+    }
+
+    #[test]
+    fn list_and_list_columns_routing_pruning_and_ddl() {
+        let cells = vec!["c1".into(), "c2".into(), "c3".into()];
+        let mut spec = PartitionSpec::new_list(
+            vec!["region".into()],
+            false,
+            vec![
+                ("p_us".into(), vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]], false),
+                ("p_eu".into(), vec![vec![Datum::Int64(10)], vec![Datum::Int64(20)]], false),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema = mk_schema(
+            vec![
+                mk_col(1, "region", DataType::Int, false),
+                mk_col(2, "id", DataType::BigInt, true),
+            ],
+            vec!["region", "id"],
+        );
+        spec.validate_against_schema(&schema).unwrap();
+        assert_eq!(spec.route_values(&[Datum::Int64(1)]).unwrap(), 0);
+        assert_eq!(spec.route_values(&[Datum::Int64(20)]).unwrap(), 1);
+        assert!(spec.route_values(&[Datum::Int64(99)]).is_err());
+        assert_eq!(
+            spec.prune_range(Bound::Included(&Datum::Int64(5)), Bound::Included(&Datum::Int64(15))),
+            vec![1]
+        );
+        assert!(spec.show_partition_clause().contains("PARTITION BY LIST (`region`)"));
+
+        // ADD PARTITION, duplicate value rejection, TRUNCATE PARTITION, DROP PARTITION
+        let p_ap = spec
+            .add_list_partition("p_ap".into(), vec![vec![Datum::Int64(30)]], false, "c3".into())
+            .unwrap();
+        assert_eq!(spec.route_values(&[Datum::Int64(30)]).unwrap(), p_ap);
+        assert!(
+            spec.add_list_partition("p_dup".into(), vec![vec![Datum::Int64(10)]], false, "c1".into())
+                .is_err()
+        );
+        let trunc = spec.truncate_partition("p_eu").unwrap();
+        assert_eq!(trunc.partition_id, 1);
+        let dropped = spec.drop_partition("p_eu").unwrap();
+        assert_eq!(dropped.partition_id, 1);
+        assert!(spec.route_values(&[Datum::Int64(10)]).is_err());
+
+        // Multi-column LIST COLUMNS
+        let lc = PartitionSpec::new_list(
+            vec!["region".into(), "tier".into()],
+            true,
+            vec![
+                (
+                    "p_us_pro".into(),
+                    vec![vec![Datum::String("us".into()), Datum::Int64(1)]],
+                    false,
+                ),
+                ("p_def".into(), vec![], true),
+            ],
+            &cells,
+        )
+        .unwrap();
+        assert_eq!(
+            lc.route_values(&[Datum::String("us".into()), Datum::Int64(1)])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            lc.route_values(&[Datum::String("eu".into()), Datum::Int64(9)])
+                .unwrap(),
+            1
+        );
+        assert!(lc.show_partition_clause().contains("PARTITION BY LIST COLUMNS"));
+    }
+
+    #[test]
+    fn multi_column_range_columns_routing_pruning_and_ddl() {
+        let cells = vec!["c1".into(), "c2".into()];
+        let mut spec = PartitionSpec::new_range_columns(
+            vec!["a".into(), "b".into()],
+            vec![
+                ("p0".into(), vec![Some(Datum::Int64(10)), Some(Datum::Int64(5))]),
+                ("p1".into(), vec![Some(Datum::Int64(20)), Some(Datum::Int64(5))]),
+            ],
+            &cells,
+        )
+        .unwrap();
+        assert_eq!(spec.route_values(&[Datum::Int64(10), Datum::Int64(3)]).unwrap(), 0);
+        assert_eq!(spec.route_values(&[Datum::Int64(10), Datum::Int64(5)]).unwrap(), 1);
+        assert_eq!(spec.route_values(&[Datum::Int64(19), Datum::Int64(999)]).unwrap(), 1);
+        assert!(spec.route_values(&[Datum::Int64(20), Datum::Int64(5)]).is_err());
+
+        // Leading-column pruning preserves boundary partition p0 when a >= 10, prunes when a > 10.
+        assert_eq!(spec.prune_range(Bound::Included(&Datum::Int64(10)), Bound::Unbounded), vec![0, 1]);
+        assert_eq!(spec.prune_range(Bound::Excluded(&Datum::Int64(10)), Bound::Unbounded), vec![1]);
+        assert_eq!(spec.prune_range(Bound::Unbounded, Bound::Excluded(&Datum::Int64(10))), vec![0]);
+
+        // Multi-column tuple pruning
+        let lo = [Datum::Int64(10), Datum::Int64(5)];
+        assert_eq!(spec.prune_range_columns(Bound::Included(&lo), Bound::Unbounded), vec![1]);
+
+        // ADD PARTITION with MAXVALUE + DROP PARTITION
+        let pmax = spec
+            .add_range_columns_partition("pmax".into(), vec![None, None], "c2".into())
+            .unwrap();
+        assert_eq!(spec.route_values(&[Datum::Int64(999), Datum::Int64(1)]).unwrap(), pmax);
+        assert!(
+            spec.add_range_columns_partition("p_after_max".into(), vec![None, None], "c1".into())
+                .is_err()
+        );
+        let dropped = spec.drop_partition("p0").unwrap();
+        assert_eq!(dropped.name, "p0");
+        assert!(spec.show_partition_clause().contains("PARTITION BY RANGE COLUMNS (`a`, `b`)"));
+    }
+
+    #[test]
+    fn monotonic_range_expr_year_to_days_unix_timestamp() {
+        let cells = vec!["c1".into(), "c2".into()];
+        // Verify MySQL TO_DAYS('2007-10-07') == 733321 and TO_DAYS('1970-01-01') == 719528.
+        assert_eq!(
+            RangeExpr::ToDays.eval(&Datum::Date(0)).unwrap(),
+            Datum::Int64(719_528)
+        );
+        assert_eq!(
+            RangeExpr::ToDays.eval(&Datum::String("2007-10-07".into())).unwrap(),
+            Datum::Int64(733_321)
+        );
+        assert_eq!(
+            RangeExpr::Year.eval(&Datum::String("2024-06-15 12:30:00".into())).unwrap(),
+            Datum::Int64(2024)
+        );
+        assert_eq!(
+            RangeExpr::UnixTimestamp.eval(&Datum::Timestamp(1_700_000_000_123_456)).unwrap(),
+            Datum::Int64(1_700_000_000)
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("YEAR(`created_at`)"),
+            Some((RangeExpr::Year, "created_at".into()))
+        );
+
+        let mut spec = PartitionSpec::new_range_expr(
+            "dt".into(),
+            RangeExpr::Year,
+            vec![
+                ("p2023".into(), Some(Datum::Int64(2024))),
+                ("p2024".into(), Some(Datum::Int64(2025))),
+            ],
+            &cells,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.route_values(&[Datum::String("2023-12-31".into())]).unwrap(),
+            0
+        );
+        assert_eq!(
+            spec.route_values(&[Datum::String("2024-01-01".into())]).unwrap(),
+            1
+        );
+        // Pruning on raw Date/String bounds converts monotonically to YEAR(dt).
+        let lo = Datum::String("2024-02-01".into());
+        let hi = Datum::String("2024-11-30".into());
+        assert_eq!(spec.prune_range(Bound::Excluded(&lo), Bound::Excluded(&hi)), vec![1]);
+
+        let p2025 = spec
+            .add_range_partition("p2025".into(), Some(Datum::Int64(2026)), "c1".into())
+            .unwrap();
+        assert_eq!(
+            spec.route_values(&[Datum::String("2025-07-04".into())]).unwrap(),
+            p2025
+        );
+        let info = spec.info_rows();
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].partition_method, "RANGE");
+        assert_eq!(info[0].partition_expression, "YEAR(`dt`)");
+        assert_eq!(info[0].partition_description.as_deref(), Some("2024"));
+        assert!(spec.show_partition_clause().contains("PARTITION BY RANGE (YEAR(`dt`))"));
+
+        // Cannot drop the last remaining partition.
+        spec.drop_partition("p2023").unwrap();
+        spec.drop_partition("p2024").unwrap();
+        assert!(spec.drop_partition("p2025").is_err());
     }
 }

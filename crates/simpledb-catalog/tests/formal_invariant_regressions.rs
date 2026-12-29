@@ -167,12 +167,12 @@ fn r4_q1_partitioned_table_rejects_non_btree_indexes() {
         ("idx_mv", false, IndexKind::MultiValued { expr_sql: "CAST(j AS SIGNED ARRAY)".into(), elem_type: DataType::BigInt }),
     ] {
         let mut sch = sample_schema("p_non_btree", (1 << 31) | 99);
-        sch.indexes.push(IndexDef { index_id: 1, name: name.into(), columns: vec![], is_unique: false, is_global, kind, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![] });
+        sch.indexes.push(IndexDef { index_id: 1, name: name.into(), columns: vec![], is_unique: false, is_global, kind, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![], visible: true });
         assert!(matches!(spec.validate_against_schema(&sch), Err(DbError::Unsupported(_))), "partitioned table MUST reject unsupported index `{name}`");
     }
     // Phase 2.6: local JSONB USING INVERTED index IS supported on partitioned tables.
     let mut inv_sch = sample_schema("p_local_inv", (1 << 31) | 100); inv_sch.indexes.push(IndexDef {
         index_id: 1, name: "idx_inv_local".into(), columns: vec![], is_unique: false,
-        is_global: false, kind: IndexKind::Inverted(InvertedIndexOptions::default()), state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
+        is_global: false, kind: IndexKind::Inverted(InvertedIndexOptions::default()), state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![], visible: true,
     }); assert!(spec.validate_against_schema(&inv_sch).is_ok());
 }

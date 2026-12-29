@@ -1,8 +1,10 @@
 //! Native transaction routing. Membership changes never rehash existing keys.
 mod catalog;
+pub use catalog::{PartitionMutation, PartitionMutationResult};
 pub(crate) mod executor;
 pub use executor::sort_range_partitions_logical;
 pub mod http;
+pub mod locks;
 mod store;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -47,6 +49,17 @@ impl TxnRouter {
         primary: u64,
         tables: Vec<u64>,
         ops: &Changes,
+    ) -> DbResult<Plan> {
+        self.plan_with_baselines(snapshot, tenant, primary, tables, ops, BTreeMap::new())
+    }
+    pub fn plan_with_baselines(
+        &self,
+        snapshot: &Snapshot,
+        tenant: TenantId,
+        primary: u64,
+        tables: Vec<u64>,
+        ops: &Changes,
+        key_baselines: BTreeMap<Bytes, u64>,
     ) -> DbResult<Plan> {
         if !ops.contains_key(&primary) || snapshot.ts != snapshot.ticket.first {
             return Err(DbError::ReadOnly);
@@ -96,6 +109,7 @@ impl TxnRouter {
             participants,
             created_ms,
             resolve_after_ms: created_ms.saturating_add(u64::from(c.lock_ttl_ms)),
+            key_baselines,
         })
     }
     pub async fn commit(&self, p: &Plan, ops: Changes, budget: Duration) -> DbResult<Resolved> {
