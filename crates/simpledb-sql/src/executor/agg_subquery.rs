@@ -112,7 +112,15 @@ items! {
                         let (e, n) = (select_item_expr(item).unwrap(), select_item_name(item).unwrap());
                         let ((col, coerc), ci) = (expr_collation_info(e, sc), try_resolve_col(e, sc));
                         ob.push(col_bind(None, n.clone(), cols.len(), col)); coercs.push(coerc);
-                        let dt = ci.and_then(|k| ts.get(k)).map_or("ANY".into(), ToString::to_string); cols.push(col_meta(n, dt));
+                        let dt = ci
+                            .and_then(|k| ts.get(k))
+                            .map(ToString::to_string)
+                            .or_else(|| {
+                                crate::describe::infer_expr_type_for_scope(e, sc, ts)
+                                    .map(|(d, _, _)| d.to_string())
+                            })
+                            .unwrap_or_else(|| "ANY".into());
+                        cols.push(col_meta(n, dt));
                         specs.push(match ci {
                             Some(k) if !matches!(item, Si::ExprWithAliases { .. }) => Spec::Col(k), _ => Spec::Expr(Box::new(e.clone())),
                         });

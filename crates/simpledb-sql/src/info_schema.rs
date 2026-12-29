@@ -2,8 +2,8 @@ use crate::executor::{ExecCtx, ExecutionOutput};
 use crate::expr::{RowScope, sql_like_match};
 use simpledb_catalog::{ColumnDef, IndexDef, IndexKind, IndexState::Ready, TableSchema, TableStats};
 use simpledb_common::{
-    Collation, DataType, Datum as Dt, DbError as E, DbResult, Lsn, Privilege, Row,
-    is_rbac_wildcard,
+    Collation, DataType, Datum as Dt, DbError as E, DbResult, Lsn, Privilege, Row, TenantContext,
+    codec, is_rbac_wildcard,
 };
 use simpledb_txn::Transaction;
 use sqlparser::ast::ShowStatementFilter;
@@ -16,7 +16,7 @@ const N: Option<&str> = None;
 
 /// Supported MySQL character sets: `(Charset, Description, Default collation, Maxlen)`.
 const CHARSETS: &[(&str, &str, &str, i64)] = &[
-    ("utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", 4),
+    ("utf8mb4", "UTF-8 Unicode", "utf8mb4_general_ci", 4),
     ("utf8mb3", "UTF-8 Unicode", "utf8mb3_general_ci", 3),
     ("latin1", "cp1252 West European", "latin1_swedish_ci", 1),
     ("ascii", "US ASCII", "ascii_general_ci", 1),
@@ -27,16 +27,21 @@ const CHARSETS: &[(&str, &str, &str, i64)] = &[
 /// Supported MySQL collations: `(Collation, Charset, Id, IsDefault, Compiled, Sortlen, PadAttribute)`.
 fn collation_catalog_rows() -> Vec<(&'static str, &'static str, i64, &'static str, &'static str, i64, &'static str)> {
     const ALL_COLLATIONS: &[(Collation, bool, i64)] = &[
-        (Collation::Utf8mb4GeneralCi, true, 0),
+        (Collation::MysqlGeneralCi, true, 1),
+        (Collation::Utf8mb4GeneralCi, false, 0),
         (Collation::Utf8mb40900AsCi, false, 0),
         (Collation::Utf8mb40900AsCs, false, 0),
         (Collation::Utf8mb4Bin, false, 1),
-        (Collation::MysqlGeneralCi, false, 1),
         (Collation::MysqlBin, false, 1),
         (Collation::Utf8mb4UnicodeCi, false, 8),
         (Collation::Utf8mb4Unicode520Ci, false, 8),
+        (Collation::Utf8mb3GeneralCi, true, 1),
+        (Collation::Utf8mb3Bin, false, 1),
+        (Collation::Utf8mb3UnicodeCi, false, 8),
+        (Collation::Utf8mb3Unicode520Ci, false, 8),
         (Collation::Latin1SwedishCi, true, 1),
         (Collation::Latin1GeneralCi, false, 1),
+        (Collation::Latin1GeneralCs, false, 1),
         (Collation::Latin1Bin, false, 1),
         (Collation::AsciiGeneralCi, true, 1),
         (Collation::AsciiBin, false, 1),
@@ -44,7 +49,7 @@ fn collation_catalog_rows() -> Vec<(&'static str, &'static str, i64, &'static st
         (Collation::GbkChineseCi, true, 1),
         (Collation::GbkBin, false, 1),
     ];
-    let mut rows: Vec<_> = ALL_COLLATIONS
+    ALL_COLLATIONS
         .iter()
         .map(|&(c, is_def, sortlen)| {
             (
@@ -57,10 +62,56 @@ fn collation_catalog_rows() -> Vec<(&'static str, &'static str, i64, &'static st
                 if c.pad_space() { "PAD SPACE" } else { "NO PAD" },
             )
         })
-        .collect();
-    rows.push(("utf8mb3_general_ci", "utf8mb3", 33, "Yes", "Yes", 1, "PAD SPACE"));
-    rows.push(("utf8mb3_bin", "utf8mb3", 83, "", "Yes", 1, "PAD SPACE"));
-    rows
+        .collect()
+}
+
+/// Return the exact `(column_name, DataType, Collation)` schema for any of the 25 real
+/// `INFORMATION_SCHEMA` tables, or `None` if `table_name` does not exist.
+pub(crate) fn information_schema_columns(
+    table_name: &str,
+) -> Option<Vec<(String, DataType, Collation)>> {
+    let lo = table_name.to_ascii_lowercase();
+    let k = format!("{lo}|");
+    let sp = SP.split(';').find(|s| s.starts_with(&k))?;
+    let s = sp[k.len()..].replace("@T", "TABLE_CATALOG TABLE_SCHEMA TABLE_NAME");
+    let s = s.replace("@C", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME");
+    let mut out = Vec::new();
+    for c in s.split_whitespace() {
+        let (n, w) = c.split_once(':').unwrap_or((c, "64"));
+        let dt = match w {
+            "i" => DataType::Int,
+            "b" => DataType::BigInt,
+            "d" => DataType::Double,
+            "t" => DataType::Text,
+            "ts" => DataType::Timestamp,
+            w => DataType::Varchar(Some(w.parse().unwrap_or(64))),
+        };
+        let coll = match dt {
+            DataType::Varchar(_) | DataType::Text => crate::session::DEFAULT_UTF8MB4_COLLATION,
+            _ => Collation::Binary,
+        };
+        out.push((n.to_owned(), dt, coll));
+    }
+    Some(out)
+}
+
+/// Compute authentic MySQL column `PRIVILEGES` string (`select,insert,update,references`)
+/// from the caller's actual `TenantContext` grants on `(db, table)`.
+pub(crate) fn format_column_privileges(tenant: &TenantContext, db: &str, table: &str) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if tenant.check_privilege(db, Some(table), Privilege::Select).is_ok() {
+        parts.push("select");
+    }
+    if tenant.check_privilege(db, Some(table), Privilege::Insert).is_ok() {
+        parts.push("insert");
+    }
+    if tenant.check_privilege(db, Some(table), Privilege::Update).is_ok() {
+        parts.push("update");
+    }
+    if tenant.check_privilege(db, Some(table), Privilege::Ddl).is_ok() {
+        parts.push("references");
+    }
+    parts.join(",")
 }
 
 fn charset_max_bytes(cs: &str) -> i64 {
@@ -244,6 +295,175 @@ async fn live_stats(c: &ExecCtx<'_>, t: &TableSchema) -> Option<std::sync::Arc<T
     let (cat, tid) = (c.catalog, c.tenant.tenant_id);
     (!c.is_as_of).then_some(())?;
     cat.get_table_stats(tid, t.db_id, t.table_id).await.ok()?
+}
+
+/// Shared real storage usage helper unifying `SHOW TABLE STATUS`, `INFORMATION_SCHEMA.TABLES`,
+/// and unpartitioned `INFORMATION_SCHEMA.PARTITIONS`.
+/// Returns `(table_rows, avg_row_length, data_length, index_length)`.
+async fn table_usage_stats(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    t: &TableSchema,
+) -> DbResult<(i64, i64, i64, i64)> {
+    if let Some(u) = crate::table_data::usage(ctx, tx, t.table_id).await? {
+        let avg = u.data.checked_div(u.rows).unwrap_or(0);
+        return Ok((u.rows, avg, u.data, u.indexes));
+    }
+    let n = live_stats(ctx, t).await.map_or(0, |s| s.row_count as i64);
+    Ok((n, 0, 0, 0))
+}
+
+/// Compute real per-partition `(table_rows, data_length)` for a locally stored partitioned table
+/// by routing visible row keys through `spec.route_pk_bytes`.
+async fn local_partition_stats(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    t: &TableSchema,
+    spec: &simpledb_catalog::PartitionSpec,
+) -> DbResult<HashMap<u32, (u64, u64)>> {
+    let pfx = codec::encode_table_row_prefix(ctx.tenant.tenant_id, t.table_id);
+    let end = codec::prefix_end(&pfx).unwrap();
+    let mut cur = pfx.clone();
+    let cap = ctx
+        .tenant
+        .quota
+        .max_query_memory_bytes
+        .clamp(64 << 10, 1 << 20) as usize;
+    let max_rows = ctx.tenant.quota.max_scan_rows;
+    let mut seen = 0u64;
+    let mut stats: HashMap<u32, (u64, u64)> = HashMap::new();
+    while cur < end {
+        ctx.check_timeout()?;
+        let page = match tx {
+            Some(tx) => {
+                tx.scan_at_budgeted(ctx.scoped, &cur, &end, ctx.snapshot_lsn, 512, cap)
+                    .await?
+            }
+            None => {
+                ctx.scoped
+                    .scan_budgeted(&cur, &end, ctx.snapshot_lsn, 512, cap)
+                    .await?
+            }
+        };
+        if page.entries.is_empty() {
+            break;
+        }
+        for (k, v) in &page.entries {
+            if seen >= max_rows {
+                return Ok(stats);
+            }
+            seen += 1;
+            if k.len() > pfx.len()
+                && let Ok(pid) = spec.route_pk_bytes(t, &k[pfx.len()..])
+            {
+                let e = stats.entry(pid).or_insert((0, 0));
+                e.0 += 1;
+                e.1 = e.1.saturating_add((k.len() + v.len()) as u64);
+            }
+        }
+        cur = match page.entries.last() {
+            Some((k, _)) if page.has_more => [&k[..], &[0u8]].concat().into(),
+            _ => end.clone(),
+        };
+    }
+    Ok(stats)
+}
+
+fn col_type_is_metrics(
+    dt: &DataType,
+    col_type: &str,
+    collation: Collation,
+) -> (
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    let base = col_type
+        .split(['(', ' '])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let col_cs = collation.charset();
+    let mb = charset_max_bytes(col_cs);
+    let (char_max, char_oct, num_p, num_s, dt_p, cs_name, coll_name) = match dt {
+        DataType::Varchar(n) => {
+            let cm = n.map(i64::from);
+            let co = cm.map(|v| v.saturating_mul(mb));
+            (cm, co, None, None, None, Some(col_cs), Some(collation.sql_name()))
+        }
+        DataType::Text => {
+            let cm = match base.as_str() {
+                "tinytext" => 255i64,
+                "mediumtext" => 16_777_215,
+                "longtext" => 4_294_967_295,
+                _ => 65_535,
+            };
+            (
+                Some(cm),
+                Some(cm.saturating_mul(mb).min(4_294_967_295)),
+                None,
+                None,
+                None,
+                Some(col_cs),
+                Some(collation.sql_name()),
+            )
+        }
+        DataType::Enum(ms) => {
+            let cm = ms.iter().map(|m| m.chars().count() as i64).max();
+            let co = cm.map(|v| v.saturating_mul(mb));
+            (cm, co, None, None, None, Some(col_cs), Some(collation.sql_name()))
+        }
+        DataType::Binary(n) | DataType::Varbinary(n) => {
+            let b = i64::from(*n);
+            (Some(b), Some(b), None, None, None, None, None)
+        }
+        DataType::Blob => {
+            let b = match base.as_str() {
+                "tinyblob" => 255i64,
+                "mediumblob" => 16_777_215,
+                "longblob" => 4_294_967_295,
+                _ => 65_535,
+            };
+            (Some(b), Some(b), None, None, None, None, None)
+        }
+        DataType::Boolean | DataType::TinyInt | DataType::UnsignedTinyInt => {
+            (None, None, Some(3), Some(0), None, None, None)
+        }
+        DataType::SmallInt | DataType::UnsignedSmallInt => {
+            (None, None, Some(5), Some(0), None, None, None)
+        }
+        DataType::MediumInt => (None, None, Some(7), Some(0), None, None, None),
+        DataType::UnsignedMediumInt => (None, None, Some(8), Some(0), None, None, None),
+        DataType::Int | DataType::UnsignedInt => (None, None, Some(10), Some(0), None, None, None),
+        DataType::BigInt => (None, None, Some(19), Some(0), None, None, None),
+        DataType::UnsignedBigInt => (None, None, Some(20), Some(0), None, None, None),
+        DataType::Float => (None, None, Some(12), None, None, None, None),
+        DataType::Double => (None, None, Some(22), None, None, None, None),
+        DataType::Decimal { precision, scale } => (
+            None,
+            None,
+            Some(i64::from(*precision)),
+            Some(i64::from(*scale)),
+            None,
+            None,
+            None,
+        ),
+        DataType::Bit(m) => (None, None, Some(i64::from(*m)), None, None, None, None),
+        DataType::Year => (None, None, Some(4), Some(0), None, None, None),
+        DataType::DateTime | DataType::Timestamp | DataType::Time => {
+            (None, None, None, None, Some(0), None, None)
+        }
+        DataType::DateTimeFsp(p) | DataType::TimestampFsp(p) | DataType::TimeFsp(p) => {
+            (None, None, None, None, Some(i64::from(*p)), None, None)
+        }
+        _ => (None, None, None, None, None, None, None),
+    };
+    (base, char_max, char_oct, num_p, num_s, dt_p, cs_name, coll_name)
 }
 
 fn push_is_row(ctx: &ExecCtx<'_>, rs: &mut Vec<Row>, row: Row) -> DbResult<()> {
@@ -519,18 +739,16 @@ pub async fn load_information_schema_table(
 
     let definer_str = format!("{}@%", ten.principal);
     let sess_sql_mode = crate::session::sql_mode();
-    let sess_cs = crate::session::character_set_connection();
+    let sess_cs = crate::session::character_set_client();
     let sess_coll = crate::session::collation_connection().sql_name();
-    let db_coll = Collation::MysqlGeneralCi.sql_name();
+    let db_coll = crate::session::DEFAULT_UTF8MB4_COLLATION.sql_name();
 
     for (d, t) in &tables {
         ctx.check_timeout()?;
         match idx {
             0 => {
-                // TABLES (21 cols)
-                let n = live_stats(ctx, t).await.map_or(0, |s| s.row_count as i64);
-                let data_len = n.saturating_mul(128);
-                let avg_len = if n > 0 { data_len / n } else { 0 };
+                // TABLES (21 cols) — unified with SHOW TABLE STATUS using real storage usage
+                let (n, avg_len, data_len, idx_len) = table_usage_stats(ctx, tx, t).await?;
                 let ai = if t.has_visible_auto_increment() {
                     cat.show_next_auto_increment(tid, t.table_id, tx, ctx.catalog_as_of())
                         .await
@@ -561,7 +779,7 @@ pub async fn load_information_schema_table(
                     avg_len,
                     data_len,
                     0i64,
-                    0i64,
+                    idx_len,
                     0i64,
                     ai,
                     ct_ts,
@@ -575,102 +793,14 @@ pub async fn load_information_schema_table(
                 push_is_row(ctx, &mut rs, r)?;
             }
             1 => {
-                // COLUMNS (22 cols)
+                // COLUMNS (22 cols) — real RBAC privileges + exact column metrics
+                let privs_str = format_column_privileges(ten, d, &t.name);
                 for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let ((key, extra), col_type) = (col_key_and_extra(t, c), c.sql_type());
-                    let base = col_type
-                        .split(['(', ' '])
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
                     let nul = if c.nullable { "YES" } else { "NO" };
                     let ge = c.generated.as_ref().map_or("", |g| g.expr_sql.as_str());
-                    let col_cs = c.collation.charset();
-                    let mb = charset_max_bytes(col_cs);
-                    let (char_max, char_oct, num_p, num_s, dt_p, cs_name, coll_name) =
-                        match &c.data_type {
-                            DataType::Varchar(n) => {
-                                let cm = n.map(i64::from);
-                                let co = cm.map(|v| v.saturating_mul(mb));
-                                (cm, co, None, None, None, Some(col_cs), Some(c.collation.sql_name()))
-                            }
-                            DataType::Text => {
-                                let cm = match base.as_str() {
-                                    "tinytext" => 255i64,
-                                    "mediumtext" => 16_777_215,
-                                    "longtext" => 4_294_967_295,
-                                    _ => 65_535,
-                                };
-                                (
-                                    Some(cm),
-                                    Some(cm.saturating_mul(mb).min(4_294_967_295)),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(col_cs),
-                                    Some(c.collation.sql_name()),
-                                )
-                            }
-                            DataType::Enum(ms) => {
-                                let cm = ms.iter().map(|m| m.chars().count() as i64).max();
-                                let co = cm.map(|v| v.saturating_mul(mb));
-                                (cm, co, None, None, None, Some(col_cs), Some(c.collation.sql_name()))
-                            }
-                            DataType::Binary(n) | DataType::Varbinary(n) => {
-                                let b = i64::from(*n);
-                                (Some(b), Some(b), None, None, None, None, None)
-                            }
-                            DataType::Blob => {
-                                let b = match base.as_str() {
-                                    "tinyblob" => 255i64,
-                                    "mediumblob" => 16_777_215,
-                                    "longblob" => 4_294_967_295,
-                                    _ => 65_535,
-                                };
-                                (Some(b), Some(b), None, None, None, None, None)
-                            }
-                            DataType::TinyInt | DataType::UnsignedTinyInt => {
-                                (None, None, Some(3), Some(0), None, None, None)
-                            }
-                            DataType::SmallInt | DataType::UnsignedSmallInt => {
-                                (None, None, Some(5), Some(0), None, None, None)
-                            }
-                            DataType::MediumInt => (None, None, Some(7), Some(0), None, None, None),
-                            DataType::UnsignedMediumInt => {
-                                (None, None, Some(8), Some(0), None, None, None)
-                            }
-                            DataType::Int | DataType::UnsignedInt => {
-                                (None, None, Some(10), Some(0), None, None, None)
-                            }
-                            DataType::BigInt => (None, None, Some(19), Some(0), None, None, None),
-                            DataType::UnsignedBigInt => {
-                                (None, None, Some(20), Some(0), None, None, None)
-                            }
-                            DataType::Float => (None, None, Some(12), None, None, None, None),
-                            DataType::Double => (None, None, Some(22), None, None, None, None),
-                            DataType::Decimal { precision, scale } => (
-                                None,
-                                None,
-                                Some(i64::from(*precision)),
-                                Some(i64::from(*scale)),
-                                None,
-                                None,
-                                None,
-                            ),
-                            DataType::Bit(m) => {
-                                (None, None, Some(i64::from(*m)), None, None, None, None)
-                            }
-                            DataType::Year => (None, None, Some(4), Some(0), None, None, None),
-                            DataType::DateTime | DataType::Timestamp | DataType::Time => {
-                                (None, None, None, None, Some(0), None, None)
-                            }
-                            DataType::DateTimeFsp(p)
-                            | DataType::TimestampFsp(p)
-                            | DataType::TimeFsp(p) => {
-                                (None, None, None, None, Some(i64::from(*p)), None, None)
-                            }
-                            _ => (None, None, None, None, None, None, None),
-                        };
+                    let (base, char_max, char_oct, num_p, num_s, dt_p, cs_name, coll_name) =
+                        col_type_is_metrics(&c.data_type, &col_type, c.collation);
                     let r = drow![
                         "def",
                         d,
@@ -690,7 +820,7 @@ pub async fn load_information_schema_table(
                         col_type,
                         key,
                         extra,
-                        "select,insert,update,references",
+                        &privs_str,
                         c.comment.as_deref().unwrap_or(""),
                         ge,
                         Option::<i64>::None,
@@ -794,45 +924,19 @@ pub async fn load_information_schema_table(
                 }
             }
             13 => {
-                // PARTITIONS (25 cols)
-                let stats_rows = live_stats(ctx, t).await.map_or(0, |s| s.row_count as i64);
+                // PARTITIONS (25 cols) — unified real storage/partition stats via `info_rows_with_stats`
                 let ct_ts = if t.created_at_unix > 0 {
                     Dt::Timestamp((t.created_at_unix as i64).saturating_mul(1_000_000))
                 } else {
                     Dt::Null
                 };
-                let part_rows = t.partition_info_rows();
-                if part_rows.is_empty() {
-                    let r = drow![
-                        "def",
-                        d,
-                        &t.name,
-                        N,
-                        N,
-                        Option::<i64>::None,
-                        Option::<i64>::None,
-                        N,
-                        N,
-                        N,
-                        N,
-                        N,
-                        stats_rows,
-                        0i64,
-                        stats_rows.saturating_mul(128),
-                        0i64,
-                        0i64,
-                        0i64,
-                        ct_ts,
-                        Dt::Null,
-                        Dt::Null,
-                        Option::<i64>::None,
-                        "",
-                        "default",
-                        N,
-                    ];
-                    push_is_row(ctx, &mut rs, r)?;
-                } else {
+                if let Some(ref spec) = t.partition {
+                    let stats_by_pid = local_partition_stats(ctx, tx, t, spec).await?;
+                    let part_rows = t.partition_info_rows_with_stats(&stats_by_pid);
                     for pr in part_rows {
+                        let pr_rows = pr.table_rows.unwrap_or(0) as i64;
+                        let pr_data = pr.data_length.unwrap_or(0) as i64;
+                        let pr_avg = pr_data.checked_div(pr_rows).unwrap_or(0);
                         let r = drow![
                             "def",
                             d,
@@ -846,9 +950,9 @@ pub async fn load_information_schema_table(
                             Some(pr.partition_expression),
                             N,
                             pr.partition_description,
-                            0i64,
-                            0i64,
-                            0i64,
+                            pr_rows,
+                            pr_avg,
+                            pr_data,
                             0i64,
                             0i64,
                             0i64,
@@ -862,6 +966,36 @@ pub async fn load_information_schema_table(
                         ];
                         push_is_row(ctx, &mut rs, r)?;
                     }
+                } else {
+                    let (n, avg_len, data_len, idx_len) = table_usage_stats(ctx, tx, t).await?;
+                    let r = drow![
+                        "def",
+                        d,
+                        &t.name,
+                        N,
+                        N,
+                        Option::<i64>::None,
+                        Option::<i64>::None,
+                        N,
+                        N,
+                        N,
+                        N,
+                        N,
+                        n,
+                        avg_len,
+                        data_len,
+                        0i64,
+                        idx_len,
+                        0i64,
+                        ct_ts,
+                        Dt::Null,
+                        Dt::Null,
+                        Option::<i64>::None,
+                        "",
+                        "default",
+                        N,
+                    ];
+                    push_is_row(ctx, &mut rs, r)?;
                 }
             }
             _ => {}
@@ -894,6 +1028,59 @@ pub async fn load_information_schema_table(
         ctx.check_timeout()?;
         let d = db.name.as_str();
         match idx {
+            1 => {
+                // Expose visible VIEW columns in INFORMATION_SCHEMA.COLUMNS (H2-6).
+                for v in cat.list_views_at(tid, d, tx, lsn).await? {
+                    if !vis(d, &v.name) {
+                        continue;
+                    }
+                    let privs_str = format_column_privileges(ten, d, &v.name);
+                    let Ok(vcols) = crate::describe::describe_view_columns(ctx, tx, d, &v).await else {
+                        continue;
+                    };
+                    for (i, bc) in vcols.into_iter().enumerate() {
+                        let dt = bc
+                            .data_type
+                            .unwrap_or_else(|| DataType::Varchar(Some(255)));
+                        let col_type = if bc.meta.data_type.is_empty()
+                            || bc.meta.data_type.eq_ignore_ascii_case("ANY")
+                            || bc.meta.data_type.eq_ignore_ascii_case("NULL")
+                        {
+                            dt.to_string()
+                        } else {
+                            bc.meta.data_type
+                        };
+                        let nul = if bc.nullable { "YES" } else { "NO" };
+                        let (base, char_max, char_oct, num_p, num_s, dt_p, cs_name, coll_name) =
+                            col_type_is_metrics(&dt, &col_type, bc.collation);
+                        let r = drow![
+                            "def",
+                            d,
+                            &v.name,
+                            bc.meta.name,
+                            i as i64 + 1,
+                            N,
+                            nul,
+                            base,
+                            char_max,
+                            char_oct,
+                            num_p,
+                            num_s,
+                            dt_p,
+                            cs_name,
+                            coll_name,
+                            col_type,
+                            "",
+                            "",
+                            &privs_str,
+                            "",
+                            "",
+                            Option::<i64>::None,
+                        ];
+                        push_is_row(ctx, &mut rs, r)?;
+                    }
+                }
+            }
             6 => {
                 // SCHEMATA (6 cols)
                 push_is_row(
@@ -1373,9 +1560,9 @@ pub async fn execute_show_triggers(
     let (cl, mut rows) = (ctx.catalog_lsn(tx), Vec::new());
     let sql_mode = crate::session::sql_mode();
     let definer = format!("{}@%", ctx.tenant.principal);
-    let cs_client = crate::session::character_set_connection();
+    let cs_client = crate::session::character_set_client();
     let coll_conn = crate::session::collation_connection().sql_name();
-    let db_coll = Collation::MysqlGeneralCi.sql_name();
+    let db_coll = crate::session::DEFAULT_UTF8MB4_COLLATION.sql_name();
     for r in ctx.catalog.list_triggers_at(tid, db, tx, cl).await? {
         if ctx.tenant.can_see_table(db, &r.table_name) && match_show_like(&r.table_name, like) {
             let (e, t) = (up(r.event), up(r.timing));
@@ -1426,28 +1613,75 @@ pub async fn execute_show_triggers_with_filter(
     apply_show_where(out, filter)
 }
 
-pub fn execute_show_grants(
-    ctx: &ExecCtx<'_>,
-    for_user: Option<&str>,
-    lsn: Lsn,
-) -> ExecutionOutput {
-    let grantee = match for_user {
-        Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
-        _ => current_grantee(ctx),
+fn parse_grant_target(raw: &str) -> (String, String, String) {
+    let trimmed = raw.trim();
+    let unq = |s: &str| {
+        let t = s.trim();
+        if t.len() >= 2
+            && ((t.starts_with('\'') && t.ends_with('\''))
+                || (t.starts_with('`') && t.ends_with('`'))
+                || (t.starts_with('"') && t.ends_with('"')))
+        {
+            let q = t.chars().next().unwrap();
+            t[1..t.len() - 1].replace(&format!("{q}{q}"), &q.to_string())
+        } else {
+            t.to_owned()
+        }
     };
+    // Split on `@` outside quotes.
+    let bytes = trimmed.as_bytes();
+    let mut in_q: Option<u8> = None;
+    let mut at_pos = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                in_q = None;
+            }
+        } else if matches!(b, b'\'' | b'`' | b'"') {
+            in_q = Some(b);
+        } else if b == b'@' {
+            at_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let (user, host) = match at_pos {
+        Some(pos) => (unq(&trimmed[..pos]), unq(&trimmed[pos + 1..])),
+        None => (unq(trimmed), "%".into()),
+    };
+    let eff_host = if host.is_empty() { "%".into() } else { host };
+    let formatted = format!(
+        "'{}'@'{}'",
+        user.replace('\'', "''"),
+        eff_host.replace('\'', "''")
+    );
+    (user, eff_host, formatted)
+}
+
+fn format_grant_rows(
+    grantee: &str,
+    has_custom_grants: bool,
+    is_read_only: bool,
+    grants: &[simpledb_common::RbacGrant],
+) -> Vec<Row> {
     let mut rows = Vec::new();
-    let ten = ctx.tenant;
-    if !ten.has_custom_grants() {
-        let stmt = if ten.is_read_only() {
+    if !has_custom_grants {
+        let stmt = if is_read_only {
             format!("GRANT SELECT ON *.* TO {grantee}")
         } else {
             format!("GRANT ALL PRIVILEGES ON *.* TO {grantee} WITH GRANT OPTION")
         };
         rows.push(drow![stmt]);
-    } else if ten.grants.is_empty() {
+    } else if grants.is_empty() {
         rows.push(drow![format!("GRANT USAGE ON *.* TO {grantee}")]);
     } else {
-        for g in &ten.grants {
+        for g in grants {
             let priv_str = if g.allows(Privilege::Admin) {
                 "ALL PRIVILEGES".to_owned()
             } else {
@@ -1473,11 +1707,100 @@ pub fn execute_show_grants(
             )]);
         }
     }
+    rows
+}
+
+pub async fn execute_show_grants(
+    ctx: &ExecCtx<'_>,
+    for_user: Option<&str>,
+    lsn: Lsn,
+) -> DbResult<ExecutionOutput> {
+    let ten = ctx.tenant;
+    let raw_target = for_user.map(str::trim).filter(|s| !s.is_empty());
+    let is_current_user_fn = raw_target.is_some_and(|s| {
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        compact.eq_ignore_ascii_case("CURRENT_USER")
+            || compact.eq_ignore_ascii_case("CURRENT_USER()")
+    });
+
+    let (grantee, rows) = if raw_target.is_none() || is_current_user_fn {
+        let g = current_grantee(ctx);
+        let r = format_grant_rows(&g, ten.has_custom_grants(), ten.is_read_only(), &ten.grants);
+        (g, r)
+    } else {
+        let (target_user, target_host, grantee) = parse_grant_target(raw_target.unwrap());
+        let sess_user = crate::session::client_user();
+        let sess_user_base = sess_user
+            .as_deref()
+            .and_then(|u| u.split('@').next())
+            .unwrap_or("");
+        let principal_bare = ten
+            .principal
+            .strip_prefix("apikey:")
+            .or_else(|| ten.principal.strip_prefix("oidc:"))
+            .unwrap_or(&ten.principal);
+        let is_self = target_user.eq_ignore_ascii_case(&ten.principal)
+            || target_user.eq_ignore_ascii_case(principal_bare)
+            || (!sess_user_base.is_empty() && target_user.eq_ignore_ascii_case(sess_user_base));
+
+        if is_self {
+            let r = format_grant_rows(
+                &grantee,
+                ten.has_custom_grants(),
+                ten.is_read_only(),
+                &ten.grants,
+            );
+            (grantee, r)
+        } else {
+            if !ten.is_tenant_admin() {
+                return Err(E::Forbidden(format!(
+                    "access denied: principal '{}' requires Admin privilege to inspect grants for {grantee}",
+                    ten.principal
+                )));
+            }
+            let meta = ctx.tenants.get_tenant_arc(&ten.tenant_slug).await?;
+            let target_bare = target_user
+                .strip_prefix("apikey:")
+                .unwrap_or(&target_user);
+            if let Some(ref m) = meta
+                && let Some(rec) = m.api_keys.iter().find(|k| {
+                    k.key_id.eq_ignore_ascii_case(target_bare)
+                        || format!("apikey:{}", k.key_id).eq_ignore_ascii_case(&target_user)
+                })
+            {
+                let eff_grants = if !rec.rbac_roles.is_empty() || !rec.grants.is_empty() {
+                    simpledb_catalog::resolve_tenant_grants(m, &rec.rbac_roles, &rec.grants)
+                } else {
+                    Vec::new()
+                };
+                let has_custom = !rec.rbac_roles.is_empty() || !rec.grants.is_empty();
+                let is_ro = rec.role == simpledb_common::ApiKeyRole::ReadOnly;
+                let r = format_grant_rows(&grantee, has_custom, is_ro, &eff_grants);
+                (grantee, r)
+            } else if let Some(ref m) = meta
+                && let Some(role) = m
+                    .rbac_roles
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(&target_user))
+            {
+                let r = format_grant_rows(&grantee, true, false, &role.grants);
+                (grantee, r)
+            } else if let Some(builtin) = simpledb_common::expand_builtin_rbac_role(&target_user) {
+                let r = format_grant_rows(&grantee, true, false, &builtin);
+                (grantee, r)
+            } else {
+                return Err(E::SemanticError(format!(
+                    "There is no such grant defined for user '{target_user}' on host '{target_host}'"
+                )));
+            }
+        }
+    };
+
     let header = format!("Grants for {}", grantee.replace('\'', ""));
     let mut out = ExecutionOutput::empty_ok(lsn);
     out.columns = vec![simpledb_common::ColumnMeta::simple(header, "VARCHAR")];
     out.rows = rows;
-    out
+    Ok(out)
 }
 
 pub fn execute_show_warnings(lsn: Lsn) -> ExecutionOutput {
@@ -1578,63 +1901,79 @@ fn kv_zip<T: ToString>(names: &str, vals: &[T], like: Option<&str>, lsn: Lsn) ->
 pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
     let q = &ctx.tenant.quota;
     let cs_srv = CONNECTION_CHARSET;
+    let cs_client = crate::session::character_set_client();
     let cs_conn = crate::session::character_set_connection();
-    let coll_srv = Collation::MysqlGeneralCi.sql_name();
+    let cs_results = crate::session::character_set_results();
+    let coll_srv = crate::session::DEFAULT_UTF8MB4_COLLATION.sql_name();
     let coll_conn = crate::session::collation_connection().sql_name();
-    let fk_checks = if crate::session::foreign_key_checks() {
-        "ON"
-    } else {
-        "OFF"
-    };
+    let on_off = |b: bool| if b { "ON".to_owned() } else { "OFF".to_owned() };
+    let autocommit = on_off(crate::session::autocommit());
+    let fk_checks = on_off(crate::session::foreign_key_checks());
+    let tx_ro = on_off(crate::session::transaction_read_only() || ctx.tenant.is_read_only());
+    let sql_auto_is_null = on_off(crate::session::sql_auto_is_null());
     let tz = crate::session::time_zone().canonical_name();
     let lock_wait = crate::session::innodb_lock_wait_timeout_secs()
         .unwrap_or(50)
         .to_string();
     let gc_max = crate::session::group_concat_max_len().to_string();
     let sql_mode = crate::session::sql_mode();
+    let max_exec = crate::session::max_execution_time_ms()
+        .unwrap_or(q.max_query_timeout_ms)
+        .to_string();
+    let stats_expiry = crate::session::information_schema_stats_expiry().to_string();
+    let lc_time_names = crate::session::lc_time_names();
+    let wait_timeout = crate::session::wait_timeout().to_string();
+    let interactive_timeout = crate::session::interactive_timeout().to_string();
+    let net_read_timeout = crate::session::net_read_timeout().to_string();
+    let net_write_timeout = crate::session::net_write_timeout().to_string();
+    let lock_wait_timeout = crate::session::lock_wait_timeout().to_string();
+    let div_prec_inc = crate::session::div_precision_increment().to_string();
 
     let vars: Vec<(&str, String)> = vec![
-        ("autocommit", "ON".into()),
-        ("character_set_client", cs_conn.clone()),
-        ("character_set_connection", cs_conn.clone()),
+        ("autocommit", autocommit),
+        ("character_set_client", cs_client),
+        ("character_set_connection", cs_conn),
         ("character_set_database", cs_srv.into()),
-        ("character_set_results", cs_conn),
+        ("character_set_results", cs_results),
         ("character_set_server", cs_srv.into()),
         ("collation_connection", coll_conn.into()),
         ("collation_database", coll_srv.into()),
         ("collation_server", coll_srv.into()),
+        ("div_precision_increment", div_prec_inc),
         ("explicit_defaults_for_timestamp", "ON".into()),
-        ("foreign_key_checks", fk_checks.into()),
+        ("foreign_key_checks", fk_checks),
         ("group_concat_max_len", gc_max),
         ("gtid_executed", String::new()),
         ("gtid_mode", "OFF".into()),
-        ("information_schema_stats_expiry", "86400".into()),
+        ("information_schema_stats_expiry", stats_expiry),
         ("innodb_lock_wait_timeout", lock_wait),
-        ("interactive_timeout", "28800".into()),
+        ("interactive_timeout", interactive_timeout),
+        ("lc_time_names", lc_time_names),
+        ("lock_wait_timeout", lock_wait_timeout),
         ("log_bin", "OFF".into()),
         ("lower_case_table_names", "1".into()),
         ("max_allowed_packet", "67108864".into()),
-        ("max_connections", "1000".into()),
-        ("max_execution_time", q.max_query_timeout_ms.to_string()),
+        ("max_connections", q.max_concurrent_queries.to_string()),
+        ("max_execution_time", max_exec),
         ("max_query_memory_bytes", q.max_query_memory_bytes.to_string()),
         ("max_scan_rows", q.max_scan_rows.to_string()),
         ("max_tenant_memory_bytes", q.max_tenant_memory_bytes.to_string()),
-        ("net_read_timeout", "30".into()),
-        ("net_write_timeout", "60".into()),
-        ("sql_auto_is_null", "OFF".into()),
+        ("net_read_timeout", net_read_timeout),
+        ("net_write_timeout", net_write_timeout),
+        ("sql_auto_is_null", sql_auto_is_null),
         ("sql_mode", sql_mode),
         ("system_time_zone", "UTC".into()),
         ("time_zone", tz),
         ("transaction_isolation", "REPEATABLE-READ".into()),
-        ("transaction_read_only", "OFF".into()),
-        ("tx_read_only", "OFF".into()),
+        ("transaction_read_only", tx_ro.clone()),
+        ("tx_read_only", tx_ro),
         ("unique_checks", "ON".into()),
         ("version", MYSQL_VERSION.into()),
         (
             "version_comment",
             "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),
         ),
-        ("wait_timeout", "28800".into()),
+        ("wait_timeout", wait_timeout),
     ];
     let rows = vars
         .into_iter()
@@ -1744,14 +2083,14 @@ mod tests {
             coll.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             ["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"]
         );
-        // Verify exact MySQL IDs match Collation::id()
+        // Verify exact MySQL IDs match Collation::id() and unified utf8mb4_general_ci default.
         let ai_ci = coll
             .rows
             .iter()
             .find(|r| r[0].as_str() == Some("utf8mb4_0900_ai_ci"))
             .unwrap();
         assert_eq!(ai_ci[2].as_i64(), Some(255));
-        assert_eq!(ai_ci[3].as_str(), Some("Yes"));
+        assert_eq!(ai_ci[3].as_str(), Some(""));
         assert_eq!(ai_ci[6].as_str(), Some("NO PAD"));
 
         let gen_ci = coll
@@ -1760,6 +2099,7 @@ mod tests {
             .find(|r| r[0].as_str() == Some("utf8mb4_general_ci"))
             .unwrap();
         assert_eq!(gen_ci[2].as_i64(), Some(45));
+        assert_eq!(gen_ci[3].as_str(), Some("Yes"));
         assert_eq!(gen_ci[6].as_str(), Some("PAD SPACE"));
 
         // Verify empty routine/event SHOW schemas have exact MySQL 8.0 column counts.

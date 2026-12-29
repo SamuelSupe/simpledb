@@ -3,6 +3,7 @@ pub mod cell_task;
 pub mod collated_ops;
 mod collations;
 pub mod constraints;
+pub mod describe;
 pub mod dist_cell;
 pub mod dist_plan;
 pub mod engine;

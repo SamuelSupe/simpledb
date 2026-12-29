@@ -21,8 +21,23 @@ const MAX_USER_VARS: usize = 256;
 const MAX_WARNINGS: usize = 1024;
 const DEFAULT_GROUP_CONCAT_MAX_LEN: usize = 1024;
 const MAX_GROUP_CONCAT_MAX_LEN: usize = 16 << 20;
-const MAX_GET_LOCK_WAIT_SECS: f64 = 300.0;
+/// Configurable upper bound (seconds) for unbounded/negative `GET_LOCK(name, -1)` waits.
+pub const DEFAULT_MAX_GET_LOCK_WAIT_SECS: u64 = 86_400;
+/// Default MySQL `sql_mode` restored by new sessions and `SET sql_mode = DEFAULT`.
+pub const DEFAULT_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+/// Unified default collation for `utf8mb4` across session, DDL, and metadata catalogs.
+pub const DEFAULT_UTF8MB4_COLLATION: Collation = Collation::MysqlGeneralCi;
 pub(crate) const MAX_TEMP_TABLE_BYTES: u64 = 64 << 20;
+
+/// Resolve the default collation for a MySQL character set consistently with SimpleDB's
+/// `DEFAULT_UTF8MB4_COLLATION` (`utf8mb4_general_ci`).
+pub fn default_collation_for_charset(charset: &str) -> DbResult<Collation> {
+    let stripped = charset.trim().trim_matches(['`', '\'']);
+    if stripped.eq_ignore_ascii_case("utf8mb4") {
+        return Ok(DEFAULT_UTF8MB4_COLLATION);
+    }
+    Collation::default_for_charset(stripped)
+}
 
 const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,NO_ZERO_DATE,TRADITIONAL,NO_AUTO_VALUE_ON_ZERO,ANSI_QUOTES,NO_UNSIGNED_SUBTRACTION,PIPES_AS_CONCAT,REAL_AS_FLOAT,ANSI,HIGH_NOT_PRECEDENCE,IGNORE_SPACE,NO_BACKSLASH_ESCAPES,NO_DIR_IN_CREATE,PAD_CHAR_TO_FULL_LENGTH,TIME_TRUNCATE_FRACTIONAL,ALLOW_INVALID_DATES";
 
@@ -139,8 +154,23 @@ struct Sess {
     tx_committed_implicitly: bool,
     conn_id: u64,
     client_user: String,
+    client_host: Option<String>,
     collation_connection: Collation,
+    character_set_client: String,
     character_set_connection: String,
+    character_set_results: String,
+    autocommit: bool,
+    transaction_read_only: bool,
+    max_execution_time_ms: Option<u64>,
+    information_schema_stats_expiry: u64,
+    lc_time_names: String,
+    wait_timeout: u64,
+    interactive_timeout: u64,
+    net_read_timeout: u64,
+    net_write_timeout: u64,
+    sql_auto_is_null: bool,
+    lock_wait_timeout: u64,
+    div_precision_increment: u8,
 }
 
 pub(crate) struct SessSlot {
@@ -160,6 +190,7 @@ pub struct Sessions(
     Arc<crate::qos::TenantMemRegistry>,
     Mutex<()>,
     Arc<Notify>,
+    AtomicU64,
 );
 
 struct G<'a>(&'a TableLocks, Uuid, bool);
@@ -170,7 +201,7 @@ impl Drop for G<'_> {
 }
 
 fn invalid() -> E {
-    E::SemanticError("invalid or expired SQL session".into())
+    E::SessionExpired("session not found or expired".into())
 }
 
 struct SessionScopeFut<F> {
@@ -211,7 +242,19 @@ impl Sessions {
             tmem,
             Mutex::new(()),
             Arc::new(Notify::new()),
+            AtomicU64::new(DEFAULT_MAX_GET_LOCK_WAIT_SECS),
         )
+    }
+    pub fn max_get_lock_wait_secs(&self) -> u64 {
+        let v = self.5.load(AO::Relaxed);
+        if v == 0 {
+            DEFAULT_MAX_GET_LOCK_WAIT_SECS
+        } else {
+            v
+        }
+    }
+    pub fn set_max_get_lock_wait_secs(&self, secs: u64) {
+        self.5.store(secs.max(1), AO::Relaxed);
     }
     pub fn active_count(&self) -> usize {
         self.0.len()
@@ -265,7 +308,7 @@ impl Sessions {
             owner,
             touched: Instant::now(),
             locks: H::new(),
-            sql_mode: M[..42].into(),
+            sql_mode: DEFAULT_SQL_MODE.into(),
             last_insert_id: 0,
             foreign_key_checks: true,
             time_zone: TimeZoneSpec::Utc,
@@ -278,8 +321,23 @@ impl Sessions {
             tx_committed_implicitly: false,
             conn_id,
             client_user: t.principal.clone(),
-            collation_connection: Collation::MysqlGeneralCi,
+            client_host: None,
+            collation_connection: DEFAULT_UTF8MB4_COLLATION,
+            character_set_client: "utf8mb4".into(),
             character_set_connection: "utf8mb4".into(),
+            character_set_results: "utf8mb4".into(),
+            autocommit: true,
+            transaction_read_only: false,
+            max_execution_time_ms: None,
+            information_schema_stats_expiry: 86_400,
+            lc_time_names: "en_US".into(),
+            wait_timeout: 28_800,
+            interactive_timeout: 28_800,
+            net_read_timeout: 30,
+            net_write_timeout: 60,
+            sql_auto_is_null: false,
+            lock_wait_timeout: 31_536_000,
+            div_precision_increment: 4,
         };
         let slot = Arc::new(SessSlot {
             owner_tid: t.tenant_id,
@@ -483,6 +541,29 @@ impl Sessions {
             Ok(())
         })
     }
+    pub fn set_client_host(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        host: Option<String>,
+    ) -> DbResult<()> {
+        self.with_slot(t, id, |sess, _| {
+            sess.client_host = host;
+            Ok(())
+        })
+    }
+    pub fn client_host(&self, t: &TenantContext, id: Uuid) -> DbResult<Option<String>> {
+        self.with_slot(t, id, |sess, _| Ok(sess.client_host.clone()))
+    }
+    pub fn set_mode(&self, t: &TenantContext, id: Uuid, value: &str) -> DbResult<()> {
+        let (canonical, bits, div_null) = parse_sql_mode(value)?;
+        self.with_slot(t, id, |sess, slot| {
+            sess.sql_mode = canonical;
+            slot.div_by_zero_null.store(div_null, AO::Relaxed);
+            slot.sql_mode_flags.store(bits, AO::Relaxed);
+            Ok(())
+        })
+    }
     pub fn set_collation_connection(
         &self,
         t: &TenantContext,
@@ -490,11 +571,91 @@ impl Sessions {
         charset: &str,
         coll: Collation,
     ) -> DbResult<()> {
+        self.set_charset_vars(t, id, None, Some(charset), None, Some(coll))
+    }
+    /// Atomically update any subset of the 3 MySQL session character set variables and
+    /// `collation_connection` (validating charset names and charset/collation compatibility).
+    pub fn set_charset_vars(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        client: Option<&str>,
+        connection: Option<&str>,
+        results: Option<&str>,
+        collation_connection: Option<Collation>,
+    ) -> DbResult<()> {
+        let norm_client = match client {
+            Some(cs) => Some(default_collation_for_charset(cs)?.charset().to_owned()),
+            None => None,
+        };
+        let norm_conn = match connection {
+            Some(cs) => {
+                let def_coll = default_collation_for_charset(cs)?;
+                Some((def_coll.charset().to_owned(), def_coll))
+            }
+            None => None,
+        };
+        let norm_results = match results {
+            Some(cs) if cs.trim().is_empty() => Some(String::new()),
+            Some(cs) => Some(default_collation_for_charset(cs)?.charset().to_owned()),
+            None => None,
+        };
+        if let (Some((conn_cs, _)), Some(coll)) = (&norm_conn, collation_connection) {
+            let norm_cs = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "utf8" | "utf8mb3" => "utf8mb4".to_owned(),
+                other => other.to_owned(),
+            };
+            if norm_cs(conn_cs) != norm_cs(coll.charset()) {
+                return Err(E::UnknownCollation(format!(
+                    "COLLATION '{}' is not valid for CHARACTER SET '{conn_cs}'",
+                    coll.sql_name()
+                )));
+            }
+        }
         self.with_slot(t, id, |sess, _| {
-            sess.character_set_connection = charset.to_ascii_lowercase();
-            sess.collation_connection = coll;
+            if let Some(c) = norm_client {
+                sess.character_set_client = c;
+            }
+            match (norm_conn, collation_connection) {
+                (Some((cs, _)), Some(coll)) => {
+                    sess.character_set_connection = cs;
+                    sess.collation_connection = coll;
+                }
+                (Some((cs, def_coll)), None) => {
+                    sess.character_set_connection = cs;
+                    sess.collation_connection = def_coll;
+                }
+                (None, Some(coll)) => {
+                    sess.character_set_connection = coll.charset().to_owned();
+                    sess.collation_connection = coll;
+                }
+                (None, None) => {}
+            }
+            if let Some(r) = norm_results {
+                sess.character_set_results = r;
+            }
             Ok(())
         })
+    }
+    /// Non-mutating lookup of a session temporary table schema for AST schema binding (`PREPARE`).
+    pub(crate) fn lookup_temp_table_schema(
+        &self,
+        t: &TenantContext,
+        id: Uuid,
+        db: &str,
+        name: &str,
+    ) -> Option<simpledb_catalog::TableSchema> {
+        let slot = self.0.get(&id).map(|e| e.value().clone())?;
+        {
+            let s = slot.inner.lock();
+            if s.owner.0 != t.tenant_id || s.owner.1 != t.principal || s.touched.elapsed() >= IDLE {
+                return None;
+            }
+        }
+        let tmp = slot.temp.lock();
+        tmp.tables
+            .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .map(|e| e.schema.clone())
     }
     pub fn set_user_var(
         &self,
@@ -662,7 +823,7 @@ pub(crate) fn set_table_locks(db: &str, t: BTreeMap<String, LockMode>) -> DbResu
 }
 
 pub fn sql_mode() -> String {
-    with_s(|_, sess, _, _| Ok(sess.sql_mode.clone())).unwrap_or_else(|_| M[..42].into())
+    with_s(|_, sess, _, _| Ok(sess.sql_mode.clone())).unwrap_or_else(|_| DEFAULT_SQL_MODE.into())
 }
 
 #[inline]
@@ -949,10 +1110,30 @@ pub fn set_client_user(user: String) -> DbResult<()> {
     })
 }
 
+pub fn client_host() -> Option<String> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().client_host.clone())
+        .ok()
+        .flatten()
+}
+
+pub fn set_client_host(host: Option<String>) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.client_host = host;
+        Ok(())
+    })
+}
+
 pub fn collation_connection() -> Collation {
     ACTIVE
         .try_with(|(_, _, slot)| slot.inner.lock().collation_connection)
-        .unwrap_or(Collation::MysqlGeneralCi)
+        .unwrap_or(DEFAULT_UTF8MB4_COLLATION)
+}
+
+pub fn character_set_client() -> String {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().character_set_client.clone())
+        .unwrap_or_else(|_| "utf8mb4".into())
 }
 
 pub fn character_set_connection() -> String {
@@ -961,10 +1142,251 @@ pub fn character_set_connection() -> String {
         .unwrap_or_else(|_| "utf8mb4".into())
 }
 
+pub fn character_set_results() -> String {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().character_set_results.clone())
+        .unwrap_or_else(|_| "utf8mb4".into())
+}
+
+pub fn set_character_set_client(charset: &str) -> DbResult<()> {
+    let cs = default_collation_for_charset(charset)?.charset().to_owned();
+    with_s(|_, sess, _, _| {
+        sess.character_set_client = cs;
+        Ok(())
+    })
+}
+
+pub fn set_character_set_connection(charset: &str, coll: Option<Collation>) -> DbResult<()> {
+    let def_coll = default_collation_for_charset(charset)?;
+    let eff_coll = coll.unwrap_or(def_coll);
+    let cs = def_coll.charset().to_owned();
+    with_s(|_, sess, _, _| {
+        sess.character_set_connection = cs;
+        sess.collation_connection = eff_coll;
+        Ok(())
+    })
+}
+
+pub fn set_character_set_results(charset: &str) -> DbResult<()> {
+    let cs = if charset.trim().is_empty() {
+        String::new()
+    } else {
+        default_collation_for_charset(charset)?.charset().to_owned()
+    };
+    with_s(|_, sess, _, _| {
+        sess.character_set_results = cs;
+        Ok(())
+    })
+}
+
+pub fn set_names(charset: &str, coll: Collation) -> DbResult<()> {
+    let cs = default_collation_for_charset(charset)?.charset().to_owned();
+    with_s(|_, sess, _, _| {
+        sess.character_set_client = cs.clone();
+        sess.character_set_connection = cs.clone();
+        sess.character_set_results = cs;
+        sess.collation_connection = coll;
+        Ok(())
+    })
+}
+
 pub fn set_collation_connection(charset: &str, coll: Collation) -> DbResult<()> {
     with_s(|_, sess, _, _| {
         sess.character_set_connection = charset.to_ascii_lowercase();
         sess.collation_connection = coll;
+        Ok(())
+    })
+}
+
+pub fn autocommit() -> bool {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().autocommit)
+        .unwrap_or(true)
+}
+
+pub fn set_autocommit(enabled: bool) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.autocommit = enabled;
+        Ok(())
+    })
+}
+
+pub fn transaction_read_only() -> bool {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().transaction_read_only)
+        .unwrap_or(false)
+}
+
+pub fn set_transaction_read_only(enabled: bool) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.transaction_read_only = enabled;
+        Ok(())
+    })
+}
+
+pub fn max_execution_time_ms() -> Option<u64> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().max_execution_time_ms)
+        .ok()
+        .flatten()
+}
+
+pub fn set_max_execution_time_ms(ms: Option<u64>) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.max_execution_time_ms = ms;
+        Ok(())
+    })
+}
+
+pub fn information_schema_stats_expiry() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().information_schema_stats_expiry)
+        .unwrap_or(86_400)
+}
+
+pub fn set_information_schema_stats_expiry(secs: u64) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.information_schema_stats_expiry = secs;
+        Ok(())
+    })
+}
+
+pub fn lc_time_names() -> String {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().lc_time_names.clone())
+        .unwrap_or_else(|_| "en_US".into())
+}
+
+pub fn set_lc_time_names(locale: &str) -> DbResult<()> {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(E::TypeError(format!(
+            "Variable 'lc_time_names' can't be set to the value of '{locale}'"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.lc_time_names = trimmed.to_owned();
+        Ok(())
+    })
+}
+
+pub fn wait_timeout() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().wait_timeout)
+        .unwrap_or(28_800)
+}
+
+pub fn set_wait_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "wait_timeout {secs} out of valid range (1..=31536000)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.wait_timeout = secs;
+        Ok(())
+    })
+}
+
+pub fn interactive_timeout() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().interactive_timeout)
+        .unwrap_or(28_800)
+}
+
+pub fn set_interactive_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "interactive_timeout {secs} out of valid range (1..=31536000)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.interactive_timeout = secs;
+        Ok(())
+    })
+}
+
+pub fn net_read_timeout() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().net_read_timeout)
+        .unwrap_or(30)
+}
+
+pub fn set_net_read_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "net_read_timeout {secs} out of valid range (1..=31536000)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.net_read_timeout = secs;
+        Ok(())
+    })
+}
+
+pub fn net_write_timeout() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().net_write_timeout)
+        .unwrap_or(60)
+}
+
+pub fn set_net_write_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "net_write_timeout {secs} out of valid range (1..=31536000)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.net_write_timeout = secs;
+        Ok(())
+    })
+}
+
+pub fn sql_auto_is_null() -> bool {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().sql_auto_is_null)
+        .unwrap_or(false)
+}
+
+pub fn set_sql_auto_is_null(enabled: bool) -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.sql_auto_is_null = enabled;
+        Ok(())
+    })
+}
+
+pub fn lock_wait_timeout() -> u64 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().lock_wait_timeout)
+        .unwrap_or(31_536_000)
+}
+
+pub fn set_lock_wait_timeout(secs: u64) -> DbResult<()> {
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(E::DataOutOfRange(format!(
+            "lock_wait_timeout {secs} out of valid range (1..=31536000)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.lock_wait_timeout = secs;
+        Ok(())
+    })
+}
+
+pub fn div_precision_increment() -> u8 {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().div_precision_increment)
+        .unwrap_or(4)
+}
+
+pub fn set_div_precision_increment(inc: u8) -> DbResult<()> {
+    if inc > 30 {
+        return Err(E::DataOutOfRange(format!(
+            "div_precision_increment {inc} out of valid range (0..=30)"
+        )));
+    }
+    with_s(|_, sess, _, _| {
+        sess.div_precision_increment = inc;
         Ok(())
     })
 }
@@ -1459,7 +1881,7 @@ pub(crate) fn drop_temp_table(db: &str, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-pub fn set_mode(value: &str) -> DbResult<()> {
+fn parse_sql_mode(value: &str) -> DbResult<(String, u32, bool)> {
     if value.len() > MAX_MODE_BYTES {
         return Err(E::SemanticError("sql_mode exceeds maximum length".into()));
     }
@@ -1474,8 +1896,13 @@ pub fn set_mode(value: &str) -> DbResult<()> {
     }
     let bits = flags_from_modes(&norm);
     let div_null = (bits & MODE_DIV_BY_ZERO_NULL) != 0;
+    Ok((norm.join(","), bits, div_null))
+}
+
+pub fn set_mode(value: &str) -> DbResult<()> {
+    let (canonical, bits, div_null) = parse_sql_mode(value)?;
     with_s(|_, sess, _, slot| {
-        sess.sql_mode = norm.join(",");
+        sess.sql_mode = canonical;
         slot.div_by_zero_null.store(div_null, AO::Relaxed);
         slot.sql_mode_flags.store(bits, AO::Relaxed);
         Ok(())
@@ -1494,7 +1921,7 @@ fn parse_lock_name(arg: &Datum) -> DbResult<Option<String>> {
     }
 }
 
-fn parse_lock_timeout(arg: &Datum) -> DbResult<Option<Duration>> {
+fn parse_lock_timeout(arg: &Datum, max_wait_secs: u64) -> DbResult<Option<Duration>> {
     if arg.is_null() {
         return Ok(None);
     }
@@ -1507,10 +1934,11 @@ fn parse_lock_timeout(arg: &Datum) -> DbResult<Option<Duration>> {
     if t == 0.0 {
         return Ok(Some(Duration::ZERO));
     }
+    let cap = max_wait_secs.max(1);
     if t < 0.0 || t.is_infinite() {
-        return Ok(Some(Duration::from_secs_f64(MAX_GET_LOCK_WAIT_SECS)));
+        return Ok(Some(Duration::from_secs(cap)));
     }
-    Ok(Some(Duration::from_secs_f64(t.min(MAX_GET_LOCK_WAIT_SECS))))
+    Ok(Some(Duration::from_secs_f64(t.min(cap as f64))))
 }
 
 fn try_acquire_lock_once(
@@ -1588,12 +2016,12 @@ pub async fn get_lock_async(args: &[Datum]) -> DbResult<Datum> {
     let Some(name) = parse_lock_name(&args[0])? else {
         return Ok(Datum::Null);
     };
-    let Some(wait) = parse_lock_timeout(&args[1])? else {
-        return Ok(Datum::Null);
-    };
     let (r, id, slot) = ACTIVE
         .try_with(|(r, id, slot)| (r.clone(), *id, slot.clone()))
         .map_err(|_| E::SemanticError("this operation requires X-DB-Session-ID".into()))?;
+    let Some(wait) = parse_lock_timeout(&args[1], r.max_get_lock_wait_secs())? else {
+        return Ok(Datum::Null);
+    };
     get_lock_wait_loop(r, id, slot, name, wait).await
 }
 
@@ -1705,34 +2133,21 @@ pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
     };
     let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
     if acq {
-        let Some(wait) = parse_lock_timeout(&args[1])? else {
-            return Ok(Datum::Null);
-        };
         let (r, id, slot) = ACTIVE
             .try_with(|(r, id, slot)| (r.clone(), *id, slot.clone()))
             .map_err(e)?;
+        let Some(wait) = parse_lock_timeout(&args[1], r.max_get_lock_wait_secs())? else {
+            return Ok(Datum::Null);
+        };
         if let Some(acquired) = try_acquire_lock_once(&r, id, &slot, &name)? {
             return Ok(acquired);
         }
         if wait.is_zero() {
             return Ok(I(0));
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            return tokio::task::block_in_place(|| {
-                handle.block_on(get_lock_wait_loop(r, id, slot, name, wait))
-            });
-        }
-        // Fallback when called synchronously on a current_thread runtime (async callers should use get_lock_async).
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            if let Some(acquired) = try_acquire_lock_once(&r, id, &slot, &name)? {
-                return Ok(acquired);
-            }
-            std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
-        }
-        return Ok(try_acquire_lock_once(&r, id, &slot, &name)?.unwrap_or(I(0)));
+        return Err(E::Unsupported(
+            "GET_LOCK with non-zero timeout requires async evaluation context".into(),
+        ));
     }
     ACTIVE
         .try_with(|(r, id, slot)| {
