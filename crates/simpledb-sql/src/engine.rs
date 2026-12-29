@@ -918,8 +918,13 @@ impl SqlEngine {
             let mut fence = self.begin_eph(t, IsolationLevel::RepeatableRead)?; let lm = self.txn.lock_manager();
             simpledb_catalog::table_locks::REPLACING.scope(true, async {
                 for (name, &mode) in &req {
-                    let s = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, mode == LockMode::Exclusive).await?.ok_or_else(|| E::TableNotFound(name.clone()))?;
-                    ret!(err s.indexes.iter().any(|i| i.state == IndexState::WriteOnly) => E::ServerBusy(format!("index build on '{name}' in progress")));
+                    if let Some(s) = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, mode == LockMode::Exclusive).await? {
+                        ret!(err s.indexes.iter().any(|i| i.state == IndexState::WriteOnly) => E::ServerBusy(format!("index build on '{name}' in progress")));
+                    } else if self.cat.get_view_at(t.tenant_id, db, name, Some(&fence), None).await?.is_some() {
+                        ret!(err mode == LockMode::Exclusive => E::Unsupported(format!("LOCK TABLES {name} WRITE on a view is not supported")));
+                    } else {
+                        return Err(E::TableNotFound(name.clone()));
+                    }
                 } Ok::<_, E>(())
             }).await?; Some(fence)
         } else { None }; crate::session::set_table_locks(db, req)?; Ok(self.empty_ok())

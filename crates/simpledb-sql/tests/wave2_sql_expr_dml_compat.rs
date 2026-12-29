@@ -975,5 +975,41 @@ async fn wave3_live_verification_11_bug_regressions() {
     assert_eq!(r_dt.rows[0][5], Datum::String("2026-01-01 08:00:00".into()));
     assert_eq!(r_dt.rows[0][6], Datum::String("2026-01-01 10:00:00.000005".into()));
 
+    // View gaps for unmodified mysqldump 8.4.8 (SHOW [FULL] COLUMNS/FIELDS, DESCRIBE, LOCK TABLES READ LOCAL, view restore)
+    let sf = exec_sess(&sql, &t, sid, "SHOW FIELDS FROM v_src").await;
+    assert_eq!(sf.columns.len(), 6);
+    assert_eq!(sf.rows.len(), 2);
+    assert_eq!(sf.rows[0][0], Datum::String("id".into()));
+    assert_eq!(sf.rows[1][0], Datum::String("a".into()));
+    let sc_full = exec_sess(&sql, &t, sid, "SHOW FULL COLUMNS FROM v_src").await;
+    assert_eq!(sc_full.columns.len(), 9);
+    assert_eq!(sc_full.rows.len(), 2);
+    let desc_v = exec_sess(&sql, &t, sid, "DESCRIBE v_src").await;
+    assert_eq!(desc_v.columns.len(), 6);
+    assert_eq!(desc_v.rows.len(), 2);
+    // View with explicit column alias list + expression column (must not leak "ANY" type)
+    exec_sess(&sql, &t, sid, "CREATE VIEW v_expr (k, doubled) AS SELECT id, a * 2 FROM t_src").await;
+    let sf_expr = exec_sess(&sql, &t, sid, "SHOW FIELDS FROM v_expr").await;
+    assert_eq!(sf_expr.rows.len(), 2);
+    assert_eq!(sf_expr.rows[0][0], Datum::String("k".into()));
+    assert_eq!(sf_expr.rows[1][0], Datum::String("doubled".into()));
+    assert_ne!(sf_expr.rows[1][1].as_str().unwrap_or(""), "ANY");
+    // LOCK TABLES <table + view> READ LOCAL (bare mysqldump without --single-transaction)
+    exec_sess(&sql, &t, sid, "LOCK TABLES t_src READ LOCAL, v_src READ LOCAL").await;
+    assert_eq!(exec_sess(&sql, &t, sid, "SELECT COUNT(*) FROM v_src").await.rows, vec![vec![Datum::Int64(2)]]);
+    exec_sess(&sql, &t, sid, "UNLOCK TABLES").await;
+    // mysqldump 8.4.8 view restore sequence (stand-in + DROP TABLE/VIEW + conditional comments)
+    exec_sess(&sql, &t, sid, "DROP TABLE IF EXISTS v_restored").await;
+    exec_sess(&sql, &t, sid, "/*!50001 DROP VIEW IF EXISTS v_restored */").await;
+    exec_sess(&sql, &t, sid, "/*!50001 CREATE VIEW v_restored AS SELECT 1 AS id, 1 AS total */").await;
+    exec_sess(&sql, &t, sid, "/*!50001 DROP VIEW IF EXISTS v_restored */").await;
+    exec_sess(
+        &sql,
+        &t,
+        sid,
+        "/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */ /*!50001 VIEW `v_restored` AS SELECT id, a FROM t_src */",
+    ).await;
+    assert_eq!(exec_sess(&sql, &t, sid, "SELECT COUNT(*) FROM v_restored").await.rows, vec![vec![Datum::Int64(2)]]);
+
     sql.close_session(&t, sid).unwrap();
 }

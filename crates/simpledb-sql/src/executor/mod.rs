@@ -475,8 +475,68 @@ impl<'a> ExecCtx<'a> {
         }
         async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>, full: bool) -> Res<Out> {
             let (db, tn) = self.res_priv(o, P::Select)?;
-            let s = if let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) { ts } else {
-                self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?
+            let spec = if full {
+                "Field Type Collation Null Key Default Extra Privileges Comment"
+            } else {
+                "Field Type Null Key Default Extra"
+            };
+            let s = if let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
+                ts
+            } else if let Some(s) = self.table_at(&db, &tn, tx).await? {
+                s
+            } else if let Some(v) = self.view_at(&db, &tn, tx).await? {
+                let mut vq = (*parse_view_query_cached(&v.name, &v.query_sql)?).clone();
+                vq.limit_clause = Some(LimitClause::LimitOffset {
+                    limit: Some(E::Value(Value::Number("0".into(), false).into())),
+                    offset: None,
+                    limit_by: Vec::new(),
+                });
+                let mut vctx = self.with_db(&db);
+                vctx.view_depth += 1;
+                let qout = Box::pin(QEnv(&vctx, tx, &CteMap::new()).exec_ro(vq)).await?;
+                let rows = qout
+                    .out
+                    .columns
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| {
+                        let col_name = v.columns.get(i).cloned().unwrap_or(c.name);
+                        if !match_show_like(&col_name, lk) {
+                            return None;
+                        }
+                        let ty_str = if c.data_type.is_empty() || c.data_type.eq_ignore_ascii_case("ANY") {
+                            "VARCHAR(255)".to_owned()
+                        } else {
+                            c.data_type
+                        };
+                        let nl = if c.flags & simpledb_common::ColumnFlags::NOT_NULL != 0 {
+                            "NO"
+                        } else {
+                            "YES"
+                        };
+                        Some(if full {
+                            let ty_u = ty_str.to_ascii_uppercase();
+                            let is_str = ty_u.starts_with("VARCHAR")
+                                || ty_u.starts_with("CHAR")
+                                || ty_u.ends_with("TEXT")
+                                || ty_u.starts_with("ENUM");
+                            let coll = if is_str {
+                                dstr(qout.collations.get(i).copied().unwrap_or(Coll::MysqlGeneralCi).sql_name())
+                            } else {
+                                D::Null
+                            };
+                            vec![
+                                dstr(col_name), dstr(ty_str), coll, dstr(nl), dstr(""), D::Null,
+                                dstr(""), dstr("select,insert,update,references"), dstr(""),
+                            ]
+                        } else {
+                            vec![dstr(col_name), dstr(ty_str), dstr(nl), dstr(""), D::Null, dstr("")]
+                        })
+                    })
+                    .collect();
+                return Ok(show_out(spec, rows, self.lsn(tx)));
+            } else {
+                return Err(DbError::TableNotFound(tn));
             };
             let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
                     let (key, extra) = col_key_and_extra(&s, c); let nl = if c.nullable { "YES" } else { "NO" };
@@ -496,11 +556,6 @@ impl<'a> ExecCtx<'a> {
                         vec![dstr(&c.name), dstr(c.sql_type()), dstr(nl), dstr(key), def, dstr(extra)]
                     }
                 }).collect();
-            let spec = if full {
-                "Field Type Collation Null Key Default Extra Privileges Comment"
-            } else {
-                "Field Type Null Key Default Extra"
-            };
             Ok(show_out(spec, rows, self.lsn(tx)))
         }
     }
