@@ -121,7 +121,7 @@ fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonP
                 if let serde_json::Value::Array(a) = cur
                     && let Some(range) = simpledb_common::jsonb::IndexBound::resolve_range(*start, *end, a.len())
                 {
-                    for v in &a[range] { walk(v, rest, out, depth + 1); }
+                    for v in &a[range] { walk(v, rest, out, depth + 1)?; }
                 }
             }
         }
