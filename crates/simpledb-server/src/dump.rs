@@ -1,6 +1,6 @@
 use crate::{busy_err, cor_err, int_err, migration::check_gc_watermark, next_key_after};
 use crate::{protocol::{format_view_ddl, quote_ident}, sem_err, server::{AppState, NodeRuntime}};
-use crate::{skip_interval, tls::wait_shutdown, truncate_chars, unsup_err};
+use crate::{skip_interval, tls::wait_shutdown, truncate_chars};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
@@ -105,14 +105,14 @@ impl DumpSessionManager {
                 check_gc_watermark(snap_lsn, st.min_retained_gc_ts())?; let (cat, tid) = (rt.sql.catalog(), tenant.tenant_id);
                 bail_if!(cat.get_database_at(tid, &database, None, Some(snap_lsn)).await?.is_none(), DbError::DatabaseNotFound(database.clone()));
                 let (raw_t, raw_v, raw_tr) = tokio::try_join!(
-                    cat.list_tables_at(tid, &database, None, Some(snap_lsn)), cat.list_views_at(tid, &database, None, Some(snap_lsn)),
+                    cat.list_tables_with_partition_at(tid, &database, None, Some(snap_lsn)), cat.list_views_at(tid, &database, None, Some(snap_lsn)),
                     cat.list_triggers_at(tid, &database, None, Some(snap_lsn)),
                 )?; let chk_vis = |name: &str| -> DbResult<bool> {
                     ret_if!(!tenant.can_see_table(&database, name), Ok(false)); tenant.check_privilege(&database, Some(name), Privilege::Select)?;
                     Ok(true)
                 }; let mut vis_t = Vec::with_capacity(raw_t.len()); for t in raw_t {
-                    if chk_vis(&t.name)? {
-                        bail_if!(t.partition.is_some(), unsup_err("single-Cell dump cannot include partitioned tables")); vis_t.push(t);
+                    if chk_vis(&t.name)? && !simpledb_sql::is_internal_gidx_table(&t.name) {
+                        vis_t.push(t);
                     }
                 }
                 let ord = topo_sort_tables(vis_t); let n = ord.len();
@@ -363,7 +363,10 @@ fns! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use simpledb_catalog::partition::{HashAlgo, PartitionPlacement, PartitionSpec, PartitionState, PartitionStrategy};
+    use simpledb_common::config::{AuthConfig, StorageConfig, TxnConfig};
     use simpledb_common::jsonb::Jsonb;
+
     #[test]
     fn inv_v6_dump_datum_escapes_all_smdb_sentinels() {
         for sentinel in ["$smdb_json_null", "$smdb_json", "$smdb_f64", "$smdb_hex", "$smdb_i64", "$smdb_decimal", "$smdb_date", "$smdb_timestamp"] {
@@ -372,5 +375,102 @@ mod tests {
             assert!(dumped.get("$smdb_json").is_some(), "DumpDatum must escape sentinel key {sentinel}: got {dumped}");
             let restored = Datum::from_json_param(&dumped); assert_eq!(restored, d, "round-trip failed for sentinel {sentinel}");
         }
+    }
+
+    #[tokio::test]
+    async fn dump_allows_partitioned_table_and_preserves_partition_ddl() {
+        let node = crate::server::start_primary_node(
+            "127.0.0.1:0".parse().unwrap(),
+            "default",
+            StorageConfig::default(),
+            TxnConfig::default(),
+            AuthConfig::default(),
+        )
+        .await
+        .unwrap();
+        let rt = node.state.current_runtime();
+        let tctx = TenantContext::default_tenant();
+        rt.sql
+            .execute(&tctx, simpledb_sql::QueryRequestOpts::default(), "CREATE TABLE part_t (id INT PRIMARY KEY, v VARCHAR(32))", &[])
+            .await
+            .unwrap();
+        rt.sql
+            .execute(&tctx, simpledb_sql::QueryRequestOpts::default(), "INSERT INTO part_t VALUES (1, 'a'), (2, 'b')", &[])
+            .await
+            .unwrap();
+
+        // Attach a HASH partition specification to the table in catalog and commit.
+        let mut schema = rt
+            .sql
+            .catalog()
+            .get_table(tctx.tenant_id, "default", "part_t", None)
+            .await
+            .unwrap()
+            .unwrap();
+        schema.partition = Some(PartitionSpec {
+            strategy: PartitionStrategy::Hash {
+                columns: vec!["id".into()],
+                algo: HashAlgo::ModInt,
+                num_partitions: 2,
+            },
+            placements: vec![
+                PartitionPlacement { partition_id: 0, name: "p0".into(), cell_id: "default".into(), state: PartitionState::Active },
+                PartitionPlacement { partition_id: 1, name: "p1".into(), cell_id: "default".into(), state: PartitionState::Active },
+            ],
+            epoch: 1,
+            storage_id: 0,
+            previous_storage_id: 0,
+            readable_since: 0,
+        });
+        let mut tx = rt
+            .sql
+            .txn_manager()
+            .begin_ephemeral(&tctx, simpledb_common::IsolationLevel::RepeatableRead, false)
+            .unwrap();
+        rt.sql
+            .catalog()
+            .save_table_schema(tctx.tenant_id, &schema, &mut tx, rt.sql.txn_manager().lock_manager())
+            .await
+            .unwrap();
+        rt.sql
+            .txn_manager()
+            .commit_ephemeral(tx, simpledb_common::Durability::Sync, None)
+            .await
+            .unwrap();
+
+        // Dump session MUST allow the partitioned table, emit PARTITION BY in DDL, and scan all rows.
+        let sess = node
+            .state
+            .dump_sessions
+            .create_session(&rt, &tctx, "default".into(), None, Some(60))
+            .await
+            .expect("dump session must allow partitioned table");
+        let tbl = sess.tables.iter().find(|t| t.name == "part_t").expect("part_t missing from dump");
+        assert!(
+            tbl.ddl.to_ascii_uppercase().contains("PARTITION BY"),
+            "dump DDL must preserve PARTITION BY: {}",
+            tbl.ddl
+        );
+        let scan = node
+            .state
+            .dump_sessions
+            .scan_batch(
+                &rt,
+                &tctx,
+                &sess.session_id,
+                &DumpScanRequest {
+                    table: "part_t".into(),
+                    after_key_b64: None,
+                    max_rows: Some(100),
+                    max_bytes: Some(1024 * 1024),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan.row_count, 2);
+        let parsed: serde_json::Value = serde_json::from_slice(&scan.body).unwrap();
+        assert_eq!(parsed["rows"].as_array().unwrap().len(), 2);
+
+        node.shutdown().await;
     }
 }

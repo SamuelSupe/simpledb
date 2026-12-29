@@ -336,7 +336,12 @@ async fn bug02_bigint_width_unsigned_preserves_u64_max_in_binary_protocol() {
     let ok = c.read_pkt().await.unwrap();
     assert_eq!(ok[0], 0x00);
     let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let num_cols = u16::from_le_bytes(ok[5..7].try_into().unwrap());
+    let num_params = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+    assert_eq!(num_cols, 1);
+    assert_eq!(num_params, 1);
     let _param_def = c.read_pkt().await.unwrap();
+    let _col_def = c.read_pkt().await.unwrap();
 
     c.seq = 0;
     let mut ex = BytesMut::new();
@@ -601,7 +606,14 @@ async fn bug07_prepare_validation_local_params_and_long_data_cleanup() {
     let ok2 = c.read_pkt().await.unwrap();
     assert_eq!(ok2[0], 0x00);
     let sid2 = u32::from_le_bytes(ok2[1..5].try_into().unwrap());
-    let _ = c.read_pkt().await.unwrap();
+    let nc2 = u16::from_le_bytes(ok2[5..7].try_into().unwrap());
+    let np2 = u16::from_le_bytes(ok2[7..9].try_into().unwrap());
+    for _ in 0..np2 {
+        let _ = c.read_pkt().await.unwrap();
+    }
+    for _ in 0..nc2 {
+        let _ = c.read_pkt().await.unwrap();
+    }
 
     // Send invalid UTF-8 JSON long_data, trigger decode_binary_params error (1366), then verify stale long_data is cleared!
     c.seq = 0;
@@ -1396,7 +1408,14 @@ async fn bug18_long_data_oob_param_id_bad_bound_flag_field_list_nul_and_prep_sho
         .await;
     let ok = c.read_pkt().await.unwrap();
     let sv_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
-    let _pdef = c.read_pkt().await.unwrap();
+    let sv_nc = u16::from_le_bytes(ok[5..7].try_into().unwrap());
+    let sv_np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+    for _ in 0..sv_np {
+        let _ = c.read_pkt().await.unwrap();
+    }
+    for _ in 0..sv_nc {
+        let _ = c.read_pkt().await.unwrap();
+    }
     c.seq = 0;
     let mut ex = BytesMut::new();
     ex.put_u8(COM_STMT_EXECUTE);
@@ -1441,8 +1460,14 @@ async fn bug18_long_data_oob_param_id_bad_bound_flag_field_list_nul_and_prep_sho
         .await;
     let ok = c2.read_pkt().await.unwrap();
     let s2 = u32::from_le_bytes(ok[1..5].try_into().unwrap());
-    let _p1 = c2.read_pkt().await.unwrap();
-    let _p2 = c2.read_pkt().await.unwrap();
+    let s2_nc = u16::from_le_bytes(ok[5..7].try_into().unwrap());
+    let s2_np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+    for _ in 0..s2_np {
+        let _ = c2.read_pkt().await.unwrap();
+    }
+    for _ in 0..s2_nc {
+        let _ = c2.read_pkt().await.unwrap();
+    }
     // Out-of-range param_id=999 must be ignored (no memory allocated).
     let mut ld = BytesMut::new();
     ld.put_u8(COM_STMT_SEND_LONG_DATA);
@@ -1694,9 +1719,15 @@ async fn bug22_security_sqli_utf8_panic_trigger_bypass_and_static_user_normaliza
     let ok = c.read_pkt().await.unwrap();
     assert_eq!(ok[0], 0x00, "prepare failed: {ok:?}");
     let sid = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+    let nc = u16::from_le_bytes(ok[5..7].try_into().unwrap());
     let np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
     assert_eq!(np, 1);
-    let _ = c.read_pkt().await.unwrap(); // param def
+    for _ in 0..np {
+        let _ = c.read_pkt().await.unwrap(); // param def
+    }
+    for _ in 0..nc {
+        let _ = c.read_pkt().await.unwrap(); // col def
+    }
 
     let mut ex = BytesMut::new();
     ex.put_u8(COM_STMT_EXECUTE);
@@ -2296,7 +2327,10 @@ async fn bug29_extended_prepare_last_insert_id_upstream_trigger_if_and_multistmt
     .await
     .unwrap();
 
-    // 2. Extended MySQL syntax prepares cleanly in COM_STMT_PREPARE.
+    // 2. Extended MySQL syntax prepares cleanly in COM_STMT_PREPARE (table `t` exists).
+    c.query("CREATE TABLE t (id INT PRIMARY KEY, v INT, tags JSON, a INT, flag INT)")
+        .await
+        .unwrap();
     for sql in [
         "UPDATE IGNORE t SET v = ? WHERE id = ?",
         "DELETE IGNORE FROM t WHERE id = ?",
@@ -2315,8 +2349,12 @@ async fn bug29_extended_prepare_last_insert_id_upstream_trigger_if_and_multistmt
             "prepare failed for `{sql}`: {:?}",
             parse_err(&ok)
         );
+        let nc = u16::from_le_bytes(ok[5..7].try_into().unwrap());
         let np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
         for _ in 0..np {
+            let _ = c.read_pkt().await.unwrap();
+        }
+        for _ in 0..nc {
             let _ = c.read_pkt().await.unwrap();
         }
     }

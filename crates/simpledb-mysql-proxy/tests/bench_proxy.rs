@@ -178,8 +178,12 @@ impl FastClient {
         let ok = self.read_pkt().await;
         assert_eq!(ok[0], 0x00);
         let id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+        let nc = u16::from_le_bytes(ok[5..7].try_into().unwrap());
         let np = u16::from_le_bytes(ok[7..9].try_into().unwrap());
         for _ in 0..np {
+            let _ = self.read_pkt().await;
+        }
+        for _ in 0..nc {
             let _ = self.read_pkt().await;
         }
         id

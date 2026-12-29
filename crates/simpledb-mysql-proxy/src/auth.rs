@@ -24,7 +24,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 pub const AUTH_PLUGIN_CACHING_SHA2: &str = "caching_sha2_password";
 pub const AUTH_PLUGIN_NATIVE: &str = "mysql_native_password";
 pub const AUTH_PLUGIN_CLEARTEXT: &str = "mysql_clear_password";
-const SRV_CAPS: u32 = 0x01BF_A20F;
+// Advertise CLIENT_LOCAL_FILES (0x0080) and clear unsupported bit 18 (CLIENT_PS_MULTI_RESULTS).
+const SRV_CAPS: u32 = 0x01BB_A28F;
 
 pub fn build_mysql_tls_acceptor(cfg: &TlsConfig) -> Res<TlsAcceptor> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -191,7 +192,7 @@ async fn send_pkt(io: &mut PacketIo<MysqlStream>, p: &[u8]) -> Res<()> {
 }
 
 type Io = PacketIo<MysqlStream>;
-type HsOut = (Io, AuthenticatedIdentity, u32, String);
+type HsOut = (Io, AuthenticatedIdentity, u32, String, [u8; 20]);
 type Up = UpstreamClient;
 pub(crate) async fn perform_handshake(
     s: MysqlStream,
@@ -285,7 +286,7 @@ pub(crate) async fn perform_handshake(
         ensure!(rcaps & CLIENT_PROTOCOL_41 != 0, E::proto("pre-4.1"));
         let mut p = 32;
         let user = utf8_str(read_nul_bytes(d, &mut p)?)?;
-        let mut auth = if rcaps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+        let auth = if rcaps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
             read_lenenc_bytes(d, &mut p)?.to_vec()
         } else if rcaps & CLIENT_SECURE_CONNECTION != 0 {
             let n = *d.get(p).ok_or_else(|| E::proto("auth len"))? as usize;
@@ -336,106 +337,234 @@ pub(crate) async fn perform_handshake(
                 }
             }
         }
-        // Enforce cleartext TLS policy uniformly BEFORE branching on user existence or empty auth.
-        if plugin == AUTH_PLUGIN_CLEARTEXT {
-            let is_tls = matches!(io.io, MysqlStream::Tls(_));
-            ensure!(
-                is_tls || ctx.cfg.allow_cleartext_without_tls,
-                E::denied("mysql_clear_password requires TLS")
-            );
-        }
-        let user_key = user.trim().to_ascii_lowercase();
-        let (caps, su) = (scaps & rcaps, ctx.users.get(&user_key));
-        let empty = auth.is_empty() || auth == [0];
-        let need_sw = (su.is_some() || !empty)
-            && !matches!(plugin, AUTH_PLUGIN_CACHING_SHA2 | AUTH_PLUGIN_CLEARTEXT)
-            && !(su.is_some() && plugin == AUTH_PLUGIN_NATIVE);
-        if need_sw {
-            let ok = caps & CLIENT_PLUGIN_AUTH != 0;
-            ensure!(ok, E::denied("Access denied"));
-            let sw = [&[0xFEu8][..], pl, &[0], &nonce, &[0]].concat();
-            send_pkt(&mut io, &sw).await?;
-            auth = io.read_packet(max).await?.to_vec();
-            plugin = AUTH_PLUGIN_CACHING_SHA2;
-        }
-        let empty = auth.is_empty() || auth == [0];
-        let (tenant, api_key, def_db, read_pref) = if let Some(su) = su {
-            let (emp, ea) = (su.password.is_empty(), empty);
-            let sha2_ok =
-                !emp && const_time_eq(&compute_caching_sha2_scramble(&su.password, &nonce), &auth);
-            let ok = match plugin {
-                AUTH_PLUGIN_NATIVE if emp => ea,
-                AUTH_PLUGIN_NATIVE => {
-                    const_time_eq(&compute_native_scramble(&su.password, &nonce), &auth)
-                }
-                AUTH_PLUGIN_CACHING_SHA2 if emp || ea => emp && ea,
-                AUTH_PLUGIN_CACHING_SHA2 if sha2_ok => {
-                    send_pkt(&mut io, &[0x01, 0x03]).await?;
-                    true
-                }
-                _ => {
-                    let pw = read_plain(&mut io, ctx, (&nonce, plugin, &auth)).await?;
-                    const_time_eq(pw.as_bytes(), su.password.as_bytes())
-                }
-            };
-            ensure!(ok, E::denied(format!("Access denied for '{user}'")));
-            let (t, k, d0) = (
-                su.tenant.clone(),
-                su.api_key.clone(),
-                su.default_database.clone(),
-            );
-            (t, k, d0, su.read_preference)
-        } else {
-            ensure!(
-                !ctx.cfg.static_users_only,
-                E::denied(format!("Access denied for '{user}'"))
-            );
-            let t = attr_tenant.unwrap_or_else(|| ctx.cfg.resolve_tenant_for_user(&user));
-            let tok = if empty {
-                None
-            } else {
-                let pw = read_plain(&mut io, ctx, (&nonce, plugin, &auth)).await?;
-                (!pw.is_empty()).then_some(pw)
-            };
-            (t, tok, None, None)
-        };
-        up.set_identity(&tenant, api_key.as_deref())?;
-        up.bind_connection().await?;
-        let (me, _) = up.get_typed::<AuthMeResp>("/v1/auth/me").await?;
-        let ro = me.role.eq_ignore_ascii_case("read_only");
-        let def = def_db.as_deref().unwrap_or(&ctx.cfg.default_database);
-        let mut db = req_db.as_deref().unwrap_or(def).to_string();
-        if let Some(ref rd) = req_db
-            && !(rd == DEFAULT_DATABASE && me.grants.is_empty())
-        {
-            let sql = format!("USE `{}`", rd.replace('`', "``"));
-            let mut req = QueryReq {
-                database: rd,
-                sql: &sql,
-                is_read_only: true,
-                ..Default::default()
-            };
-            (req.durability, req.read_pref) = (ctx.cfg.durability, Rp::Primary);
-            let r = up.query(&req).await?;
-            db = r.new_database.unwrap_or_else(|| rd.clone());
-        }
-        Ok((
-            AuthenticatedIdentity(user, def_db, read_pref, ro, tenant),
+        let caps = scaps & rcaps;
+        let (id, db) = verify_and_bind_user(
+            &mut io,
+            ctx,
+            up,
             caps,
-            db,
-        ))
+            &nonce,
+            user,
+            auth,
+            req_db,
+            plugin,
+            attr_tenant,
+            true,
+        )
+        .await?;
+        Ok((id, caps, db))
     }
     .await;
     match res {
         Ok((id, caps, db)) => {
             io.send_ok(caps, SERVER_STATUS_AUTOCOMMIT, None).await?;
-            Ok((io, id, caps, db))
+            Ok((io, id, caps, db, nonce))
         }
         Err(e) => {
             let _ = io.send_err(&e).await;
             Err(e)
         }
     }
+}
+
+/// Handle MySQL `COM_CHANGE_USER` (`0x11`): verify new credentials, switch upstream identity
+/// and optional target database cleanly. Auth failures are fatal per MySQL 8.0/8.4 spec.
+pub(crate) async fn perform_change_user(
+    io: &mut Io,
+    d: &[u8],
+    nonce: &[u8; 20],
+    caps: u32,
+    ctx: &ServerCtx,
+    up: &mut Up,
+) -> Res<(AuthenticatedIdentity, String)> {
+    let mut p = 0usize;
+    let user = utf8_str(read_nul_bytes(d, &mut p)?)?;
+    let auth = if caps & CLIENT_SECURE_CONNECTION != 0 {
+        let n = *d.get(p).ok_or_else(|| E::proto("COM_CHANGE_USER auth len"))? as usize;
+        let s = d
+            .get(p + 1..p + 1 + n)
+            .ok_or_else(|| E::proto("COM_CHANGE_USER auth bytes"))?;
+        p += 1 + n;
+        s.to_vec()
+    } else {
+        read_nul_bytes(d, &mut p)?.to_vec()
+    };
+    let req_db = if p < d.len() {
+        let rdb = read_nul_bytes(d, &mut p)?;
+        (!rdb.is_empty()).then(|| utf8_str(rdb)).transpose()?
+    } else {
+        None
+    };
+    if let Some(ref rd) = req_db {
+        ensure!(
+            !rd.bytes().any(|b| b < 0x20 || b == 0x7F),
+            E::mysql(1049, "42000", "Invalid database name")
+        );
+    }
+    // Optional 2-byte character set
+    if p + 2 <= d.len() {
+        p += 2;
+    }
+    // Optional auth plugin name
+    let mut plugin = if caps & CLIENT_PLUGIN_AUTH != 0 && p < d.len() {
+        std::str::from_utf8(read_nul_bytes(d, &mut p)?).unwrap_or("")
+    } else {
+        ""
+    };
+    if plugin.is_empty() {
+        plugin = AUTH_PLUGIN_CACHING_SHA2;
+    }
+    // Optional connect_attrs
+    let mut attr_tenant = None::<String>;
+    if caps & CLIENT_CONNECT_ATTRS != 0
+        && p < d.len()
+        && let Ok(tot) = read_lenenc_int(d, &mut p)
+    {
+        let end = p.saturating_add(tot as usize).min(d.len());
+        while p < end
+            && let (Ok(k), Ok(v)) = (
+                read_lenenc_bytes(&d[..end], &mut p),
+                read_lenenc_bytes(&d[..end], &mut p),
+            )
+        {
+            if matches!(k, b"tenant" | b"_tenant")
+                && let Ok(s) = std::str::from_utf8(v)
+                && !s.trim().is_empty()
+            {
+                attr_tenant = Some(s.trim().into());
+            }
+        }
+    }
+    let mut candidate_up = up.clone();
+    match verify_and_bind_user(
+        io,
+        ctx,
+        &mut candidate_up,
+        caps,
+        nonce,
+        user,
+        auth,
+        req_db,
+        plugin,
+        attr_tenant,
+        false,
+    )
+    .await
+    {
+        Ok((id, db)) => {
+            *up = candidate_up;
+            Ok((id, db))
+        }
+        Err(E::Mysql(c @ (1045 | 1044), st, msg, _)) => Err(E::fatal(c, &st, msg)),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_and_bind_user(
+    io: &mut Io,
+    ctx: &ServerCtx,
+    up: &mut Up,
+    caps: u32,
+    nonce: &[u8; 20],
+    user: String,
+    mut auth: Vec<u8>,
+    req_db: Option<String>,
+    mut plugin: &str,
+    attr_tenant: Option<String>,
+    bind_cluster: bool,
+) -> Res<(AuthenticatedIdentity, String)> {
+    let max = ctx.cfg.max_allowed_packet.min(65_536);
+    let pl = AUTH_PLUGIN_CACHING_SHA2.as_bytes();
+    // Enforce cleartext TLS policy uniformly BEFORE branching on user existence or empty auth.
+    if plugin == AUTH_PLUGIN_CLEARTEXT {
+        let is_tls = matches!(io.io, MysqlStream::Tls(_));
+        ensure!(
+            is_tls || ctx.cfg.allow_cleartext_without_tls,
+            E::denied("mysql_clear_password requires TLS")
+        );
+    }
+    let user_key = user.trim().to_ascii_lowercase();
+    let su = ctx.users.get(&user_key);
+    let empty = auth.is_empty() || auth == [0];
+    let need_sw = (su.is_some() || !empty)
+        && !matches!(plugin, AUTH_PLUGIN_CACHING_SHA2 | AUTH_PLUGIN_CLEARTEXT)
+        && !(su.is_some() && plugin == AUTH_PLUGIN_NATIVE);
+    if need_sw {
+        let ok = caps & CLIENT_PLUGIN_AUTH != 0;
+        ensure!(ok, E::denied("Access denied"));
+        let sw = [&[0xFEu8][..], pl, &[0], nonce, &[0]].concat();
+        send_pkt(io, &sw).await?;
+        auth = io.read_packet(max).await?.to_vec();
+        plugin = AUTH_PLUGIN_CACHING_SHA2;
+    }
+    let empty = auth.is_empty() || auth == [0];
+    let (tenant, api_key, def_db, read_pref) = if let Some(su) = su {
+        let (emp, ea) = (su.password.is_empty(), empty);
+        let sha2_ok =
+            !emp && const_time_eq(&compute_caching_sha2_scramble(&su.password, nonce), &auth);
+        let ok = match plugin {
+            AUTH_PLUGIN_NATIVE if emp => ea,
+            AUTH_PLUGIN_NATIVE => {
+                const_time_eq(&compute_native_scramble(&su.password, nonce), &auth)
+            }
+            AUTH_PLUGIN_CACHING_SHA2 if emp || ea => emp && ea,
+            AUTH_PLUGIN_CACHING_SHA2 if sha2_ok => {
+                send_pkt(io, &[0x01, 0x03]).await?;
+                true
+            }
+            _ => {
+                let pw = read_plain(io, ctx, (nonce, plugin, &auth)).await?;
+                const_time_eq(pw.as_bytes(), su.password.as_bytes())
+            }
+        };
+        ensure!(ok, E::denied(format!("Access denied for '{user}'")));
+        let (t, k, d0) = (
+            su.tenant.clone(),
+            su.api_key.clone(),
+            su.default_database.clone(),
+        );
+        (t, k, d0, su.read_preference)
+    } else {
+        ensure!(
+            !ctx.cfg.static_users_only,
+            E::denied(format!("Access denied for '{user}'"))
+        );
+        let t = attr_tenant.unwrap_or_else(|| ctx.cfg.resolve_tenant_for_user(&user));
+        let tok = if empty {
+            None
+        } else {
+            let pw = read_plain(io, ctx, (nonce, plugin, &auth)).await?;
+            (!pw.is_empty()).then_some(pw)
+        };
+        (t, tok, None, None)
+    };
+    up.set_identity(&tenant, api_key.as_deref())?;
+    if bind_cluster {
+        up.bind_connection().await?;
+    }
+    let (me, _) = up.get_typed::<AuthMeResp>("/v1/auth/me").await?;
+    let ro = me.role.eq_ignore_ascii_case("read_only");
+    let def = def_db.as_deref().unwrap_or(&ctx.cfg.default_database);
+    let mut db = req_db.as_deref().unwrap_or(def).to_string();
+    if let Some(ref rd) = req_db
+        && !(rd == DEFAULT_DATABASE && me.grants.is_empty())
+    {
+        let sql = format!("USE `{}`", rd.replace('`', "``"));
+        let mut req = QueryReq {
+            database: rd,
+            sql: &sql,
+            is_read_only: true,
+            ..Default::default()
+        };
+        (req.durability, req.read_pref) = (ctx.cfg.durability, Rp::Primary);
+        let r = up.query(&req).await?;
+        db = r.new_database.unwrap_or_else(|| rd.clone());
+    }
+    Ok((
+        AuthenticatedIdentity(user, def_db, read_pref, ro, tenant),
+        db,
+    ))
 }
 
 async fn read_plain(io: &mut Io, c: &ServerCtx, a: (&[u8; 20], &str, &[u8])) -> Res<String> {
