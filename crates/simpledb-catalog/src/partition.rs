@@ -17,18 +17,26 @@ pub enum HashAlgo {
     ModInt,
 }
 
-/// Monotonic range-partitioning functions supported over a single column.
+/// Maximum number of partitions per table (matches MySQL 8.0 limit).
+pub const MAX_PARTITIONS: usize = 8192;
+
+/// Partitioning expressions supported over a single column for `PARTITION BY RANGE (expr)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeExpr {
     /// `YEAR(col)` -> integer calendar year (e.g. `2024`).
     Year,
+    /// `MONTH(col)` -> integer calendar month (`1..=12`).
+    Month,
     /// `TO_DAYS(col)` -> MySQL day number since year 0 (`1970-01-01` => `719528`).
     ToDays,
+    /// `TO_SECONDS(col)` -> MySQL seconds since year 0 (`1970-01-01 00:00:00` => `62167219200`).
+    ToSeconds,
     /// `UNIX_TIMESTAMP(col)` -> integer seconds since `1970-01-01 00:00:00 UTC`.
     UnixTimestamp,
 }
 
 const MYSQL_TO_DAYS_UNIX_EPOCH: i64 = 719_528;
+const MYSQL_TO_SECONDS_UNIX_EPOCH: i64 = MYSQL_TO_DAYS_UNIX_EPOCH * 86_400;
 
 fn civil_from_unix_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -44,55 +52,188 @@ fn civil_from_unix_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-fn unix_days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
+#[derive(Debug, PartialEq, Eq)]
+enum ExprTok {
+    Ident(String),
+    LParen,
+    RParen,
+    Comma,
 }
 
-fn parse_temporal_string(s: &str) -> Option<(i64, i64)> {
-    let s = s.trim();
-    let (date_part, time_part) = match s.find([' ', 'T']) {
-        Some(i) => (&s[..i], Some(s[i + 1..].trim())),
-        None => (s, None),
-    };
-    let mut dp = date_part.split(['-', '/']);
-    let y: i64 = dp.next()?.parse().ok()?;
-    let m: u32 = dp.next()?.parse().ok()?;
-    let d: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() {
-        return None;
-    }
-    let days = unix_days_from_civil(y, m, d)?;
-    let (hh, mm, ss) = if let Some(tp) = time_part {
-        let tp = tp.trim_end_matches('Z');
-        let tp = tp.split('.').next().unwrap_or(tp);
-        let mut t = tp.split(':');
-        let hh: i64 = t.next()?.parse().ok()?;
-        let mm: i64 = t.next()?.parse().ok()?;
-        let ss: i64 = t.next().unwrap_or("0").parse().ok()?;
-        if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
-            return None;
+#[derive(Debug)]
+enum ExprAst {
+    Ident(String),
+    Nested(Box<ExprAst>),
+    Call { name: String, args: Vec<ExprAst> },
+}
+
+fn tokenize_range_expr(input: &str) -> Option<Vec<ExprTok>> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
-        (hh, mm, ss)
-    } else {
-        (0, 0, 0)
-    };
-    Some((days, days * 86_400 + hh * 3600 + mm * 60 + ss))
+        // Block comment `/* ... */` (including MySQL conditional comments skipped as whitespace/unwrapped?
+        // Standard SQL block comments between tokens are skipped; unclosed comment fails).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        // Line comments: `-- ...` or `# ...`
+        if (b == b'-' && bytes.get(i + 1) == Some(&b'-')) || b == b'#' {
+            i += if b == b'#' { 1 } else { 2 };
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                tokens.push(ExprTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(ExprTok::RParen);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(ExprTok::Comma);
+                i += 1;
+            }
+            b'`' | b'"' => {
+                // Quoted identifier: MySQL backtick `` `...` `` or ANSI_QUOTES `"..."`.
+                let quote = b;
+                i += 1;
+                let mut ident = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
+                            ident.push(quote as char);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        let ch = input[i..].chars().next()?;
+                        ident.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed || ident.is_empty() {
+                    return None;
+                }
+                tokens.push(ExprTok::Ident(ident));
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                tokens.push(ExprTok::Ident(input[start..i].to_owned()));
+            }
+            _ => return None,
+        }
+    }
+    Some(tokens)
+}
+
+fn parse_range_expr_ast(tokens: &[ExprTok], pos: &mut usize) -> Option<ExprAst> {
+    match tokens.get(*pos)? {
+        ExprTok::LParen => {
+            *pos += 1;
+            let inner = parse_range_expr_ast(tokens, pos)?;
+            if tokens.get(*pos) != Some(&ExprTok::RParen) {
+                return None;
+            }
+            *pos += 1;
+            Some(ExprAst::Nested(Box::new(inner)))
+        }
+        ExprTok::Ident(name) => {
+            let name = name.clone();
+            *pos += 1;
+            if tokens.get(*pos) == Some(&ExprTok::LParen) {
+                *pos += 1;
+                let mut args = Vec::new();
+                if tokens.get(*pos) != Some(&ExprTok::RParen) {
+                    loop {
+                        args.push(parse_range_expr_ast(tokens, pos)?);
+                        match tokens.get(*pos) {
+                            Some(ExprTok::Comma) => *pos += 1,
+                            Some(ExprTok::RParen) => break,
+                            _ => return None,
+                        }
+                    }
+                }
+                if tokens.get(*pos) != Some(&ExprTok::RParen) {
+                    return None;
+                }
+                *pos += 1;
+                Some(ExprAst::Call { name, args })
+            } else {
+                Some(ExprAst::Ident(name))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_nested(mut node: &ExprAst) -> &ExprAst {
+    while let ExprAst::Nested(inner) = node {
+        node = inner;
+    }
+    node
+}
+
+fn extract_year_from_datum(v: &Datum) -> Option<i64> {
+    match v {
+        Datum::Date(days) => Some(civil_from_unix_days(i64::from(*days)).0),
+        Datum::Timestamp(micros) => {
+            let days = micros.div_euclid(1_000_000).div_euclid(86_400);
+            Some(civil_from_unix_days(days).0)
+        }
+        Datum::String(s) => {
+            if let Ok(days) = simpledb_common::types::parse_date_str(s) {
+                Some(civil_from_unix_days(i64::from(days)).0)
+            } else if let Ok(micros) = simpledb_common::types::parse_timestamp_str(s) {
+                let days = micros.div_euclid(1_000_000).div_euclid(86_400);
+                Some(civil_from_unix_days(days).0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 impl RangeExpr {
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_uppercase().as_str() {
             "YEAR" => Some(Self::Year),
+            "MONTH" => Some(Self::Month),
             "TO_DAYS" => Some(Self::ToDays),
+            "TO_SECONDS" => Some(Self::ToSeconds),
             "UNIX_TIMESTAMP" => Some(Self::UnixTimestamp),
             _ => None,
         }
@@ -100,69 +241,102 @@ impl RangeExpr {
     pub fn sql_name(self) -> &'static str {
         match self {
             Self::Year => "YEAR",
+            Self::Month => "MONTH",
             Self::ToDays => "TO_DAYS",
+            Self::ToSeconds => "TO_SECONDS",
             Self::UnixTimestamp => "UNIX_TIMESTAMP",
         }
+    }
+    /// True iff `f(x)` is monotonically non-decreasing across the full column domain
+    /// (so raw range predicates `[lo, hi]` map directly to `[f(lo), f(hi)]`).
+    #[inline]
+    pub fn is_monotonic(self) -> bool {
+        !matches!(self, Self::Month)
     }
     pub fn sql_expr(self, col: &str) -> String {
         format!("{}(`{}`)", self.sql_name(), col.replace('`', "``"))
     }
-    /// Parse a simple monotonic function expression such as `YEAR(created_at)`,
-    /// `TO_DAYS(\`dt\`)`, or `UNIX_TIMESTAMP(ts)` into `(RangeExpr, column_name)`.
+    /// Parse a range-partitioning function expression such as `YEAR(created_at)`,
+    /// `(YEAR(created_at))`, ``YEAR(`a(b)`)``, `YEAR("created_at")`, `MONTH(dt)`,
+    /// `TO_DAYS(\`dt\`)`, `TO_SECONDS(ts)`, or `UNIX_TIMESTAMP(ts)` via SQL tokenization
+    /// and AST parsing into `(RangeExpr, column_name)`.
     pub fn parse_column_expr(expr: &str) -> Option<(Self, String)> {
-        let trimmed = expr.trim();
-        let open = trimmed.find('(')?;
-        if !trimmed.ends_with(')') {
+        let tokens = tokenize_range_expr(expr)?;
+        if tokens.is_empty() {
             return None;
         }
-        let kind = Self::from_name(&trimmed[..open])?;
-        let inner = trimmed[open + 1..trimmed.len() - 1].trim();
-        if inner.is_empty() || inner.contains([',', '(', ')']) {
+        let mut pos = 0usize;
+        let ast = parse_range_expr_ast(&tokens, &mut pos)?;
+        if pos != tokens.len() {
             return None;
         }
-        let col = inner
-            .strip_prefix('`')
-            .and_then(|s| s.strip_suffix('`'))
-            .map(|s| s.replace("``", "`"))
-            .unwrap_or_else(|| inner.to_owned());
-        (!col.is_empty()).then_some((kind, col))
+        let ExprAst::Call { name, args } = unwrap_nested(&ast) else {
+            return None;
+        };
+        if args.len() != 1 {
+            return None;
+        }
+        let kind = Self::from_name(name)?;
+        let ExprAst::Ident(col) = unwrap_nested(&args[0]) else {
+            return None;
+        };
+        (!col.is_empty()).then(|| (kind, col.clone()))
     }
     pub fn eval(self, v: &Datum) -> DbResult<Datum> {
         match v {
             Datum::Null => Ok(Datum::Null),
             Datum::Date(days) => {
                 let d = i64::from(*days);
+                let (year, month, _) = civil_from_unix_days(d);
                 Ok(Datum::Int64(match self {
-                    Self::Year => civil_from_unix_days(d).0,
+                    Self::Year => year,
+                    Self::Month => i64::from(month),
                     Self::ToDays => d + MYSQL_TO_DAYS_UNIX_EPOCH,
+                    Self::ToSeconds => (d + MYSQL_TO_DAYS_UNIX_EPOCH) * 86_400,
                     Self::UnixTimestamp => d * 86_400,
                 }))
             }
             Datum::Timestamp(micros) => {
                 let secs = micros.div_euclid(1_000_000);
                 let days = secs.div_euclid(86_400);
+                let (year, month, _) = civil_from_unix_days(days);
                 Ok(Datum::Int64(match self {
-                    Self::Year => civil_from_unix_days(days).0,
+                    Self::Year => year,
+                    Self::Month => i64::from(month),
                     Self::ToDays => days + MYSQL_TO_DAYS_UNIX_EPOCH,
+                    Self::ToSeconds => secs + MYSQL_TO_SECONDS_UNIX_EPOCH,
                     Self::UnixTimestamp => secs,
                 }))
             }
             Datum::String(s) => {
-                let (days, secs) = parse_temporal_string(s).ok_or_else(|| {
-                    sem(format!(
-                        "cannot evaluate {} on non-temporal string '{s}'",
-                        self.sql_name()
-                    ))
-                })?;
-                Ok(Datum::Int64(match self {
-                    Self::Year => civil_from_unix_days(days).0,
-                    Self::ToDays => days + MYSQL_TO_DAYS_UNIX_EPOCH,
-                    Self::UnixTimestamp => secs,
-                }))
+                if let Ok(days) = simpledb_common::types::parse_date_str(s) {
+                    return self.eval(&Datum::Date(days));
+                }
+                if let Ok(micros) = simpledb_common::types::parse_timestamp_str(s) {
+                    return self.eval(&Datum::Timestamp(micros));
+                }
+                Err(sem(format!(
+                    "cannot evaluate {} on non-temporal string '{s}'",
+                    self.sql_name()
+                )))
             }
-            Datum::Int64(n) if self == Self::Year => Ok(Datum::Int64(*n)),
+            Datum::Int64(n) if self == Self::Year => {
+                if *n == 0 || (1901..=2155).contains(n) {
+                    Ok(Datum::Int64(*n))
+                } else {
+                    Err(sem(format!(
+                        "YEAR value {n} out of range (expected 0 or 1901..=2155)"
+                    )))
+                }
+            }
             Datum::UInt64(n) if self == Self::Year => {
-                Ok(Datum::Int64(i64::try_from(*n).map_err(|_| sem("YEAR out of range"))?))
+                if *n == 0 || (1901..=2155).contains(n) {
+                    Ok(Datum::Int64(*n as i64))
+                } else {
+                    Err(sem(format!(
+                        "YEAR value {n} out of range (expected 0 or 1901..=2155)"
+                    )))
+                }
             }
             other => Err(sem(format!(
                 "cannot evaluate {} on datum {other:?}",
@@ -242,6 +416,10 @@ pub struct PartitionInfoRow {
     pub cell_id: String,
     pub state: PartitionState,
     pub epoch: u64,
+    #[serde(default)]
+    pub table_rows: Option<u64>,
+    #[serde(default)]
+    pub data_length: Option<u64>,
 }
 
 #[inline]
@@ -300,7 +478,7 @@ fn build_uniform(cols: &[String], n: u32, cells: &[String]) -> DbResult<Vec<Part
     if cols.is_empty()
         || cols.iter().any(|c| !seen.insert(c.to_ascii_lowercase()))
         || n == 0
-        || n > 4096
+        || (n as usize) > MAX_PARTITIONS
         || cells.is_empty()
     {
         return Err(sem("invalid partition columns, count, or cells"));
@@ -365,7 +543,7 @@ fn validate_range_columns_order(arity: usize, ranges: &[RangeColumnsPartitionDef
 }
 
 fn validate_list_defs(arity: usize, lists: &[ListPartitionDef]) -> DbResult<()> {
-    if arity == 0 || lists.is_empty() || lists.len() > 4096 {
+    if arity == 0 || lists.is_empty() || lists.len() > MAX_PARTITIONS {
         return Err(sem("invalid LIST partition count or columns"));
     }
     let mut seen_names = BTreeSet::new();
@@ -530,7 +708,7 @@ impl PartitionSpec {
         defs: Vec<(String, Option<Datum>)>,
         cells: &[String],
     ) -> DbResult<Self> {
-        if defs.is_empty() || defs.len() > 4096 || cells.is_empty() {
+        if defs.is_empty() || defs.len() > MAX_PARTITIONS || cells.is_empty() {
             return Err(sem("invalid RANGE partition count or cells"));
         }
         let (mut ranges, mut placements, mut seen, mut saw_max) = (
@@ -608,7 +786,7 @@ impl PartitionSpec {
         if columns.is_empty()
             || columns.iter().any(|c| !seen_cols.insert(c.to_ascii_lowercase()))
             || defs.is_empty()
-            || defs.len() > 4096
+            || defs.len() > MAX_PARTITIONS
             || cells.is_empty()
         {
             return Err(sem("invalid RANGE COLUMNS partition definition"));
@@ -651,7 +829,7 @@ impl PartitionSpec {
             || (!is_columns && columns.len() != 1)
             || columns.iter().any(|c| !seen_cols.insert(c.to_ascii_lowercase()))
             || defs.is_empty()
-            || defs.len() > 4096
+            || defs.len() > MAX_PARTITIONS
             || cells.is_empty()
         {
             return Err(sem("invalid LIST partition definition"));
@@ -723,6 +901,40 @@ impl PartitionSpec {
             .iter()
             .filter(|p| p.state != PartitionState::Retired)
             .collect()
+    }
+
+    /// Active placements in logical partition order (`ranges` order for `RANGE`/`RANGE COLUMNS`,
+    /// `lists` order for `LIST`/`LIST COLUMNS`, ascending `partition_id` for `HASH`/`KEY`).
+    pub fn ordered_active_placements(&self) -> Vec<&PartitionPlacement> {
+        match &self.strategy {
+            PartitionStrategy::Range { ranges, .. }
+            | PartitionStrategy::RangeExpr { ranges, .. } => ranges
+                .iter()
+                .filter_map(|r| {
+                    self.placement_for(r.partition_id)
+                        .filter(|p| p.state != PartitionState::Retired)
+                })
+                .collect(),
+            PartitionStrategy::RangeColumns { ranges, .. } => ranges
+                .iter()
+                .filter_map(|r| {
+                    self.placement_for(r.partition_id)
+                        .filter(|p| p.state != PartitionState::Retired)
+                })
+                .collect(),
+            PartitionStrategy::List { lists, .. } => lists
+                .iter()
+                .filter_map(|l| {
+                    self.placement_for(l.partition_id)
+                        .filter(|p| p.state != PartitionState::Retired)
+                })
+                .collect(),
+            PartitionStrategy::Hash { .. } | PartitionStrategy::Key { .. } => {
+                let mut pls = self.all_active_placements();
+                pls.sort_by_key(|p| p.partition_id);
+                pls
+            }
+        }
     }
 
     pub fn distinct_cell_ids(&self) -> Vec<String> {
@@ -813,7 +1025,7 @@ impl PartitionSpec {
             | PartitionStrategy::Key {
                 num_partitions: n, ..
             } => {
-                if *n == 0 || *n > 4096 {
+                if *n == 0 || (*n as usize) > MAX_PARTITIONS {
                     return Err(sem("invalid partition count"));
                 }
                 for pid in 0..*n {
@@ -829,7 +1041,7 @@ impl PartitionSpec {
             }
             PartitionStrategy::Range { ranges, .. }
             | PartitionStrategy::RangeExpr { ranges, .. } => {
-                if ranges.len() > 4096 {
+                if ranges.len() > MAX_PARTITIONS {
                     return Err(sem("invalid RANGE partition count"));
                 }
                 validate_range_order(ranges)?;
@@ -850,7 +1062,7 @@ impl PartitionSpec {
                 }
             }
             PartitionStrategy::RangeColumns { columns, ranges } => {
-                if ranges.len() > 4096 {
+                if ranges.len() > MAX_PARTITIONS {
                     return Err(sem("invalid RANGE COLUMNS partition count"));
                 }
                 validate_range_columns_order(columns.len(), ranges)?;
@@ -1009,11 +1221,15 @@ impl PartitionSpec {
                 if *n == 0 || vals.len() != columns.len() {
                     return Err(sem("invalid HASH partition count or arity mismatch"));
                 }
-                if *algo == HashAlgo::ModInt
-                    && vals.len() == 1
-                    && let Some(v) = vals[0].as_i64()
-                {
-                    return Ok(v.rem_euclid(*n as i64) as u32);
+                if *algo == HashAlgo::ModInt && vals.len() == 1 {
+                    match &vals[0] {
+                        Datum::UInt64(u) => return Ok((*u % u64::from(*n)) as u32),
+                        v => {
+                            if let Some(i) = v.as_i64() {
+                                return Ok(i.rem_euclid(i64::from(*n)) as u32);
+                            }
+                        }
+                    }
                 }
                 hash_datums(vals, *n)
             }
@@ -1126,16 +1342,54 @@ impl PartitionSpec {
                 prune_single_range_defs(ranges, lower, upper)
             }
             PartitionStrategy::RangeExpr { expr, ranges, .. } => {
-                // Monotonic non-decreasing function f(x): both Included and Excluded raw bounds
-                // map conservatively to Included(f(x)) so equal-bucket boundary values are never pruned.
-                let lo_val = match lower {
-                    Bound::Included(l) | Bound::Excluded(l) => expr.eval(l).ok(),
-                    Bound::Unbounded => None,
+                if !expr.is_monotonic() {
+                    // Non-monotonic functions (e.g. `MONTH(col)`) are monotonic ONLY within a
+                    // single calendar year; otherwise fall back to all partitions conservatively.
+                    let (lo_raw, hi_raw) = match (lower, upper) {
+                        (
+                            Bound::Included(l) | Bound::Excluded(l),
+                            Bound::Included(h) | Bound::Excluded(h),
+                        ) => (l, h),
+                        _ => return ranges.iter().map(|r| r.partition_id).collect(),
+                    };
+                    let (Some(ly), Some(hy)) = (
+                        extract_year_from_datum(lo_raw),
+                        extract_year_from_datum(hi_raw),
+                    ) else {
+                        return ranges.iter().map(|r| r.partition_id).collect();
+                    };
+                    if ly != hy {
+                        return ranges.iter().map(|r| r.partition_id).collect();
+                    }
+                }
+                let eval_lo = |b: Bound<&Datum>| -> Option<Datum> {
+                    match b {
+                        Bound::Included(l) => expr.eval(l).ok(),
+                        Bound::Excluded(Datum::Date(d)) => d
+                            .checked_add(1)
+                            .and_then(|next| expr.eval(&Datum::Date(next)).ok()),
+                        Bound::Excluded(Datum::Timestamp(us)) => us
+                            .checked_add(1)
+                            .and_then(|next| expr.eval(&Datum::Timestamp(next)).ok()),
+                        Bound::Excluded(l) => expr.eval(l).ok(),
+                        Bound::Unbounded => None,
+                    }
                 };
-                let hi_val = match upper {
-                    Bound::Included(h) | Bound::Excluded(h) => expr.eval(h).ok(),
-                    Bound::Unbounded => None,
+                let eval_hi = |b: Bound<&Datum>| -> Option<Datum> {
+                    match b {
+                        Bound::Included(h) => expr.eval(h).ok(),
+                        Bound::Excluded(Datum::Date(d)) => d
+                            .checked_sub(1)
+                            .and_then(|prev| expr.eval(&Datum::Date(prev)).ok()),
+                        Bound::Excluded(Datum::Timestamp(us)) => us
+                            .checked_sub(1)
+                            .and_then(|prev| expr.eval(&Datum::Timestamp(prev)).ok()),
+                        Bound::Excluded(h) => expr.eval(h).ok(),
+                        Bound::Unbounded => None,
+                    }
                 };
+                let lo_val = eval_lo(lower);
+                let hi_val = eval_hi(upper);
                 let lo_b = lo_val
                     .as_ref()
                     .filter(|d| !d.is_null())
@@ -1292,8 +1546,8 @@ impl PartitionSpec {
                 ));
             }
         };
-        if ranges.len() >= 4096 {
-            return Err(sem("maximum partition count (4096) exceeded"));
+        if ranges.len() >= MAX_PARTITIONS {
+            return Err(sem(format!("maximum partition count ({MAX_PARTITIONS}) exceeded")));
         }
         if let Some(last) = ranges.last() {
             match (&last.upper_bound, &upper_bound) {
@@ -1339,8 +1593,8 @@ impl PartitionSpec {
                 "ADD RANGE COLUMNS PARTITION requires a RANGE COLUMNS partitioned table".into(),
             ));
         };
-        if ranges.len() >= 4096 {
-            return Err(sem("maximum partition count (4096) exceeded"));
+        if ranges.len() >= MAX_PARTITIONS {
+            return Err(sem(format!("maximum partition count ({MAX_PARTITIONS}) exceeded")));
         }
         if upper_bounds.len() != columns.len() {
             return Err(sem(format!(
@@ -1392,8 +1646,8 @@ impl PartitionSpec {
                 "ADD LIST PARTITION requires a LIST partitioned table".into(),
             ));
         };
-        if lists.len() >= 4096 {
-            return Err(sem("maximum partition count (4096) exceeded"));
+        if lists.len() >= MAX_PARTITIONS {
+            return Err(sem(format!("maximum partition count ({MAX_PARTITIONS}) exceeded")));
         }
         if is_default && lists.iter().any(|l| l.is_default) {
             return Err(sem("DEFAULT LIST partition already exists"));
@@ -1530,7 +1784,7 @@ impl PartitionSpec {
             | PartitionStrategy::RangeExpr { ranges, .. } => ranges,
             _ => return Err(DbError::Unsupported("SPLIT requires RANGE".into())),
         };
-        if ranges.len() >= 4096 {
+        if ranges.len() >= MAX_PARTITIONS {
             return Err(sem("invalid RANGE partition count"));
         }
         let pos = ranges
@@ -1698,8 +1952,17 @@ impl PartitionSpec {
         }
     }
 
-    /// Build MySQL 8.0 `INFORMATION_SCHEMA.PARTITIONS`-aligned metadata rows.
+    /// Build MySQL 8.0 `INFORMATION_SCHEMA.PARTITIONS`-aligned metadata rows in logical partition order.
     pub fn info_rows(&self) -> Vec<PartitionInfoRow> {
+        self.info_rows_with_stats(&std::collections::HashMap::new())
+    }
+
+    /// Build MySQL 8.0 `INFORMATION_SCHEMA.PARTITIONS`-aligned metadata rows in logical partition order,
+    /// populating optional per-partition `(table_rows, data_length)` when statistics are available.
+    pub fn info_rows_with_stats(
+        &self,
+        stats_by_pid: &std::collections::HashMap<u32, (u64, u64)>,
+    ) -> Vec<PartitionInfoRow> {
         let (method, expr) = match &self.strategy {
             PartitionStrategy::Hash { columns, .. } => ("HASH", fmt_cols_backtick(columns)),
             PartitionStrategy::Key { columns, .. } => ("KEY", fmt_cols_backtick(columns)),
@@ -1763,19 +2026,26 @@ impl PartitionSpec {
                     }),
             }
         };
-        self.all_active_placements()
+        self.ordered_active_placements()
             .into_iter()
             .enumerate()
-            .map(|(i, pl)| PartitionInfoRow {
-                partition_name: pl.name.clone(),
-                partition_ordinal_position: (i + 1) as u32,
-                partition_method: method.into(),
-                partition_expression: expr.clone(),
-                partition_description: desc_for(pl.partition_id),
-                partition_id: pl.partition_id,
-                cell_id: pl.cell_id.clone(),
-                state: pl.state,
-                epoch: self.epoch,
+            .map(|(i, pl)| {
+                let (table_rows, data_length) = stats_by_pid
+                    .get(&pl.partition_id)
+                    .map_or((None, None), |&(r, b)| (Some(r), Some(b)));
+                PartitionInfoRow {
+                    partition_name: pl.name.clone(),
+                    partition_ordinal_position: (i + 1) as u32,
+                    partition_method: method.into(),
+                    partition_expression: expr.clone(),
+                    partition_description: desc_for(pl.partition_id),
+                    partition_id: pl.partition_id,
+                    cell_id: pl.cell_id.clone(),
+                    state: pl.state,
+                    epoch: self.epoch,
+                    table_rows,
+                    data_length,
+                }
             })
             .collect()
     }
@@ -2016,5 +2286,175 @@ mod tests {
         spec.drop_partition("p2023").unwrap();
         spec.drop_partition("p2024").unwrap();
         assert!(spec.drop_partition("p2025").is_err());
+    }
+
+    #[test]
+    fn part1_to_part5_ast_range_expr_temporal_validation_split_ordinal_modint_and_limit() {
+        // PART-1: AST-based RangeExpr parsing handles parens, backticked parens/commas, comments,
+        // ANSI_QUOTES, TO_SECONDS, and MONTH cleanly while rejecting malformed inputs.
+        assert_eq!(
+            RangeExpr::parse_column_expr("(YEAR(c))"),
+            Some((RangeExpr::Year, "c".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("((YEAR((c))))"),
+            Some((RangeExpr::Year, "c".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("YEAR(`a(b)`)"),
+            Some((RangeExpr::Year, "a(b)".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("YEAR(`a,b`)"),
+            Some((RangeExpr::Year, "a,b".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("YEAR(`a``b`)"),
+            Some((RangeExpr::Year, "a`b".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr(r#"YEAR("created_at")"#),
+            Some((RangeExpr::Year, "created_at".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("YEAR(/* note */ created_at)"),
+            Some((RangeExpr::Year, "created_at".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("TO_SECONDS(ts)"),
+            Some((RangeExpr::ToSeconds, "ts".into()))
+        );
+        assert_eq!(
+            RangeExpr::parse_column_expr("MONTH(dt)"),
+            Some((RangeExpr::Month, "dt".into()))
+        );
+        assert_eq!(RangeExpr::parse_column_expr("YEAR(a, b)"), None);
+        assert_eq!(RangeExpr::parse_column_expr("YEAR('2024-01-01')"), None);
+        assert_eq!(RangeExpr::parse_column_expr("YEAR(a) + 1"), None);
+
+        // PART-2: Invalid dates rejected (never rolled into March!), RFC3339 & compact YYYYMMDD work,
+        // TO_SECONDS & MONTH evaluate accurately, and YEAR rejects out-of-range integers.
+        assert!(
+            RangeExpr::ToDays
+                .eval(&Datum::String("2024-02-31".into()))
+                .is_err(),
+            "2024-02-31 must be rejected, not rolled to March"
+        );
+        assert!(
+            RangeExpr::Year
+                .eval(&Datum::String("2023-02-29".into()))
+                .is_err(),
+            "2023-02-29 (non-leap year) must be rejected"
+        );
+        assert_eq!(
+            RangeExpr::Year.eval(&Datum::String("20240615".into())).unwrap(),
+            Datum::Int64(2024)
+        );
+        assert_eq!(
+            RangeExpr::Month.eval(&Datum::String("2024-06-15".into())).unwrap(),
+            Datum::Int64(6)
+        );
+        assert_eq!(
+            RangeExpr::ToSeconds
+                .eval(&Datum::String("2009-11-29".into()))
+                .unwrap(),
+            Datum::Int64(63_426_672_000)
+        );
+        assert_eq!(
+            RangeExpr::UnixTimestamp
+                .eval(&Datum::String("2024-06-15T12:00:00+08:00".into()))
+                .unwrap(),
+            Datum::Int64(1_718_424_000)
+        );
+        assert_eq!(RangeExpr::Year.eval(&Datum::Int64(0)).unwrap(), Datum::Int64(0));
+        assert_eq!(RangeExpr::Year.eval(&Datum::Int64(2024)).unwrap(), Datum::Int64(2024));
+        assert!(RangeExpr::Year.eval(&Datum::Int64(20240615)).is_err());
+        assert!(RangeExpr::Year.eval(&Datum::Int64(1800)).is_err());
+
+        // Non-monotonic MONTH pruning: prunes within same year, preserves all across year boundary!
+        let cells = vec!["c1".into(), "c2".into(), "c3".into()];
+        let month_spec = PartitionSpec::new_range_expr(
+            "dt".into(),
+            RangeExpr::Month,
+            vec![
+                ("q1".into(), Some(Datum::Int64(4))),
+                ("q2".into(), Some(Datum::Int64(7))),
+                ("q34".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let d_feb = Datum::String("2024-02-01".into());
+        let d_mar = Datum::String("2024-03-15".into());
+        assert_eq!(
+            month_spec.prune_range(Bound::Included(&d_feb), Bound::Included(&d_mar)),
+            vec![0]
+        );
+        let d_dec_prev = Datum::String("2023-12-01".into());
+        assert_eq!(
+            month_spec.prune_range(Bound::Included(&d_dec_prev), Bound::Included(&d_feb)),
+            vec![0, 1, 2],
+            "cross-year MONTH range must not over-prune"
+        );
+
+        // PART-3: SPLIT PARTITION keeps info_rows() in exact logical ordinal order + populates optional stats!
+        let mut range_spec = PartitionSpec::new_range(
+            "id".into(),
+            vec![
+                ("p0".into(), Some(Datum::Int64(100))),
+                ("p1".into(), Some(Datum::Int64(200))),
+                ("pmax".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let (_lpid, rpid) = range_spec
+            .split_range_partition("p0", Datum::Int64(50), "p0_a".into(), "p0_b".into(), "c2".into())
+            .unwrap();
+        let rows = range_spec.info_rows();
+        let names_and_ords: Vec<(&str, u32)> = rows
+            .iter()
+            .map(|r| (r.partition_name.as_str(), r.partition_ordinal_position))
+            .collect();
+        assert_eq!(
+            names_and_ords,
+            vec![("p0_a", 1), ("p0_b", 2), ("p1", 3), ("pmax", 4)],
+            "PART-3: info_rows() must stay in logical range order after SPLIT PARTITION"
+        );
+        assert_eq!(rows[1].partition_id, rpid);
+        assert_eq!(rows[1].table_rows, None);
+        let mut stats = std::collections::HashMap::new();
+        stats.insert(rpid, (1234, 65536));
+        let rows_with_stats = range_spec.info_rows_with_stats(&stats);
+        assert_eq!(rows_with_stats[1].table_rows, Some(1234));
+        assert_eq!(rows_with_stats[1].data_length, Some(65536));
+
+        // PART-4: HashAlgo::ModInt explicitly handles UInt64 > i64::MAX without falling back to fmix64!
+        let mod_spec =
+            PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 7, &cells).unwrap();
+        for u in [
+            (i64::MAX as u64) + 1,
+            10_000_000_000_000_000_000u64,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                mod_spec.route_values(&[Datum::UInt64(u)]).unwrap(),
+                (u % 7) as u32,
+                "PART-4: ModInt UInt64({u}) must compute u % n"
+            );
+        }
+
+        // PART-5: Shared MAX_PARTITIONS = 8192 allows >4096 and rejects >8192.
+        assert_eq!(MAX_PARTITIONS, 8192);
+        assert!(PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 5000, &cells).is_ok());
+        assert!(
+            PartitionSpec::new_hash(
+                vec!["id".into()],
+                HashAlgo::ModInt,
+                (MAX_PARTITIONS as u32) + 1,
+                &cells
+            )
+            .is_err()
+        );
     }
 }

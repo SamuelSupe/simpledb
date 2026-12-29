@@ -5,6 +5,15 @@ use gate::{Access, Operation};
 use simpledb_common::native::ClockGuard;
 use std::collections::BTreeSet;
 
+/// Number of completed transaction records retained in memory before pruning.
+pub const DEFAULT_KEEP_RECENT_TX_RECORDS: usize = 4096;
+/// Maximum write-set size eligible for parallel pre-lock version prefetching.
+pub const MAX_PREFETCH_WRITE_KEYS: usize = 1024;
+/// Chunk size used when parallel-prefetching write-set versions outside the sequencer lock.
+pub const PREFETCH_WRITE_CHUNK_SIZE: usize = 32;
+/// Maximum byte length accepted for a transaction receipt suffix after `TX_RECEIPT_KEY_PREFIX`.
+const MAX_TX_RECEIPT_SUFFIX_LEN: usize = 128;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Protocol {
     One,
@@ -409,12 +418,26 @@ impl Transactions {
         two_through: u64,
         current_round: u64,
     ) {
-        const KEEP_RECENT: usize = 4096;
-        if self.records.len() <= KEEP_RECENT {
+        self.prune_completed_keeping(
+            one_through,
+            two_through,
+            current_round,
+            DEFAULT_KEEP_RECENT_TX_RECORDS,
+        );
+    }
+
+    pub(super) fn prune_completed_keeping(
+        &mut self,
+        one_through: u64,
+        two_through: u64,
+        current_round: u64,
+        keep_recent: usize,
+    ) {
+        if self.records.len() <= keep_recent {
             return;
         }
         self.ensure_completed_index();
-        while self.records.len() > KEEP_RECENT {
+        while self.records.len() > keep_recent {
             let Some(&(idx, id)) = self.completed_one.first() else {
                 break;
             };
@@ -429,7 +452,7 @@ impl Transactions {
         if current_round == 0 {
             return;
         }
-        while self.records.len() > KEEP_RECENT {
+        while self.records.len() > keep_recent {
             let Some(&(round, idx, id)) = self.completed_two.first() else {
                 break;
             };
@@ -600,6 +623,13 @@ impl DataMachine {
             return Err(E::WriterFenced);
         };
         let receipt_prefix = codec::encode_idem_key(plan.tenant, codec::TX_RECEIPT_KEY_PREFIX);
+        let receipt_suffix_ok = receipt
+            .strip_prefix(receipt_prefix.as_ref())
+            .is_some_and(|s| {
+                !s.is_empty()
+                    && s.len() <= MAX_TX_RECEIPT_SUFFIX_LEN
+                    && s.iter().all(|b| b.is_ascii_graphic())
+            });
         if self.mode != Mode::Balanced
             || plan.protocol != Protocol::One
             || plan.primary != self.group.id
@@ -608,11 +638,7 @@ impl DataMachine {
             || row.len() <= 15
             || row[14] != codec::DATA_TAG_ROW
             || !matches!(codec::extract_data_table_and_write_ts(row), Some((tenant, _, None)) if tenant == plan.tenant)
-            || !receipt.starts_with(&receipt_prefix)
-            || receipt.len() != receipt_prefix.len() + 32
-            || !receipt[receipt_prefix.len()..]
-                .iter()
-                .all(u8::is_ascii_hexdigit)
+            || !receipt_suffix_ok
         {
             return Err(E::WriterFenced);
         }
@@ -695,7 +721,7 @@ impl DataMachine {
         let Step::Start { plan, writes, .. } = step else {
             return None;
         };
-        if writes.is_empty() || writes.len() > 1024 {
+        if writes.is_empty() || writes.len() > MAX_PREFETCH_WRITE_KEYS {
             return None;
         }
         let (core, visible_lsn, visible_ts) = {
@@ -714,7 +740,7 @@ impl DataMachine {
                     .await
                     .ok()?
                     .is_some_and(|(ts, _)| ts > baseline)
-        } else if writes.len() <= 32 {
+        } else if writes.len() <= PREFETCH_WRITE_CHUNK_SIZE {
             let to_check: Vec<(&WriteOp, u64)> = writes
                 .iter()
                 .filter_map(|w| {
@@ -737,7 +763,7 @@ impl DataMachine {
             }
         } else {
             let mut hit = false;
-            for chunk in writes.chunks(32) {
+            for chunk in writes.chunks(PREFETCH_WRITE_CHUNK_SIZE) {
                 let to_check: Vec<(&WriteOp, u64)> = chunk
                     .iter()
                     .filter_map(|w| {

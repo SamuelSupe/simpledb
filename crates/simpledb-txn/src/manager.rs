@@ -85,8 +85,10 @@ impl TxnManagerInner {
     mgr_fns! { self;
         fn scoped_storage(tid: TenantId) -> TenantScopedStorage => TenantScopedStorage::new(self.engine.clone(), tid);
         fn encode_idem_op(tid: TenantId, ik: &str, body: &Bytes) -> (Bytes, Bytes) => { let exp = if self.cfg.idempotency_ttl_secs > 0 { now_unix_ms().saturating_add(self.cfg.idempotency_ttl_secs.saturating_mul(1_000)) } else { 0 }; (encode_idem_key(tid, ik), encode_idem_value(exp, body)) };
-        fn encode_tx_receipt_op(tid: TenantId, tx_id: &str) -> (Bytes, Bytes) => { let exp = now_unix_ms().saturating_add(TX_RECEIPT_TTL_MS); (encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), encode_idem_value(exp, b"OK")) };
+        fn tx_receipt_ttl_ms() -> u64 => if self.cfg.idempotency_ttl_secs > 0 { self.cfg.idempotency_ttl_secs.saturating_mul(1_000) } else { TX_RECEIPT_TTL_MS };
+        fn encode_tx_receipt_op(tid: TenantId, tx_id: &str) -> (Bytes, Bytes) => { let exp = now_unix_ms().saturating_add(self.tx_receipt_ttl_ms()); (encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), encode_idem_value(exp, b"OK")) };
         pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() { self.lock_mgr.release_all(t.1, held); } self.release_tracking(t); };
+        pub(crate) async fn release_res_async(t: TxTrack, held: &[Bytes]) -> () => { if !held.is_empty() { self.lock_mgr.release_all_async(t.1, held).await; } self.release_tracking(t); };
         fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
         fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
         pub(crate) fn release_tracking(t: TxTrack) => { let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t; let (sh, bypass) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & BYPASS_QUOTA_BIT != 0); if !inter || self.active_txns.remove(&tx_id).is_some() { self.mod_snap(tid, rts, !ro, false, sh); if tid == DEFAULT_TENANT_ID { let shard = &self.snap_shards[sh]; dec_atomic(&shard.default_tx_cnt); if !bypass { let can_park = self.default_tx_leased.load(Ordering::Acquire) <= self.default_quota_seen.load(Ordering::Acquire); if !can_park || shard.default_tx_reserve.try_update(Ordering::AcqRel, Ordering::Acquire, |r| (r < DEFAULT_QUOTA_LEASE_CHUNK).then_some(r + 1)).is_err() { dec_atomic(&self.default_tx_leased); } } if !ro { dec_atomic(&shard.default_rw_tx_cnt); } } else { if let Some(c) = self.tenant_tx_counts.get(&tid) { dec_atomic(&c); } if !ro && let Some(c) = self.tenant_rw_tx_counts.get(&tid) { dec_atomic(&c); } } } };
@@ -278,10 +280,16 @@ impl TxnManager {
             snap_gate: SyncRwLock::new(()), snap_shards: std::array::from_fn(|_| SnapShard::default()),
             ephemeral_prefix: Uuid::new_v4().as_u64_pair().0, ephemeral_seq: AtomicU64::new(1),
         }); let mgr = Arc::new(Self { inner });
-        let (weak, bg, ttl) = (Arc::downgrade(&mgr), Arc::downgrade(&mgr), Duration::from_secs(cfg.interactive_tx_idle_ttl_secs.max(5)));
+        let (weak, bg, ttl) = (
+            Arc::downgrade(&mgr),
+            Arc::downgrade(&mgr),
+            Duration::from_secs(cfg.interactive_tx_idle_ttl_secs.max(1)),
+        );
+        let tick = (ttl / 2).clamp(Duration::from_millis(200), Duration::from_secs(5));
         engine.set_snapshot_watermark(Arc::new(move || { weak.upgrade().map_or(u64::MAX, |m| m.min_active_snapshot_lsn()) }));
         tokio::spawn(async move {
-            let mut tk = tokio::time::interval(Duration::from_secs(5));
+            let mut tk = tokio::time::interval_at(tokio::time::Instant::now() + tick, tick);
+            tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop { tk.tick().await; let Some(m) = bg.upgrade() else { break; }; m.reap_expired(ttl).await; }
         }); mgr
     }
@@ -332,6 +340,7 @@ impl TxnManager {
             Ok(tx)
         };
         pub fn default_lock_wait_timeout_ms() -> u64 => self.inner.cfg.lock_wait_timeout_ms;
+        pub fn effective_tx_receipt_ttl_ms() -> u64 => self.inner.tx_receipt_ttl_ms();
         pub fn engine() -> &Arc<dyn StorageEngine> => &self.inner.engine;
         pub fn lock_manager() -> &Arc<LockManager> => &self.inner.lock_mgr;
         pub fn scoped_storage(tid: TenantId) -> TenantScopedStorage => self.inner.scoped_storage(tid);
@@ -456,7 +465,7 @@ impl TxnManager {
                 // BUG-57: also reap killed txns whose kill_tx future was cancelled.
                 let due = now.duration_since(tx.last_active) >= ttl || tx.is_killed();
                 (!tx.terminated && due).then(|| { tx.mark_terminated(); tx.write_buffer.clear(); tx.session_changes = Default::default(); (tx.track(true), tx.drain_held_locks()) })
-            }); if let Some((t, held)) = exp { self.inner.release_res(t, &held); }
+            }); if let Some((t, held)) = exp { self.inner.release_res_async(t, &held).await; }
         }
     }
 }

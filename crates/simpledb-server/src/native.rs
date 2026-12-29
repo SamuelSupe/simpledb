@@ -135,6 +135,7 @@ pub struct Cluster {
     pod: Option<simpledb_catalog::native::membership::Pod>,
     otel: parking_lot::RwLock<crate::otel::OtelTracer>,
     lock_service: Arc<locks::LeaderLockService>,
+    lock_config: locks::DistributedLockConfig,
     peer_http: reqwest::Client,
 }
 pub struct Running {
@@ -420,11 +421,14 @@ impl Cluster {
     pub fn lock_service(&self) -> Arc<locks::LeaderLockService> {
         self.lock_service.clone()
     }
+    pub fn lock_config(&self) -> &locks::DistributedLockConfig {
+        &self.lock_config
+    }
     pub fn peer_http(&self) -> reqwest::Client {
         self.peer_http.clone()
     }
     async fn reap_locks_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let mut interval = crate::skip_interval(Duration::from_secs(5));
+        let mut interval = crate::skip_interval(self.lock_config.reaper_interval());
         loop {
             tokio::select! {
                 _ = crate::tls::wait_shutdown(&mut stop) => break,
@@ -512,6 +516,7 @@ impl Cluster {
             pod,
             otel: parking_lot::RwLock::new(crate::otel::OtelTracer::disabled("simpledb-native")),
             lock_service: locks::LeaderLockService::new(),
+            lock_config: locks::DistributedLockConfig::from_env(),
             peer_http,
         });
         // A bound volume can lose just its M journal. Keep the remaining

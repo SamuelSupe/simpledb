@@ -37,10 +37,10 @@ pub struct TxnRouter {
 }
 impl TxnRouter {
     pub fn new(cluster: Arc<Cluster>) -> Self {
-        Self {
-            cluster,
-            config: Default::default(),
-        }
+        Self::with_config(cluster, DistributedConfig::default())
+    }
+    pub fn with_config(cluster: Arc<Cluster>, config: DistributedConfig) -> Self {
+        Self { cluster, config }
     }
     pub fn plan(
         &self,

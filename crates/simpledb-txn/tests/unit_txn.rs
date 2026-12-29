@@ -547,3 +547,164 @@ async fn distributed_lock_client_enforces_cross_node_mutex_and_skip_locked() {
     assert_eq!(node_a.held_entry_count(), 0);
     assert_eq!(node_b.held_entry_count(), 0);
 }
+
+#[tokio::test]
+async fn txn1_txn2_remote_downgrade_non_tokio_release_adaptive_reaper_and_receipt_ttl() {
+    use simpledb_txn::{DistributedLockClient, LockManager, Transaction};
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct SharedLeaderClient(Arc<LockManager>);
+    impl DistributedLockClient for SharedLeaderClient {
+        fn acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<()>> + Send + 'a>> {
+            Box::pin(async move { self.0.lock(tx_id, key, mode, timeout).await })
+        }
+        fn try_acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<bool>> + Send + 'a>> {
+            Box::pin(async move { Ok(self.0.try_lock(tx_id, key, mode)) })
+        }
+        fn release<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            keys: Vec<Bytes>,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.0.release_all(tx_id, &keys);
+                Ok(())
+            })
+        }
+        fn downgrade<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            to_mode: LockMode,
+        ) -> Pin<Box<dyn Future<Output = simpledb_common::DbResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.0.downgrade(tx_id, &key, to_mode);
+                Ok(())
+            })
+        }
+    }
+
+    // 1. TXN-1: Statement rollback downgrades upgraded remote lock (Exclusive -> Shared)
+    //    AND releases newly acquired remote locks!
+    let leader = Arc::new(LockManager::new());
+    let node_a = Arc::new(LockManager::with_distributed(Arc::new(SharedLeaderClient(
+        leader.clone(),
+    ))));
+    let node_b = Arc::new(LockManager::with_distributed(Arc::new(SharedLeaderClient(
+        leader.clone(),
+    ))));
+    let k1 = encode_row_key(1, 9, &[Datum::Int64(1)]);
+    let k2 = encode_row_key(1, 9, &[Datum::Int64(2)]);
+    let mut tx_a = Transaction::new(
+        uuid::Uuid::new_v4(),
+        1,
+        10,
+        IsolationLevel::RepeatableRead,
+        false,
+        Duration::from_secs(2),
+    );
+    let tx_b_id = uuid::Uuid::new_v4();
+
+    // Acquire Shared(k1) before statement savepoint.
+    tx_a.acquire_lock(&node_a, k1.clone(), LockMode::Shared).await.unwrap();
+    let wsp = tx_a.savepoint();
+    let lsp = tx_a.lock_savepoint();
+    // Statement upgrades k1 -> Exclusive and acquires new Exclusive(k2).
+    tx_a.acquire_lock(&node_a, k1.clone(), LockMode::Exclusive).await.unwrap();
+    tx_a.acquire_lock(&node_a, k2.clone(), LockMode::Exclusive).await.unwrap();
+    assert!(!node_b.try_lock_async(tx_b_id, k1.clone(), LockMode::Shared).await.unwrap());
+    assert!(!node_b.try_lock_async(tx_b_id, k2.clone(), LockMode::Exclusive).await.unwrap());
+
+    // Statement rollback reverts k1 -> Shared remotely AND releases k2 remotely!
+    tx_a.rollback_statement_async(wsp, lsp, &node_a).await;
+    assert!(
+        node_b.try_lock_async(tx_b_id, k1.clone(), LockMode::Shared).await.unwrap(),
+        "TXN-1: remote downgrade Exclusive -> Shared must allow Node B Shared lock"
+    );
+    assert!(
+        node_b.try_lock_async(tx_b_id, k2.clone(), LockMode::Exclusive).await.unwrap(),
+        "TXN-1: newly acquired lock k2 must be released remotely on statement rollback"
+    );
+    node_b.release_all_async(tx_b_id, &[k1.clone(), k2.clone()]).await;
+    node_a.release_all_async(tx_a.tx_id, std::slice::from_ref(&k1)).await;
+    assert_eq!(leader.held_entry_count(), 0);
+
+    // 2. TXN-1: `release_all` invoked on a plain non-Tokio OS thread still releases remote locks!
+    let leader_sync = Arc::new(LockManager::new());
+    let client_sync = Arc::new(SharedLeaderClient(leader_sync.clone()));
+    let tx_ext = uuid::Uuid::new_v4();
+    let k_ext = encode_row_key(1, 9, &[Datum::Int64(99)]);
+    let lm_ext = std::thread::spawn(move || {
+        // Constructed completely outside any Tokio runtime (runtime_handle == None).
+        LockManager::with_distributed(client_sync)
+    })
+    .join()
+    .unwrap();
+    lm_ext
+        .lock(tx_ext, k_ext.clone(), LockMode::Exclusive, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(leader_sync.held_entry_count(), 1);
+    let k_ext_clone = k_ext.clone();
+    std::thread::spawn(move || {
+        lm_ext.release_all(tx_ext, &[k_ext_clone]);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        leader_sync.held_entry_count(),
+        0,
+        "TXN-1: release_all outside Tokio runtime must still release remote locks"
+    );
+
+    // 3. TXN-2: interactive_tx_idle_ttl_secs=1 is NOT clamped to 5s, and receipt TTL reads TxnConfig!
+    let tmp = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
+        group_commit_interval_ms: 2,
+        ..Default::default()
+    };
+    let storage = PrimaryStorage::open(scfg).await.unwrap();
+    let mgr = TxnManager::new(
+        "cell-reap",
+        TxnConfig {
+            lock_wait_timeout_ms: 500,
+            interactive_tx_idle_ttl_secs: 1,
+            idempotency_ttl_secs: 120,
+            ..TxnConfig::default()
+        },
+        storage,
+    );
+    assert_eq!(mgr.effective_tx_receipt_ttl_ms(), 120_000);
+    let t = TenantContext::default_tenant();
+    let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    assert_eq!(mgr.active_txn_count(), 1);
+    // Must be reaped well before the old 5s floor + 5s tick (= 10s)!
+    let mut reaped = false;
+    for _ in 0..30 {
+        if mgr.active_txn_count() == 0 {
+            reaped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        reaped,
+        "TXN-2: idle tx with ttl=1s must be reaped within ~2s (no 5s floor)"
+    );
+    assert!(mgr.get_tx(1, tok.tx_id).await.is_err());
+}

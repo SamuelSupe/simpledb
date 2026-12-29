@@ -100,6 +100,7 @@ pub struct Transaction {
     default_lock_wait_timeout: Duration,
     lock_wait_timeout_override_ms: Option<u64>,
     pub commit_receipt_id: Option<String>,
+    write_buffer_spill_bytes: usize,
     allow_conditional_insert: bool,
     pub(crate) insert_absent: Option<Bytes>,
     pub(crate) insert_absent_batch: bool,
@@ -135,7 +136,7 @@ impl Transaction {
             stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
             created_at: now, last_active: now, terminated: false,
             lock_wait_timeout, default_lock_wait_timeout: lock_wait_timeout, lock_wait_timeout_override_ms: None,
-            commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
+            commit_receipt_id: None, write_buffer_spill_bytes: spill_bytes, snap_shard, meta, auto_cleanup: None,
         }
     }
     /// Register a session-local effect. The callback receives true only after
@@ -177,12 +178,28 @@ impl Transaction {
         self.insert_absent_batch = true;
         true
     }
-    fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
+    fn collect_revert_lock_entry(
+        &mut self,
+        k: Bytes,
+        prev: Option<LockMode>,
+        rel: &mut Vec<Bytes>,
+        downgrades: &mut Vec<(Bytes, LockMode)>,
+    ) {
         if k.is_empty() || self.write_buffer.contains_key(&k) { return; }
         match prev {
             None if self.held_locks.remove(&k).is_some() => { self.explicit_locks.remove(&k); rel.push(k); }
-            Some(pm) if self.held_locks.get(&k).copied() != Some(pm) => { self.held_locks.insert(k.clone(), pm); lm.downgrade(self.tx_id, &k, pm); }
+            Some(pm) if self.held_locks.get(&k).copied() != Some(pm) => {
+                self.held_locks.insert(k.clone(), pm);
+                downgrades.push((k, pm));
+            }
             _ => {}
+        }
+    }
+    fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
+        let mut downgrades = Vec::new();
+        self.collect_revert_lock_entry(k, prev, rel, &mut downgrades);
+        for (dk, pm) in downgrades {
+            lm.downgrade(self.tx_id, &dk, pm);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -268,8 +285,11 @@ impl Transaction {
         let res = self.check_write_conflict(eng, sc, &k, check).await;
         if let Err(e) = res {
             if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {
-                self.erase_lock_log(&k, Some(prev)); let mut rel = Vec::new();
-                self.revert_lock_entry(lm, k, prev, &mut rel); if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
+                self.erase_lock_log(&k, Some(prev));
+                let (mut rel, mut downgrades) = (Vec::new(), Vec::new());
+                self.collect_revert_lock_entry(k, prev, &mut rel, &mut downgrades);
+                if !rel.is_empty() { lm.release_all_async(self.tx_id, &rel).await; }
+                for (dk, pm) in downgrades { lm.downgrade_async(self.tx_id, &dk, pm).await; }
                 self.sync_hints();
             }
             return Err(e);
@@ -359,7 +379,7 @@ impl Transaction {
         };
         pub fn explicit_lock_savepoint() -> usize => self.explicit_lock_log.len();
         mut pub fn clear_statement_lock_logs() => { self.lock_log.clear(); self.explicit_lock_log.clear(); };
-        static pub fn new(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, 16 << 20, None, true, 0);
+        static pub fn new(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, simpledb_common::config::TxnConfig::default().write_buffer_spill_threshold_bytes, None, true, 0);
         static pub fn new_with_spill(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration, spill_bytes: usize, spill_dir: Option<PathBuf>) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, spill_bytes, spill_dir, true, 0);
         pub(crate) fn track(interactive: bool) -> TxTrack => TxTrack(self.tenant_id, self.tx_id, self.read_ts, interactive, self.read_only, self.snap_shard);
         pub(crate) fn is_killed() -> bool => self.meta.as_ref().is_some_and(|m| m.kill_requested.load(AO::Acquire));
@@ -398,6 +418,18 @@ impl Transaction {
             if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
             self.sync_hints();
         };
+        mut pub async fn rollback_statement_async(write_sp: usize, lock_sp: usize, lm: &LockManager) -> () => {
+            self.rollback_to(write_sp);
+            let (mut rel, mut downgrades) = (Vec::new(), Vec::new());
+            while self.lock_log.len() > lock_sp {
+                if let Some((k, prev)) = self.lock_log.pop() {
+                    self.collect_revert_lock_entry(k, prev, &mut rel, &mut downgrades);
+                }
+            }
+            if !rel.is_empty() { lm.release_all_async(self.tx_id, &rel).await; }
+            for (dk, pm) in downgrades { lm.downgrade_async(self.tx_id, &dk, pm).await; }
+            self.sync_hints();
+        };
         mut pub fn rollback_statement_explicit(write_sp: usize, lock_sp: usize, exp_sp: usize, nsp: usize, lm: &LockManager) => {
             self.named_savepoints.truncate(nsp);
             while self.explicit_lock_log.len() > exp_sp {
@@ -430,8 +462,9 @@ impl Transaction {
             self.observe_read_ts(ts); ts
         };
         mut pub fn unlock_provisional(lm: &LockManager, k: &Bytes) => if !self.write_buffer.contains_key(k) && self.held_locks.remove(k).is_some() { self.explicit_locks.remove(k); self.erase_lock_log(k, None); lm.release_all(self.tx_id, std::slice::from_ref(k)); self.sync_hints(); };
+        mut pub async fn unlock_provisional_async(lm: &LockManager, k: &Bytes) -> () => if !self.write_buffer.contains_key(k) && self.held_locks.remove(k).is_some() { self.explicit_locks.remove(k); self.erase_lock_log(k, None); lm.release_all_async(self.tx_id, std::slice::from_ref(k)).await; self.sync_hints(); };
         pub fn into_write_ops() -> DbResult<Vec<WriteOp>> => self.write_buffer.into_write_ops();
-        mut pub fn take_write_op_stream() -> WriteOpStream => std::mem::replace(&mut self.write_buffer, TxnWriteBuffer::new(self.tx_id, 16 << 20, None)).into_write_op_stream();
+        mut pub fn take_write_op_stream() -> WriteOpStream => std::mem::replace(&mut self.write_buffer, TxnWriteBuffer::new(self.tx_id, self.write_buffer_spill_bytes, None)).into_write_op_stream();
         pub async fn get_at(sc: &TenantScopedStorage, k: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> => { self.observe_read_ts(ts); if let Some(b) = self.write_buffer.get_async(k).await? { return Ok(b); } sc.get(k, ts).await };
         pub async fn get_snapshot(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, k: &[u8]) -> DbResult<Option<Bytes>> => self.get_at(sc, k, self.effective_read_ts(eng)).await;
         pub async fn scan_at(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> => self.scan_at_ordered(sc, s, e, ts, None, false).await;
@@ -498,8 +531,11 @@ impl Transaction {
             let res = self.check_write_conflict(eng, sc, &k, ConflictCheck::LockingRead).await;
             if let Err(e) = res {
                 if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {
-                    self.erase_lock_log(&k, Some(prev)); let mut rel = Vec::new();
-                    self.revert_lock_entry(lm, k, prev, &mut rel); if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
+                    self.erase_lock_log(&k, Some(prev));
+                    let (mut rel, mut downgrades) = (Vec::new(), Vec::new());
+                    self.collect_revert_lock_entry(k, prev, &mut rel, &mut downgrades);
+                    if !rel.is_empty() { lm.release_all_async(self.tx_id, &rel).await; }
+                    for (dk, pm) in downgrades { lm.downgrade_async(self.tx_id, &dk, pm).await; }
                     self.sync_hints();
                 }
                 return Err(e);

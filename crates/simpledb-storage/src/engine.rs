@@ -251,6 +251,16 @@ define_storage_engine! {
         ) -> R<()> {
             Ok(())
         }
+        /// Downgrade a leader-coordinated point-key row lock held by `_tx_id`
+        /// (e.g., Exclusive -> Shared on statement/savepoint rollback).
+        async fn downgrade_distributed_row_lock(
+            &self,
+            _tx_id: uuid::Uuid,
+            _key: B,
+            _exclusive: bool,
+        ) -> R<()> {
+            Ok(())
+        }
         fn cluster_meta_epoch(&self) -> u64;
         fn catalog_meta_epoch(&self) -> u64;
         fn catalog_meta_lsn(&self) -> Lsn;
