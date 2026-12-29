@@ -464,38 +464,14 @@ async fn bench_mysql_proxy_suite() {
 
 fn build_1000_row_json() -> Vec<u8> {
     let cols = vec![
-        ColumnMeta {
-            name: "id".into(),
-            data_type: "BIGINT".into(),
-        },
-        ColumnMeta {
-            name: "u".into(),
-            data_type: "BIGINT UNSIGNED".into(),
-        },
-        ColumnMeta {
-            name: "score".into(),
-            data_type: "DOUBLE".into(),
-        },
-        ColumnMeta {
-            name: "amt".into(),
-            data_type: "DECIMAL(18,4)".into(),
-        },
-        ColumnMeta {
-            name: "name".into(),
-            data_type: "VARCHAR(64)".into(),
-        },
-        ColumnMeta {
-            name: "raw".into(),
-            data_type: "BLOB".into(),
-        },
-        ColumnMeta {
-            name: "d".into(),
-            data_type: "DATE".into(),
-        },
-        ColumnMeta {
-            name: "ts".into(),
-            data_type: "DATETIME(6)".into(),
-        },
+        ColumnMeta::simple("id", "BIGINT"),
+        ColumnMeta::simple("u", "BIGINT UNSIGNED"),
+        ColumnMeta::simple("score", "DOUBLE"),
+        ColumnMeta::simple("amt", "DECIMAL(18,4)"),
+        ColumnMeta::simple("name", "VARCHAR(64)"),
+        ColumnMeta::simple("raw", "BLOB"),
+        ColumnMeta::simple("d", "DATE"),
+        ColumnMeta::simple("ts", "DATETIME(6)"),
     ];
     let mut rows = Vec::with_capacity(1000);
     for i in 0..1000i64 {

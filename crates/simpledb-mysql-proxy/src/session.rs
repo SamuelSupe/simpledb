@@ -1272,10 +1272,7 @@ impl ConnState {
                     .split('|')
                     .map(|p| {
                         let (n, t) = p.split_once(':').unwrap();
-                        ColumnMeta {
-                            name: n.into(),
-                            data_type: t.into(),
-                        }
+                        ColumnMeta::simple(n, t)
                     })
                     .collect();
                 self.rs(&cols, &[], bin, more).await?;
@@ -1286,10 +1283,7 @@ impl ConnState {
                 } else {
                     "@@session.warning_count"
                 };
-                let c = [ColumnMeta {
-                    name: n.into(),
-                    data_type: "".into(),
-                }];
+                let c = [ColumnMeta::simple(n, "")];
                 self.rs(&c, &[vec![D::UInt64(0)]], bin, more).await?;
             }
             A::ShowVars(has_where) => {

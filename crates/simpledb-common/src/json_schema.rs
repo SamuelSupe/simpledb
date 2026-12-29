@@ -61,8 +61,8 @@ macro_rules! jnode_fwd {
 // BUG-53 + PERF-8: exact semantic equality & hash directly on JNode (preserves u64 > i64::MAX, zero Jsonb allocs).
 impl<'a> JNode<'a> {
     jnode_fwd! {
-        fn kind(self) -> u8 { B(d) => [0, 1, 1, 2, 2, 2, 3, 4, 5].get(d.tag() as usize).copied().unwrap_or(6), V(v) => match v { Value::Null => 0, Value::Bool(_) => 1, Value::Number(_) => 2, Value::String(_) => 3, Value::Array(_) => 4, Value::Object(_) => 5 } }
-        fn num(self) -> Option<JNum> { B(d) => d.as_i64().map(JNum::I).or_else(|| d.as_f64().map(JNum::F)), V(v) => v.as_number().and_then(|n| n.as_i64().map(JNum::I).or_else(|| n.as_u64().map(JNum::U)).or_else(|| n.as_f64().map(JNum::F))) }
+        fn kind(self) -> u8 { B(d) => [0, 1, 1, 2, 2, 2, 3, 4, 5, 2].get(d.tag() as usize).copied().unwrap_or(6), V(v) => match v { Value::Null => 0, Value::Bool(_) => 1, Value::Number(_) => 2, Value::String(_) => 3, Value::Array(_) => 4, Value::Object(_) => 5 } }
+        fn num(self) -> Option<JNum> { B(d) => d.as_i64().map(JNum::I).or_else(|| d.as_u64().map(JNum::U)).or_else(|| d.as_f64().map(JNum::F)), V(v) => v.as_number().and_then(|n| n.as_i64().map(JNum::I).or_else(|| n.as_u64().map(JNum::U)).or_else(|| n.as_f64().map(JNum::F))) }
         fn as_bool(self) -> Option<bool> { B(d) => d.as_bool(), V(v) => v.as_bool() }
         fn as_str(self) -> Option<&'a str> { B(d) => d.as_str(), V(v) => v.as_str() }
         fn array_len(self) -> Option<usize> { B(d) => d.array_len(), V(v) => v.as_array().map(Vec::len) }

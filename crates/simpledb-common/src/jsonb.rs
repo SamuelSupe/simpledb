@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-const_u8! { pub(crate) TAG_NULL = 0, TAG_FALSE = 1, TAG_TRUE = 2, TAG_INT32 = 3, TAG_INT64 = 4, TAG_FLOAT64 = 5, TAG_STRING = 6, TAG_ARRAY = 7, TAG_OBJECT = 8 }
+const_u8! { pub(crate) TAG_NULL = 0, TAG_FALSE = 1, TAG_TRUE = 2, TAG_INT32 = 3, TAG_INT64 = 4, TAG_FLOAT64 = 5, TAG_STRING = 6, TAG_ARRAY = 7, TAG_OBJECT = 8, TAG_UINT64 = 9 }
 pub(crate) const MAX_JSONB_DEPTH: usize = 128;
 const STATIC_TAGS: [u8; 3] = [TAG_NULL, TAG_FALSE, TAG_TRUE];
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,10 +31,10 @@ def_fns! {
     fn object_key_at(s: &[u8], i: usize) -> &[u8] { let p = 9 + i * 8; let o = rd_u32(s, p); &s[o..o + rd_u32(s, p + 4)] }
     fn put_str(s: &str, out: &mut BytesMut) { out.put_u8(TAG_STRING); out.put_u32_le(s.len() as u32); out.put_slice(s.as_bytes()); }
     fn put_tag_or_inl(t: u8, out: &mut BytesMut, inl: bool) -> Option<(u8, Option<i32>)> { if inl { Some((t, None)) } else { out.put_u8(t); None } }
-    fn put_num_or_inl(i: Option<i64>, f: f64, out: &mut BytesMut, inl: bool) -> Option<(u8, Option<i32>)> { if let Some(n) = i { if let Ok(v) = i32::try_from(n) { if inl { return Some((TAG_INT32, Some(v))); } out.put_u8(TAG_INT32); out.put_i32_le(v); } else { out.put_u8(TAG_INT64); out.put_i64_le(n); } } else { out.put_u8(TAG_FLOAT64); out.put_f64_le(f); } None }
+    fn put_num_or_inl(i: Option<i64>, u: Option<u64>, f: f64, out: &mut BytesMut, inl: bool) -> Option<(u8, Option<i32>)> { if let Some(n) = i { if let Ok(v) = i32::try_from(n) { if inl { return Some((TAG_INT32, Some(v))); } out.put_u8(TAG_INT32); out.put_i32_le(v); } else { out.put_u8(TAG_INT64); out.put_i64_le(n); } } else if let Some(uv) = u { out.put_u8(TAG_UINT64); out.put_u64_le(uv); } else { out.put_u8(TAG_FLOAT64); out.put_f64_le(f); } None }
     fn add_leaf(m: &mut LeafMap, p: &str, v: CanonicalJsonVal) { if let Some(s) = m.get_mut(p) { s.insert(v); } else { m.insert(p.to_owned(), HashSet::from([v])); } }
     fn decode_val_entry(p: &[u8], ep: usize) -> JsonbRef<'_> { let d = rd_u32(p, ep + 1); match p[ep] { TAG_NULL => JsonbRef::InlineNull, TAG_FALSE => JsonbRef::InlineFalse, TAG_TRUE => JsonbRef::InlineTrue, TAG_INT32 => JsonbRef::InlineInt32(d as i32), _ => JsonbRef::Slice(&p[d..]) } }
-    fn node_len(s: &[u8]) -> usize { match s.first().copied() { Some(TAG_NULL | TAG_FALSE | TAG_TRUE) => 1, Some(TAG_INT32) => 5, Some(TAG_INT64 | TAG_FLOAT64) => 9, Some(TAG_STRING) => 5 + rd_u32(s, 1), Some(TAG_ARRAY | TAG_OBJECT) => rd_u32(s, 5), _ => s.len() } }
+    fn node_len(s: &[u8]) -> usize { match s.first().copied() { Some(TAG_NULL | TAG_FALSE | TAG_TRUE) => 1, Some(TAG_INT32) => 5, Some(TAG_INT64 | TAG_FLOAT64 | TAG_UINT64) => 9, Some(TAG_STRING) => 5 + rd_u32(s, 1), Some(TAG_ARRAY | TAG_OBJECT) => rd_u32(s, 5), _ => s.len() } }
     fn put_raw_ref(r: JsonbRef<'_>, out: &mut BytesMut) { match r { JsonbRef::Slice(s) => out.put_slice(&s[..node_len(s)]), JsonbRef::InlineInt32(v) => { out.put_u8(TAG_INT32); out.put_i32_le(v); } _ => out.put_u8(r.tag()) } }
     fn put_ref_or_inline(r: JsonbRef<'_>, out: &mut BytesMut) -> Option<(u8, Option<i32>)> { match r.tag() { t @ (TAG_NULL | TAG_FALSE | TAG_TRUE) => Some((t, None)), TAG_INT32 => r.as_i64().map(|v| (TAG_INT32, Some(v as i32))), _ => { put_raw_ref(r, out); None } } }
     fn push_escaped_path_key(out: &mut String, k: &str) { out.push('.'); if !k.is_empty() && k.trim() == k && !k.bytes().any(|b| b".[]\"\\*".contains(&b) || b.is_ascii_control()) { return out.push_str(k); } out.push('"'); for ch in k.chars() { if let Some(p) = "\"\\\n\r\t".find(ch) { out.push('\\'); out.push(b"\"\\nrt"[p] as char); } else { out.push(ch); } } out.push('"'); }
@@ -134,8 +134,8 @@ impl CanonicalJsonVal {
     def_fns! {
         pub fn number(v: f64) -> Self { Self::Number(CanonicalNum::from_f64(v)) }
         pub fn from_i64(v: i64) -> Self { Self::Number(CanonicalNum::from_i64(v)) }
-        pub fn from_datum(d: &Datum) -> Option<Self> { match d { Datum::Null => Some(Self::Null), Datum::Bool(b) => Some(Self::Bool(*b)), Datum::Int64(i) => Some(Self::from_i64(*i)), Datum::Float64(f) if f.is_finite() => Some(Self::number(*f)), Datum::Decimal(dec) => Some(Self::Number(CanonicalNum::from_decimal(*dec))), Datum::String(s) => Some(Self::String(s.clone())), Datum::Jsonb(j) => Self::from_jsonb_ref(&j.as_ref()), _ => None } }
-        pub fn from_jsonb_ref(r: &JsonbRef<'_>) -> Option<Self> { match r.tag() { TAG_NULL => Some(Self::Null), TAG_FALSE | TAG_TRUE => Some(Self::Bool(r.tag() == TAG_TRUE)), TAG_INT32 | TAG_INT64 => Some(Self::from_i64(r.as_i64()?)), TAG_FLOAT64 => Some(Self::number(r.as_f64()?)), TAG_STRING => Some(Self::String(r.as_str()?.into())), _ => None } }
+        pub fn from_datum(d: &Datum) -> Option<Self> { match d { Datum::Null => Some(Self::Null), Datum::Bool(b) => Some(Self::Bool(*b)), Datum::Int64(i) => Some(Self::from_i64(*i)), Datum::UInt64(u) => Some(Self::Number(CanonicalNum::from_decimal(rust_decimal::Decimal::from(*u)))), Datum::Float64(f) if f.is_finite() => Some(Self::number(*f)), Datum::Decimal(dec) => Some(Self::Number(CanonicalNum::from_decimal(*dec))), Datum::String(s) => Some(Self::String(s.clone())), Datum::Jsonb(j) => Self::from_jsonb_ref(&j.as_ref()), _ => None } }
+        pub fn from_jsonb_ref(r: &JsonbRef<'_>) -> Option<Self> { match r.tag() { TAG_NULL => Some(Self::Null), TAG_FALSE | TAG_TRUE => Some(Self::Bool(r.tag() == TAG_TRUE)), TAG_INT32 | TAG_INT64 => Some(Self::from_i64(r.as_i64()?)), TAG_UINT64 => Some(Self::Number(r.as_canonical_num()?)), TAG_FLOAT64 => Some(Self::number(r.as_f64()?)), TAG_STRING => Some(Self::String(r.as_str()?.into())), _ => None } }
     }
 }
 macro_rules! def_jsonb_iter {
@@ -195,12 +195,13 @@ impl<'a> JsonbRef<'a> {
         #[inline] fn slice(&self, tag: u8, min: usize) -> Option<&'a [u8]> { match self { Self::Slice(s) if s.first() == Some(&tag) && s.len() >= min => Some(*s), _ => None } }
         #[inline] fn container(&self, exp: u8) -> Option<(&'a [u8], usize)> { self.slice(exp, 9).map(|s| (s, rd_u32(s, 1))) }
         #[inline] pub fn tag(&self) -> u8 { match self { Self::InlineNull => TAG_NULL, Self::InlineFalse => TAG_FALSE, Self::InlineTrue => TAG_TRUE, Self::InlineInt32(_) => TAG_INT32, Self::Slice(s) => s.first().copied().unwrap_or(TAG_NULL) } }
-        pub fn json_type(&self) -> &'static str { ["NULL", "BOOLEAN", "BOOLEAN", "INTEGER", "INTEGER", "DOUBLE", "STRING", "ARRAY", "OBJECT"].get(self.tag() as usize).copied().unwrap_or("NULL") }
+        pub fn json_type(&self) -> &'static str { ["NULL", "BOOLEAN", "BOOLEAN", "INTEGER", "INTEGER", "DOUBLE", "STRING", "ARRAY", "OBJECT", "UNSIGNED INTEGER"].get(self.tag() as usize).copied().unwrap_or("NULL") }
         #[inline] pub fn as_bool(&self) -> Option<bool> { match self.tag() { TAG_FALSE => Some(false), TAG_TRUE => Some(true), _ => None } }
-        #[inline] pub fn as_i64(&self) -> Option<i64> { match self { Self::InlineInt32(v) => Some(*v as i64), _ => self.slice(TAG_INT32, 5).map(|s| rd_u32(s, 1) as i32 as i64).or_else(|| self.slice(TAG_INT64, 9).map(|s| i64::from_le_bytes(s[1..9].try_into().unwrap()))) } }
-        #[inline] pub fn as_f64(&self) -> Option<f64> { self.as_i64().map(|i| i as f64).or_else(|| self.slice(TAG_FLOAT64, 9).map(|s| f64::from_le_bytes(s[1..9].try_into().unwrap()))) }
+        #[inline] pub fn as_i64(&self) -> Option<i64> { match self { Self::InlineInt32(v) => Some(*v as i64), _ => self.slice(TAG_INT32, 5).map(|s| rd_u32(s, 1) as i32 as i64).or_else(|| self.slice(TAG_INT64, 9).map(|s| i64::from_le_bytes(s[1..9].try_into().unwrap()))).or_else(|| self.slice(TAG_UINT64, 9).and_then(|s| i64::try_from(u64::from_le_bytes(s[1..9].try_into().unwrap())).ok())) } }
+        #[inline] pub fn as_u64(&self) -> Option<u64> { self.slice(TAG_UINT64, 9).map(|s| u64::from_le_bytes(s[1..9].try_into().unwrap())).or_else(|| self.as_i64().and_then(|i| u64::try_from(i).ok())) }
+        #[inline] pub fn as_f64(&self) -> Option<f64> { self.as_i64().map(|i| i as f64).or_else(|| self.slice(TAG_UINT64, 9).map(|s| u64::from_le_bytes(s[1..9].try_into().unwrap()) as f64)).or_else(|| self.slice(TAG_FLOAT64, 9).map(|s| f64::from_le_bytes(s[1..9].try_into().unwrap()))) }
         #[inline] pub fn as_str(&self) -> Option<&'a str> { self.slice(TAG_STRING, 5).and_then(|s| s.get(5..5 + rd_u32(s, 1))).and_then(|b| std::str::from_utf8(b).ok()) }
-        #[inline] pub fn as_canonical_num(&self) -> Option<CanonicalNum> { self.as_i64().map(CanonicalNum::from_i64).or_else(|| self.as_f64().map(CanonicalNum::from_f64)) }
+        #[inline] pub fn as_canonical_num(&self) -> Option<CanonicalNum> { self.as_i64().map(CanonicalNum::from_i64).or_else(|| self.slice(TAG_UINT64, 9).map(|s| CanonicalNum::from_decimal(rust_decimal::Decimal::from(u64::from_le_bytes(s[1..9].try_into().unwrap()))))).or_else(|| self.as_f64().map(CanonicalNum::from_f64)) }
         #[inline] pub fn array_len(&self) -> Option<usize> { self.container(TAG_ARRAY).map(|(_, c)| c) }
         #[inline] pub fn object_len(&self) -> Option<usize> { self.container(TAG_OBJECT).map(|(_, c)| c) }
         #[inline] pub fn get_index(&self, idx: usize) -> Option<JsonbRef<'a>> { let (s, c) = self.container(TAG_ARRAY)?; (idx < c).then(|| decode_val_entry(s, 9 + idx * 5)) }
@@ -217,10 +218,10 @@ impl<'a> JsonbRef<'a> {
         pub fn extract_path(&self, p: &JsonPath) -> Option<Jsonb> { if !p.has_wildcard { return self.get_by_simple_path(p).map(|r| r.to_owned_jsonb()); } let (mut m, mut steps, mut bytes) = (Vec::new(), 0usize, 0usize); collect_matches(*self, &p.segments, &mut m, &mut steps, &mut bytes).ok()?; (!m.is_empty()).then(|| build_jsonb(TAG_ARRAY, m.iter().map(|&r| ("", r)))) }
         pub fn try_extract_path(&self, p: &JsonPath) -> DbResult<Option<Jsonb>> { if !p.has_wildcard { return Ok(self.get_by_simple_path(p).map(|r| r.to_owned_jsonb())); } let (mut m, mut steps, mut bytes) = (Vec::new(), 0usize, 0usize); collect_matches(*self, &p.segments, &mut m, &mut steps, &mut bytes)?; if m.is_empty() { return Ok(None); } let o = build_jsonb(TAG_ARRAY, m.iter().map(|&r| ("", r))); ensure!(o.as_ref().json_depth() <= MAX_JSONB_DEPTH + 1 => depth_err()); Ok(Some(o)) }
         pub fn to_owned_jsonb(&self) -> Jsonb { match self { Self::InlineNull | Self::InlineFalse | Self::InlineTrue => Jsonb(Bytes::from_static(&STATIC_TAGS[self.tag() as usize..][..1])), Self::Slice(s) => Jsonb(Bytes::copy_from_slice(&s[..node_len(s)])), Self::InlineInt32(v) => { let b = v.to_le_bytes(); Jsonb(Bytes::copy_from_slice(&[TAG_INT32, b[0], b[1], b[2], b[3]])) } } }
-        pub fn to_datum(&self) -> Datum { match self.tag() { TAG_NULL => Datum::Null, TAG_FALSE | TAG_TRUE => Datum::Bool(self.tag() == TAG_TRUE), TAG_INT32 | TAG_INT64 => Datum::Int64(self.as_i64().unwrap_or(0)), TAG_FLOAT64 => Datum::Float64(self.as_f64().unwrap_or(0.0)), TAG_STRING => Datum::String(self.as_str().unwrap_or("").into()), _ => Datum::Jsonb(self.to_owned_jsonb()) } }
+        pub fn to_datum(&self) -> Datum { match self.tag() { TAG_NULL => Datum::Null, TAG_FALSE | TAG_TRUE => Datum::Bool(self.tag() == TAG_TRUE), TAG_INT32 | TAG_INT64 => Datum::Int64(self.as_i64().unwrap_or(0)), TAG_UINT64 => Datum::UInt64(self.as_u64().unwrap_or(0)), TAG_FLOAT64 => Datum::Float64(self.as_f64().unwrap_or(0.0)), TAG_STRING => Datum::String(self.as_str().unwrap_or("").into()), _ => Datum::Jsonb(self.to_owned_jsonb()) } }
         // PERF-4: encode keys array directly into binary JSONB without serde_json DOM allocation.
         pub fn json_keys(&self) -> Option<Jsonb> { let (_, cnt) = self.container(TAG_OBJECT)?; let mut o = BytesMut::with_capacity(9 + cnt * 16); let _ = write_container(TAG_ARRAY, self.object_iter().map(|(k, _)| ("", k)), &mut o, |k, o| { put_str(k, o); Ok(None) }); Some(Jsonb(o.freeze())) }
-        pub fn cmp_json(&self, o: &JsonbRef<'_>) -> Ordering { let prec = |t| [0u8, 5, 5, 1, 1, 1, 2, 4, 3].get(t as usize).copied().unwrap_or(0); let (pa, pb) = (prec(self.tag()), prec(o.tag())); if pa != pb { return pa.cmp(&pb); } match pa { 1 => self.as_canonical_num().cmp(&o.as_canonical_num()), 2 => self.as_str().unwrap_or("").cmp(o.as_str().unwrap_or("")), 3 => self.object_iter().map(|(k, v)| (k, SemanticJsonbRef(v))).cmp(o.object_iter().map(|(k, v)| (k, SemanticJsonbRef(v)))), 4 => self.array_iter().map(SemanticJsonbRef).cmp(o.array_iter().map(SemanticJsonbRef)), 5 => self.as_bool().cmp(&o.as_bool()), _ => Ordering::Equal } }
+        pub fn cmp_json(&self, o: &JsonbRef<'_>) -> Ordering { let prec = |t| [0u8, 5, 5, 1, 1, 1, 2, 4, 3, 1].get(t as usize).copied().unwrap_or(0); let (pa, pb) = (prec(self.tag()), prec(o.tag())); if pa != pb { return pa.cmp(&pb); } match pa { 1 => self.as_canonical_num().cmp(&o.as_canonical_num()), 2 => self.as_str().unwrap_or("").cmp(o.as_str().unwrap_or("")), 3 => self.object_iter().map(|(k, v)| (k, SemanticJsonbRef(v))).cmp(o.object_iter().map(|(k, v)| (k, SemanticJsonbRef(v)))), 4 => self.array_iter().map(SemanticJsonbRef).cmp(o.array_iter().map(SemanticJsonbRef)), 5 => self.as_bool().cmp(&o.as_bool()), _ => Ordering::Equal } }
         fn raw_eq(&self, o: &Self) -> bool { match (self, o) { (Self::InlineNull, Self::InlineNull) | (Self::InlineFalse, Self::InlineFalse) | (Self::InlineTrue, Self::InlineTrue) => true, (Self::InlineInt32(a), Self::InlineInt32(b)) => a == b, (Self::Slice(a), Self::Slice(b)) => { let (la, lb) = (node_len(a), node_len(b)); la == lb && a[..la] == b[..lb] } _ => false } }
     }
     pub fn contains(&self, cand: &JsonbRef<'_>) -> bool {
@@ -251,7 +252,7 @@ impl<'a> JsonbRef<'a> {
     pub fn hash_semantic<H: Hasher>(&self, s: &mut H) {
         match self.tag() {
             TAG_FALSE | TAG_TRUE => (1u8, self.tag() == TAG_TRUE).hash(s),
-            TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => (2u8, self.as_canonical_num()).hash(s), TAG_STRING => (3u8, self.as_str()).hash(s),
+            TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 => (2u8, self.as_canonical_num()).hash(s), TAG_STRING => (3u8, self.as_str()).hash(s),
             TAG_ARRAY => { let es = self.array_iter(); (4u8, es.len()).hash(s); es.for_each(|e| e.hash_semantic(s)); }
             TAG_OBJECT => { let es = self.object_iter(); (5u8, es.len()).hash(s); es.for_each(|(k, v)| { k.hash(s); v.hash_semantic(s); }); }
             _ => 0u8.hash(s),
@@ -262,6 +263,7 @@ impl Serialize for JsonbRef<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self.tag() {
             TAG_FALSE | TAG_TRUE => s.serialize_bool(self.tag() == TAG_TRUE), TAG_INT32 | TAG_INT64 => s.serialize_i64(self.as_i64().unwrap_or(0)),
+            TAG_UINT64 => s.serialize_u64(self.as_u64().unwrap_or(0)),
             TAG_FLOAT64 => s.serialize_f64(self.as_f64().unwrap_or(0.0)), TAG_STRING => s.serialize_str(self.as_str().unwrap_or("")), TAG_ARRAY => {
                 let mut es = self.array_iter(); let mut sq = s.serialize_seq(Some(es.len()))?;
                 es.try_for_each(|e| sq.serialize_element(&e))?; sq.end()
@@ -279,6 +281,7 @@ fn validate_node(s: &[u8], depth: usize) -> DbResult<usize> {
     match *s.first().ok_or_else(|| cor("empty jsonb node"))? {
         TAG_NULL | TAG_FALSE | TAG_TRUE => Ok(1), TAG_INT32 => (s.len() >= 5).then_some(5).ok_or_else(|| cor("truncated jsonb int32")),
         TAG_INT64 => (s.len() >= 9).then_some(9).ok_or_else(|| cor("truncated jsonb int64")),
+        TAG_UINT64 => (s.len() >= 9).then_some(9).ok_or_else(|| cor("truncated jsonb uint64")),
         TAG_FLOAT64 => (s.len() >= 9 && f64::from_le_bytes(s[1..9].try_into().unwrap()).is_finite()).then_some(9)
         .ok_or_else(|| cor("invalid jsonb float64")), TAG_STRING => {
             let raw = (s.len() >= 5).then(|| 5usize.checked_add(rd_u32(s, 1))).flatten().and_then(|end| s.get(5..end))
@@ -337,7 +340,7 @@ fn encode_serde_value(
     ensure!(!max_d.is_some_and(|m| depth > m) => depth_err()); Ok(match val {
         serde_json::Value::Null => put_tag_or_inl(TAG_NULL, out, inl),
         serde_json::Value::Bool(b) => { put_tag_or_inl(if *b { TAG_TRUE } else { TAG_FALSE }, out, inl) }
-        serde_json::Value::Number(n) => put_num_or_inl(n.as_i64(), n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0), out, inl),
+        serde_json::Value::Number(n) => put_num_or_inl(n.as_i64(), n.as_u64(), n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0), out, inl),
         serde_json::Value::String(s) => { put_str(s, out); None }
         serde_json::Value::Array(a) => {
             write_container(TAG_ARRAY, a.iter().map(|v| ("", v)), out, |v, o| { encode_serde_value(v, o, depth + 1, max_d, true) })?; None

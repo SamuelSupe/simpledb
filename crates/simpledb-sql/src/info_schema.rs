@@ -47,7 +47,7 @@ fn show_out(spec: &str, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput {
     simple_out(spec.split_whitespace().map(f).collect(), rows, lsn)
 }
 pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput {
-    let mut out = ExecutionOutput::empty_ok(lsn); let mk = |(n, t): (&str, &str)| simpledb_common::ColumnMeta { name: n.into(), data_type: t.into() };
+    let mut out = ExecutionOutput::empty_ok(lsn); let mk = |(n, t): (&str, &str)| simpledb_common::ColumnMeta::simple(n, t);
     out.columns = cols.into_iter().map(mk).collect(); (out.rows = rows, out).1
 }
 pub fn match_show_like(val: &str, pat: Option<&str>) -> bool { pat.is_none_or(|p| sql_like_match(val, p, true)) }

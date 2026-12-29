@@ -372,7 +372,7 @@ impl SqlEngine {
         }; let (eff_db, tname) = ex::resolve_db_and_table(db, &ci.table_name)?;
         t.check_privilege(&eff_db, Some(&tname), Privilege::Ddl)?; let mk = move |j: &IndexBuildJob, lsn: Lsn| {
             let mut o = ExecutionOutput::empty_ok(lsn); o.executed_ddl = true; if async_mode {
-                let cm = |n: &str| ColumnMeta { name: n.into(), data_type: "VARCHAR".into() }; o.columns = [cm("job_id"), cm("state")].into();
+                let cm = |n: &str| ColumnMeta::simple(n, "VARCHAR"); o.columns = [cm("job_id"), cm("state")].into();
                 o.rows = vec![[&j.job_id, &j.state].map(|s| Datum::String(s.clone())).into()];
             }
             o

@@ -388,7 +388,7 @@ impl InMemoryGroupAgg {
             let col_name = alias_opt.clone().unwrap_or_else(|| {
                 dp::col_id_bare(orig_e).unwrap_or_else(|| crate::parser::format_mysql_node(orig_e))
             });
-            cols.push(CM { name: col_name, data_type: "ANY".into() });
+            cols.push(CM::simple(col_name, "ANY"));
             let mut e = orig_e.clone();
             rewrite_aggs(&mut e, &mut agg_specs)?;
             rewrite_groups(&mut e)?;
@@ -488,7 +488,7 @@ impl InMemoryGroupAgg {
         let mut hidden_order = 0usize;
         if project_order && !order_exprs.is_empty() {
             for (ki, oe) in order_exprs.iter().enumerate() {
-                cols.push(CM { name: format!("__ord_{ki}"), data_type: "ANY".into() });
+                cols.push(CM::simple(format!("__ord_{ki}"), "ANY"));
                 colls.push(expr_collation(oe, &post_scope));
             }
             hidden_order = order_exprs.len();

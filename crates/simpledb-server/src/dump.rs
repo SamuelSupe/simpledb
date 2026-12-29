@@ -303,7 +303,7 @@ fns! {
     fn est_datum_bytes(d: &Datum) -> u64 {
         match d {
             Datum::Null => 4, Datum::Bool(_) => 5, Datum::UInt64(_) | Datum::Int64(_) | Datum::Float64(_) | Datum::Date(_) => 20,
-            Datum::WideDecimal(d) => d.digits() + 4, Datum::Decimal(_) | Datum::Timestamp(_) => 32,
+            Datum::WideDecimal(d) => d.digits() + 4, Datum::Decimal(_) | Datum::Timestamp(_) | Datum::Time(_) => 32,
             Datum::Enum(_, s) | Datum::String(s) => (s.len() as u64).saturating_add(2),
             Datum::Bytes(b) => (b.len() as u64).saturating_mul(2).saturating_add(2), Datum::Jsonb(j) => (j.len() as u64).saturating_add(24),
         }

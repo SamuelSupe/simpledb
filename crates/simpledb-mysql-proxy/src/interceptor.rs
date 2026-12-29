@@ -451,10 +451,7 @@ impl SessionVars {
             };
             has_proxy |= e.starts_with('@') || e.contains('(');
             let name = alias.unwrap_or_else(|| e.into());
-            meta.push(ColumnMeta {
-                name,
-                data_type: "".into(),
-            });
+            meta.push(ColumnMeta::simple(name, ""));
             row.push(v);
         }
         let rows = if empty_lim { vec![] } else { vec![row] };
