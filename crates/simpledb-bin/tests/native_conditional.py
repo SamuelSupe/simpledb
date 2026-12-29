@@ -30,23 +30,29 @@ def check_stats(cluster, restart):
         return max(stream["schema"] for node in cluster.nodes
                    for stream in cluster.status(node)["streams"].values())
 
-    query = "SELECT table_rows FROM information_schema.tables WHERE table_name='stats_test'"
+    stats_query = ("SELECT cardinality FROM information_schema.statistics "
+                   "WHERE table_name='stats_test' AND index_name='PRIMARY'")
+    rows_query = "SELECT table_rows FROM information_schema.tables WHERE table_name='stats_test'"
     with closing(cluster.connect(1)) as a, closing(cluster.connect(2)) as b:
         if restart:
-            assert b.sql(query)["rows"] == [[2]]
+            assert b.sql(stats_query)["rows"] == [[2]]
+            assert b.sql(rows_query)["rows"] == [[3]]
             a.sql("ALTER TABLE stats_test ADD COLUMN extra INT")
-            assert b.sql(query)["rows"] == [[0]]
+            assert b.sql(stats_query)["rows"] == [[0]]
+            assert b.sql(rows_query)["rows"] == [[3]]
             return
         a.sql("CREATE TABLE stats_test (id INT PRIMARY KEY)")
         a.sql("INSERT INTO stats_test VALUES (1),(2)")
-        assert b.sql(query)["rows"] == [[0]]
+        assert b.sql(stats_query)["rows"] == [[0]]
+        assert b.sql(rows_query)["rows"] == [[2]]
         before = schema()
         tx = b.call("/v1/tx/begin", {})["tx_id"]
         b.sql("INSERT INTO stats_test VALUES (3)", tx_id=tx)
         a.sql("ANALYZE TABLE stats_test")
         assert schema() == before, "updating statistics fenced a concurrent transaction"
         b.call("/v1/tx/commit", {"tx_id": tx})
-        assert b.sql(query)["rows"] == [[2]]
+        assert b.sql(stats_query)["rows"] == [[2]]
+        assert b.sql(rows_query)["rows"] == [[3]]
         assert a.sql("SELECT COUNT(*) FROM stats_test")["rows"] == [[3]]
 
 

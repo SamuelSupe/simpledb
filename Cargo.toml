@@ -93,3 +93,8 @@ anyhow = "1"
 tempfile = "3"
 rand = "0.9"
 proptest = "1"
+
+# Optimize sqlparser for size in dev/test builds so deeply nested SQL/view
+# parsing & AST cloning keep small stack frames on 2 MiB Linux thread stacks.
+[profile.dev.package.sqlparser]
+opt-level = "s"

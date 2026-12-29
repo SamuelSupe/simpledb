@@ -845,12 +845,25 @@ afns! {
         Ok(show_out("Table Op Msg_type Msg_text", rows, lsn))
     }
 }
+#[inline(never)]
+fn exec_stmt_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, stmt: Stmt) -> BoxFut<'a, Res<Out>> {
+    Box::pin(exec_stmt(ctx, tx, stmt))
+}
 pub fn execute_statement<'a>(
-    ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, stmt: Statement, params: &'a [Datum],
-) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> { Box::pin(exec_stmt(ctx, tx, stmt, params)) }
+    ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, mut stmt: Statement, params: &'a [Datum],
+) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
+    Box::pin(async move {
+        bind_params(&mut stmt, params, &mut 0)?;
+        if let Stmt::Query(q) = stmt {
+            let empty = CteMap::new();
+            return Ok(exec_query((ctx, tx, &empty), *q).await?.out);
+        }
+        exec_stmt_boxed(ctx, tx, stmt).await
+    })
+}
 afns! {
-    async fn exec_stmt(ctx: &Ctx<'_>, tx: OptMutTx<'_>, mut stmt: Stmt, params: &[D]) -> Res<Out> {
-        bind_params(&mut stmt, params, &mut 0)?; let (ro_lsn, cat_lsn) = (ctx.lsn(tx.as_deref()), ctx.catalog_lsn(tx.as_deref())); match stmt {
+    async fn exec_stmt(ctx: &Ctx<'_>, tx: OptMutTx<'_>, stmt: Stmt) -> Res<Out> {
+        let (ro_lsn, cat_lsn) = (ctx.lsn(tx.as_deref()), ctx.catalog_lsn(tx.as_deref())); match stmt {
             Stmt::Use(u) => {
                 let db = match u {
                     Use::Object(n) | Use::Database(n) | Use::Schema(n) => object_name_last(&n), _ => return Err(unsup!("USE syntax")),

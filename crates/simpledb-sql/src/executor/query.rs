@@ -294,6 +294,34 @@ impl<'a> QEnv<'a> {
     fn fast_vec_group_agg_boxed<'b>(self, sel: &'b Select, group_exprs: &'b [E], ob: Option<&'b OrderBy>, off: usize, lim: OptU) -> BoxFut<'b, Res<Option<QueryOut>>> where 'a: 'b {
         Box::pin(self.fast_vec_group_agg(sel, group_exprs, ob, off, lim))
     }
+    #[inline(never)]
+    fn fast_single_agg_boxed<'b>(self, sel: &'b Select, lim: OptU) -> BoxFut<'b, Res<Option<QueryOut>>> where 'a: 'b {
+        Box::pin(self.fast_single_agg(sel, lim))
+    }
+    #[inline(never)]
+    fn filter_rows_boxed<'b>(self, rows: Vec<Row>, pe: &'b E, scope: &'b Scope) -> BoxFut<'b, Res<Vec<Row>>> where 'a: 'b {
+        Box::pin(self.filter_rows(rows, pe, scope))
+    }
+    #[inline(never)]
+    fn has_corr_sq_boxed<'b>(self, expr: &'b E, oa: &'b StrSet) -> BoxFut<'b, bool> where 'a: 'b {
+        Box::pin(self.has_corr_sq(expr, oa))
+    }
+    #[inline(never)]
+    fn hoist_uncorr_boxed<'b>(self, expr: E, oa: &'b StrSet, in_s: &'b mut InSetScope) -> BoxFut<'b, Res<E>> where 'a: 'b {
+        Box::pin(self.hoist_uncorr(expr, oa, in_s))
+    }
+    #[inline(never)]
+    fn hoist_win_boxed<'b>(self, items: &'b mut [Si], oa: &'b StrSet, in_s: &'b mut InSetScope) -> BoxFut<'b, Res<()>> where 'a: 'b {
+        Box::pin(self.hoist_win(items, oa, in_s))
+    }
+    #[inline(never)]
+    fn group_agg_boxed<'b>(self, a: AggIn<'b>, o: GroupOrd<'b>) -> BoxFut<'b, Res<GroupOut>> where 'a: 'b {
+        Box::pin(self.group_agg(a, o))
+    }
+    #[inline(never)]
+    fn project_boxed<'b>(self, items: &'b [Si], inp: ProjIn<'b>, oa: &'b StrSet) -> BoxFut<'b, Res<ProjOut>> where 'a: 'b {
+        Box::pin(self.project(items, inp, oa))
+    }
     afns! {
         /// Fast path for O(1) unfiltered single-table index MIN/MAX.
         async fn fast_single_agg(self, sel: &Select, lim: OptU) -> Res<Option<QueryOut>> {
@@ -614,6 +642,40 @@ fns! {
     }
 }
 pub(super) type SelOpts<'a> = (Option<&'a OrderBy>, Option<&'a RowLock>, usize, OptU);
+#[inline(never)]
+fn rewrite_select_defaults_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptTx<'a>, sel: &'a mut Select) -> BoxFut<'a, Res<()>> {
+    Box::pin(rewrite_select_defaults(ctx, tx, sel))
+}
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn exec_select_agg_win_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    qe: &'a QEnv<'a>,
+    sel: &'a Select,
+    rge: &'a [E],
+    with_rollup: bool,
+    rows: &'a [Row],
+    scope: &'a Scope,
+    oe: Option<&'a [Obe]>,
+    oa: &'a HashSet<String>,
+    exp_al: &'a HashMap<String, usize>,
+    in_sets: &'a mut InSetScope,
+    page: (bool, usize, OptU),
+) -> BoxFut<'a, Res<(Vec<ColumnMeta>, Vec<Row>, Vec<Coll>, Vec<Coerc>)>> {
+    Box::pin(exec_select_agg_win(ctx, qe, sel, rge, with_rollup, rows, scope, oe, oa, exp_al, in_sets, page))
+}
+#[inline(never)]
+fn enrich_select_columns_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: OptTx<'a>,
+    sel: &'a Select,
+    scope: &'a Scope,
+    col_types: &'a [Dt],
+    columns: &'a mut [ColumnMeta],
+    out_colls: &'a [Coll],
+) -> BoxFut<'a, ()> {
+    Box::pin(enrich_select_columns(ctx, tx, sel, scope, col_types, columns, out_colls))
+}
 afns! {
     pub(super) async fn exec_select(m: MutExec<'_>, sel: &mut Select, o: SelOpts<'_>) -> Res<QueryOut> {
         let ((ctx, mut tx, ctes), (ob, lm, off, lim)) = (m, o); for (bad, msg) in [
@@ -631,7 +693,7 @@ afns! {
             .chain(sel.having.iter())
             .any(|e| expr_any_no_subquery(e, &|sub| matches!(sub, E::Function(f) if eq_ci(&object_name_last(&f.name), "DEFAULT"))));
         if has_default_fn && !sel.from.is_empty() {
-            Box::pin(rewrite_select_defaults(ctx, tx.as_deref(), sel)).await?;
+            rewrite_select_defaults_boxed(ctx, tx.as_deref(), sel).await?;
         }
         let ob = resolved_ob.as_ref();
         let (group_exprs, with_rollup) = match &sel.group_by {
@@ -642,13 +704,13 @@ afns! {
         }; let (mut in_sets, oa, mut has_corr_where) = (InSetScope::new(), collect_select_aliases(sel), false);
         let qe = QEnv(ctx, tx.as_deref(), ctes); if let Some(mut we) = sel.selection.take() {
             if expr_has_subquery(&we) {
-                has_corr_where = expr_has_conditional_subquery(&we) || Box::pin(qe.has_corr_sq(&we, &oa)).await;
-                if !has_corr_where { we = Box::pin(qe.mat_sq(we, None, &mut in_sets)).await?; }
+                has_corr_where = expr_has_conditional_subquery(&we) || qe.has_corr_sq_boxed(&we, &oa).await;
+                if !has_corr_where { we = qe.mat_sq(we, None, &mut in_sets).await?; }
             }
             sel.selection = Some(we);
         }
         if let Some(mut hv) = sel.having.take() {
-            if !expr_contains_agg(&hv) { hv = Box::pin(qe.hoist_uncorr(hv, &oa, &mut in_sets)).await?; }
+            if !expr_contains_agg(&hv) { hv = qe.hoist_uncorr_boxed(hv, &oa, &mut in_sets).await?; }
             sel.having = Some(hv);
         }
         let (oe, single_from) = (order_by_exprs(ob), sel.from.len() == 1 && sel.from[0].joins.is_empty());
@@ -658,7 +720,7 @@ afns! {
         let has_proj_sq = sel.projection.iter().any(|i| select_item_expr(i).is_some_and(expr_has_subquery));
         let fast_ok = is_agg && single_from && lm.is_none() && group_exprs.is_empty() && sel.having.is_none() && sel.distinct.is_none()
             && !(has_win || has_corr_where || has_proj_sq) && ob.is_none() && off == 0;
-        if fast_ok && let Some(fast) = Box::pin(qe.fast_single_agg(sel, lim)).await? { return Ok(fast); }
+        if fast_ok && let Some(fast) = qe.fast_single_agg_boxed(sel, lim).await? { return Ok(fast); }
         let vec_agg_ok = is_agg && single_from && lm.is_none() && !with_rollup && sel.distinct.is_none()
             && sel.having.as_ref().is_none_or(|h| !expr_has_subquery(h) && !crate::expr::has_explicit_collate(h))
             && !(has_win || has_corr_where || has_proj_sq);
@@ -675,14 +737,14 @@ afns! {
             let (star, refs) = collect_select_ref_exprs(sel, ob); let fc = FromCtx(ctx, lm, Some((star, &refs)), ctes);
             fc.eval_from_boxed(tx.as_deref_mut(), sel, (early_lim, join_lim, order_hint)).await?
         }; let qe = QEnv(ctx, tx.as_deref(), ctes);
-        if !filter_applied && let Some(pe) = sel.selection.as_ref() { rows = Box::pin(qe.filter_rows(rows, pe, &scope)).await?; }
+        if !filter_applied && let Some(pe) = sel.selection.as_ref() { rows = qe.filter_rows_boxed(rows, pe, &scope).await?; }
         if let Some(hv) = sel.having.as_ref() { sel.having = Some(resolve_select_aliases(hv, &sel.projection, &scope, is_agg, "HAVING")?); }
-        if !is_agg && let Some(hv) = sel.having.as_ref() { rows = Box::pin(qe.filter_rows(rows, hv, &scope)).await?; }
+        if !is_agg && let Some(hv) = sel.having.as_ref() { rows = qe.filter_rows_boxed(rows, hv, &scope).await?; }
         let rge = match group_exprs.is_empty() { true => Vec::new(), false => resolve_group_by_exprs(&group_exprs, &sel.projection, &scope)? };
         if is_agg && (!rows.is_empty() || rge.is_empty()) && let Some(hv) = sel.having.take()
-        { sel.having = Some(Box::pin(qe.hoist_uncorr(hv, &oa, &mut in_sets)).await?); }
+        { sel.having = Some(qe.hoist_uncorr_boxed(hv, &oa, &mut in_sets).await?); }
         if has_win && !is_agg {
-            Box::pin(qe.hoist_win(&mut sel.projection, &oa, &mut in_sets)).await?;
+            qe.hoist_win_boxed(&mut sel.projection, &oa, &mut in_sets).await?;
             evaluate_windows(&mut sel.projection, &mut rows, &mut scope, &mut col_types, ctx.qos)?;
         }
         let distinct = match &sel.distinct {
@@ -690,17 +752,17 @@ afns! {
         }; let eff_ord = (!order_sat).then_some(oe).flatten();
         let (exp_al, page) = (collect_explicit_alias_map(&sel.projection, &scope), (distinct, off, lim));
         let (mut columns, out_rows, out_colls, out_coercs) = if is_agg && has_win {
-            Box::pin(exec_select_agg_win(ctx, &qe, sel, &rge, with_rollup, &rows, &scope, oe, &oa, &exp_al, &mut in_sets, page)).await?
+            exec_select_agg_win_boxed(ctx, &qe, sel, &rge, with_rollup, &rows, &scope, oe, &oa, &exp_al, &mut in_sets, page).await?
         } else if is_agg {
-            let (c, or, os, ocoercs, okeys) = Box::pin(qe.group_agg((sel, &rge, with_rollup, &rows, &scope), (oe, &exp_al))).await?; let ocols = scope_colls(&os);
+            let (c, or, os, ocoercs, okeys) = qe.group_agg_boxed((sel, &rge, with_rollup, &rows, &scope), (oe, &exp_al)).await?; let ocols = scope_colls(&os);
             let res = finish_sel_rows(ctx, okeys.as_ref().and(oe), (or, okeys), (&scope, None, &os, &ocols, &exp_al), page)?; (c, res, ocols, ocoercs)
         } else {
             let (in_r, pre_r) = if eff_ord.is_some() { (Cow::Borrowed(rows.as_slice()), Some(rows.as_slice())) } else { (Cow::Owned(rows), None) };
-            let (c, pr, os, ocoercs) = Box::pin(qe.project(&sel.projection, (in_r, &scope, &col_types), &oa)).await?;
+            let (c, pr, os, ocoercs) = qe.project_boxed(&sel.projection, (in_r, &scope, &col_types), &oa).await?;
             let ocols = scope_colls(&os); let res = finish_sel_rows(ctx, eff_ord, (pr, None), (&scope, pre_r, &os, &ocols, &exp_al), page)?;
             (c, res, ocols, ocoercs)
         };
-        Box::pin(enrich_select_columns(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls)).await;
+        enrich_select_columns_boxed(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls).await;
         Ok(QueryOut::new(columns, out_rows, out_colls, out_coercs, ctx.snapshot_lsn))
     }
     async fn rewrite_select_defaults(ctx: &Ctx<'_>, tx: OptTx<'_>, sel: &mut Select) -> Res<()> {

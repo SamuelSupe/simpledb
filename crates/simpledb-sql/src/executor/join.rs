@@ -1113,6 +1113,35 @@ impl<'a> FromCtx<'a> {
         Box::pin(self.load_factor(tx, inp))
     }
     #[inline(never)]
+    fn load_info_schema_boxed<'b>(
+        ctx: &'b Ctx<'b>,
+        tx: OptTx<'b>,
+        info_tbl: &'b str,
+        alias_name: Option<&'b str>,
+    ) -> BoxFut<'b, Res<Rel>> {
+        Box::pin(load_information_schema_table(ctx, tx, info_tbl, alias_name))
+    }
+    #[inline(never)]
+    fn scan_by_ap_boxed<'b>(
+        so: ScanCtx<'b>,
+        tx: OptMutTx<'b>,
+        ap: &'b Ap,
+        rev: bool,
+    ) -> BoxFut<'b, Res<Vec<Row>>> {
+        Box::pin(async move { so.by_ap(tx, ap, rev).await })
+    }
+    #[inline(never)]
+    fn eval_mat_boxed<'b>(
+        ctx: &'b Ctx<'b>,
+        tx: OptTx<'b>,
+        e: &'b E,
+        r: &'b [D],
+        s: &'b Scope,
+        c: &'b CteMap,
+    ) -> BoxFut<'b, Res<D>> {
+        Box::pin(ctx.eval_mat(tx, e, r, s, c))
+    }
+    #[inline(never)]
     fn eval_extra_comma_joins_boxed<'b>(self, tx: OptMutTx<'b>, sel: &'b Select, ual: &'b StrSet, l: Rel) -> BoxFut<'b, Res<Rel>> where 'a: 'b {
         Box::pin(self.eval_extra_comma_joins(tx, sel, ual, l))
     }
@@ -1488,7 +1517,7 @@ impl<'a> FromCtx<'a> {
             let (factor, flt, early_lim, oh) = inp; let ctx = self.0; match factor {
                 Tf::Table { name, alias, index_directives, .. } => {
                     let alias_name = alias.as_ref().map(|a| ident_name(&a.name)); if let Some(info_tbl) = is_info_schema_name(ctx, name) {
-                        let rel = load_information_schema_table(ctx, tx.as_deref(), &info_tbl, alias_name.as_deref()).await?;
+                        let rel = Self::load_info_schema_boxed(ctx, tx.as_deref(), &info_tbl, alias_name.as_deref()).await?;
                         return Ok((rel, false, false));
                     }
                     let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?; if name.0.len() == 1 && let Some(entry) = self.3.get(&lc(&tn))
@@ -1531,7 +1560,7 @@ impl<'a> FromCtx<'a> {
                             (ca, r, sat, if sat { lim_cap } else { early_lim })
                         } else { (base_ap, false, false, early_lim) };
                         let so = ScanCtx::new(ctx, &s, (eff_lock, needed.as_ref(), &scope, flt, eff_lim));
-                        let mut rows = Box::pin(so.by_ap(tx, &ap, rev)).await?;
+                        let mut rows = Self::scan_by_ap_boxed(so, tx, &ap, rev).await?;
                         pad_char_rows_if_needed(&s, &mut rows);
                         return Ok(((rows, scope, types), filter_applied, osat));
                     }
@@ -1540,7 +1569,7 @@ impl<'a> FromCtx<'a> {
                         ensure!(ctx.view_depth < MAX_VIEW_DEPTH, sem_err!("view recursion depth limit ({MAX_VIEW_DEPTH}) exceeded on '{tn}'"));
                         ctx.check_query_depth()?;
                         let vq = parse_view_query_cached(&tn, &view.query_sql)?; let (mut vctx, empty) = (ctx.with_db(&eff_db), CteMap::new());
-                        vctx.view_depth += 1; let qout = Box::pin(QEnv(&vctx, tx.as_deref(), &empty).exec_ro((*vq).clone())).await?;
+                        vctx.view_depth += 1; let qout = QEnv(&vctx, tx.as_deref(), &empty).exec_ro_boxed((*vq).clone()).await?;
                         let (al, cl) = (view.columns.len(), qout.out.columns.len());
                         ensure!(al == 0 || al == cl, sem_err!("view '{}' column list count ({al}) != query column count ({cl})", view.name));
                         return Ok(finish_sq_factor(qout, Some(alias_name.unwrap_or(tn)), &view.columns));
@@ -1553,14 +1582,15 @@ impl<'a> FromCtx<'a> {
                 }
                 Tf::JsonTable { json_expr, json_path, columns, alias } => {
                     let (scope, types) = json_table_scope_and_types(columns, alias.as_ref())?;
-                    let doc_val = ctx.eval_mat(tx.as_deref(), json_expr, &[], &Scope::default(), self.3).await?;
+                    let empty_sc = Scope::default();
+                    let doc_val = Self::eval_mat_boxed(ctx, tx.as_deref(), json_expr, &[], &empty_sc, self.3).await?;
                     let rows = eval_json_table_rows(ctx, &doc_val, json_path, columns)?;
                     Ok(((rows, scope, types), false, false))
                 }
                 Tf::Derived { subquery, alias,.. } => {
                     // Cloning the remaining AST can exhaust the stack before exec_query checks the limit.
                     ctx.check_query_depth()?;
-                    let qout = Box::pin(QEnv(ctx, tx.as_deref(), self.3).exec_ro((**subquery).clone())).await?; let ca: Vec<_> = alias.as_ref()
+                    let qout = QEnv(ctx, tx.as_deref(), self.3).exec_ro_boxed((**subquery).clone()).await?; let ca: Vec<_> = alias.as_ref()
                         .map(|a| a.columns.iter().map(|c| ident_name(&c.name)).collect()).unwrap_or_default();
                     let (al, cl) = (ca.len(), qout.out.columns.len());
                     ensure!(al == 0 || al == cl, sem_err!("derived table alias column count ({al}) != column count ({cl})"));

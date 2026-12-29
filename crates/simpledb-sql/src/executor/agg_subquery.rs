@@ -657,6 +657,12 @@ items! {
         }
     }
 }
+impl<'a> QEnv<'a> {
+    #[inline(never)]
+    pub(super) fn exec_ro_boxed<'b>(self, query: Query) -> QFut<'b> where 'a: 'b {
+        Box::pin(self.exec_ro(query))
+    }
+}
 fns! {
     pub(super) fn has_aggregate_in_projection(items: &[Si]) -> bool { items.iter().any(|i| select_item_expr(i).is_some_and(expr_contains_agg)) }
     pub(super) fn resolve_select_aliases(e: &E, proj: &[Si], sc: &Scope, agg: bool, cl: &str) -> Res<E> {
