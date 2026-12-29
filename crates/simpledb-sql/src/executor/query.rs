@@ -41,11 +41,44 @@ fns! {
     pub(super) fn exec_query<'a>((ctx, mut tx, oc): MutExec<'a>, mut query: Query) -> QFut<'a> {
         Box::pin(async move {
             ctx.check_query_depth()?;
-            let next = ctx.deeper(); let ctx = &next; let mut ctes = oc.clone(); if let Some(ref w) = query.with {
-                ensure!(w.cte_tables.len() <= 64, DbError::QueryLimitExceeded("query exceeds maximum number of CTEs (64)".into()));
+            let next = ctx.deeper(); let ctx = &next;
+            let ctes = if let Some(with) = query.with.take() {
+                exec_query_ctes_boxed(ctx, tx.as_deref_mut(), oc.clone(), with).await?
+            } else {
+                oc.clone()
+            };
+            ensure!(query.locks.is_empty() || !tx.as_ref().is_some_and(|t| t.read_only), DbError::ReadOnlyTx);
+            ensure!(query.locks.len() <= 1, unsup!("multiple locking clauses in a single SELECT are not supported"));
+            let lm = query.locks.first().map(|l| {
+                let mode = match l.lock_type { LockType::Update => Lm::Exclusive, LockType::Share => Lm::Shared };
+                let wait = match l.nonblock {
+                    None => LockWait::Wait,
+                    Some(sqlparser::ast::NonBlock::Nowait) => LockWait::NoWait,
+                    Some(sqlparser::ast::NonBlock::SkipLocked) => LockWait::SkipLocked,
+                };
+                RowLock { mode, wait, of: l.of.as_ref().map(object_name_last) }
+            });
+            let (off, lim) = parse_limit_offset(&query)?; match *query.body {
+                Se::Select(mut sel) => exec_select_boxed((ctx, tx, &ctes), &mut sel, (query.order_by.as_ref(), lm.as_ref(), off, lim)).await,
+                body @ (Se::Insert(_) | Se::Update(_) | Se::Delete(_)) => exec_cte_dml((ctx, tx, &ctes), body).await,
+                other => {
+                    let mut q = exec_set_expr((ctx, tx, &ctes), other, lm.as_ref()).await?;
+                    finalize_rows(ctx, &mut q.out.rows, (&q.out.columns, &q.collations, query.order_by.as_ref(), off, lim))?; Ok(q)
+                }
             }
-            for (rec, cte) in query.with.take().into_iter().flat_map(|w| w.cte_tables.into_iter().map(move |c| (w.recursive, c)))
-            {
+        })
+    }
+    #[inline(never)]
+    fn exec_query_ctes_boxed<'a>(
+        ctx: &'a Ctx<'a>,
+        mut tx: OptMutTx<'a>,
+        mut ctes: CteMap,
+        with: sqlparser::ast::With,
+    ) -> Pin<Box<dyn Future<Output = Res<CteMap>> + Send + 'a>> {
+        Box::pin(async move {
+            ensure!(with.cte_tables.len() <= 64, DbError::QueryLimitExceeded("query exceeds maximum number of CTEs (64)".into()));
+            let rec = with.recursive;
+            for cte in with.cte_tables {
                 let cn = lc(&ident_name(&cte.alias.name)); let cali: Vec<_> = cte.alias.columns.iter().map(|c| ident_name(&c.name)).collect();
                 let apply_aliases = |cols: &mut [ColumnMeta]| -> Res<()> {
                     let (al, cl) = (cali.len(), cols.len());
@@ -147,25 +180,7 @@ fns! {
                     (qout.out.columns, qout.collations, qout.out.rows)
                 }; ctes.insert(cn, Arc::new((cols, colls, rows)));
             }
-            ensure!(query.locks.is_empty() || !tx.as_ref().is_some_and(|t| t.read_only), DbError::ReadOnlyTx);
-            ensure!(query.locks.len() <= 1, unsup!("multiple locking clauses in a single SELECT are not supported"));
-            let lm = query.locks.first().map(|l| {
-                let mode = match l.lock_type { LockType::Update => Lm::Exclusive, LockType::Share => Lm::Shared };
-                let wait = match l.nonblock {
-                    None => LockWait::Wait,
-                    Some(sqlparser::ast::NonBlock::Nowait) => LockWait::NoWait,
-                    Some(sqlparser::ast::NonBlock::SkipLocked) => LockWait::SkipLocked,
-                };
-                RowLock { mode, wait, of: l.of.as_ref().map(object_name_last) }
-            });
-            let (off, lim) = parse_limit_offset(&query)?; match *query.body {
-                Se::Select(mut sel) => exec_select_boxed((ctx, tx, &ctes), &mut sel, (query.order_by.as_ref(), lm.as_ref(), off, lim)).await,
-                body @ (Se::Insert(_) | Se::Update(_) | Se::Delete(_)) => exec_cte_dml((ctx, tx, &ctes), body).await,
-                other => {
-                    let mut q = exec_set_expr((ctx, tx, &ctes), other, lm.as_ref()).await?;
-                    finalize_rows(ctx, &mut q.out.rows, (&q.out.columns, &q.collations, query.order_by.as_ref(), off, lim))?; Ok(q)
-                }
-            }
+            Ok(ctes)
         })
     }
     #[inline(never)]
@@ -616,28 +631,7 @@ afns! {
             .chain(sel.having.iter())
             .any(|e| expr_any_no_subquery(e, &|sub| matches!(sub, E::Function(f) if eq_ci(&object_name_last(&f.name), "DEFAULT"))));
         if has_default_fn && !sel.from.is_empty() {
-            let mut tbl_schemas: Vec<(Option<String>, ArcSchema)> = Vec::new();
-            for f in from_factors(&sel.from) {
-                if let Tf::Table { name, alias, .. } = f
-                    && is_info_schema_name(ctx, name).is_none()
-                    && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
-                {
-                    let al = alias.as_ref().map(|a| ident_name(&a.name));
-                    if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
-                        tbl_schemas.push((al, Arc::new(ts)));
-                    } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx.as_deref()).await {
-                        tbl_schemas.push((al, s));
-                    }
-                }
-            }
-            if !tbl_schemas.is_empty() {
-                let srefs: Vec<(Option<&str>, &Schema)> = tbl_schemas.iter().map(|(a, s)| (a.as_deref(), s.as_ref())).collect();
-                for item in &mut sel.projection {
-                    if let Some(e) = select_item_expr_mut(item) { rewrite_default_fn_multi(e, &srefs)?; }
-                }
-                if let Some(we) = &mut sel.selection { rewrite_default_fn_multi(we, &srefs)?; }
-                if let Some(hv) = &mut sel.having { rewrite_default_fn_multi(hv, &srefs)?; }
-            }
+            Box::pin(rewrite_select_defaults(ctx, tx.as_deref(), sel)).await?;
         }
         let ob = resolved_ob.as_ref();
         let (group_exprs, with_rollup) = match &sel.group_by {
@@ -649,12 +643,12 @@ afns! {
         let qe = QEnv(ctx, tx.as_deref(), ctes); if let Some(mut we) = sel.selection.take() {
             if expr_has_subquery(&we) {
                 has_corr_where = expr_has_conditional_subquery(&we) || Box::pin(qe.has_corr_sq(&we, &oa)).await;
-                if !has_corr_where { we = qe.mat_sq(we, None, &mut in_sets).await?; }
+                if !has_corr_where { we = Box::pin(qe.mat_sq(we, None, &mut in_sets)).await?; }
             }
             sel.selection = Some(we);
         }
         if let Some(mut hv) = sel.having.take() {
-            if !expr_contains_agg(&hv) { hv = qe.hoist_uncorr(hv, &oa, &mut in_sets).await?; }
+            if !expr_contains_agg(&hv) { hv = Box::pin(qe.hoist_uncorr(hv, &oa, &mut in_sets)).await?; }
             sel.having = Some(hv);
         }
         let (oe, single_from) = (order_by_exprs(ob), sel.from.len() == 1 && sel.from[0].joins.is_empty());
@@ -686,9 +680,9 @@ afns! {
         if !is_agg && let Some(hv) = sel.having.as_ref() { rows = Box::pin(qe.filter_rows(rows, hv, &scope)).await?; }
         let rge = match group_exprs.is_empty() { true => Vec::new(), false => resolve_group_by_exprs(&group_exprs, &sel.projection, &scope)? };
         if is_agg && (!rows.is_empty() || rge.is_empty()) && let Some(hv) = sel.having.take()
-        { sel.having = Some(qe.hoist_uncorr(hv, &oa, &mut in_sets).await?); }
+        { sel.having = Some(Box::pin(qe.hoist_uncorr(hv, &oa, &mut in_sets)).await?); }
         if has_win && !is_agg {
-            qe.hoist_win(&mut sel.projection, &oa, &mut in_sets).await?;
+            Box::pin(qe.hoist_win(&mut sel.projection, &oa, &mut in_sets)).await?;
             evaluate_windows(&mut sel.projection, &mut rows, &mut scope, &mut col_types, ctx.qos)?;
         }
         let distinct = match &sel.distinct {
@@ -696,69 +690,7 @@ afns! {
         }; let eff_ord = (!order_sat).then_some(oe).flatten();
         let (exp_al, page) = (collect_explicit_alias_map(&sel.projection, &scope), (distinct, off, lim));
         let (mut columns, out_rows, out_colls, out_coercs) = if is_agg && has_win {
-            let (mut extra_aggs, mut post_proj, mut agg_sel) = (Vec::new(), sel.projection.clone(), sel.clone());
-            // BUG-35: Replace window-bearing items with NULL placeholders during aggregation.
-            let win_flags: Vec<bool> = post_proj.iter_mut().zip(&mut agg_sel.projection).map(|(pi, ai)| {
-                    let w = select_item_expr_mut(pi).is_some_and(|e| {
-                        let w = expr_has_window(e); if w { extract_aggs_for_window(e, &mut extra_aggs); }
-                        w
-                    }); if w { *ai = Si::UnnamedExpr(null_expr()); }
-                    w
-                }).collect();
-            let mut eff_ov = oe.map(|x| x.to_vec()); eff_ov.iter_mut().flatten().for_each(|o| extract_aggs_for_window(&mut o.expr, &mut extra_aggs));
-            agg_sel.projection.extend(extra_aggs.into_iter().map(|(n, expr)| Si::ExprWithAlias { expr, alias: Ident::new(n) }));
-            let (mut grp_exprs, mut grp_col_cis) = (Vec::new(), Vec::new()); for (gi, ge) in rge.iter().enumerate() {
-                if let Some(ge_ci) = try_resolve_col(ge, &scope) && let Some(b) = scope.bindings.get(ge_ci)
-                {
-                    grp_col_cis.push((ge_ci, b.col_name.clone())); let in_proj = sel.projection.iter().any(|it| match it {
-                        Si::UnnamedExpr(pe) => try_resolve_col(pe, &scope) == Some(ge_ci), Si::ExprWithAlias { expr: pe, alias } => {
-                            try_resolve_col(pe, &scope) == Some(ge_ci) && eq_ci(&ident_name(alias), &b.col_name)
-                        }
-                        _ => false,
-                    }); if !in_proj { agg_sel.projection.push(Si::UnnamedExpr(ge.clone())); }
-                } else {
-                    let synth = format!("__grp_key_{gi}"); agg_sel.projection.push(Si::ExprWithAlias { expr: ge.clone(), alias: Ident::new(&synth) });
-                    grp_exprs.push((synth, ge.clone()));
-                }
-            }
-            if !grp_exprs.is_empty() {
-                let rewrite_ge = |expr: &mut E| {
-                    let _ = expr_visit_no_subquery_mut(expr, &mut |sub| {
-                        if let Some((synth, _)) = grp_exprs.iter().find(|(_, ge)| sub == ge) {
-                            *sub = E::Identifier(Ident::new(synth)); return Ok(false);
-                        }
-                        Ok(true)
-                    });
-                }; for (pi, &w) in post_proj.iter_mut().zip(&win_flags) { if w && let Some(e) = select_item_expr_mut(pi) { rewrite_ge(e); } }
-                for o in eff_ov.iter_mut().flatten() { rewrite_ge(&mut o.expr); }
-            }
-            let (c, mut or, mut os, orig_coercs, _) = Box::pin(qe.group_agg((&agg_sel, &rge, with_rollup, &rows, &scope), (None, &exp_al))).await?;
-            for (i, (&w, it)) in win_flags.iter().zip(&sel.projection).enumerate() {
-                if let Si::ExprWithAlias { expr: pe, alias } = it && let Some(sb) = try_resolve_col(pe, &scope).and_then(|ci| scope.bindings.get(ci))
-                    && eq_ci(&ident_name(alias), &sb.col_name) && let Some(ob) = os.bindings.get_mut(i) && ob.table_alias.is_none()
-                { ob.table_alias = sb.table_alias.clone(); }
-                if !w && let Some(cm) = c.get(i) {
-                    let synth = format!("__grp_out_{i}"); if let Si::ExprWithAlias { expr: pe, alias } = it
-                        && grp_col_cis.iter().any(|(gci, gn)| { eq_ci(&ident_name(alias), gn) && try_resolve_col(pe, &scope) != Some(*gci) })
-                        && let Some(ob) = os.bindings.get_mut(i)
-                    { ob.col_name = synth.clone(); } else {
-                        let col = os.bindings.get(i).map_or(Coll::Utf8mb4Bin, |b| b.collation);
-                        os.bindings.push(col_bind(None, synth.clone(), i, col));
-                    }
-                    post_proj[i] = Si::ExprWithAlias { expr: E::Identifier(Ident::new(synth)), alias: Ident::new(&cm.name) };
-                }
-            }
-            qe.hoist_win(&mut post_proj, &oa, &mut in_sets).await?; let mut pt = vec![Dt::Double; c.len()];
-            evaluate_windows(&mut post_proj, &mut or, &mut os, &mut pt, ctx.qos)?;
-            let (in_or, pre_or) = if eff_ov.is_some() { (Cow::Borrowed(or.as_slice()), Some(or.as_slice())) } else { (Cow::Owned(or), None) };
-            let (wc, wor, mut wos, mut wcoercs) = Box::pin(qe.project(&post_proj, (in_or, &os, &pt), &oa)).await?;
-            for (i, b) in wos.bindings.iter_mut().enumerate() {
-                if win_flags.get(i) == Some(&false) && let (Some(d), Some(&s)) = (wcoercs.get_mut(i), orig_coercs.get(i))
-                { *d = s; }
-                if b.table_alias.is_none() { b.table_alias = os.bindings.get(i).and_then(|ob| ob.table_alias.clone()); }
-            }
-            let wcols = scope_colls(&wos);
-            let res = finish_sel_rows(ctx, eff_ov.as_deref(), (wor, None), (&os, pre_or, &wos, &wcols, &exp_al), page)?; (wc, res, wcols, wcoercs)
+            Box::pin(exec_select_agg_win(ctx, &qe, sel, &rge, with_rollup, &rows, &scope, oe, &oa, &exp_al, &mut in_sets, page)).await?
         } else if is_agg {
             let (c, or, os, ocoercs, okeys) = Box::pin(qe.group_agg((sel, &rge, with_rollup, &rows, &scope), (oe, &exp_al))).await?; let ocols = scope_colls(&os);
             let res = finish_sel_rows(ctx, okeys.as_ref().and(oe), (or, okeys), (&scope, None, &os, &ocols, &exp_al), page)?; (c, res, ocols, ocoercs)
@@ -768,8 +700,113 @@ afns! {
             let ocols = scope_colls(&os); let res = finish_sel_rows(ctx, eff_ord, (pr, None), (&scope, pre_r, &os, &ocols, &exp_al), page)?;
             (c, res, ocols, ocoercs)
         };
-        enrich_select_columns(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls).await;
+        Box::pin(enrich_select_columns(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls)).await;
         Ok(QueryOut::new(columns, out_rows, out_colls, out_coercs, ctx.snapshot_lsn))
+    }
+    async fn rewrite_select_defaults(ctx: &Ctx<'_>, tx: OptTx<'_>, sel: &mut Select) -> Res<()> {
+        let mut tbl_schemas: Vec<(Option<String>, ArcSchema)> = Vec::new();
+        for f in from_factors(&sel.from) {
+            if let Tf::Table { name, alias, .. } = f
+                && is_info_schema_name(ctx, name).is_none()
+                && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
+            {
+                let al = alias.as_ref().map(|a| ident_name(&a.name));
+                if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
+                    tbl_schemas.push((al, Arc::new(ts)));
+                } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await {
+                    tbl_schemas.push((al, s));
+                }
+            }
+        }
+        if !tbl_schemas.is_empty() {
+            let srefs: Vec<(Option<&str>, &Schema)> = tbl_schemas.iter().map(|(a, s)| (a.as_deref(), s.as_ref())).collect();
+            for item in &mut sel.projection {
+                if let Some(e) = select_item_expr_mut(item) { rewrite_default_fn_multi(e, &srefs)?; }
+            }
+            if let Some(we) = &mut sel.selection { rewrite_default_fn_multi(we, &srefs)?; }
+            if let Some(hv) = &mut sel.having { rewrite_default_fn_multi(hv, &srefs)?; }
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_select_agg_win(
+        ctx: &Ctx<'_>,
+        qe: &QEnv<'_>,
+        sel: &Select,
+        rge: &[E],
+        with_rollup: bool,
+        rows: &[Row],
+        scope: &Scope,
+        oe: Option<&[Obe]>,
+        oa: &HashSet<String>,
+        exp_al: &HashMap<String, usize>,
+        in_sets: &mut InSetScope,
+        page: (bool, usize, OptU),
+    ) -> Res<(Vec<ColumnMeta>, Vec<Row>, Vec<Coll>, Vec<Coerc>)> {
+        let (mut extra_aggs, mut post_proj, mut agg_sel) = (Vec::new(), sel.projection.clone(), sel.clone());
+        // BUG-35: Replace window-bearing items with NULL placeholders during aggregation.
+        let win_flags: Vec<bool> = post_proj.iter_mut().zip(&mut agg_sel.projection).map(|(pi, ai)| {
+                let w = select_item_expr_mut(pi).is_some_and(|e| {
+                    let w = expr_has_window(e); if w { extract_aggs_for_window(e, &mut extra_aggs); }
+                    w
+                }); if w { *ai = Si::UnnamedExpr(null_expr()); }
+                w
+            }).collect();
+        let mut eff_ov = oe.map(|x| x.to_vec()); eff_ov.iter_mut().flatten().for_each(|o| extract_aggs_for_window(&mut o.expr, &mut extra_aggs));
+        agg_sel.projection.extend(extra_aggs.into_iter().map(|(n, expr)| Si::ExprWithAlias { expr, alias: Ident::new(n) }));
+        let (mut grp_exprs, mut grp_col_cis) = (Vec::new(), Vec::new()); for (gi, ge) in rge.iter().enumerate() {
+            if let Some(ge_ci) = try_resolve_col(ge, scope) && let Some(b) = scope.bindings.get(ge_ci)
+            {
+                grp_col_cis.push((ge_ci, b.col_name.clone())); let in_proj = sel.projection.iter().any(|it| match it {
+                    Si::UnnamedExpr(pe) => try_resolve_col(pe, scope) == Some(ge_ci), Si::ExprWithAlias { expr: pe, alias } => {
+                        try_resolve_col(pe, scope) == Some(ge_ci) && eq_ci(&ident_name(alias), &b.col_name)
+                    }
+                    _ => false,
+                }); if !in_proj { agg_sel.projection.push(Si::UnnamedExpr(ge.clone())); }
+            } else {
+                let synth = format!("__grp_key_{gi}"); agg_sel.projection.push(Si::ExprWithAlias { expr: ge.clone(), alias: Ident::new(&synth) });
+                grp_exprs.push((synth, ge.clone()));
+            }
+        }
+        if !grp_exprs.is_empty() {
+            let rewrite_ge = |expr: &mut E| {
+                let _ = expr_visit_no_subquery_mut(expr, &mut |sub| {
+                    if let Some((synth, _)) = grp_exprs.iter().find(|(_, ge)| sub == ge) {
+                        *sub = E::Identifier(Ident::new(synth)); return Ok(false);
+                    }
+                    Ok(true)
+                });
+            }; for (pi, &w) in post_proj.iter_mut().zip(&win_flags) { if w && let Some(e) = select_item_expr_mut(pi) { rewrite_ge(e); } }
+            for o in eff_ov.iter_mut().flatten() { rewrite_ge(&mut o.expr); }
+        }
+        let (c, mut or, mut os, orig_coercs, _) = Box::pin(qe.group_agg((&agg_sel, rge, with_rollup, rows, scope), (None, exp_al))).await?;
+        for (i, (&w, it)) in win_flags.iter().zip(&sel.projection).enumerate() {
+            if let Si::ExprWithAlias { expr: pe, alias } = it && let Some(sb) = try_resolve_col(pe, scope).and_then(|ci| scope.bindings.get(ci))
+                && eq_ci(&ident_name(alias), &sb.col_name) && let Some(ob) = os.bindings.get_mut(i) && ob.table_alias.is_none()
+            { ob.table_alias = sb.table_alias.clone(); }
+            if !w && let Some(cm) = c.get(i) {
+                let synth = format!("__grp_out_{i}"); if let Si::ExprWithAlias { expr: pe, alias } = it
+                    && grp_col_cis.iter().any(|(gci, gn)| { eq_ci(&ident_name(alias), gn) && try_resolve_col(pe, scope) != Some(*gci) })
+                    && let Some(ob) = os.bindings.get_mut(i)
+                { ob.col_name = synth.clone(); } else {
+                    let col = os.bindings.get(i).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+                    os.bindings.push(col_bind(None, synth.clone(), i, col));
+                }
+                post_proj[i] = Si::ExprWithAlias { expr: E::Identifier(Ident::new(synth)), alias: Ident::new(&cm.name) };
+            }
+        }
+        Box::pin(qe.hoist_win(&mut post_proj, oa, in_sets)).await?; let mut pt = vec![Dt::Double; c.len()];
+        evaluate_windows(&mut post_proj, &mut or, &mut os, &mut pt, ctx.qos)?;
+        let (in_or, pre_or) = if eff_ov.is_some() { (Cow::Borrowed(or.as_slice()), Some(or.as_slice())) } else { (Cow::Owned(or), None) };
+        let (wc, wor, mut wos, mut wcoercs) = Box::pin(qe.project(&post_proj, (in_or, &os, &pt), oa)).await?;
+        for (i, b) in wos.bindings.iter_mut().enumerate() {
+            if win_flags.get(i) == Some(&false) && let (Some(d), Some(&s)) = (wcoercs.get_mut(i), orig_coercs.get(i))
+            { *d = s; }
+            if b.table_alias.is_none() { b.table_alias = os.bindings.get(i).and_then(|ob| ob.table_alias.clone()); }
+        }
+        let wcols = scope_colls(&wos);
+        let res = finish_sel_rows(ctx, eff_ov.as_deref(), (wor, None), (&os, pre_or, &wos, &wcols, exp_al), page)?;
+        Ok((wc, res, wcols, wcoercs))
     }
     async fn enrich_select_columns(
         ctx: &Ctx<'_>,

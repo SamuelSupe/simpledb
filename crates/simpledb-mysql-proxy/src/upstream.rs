@@ -303,6 +303,7 @@ pub struct QueryReq<'a> {
     pub lock_wait_timeout_ms: Option<u64>,
     pub group_concat_max_len: Option<u64>,
     pub conn_id: Option<u32>,
+    pub client_host: Option<&'a str>,
     pub sql: &'a str,
     pub params: &'a [Datum],
     pub is_read_only: bool,
@@ -330,6 +331,8 @@ pub(crate) struct SessionConfigReq {
     pub group_concat_max_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conn_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub character_set_client: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1112,6 +1115,7 @@ impl UpstreamClient {
                 lock_wait_timeout_ms: r.lock_wait_timeout_ms,
                 group_concat_max_len: r.group_concat_max_len,
                 conn_id: r.conn_id,
+                client_host: r.client_host,
                 sql: r.sql,
                 params: r.params,
                 is_read_only: r.is_read_only,
@@ -1704,6 +1708,12 @@ impl UpstreamClient {
         }
         if let Some(cid) = r.conn_id {
             h.insert("x-db-conn-id", u64_hdr(u64::from(cid)));
+        }
+        if let Some(host) = r.client_host
+            && !host.is_empty()
+            && let Ok(hv) = HeaderValue::from_str(host)
+        {
+            h.insert("x-db-client-host", hv);
         }
         Ok(h)
     }

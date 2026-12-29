@@ -20,7 +20,7 @@ macro_rules! sem {
 /// into authentic MySQL `SIGNAL SQLSTATE '<state>' [SET MESSAGE_TEXT = ..., MYSQL_ERRNO = ...]`
 /// so `SHOW CREATE TRIGGER`, `SHOW TRIGGERS`, `INFORMATION_SCHEMA.TRIGGERS`, and `mysqldump`
 /// never leak internal procedure names.
-pub(crate) fn format_trigger_body_mysql(body_sql: &str) -> String {
+pub fn format_trigger_body_mysql(body_sql: &str) -> String {
     fn strip_one_outer_paren(s: &str) -> &str {
         let t = s.trim();
         let b = t.as_bytes();

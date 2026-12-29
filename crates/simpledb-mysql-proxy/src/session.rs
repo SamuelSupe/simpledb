@@ -397,6 +397,7 @@ impl ConnState {
             group_concat_max_len: (self.vars.group_concat_max_len != 1024)
                 .then_some(self.vars.group_concat_max_len),
             conn_id: Some(self.vars.conn_id),
+            client_host: Some(self.peer_ip.as_str()),
             sql,
             params,
             is_read_only: ro,
@@ -478,6 +479,7 @@ impl ConnState {
             innodb_lock_wait_timeout: Some(self.vars.lock_wait_timeout_secs),
             group_concat_max_len: Some(self.vars.group_concat_max_len),
             conn_id: Some(self.vars.conn_id),
+            client_host: Some(self.peer_ip.clone()),
             character_set_client: Some(self.vars.effective_charset_client().to_owned()),
             character_set_connection: Some(self.vars.effective_charset_connection().to_owned()),
             character_set_results: Some(
@@ -802,7 +804,10 @@ impl ConnState {
                 .post_typed_on::<(), SessionResp>(
                     target_ep.as_ref(),
                     "/v1/sessions",
-                    &[("x-db-durability", "sync")],
+                    &[
+                        ("x-db-durability", "sync"),
+                        ("x-db-client-host", self.peer_ip.as_str()),
+                    ],
                     None,
                     None,
                 )
@@ -813,7 +818,10 @@ impl ConnState {
                 .up
                 .post_typed_native_failover::<(), SessionResp>(
                     "/v1/sessions",
-                    &[("x-db-durability", "sync")],
+                    &[
+                        ("x-db-durability", "sync"),
+                        ("x-db-client-host", self.peer_ip.as_str()),
+                    ],
                     None,
                     None,
                     None,
@@ -826,7 +834,10 @@ impl ConnState {
                 .post_typed_on::<(), SessionResp>(
                     None,
                     "/v1/sessions",
-                    &[("x-db-durability", "sync")],
+                    &[
+                        ("x-db-durability", "sync"),
+                        ("x-db-client-host", self.peer_ip.as_str()),
+                    ],
                     None,
                     None,
                 )
@@ -1531,6 +1542,7 @@ impl ConnState {
                         innodb_lock_wait_timeout: staged.innodb_lock_wait_timeout,
                         group_concat_max_len: staged.group_concat_max_len,
                         conn_id: Some(self.vars.conn_id),
+                        client_host: Some(self.peer_ip.clone()),
                         character_set_client: staged.character_set_client.clone(),
                         character_set_connection: staged.character_set_connection.clone(),
                         character_set_results: staged.character_set_results.clone(),

@@ -430,6 +430,8 @@ proptest! {
             ),
         ];
         let both_ascii = haystack.is_ascii() && needle.is_ascii();
+        let has_ctrl = haystack.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || needle.bytes().any(|b| b < 0x20 || b == 0x7F);
         for (cond, oracle) in preds {
             let p = [RawColPred { col_idx: 0, cond: cond.clone() }];
             let m = eval_raw_row_preds_exact(&raw, &p, 0).unwrap();
@@ -437,8 +439,14 @@ proptest! {
                 RawMatch::ExactMatch => prop_assert!(oracle, "False ExactMatch for haystack={haystack:?}, cond={cond:?}"),
                 RawMatch::Reject => prop_assert!(!oracle, "Bug B3 False Reject for haystack={haystack:?}, cond={cond:?}"),
                 RawMatch::NeedsFallback => {
-                    // NeedsFallback is ONLY allowed when ascii_ci is true and non-ASCII bytes are present!
-                    prop_assert!(ascii_ci && !both_ascii, "Unexpected NeedsFallback on ASCII/binary string: haystack={haystack:?}, cond={cond:?}");
+                    // NeedsFallback is ONLY allowed when ascii_ci is true and either non-ASCII
+                    // bytes are present, or StrCmp encounters ASCII control bytes (< 0x20 / 0x7F)
+                    // which are primary-ignorable under UCA 9.0.0 collations.
+                    let is_str_cmp = matches!(cond, RawPredCond::StrCmp { .. });
+                    prop_assert!(
+                        ascii_ci && (!both_ascii || (is_str_cmp && has_ctrl)),
+                        "Unexpected NeedsFallback on ASCII/binary string: haystack={haystack:?}, cond={cond:?}"
+                    );
                 }
             }
         }

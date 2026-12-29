@@ -21,6 +21,7 @@ hdrs! {
     HDR_LOCK_WAIT_TIMEOUT_MS = "x-db-lock-wait-timeout-ms",
     HDR_GROUP_CONCAT_MAX_LEN = "x-db-group-concat-max-len",
     HDR_CONN_ID = "x-db-conn-id",
+    HDR_CLIENT_HOST = "x-db-client-host",
     HDR_ROWS_CHANGED = "x-db-rows-changed",
     HDR_TX_COMMITTED_IMPLICITLY = "x-db-tx-committed-implicitly",
     HDR_WARNINGS = "x-db-warnings",
@@ -57,7 +58,7 @@ dto! {
     pub struct QueryRequest { pub sql: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub database: Option<String>, pub tx_id: Option<String>, #[serde(default)] pub begin_tx: Option<BeginTxRequest>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct PrepareRequest { pub sql: String, pub name: Option<String>, pub database: Option<String>, #[serde(default)] pub describe_only: bool }
     pub struct PrepareResponse { pub stmt_id: String, pub database: String, pub param_count: usize, pub statement_kind: String, pub created_at_unix: u64, pub exec_count: u64, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub columns: Vec<ColumnMeta> }
-    #[derive(Default)] #[serde(default)] pub struct SessionConfigRequest { pub sql_mode: Option<String>, pub foreign_key_checks: Option<bool>, pub time_zone: Option<String>, pub innodb_lock_wait_timeout: Option<u64>, pub group_concat_max_len: Option<u64>, pub conn_id: Option<u32>, pub character_set_client: Option<String>, pub character_set_connection: Option<String>, pub character_set_results: Option<String>, pub collation_connection: Option<String> }
+    #[derive(Default)] #[serde(default)] pub struct SessionConfigRequest { pub sql_mode: Option<String>, pub foreign_key_checks: Option<bool>, pub time_zone: Option<String>, pub innodb_lock_wait_timeout: Option<u64>, pub group_concat_max_len: Option<u64>, pub conn_id: Option<u32>, pub client_host: Option<String>, pub character_set_client: Option<String>, pub character_set_connection: Option<String>, pub character_set_results: Option<String>, pub collation_connection: Option<String> }
     pub struct ExecutePreparedRequest { pub stmt_id: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub tx_id: Option<String>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct UpsertRoleRequest { pub name: String, #[serde(default)] pub grants: Vec<RbacGrant> }
     pub struct AuthMeResponse { pub authenticated: bool, pub principal: String, pub tenant: String, pub role: ApiKeyRole, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub is_admin: bool }
@@ -118,7 +119,7 @@ summary_impls! {
         Self { name: s.name.clone(), columns, primary_key: if s.has_implicit_rowid { vec![] } else { s.primary_key.clone() }, has_implicit_rowid: s.has_implicit_rowid, indexes: s.indexes.iter().map(IndexSchemaSummary::from_def).collect(), foreign_keys: s.foreign_keys.iter().map(ForeignKeySchemaSummary::from_def).collect(), check_constraints: s.check_constraints.iter().map(CheckConstraintSummary::from_def).collect(), ddl: s.show_create_table() }
     }
     ViewSchemaSummary => fn from_schema(v: &ViewSchema) { Self { name: v.name.clone(), columns: v.columns.clone(), query_sql: v.query_sql.clone(), ddl: format_view_ddl(v) } }
-    TriggerSchemaSummary => fn from_schema(t: &TriggerSchema) { Self { name: t.name.clone(), table_name: t.table_name.clone(), timing: t.timing, event: t.event, body_sql: t.body_sql.clone() } }
+    TriggerSchemaSummary => fn from_schema(t: &TriggerSchema) { Self { name: t.name.clone(), table_name: t.table_name.clone(), timing: t.timing, event: t.event, body_sql: simpledb_sql::triggers::format_trigger_body_mysql(&t.body_sql) } }
     TenantSummary => fn from_meta(m: &TenantMeta, approx_storage_bytes: u64) {
         let api_keys = m.api_keys.iter().map(|k| ApiKeySummary { key_id: k.key_id.clone(), role: k.role, created_at_unix: k.created_at_unix, rbac_roles: k.rbac_roles.clone(), grants: k.grants.clone() }).collect();
         Self { tenant_id: m.tenant_id, slug: m.slug.clone(), status: m.status, quota: m.quota.clone(), api_keys, approx_storage_bytes, created_at_unix: m.created_at_unix, rbac_roles: m.rbac_roles.clone() }

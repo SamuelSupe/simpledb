@@ -665,10 +665,38 @@ mod tests {
         let dec = simpledb_common::codec::decode_binary_multi_resp_v2(&raw_sdm2).unwrap();
         assert_eq!(dec.results.len(), 2);
         assert_eq!(dec.results[0].rows_affected, 1);
+        assert_eq!(dec.results[0].rows_changed, Some(0));
         assert_eq!(dec.results[1].rows[0][0], simpledb_common::Datum::String("abcd,".into()));
 
+        // Stateless `/v1/tx/batch` (no session headers) also harvests per-statement rows_changed & warnings in SDM2.
+        let stateless_batch = client
+            .post(format!("{base}/v1/tx/batch"))
+            .header("accept", WIRE_MULTI_BIN_CONTENT_TYPE_V2)
+            .json(&serde_json::json!({
+                "statements": [
+                    {"sql": "UPDATE bm_t SET v = 10 WHERE id = 1"},
+                    {"sql": "INSERT IGNORE INTO bm_t VALUES (1, 99)"},
+                    {"sql": "UPDATE bm_t SET v = 20 WHERE id = 1"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stateless_batch.status(), 200);
+        let dec_sl = simpledb_common::codec::decode_binary_multi_resp_v2(&stateless_batch.bytes().await.unwrap()).unwrap();
+        assert_eq!(dec_sl.results.len(), 3);
+        assert_eq!(dec_sl.results[0].rows_affected, 1);
+        assert_eq!(dec_sl.results[0].rows_changed, Some(0));
+        assert_eq!(dec_sl.results[1].rows_affected, 0);
+        assert!(
+            !dec_sl.results[1].warnings.is_empty(),
+            "INSERT IGNORE duplicate in stateless /v1/tx/batch must emit warning in SDM2"
+        );
+        assert_eq!(dec_sl.results[2].rows_affected, 1);
+        assert_eq!(dec_sl.results[2].rows_changed, Some(1));
+
         // 4. `/v1/sessions/{id}/config`: atomic validation (bad charset+collation rejects without partial apply)
-        //    and valid config applies sql_mode + collation_connection cleanly.
+        //    and valid config applies sql_mode, independent charsets, collation_connection, and client_host cleanly.
         let s_resp: serde_json::Value = client
             .post(format!("{base}/v1/sessions"))
             .json(&serde_json::json!({}))
@@ -696,10 +724,11 @@ mod tests {
             .post(format!("{base}/v1/sessions/{sid}/config"))
             .json(&serde_json::json!({
                 "sql_mode": "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES",
-                "character_set_client": "utf8mb4",
+                "character_set_client": "latin1",
                 "character_set_connection": "utf8mb4",
-                "character_set_results": "utf8mb4",
-                "collation_connection": "utf8mb4_bin"
+                "character_set_results": "ascii",
+                "collation_connection": "utf8mb4_bin",
+                "client_host": "10.20.30.40"
             }))
             .send()
             .await
@@ -717,6 +746,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(coll_q["rows"][0][1], "utf8mb4_bin");
+        let cs_client_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-session-id", sid)
+            .json(&serde_json::json!({"sql": "SHOW VARIABLES LIKE 'character_set_client'"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cs_client_q["rows"][0][1], "latin1");
+        let cs_res_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-session-id", sid)
+            .json(&serde_json::json!({"sql": "SHOW VARIABLES LIKE 'character_set_results'"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cs_res_q["rows"][0][1], "ascii");
         let mode_q: serde_json::Value = client
             .post(format!("{base}/v1/query"))
             .header("x-db-session-id", sid)
@@ -728,6 +779,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode_q["rows"][0][1], "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES");
+        let user_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-session-id", sid)
+            .json(&serde_json::json!({"sql": "SELECT USER(), CURRENT_USER()"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(user_q["rows"][0][0], "anonymous@10.20.30.40");
+        assert_eq!(user_q["rows"][0][1], "anonymous@%");
+
+        // 5. `/v1/prepare` uses the AST + Schema Binder (validates columns with 1054 and expands info_schema).
+        let bad_col = client
+            .post(format!("{base}/v1/prepare"))
+            .json(&serde_json::json!({"sql": "SELECT nonexistent_col FROM bm_t", "describe_only": true}))
+            .send()
+            .await
+            .unwrap();
+        assert!(!bad_col.status().is_success());
+        let bad_col_v: serde_json::Value = bad_col.json().await.unwrap();
+        assert_eq!(bad_col_v["error"]["code"], 1054);
+
+        let ok_prep = client
+            .post(format!("{base}/v1/prepare"))
+            .json(&serde_json::json!({"sql": "SELECT id + 1 AS next_id, v FROM bm_t WHERE id = ?", "describe_only": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_prep.status(), 201);
+        let ok_prep_v: serde_json::Value = ok_prep.json().await.unwrap();
+        assert_eq!(ok_prep_v["param_count"], 1);
+        assert_eq!(ok_prep_v["columns"][0]["name"], "next_id");
+        assert_eq!(ok_prep_v["columns"][0]["type"], "BIGINT");
+        assert_eq!(ok_prep_v["columns"][1]["name"], "v");
+        assert_eq!(ok_prep_v["columns"][1]["type"], "INT");
 
         node.shutdown().await;
     }

@@ -2204,13 +2204,27 @@ fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
         _ => Err(unsup(format!("unsupported SQL function '{n}'"))),
     }
 }
-fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
-    let (name, ae) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args)); let ev = |e: &Expr| eval_expr(e, row, scope);
-    m! { name.as_str() => "__SMDB_COL_CI" if (1..=2).contains(&ae.len()) => return ev(ae[0]),
-        "__SMDB_JSONB" if ae.len() == 1 => ret_if!(let D::Bytes(b) = ev(ae[0])? => Ok(D::Jsonb(Jsonb::from_bytes(b)?))),
-        "__SMDB_IN_SET" => if let Some((t, set, neg)) = parse_in_set_fn(func) {
-            let eff = comb_ci(expr_ci(t, scope), (set.collation, set.coercibility)).0; return Ok(set.eval(&ev(t)?, neg, eff));
-        }, "__SMDB_TUPLE_IN_SET" if ae.len() == 3 => {
+#[inline(never)]
+fn eval_smdb_internal_fn(
+    name: &str,
+    func: &Function,
+    ae: &[&Expr],
+    row: &[D],
+    scope: &RowScope,
+) -> Option<DbResult<D>> {
+    let ev = |e: &Expr| eval_expr(e, row, scope);
+    match name {
+        "__SMDB_COL_CI" if (1..=2).contains(&ae.len()) => Some(ev(ae[0])),
+        "__SMDB_JSONB" if ae.len() == 1 => match ev(ae[0]) {
+            Ok(D::Bytes(b)) => Some(Jsonb::from_bytes(b).map(D::Jsonb)),
+            Err(e) => Some(Err(e)),
+            Ok(_) => None,
+        },
+        "__SMDB_IN_SET" => parse_in_set_fn(func).map(|(t, set, neg)| {
+            let eff = comb_ci(expr_ci(t, scope), (set.collation, set.coercibility)).0;
+            Ok(set.eval(&ev(t)?, neg, eff))
+        }),
+        "__SMDB_TUPLE_IN_SET" if ae.len() == 3 => {
             if let (Expr::Tuple(lhs_exprs), Expr::Value(id_vw), neg_e) = (ae[0], ae[1], ae[2])
                 && let Value::Number(id_s, _) = &id_vw.value
                 && let Some(set) = id_s.parse().ok().and_then(lookup_tuple_in_set)
@@ -2219,30 +2233,56 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
                 let mut lvals = Vec::with_capacity(lhs_exprs.len());
                 let mut lcolls = Vec::with_capacity(lhs_exprs.len());
                 for e in lhs_exprs {
-                    lvals.push(ev(e)?);
+                    match ev(e) {
+                        Ok(v) => lvals.push(v),
+                        Err(err) => return Some(Err(err)),
+                    }
                     lcolls.push(expr_ci(e, scope));
                 }
-                return Ok(set.eval(&lvals, &lcolls, neg));
+                return Some(Ok(set.eval(&lvals, &lcolls, neg)));
             }
-        }, "__SMDB_QUANT" if ae.len() == 4 => {
+            None
+        }
+        "__SMDB_QUANT" if ae.len() == 4 => {
             if let (Expr::Value(op_vw), Expr::Value(id_vw), is_all_e) = (ae[1], ae[2], ae[3])
                 && let (Value::SingleQuotedString(os), Value::Number(id_s, _)) = (&op_vw.value, &id_vw.value)
                 && let Some(set) = id_s.parse().ok().and_then(lookup_in_set)
             {
                 let op = match os.as_str() {
                     "=" => BO::Eq, "<>" => BO::NotEq, "<" => BO::Lt, "<=" => BO::LtEq, ">" => BO::Gt, ">=" => BO::GtEq,
-                    _ => return Err(unsup(format!("quantified operator {os}"))),
+                    _ => return Some(Err(unsup(format!("quantified operator {os}")))),
                 };
                 let is_all = matches!(is_all_e, Expr::Value(v) if v.value == Value::Boolean(true));
                 let eff = comb_ci(expr_ci(ae[0], scope), (set.collation, set.coercibility)).0;
-                return set.eval_quantified(&ev(ae[0])?, &op, is_all, eff);
+                return Some(ev(ae[0]).and_then(|v| set.eval_quantified(&v, &op, is_all, eff)));
             }
-        }, "IF" => {
-            ret_if!(ae.len() < 3 => Err(sem("IF requires at least 3 arguments"))); return ev(ae[iff!(ev(ae[0])?.as_bool() == Some(true) => 1 => 2)]);
-        }, "IFNULL" => {
+            None
+        }
+        _ => None,
+    }
+}
+
+fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
+    let (name, ae) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
+    if name.starts_with("__SMDB_")
+        && let Some(res) = eval_smdb_internal_fn(&name, func, &ae, row, scope)
+    {
+        return res;
+    }
+    match name.as_str() {
+        "IF" => {
+            ret_if!(ae.len() < 3 => Err(sem("IF requires at least 3 arguments")));
+            return eval_expr(ae[iff!(eval_expr(ae[0], row, scope)?.as_bool() == Some(true) => 1 => 2)], row, scope);
+        }
+        "IFNULL" => {
             ret_if!(ae.len() < 2 => Err(sem("IFNULL requires at least 2 arguments")));
-            return ev(ae[0]).and_then(|a| iff!(a.is_null() => ev(ae[1]) => Ok(a)));
-        }, "COALESCE" => return ae.iter().try_fold(D::Null, |a, &e| iff!(a.is_null() => ev(e) => Ok(a))), _ => {},
+            let a = eval_expr(ae[0], row, scope)?;
+            return iff!(a.is_null() => eval_expr(ae[1], row, scope) => Ok(a));
+        }
+        "COALESCE" => {
+            return ae.iter().try_fold(D::Null, |a, &e| iff!(a.is_null() => eval_expr(e, row, scope) => Ok(a)));
+        }
+        _ => {}
     }
     if let Some(res) = crate::mysql_funcs::try_eval_special_fn(&name, &ae, row, scope) {
         if name == "JSON_VALUE" && let FunctionArguments::List(ref l) = func.args {
@@ -2255,15 +2295,30 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         }
         return res;
     }
-    let mut args = Vec::with_capacity(ae.len()); let mut arg_bytes = 0usize; for &e in &ae {
-        let v = ev(e)?; arg_bytes = arg_bytes.saturating_add(datum_eval_bytes(&v)); if arg_bytes > MAX_FN_ARGS_BYTES {
+    let mut args = Vec::with_capacity(ae.len());
+    let mut arg_bytes = 0usize;
+    for &e in &ae {
+        let v = eval_expr(e, row, scope)?;
+        arg_bytes = arg_bytes.saturating_add(datum_eval_bytes(&v));
+        if arg_bytes > MAX_FN_ARGS_BYTES {
             return Err(DbError::QueryLimitExceeded(format!("{name} arguments exceed max memory ({MAX_FN_ARGS_BYTES} bytes)")));
         }
         args.push(v);
     }
-    let micros = || { crate::qos::STATEMENT_MICROS.try_with(|&u| u).unwrap_or_else(|_| Utc::now().timestamp_micros()) }; let n = name.as_str();
+    eval_eager_function(&name, func, args, &ae, scope)
+}
+
+#[inline(never)]
+fn eval_eager_function(
+    n: &str,
+    func: &Function,
+    args: Vec<D>,
+    ae: &[&Expr],
+    scope: &RowScope,
+) -> DbResult<D> {
+    let micros = || { crate::qos::STATEMENT_MICROS.try_with(|&u| u).unwrap_or_else(|_| Utc::now().timestamp_micros()) };
     m! { n => "JSON_MERGE_PRESERVE" | "JSON_PRETTY" | "JSON_ARRAY_INSERT" | "JSON_STORAGE_SIZE" =>
-            crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
+            crate::mysql_funcs::eval_extended_fn(n, &args, ae, scope),
         n if n.starts_with("JSON_") || n == "__JSON_MEMBER_OF" => eval_json_fn(n, &args),
         "VERSION" => iff!(matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty())
             => Ok(D::String(crate::info_schema::MYSQL_VERSION.into())) => Err(sem("VERSION takes no arguments"))),
@@ -2382,9 +2437,9 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         }, "UNIX_TIMESTAMP" => {
             crate::mysql_funcs::eval_unix_timestamp_tz_spec(args.first(), &crate::session::time_zone())
         }, "GREATEST" | "LEAST" => {
-            ret_if!(args.iter().any(D::is_null)); let (c, it) = (try_fold_ci(&ae, scope)?.0, args.into_iter());
+            ret_if!(args.iter().any(D::is_null)); let (c, it) = (try_fold_ci(ae, scope)?.0, args.into_iter());
             let f = |a: &D, b: &D| cmp_d(a, b, c); Ok(iff!(n == "GREATEST" => it.max_by(f) => it.min_by(f)).unwrap_or(D::Null))
-        }, _ => crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
+        }, _ => crate::mysql_funcs::eval_extended_fn(n, &args, ae, scope),
     }
 }
 #[path = "mysql_expr.rs"]

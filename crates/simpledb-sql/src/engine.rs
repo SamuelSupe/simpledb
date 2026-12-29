@@ -1379,106 +1379,126 @@ impl SqlEngine {
         self.execute_batch_tx_with_idem_timeout_receipt(t, db, iso, dur, stmts, to_ms, idem, None).await;
     #[allow(clippy::too_many_arguments)]
     execute_batch_tx_with_idem_timeout_receipt(to_ms: Option<u64>, idem: BatchIdem, receipt_id: Option<String>) => {
-        self.check_writable(t)?;
-        let mut idem = idem;
-        let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
-        let max_to = clamp_to(t, to_ms, None);
-        let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
-            tenant_id: t.tenant_id,
-            tenant_slug: t.tenant_slug.clone(),
-            database: db.to_owned(),
-            principal: t.principal.clone(),
-            session_id: None,
-            tx_id: None,
-            trace_id: crate::qos::current_trace_id(),
-            sql: format!("<tx batch {} statements>", stmts.len()),
-        });
-        let batch_deadline = Instant::now().checked_add(max_to).unwrap_or_else(Instant::now);
-        for att in 0..16u32 {
-            if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(E::QueryCancelled("query execution was interrupted".into()));
-            }
-            let rem = remaining_time(batch_deadline)?;
-            let qos = QueryQos::new_with_global(t, rem, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget())
-                .with_cancel(aq.cancel.clone());
-            aq.attach_mem(qos.mem_tracker());
-            let mut tx = self.begin_eph(t, iso)?;
-            if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
-            let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
-            if stmts.len() >= 2 && stmts.len() <= 4 {
-                let ep = self.eng.tenant_catalog_meta(t.tenant_id).0;
-                let mut pkeys = Vec::with_capacity(stmts.len());
+        crate::session::scope_stateless_meta(Arc::default(), async move {
+            self.check_writable(t)?;
+            let mut idem = idem;
+            let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
+            let max_to = clamp_to(t, to_ms, None);
+            let aq = self.active_queries.register(crate::qos::ActiveQueryMeta {
+                tenant_id: t.tenant_id,
+                tenant_slug: t.tenant_slug.clone(),
+                database: db.to_owned(),
+                principal: t.principal.clone(),
+                session_id: active_session_id(None).map(|id| id.to_string()),
+                tx_id: None,
+                trace_id: crate::qos::current_trace_id(),
+                sql: format!("<tx batch {} statements>", stmts.len()),
+            });
+            let batch_deadline = Instant::now().checked_add(max_to).unwrap_or_else(Instant::now);
+            for att in 0..16u32 {
+                if aq.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(E::QueryCancelled("query execution was interrupted".into()));
+                }
+                let rem = remaining_time(batch_deadline)?;
+                let qos = QueryQos::new_with_global(t, rem, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget())
+                    .with_cancel(aq.cancel.clone());
+                aq.attach_mem(qos.mem_tracker());
+                let mut tx = self.begin_eph(t, iso)?;
+                if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
+                let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
+                if stmts.len() >= 2 && stmts.len() <= 4 {
+                    let ep = self.eng.tenant_catalog_meta(t.tenant_id).0;
+                    let mut pkeys = Vec::with_capacity(stmts.len());
+                    for (sql, p_orig) in &stmts {
+                        let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
+                        let (eff_sql, eff_p): (&str, &[Datum]) = match &normalized {
+                            Some((s, ps)) => (s.as_str(), ps.as_slice()),
+                            None => (sql.as_str(), p_orig.as_slice()),
+                        };
+                        if let Ok(pl) = self.parse_cached(eff_sql)
+                            && let Some(tpl) = pl.3.as_ref()
+                            && let Some(rk) = ex::fast_write::extract_fast_pk_row_key(
+                                tpl,
+                                t.tenant_id,
+                                ep,
+                                &cur_db,
+                                eff_p,
+                            )
+                        {
+                            pkeys.push(rk);
+                        }
+                    }
+                    if pkeys.len() >= 2 {
+                        let _ = self.eng.prefetch_points(&pkeys, snap).await;
+                    }
+                }
+                let mut res = Vec::with_capacity(stmts.len());
+                let mut attempt_err = None;
                 for (sql, p_orig) in &stmts {
+                    if let Err(e) = qos.check_deadline() { attempt_err = Some(e); break; }
                     let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
-                    let (eff_sql, eff_p): (&str, &[Datum]) = match &normalized {
-                        Some((s, ps)) => (s.as_str(), ps.as_slice()),
-                        None => (sql.as_str(), p_orig.as_slice()),
+                    let (eff_sql, mut p) = match normalized {
+                        Some((s, ps)) => (std::borrow::Cow::Owned(s), ps),
+                        None => (std::borrow::Cow::Borrowed(sql.as_str()), p_orig.clone()),
                     };
-                    if let Ok(pl) = self.parse_cached(eff_sql)
-                        && let Some(tpl) = pl.3.as_ref()
-                        && let Some(rk) = ex::fast_write::extract_fast_pk_row_key(
-                            tpl,
-                            t.tenant_id,
-                            ep,
-                            &cur_db,
-                            eff_p,
-                        )
-                    {
-                        pkeys.push(rk);
+                    let mut plan = match self.parse_cached(&eff_sql) { Ok(pl) => pl, Err(e) => { attempt_err = Some(e); break; } };
+                    let disp = match check_single(&plan, bm) {
+                        Ok(true) => match crate::dist_plan::check_parsed_not_internal_gidx(&plan.0).and_then(|_| self.dispatch_prep(t, &cur_db, false, &plan, &p)) {
+                            Ok(d) => d, Err(e) => { attempt_err = Some(e); break; }
+                        },
+                        Ok(false) => Some(None),
+                        Err(e) => { attempt_err = Some(e); break; }
+                    };
+                    let out = match disp {
+                        Some(None) => ExecutionOutput::empty_ok(snap),
+                        other => {
+                            let mut eff_db = cur_db.clone();
+                            if let Some(Some((e, b))) = other { e.6.fetch_add(1, Relaxed); (p, eff_db, plan) = (b, e.1.clone(), e.3.clone()); }
+                            if let Err(e) = crate::dist_plan::check_parsed_not_internal_gidx(&plan.0) { attempt_err = Some(e); break; }
+                            if plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
+                            let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
+                            let to = match remaining_time(qos.deadline) { Ok(r) => r.min(sm), Err(e) => { attempt_err = Some(e); break; } };
+                            let is_show_warnings = matches!(plan.0.extra_command, Some(XC::ShowWarnings { .. }))
+                                || matches!(plan.0.statements.first(), Some(St::ShowVariable { variable })
+                                    if variable.iter().any(|i| i.value.eq_ignore_ascii_case("WARNINGS") || i.value.eq_ignore_ascii_case("ERRORS")));
+                            if !is_show_warnings {
+                                crate::session::clear_warnings();
+                            }
+                            let _ = crate::session::take_rows_changed();
+                            let _ = crate::session::take_tx_committed_implicitly();
+                            let mut out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to, Some(&aq)).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };
+                            if out.rows_changed.is_none() {
+                                out.rows_changed = crate::session::take_rows_changed();
+                            }
+                            if !is_show_warnings && out.warnings.is_empty() {
+                                out.warnings = crate::session::get_warnings();
+                            }
+                            out.tx_committed_implicitly |= crate::session::take_tx_committed_implicitly();
+                            if let Err(e) = qos.try_alloc(out_mem_bytes(&out, false)) { attempt_err = Some(e); break; }
+                            if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
+                            out
+                        }
+                    };
+                    res.push(out);
+                }
+                if let Some(e) = attempt_err {
+                    tx.rollback();
+                    crate::session::clear_warnings();
+                    let _ = crate::session::take_rows_changed();
+                    let _ = crate::session::take_tx_committed_implicitly();
+                    if matches!(e, E::WriteConflict(_) | E::Deadlock) && att < 15 && Instant::now() < batch_deadline {
+                        tokio::time::sleep(Duration::from_millis(((att as u64 + 1) * 2).min(16))).await;
+                        continue;
                     }
+                    return Err(e);
                 }
-                if pkeys.len() >= 2 {
-                    let _ = self.eng.prefetch_points(&pkeys, snap).await;
-                }
+                let idm = idem.take().map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1))));
+                let lsn = simpledb_storage::engine::FINAL_TX.scope((), tx.commit(dur, idm)).await?;
+                res.iter_mut().for_each(|r| r.lsn = lsn);
+                return Ok((res, lsn));
             }
-            let mut res = Vec::with_capacity(stmts.len());
-            let mut attempt_err = None;
-            for (sql, p_orig) in &stmts {
-                if let Err(e) = qos.check_deadline() { attempt_err = Some(e); break; }
-                let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
-                let (eff_sql, mut p) = match normalized {
-                    Some((s, ps)) => (std::borrow::Cow::Owned(s), ps),
-                    None => (std::borrow::Cow::Borrowed(sql.as_str()), p_orig.clone()),
-                };
-                let mut plan = match self.parse_cached(&eff_sql) { Ok(pl) => pl, Err(e) => { attempt_err = Some(e); break; } };
-                let disp = match check_single(&plan, bm) {
-                    Ok(true) => match crate::dist_plan::check_parsed_not_internal_gidx(&plan.0).and_then(|_| self.dispatch_prep(t, &cur_db, false, &plan, &p)) {
-                        Ok(d) => d, Err(e) => { attempt_err = Some(e); break; }
-                    },
-                    Ok(false) => Some(None),
-                    Err(e) => { attempt_err = Some(e); break; }
-                };
-                let out = match disp {
-                    Some(None) => ExecutionOutput::empty_ok(snap),
-                    other => {
-                        let mut eff_db = cur_db.clone();
-                        if let Some(Some((e, b))) = other { e.6.fetch_add(1, Relaxed); (p, eff_db, plan) = (b, e.1.clone(), e.3.clone()); }
-                        if let Err(e) = crate::dist_plan::check_parsed_not_internal_gidx(&plan.0) { attempt_err = Some(e); break; }
-                        if plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
-                        let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
-                        let to = match remaining_time(qos.deadline) { Ok(r) => r.min(sm), Err(e) => { attempt_err = Some(e); break; } };
-                        let out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to, Some(&aq)).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };
-                        if let Err(e) = qos.try_alloc(out_mem_bytes(&out, false)) { attempt_err = Some(e); break; }
-                        if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
-                        out
-                    }
-                };
-                res.push(out);
-            }
-            if let Some(e) = attempt_err {
-                tx.rollback();
-                if matches!(e, E::WriteConflict(_) | E::Deadlock) && att < 15 && Instant::now() < batch_deadline {
-                    tokio::time::sleep(Duration::from_millis(((att as u64 + 1) * 2).min(16))).await;
-                    continue;
-                }
-                return Err(e);
-            }
-            let idm = idem.take().map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1))));
-            let lsn = simpledb_storage::engine::FINAL_TX.scope((), tx.commit(dur, idm)).await?;
-            res.iter_mut().for_each(|r| r.lsn = lsn);
-            return Ok((res, lsn));
-        }
-        unreachable!()
+            unreachable!()
+        }).await
     }; }
 }
 

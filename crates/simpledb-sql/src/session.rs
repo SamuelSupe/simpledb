@@ -1899,6 +1899,10 @@ fn parse_sql_mode(value: &str) -> DbResult<(String, u32, bool)> {
     Ok((norm.join(","), bits, div_null))
 }
 
+pub fn validate_sql_mode(value: &str) -> DbResult<()> {
+    parse_sql_mode(value).map(|_| ())
+}
+
 pub fn set_mode(value: &str) -> DbResult<()> {
     let (canonical, bits, div_null) = parse_sql_mode(value)?;
     with_s(|_, sess, _, slot| {

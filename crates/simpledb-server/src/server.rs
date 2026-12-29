@@ -1132,10 +1132,6 @@ afns! {
             };
             (k, Box::new(fmt) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>)
         });
-        // WAVEB_HOOK: in `crates/simpledb-sql/src/engine.rs` (`execute_batch_tx_with_idem_timeout_receipt`),
-        // harvest `out.rows_changed = take_rows_changed()`, `out.warnings = get_warnings()`, and
-        // `out.tx_committed_implicitly |= take_tx_committed_implicitly()` per statement so `/v1/tx/batch`
-        // SDM2 sub-results also carry per-statement `rows_changed` & warnings (not only `/v1/query`).
         let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sess_id, idem_fmt, client_tx_store).await {
             Ok(r) => r,
             Err(e) => {
@@ -1219,11 +1215,16 @@ macro_rules! tenant_ep {
     )*};
 }
 tenant_ep! {
-    open_sql_session(Some(1), body: Body) -> |s, _h, tr| {
+    open_sql_session(Some(1), body: Body) -> |s, h, tr| {
         // Clients send either no body or an empty object. Dropping an unread
         // HTTP/1 body can close the connection before the next SQL request.
         if let Err(status) = read_body_limited(body, s.max_query_body_bytes).await { return Ok(map_body_read_err(status, s.max_query_body_bytes)); }
-        Json(json!({"session_id": tr.rt.sql.sessions.open(&tr.tenant)?})).into_response()
+        let client_host = parse_client_host_hdr(&h)?;
+        let sid = tr.rt.sql.sessions.open(&tr.tenant)?;
+        if let Some(host) = client_host {
+            tr.rt.sql.sessions.set_client_host(&tr.tenant, sid, Some(host))?;
+        }
+        Json(json!({"session_id": sid})).into_response()
     }
     close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.close_session(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
     handle_session_config(Some(1), Path(id): Path<Uuid>, body: Body) -> |s, _h, tr| {
@@ -1236,17 +1237,7 @@ tenant_ep! {
         // Verify session exists and belongs to caller before applying anything.
         let _ = tr.rt.sql.sessions.conn_id(&tr.tenant, id)?;
         if let Some(ref mode) = req.sql_mode {
-            // WAVEB_HOOK: after merging `fix-sql-binder-meta`, this can call `tr.rt.sql.sessions.set_mode(&tr.tenant, id, mode)?` directly!
-            // Parameterized execution avoids SQL string interpolation completely.
-            let opts = QueryRequestOpts { session_id: Some(id), ..Default::default() };
-            if let Err(e) = tr.rt.sql.execute(
-                &tr.tenant,
-                opts,
-                "SET sql_mode = ?",
-                &[simpledb_common::Datum::String(mode.clone())],
-            ).await {
-                return Ok(tr.err_resp(&s, "simpledb.session_config", e));
-            }
+            tr.rt.sql.sessions.set_mode(&tr.tenant, id, mode)?;
         }
         if let Some(ref tz) = req.time_zone {
             tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?;
@@ -1263,18 +1254,22 @@ tenant_ep! {
         if let Some(cid) = req.conn_id {
             tr.rt.sql.sessions.set_conn_id(&tr.tenant, id, u64::from(cid))?;
         }
-        // WAVEB_HOOK: after merging `fix-sql-binder-meta`, replace `set_collation_connection` below with:
-        //   tr.rt.sql.sessions.set_charset_vars(
-        //       &tr.tenant,
-        //       id,
-        //       validated.cs_client.as_deref(),
-        //       validated.cs_conn.as_deref(),
-        //       validated.cs_results.as_deref(),
-        //       validated.coll_conn,
-        //   )?;
-        if let Some(coll) = validated.coll_conn {
-            let cs = validated.cs_conn.as_deref().unwrap_or_else(|| coll.charset());
-            tr.rt.sql.sessions.set_collation_connection(&tr.tenant, id, cs, coll)?;
+        if let Some(host_opt) = validated.client_host {
+            tr.rt.sql.sessions.set_client_host(&tr.tenant, id, host_opt)?;
+        }
+        if validated.cs_client.is_some()
+            || validated.cs_conn.is_some()
+            || validated.cs_results.is_some()
+            || validated.coll_conn.is_some()
+        {
+            tr.rt.sql.sessions.set_charset_vars(
+                &tr.tenant,
+                id,
+                validated.cs_client.as_deref(),
+                validated.cs_conn.as_deref(),
+                validated.cs_results.as_deref(),
+                validated.coll_conn,
+            )?;
         }
         tr.ok_resp(Json(json!({"ok": true, "session_id": id})).into_response(), tr.rt.sql.storage().visible_lsn())
     }
@@ -2062,6 +2057,7 @@ struct ParsedSessionHeaders {
     lock_wait_timeout_ms: Option<u64>,
     group_concat_max_len: Option<u64>,
     conn_id: Option<u32>,
+    client_host: Option<String>,
 }
 
 impl ParsedSessionHeaders {
@@ -2116,41 +2112,30 @@ struct ValidatedSessionConfig {
     cs_conn: Option<String>,
     cs_results: Option<String>,
     coll_conn: Option<simpledb_common::Collation>,
+    client_host: Option<Option<String>>,
 }
 
-const VALID_SQL_MODES: &[&str] = &[
-    "STRICT_TRANS_TABLES",
-    "NO_ENGINE_SUBSTITUTION",
-    "STRICT_ALL_TABLES",
-    "ERROR_FOR_DIVISION_BY_ZERO",
-    "DIV_BY_ZERO_NULL",
-    "ONLY_FULL_GROUP_BY",
-    "NO_ZERO_IN_DATE",
-    "NO_ZERO_DATE",
-    "TRADITIONAL",
-    "NO_AUTO_VALUE_ON_ZERO",
-    "ANSI_QUOTES",
-    "NO_UNSIGNED_SUBTRACTION",
-    "PIPES_AS_CONCAT",
-    "REAL_AS_FLOAT",
-    "ANSI",
-    "HIGH_NOT_PRECEDENCE",
-    "IGNORE_SPACE",
-    "NO_BACKSLASH_ESCAPES",
-    "NO_DIR_IN_CREATE",
-    "PAD_CHAR_TO_FULL_LENGTH",
-    "TIME_TRUNCATE_FRACTIONAL",
-    "ALLOW_INVALID_DATES",
-];
+fn validate_client_host(raw: &str) -> DbResult<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 255 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(sem_err("invalid client_host"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_client_host_hdr(h: &HeaderMap) -> Result<Option<String>, ApiError> {
+    match header_str(h, HDR_CLIENT_HOST).filter(|s| !s.is_empty()) {
+        Some(raw) => Ok(validate_client_host(raw)?),
+        None => Ok(None),
+    }
+}
 
 fn default_collation_for_charset(cs: &str) -> DbResult<(String, simpledb_common::Collation)> {
-    let base = simpledb_common::Collation::default_for_charset(cs)?;
-    let eff_coll = if base.charset() == "utf8mb4" {
-        simpledb_common::Collation::MysqlGeneralCi
-    } else {
-        base
-    };
-    Ok((eff_coll.charset().to_owned(), eff_coll))
+    let coll = simpledb_sql::session::default_collation_for_charset(cs)?;
+    Ok((coll.charset().to_owned(), coll))
 }
 
 fn validate_session_config_req(req: &SessionConfigRequest) -> DbResult<ValidatedSessionConfig> {
@@ -2173,16 +2158,12 @@ fn validate_session_config_req(req: &SessionConfigRequest) -> DbResult<Validated
         )));
     }
     if let Some(ref mode) = req.sql_mode {
-        if mode.len() > 256 {
-            return Err(sem_err("sql_mode exceeds maximum length"));
-        }
-        for tok in mode.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !VALID_SQL_MODES.iter().any(|m| m.eq_ignore_ascii_case(tok)) {
-                return Err(DbError::Unsupported(format!("unsupported SQL mode {mode}")));
-            }
-        }
+        simpledb_sql::session::validate_sql_mode(mode)?;
     }
     let mut out = ValidatedSessionConfig::default();
+    if let Some(ref host) = req.client_host {
+        out.client_host = Some(validate_client_host(host)?);
+    }
     if let Some(ref cs) = req.character_set_client {
         let (canon, _) = default_collation_for_charset(cs)?;
         out.cs_client = Some(canon);
@@ -2257,6 +2238,7 @@ fn parse_session_headers(h: &HeaderMap) -> Result<ParsedSessionHeaders, ApiError
                 .map_err(|_| ApiError(sem_err(format!("invalid {HDR_CONN_ID}: '{raw}'"))))?,
         );
     }
+    out.client_host = parse_client_host_hdr(h)?;
     Ok(out)
 }
 
@@ -2281,6 +2263,9 @@ fn apply_session_headers_hook(
     }
     if let Some(cid) = hdrs.conn_id {
         rt.sql.sessions.set_conn_id(tenant, sid, u64::from(cid))?;
+    }
+    if let Some(ref host) = hdrs.client_host {
+        rt.sql.sessions.set_client_host(tenant, sid, Some(host.clone()))?;
     }
     Ok(())
 }
@@ -2312,957 +2297,14 @@ async fn describe_prepared_sql(
     tx_id: Option<TxId>,
     sql: &str,
 ) -> DbResult<PreparedDesc> {
-    // WAVEB_HOOK: after merging `fix-sql-binder-meta`, replace the call below with:
-    //   let (param_count, columns) = rt.sql.describe_prepared_sql_with_tx(tenant, db, sql, session_id, tx_id).await?;
-    //   let kind = classify_sql(sql);
-    //   Ok(PreparedDesc { param_count, statement_kind: stmt_kind_str(kind), columns })
-    // and delete `mod legacy_prepare_describe` below!
-    legacy_prepare_describe::describe_prepared_sql(rt, tenant, db, session_id, tx_id, sql).await
-}
-
-// WAVEB_HOOK: delete entire `mod legacy_prepare_describe` once `rt.sql.describe_prepared_sql` is wired above.
-mod legacy_prepare_describe {
-    use super::*;
-
-enum PrepRel {
-    Table { alias: String, schema: Arc<simpledb_catalog::TableSchema> },
-    Cols { alias: String, cols: Vec<simpledb_common::ColumnMeta> },
-}
-
-fn build_column_flags(schema: &simpledb_catalog::TableSchema, col: &simpledb_catalog::ColumnDef) -> u16 {
-    use simpledb_common::{ColumnFlags as F, DataType as Dt};
-    let mut fl = 0u16;
-    if !col.nullable {
-        fl |= F::NOT_NULL;
-    }
-    if col.auto_increment {
-        fl |= F::AUTO_INCREMENT;
-    }
-    if !schema.has_implicit_rowid
-        && schema
-            .primary_key
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&col.name))
-    {
-        fl |= F::PRI_KEY;
-    } else {
-        let mut is_uniq_single = false;
-        let mut is_mult = false;
-        for idx in schema
-            .indexes
-            .iter()
-            .filter(|i| i.state == simpledb_catalog::IndexState::Ready)
-        {
-            if idx
-                .columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&col.name))
-            {
-                if idx.is_unique && idx.columns.len() == 1 {
-                    is_uniq_single = true;
-                } else {
-                    is_mult = true;
-                }
-            }
-        }
-        if is_uniq_single {
-            fl |= F::UNIQUE_KEY;
-        } else if is_mult {
-            fl |= F::MULTIPLE_KEY;
-        }
-    }
-    match &col.data_type {
-        Dt::Boolean
-        | Dt::TinyInt
-        | Dt::SmallInt
-        | Dt::MediumInt
-        | Dt::Int
-        | Dt::BigInt
-        | Dt::Float
-        | Dt::Double
-        | Dt::Decimal { .. } => fl |= F::NUM,
-        Dt::UnsignedTinyInt
-        | Dt::UnsignedSmallInt
-        | Dt::UnsignedMediumInt
-        | Dt::UnsignedInt
-        | Dt::UnsignedBigInt
-        | Dt::Year => fl |= F::NUM | F::UNSIGNED,
-        Dt::Bit(_) => fl |= F::UNSIGNED,
-        Dt::Date | Dt::DateTime | Dt::DateTimeFsp(_) | Dt::Time | Dt::TimeFsp(_) => fl |= F::BINARY,
-        Dt::Timestamp | Dt::TimestampFsp(_) => fl |= F::BINARY | F::TIMESTAMP,
-        Dt::Binary(_) | Dt::Varbinary(_) => fl |= F::BINARY,
-        Dt::Blob => {
-            let is_bin_or_varbin = col.declared_type.as_deref().is_some_and(|dt| {
-                let u = dt.trim().to_ascii_uppercase();
-                u.starts_with("BINARY") || u.starts_with("VARBINARY")
-            });
-            fl |= if is_bin_or_varbin { F::BINARY } else { F::BLOB | F::BINARY };
-        }
-        Dt::Text | Dt::Json => fl |= F::BLOB,
-        Dt::Enum(_) => fl |= F::ENUM,
-        Dt::Varchar(_) => {}
-    }
-    fl
-}
-
-fn column_meta_from_def(
-    schema: &simpledb_catalog::TableSchema,
-    table_alias: &str,
-    col: &simpledb_catalog::ColumnDef,
-    output_name: Option<&str>,
-) -> simpledb_common::ColumnMeta {
-    use simpledb_common::DataType as Dt;
-    let collation_id = match &col.data_type {
-        Dt::Varchar(_) | Dt::Text | Dt::Enum(_) => col.collation.id(),
-        Dt::Json => 45,
-        _ => 63,
-    };
-    simpledb_common::ColumnMeta {
-        name: output_name.unwrap_or(&col.name).to_owned(),
-        data_type: col.sql_type(),
-        table: Some(table_alias.to_owned()),
-        org_table: Some(schema.name.clone()),
-        org_name: Some(col.name.clone()),
-        flags: build_column_flags(schema, col),
-        collation_id,
-    }
-}
-
-fn skip_sql_non_code(b: &[u8], mut i: usize) -> usize {
-    match b[i] {
-        b'\'' | b'"' | b'`' => {
-            let q = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' && q != b'`' {
-                    i = (i + 2).min(b.len());
-                } else if b[i] == q && b.get(i + 1) == Some(&q) {
-                    i += 2;
-                } else if b[i] == q {
-                    return i + 1;
-                } else {
-                    i += 1;
-                }
-            }
-            i
-        }
-        b'#' => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k),
-        b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c <= b' ') => {
-            b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k)
-        }
-        b'/' if b.get(i + 1) == Some(&b'*') => {
-            if b.get(i + 2) == Some(&b'!') {
-                let d = b[i + 3..].iter().take(6).take_while(|c| c.is_ascii_digit()).count();
-                return i + 3 + d;
-            }
-            b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |k| i + k + 4)
-        }
-        _ => i,
-    }
-}
-
-fn count_sql_placeholders(sql: &str) -> usize {
-    let b = sql.as_bytes();
-    let (mut i, mut qm, mut mx) = (0usize, 0usize, 0usize);
-    while i < b.len() {
-        let n = skip_sql_non_code(b, i);
-        if n > i {
-            i = n;
-            continue;
-        }
-        if b[i] == b'?' {
-            qm += 1;
-            i += 1;
-        } else if b[i] == b'$' && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            let st = i + 1;
-            i = st;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(v) = sql[st..i].parse::<usize>() {
-                mx = mx.max(v);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    qm.max(mx)
-}
-
-#[derive(Clone, Debug)]
-enum PrepTok<'a> {
-    Word(&'a str),
-    Quoted(String),
-    LParen,
-    RParen,
-    Comma,
-    Dot,
-    Star,
-    Other,
-}
-
-fn tokenize_prep_sql(sql: &str) -> Vec<(PrepTok<'_>, usize, usize)> {
-    let b = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == b'*' && b.get(i + 1) == Some(&b'/') {
-            i += 2;
-            continue;
-        }
-        if matches!(c, b'#' | b'-' | b'/') {
-            let n = skip_sql_non_code(b, i);
-            if n > i {
-                i = n;
-                continue;
-            }
-        }
-        match c {
-            b'`' | b'"' => {
-                let st = i;
-                let end = skip_sql_non_code(b, i);
-                let inner = if end >= st + 2 && b[end - 1] == c {
-                    let q = c as char;
-                    let dbl = format!("{q}{q}");
-                    let sgl = q.to_string();
-                    sql[st + 1..end - 1].replace(&dbl, &sgl)
-                } else {
-                    sql[st..end].to_owned()
-                };
-                out.push((PrepTok::Quoted(inner), st, end));
-                i = end;
-            }
-            b'\'' => {
-                let st = i;
-                let end = skip_sql_non_code(b, i);
-                out.push((PrepTok::Other, st, end));
-                i = end;
-            }
-            b'(' => { out.push((PrepTok::LParen, i, i + 1)); i += 1; }
-            b')' => { out.push((PrepTok::RParen, i, i + 1)); i += 1; }
-            b',' => { out.push((PrepTok::Comma, i, i + 1)); i += 1; }
-            b'.' => { out.push((PrepTok::Dot, i, i + 1)); i += 1; }
-            b'*' => { out.push((PrepTok::Star, i, i + 1)); i += 1; }
-            b';' => break,
-            _ if c.is_ascii_alphabetic() || c == b'_' => {
-                let st = i;
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
-                    i += 1;
-                }
-                out.push((PrepTok::Word(&sql[st..i]), st, i));
-            }
-            _ => {
-                let st = i;
-                i += 1;
-                while i < b.len()
-                    && !b[i].is_ascii_whitespace()
-                    && !matches!(b[i], b'(' | b')' | b',' | b'.' | b'*' | b';' | b'\'' | b'"' | b'`' | b'#' | b'/')
-                    && !(b[i] == b'-' && b.get(i + 1) == Some(&b'-'))
-                {
-                    i += 1;
-                }
-                out.push((PrepTok::Other, st, i));
-            }
-        }
-    }
-    out
-}
-
-fn tok_ident(t: &PrepTok<'_>) -> Option<String> {
-    match t {
-        PrepTok::Word(w) => Some((*w).to_owned()),
-        PrepTok::Quoted(s) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn tok_is_kw(t: &PrepTok<'_>, kw: &str) -> bool {
-    matches!(t, PrepTok::Word(w) if w.eq_ignore_ascii_case(kw))
-}
-
-fn is_clause_stop(t: &PrepTok<'_>) -> bool {
-    const STOPS: &[&str] = &[
-        "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FOR", "LOCK", "INTO",
-        "UNION", "INTERSECT", "EXCEPT", "ON", "USING", "SET", "VALUES", "JOIN", "INNER", "LEFT",
-        "RIGHT", "FULL", "CROSS", "NATURAL", "STRAIGHT_JOIN", "USE", "FORCE", "IGNORE",
-    ];
-    matches!(t, PrepTok::Word(w) if STOPS.iter().any(|k| w.eq_ignore_ascii_case(k)))
-}
-
-fn is_select_end_clause(t: &PrepTok<'_>) -> bool {
-    const STOPS: &[&str] = &[
-        "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FOR", "LOCK",
-        "INTO", "UNION", "INTERSECT", "EXCEPT",
-    ];
-    matches!(t, PrepTok::Word(w) if STOPS.iter().any(|k| w.eq_ignore_ascii_case(k)))
-}
-
-fn is_from_end_clause(t: &PrepTok<'_>) -> bool {
-    const STOPS: &[&str] = &[
-        "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FOR", "LOCK", "INTO",
-        "UNION", "INTERSECT", "EXCEPT",
-    ];
-    matches!(t, PrepTok::Word(w) if STOPS.iter().any(|k| w.eq_ignore_ascii_case(k)))
-}
-
-fn skip_balanced_parens(toks: &[(PrepTok<'_>, usize, usize)], mut i: usize) -> usize {
-    if i >= toks.len() || !matches!(toks[i].0, PrepTok::LParen) {
-        return i;
-    }
-    let mut depth = 0usize;
-    while i < toks.len() {
-        match toks[i].0 {
-            PrepTok::LParen => depth += 1,
-            PrepTok::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    i
-}
-
-fn parse_table_ref(
-    toks: &[(PrepTok<'_>, usize, usize)],
-    i: usize,
-) -> Option<(Option<String>, String, Option<String>, usize)> {
-    let first = tok_ident(&toks.get(i)?.0)?;
-    let (db, tbl, mut pos) = if matches!(toks.get(i + 1).map(|t| &t.0), Some(PrepTok::Dot))
-        && let Some(second) = toks.get(i + 2).and_then(|t| tok_ident(&t.0))
-    {
-        (Some(first), second, i + 3)
-    } else {
-        (None, first, i + 1)
-    };
-    let mut alias = None;
-    if pos < toks.len() {
-        if tok_is_kw(&toks[pos].0, "AS") {
-            if let Some(a) = toks.get(pos + 1).and_then(|t| tok_ident(&t.0)) {
-                alias = Some(a);
-                pos += 2;
-            }
-        } else if !is_clause_stop(&toks[pos].0)
-            && !matches!(toks[pos].0, PrepTok::Comma | PrepTok::RParen | PrepTok::LParen)
-            && let Some(a) = tok_ident(&toks[pos].0)
-        {
-            alias = Some(a);
-            pos += 1;
-        }
-    }
-    Some((db, tbl, alias, pos))
-}
-
-fn infer_expr_type(expr_sql: &str, rels: &[PrepRel]) -> String {
-    let t = expr_sql.trim();
-    if t.eq_ignore_ascii_case("NULL") {
-        return "NULL".into();
-    }
-    if t.eq_ignore_ascii_case("TRUE") || t.eq_ignore_ascii_case("FALSE") {
-        return "TINYINT".into();
-    }
-    if t.starts_with('\'') || t.starts_with('"') {
-        return "VARCHAR".into();
-    }
-    if t.parse::<i64>().is_ok() {
-        return "BIGINT".into();
-    }
-    if t.parse::<u64>().is_ok() {
-        return "BIGINT UNSIGNED".into();
-    }
-    if t.parse::<f64>().is_ok() {
-        return "DOUBLE".into();
-    }
-    let up = t.to_ascii_uppercase();
-    if up.starts_with("COUNT(") || up.starts_with("COUNT (") || up.starts_with("ROW_NUMBER(")
-        || up.starts_with("RANK(") || up.starts_with("DENSE_RANK(")
-        || up.starts_with("LENGTH(") || up.starts_with("CHAR_LENGTH(")
-    {
-        return "BIGINT".into();
-    }
-    if up.starts_with("SUM(") || up.starts_with("SUM (") {
-        return "DECIMAL(32,0)".into();
-    }
-    if up.starts_with("AVG(") || up.starts_with("AVG (") || up.starts_with("RAND(") {
-        return "DOUBLE".into();
-    }
-    if up.starts_with("NOW(") || up.starts_with("CURRENT_TIMESTAMP") || up.starts_with("UTC_TIMESTAMP") {
-        return "DATETIME".into();
-    }
-    if up.starts_with("CURDATE(") || up.starts_with("CURRENT_DATE") {
-        return "DATE".into();
-    }
-    if up.starts_with("CURTIME(") || up.starts_with("CURRENT_TIME") {
-        return "TIME".into();
-    }
-    if (up.starts_with("MIN(") || up.starts_with("MAX("))
-        && let Some(inner) = t.split_once('(').and_then(|(_, r)| r.strip_suffix(')'))
-        && let Some(cm) = resolve_col_ref(inner.trim(), None, rels)
-    {
-        return cm.data_type;
-    }
-    "VARCHAR".into()
-}
-
-fn resolve_col_ref(
-    expr_trimmed: &str,
-    alias: Option<&str>,
-    rels: &[PrepRel],
-) -> Option<simpledb_common::ColumnMeta> {
-    let toks = tokenize_prep_sql(expr_trimmed);
-    let (qual, col_name) = match toks.as_slice() {
-        [(t, _, _)] => (None, tok_ident(t)?),
-        [(t1, _, _), (PrepTok::Dot, _, _), (t2, _, _)] => (Some(tok_ident(t1)?), tok_ident(t2)?),
-        _ => return None,
-    };
-    for rel in rels {
-        match rel {
-            PrepRel::Table { alias: r_alias, schema } => {
-                if let Some(ref q) = qual
-                    && !r_alias.eq_ignore_ascii_case(q)
-                    && !schema.name.eq_ignore_ascii_case(q)
-                {
-                    continue;
-                }
-                if let Some((_, cdef)) = schema
-                    .visible_columns()
-                    .into_iter()
-                    .find(|(_, c)| c.name.eq_ignore_ascii_case(&col_name))
-                {
-                    return Some(column_meta_from_def(schema, r_alias, cdef, alias));
-                }
-            }
-            PrepRel::Cols { alias: r_alias, cols } => {
-                if let Some(ref q) = qual && !r_alias.eq_ignore_ascii_case(q) {
-                    continue;
-                }
-                if let Some(c) = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&col_name)) {
-                    let mut m = c.clone();
-                    if let Some(a) = alias {
-                        m.name = a.to_owned();
-                    }
-                    return Some(m);
-                }
-            }
-        }
-    }
-    None
-}
-
-async fn resolve_rel_for_prepare(
-    rt: &NodeRuntime,
-    tenant: &TenantContext,
-    default_db: &str,
-    session_id: Option<Uuid>,
-    tx_id: Option<TxId>,
-    ref_db: Option<&str>,
-    tbl: &str,
-    alias: Option<&str>,
-    depth: u8,
-) -> DbResult<PrepRel> {
-    let eff_db = ref_db.unwrap_or(default_db);
-    let alias_str = alias.unwrap_or(tbl).to_owned();
-    if eff_db.eq_ignore_ascii_case("information_schema") || tbl.eq_ignore_ascii_case("dual") {
-        return Ok(PrepRel::Cols { alias: alias_str, cols: Vec::new() });
-    }
-    let cat = rt.sql.catalog();
-    let tid = tenant.tenant_id;
-    let tx_guard = match tx_id {
-        Some(id) => rt.sql.txn_manager().lock_tx(tid, id).await.ok(),
-        None => None,
-    };
-    let tx_ref = tx_guard.as_deref();
-    if let Some(schema) = cat.get_table_arc_at(tid, eff_db, tbl, tx_ref, None).await? {
-        return Ok(PrepRel::Table { alias: alias_str, schema });
-    }
-    if let Some(view) = cat.get_view_at(tid, eff_db, tbl, tx_ref, None).await? {
-        drop(tx_guard);
-        let mut cols = if depth < 4 {
-            Box::pin(describe_select_columns(rt, tenant, eff_db, session_id, tx_id, &view.query_sql, depth + 1))
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if !view.columns.is_empty() && view.columns.len() == cols.len() {
-            for (c, vn) in cols.iter_mut().zip(&view.columns) {
-                c.name = vn.clone();
-            }
-        } else if cols.is_empty() && !view.columns.is_empty() {
-            cols = view.columns.iter().map(|n| simpledb_common::ColumnMeta::simple(n, "VARCHAR")).collect();
-        }
-        return Ok(PrepRel::Cols { alias: alias_str, cols });
-    }
-    drop(tx_guard);
-    if let Some(sid) = session_id {
-        let q = format!("DESCRIBE `{}`", tbl.replace('`', "``"));
-        let opts = QueryRequestOpts {
-            database: eff_db.to_owned(),
-            session_id: Some(sid),
-            require_read_only: true,
-            ..Default::default()
-        };
-        if let Ok(out) = rt.sql.execute(tenant, opts, &q, &[]).await {
-            let cols = out
-                .rows
-                .iter()
-                .filter_map(|r| {
-                    let name = r.first()?.as_str()?.to_owned();
-                    let dt = r.get(1).and_then(|d| d.as_str()).unwrap_or("VARCHAR").to_owned();
-                    Some(simpledb_common::ColumnMeta {
-                        name: name.clone(),
-                        data_type: dt,
-                        table: Some(alias_str.clone()),
-                        org_table: Some(tbl.to_owned()),
-                        org_name: Some(name),
-                        flags: 0,
-                        collation_id: 0,
-                    })
-                })
-                .collect();
-            return Ok(PrepRel::Cols { alias: alias_str, cols });
-        }
-    }
-    Err(DbError::TableNotFound(tbl.to_owned()))
-}
-
-async fn describe_select_columns(
-    rt: &NodeRuntime,
-    tenant: &TenantContext,
-    db: &str,
-    session_id: Option<Uuid>,
-    tx_id: Option<TxId>,
-    sql: &str,
-    depth: u8,
-) -> DbResult<Vec<simpledb_common::ColumnMeta>> {
-    let toks = tokenize_prep_sql(sql);
-    if toks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut i = 0;
-    while i < toks.len() && matches!(toks[i].0, PrepTok::LParen) {
-        i += 1;
-    }
-    // Parse optional CTE names: WITH [RECURSIVE] cte1 [(cols)] AS (...), ...
-    let mut ctes: Vec<String> = Vec::new();
-    if i < toks.len() && tok_is_kw(&toks[i].0, "WITH") {
-        i += 1;
-        if i < toks.len() && tok_is_kw(&toks[i].0, "RECURSIVE") {
-            i += 1;
-        }
-        loop {
-            let Some(name) = toks.get(i).and_then(|t| tok_ident(&t.0)) else { break };
-            ctes.push(name);
-            i += 1;
-            if i < toks.len() && matches!(toks[i].0, PrepTok::LParen) {
-                i = skip_balanced_parens(&toks, i);
-            }
-            if i < toks.len() && tok_is_kw(&toks[i].0, "AS") {
-                i += 1;
-            }
-            if i < toks.len() && matches!(toks[i].0, PrepTok::LParen) {
-                i = skip_balanced_parens(&toks, i);
-            }
-            if i < toks.len() && matches!(toks[i].0, PrepTok::Comma) {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-    }
-    if i >= toks.len() || !tok_is_kw(&toks[i].0, "SELECT") {
-        return Ok(Vec::new());
-    }
-    i += 1;
-    while i < toks.len()
-        && matches!(
-            toks[i].0,
-            PrepTok::Word(w) if w.eq_ignore_ascii_case("DISTINCT")
-                || w.eq_ignore_ascii_case("ALL")
-                || w.eq_ignore_ascii_case("SQL_CALC_FOUND_ROWS")
-                || w.eq_ignore_ascii_case("STRAIGHT_JOIN")
-                || w.eq_ignore_ascii_case("SQL_NO_CACHE")
-                || w.eq_ignore_ascii_case("SQL_CACHE")
-        )
-    {
-        i += 1;
-    }
-    let sel_start_tok = i;
-    let mut pdepth = 0usize;
-    let mut sel_end_tok = toks.len();
-    for j in sel_start_tok..toks.len() {
-        match toks[j].0 {
-            PrepTok::LParen => pdepth += 1,
-            PrepTok::RParen => {
-                if pdepth == 0 {
-                    sel_end_tok = j;
-                    break;
-                }
-                pdepth -= 1;
-            }
-            _ if pdepth == 0 && is_select_end_clause(&toks[j].0) => {
-                sel_end_tok = j;
-                break;
-            }
-            _ => {}
-        }
-    }
-    // Resolve FROM / JOIN relations if present.
-    let mut rels: Vec<PrepRel> = Vec::new();
-    if sel_end_tok < toks.len() && tok_is_kw(&toks[sel_end_tok].0, "FROM") {
-        let mut j = sel_end_tok + 1;
-        let mut expect_rel = true;
-        while j < toks.len() {
-            if matches!(toks[j].0, PrepTok::RParen) || is_from_end_clause(&toks[j].0) {
-                break;
-            }
-            if matches!(toks[j].0, PrepTok::Comma) {
-                expect_rel = true;
-                j += 1;
-                continue;
-            }
-            if tok_is_kw(&toks[j].0, "JOIN") || tok_is_kw(&toks[j].0, "STRAIGHT_JOIN") {
-                expect_rel = true;
-                j += 1;
-                continue;
-            }
-            if matches!(
-                toks[j].0,
-                PrepTok::Word(w) if w.eq_ignore_ascii_case("INNER")
-                    || w.eq_ignore_ascii_case("LEFT")
-                    || w.eq_ignore_ascii_case("RIGHT")
-                    || w.eq_ignore_ascii_case("FULL")
-                    || w.eq_ignore_ascii_case("OUTER")
-                    || w.eq_ignore_ascii_case("CROSS")
-                    || w.eq_ignore_ascii_case("NATURAL")
-                    || w.eq_ignore_ascii_case("LATERAL")
-            ) {
-                j += 1;
-                continue;
-            }
-            if matches!(toks[j].0, PrepTok::LParen) {
-                if expect_rel {
-                    let sub_start = toks[j].1 + 1;
-                    let after = skip_balanced_parens(&toks, j);
-                    let sub_end = toks.get(after.saturating_sub(1)).map_or(sql.len(), |t| t.1);
-                    j = after;
-                    let mut sub_alias = String::new();
-                    if j < toks.len() && tok_is_kw(&toks[j].0, "AS") {
-                        if let Some(a) = toks.get(j + 1).and_then(|t| tok_ident(&t.0)) {
-                            sub_alias = a;
-                            j += 2;
-                        }
-                    } else if j < toks.len()
-                        && !is_clause_stop(&toks[j].0)
-                        && !matches!(toks[j].0, PrepTok::Comma | PrepTok::RParen)
-                        && let Some(a) = tok_ident(&toks[j].0)
-                    {
-                        sub_alias = a;
-                        j += 1;
-                    }
-                    let sub_cols = if depth < 4 && sub_start < sub_end {
-                        Box::pin(describe_select_columns(rt, tenant, db, session_id, tx_id, &sql[sub_start..sub_end], depth + 1))
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-                    rels.push(PrepRel::Cols { alias: sub_alias, cols: sub_cols });
-                    expect_rel = false;
-                } else {
-                    j = skip_balanced_parens(&toks, j);
-                }
-                continue;
-            }
-            if expect_rel {
-                if let Some((rdb, tbl, alias, next_j)) = parse_table_ref(&toks, j) {
-                    if rdb.is_none() && ctes.iter().any(|c| c.eq_ignore_ascii_case(&tbl)) {
-                        rels.push(PrepRel::Cols {
-                            alias: alias.unwrap_or(tbl),
-                            cols: Vec::new(),
-                        });
-                    } else {
-                        let rel = resolve_rel_for_prepare(
-                            rt,
-                            tenant,
-                            db,
-                            session_id,
-                            tx_id,
-                            rdb.as_deref(),
-                            &tbl,
-                            alias.as_deref(),
-                            depth,
-                        )
-                        .await?;
-                        rels.push(rel);
-                    }
-                    j = next_j;
-                    expect_rel = false;
-                    continue;
-                }
-            }
-            j += 1;
-        }
-    }
-    // Split projection items by top-level commas inside toks[sel_start_tok..sel_end_tok].
-    let mut item_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut cur_start = sel_start_tok;
-    let mut d = 0usize;
-    for j in sel_start_tok..sel_end_tok {
-        match toks[j].0 {
-            PrepTok::LParen => d += 1,
-            PrepTok::RParen => d = d.saturating_sub(1),
-            PrepTok::Comma if d == 0 => {
-                if cur_start < j {
-                    item_ranges.push((cur_start, j));
-                }
-                cur_start = j + 1;
-            }
-            _ => {}
-        }
-    }
-    if cur_start < sel_end_tok {
-        item_ranges.push((cur_start, sel_end_tok));
-    }
-    let mut cols = Vec::with_capacity(item_ranges.len());
-    for (s_idx, e_idx) in item_ranges {
-        let slice = &toks[s_idx..e_idx];
-        if slice.is_empty() {
-            continue;
-        }
-        // Check `*` or `qual.*`
-        if slice.len() == 1 && matches!(slice[0].0, PrepTok::Star) {
-            for rel in &rels {
-                match rel {
-                    PrepRel::Table { alias, schema } => {
-                        for (_, c) in schema.visible_columns() {
-                            cols.push(column_meta_from_def(schema, alias, c, None));
-                        }
-                    }
-                    PrepRel::Cols { cols: rc, .. } => cols.extend(rc.iter().cloned()),
-                }
-            }
-            continue;
-        }
-        if slice.len() == 3
-            && matches!(slice[1].0, PrepTok::Dot)
-            && matches!(slice[2].0, PrepTok::Star)
-            && let Some(qual) = tok_ident(&slice[0].0)
-        {
-            for rel in &rels {
-                match rel {
-                    PrepRel::Table { alias, schema }
-                        if alias.eq_ignore_ascii_case(&qual) || schema.name.eq_ignore_ascii_case(&qual) =>
-                    {
-                        for (_, c) in schema.visible_columns() {
-                            cols.push(column_meta_from_def(schema, alias, c, None));
-                        }
-                    }
-                    PrepRel::Cols { alias, cols: rc } if alias.eq_ignore_ascii_case(&qual) => {
-                        cols.extend(rc.iter().cloned());
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        // Detect trailing `AS alias` or bare `alias` at depth 0.
-        let (expr_end_idx, alias) = if slice.len() >= 3
-            && tok_is_kw(&slice[slice.len() - 2].0, "AS")
-            && let Some(a) = tok_ident(&slice[slice.len() - 1].0)
-        {
-            (slice.len() - 2, Some(a))
-        } else if slice.len() >= 2
-            && !matches!(
-                slice[slice.len() - 2].0,
-                PrepTok::Dot | PrepTok::Other | PrepTok::LParen
-            )
-            && !matches!(
-                slice[slice.len() - 2].0,
-                PrepTok::Word(w) if w.eq_ignore_ascii_case("AND")
-                    || w.eq_ignore_ascii_case("OR")
-                    || w.eq_ignore_ascii_case("NOT")
-                    || w.eq_ignore_ascii_case("IS")
-                    || w.eq_ignore_ascii_case("IN")
-                    || w.eq_ignore_ascii_case("LIKE")
-                    || w.eq_ignore_ascii_case("MOD")
-                    || w.eq_ignore_ascii_case("DIV")
-                    || w.eq_ignore_ascii_case("XOR")
-                    || w.eq_ignore_ascii_case("BINARY")
-                    || w.eq_ignore_ascii_case("COLLATE")
-                    || w.eq_ignore_ascii_case("CASE")
-                    || w.eq_ignore_ascii_case("WHEN")
-                    || w.eq_ignore_ascii_case("THEN")
-                    || w.eq_ignore_ascii_case("ELSE")
-                    || w.eq_ignore_ascii_case("BETWEEN")
-            )
-            && !is_clause_stop(&slice[slice.len() - 1].0)
-            && let Some(a) = tok_ident(&slice[slice.len() - 1].0)
-            && !a.eq_ignore_ascii_case("END")
-            && !a.eq_ignore_ascii_case("NULL")
-            && !a.eq_ignore_ascii_case("TRUE")
-            && !a.eq_ignore_ascii_case("FALSE")
-        {
-            (slice.len() - 1, Some(a))
-        } else {
-            (slice.len(), None)
-        };
-        let byte_start = slice[0].1;
-        let byte_end = slice[expr_end_idx.saturating_sub(1)].2;
-        let expr_str = sql[byte_start..byte_end].trim();
-        if let Some(cm) = resolve_col_ref(expr_str, alias.as_deref(), &rels) {
-            cols.push(cm);
-        } else {
-            let name = alias.unwrap_or_else(|| expr_str.to_owned());
-            let dt = infer_expr_type(expr_str, &rels);
-            cols.push(simpledb_common::ColumnMeta::simple(name, dt));
-        }
-    }
-    Ok(cols)
-}
-
-async fn validate_dml_target_table(
-    rt: &NodeRuntime,
-    tenant: &TenantContext,
-    db: &str,
-    session_id: Option<Uuid>,
-    tx_id: Option<TxId>,
-    sql: &str,
-) -> DbResult<()> {
-    let toks = tokenize_prep_sql(sql);
-    let Some(first) = toks.first() else { return Ok(()) };
-    let mut j = 1usize;
-    let kw = match first.0 {
-        PrepTok::Word(w) => w,
-        _ => return Ok(()),
-    };
-    if kw.eq_ignore_ascii_case("INSERT") || kw.eq_ignore_ascii_case("REPLACE") {
-        while j < toks.len()
-            && matches!(
-                toks[j].0,
-                PrepTok::Word(w) if w.eq_ignore_ascii_case("LOW_PRIORITY")
-                    || w.eq_ignore_ascii_case("DELAYED")
-                    || w.eq_ignore_ascii_case("HIGH_PRIORITY")
-                    || w.eq_ignore_ascii_case("IGNORE")
-                    || w.eq_ignore_ascii_case("INTO")
-            )
-        {
-            j += 1;
-        }
-    } else if kw.eq_ignore_ascii_case("UPDATE") {
-        while j < toks.len()
-            && matches!(
-                toks[j].0,
-                PrepTok::Word(w) if w.eq_ignore_ascii_case("LOW_PRIORITY")
-                    || w.eq_ignore_ascii_case("IGNORE")
-            )
-        {
-            j += 1;
-        }
-    } else if kw.eq_ignore_ascii_case("DELETE") {
-        // Skip optional `LOW_PRIORITY | QUICK | IGNORE` and optional target table aliases before `FROM`.
-        while j < toks.len() && !tok_is_kw(&toks[j].0, "FROM") {
-            j += 1;
-        }
-        if j < toks.len() && tok_is_kw(&toks[j].0, "FROM") {
-            j += 1;
-        } else {
-            return Ok(());
-        }
-    } else {
-        return Ok(());
-    }
-    if let Some((rdb, tbl, _, _)) = parse_table_ref(&toks, j) {
-        let _ = resolve_rel_for_prepare(rt, tenant, db, session_id, tx_id, rdb.as_deref(), &tbl, None, 0).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn describe_prepared_sql(
-    rt: &NodeRuntime,
-    tenant: &TenantContext,
-    db: &str,
-    session_id: Option<Uuid>,
-    tx_id: Option<TxId>,
-    sql: &str,
-) -> DbResult<PreparedDesc> {
-    let parsed = simpledb_sql::parser::parse_mysql_sql(sql)?;
-    if parsed.extended.is_none() && parsed.statements.len() != 1 {
-        return Err(sem_err("PREPARE expects a single SQL statement"));
-    }
+    let (param_count, columns) = rt
+        .sql
+        .describe_prepared_sql_with_tx(tenant, db, sql, session_id, tx_id)
+        .await?;
     let kind = classify_sql(sql);
-    let param_count = count_sql_placeholders(sql);
-    let toks = tokenize_prep_sql(sql);
-    let first_kw = toks.first().and_then(|t| match t.0 {
-        PrepTok::Word(w) => Some(w),
-        PrepTok::LParen => toks.iter().find_map(|x| match x.0 {
-            PrepTok::Word(w) => Some(w),
-            _ => None,
-        }),
-        _ => None,
-    });
-    let columns = match first_kw {
-        Some(w) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") => {
-            describe_select_columns(rt, tenant, db, session_id, tx_id, sql, 0).await?
-        }
-        Some(w)
-            if w.eq_ignore_ascii_case("INSERT")
-                || w.eq_ignore_ascii_case("REPLACE")
-                || w.eq_ignore_ascii_case("UPDATE")
-                || w.eq_ignore_ascii_case("DELETE") =>
-        {
-            validate_dml_target_table(rt, tenant, db, session_id, tx_id, sql).await?;
-            Vec::new()
-        }
-        Some(w) if w.eq_ignore_ascii_case("SHOW") => {
-            let second = toks.get(1).and_then(|t| match t.0 {
-                PrepTok::Word(s) => Some(s),
-                _ => None,
-            });
-            let third = toks.get(2).and_then(|t| match t.0 {
-                PrepTok::Word(s) => Some(s),
-                _ => None,
-            });
-            let eff = match second {
-                Some(s) if s.eq_ignore_ascii_case("SESSION") || s.eq_ignore_ascii_case("GLOBAL") || s.eq_ignore_ascii_case("LOCAL") => third,
-                other => other,
-            };
-            match eff {
-                Some(k) if k.eq_ignore_ascii_case("VARIABLES") || k.eq_ignore_ascii_case("STATUS") => vec![
-                    simpledb_common::ColumnMeta::simple("Variable_name", "VARCHAR"),
-                    simpledb_common::ColumnMeta::simple("Value", "VARCHAR"),
-                ],
-                Some(k) if k.eq_ignore_ascii_case("DATABASES") || k.eq_ignore_ascii_case("SCHEMAS") => vec![
-                    simpledb_common::ColumnMeta::simple("Database", "VARCHAR"),
-                ],
-                Some(k) if k.eq_ignore_ascii_case("TABLES") => vec![
-                    simpledb_common::ColumnMeta::simple(format!("Tables_in_{db}"), "VARCHAR"),
-                ],
-                _ => Vec::new(),
-            }
-        }
-        Some(w) if w.eq_ignore_ascii_case("DESCRIBE") || w.eq_ignore_ascii_case("DESC") => vec![
-            simpledb_common::ColumnMeta::simple("Field", "VARCHAR"),
-            simpledb_common::ColumnMeta::simple("Type", "VARCHAR"),
-            simpledb_common::ColumnMeta::simple("Null", "VARCHAR"),
-            simpledb_common::ColumnMeta::simple("Key", "VARCHAR"),
-            simpledb_common::ColumnMeta::simple("Default", "VARCHAR"),
-            simpledb_common::ColumnMeta::simple("Extra", "VARCHAR"),
-        ],
-        _ => Vec::new(),
-    };
     Ok(PreparedDesc {
         param_count,
         statement_kind: stmt_kind_str(kind),
         columns,
     })
-}
 }
