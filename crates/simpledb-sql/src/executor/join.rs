@@ -61,47 +61,59 @@ fn jt_path_str(vw: &sqlparser::ast::ValueWithSpan) -> Res<String> {
         other => Err(DbError::InvalidJson(format!("JSON_TABLE path must be a string literal, got {other}"))),
     }
 }
-fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonPath) -> Vec<serde_json::Value> {
+const MAX_JSON_TABLE_DEPTH: usize = 64;
+const MAX_JSON_TABLE_ITEMS: usize = 100_000;
+
+fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonPath) -> Res<Vec<serde_json::Value>> {
     use simpledb_common::jsonb::PathSegment as Ps;
-    fn walk(cur: &serde_json::Value, segs: &[Ps], out: &mut Vec<serde_json::Value>, depth: usize) {
-        if depth > 64 || out.len() > 100_000 { return; }
+    fn walk(cur: &serde_json::Value, segs: &[Ps], out: &mut Vec<serde_json::Value>, depth: usize) -> Res<()> {
+        if depth > MAX_JSON_TABLE_DEPTH {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "JSON_TABLE path evaluation exceeded maximum nesting depth ({MAX_JSON_TABLE_DEPTH})"
+            )));
+        }
         let Some((seg, rest)) = segs.split_first() else {
+            if out.len() >= MAX_JSON_TABLE_ITEMS {
+                return Err(DbError::QueryLimitExceeded(format!(
+                    "JSON_TABLE exceeded maximum extracted item limit ({MAX_JSON_TABLE_ITEMS})"
+                )));
+            }
             out.push(cur.clone());
-            return;
+            return Ok(());
         };
         match seg {
             Ps::Field(k) => {
                 if let serde_json::Value::Object(m) = cur && let Some(v) = m.get(k) {
-                    walk(v, rest, out, depth + 1);
+                    walk(v, rest, out, depth + 1)?;
                 }
             }
             Ps::Index(i) => {
                 if let serde_json::Value::Array(a) = cur {
-                    if let Some(v) = a.get(*i) { walk(v, rest, out, depth + 1); }
+                    if let Some(v) = a.get(*i) { walk(v, rest, out, depth + 1)?; }
                 } else if *i == 0 {
-                    walk(cur, rest, out, depth + 1);
+                    walk(cur, rest, out, depth + 1)?;
                 }
             }
             Ps::LastIndex(off) => {
                 if let serde_json::Value::Array(a) = cur && !a.is_empty() && *off < a.len() {
-                    walk(&a[a.len() - 1 - *off], rest, out, depth + 1);
+                    walk(&a[a.len() - 1 - *off], rest, out, depth + 1)?;
                 }
             }
             Ps::WildcardArray => {
                 if let serde_json::Value::Array(a) = cur {
-                    for v in a { walk(v, rest, out, depth + 1); }
+                    for v in a { walk(v, rest, out, depth + 1)?; }
                 }
             }
             Ps::WildcardObject => {
                 if let serde_json::Value::Object(m) = cur {
-                    for v in m.values() { walk(v, rest, out, depth + 1); }
+                    for v in m.values() { walk(v, rest, out, depth + 1)?; }
                 }
             }
             Ps::DoubleStar => {
-                walk(cur, rest, out, depth + 1);
+                walk(cur, rest, out, depth + 1)?;
                 match cur {
-                    serde_json::Value::Array(a) => for v in a { walk(v, segs, out, depth + 1); },
-                    serde_json::Value::Object(m) => for v in m.values() { walk(v, segs, out, depth + 1); },
+                    serde_json::Value::Array(a) => for v in a { walk(v, segs, out, depth + 1)?; },
+                    serde_json::Value::Object(m) => for v in m.values() { walk(v, segs, out, depth + 1)?; },
                     _ => {}
                 }
             }
@@ -113,10 +125,25 @@ fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonP
                 }
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    walk(node, &jp.segments, &mut out, 0);
-    out
+    walk(node, &jp.segments, &mut out, 0)?;
+    Ok(out)
+}
+fn jt_check_str_len(s: &str, dt: &Dt) -> Res<()> {
+    match dt {
+        Dt::Varchar(Some(lim)) if s.chars().count() > *lim as usize => {
+            Err(DbError::DataTooLong(format!("value exceeds VARCHAR({lim})")))
+        }
+        Dt::Binary(lim) if s.len() > *lim as usize => {
+            Err(DbError::DataTooLong(format!("value exceeds BINARY({lim})")))
+        }
+        Dt::Varbinary(lim) if s.len() > *lim as usize => {
+            Err(DbError::DataTooLong(format!("value exceeds VARBINARY({lim})")))
+        }
+        _ => Ok(()),
+    }
 }
 fn jt_json_val_to_datum(v: &serde_json::Value, dt: &Dt) -> Res<D> {
     if matches!(dt, Dt::Json) {
@@ -136,9 +163,7 @@ fn jt_json_val_to_datum(v: &serde_json::Value, dt: &Dt) -> Res<D> {
             d.cast_to(dt)
         }
         serde_json::Value::String(s) => {
-            if let Dt::Varchar(Some(lim)) = dt && s.chars().count() > *lim as usize {
-                return Err(DbError::DataTooLong(format!("value exceeds VARCHAR({lim})")));
-            }
+            jt_check_str_len(s, dt)?;
             D::String(s.clone()).cast_to(dt)
         }
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
@@ -156,13 +181,20 @@ fn jt_apply_handler(
         Eh::Null => Ok(D::Null),
         Eh::Error => Err(err),
         Eh::Default(vw) => {
-            if let Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) = &vw.value {
-                if let Ok(jv) = serde_json::from_str::<serde_json::Value>(s) {
+            if matches!(dt, Dt::Json) {
+                if let Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) = &vw.value {
+                    let jv: serde_json::Value = serde_json::from_str(s).map_err(|e| {
+                        DbError::InvalidJson(format!("invalid JSON DEFAULT in JSON_TABLE: {e}"))
+                    })?;
                     return jt_json_val_to_datum(&jv, dt);
                 }
-                return D::String(s.clone()).cast_to(dt);
+                let dv = crate::expr::eval_value(&vw.value)?;
+                return Ok(D::Jsonb(datum_to_jsonb(&dv)?));
             }
             let dv = crate::expr::eval_value(&vw.value)?;
+            if let D::String(ref s) = dv {
+                jt_check_str_len(s, dt)?;
+            }
             dv.cast_to(dt)
         }
     }
@@ -189,7 +221,7 @@ fn jt_eval_columns(
             Jtc::Named(nc) => {
                 let dt = sql_type_to_data_type(&nc.r#type)?;
                 let jp = get_compiled_json_path(&jt_path_str(&nc.path)?)?;
-                let matches = jt_extract_items(node, &jp);
+                let matches = jt_extract_items(node, &jp)?;
                 let val = if nc.exists {
                     D::Int64(i64::from(!matches.is_empty())).cast_to(&dt)?
                 } else if matches.is_empty() {
@@ -244,7 +276,7 @@ fn jt_eval_columns(
     for ni in nested_indices {
         let Jtc::Nested(nest) = &cols[ni] else { unreachable!() };
         let jp = get_compiled_json_path(&jt_path_str(&nest.path)?)?;
-        let items = jt_extract_items(node, &jp);
+        let items = jt_extract_items(node, &jp)?;
         for (idx, item) in items.iter().enumerate() {
             ctx.tick(idx)?;
             let sub_rows = jt_eval_columns(ctx, item, (idx + 1) as u64, &nest.columns)?;
@@ -274,7 +306,7 @@ pub(super) fn eval_json_table_rows(
     let jb = datum_to_jsonb(doc_val)?;
     let root = jb.as_ref().to_serde_value();
     let jp = get_compiled_json_path(&jt_path_str(json_path)?)?;
-    let items = jt_extract_items(&root, &jp);
+    let items = jt_extract_items(&root, &jp)?;
     let mut out = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         ctx.tick(idx)?;
@@ -289,17 +321,480 @@ fn json_table_scope_and_types(
     let mut nt = Vec::new();
     jt_col_names_and_types(columns, &mut nt)?;
     let ta = alias.map(|a| ident_name(&a.name));
+    let conn_coll = crate::session::collation_connection();
     let mut bindings = Vec::with_capacity(nt.len());
     let mut types = Vec::with_capacity(nt.len());
     for (i, (nm, dt)) in nt.into_iter().enumerate() {
         let coll = match dt {
-            Dt::Varchar(_) | Dt::Text => Coll::Utf8mb4GeneralCi,
+            Dt::Varchar(_) | Dt::Text => conn_coll,
             _ => Coll::Utf8mb4Bin,
         };
         bindings.push(col_bind(ta.clone(), nm, i, coll));
         types.push(dt);
     }
     Ok((Scope { bindings }, types))
+}
+fn infer_static_expr_dt(e: &E, sc: &Scope, types: &[Dt]) -> Dt {
+    if let Some(ci) = try_resolve_col(e, sc)
+        && let Some(dt) = types.get(ci)
+    {
+        return dt.clone();
+    }
+    match e {
+        E::Nested(inner) | E::Collate { expr: inner, .. } => infer_static_expr_dt(inner, sc, types),
+        E::Cast { data_type, .. } => sql_type_to_data_type(data_type).unwrap_or(Dt::Varchar(None)),
+        E::Value(v) => match &v.value {
+            Value::Number(n, _) => {
+                if n.contains('.') || n.contains('e') || n.contains('E') {
+                    Dt::Double
+                } else {
+                    Dt::BigInt
+                }
+            }
+            Value::Boolean(_) => Dt::Boolean,
+            _ => Dt::Varchar(None),
+        },
+        E::UnaryOp { op, expr } => match op {
+            sqlparser::ast::UnaryOperator::Not => Dt::Boolean,
+            _ => infer_static_expr_dt(expr, sc, types),
+        },
+        E::BinaryOp { left, op, right } => match op {
+            Bo::Eq | Bo::NotEq | Bo::Lt | Bo::LtEq | Bo::Gt | Bo::GtEq | Bo::Spaceship | Bo::And | Bo::Or | Bo::Xor => {
+                Dt::Boolean
+            }
+            Bo::Divide => Dt::Double,
+            Bo::Plus | Bo::Minus | Bo::Multiply | Bo::Modulo => {
+                let lt = infer_static_expr_dt(left, sc, types);
+                let rt = infer_static_expr_dt(right, sc, types);
+                if matches!(lt, Dt::Double | Dt::Float) || matches!(rt, Dt::Double | Dt::Float) {
+                    Dt::Double
+                } else if matches!(lt, Dt::Decimal { .. }) || matches!(rt, Dt::Decimal { .. }) {
+                    Dt::Decimal { precision: 38, scale: 6 }
+                } else {
+                    Dt::BigInt
+                }
+            }
+            _ => Dt::Varchar(None),
+        },
+        E::Function(f) => {
+            let fn_name = object_name_last(&f.name).to_ascii_uppercase();
+            match fn_name.as_str() {
+                "COUNT" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LENGTH" | "CHAR_LENGTH" => Dt::BigInt,
+                "AVG" | "SUM" | "STD" | "STDDEV" | "VARIANCE" => Dt::Double,
+                "MIN" | "MAX" | "COALESCE" | "IFNULL" | "ANY_VALUE" => fn_arg_exprs(&f.args)
+                    .first()
+                    .map_or(Dt::Varchar(None), |a| infer_static_expr_dt(a, sc, types)),
+                _ => Dt::Varchar(None),
+            }
+        }
+        _ => Dt::Varchar(None),
+    }
+}
+fn derive_lateral_schema_static<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: OptTx<'a>,
+    ctes: &'a CteMap,
+    outer_scope: &'a Scope,
+    outer_types: &'a [Dt],
+    subquery: &'a Query,
+    alias: Option<&'a TableAlias>,
+) -> BoxFut<'a, Res<(Scope, Vec<Dt>)>> {
+    Box::pin(async move {
+        let ca: Vec<String> = alias
+            .as_ref()
+            .map(|a| a.columns.iter().map(|c| ident_name(&c.name)).collect())
+            .unwrap_or_default();
+        let al_name = alias.as_ref().map(|a| ident_name(&a.name));
+
+        let mut local_ctes: HashMap<String, (Vec<String>, Vec<Coll>, Vec<Dt>)> = HashMap::new();
+        if let Some(w) = &subquery.with {
+            for cte in &w.cte_tables {
+                let cn = lc(&ident_name(&cte.alias.name));
+                let (cs, ct) = derive_lateral_schema_static(
+                    ctx,
+                    tx,
+                    ctes,
+                    outer_scope,
+                    outer_types,
+                    &cte.query,
+                    Some(&cte.alias),
+                )
+                .await?;
+                let names: Vec<String> = cs.bindings.iter().map(|b| b.col_name.clone()).collect();
+                let colls: Vec<Coll> = cs.bindings.iter().map(|b| b.collation).collect();
+                local_ctes.insert(cn, (names, colls, ct));
+            }
+        }
+
+        let mut body = &*subquery.body;
+        loop {
+            match body {
+                Se::Query(q) => body = &*q.body,
+                Se::SetOperation { left, .. } => body = left,
+                _ => break,
+            }
+        }
+
+        let mut out_names: Vec<String> = Vec::new();
+        let mut out_colls: Vec<Coll> = Vec::new();
+        let mut out_types: Vec<Dt> = Vec::new();
+
+        match body {
+            Se::Select(sel) => {
+                let mut inner_bindings: Vec<ColumnBinding> = Vec::new();
+                let mut inner_types: Vec<Dt> = Vec::new();
+                let factors = factors_recursive(&sel.from);
+                for f in factors {
+                    let base_off = inner_types.len();
+                    match f {
+                        Tf::Table { name, alias: fal, .. } => {
+                            let fal_name = fal.as_ref().map(|a| ident_name(&a.name));
+                            if let Ok((eff_db, tn)) = resolve_db_and_table(ctx.database, name) {
+                                if name.0.len() == 1 && let Some((ns, cs, ts)) = local_ctes.get(&lc(&tn)) {
+                                    let ta = Some(fal_name.unwrap_or(tn));
+                                    for (i, nm) in ns.iter().enumerate() {
+                                        inner_bindings.push(col_bind(
+                                            ta.clone(),
+                                            nm.clone(),
+                                            base_off + i,
+                                            cs.get(i).copied().unwrap_or(Coll::Utf8mb4Bin),
+                                        ));
+                                    }
+                                    inner_types.extend(ts.iter().cloned());
+                                } else if name.0.len() == 1 && let Some(entry) = ctes.get(&lc(&tn)) {
+                                    let (cols, colls, rows) = entry.as_ref();
+                                    let sc = scope_from_cols(Some(fal_name.unwrap_or(tn)), cols, colls);
+                                    inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
+                                        b.index += base_off;
+                                        b
+                                    }));
+                                    inner_types.extend(infer_col_types_from_meta(cols, rows));
+                                } else if ctx.view_depth == 0
+                                    && let Some(ts) = crate::session::get_temp_table_schema(&eff_db, &tn)
+                                {
+                                    let sc = table_scope(&ts, fal_name.as_deref());
+                                    inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
+                                        b.index += base_off;
+                                        b
+                                    }));
+                                    inner_types.extend(table_col_types(&ts));
+                                } else if let Ok(Some(s)) = ctx.table_arc_at(&eff_db, &tn, tx).await {
+                                    let sc = table_scope(&s, fal_name.as_deref());
+                                    inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
+                                        b.index += base_off;
+                                        b
+                                    }));
+                                    inner_types.extend(table_col_types(&s));
+                                } else if let Ok(Some(view)) = ctx.view_at(&eff_db, &tn, tx).await
+                                    && let Ok(vq) = parse_view_query_cached(&tn, &view.query_sql)
+                                {
+                                    let (vs, vt) = derive_lateral_schema_static(
+                                        ctx,
+                                        tx,
+                                        ctes,
+                                        outer_scope,
+                                        outer_types,
+                                        &vq,
+                                        None,
+                                    )
+                                    .await?;
+                                    let ta = Some(fal_name.unwrap_or(tn));
+                                    for (i, mut b) in vs.bindings.into_iter().enumerate() {
+                                        if let Some(vc) = view.columns.get(i) {
+                                            b.col_name = vc.clone();
+                                        }
+                                        b.table_alias = ta.clone();
+                                        b.index = base_off + i;
+                                        inner_bindings.push(b);
+                                    }
+                                    inner_types.extend(vt);
+                                }
+                            }
+                        }
+                        Tf::JsonTable { columns, alias: jal, .. } => {
+                            let (js, jt) = json_table_scope_and_types(columns, jal.as_ref())?;
+                            inner_bindings.extend(js.bindings.into_iter().map(|mut b| {
+                                b.index += base_off;
+                                b
+                            }));
+                            inner_types.extend(jt);
+                        }
+                        Tf::Derived { subquery: inner_sq, alias: dal, .. } => {
+                            let (ds, dt) = derive_lateral_schema_static(
+                                ctx,
+                                tx,
+                                ctes,
+                                outer_scope,
+                                outer_types,
+                                inner_sq,
+                                dal.as_ref(),
+                            )
+                            .await?;
+                            inner_bindings.extend(ds.bindings.into_iter().map(|mut b| {
+                                b.index += base_off;
+                                b
+                            }));
+                            inner_types.extend(dt);
+                        }
+                        _ => {}
+                    }
+                }
+                let inner_scope = Scope { bindings: inner_bindings };
+                let lookup_scope = combine_scopes(&inner_scope, outer_scope, inner_types.len());
+                let mut lookup_types = inner_types.clone();
+                lookup_types.extend_from_slice(outer_types);
+
+                for item in &sel.projection {
+                    match item {
+                        Si::Wildcard(_) => {
+                            for b in vis_binds(&inner_scope, None) {
+                                let clean = b.col_name.strip_prefix('\0').unwrap_or(&b.col_name).to_owned();
+                                out_names.push(clean);
+                                out_colls.push(b.collation);
+                                out_types.push(inner_types.get(b.index).cloned().unwrap_or(Dt::Varchar(None)));
+                            }
+                        }
+                        Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(o), _) => {
+                            let q = object_name_last(o);
+                            let mut matched = false;
+                            for b in vis_binds(&inner_scope, Some(&q)) {
+                                matched = true;
+                                let clean = b.col_name.strip_prefix('\0').unwrap_or(&b.col_name).to_owned();
+                                out_names.push(clean);
+                                out_colls.push(b.collation);
+                                out_types.push(inner_types.get(b.index).cloned().unwrap_or(Dt::Varchar(None)));
+                            }
+                            if !matched {
+                                for b in vis_binds(outer_scope, Some(&q)) {
+                                    let clean = b.col_name.strip_prefix('\0').unwrap_or(&b.col_name).to_owned();
+                                    out_names.push(clean);
+                                    out_colls.push(b.collation);
+                                    out_types.push(outer_types.get(b.index).cloned().unwrap_or(Dt::Varchar(None)));
+                                }
+                            }
+                        }
+                        _ if select_item_expr(item).is_some() => {
+                            let e = select_item_expr(item).unwrap();
+                            let nm = select_item_name(item).unwrap();
+                            let coll = expr_collation_info(e, &lookup_scope).0;
+                            let dt = infer_static_expr_dt(e, &lookup_scope, &lookup_types);
+                            out_names.push(nm);
+                            out_colls.push(coll);
+                            out_types.push(dt);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Se::Values(v) => {
+                let ncols = v.rows.first().map_or(0, |r| r.len());
+                for i in 0..ncols {
+                    out_names.push(format!("column_{i}"));
+                    out_colls.push(Coll::Utf8mb4Bin);
+                    let dt = v
+                        .rows
+                        .first()
+                        .and_then(|r| r.get(i))
+                        .map_or(Dt::Varchar(None), |e| infer_static_expr_dt(e, outer_scope, outer_types));
+                    out_types.push(dt);
+                }
+            }
+            _ => {}
+        }
+
+        ensure!(
+            ca.is_empty() || ca.len() == out_names.len(),
+            sem_err!("derived table alias column count ({}) != column count ({})", ca.len(), out_names.len())
+        );
+        for (dst, ac) in out_names.iter_mut().zip(&ca) {
+            *dst = ac.clone();
+        }
+        let bindings = out_names
+            .into_iter()
+            .enumerate()
+            .map(|(i, nm)| col_bind(al_name.clone(), nm, i, out_colls.get(i).copied().unwrap_or(Coll::Utf8mb4Bin)))
+            .collect();
+        Ok((Scope { bindings }, out_types))
+    })
+}
+pub(super) fn factors_recursive<'a>(from: &'a [Twj]) -> Vec<&'a Tf> {
+    fn push_twj<'a>(t: &'a Twj, out: &mut Vec<&'a Tf>) {
+        push_tf(&t.relation, out);
+        for j in &t.joins {
+            push_tf(&j.relation, out);
+        }
+    }
+    fn push_tf<'a>(f: &'a Tf, out: &mut Vec<&'a Tf>) {
+        if let Tf::NestedJoin { table_with_joins, .. } = f {
+            push_twj(table_with_joins, out);
+        } else {
+            out.push(f);
+        }
+    }
+    let mut out = Vec::new();
+    for t in from {
+        push_twj(t, &mut out);
+    }
+    out
+}
+fn collect_query_inner_aliases(q: &Query, out: &mut StrSet) {
+    if let Some(w) = &q.with {
+        for c in &w.cte_tables {
+            out.insert(lc(&ident_name(&c.alias.name)));
+            collect_query_inner_aliases(&c.query, out);
+        }
+    }
+    collect_set_expr_inner_aliases(&q.body, out);
+}
+fn collect_set_expr_inner_aliases(se: &Se, out: &mut StrSet) {
+    match se {
+        Se::Select(sel) => {
+            for f in factors_recursive(&sel.from) {
+                match f {
+                    Tf::Table { name, alias, .. } => {
+                        let nm = alias.as_ref().map_or_else(|| object_name_last(name), |a| ident_name(&a.name));
+                        out.insert(lc(&nm));
+                    }
+                    Tf::Derived { subquery, alias, .. } => {
+                        if let Some(a) = alias { out.insert(lc(&ident_name(&a.name))); }
+                        collect_query_inner_aliases(subquery, out);
+                    }
+                    Tf::JsonTable { alias: Some(a), .. } => {
+                        out.insert(lc(&ident_name(&a.name)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Se::Query(q) => collect_query_inner_aliases(q, out),
+        Se::SetOperation { left, right, .. } => {
+            collect_set_expr_inner_aliases(left, out);
+            collect_set_expr_inner_aliases(right, out);
+        }
+        _ => {}
+    }
+}
+fn subquery_needs_outer_star(se: &Se, inner_aliases: &StrSet) -> bool {
+    match se {
+        Se::Select(sel) => {
+            for item in &sel.projection {
+                match item {
+                    Si::Wildcard(_) if sel.from.is_empty() => return true,
+                    Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(o), _)
+                        if !inner_aliases.contains(&lc(&object_name_last(o))) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        Se::Query(q) => subquery_needs_outer_star(&q.body, inner_aliases),
+        Se::SetOperation { left, right, .. } => {
+            subquery_needs_outer_star(left, inner_aliases) || subquery_needs_outer_star(right, inner_aliases)
+        }
+        _ => false,
+    }
+}
+/// Refine `(star, refs)` from `collect_select_ref_exprs` for queries with `LATERAL` / `JSON_TABLE`,
+/// collecting exact outer-column references instead of disabling column/BLOB pruning via blind `star = true`.
+/// Returns `(star, borrowed_refs, owned_extra_refs)` so callers can combine both into a single `&[&E]`.
+pub(super) fn refine_select_ref_exprs<'a>(sel: &'a Select, prev: (bool, Vec<&'a E>)) -> (bool, Vec<&'a E>, Vec<E>) {
+    let has_proj_star = sel
+        .projection
+        .iter()
+        .any(|it| matches!(it, Si::Wildcard(_) | Si::QualifiedWildcard(..)));
+    let mut has_corr = false;
+    let mut has_nested_or_using = false;
+    for t in &sel.from {
+        if matches!(t.relation, Tf::NestedJoin { .. }) { has_nested_or_using = true; }
+        if is_correlated_factor(&t.relation) { has_corr = true; }
+        for j in &t.joins {
+            if matches!(j.relation, Tf::NestedJoin { .. }) || join_using_cols(&j.join_operator).is_some() {
+                has_nested_or_using = true;
+            }
+            if is_correlated_factor(&j.relation) { has_corr = true; }
+        }
+    }
+    if !has_corr || has_proj_star || has_nested_or_using {
+        return (prev.0, prev.1, Vec::new());
+    }
+    let mut refs = prev.1;
+    let mut owned_refs = Vec::new();
+    let mut star = false;
+    for f in from_factors(&sel.from) {
+        match f {
+            Tf::JsonTable { json_expr, .. } => refs.push(json_expr),
+            Tf::Derived { lateral: true, subquery, .. } => {
+                let mut inner_aliases = StrSet::new();
+                collect_query_inner_aliases(subquery, &mut inner_aliases);
+                if subquery_needs_outer_star(&subquery.body, &inner_aliases) {
+                    star = true;
+                }
+                let _ = visit_expressions(subquery.as_ref(), |sub| {
+                    match sub {
+                        E::CompoundIdentifier(ids) if ids.len() >= 2 => {
+                            if !inner_aliases.contains(&lc(&ids[ids.len() - 2].value)) {
+                                owned_refs.push(sub.clone());
+                            }
+                        }
+                        E::Identifier(_) => {
+                            owned_refs.push(sub.clone());
+                        }
+                        _ => {}
+                    }
+                    Cf::<()>::Continue(())
+                });
+            }
+            _ => {}
+        }
+    }
+    (star, refs, owned_refs)
+}
+pub(super) async fn check_virtual_dual_constraints(
+    ctx: &Ctx<'_>,
+    tx: OptTx<'_>,
+    ctes: &CteMap,
+    sel: &Select,
+) -> Res<()> {
+    let factors = factors_recursive(&sel.from);
+    let mut has_virtual_dual = false;
+    for f in &factors {
+        let Tf::Table { name, .. } = f else { continue };
+        if name.0.len() != 1 { continue; }
+        let tn = object_name_last(name);
+        if !eq_ci(&tn, "DUAL") { continue; }
+        if ctes.contains_key(&lc(&tn)) { continue; }
+        if ctx.view_depth == 0 && crate::session::has_temp_table(ctx.database, &tn) { continue; }
+        if ctx.table_arc_at(ctx.database, &tn, tx).await?.is_some() { continue; }
+        if ctx.view_at(ctx.database, &tn, tx).await?.is_some() { continue; }
+        has_virtual_dual = true;
+        break;
+    }
+    if !has_virtual_dual {
+        return Ok(());
+    }
+    let multi_or_join = sel.from.len() > 1
+        || !sel.from[0].joins.is_empty()
+        || matches!(sel.from[0].relation, Tf::NestedJoin { .. });
+    if multi_or_join {
+        return Err(DbError::SyntaxError(
+            "You have an error in your SQL syntax; virtual table DUAL cannot be used in a JOIN or multi-table FROM clause".into(),
+        ));
+    }
+    if sel
+        .projection
+        .iter()
+        .any(|it| matches!(it, Si::Wildcard(_) | Si::QualifiedWildcard(..)))
+    {
+        return Err(DbError::SqlSignal {
+            errno: 1096,
+            sql_state: "HY000".into(),
+            message: "No tables used".into(),
+        });
+    }
+    Ok(())
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Jk { Inner, Left, Right, Full }
@@ -762,8 +1257,16 @@ impl<'a> FromCtx<'a> {
                         }
                     };
                     if lrows.is_empty() {
-                        let null_outer = vec![D::Null; lw];
-                        let (_, rscope, rtypes) = run_one(&null_outer).await?;
+                        let (rscope, rtypes) = derive_lateral_schema_static(
+                            ctx,
+                            tx.as_deref(),
+                            self.3,
+                            &lscope,
+                            &ltypes,
+                            subquery,
+                            alias.as_ref(),
+                        )
+                        .await?;
                         let out_scope = combine_scopes(&lscope, &rscope, lw);
                         ltypes.extend(rtypes);
                         return Ok((Vec::new(), out_scope, ltypes));
@@ -925,24 +1428,34 @@ impl<'a> FromCtx<'a> {
             Ok((l, filter_applied && single, order_sat && single))
         }
         pub(super) async fn eval_from(self, mut tx: OptMutTx<'_>, sel: &Select, h: FromHints<'_>) -> Res<FromOut> {
+            check_virtual_dual_constraints(self.0, tx.as_deref(), self.3, sel).await?;
+            let refined_storage = self.2.map(|(st, ex)| refine_select_ref_exprs(sel, (st, ex.to_vec())));
+            let combined_refs: Vec<&E> = match &refined_storage {
+                Some((_, brefs, orefs)) => brefs.iter().copied().chain(orefs.iter()).collect(),
+                None => Vec::new(),
+            };
+            let fc = match &refined_storage {
+                Some((st, _, _)) => FromCtx(self.0, self.1, Some((*st, combined_refs.as_slice())), self.3),
+                None => self,
+            };
             let (early_lim, join_lim, order_hint) = h; let (first, single) = (&sel.from[0], sel.from.len() == 1 && sel.from[0].joins.is_empty());
             let ual = if !single { collect_unique_table_aliases_from(&sel.from) } else { Default::default() };
-            if sel.from.len() > 1 && self.1.is_none() && sel.from.iter().all(|f| f.joins.is_empty())
-                && let Some(out) = self.eval_comma_cbo_boxed(tx.as_deref_mut(), sel, &ual).await?
+            if sel.from.len() > 1 && fc.1.is_none() && sel.from.iter().all(|f| f.joins.is_empty())
+                && let Some(out) = fc.eval_comma_cbo_boxed(tx.as_deref_mut(), sel, &ual).await?
             {
                 return Ok(out);
             }
             let oh = if single && let Some((oe, lim)) = order_hint {
                 let mut ab = Vec::new(); if let Tf::Table { name, alias, .. } = &first.relation
-                    && let Ok((db, tn)) = resolve_db_and_table(self.0.database, name)
-                    && let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, tx.as_deref()).await
+                    && let Ok((db, tn)) = resolve_db_and_table(fc.0.database, name)
+                    && let Ok(Some(s)) = fc.0.table_arc_at(&db, &tn, tx.as_deref()).await
                 { ab = table_scope(&s, alias.as_ref().map(|a| ident_name(&a.name)).as_deref()).bindings; }
                 Some((oe, lim, collect_shadowing_aliases(&sel.projection, &Scope { bindings: ab })))
-            } else { None }; let (mut l, flt_app, osat) = self.eval_twj_boxed(
+            } else { None }; let (mut l, flt_app, osat) = fc.eval_twj_boxed(
                 tx.as_deref_mut(), (first, sel.selection.as_ref(), single, &ual, (early_lim, join_lim, oh)),
             ).await?;
             if sel.from.len() > 1 {
-                l = self.eval_extra_comma_joins_boxed(tx, sel, &ual, l).await?;
+                l = fc.eval_extra_comma_joins_boxed(tx, sel, &ual, l).await?;
             }
             Ok((l, flt_app && single, osat && single))
         }
@@ -983,7 +1496,8 @@ impl<'a> FromCtx<'a> {
                         // R6-Q1: Charge QoS memory and check deadline BEFORE cloning CTE rows.
                         for (i, r) in rows.iter().enumerate() { ctx.tick(i)?; ctx.charge_row(r)?; }
                         let sc = scope_from_cols(Some(alias_name.unwrap_or(tn)), cols, colls);
-                        return Ok(((rows.clone(), sc, vec![Dt::Text; cols.len()]), false, false));
+                        let types = infer_col_types_from_meta(cols, rows);
+                        return Ok(((rows.clone(), sc, types), false, false));
                     }
                     // Persistent view definitions resolve their own base tables
                     // independently of the caller's temporary tables.
@@ -1519,5 +2033,175 @@ fns! {
                 jc.finish_right(&mut out, &rm)?; out
             }
         }; ltypes.extend(rtypes); Ok((out, cs, ltypes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{QueryRequestOpts, SqlEngine};
+    use simpledb_catalog::{CatalogManager, TenantRegistry};
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+    use simpledb_common::{ColumnFlags, Datum, DbError, TenantContext};
+    use simpledb_storage::PrimaryStorage;
+    use simpledb_txn::TxnManager;
+    use std::sync::Arc;
+
+    async fn setup_sql() -> (Arc<SqlEngine>, TenantContext) {
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..Default::default()
+        };
+        let engine = PrimaryStorage::open(scfg).await.unwrap();
+        let tenants = TenantRegistry::new(engine.clone());
+        tenants.bootstrap().await.unwrap();
+        let (_, key) = tenants.create_tenant("join_test".into(), None).await.unwrap();
+        let tenant = tenants.authenticate("join_test", Some(&key), true).await.unwrap();
+        let catalog = CatalogManager::new(engine.clone());
+        let txn_mgr = TxnManager::new("c1", TxnConfig::default(), engine.clone());
+        let sql = SqlEngine::new(engine, txn_mgr, catalog, tenants, 8192, 500);
+        (sql, tenant)
+    }
+
+    async fn exec(sql: &SqlEngine, t: &TenantContext, q: &str) -> crate::ExecutionOutput {
+        sql.execute(t, QueryRequestOpts::default(), q, &[])
+            .await
+            .unwrap_or_else(|e| panic!("SQL failed: {q}\nerr: {e}"))
+    }
+
+    #[tokio::test]
+    async fn h4_3_derived_table_and_cte_preserve_real_column_types() {
+        let (sql, t) = setup_sql().await;
+        // Derived literal query carries BIGINT (NUM flag, binary collation 63, NO BLOB flag)
+        let d1 = exec(&sql, &t, "SELECT * FROM (SELECT 1 AS a) d").await;
+        assert_eq!(d1.columns[0].name, "a");
+        assert_eq!(d1.columns[0].data_type, "BIGINT");
+        assert_ne!(d1.columns[0].flags & ColumnFlags::NUM, 0);
+        assert_eq!(d1.columns[0].flags & ColumnFlags::BLOB, 0);
+        assert_eq!(d1.columns[0].collation_id, 63);
+
+        // Derived table and CTE from an EMPTY base table still preserve INT wire metadata
+        exec(&sql, &t, "CREATE TABLE users (id INT PRIMARY KEY, score DECIMAL(10, 2))").await;
+        let d2 = exec(&sql, &t, "SELECT id, score FROM (SELECT id, score FROM users) d").await;
+        assert_eq!(d2.columns[0].data_type, "INT");
+        assert_eq!(d2.columns[0].flags & ColumnFlags::BLOB, 0);
+        assert_eq!(d2.columns[0].collation_id, 63);
+        assert_eq!(d2.columns[1].data_type, "DECIMAL(10,2)");
+        assert_eq!(d2.columns[1].flags & ColumnFlags::BLOB, 0);
+
+        let c1 = exec(&sql, &t, "WITH c AS (SELECT id FROM users) SELECT id FROM c").await;
+        assert_eq!(c1.columns[0].data_type, "INT");
+        assert_eq!(c1.columns[0].flags & ColumnFlags::BLOB, 0);
+        assert_eq!(c1.columns[0].collation_id, 63);
+    }
+
+    #[tokio::test]
+    async fn h4_4_lateral_empty_outer_json_table_defaults_limits_and_pruning() {
+        let (sql, t) = setup_sql().await;
+        let sid = sql.sessions.open(&t).unwrap();
+        let sess_opts = || QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+
+        // 1. Empty outer table MUST NOT probe LATERAL with fake NULL rows (no div-by-zero / no JSON_TABLE ERROR ON EMPTY)
+        exec(&sql, &t, "CREATE TABLE empty_t (id INT PRIMARY KEY, x INT, doc JSON, big_blob BLOB)").await;
+        sql.execute(&t, sess_opts(), "SET sql_mode = 'STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO'", &[])
+            .await
+            .unwrap();
+        let r1 = sql
+            .execute(
+                &t,
+                sess_opts(),
+                "SELECT t.id, x.v FROM empty_t t, LATERAL (SELECT 1 / COALESCE(t.x, 0) AS v) x",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(r1.rows.is_empty());
+        assert_eq!(r1.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id", "v"]);
+
+        let r2 = sql
+            .execute(
+                &t,
+                sess_opts(),
+                "SELECT t.id, x.v FROM empty_t t, LATERAL (SELECT v FROM JSON_TABLE(t.doc, '$' COLUMNS (v INT PATH '$.a' ERROR ON EMPTY)) jt) x",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(r2.rows.is_empty());
+
+        // 2. JSON_TABLE VARCHAR DEFAULT preserves quotes (NOT JSON-decoded); JSON DEFAULT IS JSON-decoded
+        let jt_def = exec(
+            &sql,
+            &t,
+            r#"SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (
+                s VARCHAR(20) PATH '$.x' DEFAULT '"quoted"' ON EMPTY,
+                j JSON PATH '$.y' DEFAULT '{"k":1}' ON EMPTY
+            )) jt"#,
+        )
+        .await;
+        assert_eq!(jt_def.rows[0][0], Datum::String("\"quoted\"".into()));
+        assert!(matches!(jt_def.rows[0][1], Datum::Jsonb(_)));
+
+        // 3. JSON_TABLE exceeding 100_000 extracted items returns QueryLimitExceeded (no silent truncation)
+        let big_arr: Vec<serde_json::Value> = (0..100_005).map(|i| serde_json::Value::from(i)).collect();
+        let jp = simpledb_common::jsonb::JsonPath::parse("$[*]").unwrap();
+        let err = super::jt_extract_items(&serde_json::Value::Array(big_arr), &jp).unwrap_err();
+        assert!(matches!(err, DbError::QueryLimitExceeded(_)), "expected QueryLimitExceeded, got: {err:?}");
+
+        // 4. LATERAL / JSON_TABLE prunes unreferenced outer BLOB columns instead of blind star=true
+        let exp_jt = exec(
+            &sql,
+            &t,
+            "EXPLAIN SELECT t.id, jt.v FROM empty_t t, JSON_TABLE(t.doc, '$' COLUMNS (v INT PATH '$.a')) jt",
+        )
+        .await;
+        assert!(
+            exp_jt.rows[0][11].to_string_lossy().unwrap_or_default().contains("Pruned blobs=1"),
+            "expected Pruned blobs=1 on JSON_TABLE query, got: {:?}",
+            exp_jt.rows
+        );
+
+        let exp_lat = exec(
+            &sql,
+            &t,
+            "EXPLAIN SELECT t.id, d.v FROM empty_t t, LATERAL (SELECT t.x * 2 AS v) d",
+        )
+        .await;
+        assert!(
+            exp_lat.rows[0][11].to_string_lossy().unwrap_or_default().contains("Pruned blobs=2"),
+            "expected Pruned blobs=2 (doc + big_blob) on LATERAL query, got: {:?}",
+            exp_lat.rows
+        );
+
+        sql.close_session(&t, sid).unwrap();
+    }
+
+    #[tokio::test]
+    async fn h4_5_dual_rejects_wildcard_and_joins_while_allowing_real_table_shadow() {
+        let (sql, t) = setup_sql().await;
+        exec(&sql, &t, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+
+        // SELECT * FROM DUAL -> MySQL 1096 No tables used
+        let err_star = sql.execute(&t, QueryRequestOpts::default(), "SELECT * FROM DUAL", &[]).await.unwrap_err();
+        assert_eq!(err_star.mysql_errno(), 1096, "expected 1096, got: {err_star}");
+
+        // DUAL JOIN t / t JOIN DUAL / DUAL, t -> SyntaxError
+        assert!(sql.execute(&t, QueryRequestOpts::default(), "SELECT 1 FROM DUAL JOIN t ON 1=1", &[]).await.is_err());
+        assert!(sql.execute(&t, QueryRequestOpts::default(), "SELECT 1 FROM t JOIN DUAL ON 1=1", &[]).await.is_err());
+        assert!(sql.execute(&t, QueryRequestOpts::default(), "SELECT 1 FROM DUAL, t", &[]).await.is_err());
+
+        // EXPLAIN also rejects SELECT * FROM DUAL
+        let exp_err = sql.execute(&t, QueryRequestOpts::default(), "EXPLAIN SELECT * FROM DUAL", &[]).await.unwrap_err();
+        assert_eq!(exp_err.mysql_errno(), 1096);
+
+        // Plain SELECT 1 FROM DUAL still works
+        let ok = exec(&sql, &t, "SELECT 1 + 2 FROM DUAL").await;
+        assert_eq!(ok.rows, vec![vec![Datum::Int64(3)]]);
+
+        // Real table named `dual` shadows virtual DUAL and supports SELECT *
+        exec(&sql, &t, "CREATE TABLE dual (v INT PRIMARY KEY)").await;
+        exec(&sql, &t, "INSERT INTO dual VALUES (42)").await;
+        let real = exec(&sql, &t, "SELECT * FROM dual").await;
+        assert_eq!(real.rows, vec![vec![Datum::Int64(42)]]);
     }
 }

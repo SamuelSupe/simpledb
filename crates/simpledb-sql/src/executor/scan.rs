@@ -119,9 +119,107 @@ fns! {
         }
         (base, false, false)
     }
+    pub(super) fn parse_col_meta_data_type(s: &str) -> Option<Dt> {
+        let u = s.trim().to_ascii_uppercase();
+        if u.is_empty() || u == "ANY" {
+            return None;
+        }
+        let unsigned = u.contains("UNSIGNED");
+        let (base, args) = match u.find('(') {
+            Some(o) => {
+                let close = u[o + 1..].find(')').map(|c| o + 1 + c).unwrap_or(u.len());
+                (u[..o].trim(), Some(u[o + 1..close].trim()))
+            }
+            None => (u.split_whitespace().next().unwrap_or(""), None),
+        };
+        let parse_u32 = || args.and_then(|a| a.split(',').next()?.trim().parse::<u32>().ok());
+        let parse_u8 = || args.and_then(|a| a.split(',').next()?.trim().parse::<u8>().ok());
+        match base {
+            "BOOL" | "BOOLEAN" => Some(Dt::Boolean),
+            "TINYINT" => Some(if unsigned { Dt::UnsignedTinyInt } else { Dt::TinyInt }),
+            "SMALLINT" => Some(if unsigned { Dt::UnsignedSmallInt } else { Dt::SmallInt }),
+            "MEDIUMINT" => Some(if unsigned { Dt::UnsignedMediumInt } else { Dt::MediumInt }),
+            "INT" | "INTEGER" => Some(if unsigned { Dt::UnsignedInt } else { Dt::Int }),
+            "BIGINT" => Some(if unsigned { Dt::UnsignedBigInt } else { Dt::BigInt }),
+            "FLOAT" => Some(Dt::Float),
+            "DOUBLE" | "REAL" => Some(Dt::Double),
+            "DECIMAL" | "NUMERIC" | "DEC" => {
+                let (p, sc) = args
+                    .map(|a| {
+                        let mut ps = a.split(',').map(|x| x.trim().parse::<u8>().ok());
+                        (ps.next().flatten().unwrap_or(38), ps.next().flatten().unwrap_or(0))
+                    })
+                    .unwrap_or((38, 10));
+                Some(Dt::Decimal { precision: p, scale: sc })
+            }
+            "DATE" => Some(Dt::Date),
+            "DATETIME" => Some(match parse_u8().filter(|&f| f > 0) {
+                Some(f) => Dt::DateTimeFsp(f.min(6)),
+                None => Dt::DateTime,
+            }),
+            "TIMESTAMP" => Some(match parse_u8().filter(|&f| f > 0) {
+                Some(f) => Dt::TimestampFsp(f.min(6)),
+                None => Dt::Timestamp,
+            }),
+            "TIME" => Some(match parse_u8().filter(|&f| f > 0) {
+                Some(f) => Dt::TimeFsp(f.min(6)),
+                None => Dt::Time,
+            }),
+            "YEAR" => Some(Dt::Year),
+            "BIT" => Some(Dt::Bit(parse_u8().unwrap_or(1).clamp(1, 64))),
+            "BINARY" => Some(Dt::Binary(parse_u32().unwrap_or(1))),
+            "VARBINARY" => Some(Dt::Varbinary(parse_u32().unwrap_or(255))),
+            "BLOB" | "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => Some(Dt::Blob),
+            "JSON" => Some(Dt::Json),
+            "ENUM" => Some(Dt::Enum(Vec::new())),
+            "VARCHAR" | "CHAR" => Some(Dt::Varchar(parse_u32())),
+            "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => Some(Dt::Text),
+            _ => None,
+        }
+    }
+    pub(super) fn infer_datum_data_type(d: &D) -> Option<Dt> {
+        match d {
+            D::Null => None,
+            D::Bool(_) => Some(Dt::Boolean),
+            D::Int64(_) => Some(Dt::BigInt),
+            D::UInt64(_) => Some(Dt::UnsignedBigInt),
+            D::Float64(_) => Some(Dt::Double),
+            D::Decimal(dec) => Some(Dt::Decimal { precision: 38, scale: dec.scale().min(30) as u8 }),
+            D::WideDecimal(w) => {
+                let sc = w.fractional_digit_count().clamp(0, 30) as u8;
+                Some(Dt::Decimal { precision: 65, scale: sc })
+            }
+            D::Date(_) => Some(Dt::Date),
+            D::Timestamp(_) => Some(Dt::DateTime),
+            D::Time(_) => Some(Dt::Time),
+            D::Bytes(_) => Some(Dt::Blob),
+            D::Jsonb(_) => Some(Dt::Json),
+            D::String(_) | D::Enum(_, _) => Some(Dt::Varchar(None)),
+        }
+    }
+    pub(super) fn infer_col_types_from_meta(cols: &[ColumnMeta], rows: &[Row]) -> Vec<Dt> {
+        cols.iter()
+            .enumerate()
+            .map(|(ci, cm)| {
+                if let Some(dt) = parse_col_meta_data_type(&cm.data_type) {
+                    return dt;
+                }
+                for r in rows {
+                    if let Some(d) = r.get(ci)
+                        && let Some(dt) = infer_datum_data_type(d)
+                    {
+                        return dt;
+                    }
+                }
+                Dt::Varchar(None)
+            })
+            .collect()
+    }
     pub(super) fn finish_sq_factor(mut q: QueryOut, al: Option<String>, ca: &[String]) -> FromOut {
-        q.out.columns.iter_mut().zip(ca).for_each(|(c, ac)| c.name = ac.clone()); let sc = scope_from_cols(al, &q.out.columns, &q.collations);
-        let n = q.out.columns.len(); ((q.out.rows, sc, vec![Dt::Text; n]), false, false)
+        q.out.columns.iter_mut().zip(ca).for_each(|(c, ac)| c.name = ac.clone());
+        let sc = scope_from_cols(al, &q.out.columns, &q.collations);
+        let types = infer_col_types_from_meta(&q.out.columns, &q.out.rows);
+        ((q.out.rows, sc, types), false, false)
     }
     pub(super) fn resolve_scan_ts(ctx: &Ctx<'_>, tx: OptTx<'_>, locking_or_dml: bool) -> Lsn {
         match tx { Some(t) if locking_or_dml => t.dml_scan_ts(ctx.engine), Some(t) => t.effective_read_ts(ctx.engine), None => ctx.snapshot_lsn }
