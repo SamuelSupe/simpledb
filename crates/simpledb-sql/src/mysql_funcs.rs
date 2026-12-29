@@ -2,7 +2,7 @@
 use crate::expr::{self, RowScope, cmp_datum_collation, eval_expr, pair_col};
 use base64::Engine as _;
 use bigdecimal::{BigDecimal, RoundingMode};
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use rand::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -1140,186 +1140,13 @@ fn parse_mysql_str_to_date(input: &str, fmt: &str) -> D {
     }
 }
 
-/// Nth weekday of a given month (1-indexed `nth`), e.g. 2nd Sunday of March.
-fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: u32) -> Option<NaiveDate> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
-    let diff = (weekday.num_days_from_monday() as i32 - first.weekday().num_days_from_monday() as i32).rem_euclid(7) as u32;
-    let day = 1 + diff + (nth - 1) * 7;
-    NaiveDate::from_ymd_opt(year, month, day)
-}
-
-/// Last weekday of a given month, e.g. last Sunday of March or October.
-fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> Option<NaiveDate> {
-    let last = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month))?;
-    let diff = (last.weekday().num_days_from_monday() as i32 - weekday.num_days_from_monday() as i32).rem_euclid(7) as u32;
-    NaiveDate::from_ymd_opt(year, month, last.day() - diff)
-}
-
-#[derive(Clone, Copy)]
-enum DstRule {
-    None,
-    /// US/Canada DST (since 2007): 2nd Sun Mar 02:00 std -> 1st Sun Nov 02:00 dst
-    Us,
-    /// EU/UK DST: last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC
-    Eu,
-    /// Australia (Sydney/Melbourne): 1st Sun Oct 02:00 std -> 1st Sun Apr 03:00 dst
-    Au,
-    /// New Zealand (Auckland): last Sun Sep 02:00 std -> 1st Sun Apr 03:00 dst
-    Nz,
-}
-
-fn is_dst_at_utc(utc_secs: i64, std_offset_secs: i32, rule: DstRule) -> bool {
-    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(utc_secs, 0) else { return false; };
-    let year = dt_utc.year();
-    match rule {
-        DstRule::None => false,
-        DstRule::Us => {
-            let (Some(start_d), Some(end_d)) = (
-                nth_weekday_of_month(year, 3, Weekday::Sun, 2),
-                nth_weekday_of_month(year, 11, Weekday::Sun, 1),
-            ) else { return false; };
-            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            let end_utc = end_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
-            utc_secs >= start_utc && utc_secs < end_utc
-        }
-        DstRule::Eu => {
-            let (Some(start_d), Some(end_d)) = (
-                last_weekday_of_month(year, 3, Weekday::Sun),
-                last_weekday_of_month(year, 10, Weekday::Sun),
-            ) else { return false; };
-            let start_utc = start_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
-            let end_utc = end_d.and_hms_opt(1, 0, 0).unwrap().and_utc().timestamp();
-            utc_secs >= start_utc && utc_secs < end_utc
-        }
-        DstRule::Au => {
-            let (Some(end_d), Some(start_d)) = (
-                nth_weekday_of_month(year, 4, Weekday::Sun, 1),
-                nth_weekday_of_month(year, 10, Weekday::Sun, 1),
-            ) else { return false; };
-            let end_utc = end_d.and_hms_opt(3, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
-            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            utc_secs < end_utc || utc_secs >= start_utc
-        }
-        DstRule::Nz => {
-            let (Some(end_d), Some(start_d)) = (
-                nth_weekday_of_month(year, 4, Weekday::Sun, 1),
-                last_weekday_of_month(year, 9, Weekday::Sun),
-            ) else { return false; };
-            let end_utc = end_d.and_hms_opt(3, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs + 3600);
-            let start_utc = start_d.and_hms_opt(2, 0, 0).unwrap().and_utc().timestamp() - i64::from(std_offset_secs);
-            utc_secs < end_utc || utc_secs >= start_utc
-        }
-    }
-}
-
-fn lookup_tz_spec(tz: &str) -> Option<(i32, DstRule)> {
-    let t = tz.trim();
-    if t.is_empty() { return None; }
-    // Numeric offset `[+-]HH:MM` (MySQL range -13:59..=+14:00)
-    if let Some(first) = t.as_bytes().first().copied() && (first == b'+' || first == b'-') {
-        let sign = if first == b'-' { -1i32 } else { 1i32 };
-        let (hh_s, mm_s) = t[1..].split_once(':')?;
-        if hh_s.is_empty() || hh_s.len() > 2 || mm_s.len() != 2
-            || !hh_s.bytes().all(|b| b.is_ascii_digit())
-            || !mm_s.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let hh: i32 = hh_s.parse().ok()?;
-        let mm: i32 = mm_s.parse().ok()?;
-        if mm > 59 || hh > 14 || (hh == 14 && mm > 0) || (sign < 0 && hh == 14) {
-            return None;
-        }
-        return Some((sign * (hh * 3600 + mm * 60), DstRule::None));
-    }
-    let up = t.to_ascii_uppercase();
-    // POSIX `Etc/GMT+N` / `Etc/GMT-N` (note POSIX inverted sign convention!)
-    if let Some(rest) = up.strip_prefix("ETC/GMT") {
-        if rest.is_empty() || rest == "+0" || rest == "-0" {
-            return Some((0, DstRule::None));
-        }
-        if let Some(n_s) = rest.strip_prefix('+')
-            && let Ok(n) = n_s.parse::<i32>() && (1..=12).contains(&n)
-        {
-            return Some((-n * 3600, DstRule::None));
-        }
-        if let Some(n_s) = rest.strip_prefix('-')
-            && let Ok(n) = n_s.parse::<i32>() && (1..=14).contains(&n)
-        {
-            return Some((n * 3600, DstRule::None));
-        }
-        return None;
-    }
-    match up.as_str() {
-        "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/UNIVERSAL" | "UNIVERSAL" | "SYSTEM" => Some((0, DstRule::None)),
-        // Asia / Oceania (fixed)
-        "ASIA/SHANGHAI" | "ASIA/CHONGQING" | "ASIA/HARBIN" | "ASIA/HONG_KONG" | "ASIA/TAIPEI"
-        | "ASIA/SINGAPORE" | "ASIA/KUALA_LUMPUR" | "ASIA/MANILA" | "ASIA/MACAU"
-        | "AUSTRALIA/PERTH" | "PRC" | "ROC" | "SGT" | "HKT" => Some((8 * 3600, DstRule::None)),
-        "ASIA/TOKYO" | "ASIA/SEOUL" | "JAPAN" | "ROK" | "JST" | "KST" => Some((9 * 3600, DstRule::None)),
-        "ASIA/KOLKATA" | "ASIA/CALCUTTA" | "IST" => Some((5 * 3600 + 1800, DstRule::None)),
-        "ASIA/DUBAI" | "ASIA/MUSCAT" => Some((4 * 3600, DstRule::None)),
-        "ASIA/BANGKOK" | "ASIA/JAKARTA" | "ASIA/HO_CHI_MINH" | "ASIA/SAIGON" => Some((7 * 3600, DstRule::None)),
-        "ASIA/KARACHI" => Some((5 * 3600, DstRule::None)),
-        "ASIA/DHAKA" => Some((6 * 3600, DstRule::None)),
-        "ASIA/RIYADH" | "EUROPE/MOSCOW" | "EUROPE/ISTANBUL" | "ASIA/ISTANBUL" => Some((3 * 3600, DstRule::None)),
-        "PACIFIC/HONOLULU" | "US/HAWAII" => Some((-10 * 3600, DstRule::None)),
-        "AMERICA/PHOENIX" => Some((-7 * 3600, DstRule::None)),
-        "AMERICA/SAO_PAULO" | "AMERICA/ARGENTINA/BUENOS_AIRES" => Some((-3 * 3600, DstRule::None)),
-        // US / Canada (DST-aware)
-        "AMERICA/NEW_YORK" | "AMERICA/TORONTO" | "AMERICA/DETROIT" | "US/EASTERN" => Some((-5 * 3600, DstRule::Us)),
-        "AMERICA/CHICAGO" | "AMERICA/WINNIPEG" | "US/CENTRAL" => Some((-6 * 3600, DstRule::Us)),
-        "AMERICA/DENVER" | "AMERICA/EDMONTON" | "US/MOUNTAIN" => Some((-7 * 3600, DstRule::Us)),
-        "AMERICA/LOS_ANGELES" | "AMERICA/VANCOUVER" | "US/PACIFIC" => Some((-8 * 3600, DstRule::Us)),
-        "AMERICA/ANCHORAGE" | "US/ALASKA" => Some((-9 * 3600, DstRule::Us)),
-        // Fixed US abbreviations
-        "EST" => Some((-5 * 3600, DstRule::None)),
-        "EDT" => Some((-4 * 3600, DstRule::None)),
-        "MST" => Some((-7 * 3600, DstRule::None)),
-        "MDT" => Some((-6 * 3600, DstRule::None)),
-        "PST" => Some((-8 * 3600, DstRule::None)),
-        "PDT" => Some((-7 * 3600, DstRule::None)),
-        // Europe / UK (DST-aware)
-        "EUROPE/LONDON" | "EUROPE/DUBLIN" | "EUROPE/LISBON" | "GB" => Some((0, DstRule::Eu)),
-        "EUROPE/PARIS" | "EUROPE/BERLIN" | "EUROPE/AMSTERDAM" | "EUROPE/MADRID"
-        | "EUROPE/ROME" | "EUROPE/ZURICH" | "EUROPE/BRUSSELS" | "EUROPE/VIENNA"
-        | "EUROPE/WARSAW" | "EUROPE/STOCKHOLM" | "EUROPE/PRAGUE" | "EUROPE/OSLO"
-        | "EUROPE/COPENHAGEN" | "CET" => Some((3600, DstRule::Eu)),
-        "EUROPE/ATHENS" | "EUROPE/HELSINKI" | "EUROPE/BUCHAREST" | "EUROPE/SOFIA" | "EET" => Some((2 * 3600, DstRule::Eu)),
-        // Australia / NZ (DST-aware)
-        "AUSTRALIA/SYDNEY" | "AUSTRALIA/MELBOURNE" | "AUSTRALIA/CANBERRA" => Some((10 * 3600, DstRule::Au)),
-        "AUSTRALIA/BRISBANE" => Some((10 * 3600, DstRule::None)),
-        "PACIFIC/AUCKLAND" => Some((12 * 3600, DstRule::Nz)),
-        _ => None,
-    }
-}
-
-/// Parses a MySQL timezone specification (`±HH:MM`, `UTC`, `SYSTEM`, or common IANA timezone)
-/// into its UTC offset in seconds (optionally evaluating DST at `at_utc_secs`).
+/// Parses a MySQL timezone specification (`±HH:MM`, `UTC`, `SYSTEM`, or IANA timezone)
+/// via `simpledb_common::tz::parse_time_zone` into its UTC offset in seconds at `at_utc_secs`.
+#[cfg(test)]
 pub(crate) fn parse_tz_offset_secs(tz: &str, at_utc_secs: Option<i64>) -> Option<i32> {
-    let (std_off, rule) = lookup_tz_spec(tz)?;
-    let dst = match (rule, at_utc_secs) {
-        (DstRule::None, _) => 0,
-        (_, Some(ts)) => if is_dst_at_utc(ts, std_off, rule) { 3600 } else { 0 },
-        (_, None) => if is_dst_at_utc(stmt_micros().div_euclid(1_000_000), std_off, rule) { 3600 } else { 0 },
-    };
-    Some(std_off + dst)
-}
-
-fn local_dt_to_utc_us(ndt: NaiveDateTime, from_tz: &str) -> Option<i64> {
-    let (std_off, rule) = lookup_tz_spec(from_tz)?;
-    let naive_us = ndt.and_utc().timestamp_micros();
-    let naive_s = naive_us.div_euclid(1_000_000);
-    // Estimate UTC assuming standard offset, then refine if DST applies at that instant.
-    let cand_std = naive_s - i64::from(std_off);
-    let eff_off = if !matches!(rule, DstRule::None) && is_dst_at_utc(cand_std, std_off, rule) {
-        // Double-check against DST-shifted instant
-        let cand_dst = naive_s - i64::from(std_off + 3600);
-        if is_dst_at_utc(cand_dst, std_off, rule) { std_off + 3600 } else { std_off }
-    } else {
-        std_off
-    };
-    naive_us.checked_sub(i64::from(eff_off) * 1_000_000)
+    let spec = simpledb_common::tz::parse_time_zone(tz).ok()?;
+    let utc_us = at_utc_secs.map_or_else(stmt_micros, |s| s.saturating_mul(1_000_000));
+    Some(spec.offset_secs_at_utc(utc_us))
 }
 
 /// Timezone-aware `UNIX_TIMESTAMP([dt])` using `TimeZoneSpec` (supports fixed offsets & IANA DST).
@@ -1988,6 +1815,36 @@ fn datum_to_u64_mysql(d: &D) -> DbResult<u64> {
     }
 }
 
+/// Lookup MySQL `FORMAT(X, D, locale)` formatting rules `(thousands_sep, decimal_point, grouping)`.
+fn lookup_mysql_format_locale(locale: &str) -> Option<(&'static str, &'static str, &'static [usize])> {
+    const GRP_3: &[usize] = &[3];
+    const GRP_3_2: &[usize] = &[3, 2];
+    match locale.to_ascii_lowercase().as_str() {
+        "en_us" | "en_gb" | "en_au" | "en_ca" | "en_ie" | "en_nz" | "en_ph" | "en_za" | "en_zw"
+        | "zh_cn" | "zh_hk" | "zh_tw" | "zh_sg" | "ja_jp" | "ko_kr" | "th_th" | "ms_my" | "he_il"
+        | "ar_ae" | "ar_bh" | "ar_dz" | "ar_eg" | "ar_in" | "ar_iq" | "ar_jo" | "ar_kw" | "ar_lb"
+        | "ar_ly" | "ar_ma" | "ar_om" | "ar_qa" | "ar_sa" | "ar_sd" | "ar_sy" | "ar_tn" | "ar_ye"
+        | "es_mx" | "es_gt" | "es_hn" | "es_ni" | "es_pa" | "es_pe" | "es_pr" | "es_sv" | "es_us"
+        | "es_do" | "tl_ph" | "ur_pk" | "sw_ke" | "mn_mn" | "km_kh" | "lo_la" | "my_mm" | "ne_np" => {
+            Some((",", ".", GRP_3))
+        }
+        "en_in" | "hi_in" | "gu_in" | "ta_in" | "te_in" | "bn_in" | "kn_in" | "ml_in" | "mr_in"
+        | "pa_in" | "or_in" | "as_in" => Some((",", ".", GRP_3_2)),
+        "de_de" | "de_at" | "de_be" | "de_lu" | "es_es" | "es_ar" | "es_bo" | "es_cl" | "es_co"
+        | "es_cr" | "es_ec" | "es_py" | "es_uy" | "es_ve" | "it_it" | "nl_nl" | "nl_be" | "pt_br"
+        | "pt_pt" | "tr_tr" | "da_dk" | "el_gr" | "vi_vn" | "id_id" | "ro_ro" | "hr_hr" | "sr_rs"
+        | "sl_si" | "bs_ba" | "is_is" | "ca_es" | "eu_es" | "gl_es" | "fo_fo" | "kl_gl" | "mk_mk"
+        | "sq_al" => Some((".", ",", GRP_3)),
+        "fr_fr" | "fr_be" | "fr_ca" | "fr_lu" | "ru_ru" | "ru_ua" | "pl_pl" | "sv_se" | "sv_fi"
+        | "fi_fi" | "cs_cz" | "sk_sk" | "uk_ua" | "nb_no" | "nn_no" | "no_no" | "hu_hu" | "bg_bg"
+        | "et_ee" | "lt_lt" | "lv_lv" | "be_by" | "kk_kz" | "az_az" | "ka_ge" | "hy_am" | "uz_uz" => {
+            Some((" ", ",", GRP_3))
+        }
+        "de_ch" | "fr_ch" | "it_ch" | "rm_ch" => Some(("'", ".", GRP_3)),
+        _ => None,
+    }
+}
+
 fn eval_format_fn(args: &[D]) -> DbResult<D> {
     if args.len() < 2 { return Err(sem("FORMAT requires at least 2 argument(s)")); }
     if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
@@ -2008,17 +1865,18 @@ fn eval_format_fn(args: &[D]) -> DbResult<D> {
             .unwrap_or_default(),
     };
     let locale = args.get(2).filter(|a| !a.is_null()).map(d_str);
-    let (thousands_sep, dec_point) = match locale.as_deref().map(str::trim) {
-        Some(l) if matches!(
-            l.to_ascii_lowercase().as_str(),
-            "de_de" | "es_es" | "it_it" | "nl_nl" | "pt_br" | "pt_pt" | "tr_tr" | "da_dk" | "el_gr" | "vi_vn" | "id_id"
-        ) => (".", ","),
-        Some(l) if matches!(
-            l.to_ascii_lowercase().as_str(),
-            "fr_fr" | "ru_ru" | "pl_pl" | "sv_se" | "fi_fi" | "cs_cz" | "uk_ua"
-        ) => (" ", ","),
-        Some(l) if matches!(l.to_ascii_lowercase().as_str(), "de_ch" | "fr_ch") => ("'", "."),
-        _ => (",", "."),
+    let (thousands_sep, dec_point, grouping): (&str, &str, &[usize]) = match locale.as_deref().map(str::trim) {
+        Some(l) => match lookup_mysql_format_locale(l) {
+            Some(spec) => spec,
+            None => {
+                crate::session::push_warning(simpledb_common::SqlWarning::warning(
+                    1649,
+                    format!("Unknown locale: '{l}'"),
+                ));
+                (",", ".", &[3])
+            }
+        },
+        None => (",", ".", &[3]),
     };
     let rounded = bd.with_scale_round(dp, RoundingMode::HalfUp);
     let plain = rounded.to_plain_string();
@@ -2028,15 +1886,33 @@ fn eval_format_fn(args: &[D]) -> DbResult<D> {
     };
     let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     let is_zero = int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0');
-    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3 + 4);
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 2 + 4);
     if neg && !is_zero { grouped.push('-'); }
     let ib = int_part.as_bytes();
-    for (idx, &ch) in ib.iter().enumerate() {
-        let rem = ib.len() - idx;
-        if idx > 0 && rem.is_multiple_of(3) {
-            grouped.push_str(thousands_sep);
+    if thousands_sep.is_empty() || grouping.is_empty() {
+        grouped.push_str(int_part);
+    } else {
+        // Compute separator insertion indices right-to-left using locale grouping pattern (e.g. [3] or [3, 2]).
+        let mut sep_positions = Vec::new();
+        let mut pos = ib.len();
+        let mut g_idx = 0usize;
+        while pos > 0 {
+            let g = grouping[g_idx.min(grouping.len() - 1)];
+            if g == 0 || pos <= g {
+                break;
+            }
+            pos -= g;
+            sep_positions.push(pos);
+            g_idx += 1;
         }
-        grouped.push(ch as char);
+        sep_positions.reverse();
+        let mut prev = 0usize;
+        for sp in sep_positions {
+            grouped.push_str(&int_part[prev..sp]);
+            grouped.push_str(thousands_sep);
+            prev = sp;
+        }
+        grouped.push_str(&int_part[prev..]);
     }
     if dp > 0 {
         grouped.push_str(dec_point);
@@ -2286,10 +2162,12 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             req(3)?;
             if args[0].is_null() || args[1].is_null() || args[2].is_null() { return Ok(D::Null); }
             let Ok(Some((ndt, _))) = datum_to_naive_dt(&args[0]) else { return Ok(D::Null); };
-            let (from_tz, to_tz) = (d_str(&args[1]), d_str(&args[2]));
-            let Some(utc_us) = local_dt_to_utc_us(ndt, &from_tz) else { return Ok(D::Null); };
-            let Some(to_off) = parse_tz_offset_secs(&to_tz, Some(utc_us.div_euclid(1_000_000))) else { return Ok(D::Null); };
-            let Some(dst_us) = utc_us.checked_add(i64::from(to_off) * 1_000_000) else { return Ok(D::Null); };
+            let (from_tz_s, to_tz_s) = (d_str(&args[1]), d_str(&args[2]));
+            let Ok(from_tz) = simpledb_common::tz::parse_time_zone(&from_tz_s) else { return Ok(D::Null); };
+            let Ok(to_tz) = simpledb_common::tz::parse_time_zone(&to_tz_s) else { return Ok(D::Null); };
+            let local_us = ndt.and_utc().timestamp_micros();
+            let utc_us = simpledb_common::tz::local_to_utc_micros(local_us, &from_tz);
+            let dst_us = simpledb_common::tz::utc_to_local_micros(utc_us, &to_tz);
             if DateTime::<Utc>::from_timestamp_micros(dst_us).is_none() { return Ok(D::Null); }
             Ok(format_dt_result_for_input(&args[0], D::Timestamp(dst_us)))
         }
@@ -3801,5 +3679,52 @@ mod tests {
             vec![D::Int64(2), D::Int64(30)],
             vec![D::Int64(3), D::Int64(30)],
         ]);
+    }
+
+    #[tokio::test]
+    async fn h3_1_convert_tz_unified_with_common_tz_and_h3_3_format_locales() {
+        let (sql, t) = setup_sql().await;
+        // H3-1: Asia/Kathmandu works identically in CONVERT_TZ as in SET time_zone
+        let r = query(
+            &sql,
+            &t,
+            "SELECT CONVERT_TZ('2024-06-01 12:00:00', 'UTC', 'Asia/Kathmandu'),
+                    CONVERT_TZ('2024-06-01 12:00:00', 'Asia/Kathmandu', 'UTC')",
+        )
+        .await;
+        assert_eq!(r[0][0].to_string_lossy().unwrap(), "2024-06-01 17:45:00");
+        assert_eq!(r[0][1].to_string_lossy().unwrap(), "2024-06-01 06:15:00");
+
+        // H3-3: expanded MySQL FORMAT locales including en_IN [3,2] grouping and de_AT
+        let f = query(
+            &sql,
+            &t,
+            "SELECT FORMAT(1234567.89, 2, 'en_IN'),
+                    FORMAT(1234567.89, 2, 'de_AT'),
+                    FORMAT(1234567.89, 2, 'nb_NO')",
+        )
+        .await;
+        assert_eq!(f[0][0], D::String("12,34,567.89".into()));
+        assert_eq!(f[0][1], D::String("1.234.567,89".into()));
+        assert_eq!(f[0][2], D::String("1 234 567,89".into()));
+
+        // Unknown locale pushes MySQL warning 1649
+        let sid = sql.sessions.open(&t).unwrap();
+        let bad = sql
+            .execute(
+                &t,
+                QueryRequestOpts { session_id: Some(sid), ..Default::default() },
+                "SELECT FORMAT(1234.5, 2, 'not_valid')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.rows[0][0], D::String("1,234.50".into()));
+        assert!(
+            bad.warnings.iter().any(|w| w.code == 1649 && w.message.contains("not_valid")),
+            "expected warning 1649, got: {:?}",
+            bad.warnings
+        );
+        sql.close_session(&t, sid).unwrap();
     }
 }

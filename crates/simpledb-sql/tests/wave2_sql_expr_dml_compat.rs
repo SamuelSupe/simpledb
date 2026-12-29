@@ -121,12 +121,18 @@ async fn wave2_parser_commands_rewrites_and_partitions() {
     exec(&sql, &t, "WITH c AS (SELECT 2 AS k) DELETE IGNORE FROM t1 WHERE id IN (SELECT k FROM c)").await;
     assert_eq!(exec(&sql, &t, "SELECT id FROM t1").await.rows, vec![vec![Datum::Int64(1)]]);
 
-    // 8. 0b... bit literals (and strings preserved untouched)
-    let bits = exec(&sql, &t, "SELECT 0b1010, 0B11111111, '0b1010'").await;
+    // 8. 0b... bit literals (lowercase 0b only per MySQL 8.0/8.4; uppercase 0B... is an identifier, strings preserved untouched)
+    let bits = exec(&sql, &t, "SELECT 0b1010, 0b11111111, '0b1010', 1 AS 0B10").await;
     assert_eq!(
         bits.rows,
-        vec![vec![Datum::UInt64(10), Datum::UInt64(255), Datum::String("0b1010".into())]]
+        vec![vec![
+            Datum::UInt64(10),
+            Datum::UInt64(255),
+            Datum::String("0b1010".into()),
+            Datum::Int64(1),
+        ]]
     );
+    assert_eq!(bits.columns[3].name, "0B10");
 
     // 9. ALTER TABLE DISABLE/ENABLE KEYS & SHOW GRANTS/PROCEDURE/FUNCTION/EVENTS/WARNINGS/ERRORS
     exec(&sql, &t, "ALTER TABLE t1 DISABLE KEYS").await;

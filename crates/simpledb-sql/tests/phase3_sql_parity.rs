@@ -140,8 +140,9 @@ async fn test_views_and_triggers() {
     assert!(ft.rows.iter().any(|r| r[0] == Datum::String("rich_accounts".into()) && r[1] == Datum::String("VIEW".into())));
     let vr = exec(&sql, &t, "SELECT owner, balance FROM rich_accounts").await; assert_eq!(vr.rows, vec![vec![Datum::String("ALICE".into()), Datum::Int64(750)]]);
     let vexp = exec(&sql, &t, "EXPLAIN SELECT * FROM rich_accounts").await;
-    assert_eq!(vexp.rows[0][1], Datum::String("VIEW".into()));
+    assert_eq!(vexp.rows[0][1], Datum::String("PRIMARY".into()));
     assert!(vexp.rows[0][11].to_string_lossy().unwrap().contains("ViewScan(rich_accounts)"));
+    assert!(vexp.rows.iter().any(|r| r[1] == Datum::String("DERIVED".into())));
     exec(&sql, &t, "CREATE OR REPLACE VIEW rich_accounts(aid, holder) AS SELECT id, owner FROM accounts WHERE balance > 0").await;
     let vr2 = exec(&sql, &t, "SELECT aid, holder FROM rich_accounts").await; assert_eq!(vr2.rows, vec![vec![Datum::Int64(1), Datum::String("ALICE".into())]]);
     exec(&sql, &t, "DROP VIEW rich_accounts").await; exec(&sql, &t, "DROP TRIGGER trg_acct_ins").await;
