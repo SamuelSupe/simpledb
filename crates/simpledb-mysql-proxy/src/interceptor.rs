@@ -16,8 +16,8 @@ pub const UP_TX: u8 = 16;
 pub const UP_NO_BATCH: u8 = 32;
 type LocalRs = (Vec<ColumnMeta>, Vec<Vec<D>>);
 
-const DEF_STR: &str = "version_comment=SimpleDB MySQL-Compatible Proxy|sql_mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION|version_compile_os=Linux|version_compile_machine=x86_64|license=Apache-2.0|system_time_zone=UTC|time_zone=UTC|character_set_server=utf8mb4|character_set_database=utf8mb4|character_set_system=utf8mb4|character_set_filesystem=binary|character_set_client=utf8mb4|character_set_connection=utf8mb4|character_set_results=utf8mb4|collation_server=utf8mb4_general_ci|collation_database=utf8mb4_general_ci|collation_connection=utf8mb4_general_ci|default_collation_for_utf8mb4=utf8mb4_general_ci|init_connect=|default_storage_engine=SimpleDB|storage_engine=SimpleDB|query_cache_type=OFF|gtid_mode=OFF|gtid_executed=|gtid_purged=|binlog_format=ROW|innodb_version=8.4.4";
-const DEF_INT: &str = "lower_case_table_names=1|auto_increment_increment=1|auto_increment_offset=1|performance_schema=0|sql_auto_is_null=0|query_cache_size=0|net_buffer_length=16384|div_precision_increment=4|net_write_timeout=60|net_read_timeout=30|foreign_key_checks=1|unique_checks=1|information_schema_stats_expiry=86400|sql_notes=1|sql_quote_show_create=1|sql_big_selects=1|sql_buffer_result=0|sql_safe_updates=0|sql_log_bin=0|sql_warnings=0|sql_require_primary_key=0|max_execution_time=30000|wait_timeout=0|interactive_timeout=0|read_only=0|super_read_only=0|innodb_read_only=0|warning_count=0|error_count=0|log_bin=0|max_connections=1000|innodb_lock_wait_timeout=50|group_concat_max_len=1024|explicit_defaults_for_timestamp=1|server_id=1";
+const DEF_STR: &str = "version_comment=SimpleDB MySQL-Compatible Proxy|sql_mode=STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION|license=Apache-2.0|system_time_zone=UTC|time_zone=UTC|character_set_server=utf8mb4|character_set_database=utf8mb4|character_set_system=utf8mb4|character_set_filesystem=binary|character_set_client=utf8mb4|character_set_connection=utf8mb4|character_set_results=utf8mb4|collation_server=utf8mb4_general_ci|collation_database=utf8mb4_general_ci|collation_connection=utf8mb4_general_ci|default_collation_for_utf8mb4=utf8mb4_general_ci|init_connect=|default_storage_engine=SimpleDB|storage_engine=SimpleDB|query_cache_type=OFF|gtid_mode=OFF|gtid_executed=|gtid_purged=|binlog_format=ROW";
+const DEF_INT: &str = "lower_case_table_names=1|auto_increment_increment=1|auto_increment_offset=1|performance_schema=0|sql_auto_is_null=0|query_cache_size=0|net_buffer_length=16384|div_precision_increment=4|net_write_timeout=60|net_read_timeout=30|foreign_key_checks=1|unique_checks=1|information_schema_stats_expiry=86400|sql_notes=1|sql_quote_show_create=1|sql_big_selects=1|sql_buffer_result=0|sql_safe_updates=0|sql_log_bin=0|sql_warnings=0|sql_require_primary_key=0|max_execution_time=30000|wait_timeout=0|interactive_timeout=0|read_only=0|super_read_only=0|innodb_read_only=0|warning_count=0|error_count=0|log_bin=0|max_connections=4096|innodb_lock_wait_timeout=50|group_concat_max_len=1024|explicit_defaults_for_timestamp=1|server_id=1|local_infile=1";
 const READONLY_VARS: &[&str] = &[
     "version",
     "version_comment",
@@ -48,6 +48,41 @@ const READONLY_VARS: &[&str] = &[
     "read_only",
     "super_read_only",
     "innodb_read_only",
+    "local_infile",
+];
+const BOOL_SESSION_HINTS: &[&str] = &[
+    "sql_quote_show_create",
+    "sql_notes",
+    "sql_auto_is_null",
+    "sql_big_selects",
+    "sql_buffer_result",
+    "sql_safe_updates",
+    "sql_log_bin",
+    "sql_warnings",
+    "sql_require_primary_key",
+];
+const BOOL_SHOW_VARS: &[&str] = &[
+    "autocommit",
+    "foreign_key_checks",
+    "unique_checks",
+    "log_bin",
+    "explicit_defaults_for_timestamp",
+    "sql_require_primary_key",
+    "local_infile",
+    "read_only",
+    "super_read_only",
+    "innodb_read_only",
+    "performance_schema",
+    "sql_auto_is_null",
+    "sql_notes",
+    "sql_quote_show_create",
+    "sql_big_selects",
+    "sql_buffer_result",
+    "sql_safe_updates",
+    "sql_log_bin",
+    "sql_warnings",
+    "transaction_read_only",
+    "tx_read_only",
 ];
 const COMPAT_SESSION_HINTS: &[&str] = &[
     "information_schema_stats_expiry",
@@ -64,15 +99,8 @@ const COMPAT_SESSION_HINTS: &[&str] = &[
     "div_precision_increment",
     "auto_increment_increment",
     "auto_increment_offset",
-    "wait_timeout",
     "interactive_timeout",
-    "net_read_timeout",
-    "net_write_timeout",
     "max_execution_time",
-    "character_set_client",
-    "character_set_connection",
-    "character_set_results",
-    "collation_connection",
     "character_set_database",
     "collation_database",
     "default_storage_engine",
@@ -80,10 +108,8 @@ const COMPAT_SESSION_HINTS: &[&str] = &[
     "query_cache_type",
     "query_cache_size",
     "init_connect",
-    "last_insert_id",
-    "timestamp",
 ];
-const OVERLAY: &str = "version|version_comment|autocommit|transaction_isolation|tx_isolation|sql_mode|time_zone|system_time_zone|max_allowed_packet|character_set_client|character_set_connection|character_set_results|collation_connection|foreign_key_checks|unique_checks|information_schema_stats_expiry|innodb_lock_wait_timeout|group_concat_max_len|gtid_mode|gtid_executed|gtid_purged|innodb_version|max_connections|log_bin|binlog_format|explicit_defaults_for_timestamp|default_collation_for_utf8mb4|character_set_database|collation_database|hostname|port|server_id|sql_require_primary_key";
+const OVERLAY: &str = "version|version_comment|version_compile_os|version_compile_machine|autocommit|transaction_isolation|tx_isolation|sql_mode|time_zone|system_time_zone|max_allowed_packet|character_set_client|character_set_connection|character_set_results|collation_connection|foreign_key_checks|unique_checks|information_schema_stats_expiry|innodb_lock_wait_timeout|group_concat_max_len|gtid_mode|gtid_executed|gtid_purged|innodb_version|max_connections|log_bin|binlog_format|explicit_defaults_for_timestamp|default_collation_for_utf8mb4|character_set_database|collation_database|hostname|port|server_id|sql_require_primary_key|local_infile|wait_timeout|net_read_timeout|net_write_timeout";
 const LFN: &str =
     "DATABASE|SCHEMA|USER|VERSION|ROW_COUNT|SESSION_USER|SYSTEM_USER|CURRENT_USER|CONNECTION_ID";
 const DDL_KW: &[&str] = &["CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "ANALYZE"];
@@ -97,6 +123,9 @@ fn eq_any(w: &str, xs: &[&str]) -> bool {
 }
 /// Verify that `s` is a single quote-delimited token whose opening quote closes at the final byte.
 fn is_q(s: &str, qs: &[u8]) -> bool {
+    is_q_ext(s, qs, true)
+}
+fn is_q_ext(s: &str, qs: &[u8], bs: bool) -> bool {
     let b = s.as_bytes();
     if b.len() < 2 || !qs.contains(&b[0]) || b[0] != b[b.len() - 1] {
         return false;
@@ -104,7 +133,7 @@ fn is_q(s: &str, qs: &[u8]) -> bool {
     let q = b[0];
     let mut i = 1;
     while i < b.len() {
-        if b[i] == b'\\' && q != b'`' {
+        if bs && b[i] == b'\\' && q != b'`' {
             i += 2;
             if i >= b.len() {
                 return false;
@@ -123,6 +152,45 @@ fn is_q(s: &str, qs: &[u8]) -> bool {
         }
     }
     false
+}
+fn derive_innodb_version(ver: &str) -> String {
+    let head = ver.split('-').next().unwrap_or("").trim();
+    if head.is_empty() {
+        "8.4.4".into()
+    } else {
+        head.to_owned()
+    }
+}
+fn default_collation_for_charset_name(cs: &str) -> Res<(String, String)> {
+    let base = Collation::default_for_charset(cs)
+        .map_err(|_| E::mysql(1115, "42000", format!("Unknown character set: '{cs}'")))?;
+    let eff_coll = if base.charset() == "utf8mb4" {
+        Collation::MysqlGeneralCi
+    } else {
+        base
+    };
+    Ok((eff_coll.charset().to_owned(), eff_coll.sql_name().to_owned()))
+}
+fn parse_strict_u64(val: &D, var: &str) -> Res<u64> {
+    match val {
+        D::UInt64(u) => Ok(*u),
+        D::Int64(i) => {
+            if *i < 0 {
+                return Err(E::mysql(
+                    1231,
+                    "42000",
+                    format!("Variable '{var}' can't be set to the value of '{i}'"),
+                ));
+            }
+            Ok(*i as u64)
+        }
+        D::Bool(b) => Ok(u64::from(*b)),
+        _ => Err(E::mysql(
+            1232,
+            "42000",
+            format!("Incorrect argument type to variable '{var}'"),
+        )),
+    }
 }
 fn kv_find(tbl: &'static str, key: &str) -> Option<&'static str> {
     tbl.split('|')
@@ -180,7 +248,14 @@ pub struct SessionVars {
     pub user_host: String,
     pub ver: String,
     pub max_pkt: usize,
+    pub max_connections: u32,
     pub idle: u64,
+    pub default_idle: u64,
+    pub net_read_timeout_secs: u64,
+    pub default_net_read_timeout_secs: u64,
+    pub net_write_timeout_secs: u64,
+    pub default_net_write_timeout_secs: u64,
+    pub local_infile: bool,
     pub port: u16,
     pub hostname: String,
     pub database: String,
@@ -210,7 +285,14 @@ impl Default for SessionVars {
             user_host: String::new(),
             ver: String::new(),
             max_pkt: 64 * 1024 * 1024,
+            max_connections: 4096,
             idle: 28_800,
+            default_idle: 28_800,
+            net_read_timeout_secs: 30,
+            default_net_read_timeout_secs: 30,
+            net_write_timeout_secs: 60,
+            default_net_write_timeout_secs: 60,
+            local_infile: true,
             port: 3306,
             hostname: "localhost".into(),
             database: String::new(),
@@ -247,7 +329,15 @@ pub struct StagedSet {
     pub time_zone: Option<(String, TimeZoneSpec)>,
     pub innodb_lock_wait_timeout: Option<u64>,
     pub group_concat_max_len: Option<u64>,
-    pub pending_user_evals: Vec<(String, String)>,
+    pub last_insert_id: Option<u64>,
+    pub wait_timeout: Option<u64>,
+    pub net_read_timeout: Option<u64>,
+    pub net_write_timeout: Option<u64>,
+    pub character_set_client: Option<String>,
+    pub character_set_connection: Option<String>,
+    pub character_set_results: Option<String>,
+    pub collation_connection: Option<String>,
+    pub pending_user_evals: Vec<(String, String, usize, usize)>,
     pub warnings: Vec<SqlWarning>,
     deltas: Vec<(String, Option<D>)>,
     new_bag_bytes: usize,
@@ -269,6 +359,9 @@ impl SessionVars {
         self.tz_spec = TimeZoneSpec::Utc;
         self.lock_wait_timeout_secs = 50;
         self.group_concat_max_len = 1024;
+        self.idle = self.default_idle;
+        self.net_read_timeout_secs = self.default_net_read_timeout_secs;
+        self.net_write_timeout_secs = self.default_net_write_timeout_secs;
         self.warning_count = 0;
         self.error_count = 0;
         self.bag.clear();
@@ -292,6 +385,31 @@ impl SessionVars {
             .and_then(D::as_str)
             .unwrap_or("UTC")
     }
+    pub fn effective_charset_client(&self) -> &str {
+        self.bag
+            .get("character_set_client")
+            .and_then(D::as_str)
+            .unwrap_or("utf8mb4")
+    }
+    pub fn effective_charset_connection(&self) -> &str {
+        self.bag
+            .get("character_set_connection")
+            .and_then(D::as_str)
+            .unwrap_or("utf8mb4")
+    }
+    pub fn effective_charset_results(&self) -> Option<&str> {
+        match self.bag.get("character_set_results") {
+            Some(D::Null) => None,
+            Some(d) => d.as_str(),
+            None => Some("utf8mb4"),
+        }
+    }
+    pub fn effective_collation_connection(&self) -> &str {
+        self.bag
+            .get("collation_connection")
+            .and_then(D::as_str)
+            .unwrap_or("utf8mb4_general_ci")
+    }
     pub fn max_exec_ms(&self) -> Option<u64> {
         self.bag
             .get("max_execution_time")
@@ -302,14 +420,21 @@ impl SessionVars {
     pub(crate) fn get_global_sys_var_norm(&self, k: &str) -> Option<D> {
         Some(match k {
             "version" => D::String(self.ver.clone()),
+            "innodb_version" => D::String(derive_innodb_version(&self.ver)),
+            "version_compile_os" => D::String(std::env::consts::OS.into()),
+            "version_compile_machine" => D::String(std::env::consts::ARCH.into()),
             "autocommit" => D::Int64(1),
             "transaction_isolation" | "tx_isolation" => D::String(iso_str(Iso::default()).into()),
             "transaction_read_only" | "tx_read_only" => D::Int64(0),
             "max_allowed_packet" => D::Int64(self.max_pkt as i64),
+            "max_connections" => D::Int64(i64::from(self.max_connections)),
             "read_only" => D::Int64(i64::from(self.ro_user)),
+            "local_infile" => D::Int64(i64::from(self.local_infile)),
             "hostname" => D::String(self.hostname.clone()),
             "port" => D::Int64(i64::from(self.port)),
-            "wait_timeout" | "interactive_timeout" => D::Int64(self.idle as i64),
+            "wait_timeout" | "interactive_timeout" => D::Int64(self.default_idle as i64),
+            "net_read_timeout" => D::Int64(self.default_net_read_timeout_secs as i64),
+            "net_write_timeout" => D::Int64(self.default_net_write_timeout_secs as i64),
             _ if let Some(v) = kv_find(DEF_STR, k) => D::String(v.into()),
             _ if let Some(v) = kv_find(DEF_INT, k) => D::Int64(v.parse().unwrap_or(0)),
             "sql_select_limit" => D::UInt64(u64::MAX),
@@ -319,12 +444,17 @@ impl SessionVars {
     pub(crate) fn get_sys_var_norm(&self, k: &str) -> Option<D> {
         Some(match k {
             "version" => D::String(self.ver.clone()),
+            "innodb_version" => D::String(derive_innodb_version(&self.ver)),
+            "version_compile_os" => D::String(std::env::consts::OS.into()),
+            "version_compile_machine" => D::String(std::env::consts::ARCH.into()),
             "autocommit" => D::Int64(i64::from(self.autocommit)),
             "transaction_isolation" | "tx_isolation" => D::String(iso_str(self.iso).into()),
             "transaction_read_only" | "tx_read_only" => D::Int64(i64::from(self.tx_ro)),
             "max_allowed_packet" => D::Int64(self.max_pkt as i64),
+            "max_connections" => D::Int64(i64::from(self.max_connections)),
             "last_insert_id" => D::UInt64(self.last_insert_id),
             "read_only" => D::Int64(i64::from(self.ro_user)),
+            "local_infile" => D::Int64(i64::from(self.local_infile)),
             "foreign_key_checks" => D::Int64(i64::from(self.fk_checks)),
             "innodb_lock_wait_timeout" => D::Int64(self.lock_wait_timeout_secs as i64),
             "group_concat_max_len" => D::UInt64(self.group_concat_max_len),
@@ -332,8 +462,11 @@ impl SessionVars {
             "error_count" => D::UInt64(self.error_count),
             "hostname" => D::String(self.hostname.clone()),
             "port" => D::Int64(i64::from(self.port)),
+            "wait_timeout" => D::Int64(self.idle as i64),
+            "net_read_timeout" => D::Int64(self.net_read_timeout_secs as i64),
+            "net_write_timeout" => D::Int64(self.net_write_timeout_secs as i64),
             _ if let Some(v) = self.bag.get(k) => v.clone(),
-            "wait_timeout" | "interactive_timeout" => D::Int64(self.idle as i64),
+            "interactive_timeout" => D::Int64(self.idle as i64),
             _ if let Some(v) = kv_find(DEF_STR, k) => D::String(v.into()),
             _ if let Some(v) = kv_find(DEF_INT, k) => D::Int64(v.parse().unwrap_or(0)),
             "sql_select_limit" => D::UInt64(u64::MAX),
@@ -369,6 +502,18 @@ impl SessionVars {
         }
         if let Some(gc) = st.group_concat_max_len {
             self.group_concat_max_len = gc;
+        }
+        if let Some(lid) = st.last_insert_id {
+            self.last_insert_id = lid;
+        }
+        if let Some(wt) = st.wait_timeout {
+            self.idle = wt;
+        }
+        if let Some(nrt) = st.net_read_timeout {
+            self.net_read_timeout_secs = nrt;
+        }
+        if let Some(nwt) = st.net_write_timeout {
+            self.net_write_timeout_secs = nwt;
         }
         for (k, v) in st.deltas {
             match v {
@@ -406,6 +551,14 @@ impl SessionVars {
             time_zone: None,
             innodb_lock_wait_timeout: None,
             group_concat_max_len: None,
+            last_insert_id: None,
+            wait_timeout: None,
+            net_read_timeout: None,
+            net_write_timeout: None,
+            character_set_client: None,
+            character_set_connection: None,
+            character_set_results: None,
+            collation_connection: None,
             pending_user_evals: Vec::new(),
             warnings: Vec::new(),
             deltas: Vec::new(),
@@ -425,62 +578,110 @@ impl SessionVars {
             return Ok(out);
         }
         if eq_any(w1, &["NAMES", "CHARSET"]) || (ci(w1, "CHARACTER") && ci(w2, "SET")) {
+            let is_names = ci(w1, "NAMES");
             let rest = if ci(w1, "CHARACTER") { r2 } else { r1 };
             let (cs_raw, after_cs) = next_quoted_or_ident(rest);
             let cs = unquote(if cs_raw.is_empty() { "utf8mb4" } else { cs_raw }, false)
                 .to_ascii_lowercase();
-            let ok = eq_any(
-                &cs,
-                &[
-                    "utf8mb4", "utf8", "utf8mb3", "ascii", "latin1", "binary", "gbk", "default",
-                ],
-            );
-            ensure!(ok, E::mysql(1115, "42000", format!("Bad charset '{cs}'")));
-            let eff = D::String(if cs == "default" { "utf8mb4" } else { &cs }.into());
-            for k in ["client", "connection", "results"] {
-                stage_bag_put(
-                    self,
-                    &mut out,
-                    format!("character_set_{k}"),
-                    Some(eff.clone()),
-                    max_user_vars,
-                    max_user_vars_bytes,
-                )?;
-            }
-            let (cw, after_cw) = next_tok(after_cs);
-            if ci(w1, "NAMES") && ci(cw, "COLLATE") {
-                let (c_raw, _) = next_quoted_or_ident(after_cw);
-                if !c_raw.is_empty() {
+            let (eff_cs, default_coll) = if cs == "default" {
+                ("utf8mb4".to_owned(), "utf8mb4_general_ci".to_owned())
+            } else {
+                default_collation_for_charset_name(&cs)?
+            };
+            if is_names {
+                let (cw, after_cw) = next_tok(after_cs);
+                let eff_coll = if ci(cw, "COLLATE") {
+                    let (c_raw, _) = next_quoted_or_ident(after_cw);
+                    ensure!(
+                        !c_raw.is_empty(),
+                        E::syntax("missing collation name after COLLATE")
+                    );
                     let cname = unquote(c_raw, false);
-                    if !cname.eq_ignore_ascii_case("default") {
-                        Collation::try_from_name(&cname)
-                            .map_err(|e| E::mysql(1273, "HY000", e.to_string()))?;
-                    }
-                    let v = D::String(if cname.eq_ignore_ascii_case("default") {
-                        "utf8mb4_general_ci".into()
+                    if cname.eq_ignore_ascii_case("default") {
+                        default_coll
                     } else {
+                        let coll = Collation::try_from_name(&cname)
+                            .map_err(|e| E::mysql(1273, "HY000", e.to_string()))?;
+                        ensure!(
+                            coll.charset() == eff_cs,
+                            E::mysql(
+                                1253,
+                                "42000",
+                                format!("COLLATION '{cname}' is not valid for CHARACTER SET '{cs}'")
+                            )
+                        );
                         cname.to_ascii_lowercase()
-                    });
+                    }
+                } else {
+                    default_coll
+                };
+                for k in ["client", "connection", "results"] {
                     stage_bag_put(
                         self,
                         &mut out,
-                        "collation_connection".into(),
-                        Some(v),
+                        format!("character_set_{k}"),
+                        Some(D::String(eff_cs.clone())),
                         max_user_vars,
                         max_user_vars_bytes,
                     )?;
                 }
+                stage_bag_put(
+                    self,
+                    &mut out,
+                    "collation_connection".into(),
+                    Some(D::String(eff_coll.clone())),
+                    max_user_vars,
+                    max_user_vars_bytes,
+                )?;
+                out.character_set_client = Some(eff_cs.clone());
+                out.character_set_connection = Some(eff_cs.clone());
+                out.character_set_results = Some(eff_cs);
+                out.collation_connection = Some(eff_coll);
+            } else {
+                // `SET CHARSET <cs>` / `SET CHARACTER SET <cs>`: updates client & results to `<cs>`,
+                // and resets connection charset/collation to database defaults (`utf8mb4` / `utf8mb4_general_ci`).
+                for k in ["client", "results"] {
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        format!("character_set_{k}"),
+                        Some(D::String(eff_cs.clone())),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                stage_bag_put(
+                    self,
+                    &mut out,
+                    "character_set_connection".into(),
+                    Some(D::String("utf8mb4".into())),
+                    max_user_vars,
+                    max_user_vars_bytes,
+                )?;
+                stage_bag_put(
+                    self,
+                    &mut out,
+                    "collation_connection".into(),
+                    Some(D::String("utf8mb4_general_ci".into())),
+                    max_user_vars,
+                    max_user_vars_bytes,
+                )?;
+                out.character_set_client = Some(eff_cs.clone());
+                out.character_set_results = Some(eff_cs);
+                out.character_set_connection = Some("utf8mb4".into());
+                out.collation_connection = Some("utf8mb4_general_ci".into());
             }
             return Ok(out);
         }
+        let no_bs = self.has_no_backslash_escapes();
         let parts = if ci(w1, "TIME") && ci(w2, "ZONE") {
             vec![("time_zone", strip_trail(strip_comments(r2)))]
         } else {
-            split_top(s, b',')
+            split_top_ext(s, b',', !no_bs)
                 .into_iter()
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
-                .map(split_assign)
+                .map(|p| split_assign_ext(p, !no_bs))
                 .collect::<Res<_>>()?
         };
         let mut ph = 0usize;
@@ -508,21 +709,32 @@ impl SessionVars {
                         max_user_vars,
                         max_user_vars_bytes,
                     )?;
-                } else if let Some(v) =
-                    eval_expr_with_stage(rhs, self, Some(&out), params, &mut ph)?
-                {
-                    stage_bag_put(
-                        self,
-                        &mut out,
-                        k,
-                        Some(v),
-                        max_user_vars,
-                        max_user_vars_bytes,
-                    )?;
                 } else {
-                    // NEVER silently turn unevaluated SQL expressions like `1 + 2` into raw text!
-                    // Mark for upstream `SELECT (<rhs>)` evaluation in `session.rs`.
-                    out.pending_user_evals.push((k, rhs.to_owned()));
+                    let ph_before = ph;
+                    let defer = !out.pending_user_evals.is_empty();
+                    let evaled = if defer {
+                        None
+                    } else {
+                        eval_expr_with_stage(rhs, self, Some(&out), params, &mut ph)?
+                    };
+                    if let Some(v) = evaled {
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            k,
+                            Some(v),
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    } else {
+                        // NEVER silently turn unevaluated SQL expressions like `1 + 2` into raw text!
+                        // Mark for upstream `SELECT (<rhs>)` evaluation in `session.rs` with exact param slice.
+                        ph = ph_before;
+                        let rhs_ph = count_placeholders_ext(rhs, no_bs);
+                        out.pending_user_evals
+                            .push((k, rhs.to_owned(), ph_before, rhs_ph));
+                        ph += rhs_ph;
+                    }
                 }
                 continue;
             }
@@ -558,6 +770,192 @@ impl SessionVars {
                         "HY000",
                         format!("Variable '{k}' is a read only variable"),
                     ));
+                }
+                "last_insert_id" => {
+                    let n = if def {
+                        0u64
+                    } else {
+                        parse_strict_u64(&val, "last_insert_id")?
+                    };
+                    out.last_insert_id = Some(n);
+                }
+                "character_set_client" => {
+                    let cs = if def {
+                        "utf8mb4".to_owned()
+                    } else {
+                        default_collation_for_charset_name(&sv())?.0
+                    };
+                    out.character_set_client = Some(cs.clone());
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::String(cs)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                "character_set_connection" => {
+                    let (cs, coll) = if def {
+                        ("utf8mb4".to_owned(), "utf8mb4_general_ci".to_owned())
+                    } else {
+                        default_collation_for_charset_name(&sv())?
+                    };
+                    out.character_set_connection = Some(cs.clone());
+                    out.collation_connection = Some(coll.clone());
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::String(cs)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        "collation_connection".into(),
+                        Some(D::String(coll)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                "character_set_results" => {
+                    if def {
+                        out.character_set_results = Some("utf8mb4".into());
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            key,
+                            Some(D::String("utf8mb4".into())),
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    } else if val.is_null() {
+                        out.character_set_results = Some(String::new());
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            key,
+                            Some(D::Null),
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    } else {
+                        let (cs, _) = default_collation_for_charset_name(&sv())?;
+                        out.character_set_results = Some(cs.clone());
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            key,
+                            Some(D::String(cs)),
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    }
+                }
+                "collation_connection" => {
+                    let (cs, cname) = if def {
+                        ("utf8mb4".to_owned(), "utf8mb4_general_ci".to_owned())
+                    } else {
+                        let raw_c = sv();
+                        let coll = Collation::try_from_name(&raw_c)
+                            .map_err(|e| E::mysql(1273, "HY000", e.to_string()))?;
+                        (coll.charset().to_owned(), raw_c.trim().to_ascii_lowercase())
+                    };
+                    out.character_set_connection = Some(cs.clone());
+                    out.collation_connection = Some(cname.clone());
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        "character_set_connection".into(),
+                        Some(D::String(cs)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::String(cname)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                "wait_timeout" => {
+                    let secs = if def {
+                        self.default_idle
+                    } else {
+                        let n = parse_strict_u64(&val, "wait_timeout")?;
+                        ensure!(
+                            (1..=31_536_000).contains(&n),
+                            E::mysql(
+                                1231,
+                                "42000",
+                                format!("Variable 'wait_timeout' can't be set to {n}")
+                            )
+                        );
+                        n
+                    };
+                    out.wait_timeout = Some(secs);
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::Int64(secs as i64)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                "net_read_timeout" => {
+                    let secs = if def {
+                        self.default_net_read_timeout_secs
+                    } else {
+                        let n = parse_strict_u64(&val, "net_read_timeout")?;
+                        ensure!(
+                            (1..=31_536_000).contains(&n),
+                            E::mysql(
+                                1231,
+                                "42000",
+                                format!("Variable 'net_read_timeout' can't be set to {n}")
+                            )
+                        );
+                        n
+                    };
+                    out.net_read_timeout = Some(secs);
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::Int64(secs as i64)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
+                }
+                "net_write_timeout" => {
+                    let secs = if def {
+                        self.default_net_write_timeout_secs
+                    } else {
+                        let n = parse_strict_u64(&val, "net_write_timeout")?;
+                        ensure!(
+                            (1..=31_536_000).contains(&n),
+                            E::mysql(
+                                1231,
+                                "42000",
+                                format!("Variable 'net_write_timeout' can't be set to {n}")
+                            )
+                        );
+                        n
+                    };
+                    out.net_write_timeout = Some(secs);
+                    stage_bag_put(
+                        self,
+                        &mut out,
+                        key,
+                        Some(D::Int64(secs as i64)),
+                        max_user_vars,
+                        max_user_vars_bytes,
+                    )?;
                 }
                 "unique_checks" => {
                     let on = def || to_bool(&val)?;
@@ -644,14 +1042,16 @@ impl SessionVars {
                     let secs = if def {
                         50u64
                     } else {
-                        let n = val.as_i64().ok_or_else(|| {
-                            E::mysql(1232, "42000", "Incorrect argument type to variable 'innodb_lock_wait_timeout'")
-                        })?;
+                        let n = parse_strict_u64(&val, "innodb_lock_wait_timeout")?;
                         ensure!(
                             (1..=107_374_182).contains(&n),
-                            E::mysql(1231, "42000", format!("Variable 'innodb_lock_wait_timeout' can't be set to {n}"))
+                            E::mysql(
+                                1231,
+                                "42000",
+                                format!("Variable 'innodb_lock_wait_timeout' can't be set to {n}")
+                            )
                         );
-                        n as u64
+                        n
                     };
                     out.innodb_lock_wait_timeout = Some(secs);
                     stage_bag_put(
@@ -667,17 +1067,7 @@ impl SessionVars {
                     let len = if def {
                         1024u64
                     } else {
-                        let n = match &val {
-                            D::UInt64(u) => *u,
-                            D::Int64(i) if *i >= 0 => *i as u64,
-                            _ => val
-                                .as_i64()
-                                .filter(|&i| i >= 0)
-                                .map(|i| i as u64)
-                                .ok_or_else(|| {
-                                    E::mysql(1232, "42000", "Incorrect argument type to variable 'group_concat_max_len'")
-                                })?,
-                        };
+                        let n = parse_strict_u64(&val, "group_concat_max_len")?;
                         n.max(4)
                     };
                     out.group_concat_max_len = Some(len);
@@ -690,26 +1080,91 @@ impl SessionVars {
                         max_user_vars_bytes,
                     )?;
                 }
-                "character_set_results" if def || val.is_null() => {
+                "sql_select_limit" => {
+                    let lim = if def {
+                        u64::MAX
+                    } else {
+                        let n = parse_strict_u64(&val, "sql_select_limit")?;
+                        if n < u64::MAX {
+                            out.warnings.push(SqlWarning::note(
+                                1235,
+                                "SET sql_select_limit accepted as compatibility no-op; SELECT row count is not implicitly limited",
+                            ));
+                        }
+                        n
+                    };
                     stage_bag_put(
                         self,
                         &mut out,
                         key,
-                        Some(D::Null),
+                        Some(D::UInt64(lim)),
                         max_user_vars,
                         max_user_vars_bytes,
                     )?;
                 }
-                "sql_select_limit" => {
-                    let n = (!def).then(|| val.as_i64().filter(|&x| x >= 0)).flatten();
-                    stage_bag_put(
-                        self,
-                        &mut out,
-                        key,
-                        Some(D::UInt64(n.map_or(u64::MAX, |x| x as u64))),
-                        max_user_vars,
-                        max_user_vars_bytes,
-                    )?;
+                "timestamp" => {
+                    if def || matches!(val, D::Int64(0) | D::UInt64(0)) {
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            key,
+                            None,
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    } else {
+                        match &val {
+                            D::Int64(n) if *n >= 0 => {
+                                out.warnings.push(SqlWarning::note(
+                                    1235,
+                                    "SET timestamp accepted as compatibility no-op; NOW() continues using system clock",
+                                ));
+                                stage_bag_put(
+                                    self,
+                                    &mut out,
+                                    key,
+                                    Some(D::Int64(*n)),
+                                    max_user_vars,
+                                    max_user_vars_bytes,
+                                )?;
+                            }
+                            D::UInt64(u) => {
+                                out.warnings.push(SqlWarning::note(
+                                    1235,
+                                    "SET timestamp accepted as compatibility no-op; NOW() continues using system clock",
+                                ));
+                                stage_bag_put(
+                                    self,
+                                    &mut out,
+                                    key,
+                                    Some(D::UInt64(*u)),
+                                    max_user_vars,
+                                    max_user_vars_bytes,
+                                )?;
+                            }
+                            D::Float64(f) if f.is_finite() && *f >= 0.0 => {
+                                out.warnings.push(SqlWarning::note(
+                                    1235,
+                                    "SET timestamp accepted as compatibility no-op; NOW() continues using system clock",
+                                ));
+                                stage_bag_put(
+                                    self,
+                                    &mut out,
+                                    key,
+                                    Some(D::Float64(*f)),
+                                    max_user_vars,
+                                    max_user_vars_bytes,
+                                )?;
+                            }
+                            _ => {
+                                return Err(E::mysql(
+                                    1232,
+                                    "42000",
+                                    "Incorrect argument type to variable 'timestamp'",
+                                ));
+                            }
+                        }
+                    }
                 }
                 k if COMPAT_SESSION_HINTS.contains(&k) => {
                     if def || val.is_null() {
@@ -721,13 +1176,60 @@ impl SessionVars {
                             max_user_vars,
                             max_user_vars_bytes,
                         )?;
-                    } else if kv_find(DEF_INT, k).is_some() {
-                        let b = i64::from(to_bool(&val).unwrap_or(true));
+                    } else if BOOL_SESSION_HINTS.contains(&k) {
+                        let on = to_bool(&val)?;
+                        if on && k == "sql_safe_updates" {
+                            out.warnings.push(SqlWarning::note(
+                                1235,
+                                "SET sql_safe_updates = 1 accepted as compatibility no-op; unindexed UPDATE/DELETE restrictions are not enforced",
+                            ));
+                        } else if on && k == "sql_require_primary_key" {
+                            out.warnings.push(SqlWarning::note(
+                                1235,
+                                "SET sql_require_primary_key = 1 accepted as compatibility no-op; tables without primary key remain allowed",
+                            ));
+                        }
                         stage_bag_put(
                             self,
                             &mut out,
                             key,
-                            Some(D::Int64(val.as_i64().unwrap_or(b))),
+                            Some(D::Int64(i64::from(on))),
+                            max_user_vars,
+                            max_user_vars_bytes,
+                        )?;
+                    } else if kv_find(DEF_INT, k).is_some() {
+                        let n = parse_strict_u64(&val, k)?;
+                        if matches!(k, "auto_increment_increment" | "auto_increment_offset") {
+                            ensure!(
+                                (1..=65_535).contains(&n),
+                                E::mysql(
+                                    1231,
+                                    "42000",
+                                    format!("Variable '{k}' can't be set to {n}")
+                                )
+                            );
+                            if n != 1 {
+                                out.warnings.push(SqlWarning::note(
+                                    1235,
+                                    format!("SET {k} = {n} accepted as compatibility no-op; AUTO_INCREMENT step/offset remains 1"),
+                                ));
+                            }
+                        } else if k == "interactive_timeout" {
+                            ensure!(
+                                (1..=31_536_000).contains(&n),
+                                E::mysql(
+                                    1231,
+                                    "42000",
+                                    format!("Variable 'interactive_timeout' can't be set to {n}")
+                                )
+                            );
+                        }
+                        let capped = i64::try_from(n).unwrap_or(i64::MAX);
+                        stage_bag_put(
+                            self,
+                            &mut out,
+                            key,
+                            Some(D::Int64(capped)),
                             max_user_vars,
                             max_user_vars_bytes,
                         )?;
@@ -756,41 +1258,7 @@ impl SessionVars {
 
     pub fn eval_local_select(&self, sql: &str, ps: &[D]) -> Res<Option<LocalRs>> {
         let proj_cow = body_after_kw(sql);
-        let (mut proj, mut empty_lim) = (proj_cow.as_ref(), false);
-        // Strip trailing `LIMIT n`, `LIMIT n OFFSET m`, or MySQL `LIMIT offset, count`.
-        if let Some((a, tail)) = proj.rsplit_once(char::is_whitespace) {
-            if let Ok(k) = tail.parse::<u64>() {
-                let a_tr = a.trim_end();
-                if let Some((b, kw)) = a_tr.rsplit_once(char::is_whitespace) {
-                    if ci(kw, "LIMIT") {
-                        (proj, empty_lim) = (strip_trail(b), k == 0);
-                    } else if ci(kw, "OFFSET")
-                        && let Some((c, cnt_s)) = b.trim_end().rsplit_once(char::is_whitespace)
-                        && let Ok(cnt) = cnt_s.parse::<u64>()
-                        && let Some((d, lkw)) = c.trim_end().rsplit_once(char::is_whitespace)
-                        && ci(lkw, "LIMIT")
-                    {
-                        (proj, empty_lim) = (strip_trail(d), cnt == 0 || k > 0);
-                    } else if let Some(off_s) = kw.strip_suffix(',')
-                        && let Ok(off) = off_s.parse::<u64>()
-                        && let Some((d, lkw)) = b.trim_end().rsplit_once(char::is_whitespace)
-                        && ci(lkw, "LIMIT")
-                    {
-                        (proj, empty_lim) = (strip_trail(d), k == 0 || off > 0);
-                    }
-                }
-            } else if let Some((off_s, cnt_s)) = tail.split_once(',')
-                && let (Ok(off), Ok(cnt)) = (off_s.parse::<u64>(), cnt_s.parse::<u64>())
-                && let Some((d, lkw)) = a.trim_end().rsplit_once(char::is_whitespace)
-                && ci(lkw, "LIMIT")
-            {
-                (proj, empty_lim) = (strip_trail(d), cnt == 0 || off > 0);
-            }
-        }
-        // Strip trailing `FROM DUAL` if present at top level.
-        if let Some(before_dual) = strip_trailing_from_dual(proj) {
-            proj = before_dual;
-        }
+        let (proj, empty_lim) = strip_local_select_limit_and_dual(proj_cow.as_ref());
         let (mut meta, mut row, mut has_proxy, mut ph) = (vec![], vec![], false, 0);
         for item in split_top(proj, b',') {
             let t = strip_trail(strip_comments(item));
@@ -804,7 +1272,8 @@ impl SessionVars {
             };
             has_proxy |= e.starts_with('@') || e.contains('(') || ci(e, "CURRENT_USER");
             let name = alias.unwrap_or_else(|| e.into());
-            meta.push(ColumnMeta::simple(name, ""));
+            let dt = if empty_lim { datum_sql_type_str(&v) } else { "" };
+            meta.push(ColumnMeta::simple(name, dt));
             row.push(v);
         }
         let rows = if empty_lim { vec![] } else { vec![row] };
@@ -812,42 +1281,57 @@ impl SessionVars {
     }
 
     /// Derive column metadata for `COM_STMT_PREPARE` on local-only `SELECT` statements.
-    pub fn describe_local_select_cols(&self, sql: &str) -> Vec<ColumnMeta> {
+    /// Returns `Ok(None)` when any projection expression cannot be evaluated locally (so
+    /// `handle_prepare` falls through to upstream `/v1/prepare` for real typing & validation).
+    pub fn describe_local_select_cols(&self, sql: &str) -> Res<Option<Vec<ColumnMeta>>> {
         let proj_cow = body_after_kw(sql);
-        let mut proj = proj_cow.as_ref();
-        if let Some(before_dual) = strip_trailing_from_dual(proj) {
-            proj = before_dual;
-        }
+        let (proj, _) = strip_local_select_limit_and_dual(proj_cow.as_ref());
         let mut cols = Vec::new();
+        let mut ph = 0usize;
+        let mut has_proxy = false;
         for item in split_top(proj, b',') {
             let t = strip_trail(strip_comments(item));
             if t.is_empty() {
-                continue;
+                return Ok(None);
             }
             let (es, alias) = split_alias(t);
             let e = strip_trail(strip_comments(es));
             let name = alias.unwrap_or_else(|| e.into());
-            cols.push(ColumnMeta::simple(name, "VARCHAR"));
+            if e == "?" {
+                ph += 1;
+                cols.push(ColumnMeta::simple(name, "VARCHAR"));
+                continue;
+            }
+            let Some(v) = eval_expr_with_stage(e, self, None, &[], &mut ph)? else {
+                return Ok(None);
+            };
+            has_proxy |= e.starts_with('@') || e.contains('(') || ci(e, "CURRENT_USER");
+            cols.push(ColumnMeta::simple(name, datum_sql_type_str(&v)));
         }
-        cols
+        Ok(has_proxy.then_some(cols))
     }
 
     /// Substitute proxy-managed `@@sysvar` and `@user_var` references in SQL queries that fall
     /// through to upstream (e.g., `SELECT @@autocommit, NOW()`, `SELECT @x + 1`,
-    /// `WHERE id = @x`, `EXECUTE s USING @p5`), and strip standalone `FROM DUAL`.
-    /// Never rewrites statements containing `:=` or `INTO @` so upstream variable assignment
-    /// semantics remain untouched.
-    pub fn rewrite_proxy_vars_in_sql(&self, sql: &str) -> Res<Option<String>> {
+    /// `WHERE id = @x`, `EXECUTE s USING @p5`).
+    /// - When `staged` is `Some`, reads in-flight `SET` mutations so chained `SET @a = 1 + 2, @b = @a + 10` sees `@a`.
+    /// - Rewrites undefined `@var` to `NULL` consistently with `LocalSelect`.
+    /// - Leaves unknown `@@var` untouched so upstream SimpleDB vars (`@@max_query_memory_bytes`, `@@max_scan_rows`) work!
+    /// - Preserves `@var` untouched when `:=` or `INTO @` is present while STILL rewriting `@@sysvar`.
+    /// - Honors `NO_BACKSLASH_ESCAPES` when emitting SQL string literals and handles backticked `` @@`session`.`sql_mode` ``.
+    pub fn rewrite_proxy_vars_in_sql(
+        &self,
+        sql: &str,
+        staged: Option<&StagedSet>,
+    ) -> Res<Option<String>> {
         let b = sql.as_bytes();
-        // Skip rewrite if SQL uses `:=` or `INTO @` (upstream variable assignment).
-        if has_unquoted_colon_eq_or_into_var(sql) {
-            return Ok(None);
-        }
+        let no_bs = self.has_no_backslash_escapes();
+        let skip_user_vars = has_unquoted_colon_eq_or_into_var_ext(sql, no_bs);
         let mut out = String::with_capacity(sql.len() + 32);
         let (mut i, mut last, mut changed, mut tok) = (0usize, 0usize, false, false);
         while i < b.len() {
             if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-                let n = skip_non_code(b, i, &mut tok);
+                let n = skip_non_code_ext(b, i, &mut tok, !no_bs);
                 if n > i {
                     i = n;
                     continue;
@@ -860,57 +1344,68 @@ impl SessionVars {
                 if !prev_is_ident {
                     if b.get(i + 1) == Some(&b'@') {
                         let st = i;
-                        let mut j = i + 2;
-                        while j < b.len()
-                            && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'`'))
-                        {
-                            j += 1;
-                        }
+                        let j = scan_sysvar_end(b, i + 2);
                         if j > st + 2 {
                             let raw_var = &sql[st..j];
                             let (is_global, k) = parse_var_scope(raw_var);
                             if !k.is_empty()
                                 && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                             {
-                                let val = if is_global {
+                                let val_opt = if is_global {
                                     self.get_global_sys_var_norm(&k)
+                                } else if let Some(stg) = staged {
+                                    get_staged_sys_var(self, stg, &k)
                                 } else {
                                     self.get_sys_var_norm(&k)
+                                };
+                                // Unknown `@@var`: leave untouched so upstream SimpleDB resolves server vars!
+                                if let Some(val) = val_opt {
+                                    out.push_str(&sql[last..st]);
+                                    out.push_str(&datum_to_sql_literal(&val, no_bs));
+                                    last = j;
+                                    i = j;
+                                    changed = true;
+                                    continue;
                                 }
-                                .ok_or_else(|| {
-                                    E::mysql(1193, "HY000", format!("Unknown system variable '{k}'"))
-                                })?;
-                                out.push_str(&sql[last..st]);
-                                out.push_str(&datum_to_sql_literal(&val));
-                                last = j;
-                                i = j;
-                                changed = true;
-                                continue;
                             }
+                            i = j;
+                            continue;
                         }
-                    } else {
+                    } else if !skip_user_vars {
                         let st = i;
                         let mut j = i + 1;
                         if j < b.len() && matches!(b[j], b'`' | b'\'' | b'"') {
                             let mut d = false;
-                            j = skip_non_code(b, j, &mut d);
+                            j = skip_non_code_ext(b, j, &mut d, !no_bs);
                         } else {
                             while j < b.len()
-                                && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'$'))
+                                && (b[j].is_ascii_alphanumeric()
+                                    || matches!(b[j], b'_' | b'.' | b'$'))
                             {
                                 j += 1;
                             }
                         }
                         if j > st + 1 {
-                            let k = format!("@{}", unquote(&sql[st + 1..j], false).to_ascii_lowercase());
-                            if let Some(val) = self.bag.get(&k) {
-                                out.push_str(&sql[last..st]);
-                                out.push_str(&datum_to_sql_literal(val));
-                                last = j;
-                                i = j;
-                                changed = true;
-                                continue;
-                            }
+                            let k = format!(
+                                "@{}",
+                                unquote(&sql[st + 1..j], false).to_ascii_lowercase()
+                            );
+                            let val = staged
+                                .and_then(|stg| {
+                                    stg.deltas
+                                        .iter()
+                                        .rev()
+                                        .find(|(dk, _)| dk == &k)
+                                        .map(|(_, v)| v.clone().unwrap_or(D::Null))
+                                })
+                                .or_else(|| self.bag.get(&k).cloned())
+                                .unwrap_or(D::Null);
+                            out.push_str(&sql[last..st]);
+                            out.push_str(&datum_to_sql_literal(&val, no_bs));
+                            last = j;
+                            i = j;
+                            changed = true;
+                            continue;
                         }
                     }
                 }
@@ -929,17 +1424,32 @@ impl SessionVars {
         rows: &mut Vec<Vec<D>>,
         like: Option<&str>,
         has_where: bool,
+        is_global: bool,
     ) {
         for key in OVERLAY.split('|') {
             if like.is_some_and(|p| !sql_like_ci(key, p)) {
                 continue;
             }
-            let val = if key == "autocommit" {
-                if self.autocommit { "ON" } else { "OFF" }.into()
+            let datum = if is_global {
+                self.get_global_sys_var_norm(key)
             } else {
                 self.get_sys_var_norm(key)
-                    .and_then(|d| d.to_string_lossy())
-                    .unwrap_or_default()
+            };
+            let val = match datum {
+                Some(d) if BOOL_SHOW_VARS.contains(&key) => {
+                    let is_on = match d {
+                        D::Bool(b) => b,
+                        D::Int64(n) => n != 0,
+                        D::UInt64(n) => n != 0,
+                        D::String(ref s) => {
+                            !matches!(s.trim().to_ascii_uppercase().as_str(), "0" | "OFF" | "FALSE" | "")
+                        }
+                        _ => false,
+                    };
+                    if is_on { "ON" } else { "OFF" }.into()
+                }
+                Some(d) => d.to_string_lossy().unwrap_or_default(),
+                None => String::new(),
             };
             let is_k = |r: &&mut Vec<D>| r.first().and_then(D::as_str).is_some_and(|k| ci(k, key));
             if let Some(r) = rows.iter_mut().find(is_k) {
@@ -996,6 +1506,82 @@ fn stage_bag_put(
     Ok(())
 }
 
+fn datum_sql_type_str(d: &D) -> &'static str {
+    match d {
+        D::Bool(_) => "TINYINT",
+        D::Int64(_) => "BIGINT",
+        D::UInt64(_) => "BIGINT UNSIGNED",
+        D::Float64(_) => "DOUBLE",
+        D::Decimal(_) | D::WideDecimal(_) => "DECIMAL",
+        D::Bytes(_) => "VARBINARY",
+        D::Date(_) => "DATE",
+        D::Timestamp(_) => "DATETIME",
+        D::Time(_) => "TIME",
+        D::Jsonb(_) => "JSON",
+        D::String(_) | D::Enum(_, _) | D::Null => "VARCHAR",
+    }
+}
+
+fn strip_local_select_limit_and_dual(raw_proj: &str) -> (&str, bool) {
+    let (mut proj, mut empty_lim) = (raw_proj, false);
+    if let Some((a, tail)) = proj.rsplit_once(char::is_whitespace) {
+        if let Ok(k) = tail.parse::<u64>() {
+            let a_tr = a.trim_end();
+            if let Some((b, kw)) = a_tr.rsplit_once(char::is_whitespace) {
+                if ci(kw, "LIMIT") {
+                    (proj, empty_lim) = (strip_trail(b), k == 0);
+                } else if ci(kw, "OFFSET")
+                    && let Some((c, cnt_s)) = b.trim_end().rsplit_once(char::is_whitespace)
+                    && let Ok(cnt) = cnt_s.parse::<u64>()
+                    && let Some((d, lkw)) = c.trim_end().rsplit_once(char::is_whitespace)
+                    && ci(lkw, "LIMIT")
+                {
+                    (proj, empty_lim) = (strip_trail(d), cnt == 0 || k > 0);
+                } else if let Some(off_s) = kw.strip_suffix(',')
+                    && let Ok(off) = off_s.parse::<u64>()
+                    && let Some((d, lkw)) = b.trim_end().rsplit_once(char::is_whitespace)
+                    && ci(lkw, "LIMIT")
+                {
+                    (proj, empty_lim) = (strip_trail(d), k == 0 || off > 0);
+                }
+            }
+        } else if let Some((off_s, cnt_s)) = tail.split_once(',')
+            && let (Ok(off), Ok(cnt)) = (off_s.parse::<u64>(), cnt_s.parse::<u64>())
+            && let Some((d, lkw)) = a.trim_end().rsplit_once(char::is_whitespace)
+            && ci(lkw, "LIMIT")
+        {
+            (proj, empty_lim) = (strip_trail(d), cnt == 0 || off > 0);
+        }
+    }
+    if let Some(before_dual) = strip_trailing_from_dual(proj) {
+        proj = before_dual;
+    }
+    (proj, empty_lim)
+}
+
+fn scan_sysvar_end(b: &[u8], mut j: usize) -> usize {
+    let mut d = false;
+    loop {
+        if j < b.len() && b[j] == b'`' {
+            j = skip_non_code_ext(b, j, &mut d, false);
+        } else {
+            let start = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if j == start {
+                break;
+            }
+        }
+        if b.get(j) == Some(&b'.') {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    j
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyAction {
     Empty,
@@ -1006,7 +1592,7 @@ pub enum ProxyAction {
     LocalSelect,
     ShowWarnings(bool),
     ShowCount(bool),
-    ShowVars(bool),
+    ShowVars { is_global: bool, has_where: bool },
     LockTables,
     UnlockTables,
     LoadDataLocal,
@@ -1016,8 +1602,12 @@ pub enum ProxyAction {
 use ProxyAction as A;
 
 fn split_assign(p: &str) -> Res<(&str, &str)> {
+    split_assign_ext(p, true)
+}
+
+fn split_assign_ext(p: &str, bs: bool) -> Res<(&str, &str)> {
     let mut eq = None;
-    scan_top(p, |i, c| {
+    scan_top_ext(p, bs, |i, c| {
         if c == b'=' || (c == b':' && p.as_bytes().get(i + 1) == Some(&b'=')) {
             eq = Some((&p[..i], &p[i + 1 + usize::from(c == b':')..]));
             return true;
@@ -1027,19 +1617,24 @@ fn split_assign(p: &str) -> Res<(&str, &str)> {
     eq.ok_or_else(|| E::syntax(format!("invalid SET: '{p}'")))
 }
 
-/// Check whether `seg` starts (outside leading comments/quotes) with `CREATE [DEFINER=...] TRIGGER`
-/// and contains the token sequence `FOR EACH ROW` followed by `BEGIN`.
-fn is_create_trigger_begin(seg: &str) -> bool {
+/// Check whether `seg` starts (outside leading comments/quotes) with a compound-body DDL
+/// (`CREATE [DEFINER=...] TRIGGER ... FOR EACH ROW BEGIN` or
+/// `CREATE [DEFINER=...] PROCEDURE|FUNCTION|EVENT ... BEGIN`).
+fn is_create_compound_begin(seg: &str) -> bool {
     let lead = strip_lead(seg);
     let (w1, mut r) = next_tok(&lead);
     if !ci(w1, "CREATE") {
         return false;
     }
-    // Allow optional `DEFINER = user@host` before `TRIGGER`.
-    let (w, nr) = next_tok(r);
-    if ci(w, "DEFINER") {
-        // Advance to `TRIGGER` token outside quotes/comments.
-        let mut found_trig = false;
+    let (mut kind_kw, mut nr) = next_tok(r);
+    if ci(kind_kw, "OR") {
+        let (w_rep, r_rep) = next_tok(nr);
+        if ci(w_rep, "REPLACE") {
+            (kind_kw, nr) = next_tok(r_rep);
+        }
+    }
+    if ci(kind_kw, "DEFINER") {
+        let mut found = None;
         let b = nr.as_bytes();
         let (mut i, mut d) = (0, false);
         while i < b.len() {
@@ -1055,26 +1650,28 @@ fn is_create_trigger_begin(seg: &str) -> bool {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
-                if b[st..i].eq_ignore_ascii_case(b"TRIGGER") {
-                    r = &nr[i..];
-                    found_trig = true;
+                let word = &nr[st..i];
+                if eq_any(word, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) {
+                    found = Some((word, &nr[i..]));
                     break;
                 }
                 continue;
             }
             i += 1;
         }
-        if !found_trig {
+        let Some((k, rest)) = found else {
             return false;
-        }
-    } else if ci(w, "TRIGGER") {
+        };
+        kind_kw = k;
+        r = rest;
+    } else if eq_any(kind_kw, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]) {
         r = nr;
     } else {
         return false;
     }
-    // Scan tokens outside quotes/comments for `FOR`, `EACH`, `ROW`, then `BEGIN`.
+    let need_for_each_row = ci(kind_kw, "TRIGGER");
     let b = r.as_bytes();
-    let (mut i, mut d, mut stage) = (0, false, 0u8);
+    let (mut i, mut d, mut stage) = (0, false, if need_for_each_row { 0u8 } else { 3u8 });
     while i < b.len() {
         if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
             let n = skip_non_code(b, i, &mut d);
@@ -1181,7 +1778,7 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
                     continue;
                 }
                 if trig_depth == 0 {
-                    if is_create_trigger_begin(seg) {
+                    if is_create_compound_begin(seg) {
                         trig_depth = trigger_depth_delta(piece);
                         if trig_depth > 0 {
                             continue;
@@ -1210,9 +1807,13 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
 }
 
 pub fn count_placeholders(sql: &str) -> usize {
+    count_placeholders_ext(sql, false)
+}
+
+pub fn count_placeholders_ext(sql: &str, no_backslash_escapes: bool) -> usize {
     let (b, mut i, mut cnt, mut d) = (sql.as_bytes(), 0, 0, false);
     while i < b.len() {
-        let n = skip_non_code(b, i, &mut d);
+        let n = skip_non_code_ext(b, i, &mut d, !no_backslash_escapes);
         if n > i {
             i = n;
         } else {
@@ -1229,6 +1830,26 @@ fn has_session_fn_hint(s: &str) -> bool {
     b.windows(5).any(|w| w.eq_ignore_ascii_case(b"_lock"))
         || b.windows(14)
             .any(|w| w.eq_ignore_ascii_case(b"last_insert_id"))
+        || b.windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"found_rows"))
+}
+
+/// Returns `true` when an `A::Upstream` statement can return a resultset (cursor-eligible).
+pub(crate) fn is_cursor_eligible_upstream(raw_sql: &str) -> bool {
+    let s = strip_lead(raw_sql);
+    if s.is_empty() {
+        return false;
+    }
+    if s.as_bytes()[0] == b'(' {
+        return true;
+    }
+    let (kw, _) = next_ident(&s);
+    eq_any(
+        kw,
+        &[
+            "SELECT", "WITH", "TABLE", "VALUES", "SHOW", "DESCRIBE", "DESC", "EXPLAIN",
+        ],
+    )
 }
 
 #[inline]
@@ -1325,57 +1946,113 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
     }
 }
 
+/// Minimal local syntax fallback used ONLY when upstream `POST /v1/prepare` is unavailable
+/// (HTTP 404/405 on legacy or mock servers). Real syntax validation is always authoritative via
+/// upstream `/v1/prepare` (`simpledb_sql::parser::parse_mysql_sql`).
 pub fn validate_prepared_sql(sql: &str) -> Res<A> {
+    validate_prepared_sql_ext(sql, false)
+}
+
+fn escape_backslashes_in_quotes_for_parser(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 8);
+    let (mut i, mut q) = (0usize, 0u8);
+    while i < b.len() {
+        let c = b[i];
+        if q != 0 {
+            if c == q {
+                out.push(c as char);
+                if b.get(i + 1) == Some(&q) {
+                    out.push(c as char);
+                    i += 2;
+                    continue;
+                }
+                q = 0;
+                i += 1;
+            } else if c == b'\\' && (q == b'\'' || q == b'"') {
+                out.push_str("\\\\");
+                i += 1;
+            } else {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if c == b'#'
+            || (c == b'-'
+                && b.get(i + 1) == Some(&b'-')
+                && b.get(i + 2).is_none_or(|x| x.is_ascii_whitespace() || x.is_ascii_control()))
+        {
+            let start = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        if matches!(c, b'\'' | b'"' | b'`') {
+            q = c;
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn validate_prepared_sql_ext(sql: &str, no_backslash_escapes: bool) -> Res<A> {
     let act = classify_statement(sql)?;
     let s = strip_lead(sql);
+    check_lexical_balance(&s, no_backslash_escapes)?;
     if matches!(act, A::Upstream { .. }) {
-        // Normalize `UPDATE IGNORE` / `DELETE IGNORE` before stock `MySqlDialect` parse.
         let (w1, rest) = next_ident(&s);
         let (w2, after_w2) = next_tok(rest);
-        let parse_src: Cow<'_, str> = if eq_any(w1, &["UPDATE", "DELETE"]) && ci(w2, "IGNORE") {
+        let base_src: Cow<'_, str> = if eq_any(w1, &["UPDATE", "DELETE"]) && ci(w2, "IGNORE") {
             Cow::Owned(format!("{w1} {after_w2}"))
         } else {
             Cow::Borrowed(&s)
+        };
+        let parse_src: Cow<'_, str> = if no_backslash_escapes && base_src.contains('\\') {
+            Cow::Owned(escape_backslashes_in_quotes_for_parser(&base_src))
+        } else {
+            base_src
         };
         match Parser::parse_sql(&MySqlDialect {}, &parse_src) {
             Ok(stmts) => {
                 ensure!(stmts.len() == 1, E::syntax("PREPARE expects 1 stmt"));
             }
             Err(err) => {
-                let u = rest.to_ascii_uppercase();
-                let ex_ddl = "TRIGGER|INDEX|INVERTED|VECTOR|PARTITION|GLOBAL|DROP CHECK"
-                    .split('|')
-                    .any(|k| u.contains(k))
-                    || (ci(w1, "ALTER")
-                        && "COMMENT|ENGINE|CHARSET|CHARACTER|COLLATE|ROW_FORMAT|DISABLE|ENABLE|CONVERT|FORCE"
-                            .split('|')
-                            .any(|k| u.contains(k)));
-                let ex_expr = u.contains("MEMBER OF")
-                    || u.contains("FILTER")
-                    || u.contains(" MOD ")
-                    || u.contains("BINARY ")
-                    || rest.contains('!');
-                let as_of = ci(w1, "SELECT") && u.contains("AS OF");
-                let ok = (eq_any(w1, &DDL_KW[..5]) && ex_ddl)
-                    || eq_any(w1, EXT_KW)
-                    || as_of
-                    || (eq_any(
-                        w1,
-                        &["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"],
-                    ) && ex_expr);
-                ensure!(ok, E::syntax(err.to_string()));
+                // Only exempt non-ANSI MySQL utility commands (`SHOW`/`LOCK`/`UNLOCK`/`DESCRIBE`/`DESC`/`EXPLAIN`);
+                // no brittle keyword substring allowlists (`COMMENT|ENGINE|...` / `contains('!')`).
+                ensure!(eq_any(w1, EXT_KW), E::syntax(err.to_string()));
             }
         }
     }
     Ok(act)
 }
 
-fn show_vars_rest(s: &str) -> Option<&str> {
+fn show_vars_rest(s: &str) -> Option<(bool, &str)> {
     let (mut w, mut r) = next_tok(s);
+    let mut is_global = false;
     if eq_any(w, &["SESSION", "GLOBAL", "LOCAL"]) {
+        is_global = ci(w, "GLOBAL");
         (w, r) = next_tok(r);
     }
-    ci(w, "VARIABLES").then_some(r)
+    ci(w, "VARIABLES").then_some((is_global, r))
 }
 fn classify_show(after: &str) -> A {
     let (w2, r2) = next_tok(after);
@@ -1394,17 +2071,48 @@ fn classify_show(after: &str) -> A {
             return A::ShowCount(ci(w3, "ERRORS"));
         }
     }
-    if let Some(r) = show_vars_rest(after) {
+    if let Some((is_global, r)) = show_vars_rest(after) {
         let w = next_tok(r).0;
         if w.is_empty() || ci(w, "LIKE") || ci(w, "WHERE") {
-            return A::ShowVars(ci(w, "WHERE"));
+            return A::ShowVars {
+                is_global,
+                has_where: ci(w, "WHERE"),
+            };
         }
     }
     A::Upstream { f: UP_RO }
 }
+pub fn parse_show_warnings_limit(sql: &str) -> Option<(usize, usize)> {
+    let body = body_after_kw(sql);
+    let (w2, r2) = next_tok(&body);
+    if !eq_any(w2, &["WARNINGS", "ERRORS"]) {
+        return None;
+    }
+    let (wl, rl) = next_tok(r2);
+    if !ci(wl, "LIMIT") {
+        return None;
+    }
+    let tail = strip_trail(strip_comments(rl));
+    if let Some((a, b)) = tail.split_once(',') {
+        let off = a.trim().parse::<usize>().ok()?;
+        let cnt = b.trim().parse::<usize>().ok()?;
+        return Some((off, cnt));
+    }
+    let mut parts = tail.split_whitespace();
+    let first = parts.next()?.parse::<usize>().ok()?;
+    match parts.next() {
+        None => Some((0, first)),
+        Some(kw) if ci(kw, "OFFSET") => {
+            let off = parts.next()?.parse::<usize>().ok()?;
+            Some((off, first))
+        }
+        _ => None,
+    }
+}
 pub fn parse_show_vars_like(sql: &str, params: &[D]) -> Option<String> {
     let body = body_after_kw(sql);
-    let (wl, rl) = next_tok(show_vars_rest(&body)?);
+    let (_, rest) = show_vars_rest(&body)?;
+    let (wl, rl) = next_tok(rest);
     let t = strip_trail(strip_comments(rl));
     if !ci(wl, "LIKE") {
         return None;
@@ -1502,7 +2210,7 @@ fn iso_str(iso: Iso) -> &'static str {
     match iso {
         Iso::ReadCommitted => "READ-COMMITTED",
         Iso::RepeatableRead => "REPEATABLE-READ",
-        Iso::StrictSnapshot => "SERIALIZABLE",
+        Iso::StrictSnapshot => "STRICT-SNAPSHOT",
     }
 }
 
@@ -1532,8 +2240,9 @@ fn eval_expr_inner(
         *ph += 1;
         return Ok(Some(params.get(*ph - 1).cloned().unwrap_or(D::Null)));
     }
-    if is_q(s, b"'\"") {
-        return Ok(Some(D::String(unquote(s, true))));
+    let bs = !v.has_no_backslash_escapes();
+    if is_q_ext(s, b"'\"", bs) {
+        return Ok(Some(D::String(unquote_inner(s, b"'\"", bs, false))));
     }
     // Evaluate `CONCAT(a, b, ...)` (used by Rails/ActiveRecord `SET sql_mode = CONCAT(@@sql_mode, ...)`).
     if s.len() >= 8
@@ -1648,11 +2357,9 @@ fn eval_expr_inner(
             } else if let Some(val) = v.get_sys_var_norm(&k) {
                 return Ok(Some(val));
             }
-            return Err(E::mysql(
-                1193,
-                "HY000",
-                format!("Unknown system variable '{k}'"),
-            ));
+            // Unknown `@@var` to proxy: return `Ok(None)` so it forwards to upstream SimpleDB
+            // (unlocking server vars like `@@max_query_memory_bytes`, `@@max_scan_rows`).
+            return Ok(None);
         }
         let valid_uvar = !rest.is_empty()
             && (is_q(rest, b"`\"'")
@@ -1681,20 +2388,40 @@ fn eval_expr_inner(
     {
         return Ok(Some(D::Float64(f)));
     }
-    let k = s.replace(char::is_whitespace, "").to_ascii_uppercase();
-    Ok(Some(match k.as_str() {
-        "NULL" => D::Null,
-        "TRUE" => D::Bool(true),
-        "FALSE" => D::Bool(false),
-        "DATABASE()" | "SCHEMA()" if v.database.is_empty() => D::Null,
-        "DATABASE()" | "SCHEMA()" => D::String(v.database.clone()),
-        "USER()" | "SESSION_USER()" | "SYSTEM_USER()" | "CURRENT_USER()" | "CURRENT_USER" => {
-            D::String(v.user_host.clone())
+    // M5: Match no-arg functions strictly (allowing optional whitespace before `()` and inside `()`,
+    // NEVER stripping whitespace inside identifiers like `D A T A B A S E()`).
+    let parsed_fn: Option<(&str, bool)> = if let Some((head, tail)) = s.split_once('(') {
+        let name = head.trim();
+        let inside = tail.strip_suffix(')').map(str::trim);
+        if inside == Some("")
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            Some((name, true))
+        } else {
+            None
         }
-        "CONNECTION_ID()" => D::UInt64(u64::from(v.conn_id)),
-        "LAST_INSERT_ID()" => D::UInt64(v.last_insert_id),
-        "ROW_COUNT()" => D::Int64(v.last_affected),
-        "VERSION()" => D::String(v.ver.clone()),
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some((s, false))
+    } else {
+        None
+    };
+    let Some((fname, has_parens)) = parsed_fn else {
+        return Ok(None);
+    };
+    let up = fname.to_ascii_uppercase();
+    Ok(Some(match (up.as_str(), has_parens) {
+        ("NULL", false) => D::Null,
+        ("TRUE", false) => D::Bool(true),
+        ("FALSE", false) => D::Bool(false),
+        ("DATABASE" | "SCHEMA", true) if v.database.is_empty() => D::Null,
+        ("DATABASE" | "SCHEMA", true) => D::String(v.database.clone()),
+        ("USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER", true)
+        | ("CURRENT_USER", false) => D::String(v.user_host.clone()),
+        ("CONNECTION_ID", true) => D::UInt64(u64::from(v.conn_id)),
+        ("LAST_INSERT_ID", true) => D::UInt64(v.last_insert_id),
+        ("ROW_COUNT", true) => D::Int64(v.last_affected),
+        ("VERSION", true) => D::String(v.ver.clone()),
         _ => return Ok(None),
     }))
 }
@@ -1711,6 +2438,14 @@ fn get_staged_sys_var(base: &SessionVars, st: &StagedSet, k: &str) -> Option<D> 
         )),
         "group_concat_max_len" => Some(D::UInt64(
             st.group_concat_max_len.unwrap_or(base.group_concat_max_len),
+        )),
+        "last_insert_id" => Some(D::UInt64(st.last_insert_id.unwrap_or(base.last_insert_id))),
+        "wait_timeout" => Some(D::Int64(st.wait_timeout.unwrap_or(base.idle) as i64)),
+        "net_read_timeout" => Some(D::Int64(
+            st.net_read_timeout.unwrap_or(base.net_read_timeout_secs) as i64,
+        )),
+        "net_write_timeout" => Some(D::Int64(
+            st.net_write_timeout.unwrap_or(base.net_write_timeout_secs) as i64,
         )),
         _ => {
             if let Some((_, v)) = st.deltas.iter().rev().find(|(dk, _)| dk == k) {
@@ -1826,21 +2561,33 @@ fn parse_tx_end(commit: bool, after: &str) -> A {
         A::Upstream { f: 0 }
     }
 }
-fn parse_var_scope(raw: &str) -> (bool, String) {
-    let mut s = raw.trim().trim_start_matches("@@");
-    let mut is_global = false;
-    for (p, glob) in [("global.", true), ("session.", false), ("local.", false)] {
-        // UTF-8 safe ASCII byte-prefix match (prevents panics when byte index lands inside multi-byte UTF-8).
-        if s.as_bytes()
-            .get(..p.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(p.as_bytes()))
-        {
-            s = &s[p.len()..];
-            is_global = glob;
-            break;
+fn find_dot_outside_quotes(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut i, mut d) = (0usize, false);
+    while i < b.len() {
+        if matches!(b[i], b'\'' | b'"' | b'`') {
+            i = skip_non_code_ext(b, i, &mut d, false);
+        } else if b[i] == b'.' {
+            return Some(i);
+        } else {
+            i += 1;
         }
     }
-    (is_global, unquote(s, false).to_ascii_lowercase())
+    None
+}
+fn parse_var_scope(raw: &str) -> (bool, String) {
+    let s = raw.trim().trim_start_matches("@@").trim();
+    if let Some(dot) = find_dot_outside_quotes(s) {
+        let scope = unquote(&s[..dot], false);
+        let rest = &s[dot + 1..];
+        if scope.eq_ignore_ascii_case("global") {
+            return (true, unquote(rest, false).to_ascii_lowercase());
+        }
+        if scope.eq_ignore_ascii_case("session") || scope.eq_ignore_ascii_case("local") {
+            return (false, unquote(rest, false).to_ascii_lowercase());
+        }
+    }
+    (false, unquote(s, false).to_ascii_lowercase())
 }
 
 fn parse_trim_args(inner: &str) -> (u8, Option<&str>, &str) {
@@ -1925,12 +2672,12 @@ fn strip_trailing_from_dual(proj: &str) -> Option<&str> {
     None
 }
 
-fn has_unquoted_colon_eq_or_into_var(sql: &str) -> bool {
+fn has_unquoted_colon_eq_or_into_var_ext(sql: &str, no_backslash_escapes: bool) -> bool {
     let b = sql.as_bytes();
     let (mut i, mut tok) = (0usize, false);
     while i < b.len() {
         if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-            let n = skip_non_code(b, i, &mut tok);
+            let n = skip_non_code_ext(b, i, &mut tok, !no_backslash_escapes);
             if n > i {
                 i = n;
                 continue;
@@ -1956,7 +2703,19 @@ fn has_unquoted_colon_eq_or_into_var(sql: &str) -> bool {
     false
 }
 
-fn datum_to_sql_literal(d: &D) -> String {
+fn quote_sql_str(s: &str, no_backslash_escapes: bool) -> String {
+    if no_backslash_escapes {
+        if s.contains('\0') {
+            format!("CAST(X'{}' AS CHAR)", hex::encode(s.as_bytes()))
+        } else {
+            format!("'{}'", s.replace('\'', "''"))
+        }
+    } else {
+        format!("'{}'", crate::session::escape_mysql_str(s))
+    }
+}
+
+fn datum_to_sql_literal(d: &D, no_backslash_escapes: bool) -> String {
     match d {
         D::Null => "NULL".into(),
         D::Bool(true) => "TRUE".into(),
@@ -1967,9 +2726,29 @@ fn datum_to_sql_literal(d: &D) -> String {
         D::Decimal(dec) => dec.to_string(),
         D::WideDecimal(dec) => dec.to_plain_string(),
         D::Bytes(b) => format!("X'{}'", hex::encode(b)),
+        D::Date(_) => format!(
+            "CAST('{}' AS DATE)",
+            d.to_string_lossy().unwrap_or_default()
+        ),
+        D::Timestamp(us) => {
+            let s = d.to_string_lossy().unwrap_or_default();
+            if us.rem_euclid(1_000_000) == 0 {
+                format!("CAST('{s}' AS DATETIME)")
+            } else {
+                format!("CAST('{s}' AS DATETIME(6))")
+            }
+        }
+        D::Time(_) => format!(
+            "CAST('{}' AS TIME(6))",
+            d.to_string_lossy().unwrap_or_default()
+        ),
+        D::Jsonb(j) => format!(
+            "CAST({} AS JSON)",
+            quote_sql_str(&j.as_ref().to_json_string(), no_backslash_escapes)
+        ),
         _ => {
             let s = d.to_string_lossy().unwrap_or_default();
-            format!("'{}'", crate::session::escape_mysql_str(&s))
+            quote_sql_str(&s, no_backslash_escapes)
         }
     }
 }
@@ -2012,11 +2791,9 @@ fn classify_load_data(after: &str) -> Res<A> {
     }
 }
 
-/// Validate DDL statement syntax locally before committing an active transaction.
-pub fn validate_ddl_syntax(sql: &str) -> Res<()> {
-    let s = strip_lead(sql);
-    // Reject unterminated string/backtick quotes or unbalanced parentheses immediately.
+fn check_lexical_balance(s: &str, no_backslash_escapes: bool) -> Res<()> {
     let b = s.as_bytes();
+    let bs = !no_backslash_escapes;
     let (mut i, mut depth) = (0usize, 0i32);
     while i < b.len() {
         match b[i] {
@@ -2025,7 +2802,7 @@ pub fn validate_ddl_syntax(sql: &str) -> Res<()> {
                 i += 1;
                 let mut closed = false;
                 while i < b.len() {
-                    if b[i] == b'\\' && q != b'`' {
+                    if bs && b[i] == b'\\' && q != b'`' {
                         i = (i + 2).min(b.len());
                     } else if b[i] == q && b.get(i + 1) == Some(&q) {
                         i += 2;
@@ -2037,11 +2814,11 @@ pub fn validate_ddl_syntax(sql: &str) -> Res<()> {
                         i += 1;
                     }
                 }
-                ensure!(closed, E::syntax("unterminated quoted literal in DDL"));
+                ensure!(closed, E::syntax("unterminated quoted literal in SQL"));
             }
             b'#' | b'-' | b'/' => {
                 let mut d = false;
-                let n = skip_non_code(b, i, &mut d);
+                let n = skip_non_code_ext(b, i, &mut d, bs);
                 i = if n > i { n } else { i + 1 };
             }
             b'(' => {
@@ -2050,15 +2827,32 @@ pub fn validate_ddl_syntax(sql: &str) -> Res<()> {
             }
             b')' => {
                 depth -= 1;
-                ensure!(depth >= 0, E::syntax("unmatched ')' in DDL"));
+                ensure!(depth >= 0, E::syntax("unmatched ')' in SQL"));
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    ensure!(depth == 0, E::syntax("unclosed '(' in DDL"));
-    let _ = validate_prepared_sql(sql)?;
+    ensure!(depth == 0, E::syntax("unclosed '(' in SQL"));
     Ok(())
+}
+
+/// Minimal local DDL syntax fallback used ONLY when upstream `/v1/prepare` is unavailable (HTTP 404).
+pub fn validate_ddl_syntax(sql: &str) -> Res<()> {
+    validate_ddl_syntax_ext(sql, false)
+}
+
+pub fn validate_ddl_syntax_ext(sql: &str, no_backslash_escapes: bool) -> Res<()> {
+    let s = strip_lead(sql);
+    check_lexical_balance(&s, no_backslash_escapes)?;
+    let _ = validate_prepared_sql_ext(sql, no_backslash_escapes)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadColTarget {
+    Column(String),
+    UserVar(String),
 }
 
 #[derive(Debug, Clone)]
@@ -2067,17 +2861,23 @@ pub struct LoadDataSpec {
     pub replace: bool,
     pub ignore: bool,
     pub table: String,
+    pub partitions: Vec<String>,
+    pub charset: Option<String>,
     pub field_term: Vec<u8>,
     pub field_enclosed: Option<u8>,
     pub field_escaped: Option<u8>,
     pub line_start: Vec<u8>,
     pub line_term: Vec<u8>,
     pub ignore_lines: usize,
-    pub columns: Vec<String>,
+    pub columns: Vec<LoadColTarget>,
+    pub set_clauses: Vec<(String, String)>,
 }
 
 fn unquote_load_bytes(tok: &str) -> Res<Vec<u8>> {
-    ensure!(is_q(tok, b"'\""), E::syntax(format!("expected quoted string, found '{tok}'")));
+    ensure!(
+        is_q(tok, b"'\""),
+        E::syntax(format!("expected quoted string, found '{tok}'"))
+    );
     let q = tok.as_bytes()[0];
     let inner = &tok.as_bytes()[1..tok.len() - 1];
     let mut out = Vec::with_capacity(inner.len());
@@ -2106,6 +2906,43 @@ fn unquote_load_bytes(tok: &str) -> Res<Vec<u8>> {
     Ok(out)
 }
 
+fn parse_single_byte_sep(bytes: &[u8]) -> Res<Option<u8>> {
+    if bytes.is_empty() {
+        Ok(None)
+    } else if bytes.len() == 1 {
+        Ok(Some(bytes[0]))
+    } else {
+        Err(E::mysql(
+            1083,
+            "42000",
+            "Field separator argument is not what is expected; check the manual",
+        ))
+    }
+}
+
+fn find_matching_paren(s: &str) -> Res<usize> {
+    let rb = s.as_bytes();
+    let (mut depth, mut tok, mut i) = (0usize, false, 0usize);
+    while i < rb.len() {
+        match rb[i] {
+            b'\'' | b'"' | b'`' => i = skip_non_code(rb, i, &mut tok),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Err(E::syntax("unclosed '(' in LOAD DATA"))
+}
+
 pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
     let lead = strip_lead(sql);
     let (w0, r0) = next_tok(&lead);
@@ -2120,7 +2957,10 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
     let (wi, ri) = next_tok(r);
     ensure!(ci(wi, "INFILE"), E::syntax("expected INFILE"));
     let (fn_tok, mut rest) = next_quoted_or_ident(ri);
-    ensure!(is_q(fn_tok, b"'\""), E::syntax("expected quoted filename in LOAD DATA LOCAL INFILE"));
+    ensure!(
+        is_q(fn_tok, b"'\""),
+        E::syntax("expected quoted filename in LOAD DATA LOCAL INFILE")
+    );
     let filename = unquote(fn_tok, true);
     let (mut replace, mut ignore) = (false, false);
     let (mut w, mut nr) = next_tok(rest);
@@ -2136,7 +2976,6 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
     ensure!(ci(w, "INTO"), E::syntax("expected INTO TABLE"));
     let (wt, rt) = next_tok(nr);
     ensure!(ci(wt, "TABLE"), E::syntax("expected TABLE"));
-    // Parse optional `db.tbl` or `tbl`
     let (t1, after_t1) = next_quoted_or_ident(rt);
     ensure!(!t1.is_empty(), E::syntax("missing table name in LOAD DATA"));
     let after_t1_tr = strip_comments(after_t1);
@@ -2162,6 +3001,8 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
         replace,
         ignore,
         table,
+        partitions: Vec::new(),
+        charset: None,
         field_term: b"\t".to_vec(),
         field_enclosed: None,
         field_escaped: Some(b'\\'),
@@ -2169,6 +3010,7 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
         line_term: b"\n".to_vec(),
         ignore_lines: 0,
         columns: Vec::new(),
+        set_clauses: Vec::new(),
     };
     loop {
         rem = strip_comments(rem);
@@ -2176,45 +3018,54 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
             break;
         }
         if rem.starts_with('(') {
-            let mut depth = 0usize;
-            let mut end_idx = None;
-            let mut tok = false;
-            let rb = rem.as_bytes();
-            let mut i = 0;
-            while i < rb.len() {
-                match rb[i] {
-                    b'\'' | b'"' | b'`' => i = skip_non_code(rb, i, &mut tok),
-                    b'(' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end_idx = Some(i);
-                            break;
-                        }
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            let close = end_idx.ok_or_else(|| E::syntax("unclosed column list in LOAD DATA"))?;
+            let close = find_matching_paren(rem)?;
             let inner = &rem[1..close];
             for col in split_top(inner, b',') {
-                let c = unquote(col.trim(), false);
-                if !c.is_empty() {
-                    spec.columns.push(c);
+                let raw_c = col.trim();
+                if raw_c.is_empty() {
+                    continue;
+                }
+                if let Some(u) = raw_c.strip_prefix('@').filter(|u| !u.starts_with('@')) {
+                    let vn = unquote(u, false).to_ascii_lowercase();
+                    ensure!(!vn.is_empty(), E::syntax("empty user variable in LOAD DATA"));
+                    spec.columns.push(LoadColTarget::UserVar(vn));
+                } else {
+                    let c = unquote(raw_c, false);
+                    if !c.is_empty() {
+                        spec.columns.push(LoadColTarget::Column(c));
+                    }
                 }
             }
             rem = &rem[close + 1..];
             continue;
         }
         let (kw, after_kw) = next_tok(rem);
-        if ci(kw, "CHARACTER") {
+        if ci(kw, "PARTITION") {
+            let after_p = strip_comments(after_kw);
+            ensure!(
+                after_p.starts_with('('),
+                E::syntax("expected '(' after PARTITION in LOAD DATA")
+            );
+            let close = find_matching_paren(after_p)?;
+            let inner = &after_p[1..close];
+            for part in split_top(inner, b',') {
+                let p = unquote(part.trim(), false);
+                if !p.is_empty() {
+                    spec.partitions.push(p);
+                }
+            }
+            ensure!(
+                !spec.partitions.is_empty(),
+                E::syntax("empty PARTITION list in LOAD DATA")
+            );
+            rem = &after_p[close + 1..];
+        } else if ci(kw, "CHARACTER") {
             let (ws, rs) = next_tok(after_kw);
             ensure!(ci(ws, "SET"), E::syntax("expected SET after CHARACTER"));
-            let (_, after_cs) = next_quoted_or_ident(rs);
+            let (cs_tok, after_cs) = next_quoted_or_ident(rs);
+            let cs = unquote(cs_tok, false).to_ascii_lowercase();
+            let (canon, _) = default_collation_for_charset_name(&cs)?;
+            spec.charset = Some(canon);
             rem = after_cs;
         } else if eq_any(kw, &["FIELDS", "COLUMNS"]) {
             rem = after_kw;
@@ -2228,26 +3079,29 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
                     rem = next_r;
                 } else if ci(fk, "OPTIONALLY") {
                     let (we, re) = next_tok(fr);
-                    ensure!(ci(we, "ENCLOSED"), E::syntax("expected ENCLOSED after OPTIONALLY"));
+                    ensure!(
+                        ci(we, "ENCLOSED"),
+                        E::syntax("expected ENCLOSED after OPTIONALLY")
+                    );
                     let (wb, rb) = next_tok(re);
                     ensure!(ci(wb, "BY"), E::syntax("expected BY after ENCLOSED"));
                     let (lit, next_r) = next_quoted_or_ident(rb);
                     let bytes = unquote_load_bytes(lit)?;
-                    spec.field_enclosed = bytes.first().copied();
+                    spec.field_enclosed = parse_single_byte_sep(&bytes)?;
                     rem = next_r;
                 } else if ci(fk, "ENCLOSED") {
                     let (wb, rb) = next_tok(fr);
                     ensure!(ci(wb, "BY"), E::syntax("expected BY after ENCLOSED"));
                     let (lit, next_r) = next_quoted_or_ident(rb);
                     let bytes = unquote_load_bytes(lit)?;
-                    spec.field_enclosed = bytes.first().copied();
+                    spec.field_enclosed = parse_single_byte_sep(&bytes)?;
                     rem = next_r;
                 } else if ci(fk, "ESCAPED") {
                     let (wb, rb) = next_tok(fr);
                     ensure!(ci(wb, "BY"), E::syntax("expected BY after ESCAPED"));
                     let (lit, next_r) = next_quoted_or_ident(rb);
                     let bytes = unquote_load_bytes(lit)?;
-                    spec.field_escaped = bytes.first().copied();
+                    spec.field_escaped = parse_single_byte_sep(&bytes)?;
                     rem = next_r;
                 } else {
                     break;
@@ -2279,27 +3133,121 @@ pub fn parse_load_data_local(sql: &str) -> Res<LoadDataSpec> {
                 .parse()
                 .map_err(|_| E::syntax(format!("invalid IGNORE count '{n_tok}'")))?;
             let (unit, ru) = next_tok(rn);
-            ensure!(eq_any(unit, &["LINES", "ROWS"]), E::syntax("expected LINES or ROWS after IGNORE n"));
+            ensure!(
+                eq_any(unit, &["LINES", "ROWS"]),
+                E::syntax("expected LINES or ROWS after IGNORE n")
+            );
             spec.ignore_lines = n;
             rem = ru;
+        } else if ci(kw, "SET") {
+            let body = strip_trail(strip_comments(after_kw))
+                .trim_end_matches(';')
+                .trim();
+            ensure!(!body.is_empty(), E::syntax("empty SET clause in LOAD DATA"));
+            for part in split_top(body, b',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let (lhs, rhs) = split_assign(p)?;
+                let col = unquote(lhs.trim(), false);
+                let expr = rhs.trim();
+                ensure!(
+                    !col.is_empty() && !expr.is_empty(),
+                    E::syntax(format!("invalid SET assignment '{p}' in LOAD DATA"))
+                );
+                spec.set_clauses.push((col, expr.to_owned()));
+            }
+            break;
         } else {
-            return Err(E::syntax(format!("unexpected clause '{kw}' in LOAD DATA LOCAL INFILE")));
+            return Err(E::syntax(format!(
+                "unexpected clause '{kw}' in LOAD DATA LOCAL INFILE"
+            )));
         }
     }
     Ok(spec)
 }
 
-/// Parse delimited client-streamed bytes according to `LoadDataSpec` into rows of `Datum`.
-pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>> {
-    let mut rows = Vec::new();
-    let mut pos = 0usize;
-    let mut skipped = 0usize;
+/// Rewrite `@user_var` references inside a `LOAD DATA ... SET col = <expr>` expression into `?`
+/// placeholders while pushing bound `Datum` values into `out_params`.
+pub(crate) fn substitute_load_set_expr(
+    expr_sql: &str,
+    row_vars: &HashMap<&str, &D>,
+    sess_vars: &SessionVars,
+    out_params: &mut Vec<D>,
+) -> String {
+    let b = expr_sql.as_bytes();
+    let bs = !sess_vars.has_no_backslash_escapes();
+    let mut out = String::with_capacity(expr_sql.len());
+    let (mut i, mut last, mut tok) = (0usize, 0usize, false);
+    while i < b.len() {
+        if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
+            let n = skip_non_code_ext(b, i, &mut tok, bs);
+            if n > i {
+                i = n;
+                continue;
+            }
+        }
+        if b[i] == b'@' && b.get(i + 1) != Some(&b'@') {
+            let prev_is_ident = i > 0
+                && (b[i - 1].is_ascii_alphanumeric()
+                    || matches!(b[i - 1], b'_' | b'\'' | b'"' | b'`'));
+            if !prev_is_ident {
+                let st = i;
+                let mut j = i + 1;
+                if j < b.len() && matches!(b[j], b'`' | b'\'' | b'"') {
+                    let mut d = false;
+                    j = skip_non_code_ext(b, j, &mut d, bs);
+                } else {
+                    while j < b.len()
+                        && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'$'))
+                    {
+                        j += 1;
+                    }
+                }
+                if j > st + 1 {
+                    let vn = unquote(&expr_sql[st + 1..j], false).to_ascii_lowercase();
+                    let datum = row_vars
+                        .get(vn.as_str())
+                        .map(|d| (*d).clone())
+                        .or_else(|| sess_vars.bag.get(&format!("@{vn}")).cloned())
+                        .unwrap_or(D::Null);
+                    out.push_str(&expr_sql[last..st]);
+                    out.push('?');
+                    out_params.push(datum);
+                    last = j;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&expr_sql[last..]);
+    out
+}
+
+/// Incrementally parse complete delimited records from `buf` into `out_rows`, draining consumed
+/// bytes from the front of `buf`. When `is_eof == false`, stops before any incomplete trailing
+/// record (missing `line_term`) so streaming `0xFB` packets can load files larger than RAM!
+pub fn parse_delimited_chunk(
+    buf: &mut Vec<u8>,
+    skipped: &mut usize,
+    spec: &LoadDataSpec,
+    is_eof: bool,
+    out_rows: &mut Vec<Vec<D>>,
+) -> Res<()> {
+    let data = buf.as_slice();
     let fterm = spec.field_term.as_slice();
     let lterm = spec.line_term.as_slice();
     let enc = spec.field_enclosed;
     let esc = spec.field_escaped;
+    let is_latin1 = spec.charset.as_deref() == Some("latin1");
+    let mut pos = 0usize;
+    let mut committed = 0usize;
 
     while pos < data.len() {
+        let row_start = pos;
         if !spec.line_start.is_empty() {
             if let Some(rel) = data[pos..]
                 .windows(spec.line_start.len())
@@ -2307,10 +3255,14 @@ pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>
             {
                 pos += rel + spec.line_start.len();
             } else {
+                if is_eof {
+                    committed = data.len();
+                }
                 break;
             }
         }
         let mut row = Vec::new();
+        let mut row_complete = false;
         loop {
             let mut quoted = false;
             if let Some(q) = enc && data.get(pos) == Some(&q) {
@@ -2319,43 +3271,58 @@ pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>
             }
             let mut field_bytes = Vec::new();
             let mut is_null = false;
+            let mut hit_line = false;
+            let mut hit_field = false;
             if quoted {
                 let q = enc.unwrap();
+                let mut closed = false;
+                let mut saw_quoted_esc_n = false;
+                let mut only_esc_n_candidate = true;
                 while pos < data.len() {
-                    if let Some(e) = esc && data[pos] == e && pos + 1 < data.len() {
+                    if let Some(e) = esc && data[pos] == e {
+                        if pos + 1 >= data.len() {
+                            if !is_eof {
+                                break;
+                            }
+                            field_bytes.push(e);
+                            pos += 1;
+                            break;
+                        }
+                        if only_esc_n_candidate
+                            && field_bytes.is_empty()
+                            && data[pos + 1] == b'N'
+                            && data.get(pos + 2) == Some(&q)
+                            && data.get(pos + 3) != Some(&q)
+                        {
+                            saw_quoted_esc_n = true;
+                            pos += 2;
+                            continue;
+                        }
+                        only_esc_n_candidate = false;
                         pos += 1;
                         field_bytes.push(unescape_load_byte(data[pos]));
                         pos += 1;
                     } else if data[pos] == q {
                         if data.get(pos + 1) == Some(&q) {
+                            only_esc_n_candidate = false;
                             field_bytes.push(q);
                             pos += 2;
                         } else {
                             pos += 1;
+                            closed = true;
                             break;
                         }
                     } else {
+                        only_esc_n_candidate = false;
                         field_bytes.push(data[pos]);
                         pos += 1;
                     }
                 }
-                // Advance past delimiter or line terminator after closing quote.
-                let hit_line = if !lterm.is_empty() && data[pos..].starts_with(lterm) {
-                    pos += lterm.len();
-                    true
-                } else if !fterm.is_empty() && data[pos..].starts_with(fterm) {
-                    pos += fterm.len();
-                    false
-                } else {
-                    pos >= data.len()
-                };
-                row.push(bytes_to_load_datum(field_bytes));
-                if hit_line || pos >= data.len() {
+                if !closed && !is_eof {
+                    pos = row_start;
                     break;
                 }
-            } else {
-                let mut hit_line = false;
-                let mut saw_escape_n = false;
+                // Consume any characters after closing quote up to `fterm` or `lterm` (fixes `"a"x,b\n`!).
                 while pos < data.len() {
                     if !lterm.is_empty() && data[pos..].starts_with(lterm) {
                         pos += lterm.len();
@@ -2364,11 +3331,76 @@ pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>
                     }
                     if !fterm.is_empty() && data[pos..].starts_with(fterm) {
                         pos += fterm.len();
+                        hit_field = true;
                         break;
                     }
-                    if let Some(e) = esc && data[pos] == e && pos + 1 < data.len() {
+                    // If near end of non-EOF chunk and remaining bytes could be a prefix of `lterm`/`fterm`, wait.
+                    if !is_eof
+                        && ((!lterm.is_empty()
+                            && data.len() - pos < lterm.len()
+                            && lterm.starts_with(&data[pos..]))
+                            || (!fterm.is_empty()
+                                && data.len() - pos < fterm.len()
+                                && fterm.starts_with(&data[pos..])))
+                    {
+                        pos = row_start;
+                        break;
+                    }
+                    saw_quoted_esc_n = false;
+                    field_bytes.push(data[pos]);
+                    pos += 1;
+                }
+                if pos == row_start && !is_eof {
+                    break;
+                }
+                if !hit_line && !hit_field && !is_eof {
+                    pos = row_start;
+                    break;
+                }
+                if saw_quoted_esc_n && field_bytes.is_empty() {
+                    is_null = true;
+                }
+            } else {
+                let mut saw_escape_n = false;
+                let mut incomplete = false;
+                while pos < data.len() {
+                    if !lterm.is_empty() && data[pos..].starts_with(lterm) {
+                        pos += lterm.len();
+                        hit_line = true;
+                        break;
+                    }
+                    if !fterm.is_empty() && data[pos..].starts_with(fterm) {
+                        pos += fterm.len();
+                        hit_field = true;
+                        break;
+                    }
+                    if !is_eof
+                        && ((!lterm.is_empty()
+                            && data.len() - pos < lterm.len()
+                            && lterm.starts_with(&data[pos..]))
+                            || (!fterm.is_empty()
+                                && data.len() - pos < fterm.len()
+                                && fterm.starts_with(&data[pos..])))
+                    {
+                        incomplete = true;
+                        break;
+                    }
+                    if let Some(e) = esc && data[pos] == e {
+                        if pos + 1 >= data.len() {
+                            if !is_eof {
+                                incomplete = true;
+                                break;
+                            }
+                            field_bytes.push(e);
+                            pos += 1;
+                            break;
+                        }
                         if field_bytes.is_empty() && data[pos + 1] == b'N' {
                             let after = pos + 2;
+                            if after == data.len() && !is_eof {
+                                incomplete = true;
+                                break;
+                            }
                             let at_end = after >= data.len()
                                 || (!fterm.is_empty() && data[after..].starts_with(fterm))
                                 || (!lterm.is_empty() && data[after..].starts_with(lterm));
@@ -2386,25 +3418,69 @@ pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>
                         pos += 1;
                     }
                 }
-                if saw_escape_n && field_bytes.is_empty() {
-                    is_null = true;
-                }
-                row.push(if is_null {
-                    D::Null
-                } else {
-                    bytes_to_load_datum(field_bytes)
-                });
-                if hit_line || pos >= data.len() {
+                if incomplete || (!hit_line && !hit_field && !is_eof) {
+                    pos = row_start;
                     break;
                 }
+                if saw_escape_n && field_bytes.is_empty() {
+                    is_null = true;
+                } else if esc.is_none() && field_bytes == b"NULL" {
+                    is_null = true;
+                }
+            }
+            row.push(if is_null {
+                D::Null
+            } else {
+                bytes_to_load_datum(field_bytes, is_latin1)
+            });
+            if hit_line {
+                row_complete = true;
+                break;
+            }
+            if hit_field {
+                // If `fterm` was right at EOF (`"1,2\n3,"`), loop once more to emit trailing `""`!
+                if pos >= data.len() {
+                    if !is_eof {
+                        pos = row_start;
+                        break;
+                    }
+                    row.push(D::String(String::new()));
+                    row_complete = true;
+                    break;
+                }
+                continue;
+            }
+            if pos >= data.len() {
+                if is_eof {
+                    row_complete = true;
+                } else {
+                    pos = row_start;
+                }
+                break;
             }
         }
-        if skipped < spec.ignore_lines {
-            skipped += 1;
+        if !row_complete {
+            break;
+        }
+        committed = pos;
+        if *skipped < spec.ignore_lines {
+            *skipped += 1;
         } else if !row.is_empty() {
-            rows.push(row);
+            out_rows.push(row);
         }
     }
+    if committed > 0 {
+        buf.drain(..committed);
+    }
+    Ok(())
+}
+
+/// Parse delimited client-streamed bytes according to `LoadDataSpec` into rows of `Datum`.
+pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>> {
+    let mut buf = data.to_vec();
+    let mut skipped = 0usize;
+    let mut rows = Vec::new();
+    parse_delimited_chunk(&mut buf, &mut skipped, spec, true, &mut rows)?;
     Ok(rows)
 }
 
@@ -2420,21 +3496,37 @@ fn unescape_load_byte(b: u8) -> u8 {
     }
 }
 
-fn bytes_to_load_datum(bytes: Vec<u8>) -> D {
+fn bytes_to_load_datum(bytes: Vec<u8>, is_latin1: bool) -> D {
     match String::from_utf8(bytes) {
         Ok(s) => D::String(s),
-        Err(err) => D::Bytes(bytes::Bytes::from(err.into_bytes())),
+        Err(err) => {
+            if is_latin1 {
+                D::String(err.into_bytes().into_iter().map(char::from).collect())
+            } else {
+                D::Bytes(bytes::Bytes::from(err.into_bytes()))
+            }
+        }
     }
 }
 
 #[inline]
 fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
     let b = after.as_bytes();
-    let (mut from, mut proxy, mut sess, mut wr, mut i, mut d) =
-        (false, false, false, false, 0, false);
+    let (mut from, mut proxy, mut sess, mut wr, mut i, mut d, mut paren_depth) =
+        (false, false, false, false, 0, false, 0usize);
     let nw = |x| next_ident(strip_comments(x));
     while i < b.len() {
         let c = b[i];
+        if c == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'`' {
             let (word_slice, next_i, quoted) = if c == b'`' {
                 let end = skip_non_code(b, i, &mut d);
@@ -2457,7 +3549,7 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
             let tok = word_slice.as_bytes();
             if !quoted {
                 match (tok.len(), tok.first().copied().unwrap_or(0) | 0x20) {
-                    (4, b'f') if tok.eq_ignore_ascii_case(b"FROM") => {
+                    (4, b'f') if paren_depth == 0 && tok.eq_ignore_ascii_case(b"FROM") => {
                         let (w_dual, after_dual) = nw(&after[i..]);
                         let after_dual_tok = nw(after_dual).0;
                         let only_dual = ci(w_dual, "DUAL")
@@ -2465,6 +3557,10 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
                         if !only_dual {
                             from = true;
                         }
+                        continue;
+                    }
+                    (12, b'c') if !follows_paren && tok.eq_ignore_ascii_case(b"CURRENT_USER") => {
+                        proxy = true;
                         continue;
                     }
                     (4, b'i') if tok.eq_ignore_ascii_case(b"INTO") => {
@@ -2519,7 +3615,7 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
             if tok.len() >= 4 && follows_paren {
                 if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"]) {
                     (sess, wr) = (true, true);
-                } else if eq_any(word_slice, &["IS_FREE_LOCK", "IS_USED_LOCK"]) {
+                } else if eq_any(word_slice, &["IS_FREE_LOCK", "IS_USED_LOCK", "FOUND_ROWS"]) {
                     sess = true;
                 } else if ci(word_slice, "LAST_INSERT_ID") {
                     let after_p = strip_comments(&after[i..])
@@ -2551,13 +3647,16 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
     (from, proxy, sess, wr)
 }
 
-fn scan_top(s: &str, mut f: impl FnMut(usize, u8) -> bool) {
+fn scan_top(s: &str, f: impl FnMut(usize, u8) -> bool) {
+    scan_top_ext(s, true, f);
+}
+fn scan_top_ext(s: &str, bs: bool, mut f: impl FnMut(usize, u8) -> bool) {
     let (b, mut i, mut d, mut t) = (s.as_bytes(), 0, 0usize, false);
     while i < b.len() {
         match b[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut t),
+            b'\'' | b'"' | b'`' => i = skip_non_code_ext(b, i, &mut t, bs),
             b'#' | b'-' | b'/' => {
-                let n = skip_non_code(b, i, &mut t);
+                let n = skip_non_code_ext(b, i, &mut t, bs);
                 if n > i {
                     i = n;
                 } else {
@@ -2576,8 +3675,11 @@ fn scan_top(s: &str, mut f: impl FnMut(usize, u8) -> bool) {
     }
 }
 fn split_top(s: &str, sep: u8) -> Vec<&str> {
+    split_top_ext(s, sep, true)
+}
+fn split_top_ext(s: &str, sep: u8, bs: bool) -> Vec<&str> {
     let (mut out, mut st) = (vec![], 0);
-    scan_top(s, |i, c| {
+    scan_top_ext(s, bs, |i, c| {
         if c == sep {
             out.push(&s[st..i]);
             st = i + 1;
@@ -2624,7 +3726,7 @@ fn split_alias(s: &str) -> (&str, Option<String>) {
 }
 fn unquote_inner(s: &str, qs: &[u8], bs: bool, keep_like_esc: bool) -> String {
     let t = s.trim();
-    if !is_q(t, qs) {
+    if !is_q_ext(t, qs, bs) {
         return t.into();
     }
     let q = t.as_bytes()[0] as char;
@@ -2809,7 +3911,11 @@ fn strip_comments(s: &str) -> &str {
     }
     s
 }
-fn skip_non_code(b: &[u8], mut i: usize, tok: &mut bool) -> usize {
+fn skip_non_code(b: &[u8], i: usize, tok: &mut bool) -> usize {
+    skip_non_code_ext(b, i, tok, true)
+}
+
+fn skip_non_code_ext(b: &[u8], mut i: usize, tok: &mut bool, backslash_escapes: bool) -> usize {
     let eol = || {
         b[i..]
             .iter()
@@ -2821,7 +3927,7 @@ fn skip_non_code(b: &[u8], mut i: usize, tok: &mut bool) -> usize {
             let q = b[i];
             (*tok, i) = (true, i + 1);
             while i < b.len() {
-                if b[i] == b'\\' && q != b'`' {
+                if backslash_escapes && b[i] == b'\\' && q != b'`' {
                     i = (i + 2).min(b.len());
                 } else if b[i] == q && b.get(i + 1) == Some(&q) {
                     i += 2;

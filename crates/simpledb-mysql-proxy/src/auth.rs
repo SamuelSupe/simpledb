@@ -24,8 +24,8 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 pub const AUTH_PLUGIN_CACHING_SHA2: &str = "caching_sha2_password";
 pub const AUTH_PLUGIN_NATIVE: &str = "mysql_native_password";
 pub const AUTH_PLUGIN_CLEARTEXT: &str = "mysql_clear_password";
-// Advertise CLIENT_LOCAL_FILES (0x0080) and clear unsupported bit 18 (CLIENT_PS_MULTI_RESULTS).
-const SRV_CAPS: u32 = 0x01BB_A28F;
+// Clear unsupported bit 18 (CLIENT_PS_MULTI_RESULTS); CLIENT_LOCAL_FILES (0x0080) is gated by `cfg.local_infile`.
+const SRV_CAPS_BASE: u32 = 0x01BB_A20F;
 
 pub fn build_mysql_tls_acceptor(cfg: &TlsConfig) -> Res<TlsAcceptor> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -220,7 +220,9 @@ pub(crate) async fn perform_handshake(
             *b = rng.random_range(0x21u8..=0x7Eu8);
         }
     }
-    let scaps = SRV_CAPS | (u32::from(ctx.tls.is_some()) * CLIENT_SSL);
+    let scaps = SRV_CAPS_BASE
+        | (u32::from(ctx.cfg.local_infile) * CLIENT_LOCAL_FILES)
+        | (u32::from(ctx.tls.is_some()) * CLIENT_SSL);
     let (rd_to, wr_to) = (
         Duration::from_secs(ctx.cfg.net_read_timeout_secs.max(1)),
         Duration::from_secs(ctx.cfg.net_write_timeout_secs.max(1)),
@@ -376,7 +378,7 @@ pub(crate) async fn perform_change_user(
     caps: u32,
     ctx: &ServerCtx,
     up: &mut Up,
-) -> Res<(AuthenticatedIdentity, String)> {
+) -> Res<(AuthenticatedIdentity, String, Option<simpledb_common::Collation>)> {
     let mut p = 0usize;
     let user = utf8_str(read_nul_bytes(d, &mut p)?)?;
     let auth = if caps & CLIENT_SECURE_CONNECTION != 0 {
@@ -401,10 +403,18 @@ pub(crate) async fn perform_change_user(
             E::mysql(1049, "42000", "Invalid database name")
         );
     }
-    // Optional 2-byte character set
-    if p + 2 <= d.len() {
+    // Optional 2-byte character set / collation ID
+    let req_coll = if p + 2 <= d.len() {
+        let cs_id = u16::from_le_bytes([d[p], d[p + 1]]);
         p += 2;
-    }
+        if cs_id != 0 {
+            simpledb_common::Collation::from_id(cs_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Optional auth plugin name
     let mut plugin = if caps & CLIENT_PLUGIN_AUTH != 0 && p < d.len() {
         std::str::from_utf8(read_nul_bytes(d, &mut p)?).unwrap_or("")
@@ -453,9 +463,14 @@ pub(crate) async fn perform_change_user(
     {
         Ok((id, db)) => {
             *up = candidate_up;
-            Ok((id, db))
+            Ok((id, db, req_coll))
         }
-        Err(E::Mysql(c @ (1045 | 1044), st, msg, _)) => Err(E::fatal(c, &st, msg)),
+        Err(E::Mysql {
+            code: c @ (1045 | 1044),
+            sql_state: st,
+            message: msg,
+            ..
+        }) => Err(E::fatal(c, &st, msg)),
         Err(e) => Err(e),
     }
 }

@@ -15,7 +15,6 @@ use simpledb_common::{
 pub const WIRE_QUERY_REQ_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.query-v1";
 pub const WIRE_MULTI_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.multi-v1";
 const WIRE_QUERY_REQ_MAGIC: [u8; 4] = *b"SDQ1";
-const WIRE_MULTI_BIN_MAGIC: [u8; 4] = *b"SDM1";
 
 tokio::task_local! {
     pub(crate) static PROXY_TRACEPARENT: String;
@@ -179,62 +178,50 @@ pub struct RespMeta {
 }
 
 fn decode_binary_multi_resp(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> {
-    let buf = raw.as_ref();
-    let mut pos = 0usize;
-    let bad = |m: &str| E::proto(format!("invalid binary multi response: {m}"));
-    let take_n = |p: &mut usize, n: usize| -> Res<&[u8]> {
-        let end = p.checked_add(n).ok_or_else(|| bad("overflow"))?;
-        let s = buf.get(*p..end).ok_or_else(|| bad("truncated"))?;
-        *p = end;
-        Ok(s)
-    };
-    if take_n(&mut pos, 4)? != WIRE_MULTI_BIN_MAGIC {
-        return Err(bad("bad magic"));
-    }
-    let lsn = u64::from_le_bytes(take_n(&mut pos, 8)?.try_into().unwrap());
-    let commit_lsn = u64::from_le_bytes(take_n(&mut pos, 8)?.try_into().unwrap());
-    let count = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
-    let mut results = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        let sub_len = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
-        let end = pos.checked_add(sub_len).ok_or_else(|| bad("sub overflow"))?;
-        if end > buf.len() {
-            return Err(bad("truncated sub-result"));
-        }
-        let sub_slice = raw.slice(pos..end);
-        pos = end;
-        let dec = simpledb_common::codec::decode_binary_query_resp(&sub_slice)
-            .map_err(|e| E::proto(e.to_string()))?;
+    let dec = simpledb_common::codec::decode_binary_multi_resp_v2(raw)
+        .map_err(|e| E::proto(format!("invalid binary multi response: {e}")))?;
+    let mut results = Vec::with_capacity(dec.results.len());
+    let mut any_implicit_commit = meta.tx_committed_implicitly;
+    for sub in dec.results {
+        any_implicit_commit |= sub.tx_committed_implicitly;
         results.push(UpstreamQueryResult {
-            columns: dec.columns,
-            rows: dec.rows,
-            rows_affected: dec.rows_affected,
-            last_insert_id: dec.last_insert_id,
-            lsn: dec.lsn,
-            commit_lsn: dec.commit_lsn,
-            new_database: dec.new_database,
+            columns: sub.columns,
+            rows: sub.rows,
+            rows_affected: sub.rows_affected,
+            last_insert_id: sub.last_insert_id,
+            lsn: sub.lsn,
+            commit_lsn: sub.commit_lsn,
+            new_database: sub.new_database,
             results: Vec::new(),
-            rows_changed: None,
-            warnings: Vec::new(),
-            tx_committed_implicitly: false,
-            meta: RespMeta::default(),
+            rows_changed: sub.rows_changed,
+            warnings: sub.warnings,
+            tx_committed_implicitly: sub.tx_committed_implicitly,
+            meta: RespMeta {
+                is_bin: true,
+                ..RespMeta::default()
+            },
         });
     }
-    if pos != buf.len() {
-        return Err(bad("trailing bytes"));
-    }
+    let last_warnings = if !meta.warnings.is_empty() {
+        meta.warnings.clone()
+    } else {
+        results
+            .last()
+            .map(|r| r.warnings.clone())
+            .unwrap_or_default()
+    };
     Ok(UpstreamQueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
         rows_affected: 0,
         last_insert_id: None,
-        lsn,
-        commit_lsn,
+        lsn: dec.lsn,
+        commit_lsn: dec.commit_lsn,
         new_database: None,
         results,
         rows_changed: meta.rows_changed,
-        warnings: meta.warnings.clone(),
-        tx_committed_implicitly: meta.tx_committed_implicitly,
+        warnings: last_warnings,
+        tx_committed_implicitly: any_implicit_commit,
         meta,
     })
 }
@@ -245,6 +232,13 @@ fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> 
     } else if meta.is_bin {
         let dec = simpledb_common::codec::decode_binary_query_resp(raw)
             .map_err(|e| E::proto(e.to_string()))?;
+        let rows_changed = dec.rows_changed.or(meta.rows_changed);
+        let warnings = if !dec.warnings.is_empty() {
+            dec.warnings
+        } else {
+            meta.warnings.clone()
+        };
+        let tx_committed_implicitly = dec.tx_committed_implicitly || meta.tx_committed_implicitly;
         Ok(UpstreamQueryResult {
             columns: dec.columns,
             rows: dec.rows,
@@ -254,9 +248,9 @@ fn decode_query_result(raw: &Bytes, meta: RespMeta) -> Res<UpstreamQueryResult> 
             commit_lsn: dec.commit_lsn,
             new_database: dec.new_database,
             results: Vec::new(),
-            rows_changed: meta.rows_changed,
-            warnings: meta.warnings.clone(),
-            tx_committed_implicitly: meta.tx_committed_implicitly,
+            rows_changed,
+            warnings,
+            tx_committed_implicitly,
             meta,
         })
     } else {
@@ -336,6 +330,14 @@ pub(crate) struct SessionConfigReq {
     pub group_concat_max_len: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conn_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_set_client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_set_connection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_set_results: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collation_connection: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +353,7 @@ struct StreamHeader {
 pub(crate) struct StreamCursorReader {
     resp: reqwest::Response,
     buf: Vec<u8>,
+    max_line_bytes: usize,
     eof: bool,
     peeked: Option<Vec<Datum>>,
     pub columns: Vec<ColumnMeta>,
@@ -382,8 +385,17 @@ impl StreamCursorReader {
             }
             match self.resp.chunk().await.map_err(E::tx)? {
                 Some(chunk) => {
-                    if self.buf.len().saturating_add(chunk.len()) > 64 * 1024 * 1024 {
-                        return Err(E::mysql(1153, "08S01", "streamed row exceeds max line limit"));
+                    if self.buf.len().saturating_add(chunk.len()) > self.max_line_bytes {
+                        return Err(E::mysql_with_kind(
+                            1153,
+                            "08S01",
+                            format!(
+                                "streamed row exceeds max line limit ({} bytes)",
+                                self.max_line_bytes
+                            ),
+                            Some("payload_too_large".into()),
+                            None,
+                        ));
                     }
                     self.buf.extend_from_slice(&chunk);
                 }
@@ -552,19 +564,45 @@ struct SharedPool {
 }
 
 pub(crate) fn is_node_draining(e: &E) -> bool {
-    matches!(
-        e,
-        E::Mysql(1205, s, m, false)
-            if s == "HY000" && m.to_ascii_lowercase().contains("node draining")
-    )
+    !e.is_fatal() && e.is_kind("node_draining")
 }
 
 fn is_retryable_ro_err(e: &E) -> bool {
-    matches!(e, E::Mysql(2013 | 1226 | 1290, ..))
+    if e.is_kind("lock_wait_timeout") {
+        return false;
+    }
+    if matches!(
+        e.error_kind(),
+        Some(
+            "node_draining"
+                | "replica_stale"
+                | "stale_partition_epoch"
+                | "server_busy"
+                | "tso_unavailable"
+                | "writer_fenced"
+                | "read_only"
+                | "rate_limited"
+        )
+    ) {
+        return true;
+    }
+    matches!(e, E::Mysql { code: 2013 | 1226 | 1290, .. })
         || matches!(
             e,
-            E::Mysql(1205, s, m, _)
-                if s == "HY000" && !m.to_ascii_lowercase().contains("lock wait timeout")
+            E::Mysql {
+                code: 1205,
+                sql_state,
+                kind: None,
+                ..
+            } if sql_state == "HY000"
+        )
+}
+
+fn is_no_cooldown_replica_err(e: &E) -> bool {
+    matches!(e, E::Mysql { code: 1226, .. })
+        || matches!(
+            e.error_kind(),
+            Some("rate_limited" | "replica_stale" | "stale_partition_epoch")
         )
 }
 
@@ -836,7 +874,8 @@ impl UpstreamClient {
             .await
             .map_err(|e| (e, false))?;
         if sc != 200 {
-            let err = parse_err(sc, false, &raw);
+            let hdr_kind = hdrs.get("x-simpledb-error-kind").and_then(|v| v.to_str().ok());
+            let err = parse_err(sc, false, hdr_kind, &raw);
             let preexec = is_node_draining(&err);
             return Err((err, preexec));
         }
@@ -961,7 +1000,7 @@ impl UpstreamClient {
         let mut h = self.qhdrs(r, Rp::Primary, false)?;
         h.insert(
             reqwest::header::ACCEPT,
-            HeaderValue::from_static(WIRE_MULTI_BIN_CONTENT_TYPE),
+            HeaderValue::from_static(simpledb_common::codec::WIRE_MULTI_BIN_CONTENT_TYPE_V2),
         );
         let b: Bytes = serde_json::to_vec(&body_req)
             .map_err(|e| E::mysql(1366, "HY000", e.to_string()))?
@@ -1200,15 +1239,17 @@ impl UpstreamClient {
         let mut h = self.qhdrs(r, pref, ro)?;
         h.insert(
             reqwest::header::ACCEPT,
-            HeaderValue::from_static(simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE),
+            HeaderValue::from_static(simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE_V3),
         );
-        // Use compact binary request framing whenever BLOB/TIME params are present (up to u16::MAX)
-        // to eliminate `$smdb_hex` 2x wire inflation on large BLOB uploads.
+        // Use compact SDQ1 binary request framing when BLOB/TIME params are present OR when
+        // parameter payload exceeds 16 KiB (eliminates JSON escaping & `$smdb_hex` inflation).
         let use_bin_req = !r.params.is_empty()
             && r.params.len() <= u16::MAX as usize
-            && r.params
+            && (r
+                .params
                 .iter()
-                .any(|d| matches!(d, Datum::Bytes(_) | Datum::Time(_)));
+                .any(|d| matches!(d, Datum::Bytes(_) | Datum::Time(_)))
+                || estimate_params_bytes(r.params) > 16 * 1024);
         if use_bin_req {
             h.insert(
                 CONTENT_TYPE,
@@ -1370,20 +1411,14 @@ impl UpstreamClient {
                     if e.is_fatal() {
                         return Err(e);
                     }
-                    let retry_rep = matches!(&e, E::Mysql(2013 | 1226 | 1290, ..))
-                        || matches!(&e, E::Mysql(1205, s, m, _) if s == "HY000" && !m.to_ascii_lowercase().contains("lock wait timeout"));
+                    let retry_rep = is_retryable_ro_err(&e);
                     if let Some(i) = rep
                         && retry_rep
                     {
                         if let Some(ref m) = self.metrics {
                             m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
                         }
-                        let no_cooldown = matches!(&e, E::Mysql(1226, ..))
-                            || matches!(&e, E::Mysql(1205, _, m, _) if {
-                                let ml = m.to_ascii_lowercase();
-                                ml.contains("replica stale") || ml.contains("stale partition epoch")
-                            });
-                        if !no_cooldown {
+                        if !is_no_cooldown_replica_err(&e) {
                             let ms = self.pool.epoch.elapsed().as_millis() as u64;
                             self.pool.cooldowns[i]
                                 .store(ms.saturating_add(5_000), Ordering::Release);
@@ -1711,6 +1746,11 @@ impl UpstreamClient {
             .get("x-simpledb-outcome")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
+        let hdr_kind = resp
+            .headers()
+            .get("x-simpledb-error-kind")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let max_bytes = if (200..300).contains(&sc) {
             self.pool.max_resp_bytes
         } else {
@@ -1719,13 +1759,16 @@ impl UpstreamClient {
         let bytes = read_resp_bounded(resp, max_bytes)
             .await
             .map_err(|e| (e, false))?;
-        if matches!(sc, 404 | 405) && serde_json::from_slice::<Value>(&bytes).is_err() {
+        if matches!(sc, 404 | 405) && !is_simpledb_error_json(&bytes) {
             return Ok(None);
         }
         let is_gen_mismatch = !hdrs_ok
             || (sc == 409
-                && serde_json::from_slice::<Value>(&bytes)
-                    .is_ok_and(|v| v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)));
+                && serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
+                    v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)
+                        || v["error"]["kind"].as_str()
+                            == Some(simpledb_common::ERROR_KIND_GENERATION_MISMATCH)
+                }));
         if is_gen_mismatch {
             self.binding.retire();
             return Err((generation_mismatch_err(), false));
@@ -1733,7 +1776,7 @@ impl UpstreamClient {
         if (200..300).contains(&sc) {
             Ok(Some((bytes, meta)))
         } else {
-            Err((parse_err(sc, unknown, &bytes), false))
+            Err((parse_err(sc, unknown, hdr_kind.as_deref(), &bytes), false))
         }
     }
 
@@ -1797,7 +1840,7 @@ impl UpstreamClient {
         sid: Uuid,
         sid_ep: Option<&Arc<EndpointUrls>>,
         cfg: &SessionConfigReq,
-    ) -> Res<()> {
+    ) -> Res<bool> {
         let path = format!("/v1/sessions/{sid}/config");
         let mut h = self.hdrs(&[])?;
         h.insert("x-db-read-preference", HeaderValue::from_static("primary"));
@@ -1809,12 +1852,84 @@ impl UpstreamClient {
             .send_optional_ep(ep, Method::POST, &path, h, Some(body))
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
             Err((e, _)) => Err(e),
         }
     }
 
-    /// Open a streaming NDJSON cursor via `POST /v1/query/stream` for `COM_STMT_FETCH`.
+    async fn open_stream_on_ep(
+        &self,
+        ep: &EndpointUrls,
+        h: HeaderMap,
+        body: Bytes,
+    ) -> Result<Option<StreamCursorReader>, (E, bool)> {
+        let url = ep.resolve("/v1/query/stream").map_err(|e| (e, false))?;
+        let resp = self
+            .http
+            .post(url)
+            .headers(h)
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| {
+                let is_connect = err.is_connect();
+                (E::tx(err), is_connect)
+            })?;
+        let sc = resp.status().as_u16();
+        let hdrs_ok = self.binding.matches_headers(resp.headers());
+        let meta = self.extract_resp_meta(resp.headers());
+        let unknown = resp
+            .headers()
+            .get("x-simpledb-outcome")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
+        let hdr_kind = resp
+            .headers()
+            .get("x-simpledb-error-kind")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if !(200..300).contains(&sc) {
+            let bytes = read_resp_bounded(resp, 1024 * 1024)
+                .await
+                .map_err(|e| (e, false))?;
+            if matches!(sc, 404 | 405) && !is_simpledb_error_json(&bytes) {
+                return Ok(None);
+            }
+            if !hdrs_ok {
+                self.binding.retire();
+                return Err((generation_mismatch_err(), false));
+            }
+            return Err((parse_err(sc, unknown, hdr_kind.as_deref(), &bytes), false));
+        }
+        if !hdrs_ok {
+            self.binding.retire();
+            return Err((generation_mismatch_err(), false));
+        }
+        let mut reader = StreamCursorReader {
+            resp,
+            buf: Vec::with_capacity(8192),
+            max_line_bytes: self.pool.max_resp_bytes,
+            eof: false,
+            peeked: None,
+            columns: Vec::new(),
+            lsn: 0,
+            rows_affected: 0,
+            meta,
+        };
+        let Some(first_line) = reader.read_line_raw().await.map_err(|e| (e, false))? else {
+            return Err((E::proto("empty /v1/query/stream response"), false));
+        };
+        let hdr_parsed: StreamHeader =
+            serde_json::from_slice(&first_line).map_err(|e| (E::proto(e), false))?;
+        reader.columns = hdr_parsed.columns;
+        reader.lsn = hdr_parsed.lsn;
+        reader.rows_affected = hdr_parsed.rows_affected;
+        Ok(Some(reader))
+    }
+
+    /// Open a streaming NDJSON cursor via `POST /v1/query/stream` for `COM_STMT_FETCH`,
+    /// honoring Native failover and replica read preferences just like `query()`.
     /// Returns `Ok(None)` if the upstream is a minimal mock server without `/v1/query/stream`.
     pub(crate) async fn query_stream(&self, r: &QueryReq<'_>) -> Res<Option<StreamCursorReader>> {
         if self.binding.is_retired() {
@@ -1824,6 +1939,7 @@ impl UpstreamClient {
             && r.tx_id.is_none()
             && r.begin_tx.is_none()
             && r.session_id.is_none();
+        let pref = if ro { r.read_pref } else { Rp::Primary };
         let (mut h, body) = self.build_query_req(r, ro)?;
         h.insert(
             reqwest::header::ACCEPT,
@@ -1832,57 +1948,83 @@ impl UpstreamClient {
         if !h.contains_key(CONTENT_TYPE) {
             h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        let ep = r.tx_ep.map_or(&self.pool.primary, |e| e);
-        let url = ep.resolve("/v1/query/stream")?;
-        let resp = self
-            .http
-            .post(url)
-            .headers(h)
-            .body(body)
-            .send()
+        if let Some(ep) = r.tx_ep {
+            return self
+                .open_stream_on_ep(ep, h, body)
+                .await
+                .map_err(|(e, _)| e);
+        }
+        if self.is_native()
+            && r.tx_id.is_none()
+            && r.session_id.is_none()
+            && pref != Rp::Replica
+        {
+            let cands = self.native_candidates(None);
+            for (pos, (_, ep)) in cands.iter().enumerate() {
+                match self
+                    .open_stream_on_ep(ep, h.clone(), body.clone())
+                    .await
+                {
+                    Ok(opt) => return Ok(opt),
+                    Err((e, is_connect)) => {
+                        if e.is_fatal() {
+                            return Err(e);
+                        }
+                        let preexec = is_connect || is_node_draining(&e);
+                        let retry_ro = ro && is_retryable_ro_err(&e);
+                        if (preexec || retry_ro) && pos + 1 < cands.len() {
+                            self.cooldown_endpoint(&ep.base);
+                            if let Some(ref m) = self.metrics {
+                                m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if !self.pool.replicas.is_empty() && pref != Rp::Primary {
+            let cands = self.cands(pref);
+            for (pos, rep) in cands.iter().copied().enumerate() {
+                let ep = rep.map_or(&self.pool.primary, |i| &self.pool.replicas[i]);
+                match self
+                    .open_stream_on_ep(ep, h.clone(), body.clone())
+                    .await
+                {
+                    Ok(opt) => {
+                        if let Some(i) = rep {
+                            self.pool.cooldowns[i].store(0, Ordering::Release);
+                        }
+                        return Ok(opt);
+                    }
+                    Err((e, _)) => {
+                        if e.is_fatal() {
+                            return Err(e);
+                        }
+                        if let Some(i) = rep
+                            && is_retryable_ro_err(&e)
+                        {
+                            if let Some(ref m) = self.metrics {
+                                m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !is_no_cooldown_replica_err(&e) {
+                                let ms = self.pool.epoch.elapsed().as_millis() as u64;
+                                self.pool.cooldowns[i]
+                                    .store(ms.saturating_add(5_000), Ordering::Release);
+                            }
+                            if pos + 1 < cands.len() {
+                                continue;
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        self.open_stream_on_ep(&self.pool.primary, h, body)
             .await
-            .map_err(E::tx)?;
-        let sc = resp.status().as_u16();
-        let hdrs_ok = self.binding.matches_headers(resp.headers());
-        let meta = self.extract_resp_meta(resp.headers());
-        let unknown = resp
-            .headers()
-            .get("x-simpledb-outcome")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
-        if !(200..300).contains(&sc) {
-            let bytes = read_resp_bounded(resp, 1024 * 1024).await?;
-            if matches!(sc, 404 | 405) && serde_json::from_slice::<Value>(&bytes).is_err() {
-                return Ok(None);
-            }
-            if !hdrs_ok {
-                self.binding.retire();
-                return Err(generation_mismatch_err());
-            }
-            return Err(parse_err(sc, unknown, &bytes));
-        }
-        if !hdrs_ok {
-            self.binding.retire();
-            return Err(generation_mismatch_err());
-        }
-        let mut reader = StreamCursorReader {
-            resp,
-            buf: Vec::with_capacity(8192),
-            eof: false,
-            peeked: None,
-            columns: Vec::new(),
-            lsn: 0,
-            rows_affected: 0,
-            meta,
-        };
-        let Some(first_line) = reader.read_line_raw().await? else {
-            return Err(E::proto("empty /v1/query/stream response"));
-        };
-        let hdr_parsed: StreamHeader = serde_json::from_slice(&first_line).map_err(E::proto)?;
-        reader.columns = hdr_parsed.columns;
-        reader.lsn = hdr_parsed.lsn;
-        reader.rows_affected = hdr_parsed.rows_affected;
-        Ok(Some(reader))
+            .map_err(|(e, _)| e)
     }
 
     fn extract_resp_meta(&self, headers: &HeaderMap) -> RespMeta {
@@ -1899,8 +2041,10 @@ impl UpstreamClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let is_bin = ct == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE;
-        let is_multi_bin = ct == WIRE_MULTI_BIN_CONTENT_TYPE;
+        let is_bin = ct == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE
+            || ct == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE_V3;
+        let is_multi_bin = ct == WIRE_MULTI_BIN_CONTENT_TYPE
+            || ct == simpledb_common::codec::WIRE_MULTI_BIN_CONTENT_TYPE_V2;
         let tx_id = headers
             .get("x-tx-id")
             .and_then(|v| v.to_str().ok())
@@ -1969,7 +2113,6 @@ impl UpstreamClient {
         if let Some(to) = timeout {
             rb = rb.timeout(to);
         }
-        let body_len = b.as_ref().map_or(0, Bytes::len);
         if let Some(body) = b {
             if !h.contains_key(CONTENT_TYPE) {
                 h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1979,11 +2122,7 @@ impl UpstreamClient {
         let t0 = Instant::now();
         let resp_res = rb.headers(h).send().await.map_err(|err| {
             let is_connect = err.is_connect();
-            if !is_connect && body_len > 64 * 1024 * 1024 {
-                (E::mysql(1153, "08S01", format!("got a packet bigger than 'max_allowed_packet' bytes: {err}")), false)
-            } else {
-                (E::tx(err), is_connect)
-            }
+            (E::tx(err), is_connect)
         });
         if let Some(ref m) = self.metrics {
             m.record_upstream(p, t0.elapsed().as_micros() as u64);
@@ -1997,6 +2136,11 @@ impl UpstreamClient {
             .get("x-simpledb-outcome")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
+        let hdr_kind = resp
+            .headers()
+            .get("x-simpledb-error-kind")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let max_bytes = if (200..300).contains(&sc) {
             self.pool.max_resp_bytes
         } else {
@@ -2007,8 +2151,11 @@ impl UpstreamClient {
             .map_err(|e| (e, false))?;
         let is_gen_mismatch = !hdrs_ok
             || (sc == 409
-                && serde_json::from_slice::<Value>(&bytes)
-                    .is_ok_and(|v| v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)));
+                && serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
+                    v["error"]["code"].as_str() == Some(GENERATION_MISMATCH)
+                        || v["error"]["kind"].as_str()
+                            == Some(simpledb_common::ERROR_KIND_GENERATION_MISMATCH)
+                }));
         if is_gen_mismatch {
             self.binding.retire();
             return Err((generation_mismatch_err(), false));
@@ -2016,7 +2163,7 @@ impl UpstreamClient {
         if (200..300).contains(&sc) {
             Ok((bytes, meta))
         } else {
-            Err((parse_err(sc, unknown, &bytes), false))
+            Err((parse_err(sc, unknown, hdr_kind.as_deref(), &bytes), false))
         }
     }
 }
@@ -2048,11 +2195,33 @@ async fn read_resp_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Res
     Ok(Bytes::from(buf))
 }
 
+fn estimate_params_bytes(params: &[Datum]) -> usize {
+    params
+        .iter()
+        .map(|d| match d {
+            Datum::String(s) | Datum::Enum(_, s) => s.len(),
+            Datum::Bytes(b) => b.len(),
+            Datum::Jsonb(j) => j.as_bytes().len(),
+            _ => 16,
+        })
+        .sum()
+}
+
+fn is_simpledb_error_json(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw).is_ok_and(|v| {
+        v.get("error").is_some_and(|e| {
+            e.get("code").is_some_and(|c| c.is_u64() || c.is_string())
+                && e.get("message").is_some_and(Value::is_string)
+        })
+    })
+}
+
 fn generation_mismatch_err() -> E {
-    E::fatal(
+    E::fatal_with_kind(
         2013,
         "08S01",
         "GENERATION_MISMATCH: reconnect and verify pending writes",
+        simpledb_common::ERROR_KIND_GENERATION_MISMATCH,
     )
 }
 
@@ -2079,15 +2248,25 @@ pub(crate) fn u64_hdr(mut v: u64) -> HeaderValue {
 fn hdr(v: &str) -> Res<HeaderValue> {
     HeaderValue::from_str(v).map_err(|_| E::denied("bad hdr"))
 }
-fn parse_err(sc: u16, unknown: bool, raw: &[u8]) -> E {
+fn parse_err(sc: u16, unknown: bool, hdr_kind: Option<&str>, raw: &[u8]) -> E {
     let json_err = serde_json::from_slice::<Value>(raw)
         .ok()
         .and_then(|v| v.get("error").cloned());
+    let json_kind = json_err
+        .as_ref()
+        .and_then(|e| e["kind"].as_str())
+        .or(hdr_kind)
+        .map(str::to_owned);
+    let stmt_idx = json_err
+        .as_ref()
+        .and_then(|e| e["statement_index"].as_u64())
+        .map(|v| v as usize);
     if sc == 409
-        && json_err
+        && (json_err
             .as_ref()
             .and_then(|e| e["code"].as_str())
             .is_some_and(|c| c == GENERATION_MISMATCH)
+            || json_kind.as_deref() == Some(simpledb_common::ERROR_KIND_GENERATION_MISMATCH))
     {
         return generation_mismatch_err();
     }
@@ -2104,15 +2283,32 @@ fn parse_err(sc: u16, unknown: bool, raw: &[u8]) -> E {
                     t
                 }
             });
-        return E::mysql(1180, "08007", msg);
+        return E::mysql_with_kind(
+            1180,
+            "08007",
+            msg,
+            json_kind.or_else(|| Some("commit_unknown".into())),
+            stmt_idx,
+        );
     }
+    let eff_kind = json_kind.or_else(|| match sc {
+        410 => Some("session_expired".into()),
+        413 => Some("payload_too_large".into()),
+        429 => Some("rate_limited".into()),
+        _ => None,
+    });
     if let Some(ref e) = json_err
         && let Some(c) = e["code"].as_u64()
     {
-        let code = u16::try_from(c).unwrap_or(1105);
-        let st = e["sql_state"].as_str().unwrap_or("HY000");
+        let mut code = u16::try_from(c).unwrap_or(1105);
+        let mut st = e["sql_state"].as_str().unwrap_or("HY000");
+        if eff_kind.as_deref() == Some("payload_too_large") || sc == 413 {
+            (code, st) = (1153, "08S01");
+        } else if eff_kind.as_deref() == Some("unknown_thread_id") {
+            (code, st) = (1094, "HY000");
+        }
         let m = e["message"].as_str().unwrap_or("upstream");
-        return E::mysql(code, st, m);
+        return E::mysql_with_kind(code, st, m, eff_kind, stmt_idx);
     }
     let t = String::from_utf8_lossy(raw).trim().to_string();
     let (c, st) = match sc {
@@ -2120,6 +2316,7 @@ fn parse_err(sc: u16, unknown: bool, raw: &[u8]) -> E {
         403 => (1044, "42000"),
         404 => (1049, "42000"),
         409 => (1205, "40001"),
+        410 => (1054, "HY000"),
         413 => (1153, "08S01"),
         429 => (1226, "42000"),
         502..=504 => (1205, "HY000"),
@@ -2130,5 +2327,5 @@ fn parse_err(sc: u16, unknown: bool, raw: &[u8]) -> E {
     } else {
         t
     };
-    E::mysql(c, st, msg)
+    E::mysql_with_kind(c, st, msg, eff_kind, stmt_idx)
 }

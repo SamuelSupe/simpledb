@@ -121,6 +121,7 @@ pub struct WireBuf {
     pub buf: BytesMut,
     pub seq: u8,
     pub tz: TimeZoneSpec,
+    pub from_binary_wire: bool,
     sc: String,
     hex: Vec<u8>,
     defs: Vec<ColTy>,
@@ -131,6 +132,7 @@ impl Default for WireBuf {
             buf: BytesMut::with_capacity(16_384),
             seq: 0,
             tz: TimeZoneSpec::Utc,
+            from_binary_wire: false,
             sc: String::new(),
             hex: Vec::new(),
             defs: Vec::new(),
@@ -316,6 +318,7 @@ impl WireBuf {
         self.eof_if(o.0, eff);
         (self.defs.len() + 2).div_ceil(8)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_cursor_header(
         &mut self,
         db: &str,
@@ -324,11 +327,20 @@ impl WireBuf {
         warnings: u16,
         cols: &[Meta],
         sample_rows: &[Row],
+        streaming: bool,
     ) -> Vec<ColTy> {
         let mut defs = Vec::with_capacity(cols.len());
         for (i, c) in cols.iter().enumerate() {
-            let mut ty = col_ty_from_simpledb(&c.data_type, sample_rows, i);
-            if ty.0 == MYSQL_TYPE_NULL && sample_rows.is_empty() {
+            let dt = c.data_type.trim();
+            let untyped = dt.is_empty() || dt.eq_ignore_ascii_case("ANY");
+            let mut ty = if streaming && untyped {
+                // H2: Never lock MYSQL_TYPE_NULL or guess LONGLONG from row 0 on streaming cursors;
+                // emit consistent lenenc VAR_STRING so row 0 NULL + row 1 Int64 never desyncs wire.
+                (MYSQL_TYPE_VAR_STRING, 0, 1020, 0)
+            } else {
+                col_ty_from_simpledb(dt, sample_rows, i)
+            };
+            if ty.0 == MYSQL_TYPE_NULL {
                 ty = (MYSQL_TYPE_VAR_STRING, 0, 1020, 0);
             }
             defs.push(ty);
@@ -419,7 +431,11 @@ impl WireBuf {
             self.ok_ex(o.0, eff_aff, lid, o.eff(), warn_cnt, ndb);
             eff_aff as i64
         } else {
-            self.datum_rs_ex(db, o, &r.columns, &r.rows, warn_cnt)?;
+            let prev_bin = self.from_binary_wire;
+            self.from_binary_wire = r.meta.is_bin || r.meta.is_multi_bin;
+            let res = self.datum_rs_ex(db, o, &r.columns, &r.rows, warn_cnt);
+            self.from_binary_wire = prev_bin;
+            res?;
             -1
         };
         Ok((lsn, r.last_insert_id, r.new_database.clone(), aff))
@@ -547,7 +563,11 @@ impl WireBuf {
         Ok(())
     }
     fn cell_str(&mut self, bin: bool, (ft, fl, _, dec): ColTy, s: &str) -> Res<()> {
-        let is_hex = matches!(ft, MYSQL_TYPE_BLOB | MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING)
+        // M3: Over binary SDB/SDM wire, `Datum::Bytes` already arrives as `D::Bytes` (handled
+        // before `cell_str`), so never speculatively hex-decode `D::String` values like "cafe".
+        // Only decode hex-encoded binary strings for legacy JSON/NDJSON upstream responses.
+        let is_hex = !self.from_binary_wire
+            && matches!(ft, MYSQL_TYPE_BLOB | MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING)
             && fl & BINARY_FLAG != 0
             && s.len().is_multiple_of(2);
         if ft == MYSQL_TYPE_JSON {
@@ -642,6 +662,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketIo<S> {
             net_read_timeout,
             net_write_timeout,
         }
+    }
+    pub fn set_timeouts(&mut self, net_read_timeout: Duration, net_write_timeout: Duration) {
+        self.net_read_timeout = net_read_timeout.max(Duration::from_secs(1));
+        self.net_write_timeout = net_write_timeout.max(Duration::from_secs(1));
+    }
+    pub(crate) async fn flush_if_large(&mut self) -> Res<()> {
+        if self.w.buf.len() >= 65_536 {
+            self.flush_buf_only().await?;
+        }
+        Ok(())
     }
     pub fn into_inner(self) -> S {
         self.io
@@ -790,8 +820,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketIo<S> {
             self.w.ok_ex(o.0, eff_aff, lid, o.eff(), warn_cnt, ndb);
             eff_aff as i64
         } else {
-            self.write_datum_rs_ex(db, o, &r.columns, &r.rows, warn_cnt)
-                .await?;
+            let prev_bin = self.w.from_binary_wire;
+            self.w.from_binary_wire = r.meta.is_bin || r.meta.is_multi_bin;
+            let res = self
+                .write_datum_rs_ex(db, o, &r.columns, &r.rows, warn_cnt)
+                .await;
+            self.w.from_binary_wire = prev_bin;
+            res?;
             -1
         };
         Ok((lsn, r.last_insert_id, r.new_database.clone(), aff))
@@ -945,7 +980,13 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
                 Some(D::Int64(_)) => (0x08, NUM_FLAG, 20, 0),
                 Some(D::UInt64(_)) => (0x08, NUM_FLAG | UNSIGNED_FLAG, 20, 0),
                 Some(D::Float64(_)) => (0x05, NUM_FLAG, 22, 31),
-                Some(D::Decimal(_) | D::WideDecimal(_)) => (0xF6, NUM_FLAG, 40, 6),
+                Some(D::Decimal(d)) => (0xF6, NUM_FLAG, 40, d.scale().min(30) as u8),
+                Some(D::WideDecimal(d)) => (
+                    0xF6,
+                    NUM_FLAG,
+                    67,
+                    d.fractional_digit_count().clamp(0, 30) as u8,
+                ),
                 Some(D::Bytes(_)) => (0xFC, BLOB_FLAG | BINARY_FLAG, 65_535, 0),
                 Some(D::Date(_)) => (0x0A, BINARY_FLAG, 10, 0),
                 Some(D::Timestamp(us)) => {
@@ -1046,13 +1087,27 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
     } else if base.eq_ignore_ascii_case("VARBINARY") {
         (MYSQL_TYPE_VAR_STRING, BINARY_FLAG, n1.unwrap_or(255), 0)
     } else if base.eq_ignore_ascii_case("ENUM") {
-        let max_len = arg
-            .split(',')
-            .map(|m| m.trim().trim_matches('\'').chars().count() as u32)
+        let members = parse_quoted_type_members(arg);
+        let max_len = members
+            .iter()
+            .map(|m| m.chars().count() as u32)
             .max()
             .filter(|&n| n > 0)
             .unwrap_or(255);
         (MYSQL_TYPE_STRING, ENUM_FLAG, max_len.saturating_mul(4), 0)
+    } else if base.eq_ignore_ascii_case("SET") {
+        let members = parse_quoted_type_members(arg);
+        let total_chars: u32 = if members.is_empty() {
+            255
+        } else {
+            members
+                .iter()
+                .map(|m| m.chars().count() as u32)
+                .sum::<u32>()
+                .saturating_add(members.len().saturating_sub(1) as u32)
+                .max(1)
+        };
+        (MYSQL_TYPE_STRING, SET_FLAG, total_chars.saturating_mul(4), 0)
     } else if base.eq_ignore_ascii_case("TINYBLOB") {
         (MYSQL_TYPE_BLOB, BLOB_FLAG | BINARY_FLAG, 255, 0)
     } else if base.eq_ignore_ascii_case("MEDIUMBLOB") {
@@ -1072,6 +1127,55 @@ pub fn col_ty_from_simpledb(data_type: &str, rows: &[Row], idx: usize) -> ColTy 
     } else {
         (MYSQL_TYPE_VAR_STRING, 0, n1.unwrap_or(255).saturating_mul(4), 0)
     }
+}
+
+fn parse_quoted_type_members(arg: &str) -> Vec<String> {
+    let b = arg.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if matches!(b[i], b'\'' | b'"') {
+            let q = b[i];
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    s.push(b[i] as char);
+                    i += 1;
+                } else if b[i] == q {
+                    if b.get(i + 1) == Some(&q) {
+                        s.push(q as char);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    let ch = arg[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            out.push(s);
+        } else {
+            let st = i;
+            while i < b.len() && b[i] != b',' {
+                i += 1;
+            }
+            let item = arg[st..i].trim();
+            if !item.is_empty() {
+                out.push(item.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn format_dt_wire(

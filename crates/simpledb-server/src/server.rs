@@ -1,5 +1,8 @@
 use crate::auth_quota::{ConcurrencyGuard, QuotaEnforcer};
-use crate::dump::{CreateDumpSessionRequest, DumpScanRequest, DumpSessionManager, spawn_dump_session_reaper};
+use crate::dump::{
+    CreateDumpSessionRequest, DEFAULT_MAX_DUMP_SESSIONS_GLOBAL, DEFAULT_MAX_DUMP_SESSIONS_TENANT,
+    DumpScanRequest, DumpSessionManager, is_internal_shadow_table, spawn_dump_session_reaper,
+};
 use crate::metrics::ServerMetrics;
 use crate::migration::*;
 use crate::oidc::{OidcPublicConfig, OidcVerifier};
@@ -65,7 +68,7 @@ type RawOpts<'a> = (Option<&'a str>, Option<Durability>, Option<Lsn>, Option<Lsn
 macro_rules! api_bail_if { ($c:expr, $e:expr) => { if $c { return Err(ApiError($e)); } }; }
 macro_rules! or_replay { ($e:expr) => { match $e { Ok(v) => v, Err(r) => return Ok(r) } }; }
 structs! {
-    #[derive(Debug, Clone, Default)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig>, pub metrics_bind: Option<SocketAddr>, pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize }
+    #[derive(Debug, Clone)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig>, pub metrics_bind: Option<SocketAddr>, pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize, pub max_query_body_bytes: usize, pub max_compressed_body_bytes: usize, pub max_dump_sessions_global: usize, pub max_dump_sessions_per_tenant: usize }
     pub struct NodeRuntime { pub(crate) copr_cache: Arc<crate::internal_dist::CellCoprCache>, pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>> }
     #[derive(Clone)] pub struct AppState {
         native_identity: Option<simpledb_common::native::Identity>,
@@ -74,6 +77,7 @@ structs! {
         pub client_tls: Option<ClientTlsConfig>, pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>,
         pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>,
         pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize,
+        pub max_query_body_bytes: usize, pub max_compressed_body_bytes: usize,
         pub diagnostics: Arc<DiagnosticsStore>, pub otel: OtelTracer,
         pub shutting_down: Arc<AtomicBool>, pub idem_locks: Arc<IdemLockMap>,
         pub dump_sessions: Arc<DumpSessionManager>, pub shutdown_rx: watch::Receiver<bool>,
@@ -81,6 +85,25 @@ structs! {
     }
     pub struct RunningNode { pub addr: SocketAddr, pub tls_enabled: bool, pub state: AppState, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>> }
     struct TenantReq { start: Instant, tc: TraceContext, rt: Arc<NodeRuntime>, tenant: TenantContext, is_write: bool, _wgate: Option<OwnedRwLockReadGuard<()>>, _quota: Option<ConcurrencyGuard> }
+}
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            tls: None,
+            client_tls: None,
+            diagnostics: DiagnosticsConfig::default(),
+            audit_sink: None,
+            otel: None,
+            oidc: None,
+            metrics_bind: None,
+            metrics_auth_token: None,
+            max_prometheus_groups: 0,
+            max_query_body_bytes: QUERY_BODY_LIMIT,
+            max_compressed_body_bytes: COMPRESSED_WIRE_LIMIT,
+            max_dump_sessions_global: DEFAULT_MAX_DUMP_SESSIONS_GLOBAL,
+            max_dump_sessions_per_tenant: DEFAULT_MAX_DUMP_SESSIONS_TENANT,
+        }
+    }
 }
 
 impl AppState {
@@ -348,6 +371,11 @@ afns! {
         let mut state = make_app_state(cell_id, rt, storage_cfg.clone(), opts.client_tls, auth_cfg, oidc, txn_cfg, role, opts.diagnostics, audit, otel, shutdown_rx.clone());
         state.metrics_auth_token = opts.metrics_auth_token.filter(|s| !s.trim().is_empty());
         if opts.max_prometheus_groups > 0 { state.max_prometheus_groups = opts.max_prometheus_groups; }
+        if opts.max_query_body_bytes > 0 { state.max_query_body_bytes = opts.max_query_body_bytes; }
+        if opts.max_compressed_body_bytes > 0 { state.max_compressed_body_bytes = opts.max_compressed_body_bytes; }
+        if opts.max_dump_sessions_global > 0 || opts.max_dump_sessions_per_tenant > 0 {
+            state.dump_sessions = DumpSessionManager::with_limits(opts.max_dump_sessions_global, opts.max_dump_sessions_per_tenant);
+        }
         if let Some(mbind) = opts.metrics_bind {
             let (_, mh) = start_metrics_server(mbind, state.clone(), shutdown_rx.clone()).await?;
             bg.push(mh);
@@ -383,19 +411,19 @@ fn payload_too_large_resp(limit: usize) -> Response {
     )))
     .into_response()
 }
-fn raw_wire_limit_for(path: &str, compressed: bool) -> usize {
+fn raw_wire_limit_for(s: &AppState, path: &str, compressed: bool) -> usize {
     if path.starts_with("/internal/") || path.starts_with("/v1/admin/import") || path.starts_with("/v1/dump") {
-        RAW_WIRE_LIMIT_LARGE
+        RAW_WIRE_LIMIT_LARGE.max(s.max_query_body_bytes)
     } else if compressed {
-        COMPRESSED_WIRE_LIMIT
+        s.max_compressed_body_bytes
     } else {
-        QUERY_BODY_LIMIT
+        s.max_query_body_bytes
     }
 }
-async fn enforce_raw_wire_limit(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn enforce_raw_wire_limit(State(s): SState, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use axum::body::HttpBody;
     let compressed = req.headers().contains_key(axum::http::header::CONTENT_ENCODING);
-    let cap = raw_wire_limit_for(req.uri().path(), compressed);
+    let cap = raw_wire_limit_for(&s, req.uri().path(), compressed);
     if req.headers().get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).is_some_and(|n| n > cap)
     { return payload_too_large_resp(cap); }
@@ -526,7 +554,7 @@ fns! {
         let max_groups = std::env::var("SIMPLEDB_MAX_PROMETHEUS_GROUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
         let diagnostics = DiagnosticsStore::new_with_sink(diag, audit);
         let _ = rt.sql.statement_stats.set(diagnostics.clone());
-        AppState { native_identity: None, native_cluster: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), metrics_auth_token: None, max_prometheus_groups: max_groups, diagnostics, otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
+        AppState { native_identity: None, native_cluster: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), metrics_auth_token: None, max_prometheus_groups: max_groups, max_query_body_bytes: QUERY_BODY_LIMIT, max_compressed_body_bytes: COMPRESSED_WIRE_LIMIT, diagnostics, otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
     }
     fn wrap_idem(h: &str, b: Value, tx_receipt_id: Option<String>) -> Bytes {
         let envelope = IdemEnvelope { h: h.into(), b, script_step: false };
@@ -597,8 +625,8 @@ fns! {
         .merge(stream).layer(RequestDecompressionLayer::new())
         .with_state(state.clone())
         .merge(extra)
-        .layer(axum::middleware::from_fn_with_state(state, http_observability_mw))
-        .layer(axum::middleware::from_fn(enforce_raw_wire_limit)).layer(axum::middleware::from_fn(catch_panic_mw))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), http_observability_mw))
+        .layer(axum::middleware::from_fn_with_state(state, enforce_raw_wire_limit)).layer(axum::middleware::from_fn(catch_panic_mw))
     }
     /// SEC-13: Build a CORS layer that defaults to same-origin (no wildcard `Access-Control-Allow-Origin: *`)
     /// unless `SIMPLEDB_CORS_ALLOWED_ORIGINS` is explicitly configured (`"*"` or comma-separated origins).
@@ -660,17 +688,45 @@ fns! {
     }
     fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantSummary { TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id)) }
     fn attach_lsn_pair(resp: &mut Response, rt: &NodeRuntime) { attach_db_headers(resp, rt.sql.storage().visible_lsn(), rt.role, 0.0); attach_durable_lsn_header(resp, rt.sql.storage().durable_lsn()); }
-    fn wants_binary_resp(h: &HeaderMap) -> bool {
-        header_str(h, "accept").is_some_and(|v| {
-            v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE || v == WIRE_MULTI_BIN_CONTENT_TYPE
-        })
+    fn query_bin_mode(h: &HeaderMap) -> BinRespMode {
+        match header_str(h, "accept") {
+            Some(v) if v == WIRE_QUERY_BIN_CONTENT_TYPE_V3 || v == WIRE_MULTI_BIN_CONTENT_TYPE_V2 => BinRespMode::V3,
+            Some(v) if v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE || v == WIRE_MULTI_BIN_CONTENT_TYPE => BinRespMode::V1,
+            _ => BinRespMode::None,
+        }
     }
     #[allow(clippy::too_many_arguments)]
-    fn finish_single_sql(s: &AppState, tr: TenantReq, route: (&'static str, &'static str), db: &str, lbl: &str, is_ddl: bool, want_bin: bool, res: DbResult<ExecutionOutput>) -> Response {
+    fn finish_single_sql(s: &AppState, tr: TenantReq, route: (&'static str, &'static str), db: &str, lbl: &str, is_ddl: bool, bin_mode: BinRespMode, res: DbResult<ExecutionOutput>) -> Response {
         let out = match res { Ok(o) => o, Err(e) => return tr.err_resp_sql(s, route, (db, lbl), e, 0, None) }; if out.executed_ddl || is_ddl { tr.audit_ddl(s, db, lbl); }
         let (rows, lsn, ms) = (out.rows.len() as u64, out.lsn, tr.exec_ms());
         let kind_idx = if out.executed_ddl || is_ddl { 2 } else { usize::from(tr.is_write) };
-        let mut resp = if want_bin
+        let (mut resp, attach_legacy_meta) = if bin_mode == BinRespMode::V3
+            && out.results.is_empty()
+            && let Ok(bin) = simpledb_common::codec::encode_binary_query_resp_v3(
+                &out.columns,
+                &out.rows,
+                out.rows_affected,
+                out.last_insert_id,
+                out.lsn,
+                0,
+                out.new_database.as_deref(),
+                out.rows_changed,
+                &out.warnings,
+                out.tx_committed_implicitly,
+            )
+        {
+            (
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static(WIRE_QUERY_BIN_CONTENT_TYPE_V3),
+                    )
+                    .body(Body::from(bin))
+                    .unwrap(),
+                false,
+            )
+        } else if bin_mode == BinRespMode::V1
             && out.results.is_empty()
             && let Ok(bin) = simpledb_common::codec::encode_binary_query_resp(
                 &out.columns,
@@ -682,20 +738,25 @@ fns! {
                 out.new_database.as_deref(),
             )
         {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::HeaderValue::from_static(
-                        simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE,
-                    ),
-                )
-                .body(Body::from(bin))
-                .unwrap()
+            (
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static(
+                            simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE,
+                        ),
+                    )
+                    .body(Body::from(bin))
+                    .unwrap(),
+                true,
+            )
         } else {
-            encode_query_response_json(&out, tr.rt.role, ms)
+            (encode_query_response_json(&out, tr.rt.role, ms), true)
         };
-        attach_query_meta_headers(&mut resp, out.rows_changed, &out.warnings, out.tx_committed_implicitly);
+        if attach_legacy_meta {
+            attach_query_meta_headers(&mut resp, out.rows_changed, &out.warnings, out.tx_committed_implicitly);
+        }
         tr.finish_ok_kind_profile(s, route, (db, lbl), (rows, lsn), kind_idx, out.exec_profile.as_ref(), resp)
     }
     fn encode_stream_hdr_parts(columns: &[simpledb_common::ColumnMeta], lsn: Lsn, role: NodeRole, rows_affected: u64) -> Bytes {
@@ -747,7 +808,7 @@ fns! {
         SchemaResponse {
             tenant: ten.tenant_slug.clone(), databases: dbs.into_iter().filter(|d| ten.can_see_database(&d.name)).map(|d| d.name).collect(),
             tables: tbls.iter()
-                .filter(|t| !simpledb_sql::is_internal_gidx_table(&t.name) && ten.can_see_table(&db, &t.name)).map(TableSchemaSummary::from_schema)
+                .filter(|t| !is_internal_shadow_table(t) && ten.can_see_table(&db, &t.name)).map(TableSchemaSummary::from_schema)
                 .collect(),
             views: views.iter().filter(|v| ten.can_see_table(&db, &v.name)).map(ViewSchemaSummary::from_schema).collect(),
             triggers: trigs.iter().filter(|t| ten.can_see_table(&db, &t.table_name)).map(TriggerSchemaSummary::from_schema).collect(),
@@ -771,7 +832,7 @@ afns! {
     async fn handle_query(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut pre = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
         let sess_hdrs = parse_session_headers(&h)?;
-        let req: QueryRequest = match read_query_request_body(&h, body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let req: QueryRequest = match read_query_request_body(&h, body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         let (parts, wait) = (split_sql_statements(&req.sql)?, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn));
         TenantReq::wait_lsn(&s, &mut pre, wait, &h).await?;
         let (kind, qcost) = if let Some(p) = &parts { (classify_sql(&req.sql), Some(p.len() as u32)) } else {
@@ -783,9 +844,7 @@ afns! {
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w && req.begin_tx.is_none()), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
-        if let Some(sid) = opts.session_id {
-            apply_session_headers_hook(&tr.rt, &tr.tenant, sid, &sess_hdrs)?;
-        }
+        let _ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut opts.session_id, &sess_hdrs)?;
         let mut piggyback_tx: Option<(Uuid, String)> = None;
         if let Some(ref btx) = req.begin_tx
             && opts.tx_id.is_none()
@@ -832,7 +891,7 @@ afns! {
             }
             if let Err(err) = res { return Ok(tr.err_resp_sql(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), err, out.lsn, Some(out.results.len() + 1))); }
             let lsn = out.lsn;
-            let want_bin = wants_binary_resp(&h);
+            let bin_mode = query_bin_mode(&h);
             // SRV-P0-1: Persist whole-script `IdemEnvelope { script_step: false }` under root `ik`.
             if let Some((ik, hash)) = ik_pair {
                 let resp_json = QueryResponse::from_output(out.clone(), tr.rt.role, tr.exec_ms());
@@ -841,7 +900,18 @@ afns! {
                     let _ = tm.store_idempotency_receipt(tr.tenant.tenant_id, &ik, wrap_idem(&hash, val, id)).await;
                 }
             }
-            let http_resp = if want_bin
+            let http_resp = if bin_mode == BinRespMode::V3
+                && let Ok(bin) = encode_binary_multi_resp_v2(&out.results, lsn, 0)
+            {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static(WIRE_MULTI_BIN_CONTENT_TYPE_V2),
+                    )
+                    .body(Body::from(bin))
+                    .unwrap()
+            } else if bin_mode == BinRespMode::V1
                 && let Ok(bin) = encode_binary_multi_resp(&out.results, lsn, 0)
             {
                 Response::builder()
@@ -869,8 +939,8 @@ afns! {
             }
             _ => None,
         };
-        let want_bin = wants_binary_resp(&h);
-        let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, want_bin, res);
+        let bin_mode = query_bin_mode(&h);
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, bin_mode, res);
         attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         if let Some(tok) = pb_tok
             && let Ok(hv) = axum::http::HeaderValue::from_str(&tok)
@@ -881,7 +951,7 @@ afns! {
     }
     async fn handle_query_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut pre = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
-        let req: QueryBatchRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let req: QueryBatchRequest = match read_json_body(body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         check_batch_len(req.queries.len(), "query batch")?;
         let has_w = req.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Write | StatementKind::Ddl));
         let has_p = !has_w && req.queries.iter().any(|q| classify_sql(&q.sql) == StatementKind::Prepared);
@@ -916,15 +986,13 @@ afns! {
     async fn handle_query_stream(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut pre = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
         let sess_hdrs = parse_session_headers(&h)?;
-        let req: QueryRequest = match read_query_request_body(&h, body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let req: QueryRequest = match read_query_request_body(&h, body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         TenantReq::wait_lsn(&s, &mut pre, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), &h).await?; let base = classify_sql(&req.sql);
         let kind = if base == StatementKind::Prepared { pre.2.sql.resolve_sql_exec_kind(&pre.3, &req.sql) } else { base };
         let mut tr = TenantReq::finalize(&s, pre, (matches!(kind, StatementKind::Write | StatementKind::Ddl), Some(1), false)).await?;
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
-        let (opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query_stream", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, "stream")).await?);
-        if let Some(sid) = opts.session_id {
-            apply_session_headers_hook(&tr.rt, &tr.tenant, sid, &sess_hdrs)?;
-        }
+        let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query_stream", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, "stream")).await?);
+        let ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut opts.session_id, &sess_hdrs)?;
         let role = tr.rt.role;
         // Phase 1.4: True backpressured streaming scan (O(1) peak memory, low TTFB) + BytesMut zero-copy NDJSON.
         if !is_w && ik_pair.is_none() {
@@ -932,16 +1000,16 @@ afns! {
                 Ok(Some(handle)) => {
                     let lsn = handle.lsn; let hdr = encode_stream_hdr_parts(&handle.columns, lsn, role, 0);
                     let stream = futures::StreamExt::fuse(futures::stream::unfold(
-                        (Some(hdr), handle, bytes::BytesMut::with_capacity(8192), tr._quota.take()),
-                        |(mut first, mut handle, mut buf, hold)| async move {
-                            if let Some(h) = first.take() { return Some((Ok::<Bytes, std::io::Error>(h), (None, handle, buf, hold))); }
+                        (Some(hdr), handle, bytes::BytesMut::with_capacity(8192), tr._quota.take(), ephem_sess),
+                        |(mut first, mut handle, mut buf, hold, ephem)| async move {
+                            if let Some(h) = first.take() { return Some((Ok::<Bytes, std::io::Error>(h), (None, handle, buf, hold, ephem))); }
                             match handle.next_batch().await {
                                 Some(Ok(batch)) => match encode_ndjson_batch(&mut buf, &batch.rows) {
-                                    Ok(chunk) => Some((Ok(chunk), (None, handle, buf, hold))),
-                                    Err(e) => Some((Err(std::io::Error::other(format!("NDJSON row serialize: {e}"))), (None, handle, buf, hold))),
+                                    Ok(chunk) => Some((Ok(chunk), (None, handle, buf, hold, ephem))),
+                                    Err(e) => Some((Err(std::io::Error::other(format!("NDJSON row serialize: {e}"))), (None, handle, buf, hold, ephem))),
                                 },
-                                Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (None, handle, buf, hold))),
-                                None => { drop(hold); None }
+                                Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), (None, handle, buf, hold, ephem))),
+                                None => { drop((hold, ephem)); None }
                             }
                         },
                     ));
@@ -958,7 +1026,7 @@ afns! {
         }) as Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>));
         let out = match tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)),
-        }; when!(out.executed_ddl || kind == StatementKind::Ddl => tr.audit_ddl(&s, &db, &req.sql));
+        }; drop(ephem_sess); when!(out.executed_ddl || kind == StatementKind::Ddl => tr.audit_ddl(&s, &db, &req.sql));
         let (hdr, rc, lsn, rows) = (encode_stream_hdr_parts(&out.columns, out.lsn, role, out.rows_affected), out.rows.len() as u64, out.lsn, out.rows);
         let sqos = QueryQos::new_with_global(&tr.tenant, Duration::ZERO, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget());
         if let Err(e) = sqos.try_alloc(rows_mem_bytes(&rows, hdr.len() as u64)) { return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)); }
@@ -1021,7 +1089,7 @@ afns! {
     async fn handle_execute_prepared(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut p = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
         let sess_hdrs = parse_session_headers(&h)?;
-        let req: ExecutePreparedRequest = match read_json_body(body, 2 << 20).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let req: ExecutePreparedRequest = match read_json_body(body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         TenantReq::wait_lsn(&s, &mut p, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), &h).await?;
         let sess_id = sql_session_hdr(&h)?;
         let entry = p.2.sql.get_prepared_entry_for_session(&p.3, sess_id, &req.stmt_id)
@@ -1031,26 +1099,26 @@ afns! {
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, sql_text.as_str(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
-        if let Some(sid) = opts.session_id {
-            apply_session_headers_hook(&tr.rt, &tr.tenant, sid, &sess_hdrs)?;
-        }
+        let _ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut opts.session_id, &sess_hdrs)?;
         let client_tx_pair = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
         let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
         opts.tx_receipt_id = client_tx_pair.map(|(_, st)| st);
         let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_pub)).await;
-        let want_bin = header_str(&h, "accept")
-            .is_some_and(|v| v == simpledb_common::codec::WIRE_QUERY_BIN_CONTENT_TYPE);
-        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, want_bin, res);
+        let bin_mode = query_bin_mode(&h);
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &sql_text, kind == StatementKind::Ddl, bin_mode, res);
         attach_tx_id_hdr(&mut resp, client_tx_pub.as_deref());
         Ok(resp)
     }
     async fn handle_tx_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let pre = TenantReq::prepare(&s, &h, Some(true), extract_u64_header(&h, HDR_MIN_LSN)).await?;
-        let req: BatchTxRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let sess_hdrs = parse_session_headers(&h)?;
+        let req: BatchTxRequest = match read_json_body(body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         check_batch_len(req.statements.len(), "transaction batch")?;
         let tr = TenantReq::finalize(&s, pre, (true, Some(req.statements.len().max(1) as u32), false)).await?;
         let db = extract_database(&h, req.database.as_deref());
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_batch", true, &(&req, &db)).await?);
+        let mut sess_id = sql_session_hdr(&h)?;
+        let _ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut sess_id, &sess_hdrs)?;
         let client_tx_pair = tr.client_tx_id(&h, true, false, &ik_pair);
         let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
         let client_tx_store = client_tx_pair.map(|(_, st)| st);
@@ -1064,7 +1132,11 @@ afns! {
             };
             (k, Box::new(fmt) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>)
         });
-        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt, client_tx_store).await {
+        // WAVEB_HOOK: in `crates/simpledb-sql/src/engine.rs` (`execute_batch_tx_with_idem_timeout_receipt`),
+        // harvest `out.rows_changed = take_rows_changed()`, `out.warnings = get_warnings()`, and
+        // `out.tx_committed_implicitly |= take_tx_committed_implicitly()` per statement so `/v1/tx/batch`
+        // SDM2 sub-results also carry per-statement `rows_changed` & warnings (not only `/v1/query`).
+        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sess_id, idem_fmt, client_tx_store).await {
             Ok(r) => r,
             Err(e) => {
                 let mut resp = tr.err_resp(&s, "simpledb.tx_batch", e);
@@ -1073,7 +1145,19 @@ afns! {
             }
         }; for (o, ssql) in outs.iter().zip(stmt_sqls.iter()) { when!(o.executed_ddl => tr.audit_ddl(&s, &db, ssql)); }
         let (rows, ms) = (outs.iter().map(|o| o.rows.len() as u64).sum(), tr.exec_ms());
-        let http_resp = if wants_binary_resp(&h)
+        let bin_mode = query_bin_mode(&h);
+        let http_resp = if bin_mode == BinRespMode::V3
+            && let Ok(bin) = encode_binary_multi_resp_v2(&outs, lsn, lsn)
+        {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(WIRE_MULTI_BIN_CONTENT_TYPE_V2),
+                )
+                .body(Body::from(bin))
+                .unwrap()
+        } else if bin_mode == BinRespMode::V1
             && let Ok(bin) = encode_binary_multi_resp(&outs, lsn, lsn)
         {
             Response::builder()
@@ -1135,24 +1219,37 @@ macro_rules! tenant_ep {
     )*};
 }
 tenant_ep! {
-    open_sql_session(Some(1), body: Body) -> |_s, _h, tr| {
+    open_sql_session(Some(1), body: Body) -> |s, _h, tr| {
         // Clients send either no body or an empty object. Dropping an unread
         // HTTP/1 body can close the connection before the next SQL request.
-        if let Err(status) = read_body_limited(body, QUERY_BODY_LIMIT).await { return Ok(status.into_response()); }
+        if let Err(status) = read_body_limited(body, s.max_query_body_bytes).await { return Ok(map_body_read_err(status, s.max_query_body_bytes)); }
         Json(json!({"session_id": tr.rt.sql.sessions.open(&tr.tenant)?})).into_response()
     }
     close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.close_session(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
     handle_session_config(Some(1), Path(id): Path<Uuid>, body: Body) -> |s, _h, tr| {
         let req: SessionConfigRequest = match read_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
-        if let Some(ref tz) = req.time_zone {
-            tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?;
-        }
+        // M2: Validate ALL requested fields BEFORE mutating any session state so partial updates never happen.
+        let validated = match validate_session_config_req(&req) {
+            Ok(v) => v,
+            Err(e) => return Ok(tr.err_resp(&s, "simpledb.session_config", e)),
+        };
+        // Verify session exists and belongs to caller before applying anything.
+        let _ = tr.rt.sql.sessions.conn_id(&tr.tenant, id)?;
         if let Some(ref mode) = req.sql_mode {
-            let escaped = mode.replace('\\', "\\\\").replace('\'', "''");
+            // WAVEB_HOOK: after merging `fix-sql-binder-meta`, this can call `tr.rt.sql.sessions.set_mode(&tr.tenant, id, mode)?` directly!
+            // Parameterized execution avoids SQL string interpolation completely.
             let opts = QueryRequestOpts { session_id: Some(id), ..Default::default() };
-            if let Err(e) = tr.rt.sql.execute(&tr.tenant, opts, &format!("SET sql_mode = '{escaped}'"), &[]).await {
+            if let Err(e) = tr.rt.sql.execute(
+                &tr.tenant,
+                opts,
+                "SET sql_mode = ?",
+                &[simpledb_common::Datum::String(mode.clone())],
+            ).await {
                 return Ok(tr.err_resp(&s, "simpledb.session_config", e));
             }
+        }
+        if let Some(ref tz) = req.time_zone {
+            tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?;
         }
         if let Some(fk) = req.foreign_key_checks {
             tr.rt.sql.sessions.set_foreign_key_checks(&tr.tenant, id, fk)?;
@@ -1165,6 +1262,19 @@ tenant_ep! {
         }
         if let Some(cid) = req.conn_id {
             tr.rt.sql.sessions.set_conn_id(&tr.tenant, id, u64::from(cid))?;
+        }
+        // WAVEB_HOOK: after merging `fix-sql-binder-meta`, replace `set_collation_connection` below with:
+        //   tr.rt.sql.sessions.set_charset_vars(
+        //       &tr.tenant,
+        //       id,
+        //       validated.cs_client.as_deref(),
+        //       validated.cs_conn.as_deref(),
+        //       validated.cs_results.as_deref(),
+        //       validated.coll_conn,
+        //   )?;
+        if let Some(coll) = validated.coll_conn {
+            let cs = validated.cs_conn.as_deref().unwrap_or_else(|| coll.charset());
+            tr.rt.sql.sessions.set_collation_connection(&tr.tenant, id, cs, coll)?;
         }
         tr.ok_resp(Json(json!({"ok": true, "session_id": id})).into_response(), tr.rt.sql.storage().visible_lsn())
     }
@@ -1179,7 +1289,7 @@ tenant_ep! {
         Json(json!({"deallocated": deallocated, "stmt_id": id})).into_response()
     }
     handle_prepare(Some(1), body: Body) -> |s, h, tr| {
-        let req: PrepareRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let req: PrepareRequest = match read_json_body(body, s.max_query_body_bytes).await { Ok(r) => r, Err(r) => return Ok(r) };
         let db = extract_database(&h, req.database.as_deref());
         let sess_id = sql_session_hdr(&h)?;
         let tx_id = opt_tx_id(&s, &tr.rt, &tr.tenant, &h, None)?;
@@ -1774,6 +1884,11 @@ pub async fn native_sql_state_with_options(
     app.native_cluster = cluster;
     app.metrics_auth_token = opts.metrics_auth_token.filter(|s| !s.trim().is_empty());
     if opts.max_prometheus_groups > 0 { app.max_prometheus_groups = opts.max_prometheus_groups; }
+    if opts.max_query_body_bytes > 0 { app.max_query_body_bytes = opts.max_query_body_bytes; }
+    if opts.max_compressed_body_bytes > 0 { app.max_compressed_body_bytes = opts.max_compressed_body_bytes; }
+    if opts.max_dump_sessions_global > 0 || opts.max_dump_sessions_per_tenant > 0 {
+        app.dump_sessions = DumpSessionManager::with_limits(opts.max_dump_sessions_global, opts.max_dump_sessions_per_tenant);
+    }
     // SEC-13: Spawn session/dump/tenant-state reaper in Native Multi-Raft mode too so idle
     // SQL sessions, temp tables, table locks, and dump pins are reclaimed automatically.
     bg.push(spawn_dump_session_reaper(app.clone(), stop));
@@ -1933,6 +2048,13 @@ pub async fn native_receipt(
     Ok(Some((lsn, body)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinRespMode {
+    None,
+    V1,
+    V3,
+}
+
 #[derive(Default)]
 struct ParsedSessionHeaders {
     fk_checks: Option<bool>,
@@ -1940,6 +2062,169 @@ struct ParsedSessionHeaders {
     lock_wait_timeout_ms: Option<u64>,
     group_concat_max_len: Option<u64>,
     conn_id: Option<u32>,
+}
+
+impl ParsedSessionHeaders {
+    fn has_semantic_overrides(&self) -> bool {
+        self.fk_checks.is_some()
+            || self.time_zone.is_some()
+            || self.lock_wait_timeout_ms.is_some()
+            || self.group_concat_max_len.is_some()
+    }
+}
+
+struct EphemeralSessionGuard {
+    rt: Arc<NodeRuntime>,
+    tenant: TenantContext,
+    sid: Option<Uuid>,
+}
+impl Drop for EphemeralSessionGuard {
+    fn drop(&mut self) {
+        if let Some(sid) = self.sid.take() {
+            let _ = self.rt.sql.close_session(&self.tenant, sid);
+        }
+    }
+}
+
+fn apply_or_open_session_headers(
+    rt: &Arc<NodeRuntime>,
+    tenant: &TenantContext,
+    session_id: &mut Option<Uuid>,
+    hdrs: &ParsedSessionHeaders,
+) -> Result<Option<EphemeralSessionGuard>, ApiError> {
+    if let Some(sid) = *session_id {
+        apply_session_headers_hook(rt, tenant, sid, hdrs)?;
+        return Ok(None);
+    }
+    if !hdrs.has_semantic_overrides() {
+        return Ok(None);
+    }
+    let sid = rt.sql.sessions.open(tenant)?;
+    let guard = EphemeralSessionGuard {
+        rt: rt.clone(),
+        tenant: tenant.clone(),
+        sid: Some(sid),
+    };
+    apply_session_headers_hook(rt, tenant, sid, hdrs)?;
+    *session_id = Some(sid);
+    Ok(Some(guard))
+}
+
+#[derive(Default)]
+struct ValidatedSessionConfig {
+    cs_client: Option<String>,
+    cs_conn: Option<String>,
+    cs_results: Option<String>,
+    coll_conn: Option<simpledb_common::Collation>,
+}
+
+const VALID_SQL_MODES: &[&str] = &[
+    "STRICT_TRANS_TABLES",
+    "NO_ENGINE_SUBSTITUTION",
+    "STRICT_ALL_TABLES",
+    "ERROR_FOR_DIVISION_BY_ZERO",
+    "DIV_BY_ZERO_NULL",
+    "ONLY_FULL_GROUP_BY",
+    "NO_ZERO_IN_DATE",
+    "NO_ZERO_DATE",
+    "TRADITIONAL",
+    "NO_AUTO_VALUE_ON_ZERO",
+    "ANSI_QUOTES",
+    "NO_UNSIGNED_SUBTRACTION",
+    "PIPES_AS_CONCAT",
+    "REAL_AS_FLOAT",
+    "ANSI",
+    "HIGH_NOT_PRECEDENCE",
+    "IGNORE_SPACE",
+    "NO_BACKSLASH_ESCAPES",
+    "NO_DIR_IN_CREATE",
+    "PAD_CHAR_TO_FULL_LENGTH",
+    "TIME_TRUNCATE_FRACTIONAL",
+    "ALLOW_INVALID_DATES",
+];
+
+fn default_collation_for_charset(cs: &str) -> DbResult<(String, simpledb_common::Collation)> {
+    let base = simpledb_common::Collation::default_for_charset(cs)?;
+    let eff_coll = if base.charset() == "utf8mb4" {
+        simpledb_common::Collation::MysqlGeneralCi
+    } else {
+        base
+    };
+    Ok((eff_coll.charset().to_owned(), eff_coll))
+}
+
+fn validate_session_config_req(req: &SessionConfigRequest) -> DbResult<ValidatedSessionConfig> {
+    if let Some(ref tz) = req.time_zone {
+        let _ = simpledb_common::parse_time_zone(tz)?;
+    }
+    if let Some(secs) = req.innodb_lock_wait_timeout
+        && !(1..=107_374_182).contains(&secs)
+    {
+        return Err(DbError::DataOutOfRange(format!(
+            "innodb_lock_wait_timeout {secs} out of valid range (1..=107374182)"
+        )));
+    }
+    if let Some(len) = req.group_concat_max_len
+        && !(4..=(16u64 << 20)).contains(&len)
+    {
+        return Err(DbError::DataOutOfRange(format!(
+            "group_concat_max_len {len} out of valid range (4..={})",
+            16u64 << 20
+        )));
+    }
+    if let Some(ref mode) = req.sql_mode {
+        if mode.len() > 256 {
+            return Err(sem_err("sql_mode exceeds maximum length"));
+        }
+        for tok in mode.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !VALID_SQL_MODES.iter().any(|m| m.eq_ignore_ascii_case(tok)) {
+                return Err(DbError::Unsupported(format!("unsupported SQL mode {mode}")));
+            }
+        }
+    }
+    let mut out = ValidatedSessionConfig::default();
+    if let Some(ref cs) = req.character_set_client {
+        let (canon, _) = default_collation_for_charset(cs)?;
+        out.cs_client = Some(canon);
+    }
+    if let Some(ref cs) = req.character_set_results {
+        if cs.is_empty() {
+            out.cs_results = Some(String::new());
+        } else {
+            let (canon, _) = default_collation_for_charset(cs)?;
+            out.cs_results = Some(canon);
+        }
+    }
+    let conn_cs_parsed = match req.character_set_connection.as_deref() {
+        Some(cs) => Some(default_collation_for_charset(cs)?),
+        None => None,
+    };
+    let conn_coll_parsed = match req.collation_connection.as_deref() {
+        Some(c) => Some(simpledb_common::Collation::try_from_name(c)?),
+        None => None,
+    };
+    match (conn_cs_parsed, conn_coll_parsed) {
+        (Some((cs, _)), Some(coll)) => {
+            if coll.charset() != cs {
+                return Err(DbError::IllegalMixOfCollations(format!(
+                    "collation '{}' is not valid for character set '{cs}'",
+                    coll.sql_name()
+                )));
+            }
+            out.cs_conn = Some(cs);
+            out.coll_conn = Some(coll);
+        }
+        (Some((cs, def_coll)), None) => {
+            out.cs_conn = Some(cs);
+            out.coll_conn = Some(def_coll);
+        }
+        (None, Some(coll)) => {
+            out.cs_conn = Some(coll.charset().to_owned());
+            out.coll_conn = Some(coll);
+        }
+        (None, None) => {}
+    }
+    Ok(out)
 }
 
 fn parse_session_headers(h: &HeaderMap) -> Result<ParsedSessionHeaders, ApiError> {
@@ -2006,11 +2291,6 @@ struct PreparedDesc {
     columns: Vec<simpledb_common::ColumnMeta>,
 }
 
-enum PrepRel {
-    Table { alias: String, schema: Arc<simpledb_catalog::TableSchema> },
-    Cols { alias: String, cols: Vec<simpledb_common::ColumnMeta> },
-}
-
 fn stmt_kind_str(k: StatementKind) -> &'static str {
     match k {
         StatementKind::ReadOnly => "read_only",
@@ -2022,6 +2302,31 @@ fn stmt_kind_str(k: StatementKind) -> &'static str {
         StatementKind::TxRollback => "tx_rollback",
         StatementKind::UseDatabase => "use_database",
     }
+}
+
+async fn describe_prepared_sql(
+    rt: &NodeRuntime,
+    tenant: &TenantContext,
+    db: &str,
+    session_id: Option<Uuid>,
+    tx_id: Option<TxId>,
+    sql: &str,
+) -> DbResult<PreparedDesc> {
+    // WAVEB_HOOK: after merging `fix-sql-binder-meta`, replace the call below with:
+    //   let (param_count, columns) = rt.sql.describe_prepared_sql_with_tx(tenant, db, sql, session_id, tx_id).await?;
+    //   let kind = classify_sql(sql);
+    //   Ok(PreparedDesc { param_count, statement_kind: stmt_kind_str(kind), columns })
+    // and delete `mod legacy_prepare_describe` below!
+    legacy_prepare_describe::describe_prepared_sql(rt, tenant, db, session_id, tx_id, sql).await
+}
+
+// WAVEB_HOOK: delete entire `mod legacy_prepare_describe` once `rt.sql.describe_prepared_sql` is wired above.
+mod legacy_prepare_describe {
+    use super::*;
+
+enum PrepRel {
+    Table { alias: String, schema: Arc<simpledb_catalog::TableSchema> },
+    Cols { alias: String, cols: Vec<simpledb_common::ColumnMeta> },
 }
 
 fn build_column_flags(schema: &simpledb_catalog::TableSchema, col: &simpledb_catalog::ColumnDef) -> u16 {
@@ -2881,7 +3186,7 @@ async fn validate_dml_target_table(
     Ok(())
 }
 
-async fn describe_prepared_sql(
+pub(super) async fn describe_prepared_sql(
     rt: &NodeRuntime,
     tenant: &TenantContext,
     db: &str,
@@ -2959,4 +3264,5 @@ async fn describe_prepared_sql(
         statement_kind: stmt_kind_str(kind),
         columns,
     })
+}
 }

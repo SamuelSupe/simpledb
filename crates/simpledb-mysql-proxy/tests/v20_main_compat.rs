@@ -532,7 +532,7 @@ async fn v20_mysql84_types_time_year_bit_text_and_binary() {
     c.query("CREATE TABLE t84 (id INT PRIMARY KEY, t TIME, tf TIME(6), y YEAR, b1 BIT(1), b16 BIT(16), b64 BIT(64))")
         .await
         .unwrap();
-    c.query("INSERT INTO t84 VALUES (1, '-25:30:45', '01:02:03.123456', 2025, 1, 4660, '18446744073709551615')")
+    c.query("INSERT INTO t84 VALUES (1, '-25:30:45', '01:02:03.123456', 2025, 1, 4660, X'FFFFFFFFFFFFFFFF')")
         .await
         .unwrap();
     c.query("INSERT INTO t84 VALUES (2, '00:00:00', '00:00:00.000000', 0, 0, 0, 0)")
@@ -827,7 +827,8 @@ async fn v20_ha_ready_probe_readonly_hint_outcome_unknown_and_tx_aborted() {
                                 "error": {
                                     "code": 1205,
                                     "sql_state": "40001",
-                                    "message": "distributed transaction aborted: conflict"
+                                    "message": "distributed transaction aborted: conflict",
+                                    "kind": "transaction_aborted"
                                 }
                             })),
                         )
