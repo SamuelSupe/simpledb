@@ -57,9 +57,9 @@ export function layout(en, page, title, description, content) {
   <link rel="alternate" hreflang="${altLang}" href="${other}">
   <link rel="icon" type="image/svg+xml" href="${assets}/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="${assets}/geist.woff2" crossorigin>
-  <link rel="stylesheet" href="${assets}/site.css?v=3">
+  <link rel="stylesheet" href="${assets}/site.css?v=4">
   ${isDoc ? `<link rel="stylesheet" href="${assets}/docs.css?v=2">` : ''}
-  <script src="${assets}/site.js?v=2" defer></script>${page === 'architecture.html' ? `
+  <script src="${assets}/site.js?v=3" defer></script>${page === 'architecture.html' ? `
   <link rel="stylesheet" href="${assets}/architecture.css?v=1">
   <script src="${assets}/architecture.js?v=1" defer></script>` : ''}
 </head>
@@ -82,7 +82,7 @@ ${content}
   <a href="changelog.html">v${version}</a>
   <div><a href="docs/">${en ? 'Documentation' : '开发文档'}</a><a href="${repo}/releases/latest">GitHub Releases ${icon('external', 13)}</a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 ${icon('external', 13)}</a></div>
 </div></footer>
-<dialog aria-label="${search}">
+<dialog class="search-dialog" aria-label="${search}">
   <div class="search-row">${icon('search',22)}<input type="search" autocomplete="off" placeholder="${prompt}…" aria-label="${prompt}" autofocus><button type="button" aria-label="${en ? 'Close search' : '关闭搜索'}">Esc</button></div>
   <p class="result-label" role="status"></p>
   <div class="results"></div>

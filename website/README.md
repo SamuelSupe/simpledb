@@ -15,6 +15,7 @@ orb -m ubuntu sh -lc 'cd website && npm run preview'
 
 ## 内容与发布
 
+- 首页使用 `assets/video/simpledb`（中文）和 `assets/video/simpledb-en`（英文，美元转账示例）两组文件。每组包含一张 WebP 封面和一段带配音、内嵌字幕的 90 秒 720p MP4（H.264/AAC）。点击封面后才加载视频，关闭播放器会停止播放。更新影片时请同步核对两种语言的封面、时长和转账币种。
 - `src/layout.mjs` 从根目录的 `Cargo.toml` 读取源码版本。正式版入口始终链接到 GitHub Releases。
 - `src/architecture.mjs` 生成集群和单机拓扑，`src/architecture-paths.mjs` 维护可展开的读写与恢复步骤。示例端口和组成员对应[集群示例清单](../deploy/native/cluster.example.json)，Leader 位置仅为示例。
 - 架构页的单组写入、跨组转账、同步提交和快照点查均为教学动画。点击「播放演示」后可暂停、重播或用左右方向键逐步查看。切换语言保留当前场景。系统开启减少动态效果时展示完整静态图，也可用 `?motion=static` 预览。步骤与图形分别维护在 `src/architecture-scenes.mjs` 和 `src/architecture-graphics.mjs`。

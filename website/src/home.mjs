@@ -55,6 +55,8 @@ const englishFeatures = [
 export function home(en) {
   const headline = en ? 'Cloud-native SQL database' : '云原生分布式数据库'
   const summary = en ? 'A multi-tenant SQL and JSONB database written in Rust. Run one node or a native Multi-Raft cluster with the same binary.' : '用 Rust 构建的多租户 SQL 与 JSONB 数据库。一个二进制文件支持单机与原生 Multi-Raft 集群。'
+  const film = en ? '../assets/video/simpledb-en' : 'assets/video/simpledb'
+  const filmTitle = en ? 'SimpleDB architecture' : 'SimpleDB 技术架构'
   return layout(en, './', 'SimpleDB · ' + headline, summary, `
 <main>
   <section class="hero wrap">
@@ -66,8 +68,19 @@ export function home(en) {
         <a class="button" href="architecture.html">${icon('layers',20)} ${en ? 'Architecture' : '了解架构'}</a>
       </div>
     </div>
-    <img class="stack" src="${en ? '../' : ''}assets/stack.svg?v=2" width="800" height="600" alt="${en ? 'SimpleDB storage layers and connected nodes' : 'SimpleDB 分层数据库与周围相连的节点'}" fetchpriority="high">
+    <a class="film-cover" href="${film}.mp4" aria-haspopup="dialog" aria-label="${en ? 'Watch the SimpleDB architecture video, 90 seconds' : '播放 SimpleDB 技术架构视频，时长 90 秒'}">
+      <img src="${film}.webp" width="1280" height="720" alt="" fetchpriority="high">
+      <span class="film-action">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5.5v13l11-6.5z"/></svg>
+        ${en ? 'Watch video' : '播放视频'} <span>1:30</span>
+      </span>
+    </a>
   </section>
+  <dialog class="film-player" aria-label="${filmTitle}">
+    <div class="film-bar">${filmTitle}<button type="button" aria-label="${en ? 'Close video' : '关闭视频'}" autofocus>${icon('close', 22)}</button></div>
+    <video controls playsinline preload="none" poster="${film}.webp" aria-label="${filmTitle}"></video>
+    <p hidden role="alert">${en ? 'Unable to play the video.' : '暂时无法播放视频。'} <a href="${film}.mp4" download>${en ? 'Download MP4' : '下载 MP4'}</a></p>
+  </dialog>
   <section class="features wrap" aria-label="${en ? 'Key features' : '核心特性'}">
     ${features.map(([name, text, href, graphic], i) => `<a href="${href}">
       <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${graphic}</svg>
