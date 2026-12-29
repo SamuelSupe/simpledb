@@ -45,8 +45,15 @@ macro_rules! def_cfg {
 pub enum ProxyError {
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
-    #[error("MySQL ({0} #{1}): {2}")]
-    Mysql(u16, String, String, bool),
+    #[error("MySQL ({code} #{sql_state}): {message}")]
+    Mysql {
+        code: u16,
+        sql_state: String,
+        message: String,
+        fatal: bool,
+        kind: Option<Box<str>>,
+        statement_index: Option<usize>,
+    },
     #[error("connection closed")]
     ConnectionClosed,
 }
@@ -61,10 +68,68 @@ impl ProxyError {
         Self::mysql(2013, "08S01", m.to_string())
     }
     pub fn mysql(c: u16, s: &str, m: impl Into<String>) -> Self {
-        Self::Mysql(c, s.into(), m.into(), false)
+        Self::Mysql {
+            code: c,
+            sql_state: s.into(),
+            message: m.into(),
+            fatal: false,
+            kind: None,
+            statement_index: None,
+        }
+    }
+    pub fn mysql_with_kind(
+        c: u16,
+        s: &str,
+        m: impl Into<String>,
+        kind: Option<String>,
+        statement_index: Option<usize>,
+    ) -> Self {
+        Self::Mysql {
+            code: c,
+            sql_state: s.into(),
+            message: m.into(),
+            fatal: false,
+            kind: kind.map(String::into_boxed_str),
+            statement_index,
+        }
     }
     pub fn fatal(c: u16, s: &str, m: impl Into<String>) -> Self {
-        Self::Mysql(c, s.into(), m.into(), true)
+        Self::Mysql {
+            code: c,
+            sql_state: s.into(),
+            message: m.into(),
+            fatal: true,
+            kind: None,
+            statement_index: None,
+        }
+    }
+    pub fn fatal_with_kind(c: u16, s: &str, m: impl Into<String>, kind: &str) -> Self {
+        Self::Mysql {
+            code: c,
+            sql_state: s.into(),
+            message: m.into(),
+            fatal: true,
+            kind: Some(kind.into()),
+            statement_index: None,
+        }
+    }
+    pub fn error_kind(&self) -> Option<&str> {
+        match self {
+            Self::Mysql { kind, .. } => kind.as_deref(),
+            _ => None,
+        }
+    }
+    pub fn is_kind(&self, expected: &str) -> bool {
+        self.error_kind()
+            .is_some_and(|k| k.eq_ignore_ascii_case(expected))
+    }
+    pub fn statement_index(&self) -> Option<usize> {
+        match self {
+            Self::Mysql {
+                statement_index, ..
+            } => *statement_index,
+            _ => None,
+        }
     }
     pub fn denied(m: impl Into<String>) -> Self {
         Self::mysql(1045, "28000", m)
@@ -73,17 +138,27 @@ impl ProxyError {
         Self::mysql(1064, "42000", m)
     }
     pub fn too_large(max: usize) -> Self {
-        Self::fatal(1153, "08S01", format!("Packet > {max}"))
+        Self::fatal_with_kind(
+            1153,
+            "08S01",
+            format!("Packet > {max}"),
+            "payload_too_large",
+        )
     }
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Self::Io(_) | Self::ConnectionClosed | Self::Mysql(.., true)
+            Self::Io(_) | Self::ConnectionClosed | Self::Mysql { fatal: true, .. }
         )
     }
     pub fn to_mysql_err(&self) -> (u16, String, String) {
         match self {
-            Self::Mysql(c, s, m, _) => (*c, normalize_sql_state(s), m.clone()),
+            Self::Mysql {
+                code,
+                sql_state,
+                message,
+                ..
+            } => (*code, normalize_sql_state(sql_state), message.clone()),
             Self::Io(e) => (2013, "08S01".into(), e.to_string()),
             Self::ConnectionClosed => (2006, "08S01".into(), "MySQL server has gone away".into()),
         }
@@ -151,6 +226,7 @@ def_cfg! {
         pub net_write_timeout_secs: u64 = 60,
         pub request_timeout_secs: u64 = 60,
         pub server_version: String = DEFAULT_SERVER_VERSION.into(),
+        pub local_infile: bool = true,
         pub eager_sql_session: bool = false,
         pub slow_query_threshold_ms: u64 = 100,
         pub log_format: String = "text".into(),
@@ -290,19 +366,31 @@ impl ProxyMetrics {
         self.upstream_hist[idx].observe_us(us);
     }
     pub fn record_error(&self, err: &ProxyError) {
-        let idx = match err {
-            ProxyError::Mysql(1045 | 1044, ..) => 0,
-            ProxyError::Mysql(1064 | 1065, ..) => 1,
-            ProxyError::Mysql(1047 | 1153, ..) => 2,
-            ProxyError::Mysql(_, _, m, _) if m.contains("GENERATION_MISMATCH") => {
-                self.generation_mismatches_total.fetch_add(1, Relaxed);
-                4
+        let idx = if err.is_kind(simpledb_common::ERROR_KIND_GENERATION_MISMATCH) {
+            self.generation_mismatches_total.fetch_add(1, Relaxed);
+            4
+        } else {
+            match err {
+                ProxyError::Mysql {
+                    code: 1045 | 1044, ..
+                } => 0,
+                ProxyError::Mysql {
+                    code: 1064 | 1065, ..
+                } => 1,
+                ProxyError::Mysql {
+                    code: 1047 | 1153, ..
+                } => 2,
+                ProxyError::Mysql {
+                    code: 1205 | 3024, ..
+                } => 5,
+                ProxyError::Mysql {
+                    code: 2006 | 2013 | 1180 | 1290 | 1226,
+                    ..
+                }
+                | ProxyError::Io(_)
+                | ProxyError::ConnectionClosed => 3,
+                _ => 6,
             }
-            ProxyError::Mysql(1205 | 3024, ..) => 5,
-            ProxyError::Mysql(2006 | 2013 | 1180 | 1290 | 1226, ..)
-            | ProxyError::Io(_)
-            | ProxyError::ConnectionClosed => 3,
-            _ => 6,
         };
         self.errors[idx].fetch_add(1, Relaxed);
     }

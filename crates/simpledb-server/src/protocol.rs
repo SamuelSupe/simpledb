@@ -24,9 +24,13 @@ hdrs! {
     HDR_ROWS_CHANGED = "x-db-rows-changed",
     HDR_TX_COMMITTED_IMPLICITLY = "x-db-tx-committed-implicitly",
     HDR_WARNINGS = "x-db-warnings",
+    HDR_ERROR_KIND = "x-simpledb-error-kind",
 }
 pub const WIRE_QUERY_REQ_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.query-v1";
 pub const WIRE_MULTI_BIN_CONTENT_TYPE: &str = "application/vnd.simpledb.multi-v1";
+pub use simpledb_common::codec::{
+    WIRE_MULTI_BIN_CONTENT_TYPE_V2, WIRE_QUERY_BIN_CONTENT_TYPE_V3,
+};
 const WIRE_QUERY_REQ_MAGIC: [u8; 4] = *b"SDQ1";
 const WIRE_MULTI_BIN_MAGIC: [u8; 4] = *b"SDM1";
 pub const MAX_QUERY_PARAMS: usize = 65_536;
@@ -53,7 +57,7 @@ dto! {
     pub struct QueryRequest { pub sql: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub database: Option<String>, pub tx_id: Option<String>, #[serde(default)] pub begin_tx: Option<BeginTxRequest>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct PrepareRequest { pub sql: String, pub name: Option<String>, pub database: Option<String>, #[serde(default)] pub describe_only: bool }
     pub struct PrepareResponse { pub stmt_id: String, pub database: String, pub param_count: usize, pub statement_kind: String, pub created_at_unix: u64, pub exec_count: u64, #[serde(default, skip_serializing_if = "Vec::is_empty")] pub columns: Vec<ColumnMeta> }
-    #[derive(Default)] #[serde(default)] pub struct SessionConfigRequest { pub sql_mode: Option<String>, pub foreign_key_checks: Option<bool>, pub time_zone: Option<String>, pub innodb_lock_wait_timeout: Option<u64>, pub group_concat_max_len: Option<u64>, pub conn_id: Option<u32> }
+    #[derive(Default)] #[serde(default)] pub struct SessionConfigRequest { pub sql_mode: Option<String>, pub foreign_key_checks: Option<bool>, pub time_zone: Option<String>, pub innodb_lock_wait_timeout: Option<u64>, pub group_concat_max_len: Option<u64>, pub conn_id: Option<u32>, pub character_set_client: Option<String>, pub character_set_connection: Option<String>, pub character_set_results: Option<String>, pub collation_connection: Option<String> }
     pub struct ExecutePreparedRequest { pub stmt_id: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub tx_id: Option<String>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct UpsertRoleRequest { pub name: String, #[serde(default)] pub grants: Vec<RbacGrant> }
     pub struct AuthMeResponse { pub authenticated: bool, pub principal: String, pub tenant: String, pub role: ApiKeyRole, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub is_admin: bool }
@@ -86,7 +90,7 @@ dto! {
     pub struct IssueKeyResponse { pub key_id: String, pub role: ApiKeyRole, pub api_key: String, #[serde(default)] pub rbac_roles: Vec<String>, #[serde(default)] pub grants: Vec<RbacGrant> }
     pub struct TenantSummary { pub tenant_id: TenantId, pub slug: String, pub status: TenantStatus, pub quota: TenantQuota, pub api_keys: Vec<ApiKeySummary>, pub approx_storage_bytes: u64, pub created_at_unix: u64, #[serde(default)] pub rbac_roles: Vec<RbacRole> }
     pub struct ApiKeySummary { pub key_id: String, pub role: ApiKeyRole, pub created_at_unix: u64, #[serde(default)] pub rbac_roles: Vec<String>, #[serde(default)] pub grants: Vec<RbacGrant> }
-    pub struct ErrorBody { pub code: u16, pub sql_state: String, pub message: String, pub retryable: bool, #[serde(skip_serializing_if = "Option::is_none")] pub statement_index: Option<usize> }
+    pub struct ErrorBody { pub code: u16, pub sql_state: String, pub message: String, pub retryable: bool, #[serde(skip_serializing_if = "Option::is_none")] pub statement_index: Option<usize>, #[serde(default, skip_serializing_if = "Option::is_none")] pub kind: Option<String> }
     pub struct ErrorResponse { pub error: ErrorBody }
 }
 macro_rules! summary_impls {
@@ -130,10 +134,12 @@ impl IntoResponse for ApiError { fn into_response(self) -> Response { self.at_st
 impl ApiError {
     fns! {
         pub(crate) fn at_statement(self, statement_index: Option<usize>) -> Response {
-            let e = self.0; let cat = e.metric_category(); let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let body = ErrorResponse { error: ErrorBody { code: e.mysql_errno(), sql_state: e.sql_state().into(), message: e.to_string(), retryable: e.is_retryable(), statement_index } };
+            let e = self.0; let cat = e.metric_category(); let kind_str = e.error_kind();
+            let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let body = ErrorResponse { error: ErrorBody { code: e.mysql_errno(), sql_state: e.sql_state().into(), message: e.to_string(), retryable: e.is_retryable(), statement_index, kind: Some(kind_str.into()) } };
             let mut resp = (st, Json(body)).into_response();
             resp.extensions_mut().insert(ErrorMetricCategory(cat));
+            resp.headers_mut().insert(HDR_ERROR_KIND, HeaderValue::from_static(kind_str));
             if st == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); }
             if matches!(e, DbError::TenantSuspended(_)) { resp.headers_mut().insert("x-db-tenant-suspended", HeaderValue::from_static("1")); }
             if matches!(e, DbError::WriterFenced | DbError::ServerBusy(_) | DbError::ReadOnly) { resp.headers_mut().insert(HDR_OUTCOME, HeaderValue::from_static("rejected")); }
@@ -378,6 +384,27 @@ fns! {
         }
         Ok(QueryRequest { sql, params, database, tx_id, begin_tx, min_lsn, as_of_lsn, durability, timeout_ms })
     }
+    /// Encode multi-statement or `/v1/tx/batch` results using `SDM2` binary framing where each
+    /// sub-result uses `SDB3`, preserving `rows_changed`, arbitrary-size `warnings`, and
+    /// `tx_committed_implicitly` losslessly.
+    pub fn encode_binary_multi_resp_v2(results: &[ExecutionOutput], lsn: Lsn, commit_lsn: Lsn) -> DbResult<Bytes> {
+        let subs: Vec<simpledb_common::codec::BinaryMultiSubResp<'_>> = results
+            .iter()
+            .map(|r| simpledb_common::codec::BinaryMultiSubResp {
+                columns: &r.columns,
+                rows: &r.rows,
+                rows_affected: r.rows_affected,
+                last_insert_id: r.last_insert_id,
+                lsn: if r.lsn > 0 { r.lsn } else { lsn },
+                commit_lsn,
+                new_database: r.new_database.as_deref(),
+                rows_changed: r.rows_changed,
+                warnings: &r.warnings,
+                tx_committed_implicitly: r.tx_committed_implicitly,
+            })
+            .collect();
+        simpledb_common::codec::encode_binary_multi_resp_v2(&subs, lsn, commit_lsn)
+    }
     /// Encode multi-statement or `/v1/tx/batch` results using compact `SDM1` binary framing,
     /// where each sub-result uses `simpledb_common::codec::encode_binary_query_resp` (`SDB1`/`SDB2`).
     pub fn encode_binary_multi_resp(results: &[ExecutionOutput], lsn: Lsn, commit_lsn: Lsn) -> DbResult<Bytes> {
@@ -512,5 +539,57 @@ mod tests {
         assert_eq!(v["rows_changed"], 2);
         assert_eq!(v["tx_committed_implicitly"], true);
         assert_eq!(v["warnings"][0]["code"], 1265);
+    }
+
+    #[tokio::test]
+    async fn error_body_and_header_populate_structured_kind() {
+        let cases = [
+            (DbError::NodeDraining("draining".into()), "node_draining"),
+            (DbError::SessionExpired("gone".into()), "session_expired"),
+            (DbError::UnknownThreadId(99), "unknown_thread_id"),
+            (DbError::LockWaitTimeout, "lock_wait_timeout"),
+            (DbError::ReplicaStale { local_lsn: 1, required_lsn: 5 }, "replica_stale"),
+            (DbError::PayloadTooLarge("big".into()), "payload_too_large"),
+            (DbError::TransactionAborted("conflict".into()), "transaction_aborted"),
+        ];
+        for (err, expected_kind) in cases {
+            let resp = ApiError::from(err).into_response();
+            assert_eq!(
+                resp.headers().get(HDR_ERROR_KIND).and_then(|v| v.to_str().ok()),
+                Some(expected_kind),
+                "missing or mismatched {HDR_ERROR_KIND} header"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["kind"], expected_kind);
+        }
+    }
+
+    #[test]
+    fn sdm2_binary_multi_resp_preserves_rows_changed_large_warnings_and_implicit_commit() {
+        let mut out1 = ExecutionOutput::empty_ok(10);
+        out1.rows_affected = 5;
+        out1.rows_changed = Some(0);
+        out1.warnings = (0..240)
+            .map(|i| SqlWarning::warning(1265, format!("truncated column payload #{i:03} with padding text")))
+            .collect();
+
+        let mut out2 = ExecutionOutput::empty_ok(11);
+        out2.tx_committed_implicitly = true;
+        out2.rows_affected = 1;
+        out2.rows_changed = Some(1);
+
+        let encoded = encode_binary_multi_resp_v2(&[out1, out2], 11, 11).unwrap();
+        let dec = simpledb_common::codec::decode_binary_multi_resp_v2(&encoded).unwrap();
+        assert_eq!(dec.lsn, 11);
+        assert_eq!(dec.commit_lsn, 11);
+        assert_eq!(dec.results.len(), 2);
+        assert_eq!(dec.results[0].rows_affected, 5);
+        assert_eq!(dec.results[0].rows_changed, Some(0));
+        assert_eq!(dec.results[0].warnings.len(), 240);
+        assert_eq!(dec.results[0].warnings[239].code, 1265);
+        assert!(!dec.results[0].tx_committed_implicitly);
+        assert!(dec.results[1].tx_committed_implicitly);
+        assert_eq!(dec.results[1].rows_changed, Some(1));
     }
 }

@@ -78,6 +78,8 @@ pub struct MysqlProxyArgs {
     pub request_timeout_secs: Option<u64>,
     #[arg(long, env = "SIMPLEDB_MYSQL_EAGER_SQL_SESSION")]
     pub eager_sql_session: bool,
+    #[arg(long, env = "SIMPLEDB_MYSQL_LOCAL_INFILE")]
+    pub local_infile: Option<bool>,
     #[arg(long, env = "SIMPLEDB_MYSQL_SLOW_QUERY_MS")]
     pub slow_query_ms: Option<u64>,
     #[arg(long, env = "SIMPLEDB_MYSQL_OTLP_TRACES_ENDPOINT")]
@@ -108,7 +110,7 @@ impl MysqlProxyArgs {
                 read_preference => read_preference, durability => durability, max_connections => max_connections,
                 max_allowed_packet => max_allowed_packet, idle_timeout_secs => idle_timeout_secs, request_timeout_secs => request_timeout_secs,
                 slow_query_ms => slow_query_threshold_ms, otel_service_name => otel_service_name,
-                otel_sample_ratio => otel_sample_ratio;
+                otel_sample_ratio => otel_sample_ratio, local_infile => local_infile;
             opt admin_listen => admin_listen, users_file => users_file, rsa_private_key => rsa_private_key_path,
                 otlp_traces_endpoint => otlp_traces_endpoint
         );

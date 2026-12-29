@@ -495,6 +495,7 @@ impl NodeCommon {
             metrics_bind,
             metrics_auth_token,
             max_prometheus_groups: obs_file.max_prometheus_groups,
+            ..Default::default()
         };
         Ok((cid, scfg, file.txn.unwrap_or_default(), auth, opts))
     }

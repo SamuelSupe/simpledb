@@ -18,8 +18,8 @@ use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
 pub const DUMP_PIN_PREFIX: &str = "dump_";
-const MAX_SESSIONS_TENANT: usize = 32;
-const MAX_SESSIONS_GLOBAL: usize = 256;
+pub const DEFAULT_MAX_DUMP_SESSIONS_TENANT: usize = 32;
+pub const DEFAULT_MAX_DUMP_SESSIONS_GLOBAL: usize = 256;
 const MIN_BATCH_BYTES: usize = 16 * 1024;
 dto! {
     #[derive(Default)] #[serde(default)] pub struct CreateDumpSessionRequest { pub database: Option<String>, pub as_of_lsn: Option<Lsn>, pub ttl_secs: Option<u64> }
@@ -34,7 +34,22 @@ dto! {
 structs! {
     pub struct DumpScanOutput { pub body: Bytes, pub row_count: u64, pub as_of_lsn: Lsn, pub database: String }
     struct DumpSession { session_id: String, pin_name: String, tenant_id: TenantId, principal: String, database: String, snap_lsn: Lsn, writer_epoch: Epoch, tables: HashMap<String, Arc<TableSchema>>, created_at_ms: u64, idle_ttl_ms: u64, max_lifetime_ms: u64, last_active_ms: AtomicU64, in_flight: AtomicUsize, closed: AtomicBool }
-    #[derive(Default)] pub struct DumpSessionManager { sessions: DashMap<String, Arc<DumpSession>>, pending_unpins: Arc<DashSet<String>> }
+    pub struct DumpSessionManager { sessions: DashMap<String, Arc<DumpSession>>, pending_unpins: Arc<DashSet<String>>, max_sessions_global: usize, max_sessions_tenant: usize }
+}
+impl Default for DumpSessionManager {
+    fn default() -> Self {
+        Self {
+            sessions: DashMap::new(),
+            pending_unpins: Arc::new(DashSet::new()),
+            max_sessions_global: DEFAULT_MAX_DUMP_SESSIONS_GLOBAL,
+            max_sessions_tenant: DEFAULT_MAX_DUMP_SESSIONS_TENANT,
+        }
+    }
+}
+/// Canonical predicate identifying internal engine-managed shadow tables (e.g. global index
+/// shadow tables whose `__gidx_` prefix is reserved against user DDL by `R2-SEC-2` / `SEC-6`).
+pub(crate) fn is_internal_shadow_table(t: &TableSchema) -> bool {
+    simpledb_sql::is_internal_gidx_table(&t.name)
 }
 
 pub struct DumpDatum<'a>(pub &'a Datum);
@@ -76,11 +91,20 @@ impl Drop for PinGuard {
 impl DumpSessionManager {
     fns! {
         pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+        pub fn with_limits(max_global: usize, max_tenant: usize) -> Arc<Self> {
+            Arc::new(Self {
+                sessions: DashMap::new(),
+                pending_unpins: Arc::new(DashSet::new()),
+                max_sessions_global: if max_global > 0 { max_global } else { DEFAULT_MAX_DUMP_SESSIONS_GLOBAL },
+                max_sessions_tenant: if max_tenant > 0 { max_tenant } else { DEFAULT_MAX_DUMP_SESSIONS_TENANT },
+            })
+        }
         pub fn active_count(&self) -> usize { self.sessions.len() }
         fn check_limits(&self, t: &TenantContext) -> DbResult<()> {
-            bail_if!(self.sessions.len() >= MAX_SESSIONS_GLOBAL, busy_err(format!("too many concurrent dump sessions (limit {MAX_SESSIONS_GLOBAL})")));
+            let (mg, mt) = (self.max_sessions_global, self.max_sessions_tenant);
+            bail_if!(self.sessions.len() >= mg, busy_err(format!("too many concurrent dump sessions (limit {mg})")));
             let cnt = self.sessions.iter().filter(|e| e.value().tenant_id == t.tenant_id).count();
-            bail_if!(cnt >= MAX_SESSIONS_TENANT, DbError::RateLimited(format!("tenant '{}' exceeded max concurrent dump sessions ({MAX_SESSIONS_TENANT})", t.tenant_slug)));
+            bail_if!(cnt >= mt, DbError::RateLimited(format!("tenant '{}' exceeded max concurrent dump sessions ({mt})", t.tenant_slug)));
             Ok(())
         }
         fn check_owner(s: &DumpSession, t: &TenantContext, sid: &str) -> DbResult<()> {
@@ -111,7 +135,7 @@ impl DumpSessionManager {
                     ret_if!(!tenant.can_see_table(&database, name), Ok(false)); tenant.check_privilege(&database, Some(name), Privilege::Select)?;
                     Ok(true)
                 }; let mut vis_t = Vec::with_capacity(raw_t.len()); for t in raw_t {
-                    if chk_vis(&t.name)? && !simpledb_sql::is_internal_gidx_table(&t.name) {
+                    if chk_vis(&t.name)? && !is_internal_shadow_table(&t) {
                         vis_t.push(t);
                     }
                 }
@@ -337,7 +361,8 @@ fns! {
     pub fn format_trigger_ddl(tr: &TriggerSchema) -> String {
         let t = match tr.timing { TriggerTiming::Before => "BEFORE", TriggerTiming::After => "AFTER" };
         let e = match tr.event { TriggerEvent::Insert => "INSERT", TriggerEvent::Update => "UPDATE", TriggerEvent::Delete => "DELETE" };
-        format!("CREATE TRIGGER {} {t} {e} ON {} FOR EACH ROW BEGIN {}; END", quote_ident(&tr.name), quote_ident(&tr.table_name), tr.body_sql.trim().trim_end_matches(';').trim())
+        let body = simpledb_sql::triggers::format_trigger_body_compound(&tr.body_sql);
+        format!("CREATE TRIGGER {} {t} {e} ON {} FOR EACH ROW {body}", quote_ident(&tr.name), quote_ident(&tr.table_name))
     }
     fn topo_sort_tables(tables: Vec<TableSchema>) -> Vec<TableSchema> {
         let lo: BTreeMap<_, _> = tables.iter().map(|t| (t.name.to_ascii_lowercase(), t.name.clone())).collect();
@@ -470,6 +495,239 @@ mod tests {
         assert_eq!(scan.row_count, 2);
         let parsed: serde_json::Value = serde_json::from_slice(&scan.body).unwrap();
         assert_eq!(parsed["rows"].as_array().unwrap().len(), 2);
+
+        node.shutdown().await;
+    }
+
+    #[test]
+    fn format_trigger_ddl_avoids_double_begin_and_internal_signal() {
+        let compound = TriggerSchema {
+            db_id: 1,
+            name: "tr_comp".into(),
+            table_name: "orders".into(),
+            timing: TriggerTiming::Before,
+            event: TriggerEvent::Insert,
+            body_sql: "BEGIN SET NEW.v = 1; INSERT INTO log VALUES (NEW.id); END".into(),
+            definer_role: None,
+            definer_enforce_rbac: false,
+            definer_grants: Vec::new(),
+        };
+        let ddl = format_trigger_ddl(&compound);
+        assert!(
+            !ddl.to_ascii_uppercase().contains("BEGIN BEGIN"),
+            "compound trigger DDL must not double-wrap BEGIN: {ddl}"
+        );
+        assert!(ddl.contains("CREATE TRIGGER `tr_comp` BEFORE INSERT ON `orders` FOR EACH ROW BEGIN"));
+
+        let single = TriggerSchema {
+            db_id: 1,
+            name: "tr_single".into(),
+            table_name: "orders".into(),
+            timing: TriggerTiming::After,
+            event: TriggerEvent::Update,
+            body_sql: "INSERT INTO audit VALUES (NEW.id)".into(),
+            definer_role: None,
+            definer_enforce_rbac: false,
+            definer_grants: Vec::new(),
+        };
+        let ddl_single = format_trigger_ddl(&single);
+        assert!(
+            ddl_single.contains("FOR EACH ROW BEGIN INSERT INTO audit VALUES (NEW.id); END"),
+            "single-statement trigger DDL must wrap cleanly: {ddl_single}"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_configurable_body_limits_ephemeral_session_headers_and_sdm2_batch() {
+        use crate::protocol::{HDR_ERROR_KIND, WIRE_MULTI_BIN_CONTENT_TYPE_V2};
+        use crate::server::{ServerOptions, start_primary_node_with_options};
+
+        let opts = ServerOptions {
+            max_query_body_bytes: 3 * 1024 * 1024,
+            max_compressed_body_bytes: 2 * 1024 * 1024,
+            ..ServerOptions::default()
+        };
+        let node = start_primary_node_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            "default",
+            StorageConfig::default(),
+            TxnConfig::default(),
+            AuthConfig::default(),
+            opts,
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let base = node.url();
+
+        // 1. >2 MiB body on `/v1/execute` succeeds past the old hardcoded 2 MiB cliff; >3 MiB returns 413 + payload_too_large.
+        let prep_resp = client
+            .post(format!("{base}/v1/prepare"))
+            .json(&serde_json::json!({"sql": "SELECT ? AS big"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(prep_resp.status().is_success());
+        let prep_v: serde_json::Value = prep_resp.json().await.unwrap();
+        let stmt_id = prep_v["stmt_id"].as_str().unwrap().to_string();
+
+        let big_ok = "a".repeat(2_200_000);
+        let exec_ok = client
+            .post(format!("{base}/v1/execute"))
+            .json(&serde_json::json!({"stmt_id": stmt_id, "params": [big_ok]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exec_ok.status(), 200, "2.2 MiB /v1/execute must succeed when max_query_body_bytes=3 MiB");
+
+        let too_big = "b".repeat(3_300_000);
+        let exec_413 = client
+            .post(format!("{base}/v1/query"))
+            .json(&serde_json::json!({"sql": "SELECT ?", "params": [too_big]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exec_413.status(), 413);
+        assert_eq!(
+            exec_413.headers().get(HDR_ERROR_KIND).and_then(|v| v.to_str().ok()),
+            Some("payload_too_large")
+        );
+        let err_v: serde_json::Value = exec_413.json().await.unwrap();
+        assert_eq!(err_v["error"]["kind"], "payload_too_large");
+
+        // 2. Stateless `/v1/query` WITHOUT x-db-session-id still honors session headers (ephemeral session).
+        let gc = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-group-concat-max-len", "5")
+            .json(&serde_json::json!({
+                "sql": "SELECT GROUP_CONCAT(v ORDER BY v SEPARATOR ',') FROM (SELECT 'abcd' AS v UNION ALL SELECT 'efgh' AS v) t"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gc.status(), 200);
+        let gc_v: serde_json::Value = gc.json().await.unwrap();
+        assert_eq!(gc_v["rows"][0][0], "abcd,");
+
+        // 3. Multi-statement `/v1/query` and `/v1/tx/batch` honor `Accept: SDM2` (`rows_changed`) and session headers.
+        client
+            .post(format!("{base}/v1/query"))
+            .json(&serde_json::json!({"sql": "CREATE TABLE bm_t (id INT PRIMARY KEY, v INT)"}))
+            .send()
+            .await
+            .unwrap();
+        client
+            .post(format!("{base}/v1/query"))
+            .json(&serde_json::json!({"sql": "INSERT INTO bm_t VALUES (1, 10)"}))
+            .send()
+            .await
+            .unwrap();
+        let multi_q = client
+            .post(format!("{base}/v1/query"))
+            .header("accept", WIRE_MULTI_BIN_CONTENT_TYPE_V2)
+            .header("x-db-group-concat-max-len", "5")
+            .json(&serde_json::json!({
+                "sql": "UPDATE bm_t SET v = 10 WHERE id = 1; SELECT GROUP_CONCAT(v ORDER BY v SEPARATOR ',') FROM (SELECT 'abcd' AS v UNION ALL SELECT 'efgh' AS v) t"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(multi_q.status(), 200);
+        assert_eq!(
+            multi_q.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some(WIRE_MULTI_BIN_CONTENT_TYPE_V2)
+        );
+        let dec_mq = simpledb_common::codec::decode_binary_multi_resp_v2(&multi_q.bytes().await.unwrap()).unwrap();
+        assert_eq!(dec_mq.results.len(), 2);
+        assert_eq!(dec_mq.results[0].rows_affected, 1);
+        assert_eq!(dec_mq.results[0].rows_changed, Some(0));
+        assert_eq!(dec_mq.results[1].rows[0][0], simpledb_common::Datum::String("abcd,".into()));
+
+        let batch_resp = client
+            .post(format!("{base}/v1/tx/batch"))
+            .header("accept", WIRE_MULTI_BIN_CONTENT_TYPE_V2)
+            .header("x-db-group-concat-max-len", "5")
+            .json(&serde_json::json!({
+                "statements": [
+                    {"sql": "UPDATE bm_t SET v = 10 WHERE id = 1"},
+                    {"sql": "SELECT GROUP_CONCAT(v ORDER BY v SEPARATOR ',') FROM (SELECT 'abcd' AS v UNION ALL SELECT 'efgh' AS v) t"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), 200);
+        assert_eq!(
+            batch_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some(WIRE_MULTI_BIN_CONTENT_TYPE_V2)
+        );
+        let raw_sdm2 = batch_resp.bytes().await.unwrap();
+        let dec = simpledb_common::codec::decode_binary_multi_resp_v2(&raw_sdm2).unwrap();
+        assert_eq!(dec.results.len(), 2);
+        assert_eq!(dec.results[0].rows_affected, 1);
+        assert_eq!(dec.results[1].rows[0][0], simpledb_common::Datum::String("abcd,".into()));
+
+        // 4. `/v1/sessions/{id}/config`: atomic validation (bad charset+collation rejects without partial apply)
+        //    and valid config applies sql_mode + collation_connection cleanly.
+        let s_resp: serde_json::Value = client
+            .post(format!("{base}/v1/sessions"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = s_resp["session_id"].as_str().unwrap();
+
+        let bad_cfg = client
+            .post(format!("{base}/v1/sessions/{sid}/config"))
+            .json(&serde_json::json!({
+                "sql_mode": "NO_BACKSLASH_ESCAPES",
+                "character_set_connection": "latin1",
+                "collation_connection": "utf8mb4_bin"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(bad_cfg.status(), 200, "mismatched charset/collation must be rejected");
+
+        let ok_cfg = client
+            .post(format!("{base}/v1/sessions/{sid}/config"))
+            .json(&serde_json::json!({
+                "sql_mode": "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES",
+                "character_set_client": "utf8mb4",
+                "character_set_connection": "utf8mb4",
+                "character_set_results": "utf8mb4",
+                "collation_connection": "utf8mb4_bin"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_cfg.status(), 200, "valid session config must succeed");
+
+        let coll_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-session-id", sid)
+            .json(&serde_json::json!({"sql": "SHOW VARIABLES LIKE 'collation_connection'"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(coll_q["rows"][0][1], "utf8mb4_bin");
+        let mode_q: serde_json::Value = client
+            .post(format!("{base}/v1/query"))
+            .header("x-db-session-id", sid)
+            .json(&serde_json::json!({"sql": "SHOW VARIABLES LIKE 'sql_mode'"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mode_q["rows"][0][1], "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES");
 
         node.shutdown().await;
     }

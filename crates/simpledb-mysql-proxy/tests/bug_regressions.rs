@@ -2545,12 +2545,13 @@ async fn bug30_native_com_ping_generation_fencing_and_expired_session_self_heal(
                 async move {
                     if headers.contains_key("x-db-session-id") && ex.swap(false, Ordering::SeqCst) {
                         return (
-                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::http::StatusCode::GONE,
                             Json(json!({
                                 "error": {
                                     "code": 1054,
                                     "sql_state": "42S22",
-                                    "message": "invalid or expired SQL session"
+                                    "message": "invalid or expired SQL session",
+                                    "kind": "session_expired"
                                 }
                             })),
                         );
@@ -3029,13 +3030,14 @@ async fn bug_px2_expired_session_heal_preserves_lazy_begin_tx() {
                     );
                     if h.contains_key("x-db-session-id") && ex_q.swap(false, Ordering::SeqCst) {
                         return (
-                            StatusCode::BAD_REQUEST,
+                            StatusCode::GONE,
                             out_h,
                             Json(json!({
                                 "error": {
                                     "code": 1054,
                                     "sql_state": "42S22",
-                                    "message": "invalid or expired SQL session"
+                                    "message": "invalid or expired SQL session",
+                                    "kind": "session_expired"
                                 }
                             })),
                         );
@@ -3170,6 +3172,7 @@ async fn bug_px3_and_px4_native_draining_primary_failover_and_dead_sid_ep() {
                         "code": 1205,
                         "sql_state": "HY000",
                         "message": "Server busy: node draining",
+                        "kind": "node_draining",
                         "retryable": true
                     }
                 })),
