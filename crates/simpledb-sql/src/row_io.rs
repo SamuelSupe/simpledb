@@ -343,19 +343,72 @@ pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<E>> => {
     }
     Err(DbError::SyntaxError(format!("invalid SQL expression: {expr_sql}")))
 };
-// BUG-39d: column-aware cast supporting CI ENUM matching & non-strict SQL mode.
-pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
-    let DT::Enum(ls) = &col.data_type else { return val.cast_to(&col.data_type) }; go!(ret val.is_null() => val.cast_to(&col.data_type));
-    if let Some(s) = val.as_str() {
-        let sd = D::String(s.into());
-        let hit = ls.iter().enumerate().find(|(_, l)| { cmp_datum_collation(&D::String((*l).clone()), &sd, col.collation) == Equal });
-        go!(ret let Some((i, l)) = hit => Ok(D::Enum((i + 1) as u16, l.clone())));
-        if let Ok(n) = s.parse::<i64>() && let Ok(v) = D::Int64(n).cast_to(&col.data_type) { return Ok(v); }
+// BUG-39d: column-aware cast supporting CI ENUM matching, CHAR(N) trailing-space trim,
+// TIMESTAMP session timezone conversion, TIME_TRUNCATE_FRACTIONAL & non-strict SQL mode.
+pub(crate) fn is_char_col(col: &Col) -> bool => {
+    let Some(dt) = col.declared_type.as_deref() else { return false; };
+    let u = dt.trim().to_ascii_uppercase();
+    (u == "CHAR" || u.starts_with("CHAR(") || u == "CHARACTER" || u.starts_with("CHARACTER("))
+        && !u.contains("VARYING")
+};
+pub(crate) fn format_char_col_on_read(col: &Col, val: &mut D) -> () => {
+    if !is_char_col(col) { return; }
+    let D::String(s) = val else { return; };
+    if crate::session::has_sql_mode("PAD_CHAR_TO_FULL_LENGTH") {
+        if let DT::Varchar(Some(lim)) = col.data_type {
+            let cur = s.chars().count();
+            if cur < lim as usize {
+                for _ in cur..lim as usize { s.push(' '); }
+            }
+        }
+    } else {
+        let trimmed_len = s.trim_end_matches(' ').len();
+        if trimmed_len < s.len() { s.truncate(trimmed_len); }
     }
-    let st = crate::session::sql_mode()
-        .split(',')
-        .any(|m| m.trim().starts_with("STRICT_") || m.trim().eq_ignore_ascii_case("TRADITIONAL"));
-    val.cast_to(&col.data_type).or_else(|e| (!st).then(|| D::Enum(0, String::new())).ok_or(e))
+};
+fn str_has_explicit_tz_offset(s: &str) -> bool => {
+    let t = s.trim();
+    if t.ends_with('Z') || t.ends_with('z') { return true; }
+    // Look for `[+-]HH:MM` after date/time separator (`T` or space)
+    if let Some(sep) = t.find(['T', 't', ' ']) {
+        let time_part = &t[sep + 1..];
+        if let Some(pos) = time_part.rfind(['+', '-']) {
+            let off = &time_part[pos + 1..];
+            return off.len() == 5 && off.as_bytes().get(2) == Some(&b':');
+        }
+    }
+    false
+};
+pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
+    let trunc = crate::session::has_sql_mode("TIME_TRUNCATE_FRACTIONAL");
+    if let DT::Enum(ls) = &col.data_type {
+        go!(ret val.is_null() => val.cast_to(&col.data_type));
+        if let Some(s) = val.as_str() {
+            let sd = D::String(s.into());
+            let hit = ls.iter().enumerate().find(|(_, l)| { cmp_datum_collation(&D::String((*l).clone()), &sd, col.collation) == Equal });
+            go!(ret let Some((i, l)) = hit => Ok(D::Enum((i + 1) as u16, l.clone())));
+            if let Ok(n) = s.parse::<i64>() && let Ok(v) = D::Int64(n).cast_to(&col.data_type) { return Ok(v); }
+        }
+        let st = crate::session::is_strict_sql_mode();
+        return val.cast_to(&col.data_type).or_else(|e| (!st).then(|| D::Enum(0, String::new())).ok_or(e));
+    }
+    if is_char_col(col) && let D::String(s) = val {
+        let trimmed = s.trim_end_matches(' ');
+        let res = D::String(trimmed.to_owned()).cast_to_with_options(&col.data_type, trunc)?;
+        return Ok(res);
+    }
+    if matches!(col.data_type, DT::Timestamp | DT::TimestampFsp(_)) && let D::String(s) = val {
+        let tz = crate::session::time_zone();
+        let casted = val.cast_to_with_options(&col.data_type, trunc)?;
+        if tz != simpledb_common::TimeZoneSpec::Utc
+            && !str_has_explicit_tz_offset(s)
+            && let D::Timestamp(local_us) = casted
+        {
+            return Ok(D::Timestamp(tz.local_to_utc_micros(local_us)));
+        }
+        return Ok(casted);
+    }
+    val.cast_to_with_options(&col.data_type, trunc)
 };
 pub fn generated_col_eval_order(cols: &[Col]) -> DbResult<Vec<usize>> => {
     let gcols: Vec<_> = (0..cols.len()).filter(|&i| cols[i].generated.is_some()).collect();
@@ -426,7 +479,13 @@ async fn finish_row(r: RdCtx<'_>, d: DecRow, k: Option<&[bool]>, m: BRM) -> DbRe
             (BRM::At(ts), None) => c.scoped.get(&bk, ts).await?, (BRM::Snapshot, None) => c.scoped.get(&bk, c.snapshot_lsn).await?,
         }; row[idx] = bytes.map_or(D::Null, |b| D::Jsonb(Jsonb::from_trusted_bytes(b)));
     }
-    eval_gen_cols(s, &mut row, true, k)?; Ok(row)
+    eval_gen_cols(s, &mut row, true, k)?;
+    for (i, col) in s.columns.iter().enumerate() {
+        if k.is_none_or(|mask| mask.get(i).copied().unwrap_or(true)) {
+            format_char_col_on_read(col, &mut row[i]);
+        }
+    }
+    Ok(row)
 };
 pub async fn backfill_index(c: &ExecCtx<'_>, t: &mut Tx, s: &Schema, i: &Idx) -> DbResult<()> => {
     let (tid, vis) = (c.scoped.tenant_id(), c.engine.visible_lsn()); let pfx = encode_table_row_prefix(tid, s.table_id);

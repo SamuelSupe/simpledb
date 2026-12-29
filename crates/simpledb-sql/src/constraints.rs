@@ -140,7 +140,7 @@ fns! {
         go!(ret schema.check_constraints.is_empty() => Ok(()));
         struct CheckPlan {
             col_sig: Vec<(u16, String, simpledb_common::Collation)>,
-            checks_sig: Vec<(String, String)>,
+            checks_sig: Vec<(String, String, bool)>,
             scope: ex::RowScope,
             items: Vec<(String, Option<ex::CompiledPred>, Arc<sqlparser::ast::Expr>)>,
         }
@@ -164,6 +164,7 @@ fns! {
         for ck in &schema.check_constraints {
             ck.name.hash(&mut h);
             ck.expr_sql.hash(&mut h);
+            ck.enforced.hash(&mut h);
         }
         let fp = h.finish();
         let matches_schema = |p: &CheckPlan| -> bool {
@@ -172,8 +173,8 @@ fns! {
                 && p.col_sig.iter().zip(&schema.columns).all(|((cid, cn, co), c)| {
                     *cid == c.col_id && cn.eq_ignore_ascii_case(&c.name) && *co == c.collation
                 })
-                && p.checks_sig.iter().zip(&schema.check_constraints).all(|((n, e), ck)| {
-                    n == &ck.name && e == &ck.expr_sql
+                && p.checks_sig.iter().zip(&schema.check_constraints).all(|((n, e, enf), ck)| {
+                    n == &ck.name && e == &ck.expr_sql && *enf == ck.enforced
                 })
         };
         let plan = if let Some(hit) = cache.get(&fp).filter(|p| matches_schema(p)) {
@@ -182,13 +183,14 @@ fns! {
             let scope = rio::table_scope(schema, None);
             let mut items = Vec::with_capacity(schema.check_constraints.len());
             for ck in &schema.check_constraints {
+                go!(cont !ck.enforced);
                 let expr = rio::parse_single_expr(&ck.expr_sql)?;
                 let pred = ex::CompiledPred::try_compile(&expr, &scope);
                 items.push((ck.name.clone(), pred, expr));
             }
             let p = Arc::new(CheckPlan {
                 col_sig: schema.columns.iter().map(|c| (c.col_id, c.name.clone(), c.collation)).collect(),
-                checks_sig: schema.check_constraints.iter().map(|ck| (ck.name.clone(), ck.expr_sql.clone())).collect(),
+                checks_sig: schema.check_constraints.iter().map(|ck| (ck.name.clone(), ck.expr_sql.clone(), ck.enforced)).collect(),
                 scope,
                 items,
             });
@@ -212,6 +214,7 @@ fns! {
         if let Some(c) = ch.columns.iter().enumerate().find_map(|(i, c)| (!c.nullable && u[i].is_null()).then_some(c)) { return Err(DbError::NotNullViolation(c.name.clone())); } check_table_constraints(ch, u)
     };
     pub async fn validate_child_foreign_keys(ctx: &ExecCtx<'_>, tx: &mut Tx, schema: &Schema, row: &Row) -> DbResult<()> => {
+        go!(ret !crate::session::foreign_key_checks() => Ok(()));
         for fk in &schema.foreign_keys {
             let cidxs = col_idxs(schema, &fk.columns)?; go!(cont cidxs.iter().any(|&ci| row[ci].is_null()));
             let vals = pick(row, &cidxs); let parent = dml_tbl(ctx, tx, &fk.ref_table).await?.ok_or_else(|| {
@@ -232,6 +235,7 @@ fns! {
     pub async fn validate_fk_for_existing_rows_batched(
         ctx: &ExecCtx<'_>, tx: &mut Tx, child: &Schema, parent: &Schema, fk: &FkDef,
     ) -> DbResult<()> => {
+        go!(ret !crate::session::foreign_key_checks() => Ok(()));
         let cidxs = col_idxs(child, &fk.columns)?; let (mut cdec, mut lk) =
             (PrunedDec::new(child, &cidxs), ParentLookup::new(parent, &fk.ref_columns)?);
         let q = &ctx.tenant.quota; let bb = (q.max_query_memory_bytes.min(q.max_tenant_memory_bytes).max(65536) as usize / 8)
@@ -314,7 +318,7 @@ fns! {
     fn enforce_transitions<'a>(
         ctx: &'a ExecCtx<'a>, tx: &'a mut Tx, parent: &'a Schema, transitions: &'a [(&'a Row, Option<&'a Row>)], depth: usize,
     ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> => Box::pin(async move {
-        go!(ret !parent.has_inbound_fks || transitions.is_empty() => Ok(()));
+        go!(ret !crate::session::foreign_key_checks() || !parent.has_inbound_fks || transitions.is_empty() => Ok(()));
         go!(bail depth > MAX_CASCADE_DEPTH => DbError::ForeignKeyReferenced(format!(
             "foreign key cascade depth limit ({MAX_CASCADE_DEPTH}) exceeded on '{}'", parent.name
         )));
@@ -365,8 +369,8 @@ fns! {
             }
             let can_hash_spec = |sp: &FkSpec<'_>| -> bool {
                 !sp.3.iter().any(|(ov, _)| ov.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bytes(_))))
-                    && sp.1.iter().all(|&ri| !matches!(parent.columns[ri].data_type, Dt::Json | Dt::Blob))
-                    && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob))
+                    && sp.1.iter().all(|&ri| !matches!(parent.columns[ri].data_type, Dt::Json | Dt::Blob | Dt::Binary(_) | Dt::Varbinary(_)))
+                    && sp.2.iter().all(|&ci| !matches!(ch.columns[ci].data_type, Dt::Json | Dt::Blob | Dt::Binary(_) | Dt::Varbinary(_)))
                     && !sp.1.iter().zip(&sp.2).any(|(&ri, &ci)| crosses_temporal_str(&parent.columns[ri].data_type, &ch.columns[ci].data_type))
                     && !sp.3.iter().any(|(ov, _)| {
                         ov.iter().zip(&sp.2).any(|(d, &ci)| {

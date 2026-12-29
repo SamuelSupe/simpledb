@@ -17,8 +17,11 @@ use crate::expr::{
     object_name_last, sql_type_to_data_type, try_resolve_col, update_exact_col_flags, wrap_column_collation, wrap_explicit_collation,
 };
 use crate::info_schema::{
-    apply_show_where, col_key_and_extra, execute_show_indexes, execute_show_processlist,
-    execute_show_status, execute_show_table_status, execute_show_triggers, execute_show_variables,
+    apply_show_where, col_key_and_extra, execute_show_charset, execute_show_collation,
+    execute_show_count_errors, execute_show_count_warnings, execute_show_errors,
+    execute_show_events, execute_show_grants, execute_show_indexes, execute_show_processlist,
+    execute_show_routine_status, execute_show_status, execute_show_table_status,
+    execute_show_triggers, execute_show_variables, execute_show_warnings,
     extract_show_like_pattern, load_information_schema_table, match_show_like,
     simple_out as simple_rows_out,
 };
@@ -140,7 +143,12 @@ mod scan;
 mod temp;
 use {agg_subquery::*, ddl::*, dml::*, explain::*, join::*, query::*, scan::*};
 pub(crate) use agg_subquery::eval_strict_limit;
-pub(crate) use ddl::{classify_functional_or_mv_index, truncate_target};
+pub(crate) use ddl::{classify_functional_or_mv_index, create_temp_index, truncate_target};
+pub use ddl::{
+    PartitionAddSpec, apply_alter_table_option, execute_alter_table_add_partition,
+    execute_alter_table_convert_charset, execute_alter_table_drop_partition,
+    execute_alter_table_index_visibility, execute_alter_table_truncate_partition,
+};
 pub(crate) use scan::{ap_key_ranges as scan_ap_key_ranges, btree_epk as scan_btree_epk};
 fns! {
     fn eq_ci(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) }
@@ -386,11 +394,15 @@ impl<'a> ExecCtx<'a> {
             Ok(())
         }
         async fn no_concurrent_writes(&self, tx: &Tx, tid: u32, name: &str) -> Res<()> {
+            // In Native Multi-Raft mode, snapshot catalog fencing + atomic Change::Rewrite
+            // validates [start..commit] across shards without local scan_changes_since.
+            ret_if!(self.engine.is_snapshot_catalog_fenced() => Ok(()));
             let vis = self.engine.visible_lsn(); ret_if!(tx.isolation == IsolationLevel::ReadCommitted || vis <= tx.read_ts => Ok(()));
             let rp = self.row_pfx(tid); let end = pend(&rp); let chg = self.engine.scan_changes_since(&rp, &end, tx.read_ts, vis).await?;
             let msg = format!("table '{name}' modified concurrently; retry transaction"); ensure!(chg.is_empty(), DbError::WriteConflict(msg)); Ok(())
         }
         async fn check_refs(&self, db: &str, t: &str, c: Option<&str>, tx: &Tx, act: &str) -> Res<()> {
+            ret_if!(!crate::session::foreign_key_checks() => Ok(()));
             for child in self.list_tables_ddl(db, tx).await? {
                 if (c.is_some() || !eq_ci(&child.name, t)) && let Some(fk) = child.foreign_keys.iter().find(|f| fk_refs_table_col(f, t, c))
                 {
@@ -414,7 +426,7 @@ impl<'a> ExecCtx<'a> {
             }
             Ok(out.map(|s| (s, al)))
         }
-        async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>) -> Res<Out> {
+        async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>, full: bool) -> Res<Out> {
             let (db, tn) = self.res_priv(o, P::Select)?;
             let s = if let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) { ts } else {
                 self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?
@@ -422,9 +434,27 @@ impl<'a> ExecCtx<'a> {
             let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
                     let (key, extra) = col_key_and_extra(&s, c); let nl = if c.nullable { "YES" } else { "NO" };
                     let def = c.default_expr_sql.clone().map_or(D::Null, dstr);
-                    vec![dstr(&c.name), dstr(c.sql_type()), dstr(nl), dstr(key), def, dstr(extra)]
+                    if full {
+                        let coll = if matches!(c.data_type, Dt::Varchar(_) | Dt::Text | Dt::Enum(_)) {
+                            dstr(c.collation.sql_name())
+                        } else {
+                            D::Null
+                        };
+                        let cm = c.comment.as_deref().unwrap_or("");
+                        vec![
+                            dstr(&c.name), dstr(c.sql_type()), coll, dstr(nl), dstr(key), def,
+                            dstr(extra), dstr("select,insert,update,references"), dstr(cm),
+                        ]
+                    } else {
+                        vec![dstr(&c.name), dstr(c.sql_type()), dstr(nl), dstr(key), def, dstr(extra)]
+                    }
                 }).collect();
-            Ok(show_out("Field Type Null Key Default Extra", rows, self.lsn(tx)))
+            let spec = if full {
+                "Field Type Collation Null Key Default Extra Privileges Comment"
+            } else {
+                "Field Type Null Key Default Extra"
+            };
+            Ok(show_out(spec, rows, self.lsn(tx)))
         }
     }
 }
@@ -468,7 +498,13 @@ fns! {
         ensure!(n <= max, DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max})"))); Ok(())
     }
     fn table_col_types(s: &Schema) -> Vec<Dt> { s.columns.iter().map(|c| c.data_type.clone()).collect() }
-    fn def_col_collation(dt: &Dt, tbl_coll: Coll) -> Coll { match dt { Dt::Varchar(_) | Dt::Text | Dt::Enum(_) => tbl_coll, _ => Coll::Utf8mb4Bin } }
+    fn def_col_collation(dt: &Dt, tbl_coll: Coll) -> Coll {
+        match dt {
+            Dt::Varchar(_) | Dt::Text | Dt::Enum(_) => tbl_coll,
+            Dt::Binary(_) | Dt::Varbinary(_) => Coll::Binary,
+            _ => Coll::Utf8mb4Bin,
+        }
+    }
     fn col_mask(schema: &Schema, needed: ColSet<'_>) -> Option<Vec<bool>> {
         needed.map(|ids| { schema.columns.iter().map(|c| ids.contains(&c.col_id)).collect() })
     }
@@ -530,10 +566,37 @@ fns! {
         simple_rows_out(vec![(h1, "VARCHAR"), (h2, "TEXT")], vec![vec![dstr(nm), dstr(ddl)]], lsn)
     }
     fn can_see_like(ctx: &Ctx<'_>, db: &str, n: &str, lk: Option<&str>) -> bool { ctx.tenant.can_see_table(db, n) && match_show_like(n, lk) }
-    fn exec_savepoint(tx: OptMutTx<'_>, name: &Ident, op: u8) -> Res<Out> {
-        let n = ident_name(name); let tx = tx.ok_or_else(|| DbError::SavepointNotFound(n.clone()))?;
-        match op { 0 => tx.set_named_savepoint(n), 1 => tx.release_named_savepoint(&n)?, _ => tx.rollback_to_named_savepoint(&n)? }
-        Ok(Out::empty_ok(tx.read_ts))
+    fn exec_savepoint(tx: OptMutTx<'_>, name: &Ident, op: u8, ro_lsn: Lsn) -> Res<Out> {
+        let n = ident_name(name);
+        match op {
+            0 => {
+                // MySQL 8.0: SAVEPOINT outside an explicit transaction (autocommit=1) is a silent no-op.
+                let Some(tx) = tx else { return Ok(Out::empty_ok(ro_lsn)); };
+                tx.set_named_savepoint(n);
+                Ok(Out::empty_ok(tx.read_ts))
+            }
+            1 => {
+                // MySQL 8.0: RELEASE SAVEPOINT outside an explicit transaction is a silent no-op;
+                // inside an explicit transaction it returns 1305 if the savepoint does not exist.
+                let Some(tx) = tx else { return Ok(Out::empty_ok(ro_lsn)); };
+                match tx.release_named_savepoint(&n) {
+                    Ok(()) => Ok(Out::empty_ok(tx.read_ts)),
+                    Err(DbError::SavepointNotFound(_))
+                        if tx.tx_id.get_variant() != uuid::Variant::RFC4122
+                            && tx.named_savepoints.is_empty()
+                            && tx.write_buffer.is_empty() =>
+                    {
+                        Ok(Out::empty_ok(tx.read_ts))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let tx = tx.ok_or_else(|| DbError::SavepointNotFound(n.clone()))?;
+                tx.rollback_to_named_savepoint(&n)?;
+                Ok(Out::empty_ok(tx.read_ts))
+            }
+        }
     }
     fn show_like(opts: &sqlparser::ast::ShowStatementOptions) -> Option<String> {
         use sqlparser::ast::ShowStatementFilterPosition::{Infix, Suffix};
@@ -549,6 +612,9 @@ afns! {
         let lsn = ctx.lsn(tx.as_deref()); match cmd {
             ExtendedCommand::RenameIndex { database, table, old_name, new_name } => {
                 let (tx, db) = (need_tx(tx)?, database.as_deref().unwrap_or(ctx.database)); ctx.priv_check(db, Some(&table), P::Ddl)?;
+                if ddl::rename_temp_index(db, &table, &old_name, &new_name)? {
+                    return Ok(Out::empty_ok(tx.read_ts));
+                }
                 let mut s = ctx.need_tbl_upd(db, &table, tx).await?;
                 ensure!(!s.indexes.iter().any(|i| eq_ci(&i.name, &new_name)), DbError::IndexExists(new_name));
                 let ix = s.indexes.iter_mut().find(|i| eq_ci(&i.name, &old_name)); ix.ok_or(DbError::IndexNotFound(old_name))?.name = new_name;
@@ -604,20 +670,37 @@ afns! {
             )),
         }
     }
-    async fn execute_analyze(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, an: Analyze) -> Res<Out> {
+    async fn execute_analyze(ctx: &Ctx<'_>, tx: OptMutTx<'_>, an: Analyze) -> Res<Out> {
+        let targets = an.table_name.into_iter().collect();
+        execute_analyze_tables(ctx, tx, targets).await
+    }
+    /// Analyze one or more tables (or all tables in the active database when `tables` is empty).
+    /// WAVE2_HOOK: `parser.rs` can invoke this for multi-table `ANALYZE [LOCAL | NO_WRITE_TO_BINLOG] TABLE t1, t2`.
+    pub async fn execute_analyze_tables(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, tables: Vec<ObjectName>) -> Res<Out> {
         let ro = ctx.engine.is_read_only() || ctx.tenant.is_read_only() || tx.as_deref().is_some_and(|t| t.read_only);
-        ensure!(!ro, DbError::ReadOnly); let lsn = ctx.lsn(tx.as_deref());
-        let explicit_tbl = an.table_name.is_some(); let (eff_db, tables) = if let Some(obj) = an.table_name {
-            let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?;
-            temp::require_persistent(&edb, &tn)?;
-            let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?;
-            (edb, vec![t.ok_or(DbError::TableNotFound(tn))?])
+        ensure!(!ro, DbError::ReadOnly);
+        let lsn = ctx.lsn(tx.as_deref());
+        let explicit_tbl = !tables.is_empty();
+        let mut targets: Vec<(String, Schema)> = Vec::new();
+        if explicit_tbl {
+            for obj in tables {
+                let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?;
+                temp::require_persistent(&edb, &tn)?;
+                let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?
+                    .ok_or(DbError::TableNotFound(tn))?;
+                targets.push((edb.into_owned(), t));
+            }
         } else {
-            ctx.priv_check(ctx.database, None, P::Ddl)?; let ts = ctx.catalog.list_tables_at(ctx.tid(), ctx.database, tx.as_deref(), None).await?;
-            (Cow::Borrowed(ctx.database), ts)
-        }; let (mut rows, vis) = (Vec::with_capacity(tables.len()), ctx.engine.visible_lsn()); for s in tables {
+            ctx.priv_check(ctx.database, None, P::Ddl)?;
+            for t in ctx.catalog.list_tables_at(ctx.tid(), ctx.database, tx.as_deref(), None).await? {
+                targets.push((ctx.database.to_owned(), t));
+            }
+        }
+        let (mut rows, vis) = (Vec::with_capacity(targets.len()), ctx.engine.visible_lsn());
+        for (eff_db, s) in targets {
             if s.partition.is_some() {
-                ensure!(!explicit_tbl, unsup!("partitioned table '{}' must be analyzed through a distributed Router", s.name)); continue;
+                ensure!(!explicit_tbl, unsup!("partitioned table '{}' must be analyzed through a distributed Router", s.name));
+                continue;
             }
             let st = if let Some(t) = tx.as_deref_mut() {
                 let Some(lk) = ctx.table_for_dml(&eff_db, &s.name, t).await? else { continue; };
@@ -625,10 +708,13 @@ afns! {
                 ctx.catalog.save_table_stats_in_tx(ctx.tid(), st, t, ctx.lock_mgr).await?
             } else {
                 let st = compute_table_stats_storage(ctx.engine, ctx.tid(), &s, vis, None).await?;
-                let cids: Vec<_> = s.columns.iter().map(|c| c.col_id).collect(); let sv = ctx.catalog
+                let cids: Vec<_> = s.columns.iter().map(|c| c.col_id).collect();
+                let sv = ctx.catalog
                     .save_table_stats_checked(ctx.tid(), &s.name, &cids, st, ctx.lock_mgr).await?;
-                let Some(arc) = sv else { continue }; arc
-            }; let msg = format!("OK (rows={}, sampled={})", st.row_count, st.sample_rows);
+                let Some(arc) = sv else { continue };
+                arc
+            };
+            let msg = format!("OK (rows={}, sampled={})", st.row_count, st.sample_rows);
             rows.push(vec![dstr(format!("{eff_db}.{}", s.name)), dstr("analyze"), dstr("status"), dstr(msg)]);
         }
         Ok(show_out("Table Op Msg_type Msg_text", rows, lsn))
@@ -651,8 +737,12 @@ afns! {
             }
             Stmt::ShowDatabases { show_options, .. } | Stmt::ShowSchemas { show_options, .. } => {
                 let like = show_like(&show_options); let dbs = ctx.catalog.list_databases_at(ctx.tid(), tx.as_deref(), cat_lsn).await?;
-                let ok = |n: &str| ctx.tenant.can_see_database(n) && match_show_like(n, like.as_deref());
-                let rows = dbs.into_iter().filter(|d| ok(&d.name)).map(|d| vec![dstr(d.name)]).collect();
+                let mut names: Vec<String> = dbs.into_iter().filter(|d| ctx.tenant.can_see_database(&d.name)).map(|d| d.name).collect();
+                if !names.iter().any(|n| eq_ci(n, "information_schema")) {
+                    names.push("information_schema".into());
+                }
+                names.sort();
+                let rows = names.into_iter().filter(|n| match_show_like(n, like.as_deref())).map(|n| vec![dstr(n)]).collect();
                 apply_show_where(show_out("Database", rows, ro_lsn), show_options.filter_position.as_ref().map(|p| match p {
                     sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f,
                 }))
@@ -678,48 +768,113 @@ afns! {
                     sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f,
                 }))
             }
-            Stmt::ShowColumns { show_options, .. } => {
+            Stmt::ShowColumns { full, show_options, .. } => {
                 let like = show_like(&show_options);
                 let filt = show_options.filter_position.as_ref().map(|p| match p {
                     sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f.clone(),
                 });
                 let obj = show_options.show_in.and_then(|s| s.parent_name);
                 let obj = obj.ok_or_else(|| DbError::SyntaxError("SHOW COLUMNS missing table".into()))?;
-                let out = ctx.desc_tbl(tx.as_deref(), &obj, like.as_deref()).await?;
+                let out = ctx.desc_tbl(tx.as_deref(), &obj, like.as_deref(), full).await?;
                 apply_show_where(out, filt.as_ref())
             }
-            Stmt::ExplainTable { table_name, .. } => { ctx.desc_tbl(tx.as_deref(), &table_name, None).await }
+            Stmt::ExplainTable { table_name, .. } => { ctx.desc_tbl(tx.as_deref(), &table_name, None, false).await }
             Stmt::ShowVariables { filter, .. } => apply_show_where(execute_show_variables(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn), filter.as_ref()),
             Stmt::ShowStatus { filter, .. } => apply_show_where(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn), filter.as_ref()),
-            Stmt::ShowCollation { filter } => {
-                let like = extract_show_like_pattern(&filter);
-                let cs = [
-                    ("utf8mb4_bin", ""), ("utf8mb4_0900_bin", ""), ("utf8mb4_general_ci", "Yes"),
-                    ("utf8mb4_unicode_ci", ""), ("utf8mb4_0900_ai_ci", ""), ("gbk_chinese_ci", ""),
-                ];
-                let rows = cs.into_iter().filter(|(n, _)| match_show_like(n, like.as_deref()))
-                    .map(|(n, d)| vec![dstr(n), dstr(if n.starts_with("gbk") { "gbk" } else { "utf8mb4" }), dstr(d)]).collect();
-                apply_show_where(show_out("Collation Charset Default", rows, ro_lsn), filter.as_ref())
+            Stmt::ShowCharset(sc) => execute_show_charset(sc.filter.as_ref(), ro_lsn),
+            Stmt::ShowCollation { filter } => execute_show_collation(filter.as_ref(), ro_lsn),
+            Stmt::ShowProcessList { full } => Ok(execute_show_processlist(ctx, full, ro_lsn)),
+            Stmt::ShowVariable { variable } => {
+                let words: Vec<String> = variable.iter().map(|i| uc(&ident_name(i))).collect();
+                execute_show_named(ctx, &words, None, ro_lsn)
             }
             Stmt::ShowCreate { obj_type, obj_name } => {
                 let (eff_db, tn) = ctx.res_priv(&obj_name, P::Select)?; check_not_internal_gidx(&tn)?;
-                let (h1, h2, nm, ddl) = if matches!(obj_type, ShowCreateObject::View) {
-                    let v = ctx.view_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?;
-                    let esc = |s: &str| s.replace('`', "``"); let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
-                    let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
-                    let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql); ("View", "Create View", v.name, sql)
-                } else if let Some(s) = crate::session::get_temp_table_schema(&eff_db, &tn) {
-                    let ddl = s.show_create_table().replacen("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1);
-                    ("Table", "Create Table", s.name, ddl)
-                } else {
-                    let s = ctx.table_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?; let mut ddl = s.show_create_table();
-                    if s.has_visible_auto_increment() {
-                        let (t, a) = (tx.as_deref(), ctx.catalog_as_of());
-                        let next = ctx.catalog.show_next_auto_increment(ctx.tid(), s.table_id, t, a).await?;
-                        ddl.push_str(&format!(" AUTO_INCREMENT={next}"));
+                match obj_type {
+                    ShowCreateObject::View => {
+                        let v = ctx.view_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?;
+                        let esc = |s: &str| s.replace('`', "``");
+                        let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
+                        let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
+                        let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql);
+                        let cs_client = crate::session::character_set_connection();
+                        let coll_conn = crate::session::collation_connection().sql_name();
+                        Ok(simple_rows_out(
+                            vec![
+                                ("View", "VARCHAR"),
+                                ("Create View", "TEXT"),
+                                ("character_set_client", "VARCHAR"),
+                                ("collation_connection", "VARCHAR"),
+                            ],
+                            vec![vec![dstr(v.name), dstr(sql), dstr(cs_client), dstr(coll_conn)]],
+                            ro_lsn,
+                        ))
                     }
-                    ("Table", "Create Table", s.name, ddl)
-                }; Ok(ddl_out(h1, h2, nm, ddl, ro_lsn))
+                    ShowCreateObject::Trigger => {
+                        let trs = ctx.catalog.list_triggers_at(ctx.tid(), &eff_db, tx.as_deref(), cat_lsn).await?;
+                        let tr = trs
+                            .into_iter()
+                            .find(|r| eq_ci(&r.name, &tn))
+                            .ok_or_else(|| DbError::SemanticError(format!("Trigger '{tn}' does not exist")))?;
+                        ctx.priv_check(&eff_db, Some(&tr.table_name), P::Select)?;
+                        let esc = |s: &str| s.replace('`', "``");
+                        let timing = format!("{:?}", tr.timing).to_ascii_uppercase();
+                        let event = format!("{:?}", tr.event).to_ascii_uppercase();
+                        let orig_sql = format!(
+                            "CREATE DEFINER=`{}`@`%` TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW BEGIN {}; END",
+                            esc(&ctx.tenant.principal),
+                            esc(&tr.name),
+                            esc(&tr.table_name),
+                            tr.body_sql.trim_end_matches(';'),
+                        );
+                        let sql_mode = crate::session::sql_mode();
+                        let cs_client = crate::session::character_set_connection();
+                        let coll_conn = crate::session::collation_connection().sql_name();
+                        let db_coll = Coll::MysqlGeneralCi.sql_name();
+                        Ok(simple_rows_out(
+                            vec![
+                                ("Trigger", "VARCHAR"),
+                                ("sql_mode", "VARCHAR"),
+                                ("SQL Original Statement", "TEXT"),
+                                ("character_set_client", "VARCHAR"),
+                                ("collation_connection", "VARCHAR"),
+                                ("Database Collation", "VARCHAR"),
+                                ("Created", "TIMESTAMP"),
+                            ],
+                            vec![vec![
+                                dstr(tr.name),
+                                dstr(sql_mode),
+                                dstr(orig_sql),
+                                dstr(cs_client),
+                                dstr(coll_conn),
+                                dstr(db_coll),
+                                D::Null,
+                            ]],
+                            ro_lsn,
+                        ))
+                    }
+                    _ => {
+                        let (nm, ddl) = if let Some(s) = crate::session::get_temp_table_schema(&eff_db, &tn) {
+                            let ddl = s.show_create_table().replacen("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1);
+                            (s.name, ddl)
+                        } else {
+                            let s = ctx
+                                .catalog
+                                .get_table_with_partition_at(ctx.tid(), &eff_db, &tn, tx.as_deref(), cat_lsn)
+                                .await?
+                                .ok_or(DbError::TableNotFound(tn))?;
+                            let next_ai = if s.has_visible_auto_increment() {
+                                let (t, a) = (tx.as_deref(), ctx.catalog_as_of());
+                                Some(ctx.catalog.show_next_auto_increment(ctx.tid(), s.table_id, t, a).await?)
+                            } else {
+                                None
+                            };
+                            let ddl = s.show_create_table_with_auto_increment(next_ai);
+                            (s.name, ddl)
+                        };
+                        Ok(ddl_out("Table", "Create Table", nm, ddl, ro_lsn))
+                    }
+                }
             }
             Stmt::Analyze(an) => execute_analyze(ctx, tx, an).await, Stmt::Explain { analyze, format, statement, .. } => {
                 let fmt = if analyze {
@@ -732,19 +887,10 @@ afns! {
                 } else { ExplainFmt::Traditional };
                 Box::pin(execute_explain(ctx, tx, fmt, *statement)).await
             }
-            Stmt::Set(sqlparser::ast::Set::SetNames { charset_name, collation_name }) => {
-                let ok = eq_ci(&charset_name.value, crate::info_schema::CONNECTION_CHARSET) && collation_name
-                    .as_deref().is_none_or(|c| eq_ci(c, Coll::MysqlGeneralCi.sql_name()));
-                ensure!(ok, unsup!("SET NAMES supports only utf8mb4 with utf8mb4_general_ci")); Ok(Out::empty_ok(ro_lsn))
-            }
-            Stmt::Set(sqlparser::ast::Set::SingleAssignment { variable, values, .. })
-                if eq_ci(&object_name_last(&variable), "sql_mode") && values.len() == 1 => {
-                let v = eval_expr(&values[0], &[], &Scope::default())?;
-                let s = v.as_str().ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?; crate::session::set_mode(s)?;
-                Ok(Out::empty_ok(ro_lsn))
-            }
-            Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0), Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1),
-            Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2),
+            Stmt::Set(set_stmt) => execute_set_statement(set_stmt, ro_lsn),
+            Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0, ro_lsn),
+            Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1, ro_lsn),
+            Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2, ro_lsn),
             Stmt::Query(q) => Ok(Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?.out), Stmt::Truncate(tr) => {
                 let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
                 if let Some(result) = crate::session::truncate_temp_table(tx, &db, &name) {
@@ -763,6 +909,21 @@ afns! {
             }
             Stmt::CreateTable(ct) => Box::pin(execute_create_table(ctx, need_tx(tx)?, ct)).await, Stmt::CreateView(cv) => {
                 let tx = need_tx(tx)?; let (eff_db, name) = ctx.res_priv(&cv.name, P::Ddl)?;
+                // Explicitly reject WITH [CASCADED|LOCAL] CHECK OPTION instead of silently ignoring.
+                let opt_slice = match &cv.options {
+                    sqlparser::ast::CreateTableOptions::With(o)
+                    | sqlparser::ast::CreateTableOptions::Options(o)
+                    | sqlparser::ast::CreateTableOptions::Plain(o)
+                    | sqlparser::ast::CreateTableOptions::TableProperties(o) => o.as_slice(),
+                    sqlparser::ast::CreateTableOptions::None => &[],
+                };
+                for o in opt_slice {
+                    if uc(&o.to_string()).contains("CHECK OPTION") {
+                        return Err(unsup!("CREATE VIEW ... WITH CHECK OPTION is not supported"));
+                    }
+                }
+                // Accept & sanitize MySQL DEFINER / SQL SECURITY / ALGORITHM clauses (mysqldump compat).
+                let _sanitized_params = cv.params.as_ref();
                 ensure!(!crate::session::query_uses_temp(&eff_db, &cv.query), unsup!("a view cannot reference a temporary table"));
                 let vcols: Vec<String> = cv.columns.into_iter().map(|c| ident_name(&c.name)).collect(); let mut seen_vc = StrSet::new();
                 for c in &vcols { ensure!(seen_vc.insert(lc(c)), sem_err!("duplicate column name '{c}' in view '{name}'")); }
@@ -854,5 +1015,562 @@ afns! {
             Stmt::Update(u) => Box::pin(execute_update(ctx, need_tx(tx)?, u)).await,
             Stmt::Delete(del) => Box::pin(execute_delete(ctx, need_tx(tx)?, del)).await, other => Err(unsup!("unsupported SQL statement: {other}")),
         }
+    }
+}
+
+/// Dispatch `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW GRANTS`, `SHOW EVENTS`,
+/// `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS`, and `SHOW COUNT(*) WARNINGS/ERRORS`.
+/// WAVE2_HOOK: `parser.rs` can route `SHOW COUNT(*) WARNINGS/ERRORS` and `SHOW GRANTS FOR ...` here.
+pub fn execute_show_named(
+    ctx: &Ctx<'_>,
+    words: &[String],
+    filter: Option<&sqlparser::ast::ShowStatementFilter>,
+    lsn: Lsn,
+) -> Res<Out> {
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["WARNINGS"] => Ok(execute_show_warnings(lsn)),
+        ["ERRORS"] => Ok(execute_show_errors(lsn)),
+        ["COUNT", "WARNINGS"] => Ok(execute_show_count_warnings(lsn)),
+        ["COUNT", "ERRORS"] => Ok(execute_show_count_errors(lsn)),
+        ["GRANTS"] => Ok(execute_show_grants(ctx, None, lsn)),
+        ["GRANTS", "FOR", rest @ ..] if !rest.is_empty() => {
+            Ok(execute_show_grants(ctx, Some(&rest.join(" ")), lsn))
+        }
+        ["EVENTS"] => execute_show_events(filter, lsn),
+        ["PROCEDURE", "STATUS"] | ["FUNCTION", "STATUS"] => {
+            execute_show_routine_status(filter, lsn)
+        }
+        _ => Err(unsup!("unsupported SHOW statement: SHOW {}", words.join(" "))),
+    }
+}
+
+/// WAVE2_HOOK: Reject `CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` if raw SQL includes it.
+pub fn check_view_no_check_option(raw_sql: &str) -> Res<()> {
+    let up = raw_sql.to_ascii_uppercase();
+    if up.contains("CHECK OPTION") {
+        return Err(unsup!("CREATE VIEW ... WITH CHECK OPTION is not supported"));
+    }
+    Ok(())
+}
+
+fn parse_mysql_bool(val: &D, var_name: &str) -> Res<bool> {
+    match val {
+        D::Bool(b) => Ok(*b),
+        D::Int64(0) | D::UInt64(0) => Ok(false),
+        D::Int64(1) | D::UInt64(1) => Ok(true),
+        D::String(s) => match s.trim().to_ascii_uppercase().as_str() {
+            "ON" | "TRUE" | "1" => Ok(true),
+            "OFF" | "FALSE" | "0" => Ok(false),
+            _ => Err(DbError::TypeError(format!(
+                "Variable '{var_name}' can't be set to the value of '{s}'"
+            ))),
+        },
+        other => Err(DbError::TypeError(format!(
+            "Variable '{var_name}' can't be set to the value of '{other:?}'"
+        ))),
+    }
+}
+
+fn eval_sys_var_expr(expr: &E) -> Res<(bool, D)> {
+    if let E::Identifier(id) = expr {
+        if eq_ci(&id.value, "DEFAULT") {
+            return Ok((true, D::Null));
+        }
+        return Ok((false, D::String(id.value.clone())));
+    }
+    Ok((false, eval_expr(expr, &[], &Scope::default())?))
+}
+
+fn apply_set_assignment(
+    scope: Option<sqlparser::ast::ContextModifier>,
+    variable: &ObjectName,
+    value_expr: &E,
+) -> Res<()> {
+    if matches!(scope, Some(sqlparser::ast::ContextModifier::Global)) {
+        return Err(DbError::Forbidden(
+            "SET GLOBAL is not supported; use SESSION scope".into(),
+        ));
+    }
+    let raw_joined = variable
+        .0
+        .iter()
+        .map(crate::expr::object_name_part)
+        .collect::<Vec<_>>()
+        .join(".");
+    let trimmed = raw_joined.trim();
+
+    // User-defined session variable: `SET @x = <expr>` (single `@`, not `@@`).
+    if let Some(user_var) = trimmed.strip_prefix('@')
+        && !user_var.starts_with('@')
+    {
+        ensure!(
+            !user_var.is_empty(),
+            DbError::SyntaxError("empty user variable name".into())
+        );
+        let val = eval_expr(value_expr, &[], &Scope::default())?;
+        crate::session::set_user_var(user_var, val)?;
+        return Ok(());
+    }
+
+    // System variable: strip leading `@@`, check `global.` / `session.` / `local.`.
+    let no_at = trimmed.strip_prefix("@@").unwrap_or(trimmed);
+    let lower = no_at.to_ascii_lowercase();
+    if lower.starts_with("global.") {
+        return Err(DbError::Forbidden(
+            "SET GLOBAL is not supported; use SESSION scope".into(),
+        ));
+    }
+    let var_name = lower
+        .strip_prefix("session.")
+        .or_else(|| lower.strip_prefix("local."))
+        .unwrap_or(&lower);
+
+    let (is_def, val) = eval_sys_var_expr(value_expr)?;
+    match var_name {
+        "foreign_key_checks" => {
+            let b = if is_def {
+                true
+            } else {
+                parse_mysql_bool(&val, var_name)?
+            };
+            crate::session::set_foreign_key_checks(b)?;
+        }
+        "time_zone" => {
+            let tz_str = if is_def {
+                "UTC"
+            } else {
+                val.as_str().ok_or_else(|| {
+                    DbError::UnknownTimeZone(val.to_string_lossy().unwrap_or_default())
+                })?
+            };
+            crate::session::set_time_zone(tz_str)?;
+        }
+        "innodb_lock_wait_timeout" => {
+            let secs = if is_def {
+                50u64
+            } else {
+                let n = val.as_i64().ok_or_else(|| {
+                    DbError::TypeError("innodb_lock_wait_timeout requires an integer".into())
+                })?;
+                ensure!(
+                    (1..=107_374_182).contains(&n),
+                    DbError::DataOutOfRange(
+                        "innodb_lock_wait_timeout must be between 1 and 107374182".into()
+                    )
+                );
+                n as u64
+            };
+            crate::session::set_innodb_lock_wait_timeout(secs)?;
+        }
+        "group_concat_max_len" => {
+            let len = if is_def {
+                1024usize
+            } else {
+                let n = val.as_i64().ok_or_else(|| {
+                    DbError::TypeError("group_concat_max_len requires an integer".into())
+                })?;
+                ensure!(
+                    n >= 4,
+                    DbError::DataOutOfRange("group_concat_max_len must be >= 4".into())
+                );
+                n as usize
+            };
+            crate::session::set_group_concat_max_len(len)?;
+        }
+        "sql_mode" => {
+            let s = if is_def {
+                ""
+            } else {
+                val.as_str()
+                    .ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?
+            };
+            crate::session::set_mode(s)?;
+        }
+        "names" | "character_set_client" | "character_set_connection" | "character_set_results" => {
+            if is_def || val.is_null() {
+                let _ = crate::session::set_collation_connection("utf8mb4", Coll::Utf8mb4GeneralCi);
+            } else {
+                let cs = val.as_str().ok_or_else(|| {
+                    DbError::TypeError(format!("{var_name} requires a character set string"))
+                })?;
+                let coll = Coll::default_for_charset(cs)?;
+                let _ = crate::session::set_collation_connection(coll.charset(), coll);
+            }
+        }
+        "collation_connection" => {
+            let coll = if is_def {
+                Coll::Utf8mb4GeneralCi
+            } else {
+                let cn = val.as_str().ok_or_else(|| {
+                    DbError::TypeError("collation_connection requires a string".into())
+                })?;
+                Coll::try_from_name(cn)?
+            };
+            let _ = crate::session::set_collation_connection(coll.charset(), coll);
+        }
+        // Standard mysqldump / connector session variables accepted as compatibility no-ops.
+        "unique_checks"
+        | "autocommit"
+        | "sql_notes"
+        | "sql_auto_is_null"
+        | "sql_quote_show_create"
+        | "sql_require_primary_key"
+        | "sql_safe_updates"
+        | "transaction_read_only"
+        | "tx_read_only" => {
+            if !is_def {
+                let _ = parse_mysql_bool(&val, var_name)?;
+            }
+        }
+        "net_write_timeout"
+        | "net_read_timeout"
+        | "wait_timeout"
+        | "interactive_timeout"
+        | "max_execution_time"
+        | "lock_wait_timeout"
+        | "div_precision_increment"
+        | "character_set_database"
+        | "collation_database"
+        | "old_passwords"
+        | "lc_time_names" => {}
+        _ => return Err(DbError::UnknownSystemVariable(var_name.to_owned())),
+    }
+    Ok(())
+}
+
+fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Res<Out> {
+    use sqlparser::ast::Set;
+    match set_stmt {
+        Set::SetNames {
+            charset_name,
+            collation_name,
+        } => {
+            let def_coll = Coll::default_for_charset(&charset_name.value)?;
+            let eff_coll = match collation_name {
+                Some(cn) => {
+                    let parsed = Coll::try_from_name(&cn)?;
+                    ddl::check_charset_collation_compat(&charset_name.value, parsed)?;
+                    parsed
+                }
+                None => def_coll,
+            };
+            let _ = crate::session::set_collation_connection(eff_coll.charset(), eff_coll);
+            Ok(Out::empty_ok(ro_lsn))
+        }
+        Set::SetNamesDefault {} => {
+            let _ = crate::session::set_collation_connection("utf8mb4", Coll::Utf8mb4GeneralCi);
+            Ok(Out::empty_ok(ro_lsn))
+        }
+        Set::SetTimeZone { value, .. } => {
+            let (is_def, val) = eval_sys_var_expr(&value)?;
+            let tz_str = if is_def {
+                "UTC"
+            } else {
+                val.as_str().ok_or_else(|| {
+                    DbError::UnknownTimeZone(val.to_string_lossy().unwrap_or_default())
+                })?
+            };
+            crate::session::set_time_zone(tz_str)?;
+            Ok(Out::empty_ok(ro_lsn))
+        }
+        Set::SingleAssignment {
+            scope,
+            variable,
+            values,
+            ..
+        } => {
+            ensure!(
+                values.len() == 1,
+                DbError::SyntaxError("SET assignment requires a single value".into())
+            );
+            apply_set_assignment(scope, &variable, &values[0])?;
+            Ok(Out::empty_ok(ro_lsn))
+        }
+        Set::MultipleAssignments { assignments } => {
+            for a in assignments {
+                apply_set_assignment(a.scope, &a.name, &a.value)?;
+            }
+            Ok(Out::empty_ok(ro_lsn))
+        }
+        other => Err(unsup!("unsupported SQL statement: SET {other}")),
+    }
+}
+
+#[cfg(test)]
+mod wave2_ddl_meta_tests {
+    use super::*;
+    use crate::{QueryRequestOpts, SqlEngine};
+    use simpledb_catalog::{CatalogManager, TenantRegistry};
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+    use simpledb_common::{IsolationLevel, TenantContext};
+    use simpledb_storage::PrimaryStorage;
+    use simpledb_txn::TxnManager;
+
+    async fn setup_engine() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs {
+                root: dir.path().to_string_lossy().into(),
+            },
+            group_commit_interval_ms: 2,
+            blob_inline_threshold_bytes: 128,
+            ..Default::default()
+        };
+        let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
+        let tenants = TenantRegistry::new(storage.clone());
+        tenants.bootstrap().await.unwrap();
+        let sql = SqlEngine::new(
+            storage.clone(),
+            TxnManager::new("cell-0", TxnConfig::default(), storage.clone()),
+            CatalogManager::new(storage.clone()),
+            tenants,
+            scfg.blob_inline_threshold_bytes,
+            500,
+        );
+        (dir, sql, TenantContext::default_tenant())
+    }
+
+    fn opts(sid: Option<uuid::Uuid>, tx_id: Option<uuid::Uuid>) -> QueryRequestOpts {
+        QueryRequestOpts {
+            database: "default".into(),
+            tx_id,
+            session_id: sid,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn wave2_session_vars_fk_checks_savepoint_and_set_names() {
+        let (_dir, sql, t) = setup_engine().await;
+        let sid = sql.sessions.open(&t).unwrap();
+        let q = |s: &'static str| sql.execute(&t, opts(Some(sid), None), s, &[]);
+
+        // SET NAMES supports latin1, utf8mb4 + explicit collation, rejects invalid collation (1273) & mismatch.
+        q("SET NAMES latin1").await.unwrap();
+        q("SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci").await.unwrap();
+        let bad_coll = q("SET NAMES utf8mb4 COLLATE bogus_coll").await.unwrap_err();
+        assert_eq!(bad_coll.mysql_errno(), 1273);
+        assert!(q("SET NAMES latin1 COLLATE utf8mb4_bin").await.is_err());
+
+        // SET session variables, @user_vars, SET GLOBAL rejection, unknown sysvar (1193), invalid tz (1298).
+        q("SET time_zone = '+08:00'").await.unwrap();
+        let tz_out = q("SHOW VARIABLES LIKE 'time_zone'").await.unwrap();
+        assert_eq!(tz_out.rows[0][1].as_str(), Some("+08:00"));
+        assert_eq!(q("SET time_zone = 'Mars/Olympus'").await.unwrap_err().mysql_errno(), 1298);
+
+        q("SET innodb_lock_wait_timeout = 12").await.unwrap();
+        assert_eq!(
+            q("SHOW VARIABLES LIKE 'innodb_lock_wait_timeout'").await.unwrap().rows[0][1].as_str(),
+            Some("12")
+        );
+        q("SET group_concat_max_len = 8192").await.unwrap();
+        assert_eq!(
+            q("SHOW VARIABLES LIKE 'group_concat_max_len'").await.unwrap().rows[0][1].as_str(),
+            Some("8192")
+        );
+        q("SET @my_var = 42").await.unwrap();
+        assert_eq!(
+            sql.sessions.get_user_var(&t, sid, "my_var").unwrap(),
+            Some(D::Int64(42))
+        );
+        assert!(matches!(
+            q("SET GLOBAL foreign_key_checks = 0").await.unwrap_err(),
+            DbError::Forbidden(_)
+        ));
+        assert_eq!(q("SET no_such_mysql_var = 1").await.unwrap_err().mysql_errno(), 1193);
+
+        // foreign_key_checks = 0 bypasses child INSERT, parent DROP/TRUNCATE, and ADD FK checks.
+        q("CREATE TABLE p (id INT PRIMARY KEY)").await.unwrap();
+        q("CREATE TABLE c (id INT PRIMARY KEY, pid INT, CONSTRAINT fk_p FOREIGN KEY (pid) REFERENCES p(id))").await.unwrap();
+        assert!(q("INSERT INTO c VALUES (1, 999)").await.is_err());
+        q("SET foreign_key_checks = 0").await.unwrap();
+        q("INSERT INTO c VALUES (1, 999)").await.unwrap();
+        q("TRUNCATE TABLE p").await.unwrap();
+        q("DROP TABLE p").await.unwrap();
+        q("SET foreign_key_checks = 1").await.unwrap();
+
+        // Autocommit SAVEPOINT / RELEASE SAVEPOINT are silent no-ops; ROLLBACK TO still errors 1305.
+        q("SAVEPOINT sp_auto").await.unwrap();
+        q("RELEASE SAVEPOINT sp_auto").await.unwrap();
+        assert_eq!(
+            q("ROLLBACK TO SAVEPOINT sp_auto").await.unwrap_err().mysql_errno(),
+            1305
+        );
+        // Inside an explicit BEGIN tx, missing RELEASE SAVEPOINT still errors 1305.
+        let (tok, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+        assert_eq!(
+            sql.execute(&t, opts(Some(sid), Some(tok.tx_id)), "RELEASE SAVEPOINT missing_sp", &[])
+                .await
+                .unwrap_err()
+                .mysql_errno(),
+            1305
+        );
+        sql.txn_manager().rollback(t.tenant_id, tok.tx_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wave2_ddl_charset_fk_index_autoinc_lower_temp_alter_and_triggers() {
+        let (_dir, sql, t) = setup_engine().await;
+        let sid = sql.sessions.open(&t).unwrap();
+        let q = |s: &'static str| sql.execute(&t, opts(Some(sid), None), s, &[]);
+
+        // Reject invalid collation (1273), FULLTEXT index, ON DELETE SET DEFAULT.
+        assert_eq!(
+            q("CREATE TABLE bad_c (a VARCHAR(10) COLLATE not_a_collation)").await.unwrap_err().mysql_errno(),
+            1273
+        );
+        assert!(matches!(
+            q("CREATE TABLE bad_ft (id INT PRIMARY KEY, body TEXT, FULLTEXT KEY ft_b (body))").await.unwrap_err(),
+            DbError::Unsupported(_)
+        ));
+        q("CREATE TABLE parent_u (id INT PRIMARY KEY, code VARCHAR(16), UNIQUE KEY uk_code (code))").await.unwrap();
+        assert!(matches!(
+            q("CREATE TABLE bad_sd (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent_u(id) ON DELETE SET DEFAULT)").await.unwrap_err(),
+            DbError::Unsupported(_)
+        ));
+
+        // DEFAULT CHARSET + column CHARACTER SET + AUTO_INCREMENT lowering + NOT ENFORCED CHECK + ON UPDATE NOW().
+        q("CREATE TABLE items (
+            id MEDIUMINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            tag CHAR(6) CHARACTER SET ascii,
+            bin4 BINARY(4),
+            vbin VARBINARY(8),
+            val INT CHECK (val > 0) NOT ENFORCED,
+            upd DATETIME(3) ON UPDATE NOW(3)
+        ) DEFAULT CHARSET=latin1 AUTO_INCREMENT=100").await.unwrap();
+        // NOT ENFORCED check allows val = -5; CHAR(6) trims trailing spaces; BINARY(4) zero-pads.
+        q("INSERT INTO items (tag, bin4, vbin, val) VALUES ('ab   ', X'0102', X'AA', -5)").await.unwrap();
+        let r = q("SELECT id, tag, bin4, vbin, val FROM items").await.unwrap().rows;
+        assert_eq!(r[0][0], D::UInt64(100));
+        assert_eq!(r[0][1], D::String("ab".into()));
+        assert_eq!(r[0][2], D::Bytes(vec![1, 2, 0, 0].into()));
+        assert_eq!(r[0][3], D::Bytes(vec![0xAA].into()));
+        assert_eq!(r[0][4], D::Int64(-5));
+
+        // Raise then lower AUTO_INCREMENT down to max+1 (101).
+        q("ALTER TABLE items AUTO_INCREMENT = 500, ALGORITHM = INPLACE, LOCK = NONE").await.unwrap();
+        let ddl_hi = q("SHOW CREATE TABLE items").await.unwrap().rows[0][1].as_str().unwrap().to_owned();
+        assert!(ddl_hi.contains("AUTO_INCREMENT=500"), "{ddl_hi}");
+        q("ALTER TABLE items AUTO_INCREMENT = 10").await.unwrap();
+        let ddl_lo = q("SHOW CREATE TABLE items").await.unwrap().rows[0][1].as_str().unwrap().to_owned();
+        assert!(ddl_lo.contains("AUTO_INCREMENT=101"), "{ddl_lo}");
+        assert_eq!(q("INSERT INTO items (tag, val) VALUES ('z', 1)").await.unwrap().last_insert_id, Some(101));
+
+        // Child FK auto-creates non-unique B-Tree index when no leading index exists;
+        // REFERENTIAL_CONSTRAINTS resolves actual referenced UNIQUE constraint name (`uk_code`).
+        q("CREATE TABLE child_fk (
+            id INT PRIMARY KEY,
+            pcode VARCHAR(16),
+            CONSTRAINT fk_pcode FOREIGN KEY (pcode) REFERENCES parent_u(code)
+        )").await.unwrap();
+        let idx_rows = q("SHOW INDEX FROM child_fk").await.unwrap();
+        assert_eq!(idx_rows.columns.len(), 15);
+        assert!(idx_rows.rows.iter().any(|r| r[2].as_str() == Some("fk_pcode") && r[4].as_str() == Some("pcode")));
+        let rc = q("SELECT UNIQUE_CONSTRAINT_NAME FROM information_schema.referential_constraints WHERE CONSTRAINT_NAME = 'fk_pcode'").await.unwrap();
+        assert_eq!(rc.rows[0][0].as_str(), Some("uk_code"));
+
+        // TEMPORARY TABLE ALTER TABLE + CREATE/DROP/RENAME INDEX.
+        q("CREATE TEMPORARY TABLE tmp_t (id INT PRIMARY KEY, a INT)").await.unwrap();
+        q("INSERT INTO tmp_t VALUES (1, 10), (2, 20)").await.unwrap();
+        q("ALTER TABLE tmp_t ADD COLUMN b VARCHAR(16) DEFAULT 'hi'").await.unwrap();
+        q("CREATE UNIQUE INDEX idx_tmp_a ON tmp_t (a)").await.unwrap();
+        assert!(q("INSERT INTO tmp_t VALUES (3, 10, 'dup')").await.is_err());
+        q("ALTER TABLE tmp_t RENAME INDEX idx_tmp_a TO idx_tmp_a2").await.unwrap();
+        q("DROP INDEX idx_tmp_a2 ON tmp_t").await.unwrap();
+        q("INSERT INTO tmp_t VALUES (3, 10, 'ok')").await.unwrap();
+        assert_eq!(q("SELECT COUNT(*) FROM tmp_t").await.unwrap().rows[0][0], D::Int64(3));
+
+        // Trigger with IF / ELSEIF / ELSE / END IF + SIGNAL SQLSTATE.
+        // Uses execute_batch_tx so pre-merge `parser.rs::statement_slices` does not split on `; END IF`
+        // (flagged as WAVE2_HOOK for parser.rs).
+        q("CREATE TABLE tr_tbl (id INT PRIMARY KEY, v INT)").await.unwrap();
+        let tr_body = crate::triggers::rewrite_trigger_signal_sql(
+            "CREATE TRIGGER trg_check BEFORE INSERT ON tr_tbl FOR EACH ROW \
+             BEGIN \
+               IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'must be non-negative'; \
+               ELSEIF NEW.v = 0 THEN SET NEW.v = 100; \
+               ELSE SET NEW.v = NEW.v + 1; \
+               END IF; \
+             END",
+        )
+        .unwrap();
+        sql.execute_batch_tx(
+            &t,
+            "default",
+            IsolationLevel::RepeatableRead,
+            simpledb_common::Durability::Sync,
+            vec![(tr_body, vec![])],
+            None,
+        )
+        .await
+        .unwrap();
+        let sig_err = q("INSERT INTO tr_tbl VALUES (1, -3)").await.unwrap_err().to_string();
+        assert!(sig_err.contains("must be non-negative"), "{sig_err}");
+        q("INSERT INTO tr_tbl VALUES (2, 0), (3, 5)").await.unwrap();
+        assert_eq!(
+            q("SELECT id, v FROM tr_tbl ORDER BY id").await.unwrap().rows,
+            vec![vec![D::Int64(2), D::Int64(100)], vec![D::Int64(3), D::Int64(6)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_show_and_information_schema_mysql84_completeness() {
+        let (_dir, sql, t) = setup_engine().await;
+        let sid = sql.sessions.open(&t).unwrap();
+        let q = |s: &'static str| sql.execute(&t, opts(Some(sid), None), s, &[]);
+
+        q("CREATE TABLE meta_t (id BIGINT UNSIGNED PRIMARY KEY, name VARCHAR(32) COMMENT 'user name', INDEX idx_n (name)) COMMENT='meta table'").await.unwrap();
+        q("CREATE DEFINER='root'@'localhost' SQL SECURITY DEFINER VIEW meta_v AS SELECT id, name FROM meta_t").await.unwrap();
+        q("CREATE TRIGGER meta_tr AFTER INSERT ON meta_t FOR EACH ROW SELECT 1").await.unwrap();
+
+        // Exact MySQL 8.0/8.4 SHOW column counts & contents.
+        assert_eq!(q("SHOW COLUMNS FROM meta_t").await.unwrap().columns.len(), 6);
+        let full_cols = q("SHOW FULL COLUMNS FROM meta_t").await.unwrap();
+        assert_eq!(full_cols.columns.len(), 9);
+        assert_eq!(full_cols.rows[1][8].as_str(), Some("user name"));
+        assert_eq!(q("SHOW INDEX FROM meta_t").await.unwrap().columns.len(), 15);
+        assert_eq!(q("SHOW TABLE STATUS").await.unwrap().columns.len(), 18);
+        assert_eq!(q("SHOW CREATE VIEW meta_v").await.unwrap().columns.len(), 4);
+        assert_eq!(q("SHOW TRIGGERS").await.unwrap().columns.len(), 11);
+        assert_eq!(q("SHOW CREATE TRIGGER meta_tr").await.unwrap().columns.len(), 7);
+        assert_eq!(q("SHOW CHARACTER SET").await.unwrap().columns.len(), 4);
+        assert_eq!(q("SHOW COLLATION").await.unwrap().columns.len(), 7);
+        assert_eq!(q("SHOW PROCESSLIST").await.unwrap().columns.len(), 8);
+        assert_eq!(q("SHOW PROCEDURE STATUS").await.unwrap().columns.len(), 11);
+        assert_eq!(q("SHOW FUNCTION STATUS").await.unwrap().columns.len(), 11);
+        assert_eq!(q("SHOW EVENTS").await.unwrap().columns.len(), 15);
+        assert_eq!(q("SHOW WARNINGS").await.unwrap().columns.len(), 3);
+        assert_eq!(q("SHOW ERRORS").await.unwrap().columns.len(), 3);
+        let grants = q("SHOW GRANTS").await.unwrap();
+        assert!(!grants.rows.is_empty());
+        assert!(grants.rows[0][0].as_str().unwrap().starts_with("GRANT "));
+        let dbs = q("SHOW DATABASES").await.unwrap();
+        assert!(dbs.rows.iter().any(|r| r[0].as_str() == Some("information_schema")));
+
+        // Verify SHOW VARIABLES version = 8.4.4-... and key mysqldump/ORM variables exist.
+        let ver = q("SHOW VARIABLES LIKE 'version'").await.unwrap().rows[0][1].as_str().unwrap().to_owned();
+        assert!(ver.starts_with("8.4.4-SimpleDB-"), "{ver}");
+        assert_eq!(q("SHOW VARIABLES LIKE 'gtid_mode'").await.unwrap().rows[0][1].as_str(), Some("OFF"));
+        assert_eq!(q("SHOW VARIABLES LIKE 'log_bin'").await.unwrap().rows[0][1].as_str(), Some("OFF"));
+
+        // Verify all INFORMATION_SCHEMA tables query cleanly with exact MySQL 8.0 schemas.
+        let cases: &[(&str, usize)] = &[
+            ("tables", 21), ("columns", 22), ("statistics", 18), ("table_constraints", 7),
+            ("key_column_usage", 12), ("referential_constraints", 11), ("schemata", 6),
+            ("views", 10), ("triggers", 22), ("processlist", 8), ("partitions", 25),
+            ("character_sets", 4), ("collations", 7), ("collation_character_set_applicability", 2),
+            ("user_privileges", 4), ("schema_privileges", 5), ("table_privileges", 6),
+            ("routines", 31), ("parameters", 16), ("events", 24), ("files", 38),
+            ("column_statistics", 4),
+        ];
+        for &(tbl, expected_cols) in cases {
+            let sql_s = format!("SELECT * FROM information_schema.{tbl}");
+            let out = sql.execute(&t, opts(Some(sid), None), &sql_s, &[]).await.unwrap();
+            assert_eq!(out.columns.len(), expected_cols, "I_S.{tbl} column count mismatch");
+        }
+        // Verify UnsignedBigInt precision is 20 in INFORMATION_SCHEMA.COLUMNS.
+        let ubig = q("SELECT NUMERIC_PRECISION FROM information_schema.columns WHERE TABLE_NAME = 'meta_t' AND COLUMN_NAME = 'id'").await.unwrap();
+        assert_eq!(ubig.rows[0][0], D::Int64(20));
     }
 }
