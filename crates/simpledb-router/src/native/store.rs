@@ -27,6 +27,9 @@ type Pairs = Vec<(Bytes, Bytes)>;
 type ChangesPage = Vec<(Bytes, Option<Bytes>)>;
 const PAGE: usize = 2048;
 const BYTES: usize = 2 << 20;
+const DEFAULT_COMMIT_DEADLINE: Duration = Duration::from_secs(12);
+const DEFAULT_READ_BARRIER_DEADLINE: Duration = Duration::from_secs(8);
+const DEFAULT_FOLLOWER_CATCHUP_WAIT: Duration = Duration::from_millis(5);
 fn stale() -> DbError {
     DbError::WriterFenced
 }
@@ -46,6 +49,10 @@ pub(super) struct Store {
     self_arc: std::sync::OnceLock<std::sync::Weak<Store>>,
     lock_service: Arc<locks::LeaderLockService>,
     lock_coord: Arc<locks::NativeLockCoordinator>,
+    receipt_ttl_ms: u64,
+    commit_deadline: Duration,
+    read_barrier_deadline: Duration,
+    follower_catchup_wait: Duration,
 }
 pub(super) struct Frame {
     store: Arc<Store>,
@@ -63,6 +70,8 @@ pub(super) struct Read {
     shards: Box<[OnceCell<Arc<Shard>>]>,
     point_fallbacks: std::sync::atomic::AtomicU64,
     small_points: Mutex<SmallPointCache>,
+    read_barrier_deadline: Duration,
+    follower_catchup_wait: Duration,
 }
 pub(super) struct Shard {
     pub id: u64,
@@ -97,6 +106,21 @@ fn retry_round(e: &DbError) -> bool {
 }
 impl Store {
     pub async fn new(cluster: Arc<Cluster>) -> DbResult<Arc<Self>> {
+        let lock_cfg = cluster.lock_config().clone();
+        Self::new_with_config(
+            cluster,
+            DistributedConfig::default(),
+            lock_cfg,
+            &simpledb_common::config::TxnConfig::default(),
+        )
+        .await
+    }
+    pub async fn new_with_config(
+        cluster: Arc<Cluster>,
+        dist_cfg: DistributedConfig,
+        lock_cfg: locks::DistributedLockConfig,
+        txn_cfg: &simpledb_common::config::TxnConfig,
+    ) -> DbResult<Arc<Self>> {
         let MetaReply::Buckets(buckets) = cluster.read_meta(MetaQuery::Buckets).await? else {
             return Err(stale());
         };
@@ -110,11 +134,19 @@ impl Store {
             return Err(stale());
         }
         let lock_service = cluster.lock_service();
-        let lock_transport = locks::HttpLeaderLockTransport::new(cluster.clone(), lock_service.clone());
-        let lock_coord =
-            locks::NativeLockCoordinator::new(lock_transport, locks::DEFAULT_LOCK_LEASE_TTL);
+        let lock_transport = locks::HttpLeaderLockTransport::with_config(
+            cluster.clone(),
+            lock_service.clone(),
+            lock_cfg.clone(),
+        );
+        let lock_coord = locks::NativeLockCoordinator::with_config(lock_transport, lock_cfg);
+        let receipt_ttl_ms = if txn_cfg.idempotency_ttl_secs > 0 {
+            txn_cfg.idempotency_ttl_secs.saturating_mul(1_000)
+        } else {
+            codec::TX_RECEIPT_TTL_MS
+        };
         let arc = Arc::new(Self {
-            tx: TxnRouter::new(cluster),
+            tx: TxnRouter::with_config(cluster, dist_cfg),
             cells,
             buckets,
             catalog: Default::default(),
@@ -122,21 +154,28 @@ impl Store {
             self_arc: std::sync::OnceLock::new(),
             lock_service,
             lock_coord,
+            receipt_ttl_ms,
+            commit_deadline: DEFAULT_COMMIT_DEADLINE,
+            read_barrier_deadline: DEFAULT_READ_BARRIER_DEADLINE,
+            follower_catchup_wait: DEFAULT_FOLLOWER_CATCHUP_WAIT,
         });
         let _ = arc.self_arc.set(Arc::downgrade(&arc));
         Ok(arc)
     }
+    #[allow(dead_code)]
     pub(super) fn lock_service(&self) -> Arc<locks::LeaderLockService> {
         self.lock_service.clone()
     }
-    fn route_key_best_effort(&self, k: &[u8]) -> Option<u64> {
+    /// Fail-closed row key routing used for distributed row lock operations: returns `Err`
+    /// whenever the owning Data-group cannot be determined rather than silently skipping locks.
+    fn route_key(&self, k: &[u8]) -> DbResult<u64> {
         if let Ok(r) = read() {
-            return self.route(&r.cat, k).ok();
+            return self.route(&r.cat, k);
         }
         if let Some(cat) = self.catalog.read().clone() {
-            return self.route(&cat, k).ok();
+            return self.route(&cat, k);
         }
-        None
+        Err(stale())
     }
     pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
         let c = &self.tx.cluster;
@@ -187,6 +226,8 @@ impl Store {
             shards,
             point_fallbacks: Default::default(),
             small_points: Default::default(),
+            read_barrier_deadline: self.read_barrier_deadline,
+            follower_catchup_wait: self.follower_catchup_wait,
         }))
     }
     pub async fn begin(self: &Arc<Self>) -> DbResult<Arc<Frame>> {
@@ -376,7 +417,7 @@ impl Store {
             .unwrap_or_default();
         let max_baseline = key_baselines.values().copied().fold(start.ts, u64::max);
         let mut ticket = snap.ticket;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let deadline = tokio::time::Instant::now() + self.commit_deadline;
         loop {
             // During Close, some groups may still be in E while others already
             // accept E+1. Starting a cross-group transaction here would create
@@ -649,7 +690,7 @@ impl Read {
         }
         let k = Bytes::copy_from_slice(key);
         let fetch = |probe_ts: u64, key_bytes: Bytes| async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let deadline = tokio::time::Instant::now() + self.read_barrier_deadline;
             let mut wait_ms = 1u64;
             loop {
                 match self
@@ -764,7 +805,7 @@ impl Read {
                 }));
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + self.read_barrier_deadline;
         let mut wait_ms = 1u64;
         let (at, progress, observed) = loop {
             match c
@@ -795,7 +836,7 @@ impl Read {
         if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
             if p.applied_index() < at.index {
                 let mut changed = m.subscribe();
-                let _ = tokio::time::timeout(Duration::from_millis(5), async {
+                let _ = tokio::time::timeout(self.follower_catchup_wait, async {
                     while p.applied_index() < at.index && changed.changed().await.is_ok() {}
                 })
                 .await;
@@ -1061,98 +1102,15 @@ impl Store {
                 if let Some(part) = &t.schema.partition {
                     if single_tag
                         && s[14] == codec::DATA_TAG_ROW
-                        && let simpledb_catalog::PartitionStrategy::Range { column, .. } = &part.strategy
+                        && let Some((ordered_groups, disjoint)) = prune_row_range_for_schema(
+                            &self.tx.cluster.spec,
+                            &t.schema,
+                            part,
+                            s,
+                            e,
+                        )?
                     {
-                        let pk_cols = t.schema.pk_col_indices();
-                        if !pk_cols.is_empty()
-                            && t.schema.column_index(column) == Some(pk_cols[0])
-                            && !t.schema.columns[pk_cols[0]].collation.normalizes_keys()
-                            && !matches!(
-                                t.schema.columns[pk_cols[0]].data_type,
-                                simpledb_common::DataType::Enum(_)
-                            )
-                        {
-                            let col_dt = &t.schema.columns[pk_cols[0]].data_type;
-                            let matches_dt = |d: &simpledb_common::Datum| match col_dt {
-                                simpledb_common::DataType::TinyInt
-                                | simpledb_common::DataType::SmallInt
-                                | simpledb_common::DataType::Int
-                                | simpledb_common::DataType::BigInt => {
-                                    matches!(d, simpledb_common::Datum::Int64(_))
-                                }
-                                simpledb_common::DataType::UnsignedTinyInt
-                                | simpledb_common::DataType::UnsignedSmallInt
-                                | simpledb_common::DataType::UnsignedInt => {
-                                    matches!(
-                                        d,
-                                        simpledb_common::Datum::Int64(_)
-                                            | simpledb_common::Datum::UInt64(_)
-                                    )
-                                }
-                                simpledb_common::DataType::UnsignedBigInt => {
-                                    matches!(d, simpledb_common::Datum::UInt64(_))
-                                }
-                                simpledb_common::DataType::Date => {
-                                    matches!(d, simpledb_common::Datum::Date(_))
-                                }
-                                simpledb_common::DataType::DateTime
-                                | simpledb_common::DataType::Timestamp
-                                | simpledb_common::DataType::TimestampFsp(_) => {
-                                    matches!(d, simpledb_common::Datum::Timestamp(_))
-                                }
-                                simpledb_common::DataType::Varchar(_)
-                                | simpledb_common::DataType::Text => {
-                                    matches!(d, simpledb_common::Datum::String(_))
-                                }
-                                simpledb_common::DataType::Blob => {
-                                    matches!(d, simpledb_common::Datum::Bytes(_))
-                                }
-                                _ => false,
-                            };
-                            let lo_val = (s.len() > 15)
-                                .then(|| {
-                                    codec::decode_datum_memcomparable(&s[15..])
-                                        .ok()
-                                        .map(|(d, _)| d)
-                                        .filter(matches_dt)
-                                })
-                                .flatten();
-                            let (hi_val, hi_excl) = if e.len() > 15 && e[..15] == s[..15] {
-                                match codec::decode_datum_memcomparable(&e[15..]) {
-                                    Ok((d, rem)) if matches_dt(&d) => (Some(d), rem.is_empty()),
-                                    _ => (None, false),
-                                }
-                            } else {
-                                (None, false)
-                            };
-                            let lo_b = lo_val
-                                .as_ref()
-                                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
-                            let hi_b = match &hi_val {
-                                Some(v) if hi_excl => std::ops::Bound::Excluded(v),
-                                Some(v) => std::ops::Bound::Included(v),
-                                None => std::ops::Bound::Unbounded,
-                            };
-                            let pids = part.prune_range(lo_b, hi_b);
-                            let mut ordered_groups: Vec<u64> = Vec::with_capacity(pids.len());
-                            let mut all_distinct = true;
-                            let mut missing_pl = false;
-                            for pid in pids {
-                                let Some(pl) = part.placement_for(pid) else {
-                                    missing_pl = true;
-                                    break;
-                                };
-                                let gid = group_id(&self.tx.cluster.spec, &pl.cell_id)?;
-                                if ordered_groups.contains(&gid) {
-                                    all_distinct = false;
-                                } else {
-                                    ordered_groups.push(gid);
-                                }
-                            }
-                            if !missing_pl {
-                                return Ok((Some(ordered_groups), all_distinct));
-                            }
-                        }
+                        return Ok((Some(ordered_groups), disjoint));
                     }
                     return self.part_groups(
                         part,
@@ -1173,7 +1131,7 @@ impl Store {
         if let Some(g) = extra {
             groups.insert(g);
         }
-        for p in &part.placements {
+        for p in part.all_active_placements() {
             groups.insert(group_id(&self.tx.cluster.spec, &p.cell_id)?);
         }
         let ids: Vec<u64> = groups.into_iter().collect();
@@ -1404,7 +1362,7 @@ impl Store {
         if self.receipt_group(&rk) != group_id {
             return None;
         }
-        let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+        let exp = simpledb_common::now_unix_ms().saturating_add(self.receipt_ttl_ms);
         Some((rk, codec::encode_idem_value(exp, b"OK")))
     }
 }
@@ -1533,9 +1491,7 @@ impl StorageEngine for Store {
         if metadata(&key) || codec::is_idem_key(&key) {
             return Ok(());
         }
-        let Some(gid) = self.route_key_best_effort(&key) else {
-            return Ok(());
-        };
+        let gid = self.route_key(&key)?;
         self.lock_coord
             .acquire(gid, tx_id, key, exclusive, timeout)
             .await
@@ -1549,11 +1505,23 @@ impl StorageEngine for Store {
         if metadata(&key) || codec::is_idem_key(&key) {
             return Ok(true);
         }
-        let Some(gid) = self.route_key_best_effort(&key) else {
-            return Ok(true);
-        };
+        let gid = self.route_key(&key)?;
         self.lock_coord
             .try_acquire(gid, tx_id, key, exclusive)
+            .await
+    }
+    async fn downgrade_distributed_row_lock(
+        &self,
+        tx_id: Uuid,
+        key: Bytes,
+        exclusive: bool,
+    ) -> DbResult<()> {
+        if metadata(&key) || codec::is_idem_key(&key) {
+            return Ok(());
+        }
+        let gid = self.route_key(&key)?;
+        self.lock_coord
+            .downgrade(gid, tx_id, key, exclusive)
             .await
     }
     async fn release_distributed_row_locks(&self, tx_id: Uuid, keys: Vec<Bytes>) -> DbResult<()> {
@@ -1564,7 +1532,7 @@ impl StorageEngine for Store {
             if metadata(&k) || codec::is_idem_key(&k) {
                 continue;
             }
-            if let Some(gid) = self.route_key_best_effort(&k) {
+            if let Ok(gid) = self.route_key(&k) {
                 grouped.entry(gid).or_default().push(k);
             } else {
                 unrouted = true;
@@ -1851,7 +1819,7 @@ impl StorageEngine for Store {
             }
         }
         let receipt_val = if generated.is_some() {
-            let exp = simpledb_common::now_unix_ms().saturating_add(codec::TX_RECEIPT_TTL_MS);
+            let exp = simpledb_common::now_unix_ms().saturating_add(self.receipt_ttl_ms);
             codec::encode_idem_value(exp, b"OK")
         } else {
             Bytes::new()
@@ -1934,7 +1902,7 @@ impl StorageEngine for Store {
         };
         let start = ctx.snap.clone();
         let mut ticket = start.ticket;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let deadline = tokio::time::Instant::now() + self.commit_deadline;
         loop {
             while ticket.sealing {
                 if tokio::time::Instant::now() >= deadline {
@@ -2450,5 +2418,481 @@ impl Store {
             Err(_) => f.poisoned.store(true, std::sync::atomic::Ordering::Release),
         }
         Ok(ts)
+    }
+}
+
+pub(super) fn datum_matches_data_type(
+    col_dt: &simpledb_common::DataType,
+    d: &simpledb_common::Datum,
+) -> bool {
+    use simpledb_common::{DataType as Dt, Datum as D};
+    match col_dt {
+        Dt::Boolean => matches!(d, D::Bool(_)),
+        Dt::TinyInt | Dt::SmallInt | Dt::MediumInt | Dt::Int | Dt::BigInt => {
+            matches!(d, D::Int64(_))
+        }
+        Dt::UnsignedTinyInt
+        | Dt::UnsignedSmallInt
+        | Dt::UnsignedMediumInt
+        | Dt::UnsignedInt
+        | Dt::Year => matches!(d, D::Int64(_) | D::UInt64(_)),
+        Dt::UnsignedBigInt | Dt::Bit(_) => matches!(d, D::UInt64(_)),
+        Dt::Float | Dt::Double => matches!(d, D::Float64(_)),
+        Dt::Decimal { .. } => matches!(d, D::Decimal(_) | D::WideDecimal(_)),
+        Dt::Date => matches!(d, D::Date(_)),
+        Dt::DateTime | Dt::DateTimeFsp(_) | Dt::Timestamp | Dt::TimestampFsp(_) => {
+            matches!(d, D::Timestamp(_))
+        }
+        Dt::Time | Dt::TimeFsp(_) => matches!(d, D::Time(_)),
+        Dt::Varchar(_) | Dt::Text => matches!(d, D::String(_)),
+        Dt::Binary(_) | Dt::Varbinary(_) | Dt::Blob => matches!(d, D::Bytes(_)),
+        _ => false,
+    }
+}
+
+fn decode_tuple_prefix(
+    mut bytes: &[u8],
+    col_dts: &[&simpledb_common::DataType],
+) -> Option<(Vec<simpledb_common::Datum>, bool)> {
+    let mut vals = Vec::with_capacity(col_dts.len());
+    for &dt in col_dts {
+        let (d, rem) = codec::decode_datum_memcomparable(bytes).ok()?;
+        if !datum_matches_data_type(dt, &d) {
+            return None;
+        }
+        vals.push(d);
+        bytes = rem;
+    }
+    Some((vals, bytes.is_empty()))
+}
+
+fn map_pids_to_groups(
+    spec: &ClusterSpec,
+    part: &simpledb_catalog::PartitionSpec,
+    pids: Vec<u32>,
+    preserve_disjoint_order: bool,
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    let mut ordered_groups: Vec<u64> = Vec::with_capacity(pids.len());
+    let mut all_distinct = true;
+    for pid in pids {
+        let Some(pl) = part
+            .placement_for(pid)
+            .filter(|p| p.state != simpledb_catalog::PartitionState::Retired)
+        else {
+            return Ok(None);
+        };
+        let gid = group_id(spec, &pl.cell_id)?;
+        if ordered_groups.contains(&gid) {
+            all_distinct = false;
+        } else {
+            ordered_groups.push(gid);
+        }
+    }
+    let disjoint = if preserve_disjoint_order {
+        all_distinct
+    } else {
+        ordered_groups.len() <= 1
+    };
+    Ok(Some((ordered_groups, disjoint)))
+}
+
+/// Prune a physical row-key range `[s, e)` against `part` for `Range`, `RangeExpr`,
+/// `RangeColumns`, and single-column `List` strategies across all Wave 1 + standard column types.
+pub(super) fn prune_row_range_for_schema(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    part: &simpledb_catalog::PartitionSpec,
+    s: &[u8],
+    e: &[u8],
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    use simpledb_catalog::PartitionStrategy;
+    let pk_cols = schema.pk_col_indices();
+    if pk_cols.is_empty() {
+        return Ok(None);
+    }
+    let pk0 = pk_cols[0];
+    let pk0_col = &schema.columns[pk0];
+    if pk0_col.collation.normalizes_keys()
+        || matches!(pk0_col.data_type, simpledb_common::DataType::Enum(_))
+    {
+        return Ok(None);
+    }
+    let (leading_col, strategy_ordered) = match &part.strategy {
+        PartitionStrategy::Range { column, .. } => (column.as_str(), true),
+        PartitionStrategy::RangeExpr { column, expr, .. } => (column.as_str(), expr.is_monotonic()),
+        PartitionStrategy::RangeColumns { columns, .. } => {
+            let Some(first) = columns.first() else {
+                return Ok(None);
+            };
+            let pk_prefix_matches = columns.len() <= pk_cols.len()
+                && columns.iter().zip(&pk_cols).all(|(c, &pi)| {
+                    schema.column_index(c) == Some(pi)
+                        && !schema.columns[pi].collation.normalizes_keys()
+                        && !matches!(
+                            schema.columns[pi].data_type,
+                            simpledb_common::DataType::Enum(_)
+                        )
+                });
+            if pk_prefix_matches && columns.len() > 1 {
+                let col_dts: Vec<&simpledb_common::DataType> = columns
+                    .iter()
+                    .filter_map(|c| schema.column_index(c).map(|i| &schema.columns[i].data_type))
+                    .collect();
+                let lo_tup = (s.len() > 15)
+                    .then(|| decode_tuple_prefix(&s[15..], &col_dts).map(|(v, _)| v))
+                    .flatten();
+                let hi_tup = (e.len() > 15 && e[..15] == s[..15])
+                    .then(|| decode_tuple_prefix(&e[15..], &col_dts))
+                    .flatten();
+                if lo_tup.is_some() || hi_tup.is_some() {
+                    let lo_b = lo_tup
+                        .as_deref()
+                        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+                    let hi_b = match &hi_tup {
+                        Some((v, true)) => std::ops::Bound::Excluded(v.as_slice()),
+                        Some((v, false)) => std::ops::Bound::Included(v.as_slice()),
+                        None => std::ops::Bound::Unbounded,
+                    };
+                    let pids = part.prune_range_columns(lo_b, hi_b);
+                    return map_pids_to_groups(spec, part, pids, true);
+                }
+            }
+            (first.as_str(), pk_prefix_matches)
+        }
+        PartitionStrategy::List { columns, .. } if columns.len() == 1 => {
+            (columns[0].as_str(), false)
+        }
+        _ => return Ok(None),
+    };
+    if schema.column_index(leading_col) != Some(pk0) {
+        return Ok(None);
+    }
+    let col_dt = &pk0_col.data_type;
+    let lo_decoded = (s.len() > 15)
+        .then(|| {
+            codec::decode_datum_memcomparable(&s[15..])
+                .ok()
+                .filter(|(d, _)| datum_matches_data_type(col_dt, d))
+        })
+        .flatten();
+    let lo_val = lo_decoded.as_ref().map(|(d, _)| d.clone());
+    let (mut hi_val, mut hi_excl) = if e.len() > 15 && e[..15] == s[..15] {
+        match codec::decode_datum_memcomparable(&e[15..]) {
+            Ok((d, rem)) if datum_matches_data_type(col_dt, &d) => (Some(d), rem.is_empty()),
+            _ => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+    // Exact single-key prefix scan `[encode_row_key([v]), prefix_end(encode_row_key([v])))`
+    // where `prefix_end` mutates variable-length string/binary padding bytes: recover exact `hi = Included(v)`.
+    if hi_val.is_none()
+        && let Some((ref lv, rem)) = lo_decoded
+        && rem.is_empty()
+        && !matches!(col_dt, simpledb_common::DataType::Decimal { .. })
+        && codec::prefix_end(s).is_some_and(|pe| pe.as_ref() == e)
+    {
+        hi_val = Some(lv.clone());
+        hi_excl = false;
+    }
+    let lo_b = lo_val
+        .as_ref()
+        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Included);
+    let hi_b = match &hi_val {
+        Some(v) if hi_excl => std::ops::Bound::Excluded(v),
+        Some(v) => std::ops::Bound::Included(v),
+        None => std::ops::Bound::Unbounded,
+    };
+    let pids = part.prune_range(lo_b, hi_b);
+    map_pids_to_groups(spec, part, pids, strategy_ordered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_catalog::{ColumnDef, PartitionSpec, RangeExpr, TableSchema};
+    use simpledb_common::{Collation, DataType, Datum, native::{Backup, Identity, Mode, Node, Placement, Scheduling}};
+
+    fn test_spec() -> ClusterSpec {
+        let mut streams = BTreeMap::new();
+        streams.insert("c0".into(), [1, 2, 3]);
+        streams.insert("c1".into(), [1, 2, 3]);
+        streams.insert("c2".into(), [1, 2, 3]);
+        ClusterSpec {
+            identity: Identity {
+                cluster_uuid: Uuid::new_v4(),
+                generation: 1,
+            },
+            bootstrap_id: Uuid::new_v4(),
+            placement: Placement::PreferZone,
+            scheduling: Scheduling::default(),
+            dr: Backup {
+                root: "s3://bucket/prefix".into(),
+                mode: Mode::Balanced,
+                interval_ms: 200,
+                max_unprotected_bytes: 1 << 20,
+                reserve_disk_bytes: 1 << 20,
+            },
+            nodes: [1u64, 2, 3]
+                .into_iter()
+                .map(|id| Node {
+                    id,
+                    store_id: Uuid::new_v4(),
+                    host: format!("h{id}"),
+                    zone: None,
+                    sql: format!("http://127.0.0.1:{}", 18000 + id),
+                    internal: format!("http://127.0.0.1:{}", 19000 + id),
+                    peer_cert_sha256: None,
+                    meta: true,
+                    data: true,
+                })
+                .collect(),
+            meta: [1, 2, 3],
+            streams,
+            default_cell: "c0".into(),
+        }
+    }
+
+    fn mk_schema(cols: Vec<(&str, DataType)>, pk: Vec<&str>, part: PartitionSpec) -> TableSchema {
+        TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 10,
+            db_id: 1,
+            name: "t".into(),
+            next_col_id: (cols.len() as u16) + 1,
+            columns: cols
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, data_type))| ColumnDef {
+                    col_id: (i + 1) as u16,
+                    name: name.into(),
+                    data_type,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                })
+                .collect(),
+            primary_key: pk.into_iter().map(String::from).collect(),
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: Some(part),
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn store2_prunes_all_wave1_types_range_expr_range_columns_and_list() {
+        let spec = test_spec();
+        let cells = vec!["c0".into(), "c1".into(), "c2".into()];
+
+        // 1. Wave 1 types: MediumInt, UnsignedMediumInt, Year, DateTimeFsp(3), Time, TimeFsp(6), Binary, Varbinary, Decimal
+        let cases: Vec<(DataType, Datum, Datum, Datum, Datum)> = vec![
+            (DataType::MediumInt, Datum::Int64(100), Datum::Int64(200), Datum::Int64(110), Datum::Int64(150)),
+            (DataType::UnsignedMediumInt, Datum::UInt64(100), Datum::UInt64(200), Datum::UInt64(110), Datum::UInt64(150)),
+            (DataType::Year, Datum::Int64(2020), Datum::Int64(2025), Datum::Int64(2021), Datum::Int64(2024)),
+            (
+                DataType::DateTimeFsp(3),
+                Datum::Timestamp(1_700_000_000_000_000),
+                Datum::Timestamp(1_800_000_000_000_000),
+                Datum::Timestamp(1_710_000_000_000_000),
+                Datum::Timestamp(1_750_000_000_000_000),
+            ),
+            (
+                DataType::Time,
+                Datum::Time(3_600_000_000),
+                Datum::Time(7_200_000_000),
+                Datum::Time(4_000_000_000),
+                Datum::Time(6_000_000_000),
+            ),
+            (
+                DataType::TimeFsp(6),
+                Datum::Time(3_600_000_000),
+                Datum::Time(7_200_000_000),
+                Datum::Time(4_000_000_000),
+                Datum::Time(6_000_000_000),
+            ),
+            (
+                DataType::Binary(4),
+                Datum::Bytes(Bytes::from_static(b"bbbb")),
+                Datum::Bytes(Bytes::from_static(b"dddd")),
+                Datum::Bytes(Bytes::from_static(b"bccc")),
+                Datum::Bytes(Bytes::from_static(b"cccc")),
+            ),
+            (
+                DataType::Varbinary(8),
+                Datum::Bytes(Bytes::from_static(b"b0")),
+                Datum::Bytes(Bytes::from_static(b"d0")),
+                Datum::Bytes(Bytes::from_static(b"b5")),
+                Datum::Bytes(Bytes::from_static(b"c5")),
+            ),
+            (
+                DataType::Decimal { precision: 10, scale: 2 },
+                Datum::String("100.00".into()).cast_to(&DataType::Decimal { precision: 10, scale: 2 }).unwrap(),
+                Datum::String("200.00".into()).cast_to(&DataType::Decimal { precision: 10, scale: 2 }).unwrap(),
+                Datum::String("120.50".into()).cast_to(&DataType::Decimal { precision: 10, scale: 2 }).unwrap(),
+                Datum::String("180.75".into()).cast_to(&DataType::Decimal { precision: 10, scale: 2 }).unwrap(),
+            ),
+        ];
+        for (dt, b0, b1, q_lo, q_hi) in cases {
+            let part = PartitionSpec::new_range(
+                "k".into(),
+                vec![
+                    ("p0".into(), Some(b0)),
+                    ("p1".into(), Some(b1)),
+                    ("p2".into(), None),
+                ],
+                &cells,
+            )
+            .unwrap();
+            let schema = mk_schema(vec![("k", dt.clone())], vec!["k"], part.clone());
+            let s = codec::encode_row_key(1, 10, &[q_lo]);
+            let e = codec::encode_row_key(1, 10, &[q_hi]);
+            let (gids, disjoint) = prune_row_range_for_schema(&spec, &schema, &part, &s, &e)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected pruning for Wave 1 type {dt:?}"));
+            assert_eq!(gids, vec![3], "expected only middle shard (c1 -> group 3) for {dt:?}");
+            assert!(disjoint);
+        }
+
+        // 2. RangeExpr (YEAR(dt)): prunes Date range to single partition!
+        let part_expr = PartitionSpec::new_range_expr(
+            "dt".into(),
+            RangeExpr::Year,
+            vec![
+                ("p2023".into(), Some(Datum::Int64(2024))),
+                ("p2024".into(), Some(Datum::Int64(2025))),
+                ("pmax".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema_expr = mk_schema(vec![("dt", DataType::Date)], vec!["dt"], part_expr.clone());
+        let d2024_start = simpledb_common::types::parse_date_str("2024-01-01").unwrap();
+        let d2025_start = simpledb_common::types::parse_date_str("2025-01-01").unwrap();
+        let s = codec::encode_row_key(1, 10, &[Datum::Date(d2024_start)]);
+        let e = codec::encode_row_key(1, 10, &[Datum::Date(d2025_start)]);
+        let (gids, disjoint) =
+            prune_row_range_for_schema(&spec, &schema_expr, &part_expr, &s, &e)
+                .unwrap()
+                .unwrap();
+        assert_eq!(gids, vec![3], "YEAR(dt) [2024-01-01, 2025-01-01) must prune to p2024 (c1 -> group 3)");
+        assert!(disjoint);
+
+        // 3. RangeColumns multi-column tuple pruning
+        let part_rc = PartitionSpec::new_range_columns(
+            vec!["a".into(), "b".into()],
+            vec![
+                ("p0".into(), vec![Some(Datum::Int64(10)), Some(Datum::Int64(5))]),
+                ("p1".into(), vec![Some(Datum::Int64(20)), Some(Datum::Int64(5))]),
+                ("p2".into(), vec![None, None]),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema_rc = mk_schema(
+            vec![("a", DataType::Int), ("b", DataType::Int)],
+            vec!["a", "b"],
+            part_rc.clone(),
+        );
+        let s = codec::encode_row_key(1, 10, &[Datum::Int64(10), Datum::Int64(5)]);
+        let e = codec::encode_row_key(1, 10, &[Datum::Int64(19), Datum::Int64(1)]);
+        let (gids, disjoint) = prune_row_range_for_schema(&spec, &schema_rc, &part_rc, &s, &e)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gids, vec![3], "RANGE COLUMNS tuple must prune to p1 (c1 -> group 3)");
+        assert!(disjoint);
+
+        // 4. LIST single-column pruning (both integer range and string prefix scan!)
+        let part_list = PartitionSpec::new_list(
+            vec!["region".into()],
+            false,
+            vec![
+                ("p_us".into(), vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]], false),
+                ("p_eu".into(), vec![vec![Datum::Int64(10)], vec![Datum::Int64(20)]], false),
+                ("p_ap".into(), vec![vec![Datum::Int64(30)]], false),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema_list = mk_schema(
+            vec![("region", DataType::MediumInt)],
+            vec!["region"],
+            part_list.clone(),
+        );
+        let s = codec::encode_row_key(1, 10, &[Datum::Int64(10)]);
+        let e = codec::prefix_end(&s).unwrap();
+        let (gids, disjoint) =
+            prune_row_range_for_schema(&spec, &schema_list, &part_list, &s, &e)
+                .unwrap()
+                .unwrap();
+        assert_eq!(gids, vec![3], "LIST partition for region=10 must prune to p_eu (group 3)");
+        assert!(disjoint);
+
+        // LIST COLUMNS on VARCHAR with exact prefix_end single-key scan
+        let part_list_str = PartitionSpec::new_list(
+            vec!["code".into()],
+            true,
+            vec![
+                ("p_us".into(), vec![vec![Datum::String("us".into())]], false),
+                ("p_eu".into(), vec![vec![Datum::String("eu".into())]], false),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let schema_list_str = mk_schema(
+            vec![("code", DataType::Varchar(Some(8)))],
+            vec!["code"],
+            part_list_str.clone(),
+        );
+        let s = codec::encode_row_key(1, 10, &[Datum::String("eu".into())]);
+        let e = codec::prefix_end(&s).unwrap();
+        let (gids, _) = prune_row_range_for_schema(&spec, &schema_list_str, &part_list_str, &s, &e)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gids, vec![3], "LIST COLUMNS VARCHAR 'eu' must prune to p_eu (group 3)");
+    }
+
+    #[test]
+    fn store1_route_key_fails_closed_without_catalog_or_frame() {
+        let spec = test_spec();
+        // Verify that a partitioned key with missing placement/catalog errors out rather than returning Ok.
+        let part = PartitionSpec::new_range(
+            "id".into(),
+            vec![("p0".into(), Some(Datum::Int64(10)))],
+            &["c0".into()],
+        )
+        .unwrap();
+        let schema = mk_schema(vec![("id", DataType::BigInt)], vec!["id"], part);
+        // Key id=999 falls outside all RANGE partitions -> partition_for_pk MUST return Err (fail-closed!).
+        let out_of_range_key = codec::encode_row_key(1, 10, &[Datum::Int64(999)]);
+        let pk_bytes = &out_of_range_key[15..];
+        assert!(
+            simpledb_sql::dist_plan::partition_for_pk(&schema, pk_bytes).is_err(),
+            "fail-closed: unroutable partitioned key must error, never silently skip lock"
+        );
+        // Also verify retired placement is never returned by prune_row_range_for_schema.
+        let mut retired_part = schema.partition.clone().unwrap();
+        retired_part.placements[0].state = simpledb_catalog::PartitionState::Retired;
+        let s = codec::encode_row_key(1, 10, &[Datum::Int64(1)]);
+        let e = codec::encode_row_key(1, 10, &[Datum::Int64(5)]);
+        assert!(
+            prune_row_range_for_schema(&spec, &schema, &retired_part, &s, &e)
+                .unwrap()
+                .is_none()
+        );
     }
 }

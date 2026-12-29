@@ -27,6 +27,11 @@ use simpledb_server::{AppState, ServerOptions, native::Running, protocol::ApiErr
 use std::net::SocketAddr;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
+const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_LIST_ROUTE_HINT_BOUNDS: usize = 4096;
+
 fn allowed(path: &str) -> bool {
     matches!(
         path,
@@ -153,94 +158,9 @@ async fn route_hints(
             {
                 continue;
             }
-            let Some(ref part) = meta.schema.partition else {
-                continue;
-            };
-            let (col, strategy) = match &part.strategy {
-                simpledb_catalog::PartitionStrategy::Hash {
-                    columns,
-                    algo,
-                    num_partitions,
-                } if columns.len() == 1 => (
-                    columns[0].clone(),
-                    RouteStrategyHint::Hash {
-                        algo_mod_int: *algo == simpledb_catalog::HashAlgo::ModInt,
-                        num_partitions: *num_partitions,
-                    },
-                ),
-                simpledb_catalog::PartitionStrategy::Key {
-                    columns,
-                    num_partitions,
-                } if columns.len() == 1 => (
-                    columns[0].clone(),
-                    RouteStrategyHint::Hash {
-                        algo_mod_int: false,
-                        num_partitions: *num_partitions,
-                    },
-                ),
-                simpledb_catalog::PartitionStrategy::Range { column, ranges } => {
-                    let mut bounds = Vec::with_capacity(ranges.len());
-                    let mut max_partition = None;
-                    let mut all_i64 = true;
-                    for r in ranges {
-                        match &r.upper_bound {
-                            Some(d) => match d.as_i64() {
-                                Some(v) => bounds.push((v, r.partition_id)),
-                                None => {
-                                    all_i64 = false;
-                                    break;
-                                }
-                            },
-                            None => max_partition = Some(r.partition_id),
-                        }
-                    }
-                    if !all_i64 {
-                        continue;
-                    }
-                    bounds.sort_by_key(|&(ub, _)| ub);
-                    (
-                        column.clone(),
-                        RouteStrategyHint::Range {
-                            bounds,
-                            max_partition,
-                        },
-                    )
-                }
-                _ => continue,
-            };
-            let Some(ci) = meta.schema.column_index(&col) else {
-                continue;
-            };
-            if !matches!(
-                meta.schema.columns[ci].data_type,
-                simpledb_common::DataType::TinyInt
-                    | simpledb_common::DataType::SmallInt
-                    | simpledb_common::DataType::Int
-                    | simpledb_common::DataType::BigInt
-                    | simpledb_common::DataType::UnsignedTinyInt
-                    | simpledb_common::DataType::UnsignedSmallInt
-                    | simpledb_common::DataType::UnsignedInt
-                    | simpledb_common::DataType::UnsignedBigInt
-            ) {
-                continue;
+            if let Some(hint) = build_table_route_hint(meta) {
+                tables.push(hint);
             }
-            let unsigned_bigint = matches!(
-                meta.schema.columns[ci].data_type,
-                simpledb_common::DataType::UnsignedBigInt
-            );
-            let placements = part
-                .all_active_placements()
-                .into_iter()
-                .map(|p| (p.partition_id, p.cell_id.clone()))
-                .collect();
-            tables.push(TableRouteHint {
-                db: meta.db_name.clone(),
-                table: meta.schema.name.clone(),
-                col,
-                unsigned_bigint,
-                strategy,
-                placements,
-            });
         }
     }
     Ok(Json(RouteHints {
@@ -251,26 +171,213 @@ async fn route_hints(
     })
     .into_response())
 }
-async fn internal_locks(
-    State((cluster, lock_svc, expected_token, id)): State<(
-        Arc<Cluster>,
-        Arc<locks::LeaderLockService>,
-        String,
-        Identity,
-    )>,
-    headers: HeaderMap,
-    Json(req): Json<locks::LockRpcRequest>,
-) -> Result<Json<locks::LockRpcResponse>, StatusCode> {
-    if !bound(&headers, id) {
-        return Err(StatusCode::CONFLICT);
+fn is_hint_integer_type(dt: &simpledb_common::DataType) -> bool {
+    matches!(
+        dt,
+        simpledb_common::DataType::TinyInt
+            | simpledb_common::DataType::SmallInt
+            | simpledb_common::DataType::MediumInt
+            | simpledb_common::DataType::Int
+            | simpledb_common::DataType::BigInt
+            | simpledb_common::DataType::UnsignedTinyInt
+            | simpledb_common::DataType::UnsignedSmallInt
+            | simpledb_common::DataType::UnsignedMediumInt
+            | simpledb_common::DataType::UnsignedInt
+            | simpledb_common::DataType::UnsignedBigInt
+            | simpledb_common::DataType::Year
+    )
+}
+
+pub(crate) fn build_table_route_hint(
+    meta: &simpledb_catalog::GlobalTableMeta,
+) -> Option<TableRouteHint> {
+    let part = meta.schema.partition.as_ref()?;
+    let (col, strategy) = match &part.strategy {
+        simpledb_catalog::PartitionStrategy::Hash {
+            columns,
+            algo,
+            num_partitions,
+        } if columns.len() == 1 => (
+            columns[0].clone(),
+            RouteStrategyHint::Hash {
+                algo_mod_int: *algo == simpledb_catalog::HashAlgo::ModInt,
+                num_partitions: *num_partitions,
+            },
+        ),
+        simpledb_catalog::PartitionStrategy::Key {
+            columns,
+            num_partitions,
+        } if columns.len() == 1 => (
+            columns[0].clone(),
+            RouteStrategyHint::Hash {
+                algo_mod_int: false,
+                num_partitions: *num_partitions,
+            },
+        ),
+        simpledb_catalog::PartitionStrategy::Range { column, ranges } => {
+            let mut bounds = Vec::with_capacity(ranges.len());
+            let mut max_partition = None;
+            for r in ranges {
+                match &r.upper_bound {
+                    Some(d) => bounds.push((d.as_i64()?, r.partition_id)),
+                    None => max_partition = Some(r.partition_id),
+                }
+            }
+            bounds.sort_by_key(|&(ub, _)| ub);
+            (
+                column.clone(),
+                RouteStrategyHint::Range {
+                    bounds,
+                    max_partition,
+                },
+            )
+        }
+        simpledb_catalog::PartitionStrategy::RangeExpr {
+            column,
+            expr: simpledb_catalog::RangeExpr::Year,
+            ranges,
+        } => {
+            // Identity mapping for `YEAR(col)` when `col` is `YEAR` or integer-typed.
+            let ci = meta.schema.column_index(column)?;
+            if !is_hint_integer_type(&meta.schema.columns[ci].data_type) {
+                return None;
+            }
+            let mut bounds = Vec::with_capacity(ranges.len());
+            let mut max_partition = None;
+            for r in ranges {
+                match &r.upper_bound {
+                    Some(d) => bounds.push((d.as_i64()?, r.partition_id)),
+                    None => max_partition = Some(r.partition_id),
+                }
+            }
+            bounds.sort_by_key(|&(ub, _)| ub);
+            (
+                column.clone(),
+                RouteStrategyHint::Range {
+                    bounds,
+                    max_partition,
+                },
+            )
+        }
+        simpledb_catalog::PartitionStrategy::RangeColumns { columns, ranges }
+            if columns.len() == 1 =>
+        {
+            let mut bounds = Vec::with_capacity(ranges.len());
+            let mut max_partition = None;
+            for r in ranges {
+                match r.upper_bounds.first()? {
+                    Some(d) => bounds.push((d.as_i64()?, r.partition_id)),
+                    None => max_partition = Some(r.partition_id),
+                }
+            }
+            bounds.sort_by_key(|&(ub, _)| ub);
+            (
+                columns[0].clone(),
+                RouteStrategyHint::Range {
+                    bounds,
+                    max_partition,
+                },
+            )
+        }
+        simpledb_catalog::PartitionStrategy::List { columns, lists, .. }
+            if columns.len() == 1 =>
+        {
+            // Decompose discrete single-column integer LIST partitions into exact ascending
+            // exclusive upper-bound intervals compatible with `RouteStrategyHint::Range`.
+            let mut pairs: Vec<(i64, u32)> = Vec::new();
+            let mut default_pid = None;
+            for l in lists {
+                if l.is_default {
+                    default_pid = Some(l.partition_id);
+                }
+                for tup in &l.values {
+                    let v = tup.first()?.as_i64()?;
+                    pairs.push((v, l.partition_id));
+                }
+            }
+            if pairs.is_empty() && default_pid.is_none() {
+                return None;
+            }
+            pairs.sort_unstable_by_key(|&(v, _)| v);
+            let mut bounds: Vec<(i64, u32)> = Vec::new();
+            let mut max_partition = default_pid;
+            if let Some(dp) = default_pid {
+                let mut i = 0;
+                while i < pairs.len() {
+                    let (start_v, pid) = pairs[i];
+                    let mut end_v = start_v;
+                    while i + 1 < pairs.len()
+                        && pairs[i + 1].1 == pid
+                        && pairs[i + 1].0 == end_v.saturating_add(1)
+                    {
+                        i += 1;
+                        end_v = pairs[i].0;
+                    }
+                    // Gap before `start_v` routes to `DEFAULT`.
+                    if bounds.last().is_none_or(|&(prev_ub, _)| prev_ub < start_v) {
+                        bounds.push((start_v, dp));
+                    }
+                    if let Some(ub) = end_v.checked_add(1) {
+                        bounds.push((ub, pid));
+                    } else {
+                        max_partition = Some(pid);
+                    }
+                    if bounds.len() > MAX_LIST_ROUTE_HINT_BOUNDS {
+                        return None;
+                    }
+                    i += 1;
+                }
+            } else {
+                let mut i = 0;
+                while i < pairs.len() {
+                    let pid = pairs[i].1;
+                    let mut end_v = pairs[i].0;
+                    while i + 1 < pairs.len() && pairs[i + 1].1 == pid {
+                        i += 1;
+                        end_v = pairs[i].0;
+                    }
+                    if let Some(ub) = end_v.checked_add(1) {
+                        bounds.push((ub, pid));
+                    } else {
+                        max_partition = Some(pid);
+                    }
+                    if bounds.len() > MAX_LIST_ROUTE_HINT_BOUNDS {
+                        return None;
+                    }
+                    i += 1;
+                }
+            }
+            (
+                columns[0].clone(),
+                RouteStrategyHint::Range {
+                    bounds,
+                    max_partition,
+                },
+            )
+        }
+        _ => return None,
+    };
+    let ci = meta.schema.column_index(&col)?;
+    if !is_hint_integer_type(&meta.schema.columns[ci].data_type) {
+        return None;
     }
-    let got_tok = headers
-        .get(locks::HEADER_LOCK_TOKEN)
-        .and_then(|v| v.to_str().ok());
-    if got_tok != Some(expected_token.as_str()) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(Json(lock_svc.handle_cluster_rpc(&cluster, req).await))
+    let unsigned_bigint = matches!(
+        meta.schema.columns[ci].data_type,
+        simpledb_common::DataType::UnsignedBigInt
+    );
+    let placements = part
+        .ordered_active_placements()
+        .into_iter()
+        .map(|p| (p.partition_id, p.cell_id.clone()))
+        .collect();
+    Some(TableRouteHint {
+        db: meta.db_name.clone(),
+        table: meta.schema.name.clone(),
+        col,
+        unsigned_bigint,
+        strategy,
+        placements,
+    })
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -347,7 +454,7 @@ async fn gate(
     let path = req.uri().path().to_owned();
     let method_str = req.method().as_str().to_owned();
     if req.method() == Method::GET && path == "/v1/ready" {
-        let check = tokio::time::timeout(Duration::from_secs(2), store.tx.cluster.recovery()).await;
+        let check = tokio::time::timeout(READY_CHECK_TIMEOUT, store.tx.cluster.recovery()).await;
         if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && store.tx.cluster.accepts_sql() && r.active.is_some() && r.ready.is_some())
         {
             let resp = record_gate_reject(
@@ -374,9 +481,6 @@ async fn gate(
                     | "/ui"
             ) || path.starts_with("/ui/")))
     {
-        return identify(next.run(req).await, &hdrs);
-    }
-    if req.method() == Method::POST && path == locks::INTERNAL_LOCKS_PATH {
         return identify(next.run(req).await, &hdrs);
     }
     if !allowed(&path) {
@@ -534,19 +638,12 @@ async fn build(
         )
         .await?;
     dispatcher.bind(&app.sql())?;
-    let lock_svc = store.lock_service();
-    let lock_token = locks::internal_lock_token(&c.spec);
     let _ = stop;
     let id = c.spec.identity;
     let hdrs = IdentityHeaders::new(id);
     let extra = Router::new()
         .route("/v1/recovery/lookup", post(lookup))
         .with_state((app.clone(), id))
-        .merge(
-            Router::new()
-                .route(locks::INTERNAL_LOCKS_PATH, post(internal_locks))
-                .with_state((c.clone(), lock_svc, lock_token, id)),
-        )
         .merge(
             Router::new()
                 .route("/v1/topology/routes", get(route_hints))
@@ -638,14 +735,14 @@ pub async fn start_with_options(
         None => None,
     };
     Ok(tokio::spawn(async move {
-        let mut delay = tokio::time::interval(Duration::from_millis(250));
+        let mut delay = tokio::time::interval(STARTUP_POLL_INTERVAL);
         delay.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tries = 0;
         let (router, app, mut bg) = loop {
             tokio::select! {
                 _ = stop.changed() => {
                     if let Some(mut mh) = metrics_handle
-                        && tokio::time::timeout(Duration::from_secs(3), &mut mh).await.is_err()
+                        && tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut mh).await.is_err()
                     {
                         mh.abort();
                     }
@@ -672,7 +769,7 @@ pub async fn start_with_options(
         tls::serve_axum_with_optional_tls(listener, router, accept, stop).await;
         c.mark_sql_ready(false);
         for mut h in bg {
-            if tokio::time::timeout(Duration::from_secs(3), &mut h).await.is_err() {
+            if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut h).await.is_err() {
                 h.abort();
             }
         }
@@ -692,5 +789,128 @@ mod tests {
         assert!(allowed("/v1/query"));
         assert!(!allowed("/v1/dump"));
         assert!(!allowed("/v1/nonexistent"));
+        assert!(!allowed(locks::INTERNAL_LOCKS_PATH));
+    }
+
+    #[test]
+    fn http1_route_hints_support_mediumint_range_columns_range_expr_and_list() {
+        use simpledb_catalog::{ColumnDef, GlobalTableMeta, HashAlgo, PartitionSpec, RangeExpr, TableSchema};
+        use simpledb_common::{Collation, DataType, Datum};
+
+        let mk_meta = |dt: DataType, part: PartitionSpec| GlobalTableMeta {
+            tenant_slug: "default".into(),
+            tenant_id: 1,
+            db_name: "default".into(),
+            db_id: 1,
+            schema: TableSchema {
+                default_collation: Collation::Utf8mb4Bin,
+                table_id: 10,
+                db_id: 1,
+                name: "t".into(),
+                columns: vec![ColumnDef {
+                    col_id: 1,
+                    name: "k".into(),
+                    data_type: dt,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                }],
+                primary_key: vec!["k".into()],
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id: 2,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 4096,
+                partition: Some(part),
+                schema_version: 1,
+                partition_group: None,
+                comment: None,
+                created_at_unix: 0,
+            },
+            schema_version: 1,
+            partition_epoch: 1,
+            updated_at_ms: 0,
+            state: Default::default(),
+            index_states: Default::default(),
+        };
+        let cells = vec!["c0".into(), "c1".into()];
+
+        // MediumInt & UnsignedMediumInt HASH hints
+        for dt in [DataType::MediumInt, DataType::UnsignedMediumInt] {
+            let part = PartitionSpec::new_hash(vec!["k".into()], HashAlgo::ModInt, 4, &cells).unwrap();
+            let hint = build_table_route_hint(&mk_meta(dt.clone(), part))
+                .unwrap_or_else(|| panic!("expected route hint for {dt:?}"));
+            assert!(matches!(hint.strategy, RouteStrategyHint::Hash { algo_mod_int: true, num_partitions: 4 }));
+        }
+
+        // Single-column RangeColumns hint
+        let rc = PartitionSpec::new_range_columns(
+            vec!["k".into()],
+            vec![("p0".into(), vec![Some(Datum::Int64(100))]), ("p1".into(), vec![None])],
+            &cells,
+        )
+        .unwrap();
+        let rc_hint = build_table_route_hint(&mk_meta(DataType::MediumInt, rc)).unwrap();
+        assert_eq!(
+            rc_hint.strategy,
+            RouteStrategyHint::Range {
+                bounds: vec![(100, 0)],
+                max_partition: Some(1),
+            }
+        );
+
+        // RangeExpr YEAR on YEAR column hint
+        let re = PartitionSpec::new_range_expr(
+            "k".into(),
+            RangeExpr::Year,
+            vec![("p2024".into(), Some(Datum::Int64(2025))), ("pmax".into(), None)],
+            &cells,
+        )
+        .unwrap();
+        let re_hint = build_table_route_hint(&mk_meta(DataType::Year, re)).unwrap();
+        assert_eq!(
+            re_hint.strategy,
+            RouteStrategyHint::Range {
+                bounds: vec![(2025, 0)],
+                max_partition: Some(1),
+            }
+        );
+
+        // Single-column LIST with DEFAULT decomposes into exact exclusive upper-bound intervals
+        let list = PartitionSpec::new_list(
+            vec!["k".into()],
+            false,
+            vec![
+                ("p0".into(), vec![vec![Datum::Int64(1)], vec![Datum::Int64(10)]], false),
+                ("p1".into(), vec![vec![Datum::Int64(5)]], false),
+                ("pdef".into(), vec![], true),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let l_hint = build_table_route_hint(&mk_meta(DataType::Int, list)).unwrap();
+        let RouteStrategyHint::Range { bounds, max_partition } = l_hint.strategy else {
+            panic!("expected Range interval hint for LIST");
+        };
+        let route = |key: i64| -> Option<u32> {
+            let idx = bounds.partition_point(|&(ub, _)| ub <= key);
+            bounds.get(idx).map(|&(_, pid)| pid).or(max_partition)
+        };
+        assert_eq!(route(0), Some(2));
+        assert_eq!(route(1), Some(0));
+        assert_eq!(route(3), Some(2));
+        assert_eq!(route(5), Some(1));
+        assert_eq!(route(7), Some(2));
+        assert_eq!(route(10), Some(0));
+        assert_eq!(route(11), Some(2));
     }
 }

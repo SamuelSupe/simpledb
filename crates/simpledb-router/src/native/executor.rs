@@ -25,6 +25,9 @@ use std::{
 };
 type ParamSelectKey = (u64, String, u64, String);
 
+const SELECT_CACHE_MAX_ENTRIES: usize = 1024;
+const MAX_CACHED_SELECT_SQL_BYTES: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct NativeQueries {
     sql: OnceLock<Weak<SqlEngine>>,
@@ -35,6 +38,39 @@ impl NativeQueries {
         self.sql
             .set(Arc::downgrade(sql))
             .map_err(|_| DbError::WriterFenced)
+    }
+    fn insert_select_cache(
+        &self,
+        key: ParamSelectKey,
+        val: Option<Arc<cell_task::ParamRangeSelectTemplate>>,
+    ) {
+        if self.select_cache.len() >= SELECT_CACHE_MAX_ENTRIES {
+            // Prefer evicting stale catalog-version entries before trimming a bounded slice
+            // so hot current-version templates are preserved instead of wiping the entire cache.
+            let cur_ver = key.2;
+            let stale: Vec<ParamSelectKey> = self
+                .select_cache
+                .iter()
+                .filter(|e| e.key().2 < cur_ver)
+                .map(|e| e.key().clone())
+                .collect();
+            for sk in stale {
+                self.select_cache.remove(&sk);
+            }
+            if self.select_cache.len() >= SELECT_CACHE_MAX_ENTRIES {
+                let evict_n = (SELECT_CACHE_MAX_ENTRIES / 4).max(1);
+                let victim_keys: Vec<ParamSelectKey> = self
+                    .select_cache
+                    .iter()
+                    .take(evict_n)
+                    .map(|e| e.key().clone())
+                    .collect();
+                for vk in victim_keys {
+                    self.select_cache.remove(&vk);
+                }
+            }
+        }
+        self.select_cache.insert(key, val);
     }
 }
 tokio::task_local! {static PHYSICAL_LEAF: ();}
@@ -58,8 +94,268 @@ fn extract_db_table(default_db: &str, obj: &sqlparser::ast::ObjectName) -> DbRes
     }
 }
 
-/// Build an `EXPLAIN DISTRIBUTED` output for `inner_sql`, upgrading `DistributedJoin` to
-/// `RelPlan` so the displayed plan matches what Native Multi-Raft actually executes.
+enum NativeDispatchDecision {
+    NativePushdown {
+        plan: DistributedPlan,
+        precompiled_select: Option<cell_task::NativeSelectPushdown>,
+    },
+    StoreFallback {
+        plan_type: String,
+        detail: String,
+        referenced_tables: Vec<(String, String)>,
+    },
+    SingleCellPassthrough {
+        detail: String,
+    },
+}
+
+fn is_oltp_index_lookup(sl: &simpledb_sql::dist_plan::SortLimit) -> bool {
+    match sl.access.as_ref() {
+        Some(simpledb_sql::planner::AccessPath::IndexScan {
+            index, eq_prefix, ..
+        }) => {
+            (index.is_unique && eq_prefix.len() == index.columns.len())
+                || (sl.order_by.is_empty()
+                    && sl
+                        .limit
+                        .is_some_and(|l| sl.offset.saturating_add(l) <= 4096))
+        }
+        Some(simpledb_sql::planner::AccessPath::IndexMultiPointScan { .. }) => {
+            sl.order_by.is_empty()
+                && sl
+                    .limit
+                    .is_some_and(|l| sl.offset.saturating_add(l) <= 4096)
+        }
+        _ => false,
+    }
+}
+
+fn referenced_tables_from_stmt(
+    default_db: &str,
+    stmt: &sqlparser::ast::Statement,
+) -> Vec<(String, String)> {
+    use sqlparser::ast::visit_relations;
+    let mut out = Vec::new();
+    let _ = visit_relations(stmt, |obj| {
+        if let Ok(pair) = extract_db_table(default_db, obj)
+            && !out.contains(&pair)
+        {
+            out.push(pair);
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    out
+}
+
+/// Unified native dispatch & fallback classifier shared by BOTH `NativeQueries::dispatch()`
+/// and `explain_distributed_output()` so `EXPLAIN DISTRIBUTED` always reports the exact
+/// execution strategy used at runtime.
+fn classify_native_dispatch(
+    context: (&str, &str, &simpledb_catalog::GlobalCatalogCache),
+    raw_sql: &str,
+    parsed: &ParsedSql,
+    params: &[Datum],
+) -> DbResult<NativeDispatchDecision> {
+    let default_db = context.1;
+    let query_opt = match parsed.statements.as_slice() {
+        [sqlparser::ast::Statement::Query(q)] => Some(q),
+        _ => None,
+    };
+    let Some(mut plan) = (match simpledb_sql::plan_distributed_sql(
+        context.0, context.1, raw_sql, params, context.2,
+    ) {
+        Ok(p) => p,
+        Err(DbError::Unsupported(reason)) => {
+            let referenced_tables = parsed
+                .statements
+                .iter()
+                .flat_map(|st| referenced_tables_from_stmt(default_db, st))
+                .collect();
+            let plan_type = if query_opt.is_some() {
+                "SqlEngineStoreFallback (unified partitioned read)"
+            } else {
+                "SqlEngineStoreFallback (unified partitioned DML via Store)"
+            };
+            return Ok(NativeDispatchDecision::StoreFallback {
+                plan_type: plan_type.into(),
+                detail: format!("fallback from distributed pushdown: {reason}"),
+                referenced_tables,
+            });
+        }
+        Err(e) => return Err(e),
+    }) else {
+        return Ok(NativeDispatchDecision::SingleCellPassthrough {
+            detail: raw_sql.trim().to_owned(),
+        });
+    };
+    let Some(query) = query_opt else {
+        // Non-query statements (INSERT/UPDATE/DELETE/DDL) execute via SqlEngine over Store
+        // (which routes physical row writes across partition shards with 1PC / Async-1RTT / 2PC).
+        let desc = plan.describe();
+        let inner_type = desc
+            .first()
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("DistributedDml");
+        let inner_detail = desc
+            .get(1)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_else(|| raw_sql.trim());
+        return Ok(NativeDispatchDecision::StoreFallback {
+            plan_type: format!("SqlEngineStoreFallback ({inner_type} via Store)"),
+            detail: inner_detail.to_owned(),
+            referenced_tables: plan.referenced_tables(),
+        });
+    };
+    if matches!(plan, DistributedPlan::DistributedJoin { .. }) {
+        let bound_q = if params.is_empty() {
+            std::borrow::Cow::Borrowed(query)
+        } else {
+            let mut st = sqlparser::ast::Statement::Query(query.clone());
+            simpledb_sql::expr::bind_params(&mut st, params, &mut 0)?;
+            let sqlparser::ast::Statement::Query(bq) = st else {
+                unreachable!()
+            };
+            std::borrow::Cow::Owned(bq)
+        };
+        plan = match simpledb_sql::rel_plan::plan_relational_query(context, &bound_q) {
+            Ok(rel) => rel,
+            Err(DbError::Unsupported(reason)) => {
+                return Ok(NativeDispatchDecision::StoreFallback {
+                    plan_type: "SqlEngineStoreFallback (unified partitioned read)".into(),
+                    detail: format!("fallback from distributed pushdown: {reason}"),
+                    referenced_tables: plan.referenced_tables(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+    }
+    match &plan {
+        DistributedPlan::Relational { .. }
+        | DistributedPlan::TwoStageAgg { .. }
+        | DistributedPlan::DistributedWindow { .. } => {
+            Ok(NativeDispatchDecision::NativePushdown {
+                plan,
+                precompiled_select: None,
+            })
+        }
+        DistributedPlan::DistributedSelect {
+            meta,
+            targets,
+            sql,
+            params: sel_params,
+            sl,
+        } => {
+            if sl.lock_for_update || sl.lock_for_share {
+                let lock_kind = if sl.lock_for_update {
+                    "FOR UPDATE"
+                } else {
+                    "FOR SHARE"
+                };
+                return Ok(NativeDispatchDecision::StoreFallback {
+                    plan_type: "SqlEngineStoreFallback (locking read via Store)".into(),
+                    detail: format!(
+                        "{} {lock_kind} executes via SqlEngine over Store with leader-coordinated row locks",
+                        meta.schema.name
+                    ),
+                    referenced_tables: plan.referenced_tables(),
+                });
+            }
+            let is_oltp_pk_point = targets.len() == 1
+                && matches!(
+                    sl.access,
+                    Some(simpledb_sql::planner::AccessPath::PkPointGet { .. })
+                );
+            if is_oltp_pk_point {
+                return Ok(NativeDispatchDecision::StoreFallback {
+                    plan_type: "SinglePartitionRead (OLTP PointGet via Store)".into(),
+                    detail: format!(
+                        "{} -> {} ({}) via SqlEngine/Store fast PK point-get",
+                        meta.schema.name, targets[0].name, targets[0].cell_id
+                    ),
+                    referenced_tables: plan.referenced_tables(),
+                });
+            }
+            if is_oltp_index_lookup(sl) {
+                return Ok(NativeDispatchDecision::StoreFallback {
+                    plan_type: "SqlEngineStoreFallback (OLTP index lookup via Store)".into(),
+                    detail: format!(
+                        "{} bounded/unique index lookup via SqlEngine over Store",
+                        meta.schema.name
+                    ),
+                    referenced_tables: plan.referenced_tables(),
+                });
+            }
+            let precompiled_select =
+                match cell_task::try_build_select_cell_task(&meta.schema, sql, sel_params, sl) {
+                    Ok(pd) => pd,
+                    Err(DbError::Unsupported(reason)) => {
+                        return Ok(NativeDispatchDecision::StoreFallback {
+                            plan_type: "SqlEngineStoreFallback (unified partitioned read)".into(),
+                            detail: format!("fallback from cell_task pushdown: {reason}"),
+                            referenced_tables: plan.referenced_tables(),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
+            if targets.is_empty() || precompiled_select.is_some() {
+                Ok(NativeDispatchDecision::NativePushdown {
+                    plan,
+                    precompiled_select,
+                })
+            } else {
+                Ok(NativeDispatchDecision::StoreFallback {
+                    plan_type: "SqlEngineStoreFallback (unified partitioned read)".into(),
+                    detail: format!(
+                        "{} SELECT not eligible for cell_task pushdown; executes via SqlEngine over Store",
+                        meta.schema.name
+                    ),
+                    referenced_tables: plan.referenced_tables(),
+                })
+            }
+        }
+        _ => {
+            let desc = plan.describe();
+            let inner_type = desc
+                .first()
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("StoreFallback");
+            let inner_detail = desc
+                .get(1)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or_else(|| raw_sql.trim());
+            Ok(NativeDispatchDecision::StoreFallback {
+                plan_type: format!("SqlEngineStoreFallback ({inner_type})"),
+                detail: inner_detail.to_owned(),
+                referenced_tables: plan.referenced_tables(),
+            })
+        }
+    }
+}
+
+/// Build `SHOW PARTITIONS` rows in logical partition order, hiding `Retired` placements
+/// and returning clean empty rows for unpartitioned tables (never `WriterFenced`).
+pub(crate) fn show_partitions_rows(
+    spec: Option<&simpledb_catalog::PartitionSpec>,
+) -> Vec<Row> {
+    let Some(p) = spec else {
+        return Vec::new();
+    };
+    p.ordered_active_placements()
+        .into_iter()
+        .map(|r| {
+            vec![
+                Datum::Int64(r.partition_id.into()),
+                Datum::String(r.name.clone()),
+                Datum::String(r.cell_id.clone()),
+                Datum::String(format!("{:?}", r.state)),
+                Datum::Int64(p.epoch as i64),
+            ]
+        })
+        .collect()
+}
+
+/// Build an `EXPLAIN DISTRIBUTED` output for `inner_sql` using the exact same
+/// `classify_native_dispatch` logic as `NativeQueries::dispatch()`.
 fn explain_distributed_output(
     t: &TenantContext,
     default_db: &str,
@@ -77,78 +373,33 @@ fn explain_distributed_output(
             "nested EXPLAIN DISTRIBUTED is not supported".into(),
         ));
     }
-    let is_query = matches!(
-        inner_parsed.statements.as_slice(),
-        [sqlparser::ast::Statement::Query(_)]
-    );
     let context = (&*t.tenant_slug, default_db, global);
-    let summary: Vec<(String, String)> = match simpledb_sql::plan_distributed_sql(
-        context.0, context.1, inner_sql, params, context.2,
-    ) {
-        Ok(Some(mut plan)) => {
-            if matches!(plan, DistributedPlan::DistributedJoin { .. })
-                && let [sqlparser::ast::Statement::Query(query)] = inner_parsed.statements.as_slice()
-            {
-                let bound_q = if params.is_empty() {
-                    std::borrow::Cow::Borrowed(query)
-                } else {
-                    let mut st = sqlparser::ast::Statement::Query(query.clone());
-                    simpledb_sql::expr::bind_params(&mut st, params, &mut 0)?;
-                    let sqlparser::ast::Statement::Query(bq) = st else {
-                        unreachable!()
-                    };
-                    std::borrow::Cow::Owned(bq)
-                };
-                match simpledb_sql::rel_plan::plan_relational_query(context, &bound_q) {
-                    Ok(rel) => plan = rel,
-                    Err(DbError::Unsupported(reason)) => {
-                        for (db, name) in plan.referenced_tables() {
-                            t.check_privilege(&db, Some(&name), Privilege::Select)?;
-                        }
-                        let mut out = ExecutionOutput::empty_ok(ts);
-                        out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
-                            .into_iter()
-                            .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
-                            .collect();
-                        out.rows = vec![
-                            vec![
-                                Datum::String("plan_type".into()),
-                                Datum::String("SqlEngineStoreFallback (unified partitioned read)".into()),
-                            ],
-                            vec![
-                                Datum::String("detail".into()),
-                                Datum::String(format!("fallback from distributed pushdown: {reason}")),
-                            ],
-                        ];
-                        return Ok(out);
-                    }
-                    Err(e) => return Err(e),
+    let summary: Vec<(String, String)> =
+        match classify_native_dispatch(context, inner_sql, &inner_parsed, params)? {
+            NativeDispatchDecision::NativePushdown { plan, .. } => {
+                for (db, name) in plan.referenced_tables() {
+                    t.check_privilege(&db, Some(&name), Privilege::Select)?;
                 }
+                plan.describe()
             }
-            for (db, name) in plan.referenced_tables() {
-                t.check_privilege(&db, Some(&name), Privilege::Select)?;
+            NativeDispatchDecision::StoreFallback {
+                plan_type,
+                detail,
+                referenced_tables,
+            } => {
+                for (db, name) in referenced_tables {
+                    t.check_privilege(&db, Some(&name), Privilege::Select)?;
+                }
+                vec![("plan_type".into(), plan_type), ("detail".into(), detail)]
             }
-            plan.describe()
-        }
-        Ok(None) => vec![
-            (
-                "plan_type".into(),
-                "SingleCellPassthrough (non-partitioned fast-path)".into(),
-            ),
-            ("detail".into(), inner_sql.trim().to_owned()),
-        ],
-        Err(DbError::Unsupported(reason)) if is_query => vec![
-            (
-                "plan_type".into(),
-                "SqlEngineStoreFallback (unified partitioned read)".into(),
-            ),
-            (
-                "detail".into(),
-                format!("fallback from distributed pushdown: {reason}"),
-            ),
-        ],
-        Err(e) => return Err(e),
-    };
+            NativeDispatchDecision::SingleCellPassthrough { detail } => vec![
+                (
+                    "plan_type".into(),
+                    "SingleCellPassthrough (non-partitioned fast-path)".into(),
+                ),
+                ("detail".into(), detail),
+            ],
+        };
     let mut out = ExecutionOutput::empty_ok(ts);
     out.columns = [("property", "VARCHAR"), ("value", "VARCHAR")]
         .into_iter()
@@ -230,7 +481,7 @@ impl DistributedQuery for NativeQueries {
             && opts.tx_id.is_none()
             && f.is_lazy()
             && !params.is_empty()
-            && raw.len() <= 4096
+            && raw.len() <= MAX_CACHED_SELECT_SQL_BYTES
             && matches!(parsed.statements.as_slice(), [sqlparser::ast::Statement::Query(_)])
             && let Some(cat) = f.cached_catalog()
             && !cat.global.is_empty_fast()
@@ -312,16 +563,11 @@ impl DistributedQuery for NativeQueries {
         if let Some(ExtendedCommand::ShowPartitions { database, table }) = &parsed.extended {
             let db = database.as_ref().unwrap_or(&opts.database);
             t.check_privilege(db, Some(table), Privilege::Select)?;
-            let meta = state
-                .cat
-                .global
-                .get_cached(&t.tenant_slug, db, table)
-                .ok_or_else(|| DbError::TableNotFound(table.clone()))?;
-            let p = meta
-                .schema
-                .partition
-                .as_ref()
-                .ok_or(DbError::WriterFenced)?;
+            let Some(meta) = state.cat.global.get_cached(&t.tenant_slug, db, table) else {
+                // Unpartitioned or temporary table (or nonexistent table): let SqlEngine resolve
+                // via CatalogManager / session temp tables and return empty rows or TableNotFound.
+                return Ok(None);
+            };
             let mut out = ExecutionOutput::empty_ok(state.snap.ts);
             out.columns = [
                 ("partition_id", "INT"),
@@ -333,19 +579,7 @@ impl DistributedQuery for NativeQueries {
             .into_iter()
             .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
             .collect();
-            out.rows = p
-                .placements
-                .iter()
-                .map(|r| {
-                    vec![
-                        Datum::Int64(r.partition_id.into()),
-                        Datum::String(r.name.clone()),
-                        Datum::String(r.cell_id.clone()),
-                        Datum::String(format!("{:?}", r.state)),
-                        Datum::Int64(p.epoch as i64),
-                    ]
-                })
-                .collect();
+            out.rows = show_partitions_rows(meta.schema.partition.as_ref());
             return Ok(Some(out));
         }
         if let Some(ExtendedCommand::ExplainDistributed { inner_sql }) = &parsed.extended {
@@ -407,13 +641,13 @@ impl DistributedQuery for NativeQueries {
             }
             return Ok(None);
         }
-        let [sqlparser::ast::Statement::Query(query)] = parsed.statements.as_slice() else {
+        let [sqlparser::ast::Statement::Query(_)] = parsed.statements.as_slice() else {
             return Ok(None);
         };
         if state.cat.global.is_empty_fast() {
             return Ok(None);
         }
-        let cache_key = (!params.is_empty() && raw.len() <= 4096)
+        let cache_key = (!params.is_empty() && raw.len() <= MAX_CACHED_SELECT_SQL_BYTES)
             .then(|| (t.tenant_id, opts.database.to_ascii_lowercase(), state.cat.version, raw.to_owned()));
         if let Some(ref key) = cache_key
             && let Some(entry) = self.select_cache.get(key)
@@ -455,102 +689,15 @@ impl DistributedQuery for NativeQueries {
             return Ok(Some(result));
         }
         let context = (&*t.tenant_slug, &*opts.database, state.cat.global.as_ref());
-        let Some(mut plan) = (match simpledb_sql::plan_distributed_sql(
-            context.0, context.1, raw, params, context.2,
-        ) {
-            Ok(p) => p,
-            Err(DbError::Unsupported(reason)) => {
-                tracing::debug!(
-                    %reason,
-                    "falling back partitioned query from dist_plan to SqlEngine over Store"
-                );
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        }) else {
-            return Ok(None);
-        };
-        if matches!(plan, DistributedPlan::DistributedJoin { .. }) {
-            let bound_q = if params.is_empty() {
-                std::borrow::Cow::Borrowed(query)
-            } else {
-                let mut st = sqlparser::ast::Statement::Query(query.clone());
-                simpledb_sql::expr::bind_params(&mut st, params, &mut 0)?;
-                let sqlparser::ast::Statement::Query(bq) = st else {
-                    unreachable!()
-                };
-                std::borrow::Cow::Owned(bq)
-            };
-            plan = match simpledb_sql::rel_plan::plan_relational_query(context, &bound_q) {
-                Ok(rel) => rel,
-                Err(DbError::Unsupported(reason)) => {
-                    tracing::debug!(
-                        %reason,
-                        "falling back partitioned join query from rel_plan to SqlEngine over Store"
-                    );
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            };
-        }
-        let mut precompiled_select: Option<cell_task::NativeSelectPushdown> = None;
-        let native_dispatchable = match &plan {
-            DistributedPlan::Relational { .. }
-            | DistributedPlan::TwoStageAgg { .. }
-            | DistributedPlan::DistributedWindow { .. } => true,
-            DistributedPlan::DistributedSelect {
-                meta,
-                targets,
-                sql,
-                params: sel_params,
-                sl,
-            } => {
-                // Keep OLTP single-shard PK point reads and bounded/unique secondary index
-                // lookups on `SqlEngine`/`Store` (global secondary index on 1 shard + batched
-                // `multi_get` base rows, avoiding 12-shard full table scans).
-                let is_oltp_pk_point = targets.len() == 1
-                    && matches!(
-                        sl.access,
-                        Some(simpledb_sql::planner::AccessPath::PkPointGet { .. })
-                    );
-                let is_oltp_index = match sl.access.as_ref() {
-                    Some(simpledb_sql::planner::AccessPath::IndexScan {
-                        index, eq_prefix, ..
-                    }) => {
-                        (index.is_unique && eq_prefix.len() == index.columns.len())
-                            || (sl.order_by.is_empty()
-                                && sl
-                                    .limit
-                                    .is_some_and(|l| sl.offset.saturating_add(l) <= 4096))
-                    }
-                    Some(simpledb_sql::planner::AccessPath::IndexMultiPointScan { .. }) => {
-                        sl.order_by.is_empty()
-                            && sl
-                                .limit
-                                .is_some_and(|l| sl.offset.saturating_add(l) <= 4096)
-                    }
-                    _ => false,
-                };
-                if !sl.lock_for_update && !sl.lock_for_share && !is_oltp_pk_point && !is_oltp_index
-                {
-                    precompiled_select = match cell_task::try_build_select_cell_task(
-                        &meta.schema,
-                        sql,
-                        sel_params,
-                        sl,
-                    ) {
-                        Ok(pd) => pd,
-                        Err(DbError::Unsupported(reason)) => {
-                            tracing::debug!(
-                                %reason,
-                                "falling back partitioned SELECT from cell_task to SqlEngine over Store"
-                            );
-                            return Ok(None);
-                        }
-                        Err(e) => return Err(e),
-                    };
+        let (plan, precompiled_select) =
+            match classify_native_dispatch(context, raw, parsed, params)? {
+                NativeDispatchDecision::NativePushdown {
+                    plan,
+                    precompiled_select,
+                } => {
                     if let Some(ref key) = cache_key
                         && !self.select_cache.contains_key(key)
+                        && let DistributedPlan::DistributedSelect { meta, sl, .. } = &plan
                     {
                         let compiled = precompiled_select.as_ref().and_then(|pd| {
                             matches!(
@@ -561,21 +708,19 @@ impl DistributedQuery for NativeQueries {
                             .flatten()
                             .map(Arc::new)
                         });
-                        if self.select_cache.len() >= 1024 {
-                            self.select_cache.clear();
-                        }
-                        self.select_cache.insert(key.clone(), compiled);
+                        self.insert_select_cache(key.clone(), compiled);
                     }
-                    targets.is_empty() || precompiled_select.is_some()
-                } else {
-                    false
+                    (plan, precompiled_select)
                 }
-            }
-            _ => false,
-        };
-        if !native_dispatchable {
-            return Ok(None);
-        }
+                NativeDispatchDecision::StoreFallback { detail, .. } => {
+                    tracing::debug!(
+                        %detail,
+                        "falling back partitioned query to SqlEngine over Store"
+                    );
+                    return Ok(None);
+                }
+                NativeDispatchDecision::SingleCellPassthrough { .. } => return Ok(None),
+            };
         for (db, name) in plan.referenced_tables() {
             t.check_privilege(&db, Some(&name), Privilege::Select)?;
         }
@@ -1626,5 +1771,84 @@ mod tests {
             ),
             Err(DbError::SyntaxError(_))
         ));
+
+        // 6. EXEC-1: FOR UPDATE / FOR SHARE truthfully report SqlEngineStoreFallback (locking read),
+        //    OLTP point-get reports Store point-get, and DML UPDATE works cleanly (never Unsupported error!).
+        let out_fu = explain_distributed_output(
+            &t,
+            "default",
+            "SELECT * FROM orders WHERE id = 42 FOR UPDATE",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert!(
+            out_fu.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SqlEngineStoreFallback"),
+            "FOR UPDATE must report Store fallback: {:?}",
+            out_fu.rows
+        );
+        assert!(
+            out_fu.rows[1][1].as_str().unwrap().contains("FOR UPDATE"),
+            "{:?}",
+            out_fu.rows
+        );
+
+        let out_upd = explain_distributed_output(
+            &t,
+            "default",
+            "UPDATE orders SET amount = 1 WHERE id = 42",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap();
+        assert!(
+            out_upd.rows[0][1]
+                .as_str()
+                .unwrap()
+                .contains("SqlEngineStoreFallback"),
+            "DML UPDATE must report Store execution strategy: {:?}",
+            out_upd.rows
+        );
+    }
+
+    #[test]
+    fn exec1_show_partitions_hides_retired_orders_logically_and_handles_unpartitioned() {
+        use simpledb_catalog::PartitionState;
+        // 1. Unpartitioned returns clean empty rows (never WriterFenced!).
+        assert!(show_partitions_rows(None).is_empty());
+
+        // 2. Partitioned table after SPLIT PARTITION + Retired placement: hides Retired & keeps logical order!
+        let cells = vec!["c1".into(), "c2".into()];
+        let mut spec = PartitionSpec::new_range(
+            "id".into(),
+            vec![
+                ("p0".into(), Some(Datum::Int64(100))),
+                ("p1".into(), Some(Datum::Int64(200))),
+                ("pmax".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        spec.split_range_partition("p0", Datum::Int64(50), "p0_a".into(), "p0_b".into(), "c2".into())
+            .unwrap();
+        // Mark an extra Retired placement to prove SHOW PARTITIONS excludes it.
+        spec.placements.push(simpledb_catalog::PartitionPlacement {
+            partition_id: 99,
+            name: "p_retired".into(),
+            cell_id: "c1".into(),
+            state: PartitionState::Retired,
+        });
+        let rows = show_partitions_rows(Some(&spec));
+        let names: Vec<&str> = rows.iter().map(|r| r[1].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec!["p0_a", "p0_b", "p1", "pmax"],
+            "SHOW PARTITIONS must hide Retired placements and iterate in logical range order"
+        );
     }
 }

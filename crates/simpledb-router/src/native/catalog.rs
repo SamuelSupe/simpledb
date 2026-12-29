@@ -13,6 +13,9 @@ use simpledb_sql::{
 };
 use std::collections::HashMap;
 
+/// Maximum number of retained historical versions for high-churn metadata slots (`seq/`, `jpath/`, `idem/`).
+const MAX_CHURN_SLOT_VERSIONS: usize = 32;
+
 /// Partition DDL mutations (`ADD PARTITION`, `DROP PARTITION`, `TRUNCATE PARTITION`) applied
 /// atomically to a partitioned table's logical `GlobalTableMeta` in Meta-Raft.
 #[derive(Clone, Debug)]
@@ -117,9 +120,50 @@ impl Draft {
                     } => PartitionSpec::new_key(columns, num_partitions, cells)?,
                     ParsedPartitionKind::Range { column, ranges } => {
                         if let Some((expr_kind, inner_col)) = RangeExpr::parse_column_expr(&column) {
-                            let _ci = schema
+                            let ci = schema
                                 .column_index(&inner_col)
                                 .ok_or_else(|| DbError::ColumnNotFound(inner_col.clone()))?;
+                            let inner_dt = &schema.columns[ci].data_type;
+                            let compatible = match expr_kind {
+                                RangeExpr::Year => matches!(
+                                    inner_dt,
+                                    simpledb_common::DataType::Date
+                                        | simpledb_common::DataType::DateTime
+                                        | simpledb_common::DataType::DateTimeFsp(_)
+                                        | simpledb_common::DataType::Timestamp
+                                        | simpledb_common::DataType::TimestampFsp(_)
+                                        | simpledb_common::DataType::Year
+                                        | simpledb_common::DataType::TinyInt
+                                        | simpledb_common::DataType::SmallInt
+                                        | simpledb_common::DataType::MediumInt
+                                        | simpledb_common::DataType::Int
+                                        | simpledb_common::DataType::BigInt
+                                        | simpledb_common::DataType::UnsignedTinyInt
+                                        | simpledb_common::DataType::UnsignedSmallInt
+                                        | simpledb_common::DataType::UnsignedMediumInt
+                                        | simpledb_common::DataType::UnsignedInt
+                                        | simpledb_common::DataType::UnsignedBigInt
+                                ),
+                                RangeExpr::Month
+                                | RangeExpr::ToDays
+                                | RangeExpr::ToSeconds
+                                | RangeExpr::UnixTimestamp => matches!(
+                                    inner_dt,
+                                    simpledb_common::DataType::Date
+                                        | simpledb_common::DataType::DateTime
+                                        | simpledb_common::DataType::DateTimeFsp(_)
+                                        | simpledb_common::DataType::Timestamp
+                                        | simpledb_common::DataType::TimestampFsp(_)
+                                ),
+                            };
+                            if !compatible {
+                                return Err(DbError::SemanticError(format!(
+                                    "partition expression {} cannot be applied to column '{}' of type {}",
+                                    expr_kind.sql_name(),
+                                    inner_col,
+                                    inner_dt
+                                )));
+                            }
                             let int_col = simpledb_catalog::ColumnDef {
                                 col_id: 0,
                                 name: inner_col.clone(),
@@ -729,8 +773,10 @@ impl Catalog {
             entry.versions.push((ts, v));
             // Cap high-churn sequence, jpath & idempotency slot version history to prevent unbounded
             // Meta-Raft definition growth (table/DDL keys preserve full history for AS OF queries).
-            if (sequence(&key) || jpath(&key) || codec::is_idem_key(&key)) && entry.versions.len() > 32 {
-                let drop_n = entry.versions.len() - 32;
+            if (sequence(&key) || jpath(&key) || codec::is_idem_key(&key))
+                && entry.versions.len() > MAX_CHURN_SLOT_VERSIONS
+            {
+                let drop_n = entry.versions.len() - MAX_CHURN_SLOT_VERSIONS;
                 entry.versions.drain(..drop_n);
             }
             if deltas
@@ -1167,5 +1213,38 @@ mod tests {
         let cat6 = Catalog::apply_deltas(6, [def_y], Some(&cat5)).unwrap();
         let ddl_y = cat6.show_create_table_sql(tid, "default", "events_y", None).unwrap();
         assert!(ddl_y.contains("PARTITION BY RANGE (YEAR(`created_at`))"), "{ddl_y}");
+
+        // RCAT-1: RangeExpr on incompatible column type (e.g. VARCHAR) MUST be rejected at CREATE TABLE!
+        let mut bad_tbl = mk_table(1, 79, "bad_expr");
+        bad_tbl.columns[0].name = "s".into();
+        bad_tbl.columns[0].data_type = DataType::Varchar(Some(32));
+        bad_tbl.primary_key = vec!["s".into()];
+        let bad_key = codec::encode_table_key(tid, 1, "bad_expr");
+        let bad_draft = Draft {
+            slug: "default".into(),
+            tenant_id: tid,
+            db: "default".into(),
+            table: "bad_expr".into(),
+            spec: DraftSpec::Standard(ParsedPartitionClause {
+                kind: ParsedPartitionKind::Range {
+                    column: "YEAR(s)".into(),
+                    ranges: vec![("p0".into(), Some("2025".into()))],
+                },
+                partition_group: None,
+            }),
+        };
+        let bad_res = cat6.change(
+            vec![WriteOp::Put {
+                key: bad_key,
+                value: Bytes::from(serde_json::to_vec(&bad_tbl).unwrap()),
+            }],
+            70,
+            &cells,
+            Some(bad_draft),
+        );
+        assert!(
+            matches!(bad_res, Err(DbError::SemanticError(_))),
+            "RCAT-1: YEAR(VARCHAR) must fail at CREATE TABLE, got {bad_res:?}"
+        );
     }
 }

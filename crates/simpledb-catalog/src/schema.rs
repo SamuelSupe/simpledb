@@ -113,6 +113,15 @@ impl ColumnDef {
         collation_name() -> &'static str => if self.collation == Collation::Utf8mb4Bin && !matches!(self.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) { "utf8mb4_bin" } else { self.collation.sql_name() };
         sql_type() -> String => self.declared_type.clone().unwrap_or_else(|| self.data_type.to_string());
     }
+    /// MySQL-accurate column collation: `Some(collation)` for string/enum types,
+    /// `Some("binary")` for `BINARY`/`VARBINARY`/`BLOB`, and `None` for non-string/non-binary types.
+    pub fn sql_collation_name(&self) -> Option<&'static str> {
+        match self.data_type {
+            DataType::Varchar(_) | DataType::Text | DataType::Enum(_) => Some(self.collation.sql_name()),
+            DataType::Binary(_) | DataType::Varbinary(_) | DataType::Blob => Some("binary"),
+            _ => None,
+        }
+    }
 }
 
 fn q_ident(s: &str) -> String { format!("`{}`", s.replace('`', "``")) }
@@ -139,6 +148,7 @@ impl TableSchema {
         show_create_table_without_fks() -> String => self.show_create_table_opts_ext(false, None);
         show_add_foreign_key_ddls() -> Vec<String> => self.foreign_keys.iter().map(|fk| format!("ALTER TABLE {} ADD {}", q_ident(&self.name), fmt_fk(fk))).collect();
         partition_info_rows() -> Vec<crate::partition::PartitionInfoRow> => self.partition.as_ref().map_or_else(Vec::new, crate::partition::PartitionSpec::info_rows);
+        partition_info_rows_with_stats(stats: &HashMap<u32, (u64, u64)>) -> Vec<crate::partition::PartitionInfoRow> => self.partition.as_ref().map_or_else(Vec::new, |p| p.info_rows_with_stats(stats));
     }
     fn show_create_table_opts_ext(&self, include_fks: bool, auto_increment: Option<u64>) -> String {
         let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| {
@@ -327,5 +337,31 @@ mod tests {
         assert_eq!(info[0].partition_ordinal_position, 1);
         assert_eq!(info[0].partition_method, "HASH");
         assert_eq!(info[0].partition_expression, "`id`");
+    }
+
+    #[test]
+    fn schema1_sql_collation_name_matches_mysql_semantics() {
+        let mk = |dt: DataType, coll: Collation| ColumnDef {
+            col_id: 1,
+            name: "c".into(),
+            data_type: dt,
+            declared_type: None,
+            nullable: true,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            generated: None,
+            collation: coll,
+            comment: None,
+        };
+        assert_eq!(mk(DataType::Int, Collation::Utf8mb4Bin).sql_collation_name(), None);
+        assert_eq!(mk(DataType::BigInt, Collation::Utf8mb4Bin).sql_collation_name(), None);
+        assert_eq!(mk(DataType::Date, Collation::Utf8mb4Bin).sql_collation_name(), None);
+        assert_eq!(mk(DataType::Decimal { precision: 10, scale: 2 }, Collation::Utf8mb4Bin).sql_collation_name(), None);
+        assert_eq!(mk(DataType::Binary(16), Collation::Utf8mb4Bin).sql_collation_name(), Some("binary"));
+        assert_eq!(mk(DataType::Varbinary(32), Collation::Utf8mb4Bin).sql_collation_name(), Some("binary"));
+        assert_eq!(mk(DataType::Blob, Collation::Utf8mb4Bin).sql_collation_name(), Some("binary"));
+        assert_eq!(mk(DataType::Varchar(Some(64)), Collation::MysqlGeneralCi).sql_collation_name(), Some("utf8mb4_general_ci"));
+        assert_eq!(mk(DataType::Text, Collation::Utf8mb4GeneralCi).sql_collation_name(), Some("utf8mb4_0900_ai_ci"));
     }
 }

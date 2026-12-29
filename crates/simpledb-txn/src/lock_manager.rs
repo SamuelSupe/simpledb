@@ -36,6 +36,14 @@ pub trait DistributedLockClient: Send + Sync {
         tx_id: TxId,
         keys: Vec<Bytes>,
     ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>>;
+    fn downgrade<'a>(
+        &'a self,
+        _tx_id: TxId,
+        _key: Bytes,
+        _to_mode: LockMode,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Bridges `StorageEngine`'s distributed row lock hooks into `LockManager`.
@@ -81,6 +89,19 @@ impl DistributedLockClient for StorageEngineLockClient {
         keys: Vec<Bytes>,
     ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
         Box::pin(async move { self.engine.release_distributed_row_locks(tx_id, keys).await })
+    }
+    fn downgrade<'a>(
+        &'a self,
+        tx_id: TxId,
+        key: Bytes,
+        to_mode: LockMode,
+    ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+        let exclusive = to_mode == LockMode::Exclusive;
+        Box::pin(async move {
+            self.engine
+                .downgrade_distributed_row_lock(tx_id, key, exclusive)
+                .await
+        })
     }
 }
 #[inline]
@@ -210,6 +231,7 @@ pub struct LockManager {
     wait_graph: Mutex<WaitGraph>,
     waiter_key: DashMap<TxId, Bytes>,
     remote: Option<Arc<dyn DistributedLockClient>>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 impl LockManager {
     pub fn new() -> Self {
@@ -218,6 +240,7 @@ impl LockManager {
             wait_graph: Mutex::default(),
             waiter_key: DashMap::new(),
             remote: None,
+            runtime_handle: None,
         }
     }
     pub fn with_distributed(remote: Arc<dyn DistributedLockClient>) -> Self {
@@ -226,11 +249,75 @@ impl LockManager {
             wait_graph: Mutex::default(),
             waiter_key: DashMap::new(),
             remote: Some(remote),
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
         }
     }
     #[inline]
     pub fn has_distributed(&self) -> bool {
         self.remote.is_some()
+    }
+    fn dispatch_remote_release(&self, tx_id: TxId, keys: Vec<Bytes>) {
+        let Some(ref remote) = self.remote else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let remote = remote.clone();
+        if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.clone())
+        {
+            handle.spawn(async move {
+                if let Err(e) = remote.release(tx_id, keys).await {
+                    tracing::warn!(%tx_id, %e, "distributed lock async release failed");
+                }
+            });
+        } else {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    if let Err(e) = rt.block_on(remote.release(tx_id, keys)) {
+                        tracing::warn!(%tx_id, %e, "distributed lock fallback release failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%tx_id, %e, "failed to create fallback Tokio runtime for distributed lock release");
+                }
+            }
+        }
+    }
+    fn dispatch_remote_downgrade(&self, tx_id: TxId, key: Bytes, to_mode: LockMode) {
+        let Some(ref remote) = self.remote else {
+            return;
+        };
+        let remote = remote.clone();
+        if let Some(handle) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.clone())
+        {
+            handle.spawn(async move {
+                if let Err(e) = remote.downgrade(tx_id, key, to_mode).await {
+                    tracing::warn!(%tx_id, %e, "distributed lock async downgrade failed");
+                }
+            });
+        } else {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    if let Err(e) = rt.block_on(remote.downgrade(tx_id, key, to_mode)) {
+                        tracing::warn!(%tx_id, %e, "distributed lock fallback downgrade failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%tx_id, %e, "failed to create fallback Tokio runtime for distributed lock downgrade");
+                }
+            }
+        }
     }
     fn release_local_all(&self, tx_id: TxId, keys: &[Bytes]) {
         if keys.len() <= 2 {
@@ -272,28 +359,41 @@ impl LockManager {
         pub fn try_lock(tx_id: TxId, key: Bytes, mode: LockMode) -> bool => {
             self.try_lock_local_returning_prev(tx_id, key, mode).is_some()
         };
-        pub fn downgrade(tx_id: TxId, key: &Bytes, to_mode: LockMode) => self.with_entry(key, false, |e| if e.holder_mode(tx_id).is_some() { e.set_holder(tx_id, to_mode); });
+        pub fn downgrade(tx_id: TxId, key: &Bytes, to_mode: LockMode) => {
+            self.with_entry(key, false, |e| if e.holder_mode(tx_id).is_some() { e.set_holder(tx_id, to_mode); });
+            self.dispatch_remote_downgrade(tx_id, key.clone(), to_mode);
+        };
+        pub async fn downgrade_async(tx_id: TxId, key: &Bytes, to_mode: LockMode) -> () => {
+            if let Some(ref remote) = self.remote
+                && let Err(e) = remote.downgrade(tx_id, key.clone(), to_mode).await
+            {
+                tracing::warn!(%tx_id, %e, "distributed lock downgrade failed");
+            }
+            self.with_entry(key, false, |e| if e.holder_mode(tx_id).is_some() { e.set_holder(tx_id, to_mode); });
+        };
         pub fn abort_waiters(tx_id: TxId) => if let Some((_, k)) = self.waiter_key.remove(&tx_id) { self.with_entry(&k, true, |e| self.remove_waiter(e, tx_id, true)); };
         pub fn held_entry_count() -> usize => self.shards.iter().map(|s| s.lock().len()).sum();
         pub fn deadlocks_total() -> u64 => self.wait_graph.lock().deadlocks_total;
         pub fn recent_deadlocks() -> Vec<DeadlockRecord> => self.wait_graph.lock().deadlocks.iter().cloned().collect();
         pub fn release_all(tx_id: TxId, keys: &[Bytes]) => {
             self.release_local_all(tx_id, keys);
-            if let Some(ref remote) = self.remote && !keys.is_empty() && let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let remote = remote.clone();
-                let owned = keys.to_vec();
-                handle.spawn(async move { let _ = remote.release(tx_id, owned).await; });
+            if !keys.is_empty() {
+                self.dispatch_remote_release(tx_id, keys.to_vec());
             }
         };
         pub fn release_local_only(tx_id: TxId, keys: &[Bytes]) => self.release_local_all(tx_id, keys);
         pub async fn release_remote_only_async(tx_id: TxId, keys: &[Bytes]) -> () => {
-            if let Some(ref remote) = self.remote && !keys.is_empty() {
-                let _ = remote.release(tx_id, keys.to_vec()).await;
+            if let Some(ref remote) = self.remote && !keys.is_empty()
+                && let Err(e) = remote.release(tx_id, keys.to_vec()).await
+            {
+                tracing::warn!(%tx_id, %e, "distributed lock remote release failed");
             }
         };
         pub async fn release_all_async(tx_id: TxId, keys: &[Bytes]) -> () => {
-            if let Some(ref remote) = self.remote && !keys.is_empty() {
-                let _ = remote.release(tx_id, keys.to_vec()).await;
+            if let Some(ref remote) = self.remote && !keys.is_empty()
+                && let Err(e) = remote.release(tx_id, keys.to_vec()).await
+            {
+                tracing::warn!(%tx_id, %e, "distributed lock remote release failed");
             }
             self.release_local_all(tx_id, keys);
         };

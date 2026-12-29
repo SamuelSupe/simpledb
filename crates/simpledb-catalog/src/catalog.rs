@@ -23,6 +23,11 @@ use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
 const AUTO_INC_BLOCK: u64 = 1000;
 const MAX_JSON_PATHS_PER_INDEX: usize = 65_536;
+const CATALOG_CACHE_CAPACITY: u64 = 65_536;
+const RENAME_TABLE_MAX_PASSES: usize = 4;
+const DROP_TRIGGER_MAX_RETRIES: usize = 3;
+const JPATH_LOAD_MAX_RETRIES: usize = 16;
+pub const DEFAULT_STATS_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>;
 
 fn default_db() -> DatabaseSchema { DatabaseSchema { db_id: 1, name: DEFAULT_DATABASE.into() } }
@@ -89,14 +94,29 @@ pub struct CatalogManager {
     pub table_locks: Arc<crate::table_locks::TableLocks>, engine: Arc<dyn StorageEngine>,
     auto_inc: DashMap<(TenantId, TableId), Arc<AsyncMutex<AutoIncState>>>, path_dicts: DashMap<(TenantId, TableId, IndexId), Arc<PathDictEntry>>,
     tenant_gen: DashMap<TenantId, u64>, table_stats_gen: DashMap<(TenantId, TableId), u64>, cache: Cache<CatKey, (u64, CatVal)>,
+    stats_lock_timeout_ms: AtomicU64,
 }
 
 impl CatalogManager {
     pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         Arc::new(Self {
             table_locks: Default::default(), engine, auto_inc: DashMap::new(), path_dicts: DashMap::new(),
-            tenant_gen: DashMap::new(), table_stats_gen: DashMap::new(), cache: Cache::builder().max_capacity(65_536).build(),
+            tenant_gen: DashMap::new(), table_stats_gen: DashMap::new(), cache: Cache::builder().max_capacity(CATALOG_CACHE_CAPACITY).build(),
+            stats_lock_timeout_ms: AtomicU64::new(DEFAULT_STATS_LOCK_WAIT_TIMEOUT.as_millis() as u64),
         })
+    }
+    /// Configure the default lock wait timeout used by `save_table_stats_checked`.
+    pub fn set_stats_lock_timeout(&self, timeout: std::time::Duration) {
+        self.stats_lock_timeout_ms.store(
+            timeout.as_millis().clamp(1, u64::MAX as u128) as u64,
+            Ordering::Release,
+        );
+    }
+    fn effective_stats_lock_timeout(&self) -> std::time::Duration {
+        if let Ok(ms) = simpledb_txn::SESSION_LOCK_WAIT_TIMEOUT_MS.try_with(|v| *v) {
+            return std::time::Duration::from_millis(ms);
+        }
+        std::time::Duration::from_millis(self.stats_lock_timeout_ms.load(Ordering::Acquire))
     }
     #[allow(clippy::too_many_arguments)]
     async fn cached_opt<V: Clone, Fut: Future<Output = DbResult<Option<V>>>>(
@@ -192,24 +212,29 @@ impl CatalogManager {
         pub async fn get_table_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<TableSchema>> => Ok(self.get_table_arc_at(tid, db, tbl, tx, as_of).await?.map(|a| (*a).clone()));
         pub async fn get_table_with_partition_at(tid: TenantId, db: &str, tbl: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<TableSchema>> => {
             let Some(mut s) = self.get_table_at(tid, db, tbl, tx, as_of).await? else { return Ok(None); };
-            self.rehydrate_partition(tid, &mut s);
+            self.rehydrate_partition(tid, &mut s)?;
             Ok(Some(s))
         };
         pub async fn list_tables_with_partition_at(tid: TenantId, db: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Vec<TableSchema>> => {
             let mut tables = self.list_tables_at(tid, db, tx, as_of).await?;
-            for s in &mut tables { self.rehydrate_partition(tid, s); }
+            for s in &mut tables { self.rehydrate_partition(tid, s)?; }
             Ok(tables)
         };
-        fn rehydrate_partition(tid: TenantId, schema: &mut TableSchema) => {
+        fn rehydrate_partition(tid: TenantId, schema: &mut TableSchema) -> DbResult<()> => {
             if schema.partition.is_none()
                 && let Some(raw) = self.engine.table_partition_meta_json(tid, schema.table_id)
-                && let Ok((part, pg)) = serde_json::from_str::<(crate::partition::PartitionSpec, Option<String>)>(&raw)
             {
+                let (part, pg) = serde_json::from_str::<(crate::partition::PartitionSpec, Option<String>)>(&raw)
+                    .map_err(|e| DbError::Corruption(format!(
+                        "corrupt partition metadata JSON for table '{}' (table_id={}): {e}",
+                        schema.name, schema.table_id
+                    )))?;
                 schema.partition = Some(part);
                 if schema.partition_group.is_none() {
                     schema.partition_group = pg;
                 }
             }
+            Ok(())
         };
         pub async fn get_table_for_update(tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager) -> DbResult<Option<TableSchema>> => self.lock_table_schema(tid, db, tbl, tx, lm, true).await;
         pub async fn lock_table_schema(tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager, write: bool) -> DbResult<Option<TableSchema>> => { let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else { return Ok(None); }; let raw = self.lock_ex(tid, encode_table_key(tid, d.db_id, &tbl.to_ascii_lowercase()), tx, lm).await?; self.table_locks.check(tid, db, tbl, write)?; check_local(raw.map(|b| dec_json::<TableSchema>(&b)).transpose()?) };
@@ -238,7 +263,11 @@ impl CatalogManager {
         pub async fn get_or_alloc_path_id(tid: TenantId, tbl: TableId, idx: IndexId, p: &str, _tx: &mut Transaction, _lm: &LockManager) -> DbResult<PathId> => Ok(self.get_or_alloc_path_ids_batch(tid, tbl, idx, &[p]).await?[0]);
         pub async fn get_table_stats(tid: TenantId, db_id: DatabaseId, tbl_id: TableId) -> DbResult<Option<Arc<TableStats>>> => Ok(cached_val!(self, tid, None, None, CatKey::Stats(tid, db_id, tbl_id), Stats, || async { Ok(Some(self.scoped(tid).get(&encode_table_stats_key(tid, db_id, tbl_id), self.engine.visible_lsn()).await?.map(|r| dec_json(&r).map(Arc::new)).transpose()?)) })?.flatten());
         pub async fn save_table_stats(tid: TenantId, stats: TableStats) -> DbResult<Arc<TableStats>> => self.commit_stats(tid, stats).await;
-        pub async fn save_table_stats_checked(tid: TenantId, table_name: &str, expected_col_ids: &[u16], stats: TableStats, lm: &LockManager) -> DbResult<Option<Arc<TableStats>>> => { let (tx_id, to, tkey, skey) = (uuid::Uuid::new_v4(), std::time::Duration::from_secs(5), encode_table_key(tid, stats.db_id, &table_name.to_ascii_lowercase()), encode_table_stats_key(tid, stats.db_id, stats.table_id)); let mut g = LockRel(lm, tx_id, Vec::with_capacity(2)); lm.lock(tx_id, tkey.clone(), LockMode::Shared, to).await?; g.2.push(tkey.clone()); let Some(raw) = self.scoped(tid).get(&tkey, self.engine.visible_lsn()).await? else { return Ok(None); }; let cur: TableSchema = dec_json(&raw)?; if cur.table_id != stats.table_id || !cur.columns.iter().map(|c| c.col_id).eq(expected_col_ids.iter().copied()) { return Ok(None); } lm.lock(tx_id, skey.clone(), LockMode::Exclusive, to).await?; g.2.push(skey); Ok(Some(self.commit_stats(tid, stats).await?)) };
+        pub async fn save_table_stats_checked(tid: TenantId, table_name: &str, expected_col_ids: &[u16], stats: TableStats, lm: &LockManager) -> DbResult<Option<Arc<TableStats>>> => {
+            let to = self.effective_stats_lock_timeout();
+            self.save_table_stats_checked_with_timeout(tid, table_name, expected_col_ids, stats, lm, to).await
+        };
+        pub async fn save_table_stats_checked_with_timeout(tid: TenantId, table_name: &str, expected_col_ids: &[u16], stats: TableStats, lm: &LockManager, to: std::time::Duration) -> DbResult<Option<Arc<TableStats>>> => { let (tx_id, tkey, skey) = (uuid::Uuid::new_v4(), encode_table_key(tid, stats.db_id, &table_name.to_ascii_lowercase()), encode_table_stats_key(tid, stats.db_id, stats.table_id)); let mut g = LockRel(lm, tx_id, Vec::with_capacity(2)); lm.lock(tx_id, tkey.clone(), LockMode::Shared, to).await?; g.2.push(tkey.clone()); let Some(raw) = self.scoped(tid).get(&tkey, self.engine.visible_lsn()).await? else { return Ok(None); }; let cur: TableSchema = dec_json(&raw)?; if cur.table_id != stats.table_id || !cur.columns.iter().map(|c| c.col_id).eq(expected_col_ids.iter().copied()) { return Ok(None); } lm.lock(tx_id, skey.clone(), LockMode::Exclusive, to).await?; g.2.push(skey); Ok(Some(self.commit_stats(tid, stats).await?)) };
         pub async fn save_table_stats_in_tx(tid: TenantId, stats: TableStats, tx: &mut Transaction, lm: &LockManager) -> DbResult<Arc<TableStats>> => { tx.put_metadata_unchecked(lm, encode_table_stats_key(tid, stats.db_id, stats.table_id), enc_json(&stats)?).await?; self.cache.invalidate(&CatKey::Stats(tid, stats.db_id, stats.table_id)); Ok(Arc::new(stats)) };
         pub async fn delete_table_stats_in_tx(tid: TenantId, db_id: DatabaseId, tbl_id: TableId, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> => { tx.delete_metadata_unchecked(lm, encode_table_stats_key(tid, db_id, tbl_id)).await?; self.cache.invalidate(&CatKey::Stats(tid, db_id, tbl_id)); Ok(()) };
         pub fn invalidate_index_path_dict(tid: TenantId, tbl_id: TableId, idx_id: IndexId) => { self.path_dicts.remove_if(&(tid, tbl_id, idx_id), |_, v| { v.inv_gen.fetch_add(1, Ordering::AcqRel); let mut w = v.fast_read.write(); w.0 = 0; w.2.clear(); Arc::strong_count(v) == 1 }); };
@@ -334,7 +363,7 @@ impl CatalogManager {
         pks.sort(); pks.dedup(); for pk in pks { tx.acquire_lock(lm, pk, LockMode::Shared).await?; }
         s.name = ln.clone(); s.schema_version = s.schema_version.saturating_add(1).max(1); rewrite_fk_refs(&mut s.foreign_keys, &lo, &ln);
         tx.delete(&self.engine, &sc, lm, ok).await?; tx.put(&self.engine, &sc, lm, nk.clone(), enc_json(&s)?).await?;
-        let (tbp, mut updated, mut has_in) = (encode_table_db_prefix(tid, d.db_id), HashSet::new(), s.has_inbound_fks); for pass in 0..=3usize {
+        let (tbp, mut updated, mut has_in) = (encode_table_db_prefix(tid, d.db_id), HashSet::new(), s.has_inbound_fks); for pass in 0..RENAME_TABLE_MAX_PASSES {
             let mut cks = Vec::new(); for (ck, cv) in self.scan_pfx(tid, tx, &tbp, self.engine.visible_lsn()).await?
             {
                 let Ok(cs) = dec_json::<TableSchema>(&cv) else { continue; }; if cs.table_id == s.table_id { continue; }
@@ -344,7 +373,7 @@ impl CatalogManager {
                 { has_in = true; }
             }
             if cks.is_empty() { break; }
-            if pass == 3 { return Err(DbError::WriteConflict("concurrent schema change during RENAME TABLE".into())); }
+            if pass + 1 == RENAME_TABLE_MAX_PASSES { return Err(DbError::WriteConflict("concurrent schema change during RENAME TABLE".into())); }
             cks.sort(); let mut rescan = false; for ck in cks {
                 let Some(cv) = self.lock_ex(tid, ck.clone(), tx, lm).await? else { rescan = true; continue; };
                 let mut cs: TableSchema = dec_json(&cv)?; self.table_locks.check(tid, db, &cs.name, true)?;
@@ -387,7 +416,7 @@ impl CatalogManager {
         let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
             return if if_ex { Ok(false) } else { Err(DbError::DatabaseNotFound(db.into())) };
         }; let (l, sc, dp) = (trig.to_ascii_lowercase(), self.scoped(tid), encode_trigger_db_prefix(tid, d.db_id));
-        tx.acquire_lock(lm, encode_trigger_key(tid, d.db_id, "", &l), LockMode::Exclusive).await?; for _ in 0..3 {
+        tx.acquire_lock(lm, encode_trigger_key(tid, d.db_id, "", &l), LockMode::Exclusive).await?; for _ in 0..DROP_TRIGGER_MAX_RETRIES {
             let mut found = None; for (k, v) in self.scan_pfx(tid, tx, &dp, self.engine.visible_lsn()).await?
             { let t: TriggerSchema = dec_json(&v)?; if t.name.eq_ignore_ascii_case(&l) { found = Some((k, t)); break; } }
             let Some((k, t)) = found else { break; }; let mut tbl_opt = self.get_table_for_update(tid, db, &t.table_name, tx, lm).await?;
@@ -406,7 +435,7 @@ impl CatalogManager {
                 && r.1 == cur_ig && paths.iter().all(|p| { r.2.get(*p).is_some_and(|&id| { out.push(id); true }) });
             if hit { return Ok(out); }
         }
-        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid)); for attempt in 0..16 {
+        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid)); for attempt in 0..JPATH_LOAD_MAX_RETRIES {
             let ep_before = self.engine.tenant_catalog_meta(tid).0; let ig_before = cell.inv_gen.load(Ordering::Acquire);
             if g.loaded && g.epoch == ep_before && g.inv_gen == ig_before { break; }
             let (pfx, vis) = (encode_jpath_prefix(tid, tbl, idx), self.engine.visible_lsn());
@@ -425,7 +454,7 @@ impl CatalogManager {
                     (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (true, ep_after, ig_after, ep_after, ig_after); w.2.clone_from(&g.map); true
                 } else { (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (false, 0, 0, 0, 0); w.2.clear(); false }
             }; if loaded_ok { break; }
-            if attempt + 1 < 16 { tokio::task::yield_now().await; }
+            if attempt + 1 < JPATH_LOAD_MAX_RETRIES { tokio::task::yield_now().await; }
         }
         if !g.loaded { return Err(DbError::WriteConflict("concurrent catalog change during JSON path allocation; retry".into())); }
         let (mut ops, mut pend, mut out, mut loc, mut next_id) = (Vec::new(), Vec::new(), Vec::with_capacity(paths.len()), HashMap::new(), g.next_id);
