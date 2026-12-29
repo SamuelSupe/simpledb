@@ -161,6 +161,7 @@ items! {
                         Spec::Col(idx) => r.get(*idx).cloned().unwrap_or(D::Null),
                         Spec::Unn(eqs, ic, map, ev) => lookup_scalar_proj(r, eqs, ic, map, ev)?,
                         Spec::Expr(e) if has_corr && expr_has_subquery(e) => { self.eval_mat(e, r, sc).await? }
+                        Spec::Expr(e) if crate::expr::expr_has_get_lock(e) => eval_expr_async(e, r, sc).await?,
                         Spec::Expr(e) => eval_expr(e, r, sc)?,
                     });
                 }
@@ -870,14 +871,51 @@ items! {
                 if !ob_exprs.is_empty() {
                     entries.sort_by(|a, b| cmp_key_vecs(&a.1, &b.1, &ob_dirs, &ob_colls));
                 }
+                let max_len = crate::session::group_concat_max_len();
                 let mut res = String::new();
-                // WAVE2_HOOK: cap result length to `session::group_concat_max_len()` with warning 1260.
+                let mut truncated = false;
+                let floor_utf8 = |text: &str, max_b: usize| -> usize {
+                    let mut cut = max_b.min(text.len());
+                    while cut > 0 && !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    cut
+                };
                 for (i, (s, _)) in entries.into_iter().enumerate() {
-                    let add_len = (if i > 0 { sep.len() } else { 0 }).saturating_add(s.len());
+                    let sep_len = if i > 0 { sep.len() } else { 0 };
+                    let add_len = sep_len.saturating_add(s.len());
                     ensure!(res.len().saturating_add(add_len) <= 16 * 1024 * 1024, DbError::QueryLimitExceeded("GROUP_CONCAT exceeded 16 MiB limit".into()));
-                    self.0.0.charge_mem(add_len as u64)?;
-                    if i > 0 { res.push_str(&sep); }
-                    res.push_str(&s);
+                    if res.len() >= max_len {
+                        truncated = true;
+                        break;
+                    }
+                    self.0.0.charge_mem(add_len.min(max_len - res.len()) as u64)?;
+                    if i > 0 {
+                        let rem = max_len - res.len();
+                        if sep.len() <= rem {
+                            res.push_str(&sep);
+                        } else {
+                            let cut = floor_utf8(&sep, rem);
+                            res.push_str(&sep[..cut]);
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    let rem = max_len - res.len();
+                    if s.len() <= rem {
+                        res.push_str(&s);
+                    } else {
+                        let cut = floor_utf8(&s, rem);
+                        res.push_str(&s[..cut]);
+                        truncated = true;
+                        break;
+                    }
+                }
+                if truncated {
+                    crate::session::push_warning(simpledb_common::SqlWarning::warning(
+                        1260,
+                        "Row 1 was cut by GROUP_CONCAT()",
+                    ));
                 }
                 return Ok(D::String(res));
             }

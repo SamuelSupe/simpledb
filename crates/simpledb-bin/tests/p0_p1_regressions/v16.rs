@@ -53,9 +53,11 @@ async fn test_v16_sql_parser_window_collation_subquery_and_views() {
     let node = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "cell-v16-sql1", mem_cfg(), TxnConfig::default(), AuthConfig::default(), ServerOptions::default(),
     ).await.unwrap(); let cli = SimpleDbClient::builder(node.url()).build().unwrap();
-    // 1. PREPARE validation (bad name rejected, multi-stmt rejected, EXECUTE USING params bound)
+    // 1. PREPARE validation (bad name rejected, multi-stmt inside PREPARE rejected, EXECUTE USING params bound)
     assert!(cli.query("PREPARE `bad;name` FROM 'SELECT 1'", vec![]).await.is_err());
-    assert!(cli.query("PREPARE p1 FROM 'SELECT ? + ?'; SELECT 1", vec![]).await.is_err()); cli.query("PREPARE p_add FROM 'SELECT ? + ? AS s'", vec![])
+    assert!(cli.query("PREPARE p1 FROM 'SELECT ? + ?; SELECT 1'", vec![]).await.is_err());
+    let scr = cli.query("PREPARE p_scr FROM 'SELECT ? + ?'; EXECUTE p_scr USING 3, 4; DEALLOCATE PREPARE p_scr", vec![]).await.unwrap();
+    assert_eq!(rows_to_json(&scr.results[1].rows), vec![vec![json!(7)]]); cli.query("PREPARE p_add FROM 'SELECT ? + ? AS s'", vec![])
         .await.unwrap();
     let r_exec = cli.query("EXECUTE p_add USING 17, 25", vec![]).await.unwrap(); assert_eq!(rows_to_json(&r_exec.rows), vec![vec![json!(42)]]);
     // PREPARE / DEALLOCATE rejected under as_of_lsn
@@ -66,10 +68,11 @@ async fn test_v16_sql_parser_window_collation_subquery_and_views() {
     let flat_member = (0..200).map(|i| format!("{i} MEMBER OF (JSON_ARRAY(0, 1))")).collect::<Vec<_>>().join(", ");
     let deep_res = cli.query(&format!("SELECT {flat_member}"), vec![]).await.unwrap();
     assert_eq!(deep_res.rows[0].len(), 200); assert_eq!(deep_res.rows[0][0], Datum::Bool(true)); assert_eq!(deep_res.rows[0][2], Datum::Bool(false));
-    // 3. DECIMAL(p, s) bounds validation
-    assert!(cli.query("CREATE TABLE bad_dec1 (id INT PRIMARY KEY, d DECIMAL(39, 2))", vec![]).await.is_err());
+    // 3. DECIMAL(p, s) bounds validation (MySQL 8.4: p in 1..=65, s in 0..=30, s <= p)
+    assert!(cli.query("CREATE TABLE bad_dec1 (id INT PRIMARY KEY, d DECIMAL(66, 2))", vec![]).await.is_err());
     assert!(cli.query("CREATE TABLE bad_dec2 (id INT PRIMARY KEY, d DECIMAL(5, 8))", vec![]).await.is_err());
-    cli.query("CREATE TABLE ok_dec (id INT PRIMARY KEY, d DECIMAL(29, 4))", vec![]).await.unwrap();
+    assert!(cli.query("CREATE TABLE bad_dec3 (id INT PRIMARY KEY, d DECIMAL(35, 31))", vec![]).await.is_err());
+    cli.query("CREATE TABLE ok_dec (id INT PRIMARY KEY, d DECIMAL(39, 4))", vec![]).await.unwrap();
     // 4. FETCH FIRST / OFFSET FETCH NEXT support
     cli.query("CREATE TABLE ff_t (id INT PRIMARY KEY, v INT)", vec![]).await.unwrap();
     cli.query("INSERT INTO ff_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)", vec![]).await.unwrap(); let ff1 = cli

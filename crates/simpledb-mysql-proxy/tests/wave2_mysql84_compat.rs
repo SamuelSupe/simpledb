@@ -1283,6 +1283,66 @@ async fn wave2_change_user_cursors_kill_and_load_data_local() {
     .unwrap_or(false);
     assert!(closed, "killed victim connection must close");
 
+    // 5. Real proxy -> server -> simpledb-sql end-to-end: SHOW WARNINGS, CLIENT_FOUND_ROWS,
+    //    foreign_key_checks=0, group_concat_max_len, and async GET_LOCK across two proxy clients!
+    let (_, _, w_div, _, rows_div) = c.query_raw("SELECT 1 / 0").await.unwrap();
+    assert_eq!(rows_div, vec![vec![None]]);
+    assert_eq!(w_div, 1, "SELECT 1 / 0 must report warning_count = 1 via x-db-warnings");
+    let (_, _, sw_rows) = c.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(sw_rows.len(), 1);
+    assert_eq!(sw_rows[0][0].as_deref(), Some("Warning"));
+    assert_eq!(sw_rows[0][1].as_deref(), Some("1365"));
+
+    c.query("CREATE TABLE e2e_rc (id INT PRIMARY KEY, v INT)").await.unwrap();
+    c.query("INSERT INTO e2e_rc VALUES (1, 10)").await.unwrap();
+    let (_, aff_no_change, _, _, _) = c.query_raw("UPDATE e2e_rc SET v = 10 WHERE id = 1").await.unwrap();
+    assert_eq!(aff_no_change, 0, "without CLIENT_FOUND_ROWS, unchanged UPDATE must report 0");
+    let mut c_found = WireClient::connect(proxy.addr, "alice", "alicepw", Some("default"), CLIENT_FOUND_ROWS, true)
+        .await
+        .unwrap();
+    let (_, aff_found, _, _, _) = c_found.query_raw("UPDATE e2e_rc SET v = 10 WHERE id = 1").await.unwrap();
+    assert_eq!(aff_found, 1, "with CLIENT_FOUND_ROWS, matched unchanged UPDATE must report 1");
+
+    // foreign_key_checks=0 forwarded via session config / headers bypasses real server FK enforcement!
+    c.query("CREATE TABLE e2e_p (id INT PRIMARY KEY)").await.unwrap();
+    c.query("CREATE TABLE e2e_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES e2e_p(id))")
+        .await
+        .unwrap();
+    assert!(c.query("INSERT INTO e2e_c VALUES (1, 999)").await.is_err());
+    c.query("SET foreign_key_checks = 0").await.unwrap();
+    c.query("INSERT INTO e2e_c VALUES (1, 999)").await.unwrap();
+    c.query("SET foreign_key_checks = 1").await.unwrap();
+
+    // group_concat_max_len forwarded to server truncates GROUP_CONCAT + emits warning 1260!
+    c.query("SET group_concat_max_len = 5").await.unwrap();
+    c.query("CREATE TABLE e2e_gc (id INT PRIMARY KEY, s VARCHAR(16))").await.unwrap();
+    c.query("INSERT INTO e2e_gc VALUES (1, 'aaa'), (2, 'bbb')").await.unwrap();
+    let (_, _, w_gc, _, gc_rows) = c
+        .query_raw("SELECT GROUP_CONCAT(s ORDER BY id SEPARATOR ',') FROM e2e_gc")
+        .await
+        .unwrap();
+    assert_eq!(gc_rows, vec![vec![Some("aaa,b".into())]]);
+    assert_eq!(w_gc, 1);
+    let (_, _, sw_gc) = c.query("SHOW WARNINGS").await.unwrap();
+    assert_eq!(sw_gc[0][1].as_deref(), Some("1260"));
+
+    // Async GET_LOCK across two real proxy connections!
+    let (_, _, gl1) = c.query("SELECT GET_LOCK('proxy_mig', 5)").await.unwrap();
+    assert_eq!(gl1, vec![vec![Some("1".into())]]);
+    let mut c_waiter = WireClient::connect(proxy.addr, "alice", "alicepw", Some("default"), 0, true)
+        .await
+        .unwrap();
+    let waiter_task = tokio::spawn(async move {
+        let res = c_waiter.query("SELECT GET_LOCK('proxy_mig', 5)").await.unwrap();
+        c_waiter.quit().await;
+        res.2
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let (_, _, rel) = c.query("SELECT RELEASE_LOCK('proxy_mig')").await.unwrap();
+    assert_eq!(rel, vec![vec![Some("1".into())]]);
+    assert_eq!(waiter_task.await.unwrap(), vec![vec![Some("1".into())]]);
+
+    c_found.quit().await;
     c.quit().await;
     proxy.shutdown().await;
     primary.shutdown().await;

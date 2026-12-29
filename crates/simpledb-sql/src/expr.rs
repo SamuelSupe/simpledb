@@ -9,6 +9,7 @@ use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use serde_json::Value as Jv;
 use simpledb_common::{
     Collation, Collation as Col, DataType, DataType as DT, Datum, Datum as D, DbError, DbResult,
+    SqlWarning, TimeZoneSpec,
     json_schema::{CompiledSchema, SchemaValidationError}, jsonb::{JsonPath, Jsonb, JsonbRef},
 };
 use sqlparser::ast::{
@@ -67,32 +68,41 @@ tokio::task_local! {
 }
 #[inline]
 pub(crate) fn sql_mode_has(flag: &str) -> bool {
-    let mode = crate::session::sql_mode();
-    mode.split(',').any(|t| t.trim().eq_ignore_ascii_case(flag))
+    crate::session::has_sql_mode(flag)
 }
 #[inline]
 pub(crate) fn pipes_as_concat() -> bool {
-    let mode = crate::session::sql_mode();
-    mode.split(',').any(|t| {
-        let t = t.trim();
-        t.eq_ignore_ascii_case("PIPES_AS_CONCAT") || t.eq_ignore_ascii_case("ANSI")
-    })
+    crate::session::has_sql_mode("PIPES_AS_CONCAT")
 }
 #[inline]
-pub(crate) fn no_backslash_escapes() -> bool { sql_mode_has("NO_BACKSLASH_ESCAPES") }
+pub(crate) fn no_backslash_escapes() -> bool {
+    crate::session::has_sql_mode("NO_BACKSLASH_ESCAPES")
+}
 #[inline]
-pub(crate) fn no_unsigned_subtraction() -> bool { sql_mode_has("NO_UNSIGNED_SUBTRACTION") }
+pub(crate) fn no_unsigned_subtraction() -> bool {
+    crate::session::has_sql_mode("NO_UNSIGNED_SUBTRACTION")
+}
 #[inline]
-pub(crate) fn no_auto_value_on_zero() -> bool { sql_mode_has("NO_AUTO_VALUE_ON_ZERO") }
+pub(crate) fn no_auto_value_on_zero() -> bool {
+    crate::session::has_sql_mode("NO_AUTO_VALUE_ON_ZERO")
+}
 #[inline]
-pub(crate) fn pad_char_to_full_length() -> bool { sql_mode_has("PAD_CHAR_TO_FULL_LENGTH") }
+pub(crate) fn pad_char_to_full_length() -> bool {
+    crate::session::has_sql_mode("PAD_CHAR_TO_FULL_LENGTH")
+}
 #[inline]
 pub(crate) fn only_full_group_by() -> bool {
-    let mode = crate::session::sql_mode();
-    mode.split(',').any(|t| {
-        let t = t.trim();
-        t.eq_ignore_ascii_case("ONLY_FULL_GROUP_BY") || t.eq_ignore_ascii_case("ANSI")
+    crate::session::has_sql_mode("ONLY_FULL_GROUP_BY")
+}
+pub(crate) fn expr_has_get_lock(expr: &Expr) -> bool {
+    visit_expressions(expr, |e| {
+        if let Expr::Function(f) = e && object_name_last(&f.name).eq_ignore_ascii_case("GET_LOCK") {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     })
+    .is_break()
 }
 pub(crate) fn data_type_flags_and_collation(dt: &DataType, col: Collation) -> (u16, u16) {
     use simpledb_common::ColumnFlags as CF;
@@ -1509,7 +1519,7 @@ fn eval_cast(v: Datum, data_type: &SqlDataType) -> DbResult<Datum> {
             let D::String(s) = v.cast_to(&DT::Varchar(None))? else { unreachable!() };
             let lim = *length as usize;
             if s.chars().count() > lim {
-                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect CHAR({lim}) value")))
+                crate::session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect CHAR({lim}) value")));
                 return Ok(D::String(s.chars().take(lim).collect()));
             }
             return Ok(D::String(s));
@@ -1520,7 +1530,7 @@ fn eval_cast(v: Datum, data_type: &SqlDataType) -> DbResult<Datum> {
             let lim = *n as usize;
             let D::Bytes(b) = v.cast_to(&DT::Blob)? else { unreachable!() };
             let mut out = if b.len() > lim {
-                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect BINARY({lim}) value")))
+                crate::session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect BINARY({lim}) value")));
                 b[..lim].to_vec()
             } else {
                 b.to_vec()
@@ -1532,12 +1542,28 @@ fn eval_cast(v: Datum, data_type: &SqlDataType) -> DbResult<Datum> {
             let lim = *length as usize;
             let D::Bytes(b) = v.cast_to(&DT::Blob)? else { unreachable!() };
             if b.len() > lim {
-                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect VARBINARY({lim}) value")))
+                crate::session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect VARBINARY({lim}) value")));
                 return Ok(D::Bytes(b.slice(..lim)));
             }
             return Ok(D::Bytes(b));
         }
         SDT::Varbinary(None | Some(BinaryLength::Max)) => return v.cast_to(&DT::Blob),
+        SDT::Timestamp(..) => {
+            let dt = sql_type_to_data_type(data_type)?;
+            let trunc = crate::session::has_sql_mode("TIME_TRUNCATE_FRACTIONAL");
+            if let D::String(ref s) = v {
+                let tz = crate::session::time_zone();
+                let casted = v.cast_to_with_options(&dt, trunc)?;
+                if tz != TimeZoneSpec::Utc
+                    && !crate::row_io::str_has_explicit_tz_offset(s)
+                    && let D::Timestamp(local_us) = casted
+                {
+                    return Ok(D::Timestamp(tz.local_to_utc_micros(local_us)));
+                }
+                return Ok(casted);
+            }
+            return v.cast_to_with_options(&dt, trunc);
+        }
         _ => {}
     }
     let out = v.cast_to(&sql_type_to_data_type(data_type)?)?;
@@ -1621,15 +1647,14 @@ pub fn eval_expr(mut expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<D
                 && i.value.starts_with('@')
                 && !i.value.starts_with("@@")
             {
-                // WAVE2_HOOK: return `Ok(crate::session::get_user_var(&i.value[1..]))` once sql-ddl-meta merges.
-                return Ok(D::Null);
+                return Ok(crate::session::get_user_var(&i.value[1..]).unwrap_or(D::Null));
             }
             const CS: &[&str] = &["character_set_client", "character_set_connection", "character_set_results"];
             let is_v = |n: &str| CS.iter().any(|s| n.eq_ignore_ascii_case(s));
             let is_cs = matches!(expr, Expr::Identifier(i) if i.quote_style.is_none() && i.value.strip_prefix("@@").is_some_and(is_v))
                 || matches!(expr, Expr::CompoundIdentifier(v) if matches!(v.as_slice(), [p, n]
                     if p.quote_style.is_none() && p.value.eq_ignore_ascii_case("@@session") && is_v(&n.value)));
-            ret_if!(is_cs => Ok(D::String(crate::info_schema::CONNECTION_CHARSET.into())));
+            ret_if!(is_cs => Ok(D::String(crate::session::character_set_connection())));
             let (t, c) = col_ref(expr, true).ok_or_else(|| sem("empty compound identifier"))?;
             Ok(row.get(scope.resolve(t, c)?).cloned().unwrap_or(D::Null))
         }, Expr::Nested(_) | Expr::Collate { .. } | Expr::UnaryOp { .. } => unreachable!(),
@@ -1790,7 +1815,7 @@ pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: C
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("DIV expects numeric operand")); let (a, b) = (bd(lv)?, bd(rv)?);
             chk_wdec(&a, "DIV")?; chk_wdec(&b, "DIV")?;
             if b == 0 {
-                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1365, "Division by 0"))
+                crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
                 return Ok(D::Null);
             }
             ret_if!(a == 0 => Ok(D::Int64(0)));
@@ -1912,7 +1937,7 @@ macro_rules! chk_arith {
 }
 pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<Datum> {
     let div0 = || -> DbResult<Datum> {
-        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1365, "Division by 0"))
+        crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
         Ok(D::Null)
     };
     let as_f = |d: &D| { d.as_f64().ok_or_else(|| typ(format!("non-numeric operand {d:?}"))) }; let fop = |a: f64, b: f64| {
@@ -2213,21 +2238,25 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
             => Ok(D::String(crate::info_schema::MYSQL_VERSION.into())) => Err(sem("VERSION takes no arguments"))),
         "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" => {
             if !ae.is_empty() { return Err(sem(format!("{n} takes no arguments"))); }
-            // WAVE2_HOOK: read `session::client_user()` when available in session.rs.
-            let p = EXPR_SESSION_CTX.try_with(|c| c.principal.clone()).unwrap_or_else(|_| "default".into());
+            let p = crate::session::client_user()
+                .or_else(|| EXPR_SESSION_CTX.try_with(|c| c.principal.clone()).ok())
+                .unwrap_or_else(|| "default".into());
             let uh = if p.contains('@') { p } else { format!("{p}@%") };
             Ok(D::String(uh))
         },
         "CONNECTION_ID" => {
             if !ae.is_empty() { return Err(sem("CONNECTION_ID takes no arguments")); }
-            // WAVE2_HOOK: read `session::conn_id()` when available in session.rs.
-            let cid = EXPR_SESSION_CTX.try_with(|c| c.conn_id).unwrap_or(1);
+            let cid = match crate::session::conn_id() {
+                0 => EXPR_SESSION_CTX.try_with(|c| c.conn_id).unwrap_or(1),
+                id => id,
+            };
             Ok(D::UInt64(cid))
         },
         "ROW_COUNT" => {
             if !ae.is_empty() { return Err(sem("ROW_COUNT takes no arguments")); }
-            // WAVE2_HOOK: read `session::last_affected_rows()` when available in session.rs.
-            let rc = EXPR_SESSION_CTX.try_with(|c| c.last_row_count).unwrap_or(-1);
+            let rc = EXPR_SESSION_CTX
+                .try_with(|c| c.last_row_count)
+                .unwrap_or_else(|_| crate::session::last_affected_rows());
             Ok(D::Int64(rc))
         },
         "CHARSET" | "COLLATION" | "COERCIBILITY" => {
@@ -2259,8 +2288,13 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
             let eff = if is_bin_val { Col::Binary } else { col };
             Ok(D::String(if n == "CHARSET" { eff.charset() } else { eff.sql_name() }.into()))
         },
-        // WAVE2_HOOK: wire `session::get_lock_async()` for timeout > 0 and `session::is_free_lock`/`is_used_lock`/`release_all_locks`.
-        "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(n == "GET_LOCK", &args), "HEX" => m! { args.as_slice() =>
+        "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(n == "GET_LOCK", &args),
+        "IS_FREE_LOCK" => crate::session::is_free_lock(&args),
+        "IS_USED_LOCK" => crate::session::is_used_lock(&args),
+        "RELEASE_ALL_LOCKS" => {
+            if !ae.is_empty() { return Err(sem("RELEASE_ALL_LOCKS takes no arguments")); }
+            crate::session::release_all_locks()
+        }, "HEX" => m! { args.as_slice() =>
             [D::Null] => Ok(D::Null), [D::Bytes(b)] => chk_str_len(b.len().saturating_mul(2), "HEX").map(|()| D::String(hex::encode_upper(b))),
             [D::String(s)] => chk_str_len(s.len().saturating_mul(2), "HEX").map(|()| D::String(hex::encode_upper(s))),
             [v] => v.as_i64().map(|x| x as u64).or_else(|| v.as_decimal()?.to_u64())
@@ -2287,13 +2321,17 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         }), "ROUND" => eval_round(&args),
         "FLOOR" | "CEIL" | "CEILING" => req_args(&args, 1, n).and_then(|()| eval_floor_ceil(&args[0], n == "FLOOR", n)),
         "NOW" | "CURRENT_TIMESTAMP" | "UTC_TIMESTAMP" => {
-            // WAVE2_HOOK: apply `session::time_zone()` offset for NOW()/CURRENT_TIMESTAMP() (UTC_TIMESTAMP stays UTC).
             let p = m! { args.as_slice() => [] => 0u32, [D::Int64(x @ 0..=6)] => *x as u32,
                 _ => return Err(sem(format!("{n} precision must be 0..6"))) };
-            let u = 10_i64.pow(6 - p); Ok(D::Timestamp(micros() / u * u))
+            let u = 10_i64.pow(6 - p);
+            let base = if n == "UTC_TIMESTAMP" {
+                micros()
+            } else {
+                crate::session::time_zone().utc_to_local_micros(micros())
+            };
+            Ok(D::Timestamp(base / u * u))
         }, "UNIX_TIMESTAMP" => {
-            // WAVE2_HOOK: pass `session::time_zone()` offset to `mysql_funcs::eval_unix_timestamp_tz` when session TZ is wired.
-            crate::mysql_funcs::eval_unix_timestamp(args.first())
+            crate::mysql_funcs::eval_unix_timestamp_tz_spec(args.first(), &crate::session::time_zone())
         }, "GREATEST" | "LEAST" => {
             ret_if!(args.iter().any(D::is_null)); let (c, it) = (try_fold_ci(&ae, scope)?.0, args.into_iter());
             let f = |a: &D, b: &D| cmp_d(a, b, c); Ok(iff!(n == "GREATEST" => it.max_by(f) => it.min_by(f)).unwrap_or(D::Null))

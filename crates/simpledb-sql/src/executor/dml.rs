@@ -131,8 +131,14 @@ impl RowMut<'_> {
     fn refresh_ts(self, old: &[D], new: &mut [D], assigned: impl Fn(usize) -> bool) {
         if old == new { return; }
         for (i, col) in self.1.columns.iter().enumerate() {
-            if let Some(p) = col.on_update_precision && !assigned(i)
-            { let unit = 10_i64.pow(6 - u32::from(p)); new[i] = D::Timestamp(self.0.qos.statement_micros / unit * unit); }
+            if let Some(p) = col.on_update_precision && !assigned(i) {
+                let unit = 10_i64.pow(6 - u32::from(p));
+                let raw_us = match col.data_type {
+                    Dt::Timestamp | Dt::TimestampFsp(_) => self.0.qos.statement_micros,
+                    _ => crate::session::time_zone().utc_to_local_micros(self.0.qos.statement_micros),
+                };
+                new[i] = D::Timestamp(raw_us / unit * unit);
+            }
         }
     }
     pub(super) async fn duplicate_row(
@@ -569,7 +575,7 @@ afns! {
                         (wb, aff, first_gen, last_exp) = (wb.saturating_add(d), aff + a, first_gen.or(fg), le.or(last_exp)); ret_rows.extend(rr);
                     }
                     Err(ref e) if ignore_errs && ignorable_insert_error(e) => {
-                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                         if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
                     }
                     Err(e) => return Err(e),
@@ -726,7 +732,7 @@ afns! {
                     });
                     let nr = match candidate {
                         Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => {
-                            // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                            crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                             continue;
                         }
                         other => other?,
@@ -807,13 +813,13 @@ afns! {
                 match row_res {
                     Ok(v) => Ok(v),
                     Err(ref e) if ignore_errs && is_ignorable(e) => {
-                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                         tx.rollback_to(sp); Ok((0, 0, Vec::new()))
                     }
                     Err(e) => Err(e),
                 }
-            }.await; let (c, _changed, rr) = finish_sp(tx, sp, res)?;
-            // WAVE2_HOOK: if is_upd { session::record_rows_changed(_changed); }
+            }.await; let (c, changed, rr) = finish_sp(tx, sp, res)?;
+            if is_upd { crate::session::record_rows_changed(changed); }
             return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
         }
         let (mut pks, mut truncated) = Box::pin(dml.pks(tx, &order_by, limit_n)).await?; for pass in 0..2 {
@@ -879,7 +885,7 @@ afns! {
                             }
                             Ok(None) => {}
                             Err(ref e) if ignore_errs && is_ignorable(e) => {
-                                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                                 if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
                             }
                             Err(e) => return Err(e),
@@ -891,7 +897,7 @@ afns! {
                             Ok(true) => { cnt += 1; changed_cnt += 1; ret_rows.extend(rc); }
                             Ok(false) => {}
                             Err(ref e) if ignore_errs && is_ignorable(e) => {
-                                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                                 if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
                             }
                             Err(e) => return Err(e),
@@ -906,8 +912,8 @@ afns! {
             }.await; if let Ok((c, _, _, true)) = res && pass == 0 && truncated && limit_n.is_some_and(|l| (c as usize) < l)
             { tx.rollback_to(sp); pks = Box::pin(dml.pks(tx, &order_by, None)).await?.0; truncated = false; continue; }
             if let Some(ref pt) = pre_tx { tx.observe_read_ts(pt.max_observed_read_ts()); }
-            let (c, _changed, rr, _) = finish_sp(tx, sp, res)?;
-            // WAVE2_HOOK: if is_upd { session::record_rows_changed(_changed); }
+            let (c, changed, rr, _) = finish_sp(tx, sp, res)?;
+            if is_upd { crate::session::record_rows_changed(changed); }
             return finish_dml(ctx, tx, &schema, (alias.as_deref(), returning, (rr, c, None))).await;
         }
         unreachable!()
@@ -1166,7 +1172,7 @@ async fn stage_temp_join(ctx: &Ctx<'_>, tx: &Tx, pt: OptTx<'_>, input: TempJoin<
         }.await;
         let new = match candidate {
             Err(ref e) if ctx.dml_ignore && ignorable_insert_error(e) => {
-                // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                 continue;
             }
             other => other?,
@@ -1308,7 +1314,7 @@ afns! {
                             }
                             RowMut(&pctx, schema).post_upd(tx, &or, &mut nr).await?;
                         }
-                        // WAVE2_HOOK: session::record_rows_changed(_changed);
+                        crate::session::record_rows_changed(_changed);
                         return Ok(touched.len() as u64);
                     }
                     let mut _changed = 0u64;
@@ -1369,14 +1375,14 @@ afns! {
                                 }
                                 Ok(None) => {}
                                 Err(ref e) if ignore_errs && is_ignorable(e) => {
-                                    // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                    crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                                     if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
                                 }
                                 Err(e) => return Err(e),
                             }
                         }
                     }
-                    // WAVE2_HOOK: session::record_rows_changed(_changed);
+                    crate::session::record_rows_changed(_changed);
                     Ok(touched.len() as u64)
                 }
                 MultiDmlOp::Delete => {
@@ -1398,7 +1404,7 @@ afns! {
                                         Ok(true) => { cnt += 1; }
                                         Ok(false) => {}
                                         Err(ref e) if ignore_errs && is_ignorable(e) => {
-                                            // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                                            crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                                             if let Some(rsp) = row_sp { tx.rollback_to(rsp); }
                                         }
                                         Err(e) => return Err(e),

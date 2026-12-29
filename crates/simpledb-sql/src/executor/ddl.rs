@@ -162,6 +162,26 @@ items! {
     }
 }
 fns! {
+    fn fk_type_family(dt: &Dt) -> u8 {
+        match dt {
+            Dt::TinyInt | Dt::SmallInt | Dt::MediumInt | Dt::Int | Dt::BigInt => 1,
+            Dt::UnsignedTinyInt | Dt::UnsignedSmallInt | Dt::UnsignedMediumInt | Dt::UnsignedInt | Dt::UnsignedBigInt => 2,
+            Dt::Varchar(_) | Dt::Text => 3,
+            Dt::Binary(_) | Dt::Varbinary(_) | Dt::Blob => 4,
+            Dt::Float | Dt::Double => 5,
+            Dt::Decimal { .. } => 6,
+            Dt::Date | Dt::DateTime | Dt::Timestamp | Dt::DateTimeFsp(_) | Dt::TimestampFsp(_) => 7,
+            Dt::Time | Dt::TimeFsp(_) => 8,
+            Dt::Boolean => 9,
+            Dt::Bit(_) => 10,
+            Dt::Year => 11,
+            Dt::Enum(_) => 12,
+            Dt::Json => 13,
+        }
+    }
+    fn fk_modify_types_compatible(a: &Dt, b: &Dt) -> bool {
+        a == b || fk_type_family(a) == fk_type_family(b)
+    }
     pub(super) fn parse_col_opts(
         (cname, dt, coll, is_pk, allow_ai): ColOptIn<'_>, opts: impl IntoIterator<Item = (Option<Ident>, Co)>, mut extra: Option<ColExtra<'_>>,
     ) -> Res<ParsedColOpts> {
@@ -961,7 +981,8 @@ afns! {
                 sem_err!("incorrect table definition; there can be only one auto column and it must be defined as a key")
             );
         }
-        let tc_changed = s.columns[pos].data_type != new_dt || old_coll != collation; let pk_chg = is_pk && tc_changed;
+        let old_dt = s.columns[pos].data_type.clone();
+        let tc_changed = old_dt != new_dt || old_coll != collation; let pk_chg = is_pk && tc_changed;
         ensure!(!pk_chg, sem_err!("cannot change data type or collation of PRIMARY KEY column '{old_name}'"));
         // BUG-38b: Reject changing a JSON column to non-JSON while an inverted index references it.
         let inv_hit = new_dt != Dt::Json && s.indexes.iter().any(|i| matches!(i.kind, Ik::Inverted(_)) && index_refs_col(i, old_name));
@@ -970,6 +991,43 @@ afns! {
                 s.column_index(pkn).and_then(|i| s.columns[i].generated.as_ref()).is_some_and(|g| expr_sql_refs_col(&g.expr_sql, old_name))
             })
         { return Err(unsup!("cannot change column '{old_name}' referenced by generated PRIMARY KEY '{gp}'")); }
+        if old_dt != new_dt && crate::session::foreign_key_checks() {
+            if s.has_inbound_fks {
+                for child in ctx.list_tables_ddl(ctx.database, tx).await? {
+                    for fk in &child.foreign_keys {
+                        if !eq_ci(&fk.ref_table, &s.name) { continue; }
+                        for (cc, rc) in fk.columns.iter().zip(&fk.ref_columns) {
+                            if eq_ci(rc, old_name)
+                                && let Some(ci) = child.column_index(cc)
+                                && !fk_modify_types_compatible(&new_dt, &child.columns[ci].data_type)
+                            {
+                                return Err(sem_err!(
+                                    "referencing column '{cc}' and referenced column '{old_name}' in foreign key constraint '{}' are incompatible",
+                                    fk.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for fk in &s.foreign_keys {
+                for (cc, rc) in fk.columns.iter().zip(&fk.ref_columns) {
+                    if !eq_ci(cc, old_name) { continue; }
+                    let parent_dt = if eq_ci(&fk.ref_table, &s.name) {
+                        s.column_index(rc).map(|pi| if pi == pos { new_dt.clone() } else { s.columns[pi].data_type.clone() })
+                    } else {
+                        ctx.catalog.get_table_arc(ctx.tid(), ctx.database, &fk.ref_table, Some(tx)).await?
+                            .and_then(|p| p.column_index(rc).map(|pi| p.columns[pi].data_type.clone()))
+                    };
+                    if let Some(pdt) = parent_dt && !fk_modify_types_compatible(&pdt, &new_dt) {
+                        return Err(sem_err!(
+                            "referencing column '{old_name}' and referenced column '{rc}' in foreign key constraint '{}' are incompatible",
+                            fk.name
+                        ));
+                    }
+                }
+            }
+        }
         if renaming { rename_col_refs(ctx, tx, s, old_name, new_name).await?; }
         s.columns[pos] = make_col_def(cid, new_name.into(), new_dt, declared_dt, o); validate_enum_definition(&s.columns[pos])?;
         let (mut max_ai, mut scanned_ai) = (0u64, false); if tc_changed || (old_null && !nullable) {
@@ -1064,7 +1122,7 @@ afns! {
         }
         let moved = s.columns.remove(from); s.columns.insert(to, moved); Ok(())
     }
-    /// WAVE2_HOOK: `ALTER TABLE tbl CONVERT TO CHARACTER SET <charset> [COLLATE <coll>]`
+    /// Execute `ALTER TABLE tbl CONVERT TO CHARACTER SET <charset> [COLLATE <coll>]`.
     pub async fn execute_alter_table_convert_charset(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, charset: &str, collation: Option<&str>,
     ) -> Res<Out> {
@@ -1132,7 +1190,7 @@ afns! {
         ctx.catalog.delete_table_stats_in_tx(ctx.tid(), schema.db_id, schema.table_id, tx, ctx.lock_mgr).await?;
         Ok(Out { executed_ddl: true, ..Out::empty_ok(tx.read_ts) })
     }
-    /// WAVE2_HOOK: `ALTER TABLE tbl ALTER INDEX idx { VISIBLE | INVISIBLE }`
+    /// Execute `ALTER TABLE tbl ALTER INDEX idx { VISIBLE | INVISIBLE }`.
     pub async fn execute_alter_table_index_visibility(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, index_name: &str, visible: bool,
     ) -> Res<Out> {
@@ -1162,7 +1220,7 @@ afns! {
         ctx.save_schema(&schema, tx).await?;
         Ok(Out { executed_ddl: true, ..Out::empty_ok(tx.read_ts) })
     }
-    /// WAVE2_HOOK: `ALTER TABLE tbl TRUNCATE PARTITION <part_name> [, ...]`
+    /// Execute `ALTER TABLE tbl TRUNCATE PARTITION <part_name> [, ...]`.
     pub async fn execute_alter_table_truncate_partition(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, part_names: &[String],
     ) -> Res<Out> {
@@ -1194,7 +1252,7 @@ afns! {
         ctx.catalog.delete_table_stats_in_tx(ctx.tid(), schema.db_id, schema.table_id, tx, ctx.lock_mgr).await?;
         Ok(Out { executed_ddl: true, ..Out::empty_ok(tx.read_ts) })
     }
-    /// WAVE2_HOOK: `ALTER TABLE tbl DROP PARTITION <part_name> [, ...]`
+    /// Execute `ALTER TABLE tbl DROP PARTITION <part_name> [, ...]`.
     pub async fn execute_alter_table_drop_partition(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, part_names: &[String], if_exists: bool,
     ) -> Res<Out> {
@@ -1226,7 +1284,7 @@ afns! {
         }
         Ok(Out { executed_ddl: true, ..Out::empty_ok(tx.read_ts) })
     }
-    /// WAVE2_HOOK: `ALTER TABLE tbl ADD PARTITION (...)` wired to Wave 1 `PartitionSpec`.
+    /// Execute `ALTER TABLE tbl ADD PARTITION (...)` wired to Wave 1 `PartitionSpec`.
     pub async fn execute_alter_table_add_partition(
         ctx: &Ctx<'_>,
         tx: &mut Tx,
@@ -1671,7 +1729,7 @@ afns! {
     }
 }
 
-/// Partition addition descriptor for `execute_alter_table_add_partition` (`WAVE2_HOOK`).
+/// Partition addition descriptor for `execute_alter_table_add_partition`.
 #[derive(Debug, Clone)]
 pub enum PartitionAddSpec {
     Range(Option<D>),
@@ -1979,7 +2037,19 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
 
 fns! {
     pub(super) fn default_column_value(col: &Col) -> Res<D> {
-        if let Some(sql) = &col.default_expr_sql { return cast_column(&eval_expr(&*parse_single_expr(sql)?, &[], &Scope::default())?, col); }
+        if let Some(sql) = &col.default_expr_sql {
+            let parsed = parse_single_expr(sql)?;
+            let raw = eval_expr(&*parsed, &[], &Scope::default())?;
+            if matches!(col.data_type, Dt::Timestamp | Dt::TimestampFsp(_))
+                && parse_on_update_precision(&col.data_type, &parsed).is_ok()
+                && let D::Timestamp(local_us) = raw
+            {
+                let tz = crate::session::time_zone();
+                let utc_us = tz.local_to_utc_micros(local_us);
+                return cast_column(&D::Timestamp(utc_us), col);
+            }
+            return cast_column(&raw, col);
+        }
         if !col.nullable && let Dt::Enum(members) = &col.data_type
         { return Ok(D::Enum(1, members[0].clone())); }
         Ok(D::Null)

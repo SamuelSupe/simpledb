@@ -695,9 +695,7 @@ fns! {
         } else {
             encode_query_response_json(&out, tr.rt.role, ms)
         };
-        // WAVE2_HOOK: pass `out.rows_changed`, `&out.warnings`, `out.tx_committed_implicitly`
-        // (and/or session `get_warnings`/`take_rows_changed`) once `sql-ddl-meta` & `sql-expr-dml` merge.
-        attach_query_meta_headers(&mut resp, None, &[], false);
+        attach_query_meta_headers(&mut resp, out.rows_changed, &out.warnings, out.tx_committed_implicitly);
         tr.finish_ok_kind_profile(s, route, (db, lbl), (rows, lsn), kind_idx, out.exec_profile.as_ref(), resp)
     }
     fn encode_stream_hdr_parts(columns: &[simpledb_common::ColumnMeta], lsn: Lsn, role: NodeRole, rows_affected: u64) -> Bytes {
@@ -1022,13 +1020,20 @@ afns! {
     }
     async fn handle_execute_prepared(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut p = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
+        let sess_hdrs = parse_session_headers(&h)?;
         let req: ExecutePreparedRequest = match read_json_body(body, 2 << 20).await { Ok(r) => r, Err(r) => return Ok(r) };
         TenantReq::wait_lsn(&s, &mut p, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), &h).await?;
-        let entry = p.2.sql.get_prepared_entry(&p.3, &req.stmt_id)?; let (kind, db, sql_text) = (entry.kind(), entry.database().to_string(), entry.sql().to_owned());
+        let sess_id = sql_session_hdr(&h)?;
+        let entry = p.2.sql.get_prepared_entry_for_session(&p.3, sess_id, &req.stmt_id)
+            .or_else(|e| if sess_id.is_some() { p.2.sql.get_prepared_entry_for_session(&p.3, None, &req.stmt_id) } else { Err(e) })?;
+        let (kind, db, sql_text) = (entry.kind(), entry.database().to_string(), entry.sql().to_owned());
         let is_w = matches!(kind, StatementKind::Write | StatementKind::Ddl); let tr = TenantReq::finalize(&s, p, (is_w, Some(1), false)).await?;
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, sql_text.as_str(), &req.params, &db);
         let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
+        if let Some(sid) = opts.session_id {
+            apply_session_headers_hook(&tr.rt, &tr.tenant, sid, &sess_hdrs)?;
+        }
         let client_tx_pair = tr.client_tx_id(&h, is_w && opts.tx_id.is_none(), false, &ik_pair);
         let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
         opts.tx_receipt_id = client_tx_pair.map(|(_, st)| st);
@@ -1136,10 +1141,12 @@ tenant_ep! {
         if let Err(status) = read_body_limited(body, QUERY_BODY_LIMIT).await { return Ok(status.into_response()); }
         Json(json!({"session_id": tr.rt.sql.sessions.open(&tr.tenant)?})).into_response()
     }
-    close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.sessions.close(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
+    close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.close_session(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
     handle_session_config(Some(1), Path(id): Path<Uuid>, body: Body) -> |s, _h, tr| {
         let req: SessionConfigRequest = match read_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
-        let parsed_tz = req.time_zone.as_deref().map(simpledb_common::parse_time_zone).transpose()?;
+        if let Some(ref tz) = req.time_zone {
+            tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?;
+        }
         if let Some(ref mode) = req.sql_mode {
             let escaped = mode.replace('\\', "\\\\").replace('\'', "''");
             let opts = QueryRequestOpts { session_id: Some(id), ..Default::default() };
@@ -1147,16 +1154,30 @@ tenant_ep! {
                 return Ok(tr.err_resp(&s, "simpledb.session_config", e));
             }
         }
-        // WAVE2_HOOK: wire to `sql-ddl-meta` Sessions methods on merge:
-        // if let Some(fk) = req.foreign_key_checks { tr.rt.sql.sessions.set_foreign_key_checks(&tr.tenant, id, fk)?; }
-        // if let Some(tz) = parsed_tz { tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?; }
-        // if let Some(ms) = req.innodb_lock_wait_timeout { tr.rt.sql.sessions.set_innodb_lock_wait_timeout(&tr.tenant, id, ms)?; }
-        // if let Some(len) = req.group_concat_max_len { tr.rt.sql.sessions.set_group_concat_max_len(&tr.tenant, id, len)?; }
-        let _ = (parsed_tz, req.foreign_key_checks, req.innodb_lock_wait_timeout, req.group_concat_max_len, req.conn_id);
+        if let Some(fk) = req.foreign_key_checks {
+            tr.rt.sql.sessions.set_foreign_key_checks(&tr.tenant, id, fk)?;
+        }
+        if let Some(secs) = req.innodb_lock_wait_timeout {
+            tr.rt.sql.sessions.set_innodb_lock_wait_timeout(&tr.tenant, id, secs)?;
+        }
+        if let Some(len) = req.group_concat_max_len {
+            tr.rt.sql.sessions.set_group_concat_max_len(&tr.tenant, id, len as usize)?;
+        }
+        if let Some(cid) = req.conn_id {
+            tr.rt.sql.sessions.set_conn_id(&tr.tenant, id, u64::from(cid))?;
+        }
         tr.ok_resp(Json(json!({"ok": true, "session_id": id})).into_response(), tr.rt.sql.storage().visible_lsn())
     }
-    handle_list_prepared(Some(1)) -> |_s, _h, tr| { Json(json!({"statements": tr.rt.sql.list_prepared_statements(&tr.tenant)})).into_response() }
-    handle_deallocate_prepared(Some(1), Path(id): Path<String>) -> |_s, _h, tr| { Json(json!({"deallocated": tr.rt.sql.deallocate_prepared(&tr.tenant, &id)?, "stmt_id": id})).into_response() }
+    handle_list_prepared(Some(1)) -> |_s, h, tr| {
+        let sid = sql_session_hdr(&h)?;
+        Json(json!({"statements": tr.rt.sql.list_prepared_statements_for_session(&tr.tenant, sid)})).into_response()
+    }
+    handle_deallocate_prepared(Some(1), Path(id): Path<String>) -> |_s, h, tr| {
+        let sid = sql_session_hdr(&h)?;
+        let deallocated = tr.rt.sql.deallocate_prepared_for_session(&tr.tenant, sid, &id)?
+            || (sid.is_some() && tr.rt.sql.deallocate_prepared_for_session(&tr.tenant, None, &id)?);
+        Json(json!({"deallocated": deallocated, "stmt_id": id})).into_response()
+    }
     handle_prepare(Some(1), body: Body) -> |s, h, tr| {
         let req: PrepareRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
         let db = extract_database(&h, req.database.as_deref());
@@ -1177,7 +1198,7 @@ tenant_ep! {
                 columns: desc.columns,
             }
         } else {
-            let info = match tr.rt.sql.prepare_statement(&tr.tenant, &db, req.name, &req.sql) {
+            let info = match tr.rt.sql.prepare_statement_for_session(&tr.tenant, sess_id, &db, req.name, &req.sql) {
                 Ok(i) => i,
                 Err(e) => return Ok(tr.err_resp(&s, "simpledb.prepare", e)),
             };
@@ -1960,12 +1981,22 @@ fn apply_session_headers_hook(
     sid: Uuid,
     hdrs: &ParsedSessionHeaders,
 ) -> Result<(), ApiError> {
-    // WAVE2_HOOK: forward validated session headers to `sql-ddl-meta` Sessions methods on merge:
-    // if let Some(fk) = hdrs.fk_checks { rt.sql.sessions.set_foreign_key_checks(tenant, sid, fk)?; }
-    // if let Some(ref tz) = hdrs.time_zone { rt.sql.sessions.set_time_zone(tenant, sid, tz.clone())?; }
-    // if let Some(ms) = hdrs.lock_wait_timeout_ms { rt.sql.sessions.set_innodb_lock_wait_timeout(tenant, sid, ms)?; }
-    // if let Some(len) = hdrs.group_concat_max_len { rt.sql.sessions.set_group_concat_max_len(tenant, sid, len)?; }
-    let _ = (rt, tenant, sid, hdrs.fk_checks, &hdrs.time_zone, hdrs.lock_wait_timeout_ms, hdrs.group_concat_max_len, hdrs.conn_id);
+    if let Some(fk) = hdrs.fk_checks {
+        rt.sql.sessions.set_foreign_key_checks(tenant, sid, fk)?;
+    }
+    if let Some(ref tz) = hdrs.time_zone {
+        rt.sql.sessions.set_time_zone(tenant, sid, &tz.canonical_name())?;
+    }
+    if let Some(ms) = hdrs.lock_wait_timeout_ms {
+        let secs = ms.div_ceil(1000).max(1);
+        rt.sql.sessions.set_innodb_lock_wait_timeout(tenant, sid, secs)?;
+    }
+    if let Some(len) = hdrs.group_concat_max_len {
+        rt.sql.sessions.set_group_concat_max_len(tenant, sid, len as usize)?;
+    }
+    if let Some(cid) = hdrs.conn_id {
+        rt.sql.sessions.set_conn_id(tenant, sid, u64::from(cid))?;
+    }
     Ok(())
 }
 

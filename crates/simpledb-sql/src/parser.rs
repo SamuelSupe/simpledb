@@ -28,10 +28,22 @@ pub enum ExtendedPartitionKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedExtendedPartitionClause { pub kind: ExtendedPartitionKind, pub partition_group: Option<String> }
-/// Additional MySQL 8.0/8.4 utility/SHOW commands parsed alongside `ExtendedCommand`.
+/// Partition addition spec parsed from `ALTER TABLE ... ADD PARTITION (...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedPartitionAdd {
+    Range { name: String, bounds: Vec<Option<String>> },
+    List { name: String, tuples: Vec<Vec<String>>, is_default: bool },
+}
+/// Additional MySQL 8.0/8.4 utility/SHOW/DDL commands parsed alongside `ExtendedCommand`.
 #[derive(Debug, Clone)]
 pub enum ExtraCommand {
     AlterTableKeys { database: Option<String>, table: String, enable: bool },
+    AlterTableConvertCharset { database: Option<String>, table: String, charset: String, collation: Option<String> },
+    AlterTableIndexVisibility { database: Option<String>, table: String, index_name: String, visible: bool },
+    AlterTableTruncatePartition { database: Option<String>, table: String, partitions: Vec<String> },
+    AlterTableDropPartition { database: Option<String>, table: String, partitions: Vec<String>, if_exists: bool },
+    AlterTableAddPartition { database: Option<String>, table: String, if_not_exists: bool, partitions: Vec<ParsedPartitionAdd> },
+    AnalyzeTables { tables: Vec<(Option<String>, String)> },
     ShowGrants { for_user: Option<String> },
     ShowProcedureStatus { like: Option<String>, where_expr: Option<E> },
     ShowFunctionStatus { like: Option<String>, where_expr: Option<E> },
@@ -144,7 +156,7 @@ fn syn(m: impl Into<String>) -> DbError => DbError::SyntaxError(m.into());
 fn trim_sql(s: &str) -> &str => s.trim().trim_end_matches(';').trim();
 fn has_kw(sql: &str, seq: &[&str]) -> bool => find_kw_span(sql, seq).is_some();
 fn pfx(s: &str, p: &str) -> bool => s.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p));
-fn is_writer_fn(n: &str) -> bool => ["LAST_INSERT_ID", "GET_LOCK", "RELEASE_LOCK"].iter().any(|k| n.eq_ignore_ascii_case(k));
+fn is_writer_fn(n: &str) -> bool => ["LAST_INSERT_ID", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"].iter().any(|k| n.eq_ignore_ascii_case(k));
 fn unquote_any(s: &str) -> String => unquote_sql_string(s).unwrap_or_else(|| unquote_ident(s));
 fn split_qual(s: &str) -> (Option<String>, String) => s.split_once('.')
     .map_or((None, unquote_ident(s)), |(d, t)| (Some(unquote_ident(d)), unquote_ident(t)));
@@ -194,6 +206,45 @@ fn query_requires_writer(mut w: SqlLexer<'_>, with: bool) -> bool => {
     }
     false
 };
+fn trigger_open_begin_depth(slice: &str) -> usize => {
+    let Some((_, body_start)) = find_kw_span(slice, &["FOR", "EACH", "ROW"]) else { return 0; };
+    let mut w = SqlLexer(&slice[body_start..], 0, 1);
+    let mut words: Vec<&str> = Vec::new();
+    while let Some((_, _, tok, _, dot)) = w.next_word() {
+        if !dot { words.push(tok); }
+    }
+    let (mut begin_d, mut case_d, mut i) = (0usize, 0usize, 0usize);
+    while i < words.len() {
+        let cur = words[i];
+        if cur.eq_ignore_ascii_case("BEGIN") {
+            begin_d += 1;
+        } else if cur.eq_ignore_ascii_case("CASE") {
+            case_d += 1;
+        } else if cur.eq_ignore_ascii_case("END") {
+            let nxt = words.get(i + 1).copied();
+            if nxt.is_some_and(|n| {
+                n.eq_ignore_ascii_case("IF")
+                    || n.eq_ignore_ascii_case("LOOP")
+                    || n.eq_ignore_ascii_case("WHILE")
+                    || n.eq_ignore_ascii_case("REPEAT")
+                    || n.eq_ignore_ascii_case("CASE")
+            }) {
+                if nxt.is_some_and(|n| n.eq_ignore_ascii_case("CASE")) {
+                    case_d = case_d.saturating_sub(1);
+                }
+                i += 2;
+                continue;
+            }
+            if case_d > 0 {
+                case_d -= 1;
+            } else {
+                begin_d = begin_d.saturating_sub(1);
+            }
+        }
+        i += 1;
+    }
+    begin_d
+};
 fn statement_slices(sql: &str) -> impl Iterator<Item = &str> => {
     let (mut lex, mut la) = (SqlLexer(sql, 0, 0), None::<(usize, bool)>); let tr = |s: &str| has_kw(s, &["FOR", "EACH", "ROW", "BEGIN"]);
     std::iter::from_fn(move || {
@@ -202,12 +253,28 @@ fn statement_slices(sql: &str) -> impl Iterator<Item = &str> => {
                 b'h' => {}
                 b';' if !has => st = lex.1, b';' => {
                     let t = trig.get_or_insert_with(|| tr(&sql[st..s])); g!(r !*t => Some(sql[st..s].trim())); if la.is_none_or(|(p, _)| p < lex.1) {
-                        let mut w = SqlLexer(sql, lex.1, 1); la = Some(std::iter::from_fn(|| w.next_raw())
-                            .find(|&(tk, _, _)| tk != b'h').map_or((sql.len(), false), |(tk, a, b)| {
-                                (a, tk == b'w' && sql[a..b].eq_ignore_ascii_case("END"))
-                            }));
+                        let mut w = SqlLexer(sql, lex.1, 1);
+                        let first = std::iter::from_fn(|| w.next_raw()).find(|&(tk, _, _)| tk != b'h');
+                        la = Some(match first {
+                            Some((b'w', a, b)) if sql[a..b].eq_ignore_ascii_case("END") => {
+                                let second = std::iter::from_fn(|| w.next_raw()).find(|&(tk, _, _)| tk != b'h');
+                                let is_compound_end = matches!(second, Some((b'w', sa, sb)) if {
+                                    let kw = &sql[sa..sb];
+                                    kw.eq_ignore_ascii_case("IF")
+                                        || kw.eq_ignore_ascii_case("LOOP")
+                                        || kw.eq_ignore_ascii_case("WHILE")
+                                        || kw.eq_ignore_ascii_case("REPEAT")
+                                        || kw.eq_ignore_ascii_case("CASE")
+                                });
+                                (a, !is_compound_end)
+                            }
+                            Some((_, a, _)) => (a, false),
+                            None => (sql.len(), false),
+                        });
                     }
-                    let _ = la.is_some_and(|(_, e)| e).then(|| *t = false);
+                    if la.is_some_and(|(_, e)| e) && trigger_open_begin_depth(&sql[st..s]) <= 1 {
+                        *t = false;
+                    }
                 }
                 _ => has = true,
             }
@@ -458,6 +525,120 @@ fn try_parse_extended_full(sql: &str) -> DbResult<(Option<ExtendedCommand>, Opti
         ("ALTER", "TABLE") if toks.len() == 5 && (eq(3, "DISABLE") || eq(3, "ENABLE")) && eq(4, "KEYS") => {
             let (database, table) = split_qual(toks[2]);
             some_ex(ExtraCommand::AlterTableKeys { database, table, enable: eq(3, "ENABLE") })
+        }
+        ("ALTER", "TABLE") if eq(3, "CONVERT") && eq(4, "TO") && (
+            (eq(5, "CHARACTER") && eq(6, "SET") && (toks.len() == 8 || (toks.len() == 10 && eq(8, "COLLATE"))))
+            || (eq(5, "CHARSET") && (toks.len() == 7 || (toks.len() == 9 && eq(7, "COLLATE"))))
+        ) => {
+            let (database, table) = split_qual(toks[2]);
+            let cs_idx = if eq(5, "CHARSET") { 6 } else { 7 };
+            let charset = unquote_any(toks[cs_idx]);
+            let collation = toks.get(cs_idx + 2).map(|t| unquote_any(t));
+            some_ex(ExtraCommand::AlterTableConvertCharset { database, table, charset, collation })
+        }
+        ("ALTER", "TABLE") if toks.len() == 7 && eq(3, "ALTER") && (eq(4, "INDEX") || eq(4, "KEY")) && (eq(6, "VISIBLE") || eq(6, "INVISIBLE")) => {
+            let (database, table) = split_qual(toks[2]);
+            some_ex(ExtraCommand::AlterTableIndexVisibility {
+                database,
+                table,
+                index_name: unq(toks[5]),
+                visible: eq(6, "VISIBLE"),
+            })
+        }
+        ("ALTER", "TABLE") if toks.len() >= 6 && eq(3, "TRUNCATE") && eq(4, "PARTITION") => {
+            let Some((_, pe)) = find_kw_span(sql, &["TRUNCATE", "PARTITION"]) else { return none(); };
+            let rest = trim_sql(&sql[pe..]);
+            let parts: Vec<String> = scan_parens(rest, 0, false).1.into_iter().map(unq).filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() { return none(); }
+            let (database, table) = split_qual(toks[2]);
+            some_ex(ExtraCommand::AlterTableTruncatePartition { database, table, partitions: parts })
+        }
+        ("ALTER", "TABLE") if toks.len() >= 6 && eq(3, "DROP") && eq(4, "PARTITION") => {
+            let Some((_, pe)) = find_kw_span(sql, &["DROP", "PARTITION"]) else { return none(); };
+            let mut rest = trim_sql(&sql[pe..]);
+            let if_exists = if let Some((is, ie)) = find_kw_span(rest, &["IF", "EXISTS"]) && rest[..is].trim().is_empty() {
+                rest = rest[ie..].trim();
+                true
+            } else {
+                false
+            };
+            let parts: Vec<String> = scan_parens(rest, 0, false).1.into_iter().map(unq).filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() { return none(); }
+            let (database, table) = split_qual(toks[2]);
+            some_ex(ExtraCommand::AlterTableDropPartition { database, table, partitions: parts, if_exists })
+        }
+        ("ALTER", "TABLE") if toks.len() >= 6 && eq(3, "ADD") && eq(4, "PARTITION") => {
+            let Some((_, pe)) = find_kw_span(sql, &["ADD", "PARTITION"]) else { return none(); };
+            let mut rest = trim_sql(&sql[pe..]);
+            let if_not_exists = if let Some((is, ie)) = find_kw_span(rest, &["IF", "NOT", "EXISTS"]) && rest[..is].trim().is_empty() {
+                rest = rest[ie..].trim();
+                true
+            } else {
+                false
+            };
+            let Some(close) = scan_parens(rest, 0, true).0 else { return none(); };
+            let inner = rest[1..close].trim();
+            if !rest[close + 1..].trim().is_empty() { return none(); }
+            let mut additions = Vec::new();
+            for item in scan_parens(inner, 0, false).1 {
+                let mut iw = SqlLexer(item, 0, 1);
+                let Some((_, kw)) = iw.next_tok() else { continue; };
+                if !kw.eq_ignore_ascii_case("PARTITION") {
+                    return Err(syn(format!("expected PARTITION in ADD PARTITION list, got '{kw}'")));
+                }
+                let Some((p, raw)) = iw.next_tok() else {
+                    return Err(syn("missing partition name in ADD PARTITION"));
+                };
+                let (pn, rem) = (unq(raw), item[p..].trim());
+                if let Some((_, vlt)) = find_kw_span(rem, &["VALUES", "LESS", "THAN"]) {
+                    let b = rem[vlt..].trim();
+                    let inner_b = scan_parens(b, 0, true).0.map_or(b, |c| b[1..c].trim());
+                    let bounds: Vec<Option<String>> = scan_parens(inner_b, 0, false).1.into_iter()
+                        .map(|v| (!v.eq_ignore_ascii_case("MAXVALUE")).then(|| v.into()))
+                        .collect();
+                    if bounds.is_empty() {
+                        return Err(syn(format!("ADD PARTITION '{pn}' missing VALUES LESS THAN bound")));
+                    }
+                    additions.push(ParsedPartitionAdd::Range { name: pn, bounds });
+                } else if let Some((_, vin)) = find_kw_span(rem, &["VALUES", "IN"]) {
+                    let b = rem[vin..].trim();
+                    let inner_b = scan_parens(b, 0, true).0.map_or(b, |c| b[1..c].trim());
+                    if inner_b.eq_ignore_ascii_case("DEFAULT") {
+                        additions.push(ParsedPartitionAdd::List { name: pn, tuples: Vec::new(), is_default: true });
+                    } else {
+                        let raw_items = scan_parens(inner_b, 0, false).1;
+                        if raw_items.is_empty() {
+                            return Err(syn(format!("ADD PARTITION '{pn}' VALUES IN cannot be empty")));
+                        }
+                        let mut tuples = Vec::with_capacity(raw_items.len());
+                        for ri in raw_items {
+                            if let Some(c) = scan_parens(ri, 0, true).0 && ri[c + 1..].trim().is_empty() {
+                                let vals: Vec<String> = scan_parens(&ri[1..c], 0, false).1.into_iter().map(str::to_owned).collect();
+                                tuples.push(vals);
+                            } else {
+                                tuples.push(vec![ri.to_owned()]);
+                            }
+                        }
+                        additions.push(ParsedPartitionAdd::List { name: pn, tuples, is_default: false });
+                    }
+                } else {
+                    return Err(syn(format!("ADD PARTITION '{pn}' requires VALUES LESS THAN or VALUES IN")));
+                }
+            }
+            if additions.is_empty() { return none(); }
+            let (database, table) = split_qual(toks[2]);
+            some_ex(ExtraCommand::AlterTableAddPartition { database, table, if_not_exists, partitions: additions })
+        }
+        ("ANALYZE", _) if (eq(1, "TABLE") || ((eq(1, "LOCAL") || eq(1, "NO_WRITE_TO_BINLOG")) && eq(2, "TABLE")))
+            && !has_kw(sql, &["HISTOGRAM"]) => {
+            let Some((_, te)) = find_kw_span(sql, &["TABLE"]) else { return none(); };
+            let rest = trim_sql(&sql[te..]);
+            let tables: Vec<(Option<String>, String)> = scan_parens(rest, 0, false).1.into_iter()
+                .map(|item| split_qual(item.trim()))
+                .filter(|(_, t)| !t.is_empty())
+                .collect();
+            if tables.is_empty() { return none(); }
+            some_ex(ExtraCommand::AnalyzeTables { tables })
         }
         ("ALTER", "TABLE") if toks.len() >= 10 && eq(3, "SPLIT") && eq(4, "PARTITION") => {
             fn kp<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
@@ -735,7 +916,7 @@ fn strip_dml_ignore(sql: &mut String) -> bool => {
     }
 };
 fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
-    let body = |raw: &str| {
+    let body = |raw: &str| -> DbResult<(String, bool, bool)> {
         let (mut hint, mut out) = (false, raw.trim().to_string());
         let dml_ignore = strip_dml_ignore(&mut out);
         // Rewrite ALL `ALTER TABLE ... DROP CHECK <name>` to `DROP CONSTRAINT <name>`
@@ -770,22 +951,37 @@ fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
         if ci && let Some(s) = [" USING INVERTED", " USING GIN"].iter().find(|s| tr.len()
             > s.len() && tr.as_bytes()[tr.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes()))
         { let nw = tr[..tr.len() - s.len()].into(); (hint, out) = (true, nw); }
-        let _ = has_kw(&out, &["MEMBER", "OF"]).then(|| out = rewrite_member_of(&out)); let ct = has_kw(&out, &["CREATE", "TRIGGER"])
-            || has_kw(&out, &["CREATE", "OR", "REPLACE", "TRIGGER"]);
-        if ct && let Some((_, ep)) = find_kw_span(&out, &["FOR", "EACH", "ROW"]) {
-            let b = trim_sql(&out[ep..]);
-            if !b.is_empty() && !pfx(b, "BEGIN") && !pfx(b, "EXECUTE") { out = format!("{} BEGIN {}; END", &out[..ep], b); }
+        let _ = has_kw(&out, &["MEMBER", "OF"]).then(|| out = rewrite_member_of(&out));
+        let is_cv = has_kw(&out, &["CREATE", "VIEW"])
+            || has_kw(&out, &["CREATE", "OR", "REPLACE", "VIEW"])
+            || (pfx(&out, "CREATE ") && has_kw(&out, &["VIEW"]) && has_kw(&out, &["AS"]));
+        if is_cv
+            && (has_kw(&out, &["WITH", "CHECK", "OPTION"])
+                || has_kw(&out, &["WITH", "CASCADED", "CHECK", "OPTION"])
+                || has_kw(&out, &["WITH", "LOCAL", "CHECK", "OPTION"]))
+        {
+            crate::executor::check_view_no_check_option(&out)?;
         }
-        (out, hint, dml_ignore)
+        let ct = has_kw(&out, &["CREATE", "TRIGGER"])
+            || has_kw(&out, &["CREATE", "OR", "REPLACE", "TRIGGER"])
+            || (pfx(&out, "CREATE ") && has_kw(&out, &["DEFINER"]) && has_kw(&out, &["TRIGGER"]) && has_kw(&out, &["FOR", "EACH", "ROW"]));
+        if ct {
+            out = crate::triggers::rewrite_trigger_signal_sql(&out)?;
+            if let Some((_, ep)) = find_kw_span(&out, &["FOR", "EACH", "ROW"]) {
+                let b = trim_sql(&out[ep..]);
+                if !b.is_empty() && !pfx(b, "BEGIN") && !pfx(b, "EXECUTE") { out = format!("{} BEGIN {}; END", &out[..ep], b); }
+            }
+        }
+        Ok((out, hint, dml_ignore))
     }; if let Some(toks) = split_simple_tokens(sql) && toks.len() >= 4
         && toks[0].eq_ignore_ascii_case("PREPARE") && toks[2].eq_ignore_ascii_case("FROM")
     {
         let name = unquote_ident(toks[1]); let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
         g!(e !ok => syn(format!("invalid PREPARE statement name '{name}'"))); let inner = unquote_sql_string(&toks[3..].join(" "))
             .ok_or_else(|| syn("PREPARE ... FROM expects a SQL string literal"))?;
-        let (rw, hint, dml_ignore) = body(&inner); return Ok((format!("PREPARE `{name}` AS {rw}"), hint, dml_ignore));
+        let (rw, hint, dml_ignore) = body(&inner)?; return Ok((format!("PREPARE `{name}` AS {rw}"), hint, dml_ignore));
     }
-    Ok(body(sql))
+    body(sql)
 };
 fn parse_partition_by_any(tail: &str) -> DbResult<(Option<ParsedPartitionKind>, Option<ExtendedPartitionKind>)> => {
     use ParsedPartitionKind as K;

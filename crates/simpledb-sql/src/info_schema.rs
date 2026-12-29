@@ -1235,7 +1235,7 @@ pub async fn execute_show_indexes(
     Ok(show_out(cols, rows, lsn))
 }
 
-/// WAVE2_HOOK: `parser.rs` can pass a `WHERE` filter on `SHOW INDEX FROM tbl WHERE ...`.
+/// Execute `SHOW INDEX FROM tbl [WHERE ...]` with optional filter.
 pub async fn execute_show_indexes_with_filter(
     ctx: &ExecCtx<'_>,
     tx: Option<&Transaction>,
@@ -1349,7 +1349,7 @@ pub async fn execute_show_table_status(
     Ok(show_out(cols, rows, lsn))
 }
 
-/// WAVE2_HOOK: `parser.rs` can pass a `WHERE` filter on `SHOW TABLE STATUS WHERE ...`.
+/// Execute `SHOW TABLE STATUS [WHERE ...]` with optional filter.
 pub async fn execute_show_table_status_with_filter(
     ctx: &ExecCtx<'_>,
     tx: Option<&Transaction>,
@@ -1413,7 +1413,7 @@ pub async fn execute_show_triggers(
     ))
 }
 
-/// WAVE2_HOOK: `parser.rs` can pass a `WHERE` filter on `SHOW TRIGGERS WHERE ...`.
+/// Execute `SHOW TRIGGERS [WHERE ...]` with optional filter.
 pub async fn execute_show_triggers_with_filter(
     ctx: &ExecCtx<'_>,
     tx: Option<&Transaction>,

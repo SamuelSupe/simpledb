@@ -456,6 +456,15 @@ impl ActiveQueryRegistry {
             }
         }
     }
+
+    pub fn cancel_session(&self, tid: TenantId, session_id: &str) {
+        for entry in self.entries.iter() {
+            if entry.tenant_id == tid && entry.session_id.as_deref() == Some(session_id) {
+                entry.cancel.store(true, Release);
+                entry.notify.notify_waiters();
+            }
+        }
+    }
 }
 
 /// Aggregated Top-SQL digest row surfaced to `information_schema.statement_stats` and admin APIs.

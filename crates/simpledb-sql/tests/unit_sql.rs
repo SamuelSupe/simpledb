@@ -889,7 +889,10 @@ async fn mysql_backend_predicates_and_pagination() {
         ]
     ); let defaults = run("SHOW VARIABLES LIKE 'collation_server'").await.unwrap();
     assert_eq!(defaults.rows[0][1].as_str(), Some("utf8mb4_general_ci")); let collations = run("SHOW COLLATION LIKE 'utf8mb4_general_ci'").await.unwrap();
-    assert_eq!(collations.rows[0][2].as_str(), Some("Yes")); run("CREATE TABLE batches(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)").await.unwrap();
+    assert_eq!(collations.columns.len(), 7);
+    assert_eq!(collations.rows[0][4].as_str(), Some("Yes"));
+    let def_coll = run("SHOW COLLATION LIKE 'utf8mb4_0900_ai_ci'").await.unwrap();
+    assert_eq!(def_coll.rows[0][3].as_str(), Some("Yes")); run("CREATE TABLE batches(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)").await.unwrap();
     assert_eq!(run("INSERT INTO batches VALUES (9),(10)").await.unwrap().last_insert_id, Some(10));
     assert_eq!(run("INSERT INTO batches VALUES (24),(NULL),(40),(NULL)").await.unwrap().last_insert_id, Some(25));
     run("CREATE TABLE flags(env VARCHAR(12), rev INT, PRIMARY KEY(env,rev))").await.unwrap();
@@ -1060,7 +1063,7 @@ async fn mysql_backend_truncate_transaction_boundaries() {
     }; assert!(batch("INSERT INTO records(n) VALUES(9)").await.is_err());
     assert_eq!(run("SELECT * FROM records").await.unwrap().rows, [[Datum::Int64(1), Datum::Int64(5)]]);
     let (out, _) = batch("SHOW TABLE STATUS LIKE 'records'").await.unwrap(); assert_eq!(out[1].last_insert_id, Some(1));
-    assert_eq!(out[2].rows[0][2], Datum::Int64(1)); let (token, _) = sql.txn_manager().begin(&t, RepeatableRead, false).unwrap();
+    assert_eq!(out[2].rows[0][4], Datum::Int64(1)); let (token, _) = sql.txn_manager().begin(&t, RepeatableRead, false).unwrap();
     let tx = QueryRequestOpts { tx_id: Some(token.tx_id),..default_opts() }; sql.execute(&t, tx.clone(), "INSERT INTO history VALUES (42)", &[]).await.unwrap();
     sql.execute(&t, tx, "TRUNCATE TABLE records", &[]).await.unwrap();
     assert_eq!(run("SELECT * FROM history").await.unwrap().rows, [[Datum::Int64(42)]]); assert!(run("SELECT * FROM records").await.unwrap().rows.is_empty());
@@ -1084,7 +1087,7 @@ async fn mysql_backend_table_pages_cover_rows_and_indexes() {
     let (_dir, sql, t) = setup_sql().await; let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
     run("CREATE TABLE paged(id INT PRIMARY KEY,n INT UNIQUE)").await.unwrap(); let values = (1..=513).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(",");
     let insert = format!("INSERT INTO paged VALUES {values}"); sql.execute(&t, default_opts(), &insert, &[]).await.unwrap();
-    assert_eq!(run("SHOW TABLE STATUS").await.unwrap().rows[0][2], Datum::Int64(513)); run("TRUNCATE TABLE paged").await.unwrap();
+    assert_eq!(run("SHOW TABLE STATUS").await.unwrap().rows[0][4], Datum::Int64(513)); run("TRUNCATE TABLE paged").await.unwrap();
     assert_eq!(sql.execute(&t, default_opts(), &insert, &[]).await.unwrap().rows_affected, 513);
     assert_eq!(run("SELECT id FROM paged WHERE n=513").await.unwrap().rows, [[Datum::Int64(513)]]);
 }
@@ -1118,7 +1121,9 @@ async fn mysql_set_names_and_connection_variables() {
     for row in run("SHOW VARIABLES LIKE 'character_set_%'").await.unwrap().rows
     { assert_eq!(row[1].as_str(), Some("utf8mb4")); }
     run("INSERT INTO messages VALUES (1,'北京☀️🧩')").await.unwrap();
-    assert_eq!(run("SELECT body FROM messages").await.unwrap().rows, [[Datum::String("北京☀️🧩".into())]]); assert!(run("SET NAMES latin1").await.is_err());
+    assert_eq!(run("SELECT body FROM messages").await.unwrap().rows, [[Datum::String("北京☀️🧩".into())]]);
+    run("SET NAMES latin1").await.unwrap();
+    assert!(run("SET NAMES bogus_charset").await.is_err());
     assert!(run("SELECT `@@character_set_client`").await.is_err());
 }
 

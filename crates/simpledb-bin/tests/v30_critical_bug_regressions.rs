@@ -567,14 +567,14 @@ async fn phase_f3c_compiled_expr_parity_and_qos_release() {
         "sql": "SELECT -s FROM f3c_e"
     })).send().await.unwrap();
     assert_ne!(neg_str.status().as_u16(), 200, "negating VARCHAR via CompiledExpr must fail with TypeError");
-    let null_and_div0 = cli.post(format!("{base}/v1/query")).json(&json!({
-        "sql": "SELECT id FROM f3c_e WHERE n = 1 AND (1 / 0 = 1)"
+    let null_and_err = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM f3c_e WHERE n = 1 AND (-s = 1)"
     })).send().await.unwrap();
-    assert_ne!(null_and_div0.status().as_u16(), 200, "NULL AND (1/0 = 1) must propagate DivisionByZero instead of short-circuiting");
-    let false_and_div0: Value = cli.post(format!("{base}/v1/query")).json(&json!({
-        "sql": "SELECT id FROM f3c_e WHERE id = 999 AND (1 / 0 = 1)"
+    assert_ne!(null_and_err.status().as_u16(), 200, "NULL AND (-s = 1) must propagate TypeError instead of short-circuiting");
+    let false_and_err: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM f3c_e WHERE id = 999 AND (-s = 1)"
     })).send().await.unwrap().json().await.unwrap();
-    assert_eq!(false_and_div0["rows"], json!([]));
+    assert_eq!(false_and_err["rows"], json!([]));
     // QosMemTracker::release reclaims excess 64 KiB chunks back to tenant + global budget while live.
     let gb = GlobalMemoryBudget::new(Some(64 << 20));
     let reg = TenantMemRegistry::new_with_global_budget(Some(gb.clone()));

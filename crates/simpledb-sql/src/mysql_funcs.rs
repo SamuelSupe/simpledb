@@ -1306,8 +1306,32 @@ fn local_dt_to_utc_us(ndt: NaiveDateTime, from_tz: &str) -> Option<i64> {
     naive_us.checked_sub(i64::from(eff_off) * 1_000_000)
 }
 
+/// Timezone-aware `UNIX_TIMESTAMP([dt])` using `TimeZoneSpec` (supports fixed offsets & IANA DST).
+pub(crate) fn eval_unix_timestamp_tz_spec(arg: Option<&D>, tz: &simpledb_common::TimeZoneSpec) -> DbResult<D> {
+    let Some(v) = arg else {
+        return Ok(D::Int64(stmt_micros().div_euclid(1_000_000)));
+    };
+    if v.is_null() {
+        return Ok(D::Null);
+    }
+    let Some((ndt, _)) = datum_to_naive_dt(v)? else {
+        return Ok(D::Null);
+    };
+    let local_us = ndt.and_utc().timestamp_micros();
+    let utc_us = tz.local_to_utc_micros(local_us);
+    if utc_us.rem_euclid(1_000_000) == 0 {
+        Ok(D::Int64(utc_us.div_euclid(1_000_000)))
+    } else {
+        let dec = Decimal::try_from_i128_with_scale(i128::from(utc_us), 6)
+            .map_err(|_| oor("UNIX_TIMESTAMP overflow"))?
+            .normalize();
+        Ok(D::Decimal(dec))
+    }
+}
+
 /// Timezone-aware `UNIX_TIMESTAMP([dt])` preserving fractional seconds as `Decimal` when non-zero
 /// and `Int64` when whole seconds.
+#[allow(dead_code)]
 pub(crate) fn eval_unix_timestamp_tz(arg: Option<&D>, tz_offset_secs: i32) -> DbResult<D> {
     let Some(v) = arg else {
         return Ok(D::Int64(stmt_micros().div_euclid(1_000_000)));
@@ -1337,11 +1361,54 @@ pub(crate) fn eval_unix_timestamp_tz(arg: Option<&D>, tz_offset_secs: i32) -> Db
 }
 
 /// UTC `UNIX_TIMESTAMP([dt])` helper preserving fractional seconds.
+#[allow(dead_code)]
 pub(crate) fn eval_unix_timestamp(arg: Option<&D>) -> DbResult<D> {
     eval_unix_timestamp_tz(arg, 0)
 }
 
+/// Timezone-aware `FROM_UNIXTIME(unix_timestamp [, format])` using `TimeZoneSpec` (supports fixed offsets & IANA DST).
+pub(crate) fn eval_from_unixtime_tz_spec(args: &[D], tz: &simpledb_common::TimeZoneSpec) -> DbResult<D> {
+    if args.is_empty() {
+        return Err(sem("FROM_UNIXTIME requires at least 1 argument(s)"));
+    }
+    if args[0].is_null() || args.get(1).is_some_and(D::is_null) {
+        return Ok(D::Null);
+    }
+    const MAX_UNIX_SECS: i64 = 253_402_300_799;
+    let us: i64 = match &args[0] {
+        D::Int64(s) => {
+            if *s < 0 || *s > MAX_UNIX_SECS { return Ok(D::Null); }
+            *s * 1_000_000
+        }
+        D::UInt64(s) => {
+            if *s > MAX_UNIX_SECS as u64 { return Ok(D::Null); }
+            (*s as i64) * 1_000_000
+        }
+        D::Decimal(dec) => {
+            let scaled = (*dec * Decimal::from(1_000_000)).round();
+            let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
+            if u < 0 || u > MAX_UNIX_SECS * 1_000_000 + 999_999 { return Ok(D::Null); }
+            u
+        }
+        other => {
+            let secs_f = other.as_f64().ok_or_else(|| typ("FROM_UNIXTIME expects numeric timestamp"))?;
+            if !secs_f.is_finite() || secs_f < 0.0 || secs_f > 253_402_300_799.999_999 {
+                return Ok(D::Null);
+            }
+            (secs_f * 1_000_000.0).round() as i64
+        }
+    };
+    let local_us = tz.utc_to_local_micros(us);
+    let dt = DateTime::<Utc>::from_timestamp_micros(local_us).ok_or_else(|| oor("FROM_UNIXTIME out of range"))?;
+    if let Some(fmt) = args.get(1) {
+        Ok(D::String(format_mysql_datetime(dt.naive_utc(), &d_str(fmt))?))
+    } else {
+        Ok(D::Timestamp(local_us))
+    }
+}
+
 /// Timezone-aware `FROM_UNIXTIME(unix_timestamp [, format])` preserving exact microsecond precision.
+#[allow(dead_code)]
 pub(crate) fn eval_from_unixtime_tz(args: &[D], tz_offset_secs: i32) -> DbResult<D> {
     if args.is_empty() {
         return Err(sem("FROM_UNIXTIME requires at least 1 argument(s)"));
@@ -2140,28 +2207,40 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
     match n {
         // ===== Date & Time =====
         "CURDATE" | "CURRENT_DATE" | "UTC_DATE" => {
-            let dt = DateTime::<Utc>::from_timestamp_micros(stmt_micros()).ok_or_else(|| oor("timestamp overflow"))?;
+            let us = if n == "UTC_DATE" {
+                stmt_micros()
+            } else {
+                crate::session::time_zone().utc_to_local_micros(stmt_micros())
+            };
+            let dt = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| oor("timestamp overflow"))?;
             Ok(D::Date(days_since_epoch(dt.date_naive())))
         }
         "CURTIME" | "CURRENT_TIME" | "UTC_TIME" => {
             let p = match args { [] => 0u8, [D::Int64(x @ 0..=6)] => *x as u8, _ => return Err(sem(format!("{n} precision must be 0..6"))) };
-            let dt = DateTime::<Utc>::from_timestamp_micros(stmt_micros()).ok_or_else(|| oor("timestamp overflow"))?;
+            let us = if n == "UTC_TIME" {
+                stmt_micros()
+            } else {
+                crate::session::time_zone().utc_to_local_micros(stmt_micros())
+            };
+            let dt = DateTime::<Utc>::from_timestamp_micros(us).ok_or_else(|| oor("timestamp overflow"))?;
             let t = dt.time();
-            let us = (t.num_seconds_from_midnight() as i64) * 1_000_000 + (t.nanosecond() / 1000) as i64;
-            Ok(D::String(format_time_micros(us, Some(p))))
+            let t_us = (t.num_seconds_from_midnight() as i64) * 1_000_000 + (t.nanosecond() / 1000) as i64;
+            Ok(D::String(format_time_micros(t_us, Some(p))))
         }
         "LOCALTIME" | "LOCALTIMESTAMP" => {
             let p = match args { [] => 0u32, [D::Int64(x @ 0..=6)] => *x as u32, _ => return Err(sem(format!("{n} precision must be 0..6"))) };
             let u = 10_i64.pow(6 - p);
-            Ok(D::Timestamp(stmt_micros() / u * u))
+            let local_us = crate::session::time_zone().utc_to_local_micros(stmt_micros());
+            Ok(D::Timestamp(local_us / u * u))
         }
         "SYSDATE" => {
             let p = match args { [] => 0u32, [D::Int64(x @ 0..=6)] => *x as u32, _ => return Err(sem("SYSDATE precision must be 0..6")) };
             let u = 10_i64.pow(6 - p);
-            Ok(D::Timestamp(Utc::now().timestamp_micros() / u * u))
+            let local_us = crate::session::time_zone().utc_to_local_micros(Utc::now().timestamp_micros());
+            Ok(D::Timestamp(local_us / u * u))
         }
-        "UNIX_TIMESTAMP" => eval_unix_timestamp(args.first()),
-        "FROM_UNIXTIME" => eval_from_unixtime_tz(args, 0),
+        "UNIX_TIMESTAMP" => eval_unix_timestamp_tz_spec(args.first(), &crate::session::time_zone()),
+        "FROM_UNIXTIME" => eval_from_unixtime_tz_spec(args, &crate::session::time_zone()),
         "DATE_FORMAT" => {
             req(2)?;
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }

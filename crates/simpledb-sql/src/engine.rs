@@ -7,7 +7,7 @@ use crate::fast_read::{
 };
 use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index_with_receipt};
 use crate::parser::classify_statement;
-use crate::parser::{ExtendedCommand as EC, ExtraCommand as XC, ParsedSql, StatementKind, classify_sql};
+use crate::parser::{ExtendedCommand as EC, ExtraCommand as XC, ParsedPartitionAdd, ParsedSql, StatementKind, classify_sql};
 use crate::qos::{QueryQos, STATEMENT_MICROS, TenantMemRegistry};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -113,7 +113,15 @@ helpers! {
     fn cached_plan(p: ParsedSql) -> Arc<CachedPlan> => {
         let k = match (&p.extended, &p.extra_command) {
             (Some(EC::RenameIndex { .. } | EC::SplitPartition { .. } | EC::CreateGlobalIndex { .. }), _)
-            | (_, Some(XC::AlterTableKeys { .. })) => Sk::Ddl,
+            | (_, Some(
+                XC::AlterTableKeys { .. }
+                | XC::AlterTableConvertCharset { .. }
+                | XC::AlterTableIndexVisibility { .. }
+                | XC::AlterTableTruncatePartition { .. }
+                | XC::AlterTableDropPartition { .. }
+                | XC::AlterTableAddPartition { .. }
+                | XC::AnalyzeTables { .. }
+            )) => Sk::Ddl,
             (Some(_), _) | (_, Some(_)) => Sk::ReadOnly,
             (None, None) => p.statements.first().map_or(Sk::ReadOnly, classify_statement),
         };
@@ -135,36 +143,6 @@ helpers! {
     fn check_single(p: &CachedPlan, msg: &str) -> DbResult<bool> => (p.0.statements.len() <= 1)
             .then_some(p.0.extended.is_some() || p.0.extra_command.is_some() || !p.0.statements.is_empty())
             .ok_or_else(|| E::SemanticError(msg.into()));
-    fn apply_parsed_show_where(out: ExecutionOutput, we: Option<&Expr>) -> DbResult<ExecutionOutput> => {
-        match we {
-            Some(expr) => crate::info_schema::apply_show_where(out, Some(&ShowStatementFilter::Where(expr.clone()))),
-            None => Ok(out),
-        }
-    };
-    fn execute_show_charset(filter: &Option<ShowStatementFilter>, lsn: Lsn) -> DbResult<ExecutionOutput> => {
-        let like = crate::info_schema::extract_show_like_pattern(filter);
-        let rows_spec: [(&str, &str, &str, i64); 6] = [
-            ("utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", 4),
-            ("utf8mb3", "UTF-8 Unicode", "utf8mb3_general_ci", 3),
-            ("latin1", "cp1252 West European", "latin1_swedish_ci", 1),
-            ("ascii", "US ASCII", "ascii_general_ci", 1),
-            ("binary", "Binary pseudo charset", "binary", 1),
-            ("gbk", "GBK Simplified Chinese", "gbk_chinese_ci", 2),
-        ];
-        let rows = rows_spec
-            .into_iter()
-            .filter(|(cs, _, _, _)| crate::info_schema::match_show_like(cs, like.as_deref()))
-            .map(|(cs, desc, def_coll, maxlen)| {
-                vec![Datum::String(cs.into()), Datum::String(desc.into()), Datum::String(def_coll.into()), Datum::Int64(maxlen)]
-            })
-            .collect();
-        let out = crate::info_schema::simple_out(
-            vec![("Charset", "VARCHAR"), ("Description", "VARCHAR"), ("Default collation", "VARCHAR"), ("Maxlen", "BIGINT")],
-            rows,
-            lsn,
-        );
-        crate::info_schema::apply_show_where(out, filter.as_ref())
-    };
     fn count_placeholders(stmt: &St) -> usize => {
         let (mut mx, mut qm) = (0usize, 0usize); let _ = visit_expressions(stmt, |e| {
             if let Expr::Value(v) = e && let Value::Placeholder(p) = &v.value {
@@ -304,7 +282,6 @@ impl SqlEngine {
         self.prep.retain(|(t, _, sid, _), _| !(*t == tid && *sid == Some(session_id)));
         self.last_row_counts.remove(&(tid, session_id));
     }; @s pub fn close_session(t: &TenantContext, session_id: uuid::Uuid) -> DbResult<()> => {
-        // WAVE2_HOOK: also invoke `clear_session_prepared` on COM_RESET_CONNECTION / session reap.
         self.sessions.close(t, session_id)?;
         self.clear_session_prepared(t.tenant_id, session_id);
         Ok(())
@@ -346,6 +323,10 @@ impl SqlEngine {
         ret!(err bad => E::SemanticError("PREPARE expects a single SQL statement".into())); self.store_prep(t, sid, db, name, sql.into(), plan)
     }; @s fn store_prep(t: &TenantContext, sid: Option<uuid::Uuid>, db: &str, name: Option<String>, sql: String, plan: Arc<CachedPlan>) -> DbResult<PreparedStmtInfo> => {
         const MAX_PREP_BYTES_PER_TENANT: usize = 16 << 20;
+        // Prune prepared statements belonging to expired/reaped sessions for this tenant.
+        self.prep.retain(|(tid_k, _, sopt, _), _| {
+            *tid_k != t.tenant_id || sopt.is_none_or(|id| self.sessions.has_session(id))
+        });
         let id = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| short_id("ps_", 12)); let (key, tid) = (pkey(t, sid, &id), t.tenant_id);
         let (mut cnt, mut bytes) = (0usize, 0usize); let replacing = self.prep.contains_key(&key); for e in self.prep.iter() {
             if e.key().0 == tid { cnt += 1; if e.key() != &key { bytes = bytes.saturating_add(e.value().2.len().saturating_add(256)); } }
@@ -358,14 +339,21 @@ impl SqlEngine {
         let e = PreparedStmtEntry(id, db.into(), sql, plan, pc, now_unix_secs(), 0u64.into()); let info = e.info();
         self.prep.insert(key, Arc::new(e)); Ok(info)
     }; @s fn expr_ctx(t: &TenantContext, sid: Option<uuid::Uuid>) -> ExprSessionCtx => {
-        // WAVE2_HOOK: read `session::conn_id()` and `session::last_affected_rows()` when sql-ddl-meta merges.
+        let sess_cid = crate::session::conn_id();
+        let conn_id = if sess_cid > 0 {
+            sess_cid
+        } else if let Some(id) = sid && let Ok(c) = self.sessions.conn_id(t, id) && c > 0 {
+            c
+        } else {
+            conn_id_for_session(sid)
+        };
         let last_row_count = sid
             .and_then(|id| self.last_row_counts.get(&(t.tenant_id, id)).map(|v| *v))
             .or_else(|| SCRIPT_ROW_COUNT.try_with(|a| a.load(Relaxed)).ok())
-            .unwrap_or(-1);
+            .unwrap_or_else(crate::session::last_affected_rows);
         ExprSessionCtx {
             principal: t.principal.clone(),
-            conn_id: conn_id_for_session(sid),
+            conn_id,
             last_row_count,
         }
     }; @s fn record_row_count(t: &TenantContext, sid: Option<uuid::Uuid>, plan: &CachedPlan, out: &ExecutionOutput) => {
@@ -379,12 +367,14 @@ impl SqlEngine {
             if let Some(id) = sid {
                 self.last_row_counts.insert((t.tenant_id, id), rc);
             }
+            crate::session::record_affected_rows(rc);
             let _ = SCRIPT_ROW_COUNT.try_with(|a| a.store(rc, Relaxed));
         }
     }; @s fn record_raw_row_count(t: &TenantContext, sid: Option<uuid::Uuid>, rc: i64) => {
         if let Some(id) = sid {
             self.last_row_counts.insert((t.tenant_id, id), rc);
         }
+        crate::session::record_affected_rows(rc);
         let _ = SCRIPT_ROW_COUNT.try_with(|a| a.store(rc, Relaxed));
     }; @s pub fn resolve_sql_exec_kind(t: &TenantContext, sql: &str) -> StatementKind => self.eff_kind(t, sql, &mut HashMap::new());
     @s pub fn resolve_batch_has_write(t: &TenantContext, sqls: &[&str]) -> bool => {
@@ -640,81 +630,155 @@ impl SqlEngine {
         let ts = tx.begin_statement_snapshot(&self.eng); let res = self.exec(t, db, (ts, false, d), Some(tx), p, ps, aq).await;
         tx.clear_statement_snapshot(); res
     }; @f async fn exec_extra(
-        ctx: &ExecCtx<'_>, tx: Option<&Transaction>, cmd: XC
+        ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, cmd: XC
     ) -> DbResult<ExecutionOutput> => {
-        let lsn = tx.map_or(ctx.snapshot_lsn, |t| t.read_ts);
-        let cat_lsn = ctx.catalog_lsn(tx);
+        let lsn = tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts);
+        let cat_lsn = ctx.catalog_lsn(tx.as_deref());
         match cmd {
             XC::AlterTableKeys { database, table, enable: _ } => {
                 let eff_db = database.as_deref().unwrap_or(ctx.database);
                 ctx.tenant.check_privilege(eff_db, Some(&table), Privilege::Ddl)?;
                 let exists = crate::session::has_temp_table(eff_db, &table)
-                    || self.cat.get_table_at(ctx.tenant.tenant_id, eff_db, &table, tx, cat_lsn).await?.is_some();
+                    || self.cat.get_table_at(ctx.tenant.tenant_id, eff_db, &table, tx.as_deref(), cat_lsn).await?.is_some();
                 if !exists {
                     return Err(E::TableNotFound(table));
                 }
                 Ok(ExecutionOutput::empty_ok(lsn))
             }
-            XC::ShowGrants { for_user } => {
-                let target = for_user.unwrap_or_else(|| format!("'{}'@'%'", ctx.tenant.principal));
-                let col_name = format!("Grants for {target}");
-                let rows = if !ctx.tenant.has_custom_grants() {
-                    vec![vec![Datum::String(format!("GRANT ALL PRIVILEGES ON *.* TO {target}"))]]
-                } else if ctx.tenant.grants.is_empty() {
-                    vec![vec![Datum::String(format!("GRANT USAGE ON *.* TO {target}"))]]
-                } else {
-                    ctx.tenant.grants.iter().map(|g| {
-                        let privs = if g.privileges.is_empty() {
-                            "USAGE".to_owned()
-                        } else {
-                            g.privileges.iter().map(|p| format!("{p:?}").to_ascii_uppercase()).collect::<Vec<_>>().join(", ")
-                        };
-                        let db_part = if g.database == "*" { "*".to_owned() } else { format!("`{}`", g.database) };
-                        let tb_part = if g.table == "*" { "*".to_owned() } else { format!("`{}`", g.table) };
-                        vec![Datum::String(format!("GRANT {privs} ON {db_part}.{tb_part} TO {target}"))]
-                    }).collect()
+            XC::AlterTableConvertCharset { database, table, charset, collation } => {
+                let tx = tx.ok_or(E::ReadOnly)?;
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                let lctx = ExecCtx { database: eff_db, ..*ctx };
+                ex::execute_alter_table_convert_charset(&lctx, tx, &table, &charset, collation.as_deref()).await
+            }
+            XC::AlterTableIndexVisibility { database, table, index_name, visible } => {
+                let tx = tx.ok_or(E::ReadOnly)?;
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                let lctx = ExecCtx { database: eff_db, ..*ctx };
+                ex::execute_alter_table_index_visibility(&lctx, tx, &table, &index_name, visible).await
+            }
+            XC::AlterTableTruncatePartition { database, table, partitions } => {
+                let tx = tx.ok_or(E::ReadOnly)?;
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                let lctx = ExecCtx { database: eff_db, ..*ctx };
+                ex::execute_alter_table_truncate_partition(&lctx, tx, &table, &partitions).await
+            }
+            XC::AlterTableDropPartition { database, table, partitions, if_exists } => {
+                let tx = tx.ok_or(E::ReadOnly)?;
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                let lctx = ExecCtx { database: eff_db, ..*ctx };
+                ex::execute_alter_table_drop_partition(&lctx, tx, &table, &partitions, if_exists).await
+            }
+            XC::AlterTableAddPartition { database, table, if_not_exists, partitions } => {
+                let tx = tx.ok_or(E::ReadOnly)?;
+                let eff_db = database.as_deref().unwrap_or(ctx.database);
+                let lctx = ExecCtx { database: eff_db, ..*ctx };
+                let Some(schema) = self.cat.get_table_with_partition_at(ctx.tenant.tenant_id, eff_db, &table, Some(tx), None).await? else {
+                    return Err(E::TableNotFound(table));
                 };
-                Ok(crate::info_schema::simple_out(vec![(&col_name, "VARCHAR")], rows, lsn))
+                let Some(ref pspec) = schema.partition else {
+                    return Err(E::SemanticError("partition management on a not partitioned table is not possible".into()));
+                };
+                let int_col = simpledb_catalog::ColumnDef {
+                    col_id: 0,
+                    name: String::new(),
+                    data_type: simpledb_common::DataType::BigInt,
+                    declared_type: None,
+                    nullable: false,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: simpledb_common::Collation::Utf8mb4Bin,
+                    comment: None,
+                };
+                let mut additions = Vec::with_capacity(partitions.len());
+                for item in partitions {
+                    match (item, &pspec.strategy) {
+                        (ParsedPartitionAdd::Range { name, bounds }, simpledb_catalog::PartitionStrategy::Range { column, .. }) => {
+                            if bounds.len() != 1 {
+                                return Err(E::SyntaxError(format!("ADD PARTITION '{name}' expected 1 bound, got {}", bounds.len())));
+                            }
+                            let ci = schema.column_index(column).ok_or_else(|| E::ColumnNotFound(column.clone()))?;
+                            let ub = bounds[0].as_deref().map(|s| crate::dist_plan::eval_range_bound_sql(s, &schema.columns[ci])).transpose()?;
+                            additions.push((name, ex::PartitionAddSpec::Range(ub)));
+                        }
+                        (ParsedPartitionAdd::Range { name, bounds }, simpledb_catalog::PartitionStrategy::RangeExpr { .. }) => {
+                            if bounds.len() != 1 {
+                                return Err(E::SyntaxError(format!("ADD PARTITION '{name}' expected 1 bound, got {}", bounds.len())));
+                            }
+                            let ub = bounds[0].as_deref().map(|s| crate::dist_plan::eval_range_bound_sql(s, &int_col)).transpose()?;
+                            additions.push((name, ex::PartitionAddSpec::Range(ub)));
+                        }
+                        (ParsedPartitionAdd::Range { name, bounds }, simpledb_catalog::PartitionStrategy::RangeColumns { columns, .. }) => {
+                            if bounds.len() != columns.len() {
+                                return Err(E::SyntaxError(format!("ADD PARTITION '{name}' bound count ({}) != column count ({})", bounds.len(), columns.len())));
+                            }
+                            let mut ubs = Vec::with_capacity(bounds.len());
+                            for (b, cname) in bounds.iter().zip(columns.iter()) {
+                                let ci = schema.column_index(cname).ok_or_else(|| E::ColumnNotFound(cname.clone()))?;
+                                ubs.push(b.as_deref().map(|s| crate::dist_plan::eval_range_bound_sql(s, &schema.columns[ci])).transpose()?);
+                            }
+                            additions.push((name, ex::PartitionAddSpec::RangeColumns(ubs)));
+                        }
+                        (ParsedPartitionAdd::List { name, tuples, is_default }, simpledb_catalog::PartitionStrategy::List { columns, .. }) => {
+                            let mut vals = Vec::with_capacity(tuples.len());
+                            for tup in tuples {
+                                if tup.len() != columns.len() {
+                                    return Err(E::SyntaxError(format!("ADD PARTITION '{name}' tuple width ({}) != column count ({})", tup.len(), columns.len())));
+                                }
+                                let mut row_v = Vec::with_capacity(tup.len());
+                                for (s, cname) in tup.iter().zip(columns.iter()) {
+                                    let ci = schema.column_index(cname).ok_or_else(|| E::ColumnNotFound(cname.clone()))?;
+                                    row_v.push(crate::dist_plan::eval_range_bound_sql(s, &schema.columns[ci])?);
+                                }
+                                vals.push(row_v);
+                            }
+                            additions.push((name, ex::PartitionAddSpec::List { values: vals, is_default }));
+                        }
+                        (add, _) => {
+                            let n = match add {
+                                ParsedPartitionAdd::Range { name, .. } | ParsedPartitionAdd::List { name, .. } => name,
+                            };
+                            return Err(E::SemanticError(format!("ADD PARTITION '{n}' syntax does not match table partition strategy")));
+                        }
+                    }
+                }
+                ex::execute_alter_table_add_partition(&lctx, tx, &table, additions, if_not_exists).await
+            }
+            XC::AnalyzeTables { tables } => {
+                use sqlparser::ast::{Ident, ObjectName, ObjectNamePart};
+                let objs: Vec<ObjectName> = tables.into_iter().map(|(db_opt, tbl)| {
+                    let mut parts = Vec::new();
+                    if let Some(d) = db_opt {
+                        parts.push(ObjectNamePart::Identifier(Ident::new(d)));
+                    }
+                    parts.push(ObjectNamePart::Identifier(Ident::new(tbl)));
+                    ObjectName(parts)
+                }).collect();
+                ex::execute_analyze_tables(ctx, tx, objs).await
+            }
+            XC::ShowGrants { for_user } => {
+                Ok(crate::info_schema::execute_show_grants(ctx, for_user.as_deref(), lsn))
             }
             XC::ShowProcedureStatus { like: _, where_expr } | XC::ShowFunctionStatus { like: _, where_expr } => {
-                let out = crate::info_schema::simple_out(
-                    vec![
-                        ("Db", "VARCHAR"), ("Name", "VARCHAR"), ("Type", "VARCHAR"), ("Definer", "VARCHAR"),
-                        ("Modified", "VARCHAR"), ("Created", "VARCHAR"), ("Security_type", "VARCHAR"),
-                        ("Comment", "VARCHAR"), ("character_set_client", "VARCHAR"),
-                        ("collation_connection", "VARCHAR"), ("Database Collation", "VARCHAR"),
-                    ],
-                    Vec::new(),
-                    lsn,
-                );
-                apply_parsed_show_where(out, where_expr.as_ref())
+                let filt = where_expr.map(ShowStatementFilter::Where);
+                crate::info_schema::execute_show_routine_status(filt.as_ref(), lsn)
             }
             XC::ShowEvents { database, like: _, where_expr } => {
                 if let Some(ref d) = database && !ctx.tenant.can_see_database(d) {
                     return Err(E::Forbidden(format!("access denied to database '{d}'")));
                 }
-                let out = crate::info_schema::simple_out(
-                    vec![
-                        ("Db", "VARCHAR"), ("Name", "VARCHAR"), ("Definer", "VARCHAR"), ("Time zone", "VARCHAR"),
-                        ("Type", "VARCHAR"), ("Execute at", "VARCHAR"), ("Interval value", "VARCHAR"),
-                        ("Interval field", "VARCHAR"), ("Starts", "VARCHAR"), ("Ends", "VARCHAR"),
-                        ("Status", "VARCHAR"), ("Originator", "BIGINT"), ("character_set_client", "VARCHAR"),
-                        ("collation_connection", "VARCHAR"), ("Database Collation", "VARCHAR"),
-                    ],
-                    Vec::new(),
-                    lsn,
-                );
-                apply_parsed_show_where(out, where_expr.as_ref())
+                let filt = where_expr.map(ShowStatementFilter::Where);
+                crate::info_schema::execute_show_events(filt.as_ref(), lsn)
             }
             XC::ShowWarnings { errors_only, count_only, limit, offset } => {
-                // WAVE2_HOOK: read warnings from `crate::session::get_warnings()` once sql-ddl-meta merges.
-                let warnings: Vec<(String, u16, String)> = Vec::new();
-                let filtered: Vec<_> = warnings
+                let filtered: Vec<_> = crate::session::get_warnings()
                     .into_iter()
-                    .filter(|(lvl, _, _)| !errors_only || lvl.eq_ignore_ascii_case("Error"))
+                    .filter(|w| !errors_only || w.level.eq_ignore_ascii_case("Error"))
                     .collect();
                 if count_only {
-                    let col = if errors_only { "@@error_count" } else { "@@warning_count" };
+                    let col = if errors_only { "@@session.error_count" } else { "@@session.warning_count" };
                     Ok(crate::info_schema::simple_out(
                         vec![(col, "BIGINT")],
                         vec![vec![Datum::Int64(filtered.len() as i64)]],
@@ -723,11 +787,11 @@ impl SqlEngine {
                 } else {
                     let iter = filtered.into_iter().skip(offset);
                     let rows: Vec<Vec<Datum>> = match limit {
-                        Some(n) => iter.take(n).map(|(l, c, m)| vec![Datum::String(l), Datum::Int64(c as i64), Datum::String(m)]).collect(),
-                        None => iter.map(|(l, c, m)| vec![Datum::String(l), Datum::Int64(c as i64), Datum::String(m)]).collect(),
+                        Some(n) => iter.take(n).map(|w| vec![Datum::String(w.level), Datum::Int64(i64::from(w.code)), Datum::String(w.message)]).collect(),
+                        None => iter.map(|w| vec![Datum::String(w.level), Datum::Int64(i64::from(w.code)), Datum::String(w.message)]).collect(),
                     };
                     Ok(crate::info_schema::simple_out(
-                        vec![("Level", "VARCHAR"), ("Code", "BIGINT"), ("Message", "VARCHAR")],
+                        vec![("Level", "VARCHAR"), ("Code", "INT"), ("Message", "TEXT")],
                         rows,
                         lsn,
                     ))
@@ -738,7 +802,7 @@ impl SqlEngine {
                 if !ctx.tenant.can_see_database(eff_db) {
                     return Err(E::Forbidden(format!("access denied to database '{eff_db}'")));
                 }
-                let trs = self.cat.list_triggers_at(ctx.tenant.tenant_id, eff_db, tx, cat_lsn).await?;
+                let trs = self.cat.list_triggers_at(ctx.tenant.tenant_id, eff_db, tx.as_deref(), cat_lsn).await?;
                 let tr = trs
                     .into_iter()
                     .find(|x| x.name.eq_ignore_ascii_case(&name))
@@ -754,25 +818,29 @@ impl SqlEngine {
                     format!("BEGIN {body_trim} END")
                 };
                 let ddl = format!(
-                    "CREATE TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW {body_clause}",
+                    "CREATE DEFINER=`{}`@`%` TRIGGER `{}` {timing} {event} ON `{}` FOR EACH ROW {body_clause}",
+                    esc(&ctx.tenant.principal),
                     esc(&tr.name),
                     esc(&tr.table_name)
                 );
                 let sql_mode = crate::session::sql_mode();
+                let cs_client = crate::session::character_set_connection();
+                let coll_conn = crate::session::collation_connection().sql_name();
+                let db_coll = simpledb_common::Collation::MysqlGeneralCi.sql_name();
                 let row = vec![
                     Datum::String(tr.name),
                     Datum::String(sql_mode),
                     Datum::String(ddl),
-                    Datum::String(crate::info_schema::CONNECTION_CHARSET.into()),
-                    Datum::String(simpledb_common::Collation::MysqlGeneralCi.sql_name().into()),
-                    Datum::String(simpledb_common::Collation::MysqlGeneralCi.sql_name().into()),
+                    Datum::String(cs_client),
+                    Datum::String(coll_conn.into()),
+                    Datum::String(db_coll.into()),
                     Datum::Null,
                 ];
                 Ok(crate::info_schema::simple_out(
                     vec![
                         ("Trigger", "VARCHAR"), ("sql_mode", "VARCHAR"), ("SQL Original Statement", "TEXT"),
                         ("character_set_client", "VARCHAR"), ("collation_connection", "VARCHAR"),
-                        ("Database Collation", "VARCHAR"), ("Created", "VARCHAR"),
+                        ("Database Collation", "VARCHAR"), ("Created", "TIMESTAMP"),
                     ],
                     vec![row],
                     lsn,
@@ -804,19 +872,27 @@ impl SqlEngine {
         let mut tx = tx;
         let fut = crate::mysql_funcs::scope_stmt_rand(EXPR_SESSION_CTX.scope(ectx, crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
             if let Some(xc) = &plan.0.extra_command {
-                return Box::pin(self.exec_extra(&ctx, tx.as_deref(), xc.clone())).await;
+                return Box::pin(self.exec_extra(&ctx, tx, xc.clone())).await;
             }
             match &plan.0.extended {
+                Some(EC::KillQuery { query_id }) if plan.0.kill_connection => {
+                    let can_kill_others = ctx.tenant.is_tenant_admin();
+                    let restrict = (!can_kill_others).then_some(ctx.tenant.principal.as_str());
+                    let killed_q = self.active_queries.kill(*query_id, Some(ctx.tenant.tenant_id), restrict)?;
+                    let killed_s = self.sessions.kill_by_conn_id(ctx.tenant.tenant_id, &ctx.tenant.principal, can_kill_others, *query_id)?;
+                    if let Some(ksid) = killed_s {
+                        self.active_queries.cancel_session(ctx.tenant.tenant_id, &ksid.to_string());
+                        self.clear_session_prepared(ctx.tenant.tenant_id, ksid);
+                    }
+                    if !killed_q && killed_s.is_none() {
+                        return Err(E::SemanticError(format!("Unknown thread/query id: {query_id}")));
+                    }
+                    Ok(ExecutionOutput::empty_ok(tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts)))
+                }
                 Some(x) => {
-                    let out = Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await?;
-                    apply_parsed_show_where(out, plan.0.show_where.as_ref())
+                    Box::pin(ex::execute_extended_command_with_filter(&ctx, tx, x.clone(), plan.0.show_where.as_ref())).await
                 }
                 None => {
-                    // WAVE2_HOOK: sql-ddl-meta may also handle St::ShowCharset in executor/mod.rs.
-                    if let Some(St::ShowCharset(sc)) = plan.0.statements.first() {
-                        let ro_lsn = tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts);
-                        return execute_show_charset(&sc.filter, ro_lsn);
-                    }
                     if let Some(tpl) = plan.3.as_ref()
                         && let Some(tx_mut) = tx.as_deref_mut()
                         && let Some(out) = ex::fast_write::execute_fast_write(&ctx, tx_mut, tpl, p).await?
@@ -861,7 +937,23 @@ impl SqlEngine {
             t.check_privilege(&d, Some(&n), Privilege::Select)
         };
         if let Some(EC::RenameIndex { database, table, .. } | EC::SplitPartition { database, table, .. } | EC::CreateGlobalIndex { database, table, .. }) = &p.extended { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
-        if let Some(XC::AlterTableKeys { database, table, .. }) = &p.extra_command { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
+        match &p.extra_command {
+            Some(
+                XC::AlterTableKeys { database, table, .. }
+                | XC::AlterTableConvertCharset { database, table, .. }
+                | XC::AlterTableIndexVisibility { database, table, .. }
+                | XC::AlterTableTruncatePartition { database, table, .. }
+                | XC::AlterTableDropPartition { database, table, .. }
+                | XC::AlterTableAddPartition { database, table, .. }
+            ) => return chk(database.as_deref().unwrap_or(db), Some(table.as_str())),
+            Some(XC::AnalyzeTables { tables }) => {
+                for (d, tb) in tables {
+                    chk(d.as_deref().unwrap_or(db), Some(tb.as_str()))?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         match p.statements.first() {
             Some(St::CreateTable(x)) => {
                 let (eff_db, tn) = ex::resolve_db_and_table(db, &x.name)?;
@@ -924,7 +1016,16 @@ impl SqlEngine {
     ) -> DbResult<ExecutionOutput> => {
         let (mut opts, mut idem) = (opts, idem);
         let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms));
-        self.with_session_to(t, sid, sto, async move {
+        self.with_session_to(t, sid, sto, crate::session::scope_stateless_meta(Arc::default(), async move {
+            let is_show_warnings = matches!(plan.0.extra_command, Some(XC::ShowWarnings { .. }))
+                || matches!(plan.0.statements.first(), Some(St::ShowVariable { variable })
+                    if variable.iter().any(|i| i.value.eq_ignore_ascii_case("WARNINGS") || i.value.eq_ignore_ascii_case("ERRORS")));
+            if !is_show_warnings {
+                crate::session::clear_warnings();
+            }
+            let _ = crate::session::take_rows_changed();
+            let _ = crate::session::take_tx_committed_implicitly();
+            let res: DbResult<ExecutionOutput> = (Box::pin(async {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
             ret!(err (plan.0.partition_clause.is_some() || plan.0.extended_partition.is_some()) && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
@@ -1143,6 +1244,7 @@ impl SqlEngine {
                 if plan.1 == Sk::Ddl && !is_temp_ddl {
                     ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnly); self.check_ddl_privs(t, db, &plan.0).await?;
                     txm.commit(tid, tx_id, opts.durability, None).await?;
+                    crate::session::set_tx_committed_implicitly(true);
                 } else {
                     return Box::pin(async {
                         let mut tx = with_timeout_or_cancel(to, Some(&aq), txm.lock_tx(tid, tx_id)).await?;
@@ -1210,6 +1312,8 @@ impl SqlEngine {
                         }
                         Err(E::WriteConflict(_)) if att < attempts => {
                             tx.rollback();
+                            if !is_show_warnings { crate::session::clear_warnings(); }
+                            let _ = crate::session::take_rows_changed();
                             let delay = Duration::from_millis((att * 2).min(16));
                             tokio::time::sleep(delay.min(remaining_time(deadline)?)).await;
                         }
@@ -1218,7 +1322,18 @@ impl SqlEngine {
                 }
                 unreachable!()
             }).await
-        }).await
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<ExecutionOutput>> + Send + '_>>).await;
+            res.map(|mut out| {
+                if out.rows_changed.is_none() {
+                    out.rows_changed = crate::session::take_rows_changed();
+                }
+                if !is_show_warnings && out.warnings.is_empty() {
+                    out.warnings = crate::session::get_warnings();
+                }
+                out.tx_committed_implicitly |= crate::session::take_tx_committed_implicitly();
+                out
+            })
+        })).await
     }; @b t, db, iso, dur, stmts; execute_batch_tx(key: Option<String>) => {
         let id = key.map(|k| {
             let b: BatchFmt = Box::new(|_: &[ExecutionOutput], _: Lsn| { bytes::Bytes::from_static(b"{\"committed\":true}") }); (k, b)

@@ -366,7 +366,7 @@ pub(crate) fn format_char_col_on_read(col: &Col, val: &mut D) -> () => {
         if trimmed_len < s.len() { s.truncate(trimmed_len); }
     }
 };
-fn str_has_explicit_tz_offset(s: &str) -> bool => {
+pub(crate) fn str_has_explicit_tz_offset(s: &str) -> bool => {
     let t = s.trim();
     if t.ends_with('Z') || t.ends_with('z') { return true; }
     // Look for `[+-]HH:MM` after date/time separator (`T` or space)

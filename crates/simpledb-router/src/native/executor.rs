@@ -1,6 +1,6 @@
 //! Connect the distributed optimizer to the same authenticated request snapshot.
 use super::store::Read;
-use super::{catalog::Draft, store::frame, *};
+use super::{catalog::{Draft, DraftSpec}, store::frame, *};
 use futures::{StreamExt, TryStreamExt, stream};
 use simpledb_catalog::GlobalTableMeta;
 use simpledb_common::{ColumnMeta, Datum, Privilege, TenantContext};
@@ -177,7 +177,12 @@ impl DistributedQuery for NativeQueries {
         }
         let f = frame()?;
         *f.draft.lock() = None;
-        if let Some(spec) = &parsed.partition_clause {
+        let draft_spec = parsed
+            .partition_clause
+            .clone()
+            .map(DraftSpec::Standard)
+            .or_else(|| parsed.extended_partition.clone().map(DraftSpec::Extended));
+        if let Some(spec) = draft_spec {
             if opts.as_of_lsn.is_some() {
                 return Err(DbError::ReadOnly);
             }
@@ -213,7 +218,7 @@ impl DistributedQuery for NativeQueries {
                 tenant_id: t.tenant_id,
                 db: eff_db,
                 table,
-                spec: spec.clone(),
+                spec,
             });
             return Ok(None);
         }

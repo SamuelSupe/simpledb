@@ -647,24 +647,26 @@ fn prop_r2_native_cluster_security_and_distributed_bug_invariants() {
             .send().await.unwrap().json().await.unwrap();
         assert!(!sq.to_string().contains("SUPER_SECRET_PASSWORD_999"), "SEC-13: raw SQL literal leaked in slow-queries: {sq}");
 
-        // BUG-C5: `CellCoprCache` isolates `SET sql_mode = 'DIV_BY_ZERO_NULL'` from default strict division!
+        // BUG-C5: `CellCoprCache` isolates `SET sql_mode = 'PIPES_AS_CONCAT'` from default logical `||`!
         let s_a: Value = http.post(format!("{u1}/v1/sessions"))
             .header("authorization", format!("Bearer {k1}")).header("x-db-tenant", "sec_acme")
             .send().await.unwrap().json().await.unwrap();
         let sid_a = s_a["session_id"].as_str().unwrap().to_string();
         assert_eq!(http.post(format!("{u1}/v1/query"))
             .header("authorization", format!("Bearer {k1}")).header("x-db-tenant", "sec_acme").header("x-db-session-id", &sid_a)
-            .json(&json!({"sql": "SET sql_mode = 'DIV_BY_ZERO_NULL'"})).send().await.unwrap().status(), 200);
-        // Session A evaluates division by zero -> NULL (populates copr cache for div_by_zero_null=true)
-        let r_div_a = http.post(format!("{u1}/v1/query"))
+            .json(&json!({"sql": "SET sql_mode = 'PIPES_AS_CONCAT'"})).send().await.unwrap().status(), 200);
+        // Session A evaluates `||` as string concatenation -> "1010" (populates copr cache for PIPES_AS_CONCAT)
+        let r_pipe_a = http.post(format!("{u1}/v1/query"))
             .header("authorization", format!("Bearer {k1}")).header("x-db-tenant", "sec_acme").header("x-db-session-id", &sid_a)
-            .json(&json!({"sql": "SELECT v / 0 FROM u_pk WHERE id = 1"})).send().await.unwrap();
-        assert_eq!(r_div_a.status(), 200);
-        let div_a_body: Value = r_div_a.json().await.unwrap();
-        assert_eq!(div_a_body["rows"], json!([[null]]));
-        // Default session (strict division) MUST still fail with division-by-zero error (not cached NULL)!
-        let r_div_b = q(&u1, &k1, json!({"sql": "SELECT v / 0 FROM u_pk WHERE id = 1"})).await;
-        assert!(!r_div_b.status().is_success(), "BUG-C5: CellCoprCache poisoned default session with DIV_BY_ZERO_NULL result!");
+            .json(&json!({"sql": "SELECT v || v FROM u_pk WHERE id = 1"})).send().await.unwrap();
+        assert_eq!(r_pipe_a.status(), 200);
+        let pipe_a_body: Value = r_pipe_a.json().await.unwrap();
+        assert_eq!(pipe_a_body["rows"], json!([["1010"]]));
+        // Default session (`||` is logical OR) MUST get `true`, NOT cached `"1010"`!
+        let r_pipe_b = q(&u1, &k1, json!({"sql": "SELECT v || v FROM u_pk WHERE id = 1"})).await;
+        assert_eq!(r_pipe_b.status(), 200);
+        let pipe_b_body: Value = r_pipe_b.json().await.unwrap();
+        assert_eq!(pipe_b_body["rows"], json!([[true]]), "BUG-C5: CellCoprCache poisoned default session with PIPES_AS_CONCAT result!");
 
         // SEC-2a: Custom RBAC role downgrade on node 1 takes effect IMMEDIATELY on node 2 (zero sleep!).
         assert_eq!(q(&u2, &k2, json!({"sql": "INSERT INTO u_pk VALUES (101, 1010)"})).await.status(), 200);

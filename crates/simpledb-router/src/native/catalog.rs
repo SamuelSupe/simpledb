@@ -9,7 +9,7 @@ use simpledb_catalog::{
 use simpledb_common::Datum;
 use simpledb_sql::{
     dist_plan,
-    parser::{ParsedPartitionClause, ParsedPartitionKind},
+    parser::{ExtendedPartitionKind, ParsedExtendedPartitionClause, ParsedPartitionClause, ParsedPartitionKind},
 };
 use std::collections::HashMap;
 
@@ -81,12 +81,18 @@ fn slot(k: &[u8]) -> u64 {
 }
 
 #[derive(Clone)]
+pub(super) enum DraftSpec {
+    Standard(ParsedPartitionClause),
+    Extended(ParsedExtendedPartitionClause),
+}
+
+#[derive(Clone)]
 pub(super) struct Draft {
     pub slug: String,
     pub tenant_id: simpledb_common::TenantId,
     pub db: String,
     pub table: String,
-    pub spec: ParsedPartitionClause,
+    pub spec: DraftSpec,
 }
 impl Draft {
     fn complete(
@@ -97,69 +103,136 @@ impl Draft {
         version: u64,
     ) -> DbResult<GlobalTableMeta> {
         let mut schema: TableSchema = serde_json::from_slice(value).map_err(corrupt)?;
-        let part = match self.spec.kind.clone() {
-            ParsedPartitionKind::Hash {
-                columns,
-                algo,
-                num_partitions,
-            } => PartitionSpec::new_hash(columns, algo, num_partitions, cells)?,
-            ParsedPartitionKind::Key {
-                columns,
-                num_partitions,
-            } => PartitionSpec::new_key(columns, num_partitions, cells)?,
-            ParsedPartitionKind::Range { column, ranges } => {
-                if let Some((expr_kind, inner_col)) = RangeExpr::parse_column_expr(&column) {
-                    let _ci = schema
-                        .column_index(&inner_col)
-                        .ok_or_else(|| DbError::ColumnNotFound(inner_col.clone()))?;
-                    let int_col = simpledb_catalog::ColumnDef {
-                        col_id: 0,
-                        name: inner_col.clone(),
-                        data_type: simpledb_common::DataType::BigInt,
-                        declared_type: None,
-                        nullable: false,
-                        default_expr_sql: None,
-                        on_update_precision: None,
-                        auto_increment: false,
-                        generated: None,
-                        collation: simpledb_common::Collation::Utf8mb4Bin,
-                        comment: None,
-                    };
-                    let defs = ranges
-                        .into_iter()
-                        .map(|(name, upper)| {
-                            Ok((
-                                name,
-                                upper
-                                    .map(|e| dist_plan::eval_range_bound_sql(&e, &int_col))
-                                    .transpose()?,
-                            ))
-                        })
-                        .collect::<DbResult<Vec<_>>>()?;
-                    PartitionSpec::new_range_expr(inner_col, expr_kind, defs, cells)?
-                } else {
-                    let ci = schema
-                        .column_index(&column)
-                        .ok_or_else(|| DbError::ColumnNotFound(column.clone()))?;
-                    let defs = ranges
-                        .into_iter()
-                        .map(|(name, upper)| {
-                            Ok((
-                                name,
-                                upper
-                                    .map(|e| dist_plan::eval_range_bound_sql(&e, &schema.columns[ci]))
-                                    .transpose()?,
-                            ))
-                        })
-                        .collect::<DbResult<Vec<_>>>()?;
-                    PartitionSpec::new_range(column, defs, cells)?
-                }
+        let (part, partition_group) = match &self.spec {
+            DraftSpec::Standard(std_spec) => {
+                let p = match std_spec.kind.clone() {
+                    ParsedPartitionKind::Hash {
+                        columns,
+                        algo,
+                        num_partitions,
+                    } => PartitionSpec::new_hash(columns, algo, num_partitions, cells)?,
+                    ParsedPartitionKind::Key {
+                        columns,
+                        num_partitions,
+                    } => PartitionSpec::new_key(columns, num_partitions, cells)?,
+                    ParsedPartitionKind::Range { column, ranges } => {
+                        if let Some((expr_kind, inner_col)) = RangeExpr::parse_column_expr(&column) {
+                            let _ci = schema
+                                .column_index(&inner_col)
+                                .ok_or_else(|| DbError::ColumnNotFound(inner_col.clone()))?;
+                            let int_col = simpledb_catalog::ColumnDef {
+                                col_id: 0,
+                                name: inner_col.clone(),
+                                data_type: simpledb_common::DataType::BigInt,
+                                declared_type: None,
+                                nullable: false,
+                                default_expr_sql: None,
+                                on_update_precision: None,
+                                auto_increment: false,
+                                generated: None,
+                                collation: simpledb_common::Collation::Utf8mb4Bin,
+                                comment: None,
+                            };
+                            let defs = ranges
+                                .into_iter()
+                                .map(|(name, upper)| {
+                                    Ok((
+                                        name,
+                                        upper
+                                            .map(|e| dist_plan::eval_range_bound_sql(&e, &int_col))
+                                            .transpose()?,
+                                    ))
+                                })
+                                .collect::<DbResult<Vec<_>>>()?;
+                            PartitionSpec::new_range_expr(inner_col, expr_kind, defs, cells)?
+                        } else {
+                            let ci = schema
+                                .column_index(&column)
+                                .ok_or_else(|| DbError::ColumnNotFound(column.clone()))?;
+                            let defs = ranges
+                                .into_iter()
+                                .map(|(name, upper)| {
+                                    Ok((
+                                        name,
+                                        upper
+                                            .map(|e| dist_plan::eval_range_bound_sql(&e, &schema.columns[ci]))
+                                            .transpose()?,
+                                    ))
+                                })
+                                .collect::<DbResult<Vec<_>>>()?;
+                            PartitionSpec::new_range(column, defs, cells)?
+                        }
+                    }
+                };
+                (p, std_spec.partition_group.clone())
+            }
+            DraftSpec::Extended(ext_spec) => {
+                let p = match ext_spec.kind.clone() {
+                    ExtendedPartitionKind::RangeColumns { columns, ranges } => {
+                        let col_indices: Vec<usize> = columns
+                            .iter()
+                            .map(|c| {
+                                schema
+                                    .column_index(c)
+                                    .ok_or_else(|| DbError::ColumnNotFound(c.clone()))
+                            })
+                            .collect::<DbResult<_>>()?;
+                        let defs = ranges
+                            .into_iter()
+                            .map(|(name, uppers)| {
+                                let bounds = uppers
+                                    .into_iter()
+                                    .zip(&col_indices)
+                                    .map(|(u, &ci)| {
+                                        u.map(|e| dist_plan::eval_range_bound_sql(&e, &schema.columns[ci]))
+                                            .transpose()
+                                    })
+                                    .collect::<DbResult<Vec<_>>>()?;
+                                Ok((name, bounds))
+                            })
+                            .collect::<DbResult<Vec<_>>>()?;
+                        PartitionSpec::new_range_columns(columns, defs, cells)?
+                    }
+                    ExtendedPartitionKind::List {
+                        columns,
+                        is_columns,
+                        lists,
+                    } => {
+                        let col_indices: Vec<usize> = columns
+                            .iter()
+                            .map(|c| {
+                                schema
+                                    .column_index(c)
+                                    .ok_or_else(|| DbError::ColumnNotFound(c.clone()))
+                            })
+                            .collect::<DbResult<_>>()?;
+                        let defs = lists
+                            .into_iter()
+                            .map(|(name, tuples, is_default)| {
+                                let vals = tuples
+                                    .into_iter()
+                                    .map(|tup| {
+                                        tup.into_iter()
+                                            .zip(&col_indices)
+                                            .map(|(e, &ci)| {
+                                                dist_plan::eval_range_bound_sql(&e, &schema.columns[ci])
+                                            })
+                                            .collect::<DbResult<Vec<_>>>()
+                                    })
+                                    .collect::<DbResult<Vec<_>>>()?;
+                                Ok((name, vals, is_default))
+                            })
+                            .collect::<DbResult<Vec<_>>>()?;
+                        PartitionSpec::new_list(columns, is_columns, defs, cells)?
+                    }
+                };
+                (p, ext_spec.partition_group.clone())
             }
         };
         part.validate_against_schema(&schema)?;
         let epoch = part.epoch;
         schema.partition = Some(part);
-        schema.partition_group = self.spec.partition_group.clone();
+        schema.partition_group = partition_group;
         schema.schema_version = version;
         Ok(GlobalTableMeta {
             tenant_slug: self.slug.clone(),
@@ -756,14 +829,14 @@ mod tests {
             tenant_id: tid,
             db: "default".into(),
             table: "child".into(),
-            spec: ParsedPartitionClause {
+            spec: DraftSpec::Standard(ParsedPartitionClause {
                 kind: ParsedPartitionKind::Hash {
                     columns: vec!["id".into()],
                     algo: simpledb_catalog::HashAlgo::ConsistentFmix,
                     num_partitions: 2,
                 },
                 partition_group: None,
-            },
+            }),
         };
         let ops = vec![
             WriteOp::Put {
@@ -797,14 +870,14 @@ mod tests {
             tenant_id: tid,
             db: "analytics".into(),
             table: "events".into(),
-            spec: ParsedPartitionClause {
+            spec: DraftSpec::Standard(ParsedPartitionClause {
                 kind: ParsedPartitionKind::Hash {
                     columns: vec!["id".into()],
                     algo: simpledb_catalog::HashAlgo::ConsistentFmix,
                     num_partitions: 2,
                 },
                 partition_group: None,
-            },
+            }),
         };
         let Change::Schema { definitions, .. } = cat
             .change(
@@ -859,14 +932,14 @@ mod tests {
             tenant_id: tid,
             db: "default".into(),
             table: "old_t".into(),
-            spec: ParsedPartitionClause {
+            spec: DraftSpec::Standard(ParsedPartitionClause {
                 kind: ParsedPartitionKind::Hash {
                     columns: vec!["id".into()],
                     algo: simpledb_catalog::HashAlgo::ConsistentFmix,
                     num_partitions: 2,
                 },
                 partition_group: None,
-            },
+            }),
         };
         let cells = vec!["c1".into(), "c2".into()];
         let Change::Schema { definitions: def1, .. } = cat
@@ -941,7 +1014,7 @@ mod tests {
             tenant_id: tid,
             db: "default".into(),
             table: "orders".into(),
-            spec: ParsedPartitionClause {
+            spec: DraftSpec::Standard(ParsedPartitionClause {
                 kind: ParsedPartitionKind::Range {
                     column: "id".into(),
                     ranges: vec![
@@ -950,7 +1023,7 @@ mod tests {
                     ],
                 },
                 partition_group: None,
-            },
+            }),
         };
         let cells = vec!["c1".into(), "c2".into()];
         let Change::Schema { definitions: def1, .. } = cat
@@ -1066,7 +1139,7 @@ mod tests {
             tenant_id: tid,
             db: "default".into(),
             table: "events_y".into(),
-            spec: ParsedPartitionClause {
+            spec: DraftSpec::Standard(ParsedPartitionClause {
                 kind: ParsedPartitionKind::Range {
                     column: "YEAR(created_at)".into(),
                     ranges: vec![
@@ -1075,7 +1148,7 @@ mod tests {
                     ],
                 },
                 partition_group: None,
-            },
+            }),
         };
         let Change::Schema { definitions: def_y, .. } = cat5
             .change(

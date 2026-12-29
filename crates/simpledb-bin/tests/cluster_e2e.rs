@@ -58,7 +58,9 @@ async fn mysql_script_install_upgrade_page_and_stop_on_error() {
             &json!({"sql": "EXPLAIN SELECT seq FROM test_multi_sql WHERE scriptSetId = 'c';
         SELECT seq FROM test_multi_sql WHERE scriptSetId = 'c'"}),
         ).await;
-    assert!(check["results"][0]["rows"][0][0].as_str().unwrap().contains("SCRIPT_SET_ID")); assert_eq!(check["results"][1]["rows"], json!([[3]]));
+    assert_eq!(check["results"][0]["columns"].as_array().unwrap().len(), 12);
+    assert_eq!(check["results"][0]["rows"][0][2].as_str(), Some("test_multi_sql"));
+    assert_eq!(check["results"][0]["rows"][0][6].as_str(), Some("SCRIPT_SET_ID")); assert_eq!(check["results"][1]["rows"], json!([[3]]));
     let fail = json!({"sql":"INSERT INTO test_multi_sql VALUES (4, 'ok');
         INSERT INTO test_multi_sql VALUES (1, 'duplicate');
         DELETE FROM test_multi_sql;"});

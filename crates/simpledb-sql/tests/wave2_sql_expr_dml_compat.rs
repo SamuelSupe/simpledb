@@ -97,7 +97,8 @@ async fn wave2_parser_commands_rewrites_and_partitions() {
     let sct = exec(&sql, &t, "SHOW CREATE TRIGGER trg_t1_ins").await;
     assert_eq!(sct.columns.len(), 7);
     assert_eq!(sct.rows[0][0], Datum::String("trg_t1_ins".into()));
-    assert!(sct.rows[0][2].as_str().unwrap().contains("CREATE TRIGGER `trg_t1_ins`"));
+    assert!(sct.rows[0][2].as_str().unwrap().contains("CREATE DEFINER="));
+    assert!(sct.rows[0][2].as_str().unwrap().contains("TRIGGER `trg_t1_ins`"));
 
     // 5. Multi-action DROP CHECK rewrite
     exec(&sql, &t, "CREATE TABLE chk_t (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT c1 CHECK (a > 0), CONSTRAINT c2 CHECK (b > 0))").await;
@@ -636,4 +637,126 @@ async fn wave2_query_join_lateral_jsontable_explain_and_engine() {
     }
 
     sql.close_session(&t, sid).unwrap();
+}
+
+#[tokio::test]
+async fn wave2_merged_hooks_async_locks_user_vars_tz_warnings_and_ddl() {
+    let (_tmp, sql, t) = setup().await;
+    let s1 = sql.sessions.open(&t).unwrap();
+    let s2 = sql.sessions.open(&t).unwrap();
+
+    // 1. Async GET_LOCK(name, timeout > 0) + IS_FREE_LOCK + IS_USED_LOCK + RELEASE_ALL_LOCKS!
+    let c1_id = sql.sessions.conn_id(&t, s1).unwrap();
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT CONNECTION_ID()").await.rows, vec![vec![Datum::UInt64(c1_id)]]);
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT IS_FREE_LOCK('prisma_migrate')").await.rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT GET_LOCK('prisma_migrate', 10)").await.rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(exec_sess(&sql, &t, s2, "SELECT IS_FREE_LOCK('prisma_migrate')").await.rows, vec![vec![Datum::Int64(0)]]);
+    assert_eq!(exec_sess(&sql, &t, s2, "SELECT IS_USED_LOCK('prisma_migrate')").await.rows, vec![vec![Datum::Int64(c1_id as i64)]]);
+
+    let sql_rel = sql.clone();
+    let t_rel = t.clone();
+    let rel_handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let r = exec_sess(&sql_rel, &t_rel, s1, "SELECT RELEASE_ALL_LOCKS()").await;
+        assert_eq!(r.rows, vec![vec![Datum::Int64(1)]]);
+    });
+    // s2 waits asynchronously on current_thread runtime until s1 releases!
+    let acquired = exec_sess(&sql, &t, s2, "SELECT GET_LOCK('prisma_migrate', 5)").await;
+    rel_handle.await.unwrap();
+    assert_eq!(acquired.rows, vec![vec![Datum::Int64(1)]]);
+    // s1 times out with short timeout while s2 holds it
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT GET_LOCK('prisma_migrate', 0.05)").await.rows, vec![vec![Datum::Int64(0)]]);
+    // KILL CONNECTION <s2_conn_id> closes s2 and frees its lock!
+    let c2_id = sql.sessions.conn_id(&t, s2).unwrap();
+    exec_sess(&sql, &t, s1, &format!("KILL CONNECTION {c2_id}")).await;
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT IS_FREE_LOCK('prisma_migrate')").await.rows, vec![vec![Datum::Int64(1)]]);
+
+    // 2. User variables `@x` in SET, SELECT, WHERE, and EXECUTE ... USING @x
+    exec_sess(&sql, &t, s1, "CREATE TABLE uv_t (id INT PRIMARY KEY, v INT)").await;
+    exec_sess(&sql, &t, s1, "INSERT INTO uv_t VALUES (1, 10), (3, 30)").await;
+    exec_sess(&sql, &t, s1, "SET @x = 1 + 2").await;
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT @x + 1, @missing").await.rows, vec![vec![Datum::Int64(4), Datum::Null]]);
+    assert_eq!(exec_sess(&sql, &t, s1, "SELECT v FROM uv_t WHERE id = @x").await.rows, vec![vec![Datum::Int64(30)]]);
+    exec_sess(&sql, &t, s1, "PREPARE ps_uv FROM 'SELECT ? * 10'").await;
+    assert_eq!(exec_sess(&sql, &t, s1, "EXECUTE ps_uv USING @x").await.rows, vec![vec![Datum::Int64(30)]]);
+    exec_sess(&sql, &t, s1, "DEALLOCATE PREPARE ps_uv").await;
+
+    // 3. Session time_zone: NOW(), CURDATE(), CURTIME(), UNIX_TIMESTAMP(), FROM_UNIXTIME(), TIMESTAMP cast!
+    exec_sess(&sql, &t, s1, "SET time_zone = '+08:00'").await;
+    let tz_diff = exec_sess(&sql, &t, s1, "SELECT TIMESTAMPDIFF(HOUR, UTC_TIMESTAMP(), NOW())").await;
+    assert_eq!(tz_diff.rows, vec![vec![Datum::Int64(8)]]);
+    assert_eq!(
+        exec_sess(&sql, &t, s1, "SELECT UNIX_TIMESTAMP('2025-01-01 08:00:00')").await.rows,
+        vec![vec![Datum::Int64(1_735_689_600)]]
+    );
+    assert_eq!(
+        exec_sess(&sql, &t, s1, "SELECT DATE_FORMAT(FROM_UNIXTIME(1735689600), '%Y-%m-%d %H:%i:%s')").await.rows,
+        vec![vec![Datum::String("2025-01-01 08:00:00".into())]]
+    );
+    let cast_ts = exec_sess(&sql, &t, s1, "SELECT CAST('2025-01-01 08:00:00' AS TIMESTAMP)").await;
+    assert_eq!(cast_ts.rows[0][0].to_string_lossy().as_deref(), Some("2025-01-01 00:00:00.000000"));
+    exec_sess(&sql, &t, s1, "SET time_zone = 'UTC'").await;
+
+    // 4. GROUP_CONCAT max len + warning 1260 + SHOW WARNINGS / SHOW COUNT(*) WARNINGS + division by zero warning 1365
+    exec_sess(&sql, &t, s1, "SET group_concat_max_len = 5").await;
+    exec_sess(&sql, &t, s1, "CREATE TABLE gc_t (id INT PRIMARY KEY, s VARCHAR(16))").await;
+    exec_sess(&sql, &t, s1, "INSERT INTO gc_t VALUES (1, 'aaa'), (2, 'bbb'), (3, 'ccc')").await;
+    let gc_out = exec_sess(&sql, &t, s1, "SELECT GROUP_CONCAT(s ORDER BY id SEPARATOR ',') FROM gc_t").await;
+    assert_eq!(gc_out.rows, vec![vec![Datum::String("aaa,b".into())]]);
+    assert!(gc_out.warnings.iter().any(|w| w.code == 1260), "expected warning 1260: {:?}", gc_out.warnings);
+    let sw = exec_sess(&sql, &t, s1, "SHOW WARNINGS").await;
+    assert_eq!(sw.rows.len(), 1);
+    assert_eq!(sw.rows[0][1], Datum::Int64(1260));
+    assert_eq!(exec_sess(&sql, &t, s1, "SHOW COUNT(*) WARNINGS").await.rows, vec![vec![Datum::Int64(1)]]);
+    // Next normal statement clears warnings; SELECT 1/0 produces warning 1365
+    let div0 = exec_sess(&sql, &t, s1, "SELECT 1 / 0").await;
+    assert_eq!(div0.rows, vec![vec![Datum::Null]]);
+    assert_eq!(div0.warnings.len(), 1);
+    assert_eq!(div0.warnings[0].code, 1365);
+    let sw2 = exec_sess(&sql, &t, s1, "SHOW WARNINGS").await;
+    assert_eq!(sw2.rows.len(), 1);
+    assert_eq!(sw2.rows[0][1], Datum::Int64(1365));
+    // INSERT IGNORE produces warning 1062
+    let ins_ig = exec_sess(&sql, &t, s1, "INSERT IGNORE INTO gc_t VALUES (1, 'dup')").await;
+    assert_eq!(ins_ig.warnings.len(), 1);
+    assert_eq!(ins_ig.warnings[0].code, 1062);
+
+    // 5. rows_changed vs rows_affected on UPDATE + tx_committed_implicitly on DDL inside explicit tx
+    let u_same = exec_sess(&sql, &t, s1, "UPDATE gc_t SET s = 'aaa' WHERE id = 1").await;
+    assert_eq!(u_same.rows_affected, 1);
+    assert_eq!(u_same.rows_changed, Some(0));
+    let u_diff = exec_sess(&sql, &t, s1, "UPDATE gc_t SET s = 'zzz' WHERE id = 1").await;
+    assert_eq!(u_diff.rows_affected, 1);
+    assert_eq!(u_diff.rows_changed, Some(1));
+    let (tok, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let ddl_in_tx = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(s1), tx_id: Some(tok.tx_id), ..Default::default() },
+        "CREATE TABLE impl_commit_t (id INT PRIMARY KEY)",
+        &[],
+    ).await.unwrap();
+    assert!(ddl_in_tx.tx_committed_implicitly);
+
+    // 6. ALTER TABLE CONVERT TO CHARACTER SET, ALTER INDEX INVISIBLE/VISIBLE, ANALYZE LOCAL TABLE t1, t2,
+    //    CREATE VIEW WITH CHECK OPTION rejection, and CREATE TRIGGER with IF/ELSEIF/END IF + SIGNAL via `execute`!
+    exec_sess(&sql, &t, s1, "CREATE TABLE ddl_w2 (id INT PRIMARY KEY, name VARCHAR(32), INDEX idx_n (name))").await;
+    exec_sess(&sql, &t, s1, "ALTER TABLE ddl_w2 CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_bin").await;
+    exec_sess(&sql, &t, s1, "ALTER TABLE ddl_w2 ALTER INDEX idx_n INVISIBLE").await;
+    let idx_vis = exec_sess(&sql, &t, s1, "SHOW INDEX FROM ddl_w2 WHERE Key_name = 'idx_n'").await;
+    assert_eq!(idx_vis.rows.len(), 1);
+    assert_eq!(idx_vis.rows[0][13].as_str(), Some("NO"));
+    exec_sess(&sql, &t, s1, "ALTER TABLE ddl_w2 ALTER INDEX idx_n VISIBLE").await;
+    let idx_vis2 = exec_sess(&sql, &t, s1, "SHOW INDEX FROM ddl_w2 WHERE Key_name = 'idx_n'").await;
+    assert_eq!(idx_vis2.rows[0][13].as_str(), Some("YES"));
+    let an_out = exec_sess(&sql, &t, s1, "ANALYZE LOCAL TABLE ddl_w2, gc_t").await;
+    assert_eq!(an_out.rows.len(), 2);
+    let view_err = sql.execute(
+        &t,
+        QueryRequestOpts { session_id: Some(s1), ..Default::default() },
+        "CREATE VIEW bad_v AS SELECT id FROM ddl_w2 WITH CHECK OPTION",
+        &[],
+    ).await.unwrap_err();
+    assert!(matches!(view_err, DbError::Unsupported(_)), "expected Unsupported: {view_err:?}");
+
+    sql.close_session(&t, s1).unwrap();
 }

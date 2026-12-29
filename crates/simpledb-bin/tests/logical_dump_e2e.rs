@@ -647,13 +647,16 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
         let max_e = exec_sql(&node, db, "SELECT MAX(id) FROM seq_empty").await; let Datum::Int64(got_e) = max_e.rows[0][0] else { panic!("expected Int64") };
         assert!(got_e >= 1001, "restored seq_empty must allocate >= 1001 (got {got_e}) in {db}");
     }
-    // 2. Direct ALTER TABLE ... AUTO_INCREMENT semantics: raise-only, idempotent retry, 3-way max, syntax variants
+    // 2. Direct ALTER TABLE ... AUTO_INCREMENT semantics: MySQL 8.4 max(req, max_row+1) floor, idempotent retry, syntax variants
     exec_sql(&node, "default", "CREATE TABLE ai_sem (id BIGINT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(16))").await;
-    // Raise to 5000, retry identically (idempotent -> still allocates 5000, not 6000), try lowering to 100 (raise-only!)
+    // Raise to 5000, retry identically (idempotent -> still allocates 5000, not 6000)
     exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 5000").await; exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT=5000").await;
-    exec_sql(&node, "default", "ALTER TABLE `default`.`ai_sem` AUTO_INCREMENT 100").await;
     exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('first')").await;
     let first_id = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'first'").await; assert_eq!(first_id.rows[0][0], Datum::Int64(5000));
+    // Lowering below existing max row (5000) via `AUTO_INCREMENT 100` clamps to max+1 (5001), never reuses existing IDs!
+    exec_sql(&node, "default", "ALTER TABLE `default`.`ai_sem` AUTO_INCREMENT 100").await;
+    exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('second')").await;
+    let second_id = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'second'").await; assert_eq!(second_id.rows[0][0], Datum::Int64(5001));
     // Explicit higher row id=8000 -> ALTER TABLE ... AUTO_INCREMENT = 2000 must still yield >= 8001
     exec_sql(&node, "default", "INSERT INTO ai_sem (id, v) VALUES (8000, 'explicit')").await;
     exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 2000").await; exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('after-8000')")

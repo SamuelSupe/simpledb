@@ -23,7 +23,7 @@ macro_rules! afns {
 }
 macro_rules! err_fns {
     ($($fn:ident => $v:ident),* $(,)?) => {
-        $(pub(crate) fn $fn(m: impl std::fmt::Display) -> simpledb_common::DbError { simpledb_common::DbError::$v(m.to_string()) })*
+        $(#[allow(dead_code)] pub(crate) fn $fn(m: impl std::fmt::Display) -> simpledb_common::DbError { simpledb_common::DbError::$v(m.to_string()) })*
     };
 }
 err_fns! {

@@ -144,8 +144,9 @@ async fn test_v20_tenant_slug_fk_triggers_unnest_window_cte_and_group_window() {
     // 2. Bug #10: Self-referencing UPDATE modifying referencing + referenced cols together
     q("CREATE TABLE tree_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES tree_c(id) ON UPDATE CASCADE)").await.unwrap();
     q("INSERT INTO tree_c VALUES (1, NULL), (2, 1)").await.unwrap(); q("UPDATE tree_c SET pid = 2 WHERE id = 1").await.unwrap();
-    // Cyclic simultaneous swap of id and pid: (1,2)->(2,1) and (2,1)->(1,2) must NOT double-cascade into (2,2)/(1,1)!
-    q("UPDATE tree_c SET id = 3 - id, pid = id").await.unwrap(); assert_eq!(
+    // Cyclic swap of id and pid (MySQL evaluates SET left-to-right so assign pid before mutating id):
+    // (1,2)->(2,1) and (2,1)->(1,2) must NOT double-cascade into (2,2)/(1,1)!
+    q("UPDATE tree_c SET pid = id, id = 3 - id").await.unwrap(); assert_eq!(
         q("SELECT id, pid FROM tree_c ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(2)], vec![Datum::Int64(2), Datum::Int64(1)]]
     );
     // Single-row self-referencing UPDATE with broken explicit pid=1 while id changes 1->9 must fail FK validation (not cascade pid=1->9)!
@@ -158,7 +159,7 @@ async fn test_v20_tenant_slug_fk_triggers_unnest_window_cte_and_group_window() {
     // Self-referencing RESTRICT swap (1,2) <-> (2,1) must NOT falsely reject!
     q("CREATE TABLE tree_r (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES tree_r(id) ON UPDATE RESTRICT)").await.unwrap();
     q("INSERT INTO tree_r VALUES (1, NULL), (2, 1)").await.unwrap();
-    q("UPDATE tree_r SET pid = 2 WHERE id = 1").await.unwrap(); q("UPDATE tree_r SET id = 3 - id, pid = id").await.unwrap(); assert_eq!(
+    q("UPDATE tree_r SET pid = 2 WHERE id = 1").await.unwrap(); q("UPDATE tree_r SET pid = id, id = 3 - id").await.unwrap(); assert_eq!(
         q("SELECT id, pid FROM tree_r ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(2)], vec![Datum::Int64(2), Datum::Int64(1)]]
     );
     // 3. Bug #11: Duplicate columns in composite PK / UNIQUE / INDEX rejected & ignored by find_matching_btree_index

@@ -408,18 +408,20 @@ async fn test_dba_diagnostics_statements_processlist_kill_explain_and_status_e2e
         .json()
         .await
         .unwrap();
+    assert_eq!(pl["columns"].as_array().unwrap().len(), 8);
     assert!(
         pl["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r[0].as_i64() == Some(qid_1 as i64) && r[8].as_str() == Some(blocked_tid_1)),
+            .any(|r| r[0].as_i64() == Some(qid_1 as i64)
+                && r[7].as_str().is_some_and(|s| s.contains("UPDATE diag_t"))),
         "SHOW FULL PROCESSLIST missing blocked query {qid_1}: {pl:?}"
     );
 
     let is_pl: Value = http
         .post(format!("{base}/v1/query"))
-        .json(&json!({"sql": "SELECT id, state, trace_id FROM information_schema.processlist"}))
+        .json(&json!({"sql": "SELECT id, state, info FROM information_schema.processlist"}))
         .send()
         .await
         .unwrap()
@@ -431,7 +433,8 @@ async fn test_dba_diagnostics_statements_processlist_kill_explain_and_status_e2e
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r[0].as_i64() == Some(qid_1 as i64) && r[2].as_str() == Some(blocked_tid_1)),
+            .any(|r| r[0].as_i64() == Some(qid_1 as i64)
+                && r[2].as_str().is_some_and(|s| s.contains("UPDATE diag_t"))),
         "information_schema.processlist missing blocked query {qid_1}: {is_pl:?}"
     );
 

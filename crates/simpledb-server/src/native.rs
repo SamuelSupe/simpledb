@@ -4,6 +4,7 @@ pub use optimizations::Optimizations;
 mod backup;
 mod clock;
 pub mod compute;
+pub mod locks;
 mod cut;
 mod data;
 mod ddl;
@@ -133,6 +134,8 @@ pub struct Cluster {
     stopping: std::sync::atomic::AtomicBool,
     pod: Option<simpledb_catalog::native::membership::Pod>,
     otel: parking_lot::RwLock<crate::otel::OtelTracer>,
+    lock_service: Arc<locks::LeaderLockService>,
+    peer_http: reqwest::Client,
 }
 pub struct Running {
     pub cluster: Arc<Cluster>,
@@ -414,6 +417,23 @@ impl Cluster {
     pub fn otel_enabled(&self) -> bool {
         self.otel.read().is_enabled()
     }
+    pub fn lock_service(&self) -> Arc<locks::LeaderLockService> {
+        self.lock_service.clone()
+    }
+    pub fn peer_http(&self) -> reqwest::Client {
+        self.peer_http.clone()
+    }
+    async fn reap_locks_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut interval = crate::skip_interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = crate::tls::wait_shutdown(&mut stop) => break,
+                _ = interval.tick() => {
+                    let _ = self.lock_service.reap_all_expired();
+                }
+            }
+        }
+    }
     async fn open(
         opts: &Options,
         net: Network,
@@ -455,6 +475,20 @@ impl Cluster {
         let clock = clock::Sequencer::new();
         let volume = Arc::new(volume);
         volume.track_async(clock.instance()).await?;
+        let client_tls = match opts.tls.as_ref() {
+            Some(c) if c.client_ca_path.is_some() => Some(ClientTlsConfig {
+                ca_cert_path: c.client_ca_path.clone(),
+                client_cert_path: Some(c.cert_path.clone()),
+                client_key_path: Some(c.key_path.clone()),
+            }),
+            _ => None,
+        };
+        let peer_http = crate::tls::apply_client_tls(
+            reqwest::Client::builder().pool_idle_timeout(Duration::from_secs(30)),
+            client_tls.as_ref(),
+        )?
+        .build()
+        .map_err(|e| crate::int_err(format!("build native peer lock HTTP client: {e}")))?;
         let cluster = Arc::new(Self {
             member,
             initial_leaders: membership::initial_leaders(&spec),
@@ -477,6 +511,8 @@ impl Cluster {
             stopping: Default::default(),
             pod,
             otel: parking_lot::RwLock::new(crate::otel::OtelTracer::disabled("simpledb-native")),
+            lock_service: locks::LeaderLockService::new(),
+            peer_http,
         });
         // A bound volume can lose just its M journal. Keep the remaining
         // D voters online and route Meta requests remotely. Reconciliation
@@ -604,6 +640,7 @@ async fn start_member(
         tokio::spawn(cluster.clone().resolve_transactions(stop.clone())),
         tokio::spawn(cluster.clone().archive_worker(stop.clone())),
         tokio::spawn(cluster.clone().checkpoint_worker(stop.clone())),
+        tokio::spawn(cluster.clone().reap_locks_worker(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {

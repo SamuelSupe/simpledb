@@ -116,16 +116,18 @@ struct TempEntry {
     bytes: u64,
 }
 
+struct TempState {
+    tables: H<(String, String), TempEntry>,
+    bytes: u64,
+}
+
 struct Sess {
     mu: Arc<tokio::sync::Mutex<()>>,
     owner: (TenantId, String),
-    tenant_mem_limit: u64,
     touched: Instant,
     locks: H<String, u32>,
     sql_mode: String,
     last_insert_id: u64,
-    temp_tables: H<(String, String), TempEntry>,
-    temp_bytes: u64,
     foreign_key_checks: bool,
     time_zone: TimeZoneSpec,
     innodb_lock_wait_timeout_secs: Option<u64>,
@@ -142,10 +144,13 @@ struct Sess {
 }
 
 pub(crate) struct SessSlot {
+    owner_tid: TenantId,
+    tenant_mem_limit: AtomicU64,
     div_by_zero_null: AtomicBool,
     foreign_key_checks: AtomicBool,
     sql_mode_flags: AtomicU32,
     inner: Mutex<Sess>,
+    temp: Mutex<TempState>,
 }
 
 #[derive(Default)]
@@ -214,18 +219,28 @@ impl Sessions {
     pub fn reap_expired(&self) {
         let mut released_locks = false;
         self.0.retain(|id, slot| {
-            let mut s = slot.inner.lock();
-            if s.touched.elapsed() < IDLE {
+            let expired = {
+                let mut s = slot.inner.lock();
+                if s.touched.elapsed() < IDLE {
+                    false
+                } else {
+                    if !s.locks.is_empty() {
+                        s.locks.clear();
+                        released_locks = true;
+                    }
+                    true
+                }
+            };
+            if !expired {
                 true
             } else {
-                if !s.locks.is_empty() {
-                    s.locks.clear();
-                    released_locks = true;
-                }
-                let bytes = std::mem::take(&mut s.temp_bytes);
-                s.temp_tables.clear();
+                let bytes = {
+                    let mut tmp = slot.temp.lock();
+                    tmp.tables.clear();
+                    std::mem::take(&mut tmp.bytes)
+                };
                 self.1.release(*id);
-                self.2.release_tenant(s.owner.0, bytes);
+                self.2.release_tenant(slot.owner_tid, bytes);
                 false
             }
         });
@@ -238,7 +253,7 @@ impl Sessions {
         let active_for_tenant = self
             .0
             .iter()
-            .filter(|e| e.value().inner.lock().owner.0 == t.tenant_id)
+            .filter(|e| e.value().owner_tid == t.tenant_id)
             .count();
         if active_for_tenant >= t.quota.max_active_txns as usize {
             return Err(E::QueryLimitExceeded("tenant SQL session limit reached".into()));
@@ -248,20 +263,17 @@ impl Sessions {
         let s = Sess {
             mu: Arc::default(),
             owner,
-            tenant_mem_limit: t.quota.max_tenant_memory_bytes,
             touched: Instant::now(),
             locks: H::new(),
             sql_mode: M[..42].into(),
             last_insert_id: 0,
-            temp_tables: H::new(),
-            temp_bytes: 0,
             foreign_key_checks: true,
             time_zone: TimeZoneSpec::Utc,
             innodb_lock_wait_timeout_secs: None,
             group_concat_max_len: DEFAULT_GROUP_CONCAT_MAX_LEN,
             user_vars: H::new(),
             warnings: Vec::new(),
-            last_affected_rows: 0,
+            last_affected_rows: -1,
             last_rows_changed: None,
             tx_committed_implicitly: false,
             conn_id,
@@ -270,10 +282,16 @@ impl Sessions {
             character_set_connection: "utf8mb4".into(),
         };
         let slot = Arc::new(SessSlot {
+            owner_tid: t.tenant_id,
+            tenant_mem_limit: AtomicU64::new(t.quota.max_tenant_memory_bytes),
             div_by_zero_null: AtomicBool::new(false),
             foreign_key_checks: AtomicBool::new(true),
             sql_mode_flags: AtomicU32::new(DEFAULT_MODE_FLAGS),
             inner: Mutex::new(s),
+            temp: Mutex::new(TempState {
+                tables: H::new(),
+                bytes: 0,
+            }),
         });
         self.0.insert(id, slot);
         Ok(id)
@@ -289,7 +307,7 @@ impl Sessions {
         if (s.owner.0, &s.owner.1) != o || s.touched.elapsed() >= IDLE {
             return Err(invalid());
         }
-        s.tenant_mem_limit = t.quota.max_tenant_memory_bytes;
+        slot.tenant_mem_limit.store(t.quota.max_tenant_memory_bytes, AO::Relaxed);
         s.touched = Instant::now();
         let mu = s.mu.clone();
         let exp = s.touched + IDLE;
@@ -339,14 +357,19 @@ impl Sessions {
         }
         let mut released_locks = false;
         if let Some((_, removed)) = self.0.remove(&id) {
-            let mut s = removed.inner.lock();
-            if !s.locks.is_empty() {
-                s.locks.clear();
-                released_locks = true;
+            {
+                let mut s = removed.inner.lock();
+                if !s.locks.is_empty() {
+                    s.locks.clear();
+                    released_locks = true;
+                }
             }
-            let bytes = std::mem::take(&mut s.temp_bytes);
-            s.temp_tables.clear();
-            self.2.release_tenant(s.owner.0, bytes);
+            let bytes = {
+                let mut tmp = removed.temp.lock();
+                tmp.tables.clear();
+                std::mem::take(&mut tmp.bytes)
+            };
+            self.2.release_tenant(removed.owner_tid, bytes);
         }
         if released_locks {
             self.4.notify_waiters();
@@ -357,16 +380,21 @@ impl Sessions {
     pub fn remove_tenant(&self, tid: TenantId) {
         let mut released_locks = false;
         self.0.retain(|id, slot| {
-            let mut s = slot.inner.lock();
-            if s.owner.0 != tid {
+            if slot.owner_tid != tid {
                 true
             } else {
-                if !s.locks.is_empty() {
-                    s.locks.clear();
-                    released_locks = true;
+                {
+                    let mut s = slot.inner.lock();
+                    if !s.locks.is_empty() {
+                        s.locks.clear();
+                        released_locks = true;
+                    }
                 }
-                let bytes = std::mem::take(&mut s.temp_bytes);
-                s.temp_tables.clear();
+                let bytes = {
+                    let mut tmp = slot.temp.lock();
+                    tmp.tables.clear();
+                    std::mem::take(&mut tmp.bytes)
+                };
                 self.1.release(*id);
                 self.2.release_tenant(tid, bytes);
                 false
@@ -507,6 +535,59 @@ impl Sessions {
     pub fn take_rows_changed(&self, t: &TenantContext, id: Uuid) -> DbResult<Option<u64>> {
         self.with_slot(t, id, |sess, _| Ok(sess.last_rows_changed.take()))
     }
+    pub fn has_session(&self, id: Uuid) -> bool {
+        self.0.contains_key(&id)
+    }
+    pub fn kill_by_conn_id(
+        &self,
+        tid: TenantId,
+        caller_principal: &str,
+        can_kill_others: bool,
+        conn_id: u64,
+    ) -> DbResult<Option<Uuid>> {
+        let mut target: Option<(Uuid, String)> = None;
+        for entry in self.0.iter() {
+            let s = entry.value().inner.lock();
+            if s.conn_id == conn_id {
+                if s.owner.0 != tid {
+                    return Err(E::Forbidden(format!(
+                        "cannot kill connection {conn_id} owned by another tenant"
+                    )));
+                }
+                target = Some((*entry.key(), s.owner.1.clone()));
+                break;
+            }
+        }
+        let Some((sid, owner_principal)) = target else {
+            return Ok(None);
+        };
+        if !can_kill_others && owner_principal != caller_principal {
+            return Err(E::Forbidden(format!(
+                "principal '{caller_principal}' cannot kill connection {conn_id} owned by '{owner_principal}'"
+            )));
+        }
+        let mut released_locks = false;
+        if let Some((_, removed)) = self.0.remove(&sid) {
+            {
+                let mut s = removed.inner.lock();
+                if !s.locks.is_empty() {
+                    s.locks.clear();
+                    released_locks = true;
+                }
+            }
+            let bytes = {
+                let mut tmp = removed.temp.lock();
+                tmp.tables.clear();
+                std::mem::take(&mut tmp.bytes)
+            };
+            self.2.release_tenant(removed.owner_tid, bytes);
+        }
+        if released_locks {
+            self.4.notify_waiters();
+        }
+        self.1.release(sid);
+        Ok(Some(sid))
+    }
     pub fn take_tx_committed_implicitly(&self, t: &TenantContext, id: Uuid) -> DbResult<bool> {
         self.with_slot(t, id, |sess, _| {
             Ok(std::mem::replace(&mut sess.tx_committed_implicitly, false))
@@ -528,13 +609,33 @@ fn normalize_user_var_name(raw: &str) -> DbResult<String> {
     Ok(key)
 }
 
+#[derive(Default)]
+pub(crate) struct StatelessStmtMeta {
+    pub warnings: Vec<SqlWarning>,
+    pub rows_changed: Option<u64>,
+    pub tx_committed_implicitly: bool,
+}
+
 tokio::task_local! {
     pub(crate) static ACTIVE: (Arc<Sessions>, Uuid, Arc<SessSlot>);
     static DIV_BY_ZERO_OVERRIDE: bool;
+    static SQL_MODE_FLAGS_OVERRIDE: u32;
+    pub(crate) static STATELESS_META: Arc<Mutex<StatelessStmtMeta>>;
+}
+
+pub(crate) async fn scope_stateless_meta<F: std::future::Future>(
+    meta: Arc<Mutex<StatelessStmtMeta>>,
+    f: F,
+) -> F::Output {
+    STATELESS_META.scope(meta, f).await
 }
 
 pub async fn scope_div_by_zero<F: std::future::Future>(val: bool, f: F) -> F::Output {
     DIV_BY_ZERO_OVERRIDE.scope(val, f).await
+}
+
+pub async fn scope_sql_mode_flags<F: std::future::Future>(flags: u32, f: F) -> F::Output {
+    SQL_MODE_FLAGS_OVERRIDE.scope(flags, f).await
 }
 
 fn with_s<T>(f: impl FnOnce(&Sessions, &mut Sess, Uuid, &SessSlot) -> DbResult<T>) -> DbResult<T> {
@@ -565,23 +666,26 @@ pub fn sql_mode() -> String {
 }
 
 #[inline]
+pub fn sql_mode_flags() -> u32 {
+    SQL_MODE_FLAGS_OVERRIDE.try_with(|&f| f).unwrap_or_else(|_| {
+        ACTIVE
+            .try_with(|(_, _, slot)| slot.sql_mode_flags.load(AO::Relaxed))
+            .unwrap_or(DEFAULT_MODE_FLAGS)
+    })
+}
+
+#[inline]
 pub fn has_sql_mode(flag: &str) -> bool {
     let bit = mode_bit(flag);
     if bit == 0 {
         return false;
     }
-    let mask = ACTIVE
-        .try_with(|(_, _, slot)| slot.sql_mode_flags.load(AO::Relaxed))
-        .unwrap_or(DEFAULT_MODE_FLAGS);
-    (mask & bit) != 0
+    (sql_mode_flags() & bit) != 0
 }
 
 #[inline]
 pub fn is_strict_sql_mode() -> bool {
-    let mask = ACTIVE
-        .try_with(|(_, _, slot)| slot.sql_mode_flags.load(AO::Relaxed))
-        .unwrap_or(DEFAULT_MODE_FLAGS);
-    (mask & (MODE_STRICT_TRANS_TABLES | MODE_STRICT_ALL_TABLES | MODE_TRADITIONAL)) != 0
+    (sql_mode_flags() & (MODE_STRICT_TRANS_TABLES | MODE_STRICT_ALL_TABLES | MODE_TRADITIONAL)) != 0
 }
 
 #[inline]
@@ -685,38 +789,66 @@ pub fn set_user_var(name: &str, val: Datum) -> DbResult<()> {
 }
 
 pub fn push_warning(warning: SqlWarning) {
-    let _ = with_s(|_, sess, _, _| {
+    if with_s(|_, sess, _, _| {
         if sess.warnings.len() < MAX_WARNINGS {
-            sess.warnings.push(warning);
+            sess.warnings.push(warning.clone());
         }
         Ok(())
-    });
+    })
+    .is_err()
+    {
+        let _ = STATELESS_META.try_with(|m| {
+            let mut g = m.lock();
+            if g.warnings.len() < MAX_WARNINGS {
+                g.warnings.push(warning);
+            }
+        });
+    }
 }
 
 pub fn get_warnings() -> Vec<SqlWarning> {
-    ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().warnings.clone())
+    if let Ok(ws) = ACTIVE.try_with(|(_, _, slot)| slot.inner.lock().warnings.clone()) {
+        return ws;
+    }
+    STATELESS_META
+        .try_with(|m| m.lock().warnings.clone())
         .unwrap_or_default()
 }
 
 pub fn clear_warnings() {
-    let _ = with_s(|_, sess, _, _| {
+    if with_s(|_, sess, _, _| {
         sess.warnings.clear();
         Ok(())
-    });
+    })
+    .is_err()
+    {
+        let _ = STATELESS_META.try_with(|m| m.lock().warnings.clear());
+    }
 }
 
 pub fn warning_count() -> usize {
-    ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().warnings.len())
+    if let Ok(n) = ACTIVE.try_with(|(_, _, slot)| slot.inner.lock().warnings.len()) {
+        return n;
+    }
+    STATELESS_META
+        .try_with(|m| m.lock().warnings.len())
         .unwrap_or(0)
 }
 
 pub fn error_count() -> usize {
-    ACTIVE
-        .try_with(|(_, _, slot)| {
-            slot.inner
-                .lock()
+    if let Ok(n) = ACTIVE.try_with(|(_, _, slot)| {
+        slot.inner
+            .lock()
+            .warnings
+            .iter()
+            .filter(|w| w.level.eq_ignore_ascii_case("Error"))
+            .count()
+    }) {
+        return n;
+    }
+    STATELESS_META
+        .try_with(|m| {
+            m.lock()
                 .warnings
                 .iter()
                 .filter(|w| w.level.eq_ignore_ascii_case("Error"))
@@ -735,42 +867,59 @@ pub fn record_affected_rows(n: i64) {
 pub fn last_affected_rows() -> i64 {
     ACTIVE
         .try_with(|(_, _, slot)| slot.inner.lock().last_affected_rows)
-        .unwrap_or(0)
+        .unwrap_or(-1)
 }
 
 pub fn record_rows_changed(n: u64) {
-    let _ = with_s(|_, sess, _, _| {
+    if with_s(|_, sess, _, _| {
         sess.last_rows_changed = Some(n);
         Ok(())
-    });
+    })
+    .is_err()
+    {
+        let _ = STATELESS_META.try_with(|m| m.lock().rows_changed = Some(n));
+    }
 }
 
 pub fn last_rows_changed() -> Option<u64> {
-    ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed)
+    if let Ok(v) = ACTIVE.try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed) {
+        return v;
+    }
+    STATELESS_META
+        .try_with(|m| m.lock().rows_changed)
         .ok()
         .flatten()
 }
 
 pub fn take_rows_changed() -> Option<u64> {
-    ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed.take())
+    if let Ok(v) = ACTIVE.try_with(|(_, _, slot)| slot.inner.lock().last_rows_changed.take()) {
+        return v;
+    }
+    STATELESS_META
+        .try_with(|m| m.lock().rows_changed.take())
         .ok()
         .flatten()
 }
 
 pub fn set_tx_committed_implicitly(committed: bool) {
-    let _ = with_s(|_, sess, _, _| {
+    if with_s(|_, sess, _, _| {
         sess.tx_committed_implicitly = committed;
         Ok(())
-    });
+    })
+    .is_err()
+    {
+        let _ = STATELESS_META.try_with(|m| m.lock().tx_committed_implicitly = committed);
+    }
 }
 
 pub fn take_tx_committed_implicitly() -> bool {
-    ACTIVE
-        .try_with(|(_, _, slot)| {
-            std::mem::replace(&mut slot.inner.lock().tx_committed_implicitly, false)
-        })
+    if let Ok(v) = ACTIVE.try_with(|(_, _, slot)| {
+        std::mem::replace(&mut slot.inner.lock().tx_committed_implicitly, false)
+    }) {
+        return v;
+    }
+    STATELESS_META
+        .try_with(|m| std::mem::replace(&mut m.lock().tx_committed_implicitly, false))
         .unwrap_or(false)
 }
 
@@ -839,27 +988,41 @@ pub(crate) fn get_last_insert_id() -> u64 {
         .unwrap_or(0)
 }
 
+fn with_temp<T>(
+    f: impl FnOnce(&Sessions, &mut TempState, Uuid, &SessSlot) -> DbResult<T>,
+) -> DbResult<T> {
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    let r = ACTIVE.try_with(|(r, id, slot)| {
+        if !r.0.contains_key(id) {
+            return Err(invalid());
+        }
+        let mut tmp = slot.temp.lock();
+        f(r, &mut tmp, *id, slot)
+    });
+    r.map_err(e)?
+}
+
 pub(crate) fn create_temp_table(
     db: &str,
     schema: simpledb_catalog::TableSchema,
     if_not_exists: bool,
     start: Option<u64>,
 ) -> DbResult<bool> {
-    with_s(|_, sess, _, _| {
+    with_temp(|_, tmp, _, _| {
         let key = (db.to_ascii_lowercase(), schema.name.to_ascii_lowercase());
-        if sess.temp_tables.contains_key(&key) {
+        if tmp.tables.contains_key(&key) {
             return if if_not_exists {
                 Ok(false)
             } else {
                 Err(E::TableExists(schema.name))
             };
         }
-        if sess.temp_tables.len() >= 64 {
+        if tmp.tables.len() >= 64 {
             return Err(E::QueryLimitExceeded(
                 "session temporary table limit exceeded (max 64)".into(),
             ));
         }
-        sess.temp_tables.insert(
+        tmp.tables.insert(
             key,
             TempEntry {
                 id: Uuid::new_v4(),
@@ -881,10 +1044,10 @@ pub(crate) fn has_temp_table(db: &str, name: &str) -> bool {
             if !r.0.contains_key(id) {
                 return false;
             }
-            let sess = slot.inner.lock();
-            !sess.temp_tables.is_empty()
-                && sess
-                    .temp_tables
+            let tmp = slot.temp.lock();
+            !tmp.tables.is_empty()
+                && tmp
+                    .tables
                     .contains_key(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
         })
         .unwrap_or(false)
@@ -897,8 +1060,8 @@ pub(crate) fn find_temp_index_table(db: &str, idx_name: &str) -> Option<String> 
             if !r.0.contains_key(id) {
                 return None;
             }
-            let sess = slot.inner.lock();
-            sess.temp_tables.iter().find_map(|((d, _), entry)| {
+            let tmp = slot.temp.lock();
+            tmp.tables.iter().find_map(|((d, _), entry)| {
                 (*d == ldb
                     && entry
                         .schema
@@ -913,22 +1076,22 @@ pub(crate) fn find_temp_index_table(db: &str, idx_name: &str) -> Option<String> 
 }
 
 pub(crate) fn rename_temp_table(db: &str, old_name: &str, new_name: &str) -> DbResult<()> {
-    with_s(|_, sess, _, _| {
+    with_temp(|_, tmp, _, _| {
         let old_key = (db.to_ascii_lowercase(), old_name.to_ascii_lowercase());
         let new_key = (db.to_ascii_lowercase(), new_name.to_ascii_lowercase());
         if old_key == new_key {
             return Ok(());
         }
-        if !sess.temp_tables.contains_key(&old_key) {
+        if !tmp.tables.contains_key(&old_key) {
             return Err(E::TableNotFound(old_name.into()));
         }
-        if sess.temp_tables.contains_key(&new_key) {
+        if tmp.tables.contains_key(&new_key) {
             return Err(E::TableExists(new_name.into()));
         }
-        let mut entry = sess.temp_tables.remove(&old_key).unwrap();
+        let mut entry = tmp.tables.remove(&old_key).unwrap();
         entry.schema.name = new_name.to_ascii_lowercase();
         entry.revision = entry.revision.wrapping_add(1);
-        sess.temp_tables.insert(new_key, entry);
+        tmp.tables.insert(new_key, entry);
         Ok(())
     })
 }
@@ -939,7 +1102,7 @@ pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
     use sqlparser::ast::{ObjectName, Query, Visit, Visitor};
     use std::ops::ControlFlow::{self, Break, Continue};
     if !ACTIVE
-        .try_with(|(_, _, slot)| !slot.inner.lock().temp_tables.is_empty())
+        .try_with(|(_, _, slot)| !slot.temp.lock().tables.is_empty())
         .unwrap_or(false)
     {
         return false;
@@ -995,9 +1158,9 @@ pub(crate) fn query_uses_temp(db: &str, q: &sqlparser::ast::Query) -> bool {
 }
 
 pub(crate) fn temp_table_revision(db: &str, name: &str) -> DbResult<(Uuid, u64)> {
-    with_s(|_, sess, _, _| {
-        let entry = sess
-            .temp_tables
+    with_temp(|_, tmp, _, _| {
+        let entry = tmp
+            .tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .ok_or_else(|| E::TableNotFound(name.into()))?;
         Ok((entry.id, entry.revision))
@@ -1005,9 +1168,9 @@ pub(crate) fn temp_table_revision(db: &str, name: &str) -> DbResult<(Uuid, u64)>
 }
 
 pub(crate) fn temp_table_size(db: &str, name: &str) -> Option<usize> {
-    with_s(|_, sess, _, _| {
-        Ok(sess
-            .temp_tables
+    with_temp(|_, tmp, _, _| {
+        Ok(tmp
+            .tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .map(|e| e.rows.len()))
     })
@@ -1016,9 +1179,9 @@ pub(crate) fn temp_table_size(db: &str, name: &str) -> Option<usize> {
 }
 
 pub(crate) fn get_temp_table_schema(db: &str, name: &str) -> Option<simpledb_catalog::TableSchema> {
-    with_s(|_, sess, _, _| {
-        Ok(sess
-            .temp_tables
+    with_temp(|_, tmp, _, _| {
+        Ok(tmp
+            .tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .map(|e| e.schema.clone()))
     })
@@ -1032,9 +1195,9 @@ pub(crate) fn inspect_temp_rows<T>(
     tx: &Transaction,
     f: impl FnOnce(&[Row], u64) -> DbResult<T>,
 ) -> DbResult<T> {
-    with_s(|_, sess, _, _| {
-        let entry = sess
-            .temp_tables
+    with_temp(|_, tmp, _, _| {
+        let entry = tmp
+            .tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
             .ok_or_else(|| E::TableNotFound(name.into()))?;
         if entry.writer.is_some_and(|id| id != tx.tx_id) {
@@ -1050,9 +1213,9 @@ pub(crate) fn get_temp_table_qos(
     qos: &crate::qos::QueryQos,
     tx: Option<&Transaction>,
 ) -> DbResult<Option<TempTable>> {
-    match with_s(|_, sess, _, _| {
-        let Some(e) = sess
-            .temp_tables
+    match with_temp(|_, tmp, _, _| {
+        let Some(e) = tmp
+            .tables
             .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
         else {
             return Ok(None);
@@ -1170,12 +1333,12 @@ pub(crate) fn with_temp_table_budgeted<T>(
         &mut TempMemGuard<'_>,
     ) -> DbResult<T>,
 ) -> Option<DbResult<T>> {
-    with_s(|r, sess, _, _| {
-        let tid = sess.owner.0;
-        let tenant_lim = sess.tenant_mem_limit;
+    with_temp(|r, tmp, _, slot| {
+        let tid = slot.owner_tid;
+        let tenant_lim = slot.tenant_mem_limit.load(AO::Relaxed);
         let key = (db.to_ascii_lowercase(), name.to_ascii_lowercase());
-        let old_sess_bytes = sess.temp_bytes;
-        let Some(entry) = sess.temp_tables.get_mut(&key) else {
+        let old_sess_bytes = tmp.bytes;
+        let Some(entry) = tmp.tables.get_mut(&key) else {
             return Ok(None);
         };
         if let Some(writer) = entry.writer
@@ -1213,17 +1376,17 @@ pub(crate) fn with_temp_table_budgeted<T>(
                 entry.revision = entry.revision.wrapping_add(1);
                 let (id, old_bytes, prev) =
                     (entry.id, entry.bytes, entry.writer.replace(tx.tx_id));
-                let slot = ACTIVE.with(|(_, _, slot)| Arc::downgrade(slot));
+                let slot_w = ACTIVE.with(|(_, _, slot)| Arc::downgrade(slot));
                 let registry = r.2.clone();
                 tx.on_session_change(move |commit| {
-                    let Some(slot) = slot.upgrade() else { return };
-                    let mut s = slot.inner.lock();
+                    let Some(slot) = slot_w.upgrade() else { return };
+                    let mut tmp = slot.temp.lock();
                     // Closing a session already released both live and undo bytes.
-                    if s.temp_bytes == 0 {
+                    if tmp.bytes == 0 {
                         return;
                     }
                     let mut release = bytes;
-                    if let Some(table) = s.temp_tables.get_mut(&key).filter(|t| t.id == id) {
+                    if let Some(table) = tmp.tables.get_mut(&key).filter(|t| t.id == id) {
                         table.writer = prev;
                         if !commit {
                             undo.restore(&mut table.rows, &mut table.auto_inc_hi);
@@ -1231,7 +1394,7 @@ pub(crate) fn with_temp_table_budgeted<T>(
                             table.bytes = old_bytes;
                         }
                     }
-                    s.temp_bytes -= release;
+                    tmp.bytes -= release;
                     registry.release_tenant(tid, release);
                 });
             }
@@ -1254,7 +1417,7 @@ pub(crate) fn with_temp_table_budgeted<T>(
             {
                 new_sess_bytes
             } else {
-                // Never record unreserved bytes into `entry.bytes`/`sess.temp_bytes`, preventing
+                // Never record unreserved bytes into `entry.bytes`/`tmp.bytes`, preventing
                 // over-release and tenant counter underflow on drop/close.
                 guard.reserved
             }
@@ -1262,7 +1425,7 @@ pub(crate) fn with_temp_table_budgeted<T>(
             guard.reserved
         };
         entry.bytes = final_reserved.saturating_sub(other_bytes + retained);
-        sess.temp_bytes = final_reserved;
+        tmp.bytes = final_reserved;
         Ok(Some(res))
     })
     .ok()
@@ -1280,13 +1443,13 @@ pub(crate) fn truncate_temp_table(tx: &mut Transaction, db: &str, name: &str) ->
 }
 
 pub(crate) fn drop_temp_table(db: &str, name: &str) -> bool {
-    with_s(|r, sess, _, _| {
-        let tid = sess.owner.0;
-        if let Some(removed) = sess
-            .temp_tables
+    with_temp(|r, tmp, _, slot| {
+        let tid = slot.owner_tid;
+        if let Some(removed) = tmp
+            .tables
             .remove(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
         {
-            sess.temp_bytes = sess.temp_bytes.saturating_sub(removed.bytes);
+            tmp.bytes = tmp.bytes.saturating_sub(removed.bytes);
             r.2.release_tenant(tid, removed.bytes);
             Ok(true)
         } else {

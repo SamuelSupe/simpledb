@@ -252,12 +252,12 @@ async fn run_olap_op(
         .acquire()
         .await
         .map_err(|_| crate::busy_err("compute executor unavailable"))?;
-    let div0 = simpledb_sql::session::div_by_zero_returns_null();
+    let mode_flags = simpledb_sql::session::sql_mode_flags();
     match op.as_ref() {
         DistReadOp::PartialAgg(_, plan, _) => {
             let plan = plan.clone();
             let partial = olap_runtime()
-                .spawn(simpledb_sql::session::scope_div_by_zero(div0, async move {
+                .spawn(simpledb_sql::session::scope_sql_mode_flags(mode_flags, async move {
                     partial_agg::execute_partial_agg_with_overlay_budgeted(
                         &eng, &primary, tid, &plan, ts, &Default::default(), budget,
                     )
@@ -269,7 +269,7 @@ async fn run_olap_op(
         }
         DistReadOp::CellTask(_, _, _) => {
             let rows = olap_runtime()
-                .spawn(simpledb_sql::session::scope_div_by_zero(div0, async move {
+                .spawn(simpledb_sql::session::scope_sql_mode_flags(mode_flags, async move {
                     let DistReadOp::CellTask(_, _, spec) = op.as_ref() else {
                         unreachable!()
                     };
@@ -287,7 +287,7 @@ async fn run_olap_op(
             let compiled = compile_cached_join_scan(tid, &primary, scan)?;
             let after = after.clone();
             let (rows, next) = olap_runtime()
-                .spawn(simpledb_sql::session::scope_div_by_zero(div0, async move {
+                .spawn(simpledb_sql::session::scope_sql_mode_flags(mode_flags, async move {
                     compiled
                         .direct_page(eng.as_ref(), &primary, tid, ts, after.as_ref(), budget)
                         .await

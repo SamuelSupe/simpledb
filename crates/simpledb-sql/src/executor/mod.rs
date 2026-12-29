@@ -19,11 +19,11 @@ use crate::expr::{
 use crate::info_schema::{
     apply_show_where, col_key_and_extra, execute_show_charset, execute_show_collation,
     execute_show_count_errors, execute_show_count_warnings, execute_show_errors,
-    execute_show_events, execute_show_grants, execute_show_indexes, execute_show_processlist,
-    execute_show_routine_status, execute_show_status, execute_show_table_status,
-    execute_show_triggers, execute_show_variables, execute_show_warnings,
-    extract_show_like_pattern, load_information_schema_table, match_show_like,
-    simple_out as simple_rows_out,
+    execute_show_events, execute_show_grants, execute_show_indexes_with_filter,
+    execute_show_processlist, execute_show_routine_status, execute_show_status,
+    execute_show_table_status_with_filter, execute_show_triggers_with_filter,
+    execute_show_variables, execute_show_warnings, extract_show_like_pattern,
+    load_information_schema_table, match_show_like, simple_out as simple_rows_out,
 };
 use crate::parser::{ExtendedCommand, format_mysql_node, parse_mysql_sql};
 use crate::planner::{
@@ -192,6 +192,9 @@ pub struct ExecutionOutput {
     pub columns: Vec<ColumnMeta>, pub rows: Vec<Row>, pub rows_affected: u64, pub last_insert_id: Option<u64>,
     pub lsn: Lsn, pub new_database: Option<String>, pub executed_ddl: bool, pub results: Vec<ExecutionOutput>,
     pub exec_profile: Option<crate::qos::ExecProfileSummary>,
+    pub rows_changed: Option<u64>,
+    pub warnings: Vec<simpledb_common::SqlWarning>,
+    pub tx_committed_implicitly: bool,
 }
 
 impl ExecutionOutput {
@@ -201,10 +204,42 @@ impl ExecutionOutput {
             Self {
                 columns: Vec::new(), rows: Vec::new(), rows_affected, last_insert_id,
                 lsn, new_database: None, executed_ddl: false, results: Vec::new(), exec_profile: None,
+                rows_changed: None, warnings: Vec::new(), tx_committed_implicitly: false,
             }
         }
         fn rows(columns: Vec<ColumnMeta>, rows: Vec<Row>, lsn: Lsn) -> Self { Self { columns, rows,..Self::empty_ok(lsn) } }
     }
+}
+pub(crate) fn eval_expr_async<'a>(
+    expr: &'a E,
+    row: &'a [D],
+    scope: &'a Scope,
+) -> BoxFut<'a, Res<D>> {
+    Box::pin(async move {
+        if !crate::expr::expr_has_get_lock(expr) {
+            return eval_expr(expr, row, scope);
+        }
+        if let E::Function(f) = expr && eq_ci(&object_name_last(&f.name), "GET_LOCK") {
+            let ae = fn_arg_exprs(&f.args);
+            let mut vals = Vec::with_capacity(ae.len());
+            for &arg in &ae {
+                vals.push(eval_expr_async(arg, row, scope).await?);
+            }
+            return crate::session::get_lock_async(&vals).await;
+        }
+        let mut cloned = expr.clone();
+        let mut tags = Vec::new();
+        extract_tagged(&mut cloned, "__gl_", &mut tags, |sub| {
+            matches!(sub, E::Function(f) if eq_ci(&object_name_last(&f.name), "GET_LOCK"))
+        });
+        let mut done = HashMap::with_capacity(tags.len());
+        for (tag, call) in tags {
+            let val = eval_expr_async(&call, row, scope).await?;
+            done.insert(tag, datum_to_ast_expr(&val));
+        }
+        subst_tags(&mut cloned, done);
+        eval_expr(&cloned, row, scope)
+    })
 }
 items! { struct QueryOut { out: Out, collations: Vec<Coll>, coercibilities: Vec<Coerc> } }
 impl QueryOut {
@@ -364,8 +399,20 @@ impl<'a> ExecCtx<'a> {
             match tx { Some(t) => t.get_snapshot(self.engine, self.scoped, k).await, None => self.scoped.get(k, self.snapshot_lsn).await }
         }
         async fn eval_mat(&self, tx: OptTx<'_>, e: &E, r: &[D], s: &Scope, c: &CteMap) -> Res<D> {
-            ret_if!(!expr_has_subquery(e) => eval_expr(e, r, s)); let mut rs = InSetScope::new();
-            let m = QEnv(self, tx, c).mat_sq(e.clone(), Some((r, s)), &mut rs).await?; eval_expr(&m, r, s)
+            if !expr_has_subquery(e) {
+                return if crate::expr::expr_has_get_lock(e) {
+                    eval_expr_async(e, r, s).await
+                } else {
+                    eval_expr(e, r, s)
+                };
+            }
+            let mut rs = InSetScope::new();
+            let m = QEnv(self, tx, c).mat_sq(e.clone(), Some((r, s)), &mut rs).await?;
+            if crate::expr::expr_has_get_lock(&m) {
+                eval_expr_async(&m, r, s).await
+            } else {
+                eval_expr(&m, r, s)
+            }
         }
         async fn eval_pred(&self, tx: OptTx<'_>, e: &E, r: &[D], s: &Scope, c: &CteMap) -> Res<bool> {
             Ok(self.eval_mat(tx, e, r, s, c).await?.as_bool() == Some(true))
@@ -609,7 +656,17 @@ fns! {
 }
 afns! {
     pub async fn execute_extended_command(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, cmd: ExtendedCommand) -> DbResult<ExecutionOutput> {
-        let lsn = ctx.lsn(tx.as_deref()); match cmd {
+        execute_extended_command_with_filter(ctx, tx, cmd, None).await
+    }
+    pub async fn execute_extended_command_with_filter(
+        ctx: &ExecCtx<'_>,
+        tx: Option<&mut Transaction>,
+        cmd: ExtendedCommand,
+        show_where: Option<&E>,
+    ) -> DbResult<ExecutionOutput> {
+        let lsn = ctx.lsn(tx.as_deref());
+        let filt = show_where.map(|e| sqlparser::ast::ShowStatementFilter::Where(e.clone()));
+        match cmd {
             ExtendedCommand::RenameIndex { database, table, old_name, new_name } => {
                 let (tx, db) = (need_tx(tx)?, database.as_deref().unwrap_or(ctx.database)); ctx.priv_check(db, Some(&table), P::Ddl)?;
                 if ddl::rename_temp_index(db, &table, &old_name, &new_name)? {
@@ -620,12 +677,15 @@ afns! {
                 let ix = s.indexes.iter_mut().find(|i| eq_ci(&i.name, &old_name)); ix.ok_or(DbError::IndexNotFound(old_name))?.name = new_name;
                 ctx.save_schema(&s, tx).await?; Ok(Out::empty_ok(tx.read_ts))
             }
-            ExtendedCommand::ShowIndexes { table, database } => { execute_show_indexes(ctx, tx.as_deref(), &table, database.as_deref(), lsn).await }
+            ExtendedCommand::ShowIndexes { table, database } => {
+                execute_show_indexes_with_filter(ctx, tx.as_deref(), &table, database.as_deref(), filt.as_ref(), lsn).await
+            }
             ExtendedCommand::ShowTableStatus { database, like } => {
-                let (d, l) = (database.as_deref(), like.as_deref()); execute_show_table_status(ctx, tx.as_deref(), d, l, lsn).await
+                let (d, l) = (database.as_deref(), like.as_deref());
+                execute_show_table_status_with_filter(ctx, tx.as_deref(), d, l, filt.as_ref(), lsn).await
             }
             ExtendedCommand::ShowTriggers { database, like } => {
-                execute_show_triggers(ctx, tx.as_deref(), database.as_deref(), like.as_deref(), lsn).await
+                execute_show_triggers_with_filter(ctx, tx.as_deref(), database.as_deref(), like.as_deref(), filt.as_ref(), lsn).await
             }
             ExtendedCommand::ShowEngines => {
                 let rows = load_information_schema_table(ctx, tx.as_deref(), "engines", None).await?.0;
@@ -675,7 +735,6 @@ afns! {
         execute_analyze_tables(ctx, tx, targets).await
     }
     /// Analyze one or more tables (or all tables in the active database when `tables` is empty).
-    /// WAVE2_HOOK: `parser.rs` can invoke this for multi-table `ANALYZE [LOCAL | NO_WRITE_TO_BINLOG] TABLE t1, t2`.
     pub async fn execute_analyze_tables(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, tables: Vec<ObjectName>) -> Res<Out> {
         let ro = ctx.engine.is_read_only() || ctx.tenant.is_read_only() || tx.as_deref().is_some_and(|t| t.read_only);
         ensure!(!ro, DbError::ReadOnly);
@@ -887,7 +946,7 @@ afns! {
                 } else { ExplainFmt::Traditional };
                 Box::pin(execute_explain(ctx, tx, fmt, *statement)).await
             }
-            Stmt::Set(set_stmt) => execute_set_statement(set_stmt, ro_lsn),
+            Stmt::Set(set_stmt) => execute_set_statement(set_stmt, ro_lsn).await,
             Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0, ro_lsn),
             Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1, ro_lsn),
             Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2, ro_lsn),
@@ -1020,7 +1079,6 @@ afns! {
 
 /// Dispatch `SHOW WARNINGS`, `SHOW ERRORS`, `SHOW GRANTS`, `SHOW EVENTS`,
 /// `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS`, and `SHOW COUNT(*) WARNINGS/ERRORS`.
-/// WAVE2_HOOK: `parser.rs` can route `SHOW COUNT(*) WARNINGS/ERRORS` and `SHOW GRANTS FOR ...` here.
 pub fn execute_show_named(
     ctx: &Ctx<'_>,
     words: &[String],
@@ -1045,7 +1103,7 @@ pub fn execute_show_named(
     }
 }
 
-/// WAVE2_HOOK: Reject `CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` if raw SQL includes it.
+/// Reject `CREATE VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` if raw SQL includes it.
 pub fn check_view_no_check_option(raw_sql: &str) -> Res<()> {
     let up = raw_sql.to_ascii_uppercase();
     if up.contains("CHECK OPTION") {
@@ -1082,7 +1140,7 @@ fn eval_sys_var_expr(expr: &E) -> Res<(bool, D)> {
     Ok((false, eval_expr(expr, &[], &Scope::default())?))
 }
 
-fn apply_set_assignment(
+async fn apply_set_assignment(
     scope: Option<sqlparser::ast::ContextModifier>,
     variable: &ObjectName,
     value_expr: &E,
@@ -1108,7 +1166,11 @@ fn apply_set_assignment(
             !user_var.is_empty(),
             DbError::SyntaxError("empty user variable name".into())
         );
-        let val = eval_expr(value_expr, &[], &Scope::default())?;
+        let val = if crate::expr::expr_has_get_lock(value_expr) {
+            eval_expr_async(value_expr, &[], &Scope::default()).await?
+        } else {
+            eval_expr(value_expr, &[], &Scope::default())?
+        };
         crate::session::set_user_var(user_var, val)?;
         return Ok(());
     }
@@ -1239,7 +1301,7 @@ fn apply_set_assignment(
     Ok(())
 }
 
-fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Res<Out> {
+async fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Res<Out> {
     use sqlparser::ast::Set;
     match set_stmt {
         Set::SetNames {
@@ -1284,12 +1346,12 @@ fn execute_set_statement(set_stmt: sqlparser::ast::Set, ro_lsn: Lsn) -> Res<Out>
                 values.len() == 1,
                 DbError::SyntaxError("SET assignment requires a single value".into())
             );
-            apply_set_assignment(scope, &variable, &values[0])?;
+            apply_set_assignment(scope, &variable, &values[0]).await?;
             Ok(Out::empty_ok(ro_lsn))
         }
         Set::MultipleAssignments { assignments } => {
             for a in assignments {
-                apply_set_assignment(a.scope, &a.name, &a.value)?;
+                apply_set_assignment(a.scope, &a.name, &a.value).await?;
             }
             Ok(Out::empty_ok(ro_lsn))
         }
@@ -1481,11 +1543,9 @@ mod wave2_ddl_meta_tests {
         q("INSERT INTO tmp_t VALUES (3, 10, 'ok')").await.unwrap();
         assert_eq!(q("SELECT COUNT(*) FROM tmp_t").await.unwrap().rows[0][0], D::Int64(3));
 
-        // Trigger with IF / ELSEIF / ELSE / END IF + SIGNAL SQLSTATE.
-        // Uses execute_batch_tx so pre-merge `parser.rs::statement_slices` does not split on `; END IF`
-        // (flagged as WAVE2_HOOK for parser.rs).
+        // Trigger with IF / ELSEIF / ELSE / END IF + SIGNAL SQLSTATE directly via `execute`!
         q("CREATE TABLE tr_tbl (id INT PRIMARY KEY, v INT)").await.unwrap();
-        let tr_body = crate::triggers::rewrite_trigger_signal_sql(
+        q(
             "CREATE TRIGGER trg_check BEFORE INSERT ON tr_tbl FOR EACH ROW \
              BEGIN \
                IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'must be non-negative'; \
@@ -1493,15 +1553,6 @@ mod wave2_ddl_meta_tests {
                ELSE SET NEW.v = NEW.v + 1; \
                END IF; \
              END",
-        )
-        .unwrap();
-        sql.execute_batch_tx(
-            &t,
-            "default",
-            IsolationLevel::RepeatableRead,
-            simpledb_common::Durability::Sync,
-            vec![(tr_body, vec![])],
-            None,
         )
         .await
         .unwrap();

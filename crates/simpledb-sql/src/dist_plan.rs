@@ -152,7 +152,7 @@ pub(crate) fn get_or_cache_stmt(sql: &str, cacheable: bool) -> DbResult<(Arc<St>
     let can = cacheable && sql.len() <= MAX_CACHED_SQL_BYTES;
     if can && let Some(h) = shared_sql_cache().get(sql) { return Ok(h); }
     let parsed = ps::parse_mysql_sql(sql)?;
-    let allow_ins = can && parsed.extended.is_none() && parsed.partition_clause.is_none() && parsed.statements.len() == 1;
+    let allow_ins = can && parsed.extended.is_none() && parsed.partition_clause.is_none() && parsed.extended_partition.is_none() && parsed.statements.len() == 1;
     let arc = Arc::new(parsed.statements.into_iter().next().ok_or_else(|| DbError::SyntaxError("empty SQL".into()))?);
     Ok((arc.clone(), allow_ins.then(|| cache_insert(sql, arc)).flatten()))
 };
@@ -431,7 +431,7 @@ fn stmt_refs_global(c: Ctx<'_>, stmt: &St) -> bool => {
     }
 };
 fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
-    g!(r parsed.partition_clause.is_some() => true); match &parsed.extended {
+    g!(r parsed.partition_clause.is_some() || parsed.extended_partition.is_some() => true); match &parsed.extended {
         Some(Ec::RenameIndex { database, table, .. } | Ec::ShowIndexes { database, table }) =>
             c.2.get_cached(c.0, database.as_deref().unwrap_or(c.1), table).is_some(),
         Some(Ec::ShowPartitions {.. } | Ec::CreateGlobalIndex {.. } | Ec::SplitPartition {.. } | Ec::ExplainDistributed {.. }) => true,
@@ -547,6 +547,7 @@ fn plan_inner(c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8) -> DbResult<Op
         } else if let Ok(parsed_tpl) = ps::parse_mysql_sql(&tpl_sql)
             && parsed_tpl.extended.is_none()
             && parsed_tpl.partition_clause.is_none()
+            && parsed_tpl.extended_partition.is_none()
             && parsed_tpl.statements.len() == 1
         {
             cache_insert(&tpl_sql, Arc::new(parsed_tpl.statements.into_iter().next().unwrap()))

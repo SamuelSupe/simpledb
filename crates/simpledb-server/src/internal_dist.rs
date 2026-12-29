@@ -27,7 +27,7 @@ pub struct CoprCacheSnapshot {
 struct CoprCacheKey {
     shard_instance_id: u64,
     op_tag: u8,
-    div_by_zero_null: bool,
+    sql_mode_flags: u32,
     tenant_id: TenantId,
     table_id: TableId,
     schema_version: u64,
@@ -230,7 +230,7 @@ impl CellCoprCache {
             let key = CoprCacheKey {
                 shard_instance_id: eng.storage_instance_id(),
                 op_tag,
-                div_by_zero_null: simpledb_sql::session::div_by_zero_returns_null(),
+                sql_mode_flags: simpledb_sql::session::sql_mode_flags(),
                 tenant_id: tid, table_id: sch.table_id,
                 schema_version: sch.schema_version,
                 partition_epoch: sch.partition.as_ref().map_or(0, |p| p.epoch),

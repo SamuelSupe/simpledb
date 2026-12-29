@@ -129,14 +129,29 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
     let dl_hist: Value = client.get(format!("{url}/v1/admin/diagnostics/deadlocks")).header("authorization", "Bearer adm-secret").send().await.unwrap().json().await
         .unwrap();
     assert!(dl_hist["deadlocks_total"].as_u64().unwrap() >= 1); assert!(!dl_hist["deadlocks"][0]["cycle"].as_array().unwrap().is_empty());
-    // 5. Admin kill Tx A while it is STILL blocked waiting on Tx B's lock!
-    let kill_a: Value = client.post(format!("{url}/v1/admin/diagnostics/txns/{id_a}/kill")).header("authorization", "Bearer adm-secret").send()
+    // MySQL InnoDB semantics: deadlock victim Tx B is rolled back automatically, unblocking Tx A!
+    let status_a = tokio::time::timeout(Duration::from_millis(500), wait_a).await.unwrap().unwrap();
+    assert_eq!(status_a, 200);
+    let _ = post_t("/v1/tx/rollback", None, json!({"tx_id": id_a})).await.unwrap();
+    // 5. Admin kill a transaction while it is STILL blocked waiting on another tx's lock!
+    let tx_c: Value = post_t("/v1/tx/begin", None, json!({})).await.unwrap().json().await.unwrap();
+    let tx_d: Value = post_t("/v1/tx/begin", None, json!({})).await.unwrap().json().await.unwrap();
+    let (id_c, id_d) = (tx_c["tx_id"].as_str().unwrap().to_string(), tx_d["tx_id"].as_str().unwrap().to_string());
+    assert_eq!(post_t("/v1/query", Some(&id_c), json!({"sql": "UPDATE acc SET bal = 301 WHERE id = 1"})).await.unwrap().status(), 200);
+    let (c_bg2, u_bg2, k_bg2, id_d_bg) = (client.clone(), url.clone(), t_key.clone(), id_d.clone());
+    let wait_d = tokio::spawn(async move {
+        c_bg2.post(format!("{u_bg2}/v1/query")).header("x-db-tenant", "quota_t").header("authorization", format!("Bearer {k_bg2}")).header("x-tx-id", &id_d_bg)
+            .json(&json!({"sql": "UPDATE acc SET bal = 302 WHERE id = 1"})).send().await.unwrap().status()
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let kill_d: Value = client.post(format!("{url}/v1/admin/diagnostics/txns/{id_d}/kill")).header("authorization", "Bearer adm-secret").send()
         .await.unwrap().json().await.unwrap();
-    assert_eq!(kill_a["killed"], true); let status_a = tokio::time::timeout(Duration::from_millis(500), wait_a).await.unwrap().unwrap();
-    assert_ne!(status_a, 200); // Tx A woke up immediately with error!
-    let kill_b: Value = client.post(format!("{url}/v1/admin/diagnostics/txns/{id_b}/kill")).header("authorization", "Bearer adm-secret").send()
+    assert_eq!(kill_d["killed"], true);
+    let status_d = tokio::time::timeout(Duration::from_millis(500), wait_d).await.unwrap().unwrap();
+    assert_ne!(status_d, 200); // Tx D woke up immediately with error!
+    let kill_c: Value = client.post(format!("{url}/v1/admin/diagnostics/txns/{id_c}/kill")).header("authorization", "Bearer adm-secret").send()
         .await.unwrap().json().await.unwrap();
-    assert_eq!(kill_b["killed"], true); let txns_after: Value = client.get(format!("{url}/v1/admin/diagnostics/txns"))
+    assert_eq!(kill_c["killed"], true); let txns_after: Value = client.get(format!("{url}/v1/admin/diagnostics/txns"))
         .header("authorization", "Bearer adm-secret").send().await.unwrap().json().await.unwrap();
     assert_eq!(txns_after["active_count"], 0); let locks_after: Value = client
         .get(format!("{url}/v1/admin/diagnostics/locks")).header("authorization", "Bearer adm-secret").send().await.unwrap().json().await.unwrap();

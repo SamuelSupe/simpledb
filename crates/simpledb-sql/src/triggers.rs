@@ -152,9 +152,6 @@ fn scan_signal_value_end(s: &str, start: usize) -> usize {
 /// Rewrite MySQL `SIGNAL SQLSTATE [VALUE] '<5-char>' [SET MESSAGE_TEXT = <expr> [, ...]]`
 /// statements inside trigger SQL into `CALL __trigger_signal('<state>', <msg_expr>)` so
 /// `sqlparser` can parse the surrounding `CREATE TRIGGER` / `IF ... THEN ... END IF` blocks.
-///
-/// WAVE2_HOOK: `parser.rs` can call `crate::triggers::rewrite_trigger_signal_sql` on
-/// `CREATE TRIGGER` SQL before handing it to `sqlparser`.
 pub fn rewrite_trigger_signal_sql(sql: &str) -> DbResult<String> {
     let mut out = String::with_capacity(sql.len() + 32);
     let mut copy_from = 0usize;

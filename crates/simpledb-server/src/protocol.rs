@@ -94,9 +94,12 @@ macro_rules! summary_impls {
 }
 summary_impls! {
     QueryResponse => fn from_output(o: ExecutionOutput, node_role: NodeRole, execution_ms: f64) {
-        // WAVE2_HOOK: wire `rows_changed`, `warnings`, `tx_committed_implicitly` from
-        // `ExecutionOutput` / `Sessions` once `sql-ddl-meta` & `sql-expr-dml` merge.
-        Self { columns: o.columns, rows: o.rows, rows_affected: o.rows_affected, last_insert_id: o.last_insert_id, lsn: o.lsn, node_role, execution_ms, new_database: o.new_database, results: o.results.into_iter().map(|r| Self::from_output(r, node_role, 0.0)).collect(), rows_changed: None, warnings: Vec::new(), tx_committed_implicitly: false }
+        Self {
+            columns: o.columns, rows: o.rows, rows_affected: o.rows_affected, last_insert_id: o.last_insert_id,
+            lsn: o.lsn, node_role, execution_ms, new_database: o.new_database,
+            results: o.results.into_iter().map(|r| Self::from_output(r, node_role, 0.0)).collect(),
+            rows_changed: o.rows_changed, warnings: o.warnings, tx_committed_implicitly: o.tx_committed_implicitly,
+        }
     }
     IndexSchemaSummary => fn from_def(i: &IndexDef) {
         let (kind, expression) = match &i.kind { IndexKind::BTree => ("btree", None), IndexKind::Functional { expr_sql } => ("functional", Some(expr_sql.clone())), IndexKind::MultiValued { expr_sql, elem_type } => ("multivalued", Some(format!("CAST({expr_sql} AS {elem_type} ARRAY)"))), IndexKind::Inverted(_) => ("inverted", None) };
@@ -248,6 +251,14 @@ fns! {
             buf.extend_from_slice(&[b'.', b'0' + (f / 100) as u8, b'0' + ((f / 10) % 10) as u8, b'0' + (f % 10) as u8]);
         } else { buf.extend_from_slice(b"null"); }
         if let Some(ref db) = out.new_database { buf.extend_from_slice(b",\"new_database\":"); push_json_str(&mut buf, db); }
+        if let Some(rc) = out.rows_changed { buf.extend_from_slice(b",\"rows_changed\":"); push_u64_json(&mut buf, rc); }
+        if !out.warnings.is_empty() {
+            buf.extend_from_slice(b",\"warnings\":");
+            let _ = serde_json::to_writer(&mut buf, &out.warnings);
+        }
+        if out.tx_committed_implicitly {
+            buf.extend_from_slice(b",\"tx_committed_implicitly\":true");
+        }
         buf.push(b'}'); let body = Bytes::from(buf); let len = body.len() as u64;
         let mut resp = Response::new(Body::from(body)); *resp.status_mut() = StatusCode::OK;
         resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));

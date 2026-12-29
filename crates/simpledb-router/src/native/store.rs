@@ -109,7 +109,7 @@ impl Store {
         {
             return Err(stale());
         }
-        let lock_service = locks::LeaderLockService::new();
+        let lock_service = cluster.lock_service();
         let lock_transport = locks::HttpLeaderLockTransport::new(cluster.clone(), lock_service.clone());
         let lock_coord =
             locks::NativeLockCoordinator::new(lock_transport, locks::DEFAULT_LOCK_LEASE_TTL);

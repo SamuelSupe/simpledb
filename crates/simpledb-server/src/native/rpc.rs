@@ -467,6 +467,7 @@ impl Cluster {
         self.net.router().merge(
             Router::new()
                 .route(RPC, post(accept))
+                .route(locks::INTERNAL_LOCKS_PATH, post(locks::handle_internal_locks))
                 .route("/live", get(|| async { "ok" }))
                 .layer(DefaultBodyLimit::max(MAX))
                 .with_state(self.clone()),

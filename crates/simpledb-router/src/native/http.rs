@@ -516,7 +516,7 @@ async fn build(
     f.read()?.all().await?;
     let cell = format!("native-{}", c.net.local());
     let dispatcher = Arc::new(NativeQueries::default());
-    let (app, mut bg) = CURRENT
+    let (app, bg) = CURRENT
         .scope(
             f,
             server::native_sql_state_with_options(
@@ -536,20 +536,7 @@ async fn build(
     dispatcher.bind(&app.sql())?;
     let lock_svc = store.lock_service();
     let lock_token = locks::internal_lock_token(&c.spec);
-    {
-        let reaper_svc = lock_svc.clone();
-        let mut reaper_stop = stop;
-        bg.push(tokio::spawn(async move {
-            let mut tk = tokio::time::interval(Duration::from_secs(5));
-            tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = reaper_stop.changed() => break,
-                    _ = tk.tick() => { let _ = reaper_svc.reap_all_expired(); }
-                }
-            }
-        }));
-    }
+    let _ = stop;
     let id = c.spec.identity;
     let hdrs = IdentityHeaders::new(id);
     let extra = Router::new()

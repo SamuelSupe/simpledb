@@ -573,12 +573,8 @@ async fn temp_metadata_commands_respect_the_visible_schema() {
     q("CREATE TEMPORARY TABLE shape (id INT PRIMARY KEY, v INT, UNIQUE KEY local_v(v))").await;
     let idx = q("SHOW INDEX FROM shape").await;
     assert!(idx.rows.iter().any(|r| r[2].as_str() == Some("local_v")), "{:?}", idx.rows);
+    // Commands that must still reject temporary tables (never silently falling through to persistent `shape`).
     for stmt in [
-        "ALTER TABLE shape DROP COLUMN v",
-        "ALTER TABLE shape RENAME TO other",
-        "CREATE INDEX ix ON shape(v)",
-        "DROP INDEX durable ON shape",
-        "ALTER TABLE shape RENAME INDEX durable TO x",
         "ANALYZE TABLE shape",
         "CREATE TRIGGER alter_v BEFORE INSERT ON shape FOR EACH ROW SET NEW.v=40",
         "CREATE VIEW shape_view AS SELECT * FROM shape",
@@ -587,7 +583,20 @@ async fn temp_metadata_commands_respect_the_visible_schema() {
         let err = sql.execute(&t, opts, stmt, &[]).await.unwrap_err();
         assert!(matches!(err, DbError::Unsupported(_)), "{stmt}: {err:?}");
     }
-    q("DROP TEMPORARY TABLE shape").await;
+    // Index DDL on shadowed `shape` targets the temp table, so persistent index `durable` is not found there.
+    for stmt in [
+        "DROP INDEX durable ON shape",
+        "ALTER TABLE shape RENAME INDEX durable TO x",
+    ] {
+        let opts = QueryRequestOpts { session_id: Some(sid), ..Default::default() };
+        let err = sql.execute(&t, opts, stmt, &[]).await.unwrap_err();
+        assert!(matches!(err, DbError::IndexNotFound(_)), "{stmt}: {err:?}");
+    }
+    // ALTER TABLE / CREATE INDEX on the temp table mutate only the temp table, leaving persistent `shape` untouched.
+    q("CREATE INDEX ix ON shape(v)").await;
+    q("ALTER TABLE shape DROP COLUMN v").await;
+    q("ALTER TABLE shape RENAME TO other_tmp").await;
+    q("DROP TEMPORARY TABLE other_tmp").await;
     q("INSERT INTO shape VALUES (1,10)").await;
     assert_eq!(q("SELECT v FROM shape").await.rows, vec![vec![Datum::Int64(10)]]);
     assert!(q("SHOW INDEX FROM shape").await.rows.iter().any(|r| r[2].as_str() == Some("durable")));

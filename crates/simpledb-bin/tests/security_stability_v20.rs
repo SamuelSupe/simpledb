@@ -375,8 +375,8 @@ async fn test_r3_sec_sql_dos_bombs_window_rollup_temp_shadow_and_internal_fns() 
             (st, txt)
         }
     };
-    // 1. REGEXP_REPLACE expansion OOM bomb rejected cleanly (408 QueryLimitExceeded) without OOM!
-    let (st, _) = q_raw("SELECT REGEXP_REPLACE(REPEAT('a', 100000), 'a+', REPEAT('$0', 500))", None).await;
+    // 1. REGEXP_REPLACE expansion OOM bomb (MySQL 8.4 `\0` backreference) rejected cleanly (408 QueryLimitExceeded) without OOM!
+    let (st, _) = q_raw(r#"SELECT REGEXP_REPLACE(REPEAT('a', 100000), 'a+', REPEAT('\\0', 500))"#, None).await;
     assert_eq!(st, 408, "REGEXP_REPLACE OOM bomb must be rejected with 408");
     // 2. JSON_PRETTY expansion OOM bomb rejected cleanly before allocation explodes (~24 MiB > 16 MiB cap)!
     let (st, _) = q_raw("SELECT JSON_PRETTY(CONCAT(REPEAT('[', 120), REPEAT('1,', 100000), '1', REPEAT(']', 120)))", None).await;

@@ -817,12 +817,12 @@ pub(crate) async fn execute_fast_write(
                     schema.columns.len(),
                     &patches,
                 )? {
-                    let _changed = u64::from(new_bytes != raw);
+                    let changed = u64::from(new_bytes != raw);
                     let d = new_bytes.len().saturating_sub(raw.len()) as u64;
                     ctx.put(tx, rk, new_bytes).await?;
                     if d > 0 { ctx.check_storage_quota(d)?; }
                     ctx.notify_table_write(&schema, 1);
-                    // WAVE2_HOOK: session::record_rows_changed(_changed);
+                    crate::session::record_rows_changed(changed);
                     return Ok(Some(Out::affected(1, None, tx.read_ts)));
                 }
                 let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
@@ -835,11 +835,11 @@ pub(crate) async fn execute_fast_write(
             };
             let nr = apply_resolved_assigns(&schema, &or, &resolved_assigns)?;
             validate_row(&schema, &nr)?;
-            let _changed = u64::from(nr != or);
+            let changed = u64::from(nr != or);
             let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
             if d > 0 { ctx.check_storage_quota(d)?; }
             ctx.notify_table_write(&schema, 1);
-            // WAVE2_HOOK: session::record_rows_changed(_changed);
+            crate::session::record_rows_changed(changed);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
         FastWriteKind::DeletePk { db, table, where_col, pk_val } => {
@@ -1062,7 +1062,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     )? else {
         return Ok(None);
     };
-    let _changed = u64::from(patched != raw);
+    let changed = u64::from(patched != raw);
     let delta = patched.len().saturating_sub(raw.len()) as u64;
     if delta > 0 && engine.tenant_storage_bytes(tid).saturating_add(delta) >= max_bytes {
         return Ok(None);
@@ -1088,7 +1088,10 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
         schema,
         1,
     );
-    Ok(Some(Out::affected(1, None, lsn)))
+    crate::session::record_rows_changed(changed);
+    let mut out = Out::affected(1, None, lsn);
+    out.rows_changed = Some(changed);
+    Ok(Some(out))
 }
 
 #[allow(clippy::too_many_arguments)]

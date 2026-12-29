@@ -726,8 +726,10 @@ async fn test_audit_r3_stability_and_perf_sql_regressions() {
     // Failed CTAS temp table must not leave an empty ghost table behind!
     assert_ne!(q_with("CREATE TEMPORARY TABLE tmp_bad (id INT PRIMARY KEY) AS SELECT 1 UNION ALL SELECT 1", Some(&sid)).await.0, 200);
     assert_ne!(q_with("SELECT * FROM tmp_bad", Some(&sid)).await.0, 200, "C2: failed temp CTAS left ghost table!");
-    // DIV_BY_ZERO_NULL fast AtomicBool toggle
-    assert_ne!(q_with("SELECT 1 / 0", Some(&sid)).await.0, 200);
+    // MySQL 8.0/8.4 division by zero returns NULL with warning 1365 by default and under DIV_BY_ZERO_NULL.
+    let (st_def, b_def) = q_with("SELECT 1 / 0", Some(&sid)).await;
+    assert_eq!(st_def, 200, "MySQL division by zero should return NULL: {b_def}");
+    assert_eq!(b_def["rows"], json!([[null]]));
     assert_eq!(q_with("SET sql_mode = 'DIV_BY_ZERO_NULL'", Some(&sid)).await.0, 200);
     let (st_div, b_div) = q_with("SELECT 1 / 0", Some(&sid)).await;
     assert_eq!(st_div, 200, "DIV_BY_ZERO_NULL failed: {b_div}");

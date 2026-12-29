@@ -131,16 +131,16 @@ impl Changes {
                 }
                 mem.set_total(total)?;
                 let affected = updated.len();
-                let mut _changed = 0u64;
+                let mut changed = 0u64;
                 let replaced = updated
                     .into_iter()
                     .map(|(i, row)| {
-                        if store[i] != row { _changed += 1; }
+                        if store[i] != row { changed += 1; }
                         (i, std::mem::replace(&mut store[i], row))
                     })
                     .collect();
                 mem.undo = Some(TempUndo::Write(store.len(), replaced));
-                // WAVE2_HOOK: session::record_rows_changed(_changed);
+                crate::session::record_rows_changed(changed);
                 Ok(affected as u64)
             }
             Self::Delete(positions) => {
@@ -240,7 +240,7 @@ impl InsertPlan<'_> {
             });
             let (mut row, generated, incoming) = match candidate {
                 Err(ref e) if self.ignore && ignorable_insert_error(e) => {
-                    // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                    crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                     continue;
                 }
                 other => other?,
@@ -260,7 +260,7 @@ impl InsertPlan<'_> {
             {
                 let Some(assigns) = self.on_dup else {
                     if self.ignore {
-                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1062, duplicate(s, key).to_string()));
+                        crate::session::push_warning(simpledb_common::SqlWarning::warning(1062, duplicate(s, key).to_string()));
                         continue;
                     }
                     return Err(duplicate(s, key));
@@ -275,7 +275,7 @@ impl InsertPlan<'_> {
                     });
                 row = match update {
                     Err(ref e) if self.ignore && ignorable_insert_error(e) => {
-                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        crate::session::push_warning(simpledb_common::SqlWarning::warning(e.mysql_errno(), e.to_string()));
                         continue;
                     }
                     other => other?,

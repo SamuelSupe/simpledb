@@ -483,7 +483,16 @@ impl<'a> QEnv<'a> {
                 let (fp, mut f) = (CompiledPred::try_compile(expr, scope), Vec::with_capacity(rows.len()));
                 for (i, r) in rows.into_iter().enumerate() { self.0.tick(i)?; if eval_opt_pred(fp.as_ref(), Some(expr), &r, scope)? { f.push(r); } }
                 Ok(f)
-            }; ret_if!(!expr_has_subquery(pe) => apply_plain(rows, pe));
+            };
+            if crate::expr::expr_has_get_lock(pe) {
+                let mut f = Vec::with_capacity(rows.len());
+                for r in rows {
+                    self.0.check_timeout()?;
+                    if self.eval_pred(pe, &r, scope).await? { f.push(r); }
+                }
+                return Ok(f);
+            }
+            ret_if!(!expr_has_subquery(pe) => apply_plain(rows, pe));
             let (mut conjuncts, mut sq_conjs) = (Vec::new(), Vec::new()); collect_top_and_conjuncts(pe, &mut conjuncts); for c in conjuncts {
                 if expr_has_subquery(c) { sq_conjs.push(c); } else { rows = apply_plain(rows, c)?; ret_if!(rows.is_empty() => Ok(rows)); }
             }
