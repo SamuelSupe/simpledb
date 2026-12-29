@@ -62,7 +62,33 @@ for (const button of all('.copy')) {
   })
 }
 
-const dialog = one('dialog')
+const film = one('.film-player')
+if (film?.showModal) {
+  const cover = one('.film-cover')
+  const video = one('video', film)
+  const failure = one('[role="alert"]', film)
+  cover.addEventListener('click', event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    failure.hidden = true
+    film.showModal()
+    video.src = cover.href
+    // If autoplay is restricted, leave the native play control available.
+    video.play().catch(() => {})
+  })
+  video.addEventListener('error', () => { failure.hidden = false })
+  one('button', film).addEventListener('click', () => film.close())
+  film.addEventListener('click', event => {
+    if (event.target === film) film.close()
+  })
+  film.addEventListener('close', () => {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+  })
+}
+
+const dialog = one('.search-dialog')
 const input = one('input', dialog)
 const results = one('.results')
 const label = one('.result-label')
@@ -127,7 +153,7 @@ dialog.addEventListener('click', event => {
   if (event.target === dialog || event.target.closest('a')) dialog.close()
 })
 document.addEventListener('keydown', event => {
-  if (event.isComposing) return
+  if (event.isComposing || film?.open) return
   if (event.key === 'Escape') closeMenus()
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
