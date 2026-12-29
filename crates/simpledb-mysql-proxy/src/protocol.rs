@@ -580,14 +580,15 @@ impl WireBuf {
         } {
             put_lenenc_bytes(&mut self.buf, &self.hex);
         } else if !bin {
-            if ft == MYSQL_TYPE_TIMESTAMP && self.tz != TimeZoneSpec::Utc {
-                if let Ok(utc_us) = parse_timestamp_str(s) {
-                    let local_us = self.tz.utc_to_local_micros(utc_us);
-                    let p = ts_parts(local_us)?;
-                    format_dt_wire(p, ft, dec, &mut self.sc);
-                    put_lenenc_str(&mut self.buf, &self.sc);
-                    return Ok(());
-                }
+            if ft == MYSQL_TYPE_TIMESTAMP
+                && self.tz != TimeZoneSpec::Utc
+                && let Ok(utc_us) = parse_timestamp_str(s)
+            {
+                let local_us = self.tz.utc_to_local_micros(utc_us);
+                let p = ts_parts(local_us)?;
+                format_dt_wire(p, ft, dec, &mut self.sc);
+                put_lenenc_str(&mut self.buf, &self.sc);
+                return Ok(());
             }
             if matches!(ft, 0x0C | 0x07)
                 && let Some((b, f)) = s.split_once('.')

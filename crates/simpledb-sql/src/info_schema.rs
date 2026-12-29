@@ -369,11 +369,7 @@ async fn local_partition_stats(
     Ok(stats)
 }
 
-fn col_type_is_metrics(
-    dt: &DataType,
-    col_type: &str,
-    collation: Collation,
-) -> (
+type ColTypeIsMetrics = (
     String,
     Option<i64>,
     Option<i64>,
@@ -382,7 +378,13 @@ fn col_type_is_metrics(
     Option<i64>,
     Option<&'static str>,
     Option<&'static str>,
-) {
+);
+
+fn col_type_is_metrics(
+    dt: &DataType,
+    col_type: &str,
+    collation: Collation,
+) -> ColTypeIsMetrics {
     let base = col_type
         .split(['(', ' '])
         .next()
@@ -1041,7 +1043,7 @@ pub async fn load_information_schema_table(
                     for (i, bc) in vcols.into_iter().enumerate() {
                         let dt = bc
                             .data_type
-                            .unwrap_or_else(|| DataType::Varchar(Some(255)));
+                            .unwrap_or(DataType::Varchar(Some(255)));
                         let col_type = if bc.meta.data_type.is_empty()
                             || bc.meta.data_type.eq_ignore_ascii_case("ANY")
                             || bc.meta.data_type.eq_ignore_ascii_case("NULL")
@@ -1723,12 +1725,8 @@ pub async fn execute_show_grants(
             || compact.eq_ignore_ascii_case("CURRENT_USER()")
     });
 
-    let (grantee, rows) = if raw_target.is_none() || is_current_user_fn {
-        let g = current_grantee(ctx);
-        let r = format_grant_rows(&g, ten.has_custom_grants(), ten.is_read_only(), &ten.grants);
-        (g, r)
-    } else {
-        let (target_user, target_host, grantee) = parse_grant_target(raw_target.unwrap());
+    let (grantee, rows) = if let Some(target_raw) = raw_target.filter(|_| !is_current_user_fn) {
+        let (target_user, target_host, grantee) = parse_grant_target(target_raw);
         let sess_user = crate::session::client_user();
         let sess_user_base = sess_user
             .as_deref()
@@ -1794,6 +1792,10 @@ pub async fn execute_show_grants(
                 )));
             }
         }
+    } else {
+        let g = current_grantee(ctx);
+        let r = format_grant_rows(&g, ten.has_custom_grants(), ten.is_read_only(), &ten.grants);
+        (g, r)
     };
 
     let header = format!("Grants for {}", grantee.replace('\'', ""));

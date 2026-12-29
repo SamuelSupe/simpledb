@@ -406,7 +406,8 @@ fn derive_lateral_schema_static<'a>(
             .unwrap_or_default();
         let al_name = alias.as_ref().map(|a| ident_name(&a.name));
 
-        let mut local_ctes: HashMap<String, (Vec<String>, Vec<Coll>, Vec<Dt>)> = HashMap::new();
+        type LocalCteSchema = (Vec<String>, Vec<Coll>, Vec<Dt>);
+        let mut local_ctes: HashMap<String, LocalCteSchema> = HashMap::new();
         if let Some(w) = &subquery.with {
             for cte in &w.cte_tables {
                 let cn = lc(&ident_name(&cte.alias.name));
@@ -617,7 +618,7 @@ fn derive_lateral_schema_static<'a>(
         Ok((Scope { bindings }, out_types))
     })
 }
-pub(super) fn factors_recursive<'a>(from: &'a [Twj]) -> Vec<&'a Tf> {
+pub(super) fn factors_recursive(from: &[Twj]) -> Vec<&Tf> {
     fn push_twj<'a>(t: &'a Twj, out: &mut Vec<&'a Tf>) {
         push_tf(&t.relation, out);
         for j in &t.joins {
@@ -2143,7 +2144,7 @@ mod tests {
         assert!(matches!(jt_def.rows[0][1], Datum::Jsonb(_)));
 
         // 3. JSON_TABLE exceeding 100_000 extracted items returns QueryLimitExceeded (no silent truncation)
-        let big_arr: Vec<serde_json::Value> = (0..100_005).map(|i| serde_json::Value::from(i)).collect();
+        let big_arr: Vec<serde_json::Value> = (0..100_005).map(serde_json::Value::from).collect();
         let jp = simpledb_common::jsonb::JsonPath::parse("$[*]").unwrap();
         let err = super::jt_extract_items(&serde_json::Value::Array(big_arr), &jp).unwrap_err();
         assert!(matches!(err, DbError::QueryLimitExceeded(_)), "expected QueryLimitExceeded, got: {err:?}");

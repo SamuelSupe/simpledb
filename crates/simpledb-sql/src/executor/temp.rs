@@ -267,7 +267,7 @@ impl InsertPlan<'_> {
                 };
                 let old = old_row(pos)?;
                 let update = RowMut(ctx, s)
-                    .duplicate_row(tx, &old, &row, &self.targets, assigns, self.alias, ctes)
+                    .duplicate_row(tx, (&old, &row), &self.targets, assigns, self.alias, ctes)
                     .await
                     .and_then(|mut new| {
                         index.update(s, pos, &old, &mut new)?;

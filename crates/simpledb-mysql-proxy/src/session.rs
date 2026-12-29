@@ -72,7 +72,7 @@ impl Drop for ConnActiveGuard {
 }
 
 enum CursorSource {
-    Stream(StreamCursorReader),
+    Stream(Box<StreamCursorReader>),
     Buffered { rows: Vec<Vec<D>>, pos: usize },
 }
 
@@ -461,14 +461,13 @@ impl ConnState {
         // On mid-transaction deadlock (`1213`), InnoDB rolls back the entire victim transaction:
         // clear BOTH `pending_tx` and `self.tx` (clearing `SERVER_STATUS_IN_TRANS`) and ensure
         // the upstream transaction is rolled back idempotently.
-        if gone || deadlock {
-            if let Some((tx_id, _, _, ep)) = self.drop_tx()
-                && deadlock
-            {
-                let _ = self
-                    .rollback_id(&tx_id, ep.as_ref(), Some(CLEANUP_TIMEOUT))
-                    .await;
-            }
+        if (gone || deadlock)
+            && let Some((tx_id, _, _, ep)) = self.drop_tx()
+            && deadlock
+        {
+            let _ = self
+                .rollback_id(&tx_id, ep.as_ref(), Some(CLEANUP_TIMEOUT))
+                .await;
         }
     }
 
@@ -2372,7 +2371,7 @@ impl ConnState {
                 if let Some(st) = self.stmts.get_mut(&stmt_id) {
                     st.4 = Some(StmtCursor {
                         defs,
-                        source: CursorSource::Stream(reader),
+                        source: CursorSource::Stream(Box::new(reader)),
                         exhausted,
                         warnings_count: warn_cnt,
                     });

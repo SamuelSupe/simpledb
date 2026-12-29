@@ -183,12 +183,10 @@ pub fn parse_time_zone(raw: &str) -> DbResult<TimeZoneSpec> {
 
 #[inline]
 fn tz_offset_secs_at_utc(tz: Tz, utc_micros: i64) -> i32 {
-    let dt_utc = DateTime::<Utc>::from_timestamp_micros(utc_micros).unwrap_or_else(|| {
-        if utc_micros < 0 {
-            DateTime::<Utc>::MIN_UTC
-        } else {
-            DateTime::<Utc>::MAX_UTC
-        }
+    let dt_utc = DateTime::<Utc>::from_timestamp_micros(utc_micros).unwrap_or(if utc_micros < 0 {
+        DateTime::<Utc>::MIN_UTC
+    } else {
+        DateTime::<Utc>::MAX_UTC
     });
     tz.offset_from_utc_datetime(&dt_utc.naive_utc())
         .fix()

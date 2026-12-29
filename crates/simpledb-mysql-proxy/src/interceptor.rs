@@ -1826,10 +1826,7 @@ fn check_compound_body_at(s: &str, pos: usize) -> Option<usize> {
 }
 
 fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
-    loop {
-        let Some((SplitTok::Word(st, en), p1)) = next_split_tok(s, pos) else {
-            break;
-        };
+    while let Some((SplitTok::Word(st, en), p1)) = next_split_tok(s, pos) {
         let w = &s[st..en];
         if ci(w, "COMMENT") {
             if let Some((SplitTok::Quoted(_, _), p2)) = next_split_tok(s, p1) {
@@ -3887,9 +3884,9 @@ pub fn parse_delimited_chunk(
                     pos = row_start;
                     break;
                 }
-                if saw_escape_n && field_bytes.is_empty() {
-                    is_null = true;
-                } else if esc.is_none() && field_bytes == b"NULL" {
+                if (saw_escape_n && field_bytes.is_empty())
+                    || (esc.is_none() && field_bytes == b"NULL")
+                {
                     is_null = true;
                 }
             }
@@ -4585,10 +4582,12 @@ mod tx_begin_tests {
 
     #[test]
     fn b6_12_dynamic_overlay_show_variables_session_vs_global() {
-        let mut v = SessionVars::default();
-        v.autocommit = false;
-        v.tx_ro = true;
-        v.last_insert_id = 77;
+        let mut v = SessionVars {
+            autocommit: false,
+            tx_ro: true,
+            last_insert_id: 77,
+            ..Default::default()
+        };
         v.bag.insert("max_execution_time".into(), D::Int64(9999));
         v.bag.insert("interactive_timeout".into(), D::Int64(123));
         v.bag.insert("sql_safe_updates".into(), D::Int64(1));

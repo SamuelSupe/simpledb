@@ -1230,7 +1230,7 @@ pub(crate) fn eval_from_unixtime_tz_spec(args: &[D], tz: &simpledb_common::TimeZ
         D::Decimal(dec) => {
             let scaled = (*dec * Decimal::from(1_000_000)).round();
             let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
-            if u < 0 || u > MAX_UNIX_SECS * 1_000_000 + 999_999 { return Ok(D::Null); }
+            if !(0..=MAX_UNIX_SECS * 1_000_000 + 999_999).contains(&u) { return Ok(D::Null); }
             u
         }
         other => {
@@ -1272,7 +1272,7 @@ pub(crate) fn eval_from_unixtime_tz(args: &[D], tz_offset_secs: i32) -> DbResult
         D::Decimal(dec) => {
             let scaled = (*dec * Decimal::from(1_000_000)).round();
             let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
-            if u < 0 || u > MAX_UNIX_SECS * 1_000_000 + 999_999 { return Ok(D::Null); }
+            if !(0..=MAX_UNIX_SECS * 1_000_000 + 999_999).contains(&u) { return Ok(D::Null); }
             u
         }
         other => {
@@ -1655,7 +1655,7 @@ fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
 fn aes128_encrypt_block(block: &[u8; 16], rks: &[[u8; 16]; 11]) -> [u8; 16] {
     let mut s = *block;
     for i in 0..16 { s[i] ^= rks[0][i]; }
-    for round in 1..=10 {
+    for (round, rk) in rks.iter().enumerate().skip(1) {
         // SubBytes
         for b in &mut s { *b = AES_SBOX[*b as usize]; }
         // ShiftRows (column-major state)
@@ -1676,7 +1676,7 @@ fn aes128_encrypt_block(block: &[u8; 16], rks: &[[u8; 16]; 11]) -> [u8; 16] {
             }
         }
         // AddRoundKey
-        for i in 0..16 { s[i] ^= rks[round][i]; }
+        for i in 0..16 { s[i] ^= rk[i]; }
     }
     s
 }
@@ -2177,7 +2177,7 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             if args[0].is_null() { return Ok(D::Null); }
             let n = args[0].as_i64().ok_or_else(|| typ("FROM_DAYS expects integer"))?;
             let ce = n - CE_TO_MYSQL_DAYS_OFFSET;
-            if ce < 1 || ce > 3_652_059 { return Ok(D::Null); }
+            if !(1..=3_652_059).contains(&ce) { return Ok(D::Null); }
             let Some(nd) = NaiveDate::from_num_days_from_ce_opt(ce as i32) else { return Ok(D::Null); };
             Ok(D::Date(days_since_epoch(nd)))
         }

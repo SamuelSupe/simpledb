@@ -532,10 +532,10 @@ fn validate_range_columns_order(arity: usize, ranges: &[RangeColumnsPartitionDef
         {
             return Err(sem(format!("NULL not allowed in RANGE COLUMNS bound '{}'", r.name)));
         }
-        if let Some(p) = prev {
-            if cmp_bound_tuples(&r.upper_bounds, p).is_le() {
-                return Err(sem(format!("bad RANGE COLUMNS bound order on '{}'", r.name)));
-            }
+        if let Some(p) = prev
+            && cmp_bound_tuples(&r.upper_bounds, p).is_le()
+        {
+            return Err(sem(format!("bad RANGE COLUMNS bound order on '{}'", r.name)));
         }
         prev = Some(&r.upper_bounds);
     }
@@ -1609,12 +1609,12 @@ impl PartitionSpec {
         {
             return Err(sem(format!("NULL not allowed in RANGE COLUMNS bound '{name}'")));
         }
-        if let Some(last) = ranges.last() {
-            if cmp_bound_tuples(&upper_bounds, &last.upper_bounds).is_le() {
-                return Err(sem(format!(
-                    "VALUES LESS THAN tuple for '{name}' must be strictly increasing"
-                )));
-            }
+        if let Some(last) = ranges.last()
+            && cmp_bound_tuples(&upper_bounds, &last.upper_bounds).is_le()
+        {
+            return Err(sem(format!(
+                "VALUES LESS THAN tuple for '{name}' must be strictly increasing"
+            )));
         }
         ranges.push(RangeColumnsPartitionDef {
             partition_id: pid,

@@ -217,8 +217,9 @@ impl TxnManagerInner {
     }
     // BUG-59c: ELR releases locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
     async fn execute_payload(
-        &self, tid: TenantId, max_rts: Lsn, dur: Durability, payload: TxCommitPayload, baselines: HashMap<Bytes, Lsn>, mut lg: LockGuard, _tg: TrackGuard,
+        &self, tid: TenantId, max_rts: Lsn, dur: Durability, payload: TxCommitPayload, baselines: HashMap<Bytes, Lsn>, guards: (LockGuard, TrackGuard),
     ) -> DbResult<Lsn> {
+        let (mut lg, _tg) = guards;
         let tx_id = lg.tx_id;
         let dist_keys = (self.lock_mgr.has_distributed() && !lg.keys.is_empty()).then(|| {
             lg.defer_remote = true;
@@ -321,7 +322,8 @@ impl TxnManager {
         fn pin_ro_with(f: impl FnOnce(&dyn StorageEngine) -> Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = f(&*self.inner.engine)?; s.snaps.lock().ro.upd(read_ts, true); Some(ReadSnapshotGuard { mgr: self, read_ts, shard }) };
         fn lookup_active_tx(tid: TenantId, tx_id: TxId, chk_kill: bool) -> DbResult<Arc<Mutex<Transaction>>> => { let (etid, meta, arc) = self.inner.active_txns.get(&tx_id).ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string()))?.value().clone(); if etid != tid { return Err(DbError::Forbidden("cannot access transaction belonging to another tenant".into())); } if chk_kill && meta.kill_requested.load(Ordering::Acquire) { return Err(DbError::TransactionNotFound(tx_id.to_string())); } Ok(arc) };
         async fn finish_tx(tid: TenantId, tx_id: TxId, commit: Option<(Durability, Option<(String, Bytes)>)>) -> DbResult<Lsn> => { let arc = self.lookup_active_tx(tid, tx_id, false)?; Self::terminate_tx_inner(&self.inner, arc, Some(tid), commit).await?.ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string())) };
-        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, ro: bool, bypass: bool, eph: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => {
+        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, flags: (bool, bool, bool), lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => {
+            let (ro, bypass, eph) = flags;
             if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); }
             let (sh, tid) = (tls_snap_shard(), t.tenant_id);
             self.inner.inc_quota(t, ro, bypass, sh)?;
@@ -358,12 +360,12 @@ impl TxnManager {
         // BUG-59b: only evict idle/unpinned tenant entries so freeze_tenant_writes & RW snapshots stay intact.
         pub fn remove_tenant(tid: TenantId) => { for m in [&self.inner.tenant_tx_counts, &self.inner.tenant_rw_tx_counts] { m.remove_if(&tid, |_, c| c.load(Ordering::Acquire) == 0); } if tid != DEFAULT_TENANT_ID { for sh in &self.inner.snap_shards { let mut g = sh.snaps.lock(); if g.tenant_rw.get(&tid).is_some_and(|b| b.min_ts().is_none()) { g.tenant_rw.remove(&tid); } } } self.inner.tenant_write_gates.remove_if(&tid, |_, g| Arc::strong_count(g) == 1 && g.try_write().is_ok()); };
         pub fn begin_ephemeral(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> => self.begin_ephemeral_with_lock_timeout(t, iso, ro, None);
-        pub fn begin_ephemeral_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, ro, false, true, lock_wait_timeout_ms);
+        pub fn begin_ephemeral_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, (ro, false, true), lock_wait_timeout_ms);
         pub fn begin_ephemeral_internal(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> => self.begin_ephemeral_internal_with_lock_timeout(t, iso, ro, None);
-        pub fn begin_ephemeral_internal_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, ro, true, true, lock_wait_timeout_ms);
+        pub fn begin_ephemeral_internal_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, (ro, true, true), lock_wait_timeout_ms);
         // BUG-59a: serialize interactive tx registration against abort_tenant_txns under snap_gate.
         pub fn begin(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<(TxToken, Lsn)> => self.begin_with_lock_timeout(t, iso, ro, None);
-        pub fn begin_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<(TxToken, Lsn)> => { if !ro && self.inner.engine.is_read_only() { return Err(DbError::ReadOnly); } let _sg = self.inner.snap_gate.read(); let tx = self.init_tx(t, Uuid::new_v4(), iso, ro, false, false, lock_wait_timeout_ms)?; let (id, tid, rts, meta) = (tx.tx_id, tx.tenant_id, tx.read_ts, tx.meta.clone().unwrap()); self.inner.active_txns.insert(id, (tid, meta, Arc::new(Mutex::new(tx)))); Ok((TxToken::new(self.inner.cell_id.clone(), self.inner.engine.writer_epoch(), id), rts)) };
+        pub fn begin_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<(TxToken, Lsn)> => { if !ro && self.inner.engine.is_read_only() { return Err(DbError::ReadOnly); } let _sg = self.inner.snap_gate.read(); let tx = self.init_tx(t, Uuid::new_v4(), iso, (ro, false, false), lock_wait_timeout_ms)?; let (id, tid, rts, meta) = (tx.tx_id, tx.tenant_id, tx.read_ts, tx.meta.clone().unwrap()); self.inner.active_txns.insert(id, (tid, meta, Arc::new(Mutex::new(tx)))); Ok((TxToken::new(self.inner.cell_id.clone(), self.inner.engine.writer_epoch(), id), rts)) };
         pub async fn set_tx_lock_wait_timeout_ms(tid: TenantId, tx_id: TxId, lock_wait_timeout_ms: Option<u64>) -> DbResult<()> => { let mut tx = self.lock_tx(tid, tx_id).await?; tx.set_lock_wait_timeout_ms(lock_wait_timeout_ms); Ok(()) };
         pub fn verify_tx_owner(tenant_id: TenantId, tx_id: TxId, principal: &str) -> DbResult<()> => { let Some(e) = self.inner.active_txns.get(&tx_id) else { return Ok(()); }; let (etid, meta, _) = e.value(); if *etid != tenant_id || meta.owner_principal != principal { return Err(DbError::Forbidden("cannot access transaction owned by another principal".into())); } Ok(()) };
         pub async fn lock_tx(tid: TenantId, tx_id: TxId) -> DbResult<OwnedMutexGuard<Transaction>> => { let mut tx = self.lookup_active_tx(tid, tx_id, true)?.lock_owned().await; Self::check_live(&mut tx, tx_id)?; Ok(tx) };
@@ -393,7 +395,7 @@ impl TxnManager {
             let changes = std::mem::take(&mut tx.session_changes);
             let (t, mr, baselines, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))).await;
             drop(tx);
-            let lsn = self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, baselines, lg, tg).await?;
+            let lsn = self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, baselines, (lg, tg)).await?;
             changes.commit();
             Ok(lsn)
         };
@@ -430,7 +432,7 @@ impl TxnManager {
         tx.mark_terminated(); let (t, max_rts, baselines, mut lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit).await; tx.write_buffer.clear_async().await; drop(tx);
         match pres {
             Some((dur, Ok(p))) => {
-                let f = inner.execute_payload(t.0, max_rts, dur, p, baselines, lg, tg);
+                let f = inner.execute_payload(t.0, max_rts, dur, p, baselines, (lg, tg));
                 let lsn = match pin {
                     Some(pin) => simpledb_storage::engine::COMMIT_PIN.scope(pin, f).await,
                     None => f.await,

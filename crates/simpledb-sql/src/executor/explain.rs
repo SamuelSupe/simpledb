@@ -31,7 +31,7 @@ struct ExplainRow {
     extra: Option<String>,
 }
 impl ExplainRow {
-    fn to_datum_row(self) -> Row {
+    fn into_datum_row(self) -> Row {
         vec![
             self.id.map_or(D::Null, D::Int64),
             dstr(self.select_type),
@@ -91,7 +91,7 @@ fn est_dt_key_len(dt: &Dt, coll: Coll, is_fixed_char: bool, prefix_len: Option<u
         Dt::Binary(n) => *n as usize,
         Dt::Varbinary(n) => (*n as usize) + if *n <= 255 { 1 } else { 2 },
         Dt::Enum(ms) => if ms.len() <= 255 { 1 } else { 2 },
-        Dt::Bit(b) => ((*b as usize) + 7) / 8,
+        Dt::Bit(b) => (*b as usize).div_ceil(8),
         Dt::Text | Dt::Blob | Dt::Json | Dt::Varchar(None) => 3072,
     }
 }
@@ -357,9 +357,9 @@ impl ExplainState {
             ap: &Ap,
             nd: ColSet<'_>,
             flt: Option<&E>,
-            base_rows: u64,
-            stats: Option<&TableStats>,
+            est: (u64, Option<&TableStats>),
         ) -> bool {
+            let (base_rows, stats) = est;
             self.record_ap_with_hints(s, rel, ap, nd, flt, None, base_rows, stats)
         }
         #[allow(clippy::too_many_arguments)]
@@ -785,7 +785,7 @@ impl ExplainState {
                         let (drv_stats, drv_base) = table_stats_and_rows(ctx, &drv.schema).await;
                         let ch = cbo_ap(ctx, &drv.schema, (None, flt, nd.as_ref())).await;
                         self.set_stats(&ch);
-                        let pk_ord = self.record_ap(&drv.schema, None, &ch.path, nd.as_ref(), flt, drv_base, drv_stats.as_deref());
+                        let pk_ord = self.record_ap(&drv.schema, None, &ch.path, nd.as_ref(), flt, (drv_base, drv_stats.as_deref()));
                         self.extra.push("CBO join reorder".into());
                         if let Some(last) = self.rows.last_mut() {
                             let ex = last.extra.get_or_insert_with(String::new);
@@ -999,9 +999,10 @@ impl ExplainState {
             Ok((has_win, has_agg, has_sort, has_lim))
         }
         async fn plan_dml_table(
-            &mut self, ctx: &Ctx<'_>, tx: OptTx<'_>, sel_type: &str, db: &str, tname: &str, alias: Option<&str>,
+            &mut self, ctx: &Ctx<'_>, tx: OptTx<'_>, target: (&str, &str, &str, Option<&str>),
             selection: Option<&E>, has_sort: bool, dirs: &[sqlparser::ast::TableIndexDirective],
         ) -> Res<()> {
+            let (sel_type, db, tname, alias) = target;
             self.sel_type = sel_type.into();
             self.tbl = alias.unwrap_or(tname).to_owned();
             if let Some(s) = explain_table_arc_at(ctx, db, tname, tx).await? {
@@ -1159,7 +1160,7 @@ afns! {
                     Tf::Table { index_directives, .. } => index_directives.as_slice(),
                     _ => &[],
                 };
-                st.plan_dml_table(ctx, tx.as_deref(), "UPDATE", &db, &tn, al.as_deref(), u.selection.as_ref(), !u.order_by.is_empty(), dirs).await?;
+                st.plan_dml_table(ctx, tx.as_deref(), ("UPDATE", &db, &tn, al.as_deref()), u.selection.as_ref(), !u.order_by.is_empty(), dirs).await?;
             }
             Stmt::Delete(d) => {
                 let tables = match &d.from { FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t };
@@ -1170,7 +1171,7 @@ afns! {
                         Tf::Table { index_directives, .. } => index_directives.as_slice(),
                         _ => &[],
                     };
-                    st.plan_dml_table(ctx, tx.as_deref(), "DELETE", &db, &tn, al.as_deref(), d.selection.as_ref(), !d.order_by.is_empty(), dirs).await?;
+                    st.plan_dml_table(ctx, tx.as_deref(), ("DELETE", &db, &tn, al.as_deref()), d.selection.as_ref(), !d.order_by.is_empty(), dirs).await?;
                 } else {
                     st.plan.push("Delete".into());
                 }
@@ -1237,7 +1238,7 @@ afns! {
             }
             ExplainFmt::Traditional => {
                 let rows: Vec<Row> = if !st.rows.is_empty() {
-                    st.rows.into_iter().map(ExplainRow::to_datum_row).collect()
+                    st.rows.into_iter().map(ExplainRow::into_datum_row).collect()
                 } else {
                     let pk_val = if !st.pkeys.is_empty() { Some(st.pkeys.join(",")) } else { None };
                     vec![ExplainRow {
@@ -1253,7 +1254,7 @@ afns! {
                         rows: Some(st.est_rows.max(1) as i64),
                         filtered: Some(100.0),
                         extra: (!extra_str.is_empty()).then_some(extra_str),
-                    }.to_datum_row()]
+                    }.into_datum_row()]
                 };
                 Ok(show_out(
                     "id:BIGINT select_type table partitions type possible_keys key key_len ref rows:BIGINT filtered:DOUBLE Extra",

@@ -378,6 +378,7 @@ impl LeaderLockService {
         Ok(g)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn acquire(
         &self,
         group: u64,
@@ -1358,16 +1359,16 @@ mod tests {
         }
     }
 
-    fn make_two_sql_nodes(
-        lease_ttl: Duration,
-    ) -> (
+    type TwoSqlNodesFixture = (
         Arc<LeaderLockService>,
         Arc<AtomicU64>,
         Arc<NativeLockCoordinator>,
         Arc<NativeLockCoordinator>,
         Arc<LockManager>,
         Arc<LockManager>,
-    ) {
+    );
+
+    fn make_two_sql_nodes(lease_ttl: Duration) -> TwoSqlNodesFixture {
         let leader = LeaderLockService::new();
         let term = Arc::new(AtomicU64::new(1));
         let make_node = || {

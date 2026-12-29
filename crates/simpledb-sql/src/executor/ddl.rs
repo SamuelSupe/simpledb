@@ -1503,7 +1503,7 @@ afns! {
                 match op {
                     Ato::Algorithm { .. } | Ato::Lock { .. } => {}
                     Ato::DropPartitions { partitions, if_exists } => {
-                        let names: Vec<String> = partitions.iter().map(|e| extract_option_str(e)).collect();
+                        let names: Vec<String> = partitions.iter().map(extract_option_str).collect();
                         out = execute_alter_table_drop_partition(ctx, tx, tbl, &names, if_exists).await?;
                     }
                     Ato::AddPartitions { .. } => {
@@ -2184,7 +2184,7 @@ fns! {
     pub(super) fn default_column_value(col: &Col) -> Res<D> {
         if let Some(sql) = &col.default_expr_sql {
             let parsed = parse_single_expr(sql)?;
-            let raw = eval_expr(&*parsed, &[], &Scope::default())?;
+            let raw = eval_expr(&parsed, &[], &Scope::default())?;
             if matches!(col.data_type, Dt::Timestamp | Dt::TimestampFsp(_))
                 && parse_on_update_precision(&col.data_type, &parsed).is_ok()
                 && let D::Timestamp(local_us) = raw

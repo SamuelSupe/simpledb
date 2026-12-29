@@ -142,9 +142,10 @@ impl RowMut<'_> {
         }
     }
     pub(super) async fn duplicate_row(
-        self, tx: &Tx, old: &Row, row: &Row, targets: &[usize], assigns: &[Assignment],
+        self, tx: &Tx, rows: (&Row, &Row), targets: &[usize], assigns: &[Assignment],
         insert_alias: Option<&sqlparser::ast::InsertAliases>, ctes: &CteMap,
     ) -> Res<Row> {
+        let (old, row) = rows;
         let schema = self.1;
         let (mut upd, scope, mut exp) = (old.clone(), table_scope(schema, None), vec![false; schema.columns.len()]);
         for a in assigns {
@@ -283,10 +284,12 @@ afns! {
             let mut isets = InSetScope::new();
             let mut eval_row = vec![D::Null; schema.columns.len()];
             for (i, col) in schema.columns.iter().enumerate() {
-                if col.generated.is_none() && !col.auto_increment && col.default_expr_sql.is_some() {
-                    if let Ok(v) = default_column_value(col) {
-                        eval_row[i] = v;
-                    }
+                if col.generated.is_none()
+                    && !col.auto_increment
+                    && col.default_expr_sql.is_some()
+                    && let Ok(v) = default_column_value(col)
+                {
+                    eval_row[i] = v;
                 }
             }
             let set_scope = table_scope(&schema, None);
@@ -557,7 +560,7 @@ afns! {
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
                         let (oc, or) = ctx.dec_cells(Some(tx), &schema, &cpk, &old_raw).await?;
-                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, &or, &row, &targets, assigns, insert_alias.as_ref(), ctes).await?;
+                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, (&or, &row), &targets, assigns, insert_alias.as_ref(), ctes).await?;
                         if !schema.has_triggers && upd == or {
                             return Ok((0, 0, (None, None), want_ret.then_some(upd)));
                         }

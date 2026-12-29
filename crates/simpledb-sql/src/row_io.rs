@@ -425,7 +425,7 @@ pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
             return Err(DbError::DataOutOfRange(format!("unsigned column '{}' cannot be negative", col.name)));
         }
         return Ok(match out {
-            D::Float64(f) if f == 0.0 => D::Float64(0.0),
+            D::Float64(0.0) => D::Float64(0.0),
             D::Decimal(mut d) if d.is_zero() => { d.set_sign_positive(true); D::Decimal(d) }
             other => other,
         });

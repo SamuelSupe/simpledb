@@ -51,6 +51,8 @@ pub enum ExtraCommand {
     ShowWarnings { errors_only: bool, count_only: bool, limit: Option<usize>, offset: usize },
     ShowCreateTrigger { database: Option<String>, name: String },
 }
+type ExtendedParseOut = (Option<ExtendedCommand>, Option<E>, bool, Option<ExtraCommand>);
+
 #[derive(Debug, Clone)]
 pub enum ExtendedCommand {
     RenameIndex { database: Option<String>, table: String, old_name: String, new_name: String },
@@ -867,7 +869,7 @@ fn parse_show_like_or_where(sql: &str, cur: &mut TokCursor<'_>) -> DbResult<(Opt
     }
     Err(syn(format!("unexpected token '{}' in SHOW statement", cur.peek().unwrap().text)))
 };
-fn try_parse_extended_full(sql: &str) -> DbResult<(Option<ExtendedCommand>, Option<E>, bool, Option<ExtraCommand>)> => {
+fn try_parse_extended_full(sql: &str) -> DbResult<ExtendedParseOut> => {
     use ExtendedCommand as Ec;
     let Some(mut cur) = TokCursor::from_sql(sql) else { return Ok((None, None, false, None)); };
     let (Some(t0), Some(t1)) = (cur.toks.first().copied(), cur.toks.get(1).copied()) else {
@@ -1104,10 +1106,8 @@ fn try_parse_extended_full(sql: &str) -> DbResult<(Option<ExtendedCommand>, Opti
                 None
             } else if cur.eat_kw("FOR") {
                 if cur.eat_kw("CURRENT_USER") {
-                    if cur.eat_char(b'(') {
-                        if !cur.eat_char(b')') {
-                            return Err(syn("expected ')' after CURRENT_USER("));
-                        }
+                    if cur.eat_char(b'(') && !cur.eat_char(b')') {
+                        return Err(syn("expected ')' after CURRENT_USER("));
                     }
                     if !cur.eof() {
                         return Err(syn(format!("unexpected token '{}' in SHOW GRANTS", cur.peek().unwrap().text)));
@@ -1698,16 +1698,18 @@ fn preprocess_extended_mysql_inner(sql: &str, allow_trigger_signal: bool) -> DbR
         }
         Ok((out, hint, dml_ignore))
     };
-    if let Some(mut cur) = TokCursor::from_sql(sql) && cur.eat_kw("PREPARE") {
-        if let Some(name) = cur.parse_ident() && cur.eat_kw("FROM") {
-            let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
-            g!(e !ok => syn(format!("invalid PREPARE statement name '{name}'")));
-            let inner = cur.parse_string_lit()
-                .filter(|_| cur.eof())
-                .ok_or_else(|| syn("PREPARE ... FROM expects a SQL string literal"))?;
-            let (rw, hint, dml_ignore) = body(&inner)?;
-            return Ok((format!("PREPARE `{name}` AS {rw}"), hint, dml_ignore));
-        }
+    if let Some(mut cur) = TokCursor::from_sql(sql)
+        && cur.eat_kw("PREPARE")
+        && let Some(name) = cur.parse_ident()
+        && cur.eat_kw("FROM")
+    {
+        let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+        g!(e !ok => syn(format!("invalid PREPARE statement name '{name}'")));
+        let inner = cur.parse_string_lit()
+            .filter(|_| cur.eof())
+            .ok_or_else(|| syn("PREPARE ... FROM expects a SQL string literal"))?;
+        let (rw, hint, dml_ignore) = body(&inner)?;
+        return Ok((format!("PREPARE `{name}` AS {rw}"), hint, dml_ignore));
     }
     body(sql)
 };

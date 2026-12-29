@@ -2001,7 +2001,7 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             chk_wdec(&a, "DECIMAL")?; chk_wdec(&b, "DECIMAL")?;
             let out = a - b;
             if !no_unsigned_subtraction() {
-                if out < BigDecimal::from(0) {
+                if out < 0 {
                     return Err(oor("BIGINT UNSIGNED value is out of range"));
                 }
                 if let Some(u) = out.to_u64() {

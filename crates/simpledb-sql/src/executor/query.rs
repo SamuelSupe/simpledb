@@ -840,10 +840,10 @@ afns! {
             if let Some(ta) = table_alias {
                 let ta_lc = lc(ta);
                 for (eff_lc, al, s) in &base_tables {
-                    if *eff_lc == ta_lc || eq_ci(&s.name, ta) {
-                        if let Some(ci) = s.column_index(clean) {
-                            return Some((al.as_deref().or(Some(s.name.as_str())), s.as_ref(), ci));
-                        }
+                    if (*eff_lc == ta_lc || eq_ci(&s.name, ta))
+                        && let Some(ci) = s.column_index(clean)
+                    {
+                        return Some((al.as_deref().or(Some(s.name.as_str())), s.as_ref(), ci));
                     }
                 }
             } else if base_tables.len() == 1 {

@@ -3256,7 +3256,7 @@ fn infer_value_literal(val: &Value, conn_coll: Collation) -> DbResult<BoundCol> 
         ),
         Value::SingleQuotedByteStringLiteral(b) => {
             let trimmed = b.trim_start_matches('0');
-            let bits = (trimmed.len().max(1)).min(64) as u8;
+            let bits = trimmed.len().clamp(1, 64) as u8;
             BoundCol::from_data_type(val.to_string(), DataType::Bit(bits), Collation::Binary, false)
         }
         Value::Placeholder(_) => BoundCol::unknown_varchar("?", conn_coll),

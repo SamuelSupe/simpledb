@@ -96,8 +96,8 @@ fn extract_db_table(default_db: &str, obj: &sqlparser::ast::ObjectName) -> DbRes
 
 enum NativeDispatchDecision {
     NativePushdown {
-        plan: DistributedPlan,
-        precompiled_select: Option<cell_task::NativeSelectPushdown>,
+        plan: Box<DistributedPlan>,
+        precompiled_select: Option<Box<cell_task::NativeSelectPushdown>>,
     },
     StoreFallback {
         plan_type: String,
@@ -234,7 +234,7 @@ fn classify_native_dispatch(
         | DistributedPlan::TwoStageAgg { .. }
         | DistributedPlan::DistributedWindow { .. } => {
             Ok(NativeDispatchDecision::NativePushdown {
-                plan,
+                plan: Box::new(plan),
                 precompiled_select: None,
             })
         }
@@ -299,8 +299,8 @@ fn classify_native_dispatch(
                 };
             if targets.is_empty() || precompiled_select.is_some() {
                 Ok(NativeDispatchDecision::NativePushdown {
-                    plan,
-                    precompiled_select,
+                    plan: Box::new(plan),
+                    precompiled_select: precompiled_select.map(Box::new),
                 })
             } else {
                 Ok(NativeDispatchDecision::StoreFallback {
@@ -695,6 +695,8 @@ impl DistributedQuery for NativeQueries {
                     plan,
                     precompiled_select,
                 } => {
+                    let plan = *plan;
+                    let precompiled_select = precompiled_select.map(|b| *b);
                     if let Some(ref key) = cache_key
                         && !self.select_cache.contains_key(key)
                         && let DistributedPlan::DistributedSelect { meta, sl, .. } = &plan

@@ -1227,14 +1227,13 @@ fn round_secs_nanos_fsp(secs: i64, nanos: u32, fsp: u8, truncate: bool) -> DbRes
 }
 fn finish_ts_parts(
     nd: NaiveDate,
-    h: u32,
-    mi: u32,
-    sec: u32,
+    hms: (u32, u32, u32),
     frac_str: Option<&str>,
     fsp: u8,
     truncate: bool,
     orig: &str,
 ) -> DbResult<i64> {
+    let (h, mi, sec) = hms;
     let bad = || DbError::TypeError(format!("invalid TIMESTAMP '{orig}'"));
     let oor = || DbError::DataOutOfRange(format!("TIMESTAMP '{orig}' out of range (1000-01-01..=9999-12-31)"));
     ensure!((1000..=9999).contains(&nd.year()) => oor());
@@ -1299,14 +1298,14 @@ pub fn parse_timestamp_str_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64
         let mi = main_part[10..12].parse::<u32>().map_err(|_| bad())?;
         let sec = main_part[12..14].parse::<u32>().map_err(|_| bad())?;
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(bad)?;
-        return finish_ts_parts(nd, h, mi, sec, compact_frac, fsp, truncate, s);
+        return finish_ts_parts(nd, (h, mi, sec), compact_frac, fsp, truncate, s);
     }
     if compact_frac.is_none() && t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
         let y = t[0..4].parse::<i32>().map_err(|_| bad())?;
         let mo = t[4..6].parse::<u32>().map_err(|_| bad())?;
         let d = t[6..8].parse::<u32>().map_err(|_| bad())?;
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(bad)?;
-        return finish_ts_parts(nd, 0, 0, 0, None, fsp, truncate, s);
+        return finish_ts_parts(nd, (0, 0, 0), None, fsp, truncate, s);
     }
     // Delimited `YYYY[-/.]MM[-/.]DD[( |T|t)HH:MM[:SS[.frac]]]`
     let split_pos = t.find(|c: char| c.is_ascii_whitespace() || c == 'T' || c == 't');
@@ -1316,7 +1315,7 @@ pub fn parse_timestamp_str_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64
     };
     let nd = parse_relaxed_ymd(date_str).ok_or_else(bad)?;
     match time_opt {
-        None => finish_ts_parts(nd, 0, 0, 0, None, fsp, truncate, s),
+        None => finish_ts_parts(nd, (0, 0, 0), None, fsp, truncate, s),
         Some(tp) => {
             if tp.is_empty() {
                 return Err(bad());
@@ -1338,7 +1337,7 @@ pub fn parse_timestamp_str_fsp(s: &str, fsp: u8, truncate: bool) -> DbResult<i64
             } else {
                 (0, None)
             };
-            finish_ts_parts(nd, h, mi, sec, frac_str, fsp, truncate, s)
+            finish_ts_parts(nd, (h, mi, sec), frac_str, fsp, truncate, s)
         }
     }
 }
