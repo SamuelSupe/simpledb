@@ -23,7 +23,7 @@
 **SimpleDB** is a cloud-native, multi-tenant MySQL-compatible OLTP SQL & JSONB database built from the ground up in Rust. One unified `simpledb` binary supports two clean deployment modes with **zero external coordinator dependencies (no etcd, no separate router or TSO daemon)**:
 
 1. **Single-Node Mode (`simpledb standalone` / `simpledb primary`)** — Direct single-process server backed by `memory://`, `file://`, or multi-cloud object storage (`s3://`, `gs://`, `azblob://`, `oss://`, `r2://`) via [Apache OpenDAL](https://opendal.apache.org/), with full MVCC ACID transactions, SQL Workbench (**SimpleDB Studio** at `/ui`), logical `dump`/`load`, and offline streaming PITR.
-2. **Native Multi-Raft Mode (`simpledb server` + `simpledb cluster`)** — Distributed N-node peer-to-peer cluster where each node runs a fused server hosting Meta and Data Raft groups (3 persistent voters per group on `raft-rs` + Raft Engine), providing horizontal table partitioning (`HASH` / `KEY` / `RANGE`), cross-shard Percolator 2PC & 1-RTT Async Commit, transparent distributed SQL, online membership changes & rolling upgrades, and S3 disaster recovery (`balanced` async backup or `strict` zero-loss S3 protection).
+2. **Native Multi-Raft Mode (`simpledb server` + `simpledb cluster`)** — Distributed N-node peer-to-peer cluster where each node runs a fused server hosting Meta and Data Raft groups (3 persistent voters per group on `raft-rs` + Raft Engine), providing horizontal table partitioning (`HASH` / `KEY` / `RANGE` / `RANGE COLUMNS` / `LIST`), cross-shard Percolator 2PC & 1-RTT Async Commit, Data-group Raft Leader coordinated distributed row locking, transparent distributed SQL, online membership changes & rolling upgrades, and S3 disaster recovery (`balanced` async backup or `strict` zero-loss S3 protection).
 
 ---
 
@@ -46,7 +46,7 @@
       <h3>🔒 Native Multi-Raft &amp; Cross-Shard Percolator 2PC</h3>
       <ul>
         <li><b>Zero External Coordinator</b>: Native Meta Raft group (catalog, placement, TSO windows, GC floor, membership) + Data Raft groups (per-stream durable logs and LSM engines) inside one unified binary.</li>
-        <li><b>3 Isolation Levels</b>: <code>ReadCommitted</code>, <code>RepeatableRead</code> (default), and <code>StrictSnapshot</code> with unified conflict semantics across single-node and distributed paths.</li>
+        <li><b>Isolation, Distributed Locking &amp; Deadlock Semantics</b>: <code>ReadCommitted</code>, <code>RepeatableRead</code> (default), and <code>StrictSnapshot</code> with unified per-key conflict baselines across single-node and cross-node paths (<code>SERIALIZABLE</code> is explicitly rejected with <code>ERR 1235</code> rather than silently downgrading to SI), Data-group Raft Leader coordinated row locking (<code>FOR UPDATE</code> / <code>FOR SHARE</code> / <code>LOCK IN SHARE MODE</code> / <code>NOWAIT</code> / <code>SKIP LOCKED</code>), and InnoDB-compatible full-transaction rollback on deadlock (<code>ERR 1213</code>).</li>
         <li><b>Cross-Shard 2PC &amp; 1PC Fast Path</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), single-shard 1PC, <code>FastBatchWave</code> &amp; hot-key folded <code>sync::Lane</code>-aligned wave batching, 2 KiB WAL batch compression, leader-lease lock-free point reads, cross-shard Percolator 2PC / Async Commit with batched <code>Decide</code>/<code>Complete</code> waves, atomic receipts (<code>GET /v1/tx/status/{tx_id}</code> &amp; <code>POST /v1/recovery/lookup</code>), and orphan lock recovery.</li>
         <li><b>S3 Disaster Recovery (<code>balanced</code> &amp; <code>strict</code>)</b>: Verifiable S3 baselines, incremental archive chains, and full cluster rebuild from S3 alone without surviving local disks.</li>
       </ul>
@@ -56,9 +56,9 @@
     <td width="50%" valign="top">
       <h3>⚡ True CBO, Distributed SQL &amp; JSONB Engine</h3>
       <ul>
-        <li><b>Transparent Global SQL</b>: Partition pruning, partition co-located <code>LOCAL</code> secondary B-tree indexes with single-shard <code>LIMIT</code> short-circuiting, batched <code>IN (...)</code> point-read pushdown, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>GROUP BY</code>/<code>HAVING</code>), compact star-schema broadcast joins, distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; shuffle <code>JOIN</code>s, and <code>EXPLAIN DISTRIBUTED</code>.</li>
-        <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
-        <li><b>Correlated Subquery Unnesting &amp; MySQL Parity</b>: Automatic decorrelation, multi-table <code>UPDATE/DELETE ... JOIN</code>, multi-statement SQL scripts, online <code>ALTER TABLE</code>, <code>RETURNING</code>, full <code>INFORMATION_SCHEMA</code>, and Prepared Statements.</li>
+        <li><b>Transparent Global SQL &amp; Partitioning</b>: <code>HASH</code>/<code>KEY</code>/<code>RANGE</code>/multi-column <code>RANGE COLUMNS</code>/<code>LIST</code> partitioning with partitioned <code>AUTO_INCREMENT</code> and <code>ADD</code>/<code>DROP</code>/<code>TRUNCATE PARTITION</code>, partition pruning, co-located <code>LOCAL</code> secondary B-tree indexes with single-shard <code>LIMIT</code> short-circuiting, batched <code>IN (...)</code> point-read pushdown, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>BIT_*</code>/<code>GROUP BY</code>/<code>HAVING</code>), compact star-schema broadcast joins, distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; shuffle <code>JOIN</code>s, unified read fallback for complex partitioned queries, and <code>EXPLAIN DISTRIBUTED</code>.</li>
+        <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, index hints (<code>USE</code>/<code>FORCE</code>/<code>IGNORE INDEX</code>) &amp; <code>INVISIBLE</code> indexes, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
+        <li><b>MySQL 8.0 / 8.4 SQL &amp; Metadata Parity</b>: Unified <code>8.4.4-SimpleDB-...</code> version, UCA 9.0.0 <code>utf8mb4_0900_ai_ci</code> &amp; strict <code>COLLATE</code> validation, <code>DECIMAL(65,30)</code> &amp; numeric <code>TIME(fsp)</code>, MySQL coercion &amp; left-to-right <code>UPDATE</code>/<code>ODKU</code>, <code>LATERAL</code> &amp; <code>JSON_TABLE</code>, correlated subquery unnesting, triggers with <code>IF</code>/<code>ELSEIF</code>/<code>SIGNAL</code>, <b>24 standard MySQL 8.0/8.4 <code>INFORMATION_SCHEMA</code> tables</b> (plus <code>statement_stats</code>), exact MySQL 8.0 <code>SHOW</code> schemas, and session-scoped Prepared Statements.</li>
         <li><b>Semi-Structured JSONB &amp; Compiled Fast Paths</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
       </ul>
     </td>
@@ -245,7 +245,7 @@ See [**Native Kubernetes Deployment & Controlled Upgrades**](docs/NATIVE_OPERATI
 
 ### 5. MySQL Wire-Protocol v10 Proxy (Optional)
 
-Connect standard MySQL clients (`mysql` CLI, Go `go-sql-driver/mysql`, Node `mysql2`, Python `pymysql`/`mysqlclient`, JDBC, ORMs) through the stateless `simpledb-mysql-proxy` (or `simpledb mysql-proxy`):
+Connect standard MySQL clients (`mysql` CLI, `mysqldump --single-transaction`, Go `go-sql-driver/mysql`, Node `mysql2`, Python `pymysql`/`mysqlclient`, JDBC, ORMs) through the stateless `simpledb-mysql-proxy` (or `simpledb mysql-proxy`). The proxy reports unified version `8.4.4-SimpleDB-...` and supports full `COM_STMT_PREPARE` column metadata & table validation, `COM_STMT_FETCH` server-side cursors, `COM_CHANGE_USER`, `LOAD DATA LOCAL INFILE`, 64 MiB binary BLOB parameters (`SDQ1`), enriched `ColumnDefinition41`, `CLIENT_FOUND_ROWS`, `SET FOREIGN_KEY_CHECKS=0`, `SET time_zone`, and `GET_LOCK(name, timeout > 0)`:
 
 ```bash
 ./target/release/simpledb-mysql-proxy \
@@ -257,7 +257,7 @@ Connect standard MySQL clients (`mysql` CLI, Go `go-sql-driver/mysql`, Node `mys
 mysql -h 127.0.0.1 -P 3306 -u root --protocol=TCP -e "SELECT VERSION(), 1 + 1;"
 ```
 
-For Native Multi-Raft clusters, pass `--upstream https://simpledb-sql:8080 --upstream-tls-ca /run/db/ca.crt --require-native` (see [`deploy/native/k8s/mysql-proxy.yaml`](deploy/native/k8s/mysql-proxy.yaml)).
+For Native Multi-Raft clusters, pass `--upstream https://simpledb-sql:8080 --upstream-tls-ca /run/db/ca.crt --require-native` (see [`deploy/native/k8s/mysql-proxy.yaml`](deploy/native/k8s/mysql-proxy.yaml)). See the [MySQL 8.0 / 8.4 Compatibility Matrix & Cloud-Native Boundaries](docs/USER_GUIDE_EN.md#57-mysql-80--84-compatibility-matrix) ([中文](docs/USER_GUIDE.md#57-mysql-80--84-兼容矩阵)) for full dialect details and intentional cloud-native non-goals.
 
 ---
 
@@ -276,7 +276,7 @@ SimpleDB is organized into **13 focused Rust crates** plus embedded Studio UI an
 | [`simpledb-sql`](crates/simpledb-sql) | MySQL-dialect SQL engine: distributed query planner & partial aggregator, multi-tenant compiled `FastPlan`, INLJ & Hash/Merge joins, covering JSON inverted indexes, FK cascades, online `CREATE INDEX`, CTEs, window functions, `EXPLAIN` / `EXPLAIN DISTRIBUTED` |
 | [`simpledb-server`](crates/simpledb-server) | HTTP/1.1 & HTTP/2 Axum server, Native Multi-Raft fused node runtime & internal RPC, TLS 1.3 / mTLS, `TxToken` fencing, audit sinks, OTel, Prometheus, `/v1/schema`, `/v1/docs`, `/ui` |
 | [`simpledb-router`](crates/simpledb-router) | Native Multi-Raft public HTTP SQL ingress & executor (`native::http`), distributed SQL planning helpers, join/shuffle spill operators, and `WriteSet` / partition routing utilities |
-| [`simpledb-mysql-proxy`](crates/simpledb-mysql-proxy) | Independent stateless MySQL wire-protocol v10 proxy (`caching_sha2_password` / TLS / RSA-OAEP, text & binary prepared statements, Native `/v1/identity` generation fencing, `/health`, `/ready`, `/metrics`) |
+| [`simpledb-mysql-proxy`](crates/simpledb-mysql-proxy) | Independent stateless MySQL wire-protocol v10 proxy (`8.4.4-SimpleDB-...`, `caching_sha2_password`/TLS/RSA-OAEP, `COM_STMT_PREPARE` metadata, `COM_STMT_FETCH` cursors, `COM_CHANGE_USER`, `LOAD DATA LOCAL INFILE`, 64 MiB `SDQ1` binary uploads, enriched `ColumnDefinition41`, `mysqldump --single-transaction`, Native `/v1/identity` generation fencing, `/health`, `/ready`, `/metrics`) |
 | [`simpledb-bin`](crates/simpledb-bin) | Unified `simpledb` server CLI binary (`standalone`, `primary`, `server`, `cluster`, `mysql-proxy`, `pitr`, `wal-export`, `bench-inproc`) |
 | [`simpledb-cli`](crates/simpledb-cli) | Interactive SQL shell, pinned-snapshot paginated SQL/JSONL `dump` (atomic publish) & idempotent `load`, HTTP OLTP benchmark runner |
 | [`simpledb-sdk`](crates/simpledb-sdk) | Official Rust client SDK with automatic RYW tracking, idempotent retries, RAII transactions & mTLS |
@@ -311,7 +311,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `POST /v1/prepare` · `POST /v1/execute` | Server-side Prepared Statement cache (`GET /v1/prepare`, `DELETE /v1/prepare/{stmt_id}`) |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | OIDC discovery config for Studio SSO & authenticated principal / RBAC roles inspection |
 | `GET/POST/DELETE /v1/admin/tenants/{slug}/roles` | Custom per-tenant DB/table RBAC role management |
-| `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions (bounded memory under default 64 MiB quota) |
+| `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions on single-node and Native Multi-Raft nodes (including partitioned tables with `PARTITION BY` DDL; bounded memory under default 64 MiB quota) |
 | `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench (with OIDC PKCE / JWT login) & RBAC-filtered schema API |
 | `GET /v1/docs` · `GET /v1/openapi.json` | Interactive OpenAPI 3.1 documentation explorer & schema |
 | `GET /v1/metrics` · `GET /v1/health` · `GET /v1/ready` | Prometheus metrics, health and readiness. Configure a separate listener with `--metrics-bind` and protect scrapes with `SIMPLEDB_METRICS_AUTH_TOKEN`. |
