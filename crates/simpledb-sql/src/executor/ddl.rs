@@ -29,6 +29,7 @@ fns! {
                     D::Float64(_) => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
                     D::Decimal(_) | D::WideDecimal(_) => AstDt::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(38, 6)),
                     D::Date(_) => AstDt::Date, D::Timestamp(_) => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
+                    D::Time(_) => AstDt::Time(None, sqlparser::ast::TimezoneInfo::None),
                     D::Bytes(_) => AstDt::Blob(None), D::Jsonb(_) => AstDt::JSON,
                     D::String(_) | D::Enum(..) => AstDt::Text, D::Null => continue,
                 };

@@ -157,7 +157,7 @@ fn build_scope_and_cols(schema: &TableSchema, table_alias: Option<&str>, project
     let scope = crate::row_io::table_scope(schema, table_alias); let eff_name = table_alias.unwrap_or(&schema.name);
     let (mut projs, mut cols) = (Vec::new(), Vec::new()); let push_all = |projs: &mut Vec<StreamProj>, cols: &mut Vec<ColumnMeta>| {
         projs.push(StreamProj::AllVisible);
-        cols.extend(schema.visible_columns().into_iter().map(|(_, c)| ColumnMeta { name: c.name.clone(), data_type: c.data_type.to_string() }));
+        cols.extend(schema.visible_columns().into_iter().map(|(_, c)| ColumnMeta::simple(c.name.clone(), c.data_type.to_string())));
     }; for item in projection {
         match item {
             SelectItem::Wildcard(_) => push_all(&mut projs, &mut cols),
@@ -165,11 +165,11 @@ fn build_scope_and_cols(schema: &TableSchema, table_alias: Option<&str>, project
                 if crate::expr::object_name_last(n).eq_ignore_ascii_case(eff_name) => push_all(&mut projs, &mut cols),
             SelectItem::UnnamedExpr(e) => {
                 projs.push(compile_proj_expr(e, &scope)?); let (name, data_type) = infer_expr_col(e, schema);
-                cols.push(ColumnMeta { name, data_type });
+                cols.push(ColumnMeta::simple(name, data_type));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 projs.push(compile_proj_expr(expr, &scope)?);
-                cols.push(ColumnMeta { name: alias.value.clone(), data_type: infer_expr_col(expr, schema).1 });
+                cols.push(ColumnMeta::simple(alias.value.clone(), infer_expr_col(expr, schema).1));
             }
             _ => return None,
         }

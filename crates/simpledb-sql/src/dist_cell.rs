@@ -137,7 +137,7 @@ type SelParts = (Box<Select>, Option<OrderBy>, (Option<usize>, usize));
 fn sem(m: impl Into<String>) -> DbError { DbError::SemanticError(m.into()) }
 fn unsup(m: impl Into<String>) -> DbError { DbError::Unsupported(m.into()) }
 fn nn(m: String) -> DbError { DbError::NotNullViolation(m) }
-fn meta(name: String, dt: impl Into<String>) -> CM { CM { name, data_type: dt.into() } }
+fn meta(name: String, dt: impl Into<String>) -> CM { CM::simple(name, dt) }
 fn rows_out(cols: Vec<CM>, rows: Vec<Row>, lsn: Lsn) -> ExecOut { let mut o = ExecOut::empty_ok(lsn); (o.columns, o.rows) = (cols, rows); o }
 fn stage_ov(ov: &mut Ov, logical_key: Bytes, val: Option<Bytes>) -> PercMut {
     ov.insert(logical_key.clone(), val.clone()); PercMut { logical_key, kind: val.map_or(MutationKind::Delete, MutationKind::Put) }

@@ -2739,10 +2739,7 @@ pub fn try_build_select_cell_task(
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
                 for (ci, col) in schema.visible_columns() {
                     raw_cols.push(ci);
-                    out_metas.push(simpledb_common::ColumnMeta {
-                        name: col.name.clone(),
-                        data_type: col.data_type.to_string(),
-                    });
+                    out_metas.push(simpledb_common::ColumnMeta::simple(col.name.clone(), col.data_type.to_string()));
                 }
             }
             SelectItem::UnnamedExpr(e) => {
@@ -2751,10 +2748,7 @@ pub fn try_build_select_cell_task(
                 };
                 let col = &schema.columns[ci];
                 raw_cols.push(ci);
-                out_metas.push(simpledb_common::ColumnMeta {
-                    name: col.name.clone(),
-                    data_type: col.data_type.to_string(),
-                });
+                out_metas.push(simpledb_common::ColumnMeta::simple(col.name.clone(), col.data_type.to_string()));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
                 let Some(ci) = ex::try_resolve_col(expr, &scope) else {
@@ -2762,10 +2756,7 @@ pub fn try_build_select_cell_task(
                 };
                 let col = &schema.columns[ci];
                 raw_cols.push(ci);
-                out_metas.push(simpledb_common::ColumnMeta {
-                    name: ex::ident_name(alias),
-                    data_type: col.data_type.to_string(),
-                });
+                out_metas.push(simpledb_common::ColumnMeta::simple(ex::ident_name(alias), col.data_type.to_string()));
             }
             _ => return Ok(None),
         }

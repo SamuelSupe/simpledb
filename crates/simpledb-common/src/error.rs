@@ -21,20 +21,24 @@ macro_rules! define_db_errors {
             pub fn metric_category(&self) -> &'static str {
                 match self {
                     Self::SyntaxError(_) => "syntax",
-                    Self::SemanticError(_) | Self::ColumnNotFound(_) | Self::SavepointNotFound(_) => "semantic",
-                    Self::TypeError(_) | Self::DivisionByZero | Self::DataOutOfRange(_) | Self::InvalidJson(_) => "type_error",
+                    Self::SemanticError(_) | Self::ColumnNotFound(_) | Self::SavepointNotFound(_)
+                    | Self::UnknownCollation(_) | Self::IllegalMixOfCollations(_) | Self::UnknownTimeZone(_)
+                    | Self::UnknownSystemVariable(_) | Self::ColumnCountMismatch(_) | Self::AmbiguousColumn(_)
+                    | Self::SubqueryMoreThanOneRow | Self::DuplicateColumn(_) => "semantic",
+                    Self::TypeError(_) | Self::DivisionByZero | Self::DataOutOfRange(_) | Self::DataTooLong(_)
+                    | Self::InvalidJson(_) => "type_error",
                     Self::DatabaseNotFound(_) | Self::TableNotFound(_) | Self::IndexNotFound(_)
-                    | Self::TransactionNotFound(_) | Self::TenantNotFound(_) => "not_found",
+                    | Self::TransactionNotFound(_) | Self::TenantNotFound(_) | Self::KeyNotFound(_) => "not_found",
                     Self::DatabaseExists(_) | Self::TableExists(_) | Self::IndexExists(_)
                     | Self::TenantExists(_) | Self::NotNullViolation(_) | Self::DuplicateKey(_)
                     | Self::ForeignKeyViolation(_) | Self::ForeignKeyReferenced(_)
-                    | Self::CheckConstraintViolation(_) => "constraint",
+                    | Self::CheckConstraintViolation(_) | Self::NoDefaultForField(_) => "constraint",
                     Self::Deadlock => "deadlock",
                     Self::LockWaitTimeout | Self::LockNoWait => "lock_timeout",
                     Self::WriteConflict(_) | Self::KeyLocked { .. } | Self::StalePartitionEpoch { .. }
                     | Self::TransactionAborted(_) => "conflict",
                     Self::TsoUnavailable(_) => "tso",
-                    Self::ReadOnly => "read_only",
+                    Self::ReadOnly | Self::ReadOnlyTx => "read_only",
                     Self::WriterFenced => "fenced",
                     Self::CommitOutcomeUnknown(_) => "commit_unknown",
                     Self::ServerBusy(_) => "busy",
@@ -43,7 +47,7 @@ macro_rules! define_db_errors {
                     Self::Forbidden(_) | Self::TenantSuspended(_) => "forbidden",
                     Self::RateLimited(_) => "rate_limited",
                     Self::StorageQuotaExceeded(_) => "quota",
-                    Self::QueryLimitExceeded(_) => "query_limit",
+                    Self::QueryLimitExceeded(_) | Self::PayloadTooLarge(_) => "query_limit",
                     Self::QueryCancelled(_) => "cancelled",
                     Self::Storage(_) => "storage",
                     Self::Corruption(_) => "corruption",
@@ -98,4 +102,17 @@ QueryCancelled(String) => ("query execution was interrupted: {0}", 1317, "70100"
 Storage(String) => ("storage error: {0}", 1030, "HY000", 500, false),
 Corruption(String) => ("corrupted data: {0}", 1034, "HY000", 500, false),
 Unsupported(String) => ("unsupported feature: {0}", 1235, "42000", 400, false),
-Internal(String) => ("internal error: {0}", 1105, "HY000", 500, false), }
+Internal(String) => ("internal error: {0}", 1105, "HY000", 500, false),
+UnknownCollation(String) => ("unknown collation: '{0}'", 1273, "HY000", 400, false),
+IllegalMixOfCollations(String) => ("illegal mix of collations: {0}", 1267, "HY000", 400, false),
+UnknownTimeZone(String) => ("unknown or incorrect time zone: '{0}'", 1298, "HY000", 400, false),
+UnknownSystemVariable(String) => ("unknown system variable '{0}'", 1193, "HY000", 400, false),
+ReadOnlyTx => ("cannot execute statement in a READ ONLY transaction", 1792, "25006", 403, false),
+NoDefaultForField(String) => ("field '{0}' doesn't have a default value", 1364, "HY000", 400, false),
+DataTooLong(String) => ("data too long for column {0}", 1406, "22001", 400, false),
+PayloadTooLarge(String) => ("got a packet bigger than 'max_allowed_packet' bytes: {0}", 1153, "08S01", 413, false),
+ColumnCountMismatch(String) => ("column count doesn't match value count: {0}", 1136, "21S01", 400, false),
+AmbiguousColumn(String) => ("column '{0}' is ambiguous", 1052, "23000", 400, false),
+SubqueryMoreThanOneRow => ("subquery returns more than 1 row", 1242, "21000", 400, false),
+DuplicateColumn(String) => ("duplicate column name '{0}'", 1060, "42S21", 400, false),
+KeyNotFound(String) => ("key '{0}' doesn't exist in table", 1176, "42000", 400, false), }

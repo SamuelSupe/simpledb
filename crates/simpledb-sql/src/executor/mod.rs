@@ -148,7 +148,7 @@ fns! {
     fn uc(s: &str) -> String { s.to_ascii_uppercase() }
     fn obj_uc(o: &ObjectName) -> String { uc(&object_name_last(o)) }
     fn null_expr() -> E { E::Value(Value::Null.into()) }
-    fn col_meta(name: impl Into<String>, ty: impl Into<String>) -> ColumnMeta { ColumnMeta { name: name.into(), data_type: ty.into() } }
+    fn col_meta(name: impl Into<String>, ty: impl Into<String>) -> ColumnMeta { ColumnMeta::simple(name, ty) }
     fn col_bind(ta: Option<String>, cn: String, idx: usize, col: Coll) -> ColumnBinding {
         ColumnBinding { table_alias: ta, col_name: cn, index: idx, collation: col }
     }

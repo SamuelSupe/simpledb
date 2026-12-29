@@ -494,7 +494,7 @@ impl<'a> PartialAggMerger<'a> {
         let (_, g_c, _, a_c) = compile_exprs(plan, &scope)?; let (mut o_c, mut cols) = (Vec::with_capacity(plan.projection_order.len()), Vec::new());
         for (g, i, n) in &plan.projection_order {
             o_c.push(*(if *g { &g_c } else { &a_c }).get(*i).unwrap_or(&C::Utf8mb4Bin));
-            cols.push(ColumnMeta { name: n.clone(), data_type: "ANY".into() });
+            cols.push(ColumnMeta::simple(n.clone(), "ANY"));
         }
         Ok(Self { plan, g_c, a_c, o_c, cols, merged: GroupTable::new(), budget, seen_groups: 0 })
     }

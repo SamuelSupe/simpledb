@@ -1,6 +1,6 @@
 use crate::error::{DbError, DbResult};
 use crate::jsonb::{
-    CanonicalJsonVal, Jsonb, JsonbRef, MAX_JSONB_DEPTH, TAG_ARRAY, TAG_FALSE, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_OBJECT, TAG_STRING, TAG_TRUE,
+    CanonicalJsonVal, Jsonb, JsonbRef, MAX_JSONB_DEPTH, TAG_ARRAY, TAG_FALSE, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_UINT64,
 };
 use crate::types::{CanonicalNum, DatabaseId, Datum, FinNum, IndexId, Lsn, PathId, TableId, TenantId, decode_f64_dyadic};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -8,10 +8,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 const_u8! { pub NS_CLUSTER_META = 0x00, NS_TENANT = 0x01, TENANT_NS_CATALOG = 0x00, TENANT_NS_DATA = 0x01, DATA_TAG_ROW = 0x01, DATA_TAG_INDEX = 0x02, DATA_TAG_INVERTED = 0x03, DATA_TAG_BLOB = 0x04, DATA_TAG_MVCC_LOCK = 0x05, DATA_TAG_MVCC_WRITE = 0x06, DATA_TAG_MVCC_DATA = 0x07, MVCC_SUBTAG_ROW = 0x01, MVCC_SUBTAG_INDEX = 0x02 }
-const_u8! { MC_NULL = 0, MC_BOOL = 1, MC_INT64 = 2, MC_FLOAT64 = 3, MC_STRING = 4, MC_BYTES = 5, MC_DECIMAL = 6, MC_DATE = 7, MC_TIMESTAMP = 8, MC_JSONB = 9, MC_UINT64 = 10, MC_ENUM = 11, MC_JSONB_ORD = 12 }
+const_u8! { MC_NULL = 0, MC_BOOL = 1, MC_INT64 = 2, MC_FLOAT64 = 3, MC_STRING = 4, MC_BYTES = 5, MC_DECIMAL = 6, MC_DATE = 7, MC_TIMESTAMP = 8, MC_JSONB = 9, MC_UINT64 = 10, MC_ENUM = 11, MC_JSONB_ORD = 12, MC_TIME = 13, MC_ENUM_ORD = 14 }
 const_u8! { CJ_NULL = 0, CJ_BOOL = 1, CJ_NUMBER = 2, CJ_STRING = 3, CJ_CONTAINER = 4 }
 const_u8! { CN_NEG_INF = 0x00, CN_NEG_HUGE = 0x10, CN_NEG_DEC = 0x20, CN_NEG_TINY = 0x30, CN_ZERO = 0x40, CN_POS_TINY = 0x50, CN_POS_DEC = 0x60, CN_POS_HUGE = 0x70, CN_POS_INF = 0x80, CN_NAN = 0x90 }
-const_u8! { CELL_NULL = 0, CELL_BOOL = 1, CELL_INT64 = 2, CELL_FLOAT64 = 3, CELL_DECIMAL = 4, CELL_STRING = 5, CELL_BYTES = 6, CELL_DATE = 7, CELL_TIMESTAMP = 8, CELL_JSONB_INLINE = 9, CELL_JSONB_BLOB_REF = 10, CELL_UINT64 = 11, CELL_ENUM = 12, CELL_WIDE_DECIMAL = 13 }
+const_u8! { CELL_NULL = 0, CELL_BOOL = 1, CELL_INT64 = 2, CELL_FLOAT64 = 3, CELL_DECIMAL = 4, CELL_STRING = 5, CELL_BYTES = 6, CELL_DATE = 7, CELL_TIMESTAMP = 8, CELL_JSONB_INLINE = 9, CELL_JSONB_BLOB_REF = 10, CELL_UINT64 = 11, CELL_ENUM = 12, CELL_WIDE_DECIMAL = 13, CELL_TIME = 14 }
 const IDEM_VAL_MAGIC: [u8; 4] = *b"IDM1";
 pub const TX_RECEIPT_KEY_PREFIX: &str = "__txr:";
 pub const TX_RECEIPT_TTL_MS: u64 = 300_000;
@@ -114,7 +114,7 @@ def_fns! {
     pub fn decode_bytes_ascending(input: &[u8]) -> DbResult<(Vec<u8>, &[u8])> { let mut v = Vec::new(); let r = walk_bytes_ascending(input, Some(&mut v))?; Ok((v, r)) }
     pub fn decode_decimal_memcomparable(i: &[u8]) -> DbResult<(Decimal, &[u8])> { match decode_sql_decimal(i)? { (Datum::Decimal(d), r) => Ok((d, r)), _ => Err(cor("decimal exceeds narrow format")) } }
     pub fn encode_canonical_json_val(val: &CanonicalJsonVal, out: &mut BytesMut) { match val { CanonicalJsonVal::Null => out.put_u8(CJ_NULL), CanonicalJsonVal::Bool(b) => put_tag(out, CJ_BOOL).put_u8(u8::from(*b)), CanonicalJsonVal::Number(n) => encode_canonical_num(*n, put_tag(out, CJ_NUMBER)), CanonicalJsonVal::String(s) => encode_bytes_ascending(s.as_bytes(), put_tag(out, CJ_STRING)), CanonicalJsonVal::Container => out.put_u8(CJ_CONTAINER) } }
-    fn skip_cell(raw: &[u8], pos: &mut usize, tag: u8) -> DbResult<()> { let n = match tag { CELL_NULL => 0, CELL_BOOL => 1, CELL_DATE => 4, CELL_UINT64 | CELL_INT64 | CELL_FLOAT64 | CELL_TIMESTAMP => 8, CELL_JSONB_BLOB_REF => 14, CELL_DECIMAL => 16, CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => rd_le!(raw, pos, u32) as usize, o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))) }; take(raw, pos, n).map(|_| ()) }
+    fn skip_cell(raw: &[u8], pos: &mut usize, tag: u8) -> DbResult<()> { let n = match tag { CELL_NULL => 0, CELL_BOOL => 1, CELL_DATE => 4, CELL_UINT64 | CELL_INT64 | CELL_FLOAT64 | CELL_TIMESTAMP | CELL_TIME => 8, CELL_JSONB_BLOB_REF => 14, CELL_DECIMAL => 16, CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => rd_le!(raw, pos, u32) as usize, o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))) }; take(raw, pos, n).map(|_| ()) }
     pub fn decode_row_cells_bytes(buf: &Bytes) -> DbResult<Vec<StoredCell>> { decode_row_inner(buf, Some(buf)) }
     pub fn decode_row_cells(raw: &[u8]) -> DbResult<Vec<StoredCell>> { decode_row_inner(raw, None) }
     pub fn decode_row_datums(buf: &Bytes, col_len: usize, needed: Option<&[bool]>) -> DbResult<DecodedRowDatums> { let (mut r, mut b) = (Vec::new(), Vec::new()); decode_row_into(buf, col_len, needed, &mut r, &mut b)?; Ok((r, b)) }
@@ -230,7 +230,7 @@ fn encode_canonical_num(n: CanonicalNum, out: &mut BytesMut) {
 // BUG-55: order-isomorphic JSONB memcomparable encoding matching JsonbRef::cmp_json.
 fn encode_jsonb_ord(r: JsonbRef<'_>, out: &mut BytesMut) {
     match r.tag() {
-        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => {
+        TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 => {
             let n = r.as_canonical_num().unwrap_or(CanonicalNum::Zero); encode_canonical_num(n, put_tag(out, 1));
         }
         TAG_STRING => encode_bytes_ascending(r.as_str().unwrap_or("").as_bytes(), put_tag(out, 2)), TAG_OBJECT => {
@@ -263,7 +263,11 @@ fn decode_jsonb_ord(input: &[u8], depth: usize) -> DbResult<(serde_json::Value, 
             CN_NEG_DEC | CN_POS_DEC => {
                 let (d, rest) = decode_sql_decimal(&r[1..])?; let v = match &d {
                     Datum::Decimal(dec) if dec.normalize().fract().is_zero() => {
-                        rust_decimal::prelude::ToPrimitive::to_i64(&dec.normalize()).map_or_else(|| f64_v(d.as_f64()), Value::from)
+                        let norm = dec.normalize();
+                        rust_decimal::prelude::ToPrimitive::to_i64(&norm)
+                            .map(Value::from)
+                            .or_else(|| rust_decimal::prelude::ToPrimitive::to_u64(&norm).map(Value::from))
+                            .unwrap_or_else(|| f64_v(d.as_f64()))
                     }
                     _ => f64_v(d.as_f64()),
                 }; Ok((v, rest))
@@ -288,7 +292,10 @@ pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) {
         Datum::Float64(f) => encode_f64_memcomparable(*f, put_tag(out, MC_FLOAT64)),
         Datum::String(s) => encode_bytes_ascending(s.as_bytes(), put_tag(out, MC_STRING)),
         Datum::Bytes(b) => encode_bytes_ascending(b, put_tag(out, MC_BYTES)), Datum::UInt64(u) => put_tag(out, MC_UINT64).put_u64(*u),
-        Datum::Enum(rank, label) => { encode_bytes_ascending(label.as_bytes(), put_tag(out, MC_ENUM)); out.put_u16(*rank); }
+        Datum::Enum(rank, label) => {
+            put_tag(out, MC_ENUM_ORD).put_u16(*rank);
+            encode_bytes_ascending(label.as_bytes(), out);
+        }
         Datum::WideDecimal(d) => {
             out.put_u8(MC_DECIMAL); let (c, sc) = d.normalized().as_bigint_and_exponent(); let t = c.to_string(); let dig = t.trim_start_matches('-');
             if dig == "0" { out.put_u8(0x80); } else {
@@ -299,6 +306,7 @@ pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) {
         Datum::Decimal(d) => encode_decimal_memcomparable(*d, put_tag(out, MC_DECIMAL)),
         Datum::Date(d) => encode_i64_memcomparable(*d as i64, put_tag(out, MC_DATE)),
         Datum::Timestamp(us) => encode_i64_memcomparable(*us, put_tag(out, MC_TIMESTAMP)),
+        Datum::Time(us) => encode_i64_memcomparable(*us, put_tag(out, MC_TIME)),
         Datum::Jsonb(j) => encode_jsonb_ord(j.as_ref(), put_tag(out, MC_JSONB_ORD)),
     }
 }
@@ -332,11 +340,12 @@ pub fn skip_datum_memcomparable(input: &[u8]) -> DbResult<&[u8]> {
     match tag {
         MC_NULL => Ok(r),
         MC_BOOL => r.get(1..).ok_or_else(|| cor("truncated bool key")),
-        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP => {
+        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP | MC_TIME => {
             r.get(8..).ok_or_else(|| cor("truncated fixed-width key"))
         }
         MC_STRING | MC_BYTES | MC_JSONB => skip_bytes_ascending(r),
         MC_ENUM => skip_bytes_ascending(r)?.get(2..).ok_or_else(|| cor("truncated ENUM key")),
+        MC_ENUM_ORD => skip_bytes_ascending(r.get(2..).ok_or_else(|| cor("truncated ENUM key"))?),
         MC_DECIMAL => Ok(decode_sql_decimal(r)?.1),
         MC_JSONB_ORD => Ok(decode_jsonb_ord(r, 0)?.1),
         other => Err(DbError::Corruption(format!("unknown memcomparable tag {other}"))),
@@ -347,11 +356,12 @@ pub fn skip_datum_memcomparable_desc(input: &[u8]) -> DbResult<&[u8]> {
     match !inv_tag {
         MC_NULL => Ok(r),
         MC_BOOL => r.get(1..).ok_or_else(|| cor("truncated bool desc key")),
-        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP => {
+        MC_INT64 | MC_FLOAT64 | MC_UINT64 | MC_DATE | MC_TIMESTAMP | MC_TIME => {
             r.get(8..).ok_or_else(|| cor("truncated fixed-width desc key"))
         }
         MC_STRING | MC_BYTES | MC_JSONB => skip_bytes_descending(r),
         MC_ENUM => skip_bytes_descending(r)?.get(2..).ok_or_else(|| cor("truncated ENUM desc key")),
+        MC_ENUM_ORD => skip_bytes_descending(r.get(2..).ok_or_else(|| cor("truncated ENUM desc key"))?),
         _ => decode_datum_memcomparable_desc(input).map(|(_, rem)| rem),
     }
 }
@@ -400,14 +410,20 @@ pub fn decode_datum_memcomparable(input: &[u8]) -> DbResult<(Datum, &[u8])> {
         MC_FLOAT64 => decode_f64_memcomparable(r).map(|(v, rest)| (Datum::Float64(v), rest)),
         MC_STRING => { let (b, rest) = decode_bytes_ascending(r)?; Ok((Datum::String(dec_utf8(b, "non-utf8 string in key")?), rest)) }
         MC_BYTES => decode_bytes_ascending(r).map(|(b, rest)| (Datum::Bytes(b.into()), rest)), MC_DECIMAL => decode_sql_decimal(r),
-        MC_UINT64 => take_arr::<8>(r, "truncated uint64 key").map(|(b, rest)| (Datum::UInt64(u64::from_be_bytes(b)), rest)), MC_ENUM => {
+        MC_UINT64 => take_arr::<8>(r, "truncated uint64 key").map(|(b, rest)| (Datum::UInt64(u64::from_be_bytes(b)), rest)),
+        MC_ENUM => {
             let (b, rest) = decode_bytes_ascending(r)?; let (rk, rest) = take_arr::<2>(rest, "truncated ENUM key")?;
+            Ok((Datum::Enum(u16::from_be_bytes(rk), dec_utf8(b, "invalid ENUM key")?), rest))
+        }
+        MC_ENUM_ORD => {
+            let (rk, rest) = take_arr::<2>(r, "truncated ENUM key")?; let (b, rest) = decode_bytes_ascending(rest)?;
             Ok((Datum::Enum(u16::from_be_bytes(rk), dec_utf8(b, "invalid ENUM key")?), rest))
         }
         MC_DATE => {
             let (v, rest) = decode_i64_memcomparable(r)?; Ok((Datum::Date(i32::try_from(v).map_err(|_| cor("date key outside i32"))?), rest))
         }
         MC_TIMESTAMP => decode_i64_memcomparable(r).map(|(v, rest)| (Datum::Timestamp(v), rest)),
+        MC_TIME => decode_i64_memcomparable(r).map(|(v, rest)| (Datum::Time(v), rest)),
         MC_JSONB => { let (b, rest) = decode_bytes_ascending(r)?; Ok((Datum::Jsonb(Jsonb::from_bytes(b.into())?), rest)) }
         MC_JSONB_ORD => { let (v, rest) = decode_jsonb_ord(r, 0)?; Ok((Datum::Jsonb(Jsonb::try_from_serde_value(&v)?), rest)) }
         other => Err(DbError::Corruption(format!("unknown memcomparable tag {other}"))),
@@ -503,7 +519,9 @@ fn encode_inline_datum(d: &Datum, o: &mut BytesMut) {
         Datum::WideDecimal(d) => put_lp(o, CELL_WIDE_DECIMAL, d.to_plain_string().as_bytes()),
         Datum::Decimal(d) => put_tag(o, CELL_DECIMAL).put_slice(&d.serialize()), Datum::String(s) => put_lp(o, CELL_STRING, s.as_bytes()),
         Datum::Bytes(b) => put_lp(o, CELL_BYTES, b), Datum::Date(d) => put_tag(o, CELL_DATE).put_i32_le(*d),
-        Datum::Timestamp(t) => put_tag(o, CELL_TIMESTAMP).put_i64_le(*t), Datum::Jsonb(j) => put_lp(o, CELL_JSONB_INLINE, j.as_bytes()),
+        Datum::Timestamp(t) => put_tag(o, CELL_TIMESTAMP).put_i64_le(*t),
+        Datum::Time(t) => put_tag(o, CELL_TIME).put_i64_le(*t),
+        Datum::Jsonb(j) => put_lp(o, CELL_JSONB_INLINE, j.as_bytes()),
     }
 }
 pub fn encode_row_inline_datums(row: &[Datum]) -> Bytes {
@@ -538,6 +556,7 @@ pub fn try_encode_row_inline_ref(row: &[Datum]) -> DbResult<Bytes> {
 
 pub const WIRE_QUERY_BIN_CONTENT_TYPE: &str = "application/x-simpledb-bin";
 const WIRE_QUERY_BIN_MAGIC: [u8; 4] = *b"SDB1";
+const WIRE_QUERY_BIN_MAGIC_V2: [u8; 4] = *b"SDB2";
 
 #[derive(Debug, Clone)]
 pub struct DecodedBinaryQueryResp {
@@ -551,7 +570,8 @@ pub struct DecodedBinaryQueryResp {
 }
 
 /// Compact binary `/v1/query` response encoder for internal Proxy <-> Server transport.
-/// Avoids JSON string escaping and `serde_json::Value` allocations while preserving all `Datum` variants.
+/// Uses v2 (`SDB2`) whenever any `ColumnMeta` carries enriched metadata (`table`/`org_table`/
+/// `org_name`/`flags`/`collation_id`), and stays v1 (`SDB1`) wire-compatible otherwise.
 pub fn encode_binary_query_resp(
     columns: &[crate::ColumnMeta],
     rows: &[Vec<Datum>],
@@ -561,8 +581,9 @@ pub fn encode_binary_query_resp(
     commit_lsn: u64,
     new_database: Option<&str>,
 ) -> DbResult<Bytes> {
-    let mut out = BytesMut::with_capacity(64 + columns.len() * 24 + rows.len() * 64);
-    out.put_slice(&WIRE_QUERY_BIN_MAGIC);
+    let v2 = columns.iter().any(crate::ColumnMeta::has_rich_meta);
+    let mut out = BytesMut::with_capacity(64 + columns.len() * if v2 { 40 } else { 24 } + rows.len() * 64);
+    out.put_slice(if v2 { &WIRE_QUERY_BIN_MAGIC_V2 } else { &WIRE_QUERY_BIN_MAGIC });
     let flags = u8::from(last_insert_id.is_some()) | (u8::from(new_database.is_some()) << 1);
     out.put_u8(flags);
     out.put_u64_le(lsn);
@@ -578,13 +599,28 @@ pub fn encode_binary_query_resp(
     }
     let col_n = u32::try_from(columns.len()).map_err(|_| cor("too many columns"))?;
     out.put_u32_le(col_n);
+    let put_str = |out: &mut BytesMut, s: &str, msg: &str| -> DbResult<()> {
+        let l = u32::try_from(s.len()).map_err(|_| cor(msg))?;
+        out.put_u32_le(l);
+        out.put_slice(s.as_bytes());
+        Ok(())
+    };
     for c in columns {
-        let nl = u32::try_from(c.name.len()).map_err(|_| cor("column name too long"))?;
-        let tl = u32::try_from(c.data_type.len()).map_err(|_| cor("column type too long"))?;
-        out.put_u32_le(nl);
-        out.put_slice(c.name.as_bytes());
-        out.put_u32_le(tl);
-        out.put_slice(c.data_type.as_bytes());
+        put_str(&mut out, &c.name, "column name too long")?;
+        put_str(&mut out, &c.data_type, "column type too long")?;
+        if v2 {
+            let mask = u8::from(c.table.is_some())
+                | (u8::from(c.org_table.is_some()) << 1)
+                | (u8::from(c.org_name.is_some()) << 2)
+                | (u8::from(c.flags != 0) << 3)
+                | (u8::from(c.collation_id != 0) << 4);
+            out.put_u8(mask);
+            if let Some(ref t) = c.table { put_str(&mut out, t, "column table too long")?; }
+            if let Some(ref ot) = c.org_table { put_str(&mut out, ot, "column org_table too long")?; }
+            if let Some(ref on) = c.org_name { put_str(&mut out, on, "column org_name too long")?; }
+            if c.flags != 0 { out.put_u16_le(c.flags); }
+            if c.collation_id != 0 { out.put_u16_le(c.collation_id); }
+        }
     }
     let row_n = u32::try_from(rows.len()).map_err(|_| cor("too many rows"))?;
     out.put_u32_le(row_n);
@@ -607,7 +643,13 @@ pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp>
     let buf = raw.as_ref();
     let mut pos = 0usize;
     let magic = take(buf, &mut pos, 4)?;
-    ensure!(magic == WIRE_QUERY_BIN_MAGIC => cor("invalid binary query response magic"));
+    let v2 = if magic == WIRE_QUERY_BIN_MAGIC {
+        false
+    } else if magic == WIRE_QUERY_BIN_MAGIC_V2 {
+        true
+    } else {
+        return Err(cor("invalid binary query response magic"));
+    };
     let flags = take(buf, &mut pos, 1)?[0];
     let lsn = rd_le!(buf, &mut pos, u64);
     let commit_lsn = rd_le!(buf, &mut pos, u64);
@@ -627,7 +669,25 @@ pub fn decode_binary_query_resp(raw: &Bytes) -> DbResult<DecodedBinaryQueryResp>
     for _ in 0..col_n {
         let name = take_s(buf, &mut pos)?.to_owned();
         let data_type = take_s(buf, &mut pos)?.to_owned();
-        columns.push(crate::ColumnMeta { name, data_type });
+        if v2 {
+            let mask = take(buf, &mut pos, 1)?[0];
+            let table = if (mask & 1) != 0 { Some(take_s(buf, &mut pos)?.to_owned()) } else { None };
+            let org_table = if (mask & 2) != 0 { Some(take_s(buf, &mut pos)?.to_owned()) } else { None };
+            let org_name = if (mask & 4) != 0 { Some(take_s(buf, &mut pos)?.to_owned()) } else { None };
+            let cflags = if (mask & 8) != 0 { rd_le!(buf, &mut pos, u16) } else { 0 };
+            let collation_id = if (mask & 16) != 0 { rd_le!(buf, &mut pos, u16) } else { 0 };
+            columns.push(crate::ColumnMeta {
+                name,
+                data_type,
+                table,
+                org_table,
+                org_name,
+                flags: cflags,
+                collation_id,
+            });
+        } else {
+            columns.push(crate::ColumnMeta::simple(name, data_type));
+        }
     }
     let row_n = rd_le!(buf, &mut pos, u32) as usize;
     let mut rows = Vec::with_capacity(row_n.min(4096));
@@ -681,7 +741,9 @@ fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>,
                 CELL_NULL => Datum::Null, CELL_BOOL => Datum::Bool(take(raw, &mut pos, 1)?[0] != 0),
                 CELL_INT64 => Datum::Int64(rd_le!(raw, &mut pos, i64)), CELL_FLOAT64 => Datum::Float64(rd_le!(raw, &mut pos, f64)),
                 CELL_UINT64 => Datum::UInt64(rd_le!(raw, &mut pos, u64)), CELL_DATE => Datum::Date(rd_le!(raw, &mut pos, i32)),
-                CELL_TIMESTAMP => Datum::Timestamp(rd_le!(raw, &mut pos, i64)), CELL_ENUM => {
+                CELL_TIMESTAMP => Datum::Timestamp(rd_le!(raw, &mut pos, i64)),
+                CELL_TIME => Datum::Time(rd_le!(raw, &mut pos, i64)),
+                CELL_ENUM => {
                     let (_, p) = take_lp(raw, &mut pos)?; let lbl = p.get(2..).and_then(|s| std::str::from_utf8(s).ok())
                         .ok_or_else(|| cor("invalid ENUM payload"))?;
                     Datum::Enum(u16::from_le_bytes(p[..2].try_into().unwrap()), lbl.into())
@@ -795,9 +857,10 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
                         if val_off + 8 > raw.len() {
                             return Err(cor("truncated INT64 cell in row"));
                         }
-                        // I-PATCH-SIMULTANEOUS: SQL evaluates every SET RHS against the pre-update
-                        // row, so always read `cur` from immutable `raw` while writing to `buf`.
-                        let cur = i64::from_le_bytes(raw[val_off..val_off + 8].try_into().unwrap());
+                        // MySQL left-to-right sequential evaluation: subsequent assignments on the
+                        // same column observe the updated value written by earlier assignments.
+                        let src_bytes = buf.as_deref().unwrap_or(raw);
+                        let cur = i64::from_le_bytes(src_bytes[val_off..val_off + 8].try_into().unwrap());
                         let next = if sub { cur.checked_sub(delta) } else { cur.checked_add(delta) }
                             .filter(|&v| v >= min && v <= max)
                             .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
@@ -818,31 +881,17 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
             None => Bytes::copy_from_slice(raw),
         }));
     }
-    // General inline path for SetDatum or mixed IntDelta + SetDatum.
+    // General inline path for SetDatum or mixed IntDelta + SetDatum (MySQL left-to-right evaluation).
     let mut cells = Vec::with_capacity(count);
     decode_cells_core(raw, None, None, |_, c| cells.push(c))?;
     if cells.len() < expected_cols {
         return Ok(None);
     }
-    // I-PATCH-SIMULTANEOUS: When any column appears multiple times in `patches`, evaluate
-    // `IntDelta` against the pre-update snapshot (`orig_cells`) while applying final writes to `cells`.
-    let has_dup_col = patches.iter().enumerate().any(|(i, p)| {
-        let ci = match p {
-            RowColPatch::IntDelta { col_idx, .. } | RowColPatch::SetDatum { col_idx, .. } => *col_idx,
-        };
-        patches[i + 1..].iter().any(|q| {
-            let qi = match q {
-                RowColPatch::IntDelta { col_idx, .. } | RowColPatch::SetDatum { col_idx, .. } => *col_idx,
-            };
-            qi == ci
-        })
-    });
-    let orig_cells = has_dup_col.then(|| cells.clone());
     for p in patches {
         match p {
             RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } => {
                 let idx = *col_idx as usize;
-                let Some(src_cell) = orig_cells.as_deref().unwrap_or(&cells).get(idx) else {
+                let Some(src_cell) = cells.get(idx) else {
                     return Ok(None);
                 };
                 match src_cell {
@@ -1045,7 +1094,7 @@ fn read_raw_cell_slice<'a>(raw: &'a [u8], pos: &mut usize, tag: u8) -> DbResult<
         CELL_NULL => Ok(&[]),
         CELL_BOOL => take(raw, pos, 1),
         CELL_DATE => take(raw, pos, 4),
-        CELL_INT64 | CELL_UINT64 | CELL_FLOAT64 | CELL_TIMESTAMP => take(raw, pos, 8),
+        CELL_INT64 | CELL_UINT64 | CELL_FLOAT64 | CELL_TIMESTAMP | CELL_TIME => take(raw, pos, 8),
         CELL_JSONB_BLOB_REF => take(raw, pos, 14),
         CELL_DECIMAL => take(raw, pos, 16),
         CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => {
@@ -1148,6 +1197,16 @@ pub fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch
                 }
                 let a = trim_pad_spaces(cell_bytes, *pad_space);
                 let b = trim_pad_spaces(val.as_bytes(), *pad_space);
+                // PAD SPACE CI collations differ on bytes 0x5B..=0x60 (`[\]^_``) between
+                // uppercase-weight `utf8mb4_general_ci` and lowercase-weight UCA/latin1/ascii CI.
+                if *ascii_ci
+                    && *pad_space
+                    && !matches!(op, RawCmpOp::Eq | RawCmpOp::NotEq)
+                    && (a.iter().any(|&x| (0x5B..=0x60).contains(&x))
+                        || b.iter().any(|&x| (0x5B..=0x60).contains(&x)))
+                {
+                    return Fb;
+                }
                 // MysqlGeneralCi (pad_space + ascii_ci) maps ASCII letters to uppercase weights;
                 // non-pad CI collations (e.g. utf8mb4_0900_ai_ci) fold to lowercase.
                 b2m(op.matches_ord(cmp_ascii_bytes(a, b, *ascii_ci, *pad_space)))
@@ -1322,6 +1381,7 @@ pub mod cell_tags {
     pub const BYTES: u8 = super::CELL_BYTES;
     pub const DATE: u8 = super::CELL_DATE;
     pub const TIMESTAMP: u8 = super::CELL_TIMESTAMP;
+    pub const TIME: u8 = super::CELL_TIME;
     pub const UINT64: u8 = super::CELL_UINT64;
     pub const ENUM: u8 = super::CELL_ENUM;
 }
@@ -1492,9 +1552,9 @@ mod patch_row_tests {
     #[test]
     fn binary_query_resp_roundtrips_all_datum_variants() {
         let cols = vec![
-            crate::ColumnMeta { name: "id".into(), data_type: "BIGINT".into() },
-            crate::ColumnMeta { name: "name".into(), data_type: "VARCHAR(32)".into() },
-            crate::ColumnMeta { name: "meta".into(), data_type: "JSON".into() },
+            crate::ColumnMeta::simple("id", "BIGINT"),
+            crate::ColumnMeta::simple("name", "VARCHAR(32)"),
+            crate::ColumnMeta::simple("meta", "JSON"),
         ];
         let jb = Jsonb::from_json_str(r#"{"city":"tokyo","v":24}"#).unwrap();
         let rows = vec![
@@ -1502,8 +1562,10 @@ mod patch_row_tests {
             vec![Datum::Null, Datum::Bool(true), Datum::Bytes(Bytes::from_static(b"abc"))],
             vec![Datum::UInt64(99), Datum::Float64(3.25), Datum::Date(19700)],
             vec![Datum::Timestamp(1_700_000_000_000_000), Datum::Decimal(Decimal::new(1234, 2)), Datum::Enum(1, "pro".into())],
+            vec![Datum::Time(-36_000_000_000), Datum::Time(72_000_000_000), Datum::Time(360_000_000_000)],
         ];
         let raw = encode_binary_query_resp(&cols, &rows, 4, Some(77), 12345, 0, Some("bench")).unwrap();
+        assert_eq!(&raw[..4], b"SDB1");
         let dec = decode_binary_query_resp(&raw).unwrap();
         assert_eq!(dec.columns.len(), 3);
         assert_eq!(dec.columns[1].name, "name");
@@ -1513,6 +1575,34 @@ mod patch_row_tests {
         assert_eq!(dec.lsn, 12345);
         assert_eq!(dec.commit_lsn, 0);
         assert_eq!(dec.new_database.as_deref(), Some("bench"));
+
+        // Enriched ColumnMeta triggers v2 (`SDB2`) and round-trips all metadata losslessly.
+        let rich_cols = vec![
+            crate::ColumnMeta {
+                name: "user_id".into(),
+                data_type: "BIGINT".into(),
+                table: Some("u".into()),
+                org_table: Some("users".into()),
+                org_name: Some("id".into()),
+                flags: crate::ColumnFlags::NOT_NULL | crate::ColumnFlags::PRI_KEY | crate::ColumnFlags::AUTO_INCREMENT,
+                collation_id: 63,
+            },
+            crate::ColumnMeta {
+                name: "email".into(),
+                data_type: "VARCHAR(128)".into(),
+                table: Some("u".into()),
+                org_table: Some("users".into()),
+                org_name: Some("email".into()),
+                flags: crate::ColumnFlags::NOT_NULL | crate::ColumnFlags::UNIQUE_KEY,
+                collation_id: crate::Collation::Utf8mb4GeneralCi.id(),
+            },
+            crate::ColumnMeta::simple("meta", "JSON"),
+        ];
+        let raw_v2 = encode_binary_query_resp(&rich_cols, &rows, 1, None, 99, 100, None).unwrap();
+        assert_eq!(&raw_v2[..4], b"SDB2");
+        let dec_v2 = decode_binary_query_resp(&raw_v2).unwrap();
+        assert_eq!(dec_v2.columns, rich_cols);
+        assert_eq!(dec_v2.rows, rows);
     }
 
     #[test]

@@ -1279,10 +1279,7 @@ async fn bug16_binary_protocol_mixed_uint64_float_date_in_varchar_and_tz_format(
 
     // 1. Mixed UInt64 + Float64 in "ANY" column (promoted to MYSQL_TYPE_DOUBLE) in binary protocol.
     let mut io = PacketIo::new(MemIo(vec![]));
-    let cols = [ColumnMeta {
-        name: "v".into(),
-        data_type: "ANY".into(),
-    }];
+    let cols = [ColumnMeta::simple("v", "ANY")];
     let rows = vec![vec![Datum::UInt64(u64::MAX)], vec![Datum::Float64(1.5)]];
     write_binary_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &cols, &rows, 2, 0)
         .await
@@ -1317,10 +1314,7 @@ async fn bug16_binary_protocol_mixed_uint64_float_date_in_varchar_and_tz_format(
 
     // 3. Text DATETIME(6) with RFC3339 trailing 'Z' must strip 'Z' before zero-padding.
     let mut io = PacketIo::new(MemIo(vec![]));
-    let dt_cols = [ColumnMeta {
-        name: "ts".into(),
-        data_type: "DATETIME(6)".into(),
-    }];
+    let dt_cols = [ColumnMeta::simple("ts", "DATETIME(6)")];
     let dt_rows = vec![vec![Datum::String("2025-01-15 12:34:56.5Z".into())]];
     write_text_resultset(&mut io, CLIENT_DEPRECATE_EOF, "", &dt_cols, &dt_rows, 2, 0)
         .await

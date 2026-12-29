@@ -196,10 +196,10 @@ proptest! {
         }
         let dcs = CompiledSchema::compile(&deep_schema); let err = dcs.validate_value(&deep_val).unwrap_err(); prop_assert_eq!(err.keyword, "maxDepth");
     }
-    // BUG-Q2 (I-PATCH-SIMULTANEOUS): Multi-assignment `codec::patch_encoded_row` evaluates every
-    // SET RHS against the pre-update row (matching simultaneous SQL semantics + exact overflow checks).
+    // MySQL left-to-right sequential evaluation: multi-assignment `codec::patch_encoded_row`
+    // evaluates each SET RHS against the running updated row state (matching MySQL 8.0/8.4).
     #[test]
-    fn prop_patch_encoded_row_simultaneous_eval_and_overflow(
+    fn prop_patch_encoded_row_mysql_sequential_eval_and_overflow(
         init_a in prop_oneof![Just(None), (-128i64..=127).prop_map(Some)],
         init_b in -1000i64..=1000,
         ops in prop::collection::vec(
@@ -223,14 +223,14 @@ proptest! {
                 RowColPatch::SetDatum { col_idx: c, value: Datum::Int64(val) }
             }
         }).collect();
-        // Simultaneous SQL reference oracle: every IntDelta reads from `orig[c]`, writes to `exp[c]`.
+        // MySQL left-to-right sequential reference oracle: each op reads from running `exp[ci]`.
         let mut exp = orig.clone();
         let mut exp_err = false;
         for &(c, is_delta, val, sub) in &ops {
             let ci = c as usize;
             let (min, max, not_null) = bounds[ci];
             if is_delta {
-                match &orig[ci] {
+                match &exp[ci] {
                     Datum::Null => {
                         if not_null { exp_err = true; break; }
                         exp[ci] = Datum::Null;
@@ -256,7 +256,7 @@ proptest! {
             let patched = got.unwrap().expect("inline row must patch");
             let cells = decode_row_cells(&patched).unwrap();
             let got_datums: Vec<Datum> = cells.into_iter().map(|c| match c { StoredCell::Inline(d) => d, _ => panic!() }).collect();
-            prop_assert_eq!(got_datums, exp, "patch_encoded_row diverged from simultaneous SQL oracle");
+            prop_assert_eq!(got_datums, exp, "patch_encoded_row diverged from MySQL sequential oracle");
         }
     }
     // BUG-Q11f (I-6): `eval_raw_cell` `StrIn` (>8 items, `ascii_ci = true`) never returns false

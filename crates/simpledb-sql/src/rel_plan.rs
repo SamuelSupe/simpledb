@@ -66,7 +66,7 @@ impl RelTable {
     }
 
     pub fn col_metas(&self) -> Vec<ColumnMeta> {
-        self.cols.iter().map(|c| ColumnMeta { name: c.name.clone(), data_type: c.data_type.to_string() }).collect()
+        self.cols.iter().map(|c| ColumnMeta::simple(c.name.clone(), c.data_type.to_string())).collect()
     }
 
     pub fn re_alias(mut self, alias: &str, col_aliases: &[String]) -> DbResult<Self> {

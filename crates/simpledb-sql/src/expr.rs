@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use rust_decimal::{Decimal, RoundingStrategy, prelude::ToPrimitive};
 use serde_json::Value as Jv;
 use simpledb_common::{
-    Collation, Collation as Col, DataType, DataType as DT, Datum, Datum as D, DbError, DbResult, cmp_str_ci,
+    Collation, Collation as Col, DataType, DataType as DT, Datum, Datum as D, DbError, DbResult,
     json_schema::{CompiledSchema, SchemaValidationError}, jsonb::{JsonPath, Jsonb, JsonbRef},
 };
 use sqlparser::ast::{
@@ -1055,20 +1055,11 @@ fns! {
     #[inline] pub fn combine_collation_info(
         a: (Collation, Coercibility), b: (Collation, Coercibility),
     ) -> (Collation, Coercibility) => m! { a.1.cmp(&b.1) => O::Less => a, O::Greater => b, O::Equal => (combine_collation(a.0, b.0), a.1) };
-    #[inline] pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum => m! { (col, d.as_str()) =>
-            (Col::MysqlBin, Some(s)) => D::String(s.trim_end_matches(' ').into()),
-            (Col::MysqlGeneralCi, Some(s)) => D::String(s.trim_end_matches(' ').chars().map(crate::collations::general_weight).collect()),
-            (Col::GbkChineseCi, Some(s)) => D::Bytes(crate::collations::gbk_key(s).into()), (_, Some(s)) if col.is_case_insensitive() =>
-                D::String(s.chars().flat_map(char::to_lowercase).collect()),
-            _ => d.clone(),
+    #[inline] pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum => m! { d.as_str() =>
+            Some(s) => crate::collations::normalize_str_for_collation(s, col),
+            None => d.clone(),
         };
-    fn cmp_str_with_collation(a: &str, b: &str, col: Col) -> Ordering => {
-        fn gw(s: &str) -> impl Iterator<Item = char> + '_ { s.trim_end_matches(' ').chars().map(crate::collations::general_weight) }
-        m! { col => Col::MysqlBin => a.trim_end_matches(' ').cmp(b.trim_end_matches(' ')),
-            Col::MysqlGeneralCi => gw(a).cmp(gw(b)), Col::GbkChineseCi => crate::collations::gbk_key(a).cmp(&crate::collations::gbk_key(b)),
-            _ if col.is_case_insensitive() => cmp_str_ci(a, b), _ => a.cmp(b),
-        }
-    };
+    fn cmp_str_with_collation(a: &str, b: &str, col: Col) -> Ordering => crate::collations::cmp_str_for_collation(a, b, col);
     #[inline] pub fn cmp_datum_collation(a: &Datum, b: &Datum, col: Collation) -> Ordering => {
         if let Some(o) = simpledb_common::types::cmp_temporal_pair(a, b) { return o; }
         m! { (a, b) =>
@@ -1086,8 +1077,8 @@ fns! {
         fn rank(d: &Datum) -> u8 {
             match d {
                 D::Null => 0, D::Jsonb(j) if j.as_ref().tag() == 0 => 1, D::Bool(_) | D::Int64(_) | D::UInt64(_) | D::Float64(_) | D::Decimal(_)
-                | D::WideDecimal(_) => 2, D::Jsonb(j) if matches!(j.as_ref().tag(), 1..=5) => 2, D::String(_) => 3, D::Enum(..) => 4,
-                D::Jsonb(j) if j.as_ref().tag() == 6 => 5, D::Bytes(_) => 6, D::Date(_) => 7, D::Timestamp(_) => 8, D::Jsonb(_) => 9,
+                | D::WideDecimal(_) => 2, D::Jsonb(j) if matches!(j.as_ref().tag(), 1..=5 | 9) => 2, D::String(_) => 3, D::Enum(..) => 4,
+                D::Jsonb(j) if j.as_ref().tag() == 6 => 5, D::Bytes(_) => 6, D::Date(_) => 7, D::Timestamp(_) => 8, D::Time(_) => 9, D::Jsonb(_) => 10,
             }
         }
         let (ra, rb) = (rank(a), rank(b)); if ra != rb { return ra.cmp(&rb); }
@@ -1199,6 +1190,7 @@ pub fn datum_to_ast_expr(d: &Datum) -> Expr {
             cast(d.to_string(), SDT::Decimal(ENI::PrecisionAndScale(29, d.scale() as i64))),
         D::Bytes(b) => val_e(Value::HexStringLiteral(hex::encode(b))), D::Date(_) => cast(d_str(d), SDT::Date),
         D::Timestamp(_) => cast(d_str(d), SDT::Timestamp(None, TimezoneInfo::None)),
+        D::Time(_) => cast(d_str(d), SDT::Time(Some(6), TimezoneInfo::None)),
         D::Jsonb(j) => make_fn_expr("__smdb_jsonb", vec![val_e(Value::HexStringLiteral(hex::encode(j.as_bytes())))]),
     }
 }

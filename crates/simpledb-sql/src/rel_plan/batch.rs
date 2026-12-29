@@ -16,10 +16,12 @@ fn dt_hash_domain(dt: &DataType) -> Option<u8> {
         DataType::Boolean
         | DataType::TinyInt
         | DataType::SmallInt
+        | DataType::MediumInt
         | DataType::Int
         | DataType::BigInt
         | DataType::UnsignedTinyInt
         | DataType::UnsignedSmallInt
+        | DataType::UnsignedMediumInt
         | DataType::UnsignedInt
         | DataType::UnsignedBigInt
         | DataType::Float
@@ -32,13 +34,11 @@ fn dt_hash_domain(dt: &DataType) -> Option<u8> {
         | DataType::Timestamp
         | DataType::DateTimeFsp(_)
         | DataType::TimestampFsp(_) => Some(1),
-        // I-REL-COLTYPE-SOUND: `DataType::Text` is overloaded in `rel_plan.rs` as the fallback
-        // for unknown/computed/aggregate expressions (e.g. `MIN(date_col)`), so only concrete
-        // `Varchar`/`Enum`/`Time` columns (all stored as `Datum::String`) guarantee String domain `Some(2)`.
-        DataType::Varchar(_) | DataType::Enum(_) | DataType::Time | DataType::TimeFsp(_) => Some(2),
+        DataType::Varchar(_) | DataType::Enum(_) => Some(2),
         DataType::Text => None,
-        DataType::Blob => Some(3),
+        DataType::Blob | DataType::Binary(_) | DataType::Varbinary(_) => Some(3),
         DataType::Json => Some(4),
+        DataType::Time | DataType::TimeFsp(_) => Some(5),
     }
 }
 

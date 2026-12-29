@@ -262,3 +262,357 @@ fn sec_debug_redaction_time_parse_and_json_depth() {
     }
     assert_eq!(Datum::from_json_param(&deep), Datum::Null);
 }
+
+#[test]
+fn mysql84_time_datum_mc_order_day_prefix_and_fsp_rounding() {
+    use simpledb_common::types::{format_time_us, parse_time_str_us, parse_time_str_us_fsp, parse_timestamp_str_fsp};
+    use simpledb_common::{DataType, DbError, MAX_TIME_US};
+
+    // Day-prefix parsing (`D HH:MM:SS[.fsp]`) and strict ±838:59:59.000000 bounds
+    assert_eq!(parse_time_str_us("2 03:04:05").unwrap(), (51 * 3600 + 4 * 60 + 5) * 1_000_000);
+    assert_eq!(parse_time_str_us("-2 03:04:05").unwrap(), -((51 * 3600 + 4 * 60 + 5) * 1_000_000));
+    assert_eq!(parse_time_str_us("34 22:59:59").unwrap(), MAX_TIME_US);
+    assert_eq!(parse_time_str_us("838:59:59.000000").unwrap(), MAX_TIME_US);
+    assert_eq!(parse_time_str_us("-838:59:59.000000").unwrap(), -MAX_TIME_US);
+    assert!(matches!(parse_time_str_us("838:59:59.999999"), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(parse_time_str_us("838:59:59.000001"), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(parse_time_str_us("-838:59:59.000001"), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(parse_time_str_us("34 23:00:00"), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(parse_time_str_us("1 25:00:00"), Err(DbError::DataOutOfRange(_))));
+
+    // Half-up rounding vs TIME_TRUNCATE_FRACTIONAL on TIME(fsp)
+    assert_eq!(parse_time_str_us_fsp("01:02:03.5", 0, false).unwrap(), 3724 * 1_000_000);
+    assert_eq!(parse_time_str_us_fsp("01:02:03.5", 0, true).unwrap(), 3723 * 1_000_000);
+    assert_eq!(parse_time_str_us_fsp("-01:02:03.5", 0, false).unwrap(), -3724 * 1_000_000);
+    assert_eq!(parse_time_str_us_fsp("-01:02:03.5", 0, true).unwrap(), -3723 * 1_000_000);
+    let t_half = Datum::String("01:02:03.123500".into()).cast_to(&DataType::TimeFsp(3)).unwrap();
+    assert_eq!(t_half, Datum::Time(3_723_124_000));
+    assert_eq!(format_time_us(3_723_124_000, Some(3)), "01:02:03.124");
+    let t_trunc = Datum::String("01:02:03.123500".into()).cast_to_with_options(&DataType::TimeFsp(3), true).unwrap();
+    assert_eq!(t_trunc, Datum::Time(3_723_123_000));
+
+    // Dedicated Datum::Time + MC_TIME numeric ordering: -10:00:00 < -02:00:00 < 00:00:00 < 20:00:00 < 100:00:00
+    let ordered: Vec<Datum> = ["-10:00:00", "-02:00:00", "00:00:00", "20:00:00", "100:00:00"]
+        .into_iter()
+        .map(|s| Datum::String(s.into()).cast_to(&DataType::Time).unwrap())
+        .collect();
+    assert!(ordered.iter().all(|d| matches!(d, Datum::Time(_))));
+    let mc_keys: Vec<Bytes> = ordered.iter().map(enc).collect();
+    for w in ordered.windows(2) {
+        assert!(w[0].cmp_sql(&w[1]).is_lt());
+    }
+    for w in mc_keys.windows(2) {
+        assert!(w[0] < w[1], "MC_TIME bytes must sort numerically");
+    }
+    for (orig, key) in ordered.iter().zip(&mc_keys) {
+        let (dec, rem) = decode_datum_memcomparable(key).unwrap();
+        assert!(rem.is_empty() && &dec == orig);
+    }
+    // Row cell roundtrip
+    let encoded_row = encode_row_inline_datums(&ordered);
+    let decoded_cells = decode_row_cells(&encoded_row).unwrap();
+    for (orig, cell) in ordered.iter().zip(decoded_cells) {
+        let StoredCell::Inline(d) = cell else { panic!("expected inline") };
+        assert_eq!(&d, orig);
+    }
+
+    // DATETIME(fsp) / TIMESTAMP(fsp) half-up rounding vs truncate (including pre-1970 & no double-rounding)
+    let dt_up = Datum::String("2024-01-01 23:59:59.5".into()).cast_to(&DataType::DateTimeFsp(0)).unwrap();
+    assert_eq!(dt_up.to_string_lossy().as_deref(), Some("2024-01-02 00:00:00.000000"));
+    let dt_tr = Datum::String("2024-01-01 23:59:59.5".into()).cast_to_with_options(&DataType::DateTimeFsp(0), true).unwrap();
+    assert_eq!(dt_tr.to_string_lossy().as_deref(), Some("2024-01-01 23:59:59.000000"));
+    // Pre-1970 negative micros: 1969-12-31 23:59:59.500000 rounds half-up to 1970-01-01 00:00:00 (0us)
+    assert_eq!(parse_timestamp_str_fsp("1969-12-31 23:59:59.5", 0, false).unwrap(), 0);
+    assert_eq!(parse_timestamp_str_fsp("1969-12-31 23:59:59.5", 0, true).unwrap(), -1_000_000);
+    // Avoid double-rounding: .4999999 at fsp=0 must NOT round up to 1s
+    let no_dbl = Datum::String("2024-01-01 00:00:00.4999999".into()).cast_to(&DataType::TimestampFsp(0)).unwrap();
+    assert_eq!(no_dbl.to_string_lossy().as_deref(), Some("2024-01-01 00:00:00.000000"));
+}
+
+#[test]
+fn mysql84_datatypes_decimal65_enum_rank_jsonb_u64_and_date() {
+    use simpledb_common::json_schema::CompiledSchema;
+    use simpledb_common::{DataType, DbError};
+
+    // MediumInt & UnsignedMediumInt
+    assert_eq!(Datum::Int64(-8_388_608).cast_to(&DataType::MediumInt).unwrap(), Datum::Int64(-8_388_608));
+    assert_eq!(Datum::Int64(8_388_607).cast_to(&DataType::MediumInt).unwrap(), Datum::Int64(8_388_607));
+    assert!(matches!(Datum::Int64(8_388_608).cast_to(&DataType::MediumInt), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(Datum::Int64(-8_388_609).cast_to(&DataType::MediumInt), Err(DbError::DataOutOfRange(_))));
+    assert_eq!(Datum::Int64(16_777_215).cast_to(&DataType::UnsignedMediumInt).unwrap(), Datum::Int64(16_777_215));
+    assert!(matches!(Datum::Int64(16_777_216).cast_to(&DataType::UnsignedMediumInt), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(Datum::Int64(-1).cast_to(&DataType::UnsignedMediumInt), Err(DbError::DataOutOfRange(_))));
+
+    // Binary(N) right-pads with 0x00 and Varbinary(N) enforces length without padding
+    let b16 = Datum::String("abc".into()).cast_to(&DataType::Binary(16)).unwrap();
+    let Datum::Bytes(raw) = b16 else { panic!("expected Bytes") };
+    assert_eq!(raw.len(), 16);
+    assert_eq!(&raw[..3], b"abc");
+    assert!(raw[3..].iter().all(|&x| x == 0));
+    assert!(matches!(Datum::String("12345".into()).cast_to(&DataType::Binary(4)), Err(DbError::DataTooLong(_))));
+    let vb8 = Datum::String("abc".into()).cast_to(&DataType::Varbinary(8)).unwrap();
+    assert_eq!(vb8, Datum::Bytes(Bytes::from_static(b"abc")));
+    assert!(matches!(Datum::String("123456789".into()).cast_to(&DataType::Varbinary(8)), Err(DbError::DataTooLong(_))));
+
+    // DECIMAL precision up to 65, scale <= 30
+    let big_dec_str = format!("{}.{}", "9".repeat(35), "1".repeat(30));
+    let d65 = Datum::String(big_dec_str.clone())
+        .cast_to(&DataType::Decimal { precision: 65, scale: 30 })
+        .unwrap();
+    assert_eq!(d65.to_string_lossy().as_deref(), Some(big_dec_str.as_str()));
+    assert!(matches!(
+        Datum::Int64(1).cast_to(&DataType::Decimal { precision: 66, scale: 0 }),
+        Err(DbError::DataOutOfRange(_))
+    ));
+    assert!(matches!(
+        Datum::Int64(1).cast_to(&DataType::Decimal { precision: 40, scale: 31 }),
+        Err(DbError::DataOutOfRange(_))
+    ));
+
+    // Reject NaN / ±Infinity on Float & Double
+    for dt in [DataType::Float, DataType::Double] {
+        assert!(matches!(Datum::Float64(f64::NAN).cast_to(&dt), Err(DbError::DataOutOfRange(_))));
+        assert!(matches!(Datum::Float64(f64::INFINITY).cast_to(&dt), Err(DbError::DataOutOfRange(_))));
+        assert!(matches!(Datum::Float64(f64::NEG_INFINITY).cast_to(&dt), Err(DbError::DataOutOfRange(_))));
+        assert!(matches!(Datum::String("NaN".into()).cast_to(&dt), Err(DbError::DataOutOfRange(_))));
+        assert!(matches!(Datum::String("inf".into()).cast_to(&dt), Err(DbError::DataOutOfRange(_))));
+    }
+
+    // MC_ENUM sorts by u16 ordinal rank first (zebra=1 < alpha=2), and decodes legacy MC_ENUM tag=11
+    let e1 = Datum::Enum(1, "zebra".into());
+    let e2 = Datum::Enum(2, "alpha".into());
+    let (k1, k2) = (enc(&e1), enc(&e2));
+    assert!(k1 < k2, "ENUM memcomparable keys must sort by ordinal rank first");
+    assert_eq!(decode_datum_memcomparable(&k1).unwrap(), (e1.clone(), &[][..]));
+    assert_eq!(decode_datum_memcomparable(&k2).unwrap(), (e2.clone(), &[][..]));
+    // Legacy MC_ENUM (tag 11): [11 | bytes_asc(label) | rank_be]
+    let mut legacy = BytesMut::new();
+    legacy.extend_from_slice(&[11u8]);
+    encode_bytes_ascending(b"zebra", &mut legacy);
+    legacy.extend_from_slice(&1u16.to_be_bytes());
+    assert_eq!(decode_datum_memcomparable(&legacy).unwrap(), (e1, &[][..]));
+
+    // JSONB preserves u64 > i64::MAX (TAG_UINT64) without f64 precision loss
+    let big_u: u64 = 18_446_744_073_709_551_615;
+    let snow_u: u64 = (i64::MAX as u64) + 12345;
+    let jb = Jsonb::from_json_str(&format!(r#"{{"max":{big_u},"snow":{snow_u}}}"#)).unwrap();
+    assert_eq!(jb.as_ref().get_field("max").unwrap().as_u64(), Some(big_u));
+    assert_eq!(jb.as_ref().get_field("max").unwrap().json_type(), "UNSIGNED INTEGER");
+    assert_eq!(jb.as_ref().get_field("max").unwrap().to_datum(), Datum::UInt64(big_u));
+    assert_eq!(jb.as_ref().get_field("snow").unwrap().as_u64(), Some(snow_u));
+    assert_eq!(jb.as_ref().to_json_string(), format!(r#"{{"max":{big_u},"snow":{snow_u}}}"#));
+    let schema = CompiledSchema::compile(&serde_json::json!({"type": "object", "properties": {"max": {"type": "integer", "minimum": big_u}}}));
+    assert!(schema.validate_jsonb(jb.as_ref()).is_ok());
+    // Memcomparable JSONB roundtrip preserves exact u64
+    let jb_d = Datum::Jsonb(jb.clone());
+    let jb_key = enc(&jb_d);
+    let (jb_dec, rem) = decode_datum_memcomparable(&jb_key).unwrap();
+    assert!(rem.is_empty() && jb_dec == jb_d);
+
+    // DATE flexible formats & 1000-01-01..=9999-12-31 range validation
+    let d1 = Datum::String("2024-01-15".into()).cast_to(&DataType::Date).unwrap();
+    let d2 = Datum::String("2024/01/15".into()).cast_to(&DataType::Date).unwrap();
+    let d3 = Datum::String("20240115".into()).cast_to(&DataType::Date).unwrap();
+    assert_eq!(d1, d2);
+    assert_eq!(d2, d3);
+    assert!(Datum::String("1000-01-01".into()).cast_to(&DataType::Date).is_ok());
+    assert!(Datum::String("9999-12-31".into()).cast_to(&DataType::Date).is_ok());
+    assert!(matches!(Datum::String("0999-12-31".into()).cast_to(&DataType::Date), Err(DbError::DataOutOfRange(_))));
+}
+
+#[test]
+fn mysql84_collations_uca_pad_space_ids_and_try_from_name() {
+    use simpledb_common::{Collation, DbError};
+    use std::cmp::Ordering;
+
+    // utf8mb4_0900_ai_ci: UCA 9.0.0 accent+case folding, NO PAD
+    let ai_ci = Collation::try_from_name("utf8mb4_0900_ai_ci").unwrap();
+    assert_eq!(ai_ci.id(), 255);
+    assert_eq!(ai_ci.charset(), "utf8mb4");
+    assert!(!ai_ci.pad_space());
+    assert_eq!(ai_ci.cmp_str("e", "é"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("e", "e\u{0301}"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("a", "á"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("á", "à"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("à", "ä"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("c", "ç"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("n", "ñ"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("u", "ü"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("o", "ö"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("ß", "ss"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("ß", "SS"), Ordering::Equal);
+    assert_eq!(ai_ci.cmp_str("a", "a "), Ordering::Less, "utf8mb4_0900_ai_ci is NO PAD");
+
+    // utf8mb4_unicode_ci: UCA accent+case folding + PAD SPACE
+    let uni = Collation::try_from_name("utf8mb4_unicode_ci").unwrap();
+    assert_eq!(uni.id(), 224);
+    assert!(uni.pad_space());
+    assert_eq!(uni.cmp_str("a", "a "), Ordering::Equal, "utf8mb4_unicode_ci is PAD SPACE");
+    assert_eq!(uni.cmp_str("e", "é"), Ordering::Equal);
+    assert_eq!(uni.cmp_str("ß", "ss"), Ordering::Equal);
+
+    // utf8mb4_0900_as_ci & utf8mb4_0900_as_cs
+    let as_ci = Collation::try_from_name("utf8mb4_0900_as_ci").unwrap();
+    assert_eq!(as_ci.id(), 305);
+    assert_eq!(as_ci.cmp_str("e", "E"), Ordering::Equal);
+    assert_eq!(as_ci.cmp_str("é", "É"), Ordering::Equal);
+    assert_eq!(as_ci.cmp_str("e", "é"), Ordering::Less);
+    assert_eq!(as_ci.cmp_str("é", "f"), Ordering::Less);
+    let as_cs = Collation::try_from_name("utf8mb4_0900_as_cs").unwrap();
+    assert_eq!(as_cs.id(), 278);
+    assert_eq!(as_cs.cmp_str("e", "E"), Ordering::Less);
+    assert_eq!(as_cs.cmp_str("E", "é"), Ordering::Less);
+    assert_eq!(as_cs.cmp_str("é", "É"), Ordering::Less);
+    assert_eq!(as_cs.cmp_str("É", "f"), Ordering::Less);
+
+    // Standard MySQL collation names, IDs, charsets, PAD SPACE
+    assert_eq!(Collation::try_from_name("utf8mb4_general_ci").unwrap().id(), 45);
+    assert_eq!(Collation::try_from_name("utf8mb4_bin").unwrap().id(), 46);
+    assert_eq!(Collation::try_from_name("utf8mb4_0900_bin").unwrap().id(), 309);
+    assert_eq!(Collation::try_from_name("gbk_chinese_ci").unwrap().id(), 28);
+    let l1 = Collation::try_from_name("latin1_swedish_ci").unwrap();
+    assert_eq!((l1.id(), l1.charset(), l1.pad_space(), l1.is_case_insensitive()), (8, "latin1", true, true));
+    let asc = Collation::try_from_name("ascii_general_ci").unwrap();
+    assert_eq!((asc.id(), asc.charset(), asc.pad_space()), (11, "ascii", true));
+    let bin = Collation::try_from_name("binary").unwrap();
+    assert_eq!((bin.id(), bin.charset(), bin.pad_space()), (63, "binary", false));
+    assert_eq!(Collation::try_from_name("utf8_general_ci").unwrap(), Collation::MysqlGeneralCi);
+    assert_eq!(Collation::try_from_name("utf8mb3_unicode_ci").unwrap(), Collation::Utf8mb4UnicodeCi);
+
+    // Unknown collation returns errno 1273 / HY000
+    let err = Collation::try_from_name("no_such_collation").unwrap_err();
+    assert!(matches!(err, DbError::UnknownCollation(_)));
+    assert_eq!((err.mysql_errno(), err.sql_state()), (1273, "HY000"));
+}
+
+#[test]
+fn mysql84_coercion_as_bool_tz_column_meta_warnings_and_errors() {
+    use simpledb_common::{
+        ColumnFlags, ColumnMeta, DbError, SqlWarning, TimeZoneSpec, local_to_utc_micros,
+        mysql_str_to_f64, parse_time_zone, utc_to_local_micros,
+    };
+    use std::cmp::Ordering;
+
+    // String-vs-numeric cmp_sql coercion
+    assert_eq!(Datum::String("123".into()).cmp_sql(&Datum::Int64(123)), Ordering::Equal);
+    assert_eq!(Datum::String("0".into()).cmp_sql(&Datum::Int64(100)), Ordering::Less);
+    assert_eq!(Datum::Int64(100).cmp_sql(&Datum::String("0".into())), Ordering::Greater);
+    assert_eq!(Datum::String("123abc".into()).cmp_sql(&Datum::Int64(123)), Ordering::Equal);
+    assert_eq!(Datum::String("abc".into()).cmp_sql(&Datum::Int64(0)), Ordering::Equal);
+    assert_eq!(Datum::String("0.1".into()).cmp_sql(&Datum::Decimal(Decimal::from_str("0.1").unwrap())), Ordering::Equal);
+    assert_eq!(Datum::String("1".into()).cmp_sql(&Datum::Bool(true)), Ordering::Equal);
+    assert_eq!(Datum::String("0".into()).cmp_sql(&Datum::Bool(false)), Ordering::Equal);
+    assert_eq!(Datum::String("18446744073709551615".into()).cmp_sql(&Datum::UInt64(u64::MAX)), Ordering::Equal);
+    assert_eq!(mysql_str_to_f64("NaN"), 0.0);
+    assert_eq!(mysql_str_to_f64("Infinity"), 0.0);
+
+    // Datum::as_bool on String
+    assert_eq!(Datum::String("1".into()).as_bool(), Some(true));
+    assert_eq!(Datum::String("0".into()).as_bool(), Some(false));
+    assert_eq!(Datum::String("abc".into()).as_bool(), Some(false));
+    assert_eq!(Datum::String("-3.5px".into()).as_bool(), Some(true));
+    assert_eq!(Datum::Null.as_bool(), None);
+
+    // TimeZoneSpec parsing & UTC/local conversions
+    assert_eq!(parse_time_zone("UTC").unwrap(), TimeZoneSpec::Utc);
+    assert_eq!(parse_time_zone("SYSTEM").unwrap(), TimeZoneSpec::Utc);
+    assert_eq!(parse_time_zone("Etc/UTC").unwrap(), TimeZoneSpec::Utc);
+    assert_eq!(parse_time_zone("+08:00").unwrap(), TimeZoneSpec::FixedOffset(8 * 3600));
+    assert_eq!(parse_time_zone("-05:30").unwrap(), TimeZoneSpec::FixedOffset(-(5 * 3600 + 30 * 60)));
+    assert_eq!(parse_time_zone("+14:00").unwrap(), TimeZoneSpec::FixedOffset(14 * 3600));
+    assert_eq!(parse_time_zone("-13:59").unwrap(), TimeZoneSpec::FixedOffset(-(13 * 3600 + 59 * 60)));
+    let sh = parse_time_zone("Asia/Shanghai").unwrap();
+    let ny = parse_time_zone("America/New_York").unwrap();
+    let lon = parse_time_zone("Europe/London").unwrap();
+    let tky = parse_time_zone("Asia/Tokyo").unwrap();
+    assert_eq!(sh.offset_secs_at_utc(0), 8 * 3600);
+    assert_eq!(tky.offset_secs_at_utc(0), 9 * 3600);
+    // Jan 15 2025 12:00 UTC (winter) vs Jul 15 2025 12:00 UTC (summer DST)
+    let winter = 1_736_942_400_000_000i64;
+    let summer = 1_752_580_800_000_000i64;
+    assert_eq!(ny.offset_secs_at_utc(winter), -5 * 3600);
+    assert_eq!(ny.offset_secs_at_utc(summer), -4 * 3600);
+    assert_eq!(lon.offset_secs_at_utc(winter), 0);
+    assert_eq!(lon.offset_secs_at_utc(summer), 3600);
+    assert_eq!(local_to_utc_micros(utc_to_local_micros(winter, &sh), &sh), winter);
+    assert_eq!(local_to_utc_micros(utc_to_local_micros(summer, &ny), &ny), summer);
+    for bad in ["not_a_tz", "", "+14:01", "-14:00", "-00:00", "+08:60", "08:00"] {
+        let e = parse_time_zone(bad).unwrap_err();
+        assert!(matches!(e, DbError::UnknownTimeZone(_)), "expected UnknownTimeZone for '{bad}'");
+        assert_eq!((e.mysql_errno(), e.sql_state()), (1298, "HY000"));
+    }
+
+    // ColumnMeta backward-compatible JSON serde & SqlWarning
+    let legacy_json = r#"{"name":"id","type":"INT"}"#;
+    let cm: ColumnMeta = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(cm, ColumnMeta::simple("id", "INT"));
+    assert_eq!(serde_json::to_string(&cm).unwrap(), legacy_json);
+    let rich = ColumnMeta {
+        name: "uid".into(),
+        data_type: "BIGINT".into(),
+        table: Some("u".into()),
+        org_table: Some("users".into()),
+        org_name: Some("id".into()),
+        flags: ColumnFlags::NOT_NULL | ColumnFlags::PRI_KEY | ColumnFlags::AUTO_INCREMENT,
+        collation_id: 63,
+    };
+    let rich_rt: ColumnMeta = serde_json::from_str(&serde_json::to_string(&rich).unwrap()).unwrap();
+    assert_eq!(rich_rt, rich);
+    let w = SqlWarning::warning(1265, "Data truncated");
+    let w_rt: SqlWarning = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    assert_eq!(w_rt, w);
+
+    // Exact MySQL errno / SQLSTATE mappings for all new DbError variants
+    let cases: &[(DbError, u16, &str)] = &[
+        (DbError::UnknownCollation("bad".into()), 1273, "HY000"),
+        (DbError::IllegalMixOfCollations("mix".into()), 1267, "HY000"),
+        (DbError::UnknownTimeZone("bad".into()), 1298, "HY000"),
+        (DbError::UnknownSystemVariable("bad".into()), 1193, "HY000"),
+        (DbError::ReadOnlyTx, 1792, "25006"),
+        (DbError::NoDefaultForField("x".into()), 1364, "HY000"),
+        (DbError::DataTooLong("x".into()), 1406, "22001"),
+        (DbError::PayloadTooLarge("x".into()), 1153, "08S01"),
+        (DbError::ColumnCountMismatch("x".into()), 1136, "21S01"),
+        (DbError::AmbiguousColumn("x".into()), 1052, "23000"),
+        (DbError::SubqueryMoreThanOneRow, 1242, "21000"),
+        (DbError::DuplicateColumn("x".into()), 1060, "42S21"),
+        (DbError::KeyNotFound("k".into()), 1176, "42000"),
+    ];
+    for (err, errno, state) in cases {
+        assert_eq!((err.mysql_errno(), err.sql_state()), (*errno, *state), "mismatch for {err:?}");
+    }
+}
+
+#[test]
+fn patch_encoded_row_mysql_left_to_right_sequential() {
+    let encoded = encode_row_inline_datums(&[Datum::Int64(10), Datum::Int64(20)]);
+    // Fast IntDelta path: SET a = a + 1, a = a + 2 => a = 13 (MySQL left-to-right!)
+    let p1 = patch_encoded_row(
+        &encoded,
+        2,
+        &[
+            RowColPatch::IntDelta { col_idx: 0, delta: 1, sub: false, min: i64::MIN, max: i64::MAX, not_null: true },
+            RowColPatch::IntDelta { col_idx: 0, delta: 2, sub: false, min: i64::MIN, max: i64::MAX, not_null: true },
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    let cells = decode_row_cells(&p1).unwrap();
+    let StoredCell::Inline(a_val) = &cells[0] else { panic!() };
+    assert_eq!(*a_val, Datum::Int64(13));
+
+    // General path: SET a = 50, a = a + 5 => a = 55
+    let p2 = patch_encoded_row(
+        &encoded,
+        2,
+        &[
+            RowColPatch::SetDatum { col_idx: 0, value: Datum::Int64(50) },
+            RowColPatch::IntDelta { col_idx: 0, delta: 5, sub: false, min: i64::MIN, max: i64::MAX, not_null: true },
+        ],
+    )
+    .unwrap()
+    .unwrap();
+    let cells2 = decode_row_cells(&p2).unwrap();
+    let StoredCell::Inline(a_val2) = &cells2[0] else { panic!() };
+    assert_eq!(*a_val2, Datum::Int64(55));
+}

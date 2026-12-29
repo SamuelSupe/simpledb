@@ -131,7 +131,7 @@ fns! {
     fn is_fast_pk_col(col: &ColumnDef) -> bool => is_plain_int(&col.data_type)
         || is_plain_uint(&col.data_type)
         || (matches!(col.data_type, DataType::Varchar(_) | DataType::Text) && !col.collation.normalizes_keys());
-    fn cm(name: String, dt: &str) -> ColumnMeta => ColumnMeta { name, data_type: dt.into() };
+    fn cm(name: String, dt: &str) -> ColumnMeta => ColumnMeta::simple(name, dt);
     fn mk_tpl(spec: TemplateSpec) -> Option<FastReadTemplate> => Some(FastReadTemplate { spec, cache: RwLock::new(Vec::new()) });
     #[inline] fn unwrap_nested(e: &Expr) -> &Expr => { let mut cur = e; while let Expr::Nested(inner) = cur { cur = inner; } cur };
     fn sel_expr(it: &SelectItem) -> Option<(&Expr, Option<String>)> => match it {

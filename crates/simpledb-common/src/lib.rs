@@ -18,6 +18,7 @@ macro_rules! ensure { ($c:expr => $e:expr) => { if !$c { return Err($e); } }; ($
 pub(crate) use impl_ord_by;
 pub mod cgroup;
 pub mod codec;
+pub mod collation;
 pub mod config;
 pub mod error;
 pub mod isolation;
@@ -27,6 +28,7 @@ pub mod native;
 pub mod observability;
 pub mod timestamp;
 pub mod types;
+pub mod tz;
 pub use codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_LOCK, DATA_TAG_MVCC_WRITE};
 pub use error::{DbError, DbResult};
 pub use isolation::{ConflictRule, IsolationPolicy, IsolationRules, ReadKind, ReadVersion};
@@ -34,12 +36,14 @@ pub use rust_decimal::Decimal;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use timestamp::GlobalTs;
 pub use types::{
-    ApiKeyRole, Collation, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG,
-    DataType, DatabaseId, Datum, Durability, Epoch, IndexId, IsolationLevel, Lsn, NodeRole, PathId,
-    Privilege, RbacGrant, RbacRole, ReadPreference, Row, RowBatch, TableId, TenantContext,
-    TenantId, TenantQuota, TenantStatus, TxId, TxToken, cmp_str_ci, expand_builtin_rbac_role,
-    is_builtin_rbac_role, is_rbac_wildcard, rbac_pattern_matches,
+    ApiKeyRole, Collation, ColumnFlags, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_ID,
+    DEFAULT_TENANT_SLUG, DataType, DatabaseId, Datum, Durability, Epoch, IndexId, IsolationLevel,
+    Lsn, MAX_TIME_US, NodeRole, PathId, Privilege, RbacGrant, RbacRole, ReadPreference, Row,
+    RowBatch, SqlWarning, TableId, TenantContext, TenantId, TenantQuota, TenantStatus, TxId,
+    TxToken, cmp_str_ci, expand_builtin_rbac_role, is_builtin_rbac_role, is_rbac_wildcard,
+    mysql_str_to_f64, rbac_pattern_matches,
 };
+pub use tz::{TimeZoneSpec, local_to_utc_micros, parse_time_zone, utc_to_local_micros};
 def_fns! {
     #[inline] fn since_epoch() -> std::time::Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
     #[inline] pub fn now_unix_nanos() -> u64 { since_epoch().as_nanos() as u64 }

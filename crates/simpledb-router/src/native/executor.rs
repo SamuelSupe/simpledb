@@ -203,10 +203,7 @@ impl DistributedQuery for NativeQueries {
                 ("epoch", "BIGINT"),
             ]
             .into_iter()
-            .map(|(name, data_type)| ColumnMeta {
-                name: name.into(),
-                data_type: data_type.into(),
-            })
+            .map(|(name, data_type)| ColumnMeta::simple(name, data_type))
             .collect();
             out.rows = p
                 .placements
