@@ -19,6 +19,26 @@ pub enum ParsedPartitionKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPartitionClause { pub kind: ParsedPartitionKind, pub partition_group: Option<String> }
+/// Extended partition strategies (Wave 2) matching Wave 1 `PartitionStrategy::{RangeColumns, List}`
+/// without breaking external exhaustive matches on `ParsedPartitionKind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtendedPartitionKind {
+    RangeColumns { columns: Vec<String>, ranges: Vec<(String, Vec<Option<String>>)> },
+    List { columns: Vec<String>, is_columns: bool, lists: Vec<(String, Vec<Vec<String>>, bool)> },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedExtendedPartitionClause { pub kind: ExtendedPartitionKind, pub partition_group: Option<String> }
+/// Additional MySQL 8.0/8.4 utility/SHOW commands parsed alongside `ExtendedCommand`.
+#[derive(Debug, Clone)]
+pub enum ExtraCommand {
+    AlterTableKeys { database: Option<String>, table: String, enable: bool },
+    ShowGrants { for_user: Option<String> },
+    ShowProcedureStatus { like: Option<String>, where_expr: Option<E> },
+    ShowFunctionStatus { like: Option<String>, where_expr: Option<E> },
+    ShowEvents { database: Option<String>, like: Option<String>, where_expr: Option<E> },
+    ShowWarnings { errors_only: bool, count_only: bool, limit: Option<usize>, offset: usize },
+    ShowCreateTrigger { database: Option<String>, name: String },
+}
 #[derive(Debug, Clone)]
 pub enum ExtendedCommand {
     RenameIndex { database: Option<String>, table: String, old_name: String, new_name: String },
@@ -35,6 +55,10 @@ pub enum ExtendedCommand {
 pub struct ParsedSql {
     pub statements: Vec<S>, pub inverted_index_hint: bool, pub dml_ignore: bool, pub max_execution_time_ms: Option<u64>, pub extended: Option<ExtendedCommand>,
     pub partition_clause: Option<ParsedPartitionClause>,
+    pub show_where: Option<E>,
+    pub kill_connection: bool,
+    pub extra_command: Option<ExtraCommand>,
+    pub extended_partition: Option<ParsedExtendedPartitionClause>,
 }
 pub const MAX_BATCH_STATEMENTS: usize = 4096;
 const MAX_SQL_PAREN_DEPTH: usize = 64;
@@ -69,8 +93,22 @@ impl<'a> SqlLexer<'a> {
                 c if c.is_ascii_whitespace() => self.1 += 1,
                 b'#' | b'-' if b[i] == b'#' || dash => { self.1 = self.0[i..].find('\n').map_or(b.len(), |p| i + p); }
                 b'/' if b[i..].starts_with(b"/*") => match (self.2, b.get(i + 2)) {
-                    (1, Some(b'!')) => {
-                        let s = &b[i + 3..(i + 9).min(b.len())]; self.1 = i + 3 + s.iter().take_while(|x| x.is_ascii_digit()).count();
+                    (1 | 2, Some(b'!')) => {
+                        let s = &b[i + 3..(i + 9).min(b.len())];
+                        let n_digits = s.iter().take_while(|x| x.is_ascii_digit()).count();
+                        let ver_ok = if n_digits == 0 {
+                            true
+                        } else {
+                            std::str::from_utf8(&s[..n_digits])
+                                .ok()
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .is_some_and(|v| v <= 80499)
+                        };
+                        if ver_ok {
+                            self.1 = i + 3 + n_digits;
+                        } else {
+                            self.1 = self.0[i + 2..].find("*/").map_or(b.len(), |r| i + r + 4);
+                        }
                     }
                     (0, Some(b'!')) => {
                         // SQL-P1-1: Keep conditional comment `/*!50000 ... */` as live SQL.
@@ -83,7 +121,7 @@ impl<'a> SqlLexer<'a> {
                         }
                         None => { self.1 = b.len(); return (self.2 == 0).then_some((0, i, b.len())); }
                     },
-                }, b'*' if self.2 == 1 && b[i..].starts_with(b"*/") => self.1 += 2, c => {
+                }, b'*' if self.2 >= 1 && b[i..].starts_with(b"*/") => self.1 += 2, c => {
                     let ok = |y: &&u8| y.is_ascii_alphanumeric() || **y == b'_'; let (k, e) = match c {
                         b'\'' | b'"' | b'`' => (b'q', skip_quoted(self.0, i)), x if ok(&&x) => (b'w', i + b[i..].iter().take_while(ok).count()),
                         x => (x, i + self.0[i..].chars().next().map_or(1, char::len_utf8)),
@@ -354,15 +392,72 @@ fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> => {
     }
     Ok(())
 };
-fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> => {
+fn parse_where_tail(sql: &str, after_pos: usize) -> DbResult<(usize, Option<E>)> => {
+    let tail = &sql[after_pos..];
+    let Some((ws, we)) = find_kw_span(tail, &["WHERE"]) else { return Ok((sql.len(), None)); };
+    let expr_sql = trim_sql(&tail[we..]);
+    if expr_sql.is_empty() {
+        return Err(syn("SHOW ... WHERE missing filter expression"));
+    }
+    let stmts = parse_sql(&format!("SELECT {expr_sql}"))?;
+    let Some(S::Query(q)) = stmts.into_iter().next() else {
+        return Err(syn(format!("invalid SHOW WHERE expression: {expr_sql}")));
+    };
+    let Se::Select(sel) = *q.body else {
+        return Err(syn(format!("invalid SHOW WHERE expression: {expr_sql}")));
+    };
+    let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) = sel.projection.into_iter().next() else {
+        return Err(syn(format!("invalid SHOW WHERE expression: {expr_sql}")));
+    };
+    Ok((after_pos + ws, Some(expr)))
+};
+fn parse_show_limit_tail(toks: &[&str], idx: usize) -> Option<(usize, Option<usize>)> => {
+    if idx >= toks.len() { return Some((0, None)); }
+    if !toks[idx].eq_ignore_ascii_case("LIMIT") { return None; }
+    let rest = &toks[idx + 1..];
+    match rest {
+        [cnt] => {
+            if let Some((off_s, cnt_s)) = cnt.split_once(',') {
+                Some((off_s.parse().ok()?, Some(cnt_s.parse().ok()?)))
+            } else {
+                Some((0, Some(cnt.parse().ok()?)))
+            }
+        }
+        [off_s, cnt_s] if off_s.ends_with(',') => {
+            Some((off_s.trim_end_matches(',').parse().ok()?, Some(cnt_s.parse().ok()?)))
+        }
+        [off_s, ",", cnt_s] => Some((off_s.parse().ok()?, Some(cnt_s.parse().ok()?))),
+        [cnt_s, kw, off_s] if kw.eq_ignore_ascii_case("OFFSET") => {
+            Some((off_s.parse().ok()?, Some(cnt_s.parse().ok()?)))
+        }
+        _ => None,
+    }
+};
+/// Returns `true` when `sql` is `KILL <id>` or `KILL CONNECTION <id>` (as opposed to `KILL QUERY <id>`).
+pub fn is_kill_connection(sql: &str) -> bool => {
+    let Some(toks) = split_simple_tokens(sql) else { return false; };
+    if toks.is_empty() || !toks[0].eq_ignore_ascii_case("KILL") { return false; }
+    (toks.len() == 2 && toks[1].parse::<u64>().is_ok())
+        || (toks.len() == 3 && toks[1].eq_ignore_ascii_case("CONNECTION") && toks[2].parse::<u64>().is_ok())
+};
+fn try_parse_extended_full(sql: &str) -> DbResult<(Option<ExtendedCommand>, Option<E>, bool, Option<ExtraCommand>)> => {
     use ExtendedCommand as Ec;
-    let toks = split_simple_tokens(sql)?; g!(r toks.len() < 2 => None);
+    let Some(toks) = split_simple_tokens(sql) else { return Ok((None, None, false, None)); };
+    g!(r toks.len() < 2 => Ok((None, None, false, None)));
     let eq = |i: usize, s: &str| toks.get(i).is_some_and(|t| t.eq_ignore_ascii_case(s));
     let (fi, unq) = (|i: usize| eq(i, "FROM") || eq(i, "IN"), unquote_ident);
+    let none = || Ok((None, None, false, None));
+    let some_ec = |c| Ok((Some(c), None, false, None));
+    let some_ex = |c| Ok((None, None, false, Some(c)));
     match (toks[0].to_ascii_uppercase().as_str(), toks[1].to_ascii_uppercase().as_str()) {
         ("EXPLAIN", "DISTRIBUTED") => {
-            let s = trim_sql(&sql[find_kw_span(sql, &["EXPLAIN", "DISTRIBUTED"])?.1..]);
-            (!s.is_empty()).then(|| g!(m Ec::ExplainDistributed => inner_sql: s.into()))
+            let Some((_, e)) = find_kw_span(sql, &["EXPLAIN", "DISTRIBUTED"]) else { return none(); };
+            let s = trim_sql(&sql[e..]);
+            if s.is_empty() { none() } else { some_ec(g!(m Ec::ExplainDistributed => inner_sql: s.into())) }
+        }
+        ("ALTER", "TABLE") if toks.len() == 5 && (eq(3, "DISABLE") || eq(3, "ENABLE")) && eq(4, "KEYS") => {
+            let (database, table) = split_qual(toks[2]);
+            some_ex(ExtraCommand::AlterTableKeys { database, table, enable: eq(3, "ENABLE") })
         }
         ("ALTER", "TABLE") if toks.len() >= 10 && eq(3, "SPLIT") && eq(4, "PARTITION") => {
             fn kp<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
@@ -370,75 +465,304 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> => {
                     let r = s[e..].trim_start(); scan_parens(r, 0, true).0.map(|c| (r[1..c].trim(), r[c + 1..].trim()))
                 })
             }
-            let tr = trim_sql(sql); let after = tr[find_kw_span(tr, &["SPLIT", "PARTITION"])?.1..].trim();
-            let (pe, target) = SqlLexer(after, 0, 1).next_tok()?; let (split_at_sql, av) = kp(after[pe..].trim(), "AT")?;
-            let parts = scan_parens(kp(av, "INTO")?.0, 0, false).1; g!(r parts.len() != 2 => None); let part = |s: &str| {
+            let tr = trim_sql(sql);
+            let Some((_, sp_end)) = find_kw_span(tr, &["SPLIT", "PARTITION"]) else { return none(); };
+            let after = tr[sp_end..].trim();
+            let Some((pe, target)) = SqlLexer(after, 0, 1).next_tok() else { return none(); };
+            let Some((split_at_sql, av)) = kp(after[pe..].trim(), "AT") else { return none(); };
+            let Some((into_inner, _)) = kp(av, "INTO") else { return none(); };
+            let parts = scan_parens(into_inner, 0, false).1; g!(r parts.len() != 2 => none()); let part = |s: &str| {
                 let mut w = SqlLexer(s, 0, 1); g!(r !w.next_tok()?.1.eq_ignore_ascii_case("PARTITION") => None);
                 let (ne, nm) = w.next_tok()?; let r = s[ne..].trim();
                 let c = find_kw_span(r, &["ON", "CELL"]).map(|(_, e)| unquote_any(&r[e..])); Some((unq(nm), c))
-            }; let ((database, table), (left_name, _), (right_name, target_cell)) = (split_qual(toks[2]), part(parts[0])?, part(parts[1])?);
-            Some(g!(m Ec::SplitPartition => database, table, target_partition: unq(target),
+            };
+            let (Some((left_name, _)), Some((right_name, target_cell))) = (part(parts[0]), part(parts[1])) else { return none(); };
+            let (database, table) = split_qual(toks[2]);
+            some_ec(g!(m Ec::SplitPartition => database, table, target_partition: unq(target),
                 split_at_sql: split_at_sql.into(), left_name, right_name, target_cell))
         }
         ("ALTER", "TABLE") if toks.len() == 8 && eq(3, "RENAME") && eq(6, "TO") => {
-            g!(r !eq(4, "INDEX") && !eq(4, "KEY") => None); let (database, table) = split_qual(toks[2]);
-            (!table.contains('.')).then(|| g!(m Ec::RenameIndex => database, table, old_name: unq(toks[5]), new_name: unq(toks[7])))
+            g!(r !eq(4, "INDEX") && !eq(4, "KEY") => none()); let (database, table) = split_qual(toks[2]);
+            if table.contains('.') { none() } else { some_ec(g!(m Ec::RenameIndex => database, table, old_name: unq(toks[5]), new_name: unq(toks[7]))) }
         }
         ("CREATE", "GLOBAL") if toks.len() >= 6 => {
-            let (hdr, cols_raw, _) = split_paren(trim_sql(sql))?; let h = split_simple_tokens(hdr.trim())?;
+            let Some((hdr, cols_raw, _)) = split_paren(trim_sql(sql)) else { return none(); };
+            let Some(h) = split_simple_tokens(hdr.trim()) else { return none(); };
             let unique = h.get(2).is_some_and(|t| t.eq_ignore_ascii_case("UNIQUE")); let i = 3 + usize::from(unique);
-            g!(r h.len() != i + 3 || !h[i - 1].eq_ignore_ascii_case("INDEX") || !h[i + 1].eq_ignore_ascii_case("ON") => None);
+            g!(r h.len() != i + 3 || !h[i - 1].eq_ignore_ascii_case("INDEX") || !h[i + 1].eq_ignore_ascii_case("ON") => none());
             let ((database, table), columns) = (split_qual(h[i + 2]), parse_col_list(cols_raw));
-            (!columns.is_empty()).then(|| g!(m Ec::CreateGlobalIndex => unique, index_name: unq(h[i]), database, table, columns))
+            if columns.is_empty() { none() } else { some_ec(g!(m Ec::CreateGlobalIndex => unique, index_name: unq(h[i]), database, table, columns)) }
         }
-        ("SHOW", "ENGINES") if toks.len() == 2 => Some(Ec::ShowEngines),
-        ("SHOW", "PROCESSLIST") if toks.len() == 2 => Some(Ec::ShowProcesslist { full: false }),
-        ("SHOW", "FULL") if toks.len() == 3 && eq(2, "PROCESSLIST") => Some(Ec::ShowProcesslist { full: true }),
-        ("KILL", _) => {
-            let id_tok = if toks.len() == 2 {
-                Some(toks[1])
-            } else if toks.len() == 3 && (eq(1, "QUERY") || eq(1, "CONNECTION")) {
-                Some(toks[2])
-            } else {
+        ("SHOW", "ENGINES") if toks.len() == 2 => some_ec(Ec::ShowEngines),
+        ("SHOW", "PROCESSLIST") if toks.len() == 2 => some_ec(Ec::ShowProcesslist { full: false }),
+        ("SHOW", "FULL") if toks.len() == 3 && eq(2, "PROCESSLIST") => some_ec(Ec::ShowProcesslist { full: true }),
+        ("SHOW", "GRANTS") => {
+            let for_user = if toks.len() >= 4 && eq(2, "FOR") {
+                Some(toks[3..].join(" "))
+            } else if toks.len() == 2 {
                 None
+            } else {
+                return none();
             };
-            id_tok.and_then(|t| t.parse::<u64>().ok()).map(|query_id| Ec::KillQuery { query_id })
+            some_ex(ExtraCommand::ShowGrants { for_user })
         }
-        ("SHOW", "CREATE") if toks.len() == 4 && (eq(2, "DATABASE") || eq(2, "SCHEMA")) =>
-            Some(g!(m Ec::ShowCreateDatabase => database: unq(toks[3]))),
+        ("SHOW", "WARNINGS" | "ERRORS") => {
+            let errors_only = eq(1, "ERRORS");
+            let Some((offset, limit)) = parse_show_limit_tail(&toks, 2) else { return none(); };
+            some_ex(ExtraCommand::ShowWarnings { errors_only, count_only: false, limit, offset })
+        }
+        ("SHOW", _) if has_kw(sql, &["SHOW", "COUNT"]) => {
+            let mut lex = SqlLexer(sql, 0, 1);
+            let _ = lex.next_raw(); // SHOW
+            let _ = lex.next_raw(); // COUNT
+            if matches!(lex.next_raw(), Some((b'(', _, _)))
+                && matches!(lex.next_raw(), Some((b'*', _, _)))
+                && matches!(lex.next_raw(), Some((b')', _, _)))
+                && let Some((b'w', s, e)) = lex.next_raw()
+                && lex.next_raw().is_none_or(|(k, _, _)| k == b';')
+            {
+                let kw = &sql[s..e];
+                if kw.eq_ignore_ascii_case("WARNINGS") || kw.eq_ignore_ascii_case("ERRORS") {
+                    return some_ex(ExtraCommand::ShowWarnings {
+                        errors_only: kw.eq_ignore_ascii_case("ERRORS"),
+                        count_only: true,
+                        limit: None,
+                        offset: 0,
+                    });
+                }
+            }
+            none()
+        }
+        ("SHOW", "PROCEDURE" | "FUNCTION") if eq(2, "STATUS") => {
+            let is_proc = eq(1, "PROCEDURE");
+            let (_, where_expr) = parse_where_tail(sql, 0)?;
+            let mut like = None;
+            let mut i = 3;
+            while i < toks.len() {
+                if eq(i, "WHERE") { break; }
+                if eq(i, "LIKE") && i + 1 < toks.len() {
+                    like = unquote_sql_string(toks[i + 1]);
+                    i += 2;
+                } else { i += 1; }
+            }
+            some_ex(if is_proc {
+                ExtraCommand::ShowProcedureStatus { like, where_expr }
+            } else {
+                ExtraCommand::ShowFunctionStatus { like, where_expr }
+            })
+        }
+        ("SHOW", "EVENTS") => {
+            let (_, where_expr) = parse_where_tail(sql, 0)?;
+            let (mut database, mut like, mut i) = (None, None, 2);
+            while i < toks.len() {
+                if eq(i, "WHERE") { break; }
+                if (eq(i, "FROM") || eq(i, "IN")) && i + 1 < toks.len() {
+                    database = Some(unq(toks[i + 1]));
+                    i += 2;
+                } else if eq(i, "LIKE") && i + 1 < toks.len() {
+                    like = unquote_sql_string(toks[i + 1]);
+                    i += 2;
+                } else { i += 1; }
+            }
+            some_ex(ExtraCommand::ShowEvents { database, like, where_expr })
+        }
+        ("KILL", _) => {
+            let (id_tok, is_conn) = if toks.len() == 2 {
+                (Some(toks[1]), true)
+            } else if toks.len() == 3 && eq(1, "CONNECTION") {
+                (Some(toks[2]), true)
+            } else if toks.len() == 3 && eq(1, "QUERY") {
+                (Some(toks[2]), false)
+            } else {
+                (None, false)
+            };
+            match id_tok.and_then(|t| t.parse::<u64>().ok()) {
+                Some(query_id) => Ok((Some(Ec::KillQuery { query_id }), None, is_conn, None)),
+                None => none(),
+            }
+        }
+        ("SHOW", "CREATE") if toks.len() == 4 && eq(2, "TRIGGER") => {
+            let (database, name) = split_qual(toks[3]);
+            some_ex(ExtraCommand::ShowCreateTrigger { database, name })
+        }
+        ("SHOW", "CREATE") if (eq(2, "DATABASE") || eq(2, "SCHEMA")) && (
+            toks.len() == 4
+            || (toks.len() == 7 && eq(3, "IF") && eq(4, "NOT") && eq(5, "EXISTS"))
+        ) => {
+            let db_tok = if toks.len() == 7 { toks[6] } else { toks[3] };
+            some_ec(g!(m Ec::ShowCreateDatabase => database: unq(db_tok)))
+        }
         ("SHOW", "PARTITIONS" | "INDEX" | "INDEXES" | "KEYS") if toks.len() >= 4 && fi(2) => {
-            let (d, table) = split_qual(toks[3]); let database = (toks.len() >= 6 && fi(4)).then(|| unq(toks[5])).or(d);
-            Some(g!(b eq(1, "PARTITIONS") => Ec::ShowPartitions { database, table }; Ec::ShowIndexes { table, database }))
+            let (d, table) = split_qual(toks[3]);
+            let database = (toks.len() >= 6 && fi(4) && !eq(4, "WHERE")).then(|| unq(toks[5])).or(d);
+            let (_, where_expr) = if eq(1, "PARTITIONS") { (sql.len(), None) } else { parse_where_tail(sql, 0)? };
+            let ec = g!(b eq(1, "PARTITIONS") => Ec::ShowPartitions { database, table }; Ec::ShowIndexes { table, database });
+            Ok((Some(ec), where_expr, false, None))
         }
         ("SHOW", "TABLE" | "TRIGGERS") if eq(1, "TRIGGERS") || eq(2, "STATUS") => {
-            let (trig, mut database, mut like) = (eq(1, "TRIGGERS"), None, None); let mut i = 3 - usize::from(trig); while i + 1 < toks.len() {
+            let (trig, mut database, mut like) = (eq(1, "TRIGGERS"), None, None);
+            let (_, where_expr) = parse_where_tail(sql, 0)?;
+            let mut i = 3 - usize::from(trig);
+            while i < toks.len() {
+                if eq(i, "WHERE") { break; }
                 match toks[i].to_ascii_uppercase().as_str() {
-                    "FROM" | "IN" => (database, i) = (Some(unq(toks[i + 1])), i + 2), "LIKE" => (like, i) = (unquote_sql_string(toks[i + 1]), i + 2),
+                    "FROM" | "IN" if i + 1 < toks.len() => (database, i) = (Some(unq(toks[i + 1])), i + 2),
+                    "LIKE" if i + 1 < toks.len() => (like, i) = (unquote_sql_string(toks[i + 1]), i + 2),
                     _ => i += 1,
                 }
             }
-            Some(g!(b trig => Ec::ShowTriggers { database, like }; Ec::ShowTableStatus { database, like }))
+            let ec = g!(b trig => Ec::ShowTriggers { database, like }; Ec::ShowTableStatus { database, like });
+            Ok((Some(ec), where_expr, false, None))
         }
-        _ => None,
+        _ => none(),
+    }
+};
+fn rewrite_bit_literals(sql: &str) -> String => {
+    let mut lex = SqlLexer(sql, 0, 1);
+    let mut reps: Vec<(usize, usize, String)> = Vec::new();
+    let mut prev_dot = false;
+    while let Some((k, s, e)) = lex.next_raw() {
+        if k == b'h' { continue; }
+        if k == b'w' && !prev_dot {
+            let tok = &sql[s..e];
+            if tok.len() >= 3
+                && (tok.starts_with("0b") || tok.starts_with("0B"))
+                && tok.as_bytes()[2..].iter().all(|&b| b == b'0' || b == b'1')
+            {
+                reps.push((s, e, format!("b'{}'", &tok[2..])));
+            }
+        }
+        prev_dot = k == b'.';
+    }
+    if reps.is_empty() { return sql.to_owned(); }
+    let mut out = String::with_capacity(sql.len() + reps.len() * 2);
+    let mut pos = 0usize;
+    for (s, e, rep) in reps {
+        out.push_str(&sql[pos..s]);
+        out.push_str(&rep);
+        pos = e;
+    }
+    out.push_str(&sql[pos..]);
+    out
+};
+fn rewrite_update_comma_joins(sql: &str) -> String => {
+    // Locate top-level `UPDATE [LOW_PRIORITY] [IGNORE]` (either at start or after `WITH ... (...)`).
+    let mut lex = SqlLexer(sql, 0, 1);
+    let mut depth = 0i32;
+    let mut upd_end: Option<usize> = None;
+    let mut set_start: Option<usize> = None;
+    let mut commas: Vec<usize> = Vec::new();
+    while let Some((k, s, e)) = lex.next_raw() {
+        if k == b'h' { continue; }
+        match k {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'w' if depth == 0 => {
+                let w = &sql[s..e];
+                if upd_end.is_none() {
+                    if w.eq_ignore_ascii_case("UPDATE") {
+                        upd_end = Some(e);
+                    } else if !w.eq_ignore_ascii_case("WITH") && !w.eq_ignore_ascii_case("RECURSIVE") && !w.eq_ignore_ascii_case("AS") {
+                        // Continue scanning only if we saw `WITH` earlier; otherwise bail out immediately.
+                        if !has_kw(sql, &["WITH"]) { break; }
+                    }
+                } else if w.eq_ignore_ascii_case("SET") {
+                    set_start = Some(s);
+                    break;
+                }
+            }
+            b',' if depth == 0 && upd_end.is_some() => commas.push(s),
+            _ => {}
+        }
+    }
+    if commas.is_empty() || set_start.is_none() { return sql.to_owned(); }
+    let mut out = String::with_capacity(sql.len() + commas.len() * 11);
+    let mut pos = 0usize;
+    for cpos in commas {
+        out.push_str(&sql[pos..cpos]);
+        out.push_str(" CROSS JOIN ");
+        pos = cpos + 1;
+    }
+    out.push_str(&sql[pos..]);
+    out
+};
+fn strip_dml_ignore(sql: &mut String) -> bool => {
+    let mut lex = SqlLexer(sql, 0, 1);
+    let mut depth = 0i32;
+    let mut prev_dml = false;
+    let mut saw_with = false;
+    let mut first_word = true;
+    let mut ignore_span: Option<(usize, usize)> = None;
+    while let Some((k, s, e)) = lex.next_raw() {
+        if k == b'h' { continue; }
+        match k {
+            b'(' => { depth += 1; prev_dml = false; }
+            b')' => { depth -= 1; prev_dml = false; }
+            b'w' if depth == 0 => {
+                let w = &sql[s..e];
+                if first_word {
+                    first_word = false;
+                    if w.eq_ignore_ascii_case("WITH") {
+                        saw_with = true;
+                        continue;
+                    }
+                    if w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE") {
+                        prev_dml = true;
+                        continue;
+                    }
+                    break;
+                }
+                if prev_dml {
+                    if w.eq_ignore_ascii_case("IGNORE") {
+                        ignore_span = Some((s, e));
+                    } else if w.eq_ignore_ascii_case("LOW_PRIORITY") || w.eq_ignore_ascii_case("QUICK") {
+                        continue;
+                    }
+                    break;
+                }
+                if saw_with && (w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE")) {
+                    prev_dml = true;
+                }
+            }
+            _ => { prev_dml = false; }
+        }
+    }
+    if let Some((s, e)) = ignore_span {
+        sql.replace_range(s..e, " ");
+        true
+    } else {
+        false
     }
 };
 fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
     let body = |raw: &str| {
-        let (mut hint, mut dml_ignore, mut out) = (false, false, raw.trim().to_string());
-        {
-            let mut lex = SqlLexer(&out, 0, 1);
-            if let Some((_, _, w1, _, _)) = lex.next_word()
-                && (w1.eq_ignore_ascii_case("UPDATE") || w1.eq_ignore_ascii_case("DELETE"))
-                && let Some((s2, e2, w2, _, _)) = lex.next_word()
-                && w2.eq_ignore_ascii_case("IGNORE")
-            {
-                out.replace_range(s2..e2, " ");
-                dml_ignore = true;
+        let (mut hint, mut out) = (false, raw.trim().to_string());
+        let dml_ignore = strip_dml_ignore(&mut out);
+        // Rewrite ALL `ALTER TABLE ... DROP CHECK <name>` to `DROP CONSTRAINT <name>`
+        if has_kw(&out, &["ALTER", "TABLE"]) {
+            let mut pos = 0usize;
+            while let Some((ds, de)) = find_kw_span(&out[pos..], &["DROP", "CHECK"]) {
+                let (as_, ae) = (pos + ds, pos + de);
+                out.replace_range(as_..ae, "DROP CONSTRAINT");
+                pos = as_ + "DROP CONSTRAINT".len();
             }
         }
-        // Rewrite `ALTER TABLE ... DROP CHECK <name>` to `DROP CONSTRAINT <name>`
-        if has_kw(&out, &["ALTER", "TABLE"]) && let Some((ds, de)) = find_kw_span(&out, &["DROP", "CHECK"]) {
-            out.replace_range(ds..de, "DROP CONSTRAINT");
+        // Rewrite ALL `LOCK IN SHARE MODE` -> `FOR SHARE` outside quotes/comments
+        {
+            let mut pos = 0usize;
+            while let Some((ls, le)) = find_kw_span(&out[pos..], &["LOCK", "IN", "SHARE", "MODE"]) {
+                let (as_, ae) = (pos + ls, pos + le);
+                out.replace_range(as_..ae, "FOR SHARE");
+                pos = as_ + "FOR SHARE".len();
+            }
+        }
+        // Rewrite comma-join multi-table `UPDATE t1, t2 SET ...` -> `UPDATE t1 CROSS JOIN t2 SET ...`
+        if has_kw(&out, &["UPDATE"]) {
+            out = rewrite_update_comma_joins(&out);
+        }
+        // Rewrite `0b...` bit literals -> `b'...'`
+        if out.contains("0b") || out.contains("0B") {
+            out = rewrite_bit_literals(&out);
         }
         let _ = pfx(&out, "CREATE INVERTED INDEX ")
             .then(|| (hint, out) = (true, format!("CREATE INDEX {}", &out[22..])));
@@ -463,12 +787,12 @@ fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
     }
     Ok(body(sql))
 };
-fn parse_partition_by(tail: &str) -> DbResult<ParsedPartitionKind> => {
+fn parse_partition_by_any(tail: &str) -> DbResult<(Option<ParsedPartitionKind>, Option<ExtendedPartitionKind>)> => {
     use ParsedPartitionKind as K;
     fn need<'a>(s: &'a str, m: &str) -> DbResult<(&'a str, &'a str, &'a str)> { split_paren(s).ok_or_else(|| syn(m)) }
     fn tok<'a>(s: &'a str, m: &str) -> DbResult<(usize, &'a str)> { SqlLexer(s, 0, 1).next_tok().ok_or_else(|| syn(m)) }
     let ne = |n: usize, m: &str| (n > 0).then_some(()).ok_or_else(|| syn(m));
-    let (ke, ks) = tok(tail, "expected HASH, KEY, or RANGE after PARTITION BY")?; let rest = tail[ke..].trim_start();
+    let (ke, ks) = tok(tail, "expected HASH, KEY, RANGE, or LIST after PARTITION BY")?; let rest = tail[ke..].trim_start();
     match ks.to_ascii_uppercase().as_str() {
         "HASH" | "KEY" => {
             let (_, cs, after) = need(rest, "PARTITION BY HASH/KEY requires (column_list)")?; let columns = parse_col_list(cs);
@@ -478,12 +802,43 @@ fn parse_partition_by(tail: &str) -> DbResult<ParsedPartitionKind> => {
                 n.parse().map_err(|_| syn(format!("invalid PARTITIONS count '{n}'")))
             }).transpose()?.unwrap_or(16); let algo = [HashAlgo::ModInt, HashAlgo::ConsistentFmix]
                 [usize::from(has_kw(after, &["CONSISTENT"]))];
-            Ok(g!(b ks.eq_ignore_ascii_case("KEY") => g!(m K::Key => columns, num_partitions); g!(m K::Hash => columns, algo, num_partitions)))
+            let kind = g!(b ks.eq_ignore_ascii_case("KEY") => g!(m K::Key => columns, num_partitions); g!(m K::Hash => columns, algo, num_partitions));
+            Ok((Some(kind), None))
         }
         "RANGE" => {
             // R2-SEC-4: UTF-8 boundary-safe optional `COLUMNS` keyword strip.
-            let r = g!(b pfx(rest, "COLUMNS") => rest[7..].trim_start(); rest); let (_, cs, defs) = need(r, "PARTITION BY RANGE requires (column)")?;
+            let is_cols = pfx(rest, "COLUMNS") && rest.as_bytes().get(7).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            let r = g!(b is_cols => rest[7..].trim_start(); rest);
+            let (_, cs, defs) = need(r, "PARTITION BY RANGE requires (column)")?;
             let (_, ds, _) = need(defs.trim_start(), "PARTITION BY RANGE requires (PARTITION ... VALUES LESS THAN (...))")?;
+            let cols = parse_col_list(cs);
+            if is_cols && cols.len() > 1 {
+                let mut ranges = Vec::new();
+                for item in scan_parens(ds, 0, false).1 {
+                    let mut iw = SqlLexer(item, 0, 1); let (_, kw) = g!(sc iw.next_tok());
+                    g!(e !kw.eq_ignore_ascii_case("PARTITION") => syn(format!("expected PARTITION in RANGE COLUMNS list, got '{kw}'")));
+                    let (p, raw) = g!(s iw.next_tok() => Err(syn("missing RANGE COLUMNS partition name")));
+                    let (pn, rem) = (unquote_ident(raw), item[p..].trim());
+                    let (_, vlt) = find_kw_span(rem, &["VALUES", "LESS", "THAN"])
+                        .ok_or_else(|| syn(format!("RANGE COLUMNS partition '{pn}' missing VALUES LESS THAN")))?;
+                    let b = rem[vlt..].trim();
+                    let inner = scan_parens(b, 0, true).0.map_or(b, |c| b[1..c].trim());
+                    let vals: Vec<Option<String>> = scan_parens(inner, 0, false).1.into_iter()
+                        .map(|v| (!v.eq_ignore_ascii_case("MAXVALUE")).then(|| v.into()))
+                        .collect();
+                    g!(e vals.len() != cols.len() => syn(format!(
+                        "RANGE COLUMNS partition '{pn}' bound count ({}) != column count ({})", vals.len(), cols.len()
+                    )));
+                    ranges.push((pn, vals));
+                }
+                ne(ranges.len(), "PARTITION BY RANGE COLUMNS requires at least one partition")?;
+                return Ok((None, Some(ExtendedPartitionKind::RangeColumns { columns: cols, ranges })));
+            }
+            let column = if !is_cols && let Some((expr_kind, inner_col)) = simpledb_catalog::RangeExpr::parse_column_expr(cs.trim()) {
+                format!("{}({inner_col})", expr_kind.sql_name())
+            } else {
+                unquote_ident(cs.trim())
+            };
             let mut ranges = Vec::new(); for item in scan_parens(ds, 0, false).1 {
                 let mut iw = SqlLexer(item, 0, 1); let (_, kw) = g!(sc iw.next_tok());
                 g!(e !kw.eq_ignore_ascii_case("PARTITION") => syn(format!("expected PARTITION in RANGE list, got '{kw}'")));
@@ -493,9 +848,55 @@ fn parse_partition_by(tail: &str) -> DbResult<ParsedPartitionKind> => {
                 let b = rem[vlt..].trim(); let b = scan_parens(b, 0, true).0.map_or(b, |c| b[1..c].trim());
                 ranges.push((pn, (!b.eq_ignore_ascii_case("MAXVALUE")).then(|| b.into())));
             }
-            ne(ranges.len(), "PARTITION BY RANGE requires at least one partition")?; Ok(g!(m K::Range => column: unquote_ident(cs.trim()), ranges))
+            ne(ranges.len(), "PARTITION BY RANGE requires at least one partition")?;
+            Ok((Some(g!(m K::Range => column, ranges)), None))
         }
-        _ => Err(DbError::Unsupported(format!("unsupported PARTITION BY strategy '{ks}' (expected HASH, KEY, or RANGE)"))),
+        "LIST" => {
+            let is_columns = pfx(rest, "COLUMNS") && rest.as_bytes().get(7).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+            let r = g!(b is_columns => rest[7..].trim_start(); rest);
+            let (_, cs, defs) = need(r, "PARTITION BY LIST requires (column_list)")?;
+            let columns = parse_col_list(cs);
+            ne(columns.len(), "PARTITION BY LIST requires at least one column")?;
+            g!(e !is_columns && columns.len() != 1 => syn("PARTITION BY LIST requires a single column; use LIST COLUMNS for multiple columns"));
+            let (_, ds, _) = need(defs.trim_start(), "PARTITION BY LIST requires (PARTITION ... VALUES IN (...))")?;
+            let mut lists = Vec::new();
+            for item in scan_parens(ds, 0, false).1 {
+                let mut iw = SqlLexer(item, 0, 1); let (_, kw) = g!(sc iw.next_tok());
+                g!(e !kw.eq_ignore_ascii_case("PARTITION") => syn(format!("expected PARTITION in LIST definition, got '{kw}'")));
+                let (p, raw) = g!(s iw.next_tok() => Err(syn("missing LIST partition name")));
+                let (pn, rem) = (unquote_ident(raw), item[p..].trim());
+                let (_, vin) = find_kw_span(rem, &["VALUES", "IN"])
+                    .ok_or_else(|| syn(format!("LIST partition '{pn}' missing VALUES IN")))?;
+                let b = rem[vin..].trim();
+                let inner = scan_parens(b, 0, true).0.map_or(b, |c| b[1..c].trim());
+                if inner.eq_ignore_ascii_case("DEFAULT") {
+                    lists.push((pn, Vec::new(), true));
+                    continue;
+                }
+                let raw_items = scan_parens(inner, 0, false).1;
+                ne(raw_items.len(), &format!("LIST partition '{pn}' VALUES IN cannot be empty"))?;
+                let mut tuples = Vec::with_capacity(raw_items.len());
+                for ri in raw_items {
+                    if columns.len() == 1 {
+                        let v = scan_parens(ri, 0, true).0.map_or(ri, |c| ri[1..c].trim());
+                        tuples.push(vec![v.to_owned()]);
+                    } else {
+                        let Some(c) = scan_parens(ri, 0, true).0 else {
+                            return Err(syn(format!("LIST COLUMNS partition '{pn}' expects tuple values")));
+                        };
+                        let vals: Vec<String> = scan_parens(&ri[1..c], 0, false).1.into_iter().map(str::to_owned).collect();
+                        g!(e vals.len() != columns.len() => syn(format!(
+                            "LIST COLUMNS partition '{pn}' tuple width ({}) != column count ({})", vals.len(), columns.len()
+                        )));
+                        tuples.push(vals);
+                    }
+                }
+                lists.push((pn, tuples, false));
+            }
+            ne(lists.len(), "PARTITION BY LIST requires at least one partition")?;
+            Ok((None, Some(ExtendedPartitionKind::List { columns, is_columns, lists })))
+        }
+        _ => Err(DbError::Unsupported(format!("unsupported PARTITION BY strategy '{ks}' (expected HASH, KEY, RANGE, or LIST)"))),
     }
 };
 fn norm_stmt(stmt: &mut S) -> DbResult<()> => {
@@ -552,9 +953,10 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
         }
         Explain { analyze: true, statement, .. } => classify_statement(statement),
         Explain { .. } | ExplainTable { .. } | ShowTables { .. } | ShowViews { .. } => K::ReadOnly,
-        ShowDatabases { .. } | ShowSchemas { .. } | ShowCreate { .. } => K::ReadOnly,
-        ShowColumns { .. } | ShowVariables { .. } | ShowVariable { .. } => K::ReadOnly,
-        ShowStatus { .. } | ShowCollation { .. } | Set(SetNames { .. }) => K::ReadOnly,
+        ShowDatabases { .. } | ShowSchemas { .. } | ShowCreate { .. } | ShowCatalogs { .. } => K::ReadOnly,
+        ShowColumns { .. } | ShowVariables { .. } | ShowVariable { .. } | ShowFunctions { .. } => K::ReadOnly,
+        ShowStatus { .. } | ShowCollation { .. } | ShowCharset(_) | ShowObjects(_) | ShowProcessList { .. } => K::ReadOnly,
+        Set(SetNames { .. }) => K::ReadOnly,
         Set(sqlparser::ast::Set::SingleAssignment { variable, .. })
             if last_name(variable).eq_ignore_ascii_case("sql_mode") => K::ReadOnly,
         Prepare { .. } | Deallocate { .. } | Execute { .. } => K::Prepared, Use(_) => K::UseDatabase,
@@ -566,12 +968,18 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
     }
 };
 pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> => {
-    let mut out = g!(m ParsedSql => statements: Vec::new(), inverted_index_hint: false, dml_ignore: false,
-        max_execution_time_ms: extract_max_execution_time_hint(sql), extended: try_parse_extended_command(sql), partition_clause: None);
-    g!(r out.extended.is_some() => Ok(out)); let (sql_no_part, pc) = extract_partition_clause(sql)?;
+    let (extended, show_where, kill_connection, extra_command) = try_parse_extended_full(sql)?;
+    let mut out = ParsedSql {
+        statements: Vec::new(), inverted_index_hint: false, dml_ignore: false,
+        max_execution_time_ms: extract_max_execution_time_hint(sql), extended, partition_clause: None,
+        show_where, kill_connection, extra_command, extended_partition: None,
+    };
+    g!(r out.extended.is_some() || out.extra_command.is_some() => Ok(out));
+    let (sql_no_part, pc, epc) = extract_partition_clause_extended(sql)?;
     let (rw, hint, dml_ignore) = preprocess_extended_mysql(&sql_no_part)?; let (mut stmts, ms) = (parse_sql(&rw)?, out.max_execution_time_ms);
     stmts.iter_mut().try_for_each(norm_stmt)?; out.max_execution_time_ms = ms.or_else(|| extract_max_execution_time_hint(&rw));
-    (out.statements, out.inverted_index_hint, out.dml_ignore, out.partition_clause) = (stmts, hint, dml_ignore, pc); Ok(out)
+    (out.statements, out.inverted_index_hint, out.dml_ignore, out.partition_clause, out.extended_partition) = (stmts, hint, dml_ignore, pc, epc);
+    Ok(out)
 };
 pub fn parse_sql(sql: &str) -> DbResult<Vec<S>> => {
     let d = SimpleDbDialect::default(); let toks = Tokenizer::new(&d, sql).tokenize_with_location().map_err(|e| syn(e.to_string()))?;
@@ -580,15 +988,26 @@ pub fn parse_sql(sql: &str) -> DbResult<Vec<S>> => {
 };
 /// Extract trailing `PARTITION GROUP <g>` and/or `PARTITION BY HASH|KEY|RANGE ...`.
 pub fn extract_partition_clause(sql: &str) -> DbResult<(String, Option<ParsedPartitionClause>)> => {
+    let (clean, pc, epc) = extract_partition_clause_extended(sql)?;
+    if pc.is_none() && epc.is_some() {
+        return Err(DbError::Unsupported("extended PARTITION BY (LIST / multi-column RANGE COLUMNS) requires extract_partition_clause_extended".into()));
+    }
+    Ok((clean, pc))
+};
+/// Extract trailing `PARTITION GROUP <g>` and/or `PARTITION BY HASH|KEY|RANGE [COLUMNS]|LIST [COLUMNS] ...`.
+pub fn extract_partition_clause_extended(sql: &str) -> DbResult<(String, Option<ParsedPartitionClause>, Option<ParsedExtendedPartitionClause>)> => {
     let ct = has_kw(sql, &["CREATE", "TABLE"]) || has_kw(sql, &["CREATE", "TEMPORARY", "TABLE"]); let (pfx, cols, tail) =
-        g!(s ct.then(|| split_paren(trim_sql(sql))).flatten() => Ok((sql.into(), None)));
+        g!(s ct.then(|| split_paren(trim_sql(sql))).flatten() => Ok((sql.into(), None, None)));
     let (pg, pb) = (find_kw_span(tail, &["PARTITION", "GROUP"]), find_kw_span(tail, &["PARTITION", "BY"]));
-    g!(r pg.is_none() && pb.is_none() => Ok((sql.into(), None))); let (cut, partition_group) = pg.map_or((tail.len(), None), |(ps, pe)| {
+    g!(r pg.is_none() && pb.is_none() => Ok((sql.into(), None, None))); let (cut, partition_group) = pg.map_or((tail.len(), None), |(ps, pe)| {
         let r = tail[pe..].trim_start(); let g = r.split(|c: char| c.is_ascii_whitespace() || c == ';').next().unwrap_or("");
         (ps, Some(unquote_any(g)))
     }); let (bs, be) = pb.ok_or_else(|| syn("PARTITION GROUP requires a PARTITION BY clause"))?;
-    let clean = format!("{pfx}({cols}){}", tail[..cut.min(bs)].trim_end()); let kind = parse_partition_by(tail[be..].trim())?;
-    Ok((clean, Some(g!(m ParsedPartitionClause => kind, partition_group))))
+    let clean = format!("{pfx}({cols}){}", tail[..cut.min(bs)].trim_end());
+    let (kind, ext_kind) = parse_partition_by_any(tail[be..].trim())?;
+    let pc = kind.map(|k| ParsedPartitionClause { kind: k, partition_group: partition_group.clone() });
+    let epc = ext_kind.map(|k| ParsedExtendedPartitionClause { kind: k, partition_group });
+    Ok((clean, pc, epc))
 };
 }
 /// SQL-P0-1: Safely serialize any `sqlparser` AST node under `MySqlDialect` backslash/quote rules.

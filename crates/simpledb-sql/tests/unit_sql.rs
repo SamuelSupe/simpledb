@@ -88,10 +88,11 @@ async fn mysql_core_ddl_dml_join_agg_and_on_duplicate() {
     assert_eq!(
         (res.rows.len(), res.rows[0].clone(), res.rows[2][0].clone(), res.rows[2][1].clone()),
         (3, vec![Datum::String("Alice".into()), Datum::Int64(2), Datum::Decimal("125".parse().unwrap())], Datum::String("Carol".into()), Datum::Int64(0))
-    ); assert!(
-        sql.execute(&tenant, default_opts(), "EXPLAIN SELECT * FROM orders WHERE user_id = 1", &[]).await.unwrap().rows[0][0]
-            .to_string_lossy().unwrap().contains("IndexScan(orders USING idx_uid)")
     );
+    let exp_ord = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT * FROM orders WHERE user_id = 1", &[]).await.unwrap();
+    assert_eq!(exp_ord.columns.len(), 12);
+    assert_eq!(exp_ord.rows[0][2], Datum::String("orders".into()));
+    assert_eq!(exp_ord.rows[0][6], Datum::String("idx_uid".into()));
 }
 
 #[tokio::test]
@@ -106,11 +107,12 @@ async fn high_perf_semistructured_json_indexes_and_blob_pruning() {
     ]).await.unwrap(); let repeated = sql.execute(&tenant, default_opts(),
         "SELECT status, payload, status AS again, payload->>'$.user.city' AS city FROM events WHERE id=1", &[]).await.unwrap();
     let row = &repeated.rows[0]; assert_eq!(row[0], Datum::String("ok".into())); assert_eq!(row[0], row[2]); assert!(matches!(row[1], Datum::Jsonb(_)));
-    assert_eq!(row[3], Datum::String("Shanghai".into())); assert!(
-        sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id FROM events WHERE payload->>'$.user.tier' = 'vip'", &[]).await.unwrap().rows[0][0]
-            .to_string_lossy().unwrap().contains("IndexScan(events USING idx_tier)")
-    );
-    assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, payload->>'$.user.city' FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND payload->'$.metrics.score' >= 100", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("InvertedIndexIntersect"));
+    assert_eq!(row[3], Datum::String("Shanghai".into()));
+    let exp_tier = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id FROM events WHERE payload->>'$.user.tier' = 'vip'", &[]).await.unwrap();
+    assert_eq!(exp_tier.rows[0][2], Datum::String("events".into()));
+    assert_eq!(exp_tier.rows[0][6], Datum::String("idx_tier".into()));
+    let exp_inv = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, payload->>'$.user.city' FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND payload->'$.metrics.score' >= 100", &[]).await.unwrap();
+    assert!(exp_inv.rows[0][11].to_string_lossy().unwrap().contains("InvertedIndexIntersect"));
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND CAST(payload->'$.metrics.score' AS DOUBLE) >= 100 ORDER BY id", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
     sql.execute(&tenant, default_opts(), "UPDATE events SET payload = JSON_SET(payload, '$.user.city', 'Tokyo') WHERE id = 1", &[]).await.unwrap(); assert_eq!(
         sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Shanghai'", &[]).await.unwrap().rows,
@@ -120,10 +122,9 @@ async fn high_perf_semistructured_json_indexes_and_blob_pruning() {
     ); assert_eq!(
         sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE 'rust' MEMBER OF (payload->'$.tags') ORDER BY id", &[]).await.unwrap().rows,
         vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]
-    ); assert!(
-        sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, status FROM events", &[]).await.unwrap().rows[0][0]
-            .to_string_lossy().unwrap().contains("pruned_blobs=1")
     );
+    let exp_pruned = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, status FROM events", &[]).await.unwrap();
+    assert!(exp_pruned.rows[0][11].to_string_lossy().unwrap().contains("Pruned blobs=1"));
 }
 
 #[tokio::test]
@@ -424,7 +425,9 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
     let exp_pk = sql
         .execute(&t1, opts_tx(None), "EXPLAIN SELECT seq FROM ledger WHERE org_id = 1 AND acct_id = 100 AND seq > 2 AND seq > 5 AND seq <= 20 AND seq <= 10", &[])
         .await.unwrap();
-    assert!(exp_pk.rows[0][0].to_string_lossy().unwrap().contains("PkRangeScan(ledger)"), "expected composite PkRangeScan, got {:?}", exp_pk.rows);
+    assert_eq!(exp_pk.rows[0][2], Datum::String("ledger".into()));
+    assert_eq!(exp_pk.rows[0][4], Datum::String("range".into()));
+    assert_eq!(exp_pk.rows[0][6], Datum::String("PRIMARY".into()));
     // Tight max_scan_rows=2 proves composite PkRangeScan scanned ONLY row (1, 100, 8) (and NOT the 6-row table or wider seq > 2 range!)
     let mut tight_q = t1.clone(); tight_q.quota.max_scan_rows = 2; assert_eq!(
         sql.execute(&tight_q, opts_tx(None), "SELECT seq FROM ledger WHERE org_id = 1 AND acct_id = 100 AND seq > 2 AND seq > 5 AND seq <= 20 AND seq <= 10", &[])
@@ -433,7 +436,7 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
     );
     // Composite secondary index (acct_id = 100 AND amount >= 50.00 AND amount < 200.00) -> matches seq 5 (60), 6 (90), 8 (120) = 3 entries!
     let exp_sec = sql.execute(&t1, opts_tx(None), "EXPLAIN SELECT seq FROM ledger WHERE acct_id = 100 AND amount >= 50.00 AND amount < 200.00", &[]).await.unwrap();
-    assert!(exp_sec.rows[0][0].to_string_lossy().unwrap().contains("IndexScan(ledger USING idx_acct_amt)")); tight_q.quota.max_scan_rows = 3; assert_eq!(
+    assert_eq!(exp_sec.rows[0][6], Datum::String("idx_acct_amt".into())); tight_q.quota.max_scan_rows = 3; assert_eq!(
         sql.execute(&tight_q, opts_tx(None), "SELECT seq FROM ledger WHERE acct_id = 100 AND amount >= 50.00 AND amount < 200.00 ORDER BY seq", &[]).await
             .unwrap().rows,
         vec![vec![Datum::Int64(5)], vec![Datum::Int64(6)], vec![Datum::Int64(8)]]
@@ -512,15 +515,16 @@ async fn round3_inlj_pk_and_secondary_index_plus_empty_driving_shortcircuit() {
             }
         }
     }
-    // 1. Verify EXPLAIN reports PkLookupJoin / IndexNestedLoopJoin / PkPrefixLookupJoin / HashJoin accurately
-    let exp_sec = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.id FROM inlj_users u JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
-    assert!(exp_sec.contains("IndexNestedLoopJoin(inlj_orders USING idx_uid)"), "expected INLJ in EXPLAIN, got: {exp_sec}");
-    let exp_pk = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, p.bio FROM inlj_users u JOIN inlj_profiles p ON u.id = p.uid WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
-    assert!(exp_pk.contains("PkLookupJoin(inlj_profiles)"), "expected PkLookupJoin in EXPLAIN, got: {exp_pk}");
-    let exp_pfx = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT o.id, i.seq FROM inlj_orders o JOIN inlj_items i ON o.id = i.order_id WHERE o.id = 50", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
-    assert!(exp_pfx.contains("PkPrefixLookupJoin(inlj_items)"), "expected PkPrefixLookupJoin in EXPLAIN, got: {exp_pfx}");
-    let exp_hash = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.note FROM inlj_users u JOIN inlj_orders o ON u.name = o.note WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
-    assert!(exp_hash.contains("HashJoin(inlj_orders)"), "unindexed join must stay HashJoin, got: {exp_hash}");
+    // 1. Verify 12-col EXPLAIN reports PkLookupJoin / IndexNestedLoopJoin / PkPrefixLookupJoin / HashJoin accurately
+    let exp_sec = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.id FROM inlj_users u JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 5", &[]).await.unwrap();
+    assert_eq!(exp_sec.rows.len(), 2);
+    assert!(exp_sec.rows[1][11].to_string_lossy().unwrap().contains("IndexNestedLoopJoin(o USING idx_uid)"), "expected INLJ in EXPLAIN, got: {:?}", exp_sec.rows);
+    let exp_pk = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, p.bio FROM inlj_users u JOIN inlj_profiles p ON u.id = p.uid WHERE u.id = 5", &[]).await.unwrap();
+    assert!(exp_pk.rows[1][11].to_string_lossy().unwrap().contains("PkLookupJoin(p)"), "expected PkLookupJoin in EXPLAIN, got: {:?}", exp_pk.rows);
+    let exp_pfx = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT o.id, i.seq FROM inlj_orders o JOIN inlj_items i ON o.id = i.order_id WHERE o.id = 50", &[]).await.unwrap();
+    assert!(exp_pfx.rows[1][11].to_string_lossy().unwrap().contains("PkPrefixLookupJoin(i)"), "expected PkPrefixLookupJoin in EXPLAIN, got: {:?}", exp_pfx.rows);
+    let exp_hash = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.note FROM inlj_users u JOIN inlj_orders o ON u.name = o.note WHERE u.id = 5", &[]).await.unwrap();
+    assert!(exp_hash.rows[1][11].to_string_lossy().unwrap().contains("HashJoin(o)"), "unindexed join must stay HashJoin, got: {:?}", exp_hash.rows);
     // 2. Under tight max_scan_rows=4 (far below 38 orders / 20 profiles / 76 items), INLJ queries WITHOUT right-table WHERE predicates must SUCCEED!
     let mut tight = tenant.clone(); tight.quota.max_scan_rows = 4; assert_eq!(
         sql.execute(&tight, default_opts(), "SELECT u.name, o.id FROM inlj_users u JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 5 ORDER BY o.id", &[]).await.unwrap().rows,
@@ -570,7 +574,7 @@ async fn round4_covering_index_reverse_order_by_limit_and_cbo_join_reordering() 
     // 1. Covering Index Scan (Index-Only Scan): EXPLAIN shows `Using index`, AND deleting a raw base row key
     //    proves covering queries never even touch the primary row key!
     let exp_cov = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, uid, status FROM r4_orders WHERE uid = 4", &[]).await.unwrap();
-    assert!(exp_cov.rows[0][6].to_string_lossy().unwrap().contains("Using index"), "expected Using index in Extra: {:?}", exp_cov.rows[0]);
+    assert!(exp_cov.rows[0][11].to_string_lossy().unwrap().contains("Using index"), "expected Using index in Extra: {:?}", exp_cov.rows[0]);
     let ord_schema = sql.catalog().get_table(tenant.tenant_id, "default", "r4_orders", None).await.unwrap().unwrap();
     let probe_rk = encode_row_key(tenant.tenant_id, ord_schema.table_id, &[Datum::Int64(10)]); // uid=4's first order (oid=10)
     let saved_rv = sql.storage().get_raw(&probe_rk, sql.storage().visible_lsn()).await.unwrap().unwrap();
@@ -586,8 +590,8 @@ async fn round4_covering_index_reverse_order_by_limit_and_cbo_join_reordering() 
     sql.storage().commit_batch(tenant.tenant_id, vec![WriteOp::Put { key: probe_rk, value: Bytes::from(saved_rv.to_vec()) }], Durability::Sync).await.unwrap();
     // 2. Bidirectional ORDER BY ... DESC LIMIT Sort Elimination (zero filesort + O(LIMIT) scan under max_scan_rows=4 on 60-row table!)
     let exp_rev = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, uid FROM r4_orders ORDER BY id DESC LIMIT 3", &[]).await.unwrap();
-    let (plan_txt, extra_txt) = (exp_rev.rows[0][0].to_string_lossy().unwrap(), exp_rev.rows[0][6].to_string_lossy().unwrap()); assert!(
-        !plan_txt.contains("Sort") && extra_txt.contains("Backward index scan"), "expected sort elimination + backward scan, got plan={plan_txt}, extra={extra_txt}"
+    let extra_txt = exp_rev.rows[0][11].to_string_lossy().unwrap(); assert!(
+        !extra_txt.contains("Using filesort") && extra_txt.contains("Backward index scan"), "expected sort elimination + backward scan, got extra={extra_txt}"
     ); let mut tight = tenant.clone(); tight.quota.max_scan_rows = 4; assert_eq!(
         sql.execute(&tight, default_opts(), "SELECT id FROM r4_orders ORDER BY id DESC LIMIT 3", &[]).await.unwrap().rows,
         vec![vec![Datum::Int64(60)], vec![Datum::Int64(59)], vec![Datum::Int64(58)]]
@@ -610,8 +614,8 @@ async fn round4_covering_index_reverse_order_by_limit_and_cbo_join_reordering() 
     // 3. Lightweight CBO INNER JOIN Reordering: syntactic order puts 60-row `r4_orders` / `r4_items` FIRST and 1-row `r4_users` LAST!
     let exp_cbo = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT o.id, u.name FROM r4_orders o JOIN r4_users u ON o.uid = u.id WHERE u.id = 4", &[]).await
     .unwrap(); assert_eq!(exp_cbo.rows[0][2], Datum::String("r4_users".into()), "CBO must flip filtered r4_users to driving table");
-    assert!(exp_cbo.rows[0][6].to_string_lossy().unwrap().contains("CBO join reorder"));
-    assert!(exp_cbo.rows[0][0].to_string_lossy().unwrap().contains("IndexNestedLoopJoin(r4_orders USING idx_uid_status)"));
+    assert!(exp_cbo.rows[0][11].to_string_lossy().unwrap().contains("CBO join reorder"));
+    assert!(exp_cbo.rows[1][11].to_string_lossy().unwrap().contains("IndexNestedLoopJoin(r4_orders USING idx_uid_status)"));
     let mut tight_join = tenant.clone(); tight_join.quota.max_scan_rows = 5;
     // Syntactic order would scan all 60 rows of `r4_orders` and fail `max_scan_rows=5`; CBO flips to `r4_users` -> INLJ `r4_orders` -> INLJ `r4_items`
     // while preserving exact syntactic column projection `(i.price, o.id, u.name)`!
@@ -643,12 +647,12 @@ async fn deep_audit_sql_correctness_regressions() {
     // 2. DROP DATABASE default MUST fail WITHOUT deleting tables or rows in default!
     assert!(matches!(sql.execute(&tenant, default_opts(), "DROP DATABASE default", &[]).await, Err(DbError::Forbidden(_))));
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT COUNT(*) FROM audit_t", &[]).await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
-    // 3. ON DUPLICATE KEY UPDATE supports VALUES(col) AND simultaneous assignment (a = b, b = a)!
+    // 3. ON DUPLICATE KEY UPDATE supports VALUES(col) AND MySQL left-to-right SET evaluation (a = b, b = a => both 20)!
     sql.execute(
         &tenant, default_opts(), "INSERT INTO audit_t (id, a, b, s) VALUES (1, 99, 88, 'proposed') ON DUPLICATE KEY UPDATE a = b, b = a, s = VALUES(s)", &[],
     ).await.unwrap(); assert_eq!(
         sql.execute(&tenant, default_opts(), "SELECT a, b, s FROM audit_t WHERE id = 1", &[]).await.unwrap().rows,
-        vec![vec![Datum::Int64(20), Datum::Int64(10), Datum::String("proposed".into())]]
+        vec![vec![Datum::Int64(20), Datum::Int64(20), Datum::String("proposed".into())]]
     );
     // 4. Set operations reject mismatched column counts
     assert!(matches!(sql.execute(&tenant, default_opts(), "SELECT 1, 2 UNION SELECT 3", &[]).await, Err(DbError::SemanticError(_))));
@@ -1094,7 +1098,7 @@ async fn mysql_alter_indexes_backfills_and_rolls_back_failed_replacement() {
     assert_eq!(run("SHOW INDEX FROM items").await.unwrap().rows.len(), 1); run("ALTER TABLE items ADD INDEX `by_n`(n,code)").await.unwrap();
     let indexes = run("SHOW INDEX FROM items").await.unwrap().rows; assert_eq!(indexes.iter().filter(|r| r[2].as_str() == Some("by_n")).count(), 2);
     let plan = run("EXPLAIN SELECT id FROM items WHERE n=4 AND code='y'").await.unwrap();
-    assert!(plan.rows[0][0].as_str().unwrap().contains("by_n"), "{:?}", plan.rows);
+    assert_eq!(plan.rows[0][6], Datum::String("by_n".into()), "{:?}", plan.rows);
     assert_eq!(run("SELECT id FROM items WHERE n=4 AND code='y'").await.unwrap().rows, [[Datum::Int64(3)]]);
     let bad = run("ALTER TABLE items DROP INDEX by_n, ADD UNIQUE INDEX single_code(code)").await.unwrap_err();
     assert_eq!(bad.mysql_errno(), 1062); assert_eq!(run("SHOW INDEX FROM items").await.unwrap().rows, indexes);
@@ -1143,7 +1147,7 @@ async fn mysql_bin_covering_index_keeps_original_spaces() {
     let (_dir, sql, t) = setup_sql().await; let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
     run("CREATE TABLE packed(id INT PRIMARY KEY, grp INT, a VARCHAR(16), b VARCHAR(16), extra TEXT) COLLATE=utf8mb4_bin").await.unwrap();
     run("INSERT INTO packed VALUES(1,7,'a  ','b ','other')").await.unwrap(); run("ALTER TABLE packed ADD INDEX by_group(grp,a,b)").await.unwrap();
-    let plan = run("EXPLAIN SELECT id,a,b FROM packed WHERE grp=7").await.unwrap(); assert!(plan.rows[0][6].as_str().unwrap().contains("Using index"));
+    let plan = run("EXPLAIN SELECT id,a,b FROM packed WHERE grp=7").await.unwrap(); assert!(plan.rows[0][11].as_str().unwrap().contains("Using index"));
     assert_eq!(run("SELECT id,a,b FROM packed WHERE grp=7").await.unwrap().rows, [[Datum::Int64(1), Datum::String("a  ".into()), Datum::String("b ".into())]]);
     // Changing just the spaces leaves the normalized key unchanged.
     run("UPDATE packed SET a='a', b='b   ' WHERE id=1").await.unwrap();
@@ -1200,17 +1204,18 @@ async fn fast_write_rejects_lossy_pk_coercion_and_preserves_varchar_numeric() {
         vec![vec![Datum::Int64(1), Datum::Int64(10)], vec![Datum::Int64(2), Datum::Int64(20)]]
     );
 
-    // Cross-domain numeric literal `1` against VARCHAR PK must agree with SELECT (must NOT
-    // silently cast `1 -> '1'` and wrongly delete `'1'` when `SELECT ... WHERE k = 1` returns 0 rows).
+    // Cross-domain numeric literal `1` against VARCHAR PK must agree with SELECT (MySQL compares
+    // string vs number numerically, so BOTH '1' and '01' match 1 — fast_write/planner must NOT
+    // silently push down `1 -> '1'` and wrongly match only 1 row!).
     run("CREATE TABLE t_str(k VARCHAR(16) PRIMARY KEY, v INT)").await.unwrap();
-    run("INSERT INTO t_str VALUES ('1', 10), ('01', 20)").await.unwrap();
+    run("INSERT INTO t_str VALUES ('1', 10), ('01', 20), ('2', 30)").await.unwrap();
     let sel_s = sql.execute(&t, default_opts(), "SELECT k FROM t_str WHERE k = ?", &[Datum::Int64(1)]).await.unwrap();
     let del_s = sql.execute(&t, default_opts(), "DELETE FROM t_str WHERE k = ?", &[Datum::Int64(1)]).await.unwrap();
     assert_eq!(del_s.rows_affected as usize, sel_s.rows.len());
-    assert_eq!(del_s.rows_affected, 0);
+    assert_eq!(del_s.rows_affected, 2);
     assert_eq!(
         run("SELECT k FROM t_str ORDER BY k").await.unwrap().rows,
-        vec![vec![Datum::String("01".into())], vec![Datum::String("1".into())]]
+        vec![vec![Datum::String("2".into())]]
     );
 }
 

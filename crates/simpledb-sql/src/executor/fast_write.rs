@@ -526,7 +526,7 @@ fn build_single_insert_row(
     let mut row = vec![D::Null; schema.columns.len()];
     for (&ci, fv) in targets.iter().zip(values.iter()) {
         let Some(raw_v) = fv.eval(params) else { return Ok(None); };
-        row[ci] = cast_column(raw_v, &schema.columns[ci])?;
+        row[ci] = cast_column_dml(raw_v, &schema.columns[ci])?;
     }
     for (i, col) in schema.columns.iter().enumerate() {
         if !provided[i] {
@@ -559,7 +559,7 @@ fn resolve_assigns<'a>(
             FastAssign::Delta { delta, sub } => {
                 if !matches!(
                     schema.columns[ci].data_type,
-                    Dt::TinyInt | Dt::SmallInt | Dt::Int | Dt::BigInt
+                    Dt::TinyInt | Dt::SmallInt | Dt::MediumInt | Dt::Int | Dt::BigInt
                 ) {
                     return Err(());
                 }
@@ -594,7 +594,7 @@ fn build_inplace_patches(
         }
         match *ra {
             ResolvedAssign::Val(_, rv) => {
-                let cast_v = cast_column(rv, col).ok()?;
+                let cast_v = cast_column_dml(rv, col).ok()?;
                 if (cast_v.is_null() && !col.nullable)
                     || matches!(
                         (&col.data_type, &cast_v),
@@ -634,11 +634,11 @@ fn apply_resolved_assigns(
     for ra in resolved {
         match *ra {
             ResolvedAssign::Val(ci, rv) => {
-                nr[ci] = cast_column(rv, &schema.columns[ci])?;
+                nr[ci] = cast_column_dml(rv, &schema.columns[ci])?;
             }
-            ResolvedAssign::Delta(ci, d, sub) => match &or[ci] {
+            ResolvedAssign::Delta(ci, d, sub) => match &nr[ci] {
                 D::Null => {
-                    nr[ci] = cast_column(&D::Null, &schema.columns[ci])?;
+                    nr[ci] = cast_column_dml(&D::Null, &schema.columns[ci])?;
                 }
                 D::Int64(cur) => {
                     let next = if sub { cur.checked_sub(d) } else { cur.checked_add(d) }
@@ -648,7 +648,7 @@ fn apply_resolved_assigns(
                                 schema.columns[ci].name
                             ))
                         })?;
-                    nr[ci] = cast_column(&D::Int64(next), &schema.columns[ci])?;
+                    nr[ci] = cast_column_dml(&D::Int64(next), &schema.columns[ci])?;
                 }
                 other => {
                     return Err(DbError::TypeError(format!(
@@ -817,10 +817,12 @@ pub(crate) async fn execute_fast_write(
                     schema.columns.len(),
                     &patches,
                 )? {
+                    let _changed = u64::from(new_bytes != raw);
                     let d = new_bytes.len().saturating_sub(raw.len()) as u64;
                     ctx.put(tx, rk, new_bytes).await?;
                     if d > 0 { ctx.check_storage_quota(d)?; }
                     ctx.notify_table_write(&schema, 1);
+                    // WAVE2_HOOK: session::record_rows_changed(_changed);
                     return Ok(Some(Out::affected(1, None, tx.read_ts)));
                 }
                 let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
@@ -833,9 +835,11 @@ pub(crate) async fn execute_fast_write(
             };
             let nr = apply_resolved_assigns(&schema, &or, &resolved_assigns)?;
             validate_row(&schema, &nr)?;
+            let _changed = u64::from(nr != or);
             let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
             if d > 0 { ctx.check_storage_quota(d)?; }
             ctx.notify_table_write(&schema, 1);
+            // WAVE2_HOOK: session::record_rows_changed(_changed);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
         FastWriteKind::DeletePk { db, table, where_col, pk_val } => {
@@ -889,6 +893,7 @@ fn signed_int_bounds(dt: &Dt) -> Option<(i64, i64)> {
     match dt {
         Dt::TinyInt => Some((i8::MIN as i64, i8::MAX as i64)),
         Dt::SmallInt => Some((i16::MIN as i64, i16::MAX as i64)),
+        Dt::MediumInt => Some((-8_388_608, 8_388_607)),
         Dt::Int => Some((i32::MIN as i64, i32::MAX as i64)),
         Dt::BigInt => Some((i64::MIN, i64::MAX)),
         _ => None,
@@ -1057,6 +1062,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     )? else {
         return Ok(None);
     };
+    let _changed = u64::from(patched != raw);
     let delta = patched.len().saturating_sub(raw.len()) as u64;
     if delta > 0 && engine.tenant_storage_bytes(tid).saturating_add(delta) >= max_bytes {
         return Ok(None);
@@ -1585,7 +1591,7 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
     for in_row in &batch.rows {
         let mut row = vec![D::Null; ncols];
         for (&ci, val) in targets.iter().zip(in_row.iter()) {
-            row[ci] = cast_column(val, &schema.columns[ci])?;
+            row[ci] = cast_column_dml(val, &schema.columns[ci])?;
         }
         for (i, def_v) in &missing_defaults {
             row[*i] = def_v.clone();
@@ -1710,7 +1716,7 @@ pub(crate) async fn execute_fast_batch_insert(
         ctx.check_timeout()?;
         let mut row = vec![D::Null; ncols];
         for (&ci, val) in targets.iter().zip(in_row.iter()) {
-            row[ci] = cast_column(val, &schema.columns[ci])?;
+            row[ci] = cast_column_dml(val, &schema.columns[ci])?;
         }
         for (i, def_v) in &missing_defaults {
             row[*i] = def_v.clone();

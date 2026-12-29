@@ -22,9 +22,12 @@ async fn exec(sql: &SqlEngine, tenant: &TenantContext, q: &str) -> simpledb_sql:
 async fn test_explain_tabular_and_json() {
     let (_tmp, sql, t) = setup_engine().await; exec(&sql, &t, "CREATE TABLE items (id INT PRIMARY KEY, sku VARCHAR(64), price INT, KEY idx_sku (sku))")
     .await; exec(&sql, &t, "INSERT INTO items VALUES (1, 'A-1', 100), (2, 'B-2', 200)").await;
-    let tab = exec(&sql, &t, "EXPLAIN SELECT * FROM items WHERE sku = 'A-1'").await; assert_eq!(tab.columns[0].name, "Plan");
-    assert_eq!(tab.columns.len(), 7); assert!(tab.rows[0][0].to_string_lossy().unwrap().contains("IndexScan(items USING idx_sku)"));
-    assert_eq!(tab.rows[0][3], Datum::String("ref".into())); assert_eq!(tab.rows[0][5], Datum::String("idx_sku".into()));
+    let tab = exec(&sql, &t, "EXPLAIN SELECT * FROM items WHERE sku = 'A-1'").await;
+    assert_eq!(tab.columns.len(), 12);
+    assert_eq!(tab.columns[0].name, "id");
+    assert_eq!(tab.rows[0][2], Datum::String("items".into()));
+    assert_eq!(tab.rows[0][4], Datum::String("ref".into()));
+    assert_eq!(tab.rows[0][6], Datum::String("idx_sku".into()));
     let jout = exec(&sql, &t, "EXPLAIN FORMAT=JSON SELECT id, ROW_NUMBER() OVER (ORDER BY price) FROM items WHERE id = 1").await;
     assert_eq!(jout.columns[0].name, "EXPLAIN"); let raw_json = jout.rows[0][0].to_string_lossy().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw_json).expect("valid EXPLAIN JSON"); assert_eq!(parsed["query_block"]["table"], "items");
@@ -136,7 +139,9 @@ async fn test_views_and_triggers() {
     assert!(ft.rows.iter().any(|r| r[0] == Datum::String("accounts".into()) && r[1] == Datum::String("BASE TABLE".into())));
     assert!(ft.rows.iter().any(|r| r[0] == Datum::String("rich_accounts".into()) && r[1] == Datum::String("VIEW".into())));
     let vr = exec(&sql, &t, "SELECT owner, balance FROM rich_accounts").await; assert_eq!(vr.rows, vec![vec![Datum::String("ALICE".into()), Datum::Int64(750)]]);
-    let vexp = exec(&sql, &t, "EXPLAIN SELECT * FROM rich_accounts").await; assert!(vexp.rows[0][0].to_string_lossy().unwrap().contains("ViewScan(rich_accounts)"));
+    let vexp = exec(&sql, &t, "EXPLAIN SELECT * FROM rich_accounts").await;
+    assert_eq!(vexp.rows[0][1], Datum::String("VIEW".into()));
+    assert!(vexp.rows[0][11].to_string_lossy().unwrap().contains("ViewScan(rich_accounts)"));
     exec(&sql, &t, "CREATE OR REPLACE VIEW rich_accounts(aid, holder) AS SELECT id, owner FROM accounts WHERE balance > 0").await;
     let vr2 = exec(&sql, &t, "SELECT aid, holder FROM rich_accounts").await; assert_eq!(vr2.rows, vec![vec![Datum::Int64(1), Datum::String("ALICE".into())]]);
     exec(&sql, &t, "DROP VIEW rich_accounts").await; exec(&sql, &t, "DROP TRIGGER trg_acct_ins").await;
@@ -156,7 +161,8 @@ async fn test_case_insensitive_collations() {
     assert!(dup.is_err(), "CI UNIQUE index must reject case-variant duplicate");
     // 2. Indexed lookup matches case-insensitively AND preserves original stored casing
     let exp = exec(&sql, &t, "EXPLAIN SELECT email FROM users WHERE email = 'ALICE@EXAMPLE.COM'").await;
-    assert!(exp.rows[0][0].to_string_lossy().unwrap().contains("IndexScan(users USING uk_email)"));
+    assert_eq!(exp.rows[0][2], Datum::String("users".into()));
+    assert_eq!(exp.rows[0][6], Datum::String("uk_email".into()));
     let got = exec(&sql, &t, "SELECT id, email FROM users WHERE email = 'ALICE@EXAMPLE.COM'").await;
     assert_eq!(got.rows, vec![vec![Datum::Int64(1), Datum::String("Alice@Example.COM".into())]]);
     // 3. Secondary non-unique CI index hits both 'Rust' and 'RUST'
@@ -181,9 +187,9 @@ async fn test_optimization_round_sql_regressions() {
     let v_lim = exec(&sql, &t, "SELECT id, score FROM v_items WHERE id = 3 LIMIT 1").await; assert_eq!(v_lim.rows, vec![vec![Datum::Int64(3), Datum::Int64(80)]]);
     let cte_lim = exec(&sql, &t, "WITH c AS (SELECT id, score FROM items) SELECT id FROM c WHERE score = 50 LIMIT 1").await;
     assert_eq!(cte_lim.rows, vec![vec![Datum::Int64(4)]]);
-    // 2. Checked arithmetic overflow (i64::MIN % -1 and Decimal overflow return Err, never panic!)
-    let div_ovf = sql.execute(&t, default_opts(), "SELECT (-9223372036854775807 - 1) % -1", &[]).await;
-    assert!(div_ovf.is_err(), "i64::MIN % -1 must return DataOutOfRange instead of panicking");
+    // 2. Checked arithmetic: i64::MIN % -1 == 0 (never panics!) and Decimal overflow returns Err!
+    let mod_min = sql.execute(&t, default_opts(), "SELECT (-9223372036854775807 - 1) % -1", &[]).await.unwrap();
+    assert_eq!(mod_min.rows, vec![vec![Datum::Int64(0)]]);
     let dec_ovf = sql.execute(&t, default_opts(), "SELECT CAST('9999999999999999999999' AS DECIMAL(28,0)) * CAST('9999999999999999999999' AS DECIMAL(28,0))", &[]).await;
     assert!(dec_ovf.is_err(), "Decimal multiply overflow must return DataOutOfRange");
     // 3. SQL-standard RANGE peer-group semantics for default window frame + GROUP BY combined with Window!

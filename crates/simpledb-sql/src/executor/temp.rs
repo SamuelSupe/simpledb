@@ -91,7 +91,7 @@ pub(super) fn assign_id(s: &Schema, row: &mut [D], hi: &mut u64) -> Res<Option<u
     let Some(i) = s.columns.iter().position(|c| c.auto_increment) else {
         return Ok(None);
     };
-    if !row[i].is_null() {
+    if !is_auto_inc_trigger(&row[i]) {
         observe_id(s, row, hi);
         return Ok(None);
     }
@@ -131,11 +131,16 @@ impl Changes {
                 }
                 mem.set_total(total)?;
                 let affected = updated.len();
+                let mut _changed = 0u64;
                 let replaced = updated
                     .into_iter()
-                    .map(|(i, row)| (i, std::mem::replace(&mut store[i], row)))
+                    .map(|(i, row)| {
+                        if store[i] != row { _changed += 1; }
+                        (i, std::mem::replace(&mut store[i], row))
+                    })
                     .collect();
                 mem.undo = Some(TempUndo::Write(store.len(), replaced));
+                // WAVE2_HOOK: session::record_rows_changed(_changed);
                 Ok(affected as u64)
             }
             Self::Delete(positions) => {
@@ -203,11 +208,11 @@ impl InsertPlan<'_> {
             let make_row = || -> Res<Row> {
                 let mut row = vec![D::Null; s.columns.len()];
                 for (&i, v) in self.targets.iter().zip(input) {
-                    row[i] = cast_column(&v, &s.columns[i])?;
+                    row[i] = cast_column_dml(&v, &s.columns[i])?;
                 }
                 for (i, col) in s.columns.iter().enumerate() {
                     if !provided[i] && col.generated.is_none() && !col.auto_increment {
-                        row[i] = default_column_value(col)?;
+                        row[i] = cast_column_dml(&default_column_value(col)?, col)?;
                     }
                 }
                 Ok(row)
@@ -215,10 +220,13 @@ impl InsertPlan<'_> {
             let candidate = make_row().and_then(|mut row| {
                 // Match persistent INSERT: resolve an existing secondary key
                 // before allocating an ID, even if the sequence is exhausted.
-                if self.on_dup.is_some() && auto.is_some_and(|i| row[i].is_null()) {
-                    populate_generated_columns_best_effort(s, &mut row);
-                    let probe = keys(s, &row)?;
+                if self.on_dup.is_some() && auto.is_some_and(|i| is_auto_inc_trigger(&row[i])) {
+                    let mut probe_row = row.clone();
+                    if let Some(i) = auto { probe_row[i] = D::Null; }
+                    populate_generated_columns_best_effort(s, &mut probe_row);
+                    let probe: Vec<Key> = keys(s, &probe_row)?.into_iter().filter(|k| k.0 != 0).collect();
                     if probe.iter().any(|k| index.0.contains_key(k)) {
+                        populate_generated_columns_best_effort(s, &mut row);
                         return Ok((row, None, probe));
                     }
                 }
@@ -231,7 +239,10 @@ impl InsertPlan<'_> {
                 Ok((row, generated, incoming))
             });
             let (mut row, generated, incoming) = match candidate {
-                Err(ref e) if self.ignore && ignorable_insert_error(e) => continue,
+                Err(ref e) if self.ignore && ignorable_insert_error(e) => {
+                    // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                    continue;
+                }
                 other => other?,
             };
             let conflicts: Vec<_> = incoming
@@ -249,20 +260,24 @@ impl InsertPlan<'_> {
             {
                 let Some(assigns) = self.on_dup else {
                     if self.ignore {
+                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(1062, duplicate(s, key).to_string()));
                         continue;
                     }
                     return Err(duplicate(s, key));
                 };
                 let old = old_row(pos)?;
                 let update = RowMut(ctx, s)
-                    .duplicate_row(tx, &old, &row, assigns, self.alias, ctes)
+                    .duplicate_row(tx, &old, &row, &self.targets, assigns, self.alias, ctes)
                     .await
                     .and_then(|mut new| {
                         index.update(s, pos, &old, &mut new)?;
                         Ok(new)
                     });
                 row = match update {
-                    Err(ref e) if self.ignore && ignorable_insert_error(e) => continue,
+                    Err(ref e) if self.ignore && ignorable_insert_error(e) => {
+                        // WAVE2_HOOK: session::push_warning(SqlWarning::warning(e.mysql_errno(), e.to_string()));
+                        continue;
+                    }
                     other => other?,
                 };
                 if row == old {

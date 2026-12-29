@@ -238,19 +238,30 @@ pub fn estimate_filter_selectivity(
 ) -> f64 => { estimate_filter_sel_inner(sc, st, rel, filter, &mut 64) };
 pub fn choose_access_path_cbo(
     sc: &TableSchema, rel: Option<&str>, filter: Option<&Expr>, st: Option<&TableStats>, approx: u64, is_cov: impl Fn(&IndexDef) -> bool,
-) -> CboAccessChoice => { choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, filter), st, approx, false, &is_cov) };
+) -> CboAccessChoice => { choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, filter), st, approx, false, &is_cov, None) };
+pub fn choose_access_path_cbo_with_hints(
+    sc: &TableSchema, rel: Option<&str>, filter: Option<&Expr>, st: Option<&TableStats>, approx: u64,
+    is_cov: impl Fn(&IndexDef) -> bool, hints: Option<&IndexHintFilter>,
+) -> CboAccessChoice => { choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, filter), st, approx, false, &is_cov, hints) };
 pub(crate) fn choose_access_path_cbo_inner(
     scan: &LogicalScan<'_>, st: Option<&TableStats>, approx: u64, prefer_idx: bool, is_cov: &dyn Fn(&IndexDef) -> bool,
+    hints: Option<&IndexHintFilter>,
 ) -> CboAccessChoice => {
     let (sc, rel, cs) = (scan.schema, scan.relation, &scan.conjuncts);
     let (base, u) = (st.map_or(approx.max(1), |s| s.row_count.max(1)), st.is_some()); let bf = base as f64;
     let mk = |p, r, c| go!(mk CboAccessChoice => path: p, est_rows: r, est_cost: c, used_stats: u);
-    let we = go!(some scan.filter => mk(TableScan, base, bf)); go!(ret let Some(pk_vals) = scan.primary_key() => mk(PkPointGet { pk_vals }, 1, 4.0));
+    let allow_pk = hints.is_none_or(IndexHintFilter::allows_primary);
+    let force = hints.is_some_and(|h| h.force);
+    let prefer = prefer_idx || force;
+    let we = go!(some scan.filter => mk(TableScan, base, bf));
+    if allow_pk {
+        go!(ret let Some(pk_vals) = scan.primary_key() => mk(PkPointGet { pk_vals }, 1, 4.0));
+    }
     let out = (bf * estimate_filter_selectivity(sc, st, rel, we)).round().max(1.0) as u64;
-    let mut best = mk(TableScan, out, if prefer_idx { f64::INFINITY } else { bf });
+    let mut best = mk(TableScan, out, if prefer { f64::INFINITY } else { bf });
     let mut consider = |path: AccessPath, rows: f64, seeks: f64, rc: f64| {
         let (c, r) = (seeks * 4.0 + rows * rc, rows.round().max(1.0) as u64); let _ = (c + 1e-6 < best.est_cost).then(|| best = mk(path, r, c));
-    }; if !sc.has_implicit_rowid && !sc.primary_key.is_empty() {
+    }; if allow_pk && !sc.has_implicit_rowid && !sc.primary_key.is_empty() {
         let pk = &sc.primary_key; if let Some((p, pks)) = match_col_sequence_in_list(sc, rel, pk, cs) && p == pk.len() {
             let k = pks.len().max(1) as f64; consider(PkMultiPointGet { pk_vals_list: pks }, k, k, 0.0);
         }
@@ -259,7 +270,7 @@ pub(crate) fn choose_access_path_cbo_inner(
             consider(go!(mk PkRangeScan => eq_prefix, low, high), sr, 1.0, 0.55);
         }
     }
-    for idx in sc.indexes.iter().filter(|i| i.state == IndexState::Ready) {
+    for idx in sc.indexes.iter().filter(|i| i.state == IndexState::Ready && i.visible && hints.is_none_or(|h| h.allows_index(&i.name))) {
         let rc = 0.6 + f64::from(!is_cov(idx)) * 4.0; match &idx.kind {
             IndexKind::BTree => {
                 let cols = &idx.columns; if let Some((eq, low, high, hr)) = match_col_sequence_bounds_pfx(sc, rel, cols, &idx.prefix_lens, cs)
@@ -303,7 +314,7 @@ pub(crate) fn choose_access_path_cbo_inner(
                 let mut paths = Vec::with_capacity(brs.len());
                 let (mut tot_rows, mut tot_cost, mut all_idx) = (0.0f64, 0.0f64, true);
                 for br in brs {
-                    let sub = choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, Some(br)), st, approx, false, &|_| false);
+                    let sub = choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, Some(br)), st, approx, false, &|_| false, hints);
                     if matches!(sub.path, TableScan | IndexMerge { .. }) {
                         all_idx = false;
                         break;
@@ -312,7 +323,7 @@ pub(crate) fn choose_access_path_cbo_inner(
                     tot_cost += sub.est_cost;
                     paths.push(sub.path);
                 }
-                if all_idx && (prefer_idx || (tot_rows < bf * 0.45 && tot_cost + 1e-6 < best.est_cost)) {
+                if all_idx && (prefer || (tot_rows < bf * 0.45 && tot_cost + 1e-6 < best.est_cost)) {
                     let r = tot_rows.min(bf).round().max(1.0) as u64;
                     if tot_cost + 1e-6 < best.est_cost {
                         best = mk(IndexMerge { branches: paths }, r, tot_cost);
@@ -321,8 +332,8 @@ pub(crate) fn choose_access_path_cbo_inner(
             }
         }
     }
-    if matches!(best.path, TableScan) && !prefer_idx && !u && base <= 64 {
-        let h = choose_access_path_cbo_inner(scan, None, 10_000, true, is_cov).path; go!(ret !matches!(h, TableScan) => mk(h, out, bf));
+    if matches!(best.path, TableScan) && !prefer && !u && base <= 64 {
+        let h = choose_access_path_cbo_inner(scan, None, 10_000, true, is_cov, hints).path; go!(ret !matches!(h, TableScan) => mk(h, out, bf));
     }
     let _ = matches!(best.path, TableScan).then(|| best.est_cost = bf); best
 };

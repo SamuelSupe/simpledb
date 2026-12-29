@@ -4,8 +4,11 @@ use rust_decimal::prelude::ToPrimitive;
 use simpledb_catalog::TableSchema as Schema;
 use simpledb_catalog::{ColumnDef as Col, IndexDef as Idx, InvertedIndexOptions as InvOpts};
 use simpledb_common::jsonb::{CanonicalJsonVal as JV, Jsonb, PathSegment};
-use simpledb_common::{Collation as C, DataType as DT, Datum as D};
-use sqlparser::ast::{BinaryOperator as Op, Expr as E, InTarget, UnaryOperator as UOp, Value as Val, visit_expressions};
+use simpledb_common::{Collation as C, DataType as DT, Datum as D, DbError, DbResult};
+use sqlparser::ast::{
+    BinaryOperator as Op, Expr as E, InTarget, TableIndexDirective, TableIndexHintType,
+    TableIndexHints, UnaryOperator as UOp, Value as Val, visit_expressions,
+};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::{collections::HashSet, ops::ControlFlow};
 macro_rules! go {
@@ -50,6 +53,76 @@ impl AccessPath {
         }; format!("{k}({t}{x})")
     }
 }
+#[derive(Debug, Clone, Default)]
+pub struct IndexHintFilter {
+    /// If `Some(set)`, ONLY indexes whose lowercase name is in `set` (or `"primary"` for PK) are eligible.
+    /// An empty `Some(HashSet::new())` (e.g. `USE INDEX ()`) forces `TableScan`.
+    pub allowed: Option<HashSet<String>>,
+    /// Indexes whose lowercase name is in `ignored` are excluded (`IGNORE INDEX`).
+    pub ignored: HashSet<String>,
+    /// If `true` (`FORCE INDEX`), prefer eligible indexes over `TableScan`.
+    pub force: bool,
+}
+impl IndexHintFilter {
+    pub fn allows_primary(&self) -> bool {
+        if self.ignored.contains("primary") { return false; }
+        self.allowed.as_ref().is_none_or(|a| a.contains("primary"))
+    }
+    pub fn allows_index(&self, name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        if self.ignored.contains(&low) { return false; }
+        self.allowed.as_ref().is_none_or(|a| a.contains(&low))
+    }
+}
+pub fn parse_and_validate_index_hints(
+    schema: &Schema,
+    directives: &[TableIndexDirective],
+) -> DbResult<Option<IndexHintFilter>> {
+    if directives.is_empty() {
+        return Ok(None);
+    }
+    let mut filter = IndexHintFilter::default();
+    let mut any = false;
+    for dir in directives {
+        let TableIndexDirective::MySql(TableIndexHints { hint_type, index_names, .. }) = dir else {
+            continue;
+        };
+        any = true;
+        if matches!(hint_type, TableIndexHintType::Use | TableIndexHintType::Force) {
+            filter.allowed.get_or_insert_with(HashSet::new);
+            if matches!(hint_type, TableIndexHintType::Force) {
+                filter.force = true;
+            }
+        }
+        for id in index_names {
+            let raw = id.value.as_str();
+            let low = raw.to_ascii_lowercase();
+            if low != "primary" {
+                let idx_opt = schema.indexes.iter().find(|i| i.name.eq_ignore_ascii_case(raw));
+                let valid = match idx_opt {
+                    Some(idx) if matches!(hint_type, TableIndexHintType::Use | TableIndexHintType::Force) => idx.visible,
+                    Some(_) => true,
+                    None => false,
+                };
+                if !valid {
+                    return Err(DbError::KeyNotFound(format!(
+                        "Key '{raw}' doesn't exist in table '{}'",
+                        schema.name
+                    )));
+                }
+            }
+            match hint_type {
+                TableIndexHintType::Use | TableIndexHintType::Force => {
+                    filter.allowed.get_or_insert_with(HashSet::new).insert(low);
+                }
+                TableIndexHintType::Ignore => {
+                    filter.ignored.insert(low);
+                }
+            }
+        }
+    }
+    Ok(any.then_some(filter))
+}
 pub(crate) struct LogicalScan<'a> { pub schema: &'a Schema, pub relation: Option<&'a str>, pub filter: Option<&'a E>, pub conjuncts: Vec<&'a E> }
 impl<'a> LogicalScan<'a> {
     pub fn bind(schema: &'a Schema, relation: Option<&'a str>, filter: Option<&'a E>) -> Self {
@@ -64,7 +137,7 @@ impl<'a> LogicalScan<'a> {
         let s = self.schema; (!s.has_implicit_rowid && !s.primary_key.is_empty())
             .then(|| s.primary_key.iter().map(|pk| self.equality(pk)).collect()).flatten()
     }
-    pub fn access_path(&self) -> AccessPath { crate::cbo::choose_access_path_cbo_inner(self, None, 10_000, true, &|_| false).path }
+    pub fn access_path(&self) -> AccessPath { crate::cbo::choose_access_path_cbo_inner(self, None, 10_000, true, &|_| false, None).path }
 }
 pub(crate) type SeqBounds = (Vec<D>, Rb<D>, Rb<D>, bool);
 const MAX_MULTI_POINT_KEYS: usize = 4096;
@@ -416,10 +489,10 @@ fn temporal_str_needs_scan(ty: &DT, d: &D) -> bool {
 pub fn exact_eq_cast_for_collation(d: &D, ty: &DT, col: C) -> Option<D> {
     go!(req !d.is_null() && !matches!(ty, DT::Json) && !matches!(d, D::Jsonb(_)) && !temporal_str_needs_scan(ty, d));
     if matches!(ty, DT::Varchar(_) | DT::Text) {
-        let raw = match d { D::String(s) => Some(s.as_str()), D::Bytes(b) => std::str::from_utf8(b).ok(), _ => None }; if let Some(s) = raw {
-            let eff = go!(iff col.pad_space() && matches!(d, D::String(_)) => s.trim_end_matches(' '), s);
-            let ok = !matches!(ty, DT::Varchar(Some(l)) if eff.chars().count() > *l as usize); return ok.then(|| D::String(eff.to_owned()));
-        }
+        let s = match d { D::String(s) => s.as_str(), D::Bytes(b) => std::str::from_utf8(b).ok()?, _ => return None };
+        let eff = go!(iff col.pad_space() && matches!(d, D::String(_)) => s.trim_end_matches(' '), s);
+        let ok = !matches!(ty, DT::Varchar(Some(l)) if eff.chars().count() > *l as usize);
+        return ok.then(|| D::String(eff.to_owned()));
     }
     if matches!(ty, DT::Date) && let D::String(s) = d {
         const DAY_US: i64 = 86_400_000_000;
@@ -440,7 +513,7 @@ fn cast_bound(d: &D, ty: &DT, lo: bool, inc: bool, cc: C, pfx_len: Option<u32>) 
         // Prefix truncation maps distinct full values onto the same prefix, so strict bounds must widen to Included.
         go!(iff inc || fi || pfx_len.is_some() => Included(n), Excluded(n))
     }; match (ty, d) {
-        (DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt, _) => {
+        (DT::TinyInt | DT::SmallInt | DT::MediumInt | DT::Int | DT::BigInt, _) => {
             let (iv, f) = match d {
                 D::Int64(i) => (*i, false),
                 D::Decimal(x) => (go!(iff x.fract().is_zero() => *x, go!(iff lo => x.ceil(), x.floor())).to_i64()?, !x.fract().is_zero()),

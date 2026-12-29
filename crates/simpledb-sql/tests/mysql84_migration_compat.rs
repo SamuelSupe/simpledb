@@ -63,9 +63,10 @@ async fn p0_temporal_comparisons_and_index_pushdown() {
     // Cross-temporal DATE vs DATETIME comparison
     let r = exec(&sql, &t, "SELECT id FROM events WHERE ts > d ORDER BY id").await;
     assert_eq!(r.rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)], vec![Datum::Int64(3)]]);
-    // Verify index pushdown on DATE string literal
+    // Verify index pushdown on DATE string literal (12-column MySQL EXPLAIN: col 6 is `key`)
     let exp = exec(&sql, &t, "EXPLAIN SELECT id FROM events WHERE d = '2025-06-15'").await;
-    assert_eq!(exp.rows[0][5], Datum::String("idx_d".into()));
+    assert_eq!(exp.columns.len(), 12);
+    assert_eq!(exp.rows[0][6], Datum::String("idx_d".into()));
 }
 
 #[tokio::test]
@@ -251,10 +252,10 @@ async fn p1_operators_functions_interval_and_div_by_zero_mode() {
     assert_eq!(r.rows[0][7], Datum::String("default".into()));
     assert_eq!(r.rows[0][8], Datum::Int64(36));
 
-    // DIV_BY_ZERO_NULL session mode
+    // MySQL 8.0/8.4: division/modulo by zero in SELECT returns NULL by default
     let sid = sql.sessions.open(&t).unwrap();
-    let e_def = sql.execute(&t, QueryRequestOpts { session_id: Some(sid), ..Default::default() }, "SELECT 1 / 0", &[]).await;
-    assert!(matches!(e_def, Err(DbError::DivisionByZero)));
+    let r_def = exec_sess(&sql, &t, sid, "SELECT 1 / 0, 1 % 0, 10 DIV 0").await;
+    assert_eq!(r_def.rows, vec![vec![Datum::Null, Datum::Null, Datum::Null]]);
     exec_sess(&sql, &t, sid, "SET sql_mode = 'STRICT_TRANS_TABLES,DIV_BY_ZERO_NULL'").await;
     let r_null = exec_sess(&sql, &t, sid, "SELECT 1 / 0, 10 DIV 0").await;
     assert_eq!(r_null.rows, vec![vec![Datum::Null, Datum::Null]]);

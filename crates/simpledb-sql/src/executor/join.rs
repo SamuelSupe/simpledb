@@ -1,6 +1,299 @@
 //! Join planning (INLJ, CBO join ordering) and physical join execution.
 use super::*;
+use crate::expr::{datum_to_jsonb, get_compiled_json_path};
 
+pub(super) fn pad_char_rows_if_needed(schema: &Schema, rows: &mut [Row]) {
+    if rows.is_empty() || !crate::expr::pad_char_to_full_length() {
+        return;
+    }
+    let char_cols: Vec<(usize, usize)> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| fixed_char_len(c).map(|n| (i, n)))
+        .collect();
+    if char_cols.is_empty() {
+        return;
+    }
+    for r in rows {
+        for &(ci, width) in &char_cols {
+            if let Some(D::String(s)) = r.get_mut(ci) {
+                let cur = s.chars().count();
+                if cur < width {
+                    s.extend(std::iter::repeat_n(' ', width - cur));
+                }
+            }
+        }
+    }
+}
+pub(super) fn is_correlated_factor(f: &Tf) -> bool {
+    matches!(f, Tf::Derived { lateral: true, .. } | Tf::JsonTable { .. })
+}
+fn jt_col_names_and_types(cols: &[sqlparser::ast::JsonTableColumn], out: &mut Vec<(String, Dt)>) -> Res<()> {
+    use sqlparser::ast::JsonTableColumn as Jtc;
+    for c in cols {
+        match c {
+            Jtc::ForOrdinality(id) => out.push((ident_name(id), Dt::UnsignedBigInt)),
+            Jtc::Named(nc) => out.push((ident_name(&nc.name), sql_type_to_data_type(&nc.r#type)?)),
+            Jtc::Nested(nest) => jt_col_names_and_types(&nest.columns, out)?,
+        }
+    }
+    Ok(())
+}
+pub(super) fn json_table_col_names(cols: &[sqlparser::ast::JsonTableColumn]) -> Vec<String> {
+    use sqlparser::ast::JsonTableColumn as Jtc;
+    let mut out = Vec::new();
+    fn walk(cols: &[Jtc], out: &mut Vec<String>) {
+        for c in cols {
+            match c {
+                Jtc::ForOrdinality(id) => out.push(ident_name(id)),
+                Jtc::Named(nc) => out.push(ident_name(&nc.name)),
+                Jtc::Nested(nest) => walk(&nest.columns, out),
+            }
+        }
+    }
+    walk(cols, &mut out);
+    out
+}
+fn jt_path_str(vw: &sqlparser::ast::ValueWithSpan) -> Res<String> {
+    match &vw.value {
+        Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
+        other => Err(DbError::InvalidJson(format!("JSON_TABLE path must be a string literal, got {other}"))),
+    }
+}
+fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonPath) -> Vec<serde_json::Value> {
+    use simpledb_common::jsonb::PathSegment as Ps;
+    fn walk(cur: &serde_json::Value, segs: &[Ps], out: &mut Vec<serde_json::Value>, depth: usize) {
+        if depth > 64 || out.len() > 100_000 { return; }
+        let Some((seg, rest)) = segs.split_first() else {
+            out.push(cur.clone());
+            return;
+        };
+        match seg {
+            Ps::Field(k) => {
+                if let serde_json::Value::Object(m) = cur && let Some(v) = m.get(k) {
+                    walk(v, rest, out, depth + 1);
+                }
+            }
+            Ps::Index(i) => {
+                if let serde_json::Value::Array(a) = cur {
+                    if let Some(v) = a.get(*i) { walk(v, rest, out, depth + 1); }
+                } else if *i == 0 {
+                    walk(cur, rest, out, depth + 1);
+                }
+            }
+            Ps::LastIndex(off) => {
+                if let serde_json::Value::Array(a) = cur && !a.is_empty() && *off < a.len() {
+                    walk(&a[a.len() - 1 - *off], rest, out, depth + 1);
+                }
+            }
+            Ps::WildcardArray => {
+                if let serde_json::Value::Array(a) = cur {
+                    for v in a { walk(v, rest, out, depth + 1); }
+                }
+            }
+            Ps::WildcardObject => {
+                if let serde_json::Value::Object(m) = cur {
+                    for v in m.values() { walk(v, rest, out, depth + 1); }
+                }
+            }
+            Ps::DoubleStar => {
+                walk(cur, rest, out, depth + 1);
+                match cur {
+                    serde_json::Value::Array(a) => for v in a { walk(v, segs, out, depth + 1); },
+                    serde_json::Value::Object(m) => for v in m.values() { walk(v, segs, out, depth + 1); },
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &jp.segments, &mut out, 0);
+    out
+}
+fn jt_json_val_to_datum(v: &serde_json::Value, dt: &Dt) -> Res<D> {
+    if matches!(dt, Dt::Json) {
+        return Ok(D::Jsonb(Jsonb::try_from_serde_value(v)?));
+    }
+    match v {
+        serde_json::Value::Null => Ok(D::Null),
+        serde_json::Value::Bool(b) => D::Bool(*b).cast_to(dt),
+        serde_json::Value::Number(n) => {
+            let d = if let Some(i) = n.as_i64() {
+                D::Int64(i)
+            } else if let Some(u) = n.as_u64() {
+                D::UInt64(u)
+            } else {
+                D::Float64(n.as_f64().unwrap_or(0.0))
+            };
+            d.cast_to(dt)
+        }
+        serde_json::Value::String(s) => {
+            if let Dt::Varchar(Some(lim)) = dt && s.chars().count() > *lim as usize {
+                return Err(DbError::DataTooLong(format!("value exceeds VARCHAR({lim})")));
+            }
+            D::String(s.clone()).cast_to(dt)
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            Err(DbError::TypeError(format!("cannot convert JSON object/array to {dt}")))
+        }
+    }
+}
+fn jt_apply_handler(
+    h: Option<&sqlparser::ast::JsonTableColumnErrorHandling>,
+    dt: &Dt,
+    err: DbError,
+) -> Res<D> {
+    use sqlparser::ast::JsonTableColumnErrorHandling as Eh;
+    match h.unwrap_or(&Eh::Null) {
+        Eh::Null => Ok(D::Null),
+        Eh::Error => Err(err),
+        Eh::Default(vw) => {
+            if let Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) = &vw.value {
+                if let Ok(jv) = serde_json::from_str::<serde_json::Value>(s) {
+                    return jt_json_val_to_datum(&jv, dt);
+                }
+                return D::String(s.clone()).cast_to(dt);
+            }
+            let dv = crate::expr::eval_value(&vw.value)?;
+            dv.cast_to(dt)
+        }
+    }
+}
+fn jt_eval_columns(
+    ctx: &Ctx<'_>,
+    node: &serde_json::Value,
+    ord: u64,
+    cols: &[sqlparser::ast::JsonTableColumn],
+) -> Res<Vec<Row>> {
+    use sqlparser::ast::JsonTableColumn as Jtc;
+    let mut widths: Vec<usize> = Vec::with_capacity(cols.len());
+    for c in cols {
+        let mut tmp = Vec::new();
+        jt_col_names_and_types(std::slice::from_ref(c), &mut tmp)?;
+        widths.push(tmp.len());
+    }
+    let total_w: usize = widths.iter().sum();
+    let mut base_vals: Vec<Option<D>> = Vec::with_capacity(cols.len());
+    let mut nested_indices: Vec<usize> = Vec::new();
+    for (ci, c) in cols.iter().enumerate() {
+        match c {
+            Jtc::ForOrdinality(_) => base_vals.push(Some(D::UInt64(ord))),
+            Jtc::Named(nc) => {
+                let dt = sql_type_to_data_type(&nc.r#type)?;
+                let jp = get_compiled_json_path(&jt_path_str(&nc.path)?)?;
+                let matches = jt_extract_items(node, &jp);
+                let val = if nc.exists {
+                    D::Int64(i64::from(!matches.is_empty())).cast_to(&dt)?
+                } else if matches.is_empty() {
+                    jt_apply_handler(
+                        nc.on_empty.as_ref(),
+                        &dt,
+                        DbError::InvalidJson(format!("Missing value for JSON_TABLE column '{}'", nc.name)),
+                    )?
+                } else if matches.len() > 1 {
+                    if matches!(dt, Dt::Json) {
+                        D::Jsonb(Jsonb::try_from_serde_value(&serde_json::Value::Array(matches))?)
+                    } else {
+                        jt_apply_handler(
+                            nc.on_error.as_ref(),
+                            &dt,
+                            DbError::InvalidJson(format!("Multiple matches for JSON_TABLE column '{}'", nc.name)),
+                        )?
+                    }
+                } else {
+                    match jt_json_val_to_datum(&matches[0], &dt) {
+                        Ok(d) => d,
+                        Err(e) => jt_apply_handler(nc.on_error.as_ref(), &dt, e)?,
+                    }
+                };
+                base_vals.push(Some(val));
+            }
+            Jtc::Nested(_) => {
+                base_vals.push(None);
+                nested_indices.push(ci);
+            }
+        }
+    }
+    if nested_indices.is_empty() {
+        let row: Row = base_vals.into_iter().map(|v| v.unwrap_or(D::Null)).collect();
+        ctx.charge_row(&row)?;
+        return Ok(vec![row]);
+    }
+    let build_row = |active_nested: Option<(usize, &[D])>| -> Row {
+        let mut r = Vec::with_capacity(total_w);
+        for (ci, w) in widths.iter().enumerate() {
+            if let Some(ref d) = base_vals[ci] {
+                r.push(d.clone());
+            } else if let Some((ani, sub)) = active_nested && ani == ci {
+                r.extend_from_slice(sub);
+            } else {
+                r.extend(std::iter::repeat_n(D::Null, *w));
+            }
+        }
+        r
+    };
+    let mut out = Vec::new();
+    for ni in nested_indices {
+        let Jtc::Nested(nest) = &cols[ni] else { unreachable!() };
+        let jp = get_compiled_json_path(&jt_path_str(&nest.path)?)?;
+        let items = jt_extract_items(node, &jp);
+        for (idx, item) in items.iter().enumerate() {
+            ctx.tick(idx)?;
+            let sub_rows = jt_eval_columns(ctx, item, (idx + 1) as u64, &nest.columns)?;
+            for sr in sub_rows {
+                let combined = build_row(Some((ni, &sr)));
+                ctx.charge_row(&combined)?;
+                out.push(combined);
+            }
+        }
+    }
+    if out.is_empty() {
+        let row = build_row(None);
+        ctx.charge_row(&row)?;
+        out.push(row);
+    }
+    Ok(out)
+}
+pub(super) fn eval_json_table_rows(
+    ctx: &Ctx<'_>,
+    doc_val: &D,
+    json_path: &sqlparser::ast::ValueWithSpan,
+    columns: &[sqlparser::ast::JsonTableColumn],
+) -> Res<Vec<Row>> {
+    if doc_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let jb = datum_to_jsonb(doc_val)?;
+    let root = jb.as_ref().to_serde_value();
+    let jp = get_compiled_json_path(&jt_path_str(json_path)?)?;
+    let items = jt_extract_items(&root, &jp);
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        ctx.tick(idx)?;
+        out.extend(jt_eval_columns(ctx, item, (idx + 1) as u64, columns)?);
+    }
+    Ok(out)
+}
+fn json_table_scope_and_types(
+    columns: &[sqlparser::ast::JsonTableColumn],
+    alias: Option<&TableAlias>,
+) -> Res<(Scope, Vec<Dt>)> {
+    let mut nt = Vec::new();
+    jt_col_names_and_types(columns, &mut nt)?;
+    let ta = alias.map(|a| ident_name(&a.name));
+    let mut bindings = Vec::with_capacity(nt.len());
+    let mut types = Vec::with_capacity(nt.len());
+    for (i, (nm, dt)) in nt.into_iter().enumerate() {
+        let coll = match dt {
+            Dt::Varchar(_) | Dt::Text => Coll::Utf8mb4GeneralCi,
+            _ => Coll::Utf8mb4Bin,
+        };
+        bindings.push(col_bind(ta.clone(), nm, i, coll));
+        types.push(dt);
+    }
+    Ok((Scope { bindings }, types))
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Jk { Inner, Left, Right, Full }
 impl Jk {
@@ -151,7 +444,7 @@ fns! {
             let p = match_pfx(&rs.primary_key); ret_if!(p.len() == rs.primary_key.len() => Some(JoinIndexPlan::PkPoint(p))); p
         } else { Vec::new() };
         #[allow(clippy::type_complexity)] let mut best_sec: Option<(Idx, Vec<(usize, usize)>, (usize, usize))> = None;
-        for idx in rs.indexes.iter().filter(|i| i.state == Is::Ready && matches!(i.kind, Ik::BTree))
+        for idx in rs.indexes.iter().filter(|i| i.state == Is::Ready && i.visible && matches!(i.kind, Ik::BTree))
         {
             let pairs = match_pfx(&idx.columns); if !pairs.is_empty() && unique_btree_null_complete(rs, idx, pairs.len()) {
                 let full_u = idx.is_unique && pairs.len() == idx.columns.len() && !idx.columns.is_empty();
@@ -194,7 +487,9 @@ afns! {
         let mut col_owners: HashMap<String, Option<String>> = HashMap::new();
         for (idx, factor) in std::iter::once(first_rel).chain(pending.iter().map(|(r, _, _)| *r)).enumerate()
         {
-            let Tf::Table { name, alias, .. } = factor else { return Ok(None); }; ret_if!(is_info_schema_name(ctx, name).is_some());
+            let Tf::Table { name, alias, index_directives, .. } = factor else { return Ok(None); };
+            ret_if!(!index_directives.is_empty());
+            ret_if!(is_info_schema_name(ctx, name).is_some());
             let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?; ret_if!(name.0.len() == 1 && ctes.contains(&lc(&tn)));
             let al = alias.as_ref().map(|a| ident_name(&a.name)); let eff = lc(al.as_deref().unwrap_or(&tn));
             ret_if!(!ual.contains(&eff) || (ctx.view_depth == 0 && crate::session::has_temp_table(&eff_db, &tn)));
@@ -338,6 +633,9 @@ impl<'a> FromCtx<'a> {
     afns! {
         async fn load_r_fast(self, tx: OptMutTx<'_>, sp: JoinStep<'_>, l: &Rel) -> Res<Option<Rel>> {
             let (rel, kind, on_expr, r_pushed) = sp; ret_if!(self.1.is_some() || !matches!(kind, Jk::Inner | Jk::Left));
+            if let Tf::Table { index_directives, .. } = rel && !index_directives.is_empty() {
+                return Ok(None);
+            }
             let Some((rs, alias_name)) = self.0.base_table(tx.as_deref(), rel, self.3).await? else { return Ok(None); };
             let (l_rows, l_scope, l_types) = l; let (r_scope, r_types) = (table_scope(&rs, alias_name.as_deref()), table_col_types(&rs));
             ret_if!(l_rows.is_empty() => Ok(Some((Vec::new(), r_scope, r_types))));
@@ -368,7 +666,7 @@ impl<'a> FromCtx<'a> {
             }
             ret_if!(key_tuples.is_empty() => Ok(Some((Vec::new(), r_scope, r_types))));
             let needed = self.2.and_then(|(st, ex)| collect_referenced_col_ids(&rs, ex, st));
-            let so = ScanCtx::new(self.0, &rs, (None, needed.as_ref(), &r_scope, r_pushed, None)); let out_rows = match plan {
+            let so = ScanCtx::new(self.0, &rs, (None, needed.as_ref(), &r_scope, r_pushed, None)); let mut out_rows = match plan {
                 JoinIndexPlan::PkPoint(_) => { so.by_ap(tx, &Ap::PkMultiPointGet { pk_vals_list: key_tuples }, false).await? }
                 JoinIndexPlan::SecondaryIndex(index, _) => { so.by_ap(tx, &Ap::IndexMultiPointScan { index, prefix_list: key_tuples }, false).await? }
                 JoinIndexPlan::PkPrefix(_) => {
@@ -376,9 +674,135 @@ impl<'a> FromCtx<'a> {
                         .map(|t| prefixed_range_bounds(&pfx, t, &Rb::Unbounded, &Rb::Unbounded)).collect();
                     so.key_ranges(tx, (&pfx, ranges, None, false)).await?
                 }
-            }; Ok(Some((out_rows, r_scope, r_types)))
+            };
+            pad_char_rows_if_needed(&rs, &mut out_rows);
+            Ok(Some((out_rows, r_scope, r_types)))
+        }
+        async fn exec_lateral_join(
+            self,
+            tx: OptMutTx<'_>,
+            kind: Jk,
+            l: Rel,
+            factor: &Tf,
+            on_expr: Option<&E>,
+            lim: OptU,
+        ) -> Res<Rel> {
+            ensure!(
+                matches!(kind, Jk::Inner | Jk::Left),
+                sem_err!("LATERAL / JSON_TABLE is only supported with INNER, CROSS, comma, or LEFT JOIN")
+            );
+            let ctx = self.0;
+            let (lrows, lscope, mut ltypes) = l;
+            let lw = ltypes.len();
+            let qe = QEnv(ctx, tx.as_deref(), self.3);
+            match factor {
+                Tf::JsonTable { json_expr, json_path, columns, alias } => {
+                    let (rscope, rtypes) = json_table_scope_and_types(columns, alias.as_ref())?;
+                    let rw = rtypes.len();
+                    let out_scope = combine_scopes(&lscope, &rscope, lw);
+                    let mut out_rows = Vec::new();
+                    for (li, lr) in lrows.iter().enumerate() {
+                        ctx.tick(li)?;
+                        if lim.is_some_and(|m| out_rows.len() >= m) { break; }
+                        let doc_val = ctx.eval_mat(tx.as_deref(), json_expr, lr, &lscope, self.3).await?;
+                        let rrows = eval_json_table_rows(ctx, &doc_val, json_path, columns)?;
+                        let mut matched = false;
+                        for rr in rrows {
+                            let mut combined = Vec::with_capacity(lw + rw);
+                            combined.extend_from_slice(lr);
+                            combined.extend(rr);
+                            if let Some(oe) = on_expr && !eval_predicate(oe, &combined, &out_scope)? {
+                                continue;
+                            }
+                            ctx.charge_row(&combined)?;
+                            out_rows.push(combined);
+                            matched = true;
+                            if lim.is_some_and(|m| out_rows.len() >= m) { break; }
+                        }
+                        if !matched && kind.preserves_left() && !lim.is_some_and(|m| out_rows.len() >= m) {
+                            let mut combined = Vec::with_capacity(lw + rw);
+                            combined.extend_from_slice(lr);
+                            combined.resize(lw + rw, D::Null);
+                            ctx.charge_row(&combined)?;
+                            out_rows.push(combined);
+                        }
+                    }
+                    ltypes.extend(rtypes);
+                    Ok((out_rows, out_scope, ltypes))
+                }
+                Tf::Derived { subquery, alias, .. } => {
+                    ctx.check_query_depth()?;
+                    let ca: Vec<String> = alias
+                        .as_ref()
+                        .map(|a| a.columns.iter().map(|c| ident_name(&c.name)).collect())
+                        .unwrap_or_default();
+                    let al_name = alias.as_ref().map(|a| ident_name(&a.name));
+                    let run_one = |outer_row: &[D]| {
+                        let sq_orig = (**subquery).clone();
+                        let outer_owned = outer_row.to_vec();
+                        let lsc = &lscope;
+                        let ca_ref = &ca;
+                        let al_ref = &al_name;
+                        async move {
+                            let mut sq = sq_orig;
+                            let (ec, ea, ecols) = (HashMap::new(), HashSet::new(), HashSet::new());
+                            let bound_bytes = std::sync::atomic::AtomicUsize::new(0);
+                            OuterBind(qe, &outer_owned, lsc, &bound_bytes).query(&mut sq, (&ec, &ea, &ecols)).await?;
+                            let qout = Box::pin(qe.exec_ro(sq)).await?;
+                            let (al, cl) = (ca_ref.len(), qout.out.columns.len());
+                            ensure!(al == 0 || al == cl, sem_err!("derived table alias column count ({al}) != column count ({cl})"));
+                            Ok::<Rel, DbError>(finish_sq_factor(qout, al_ref.clone(), ca_ref).0)
+                        }
+                    };
+                    if lrows.is_empty() {
+                        let null_outer = vec![D::Null; lw];
+                        let (_, rscope, rtypes) = run_one(&null_outer).await?;
+                        let out_scope = combine_scopes(&lscope, &rscope, lw);
+                        ltypes.extend(rtypes);
+                        return Ok((Vec::new(), out_scope, ltypes));
+                    }
+                    let mut out_scope_opt: Option<Scope> = None;
+                    let mut rtypes_opt: Option<Vec<Dt>> = None;
+                    let mut out_rows = Vec::new();
+                    for (li, lr) in lrows.iter().enumerate() {
+                        ctx.tick(li)?;
+                        if lim.is_some_and(|m| out_rows.len() >= m) { break; }
+                        let (rrows, rscope, rtypes) = run_one(lr).await?;
+                        let rw = rtypes.len();
+                        let out_scope = out_scope_opt.get_or_insert_with(|| combine_scopes(&lscope, &rscope, lw));
+                        if rtypes_opt.is_none() { rtypes_opt = Some(rtypes); }
+                        let mut matched = false;
+                        for rr in rrows {
+                            let mut combined = Vec::with_capacity(lw + rw);
+                            combined.extend_from_slice(lr);
+                            combined.extend(rr);
+                            if let Some(oe) = on_expr && !eval_predicate(oe, &combined, out_scope)? {
+                                continue;
+                            }
+                            ctx.charge_row(&combined)?;
+                            out_rows.push(combined);
+                            matched = true;
+                            if lim.is_some_and(|m| out_rows.len() >= m) { break; }
+                        }
+                        if !matched && kind.preserves_left() && !lim.is_some_and(|m| out_rows.len() >= m) {
+                            let mut combined = Vec::with_capacity(lw + rw);
+                            combined.extend_from_slice(lr);
+                            combined.resize(lw + rw, D::Null);
+                            ctx.charge_row(&combined)?;
+                            out_rows.push(combined);
+                        }
+                    }
+                    let out_scope = out_scope_opt.unwrap_or(lscope);
+                    ltypes.extend(rtypes_opt.unwrap_or_default());
+                    Ok((out_rows, out_scope, ltypes))
+                }
+                _ => unreachable!(),
+            }
         }
         async fn join_step(self, mut t: OptMutTx<'_>, sp: JoinStep<'_>, lim: OptU, l: Rel) -> Res<Rel> {
+            if is_correlated_factor(sp.0) {
+                return Box::pin(self.exec_lateral_join(t, sp.1, l, sp.0, sp.2, lim)).await;
+            }
             let r = match self.load_r_fast_boxed(t.as_deref_mut(), sp, &l).await? {
                 Some(fast) => fast, None => { self.load_factor_boxed(t, (sp.0, sp.3, None, None)).await?.0 }
             }; exec_join(self.0, sp.1, l, r, sp.2, lim)
@@ -522,7 +946,9 @@ impl<'a> FromCtx<'a> {
                 where_conjuncts.retain(|c| !expr_has_subquery(c));
             }
             for extra in sel.from.iter().skip(1) {
-                if extra.joins.is_empty() && self.1.is_none()
+                if extra.joins.is_empty() && is_correlated_factor(&extra.relation) {
+                    l = Box::pin(self.exec_lateral_join(tx.as_deref_mut(), Jk::Inner, l, &extra.relation, None, None)).await?;
+                } else if extra.joins.is_empty() && self.1.is_none()
                     && let Some((rs, r_alias)) = self.0.base_table(tx.as_deref(), &extra.relation, self.3).await?
                 {
                     let r_scope = table_scope(&rs, r_alias.as_deref());
@@ -539,7 +965,7 @@ impl<'a> FromCtx<'a> {
         }
         async fn load_factor(self, mut tx: OptMutTx<'_>, inp: FactorIn<'_>) -> Res<FromOut> {
             let (factor, flt, early_lim, oh) = inp; let ctx = self.0; match factor {
-                Tf::Table { name, alias, .. } => {
+                Tf::Table { name, alias, index_directives, .. } => {
                     let alias_name = alias.as_ref().map(|a| ident_name(&a.name)); if let Some(info_tbl) = is_info_schema_name(ctx, name) {
                         let rel = load_information_schema_table(ctx, tx.as_deref(), &info_tbl, alias_name.as_deref()).await?;
                         return Ok((rel, false, false));
@@ -555,7 +981,9 @@ impl<'a> FromCtx<'a> {
                     // Persistent view definitions resolve their own base tables
                     // independently of the caller's temporary tables.
                     if ctx.view_depth == 0
-                        && let Some((ts, trows)) = crate::session::get_temp_table_qos(&eff_db, &tn, ctx.qos, tx.as_deref())? {
+                        && let Some((ts, mut trows)) = crate::session::get_temp_table_qos(&eff_db, &tn, ctx.qos, tx.as_deref())? {
+                        let _ = crate::planner::parse_and_validate_index_hints(&ts, index_directives)?;
+                        pad_char_rows_if_needed(&ts, &mut trows);
                         let (sc, types) = (table_scope(&ts, alias_name.as_deref()), table_col_types(&ts));
                         return Ok(((trows, sc, types), false, false));
                     }
@@ -565,17 +993,20 @@ impl<'a> FromCtx<'a> {
                     } else { ctx.table_arc_at(&eff_db, &tn, tx.as_deref()).await? }; if let Some(s) = table_opt {
                         ensure!(s.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
                         ctx.priv_check(&eff_db, Some(&s.name), P::Select)?; let eff_rel = alias_name.as_deref().unwrap_or(&s.name);
+                        let hints = crate::planner::parse_and_validate_index_hints(&s, index_directives)?;
                         let (scope, types) = (table_scope(&s, alias_name.as_deref()), table_col_types(&s));
                         let needed = self.2.and_then(|(st, ex)| collect_referenced_col_ids(&s, ex, st));
                         let filter_applied = flt.is_some_and(|f| !expr_has_subquery(f));
-                        let base_ap = cbo_ap(ctx, &s, (Some(eff_rel), flt, needed.as_ref())).await.path;
+                        let base_ap = cbo_ap_with_hints(ctx, &s, (Some(eff_rel), flt, needed.as_ref()), hints.as_ref()).await.path;
                         let (ap, rev, osat, eff_lim) = if let Some((oe, lim_cap, ref shadow)) = oh && (flt.is_none() || filter_applied)
                         {
-                            let (ca, r, sat) = ordered_ap(&s, &scope, base_ap, (Some(oe), shadow, lim_cap.is_some()));
+                            let (ca, r, sat) = ordered_ap_with_hints(&s, &scope, base_ap, (Some(oe), shadow, lim_cap.is_some()), hints.as_ref());
                             (ca, r, sat, if sat { lim_cap } else { early_lim })
                         } else { (base_ap, false, false, early_lim) };
                         let so = ScanCtx::new(ctx, &s, (eff_lock, needed.as_ref(), &scope, flt, eff_lim));
-                        let rows = Box::pin(so.by_ap(tx, &ap, rev)).await?; return Ok(((rows, scope, types), filter_applied, osat));
+                        let mut rows = Box::pin(so.by_ap(tx, &ap, rev)).await?;
+                        pad_char_rows_if_needed(&s, &mut rows);
+                        return Ok(((rows, scope, types), filter_applied, osat));
                     }
                     if let Some(view) = ctx.view_at(&eff_db, &tn, tx.as_deref()).await? {
                         ctx.priv_check(&eff_db, Some(&view.name), P::Select)?;
@@ -587,7 +1018,17 @@ impl<'a> FromCtx<'a> {
                         ensure!(al == 0 || al == cl, sem_err!("view '{}' column list count ({al}) != query column count ({cl})", view.name));
                         return Ok(finish_sq_factor(qout, Some(alias_name.unwrap_or(tn)), &view.columns));
                     }
+                    // Virtual 1-row MySQL `DUAL` table (only when no real table/view/temp/CTE named `dual` exists).
+                    if name.0.len() == 1 && eq_ci(&tn, "DUAL") {
+                        return Ok(((vec![Vec::new()], Scope::default(), Vec::new()), false, false));
+                    }
                     Err(DbError::TableNotFound(tn))
+                }
+                Tf::JsonTable { json_expr, json_path, columns, alias } => {
+                    let (scope, types) = json_table_scope_and_types(columns, alias.as_ref())?;
+                    let doc_val = ctx.eval_mat(tx.as_deref(), json_expr, &[], &Scope::default(), self.3).await?;
+                    let rows = eval_json_table_rows(ctx, &doc_val, json_path, columns)?;
+                    Ok(((rows, scope, types), false, false))
                 }
                 Tf::Derived { subquery, alias,.. } => {
                     // Cloning the remaining AST can exhaust the stack before exec_query checks the limit.
@@ -656,7 +1097,7 @@ fns! {
     }
 }
 pub(super) type JoinKey = Vec<EqKey>;
-pub(super) type SideKeys = (Vec<Option<JoinKey>>, bool, bool, bool);
+pub(super) type SideKeys = (Vec<Option<JoinKey>>, bool, bool, bool, bool);
 pub(super) type KeyExtract<'a> = (&'a [Row], &'a [JoinEq<'a>], bool, &'a Scope, bool);
 fns! {
     pub(super) fn cmp_join_key(a: &[EqKey], b: &[EqKey]) -> Ord {
@@ -664,7 +1105,7 @@ fns! {
     }
     pub(super) fn extract_join_keys(ctx: &Ctx<'_>, k: KeyExtract<'_>) -> Res<Option<SideKeys>> {
         let (rows, eqs, is_left, scope, has_rest) = k;
-        let (mut keys, mut has_bytes, mut has_str, mut has_temporal) = (Vec::with_capacity(rows.len()), false, false, false);
+        let (mut keys, mut has_bytes, mut has_str, mut has_temporal, mut has_num) = (Vec::with_capacity(rows.len()), false, false, false, false);
         for (ri, r) in rows.iter().enumerate() {
             ctx.tick(ri)?; let (mut kv, mut has_null, mut kb) = (Vec::with_capacity(eqs.len()), false, 0u64); for &(ls, rs, col) in eqs {
                 let val_cow = match if is_left { ls } else { rs } {
@@ -673,7 +1114,8 @@ fns! {
                     },
                 }; let v = val_cow.as_ref(); ret_if!(matches!(v, D::Jsonb(_))); has_bytes |= matches!(v, D::Bytes(_));
                 has_str |= matches!(v, D::String(_) | D::Enum(_, _));
-                has_temporal |= matches!(v, D::Date(_) | D::Timestamp(_));
+                has_temporal |= matches!(v, D::Date(_) | D::Timestamp(_) | D::Time(_));
+                has_num |= matches!(v, D::Bool(_) | D::Int64(_) | D::UInt64(_) | D::Float64(_) | D::Decimal(_) | D::WideDecimal(_));
                 if v.is_null() { has_null = true; break; }
                 kb = kb.saturating_add(approx_row_bytes(std::slice::from_ref(v)));
                 kv.push(EqKey::from_datum(v, col));
@@ -681,7 +1123,7 @@ fns! {
             if !has_null { ctx.charge_mem(kb.saturating_add(32))?; }
             keys.push((!has_null).then_some(kv));
         }
-        Ok(Some((keys, has_bytes, has_str, has_temporal)))
+        Ok(Some((keys, has_bytes, has_str, has_temporal, has_num)))
     }
 }
 items! {
@@ -788,67 +1230,137 @@ fns! {
     pub(super) fn exec_join_using(ctx: &Ctx<'_>, kind: Jk, l: Rel, r: Rel, using_cols: &[ObjectName], lim: OptU) -> Res<Rel> {
         let ((lrows, ls, ltypes), (rrows, rs, rtypes)) = (l, r);
         let lw = ltypes.len();
-        let mut pairs: Vec<(usize, usize, Coll)> = Vec::with_capacity(using_cols.len());
-        let mut drop_r: Vec<usize> = Vec::with_capacity(using_cols.len());
+        let rw = rtypes.len();
+        let mut pairs: Vec<(usize, usize, Coll, String)> = Vec::with_capacity(using_cols.len());
+        let mut used_l: Vec<usize> = Vec::with_capacity(using_cols.len());
+        let mut used_r: Vec<usize> = Vec::with_capacity(using_cols.len());
         for u in using_cols {
             let cn = object_name_last(u);
             let li = ls.resolve(None, &cn)?;
             let ri = rs.resolve(None, &cn)?;
-            let lcol = ls.bindings.iter().find(|b| b.index == li).map_or(Coll::Utf8mb4Bin, |b| b.collation);
-            let rcol = rs.bindings.iter().find(|b| b.index == ri).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            let lcol = ls.bindings.iter().find(|b| b.index == li && !b.col_name.starts_with('\0')).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            let rcol = rs.bindings.iter().find(|b| b.index == ri && !b.col_name.starts_with('\0')).map_or(Coll::Utf8mb4Bin, |b| b.collation);
             let col = crate::expr::combine_collation(lcol, rcol);
-            pairs.push((li, ri, col));
-            if !drop_r.contains(&ri) { drop_r.push(ri); }
+            let canon = ls.bindings.iter().find(|b| b.index == li && !b.col_name.starts_with('\0')).map_or_else(|| cn.clone(), |b| b.col_name.clone());
+            pairs.push((li, ri, col, canon));
+            if !used_l.contains(&li) { used_l.push(li); }
+            if !used_r.contains(&ri) { used_r.push(ri); }
         }
-        // Check whether any USING column contains cross-domain types whose SQL equality differs from EqKey.
+        // Output layout matching MySQL 8.0 standard JOIN ... USING:
+        // 1. Coalesced USING columns FIRST (indices 0..k)
+        // 2. Remaining non-USING left columns
+        // 3. Remaining non-USING right columns
+        // 4. Trailing raw left USING values + raw right USING values (for qualified `t1.col` / `t2.col`)
+        let mut out_types: Vec<Dt> = Vec::with_capacity(lw + rw + pairs.len());
+        let mut out_bindings: Vec<ColumnBinding> = Vec::with_capacity(ls.bindings.len() + rs.bindings.len() + pairs.len());
+        for (p_idx, &(li, _, col, ref canon)) in pairs.iter().enumerate() {
+            out_types.push(ltypes[li].clone());
+            out_bindings.push(col_bind(None, canon.clone(), p_idx, col));
+        }
+        let mut l_non_using: Vec<usize> = Vec::with_capacity(lw);
+        let mut l_slot_map = vec![0usize; lw];
+        for i in 0..lw {
+            if !used_l.contains(&i) {
+                l_slot_map[i] = out_types.len();
+                out_types.push(ltypes[i].clone());
+                l_non_using.push(i);
+            }
+        }
+        let mut r_non_using: Vec<usize> = Vec::with_capacity(rw);
+        let mut r_slot_map = vec![0usize; rw];
+        for i in 0..rw {
+            if !used_r.contains(&i) {
+                r_slot_map[i] = out_types.len();
+                out_types.push(rtypes[i].clone());
+                r_non_using.push(i);
+            }
+        }
+        for &li in &used_l {
+            l_slot_map[li] = out_types.len();
+            out_types.push(ltypes[li].clone());
+        }
+        for &ri in &used_r {
+            r_slot_map[ri] = out_types.len();
+            out_types.push(rtypes[ri].clone());
+        }
+        for mut b in ls.bindings {
+            let orig_idx = b.index;
+            b.index = l_slot_map[orig_idx];
+            if used_l.contains(&orig_idx) {
+                if b.table_alias.is_some() {
+                    if !b.col_name.starts_with('\0') {
+                        b.col_name = format!("\0{}", b.col_name);
+                    }
+                    out_bindings.push(b);
+                }
+            } else {
+                out_bindings.push(b);
+            }
+        }
+        for mut b in rs.bindings {
+            let orig_idx = b.index;
+            b.index = r_slot_map[orig_idx];
+            if used_r.contains(&orig_idx) {
+                if b.table_alias.is_some() {
+                    if !b.col_name.starts_with('\0') {
+                        b.col_name = format!("\0{}", b.col_name);
+                    }
+                    out_bindings.push(b);
+                }
+            } else {
+                out_bindings.push(b);
+            }
+        }
         let mut col_flags = vec![0u8; pairs.len()];
-        let colls: Vec<Coll> = pairs.iter().map(|&(_, _, c)| c).collect();
+        let colls: Vec<Coll> = pairs.iter().map(|&(_, _, c, _)| c).collect();
         let mut exact_scan = false;
         let mut scratch_k: Vec<D> = Vec::with_capacity(pairs.len());
         for (ri_idx, rr) in rrows.iter().enumerate() {
             ctx.tick(ri_idx)?;
             scratch_k.clear();
-            for &(_, ri, _) in &pairs { scratch_k.push(rr[ri].clone()); }
+            for &(_, ri, _, _) in &pairs { scratch_k.push(rr[ri].clone()); }
             if update_exact_col_flags(&scratch_k, &colls, &mut col_flags) { exact_scan = true; break; }
         }
         if !exact_scan {
             for (li_idx, lr) in lrows.iter().enumerate() {
                 ctx.tick(li_idx)?;
                 scratch_k.clear();
-                for &(li, _, _) in &pairs { scratch_k.push(lr[li].clone()); }
+                for &(li, _, _, _) in &pairs { scratch_k.push(lr[li].clone()); }
                 if update_exact_col_flags(&scratch_k, &colls, &mut col_flags) { exact_scan = true; break; }
             }
         }
-        // Build synthetic equi-join ON condition over combined scope using column indices directly
+        let out_w = out_types.len();
         let mut joined_rows = Vec::new();
         let mut r_matched = vec![false; usize::from(kind.preserves_right()) * rrows.len()];
-        let mk_out = |lr: &[D], rr: &[D], coalesce_from_r: bool| -> Row {
-            let mut row = Vec::with_capacity(lw + rtypes.len() - drop_r.len());
-            row.extend_from_slice(lr);
-            if coalesce_from_r {
-                for &(li, ri, _) in &pairs {
-                    if row[li].is_null() { row[li] = rr[ri].clone(); }
+        let mk_out = |lr: &[D], rr: &[D]| -> Row {
+            let mut row = Vec::with_capacity(out_w);
+            for &(li, ri, _, _) in &pairs {
+                if !lr[li].is_null() {
+                    row.push(lr[li].clone());
+                } else {
+                    row.push(rr[ri].clone());
                 }
             }
-            for (i, v) in rr.iter().enumerate() {
-                if !drop_r.contains(&i) { row.push(v.clone()); }
-            }
+            for &i in &l_non_using { row.push(lr[i].clone()); }
+            for &i in &r_non_using { row.push(rr[i].clone()); }
+            for &li in &used_l { row.push(lr[li].clone()); }
+            for &ri in &used_r { row.push(rr[ri].clone()); }
             row
         };
         let null_l = vec![D::Null; lw];
-        let null_r = vec![D::Null; rtypes.len()];
+        let null_r = vec![D::Null; rw];
         if exact_scan {
             for (li_idx, lr) in lrows.iter().enumerate() {
                 ctx.tick(li_idx)?;
                 if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
                 let mut matched = false;
-                let has_null = pairs.iter().any(|&(li, _, _)| lr[li].is_null());
+                let has_null = pairs.iter().any(|&(li, _, _, _)| lr[li].is_null());
                 if !has_null {
                     for (ri_idx, rr) in rrows.iter().enumerate() {
                         ctx.tick(ri_idx)?;
-                        let exact = pairs.iter().all(|&(li, ri, c)| !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
+                        let exact = pairs.iter().all(|&(li, ri, c, _)| !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
                         if exact {
-                            let row = mk_out(lr, rr, false);
+                            let row = mk_out(lr, rr);
                             ctx.charge_row(&row)?;
                             joined_rows.push(row);
                             matched = true;
@@ -858,7 +1370,7 @@ fns! {
                     }
                 }
                 if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
-                    let row = mk_out(lr, &null_r, false);
+                    let row = mk_out(lr, &null_r);
                     ctx.charge_row(&row)?;
                     joined_rows.push(row);
                 }
@@ -872,8 +1384,8 @@ fns! {
                 }
                 Some(ks)
             };
-            let l_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(li, _, c)| (li, c)).collect();
-            let r_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(_, ri, c)| (ri, c)).collect();
+            let l_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(li, _, c, _)| (li, c)).collect();
+            let r_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(_, ri, c, _)| (ri, c)).collect();
             let mut ht: HashMap<Vec<EqKey>, Vec<usize>> = HashMap::with_capacity(rrows.len().min(4096));
             for (ri_idx, rr) in rrows.iter().enumerate() {
                 ctx.tick(ri_idx)?;
@@ -896,9 +1408,9 @@ fns! {
                     for (ci_idx, &ri_idx) in cands.iter().enumerate() {
                         ctx.tick(ci_idx)?;
                         let rr = &rrows[ri_idx];
-                        let exact = pairs.iter().all(|&(li, ri, c)| !lr[li].is_null() && !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
+                        let exact = pairs.iter().all(|&(li, ri, c, _)| !lr[li].is_null() && !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
                         if exact {
-                            let row = mk_out(lr, rr, false);
+                            let row = mk_out(lr, rr);
                             ctx.charge_row(&row)?;
                             joined_rows.push(row);
                             matched = true;
@@ -908,7 +1420,7 @@ fns! {
                     }
                 }
                 if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
-                    let row = mk_out(lr, &null_r, false);
+                    let row = mk_out(lr, &null_r);
                     ctx.charge_row(&row)?;
                     joined_rows.push(row);
                 }
@@ -918,26 +1430,10 @@ fns! {
             for (ri_idx, rr) in rrows.iter().enumerate() {
                 if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
                 if !r_matched[ri_idx] {
-                    let row = mk_out(&null_l, rr, true);
+                    let row = mk_out(&null_l, rr);
                     ctx.charge_row(&row)?;
                     joined_rows.push(row);
                 }
-            }
-        }
-        // Build combined scope without duplicating dropped USING columns in output
-        let mut out_bindings = ls.bindings;
-        let mut out_types = ltypes;
-        let mut r_index_map = vec![0usize; rtypes.len()];
-        for (i, ty) in rtypes.into_iter().enumerate() {
-            if !drop_r.contains(&i) {
-                r_index_map[i] = out_types.len();
-                out_types.push(ty);
-            }
-        }
-        for mut b in rs.bindings {
-            if !drop_r.contains(&b.index) {
-                b.index = r_index_map[b.index];
-                out_bindings.push(b);
             }
         }
         Ok((joined_rows, Scope { bindings: out_bindings }, out_types))
@@ -953,10 +1449,10 @@ fns! {
             out_opt = Some(out);
         } else if let Some(on_e) = on {
             let mut sp = (Vec::new(), Vec::new()); split_join_equi(on_e, ((&ltypes, &ls), (&rtypes, &rs)), &cs, &mut sp);
-            let (eqs, rest) = sp; if !eqs.is_empty() && let Some((lkeys, lb, ls_str, lt)) =
-                    extract_join_keys(ctx, (&lrows, &eqs, true, &ls, !rest.is_empty()))? && let Some((rkeys, rb, rs_str, rt)) =
+            let (eqs, rest) = sp; if !eqs.is_empty() && let Some((lkeys, lb, ls_str, lt, lnum)) =
+                    extract_join_keys(ctx, (&lrows, &eqs, true, &ls, !rest.is_empty()))? && let Some((rkeys, rb, rs_str, rt, rnum)) =
                     extract_join_keys(ctx, (&rrows, &eqs, false, &rs, !rest.is_empty()))?
-                    && !((lb && rs_str) || (rb && ls_str) || (lt && rs_str) || (rt && ls_str))
+                    && !((lb && (rs_str || rt)) || (rb && (ls_str || lt)) || (lt && rs_str) || (rt && ls_str) || (lnum && rs_str) || (rnum && ls_str))
             {
                 let is_sorted = |ks: &[Option<JoinKey>]| {
                     ks.iter().flatten().is_sorted_by(|a, b| cmp_join_key(a.as_slice(), b.as_slice()) != Ord::Greater)
