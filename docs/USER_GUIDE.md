@@ -2,7 +2,7 @@
 
 **中文版** | [English](USER_GUIDE_EN.md)
 
-> **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 与 JSONB 数据库，零外部协调器（无 etcd），同一二进制支持**单机模式（`standalone` / `primary`）**与**原生 Multi-Raft 分布式集群模式（`server` / `cluster`）**。底层以对象存储（S3 / GCS / Azure / OSS / R2 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久与灾备层，原生支持水平分区表（`HASH` / `KEY` / `RANGE`）、跨分片 Percolator 2PC 与 Async Commit 强一致事务、全局二级/唯一索引、透明分布式 SQL、JSONB 倒排索引、时间点恢复（PITR）与多语言零依赖 SDK。
+> **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 与 JSONB 数据库，零外部协调器（无 etcd），同一二进制支持**单机模式（`standalone` / `primary`）**与**原生 Multi-Raft 分布式集群模式（`server` / `cluster`）**。底层以对象存储（S3 / GCS / Azure / OSS / R2 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久与灾备层，原生支持水平分区表（`HASH` / `KEY` / `RANGE` / `RANGE COLUMNS` / `LIST`）、跨分片 Percolator 2PC 与 Async Commit 强一致事务、分布式行锁、分区同位 `LOCAL` 二级索引、透明分布式 SQL、JSONB 倒排索引、时间点恢复（PITR）与多语言零依赖 SDK。
 
 ---
 
@@ -42,7 +42,7 @@ flowchart LR
 | **`simpledb primary`** | 生产级单机服务，支持完整 `--config simpledb.json` 配置、二级磁盘缓存、外部审计外送、OpenTelemetry 追踪与 TLS/mTLS。 |
 | **`simpledb server`** | 原生 Multi-Raft 融合节点进程，内嵌 SQL 引擎、分布式规划与 Percolator 2PC 协调器、Meta Raft 组（目录/TSO/路由/GC/成员调度）与多个 Data Raft 组（本地 Raft Engine 持久化 + S3 备份）。 |
 | **`simpledb cluster`** | Multi-Raft 集群运维工具，涵盖清单校验（`validate-native`）、状态观测（`native-status`）、成员变更（`membership`）、历史水位管理（`gc-native`）、归档检查（`inspect-archive`）、退役（`retire-native`）与全簇 S3 重建（`restore-native`）。 |
-| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | 独立无状态 MySQL 线协议 v10 代理（支持 `mysql` CLI 及主流 MySQL 驱动、文本/二进制预处理协议、`caching_sha2_password`/TLS/RSA-OAEP、Native Multi-Raft `/v1/identity` 代次绑定与 `--require-native`、`/health`/`/ready`/`/metrics` 管理端口）。 |
+| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | 独立无状态 MySQL 线协议 v10 代理（统一汇报 `8.4.4-SimpleDB-...`，支持 `mysql` CLI、`mysqldump --single-transaction` 及主流驱动、`COM_STMT_PREPARE` 完整列元数据与表校验、`COM_STMT_FETCH` 服务端游标、`COM_CHANGE_USER`、`LOAD DATA LOCAL INFILE`、64 MiB `SDQ1` 二进制参数、完整 `ColumnDefinition41`、`caching_sha2_password`/TLS/RSA-OAEP、Native Multi-Raft `/v1/identity` 代次绑定与 `--require-native`、`/health`/`/ready`/`/metrics` 管理端口）。 |
 | **`simpledb pitr` / `wal-export`** | 单机对象存储卷的离线流式时间点恢复（按 LSN 或 RFC 3339 时间戳）与本地追加 WAL 导出工具。 |
 
 ### 存储 URI 规范（`--storage`）
@@ -226,18 +226,23 @@ CREATE TABLE employees (
 );
 ```
 
-- 支持 `CHECK` 约束与外键 `RESTRICT` / `NO ACTION` / `CASCADE` / `SET NULL` 递归级联。
-- 支持 `utf8mb4_bin`、`utf8mb4_general_ci`、`utf8mb4_unicode_ci` 与查询内显式 `COLLATE`。
+- 支持 `CHECK` 约束（含 `NOT ENFORCED`）与外键 `RESTRICT` / `NO ACTION` / `CASCADE` / `SET NULL` 递归级联（支持会话级 `SET FOREIGN_KEY_CHECKS=0` 临时跳过外键检查，并在子表外键列上自动建立非唯一 B-Tree 索引；`ON DELETE/UPDATE SET DEFAULT` 与跨分片外键会被明确拒绝）。
+- **字符集与排序规则（Collation）**：
+  - 新建表的文本与枚举列默认采用 `utf8mb4_general_ci`（`PAD SPACE`，大小写与重音不敏感）；已有表保留元数据中存储的排序规则。
+  - 支持完整的 **UCA 9.0.0** `utf8mb4_0900_ai_ci`（重音+大小写不敏感、`NO PAD`，如 `'e' = 'é'`、`'ß' = 'ss'`、`'a' <> 'a '`）、`utf8mb4_0900_as_ci` / `utf8mb4_0900_as_cs` / `utf8mb4_0900_bin`（`NO PAD`）；
+  - 支持 `utf8mb4_unicode_ci` / `utf8mb4_unicode_520_ci`（UCA 主权重重音+大小写不敏感、`PAD SPACE`）、`utf8mb4_bin`（大小写敏感、`PAD SPACE`）、`gbk_chinese_ci` / `gbk_bin`（中文排序，亦可用 `ORDER BY CONVERT(fileName USING gbk), id`）、`latin1_swedish_ci` / `latin1_general_ci` / `latin1_bin`、`ascii_general_ci` / `ascii_bin` 与 `binary`。
+  - 严格校验 `COLLATE` 与 `CHARACTER SET`：未知排序规则名报错 **errno `1273 (HY000)`**（不再静默回退），不兼容的显式排序规则混用报错 **errno `1267 (HY000)`**；表/列级 `DEFAULT CHARSET` 与 `COLLATE` 均校验兼容性。底层统一使用 UTF-8 编码存储。
+- **扩展数据类型**：
+  - `DECIMAL(p, s)` 支持精度最高 **65 位**、小数位最高 **30 位**（`DECIMAL(65, 30)`），裸 `DECIMAL` / `NUMERIC` / `DEC` / `FIXED` 按 MySQL 8.0/8.4 标准默认为 **`DECIMAL(10, 0)`**；通过 HTTP 传金额时可使用字符串或带类型十进制参数保留精度。
+  - `TIME(fsp)` 采用有符号微秒数值内部存储（严格范围 `±838:59:59.000000`，支持 `'D HH:MM:SS[.fsp]'`、半入舍入与 `TIME_TRUNCATE_FRACTIONAL`）及数值保序索引编码；`TIMESTAMP(fsp)` 遵循会话 `time_zone` 做 UTC 转换，而 `DATETIME(fsp)` 保持无时区墙钟语义；`DATE` 支持灵活格式（`YYYYMMDD`、`YYYY/MM/DD`）并校验 `1000-01-01..=9999-12-31`。
+  - 支持 `MEDIUMINT [UNSIGNED]`（24 位范围边界）、`BINARY(N)`（`0x00` 右填充）、`VARBINARY(N)`、`FLOAT`/`DOUBLE`/`DECIMAL UNSIGNED`、`*ZEROFILL`、`TINY`/`MEDIUM`/`LONG` `TEXT`/`BLOB` 以及全范围无符号整数（`BIGINT UNSIGNED` 最大 `18446744073709551615`），并拒绝 `FLOAT`/`DOUBLE` 的 `NaN`/`Infinity`。
+  - `ENUM('refused','completed')` 读回成员文本，索引与排序均按声明序号执行，严格模式拒绝未声明成员；`JSONB` 精确保留 `> i64::MAX` 的 `u64` 整数。
 
-新建表的文本和枚举列默认使用 MySQL 5.7 的 `utf8mb4_general_ci` 权重进行比较、唯一性检查和排序。标识符需要区分大小写时可显式声明 `COLLATE utf8mb4_bin`。已有表沿用元数据中保存的排序规则。中文列表可用 `ORDER BY CONVERT(fileName USING gbk), id`，其中 `id` 用来固定同权重文件名的分页顺序。MySQL 的 TINY、MEDIUM 和 LONG 文本及二进制大对象声明分别映射到 SimpleDB 的 TEXT 和 BLOB 存储类型。
-
-`ENUM('refused','completed')` 读回成员文本，按声明顺序排序，严格模式拒绝未声明的成员。`DECIMAL(p,s)` 支持最多 38 位有效数字；通过 HTTP 传金额时可使用字符串或带类型的十进制参数保留精度。无符号整数支持各自的完整范围，`BIGINT UNSIGNED` 最大为 `18446744073709551615`。
-
-`ON UPDATE CURRENT_TIMESTAMP(6)` 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。`UTC_TIMESTAMP(6)` 提供微秒精度。`ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` 同时调整旧行的列位置。批量插入时，`last_insert_id` 返回首个自动生成的 ID。
+`ON UPDATE CURRENT_TIMESTAMP(6)`（含 `NOW()`/`LOCALTIME`/`LOCALTIMESTAMP`）在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。`UTC_TIMESTAMP(6)` 提供微秒精度。`ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` 同时调整旧行的列位置。批量插入时，`last_insert_id` 返回首个自动生成的 ID；向 `AUTO_INCREMENT` 列显式插入 `0` 时按 MySQL 规则自动生成下一个序列值（启用 `NO_AUTO_VALUE_ON_ZERO` 时写入字面 `0`）。
 
 #### MySQL 字符集、索引升级和建表语句
 
-从 v1.9.2 起，可以在固定使用 `utf8mb4` 的 HTTP 连接上执行 `SET NAMES`。`SET NAMES utf8mb4` 和 `SET NAMES 'utf8mb4'` 均可用，不需要预先创建 SQL 会话。其他字符集会返回错误。下面的三个连接变量也可用 `SHOW VARIABLES` 查询。
+HTTP SQL 引擎与 MySQL Proxy 对 `SET NAMES` 行为保持一致：均支持 `utf8mb4`、`utf8`、`utf8mb3`、`latin1`、`ascii`、`binary`、`gbk`（及 `DEFAULT`），可附带可选 `COLLATE <collation>`（严格校验排序规则是否存在 `errno 1273` 以及是否与字符集兼容），未知字符集返回 `errno 1115`。下面的三个连接变量也可用 `SHOW VARIABLES` 查询。
 
 ```sql
 SET NAMES 'utf8mb4';
@@ -306,7 +311,7 @@ SELECT JSON_SCHEMA_VALIDATION_REPORT('{"type":"object","required":["id"]}', '{}'
 
 ### 5.3 在线非阻塞 `CREATE INDEX`
 
-普通单机非分区表的 `CREATE INDEX` 默认三阶段并发回填（`WriteOnly` 双写 → 分批 `Shared` 锁回填 → `Ready` 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 `X-DB-Async-DDL: true`，并通过 `GET /v1/admin/jobs/indexes` 查询回填进度。Multi-Raft 分区表需使用同步 DDL 或 `CREATE GLOBAL [UNIQUE] INDEX`（不走单机异步在线回填路径）。
+普通单机非分区表的 `CREATE INDEX` 默认三阶段并发回填（`WriteOnly` 双写 → 分批 `Shared` 锁回填 → `Ready` 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 `X-DB-Async-DDL: true`，并通过 `GET /v1/admin/jobs/indexes` 查询回填进度。Multi-Raft 分区表支持同步 `CREATE INDEX`（通过事务性 `Change::Rewrite` 回填分区同位 `LOCAL` 二级索引，不走单机异步回填路径）；遗留语法 `CREATE GLOBAL [UNIQUE] INDEX` 在原生 Multi-Raft 集群中未实现（执行将返回 `ERR 1235`）。
 
 ### 5.4 复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 `EXPLAIN`）
 
@@ -319,28 +324,45 @@ WITH RECURSIVE seq(n) AS (
 )
 SELECT * FROM seq;
 
--- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE / 滑动聚合帧）
+-- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE、时间 RANGE BETWEEN INTERVAL 帧及 STD*/VAR*/BIT_*/JSON_*AGG 窗口聚合）
 SELECT id, dept_id, salary,
        RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS dept_rank,
        SUM(salary) OVER (PARTITION BY dept_id ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_sum
 FROM employees;
 
--- 视图与触发器
+-- LATERAL 派生表与 MySQL 8.0 JSON_TABLE（支持 FOR ORDINALITY、PATH、EXISTS PATH、NESTED PATH、ON EMPTY/ON ERROR）
+SELECT jt.ord, jt.tag
+FROM JSON_TABLE('["rust","oltp"]', '$[*]' COLUMNS (
+  ord FOR ORDINALITY,
+  tag VARCHAR(32) PATH '$'
+)) AS jt;
+
+-- 视图与触发器（触发器支持 IF / ELSEIF / ELSE / END IF 与 SIGNAL SQLSTATE）
 CREATE OR REPLACE VIEW high_earners AS
   SELECT id, email, salary FROM employees WHERE salary >= 20000;
 
-CREATE TRIGGER trg_audit_emp AFTER INSERT ON employees
+CREATE TRIGGER trg_audit_emp BEFORE INSERT ON employees
 FOR EACH ROW
+BEGIN
+  IF NEW.salary <= 0 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'salary must be positive';
+  END IF;
   INSERT INTO audit_log (msg) VALUES (NEW.email);
+END;
 
--- 执行计划（表格格式与 JSON 格式）
+-- 标准 12 列 MySQL EXPLAIN（同时支持 EXPLAIN INSERT/UPDATE/DELETE 及 FORMAT=JSON / FORMAT=TREE）
 EXPLAIN SELECT * FROM employees WHERE dept_id = 1;
 EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1;
 ```
 
-### 5.5 显式交互式事务与嵌套 `SAVEPOINT`
+### 5.5 显式交互式事务、锁语义与嵌套 `SAVEPOINT`
 
-交互式事务支持 `RepeatableRead`（默认）、`StrictSnapshot` 等隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 `SAVEPOINT`：
+交互式事务支持 `ReadCommitted`、`RepeatableRead`（默认）与 `StrictSnapshot` 三种隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 `SAVEPOINT`（自动提交模式下 `SAVEPOINT`/`RELEASE SAVEPOINT` 按 MySQL 语义视为空操作）：
+
+- **明确拒绝 `SERIALIZABLE`**：执行 `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` 会明确返回 **`ERR 1235 (42000)`**，绝不静默降级为快照隔离（SI），避免误导应用产生写偏斜（Write Skew）。
+- **分布式行锁与跨节点冲突基线**：单机与原生 Multi-Raft 集群统一支持 `SELECT ... FOR UPDATE`、`FOR SHARE`、`LOCK IN SHARE MODE`、`NOWAIT` 与 `SKIP LOCKED`（在 Multi-Raft 中由键所属 **Data Raft 组 Leader** 统一协调，支持会话级 `SET innodb_lock_wait_timeout`，默认 5 秒）。跨节点提交 `Plan` 携带逐键冲突基线，保证 `READ COMMITTED` 与 `REPEATABLE READ + FOR UPDATE` 均按正确基线校验，不因并发写其他版本误报 `1020`。
+- **`REPEATABLE READ` 与 InnoDB 当前读语义差异**：在 `REPEATABLE READ` 下，普通非锁定 `SELECT` 读取事务起始快照，显式锁定读读取最新已提交版本；若未先加行锁就对同一行发起并发 `UPDATE`/`DELETE`，SimpleDB 按 MVCC 首次提交者胜出返回 **`ERR 1020 (40001)`**（不同于 InnoDB 的隐式当前读与间隙锁）。对热点并发写建议先执行 `SELECT ... FOR UPDATE` 或使用 `READ COMMITTED`，并在应用重试逻辑中同时处理 `1020`、`1213` 与 `1205`。
+- **死锁全事务回滚（InnoDB 语义）**：当交互式事务中途发生死锁（`ERR 1213`）时，SQL 引擎与 MySQL Proxy 均会**立即回滚并终止整个事务**（清除 `SERVER_STATUS_IN_TRANS`），确保死锁之前的未提交写入不会被意外提交。
 
 ```sql
 -- 通过 /v1/tx/begin 获取 tx_id 后，携带 X-Tx-Id 执行：
@@ -362,19 +384,19 @@ RELEASE SAVEPOINT sp1;
 
 若持久表上的触发器在联表写入期间修改了同一语句使用的临时表，整条语句会回滚并返回 1235。一次联表写入也不能用多个目标别名修改同一张临时表。
 
-临时表不支持 `ALTER TABLE`、创建或删除索引、重命名索引、创建触发器和显式 `ANALYZE TABLE`。这些操作返回 1235，保留同名持久表。单独的 `RENAME TABLE` 按 MySQL 语义操作持久表。若 `/v1/tx/batch` 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。
+临时表支持原子 `ALTER TABLE` 以及 `CREATE INDEX`、`DROP INDEX` 与 `RENAME INDEX`（校验现有行的唯一性并在出错时整体回滚）；不支持在临时表上创建触发器和显式 `ANALYZE TABLE`（这些操作返回 1235，保留同名持久表）。单独的 `RENAME TABLE` 按 MySQL 语义操作持久表。若 `/v1/tx/batch` 在清空临时表后失败，会恢复清空前的行和自增序列。批次内在首次清空前已成功分配的 ID 仍然消耗。
 
-跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头。`GET_LOCK('publish',0)` 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 `RELEASE_LOCK('publish')`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
+跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头（经由 MySQL Proxy 时自动绑定当前连接会话）。`GET_LOCK(name, timeout)` 支持 `timeout = 0`（非阻塞尝试）、`timeout > 0`（异步阻塞等待直至获取或超时）以及负超时（封顶 300 秒），并配套提供 `IS_FREE_LOCK(name)`、`IS_USED_LOCK(name)`、`RELEASE_LOCK(name)` 与 `RELEASE_ALL_LOCKS()`。同会话可重入获取，重复获取需要对应次数的 `RELEASE_LOCK`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 或断开 MySQL 连接可释放该会话的全部锁。命名锁目前为当前服务节点会话内状态，会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
 
 #### MySQL 备份恢复、清表和监控
 
 从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 `simpledb-cli` 一起升级到 v1.9.1 或更高版本。
 
-`SELECT VERSION()` 与 `SHOW VARIABLES LIKE 'version'` 返回相同的版本字符串，包含 SimpleDB 产品名和构建版本。
+`SELECT VERSION()`（无论是否带 `FROM` 表或 `FROM DUAL`）、`SHOW VARIABLES LIKE 'version'` 以及 HTTP `/v1/query` 在 MySQL Proxy 与 SQL 引擎两端均已统一返回 `8.4.4-SimpleDB-<version>` 版本串。
 
-`TRUNCATE [TABLE] logs` 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。
+`TRUNCATE [TABLE] logs` 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。当 `FOREIGN_KEY_CHECKS=1` 且其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。
 
-已有 SQL 备份可用新版 CLI 原样导入空的目标库。示例文件 `backup.sql` 包含以下内容。
+已有 SQL 备份可用新版 CLI 原样导入空的目标库，或直接经由 `simpledb-mysql-proxy` 使用 `mysqldump --single-transaction` 导出与 `mysql` 导入。在无持锁状态下执行 `UNLOCK TABLES` 为空操作，不会误提交活动快照事务（保障 `mysqldump --single-transaction` 的 `SAVEPOINT` 正常生效）。示例文件 `backup.sql` 包含以下内容。
 
 ```sql
 CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
@@ -393,7 +415,7 @@ simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --
 - 自行通过 HTTP 恢复时，同一会话用独立的 `/v1/query` 请求执行 `LOCK TABLES` 和 `UNLOCK TABLES`，两者均放在交互事务和 `/v1/tx/batch` 之外。每次请求都带 `X-DB-Session-ID`，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。
 - 锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前服务节点，节点切换或重启后不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一节点。
 
-`SHOW TABLE STATUS [LIKE 'logs']` 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 `max_scan_rows` 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。
+`SHOW TABLE STATUS [LIKE 'logs' | WHERE ...]` 返回标准 MySQL 8.0/8.4 18 列结构，分页扫描当前可见的键值对（包括事务自己的写入）。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 `LIKE` 或 `WHERE` 缩小范围。单表行数超出 `max_scan_rows` 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。
 
 | 字段 | 计算口径 |
 |---|---|
@@ -422,26 +444,67 @@ UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.d
 DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
 INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
 
--- 4. 在线 ALTER TABLE（含只升不降 AUTO_INCREMENT 水位设置）与 RENAME TABLE
+-- 4. 在线 ALTER TABLE（支持 ALGORITHM/LOCK/CONVERT TO CHARSET/INVISIBLE INDEX/AUTO_INCREMENT 调高或调低至 MAX+1）与 RENAME TABLE
 ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
 ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE employees AUTO_INCREMENT = 1001;
+ALTER TABLE employees ALTER INDEX idx_dept INVISIBLE;
 ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
 ALTER TABLE employees RENAME TO staff;
 
--- 5. INFORMATION_SCHEMA、SHOW 视图与 SQL Prepared Statement
+-- 5. INFORMATION_SCHEMA、SHOW 视图与会话级 SQL Prepared Statement（支持 @user_var）
 SELECT TABLE_NAME, TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'default';
 SHOW INDEX FROM staff;
 SHOW TABLE STATUS LIKE 'st%';
+SHOW FULL COLUMNS FROM staff;
 DESCRIBE staff;
 
+SET @target_id = 99;
 PREPARE find_staff FROM 'SELECT id, email FROM staff WHERE id = ?';
-EXECUTE find_staff USING 99;
+EXECUTE find_staff USING @target_id;
 DEALLOCATE PREPARE find_staff;
 
--- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）
-SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
+-- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）与索引提示
+SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff USE INDEX (idx_dept_v2);
 ```
+
+### 5.7 MySQL 8.0 / 8.4 兼容矩阵
+
+SimpleDB 统一对外汇报 `8.4.4-SimpleDB-<version>`，在 SQL 方言、元数据与 MySQL v10 线协议代理三层提供以下核心兼容能力：
+
+#### 1. SQL 方言、表达式求值与 DDL 兼容
+- **MySQL 8.0/8.4 隐式转换与求值语义**：字符串与数值比较自动按数值语义求值（`'123' = 123` 为 `1`、`'0' < 100` 为 `1`）；字符串布尔语义与 MySQL 一致；`||` 默认作为逻辑 `OR`（启用 `PIPES_AS_CONCAT` 或 `ANSI` `sql_mode` 时为字符串拼接）；`1 / 0`、`1 % 0`、`1 DIV 0` 默认返回 `NULL` 且整数除法返回精确 `DECIMAL`；`UPDATE` 与 `INSERT ... ON DUPLICATE KEY UPDATE`（含 `AS new(...)` 行别名与逗号多表 `UPDATE`）严格按 MySQL **从左到右**顺序求值。
+- **类型转换、默认值与虚拟表**：完整支持 `CONVERT(expr, type)` 与 `CONVERT(expr USING charset)`、`CAST(str AS CHAR(N))` 截断、DML 中的 `DEFAULT` 与 `DEFAULT(col)`（`VALUES(DEFAULT)`、`SET col = DEFAULT`、`INSERT INTO t () VALUES ()`）、以及虚拟 `DUAL` 表（`SELECT ... FROM DUAL`）。
+- **扩展 DDL**：`ALTER TABLE` 支持 `ALGORITHM=`、`LOCK=`、表选项（`ENGINE`/`COMMENT`/`CHARSET`/`COLLATE`）、`CONVERT TO CHARACTER SET`、`ALTER INDEX ... VISIBLE|INVISIBLE`、`DISABLE/ENABLE KEYS`、`ADD/DROP/TRUNCATE PARTITION`，以及临时表上的原子 `ALTER TABLE` 与索引 DDL。支持 `PARTITION BY LIST [COLUMNS]`、多列 `RANGE COLUMNS`、`RANGE (YEAR()/TO_DAYS()/UNIX_TIMESTAMP())` 与分区表 `AUTO_INCREMENT`。
+- **扩展查询与内置函数**：支持 `LATERAL` 派生表、`JSON_TABLE`、`JOIN ... USING`、行构造标量子查询、`USE`/`FORCE`/`IGNORE INDEX`、`ONLY_FULL_GROUP_BY`（含 `ANY_VALUE()`）、时间 `RANGE BETWEEN INTERVAL` 窗口帧、触发器 `IF`/`ELSEIF`/`ELSE` 与 `SIGNAL SQLSTATE`，以及完整 MySQL 8.0/8.4 常用内置函数：`TIMESTAMPADD`、`CONVERT_TZ`、`TO_DAYS`/`FROM_DAYS`/`TO_SECONDS`、`ADDTIME`/`SUBTIME`/`TIMEDIFF`、`YEARWEEK`/`WEEKOFYEAR`/`DAYNAME`/`MONTHNAME`/`MAKEDATE`/`MAKETIME`/`TIME_FORMAT`、`IS_UUID`/`UUID_TO_BIN`/`BIN_TO_UUID`、`AES_ENCRYPT`/`AES_DECRYPT`/`RANDOM_BYTES`、`BIT_AND`/`BIT_OR`/`BIT_XOR`、`JSON_ARRAY_INSERT`/`JSON_STORAGE_SIZE`、`FORMAT`/`MID`/`INSERT`/`OCTET_LENGTH`/`BIT_LENGTH`/`BIN`/`OCT`/`CONV`/`COT`/`BIT_COUNT`、`INET_ATON`/`INET_NTOA`/`INET6_ATON`/`INET6_NTOA`/`IS_IPV4`/`IS_IPV6`/`IS_IPV4_COMPAT`/`IS_IPV4_MAPPED`、`CHARSET`/`COLLATION`/`COERCIBILITY`、`USER`/`CURRENT_USER`/`CONNECTION_ID`/`ROW_COUNT`、`GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK`/`RELEASE_ALL_LOCKS` 等。
+
+#### 2. `INFORMATION_SCHEMA` 与 `SHOW` 精确元数据
+- **24 张标准 MySQL 8.0/8.4 `INFORMATION_SCHEMA` 表（另加 SimpleDB 扩展表 `STATEMENT_STATS`，共 25 张）**：
+  - 19 张实时表：`TABLES`（21 列）、`COLUMNS`（22 列）、`STATISTICS`（18 列）、`TABLE_CONSTRAINTS`（7 列）、`KEY_COLUMN_USAGE`（12 列）、`REFERENTIAL_CONSTRAINTS`（11 列）、`SCHEMATA`（6 列，含 `information_schema`）、`VIEWS`（10 列）、`TRIGGERS`（22 列）、`ENGINES`（6 列）、`CHECK_CONSTRAINTS`（4 列）、`PROCESSLIST`（8 列）、`PARTITIONS`（25 列）、`CHARACTER_SETS`（4 列）、`COLLATIONS`（7 列）、`COLLATION_CHARACTER_SET_APPLICABILITY`（2 列）、`USER_PRIVILEGES`（4 列）、`SCHEMA_PRIVILEGES`（5 列）、`TABLE_PRIVILEGES`（6 列）；
+  - 5 张标准 0 行兼容结构表（确保驱动、GUI 与 `mysqldump` 探查不报 `1146`）：`ROUTINES`、`PARAMETERS`、`EVENTS`、`FILES`、`COLUMN_STATISTICS`；
+  - 另提供 SimpleDB SQL 摘要监控表 `INFORMATION_SCHEMA.STATEMENT_STATS`。
+- **标准 MySQL 8.0/8.4 `SHOW` 结构**：`SHOW FULL COLUMNS`（9 列）、`SHOW INDEX`（15 列，支持 `WHERE`）、`SHOW TABLE STATUS`（18 列，支持 `LIKE`/`WHERE`）、`SHOW COLLATION`（7 列，含 MySQL 标准 `Id` 与 `Pad_attribute`）、`SHOW CHARACTER SET` / `SHOW CHARSET`（4 列）、`SHOW CREATE VIEW`（4 列）、`SHOW TRIGGERS`（11 列，支持 `WHERE`）、`SHOW CREATE TRIGGER`（7 列）、`SHOW PROCESSLIST`（8 列）、`SHOW DATABASES`（含 `information_schema`）、`SHOW GRANTS`、`SHOW WARNINGS` / `SHOW ERRORS` / `SHOW COUNT(*) WARNINGS|ERRORS`、`SHOW PROCEDURE|FUNCTION STATUS`（11 列，0 行）、`SHOW EVENTS`（15 列，0 行）、`SHOW VARIABLES` 与 `SHOW STATUS`。
+
+#### 3. MySQL 线协议 v10 Proxy 能力（`simpledb-mysql-proxy`）
+- **预处理语句与元数据**：`COM_STMT_PREPARE` 调用上游描述接口，在准备阶段校验表存在性（缺表即报 `1146`）并返回真实列数与丰富 `ColumnDefinition41` 元数据（含 `table`、`org_table`、`org_name`、`NOT_NULL`/`PRI_KEY`/`AUTO_INCREMENT`/`ENUM`/`BINARY` 标志位及排序规则 ID）；支持 `COM_STMT_FETCH` 服务端只读游标（桥接 `/v1/query/stream`）与 `COM_CHANGE_USER`。
+- **大数据与导入导出**：支持 `LOAD DATA LOCAL INFILE` 流式导入；通过 `SDQ1` 紧凑二进制协议上传参数消除 2 倍十六进制膨胀，干净支持 64 MiB 二进制 BLOB 参数（超限规范返回 `1153/08S01`）；完整支持 `mysqldump --single-transaction`（配合 Native `/v1/dump/sessions` 支持分区表快照导出）。
+- **会话行为与安全语义**：遵循握手 `CLIENT_FOUND_ROWS` 区分匹配行数与变更行数；端到端透传 `SET FOREIGN_KEY_CHECKS=0`、`SET time_zone`（严格校验 errno `1298`，`TIMESTAMP` 按时区换算而 `DATETIME` 保持无时区）、`SET innodb_lock_wait_timeout`、`SET group_concat_max_len` 与上游求值的 `@user_var`；拒绝 `SET GLOBAL`（`1227`）、`SET unique_checks=0`（`1235`）与未知系统变量（`1193`）；透传真实 `warning_count` 与 `SHOW WARNINGS`；语法错误的 DDL 不会在解析前误提交未决 DML。
+
+### 5.8 云原生边界与明确不支持的特性（Cloud-Native Non-Goals）
+
+为保持云原生多租户 Multi-Raft + 对象存储 LSM + OIDC/RBAC 架构的简洁性、高吞吐与安全隔离，SimpleDB **刻意不支持**以下传统单机 MySQL 机制，并提供对应的云原生替代方案：
+
+| 明确不支持的特性 | 架构原因 / 行为 | SimpleDB 云原生替代方案 |
+|---|---|---|
+| **MySQL 物理 Binlog 复制协议**（`COM_BINLOG_DUMP*`、GTID 复制、`SHOW MASTER/REPLICA STATUS`） | 单一全局物理 Binlog 与多组 Multi-Raft + S3 LSM 架构冲突 | 高可用由 **Native Multi-Raft** 保障；灾备由 **S3 `balanced`/`strict` 归档与 `restore-native`** 承担 |
+| **InnoDB Gap Lock / Next-Key Lock** | 分布式范围间隙锁严重损害 Multi-Raft + LSM 写吞吐与扩展性 | MVCC 快照读 + Data-group Raft Leader 协调的点行锁（`FOR UPDATE`/`FOR SHARE`/`NOWAIT`/`SKIP LOCKED`） |
+| **`SERIALIZABLE` 隔离级别** | 明确返回 **`ERR 1235`** 拒绝，不静默回退为 SI（防止写偏斜误判） | 使用 `REPEATABLE READ`（默认）、`READ COMMITTED` 或 `StrictSnapshot` |
+| **存储过程、存储函数与事件调度**（`CREATE PROCEDURE`/`FUNCTION`/`EVENT`、`CALL`） | 有状态过程式 VM 与云原生无状态计算及多租户隔离边界冲突（对应 `I_S`/`SHOW` 返回 0 行兼容结构） | 应用层编排 / Kubernetes CronJob + 触发器（支持 `IF`/`ELSEIF`/`ELSE` 与 `SIGNAL`）与内置函数 |
+| **服务端本地文件访问与 DoS 函数**（非 `LOCAL` 的 `LOAD DATA INFILE`、`INTO OUTFILE`、`LOAD_FILE()`、`BENCHMARK()`） | 多租户云数据库的严重越权读写与 CPU DoS 风险 | 客户端 **`LOAD DATA LOCAL INFILE`**、对象存储（OpenDAL）或 `simpledb-cli dump/load` |
+| **`XA` 外部分布式事务与 `FLUSH TABLES WITH READ LOCK`（FTWRL）** | 长持有跨系统 2PC 锁与全局写冻结破坏 Multi-Raft 租约与多租户 SLA | 内置跨分片 **Percolator 2PC / Async Commit**、应用层 Outbox/Saga、MVCC 一致性快照与 `/v1/dump/sessions` |
+| **可写 `mysql.*` 系统表与 `'user'@'host'` 主机 ACL** | 传统单机静态授权模型与多租户零信任管控不匹配 | 多租户 **REST API Key + 库/表级 RBAC + OIDC/JWT SSO**（SQL 侧提供只读 `SHOW GRANTS` 与 `I_S.*_PRIVILEGES`） |
+| **完整 `performance_schema` 与 `sys` 库** | 重型 InnoDB 内部观测表 | **Prometheus `/v1/metrics`**、**OpenTelemetry Tracing**、`/v1/admin/diagnostics/*` 与 `INFORMATION_SCHEMA.STATEMENT_STATS` |
+| **空间类型（`SPATIAL`/`GEOMETRY`）、复合子分区（`SUBPARTITION`）、跨分片外键、零日期（`0000-00-00`）与非 UTF-8 磁盘编码** | 维护与分布式一致代价极高或已被 MySQL 8.4 严格模式弃用 | `HASH`/`KEY`/`RANGE`/`RANGE COLUMNS`/`LIST` 单层分区、非分区表外键、标准 `DATE`（`1000-01-01..=9999-12-31`）与统一 UTF-8 存储 |
 
 ---
 
@@ -618,7 +681,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 
 ### 7.1 `simpledb-cli` 逻辑快照导出与幂等导入
 
-`dump` 适用于单 Cell。Multi-Raft 集群使用[原生归档与灾备恢复](NATIVE_CLUSTER.md)，不支持 `dump --native`。
+`simpledb-cli dump` 面向单机端点（不支持 `dump --native`）；原生 Multi-Raft 节点现已开放 `/v1/dump/sessions` 逻辑快照会话接口（支持导出分区表并完整保留 `PARTITION BY` DDL），同时可通过 `simpledb-mysql-proxy` 执行 `mysqldump --single-transaction`。Multi-Raft 全簇灾备与换代重建仍使用[原生 S3 归档与灾备恢复](NATIVE_CLUSTER.md)。
 
 **中断续跑**时保留原文件、租户、目标库和 `--batch-size`。导入按 DDL 和数据批次提交，后续错误不会撤销先前已提交的批次。CLI 将本次写入和服务器重放的历史回执分开统计。回执只说明原请求已执行，不能证明当前数据仍在。删除表或重建同名库后，使用相同输入仍可能命中旧回执。独立恢复请指定新的空库，再核对表结构和数据。
 
@@ -958,41 +1021,62 @@ done
 
 更多关于 S3 `balanced`/`strict` 模式、mTLS、扩缩容、成员变更与灾备恢复的内容见 [NATIVE_CLUSTER.md](NATIVE_CLUSTER.md) 与 [NATIVE_OPERATIONS.md](NATIVE_OPERATIONS.md)。
 
-### 10.2 分区表 DDL 与全局唯一索引
+### 10.2 分区表 DDL、分区管理与分布式执行计划
 
 ```sql
--- 1. HASH / RANGE 分区建表（支持 PARTITION GROUP 共置以加速同构 Join）
+-- 1. HASH / KEY / RANGE / 多列 RANGE COLUMNS / LIST 分区建表（支持分区表 AUTO_INCREMENT 与 PARTITION GROUP 共置）
 CREATE TABLE accounts (
-  id BIGINT PRIMARY KEY,
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
   email VARCHAR(128) NOT NULL,
   balance BIGINT NOT NULL
 ) PARTITION BY HASH(id) PARTITIONS 12;
 
 CREATE TABLE orders (
-  id BIGINT PRIMARY KEY,
+  id BIGINT NOT NULL,
   region VARCHAR(32) NOT NULL,
-  amount DECIMAL(18, 2) NOT NULL
-) PARTITION BY RANGE(id) (
-  PARTITION p0 VALUES LESS THAN (1000000),
-  PARTITION p1 VALUES LESS THAN MAXVALUE
+  order_date DATE NOT NULL,
+  amount DECIMAL(18, 2) NOT NULL,
+  PRIMARY KEY (id, order_date)
+) PARTITION BY RANGE(YEAR(order_date)) (
+  PARTITION p2025 VALUES LESS THAN (2026),
+  PARTITION p2026 VALUES LESS THAN (2027)
 );
 
--- 2. 创建全局唯一二级索引（自动在线回填，并通过 2PC 与基表原子维护）
-CREATE GLOBAL UNIQUE INDEX uq_accounts_email ON accounts (email);
+CREATE TABLE regional_events (
+  region VARCHAR(16) NOT NULL,
+  id BIGINT NOT NULL,
+  payload JSON,
+  PRIMARY KEY (region, id)
+) PARTITION BY LIST COLUMNS(region) (
+  PARTITION p_east VALUES IN ('cn-east', 'ap-east'),
+  PARTITION p_west VALUES IN ('us-west', 'eu-west')
+);
 
--- 3. 查看分区分布与分布式执行计划
+-- 2. 创建分区同位 LOCAL 二级索引，与基表行同分片路由（支持并发流量下的安全 DDL）
+CREATE INDEX idx_orders_region ON orders (region);
+
+-- 3. 在线管理分区生命周期（ADD / TRUNCATE / DROP PARTITION）
+ALTER TABLE orders ADD PARTITION (PARTITION p2027 VALUES LESS THAN (2028));
+ALTER TABLE orders TRUNCATE PARTITION p2025;
+ALTER TABLE orders DROP PARTITION p2025;
+
+-- 4. 查看分区分布、保留 PARTITION BY 的建表语句与分布式执行计划
 SHOW PARTITIONS FROM accounts;
+SHOW CREATE TABLE orders;
 EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region ORDER BY SUM(amount) DESC LIMIT 10;
 ```
 
-### 10.3 跨分片强原子 2PC / Async Commit 与透明全局 SQL
+> [!NOTE]
+> **原生 Multi-Raft 未实现的遗留分区命令**：`CREATE GLOBAL [UNIQUE] INDEX` 与 `SPLIT PARTITION` 在原生 Multi-Raft 集群中未实现（执行将返回 `ERR 1235 Unsupported`）。请使用分区同位 `LOCAL` 二级索引（或将分区键纳入唯一键）以及 `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION` 管理分区；`EXPLAIN DISTRIBUTED` 已完整接线，可直接用于查看下推、透传或回退执行计划。
 
-- **统一隔离级别语义**：单机与分布式路径统一支持 `ReadCommitted`、`RepeatableRead`（默认）与 `StrictSnapshot`，均保证读取自身写入、一致的锁定读行为与逐 Key 并发写冲突保护。
+### 10.3 跨分片强原子 2PC / Async Commit、分布式锁与透明全局 SQL
+
+- **隔离级别、分布式行锁与死锁语义**：单机与分布式路径统一支持 `ReadCommitted`、`RepeatableRead`（默认）与 `StrictSnapshot`，并**明确拒绝 `SERIALIZABLE`（`ERR 1235`）**。`SELECT ... FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE` / `NOWAIT` / `SKIP LOCKED` 由目标键所属 **Data Raft 组 Leader** 跨节点协调（遵循 `innodb_lock_wait_timeout`）；提交 `Plan` 携带逐键冲突基线，保障跨节点 `READ COMMITTED` 与 `REPEATABLE READ + FOR UPDATE` 的一致性。交互式事务死锁（`ERR 1213`）触发 InnoDB 兼容的全事务回滚；`REPEATABLE READ` 下无锁并发写同一行遵循 MVCC 首次提交者胜出（`ERR 1020`），不实现 InnoDB 间隙锁。
 - **原子批量事务（`/v1/tx/batch`）**：单分片自动走 **1PC 快速路径**；跨分片自动走 **Percolator 2PC / Async Commit**，自动附带 `X-SimpleDB-Tx-Id` 原子回执并支持 `Idempotency-Key` 幂等重放与崩溃锁恢复。
 - **交互式分布式事务（`POST /v1/tx/begin`）**：支持 `repeatable_read`、`strict_snapshot` 与 `read_committed`；非索引列主键点更新走零解码原地行补丁，跨分片 2PC 后台收敛自动合批。
-- **分区同位 `LOCAL` 二级索引与透明全局 SQL**：非唯一 `LOCAL` B-Tree 二级索引与基表行同分片路由，消除批量写入与单分区 DML 的跨分片 2PC，Range 分区精确等值索引查询按分区顺序单分片短路；支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 `copr_cache`）、批量 `IN (...)` 主键查、PK 正/倒序 `LIMIT` 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束），以及两阶段分布式聚合与局部 Top-K 归并。
+- **分区同位 `LOCAL` 二级索引、透明全局 SQL 与统一回退**：非唯一 `LOCAL` B-Tree 二级索引与基表行同分片路由，消除批量写入与单分区 DML 的跨分片 2PC，Range 分区精确等值索引查询按分区顺序单分片短路；支持共置 Join、广播 Join、星型维度压缩字典广播下推（PAX 列直扫并命中 `copr_cache`）、批量 `IN (...)` 主键查、PK 正/倒序 `LIMIT` 直扫、分桶溢写 Hash Join（受查询内存配额与单查询 1 GiB 临时文件上限约束）、两阶段分布式聚合（含 `BIT_AND`/`BIT_OR`/`BIT_XOR`）与局部 Top-K 归并，以及外置大 JSONB Blob 异步解析；对于暂未下推的复杂分区表读查询，原生路由执行器自动在 QoS 配额下回退到 `SqlEngine`-over-`Store` 统一执行。
 - **高吞吐批量写入**：批量 `INSERT` 经快速直写路径（`FastBatchWave` 多批合包与单锁 SST 范围存在性裁剪）在分片 Leader 原子校验唯一键，支持含 `STORED` JSON 生成列与同位二级 B-Tree / JSON 倒排索引的表（批量预热路径字典）。
-- **历史版本与 S3 灾备**：历史 MVCC 水位通过 `simpledb cluster gc-native` 管理，全簇备份校验与恢复通过 `verify-native-base` / `inspect-archive` / `restore-native` 执行。
+- **历史版本、逻辑导出与 S3 灾备**：历史 MVCC 水位通过 `simpledb cluster gc-native` 管理，原生节点支持 `/v1/dump/sessions`（含分区表）与 `mysqldump --single-transaction`，全簇备份校验与重建通过 `verify-native-base` / `inspect-archive` / `restore-native` 执行。
 
 ---
 

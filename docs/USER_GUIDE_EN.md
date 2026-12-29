@@ -2,7 +2,7 @@
 
 [中文版](USER_GUIDE.md) | **English**
 
-> **SimpleDB** is a cloud-native, multi-tenant OLTP SQL and JSONB database written in Rust (Edition 2024) with **zero external coordinators (no etcd)**. One unified binary supports both **Single-Node (`standalone` / `primary`)** and **Native Multi-Raft Distributed (`server` / `cluster`)** deployments. It uses object storage (S3, GCS, Azure Blob, OSS, R2, local filesystem, or in-memory via Apache OpenDAL) as its durable storage and disaster-recovery layer, and natively supports horizontal table partitioning (`HASH` / `KEY` / `RANGE`), cross-shard Percolator 2PC & Async Commit ACID transactions, global secondary/unique indexes, transparent distributed SQL, JSONB inverted indexes, PITR, and zero-dependency multi-language SDKs.
+> **SimpleDB** is a cloud-native, multi-tenant OLTP SQL and JSONB database written in Rust (Edition 2024) with **zero external coordinators (no etcd)**. One unified binary supports both **Single-Node (`standalone` / `primary`)** and **Native Multi-Raft Distributed (`server` / `cluster`)** deployments. It uses object storage (S3, GCS, Azure Blob, OSS, R2, local filesystem, or in-memory via Apache OpenDAL) as its durable storage and disaster-recovery layer, and natively supports horizontal table partitioning (`HASH` / `KEY` / `RANGE` / `RANGE COLUMNS` / `LIST`), cross-shard Percolator 2PC & Async Commit ACID transactions, distributed row locking, partition co-located `LOCAL` secondary indexes, transparent distributed SQL, JSONB inverted indexes, PITR, and zero-dependency multi-language SDKs.
 
 ---
 
@@ -42,7 +42,7 @@ flowchart LR
 | **`simpledb primary`** | Production single-node server with full `--config simpledb.json` support, L2 NVMe/disk block cache, external audit sinks, OTel tracing, and TLS/mTLS. |
 | **`simpledb server`** | Native Multi-Raft fused node running SQL execution, distributed query planning, Percolator 2PC coordination, the Meta Raft group (catalog, TSO, placement, GC floor, membership), and Data Raft groups (local Raft Engine WAL + S3 backup). |
 | **`simpledb cluster`** | Multi-Raft operational CLI covering spec validation (`validate-native`), live cluster inspection (`native-status`), membership management (`membership`), MVCC GC (`gc-native`), archive inspection (`inspect-archive`), retirement (`retire-native`), and full S3 cluster restore (`restore-native`). |
-| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | Stateless MySQL wire-protocol v10 proxy supporting standard `mysql` CLI & drivers, text/binary prepared statements, `caching_sha2_password`/TLS/RSA-OAEP, Native Multi-Raft `/v1/identity` generation pinning (`--require-native`), and `/health`/`/ready`/`/metrics` admin endpoints. |
+| **`simpledb-mysql-proxy` / `simpledb mysql-proxy`** | Stateless MySQL wire-protocol v10 proxy reporting unified version `8.4.4-SimpleDB-...`, supporting standard `mysql` CLI, `mysqldump --single-transaction` & drivers, full `COM_STMT_PREPARE` column metadata & table validation, `COM_STMT_FETCH` server-side cursors, `COM_CHANGE_USER`, `LOAD DATA LOCAL INFILE`, 64 MiB `SDQ1` binary uploads, enriched `ColumnDefinition41`, `caching_sha2_password`/TLS/RSA-OAEP, Native Multi-Raft `/v1/identity` generation pinning (`--require-native`), and `/health`/`/ready`/`/metrics` admin endpoints. |
 | **`simpledb pitr` / `wal-export`** | Offline streaming point-in-time recovery (by LSN or RFC 3339 timestamp) and local append-WAL export for single-node volumes. |
 
 ### Storage URI Schemes (`--storage`)
@@ -226,18 +226,23 @@ CREATE TABLE employees (
 );
 ```
 
-- Supports `CHECK` constraints and recursive foreign keys (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`).
-- Supports `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, and expression-level `COLLATE`.
+- Supports `CHECK` constraints (including `NOT ENFORCED`) and recursive foreign keys (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`), with session-scoped `SET FOREIGN_KEY_CHECKS=0` and automatic non-unique child B-tree index creation for FK columns (`ON DELETE/UPDATE SET DEFAULT` and cross-shard FKs are explicitly rejected).
+- **Character Sets & Collations**:
+  - New tables default to `utf8mb4_general_ci` (`PAD SPACE`, case- and accent-insensitive) for text and ENUM columns; existing table metadata retains its stored collation.
+  - Full **UCA 9.0.0** `utf8mb4_0900_ai_ci` (accent- and case-insensitive, `NO PAD`, e.g. `'e' = 'é'`, `'ß' = 'ss'`, `'a' <> 'a '`), plus `utf8mb4_0900_as_ci`, `utf8mb4_0900_as_cs`, and `utf8mb4_0900_bin` (`NO PAD`).
+  - `utf8mb4_unicode_ci` / `utf8mb4_unicode_520_ci` (UCA primary accent+case-insensitive, `PAD SPACE`), `utf8mb4_bin` (case-sensitive, `PAD SPACE`), `gbk_chinese_ci` / `gbk_bin` (Chinese ordering, also via `ORDER BY CONVERT(fileName USING gbk), id`), `latin1_swedish_ci` / `latin1_general_ci` / `latin1_bin`, `ascii_general_ci` / `ascii_bin`, and `binary`.
+  - Strict `COLLATE` & `CHARACTER SET` validation: unknown collation names raise **errno `1273 (HY000)`** (no silent fallback) and incompatible explicit collation mixes raise **errno `1267 (HY000)`**; table/column `DEFAULT CHARSET` is validated against `COLLATE`. Internal storage remains UTF-8.
+- **Extended Data Types**:
+  - Exact `DECIMAL(p, s)` supports up to **65 digits** of precision and scale up to **30** (`DECIMAL(65, 30)`), and bare `DECIMAL`/`NUMERIC`/`DEC`/`FIXED` defaults to **`DECIMAL(10, 0)`** per MySQL 8.0/8.4; send money over HTTP as a string or typed decimal parameter to preserve precision.
+  - `TIME(fsp)` uses signed microsecond numeric storage (strictly capped at `±838:59:59.000000`, supporting `'D HH:MM:SS[.fsp]'`, half-up rounding, and `TIME_TRUNCATE_FRACTIONAL`) with order-preserving numeric index keys; `TIMESTAMP(fsp)` converts via session `time_zone` whereas `DATETIME(fsp)` remains timezone-naive; `DATE` accepts flexible formats (`YYYYMMDD`, `YYYY/MM/DD`) within `1000-01-01..=9999-12-31`.
+  - Supports `MEDIUMINT [UNSIGNED]` (24-bit bounds), `BINARY(N)` (`0x00` right-padded), `VARBINARY(N)`, `FLOAT`/`DOUBLE`/`DECIMAL UNSIGNED`, `*ZEROFILL`, MySQL `TINY`/`MEDIUM`/`LONG` `TEXT`/`BLOB` declarations, and full unsigned integer ranges (`BIGINT UNSIGNED` up to `18446744073709551615`), while rejecting non-finite `NaN`/`Infinity` on `FLOAT`/`DOUBLE`.
+  - `ENUM('refused','completed')` reads as text and sorts/indexes by declaration rank; strict mode rejects unknown members. `JSONB` preserves exact `u64 > i64::MAX` integers.
 
-New tables use the MySQL 5.7 `utf8mb4_general_ci` default for text and ENUM columns. Equality, unique keys and ordering use these weights. Specify `COLLATE utf8mb4_bin` for case-sensitive identifiers. Existing table metadata retains its stored collation. Use `ORDER BY CONVERT(fileName USING gbk), id` for Chinese lists with a stable tie-breaker. MySQL TINY, MEDIUM and LONG text and binary large-object declarations map to SimpleDB TEXT and BLOB storage types.
-
-`ENUM('refused','completed')` reads as text and sorts in declaration order. Strict mode rejects unknown members. Exact `DECIMAL(p,s)` supports up to 38 digits. Send money over HTTP as a string or a typed decimal parameter to preserve its precision. Unsigned integer columns support their full declared ranges, including `18446744073709551615` for `BIGINT UNSIGNED`.
-
-`ON UPDATE CURRENT_TIMESTAMP(6)` refreshes a temporal column when another value changes, unless the statement explicitly assigns that column. `UTC_TIMESTAMP(6)` uses microsecond precision. Column positions in `ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` also apply to existing rows. For multi-row inserts, `last_insert_id` identifies the first generated ID.
+`ON UPDATE CURRENT_TIMESTAMP(6)` (as well as `NOW()`/`LOCALTIME`/`LOCALTIMESTAMP`) refreshes a temporal column when another value changes, unless explicitly assigned. `UTC_TIMESTAMP(6)` uses microsecond precision. Column positions in `ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` also apply to existing rows. For multi-row inserts, `last_insert_id` identifies the first generated ID; inserting explicit `0` into an `AUTO_INCREMENT` column generates the next ID unless `NO_AUTO_VALUE_ON_ZERO` is enabled.
 
 #### MySQL connection charset, index changes and table definitions
 
-Starting with v1.9.2, HTTP connections accept `SET NAMES` for the fixed `utf8mb4` charset. Both `SET NAMES utf8mb4` and `SET NAMES 'utf8mb4'` work without an explicit SQL session. Other character sets raise an error. The three connection variables below are also available through `SHOW VARIABLES`.
+Both the HTTP SQL engine and MySQL Proxy share aligned `SET NAMES` behavior: they accept `utf8mb4`, `utf8`, `utf8mb3`, `latin1`, `ascii`, `binary`, and `gbk` (plus `DEFAULT`), with optional `COLLATE <collation>` (strictly validated for unknown collation errno `1273` and charset compatibility); unknown character sets return errno `1115`. The three connection variables below are also available through `SHOW VARIABLES`.
 
 ```sql
 SET NAMES 'utf8mb4';
@@ -306,7 +311,7 @@ SELECT JSON_SCHEMA_VALIDATION_REPORT('{"type":"object","required":["id"]}', '{}'
 
 ### 5.3 Online Non-Blocking `CREATE INDEX`
 
-For single-node unpartitioned tables, `CREATE INDEX` executes a linearizable 3-stage online backfill (`WriteOnly` dual-write → batched `Shared`-locked backfill → `Ready`) without blocking normal OLTP traffic. Pass HTTP header `X-DB-Async-DDL: true` to return immediately and track backfill status via `GET /v1/admin/jobs/indexes`. On Multi-Raft partitioned tables, use synchronous DDL or `CREATE GLOBAL [UNIQUE] INDEX` instead of the single-node async backfill path.
+For single-node unpartitioned tables, `CREATE INDEX` executes a linearizable 3-stage online backfill (`WriteOnly` dual-write → batched `Shared`-locked backfill → `Ready`) without blocking normal OLTP traffic. Pass HTTP header `X-DB-Async-DDL: true` to return immediately and track backfill status via `GET /v1/admin/jobs/indexes`. On Multi-Raft partitioned tables, synchronous `CREATE INDEX` builds partition co-located `LOCAL` secondary indexes via transactional `Change::Rewrite` backfill (the single-node async backfill path is not used); the legacy `CREATE GLOBAL [UNIQUE] INDEX` syntax is not implemented in Native Multi-Raft (returns `ERR 1235`).
 
 ### 5.4 CTEs, Window Functions, Subqueries, Views, Triggers & `EXPLAIN`
 
@@ -319,28 +324,45 @@ WITH RECURSIVE seq(n) AS (
 )
 SELECT * FROM seq;
 
--- Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, framed aggregates)
+-- Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, temporal RANGE BETWEEN INTERVAL frames, and STD*/VAR*/BIT_*/JSON_*AGG window aggregates)
 SELECT id, dept_id, salary,
        RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS dept_rank,
        SUM(salary) OVER (PARTITION BY dept_id ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_sum
 FROM employees;
 
--- Views & Triggers
+-- LATERAL derived tables & MySQL 8.0 JSON_TABLE (FOR ORDINALITY, PATH, EXISTS PATH, NESTED PATH, ON EMPTY/ON ERROR)
+SELECT jt.ord, jt.tag
+FROM JSON_TABLE('["rust","oltp"]', '$[*]' COLUMNS (
+  ord FOR ORDINALITY,
+  tag VARCHAR(32) PATH '$'
+)) AS jt;
+
+-- Views & Triggers (triggers support IF / ELSEIF / ELSE / END IF and SIGNAL SQLSTATE)
 CREATE OR REPLACE VIEW high_earners AS
   SELECT id, email, salary FROM employees WHERE salary >= 20000;
 
-CREATE TRIGGER trg_audit_emp AFTER INSERT ON employees
+CREATE TRIGGER trg_audit_emp BEFORE INSERT ON employees
 FOR EACH ROW
+BEGIN
+  IF NEW.salary <= 0 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'salary must be positive';
+  END IF;
   INSERT INTO audit_log (msg) VALUES (NEW.email);
+END;
 
--- Query execution plans (tabular and JSON)
+-- Standard 12-column MySQL EXPLAIN (including EXPLAIN INSERT/UPDATE/DELETE, FORMAT=JSON, and FORMAT=TREE)
 EXPLAIN SELECT * FROM employees WHERE dept_id = 1;
 EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1;
 ```
 
-### 5.5 Interactive MVCC Transactions, Spill-to-Disk & Nested `SAVEPOINT`
+### 5.5 Interactive MVCC Transactions, Locking Semantics & Nested `SAVEPOINT`
 
-Interactive transactions support `RepeatableRead` (default) and `StrictSnapshot`, automatically spill oversized write buffers to temporary disk files, and support nested named savepoints:
+Interactive transactions support `ReadCommitted`, `RepeatableRead` (default), and `StrictSnapshot`, automatically spill oversized write buffers to temporary disk files, and support nested named savepoints (under autocommit, `SAVEPOINT` / `RELEASE SAVEPOINT` act as MySQL-compatible no-ops):
+
+- **`SERIALIZABLE` Explicitly Rejected**: `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` fails explicitly with **`ERR 1235 (42000)`** rather than silently downgrading to Snapshot Isolation (which would permit write skew).
+- **Distributed Row Locking & Per-Key Conflict Baselines**: Both single-node and Native Multi-Raft paths support `SELECT ... FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `NOWAIT`, and `SKIP LOCKED` (coordinated cluster-wide by each key's **Data Raft group Leader** on Multi-Raft, honoring session-scoped `SET innodb_lock_wait_timeout`, default 5s). Multi-Raft commit `Plan`s carry per-key conflict baselines so cross-node `READ COMMITTED` and `REPEATABLE READ + FOR UPDATE` validate against the exact observed/locked version without spurious `ERR 1020` aborts.
+- **`REPEATABLE READ` First-Committer-Wins (`1020`) vs InnoDB Current Read**: Under `REPEATABLE READ`, plain non-locking `SELECT` reads the transaction start snapshot while explicit locking reads observe the latest committed version. Un-locked concurrent `UPDATE`/`DELETE` on a row committed after `start_ts` follows MVCC Snapshot Isolation first-committer-wins and aborts with **`ERR 1020 (40001)`** (unlike InnoDB's implicit locking current read and gap locks). For hot-row read-modify-write patterns, issue `SELECT ... FOR UPDATE` first or use `READ COMMITTED`, and retry on `1020` alongside `1213`/`1205`.
+- **InnoDB-Compatible Full-Transaction Deadlock Rollback**: When a deadlock (`ERR 1213`) occurs inside an interactive transaction (over HTTP or MySQL Proxy), SimpleDB immediately rolls back and terminates the entire transaction (clearing `SERVER_STATUS_IN_TRANS`) so prior uncommitted writes can never commit accidentally.
 
 ```sql
 -- Acquire tx_id via POST /v1/tx/begin, then send X-Tx-Id on each statement:
@@ -362,19 +384,19 @@ A temporary table takes precedence over a persistent table of the same name in t
 
 If a trigger on a persistent table modifies a temporary table used by the same joined update or delete, the whole statement rolls back with error 1235. A single statement also cannot modify the same temporary table through multiple target aliases.
 
-Temporary tables do not support `ALTER TABLE`, index creation, removal or renaming, trigger creation, or explicit `ANALYZE TABLE`. These statements return error 1235 and leave the persistent table intact. The separate `RENAME TABLE` statement operates on the persistent table, as in MySQL. If a `/v1/tx/batch` request fails after truncating a temporary table, rollback restores the rows and undoes the sequence reset. IDs allocated by successful statements before the first truncate remain consumed.
+Temporary tables support atomic `ALTER TABLE` as well as `CREATE INDEX`, `DROP INDEX`, and `RENAME INDEX` (enforcing uniqueness on existing rows and rolling back atomically on failure). Trigger creation and explicit `ANALYZE TABLE` remain unsupported on temporary tables (returning error 1235 while leaving any persistent table intact). The separate `RENAME TABLE` statement operates on the persistent table, as in MySQL. If a `/v1/tx/batch` request fails after truncating a temporary table, rollback restores the rows and undoes the sequence reset. IDs allocated by successful statements before the first truncate remain consumed.
 
-For cross-request locks, call `POST /v1/sessions`, then pass the returned UUID in `X-DB-Session-ID` on each SQL request. `GET_LOCK('publish',0)` returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching `RELEASE_LOCK('publish')`. Commit and rollback preserve locks. `DELETE /v1/sessions/{id}` releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
+For cross-request advisory locks, call `POST /v1/sessions` and pass the returned UUID in `X-DB-Session-ID` on each SQL request (automatically bound to the connection when using MySQL Proxy). `GET_LOCK(name, timeout)` supports `timeout = 0` (non-blocking), `timeout > 0` (async wait until acquired or timed out), and negative timeouts (capped at 300s), alongside `IS_FREE_LOCK(name)`, `IS_USED_LOCK(name)`, `RELEASE_LOCK(name)`, and `RELEASE_ALL_LOCKS()`. Reentrant acquisitions require matching `RELEASE_LOCK` calls. Commit and rollback preserve locks; `DELETE /v1/sessions/{id}` or disconnecting from the proxy releases all session locks. Named advisory locks are scoped to the serving node's session state; sessions expire after one idle hour and must be reopened after node failover. Session SQL mode defaults to strict; use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
 
 #### MySQL backup restore, table cleanup and monitoring
 
 Upgrade both the server and `simpledb-cli` to v1.9.1 or later before restoring SQL backups that use table locks.
 
-`SELECT VERSION()` returns the same product and build version string as `SHOW VARIABLES LIKE 'version'`.
+`SELECT VERSION()` (including `SELECT VERSION() FROM tbl` and `FROM DUAL`), `SHOW VARIABLES LIKE 'version'`, and HTTP `/v1/query` all return the unified `8.4.4-SimpleDB-<version>` string across both MySQL Proxy and the SQL engine.
 
-`TRUNCATE [TABLE] logs` empties a single table, preserves its columns, constraints, indexes and triggers, and skips row DELETE triggers. It works on empty tables and restarts generated IDs at 1. It requires DDL privileges and rejects tables referenced by other tables' foreign keys. Interactive transactions follow the DDL commit rules above. An atomic batch can roll back a truncate. Cleanup scans the old data in pages and deletes it in one transaction. Allow time and transaction space for large tables.
+`TRUNCATE [TABLE] logs` empties a single table, preserves its columns, constraints, indexes and triggers, and skips row DELETE triggers. It works on empty tables and restarts generated IDs at 1. It requires DDL privileges and rejects tables referenced by other tables' foreign keys while `FOREIGN_KEY_CHECKS=1`. Interactive transactions follow the DDL commit rules above. An atomic batch can roll back a truncate. Cleanup scans the old data in pages and deletes it in one transaction. Allow time and transaction space for large tables.
 
-Load a compatible SQL backup into an empty database with the updated CLI. For example, save the following statements as `backup.sql`.
+Load a compatible SQL backup into an empty database with `simpledb-cli load`, or dump and restore via `simpledb-mysql-proxy` using `mysqldump --single-transaction` and `mysql`. Executing `UNLOCK TABLES` when no table locks are held is a no-op that preserves the active snapshot transaction (enabling `mysqldump --single-transaction` + `SAVEPOINT`). For example, save the following statements as `backup.sql`.
 
 ```sql
 CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
@@ -393,7 +415,7 @@ simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --
 - For direct HTTP restores, send `LOCK TABLES` and `UNLOCK TABLES` as individual `/v1/query` requests outside interactive transactions and atomic batches. Send the same `X-DB-Session-ID` on every request and close the session even after errors. Reacquire locks before retrying a failed write.
 - Lock multiple tables in the current database with one statement. READ permits shared reads and prevents writes. WRITE allows the owner to read and write and excludes other sessions. Both require SELECT, and WRITE also requires INSERT. Acquisition waits for outstanding writers. Conflicting accesses then fail with 1205. A new set replaces the previous one. Unlock, SQL execution failure, session close and idle expiry release table locks. Locks are local to the serving node. Existing snapshot reads can finish, and failover or switching nodes requires a new session. Direct affected traffic to the same node during restore.
 
-`SHOW TABLE STATUS [LIKE 'logs']` scans visible keys in pages, including the current transaction's changes. Logical encoded sizes exclude historical versions, WAL, compression and file overhead. Use LIKE to narrow large scans. If a table exceeds `max_scan_rows`, all four metrics below are SQL NULL. Timeouts and storage errors fail the query.
+`SHOW TABLE STATUS [LIKE 'logs' | WHERE ...]` returns the standard 18-column MySQL 8.0/8.4 schema and scans visible keys in pages, including the current transaction's changes. Logical encoded sizes exclude historical versions, WAL, compression and file overhead. Use `LIKE` or `WHERE` to narrow large scans. If a table exceeds `max_scan_rows`, all four metrics below are SQL NULL. Timeouts and storage errors fail the query.
 
 | Field | Meaning |
 |---|---|
@@ -422,26 +444,67 @@ UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.d
 DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
 INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
 
--- 4. Extended Online ALTER TABLE (including monotonic AUTO_INCREMENT) & RENAME TABLE
+-- 4. Extended Online ALTER TABLE (ALGORITHM/LOCK/CONVERT TO CHARSET/INVISIBLE INDEX/AUTO_INCREMENT up or down to MAX+1) & RENAME TABLE
 ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
 ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE employees AUTO_INCREMENT = 1001;
+ALTER TABLE employees ALTER INDEX idx_dept INVISIBLE;
 ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
 ALTER TABLE employees RENAME TO staff;
 
--- 5. INFORMATION_SCHEMA, SHOW views & SQL Prepared Statements
+-- 5. INFORMATION_SCHEMA, SHOW views & session-scoped SQL Prepared Statements (with @user_var)
 SELECT TABLE_NAME, TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'default';
 SHOW INDEX FROM staff;
 SHOW TABLE STATUS LIKE 'st%';
+SHOW FULL COLUMNS FROM staff;
 DESCRIBE staff;
 
+SET @target_id = 99;
 PREPARE find_staff FROM 'SELECT id, email FROM staff WHERE id = ?';
-EXECUTE find_staff USING 99;
+EXECUTE find_staff USING @target_id;
 DEALLOCATE PREPARE find_staff;
 
--- 6. Statement-level timeout hint (also supported via X-DB-Timeout-Ms header or timeout_ms field)
-SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
+-- 6. Statement-level timeout hint (also supported via X-DB-Timeout-Ms header or timeout_ms field) & index hints
+SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff USE INDEX (idx_dept_v2);
 ```
+
+### 5.7 MySQL 8.0 / 8.4 Compatibility Matrix
+
+SimpleDB reports unified version `8.4.4-SimpleDB-<version>` and provides MySQL 8.0/8.4 compatibility across the SQL dialect, metadata catalog, and MySQL v10 wire-protocol proxy:
+
+#### 1. SQL Dialect, Expression Coercion & DDL Parity
+- **MySQL 8.0/8.4 Coercion & Evaluation**: Numeric comparison between strings and numbers (`'123' = 123` is `1`, `'0' < 100` is `1`); MySQL boolean evaluation on strings; `||` defaults to logical 3VL `OR` (concatenation when `PIPES_AS_CONCAT` or `ANSI` is set in `sql_mode`); `1 / 0`, `1 % 0`, and `1 DIV 0` return `NULL` by default with exact `DECIMAL` division for integers; `UPDATE` and `INSERT ... ON DUPLICATE KEY UPDATE` (including `AS new(...)` aliases and comma-join multi-table `UPDATE`) evaluate `SET` clauses **left-to-right**.
+- **Casts, Defaults & Virtual `DUAL`**: Full `CONVERT(expr, type)` and `CONVERT(expr USING charset)`, `CAST(str AS CHAR(N))` truncation, `DEFAULT` and `DEFAULT(col)` in DML (`VALUES(DEFAULT)`, `SET col = DEFAULT`, `INSERT INTO t () VALUES ()`), and the virtual `DUAL` table (`SELECT ... FROM DUAL`).
+- **DDL Enhancements**: `ALTER TABLE` supports `ALGORITHM=`, `LOCK=`, table options (`ENGINE`/`COMMENT`/`CHARSET`/`COLLATE`), `CONVERT TO CHARACTER SET`, `ALTER INDEX ... VISIBLE|INVISIBLE`, `DISABLE/ENABLE KEYS`, `ADD/DROP/TRUNCATE PARTITION`, and atomic `ALTER TABLE` + index DDL on `TEMPORARY TABLE`. Partitioning supports `HASH`, `KEY`, `RANGE` (`YEAR()`, `TO_DAYS()`, `UNIX_TIMESTAMP()`), multi-column `RANGE COLUMNS`, `LIST` / `LIST COLUMNS`, and partitioned `AUTO_INCREMENT`.
+- **Advanced Queries & Built-in Functions**: `LATERAL` derived tables, `JSON_TABLE`, `JOIN ... USING`, row-constructor scalar subqueries, `USE`/`FORCE`/`IGNORE INDEX`, `ONLY_FULL_GROUP_BY` (with `ANY_VALUE()`), temporal `RANGE BETWEEN INTERVAL` window frames, triggers with `IF`/`ELSEIF`/`ELSE` and `SIGNAL SQLSTATE`, plus expanded built-ins: `TIMESTAMPADD`, `CONVERT_TZ`, `TO_DAYS`/`FROM_DAYS`/`TO_SECONDS`, `ADDTIME`/`SUBTIME`/`TIMEDIFF`, `YEARWEEK`/`WEEKOFYEAR`/`DAYNAME`/`MONTHNAME`/`MAKEDATE`/`MAKETIME`/`TIME_FORMAT`, `IS_UUID`/`UUID_TO_BIN`/`BIN_TO_UUID`, `AES_ENCRYPT`/`AES_DECRYPT`/`RANDOM_BYTES`, `BIT_AND`/`BIT_OR`/`BIT_XOR`, `JSON_ARRAY_INSERT`/`JSON_STORAGE_SIZE`, `FORMAT`/`MID`/`INSERT`/`OCTET_LENGTH`/`BIT_LENGTH`/`BIN`/`OCT`/`CONV`/`COT`/`BIT_COUNT`, `INET_ATON`/`INET_NTOA`/`INET6_ATON`/`INET6_NTOA`/`IS_IPV4`/`IS_IPV6`/`IS_IPV4_COMPAT`/`IS_IPV4_MAPPED`, `CHARSET`/`COLLATION`/`COERCIBILITY`, `USER`/`CURRENT_USER`/`CONNECTION_ID`/`ROW_COUNT`, and `GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK`/`RELEASE_ALL_LOCKS`.
+
+#### 2. `INFORMATION_SCHEMA` & Exact MySQL 8.0/8.4 `SHOW` Schemas
+- **24 Standard MySQL 8.0/8.4 `INFORMATION_SCHEMA` Tables (plus SimpleDB's `STATEMENT_STATS`, 25 total)**:
+  - 19 populated tables: `TABLES` (21 cols), `COLUMNS` (22 cols), `STATISTICS` (18 cols), `TABLE_CONSTRAINTS` (7 cols), `KEY_COLUMN_USAGE` (12 cols), `REFERENTIAL_CONSTRAINTS` (11 cols), `SCHEMATA` (6 cols, incl. `information_schema`), `VIEWS` (10 cols), `TRIGGERS` (22 cols), `ENGINES` (6 cols), `CHECK_CONSTRAINTS` (4 cols), `PROCESSLIST` (8 cols), `PARTITIONS` (25 cols), `CHARACTER_SETS` (4 cols), `COLLATIONS` (7 cols), `COLLATION_CHARACTER_SET_APPLICABILITY` (2 cols), `USER_PRIVILEGES` (4 cols), `SCHEMA_PRIVILEGES` (5 cols), `TABLE_PRIVILEGES` (6 cols);
+  - 5 empty compatibility-schema tables (0 rows with standard MySQL 8.0 columns so drivers, GUIs, and `mysqldump` never hit `1146`): `ROUTINES`, `PARAMETERS`, `EVENTS`, `FILES`, `COLUMN_STATISTICS`;
+  - Plus SimpleDB's SQL digest table `INFORMATION_SCHEMA.STATEMENT_STATS`.
+- **Exact MySQL 8.0/8.4 `SHOW` Schemas**: `SHOW FULL COLUMNS` (9 cols), `SHOW INDEX` (15 cols, with `WHERE`), `SHOW TABLE STATUS` (18 cols, with `LIKE`/`WHERE`), `SHOW COLLATION` (7 cols with standard MySQL `Id` and `Pad_attribute`), `SHOW CHARACTER SET` / `SHOW CHARSET` (4 cols), `SHOW CREATE VIEW` (4 cols), `SHOW TRIGGERS` (11 cols, with `WHERE`), `SHOW CREATE TRIGGER` (7 cols), `SHOW PROCESSLIST` (8 cols), `SHOW DATABASES` (incl. `information_schema`), `SHOW GRANTS`, `SHOW WARNINGS` / `SHOW ERRORS` / `SHOW COUNT(*) WARNINGS|ERRORS`, `SHOW PROCEDURE|FUNCTION STATUS` (11 cols, 0 rows), `SHOW EVENTS` (15 cols, 0 rows), `SHOW VARIABLES`, and `SHOW STATUS`.
+
+#### 3. MySQL Wire-Protocol v10 Proxy (`simpledb-mysql-proxy`)
+- **Prepared Statements & Metadata**: `COM_STMT_PREPARE` invokes upstream describe/validation (failing with `1146` at prepare time on missing tables) and returns real `num_columns` plus enriched `ColumnDefinition41` packets (`table`, `org_table`, `org_name`, `NOT_NULL`/`PRI_KEY`/`AUTO_INCREMENT`/`ENUM`/`BINARY` flags, and collation ID); supports `COM_STMT_FETCH` server-side read-only cursors (backed by `/v1/query/stream`) and `COM_CHANGE_USER`.
+- **Bulk Data & Dumps**: Supports `LOAD DATA LOCAL INFILE`; uploads binary BLOB parameters up to 64 MiB over compact `SDQ1` binary framing without 2× hex inflation (cleanly returning `1153/08S01` on oversize payloads); supports `mysqldump --single-transaction` end-to-end alongside Native `/v1/dump/sessions` (including partitioned tables).
+- **Session & Transaction Fidelity**: Honors `CLIENT_FOUND_ROWS` (distinguishing rows matched vs rows changed); forwards `SET FOREIGN_KEY_CHECKS=0`, strictly validated `SET time_zone` (errno `1298`; converts `TIMESTAMP` while keeping `DATETIME` naive), `SET innodb_lock_wait_timeout`, `SET group_concat_max_len`, and upstream-evaluated `@user_var`; rejects `SET GLOBAL` (`1227`), `SET unique_checks=0` (`1235`), and unknown system variables (`1193`); propagates real `warning_count` + `SHOW WARNINGS`; syntax-validates DDL before implicit commit so `1064` DDL never commits prior DML.
+
+### 5.8 Cloud-Native Boundaries & Intentional Non-Goals
+
+To preserve the simplicity, horizontal scalability, and multi-tenant security boundaries of SimpleDB's Multi-Raft + object-storage LSM + OIDC/RBAC architecture, the following legacy MySQL features are **intentionally not supported**, with cloud-native alternatives provided instead:
+
+| Intentionally Unsupported Feature | Architectural Reason / Behavior | Cloud-Native Alternative in SimpleDB |
+|---|---|---|
+| **MySQL Wire Binlog Replication** (`COM_BINLOG_DUMP*`, GTID replication, `SHOW MASTER/REPLICA STATUS`) | Requires a single global physical binlog stream incompatible with partitioned Multi-Raft + S3 LSM | High availability via **Native Multi-Raft**; disaster recovery via **S3 `balanced`/`strict` archiving & `restore-native`** |
+| **InnoDB Gap Locks / Next-Key Locks** | Distributed range gap locking severely degrades Multi-Raft + LSM write throughput and scalability | MVCC snapshot reads + Data-group Raft Leader coordinated point row locks (`FOR UPDATE`/`FOR SHARE`/`NOWAIT`/`SKIP LOCKED`) |
+| **`SERIALIZABLE` Isolation Level** | Explicitly rejected with **`ERR 1235`** — never silently downgraded to Snapshot Isolation | Use `REPEATABLE READ` (default), `READ COMMITTED`, or `StrictSnapshot` |
+| **Stored Procedures, Stored Functions & Events** (`CREATE PROCEDURE`/`FUNCTION`/`EVENT`, `CALL`) | Stateful procedural VM conflicts with stateless cloud-native compute and multi-tenant isolation (`I_S`/`SHOW` expose 0-row compat views) | Application-layer workflows / Kubernetes CronJobs + triggers (`IF`/`ELSEIF`/`ELSE` + `SIGNAL`) and built-in SQL functions |
+| **Server-Side Local File Access & DoS Functions** (non-`LOCAL` `LOAD DATA INFILE`, `INTO OUTFILE`, `LOAD_FILE()`, `BENCHMARK()`) | Severe multi-tenant privilege-escalation and CPU DoS surface | Client-side **`LOAD DATA LOCAL INFILE`**, object storage (OpenDAL), or `simpledb-cli dump/load` |
+| **External `XA` Transactions & `FLUSH TABLES WITH READ LOCK` (FTWRL)** | Long-held external 2PC locks and global write freezes violate Multi-Raft leases and multi-tenant SLAs | Built-in cross-shard **Percolator 2PC / Async Commit**, application Outbox/Saga, MVCC consistent snapshots, and `/v1/dump/sessions` |
+| **Writable `mysql.*` System Tables & `'user'@'host'` Host ACLs** | Legacy single-host privilege model mismatches multi-tenant zero-trust control planes | Multi-tenant **REST API Keys + DB/Table RBAC + OIDC/JWT SSO** (read-only `SHOW GRANTS` & `I_S.*_PRIVILEGES` in SQL) |
+| **Full `performance_schema` & `sys` Schemas** | Heavyweight InnoDB-specific internals | **Prometheus `/v1/metrics`**, **OpenTelemetry Tracing**, `/v1/admin/diagnostics/*`, and `INFORMATION_SCHEMA.STATEMENT_STATS` |
+| **`SPATIAL`/`GEOMETRY` Types, `SUBPARTITION`, Cross-Shard FKs, Zero Dates (`0000-00-00`) & Non-UTF-8 On-Disk Encodings** | High maintenance/distributed-consistency overhead or deprecated in MySQL 8.4 strict mode | Single-level `HASH`/`KEY`/`RANGE`/`RANGE COLUMNS`/`LIST` partitioning, single-shard/unpartitioned FKs, valid `DATE` (`1000-01-01..=9999-12-31`), and unified UTF-8 storage |
 
 ---
 
@@ -620,7 +683,7 @@ In Multi-Raft mode, include `X-DB-Cluster-UUID` and `X-DB-Generation` on admin r
 
 ### 7.1 Logical Snapshot Dump & Idempotent Load (`simpledb-cli`)
 
-`dump` supports a single Cell. Multi-Raft clusters use [native archiving and recovery](NATIVE_CLUSTER.md) and do not support `dump --native`.
+`simpledb-cli dump` targets single-node endpoints (and does not accept `dump --native`); Native Multi-Raft nodes expose `/v1/dump/sessions` (supporting partitioned tables and preserving `PARTITION BY` DDL), and `mysqldump --single-transaction` works via `simpledb-mysql-proxy`. For full-cluster Multi-Raft disaster recovery and generation rebuilds, use [native S3 archiving and recovery](NATIVE_CLUSTER.md).
 
 **Resuming a load** requires the same file contents, tenant, target database and `--batch-size`. Each DDL statement and data batch commits separately. An error leaves earlier commits in place. The CLI reports new writes separately from replayed receipts. Receipts describe the original request and do not verify the current data. Dropping a table or recreating a database under the same name can still leave matching receipts. For an independent restore, use a fresh database name and verify the schema and rows.
 
@@ -960,41 +1023,62 @@ done
 
 See [NATIVE_CLUSTER.md](NATIVE_CLUSTER.md) and [NATIVE_OPERATIONS.md](NATIVE_OPERATIONS.md) for `balanced` vs `strict` S3 DR modes, mTLS, membership changes, scaling, and disaster recovery.
 
-### 10.2 Partitioned Table DDL & Global Unique Indexes
+### 10.2 Partitioned Table DDL, Partition Management & Distributed Plans
 
 ```sql
--- 1. Create HASH or RANGE partitioned tables (supports PARTITION GROUP colocation)
+-- 1. HASH / KEY / RANGE / multi-column RANGE COLUMNS / LIST partitioned tables (supports partitioned AUTO_INCREMENT & PARTITION GROUP colocation)
 CREATE TABLE accounts (
-  id BIGINT PRIMARY KEY,
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
   email VARCHAR(128) NOT NULL,
   balance BIGINT NOT NULL
 ) PARTITION BY HASH(id) PARTITIONS 12;
 
 CREATE TABLE orders (
-  id BIGINT PRIMARY KEY,
+  id BIGINT NOT NULL,
   region VARCHAR(32) NOT NULL,
-  amount DECIMAL(18, 2) NOT NULL
-) PARTITION BY RANGE(id) (
-  PARTITION p0 VALUES LESS THAN (1000000),
-  PARTITION p1 VALUES LESS THAN MAXVALUE
+  order_date DATE NOT NULL,
+  amount DECIMAL(18, 2) NOT NULL,
+  PRIMARY KEY (id, order_date)
+) PARTITION BY RANGE(YEAR(order_date)) (
+  PARTITION p2025 VALUES LESS THAN (2026),
+  PARTITION p2026 VALUES LESS THAN (2027)
 );
 
--- 2. Create a global unique secondary index (online backfill + atomic 2PC maintenance)
-CREATE GLOBAL UNIQUE INDEX uq_accounts_email ON accounts (email);
+CREATE TABLE regional_events (
+  region VARCHAR(16) NOT NULL,
+  id BIGINT NOT NULL,
+  payload JSON,
+  PRIMARY KEY (region, id)
+) PARTITION BY LIST COLUMNS(region) (
+  PARTITION p_east VALUES IN ('cn-east', 'ap-east'),
+  PARTITION p_west VALUES IN ('us-west', 'eu-west')
+);
 
--- 3. Inspect partition placement & distributed execution plans
+-- 2. Create a partition co-located LOCAL secondary index (routed alongside base rows; safe under concurrent traffic)
+CREATE INDEX idx_orders_region ON orders (region);
+
+-- 3. Manage partition lifecycle online (ADD / TRUNCATE / DROP PARTITION)
+ALTER TABLE orders ADD PARTITION (PARTITION p2027 VALUES LESS THAN (2028));
+ALTER TABLE orders TRUNCATE PARTITION p2025;
+ALTER TABLE orders DROP PARTITION p2025;
+
+-- 4. Inspect partition placement, PARTITION BY-preserving DDL & distributed execution plans
 SHOW PARTITIONS FROM accounts;
+SHOW CREATE TABLE orders;
 EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region ORDER BY SUM(amount) DESC LIMIT 10;
 ```
 
-### 10.3 Cross-Shard 2PC / Async Commit & Transparent Global SQL
+> [!NOTE]
+> **Unimplemented Legacy Partition Commands in Native Multi-Raft**: `CREATE GLOBAL [UNIQUE] INDEX` and `SPLIT PARTITION` are **not implemented** in Native Multi-Raft (executing them returns `ERR 1235 Unsupported`). Use partition co-located `LOCAL` secondary indexes (or include the partition key in unique constraints) and `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION` instead. `EXPLAIN DISTRIBUTED` is fully wired in Native Multi-Raft and displays pushdown, passthrough, or fallback execution plans.
 
-- **Unified Isolation Semantics**: Single-node and distributed execution share identical `ReadCommitted`, `RepeatableRead` (default), and `StrictSnapshot` rules for snapshots, locking reads, read-your-own-writes, and per-key write-conflict protection.
+### 10.3 Cross-Shard 2PC / Async Commit, Distributed Locking & Transparent Global SQL
+
+- **Isolation Levels, Distributed Row Locking & Deadlock Semantics**: Single-node and distributed paths share `ReadCommitted`, `RepeatableRead` (default), and `StrictSnapshot`, and **explicitly reject `SERIALIZABLE` (`ERR 1235`)**. Locking reads (`SELECT ... FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `NOWAIT`, `SKIP LOCKED`) are coordinated cluster-wide by each key's **Data Raft group Leader** (honoring `innodb_lock_wait_timeout`). Multi-Raft commit `Plan`s carry per-key conflict baselines so cross-node `READ COMMITTED` and `REPEATABLE READ + FOR UPDATE` validate accurately. Interactive deadlocks (`ERR 1213`) trigger InnoDB-compatible full-transaction rollback; un-locked concurrent writes to the same row under `REPEATABLE READ` follow MVCC first-committer-wins (`ERR 1020`) without InnoDB gap locks.
 - **Atomic Batch Transactions (`/v1/tx/batch`)**: Single-shard batches take the **1PC fast path**; multi-shard batches execute **Percolator 2PC / Async Commit** with atomic `X-SimpleDB-Tx-Id` receipts, `Idempotency-Key` replay, and automatic orphan lock recovery.
 - **Interactive Global Transactions (`POST /v1/tx/begin`)**: Supports `repeatable_read`, `strict_snapshot`, and `read_committed`, with zero-decode in-place row patching on non-indexed PK updates and batched background 2PC secondary completion.
-- **Partition Co-Located `LOCAL` Indexes & Distributed SQL**: Non-unique `LOCAL` B-tree secondary indexes route alongside their owning base rows on the same partition shard (eliminating 2PC on bulk loads and single-partition DML), with single-shard sequential short-circuit scans for exact equality lookups on Range-partitioned tables. Also supports colocated joins, broadcast joins, compact star-schema dictionary broadcast pushdown (PAX-direct and `copr_cache`-friendly), batched `IN (...)` PK lookups, unified PK-ASC/DESC ordered `LIMIT` fast scans, disk-spilling partitioned hash joins (bounded by query memory quotas and a 1 GiB temp-file cap), two-stage partial aggregation, and distributed Top-K merges.
+- **Partition Co-Located `LOCAL` Indexes, Distributed SQL & Unified Fallback**: Non-unique `LOCAL` B-tree secondary indexes route alongside their owning base rows on the same partition shard (eliminating 2PC on bulk loads and single-partition DML), with single-shard sequential short-circuit scans for exact equality lookups on Range-partitioned tables. Also supports colocated joins, broadcast joins, compact star-schema dictionary broadcast pushdown (PAX-direct and `copr_cache`-friendly), batched `IN (...)` PK lookups, unified PK-ASC/DESC ordered `LIMIT` fast scans, disk-spilling partitioned hash joins (bounded by query memory quotas and a 1 GiB temp-file cap), two-stage partial aggregation (including `BIT_AND`/`BIT_OR`/`BIT_XOR`), distributed Top-K merges, and async out-of-line JSONB blob resolution. Complex partitioned read shapes not yet pushed down automatically execute via a QoS-bounded `SqlEngine`-over-`Store` unified fallback.
 - **High-Throughput Batch Ingestion**: Multi-row `INSERT` batches pack into `FastBatchWave` Raft entries with single-lock SST-range existence pruning and atomic leader-side uniqueness checks, including tables with `STORED` JSON generated columns, co-located secondary B-tree indexes, and batch-prewarmed JSON inverted indexes.
-- **History GC & S3 Disaster Recovery**: Advance MVCC history watermarks via `simpledb cluster gc-native`, and validate or rebuild clusters from S3 via `verify-native-base`, `inspect-archive`, and `restore-native`.
+- **History GC, Logical Dumps & S3 Disaster Recovery**: Advance MVCC history watermarks via `simpledb cluster gc-native`, export logical snapshots via `/v1/dump/sessions` (including partitioned tables) or `mysqldump --single-transaction`, and validate or rebuild clusters from S3 via `verify-native-base`, `inspect-archive`, and `restore-native`.
 
 ---
 
