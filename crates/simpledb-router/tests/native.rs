@@ -2,6 +2,7 @@
 mod support;
 use simpledb_common::{
     DbError,
+    codec::NS_TENANT,
     native::{Mode, Published},
 };
 use simpledb_router::native::{Changes, Replay, TxnRouter};
@@ -17,6 +18,15 @@ use std::{collections::BTreeMap, time::Duration};
 use support::{real_cluster, teardown};
 use tokio::time::{sleep, timeout};
 
+fn tkey(name: impl AsRef<[u8]>) -> bytes::Bytes {
+    let suffix = name.as_ref();
+    let mut v = Vec::with_capacity(9 + suffix.len());
+    v.push(NS_TENANT);
+    v.extend_from_slice(&1u64.to_be_bytes());
+    v.extend_from_slice(suffix);
+    bytes::Bytes::from(v)
+}
+
 fn ops(value: &str) -> Changes {
     [2, 3, 4]
         .into_iter()
@@ -24,7 +34,7 @@ fn ops(value: &str) -> Changes {
             (
                 g,
                 vec![WriteOp::Put {
-                    key: format!("key-{g}").into(),
+                    key: tkey(format!("key-{g}")),
                     value: value.to_owned().into(),
                 }],
             )
@@ -40,7 +50,7 @@ async fn check(c: &Cluster, v: &str) {
                     .read_group(
                         g,
                         DataRead::Point {
-                            key: format!("key-{g}").into(),
+                            key: tkey(format!("key-{g}")),
                             ts: None,
                         },
                     )
@@ -265,12 +275,12 @@ async fn pipeline_keeps_conflicts_ordered_and_returns_the_original_lsn() {
         let mut plans = Vec::new();
         for i in 0..48 {
             let key = if i % 3 == 0 {
-                "collision".to_owned()
+                tkey("collision")
             } else {
-                format!("free-{i}")
+                tkey(format!("free-{i}"))
             };
             let ops = vec![WriteOp::Put {
-                key: key.into(),
+                key,
                 value: format!("v-{i}").into(),
             }];
             let p = router

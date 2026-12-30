@@ -3,6 +3,7 @@ mod support;
 use bytes::Bytes;
 use simpledb_common::{
     DbError,
+    codec::NS_TENANT,
     native::{META, Mode},
 };
 use simpledb_router::native::TxnRouter;
@@ -38,6 +39,15 @@ impl Drop for Pause {
             .status();
     }
 }
+fn tkey(name: impl AsRef<[u8]>) -> Bytes {
+    let suffix = name.as_ref();
+    let mut v = Vec::with_capacity(9 + suffix.len());
+    v.push(NS_TENANT);
+    v.extend_from_slice(&1u64.to_be_bytes());
+    v.extend_from_slice(suffix);
+    Bytes::from(v)
+}
+
 async fn write(
     c: &TxnRouter,
     id: u64,
@@ -48,7 +58,7 @@ async fn write(
     let w = BTreeMap::from([(
         id,
         vec![WriteOp::Put {
-            key: k.to_owned().into(),
+            key: tkey(k),
             value: v,
         }],
     )]);
@@ -128,7 +138,7 @@ async fn staged_prefix_remains_unpublished_until_seal_and_replays_with_tail() {
     assert_eq!(restored.proof().unwrap(), published);
     let view = restored.groups[&2].view();
     for (ts, value) in [(first, "first"), (last, "last")] {
-        assert_eq!(view.get_raw(b"staged", ts).await.unwrap().unwrap(), value);
+        assert_eq!(view.get_raw(&tkey("staged"), ts).await.unwrap().unwrap(), value);
     }
     assert!(meta.optimizations.shadow_cut);
     // A local D follower may still be installing Protect. Wait for its
@@ -246,13 +256,13 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     let first = val(2);
     let second = val(3);
     assert_eq!(
-        first.get_raw(b"A", first.limit()).await.unwrap().unwrap(),
+        first.get_raw(&tkey("A"), first.limit()).await.unwrap().unwrap(),
         "first"
     );
     if partial.manifest.round == 1 {
         assert!(
             second
-                .get_raw(b"B", second.limit())
+                .get_raw(&tkey("B"), second.limit())
                 .await
                 .unwrap()
                 .is_none()
@@ -272,7 +282,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     assert_eq!(
         delta.groups[&3]
             .view()
-            .get_raw(b"B", b)
+            .get_raw(&tkey("B"), b)
             .await
             .unwrap()
             .unwrap(),
@@ -323,7 +333,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
                 .read_group(
                     4,
                     DataRead::Point {
-                        key: "C".into(),
+                        key: tkey("C"),
                         ts: None,
                     },
                 )
@@ -344,7 +354,7 @@ async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
     for (id, key, value) in [(2, "A", "first"), (3, "B", "later"), (4, "C", "tail")] {
         let view = rebuilt.groups[&id].view();
         assert_eq!(
-            view.get_raw(key.as_bytes(), view.limit().min(final_ts))
+            view.get_raw(&tkey(key), view.limit().min(final_ts))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -409,7 +419,7 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
         (
             id,
             vec![WriteOp::Put {
-                key: format!("X-{id}").into(),
+                key: tkey(format!("X-{id}")),
                 value: "complete".into(),
             }],
         )
@@ -428,8 +438,8 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
     assert_eq!(partial.manifest.round, 0);
     assert_eq!(partial.manifest.safe_ts, 0);
     let d = partial.groups[&2].view();
-    assert_eq!(d.get_raw(b"Y", y).await.unwrap().unwrap(), "independent");
-    assert!(d.get_raw(b"X-2", y).await.unwrap().is_none());
+    assert_eq!(d.get_raw(&tkey("Y"), y).await.unwrap().unwrap(), "independent");
+    assert!(d.get_raw(&tkey("X-2"), y).await.unwrap().is_none());
 
     let pause = Pause::suspend();
     let all = c.prepare_transaction(&plan, writes.clone()).await.unwrap();
@@ -461,7 +471,7 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
                 .read_group(
                     id,
                     DataRead::Point {
-                        key: format!("X-{id}").into(),
+                        key: tkey(format!("X-{id}")),
                         ts: None,
                     },
                 )
@@ -477,13 +487,13 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
             // boundary, including when the ingress hosts no local replica.
             assert!(matches!(
                 n.cluster
-                    .small_point(id, &later, format!("X-{id}").into())
+                    .small_point(id, &later, tkey(format!("X-{id}")))
                     .await,
                 Err(DbError::ServerBusy(_))
             ));
             assert_eq!(
                 n.cluster
-                    .small_point(id, &before, format!("X-{id}").into())
+                    .small_point(id, &before, tkey(format!("X-{id}")))
                     .await
                     .unwrap()
                     .unwrap()
@@ -493,7 +503,7 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
             if id == 2 {
                 let point = n
                     .cluster
-                    .small_point(2, &later, "Y".into())
+                    .small_point(2, &later, tkey("Y"))
                     .await
                     .unwrap()
                     .unwrap();
@@ -502,12 +512,12 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
             // A point barrier can bypass only unrelated locks. That success
             // must not authorize a read of X or an entire scan.
             n.cluster
-                .read_barrier_for(id, &later, vec![1], Some("unrelated".into()))
+                .read_barrier_for(id, &later, vec![1], Some(tkey("unrelated")))
                 .await
                 .unwrap();
             assert!(matches!(
                 n.cluster
-                    .read_barrier_for(id, &later, vec![1], Some(format!("X-{id}").into()))
+                    .read_barrier_for(id, &later, vec![1], Some(tkey(format!("X-{id}"))))
                     .await,
                 Err(DbError::ServerBusy(_))
             ));
@@ -530,7 +540,7 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
         // that exact value. It must never see the previous version or None.
         let row = timeout(Duration::from_secs(8), async {
             loop {
-                match c.small_point(id, &pinned, format!("X-{id}").into()).await {
+                match c.small_point(id, &pinned, tkey(format!("X-{id}"))).await {
                     Err(DbError::ServerBusy(ref m)) if m == "read waiting for publication" => {
                         sleep(Duration::from_millis(3)).await
                     }
@@ -548,7 +558,7 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
     for (id, g) in &latest.groups {
         let view = g.view();
         assert_eq!(
-            view.get_raw(format!("X-{id}").as_bytes(), view.limit())
+            view.get_raw(&tkey(format!("X-{id}")), view.limit())
                 .await
                 .unwrap()
                 .unwrap(),
@@ -614,7 +624,7 @@ async fn uploaded_async_prepares_do_not_decide_a_transaction_after_loss_of_meta(
         (
             id,
             vec![WriteOp::Put {
-                key: "no-decision".into(),
+                key: tkey("no-decision"),
                 value: "unpublished".into(),
             }],
         )
@@ -683,7 +693,7 @@ async fn uploaded_async_prepares_do_not_decide_a_transaction_after_loss_of_meta(
         let view = machine.view();
         assert!(machine.transaction_status(tx.id).is_none());
         assert!(
-            view.get_raw(b"no-decision", view.limit())
+            view.get_raw(&tkey("no-decision"), view.limit())
                 .await
                 .unwrap()
                 .is_none()
@@ -691,7 +701,7 @@ async fn uploaded_async_prepares_do_not_decide_a_transaction_after_loss_of_meta(
     }
     let view = restored.groups[&2].view();
     assert_eq!(
-        view.get_raw(b"anchor", view.limit())
+        view.get_raw(&tkey("anchor"), view.limit())
             .await
             .unwrap()
             .unwrap(),
@@ -716,7 +726,7 @@ async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decis
             (
                 id,
                 vec![WriteOp::Put {
-                    key: format!("{name}-{id}").into(),
+                    key: tkey(format!("{name}-{id}")),
                     value: name.to_owned().into(),
                 }],
             )
@@ -757,13 +767,13 @@ async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decis
         let view = d.view();
         assert!(d.unfinished().is_empty());
         assert!(
-            view.get_raw(format!("orphan-{id}").as_bytes(), view.limit())
+            view.get_raw(&tkey(format!("orphan-{id}")), view.limit())
                 .await
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            view.get_raw(format!("committed-{id}").as_bytes(), view.limit())
+            view.get_raw(&tkey(format!("committed-{id}")), view.limit())
                 .await
                 .unwrap()
                 .unwrap(),
@@ -833,7 +843,7 @@ async fn sealed_restore_copies_sst_and_discards_only_an_undecided_prewrite() {
         (
             id,
             vec![WriteOp::Put {
-                key: "abandoned".into(),
+                key: tkey("abandoned"),
                 value: "never".into(),
             }],
         )
@@ -922,11 +932,11 @@ async fn sealed_restore_copies_sst_and_discards_only_an_undecided_prewrite() {
     let rebuilt = replay_archive(next.clone()).await.unwrap();
     let d = rebuilt.groups[&2].view();
     assert_eq!(
-        d.get_raw(b"sst-key", first).await.unwrap().unwrap(),
+        d.get_raw(&tkey("sst-key"), first).await.unwrap().unwrap(),
         "persisted"
     );
-    assert_eq!(d.get_raw(b"other", last).await.unwrap().unwrap(), "safe");
-    assert!(d.get_raw(b"abandoned", last).await.unwrap().is_none());
+    assert_eq!(d.get_raw(&tkey("other"), last).await.unwrap().unwrap(), "safe");
+    assert!(d.get_raw(&tkey("abandoned"), last).await.unwrap().is_none());
     assert!(rebuilt.groups[&2].unfinished().is_empty());
     let router = TxnRouter::new(nodes[&1].cluster.clone());
     let ts = write(&router, 2, "abandoned", "reused".into())
@@ -962,15 +972,15 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
 
     // Run 24 concurrent cross-shard `Protocol::AsyncOneRtt` 2PC transactions across shards
     // {2, 3, 4} while Balanced `strict_prefix` incremental archiving runs continuously.
-    let mut expected_keys: BTreeMap<u64, Vec<(String, String)>> = BTreeMap::new();
+    let mut expected_keys: BTreeMap<u64, Vec<(Bytes, String)>> = BTreeMap::new();
     let mut finalize_tasks = Vec::new();
     let mut tx_tasks = Vec::new();
     for i in 0..24u32 {
         let coord = coord.clone();
         let g_a = 2 + u64::from(i % 3);
         let g_b = 2 + u64::from((i + 1) % 3);
-        let k_a = format!("a1rtt-{i}-a");
-        let k_b = format!("a1rtt-{i}-b");
+        let k_a = tkey(format!("a1rtt-{i}-a"));
+        let k_b = tkey(format!("a1rtt-{i}-b"));
         let val = format!("val-{i}");
         expected_keys.entry(g_a).or_default().push((k_a.clone(), val.clone()));
         expected_keys.entry(g_b).or_default().push((k_b.clone(), val.clone()));
@@ -982,14 +992,14 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
                     (
                         g_a,
                         vec![WriteOp::Put {
-                            key: k_a.clone().into(),
+                            key: k_a.clone(),
                             value: val.clone().into(),
                         }],
                     ),
                     (
                         g_b,
                         vec![WriteOp::Put {
-                            key: k_b.clone().into(),
+                            key: k_b.clone(),
                             value: val.clone().into(),
                         }],
                     ),
@@ -1063,7 +1073,7 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
         let view = delta_rebuilt.groups[&g].view();
         for (k, v) in kvs {
             assert_eq!(
-                view.get_raw(k.as_bytes(), view.limit()).await.unwrap().unwrap(),
+                view.get_raw(k.as_ref(), view.limit()).await.unwrap().unwrap(),
                 v.as_bytes()
             );
         }
@@ -1080,8 +1090,8 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
         let router = TxnRouter::new(coord.clone());
         let snap = coord.snapshot(0, None, false).await.unwrap();
         let writes = BTreeMap::from([
-            (2, vec![WriteOp::Put { key: "tail-a".into(), value: "after-base".into() }]),
-            (3, vec![WriteOp::Put { key: "tail-b".into(), value: "after-base".into() }]),
+            (2, vec![WriteOp::Put { key: tkey("tail-a"), value: "after-base".into() }]),
+            (3, vec![WriteOp::Put { key: tkey("tail-b"), value: "after-base".into() }]),
         ]);
         let mut plan = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
         plan.protocol = Protocol::AsyncOneRtt;
@@ -1091,8 +1101,8 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
             }
             CommitFastOutcome::Decided(v, _) => assert!(v.commit.is_some()),
         }
-        expected_keys.entry(2).or_default().push(("tail-a".into(), "after-base".into()));
-        expected_keys.entry(3).or_default().push(("tail-b".into(), "after-base".into()));
+        expected_keys.entry(2).or_default().push((tkey("tail-a"), "after-base".into()));
+        expected_keys.entry(3).or_default().push((tkey("tail-b"), "after-base".into()));
     }
     timeout(Duration::from_secs(20), async {
         loop {
@@ -1173,7 +1183,7 @@ async fn balanced_async_1rtt_concurrent_incremental_archive_roll_base_and_dr_res
         let view = rebuilt2.groups[&g].view();
         for (k, v) in kvs {
             assert_eq!(
-                view.get_raw(k.as_bytes(), view.limit()).await.unwrap().unwrap(),
+                view.get_raw(k.as_ref(), view.limit()).await.unwrap().unwrap(),
                 v.as_bytes()
             );
         }
@@ -1210,8 +1220,8 @@ async fn balanced_partial_shard_stall_unsettled_async_1rtt_triggers_bounded_fall
     // with long TTL (`+120s`) so only bounded stall fallback in `publish_worker` can settle it.
     let snap = coord.snapshot(0, None, false).await.unwrap();
     let writes_commit = BTreeMap::from([
-        (2, vec![WriteOp::Put { key: "stall-commit-2".into(), value: "durable".into() }]),
-        (3, vec![WriteOp::Put { key: "stall-commit-3".into(), value: "durable".into() }]),
+        (2, vec![WriteOp::Put { key: tkey("stall-commit-2"), value: "durable".into() }]),
+        (3, vec![WriteOp::Put { key: tkey("stall-commit-3"), value: "durable".into() }]),
     ]);
     let mut plan_commit = router.plan(&snap, 1, 2, vec![1], &writes_commit).unwrap();
     plan_commit.protocol = Protocol::AsyncOneRtt;
@@ -1225,8 +1235,8 @@ async fn balanced_partial_shard_stall_unsettled_async_1rtt_triggers_bounded_fall
     // Case B: Crashed coordinator leaves a HALF-PREPARED `AsyncOneRtt` tx on shard 2 ONLY
     // (missing shard 3) -> MUST deterministically abort on bounded stall fallback.
     let writes_abort = BTreeMap::from([
-        (2, vec![WriteOp::Put { key: "stall-abort-2".into(), value: "rolled-back".into() }]),
-        (3, vec![WriteOp::Put { key: "stall-abort-3".into(), value: "rolled-back".into() }]),
+        (2, vec![WriteOp::Put { key: tkey("stall-abort-2"), value: "rolled-back".into() }]),
+        (3, vec![WriteOp::Put { key: tkey("stall-abort-3"), value: "rolled-back".into() }]),
     ]);
     let mut plan_abort = router.plan(&snap, 1, 2, vec![1], &writes_abort).unwrap();
     plan_abort.protocol = Protocol::AsyncOneRtt;
@@ -1286,14 +1296,14 @@ async fn balanced_partial_shard_stall_unsettled_async_1rtt_triggers_bounded_fall
     for g in [2u64, 3] {
         let view = rebuilt.groups[&g].view();
         assert_eq!(
-            view.get_raw(format!("stall-commit-{g}").as_bytes(), view.limit())
+            view.get_raw(&tkey(format!("stall-commit-{g}")), view.limit())
                 .await
                 .unwrap()
                 .unwrap(),
             "durable"
         );
         assert!(
-            view.get_raw(format!("stall-abort-{g}").as_bytes(), view.limit())
+            view.get_raw(&tkey(format!("stall-abort-{g}")), view.limit())
                 .await
                 .unwrap()
                 .is_none()
