@@ -2,7 +2,8 @@ use crate::cache::TieredCache;
 use crate::compaction::SstRoller;
 use crate::coord::{MetadataCommitBackend as Mcb, read_wal};
 use crate::manifest::{
-    Manifest as Mf, decode_manifest_with_store, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id,
+    Manifest as Mf, decode_manifest_with_store, is_valid_manifest_path, manifest_path,
+    parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id,
 };
 use crate::memtable::{EntryValue as Ev, MemTable};
 use crate::prelude::*;
@@ -64,7 +65,7 @@ def_fns! {
         }
     }
     let mut by_ep = BTreeMap::<Epoch, (HashSet<u64>, u64, Vec<(u64, String)>)>::new(); for p in all_ms {
-        if let Some((ep, id)) = parse_any_manifest_path(p) {
+        if is_valid_manifest_path(p) && let Some((ep, id)) = parse_any_manifest_path(p) {
             let e = by_ep.entry(ep.unwrap_or(0)).or_default(); e.0.insert(id); e.2.push((id, p.clone())); e.1 = e.1.max(id);
         }
     }
@@ -83,11 +84,20 @@ def_fns! {
             when!(ok => chosen = Some((p, m)); break); fb.get_or_insert((p, m));
         }
     }
+    const MAX_PITR_MANIFEST_HOPS: usize = 65_536;
     let (tp, tm) = chosen.or(fb).ok_or_else(|| sto("source storage has no manifest to restore"))?;
     let (mut chain, mut vis) = (vec![(tm.manifest_id, tp.clone())], HashSet::from([tp]));
-    let (tip_ep, hist, mut cur) = (tm.writer_epoch, tm.epoch_wal_history, tm.prev_manifest_path); while let Some(p) = cur {
-        brk_if!(!vis.insert(p.clone())); let raw = some_or!(src.get(&p).await? => break);
-        let m = decode_manifest_with_store(src, &raw).await?; chain.push((m.manifest_id, p)); cur = m.prev_manifest_path;
+    let (tip_ep, hist, mut cur, mut prev_id, mut hops) = (tm.writer_epoch, tm.epoch_wal_history, tm.prev_manifest_path, tm.manifest_id, 0usize);
+    while let Some(p) = cur {
+        bail_if!(!is_valid_manifest_path(&p), cor(format!("invalid PITR prev_manifest_path: {p}")));
+        hops += 1;
+        bail_if!(hops > MAX_PITR_MANIFEST_HOPS, cor("PITR manifest chain exceeded hop bound"));
+        brk_if!(!vis.insert(p.clone()));
+        let raw = some_or!(src.get(&p).await? => break);
+        let m = decode_manifest_with_store(src, &raw).await?;
+        bail_if!(m.manifest_id >= prev_id, cor(format!("non-decreasing PITR manifest_id {} >= {}", m.manifest_id, prev_id)));
+        prev_id = m.manifest_id;
+        chain.push((m.manifest_id, p)); cur = m.prev_manifest_path;
     }
     chain.sort_by_key(|x| x.0); let max_r = hist.iter().map(|r| r.last_wal_seq).max().unwrap_or(0);
     let mut canon = Vec::with_capacity(wals.len()); for (seq, opts) in wals {

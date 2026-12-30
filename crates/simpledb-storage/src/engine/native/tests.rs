@@ -46,6 +46,13 @@ fn protect(m: &DataMachine, through: u64) -> Action {
         through: BTreeMap::from([(m.group.uuid, through)]),
     })
 }
+fn tk(tenant: u64, suffix: &[u8]) -> B {
+    let mut v = Vec::with_capacity(9 + suffix.len());
+    v.push(NS_TENANT);
+    v.extend_from_slice(&tenant.to_be_bytes());
+    v.extend_from_slice(suffix);
+    B::from(v)
+}
 fn batch(n: u64) -> BatchCommand {
     BatchCommand {
         request: Uuid::new_v4(),
@@ -57,7 +64,7 @@ fn batch(n: u64) -> BatchCommand {
         timestamp: 100 + n,
         unix_ms: 9,
         writes: vec![WriteOp::Put {
-            key: B::from_static(b"key"),
+            key: tk(1, b"key"),
             value: B::from(n.to_string()),
         }],
     }
@@ -99,15 +106,16 @@ async fn strict_waits_for_proof_and_rejects_stale_writers() {
     ));
     let c = m.cursor();
     assert_eq!((c.lsn, c.visible_lsn, c.protected_lsn), (1, 0, 0));
-    assert!(m.view().get_raw(b"key", 101).await.is_err());
+    let k = tk(1, b"key");
+    assert!(m.view().get_raw(&k, 101).await.is_err());
     assert!(m.checkpoint(pos(&m, 6)).await.unwrap().is_none());
     step(&m, 7, Action::Batch(batch(2))).await.unwrap();
     step(&m, 8, protect(&m, 3)).await.unwrap();
-    assert_eq!(m.view().get_raw(b"key", 101).await.unwrap().unwrap(), "1");
-    assert!(m.view().get_raw(b"key", 102).await.is_err());
+    assert_eq!(m.view().get_raw(&k, 101).await.unwrap().unwrap(), "1");
+    assert!(m.view().get_raw(&k, 102).await.is_err());
     assert!(step(&m, 9, protect(&m, 2)).await.is_err());
     step(&m, 10, protect(&m, 7)).await.unwrap();
-    assert_eq!(m.view().get_raw(b"key", 102).await.unwrap().unwrap(), "2");
+    assert_eq!(m.view().get_raw(&k, 102).await.unwrap().unwrap(), "2");
     assert_eq!(m.cursor().debt, 0);
     let snapshot = m.checkpoint(pos(&m, 10)).await.unwrap().unwrap();
     let copy = machine(
@@ -118,7 +126,7 @@ async fn strict_waits_for_proof_and_rejects_stale_writers() {
     copy.restore(pos(&copy, 10), &snapshot).await.unwrap();
     assert_eq!(copy.receipt(b.request).unwrap(), x);
     assert_eq!(
-        copy.view().get_raw(b"key", 101).await.unwrap().unwrap(),
+        copy.view().get_raw(&k, 101).await.unwrap().unwrap(),
         "1"
     );
 }
@@ -254,32 +262,34 @@ async fn point_result_distinguishes_tombstones_and_never_caches_large_values() {
     )
     .await;
     init(&s, &m).await;
+    let k = tk(1, b"key");
+    let absent = tk(1, b"absent");
     step(&m, 3, Action::Batch(batch(1))).await.unwrap();
     let mut removed = batch(2);
     removed.writes = vec![WriteOp::Delete {
-        key: B::from_static(b"key"),
+        key: k.clone(),
     }];
     step(&m, 4, Action::Batch(removed)).await.unwrap();
     let mut large = batch(3);
     large.writes = vec![WriteOp::Put {
-        key: B::from_static(b"key"),
+        key: k.clone(),
         value: vec![7; 8192].into(),
     }];
     step(&m, 5, Action::Batch(large)).await.unwrap();
     let v = m.view();
     assert_eq!(
-        v.small_point(b"absent", 103).await.unwrap(),
+        v.small_point(&absent, 103).await.unwrap(),
         Some(PointVersion::Missing)
     );
     assert_eq!(
-        v.small_point(b"key", 101).await.unwrap().unwrap().row(),
+        v.small_point(&k, 101).await.unwrap().unwrap().row(),
         Some((101, "1".into()))
     );
-    let deleted = v.small_point(b"key", 102).await.unwrap().unwrap();
+    let deleted = v.small_point(&k, 102).await.unwrap().unwrap();
     assert_eq!(deleted.version(), Some(102));
     assert_eq!(deleted.row(), None);
-    assert_eq!(v.small_point(b"key", 103).await.unwrap(), None);
-    assert!(v.small_point(b"key", 104).await.is_err());
+    assert_eq!(v.small_point(&k, 103).await.unwrap(), None);
+    assert!(v.small_point(&k, 104).await.is_err());
 }
 #[tokio::test]
 async fn flush_snapshot_keeps_history_tail_and_manifest() {
@@ -291,16 +301,17 @@ async fn flush_snapshot_keeps_history_tail_and_manifest() {
     .unwrap();
     let m = machine(&s, store.clone()).await;
     init(&s, &m).await;
+    let k = tk(1, b"key");
     step(&m, 3, Action::Batch(batch(1))).await.unwrap();
     let view = m.view();
-    assert_eq!(view.get_raw(b"key", 101).await.unwrap().unwrap(), "1");
+    assert_eq!(view.get_raw(&k, 101).await.unwrap().unwrap(), "1");
     step(&m, 4, Action::Freeze { through: 1 }).await.unwrap();
     let upload = m.plan_flush().await.unwrap().unwrap();
     upload.upload().await.unwrap();
     upload.upload().await.unwrap();
     let file = upload.plan.files[0].1.clone();
     step(&m, 5, Action::Batch(batch(2))).await.unwrap();
-    assert!(view.get_raw(b"key", 102).await.is_err());
+    assert!(view.get_raw(&k, 102).await.is_err());
     step(&m, 6, Action::Install(upload.plan.clone()))
         .await
         .unwrap();
@@ -319,7 +330,7 @@ async fn flush_snapshot_keeps_history_tail_and_manifest() {
     assert_eq!(follower.manifest().manifest_id, 1);
     for (ts, result) in [(101, "1"), (102, "2")] {
         assert_eq!(
-            follower.view().get_raw(b"key", ts).await.unwrap().unwrap(),
+            follower.view().get_raw(&k, ts).await.unwrap().unwrap(),
             result
         );
     }
@@ -490,7 +501,7 @@ async fn follower_must_have_installed_release_even_if_data_index_is_current() {
     ));
     step(&follower, 5, protect(&follower, 4)).await.unwrap();
     let view = follower.certified_view(&read, &required).unwrap();
-    assert_eq!(view.get_raw(b"key", 101).await.unwrap().unwrap(), "1");
+    assert_eq!(view.get_raw(&tk(1, b"key"), 101).await.unwrap().unwrap(), "1");
 }
 
 #[tokio::test]
@@ -625,11 +636,12 @@ async fn compaction_preserves_all_versions_concurrent_flush_and_cold_restore() {
     let mut pinned = Vec::new();
     let mut held_view = None;
     let mut retired = None;
+    let k = tk(1, b"key");
     for n in 1..=8 {
         let mut b = batch(n);
         if n == 3 || n == 7 {
             b.writes = vec![WriteOp::Delete {
-                key: B::from_static(b"key"),
+                key: k.clone(),
             }];
         }
         index += 1;
@@ -702,8 +714,8 @@ async fn compaction_preserves_all_versions_concurrent_flush_and_cold_restore() {
         }
     }
     let view = held_view.unwrap();
-    assert_eq!(view.get_raw(b"key", 104).await.unwrap().unwrap(), "4");
-    assert!(view.get_raw(b"key", 103).await.unwrap().is_none());
+    assert_eq!(view.get_raw(&k, 104).await.unwrap().unwrap(), "4");
+    assert!(view.get_raw(&k, 103).await.unwrap().is_none());
     index += 1;
     step(&m, index, protect(&m, index - 1)).await.unwrap();
     let at = pos(&m, index);
@@ -717,7 +729,7 @@ async fn compaction_preserves_all_versions_concurrent_flush_and_cold_restore() {
             Some(B::from(n.to_string()))
         };
         assert_eq!(
-            cold.view().get_raw(b"key", 100 + n).await.unwrap(),
+            cold.view().get_raw(&k, 100 + n).await.unwrap(),
             expected
         );
     }
@@ -735,18 +747,20 @@ async fn collection_keeps_boundary_tombstone_and_pinned_values_after_replay() {
     init(&s, &m).await;
     let mut i = 2;
     let limit = CompactionIoLimiter::new(0);
+    let k = tk(1, b"key");
+    let k_last = tk(1, b"last");
     for n in 1..=4 {
         let mut b = batch(n);
         if n == 3 {
             b.writes = vec![WriteOp::Delete {
-                key: B::from_static(b"key"),
+                key: k.clone(),
             }];
         }
         // Keep another key with no write in the suffix. Discarding all
         // versions at or below the cutoff would lose this row entirely.
         if n < 4 {
             b.writes.push(WriteOp::Put {
-                key: B::from_static(b"last"),
+                key: k_last.clone(),
                 value: B::from(n.to_string()),
             });
         }
@@ -809,14 +823,14 @@ async fn collection_keeps_boundary_tombstone_and_pinned_values_after_replay() {
     cold.restore(at, &image).await.unwrap();
     for db in [&m, &cold] {
         let v = db.view();
-        assert!(v.get_raw(b"key", 102).await.is_err());
-        assert_eq!(v.get_raw(b"key", 103).await.unwrap(), None);
+        assert!(v.get_raw(&k, 102).await.is_err());
+        assert_eq!(v.get_raw(&k, 103).await.unwrap(), None);
         assert_eq!(
-            v.get_latest_commit_ts(b"key", 103).await.unwrap(),
+            v.get_latest_commit_ts(&k, 103).await.unwrap(),
             Some(103)
         );
-        assert_eq!(v.get_raw(b"key", 104).await.unwrap().unwrap(), "4");
-        assert_eq!(v.get_raw(b"last", 104).await.unwrap().unwrap(), "3");
+        assert_eq!(v.get_raw(&k, 104).await.unwrap().unwrap(), "4");
+        assert_eq!(v.get_raw(&k_last, 104).await.unwrap().unwrap(), "3");
     }
 }
 
@@ -838,7 +852,7 @@ async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window
         .unwrap();
     let mut steps = Vec::new();
     for i in 0..4u64 {
-        let key = B::from(format!("wave_k{i}"));
+        let key = tk(1, format!("wave_k{i}").as_bytes());
         let val = B::from(format!("wave_v{i}"));
         let writes = vec![WriteOp::Put {
             key,
@@ -898,13 +912,13 @@ async fn wave_applies_atomically_and_balanced_supports_incremental_strict_window
     for db in [&m, &cold] {
         let v = db.view();
         for (i, &ts) in commits.iter().enumerate() {
-            let k = format!("wave_k{i}");
+            let k = tk(1, format!("wave_k{i}").as_bytes());
             let expected = format!("wave_v{i}");
             assert_eq!(
-                v.get_raw(k.as_bytes(), ts).await.unwrap().unwrap(),
+                v.get_raw(&k, ts).await.unwrap().unwrap(),
                 expected.as_bytes()
             );
-            assert!(v.get_raw(k.as_bytes(), ts - 1).await.unwrap().is_none());
+            assert!(v.get_raw(&k, ts - 1).await.unwrap().is_none());
         }
     }
 }
@@ -927,7 +941,7 @@ async fn odd_start_ts_rejected_and_corrupt_bincode_command_bounded() {
         .unwrap();
     // 1. Odd start_ts in Plan::verify must be rejected with WriterFenced.
     let writes = vec![WriteOp::Put {
-        key: B::from_static(b"k"),
+        key: tk(1, b"k"),
         value: B::from_static(b"v"),
     }];
     let bad_plan = Plan {
@@ -1018,7 +1032,7 @@ async fn a1_a2_transactions_pruned_in_round_and_on_seal_with_deferred_checkpoint
         let mut wave = Vec::with_capacity((chunk_end - chunk_start) as usize);
         for i in chunk_start..chunk_end {
             let writes = vec![WriteOp::Put {
-                key: B::from(format!("a1_k{}", i % 16)),
+                key: tk(1, format!("a1_k{}", i % 16).as_bytes()),
                 value: B::from(format!("a1_v{i}")),
             }];
             let plan = Plan {
@@ -1068,9 +1082,9 @@ async fn a1_a2_transactions_pruned_in_round_and_on_seal_with_deferred_checkpoint
     cold.restore(at, &image).await.unwrap();
     let v = cold.view();
     for i in (total - 16)..total {
-        let k = format!("a1_k{}", i % 16);
+        let k = tk(1, format!("a1_k{}", i % 16).as_bytes());
         let expected = format!("a1_v{i}");
-        assert_eq!(v.get_raw(k.as_bytes(), last_ts).await.unwrap().unwrap(), expected.as_bytes());
+        assert_eq!(v.get_raw(&k, last_ts).await.unwrap().unwrap(), expected.as_bytes());
     }
 }
 
@@ -1090,8 +1104,14 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
     let inst = Uuid::new_v4();
     let g3_uuid = s.groups().nth(2).unwrap().uuid;
 
+    let k0 = tk(1, b"k0");
+    let k1 = tk(1, b"k1");
+    let k2 = tk(1, b"k2");
+    let k9 = tk(1, b"k9");
+    let k_other = tk(1, b"k_other");
+
     // Commit an initial 1PC row at ts = 101 so visible_ts = 101.
-    let init_writes = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v1") }];
+    let init_writes = vec![WriteOp::Put { key: k1.clone(), value: B::from_static(b"v1") }];
     let p_init = Plan {
         id: Uuid::new_v4(), tenant: 1, start: 100, instance: inst, round: 1, schema: 1,
         tables: vec![], guard: clock, protocol: Protocol::One, primary: m.group.id,
@@ -1103,18 +1123,18 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
     }))).await.unwrap();
 
     // Clean lease point view succeeds at visible_ts = 101.
-    let (rts, view) = m.try_lease_point_view(6, inst, 1, 0, b"k1").expect("clean lease view");
+    let (rts, view) = m.try_lease_point_view(6, inst, 1, 0, &k1).expect("clean lease view");
     assert_eq!(rts, 101);
-    assert_eq!(view.get_raw(b"k1", rts).await.unwrap().unwrap(), b"v1".as_slice());
+    assert_eq!(view.get_raw(&k1, rts).await.unwrap().unwrap(), b"v1".as_slice());
 
     // Stale schema or min_ts > visible_ts or lagged applied_index must cleanly miss (fall back to TSO).
-    assert!(m.try_lease_point_view(6, inst, 2, 0, b"k1").is_none());
-    assert!(m.try_lease_point_view(6, inst, 1, 200, b"k1").is_none());
-    assert!(m.try_lease_point_view(5, inst, 1, 0, b"k1").is_none());
+    assert!(m.try_lease_point_view(6, inst, 2, 0, &k1).is_none());
+    assert!(m.try_lease_point_view(6, inst, 1, 200, &k1).is_none());
+    assert!(m.try_lease_point_view(5, inst, 1, 0, &k1).is_none());
 
     // Prepare a Protocol::AsyncOneRtt cross-shard tx touching k1 with min_commit = 201 > visible_ts (101).
-    let w_p = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v2") }];
-    let w_s = vec![WriteOp::Put { key: B::from_static(b"k2"), value: B::from_static(b"v2") }];
+    let w_p = vec![WriteOp::Put { key: k1.clone(), value: B::from_static(b"v2") }];
+    let w_s = vec![WriteOp::Put { key: k2.clone(), value: B::from_static(b"v2") }];
     let p_async = Plan {
         id: Uuid::new_v4(), tenant: 1, start: 150, instance: inst, round: 1, schema: 1,
         tables: vec![], guard: clock, protocol: Protocol::AsyncOneRtt, primary: m.group.id,
@@ -1147,14 +1167,14 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
 
     // Unconditionally reject locked key k1 even though min_commit (201) > visible_ts (101),
     // while disjoint unlocked key k_other still succeeds lock-free!
-    assert!(m.try_lease_point_view(7, inst, 1, 0, b"k1").is_none());
-    assert!(m.try_lease_point_view(7, inst, 1, 0, b"k_other").is_some());
+    assert!(m.try_lease_point_view(7, inst, 1, 0, &k1).is_none());
+    assert!(m.try_lease_point_view(7, inst, 1, 0, &k_other).is_some());
 
     // Batch lease point view acquires lock once and masks out locked / stale-min_ts items cleanly.
     let batch_items = vec![
-        (0, B::from_static(b"k1")),
-        (0, B::from_static(b"k_other")),
-        (200, B::from_static(b"k_other")),
+        (0, k1.clone()),
+        (0, k_other.clone()),
+        (200, k_other.clone()),
     ];
     let (brts, _bview, bmask) = m
         .try_lease_point_views(7, inst, 1, &batch_items)
@@ -1164,12 +1184,12 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
 
     // Lease range view rejects any range overlapping locked key k1, and allows disjoint ranges
     // (including [k0, k1) whose exclusive upper bound excludes k1).
-    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k0", b"k9").is_none());
-    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k1", b"k2").is_none());
-    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k0", b"k1").is_some());
-    assert!(m.try_lease_range_view(7, inst, 1, 0, b"k2", b"k9").is_some());
-    assert!(m.try_lease_range_view(7, inst, 2, 0, b"k2", b"k9").is_none());
-    assert!(m.try_lease_range_view(7, inst, 1, 200, b"k2", b"k9").is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, &k0, &k9).is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, &k1, &k2).is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, &k0, &k1).is_some());
+    assert!(m.try_lease_range_view(7, inst, 1, 0, &k2, &k9).is_some());
+    assert!(m.try_lease_range_view(7, inst, 2, 0, &k2, &k9).is_none());
+    assert!(m.try_lease_range_view(7, inst, 1, 200, &k2, &k9).is_none());
 
     // Strict mode MUST reject Protocol::AsyncOneRtt, try_lease_point_view, try_lease_point_views, and try_lease_range_view.
     let s_strict = spec(Mode::Strict);
@@ -1178,10 +1198,10 @@ async fn lease_point_view_and_async_1rtt_safety_invariants() {
     let act_s = Position { group: ms.meta, index: 4, term: 1 };
     step(&ms, 3, Action::Activate { decision: act_s }).await.unwrap();
     step(&ms, 4, protect(&ms, 3)).await.unwrap();
-    assert!(ms.try_lease_point_view(4, inst, 1, 0, b"k1").is_none());
+    assert!(ms.try_lease_point_view(4, inst, 1, 0, &k1).is_none());
     assert!(ms.try_lease_point_views(4, inst, 1, &batch_items).is_none());
-    assert!(ms.try_lease_range_view(4, inst, 1, 0, b"k0", b"k9").is_none());
-    let w_p2 = vec![WriteOp::Put { key: B::from_static(b"k1"), value: B::from_static(b"v2") }];
+    assert!(ms.try_lease_range_view(4, inst, 1, 0, &k0, &k9).is_none());
+    let w_p2 = vec![WriteOp::Put { key: k1.clone(), value: B::from_static(b"v2") }];
     assert!(step(&ms, 5, Action::Transaction(Box::new(Step::Start {
         plan: p_async, writes: w_p2, expected_lsn: 0, min_commit: 201,
     }))).await.is_err());
@@ -1432,7 +1452,7 @@ async fn strict_journal_overflow_forces_cut_and_rejects_target_past_overflow() {
         tenant: 1,
         instance: inst,
         commit_ts: ts,
-        row_key: Some(B::from_static(key)),
+        row_key: Some(tk(1, key)),
         row_val: Some(B::from_static(b"val")),
         receipt_key: B::new(),
         receipt_val: B::new(),
@@ -1558,8 +1578,8 @@ async fn cross_node_rc_and_rr_for_update_key_baselines_validation() {
         exclusive: 50_000,
     };
     let inst = Uuid::new_v4();
-    let k1 = B::from_static(b"row_k1");
-    let k2 = B::from_static(b"row_k2");
+    let k1 = tk(1, b"row_k1");
+    let k2 = tk(1, b"row_k2");
 
     // Helper to build a single-shard Step::Start with optional per-key baselines.
     let make_step = |start: u64, writes: Vec<WriteOp>, key_baselines: BTreeMap<B, u64>| {
@@ -1747,4 +1767,182 @@ async fn cross_node_rc_and_rr_for_update_key_baselines_validation() {
     let decoded: Plan = serde_json::from_value(json_val).unwrap();
     assert!(decoded.key_baselines.is_empty());
     assert_eq!(decoded.conflict_baseline(b"any"), 100);
+}
+
+#[tokio::test]
+async fn sec_cd21_data_machine_rejects_cluster_meta_and_non_tenant_keys() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard { identity: s.identity, revision: 1, exclusive: 100_000 };
+    step(&m, 5, Action::ReadFloor { proof: clock, observed: 50_000 }).await.unwrap();
+    let inst = Uuid::new_v4();
+
+    let evil_keys = [
+        B::from_static(crate::mvcc_lock::DIST_MAX_READ_TS_FLOOR_KEY), // NS_CLUSTER_META (0x00)
+        B::from_static(b"arbitrary_unprefixed_key"),
+        tk(2, b"wrong_tenant"),
+        B::new(),
+    ];
+
+    let mut idx = 5u64;
+    for evil in &evil_keys {
+        // 1. Action::Batch rejects non-NS_TENANT / wrong-tenant keys.
+        idx += 1;
+        let mut b = batch(1);
+        b.writes = vec![WriteOp::Put { key: evil.clone(), value: B::from_static(b"bad") }];
+        assert!(step(&m, idx, Action::Batch(b)).await.is_err(), "Batch must reject key {evil:?}");
+
+        // 2. Action::FastWave rejects non-NS_TENANT / wrong-tenant keys.
+        idx += 1;
+        let fw = Action::FastWave {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 0,
+            created_ms: 10,
+            entries: vec![FastWaveEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 101,
+                row_key: Some(evil.clone()),
+                row_val: Some(B::from_static(b"bad")),
+                receipt_key: B::new(),
+                receipt_val: B::new(),
+                extra_receipts: Vec::new(),
+            }],
+        };
+        assert!(step(&m, idx, fw).await.is_err(), "FastWave must reject key {evil:?}");
+
+        // 3. Action::FastBatch rejects non-NS_TENANT / wrong-tenant keys.
+        idx += 1;
+        let fb = Action::FastBatch {
+            round: 1,
+            epoch: 1,
+            schema: 1,
+            guard: clock,
+            expected_lsn: 0,
+            created_ms: 10,
+            tenant: 1,
+            instance: inst,
+            commit_ts: 101,
+            rows: vec![(evil.clone(), B::from_static(b"bad"))],
+            extra_writes: Vec::new(),
+            receipt_key: B::new(),
+            receipt_val: B::new(),
+        };
+        assert!(step(&m, idx, fb).await.is_err(), "FastBatch must reject key {evil:?}");
+
+        // 4. Step::Start rejects non-NS_TENANT / wrong-tenant keys.
+        idx += 1;
+        let writes = vec![WriteOp::Put { key: evil.clone(), value: B::from_static(b"bad") }];
+        let plan = Plan {
+            id: Uuid::new_v4(),
+            tenant: 1,
+            start: 100,
+            instance: inst,
+            round: 1,
+            schema: 1,
+            tables: vec![1],
+            guard: clock,
+            protocol: Protocol::One,
+            primary: m.group.id,
+            participants: BTreeMap::from([(m.group.id, Participant::new(m.group.uuid, 1, &writes).unwrap())]),
+            created_ms: 1,
+            resolve_after_ms: 60_000,
+            key_baselines: BTreeMap::new(),
+        };
+        let st = Step::Start { plan, writes, expected_lsn: 0, min_commit: 101 };
+        assert!(step(&m, idx, Action::Transaction(Box::new(st))).await.is_err(), "Step::Start must reject key {evil:?}");
+    }
+    assert_eq!(m.cursor().lsn, 0, "no rejected write may advance DataMachine LSN");
+}
+
+#[tokio::test]
+async fn sec_cd22_data_machine_load_rejects_corrupted_prewrite_bytes() {
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step};
+
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position { group: m.meta, index: 4, term: 1 };
+    step(&m, 3, Action::Activate { decision: act_at }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard { identity: s.identity, revision: 1, exclusive: 100_000 };
+    let g3_uuid = s.groups().nth(2).unwrap().uuid;
+
+    // Prepare a 2PC transaction so `redo`, `locks`, `records`, and `prewrite_bytes > 0` are populated.
+    let w_p = vec![WriteOp::Put { key: tk(1, b"pw_k1"), value: B::from_static(b"pw_val_12345") }];
+    let w_s = vec![WriteOp::Put { key: tk(1, b"pw_k2"), value: B::from_static(b"pw_val_67890") }];
+    let plan = Plan {
+        id: Uuid::new_v4(),
+        tenant: 1,
+        start: 100,
+        instance: Uuid::new_v4(),
+        round: 1,
+        schema: 1,
+        tables: vec![1],
+        guard: clock,
+        protocol: Protocol::Two,
+        primary: m.group.id,
+        participants: BTreeMap::from([
+            (m.group.id, Participant::new(m.group.uuid, 1, &w_p).unwrap()),
+            (3, Participant::new(g3_uuid, 1, &w_s).unwrap()),
+        ]),
+        created_ms: 1,
+        resolve_after_ms: 60_000,
+        key_baselines: BTreeMap::new(),
+    };
+    step(
+        &m,
+        5,
+        Action::Transaction(Box::new(Step::Start {
+            plan,
+            writes: w_p,
+            expected_lsn: 0,
+            min_commit: 101,
+        })),
+    )
+    .await
+    .unwrap();
+    step(&m, 6, protect(&m, 5)).await.unwrap();
+    assert!(m.cursor().prewrite_bytes > 0);
+    let at = pos(&m, 5);
+    let valid_snap = m.checkpoint(at).await.unwrap().expect("checkpoint image");
+
+    // 1. Valid snapshot loads cleanly.
+    let ok_copy = machine(&s, store.clone()).await;
+    ok_copy.restore(at, &valid_snap).await.unwrap();
+    assert_eq!(ok_copy.cursor().prewrite_bytes, m.cursor().prewrite_bytes);
+
+    // 2. Under-reported `prewrite_bytes` (which previously caused debug underflow panic / release u64::MAX wrap)
+    //    MUST be rejected with Corruption during `DataMachine::load`!
+    let under_snap = checkpoint::mutate_snapshot_state_for_test(&valid_snap, |st| {
+        st.cursor.prewrite_bytes = st.cursor.prewrite_bytes.saturating_sub(1);
+    });
+    let bad_copy1 = machine(&s, store.clone()).await;
+    assert!(
+        matches!(bad_copy1.restore(at, &under_snap).await, Err(E::Corruption(_))),
+        "under-reported prewrite_bytes must fail load with Corruption"
+    );
+
+    // 3. Over-reported `prewrite_bytes` MUST also be rejected with Corruption!
+    let over_snap = checkpoint::mutate_snapshot_state_for_test(&valid_snap, |st| {
+        st.cursor.prewrite_bytes += 1;
+    });
+    let bad_copy2 = machine(&s, store).await;
+    assert!(
+        matches!(bad_copy2.restore(at, &over_snap).await, Err(E::Corruption(_))),
+        "over-reported prewrite_bytes must fail load with Corruption"
+    );
 }

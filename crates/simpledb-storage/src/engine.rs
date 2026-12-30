@@ -1470,13 +1470,29 @@ impl LsmCore {
                         let mut i = 0;
                         while i < idxs.len() {
                             let first = &footer.index[idxs[i]];
+                            bail_if!(
+                                (first.len as usize) < crate::sstable::MIN_ENCODED_BLOCK_BYTES
+                                    || (first.len as usize) > crate::sstable::MAX_ENCODED_BLOCK_BYTES,
+                                cor("sst block len out of bounds")
+                            );
                             let span_start = first.offset;
-                            let mut span_end = first.offset.saturating_add(first.len as u64);
+                            let mut span_end = first
+                                .offset
+                                .checked_add(first.len as u64)
+                                .ok_or_else(|| cor("sst block range overflow"))?;
                             let mut group = vec![idxs[i]];
                             i += 1;
                             while i < idxs.len() {
                                 let next = &footer.index[idxs[i]];
-                                let next_end = next.offset.saturating_add(next.len as u64);
+                                bail_if!(
+                                    (next.len as usize) < crate::sstable::MIN_ENCODED_BLOCK_BYTES
+                                        || (next.len as usize) > crate::sstable::MAX_ENCODED_BLOCK_BYTES,
+                                    cor("sst block len out of bounds")
+                                );
+                                let next_end = next
+                                    .offset
+                                    .checked_add(next.len as u64)
+                                    .ok_or_else(|| cor("sst block range overflow"))?;
                                 if next.offset <= span_end.saturating_add(MAX_GAP)
                                     && next_end.saturating_sub(span_start) <= MAX_SPAN
                                 {
@@ -1506,8 +1522,15 @@ impl LsmCore {
                                 .iter()
                                 .map(|&bi| {
                                     let b = &sp.footer.index[bi];
-                                    let rel_s = (b.offset - sp.start_off) as usize;
-                                    let rel_e = rel_s + b.len as usize;
+                                    let rel_s = usize::try_from(
+                                        b.offset
+                                            .checked_sub(sp.start_off)
+                                            .ok_or_else(|| cor("coalesced SST span offset underflow"))?,
+                                    )
+                                    .map_err(|_| cor("coalesced SST span offset overflow"))?;
+                                    let rel_e = rel_s
+                                        .checked_add(b.len as usize)
+                                        .ok_or_else(|| cor("coalesced SST span length overflow"))?;
                                     if rel_e > raw_span.len() {
                                         return Err(cor("coalesced SST span shorter than indexed block"));
                                     }
@@ -2100,7 +2123,10 @@ impl PrimaryStorage {
         pub(crate) fn sst_ref_tracker(&self) -> Option<(String, Arc<dyn crate::split::SstRefTracker>)> { self.inner.sst_refs.read().clone() }
         /// Trigger an explicit GC sweep with custom retired/orphan SST grace periods (useful for tests & ops).
         pub async fn gc_now_with_sst_grace(&self, grace_secs: u64, orphan_sst_grace_secs: u64) -> R<usize> {
-            self.inner.check_unfenced()?; let on_m = |u: Mf| self.inner.emit_manifest_event(self.inner.install_manifest(u));
+            self.inner.check_unfenced()?;
+            let _gcg = self.inner.locks[L_GC].lock().await;
+            self.inner.check_unfenced()?;
+            let on_m = |u: Mf| self.inner.emit_manifest_event(self.inner.install_manifest(u));
             let tracker = self.inner.sst_refs.read().as_ref().map(|(_, t)| t.clone()); crate::compaction::run_gc_cycle_with_refs(
                 &self.inner.core.store, &self.inner.manifest_coord, grace_secs, orphan_sst_grace_secs, tracker.as_ref(), &on_m, WalGc::Full,
             ).await

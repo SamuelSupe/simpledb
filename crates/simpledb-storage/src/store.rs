@@ -92,16 +92,167 @@ def_fns! {
         // accept identical bytes as durable only after this barrier succeeds.
         sync_dir(par).map_err(Cpe::Other)?; published
     }
-    fn link_local_sst(root: &Path, source: Option<&Path>, rel: &str) -> R<bool> {
-        let dst = resolve_local(root, rel)?; let par = dst.parent().ok_or_else(|| sto(format!("invalid SST path '{rel}'")))?;
-        if !dst.try_exists().map_err(|e| sto(format!("stat '{rel}': {e}")))? {
-            let Some(source) = source else { return Ok(false) }; std::fs::create_dir_all(par).map_err(|e| sto(format!("split dir: {e}")))?;
-            if let Err(e) = std::fs::hard_link(resolve_local(source, rel)?, &dst)
-                && e.kind() != std::io::ErrorKind::AlreadyExists { return Ok(false); }
+    fn reject_symlink_components_if_present(root: &Path, rel: &str) -> R<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for c in Path::new(rel.trim_start_matches('/')).components() {
+            match c {
+                Component::Normal(x) => {
+                    cur.push(x);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(E::Forbidden(format!("symlink rejected in object path '{rel}'")));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(sto(format!("stat '{}': {e}", cur.display()))),
+                    }
+                }
+                Component::CurDir => {}
+                _ => return Err(sto(format!("invalid object path '{rel}'"))),
+            }
         }
-        sync_local_dir(par)?; Ok(true)
+        Ok(cur)
+    }
+    fn validate_local_split_source_root(dst_root: &Path, src_root: &Path, allowed_base: Option<&Path>) -> R<PathBuf> {
+        let meta = std::fs::symlink_metadata(src_root)
+            .map_err(|e| E::Forbidden(format!("split source directory unavailable '{}': {e}", src_root.display())))?;
+        bail_if!(meta.file_type().is_symlink(), E::Forbidden(format!("symlink split source root rejected '{}'", src_root.display())));
+        bail_if!(!meta.file_type().is_dir(), E::Forbidden(format!("split source root is not a directory '{}'", src_root.display())));
+        let dst_canon = std::fs::canonicalize(dst_root)
+            .map_err(|e| sto(format!("canonicalize destination root '{}': {e}", dst_root.display())))?;
+        let src_canon = std::fs::canonicalize(src_root)
+            .map_err(|e| E::Forbidden(format!("canonicalize split source root '{}': {e}", src_root.display())))?;
+        let base_canon = match allowed_base {
+            Some(base) => std::fs::canonicalize(base)
+                .map_err(|e| E::Forbidden(format!("canonicalize allowed split base '{}': {e}", base.display())))?,
+            None => dst_canon
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| E::Forbidden("destination root has no parent allowlist".into()))?,
+        };
+        // Never treat the filesystem root (`/`) as an implicit sibling allowlist.
+        bail_if!(
+            allowed_base.is_none() && base_canon.parent().is_none(),
+            E::Forbidden("refusing filesystem root as implicit split source allowlist".into())
+        );
+        let allowed = src_canon == dst_canon
+            || (src_canon.starts_with(&base_canon) && src_canon != base_canon);
+        bail_if!(
+            !allowed,
+            E::Forbidden(format!(
+                "split source root '{}' outside allowed base '{}'",
+                src_canon.display(),
+                base_canon.display()
+            ))
+        );
+        Ok(src_canon)
+    }
+    fn validate_local_split_source_file(src_canon: &Path, rel: &str) -> R<PathBuf> {
+        let mut cur = src_canon.to_path_buf();
+        let mut last_meta = None;
+        for c in Path::new(rel.trim_start_matches('/')).components() {
+            match c {
+                Component::Normal(x) => {
+                    cur.push(x);
+                    let meta = std::fs::symlink_metadata(&cur)
+                        .map_err(|e| sto(format!("source SST '{rel}' stat failed: {e}")))?;
+                    bail_if!(
+                        meta.file_type().is_symlink(),
+                        E::Forbidden(format!("symlink rejected in split source SST '{rel}'"))
+                    );
+                    last_meta = Some(meta);
+                }
+                Component::CurDir => {}
+                _ => return Err(E::Forbidden(format!("invalid split SST '{rel}'"))),
+            }
+        }
+        let final_meta = last_meta.ok_or_else(|| E::Forbidden(format!("invalid split SST '{rel}'")))?;
+        bail_if!(
+            !final_meta.file_type().is_file(),
+            E::Forbidden(format!("split source SST '{rel}' is not a regular file"))
+        );
+        let canon = std::fs::canonicalize(&cur)
+            .map_err(|e| sto(format!("canonicalize source SST '{rel}': {e}")))?;
+        bail_if!(
+            !canon.starts_with(src_canon),
+            E::Forbidden(format!("split source SST '{rel}' escaped source root"))
+        );
+        Ok(cur)
+    }
+    fn read_verified_local_file(path: &Path) -> R<B> {
+        use std::io::Read as _;
+        let pre = std::fs::symlink_metadata(path)
+            .map_err(|e| sto(format!("stat source SST '{}': {e}", path.display())))?;
+        bail_if!(
+            pre.file_type().is_symlink() || !pre.file_type().is_file(),
+            E::Forbidden(format!("non-regular or symlink source SST '{}'", path.display()))
+        );
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| sto(format!("open source SST '{}': {e}", path.display())))?;
+        let post = f.metadata()
+            .map_err(|e| sto(format!("fstat source SST '{}': {e}", path.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            bail_if!(
+                pre.dev() != post.dev() || pre.ino() != post.ino(),
+                E::Forbidden(format!("source SST '{}' changed during open", path.display()))
+            );
+        }
+        bail_if!(
+            !post.file_type().is_file(),
+            E::Forbidden(format!("source SST '{}' is not a regular file", path.display()))
+        );
+        let mut buf = Vec::with_capacity(post.len() as usize);
+        f.read_to_end(&mut buf)
+            .map_err(|e| sto(format!("read source SST '{}': {e}", path.display())))?;
+        Ok(B::from(buf))
+    }
+    fn link_local_sst(root: &Path, source: Option<&Path>, rel: &str, allowed_base: Option<&Path>) -> R<LocalLinkOutcome> {
+        // Always validate source root first so untrusted descriptors fail even if destination already has `rel`.
+        let src_canon = source
+            .map(|sr| validate_local_split_source_root(root, sr, allowed_base))
+            .transpose()?;
+        let dst = reject_symlink_components_if_present(root, rel)?;
+        let par = dst.parent().ok_or_else(|| sto(format!("invalid SST path '{rel}'")))?;
+        match std::fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                bail_if!(
+                    meta.file_type().is_symlink(),
+                    E::Forbidden(format!("symlink rejected at destination SST '{rel}'"))
+                );
+                sync_local_dir(par)?;
+                return Ok(LocalLinkOutcome::Ready);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(sto(format!("stat '{rel}': {e}"))),
+        }
+        let Some(src_canon) = src_canon else { return Ok(LocalLinkOutcome::MissingSource); };
+        let src_file = validate_local_split_source_file(&src_canon, rel)?;
+        std::fs::create_dir_all(par).map_err(|e| sto(format!("split dir: {e}")))?;
+        let par_meta = std::fs::symlink_metadata(par)
+            .map_err(|e| sto(format!("stat split dir '{rel}': {e}")))?;
+        bail_if!(
+            par_meta.file_type().is_symlink(),
+            E::Forbidden(format!("symlink rejected in destination dir '{rel}'"))
+        );
+        match std::fs::hard_link(&src_file, &dst) {
+            Ok(()) => { sync_local_dir(par)?; Ok(LocalLinkOutcome::Ready) }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&dst)
+                    .map_err(|se| sto(format!("stat '{rel}': {se}")))?;
+                bail_if!(
+                    meta.file_type().is_symlink(),
+                    E::Forbidden(format!("symlink rejected at destination SST '{rel}'"))
+                );
+                sync_local_dir(par)?;
+                Ok(LocalLinkOutcome::Ready)
+            }
+            Err(_) => Ok(LocalLinkOutcome::CopyFrom(src_file)),
+        }
     }
 }
+enum LocalLinkOutcome { Ready, CopyFrom(PathBuf), MissingSource }
 async fn wal_task<T: Send + 'static>(w: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> R<T> { blocking("append WAL worker", w).await?.map_err(|e| sto(format!("local append WAL: {e}"))) }
 
 #[cfg(test)]
@@ -204,7 +355,9 @@ impl ObjectStoreClient {
             if res.is_err() { self.3.delete_errors.fetch_add(1, RLX); }
             res
         }
-        pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> {
+        pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> { Self::open_with_mode(cfg, append, true) }
+        pub fn open_read_only(cfg: &Ocfg) -> R<Self> { Self::open_with_mode(cfg, false, false) }
+        fn open_with_mode(cfg: &Ocfg, append: bool, create_dirs: bool) -> R<Self> {
         let werr = |e: std::io::Error| sto(format!("local append WAL: {e}")); let append_wal = match cfg {
             Ocfg::LocalFs { root } if append => Some(Arc::new(Mutex::new(LocalWal::open(Path::new(root)).map_err(werr)?))),
             Ocfg::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(werr)? => {
@@ -234,7 +387,15 @@ impl ObjectStoreClient {
         } else {
             let built = match cfg {
                 Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?, Ocfg::LocalFs { root } => {
-                    std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?; local_root = Some(Arc::new(PathBuf::from(root)));
+                    if create_dirs {
+                        std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?;
+                    } else {
+                        let meta = std::fs::symlink_metadata(root)
+                            .map_err(|e| sto(format!("read-only local store '{root}' unavailable: {e}")))?;
+                        bail_if!(meta.file_type().is_symlink(), E::Forbidden(format!("symlink local store root rejected '{root}'")));
+                        bail_if!(!meta.file_type().is_dir(), sto(format!("read-only local store '{root}' is not a directory")));
+                    }
+                    local_root = Some(Arc::new(PathBuf::from(root)));
                     wrap(Operator::new(Fs::default().root(root)), "fs")?
                 }
                 Ocfg::S3(s) => {
@@ -277,13 +438,39 @@ impl ObjectStoreClient {
         self.3.bytes_written.fetch_add(len, RLX); Ok(())
     }
     pub async fn ensure_sst_from_source(&self, path: &str, src_cfg: Option<&Ocfg>) -> R<bool> {
-        bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'"))); if let Some(dr) = self.2.clone() {
-            let rel = path.to_string(); let sr = match src_cfg { Some(Ocfg::LocalFs { root }) => Some(PathBuf::from(root)), _ => None };
-            let linked = blocking("hardlink", move || link_local_sst(&dr, sr.as_deref(), &rel)).await??; ret_if!(linked, Ok(true));
-        } else if self.exists(path).await? { return Ok(true); }
-        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?; let data = Self::new(src)?.get(path).await?
+        self.ensure_sst_from_source_in_base(path, src_cfg, None).await
+    }
+    pub async fn ensure_sst_from_source_in_base(&self, path: &str, src_cfg: Option<&Ocfg>, allowed_base: Option<&Path>) -> R<bool> {
+        bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'")));
+        if let Some(dr) = self.2.clone() {
+            let rel = path.to_string();
+            let sr = match src_cfg { Some(Ocfg::LocalFs { root }) => Some(PathBuf::from(root)), _ => None };
+            let ab = allowed_base.map(Path::to_path_buf);
+            match blocking("hardlink", move || link_local_sst(&dr, sr.as_deref(), &rel, ab.as_deref())).await?? {
+                LocalLinkOutcome::Ready => return Ok(true),
+                LocalLinkOutcome::CopyFrom(src_file) => {
+                    let data = blocking("read split source SST", move || read_verified_local_file(&src_file)).await??;
+                    self.put(path, data).await?;
+                    return Ok(false);
+                }
+                LocalLinkOutcome::MissingSource => {}
+            }
+        } else {
+            bail_if!(
+                matches!(src_cfg, Some(Ocfg::LocalFs { .. })),
+                E::Forbidden("LocalFs split source forbidden for non-LocalFs destination".into())
+            );
+            if self.exists(path).await? { return Ok(true); }
+        }
+        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?;
+        bail_if!(
+            matches!(src, Ocfg::LocalFs { .. }),
+            E::Forbidden("unexpected LocalFs fallback in ensure_sst_from_source".into())
+        );
+        let data = Self::open_read_only(src)?.get(path).await?
             .ok_or_else(|| sto(format!("source SST '{path}' missing")))?;
-        self.put(path, data).await?; Ok(false)
+        self.put(path, data).await?;
+        Ok(false)
     }
     async fn write_obj(&self, path: &str, data: B, nx: bool) -> Result<(), Cpe> {
         let t0 = Instant::now();

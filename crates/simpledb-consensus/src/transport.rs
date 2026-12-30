@@ -38,8 +38,7 @@ const MAX_FRAME_SKEW_MS: u64 = 60_000;
 // MUST cover at least `2 * MAX_FRAME_SKEW_MS` plus safety margin.
 const REPLAY_TTL_MS: u64 = 2 * MAX_FRAME_SKEW_MS + 5_000;
 const REPLAY_SHARDS: usize = 16;
-const MAX_REPLAY_ENTRIES: usize = 1_048_576;
-const MAX_REPLAY_ENTRIES_PER_SHARD: usize = MAX_REPLAY_ENTRIES / REPLAY_SHARDS;
+const MAX_REPLAY_ENTRIES_PER_SHARD: usize = 32_768;
 const LIMIT: usize = 64 << 20;
 const PATH: &str = "/internal/v1/raft";
 const BATCH_PATH: &str = "/internal/v1/raft/batch";
@@ -102,9 +101,14 @@ impl EndpointEntry {
 }
 
 #[derive(Default)]
+struct SenderReplayState {
+    seen: HashMap<Uuid, (u64, u64)>,
+    order: VecDeque<(u64, u64, Uuid)>,
+}
+
+#[derive(Default)]
 struct ReplayCache {
-    seen: HashMap<(u64, Uuid), u64>,
-    order: VecDeque<(u64, u64, u64, Uuid)>,
+    by_sender: HashMap<u64, SenderReplayState>,
 }
 type EvictedWatermarks = RwLock<HashMap<u64, (u64, u64)>>;
 
@@ -128,14 +132,15 @@ impl ReplayCache {
         now_ms: u64,
     ) -> DbResult<()> {
         let cutoff = now_ms.saturating_sub(REPLAY_TTL_MS);
-        while let Some(&(seen_ms, orig_sent, f, n)) = self.order.front() {
+        let state = self.by_sender.entry(from).or_default();
+        while let Some(&(seen_ms, orig_sent, n)) = state.order.front() {
             // Never expire an entry whose original timestamp is still inside the skew window.
             if seen_ms >= cutoff || orig_sent.saturating_add(MAX_FRAME_SKEW_MS) >= now_ms {
                 break;
             }
-            self.order.pop_front();
-            if self.seen.get(&(f, n)) == Some(&seen_ms) {
-                self.seen.remove(&(f, n));
+            state.order.pop_front();
+            if state.seen.get(&n) == Some(&(seen_ms, orig_sent)) {
+                state.seen.remove(&n);
             }
         }
         let wm_hit = watermarks.read().get(&from).copied();
@@ -145,34 +150,56 @@ impl ReplayCache {
                 if w.get(&from).is_some_and(|&(_, e)| now_ms > e) {
                     w.remove(&from);
                 }
-            } else if sent_ms <= wm_sent {
+            } else if sent_ms < wm_sent {
                 return Err(fault("replayed internal frame"));
             }
         }
-        if self.seen.contains_key(&(from, nonce)) {
+        if state.seen.contains_key(&nonce) {
             return Err(fault("replayed internal frame"));
         }
-        while self.seen.len() >= MAX_REPLAY_ENTRIES_PER_SHARD {
-            let Some((seen_ms, orig_sent, f, n)) = self.order.pop_front() else {
+        while state.seen.len() >= MAX_REPLAY_ENTRIES_PER_SHARD {
+            let Some((seen_ms, orig_sent, n)) = state.order.pop_front() else {
                 break;
             };
-            if self.seen.get(&(f, n)) == Some(&seen_ms) {
-                self.seen.remove(&(f, n));
-                let expires_at = orig_sent
-                    .saturating_add(MAX_FRAME_SKEW_MS)
-                    .saturating_add(5_000);
-                if now_ms <= expires_at {
-                    let mut w = watermarks.write();
-                    let entry = w.entry(f).or_insert((0, 0));
-                    if orig_sent >= entry.0 {
-                        *entry = (orig_sent, expires_at.max(entry.1));
-                    }
+            if state.seen.get(&n) != Some(&(seen_ms, orig_sent)) {
+                continue;
+            }
+            state.seen.remove(&n);
+            // Batch-evict all contiguous entries at `orig_sent` so same-millisecond bursts
+            // advance past `orig_sent` in one step and subsequent timestamps at `>= wm_sent` pass.
+            let mut max_seen = seen_ms;
+            while let Some(&(s_ms, o_sent, n2)) = state.order.front() {
+                if o_sent != orig_sent {
+                    break;
+                }
+                state.order.pop_front();
+                if state.seen.get(&n2) == Some(&(s_ms, o_sent)) {
+                    state.seen.remove(&n2);
+                    max_seen = max_seen.max(s_ms);
+                }
+            }
+            // Anchor watermark and expiry to `orig_sent.min(max_seen).min(now_ms)` so a
+            // future-skewed peer stepping backward via NTP is never blackholed for 125s.
+            let anchor = orig_sent.min(max_seen).min(now_ms);
+            let new_wm = anchor.saturating_add(1);
+            let expires_at = anchor
+                .saturating_add(MAX_FRAME_SKEW_MS)
+                .saturating_add(5_000);
+            if now_ms <= expires_at {
+                let mut w = watermarks.write();
+                let entry = w.entry(from).or_insert((0, 0));
+                if new_wm >= entry.0 {
+                    *entry = (new_wm, expires_at.max(entry.1));
                 }
             }
         }
-        self.seen.insert((from, nonce), now_ms);
-        self.order.push_back((now_ms, sent_ms, from, nonce));
+        state.seen.insert(nonce, (now_ms, sent_ms));
+        state.order.push_back((now_ms, sent_ms, nonce));
         Ok(())
+    }
+
+    fn retain_senders(&mut self, active: &BTreeSet<u64>) {
+        self.by_sender.retain(|id, _| active.contains(id));
     }
 }
 
@@ -359,9 +386,19 @@ impl Network {
     pub fn local(&self) -> u64 {
         self.0.local
     }
-    /// Publish the complete set. In particular old peer IDs must stop routing
-    /// as soon as removal is applied, even if a host remains in other groups.
-    pub fn install(&self, nodes: BTreeMap<u64, Node>, routes: BTreeMap<(u64, u64), u64>) {
+    /// Validate every node and publish the complete set atomically.
+    pub fn try_install(
+        &self,
+        nodes: BTreeMap<u64, Node>,
+        routes: BTreeMap<(u64, u64), u64>,
+    ) -> DbResult<()> {
+        for (&id, n) in &nodes {
+            if n.id != id {
+                return Err(fault("node map key does not match node.id"));
+            }
+            n.validate()?;
+        }
+        let active_ids: BTreeSet<u64> = nodes.keys().copied().collect();
         let active_pins: BTreeSet<[u8; 32]> =
             nodes.values().filter_map(|n| n.peer_cert_sha256).collect();
         *self.0.directory.write() = nodes
@@ -370,7 +407,24 @@ impl Network {
             .collect();
         *self.0.routes.write() = routes;
         self.0.pinned_clients.write().retain(|pin, _| active_pins.contains(pin));
+        self.0.no_batch.write().clear();
+        for shard in &self.0.replay {
+            shard.lock().retain_senders(&active_ids);
+        }
+        self.0
+            .replay_watermarks
+            .write()
+            .retain(|id, _| active_ids.contains(id));
         self.0.directory_gen.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+    /// Publish the complete set. In particular old peer IDs must stop routing
+    /// as soon as removal is applied, even if a host remains in other groups.
+    /// Rejects the update without mutating state if any node fails `Node::validate()`.
+    pub fn install(&self, nodes: BTreeMap<u64, Node>, routes: BTreeMap<(u64, u64), u64>) {
+        if let Err(e) = self.try_install(nodes, routes) {
+            tracing::warn!(%e, "rejected invalid topology in Network::install");
+        }
     }
     pub fn targets(&self, group: u64) -> Vec<u64> {
         self.0
@@ -383,12 +437,21 @@ impl Network {
     pub fn nodes(&self) -> Vec<u64> {
         self.0.directory.read().keys().copied().collect()
     }
-    pub fn set_node(&self, node: Node) {
+    pub fn try_set_node(&self, node: Node) -> DbResult<()> {
+        node.validate()?;
+        let id = node.id;
         self.0
             .directory
             .write()
-            .insert(node.id, Arc::new(EndpointEntry::new(node)));
+            .insert(id, Arc::new(EndpointEntry::new(node)));
+        self.0.no_batch.write().remove(&id);
         self.0.directory_gen.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+    pub fn set_node(&self, node: Node) {
+        if let Err(e) = self.try_set_node(node) {
+            tracing::warn!(%e, "rejected invalid node in Network::set_node");
+        }
     }
     pub fn node(&self, group: u64, peer: u64) -> Option<u64> {
         self.0.routes.read().get(&(group, peer)).copied()
@@ -618,6 +681,15 @@ impl Network {
             .cloned()
             .ok_or_else(|| CallError::Other(fault("unknown target")))?;
         let pin = endpoint.node.peer_cert_sha256;
+        let is_https = endpoint
+            .base
+            .split_once("://")
+            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("https"));
+        if is_https != pin.is_some() || pin == Some([0; 32]) {
+            return Err(CallError::Other(fault(
+                "peer TLS configuration mismatch: https scheme must match pinned certificate",
+            )));
+        }
         let mtls = pin.is_some();
         let client = self.client_for(pin, lane).map_err(CallError::Other)?;
         let reply_limit = if path == READ_PATH { READ_LIMIT } else { LIMIT };
@@ -1329,8 +1401,9 @@ mod tests {
                 .is_err()
         );
         let mut source = spec.nodes[0].clone();
+        source.internal = source.internal.replacen("http://", "https://", 1);
         source.peer_cert_sha256 = Some([5; 32]);
-        b.set_node(source);
+        b.try_set_node(source).unwrap();
         let frame2: Bytes = a
             .frame(PATH, 2, Uuid::new_v4(), false, true, b"payload")
             .into();
@@ -1621,5 +1694,124 @@ mod tests {
         for p in peers {
             p.shutdown().await;
         }
+    }
+
+    #[test]
+    fn sec_cd23_replay_cache_per_sender_isolation_same_ms_and_ntp_step() {
+        let mut cache = ReplayCache::default();
+        let wms = EvictedWatermarks::default();
+        let now0 = 10_000_000u64;
+
+        // 1. Cross-peer isolation: Peer B inserts a frame at now0; noisy Peer A floods beyond
+        //    MAX_REPLAY_ENTRIES_PER_SHARD in the SAME shard. Peer B must NEVER be evicted or watermarked!
+        let peer_b_nonce = Uuid::new_v4();
+        cache.check_and_insert(&wms, 2, peer_b_nonce, now0, now0).unwrap();
+        for i in 0..=(MAX_REPLAY_ENTRIES_PER_SHARD as u64 + 32) {
+            let ts = now0 + (i / 10);
+            cache.check_and_insert(&wms, 1, Uuid::new_v4(), ts, ts).unwrap();
+        }
+        assert!(wms.read().contains_key(&1), "noisy peer A should have its own watermark");
+        assert!(!wms.read().contains_key(&2), "healthy peer B must NOT be watermarked by peer A");
+        // Peer B's original nonce is still tracked (replay blocked), and concurrent same-ms frames pass!
+        assert!(cache.check_and_insert(&wms, 2, peer_b_nonce, now0, now0).is_err());
+        assert!(cache.check_and_insert(&wms, 2, Uuid::new_v4(), now0, now0).is_ok());
+
+        // 2. Strict `< wm_sent` boundary after batch-evicting `orig_sent`:
+        //    After peer A evicted `now0..=now0+3` (40 entries in 4 ms batches), `wm_a.0 == now0 + 4`:
+        //    `now0 + 3` (< wm) is rejected while `now0 + 4` (== wm) is accepted!
+        let wm_a = wms.read().get(&1).copied().unwrap();
+        assert_eq!(wm_a.0, now0 + 4);
+        assert!(cache.check_and_insert(&wms, 1, Uuid::new_v4(), now0 + 3, now0 + 5_000).is_err());
+        assert!(cache.check_and_insert(&wms, 1, Uuid::new_v4(), now0 + 4, now0 + 5_000).is_ok());
+
+        // 3. NTP backward clock step: Peer C runs +55s ahead of local clock, fills shard triggering
+        //    eviction at local `now_ms = now0 + 4_000`, then steps back to real time `now0 + 4_000`.
+        //    Peer C must NOT be blackholed for 65-125s!
+        let mut cache_ntp = ReplayCache::default();
+        let wms_ntp = EvictedWatermarks::default();
+        let skew = 55_000u64;
+        for i in 0..=(MAX_REPLAY_ENTRIES_PER_SHARD as u64) {
+            let local_now = now0 + (i / 10);
+            cache_ntp
+                .check_and_insert(&wms_ntp, 3, Uuid::new_v4(), local_now + skew, local_now)
+                .unwrap();
+        }
+        let wm_c = wms_ntp.read().get(&3).copied().expect("peer C watermark set");
+        assert!(
+            wm_c.0 <= now0 + 1,
+            "watermark must be anchored to seen_ms/now_ms, not future-skewed sent_ms: {wm_c:?}"
+        );
+        assert!(
+            wm_c.1 <= now0 + MAX_FRAME_SKEW_MS + 5_000,
+            "watermark expiry must not extend 125s via future-skewed orig_sent: {wm_c:?}"
+        );
+        let after_ntp_now = now0 + 4_000;
+        assert!(
+            cache_ntp
+                .check_and_insert(&wms_ntp, 3, Uuid::new_v4(), after_ntp_now, after_ntp_now)
+                .is_ok(),
+            "NTP-corrected frame at real time must succeed immediately with zero blackhole"
+        );
+    }
+
+    #[tokio::test]
+    async fn sec_cd26_node_validation_http_pin_rejection_and_no_batch_clear() {
+        let spec = ClusterSpec::parse(include_bytes!(
+            "../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let net = Network::new(&spec, 1, &[42; 32]).unwrap();
+
+        // 1. `try_set_node` / `set_node` and `try_install` / `install` reject `http://` + pin
+        //    and `https://` + no-pin without mutating the directory!
+        let mut bad_http_pin = spec.nodes[1].clone();
+        bad_http_pin.peer_cert_sha256 = Some([7; 32]); // internal is http://
+        assert!(net.try_set_node(bad_http_pin.clone()).is_err());
+        net.set_node(bad_http_pin.clone());
+        assert_eq!(net.0.directory.read().get(&2).unwrap().node.peer_cert_sha256, None);
+
+        let mut bad_https_nopin = spec.nodes[1].clone();
+        bad_https_nopin.internal = bad_https_nopin.internal.replacen("http://", "https://", 1);
+        bad_https_nopin.peer_cert_sha256 = None;
+        assert!(net.try_set_node(bad_https_nopin.clone()).is_err());
+
+        let mut bad_nodes: BTreeMap<u64, Node> = spec.nodes.iter().map(|n| (n.id, n.clone())).collect();
+        bad_nodes.insert(2, bad_http_pin.clone());
+        assert!(net.try_install(bad_nodes.clone(), BTreeMap::new()).is_err());
+        net.install(bad_nodes, BTreeMap::new());
+        assert_eq!(net.0.directory.read().get(&2).unwrap().node.peer_cert_sha256, None);
+
+        // 2. Updating a peer via `set_node` or `install` clears sticky `no_batch` state.
+        net.0.no_batch.write().insert(2);
+        net.0.no_batch.write().insert(3);
+        net.try_set_node(spec.nodes[1].clone()).unwrap();
+        assert!(!net.0.no_batch.read().contains(&2));
+        assert!(net.0.no_batch.read().contains(&3));
+        let good_nodes: BTreeMap<u64, Node> = spec.nodes.iter().map(|n| (n.id, n.clone())).collect();
+        net.try_install(good_nodes, BTreeMap::new()).unwrap();
+        assert!(net.0.no_batch.read().is_empty());
+
+        // 3. Defense in depth: even if directory held a mismatched `http://` + pin entry,
+        //    `call_framed_raw` rejects it BEFORE signing or touching the network (0 connections)!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let acc_c = accepted.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                acc_c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut injected = spec.nodes[1].clone();
+        injected.internal = format!("http://{addr}");
+        injected.peer_cert_sha256 = Some([9; 32]);
+        net.0.directory.write().insert(2, Arc::new(EndpointEntry::new(injected)));
+        let res = net
+            .call_lane(TransportLane::Control, 2, PATH, b"secret-body", Duration::from_secs(1))
+            .await;
+        assert!(res.is_err(), "http:// with peer_cert_sha256 must be rejected before send");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "must never transmit plaintext frame to listener");
+        srv.abort();
     }
 }

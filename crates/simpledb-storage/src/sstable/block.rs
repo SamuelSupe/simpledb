@@ -1849,6 +1849,11 @@ impl OwnedBlockCursor {
     }
 
     #[inline]
+    pub(crate) fn ensure_materialized(&mut self) -> R<()> {
+        self.materialize_current_val()
+    }
+
+    #[inline]
     fn materialize_current_val(&mut self) -> R<()> {
         if self.val_materialized {
             return Ok(());

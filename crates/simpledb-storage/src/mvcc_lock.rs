@@ -319,8 +319,13 @@ impl CellLockTable {
         pub fn release_in_memory_pessimistic_locks(&self, sts: u64, ks: &[B]) -> usize {
             let mut n = 0usize; for k in ks {
                 let Some(s) = self.0.get(&Self::key_tbl(k)) else { continue };
-                let removed = { let mut g = s.0.write(); g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && l.lock_type == LockKind::Pessimistic && !*p) && g.remove(k).is_some() };
-                if removed { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); n += 1; }
+                let removed = {
+                    let mut g = s.0.write();
+                    let ok = g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && l.lock_type == LockKind::Pessimistic && !*p) && g.remove(k).is_some();
+                    if ok { s.1.fetch_sub(1, SC); }
+                    ok
+                };
+                if removed { self.wake_key_if_waiting(k); n += 1; }
             }
             n
         }
@@ -372,7 +377,8 @@ impl CellLockTable {
         pub fn remove_if_owned(&self, k: &[u8], sts: u64) -> Option<Arc<Ml>> {
             let s = self.0.get(&Self::key_tbl(k))?; let mut g = s.0.write();
             ret_if!(!g.locks.get(k).is_some_and(|(l, _)| l.start_ts == sts), None); let rm = g.remove(k).map(|(l, _)| l);
-            drop(g); when!(rm.is_some() => s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k)); rm
+            when!(rm.is_some() => _ = s.1.fetch_sub(1, SC));
+            drop(g); when!(rm.is_some() => self.wake_key_if_waiting(k)); rm
         }
         pub fn prune_expired_in_memory_pessimistic(&self, now: u64) -> usize {
             let mut pruned = Vec::new(); for s in self.0.iter() {
@@ -423,18 +429,23 @@ impl CellLockTable {
         }
         pub fn remove_unpersisted_if_owned(&self, kt: (Tid, Tbl), k: &[u8], sts: u64) -> bool {
             let Some(s) = self.nonempty_shard(kt) else { return false };
-            let removed = { let mut g = s.0.write(); g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && !*p) && g.remove(k).is_some() };
-            if removed { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); }
+            let removed = {
+                let mut g = s.0.write();
+                let ok = g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && !*p) && g.remove(k).is_some();
+                if ok { s.1.fetch_sub(1, SC); }
+                ok
+            };
+            if removed { self.wake_key_if_waiting(k); }
             removed
         }
         pub fn try_insert_tentative(&self, k: B, mut lock: Ml) -> Result<Option<Option<LockSlot>>, Arc<Ml>> {
-            let s = self.shard(Self::key_tbl(&k)); s.1.fetch_add(1, SC); let mut g = s.0.write(); if let Some((cur, persisted)) = g.locks.get(&k) {
-                s.1.fetch_sub(1, SC); bail_if!(cur.start_ts != lock.start_ts, cur.clone());
+            let s = self.shard(Self::key_tbl(&k)); let mut g = s.0.write(); if let Some((cur, persisted)) = g.locks.get(&k) {
+                bail_if!(cur.start_ts != lock.start_ts, cur.clone());
                 let upgrading_async = cur.lock_type == LockKind::Pessimistic && !cur.use_async_commit && lock.use_async_commit;
                 ret_if!(*persisted && (cur.lock_type != LockKind::Pessimistic || (lock.lock_type == LockKind::Pessimistic && !upgrading_async)), Ok(None));
                 lock.min_commit_ts = lock.min_commit_ts.max(cur.min_commit_ts); return Ok(Some(g.insert(k, (Arc::new(lock), false))));
             }
-            g.insert(k, (Arc::new(lock), false)); Ok(Some(None))
+            g.insert(k, (Arc::new(lock), false)); s.1.fetch_add(1, SC); Ok(Some(None))
         }
         pub fn revert_tentative(&self, k: &[u8], sts: u64, prev: Option<LockSlot>) {
             let s = some_or!(self.0.get(&Self::key_tbl(k)) => return); let removed = {
@@ -444,8 +455,14 @@ impl CellLockTable {
         }
         pub fn apply_wal_lock_op(&self, k: &[u8], val: Option<&B>) {
             let kt = Self::key_tbl(k); match val {
-                Some(raw) => if let Ok(l) = Ml::decode(raw) { let s = self.shard(kt); s.1.fetch_add(1, SC); when!(s.0.write().insert(B::copy_from_slice(k), (Arc::new(l), true)).is_some() => s.1.fetch_sub(1, SC)); },
-                None => if let Some(s) = self.0.get(&kt) && s.0.write().remove(k).is_some() { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); },
+                Some(raw) => if let Ok(l) = Ml::decode(raw) {
+                    let s = self.shard(kt); let mut g = s.0.write();
+                    if g.insert(B::copy_from_slice(k), (Arc::new(l), true)).is_none() { s.1.fetch_add(1, SC); }
+                },
+                None => if let Some(s) = self.0.get(&kt) {
+                    let removed = { let mut g = s.0.write(); let ok = g.remove(k).is_some(); if ok { s.1.fetch_sub(1, SC); } ok };
+                    if removed { self.wake_key_if_waiting(k); }
+                },
             }
         }
     }
