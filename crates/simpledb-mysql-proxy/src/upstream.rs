@@ -462,9 +462,17 @@ pub(crate) struct SessionResp {
 #[derive(Deserialize)]
 pub(crate) struct AuthMeResp {
     #[serde(default)]
+    pub authenticated: bool,
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default)]
     pub role: String,
     #[serde(default)]
+    pub rbac_roles: Vec<String>,
+    #[serde(default)]
     pub grants: Vec<Value>,
+    #[serde(default)]
+    pub is_admin: bool,
 }
 
 pub(crate) struct EndpointUrls {

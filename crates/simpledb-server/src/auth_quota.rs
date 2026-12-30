@@ -64,17 +64,36 @@ impl QuotaEnforcer {
             ret_if!(tid == DEFAULT_TENANT_ID, self.default_tenant.clone());
             self.tenants.get(&tid).map(|h| h.value().clone()).unwrap_or_else(|| self.tenants.entry(tid).or_insert_with(TenantGuardState::new).value().clone())
         }
-        pub fn acquire_n(&self, t: &TenantContext, is_write: bool, cost: u32) -> DbResult<ConcurrencyGuard> {
-            let (st, q) = (self.state_for(t.tenant_id), &t.quota); let mut cur = st.in_flight.load(Ordering::Acquire); loop {
+        pub fn acquire_concurrency(&self, t: &TenantContext) -> DbResult<ConcurrencyGuard> {
+            let (st, q) = (self.state_for(t.tenant_id), &t.quota);
+            let mut cur = st.in_flight.load(Ordering::Acquire);
+            loop {
                 bail_if!(cur >= q.max_concurrent_queries, rate_err(t, "max_concurrent_queries", q.max_concurrent_queries));
-                match st.in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => break, Err(v) => cur = v }
+                match st.in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Ok(ConcurrencyGuard { state: st }),
+                    Err(v) => cur = v,
+                }
             }
-            let guard = ConcurrencyGuard { state: st }; let st = &guard.state;
+        }
+        pub fn charge_qps_with_guard(&self, guard: &ConcurrencyGuard, t: &TenantContext, is_write: bool, cost: u32) -> DbResult<()> {
+            self.charge_qps_state(&guard.state, t, is_write, cost)
+        }
+        pub fn charge_qps_n(&self, t: &TenantContext, is_write: bool, cost: u32) -> DbResult<()> {
+            let st = self.state_for(t.tenant_id);
+            self.charge_qps_state(&st, t, is_write, cost)
+        }
+        pub fn acquire_n(&self, t: &TenantContext, is_write: bool, cost: u32) -> DbResult<ConcurrencyGuard> {
+            let guard = self.acquire_concurrency(t)?;
+            self.charge_qps_state(&guard.state, t, is_write, cost)?;
+            Ok(guard)
+        }
+        fn charge_qps_state(&self, st: &TenantGuardState, t: &TenantContext, is_write: bool, cost: u32) -> DbResult<()> {
+            let q = &t.quota;
             let q_ns_opt = gcra_exact_ns_step(q.max_qps, cost);
             if !is_write {
                 if let Some(q_ns) = q_ns_opt {
                     match st.try_consume_qps_ns(q_ns) {
-                        Some(true) => return Ok(guard),
+                        Some(true) => return Ok(()),
                         Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)),
                         None => {}
                     }
@@ -91,7 +110,7 @@ impl QuotaEnforcer {
                 bail_if!(next_q > now_fp, rate_err(t, "max_qps", q.max_qps));
                 b.0 = next_q;
                 drop(b);
-                return Ok(guard);
+                return Ok(());
             }
             if let (Some(q_ns), Some(w_ns)) = (q_ns_opt, gcra_exact_ns_step(q.max_write_qps, cost))
                 && st.qps_ns.load(Ordering::Acquire) != QPS_FP_SENTINEL
@@ -102,7 +121,7 @@ impl QuotaEnforcer {
                 }
                 match st.try_consume_write_ns(w_ns) {
                     Some(Ok((old_w, new_w))) => match st.try_consume_qps_ns(q_ns) {
-                        Some(true) => return Ok(guard),
+                        Some(true) => return Ok(()),
                         Some(false) => {
                             let _ = st.write_ns.compare_exchange(new_w, old_w, Ordering::AcqRel, Ordering::Acquire);
                             return Err(rate_err(t, "max_qps", q.max_qps));
@@ -132,7 +151,7 @@ impl QuotaEnforcer {
                     Some(true) => {
                         b.1 = next_w;
                         drop(b);
-                        return Ok(guard);
+                        return Ok(());
                     }
                     Some(false) => return Err(rate_err(t, "max_qps", q.max_qps)),
                     None => {}
@@ -146,7 +165,7 @@ impl QuotaEnforcer {
             bail_if!(next_q > now_fp, rate_err(t, "max_qps", q.max_qps));
             b.0 = next_q;
             b.1 = next_w;
-            drop(b); Ok(guard)
+            drop(b); Ok(())
         }
     }
 }
@@ -193,5 +212,32 @@ mod tests {
             st.buckets.lock().1
         };
         assert_eq!(w_before, w_after, "B12: rejected write must NOT consume write QPS token");
+    }
+
+    #[test]
+    fn f02_acquire_concurrency_and_charge_qps_without_double_slot() {
+        let qe = QuotaEnforcer::new();
+        let mut t = TenantContext::default_tenant();
+        t.tenant_id = 778;
+        t.quota = TenantQuota {
+            max_qps: 10,
+            max_write_qps: 2,
+            max_concurrent_queries: 1,
+            ..TenantQuota::default()
+        };
+        let g = qe.acquire_concurrency(&t).unwrap();
+        assert!(
+            qe.acquire_concurrency(&t).is_err(),
+            "F-02: second concurrent request must be rejected before body read"
+        );
+        // Charging QPS against the already-held concurrency guard must NOT require a second slot.
+        qe.charge_qps_with_guard(&g, &t, true, 1).unwrap();
+        drop(g);
+        let g2 = qe.acquire_concurrency(&t).unwrap();
+        qe.charge_qps_with_guard(&g2, &t, true, 1).unwrap();
+        drop(g2);
+        // Third write exceeds max_write_qps=2 even though concurrency slot is available.
+        let g3 = qe.acquire_concurrency(&t).unwrap();
+        assert!(qe.charge_qps_with_guard(&g3, &t, true, 1).is_err());
     }
 }
