@@ -138,16 +138,18 @@ pub fn format_trigger_body_mysql(body_sql: &str) -> String {
 pub fn format_trigger_body_compound(body_sql: &str) -> String {
     let mysql_body = format_trigger_body_mysql(body_sql);
     let mut inner = mysql_body.trim();
-    if inner.len() >= 5
-        && inner[..5].eq_ignore_ascii_case("BEGIN")
+    if inner
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"BEGIN"))
         && inner.as_bytes().get(5).is_none_or(|b| b.is_ascii_whitespace())
     {
         let after_begin = inner[5..].trim();
-        if after_begin.len() >= 3
-            && after_begin[after_begin.len() - 3..].eq_ignore_ascii_case("END")
-            && after_begin
-                .as_bytes()
-                .get(after_begin.len().saturating_sub(4))
+        let ab = after_begin.as_bytes();
+        if ab.len() >= 3
+            && ab[ab.len() - 3..].eq_ignore_ascii_case(b"END")
+            && ab
+                .get(ab.len().saturating_sub(4))
                 .is_none_or(|b| b.is_ascii_whitespace() || *b == b';')
         {
             inner = after_begin[..after_begin.len() - 3].trim();
@@ -548,19 +550,76 @@ pub fn authorize_trigger_statements(
     stmts: &[Statement],
 ) -> DbResult<()> {
     use simpledb_common::Privilege as P;
-    use sqlparser::ast::{TableFactor, TableObject, visit_relations};
+    use sqlparser::ast::{
+        AssignmentTarget, OnInsert, TableFactor, TableObject, TableWithJoins, visit_relations,
+    };
+    use std::ops::ControlFlow;
     let chk_rel = |n: &sqlparser::ast::ObjectName, priv_req: P| -> DbResult<()> {
         let (d, t) = crate::executor::resolve_db_and_table(eff_db, n)?;
         crate::dist_plan::check_not_internal_gidx(&t)?;
         ctx.tenant.check_privilege(&d, Some(&t), priv_req)
     };
+    type RelVisitor<'v> = &'v mut dyn FnMut(&sqlparser::ast::ObjectName) -> ControlFlow<E>;
+    let chk_select_in = |visit: &dyn Fn(RelVisitor<'_>) -> ControlFlow<E>| -> DbResult<()> {
+        let mut cb = |n: &sqlparser::ast::ObjectName| match chk_rel(n, P::Select) {
+            Err(e) => Break(e),
+            Ok(()) => Continue(()),
+        };
+        if let Break(err) = visit(&mut cb) {
+            return Err(err);
+        }
+        Ok(())
+    };
+    fn collect_tf_tables<'a>(
+        tf: &'a TableFactor,
+        out: &mut Vec<(&'a sqlparser::ast::ObjectName, Option<String>)>,
+    ) {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                out.push((name, alias.as_ref().map(|a| expr::ident_name(&a.name))));
+            }
+            TableFactor::NestedJoin { table_with_joins, .. } => {
+                collect_twj_tables(table_with_joins, out);
+            }
+            _ => {}
+        }
+    }
+    fn collect_twj_tables<'a>(
+        twj: &'a TableWithJoins,
+        out: &mut Vec<(&'a sqlparser::ast::ObjectName, Option<String>)>,
+    ) {
+        collect_tf_tables(&twj.relation, out);
+        for j in &twj.joins {
+            collect_tf_tables(&j.relation, out);
+        }
+    }
     for s in stmts {
         match s {
-            S::Set(_) => {}
-            S::Call(f) if is_signal_call(f) => {}
+            S::Set(_) => {
+                if let Break(err) = visit_relations(s, |n| match chk_rel(n, P::Select) {
+                    Err(e) => Break(e),
+                    Ok(()) => Continue(()),
+                }) {
+                    return Err(err);
+                }
+            }
+            S::Call(f) if is_signal_call(f) => {
+                if let Break(err) = visit_relations(f, |n| match chk_rel(n, P::Select) {
+                    Err(e) => Break(e),
+                    Ok(()) => Continue(()),
+                }) {
+                    return Err(err);
+                }
+            }
             S::If(if_stmt) => {
+                if let Some(ref cond) = if_stmt.if_block.condition {
+                    chk_select_in(&|f| visit_relations(cond, f))?;
+                }
                 authorize_trigger_statements(ctx, eff_db, if_stmt.if_block.statements())?;
                 for eb in &if_stmt.elseif_blocks {
+                    if let Some(ref cond) = eb.condition {
+                        chk_select_in(&|f| visit_relations(cond, f))?;
+                    }
                     authorize_trigger_statements(ctx, eff_db, eb.statements())?;
                 }
                 if let Some(else_blk) = &if_stmt.else_block {
@@ -570,19 +629,74 @@ pub fn authorize_trigger_statements(
             S::Insert(ins) => {
                 if let TableObject::TableName(ref tn) = ins.table {
                     chk_rel(tn, P::Insert)?;
+                    if ins.replace_into {
+                        chk_rel(tn, P::Delete)?;
+                    }
+                    if matches!(ins.on, Some(OnInsert::DuplicateKeyUpdate(_))) {
+                        chk_rel(tn, P::Update)?;
+                    }
                 }
-                if let Some(ref src) = ins.source
-                    && let Break(err) = visit_relations(src.as_ref(), |n| match chk_rel(n, P::Select) {
-                        Err(e) => Break(e),
-                        Ok(()) => Continue(()),
-                    })
-                {
-                    return Err(err);
+                if let Some(ref src) = ins.source {
+                    chk_select_in(&|f| visit_relations(src.as_ref(), f))?;
+                }
+                for a in &ins.assignments {
+                    chk_select_in(&|f| visit_relations(&a.value, f))?;
+                }
+                if let Some(OnInsert::DuplicateKeyUpdate(ref asgs)) = ins.on {
+                    for a in asgs {
+                        chk_select_in(&|f| visit_relations(&a.value, f))?;
+                    }
                 }
             }
             S::Update(u) => {
+                let mut tbls = Vec::new();
+                collect_twj_tables(&u.table, &mut tbls);
                 if let TableFactor::Table { ref name, .. } = u.table.relation {
                     chk_rel(name, P::Update)?;
+                }
+                if !u.table.joins.is_empty() {
+                    let mut has_unqualified = false;
+                    let mut qual_targets: Vec<(Option<String>, String)> = Vec::new();
+                    for a in &u.assignments {
+                        match &a.target {
+                            AssignmentTarget::ColumnName(cn) if cn.0.len() >= 2 => {
+                                let tbl_part = expr::object_name_part(&cn.0[cn.0.len() - 2]);
+                                let db_part = (cn.0.len() >= 3)
+                                    .then(|| expr::object_name_part(&cn.0[cn.0.len() - 3]));
+                                qual_targets.push((db_part, tbl_part));
+                            }
+                            _ => has_unqualified = true,
+                        }
+                    }
+                    if has_unqualified {
+                        for (name, _) in &tbls {
+                            chk_rel(name, P::Update)?;
+                        }
+                    } else {
+                        for (db_opt, t_ref) in &qual_targets {
+                            let mut matched = false;
+                            for (name, alias) in &tbls {
+                                let (ndb, ntbl) = crate::executor::resolve_db_and_table(eff_db, name)?;
+                                let db_ok = db_opt
+                                    .as_deref()
+                                    .is_none_or(|d| d.eq_ignore_ascii_case(&ndb));
+                                let name_ok = alias
+                                    .as_deref()
+                                    .is_some_and(|al| al.eq_ignore_ascii_case(t_ref))
+                                    || ntbl.eq_ignore_ascii_case(t_ref);
+                                if db_ok && name_ok {
+                                    chk_rel(name, P::Update)?;
+                                    matched = true;
+                                }
+                            }
+                            if !matched {
+                                // Conservative check on unresolved qualifier so no table bypasses static auth.
+                                for (name, _) in &tbls {
+                                    chk_rel(name, P::Update)?;
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Break(err) = visit_relations(u, |n| match chk_rel(n, P::Select) {
                     Err(e) => Break(e),
@@ -592,9 +706,49 @@ pub fn authorize_trigger_statements(
                 }
             }
             S::Delete(d) => {
+                let mut src_tbls = Vec::new();
                 for ft in crate::dist_plan::delete_from(d) {
-                    if let TableFactor::Table { ref name, .. } = ft.relation {
-                        chk_rel(name, P::Delete)?;
+                    collect_twj_tables(ft, &mut src_tbls);
+                }
+                if let Some(ref us) = d.using {
+                    for ft in us {
+                        collect_twj_tables(ft, &mut src_tbls);
+                    }
+                }
+                if d.tables.is_empty() {
+                    for ft in crate::dist_plan::delete_from(d) {
+                        if let TableFactor::Table { ref name, .. } = ft.relation {
+                            chk_rel(name, P::Delete)?;
+                        }
+                    }
+                } else {
+                    for tgt in &d.tables {
+                        let (tgt_db_opt, tgt_name) = if tgt.0.len() >= 2 {
+                            (
+                                Some(expr::object_name_part(&tgt.0[tgt.0.len() - 2])),
+                                expr::object_name_last(tgt),
+                            )
+                        } else {
+                            (None, expr::object_name_last(tgt))
+                        };
+                        let mut matched = false;
+                        for (name, alias) in &src_tbls {
+                            let (ndb, ntbl) = crate::executor::resolve_db_and_table(eff_db, name)?;
+                            let db_ok = tgt_db_opt
+                                .as_deref()
+                                .is_none_or(|d| d.eq_ignore_ascii_case(&ndb));
+                            let name_ok = alias
+                                .as_deref()
+                                .is_some_and(|al| al.eq_ignore_ascii_case(&tgt_name))
+                                || ntbl.eq_ignore_ascii_case(&tgt_name);
+                            if db_ok && name_ok {
+                                chk_rel(name, P::Delete)?;
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            chk_rel(tgt, P::Delete)?;
+                        }
                     }
                 }
                 if let Break(err) = visit_relations(d, |n| match chk_rel(n, P::Select) {

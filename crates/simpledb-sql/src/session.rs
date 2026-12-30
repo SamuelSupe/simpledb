@@ -18,6 +18,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 const MAX_LOCKS: usize = 64;
 const MAX_MODE_BYTES: usize = 256;
 const MAX_USER_VARS: usize = 256;
+pub(crate) const MAX_USER_VARS_BYTES: u64 = 8 << 20;
 const MAX_WARNINGS: usize = 1024;
 const DEFAULT_GROUP_CONCAT_MAX_LEN: usize = 1024;
 const MAX_GROUP_CONCAT_MAX_LEN: usize = 16 << 20;
@@ -148,6 +149,7 @@ struct Sess {
     innodb_lock_wait_timeout_secs: Option<u64>,
     group_concat_max_len: usize,
     user_vars: H<String, Datum>,
+    user_vars_bytes: u64,
     warnings: Vec<SqlWarning>,
     last_affected_rows: i64,
     last_rows_changed: Option<u64>,
@@ -176,6 +178,7 @@ struct Sess {
 pub(crate) struct SessSlot {
     owner_tid: TenantId,
     tenant_mem_limit: AtomicU64,
+    query_mem_limit: AtomicU64,
     div_by_zero_null: AtomicBool,
     foreign_key_checks: AtomicBool,
     sql_mode_flags: AtomicU32,
@@ -262,30 +265,30 @@ impl Sessions {
     pub fn reap_expired(&self) {
         let mut released_locks = false;
         self.0.retain(|id, slot| {
-            let expired = {
+            let expired_var_bytes = {
                 let mut s = slot.inner.lock();
                 if s.touched.elapsed() < IDLE {
-                    false
+                    None
                 } else {
                     if !s.locks.is_empty() {
                         s.locks.clear();
                         released_locks = true;
                     }
-                    true
+                    s.user_vars.clear();
+                    Some(std::mem::take(&mut s.user_vars_bytes))
                 }
             };
-            if !expired {
-                true
-            } else {
-                let bytes = {
-                    let mut tmp = slot.temp.lock();
-                    tmp.tables.clear();
-                    std::mem::take(&mut tmp.bytes)
-                };
-                self.1.release(*id);
-                self.2.release_tenant(slot.owner_tid, bytes);
-                false
-            }
+            let Some(var_bytes) = expired_var_bytes else {
+                return true;
+            };
+            let bytes = {
+                let mut tmp = slot.temp.lock();
+                tmp.tables.clear();
+                std::mem::take(&mut tmp.bytes)
+            };
+            self.1.release(*id);
+            self.2.release_tenant(slot.owner_tid, bytes.saturating_add(var_bytes));
+            false
         });
         if released_locks {
             self.4.notify_waiters();
@@ -315,6 +318,7 @@ impl Sessions {
             innodb_lock_wait_timeout_secs: None,
             group_concat_max_len: DEFAULT_GROUP_CONCAT_MAX_LEN,
             user_vars: H::new(),
+            user_vars_bytes: 0,
             warnings: Vec::new(),
             last_affected_rows: -1,
             last_rows_changed: None,
@@ -342,6 +346,7 @@ impl Sessions {
         let slot = Arc::new(SessSlot {
             owner_tid: t.tenant_id,
             tenant_mem_limit: AtomicU64::new(t.quota.max_tenant_memory_bytes),
+            query_mem_limit: AtomicU64::new(t.quota.max_query_memory_bytes),
             div_by_zero_null: AtomicBool::new(false),
             foreign_key_checks: AtomicBool::new(true),
             sql_mode_flags: AtomicU32::new(DEFAULT_MODE_FLAGS),
@@ -366,6 +371,7 @@ impl Sessions {
             return Err(invalid());
         }
         slot.tenant_mem_limit.store(t.quota.max_tenant_memory_bytes, AO::Relaxed);
+        slot.query_mem_limit.store(t.quota.max_query_memory_bytes, AO::Relaxed);
         s.touched = Instant::now();
         let mu = s.mu.clone();
         let exp = s.touched + IDLE;
@@ -415,19 +421,21 @@ impl Sessions {
         }
         let mut released_locks = false;
         if let Some((_, removed)) = self.0.remove(&id) {
-            {
+            let var_bytes = {
                 let mut s = removed.inner.lock();
                 if !s.locks.is_empty() {
                     s.locks.clear();
                     released_locks = true;
                 }
-            }
+                s.user_vars.clear();
+                std::mem::take(&mut s.user_vars_bytes)
+            };
             let bytes = {
                 let mut tmp = removed.temp.lock();
                 tmp.tables.clear();
                 std::mem::take(&mut tmp.bytes)
             };
-            self.2.release_tenant(removed.owner_tid, bytes);
+            self.2.release_tenant(removed.owner_tid, bytes.saturating_add(var_bytes));
         }
         if released_locks {
             self.4.notify_waiters();
@@ -441,20 +449,22 @@ impl Sessions {
             if slot.owner_tid != tid {
                 true
             } else {
-                {
+                let var_bytes = {
                     let mut s = slot.inner.lock();
                     if !s.locks.is_empty() {
                         s.locks.clear();
                         released_locks = true;
                     }
-                }
+                    s.user_vars.clear();
+                    std::mem::take(&mut s.user_vars_bytes)
+                };
                 let bytes = {
                     let mut tmp = slot.temp.lock();
                     tmp.tables.clear();
                     std::mem::take(&mut tmp.bytes)
                 };
                 self.1.release(*id);
-                self.2.release_tenant(tid, bytes);
+                self.2.release_tenant(tid, bytes.saturating_add(var_bytes));
                 false
             }
         });
@@ -527,10 +537,34 @@ impl Sessions {
         })
     }
     pub fn set_conn_id(&self, t: &TenantContext, id: Uuid, conn_id: u64) -> DbResult<()> {
-        self.with_slot(t, id, |sess, _| {
-            sess.conn_id = conn_id;
-            Ok(())
-        })
+        let _guard = self.3.lock();
+        let (_, slot) = self.touch(t, id)?;
+        for entry in self.0.iter() {
+            if *entry.key() == id || entry.value().owner_tid != t.tenant_id {
+                continue;
+            }
+            let other = entry.value().inner.lock();
+            if other.touched.elapsed() < IDLE && other.conn_id == conn_id {
+                return Err(E::Forbidden(format!(
+                    "connection id {conn_id} is already in use in this tenant"
+                )));
+            }
+        }
+        let mut sess = slot.inner.lock();
+        sess.conn_id = conn_id;
+        Ok(())
+    }
+    pub fn has_no_backslash_escapes(&self, tid: TenantId, sid: Uuid) -> bool {
+        let Some(slot) = self.0.get(&sid).map(|e| e.value().clone()) else {
+            return false;
+        };
+        if slot.owner_tid != tid {
+            return false;
+        }
+        if slot.inner.lock().touched.elapsed() >= IDLE {
+            return false;
+        }
+        (slot.sql_mode_flags.load(AO::Relaxed) & MODE_NO_BACKSLASH_ESCAPES) != 0
     }
     pub fn conn_id(&self, t: &TenantContext, id: Uuid) -> DbResult<u64> {
         self.with_slot(t, id, |sess, _| Ok(sess.conn_id))
@@ -665,14 +699,8 @@ impl Sessions {
         val: Datum,
     ) -> DbResult<()> {
         let key = normalize_user_var_name(name)?;
-        self.with_slot(t, id, |sess, _| {
-            if !sess.user_vars.contains_key(&key) && sess.user_vars.len() >= MAX_USER_VARS {
-                return Err(E::QueryLimitExceeded(format!(
-                    "session user variable limit exceeded (max {MAX_USER_VARS})"
-                )));
-            }
-            sess.user_vars.insert(key, val);
-            Ok(())
+        self.with_slot(t, id, |sess, slot| {
+            set_user_var_locked(&self.2, slot, sess, key, val)
         })
     }
     pub fn get_user_var(
@@ -708,13 +736,11 @@ impl Sessions {
     ) -> DbResult<Option<Uuid>> {
         let mut target: Option<(Uuid, String)> = None;
         for entry in self.0.iter() {
+            if entry.value().owner_tid != tid {
+                continue;
+            }
             let s = entry.value().inner.lock();
             if s.conn_id == conn_id {
-                if s.owner.0 != tid {
-                    return Err(E::Forbidden(format!(
-                        "cannot kill connection {conn_id} owned by another tenant"
-                    )));
-                }
                 target = Some((*entry.key(), s.owner.1.clone()));
                 break;
             }
@@ -724,24 +750,26 @@ impl Sessions {
         };
         if !can_kill_others && owner_principal != caller_principal {
             return Err(E::Forbidden(format!(
-                "principal '{caller_principal}' cannot kill connection {conn_id} owned by '{owner_principal}'"
+                "principal '{caller_principal}' cannot kill connection {conn_id}"
             )));
         }
         let mut released_locks = false;
         if let Some((_, removed)) = self.0.remove(&sid) {
-            {
+            let var_bytes = {
                 let mut s = removed.inner.lock();
                 if !s.locks.is_empty() {
                     s.locks.clear();
                     released_locks = true;
                 }
-            }
+                s.user_vars.clear();
+                std::mem::take(&mut s.user_vars_bytes)
+            };
             let bytes = {
                 let mut tmp = removed.temp.lock();
                 tmp.tables.clear();
                 std::mem::take(&mut tmp.bytes)
             };
-            self.2.release_tenant(removed.owner_tid, bytes);
+            self.2.release_tenant(removed.owner_tid, bytes.saturating_add(var_bytes));
         }
         if released_locks {
             self.4.notify_waiters();
@@ -936,17 +964,52 @@ pub fn get_user_var(name: &str) -> Option<Datum> {
         .flatten()
 }
 
+fn user_var_entry_bytes(key: &str, val: &Datum) -> u64 {
+    (key.len() as u64).saturating_add(crate::qos::approx_row_bytes(std::slice::from_ref(val)))
+}
+
+fn set_user_var_locked(
+    tmem: &crate::qos::TenantMemRegistry,
+    slot: &SessSlot,
+    sess: &mut Sess,
+    key: String,
+    val: Datum,
+) -> DbResult<()> {
+    let old_bytes = sess
+        .user_vars
+        .get(&key)
+        .map_or(0, |old| user_var_entry_bytes(&key, old));
+    if old_bytes == 0 && sess.user_vars.len() >= MAX_USER_VARS {
+        return Err(E::QueryLimitExceeded(format!(
+            "session user variable limit exceeded (max {MAX_USER_VARS})"
+        )));
+    }
+    let new_bytes = user_var_entry_bytes(&key, &val);
+    let next_total = sess
+        .user_vars_bytes
+        .saturating_sub(old_bytes)
+        .saturating_add(new_bytes);
+    let eff_cap = MAX_USER_VARS_BYTES.min(slot.query_mem_limit.load(AO::Relaxed).max(64u64 << 10));
+    if next_total > eff_cap {
+        return Err(E::QueryLimitExceeded(format!(
+            "session user variable memory limit exceeded ({next_total} > {eff_cap} bytes)"
+        )));
+    }
+    let tenant_lim = slot.tenant_mem_limit.load(AO::Relaxed);
+    if next_total > sess.user_vars_bytes {
+        let grow = next_total - sess.user_vars_bytes;
+        tmem.try_reserve_tenant(slot.owner_tid, tenant_lim, grow)?;
+    } else if sess.user_vars_bytes > next_total {
+        tmem.release_tenant(slot.owner_tid, sess.user_vars_bytes - next_total);
+    }
+    sess.user_vars_bytes = next_total;
+    sess.user_vars.insert(key, val);
+    Ok(())
+}
+
 pub fn set_user_var(name: &str, val: Datum) -> DbResult<()> {
     let key = normalize_user_var_name(name)?;
-    with_s(|_, sess, _, _| {
-        if !sess.user_vars.contains_key(&key) && sess.user_vars.len() >= MAX_USER_VARS {
-            return Err(E::QueryLimitExceeded(format!(
-                "session user variable limit exceeded (max {MAX_USER_VARS})"
-            )));
-        }
-        sess.user_vars.insert(key, val);
-        Ok(())
-    })
+    with_s(|r, sess, _, slot| set_user_var_locked(&r.2, slot, sess, key, val))
 }
 
 pub fn push_warning(warning: SqlWarning) {
@@ -1719,6 +1782,7 @@ pub(crate) struct TempMemGuard<'a> {
     tid: TenantId,
     tenant_lim: u64,
     eff_limit: u64,
+    other_bytes: u64,
     cur_total: u64,
     reserved: u64,
 }
@@ -1726,6 +1790,9 @@ pub(crate) struct TempMemGuard<'a> {
 impl TempMemGuard<'_> {
     pub(crate) fn cur_total(&self) -> u64 {
         self.cur_total
+    }
+    pub(crate) fn other_bytes(&self) -> u64 {
+        self.other_bytes
     }
     pub(crate) fn set_total(&mut self, next_total: u64) -> DbResult<()> {
         if next_total > self.eff_limit {
@@ -1777,6 +1844,7 @@ pub(crate) fn with_temp_table_budgeted<T>(
             tid,
             tenant_lim,
             eff_limit,
+            other_bytes,
             cur_total: old_sess_bytes,
             reserved: old_sess_bytes,
         };
@@ -1787,14 +1855,23 @@ pub(crate) fn with_temp_table_budgeted<T>(
             .map(|row| crate::qos::approx_row_bytes(row))
             .sum();
         let mut retained = 0;
-        if let (Some(tx), Some(undo)) = (tx, guard.undo.take()) {
-            let bytes = undo.bytes();
-            if let Err(e) = guard.set_total(other_bytes + actual_table_bytes + bytes) {
-                undo.restore(&mut entry.rows, &mut entry.auto_inc_hi);
-                actual_table_bytes = entry.bytes;
+        let mut pending_undo = guard.undo.take();
+        if res.is_ok() {
+            let undo_bytes = match (&tx, &pending_undo) {
+                (Some(_), Some(u)) => u.bytes(),
+                _ => 0,
+            };
+            let needed = other_bytes
+                .saturating_add(actual_table_bytes)
+                .saturating_add(undo_bytes);
+            if let Err(e) = guard.set_total(needed) {
+                if let Some(u) = pending_undo.take() {
+                    u.restore(&mut entry.rows, &mut entry.auto_inc_hi);
+                    actual_table_bytes = entry.bytes;
+                }
                 res = Err(e);
-            } else {
-                retained = bytes;
+            } else if let (Some(tx), Some(undo)) = (tx, pending_undo.take()) {
+                retained = undo_bytes;
                 entry.revision = entry.revision.wrapping_add(1);
                 let (id, old_bytes, prev) =
                     (entry.id, entry.bytes, entry.writer.replace(tx.tx_id));
@@ -1807,12 +1884,12 @@ pub(crate) fn with_temp_table_budgeted<T>(
                     if tmp.bytes == 0 {
                         return;
                     }
-                    let mut release = bytes;
+                    let mut release = undo_bytes;
                     if let Some(table) = tmp.tables.get_mut(&key).filter(|t| t.id == id) {
                         table.writer = prev;
                         if !commit {
                             undo.restore(&mut table.rows, &mut table.auto_inc_hi);
-                            release = bytes + table.bytes - old_bytes;
+                            release = undo_bytes + table.bytes - old_bytes;
                             table.bytes = old_bytes;
                         }
                     }

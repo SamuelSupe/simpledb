@@ -121,13 +121,23 @@ struct SqlLexer<'a> {
     pos: usize,
     mode: u8,
     in_cond_comment: bool,
+    no_bs: bool,
 }
 impl<'a> SqlLexer<'a> {
     fn new(sql: &'a str, pos: usize, mode: u8) -> Self {
-        Self { sql, pos, mode, in_cond_comment: false }
+        Self::new_ext(sql, pos, mode, crate::expr::no_backslash_escapes())
+    }
+    fn new_ext(sql: &'a str, pos: usize, mode: u8, no_bs: bool) -> Self {
+        Self { sql, pos, mode, in_cond_comment: false, no_bs }
     }
     fn clone_peek(&self) -> Self {
-        Self { sql: self.sql, pos: self.pos, mode: self.mode, in_cond_comment: self.in_cond_comment }
+        Self {
+            sql: self.sql,
+            pos: self.pos,
+            mode: self.mode,
+            in_cond_comment: self.in_cond_comment,
+            no_bs: self.no_bs,
+        }
     }
     fn next_raw(&mut self) -> Option<(u8, usize, usize)> {
         let b = self.sql.as_bytes();
@@ -163,7 +173,7 @@ impl<'a> SqlLexer<'a> {
                         // SQL-P1-1: Keep conditional comment `/*!50000 ... */` as live SQL.
                         let mut j = i + 3;
                         while j < b.len() && !b[j..].starts_with(b"*/") {
-                            j = skip_quoted(self.sql, j);
+                            j = skip_quoted_ext(self.sql, j, self.no_bs);
                         }
                         let e = (j + 2).min(b.len());
                         self.pos = e;
@@ -188,7 +198,7 @@ impl<'a> SqlLexer<'a> {
                 c => {
                     let ok = |y: &&u8| y.is_ascii_alphanumeric() || **y == b'_';
                     let (k, e) = match c {
-                        b'\'' | b'"' | b'`' => (b'q', skip_quoted(self.sql, i)),
+                        b'\'' | b'"' | b'`' => (b'q', skip_quoted_ext(self.sql, i, self.no_bs)),
                         x if ok(&&x) => (b'w', i + b[i..].iter().take_while(ok).count()),
                         x => (x, i + self.sql[i..].chars().next().map_or(1, char::len_utf8)),
                     };
@@ -369,6 +379,7 @@ fns! {
 fn syn(m: impl Into<String>) -> DbError => DbError::SyntaxError(m.into());
 fn trim_sql(s: &str) -> &str => s.trim().trim_end_matches(';').trim();
 fn has_kw(sql: &str, seq: &[&str]) -> bool => find_kw_span(sql, seq).is_some();
+fn has_kw_ext(sql: &str, seq: &[&str], no_bs: bool) -> bool => find_kw_span_ext(sql, seq, no_bs).is_some();
 fn is_writer_fn(n: &str) -> bool => ["LAST_INSERT_ID", "GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"].iter().any(|k| n.eq_ignore_ascii_case(k));
 fn unquote_any(s: &str) -> String => unquote_sql_string(s).unwrap_or_else(|| unquote_ident(s));
 fn split_paren(s: &str) -> Option<(&str, &str, &str)> => {
@@ -390,10 +401,9 @@ fn unquote_ident(tok: &str) -> String => match (tok.trim(), tok.trim().as_bytes(
     (t, [b'`', .., b'`']) => t[1..t.len() - 1].replace("``", "`"), (t, [b'"', .., b'"']) => t[1..t.len() - 1].replace("\"\"", "\""),
     (t, _) => t.into(),
 };
-fn skip_quoted(s: &str, mut i: usize) -> usize => {
+fn skip_quoted_ext(s: &str, mut i: usize, no_bs: bool) -> usize => {
     let (b, q) = (s.as_bytes(), s.as_bytes()[i]);
     let step = |k: usize| s.get(k..).and_then(|r| r.chars().next()).map_or(1, char::len_utf8);
-    let no_bs = crate::expr::no_backslash_escapes();
     g!(r !matches!(q, b'\'' | b'"' | b'`') => i + step(i));
     i += 1;
     while let Some(&c) = b.get(i) {
@@ -406,14 +416,15 @@ fn skip_quoted(s: &str, mut i: usize) -> usize => {
     }
     i
 };
-fn find_kw_span(sql: &str, seq: &[&str]) -> Option<(usize, usize)> => {
-    let (mut w, mut m, mut st) = (SqlLexer::new(sql, 0, 1), 0usize, 0usize); while let Some((s, e, tok, p, dot)) = w.next_word() {
+fn find_kw_span_ext(sql: &str, seq: &[&str], no_bs: bool) -> Option<(usize, usize)> => {
+    let (mut w, mut m, mut st) = (SqlLexer::new_ext(sql, 0, 1, no_bs), 0usize, 0usize); while let Some((s, e, tok, p, dot)) = w.next_word() {
         let _ = (m > 0 && p).then(|| m = 0); g!(c m == 0 && dot); (st, m) = g!(b tok.eq_ignore_ascii_case(seq[m]) => (g!(b m == 0 => s; st), m + 1);
             g!(b !dot && tok.eq_ignore_ascii_case(seq[0]) => (s, 1); (0, 0)));
         g!(r m == seq.len() => Some((st, e)));
     }
     None
 };
+fn find_kw_span(sql: &str, seq: &[&str]) -> Option<(usize, usize)> => find_kw_span_ext(sql, seq, crate::expr::no_backslash_escapes());
 fn extract_max_execution_time_hint(sql: &str) -> Option<u64> => {
     let mut lex = SqlLexer::new(sql, 0, 1); std::iter::from_fn(|| lex.next_raw()).filter(|&(k, _, _)| k == b'h').find_map(|(_, s, e)| {
         let p = sql[s..e].to_ascii_uppercase().find("MAX_EXECUTION_TIME")?; let r = sql[s + p + 18..e].trim_start().strip_prefix('(')?;
@@ -435,12 +446,12 @@ fn query_requires_writer(mut w: SqlLexer<'_>, with: bool) -> bool => {
     }
     false
 };
-fn is_compound_trigger_header(slice: &str) -> bool => {
-    let Some((_, body_start)) = find_kw_span(slice, &["FOR", "EACH", "ROW"]) else { return false; };
-    if !has_kw(&slice[..body_start], &["TRIGGER"]) {
+fn is_compound_trigger_header_ext(slice: &str, no_bs: bool) -> bool => {
+    let Some((_, body_start)) = find_kw_span_ext(slice, &["FOR", "EACH", "ROW"], no_bs) else { return false; };
+    if !has_kw_ext(&slice[..body_start], &["TRIGGER"], no_bs) {
         return false;
     }
-    let mut lex = SqlLexer::new(&slice[body_start..], 0, 1);
+    let mut lex = SqlLexer::new_ext(&slice[body_start..], 0, 1, no_bs);
     let Some((b'w', s1, e1)) = lex.next_non_hint() else { return false; };
     let mut kw = &slice[body_start + s1..body_start + e1];
     if let Some((b':', _, _)) = lex.clone_peek().next_non_hint() {
@@ -454,15 +465,15 @@ fn is_compound_trigger_header(slice: &str) -> bool => {
 };
 /// Count unclosed compound trigger blocks (`BEGIN`, `IF`, `CASE`, `LOOP`, `WHILE`, `REPEAT`)
 /// while preserving `;` boundaries so `END; IF` is never confused with `END IF`.
-fn trigger_open_begin_depth(slice: &str) -> usize => {
+fn trigger_open_begin_depth_ext(slice: &str, no_bs: bool) -> usize => {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Block { Begin, If, CaseStmt, CaseExpr, Loop, While, Repeat }
     #[derive(Clone, Copy)]
     enum TTok<'a> { Semi, Colon, Word(&'a str), Other }
 
-    let Some((_, body_start)) = find_kw_span(slice, &["FOR", "EACH", "ROW"]) else { return 0; };
+    let Some((_, body_start)) = find_kw_span_ext(slice, &["FOR", "EACH", "ROW"], no_bs) else { return 0; };
     let body = &slice[body_start..];
-    let mut lex = SqlLexer::new(body, 0, 1);
+    let mut lex = SqlLexer::new_ext(body, 0, 1, no_bs);
     let mut toks: Vec<TTok<'_>> = Vec::new();
     let mut prev_dot = false;
     while let Some((k, s, e)) = lex.next_non_hint() {
@@ -568,8 +579,8 @@ fn trigger_open_begin_depth(slice: &str) -> usize => {
     }
     stack.len()
 };
-fn statement_slices(sql: &str) -> impl Iterator<Item = &str> => {
-    let mut lex = SqlLexer::new(sql, 0, 0);
+fn statement_slices_ext(sql: &str, no_bs: bool) -> impl Iterator<Item = &str> => {
+    let mut lex = SqlLexer::new_ext(sql, 0, 0, no_bs);
     std::iter::from_fn(move || {
         let (mut st, mut has, mut trig) = (lex.pos, false, None::<bool>);
         while let Some((k, s, _)) = lex.next_raw() {
@@ -577,8 +588,8 @@ fn statement_slices(sql: &str) -> impl Iterator<Item = &str> => {
                 b'h' => {}
                 b';' if !has => st = lex.pos,
                 b';' => {
-                    let is_trig = *trig.get_or_insert_with(|| is_compound_trigger_header(&sql[st..s]));
-                    if !is_trig || trigger_open_begin_depth(&sql[st..s]) == 0 {
+                    let is_trig = *trig.get_or_insert_with(|| is_compound_trigger_header_ext(&sql[st..s], no_bs));
+                    if !is_trig || trigger_open_begin_depth_ext(&sql[st..s], no_bs) == 0 {
                         return Some(sql[st..s].trim());
                     }
                 }
@@ -588,22 +599,22 @@ fn statement_slices(sql: &str) -> impl Iterator<Item = &str> => {
         has.then(|| sql[st..].trim())
     })
 };
-fn classify_single(sql: &str) -> StatementKind => {
+fn classify_single_ext(sql: &str, no_bs: bool) -> StatementKind => {
     use StatementKind as K;
-    let mut w = SqlLexer::new(sql, 0, 1); let (_, _, first, _, _) = g!(s w.next_word() => K::ReadOnly); match first.to_ascii_uppercase().as_str() {
+    let mut w = SqlLexer::new_ext(sql, 0, 1, no_bs); let (_, _, first, _, _) = g!(s w.next_word() => K::ReadOnly); match first.to_ascii_uppercase().as_str() {
         "SELECT" | "WITH" => [K::ReadOnly, K::Write][usize::from(query_requires_writer(w, first.len() == 4))],
         "EXPLAIN" => {
             if w.next_word().is_some_and(|(_, _, kw, _, _)| kw.eq_ignore_ascii_case("ANALYZE")) {
-                parse_sql(sql).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(K::Write)
+                parse_sql_ext(sql, no_bs).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(K::Write)
             } else {
                 K::ReadOnly
             }
         }
         "SHOW" | "DESCRIBE" | "DESC" | "KILL" => K::ReadOnly, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "SAVEPOINT" | "RELEASE" => K::Write,
         "CREATE" | "DROP" | "ALTER" | "TRUNCATE" | "ANALYZE" | "RENAME" => K::Ddl, "PREPARE" | "DEALLOCATE" | "EXECUTE" | "EXEC" => K::Prepared,
-        "BEGIN" | "START" => g!(m K::TxBegin => read_only: has_kw(sql, &["READ", "ONLY"])), "COMMIT" => K::TxCommit,
-        "ROLLBACK" => [K::TxRollback, K::Write][usize::from(has_kw(sql, &["TO"]))], "USE" => K::UseDatabase,
-        _ => parse_sql(sql).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(K::Write),
+        "BEGIN" | "START" => g!(m K::TxBegin => read_only: has_kw_ext(sql, &["READ", "ONLY"], no_bs)), "COMMIT" => K::TxCommit,
+        "ROLLBACK" => [K::TxRollback, K::Write][usize::from(has_kw_ext(sql, &["TO"], no_bs))], "USE" => K::UseDatabase,
+        _ => parse_sql_ext(sql, no_bs).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(K::Write),
     }
 };
 fn tf_locks(f: &Tf) -> bool => match f {
@@ -1881,14 +1892,30 @@ pub(crate) fn parse_trigger_body_sql(body_sql: &str) -> DbResult<Vec<S>> => {
     stmts.iter_mut().try_for_each(|s| norm_stmt_inner(s, true))?;
     Ok(stmts)
 };
-pub fn split_sql_statements(sql: &str) -> DbResult<Option<Vec<&str>>> => {
-    g!(r !sql.contains(';') => Ok(None)); let mut parts = statement_slices(sql);
+pub fn split_sql_statements(sql: &str) -> DbResult<Option<Vec<&str>>> =>
+    split_sql_statements_ext(sql, crate::expr::no_backslash_escapes());
+pub fn split_sql_statements_ext(sql: &str, no_backslash_escapes: bool) -> DbResult<Option<Vec<&str>>> => {
+    g!(r !sql.contains(';') => Ok(None)); let mut parts = statement_slices_ext(sql, no_backslash_escapes);
     let (a, b) = (g!(s parts.next() => Ok(None)), g!(s parts.next() => Ok(None))); let mut out = vec![a, b]; for p in parts {
         g!(e out.len() == MAX_BATCH_STATEMENTS => DbError::QueryLimitExceeded(
             format!("query exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})")));
         out.push(p);
     }
     Ok(Some(out))
+};
+/// Exact UTF-8 byte length that [`quote_mysql_string`] will allocate for `(s, quote)`.
+pub fn quote_mysql_string_len(s: &str, quote: char) -> usize => {
+    let qlen = quote.len_utf8();
+    let mut total = qlen.saturating_mul(2);
+    for c in s.chars() {
+        let step = if matches!(c, '\0' | '\n' | '\r' | '\\') || c == quote {
+            1usize.saturating_add(c.len_utf8())
+        } else {
+            c.len_utf8()
+        };
+        total = total.saturating_add(step);
+    }
+    total
 };
 /// SQL-P0-1: Lossless MySQL single/double-quoted string literal escaping.
 pub fn quote_mysql_string(s: &str, quote: char) -> String => {
@@ -1899,18 +1926,19 @@ pub fn quote_mysql_string(s: &str, quote: char) -> String => {
     }
     out.push(quote); out
 };
-pub fn classify_sql(sql: &str) -> StatementKind => {
+pub fn classify_sql(sql: &str) -> StatementKind => classify_sql_ext(sql, crate::expr::no_backslash_escapes());
+pub fn classify_sql_ext(sql: &str, no_backslash_escapes: bool) -> StatementKind => {
     use StatementKind as K;
     // SRV-P1-1: Allow `USE db` alongside read-only statements; never route writes to a replica.
     if sql.contains(';') {
-        let mut ps = statement_slices(sql); if let (Some(a), Some(b)) = (ps.next(), ps.next()) {
+        let mut ps = statement_slices_ext(sql, no_backslash_escapes); if let (Some(a), Some(b)) = (ps.next(), ps.next()) {
             let (mut any_ddl, mut all_ro) = (false, true); for s in [a, b].into_iter().chain(ps) {
-                match classify_single(s) { K::ReadOnly | K::UseDatabase => {} K::Ddl => { any_ddl = true; all_ro = false; } _ => all_ro = false }
+                match classify_single_ext(s, no_backslash_escapes) { K::ReadOnly | K::UseDatabase => {} K::Ddl => { any_ddl = true; all_ro = false; } _ => all_ro = false }
             }
             return if any_ddl { K::Ddl } else if all_ro { K::ReadOnly } else { K::Write };
         }
     }
-    classify_single(sql)
+    classify_single_ext(sql, no_backslash_escapes)
 };
 pub fn classify_statement(stmt: &S) -> StatementKind => {
     use S::*;
@@ -1951,8 +1979,10 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> => {
     (out.statements, out.inverted_index_hint, out.dml_ignore, out.partition_clause, out.extended_partition) = (stmts, hint, dml_ignore, pc, epc);
     Ok(out)
 };
-pub fn parse_sql(sql: &str) -> DbResult<Vec<S>> => {
-    let d = SimpleDbDialect::default(); let toks = Tokenizer::new(&d, sql).tokenize_with_location().map_err(|e| syn(e.to_string()))?;
+pub fn parse_sql(sql: &str) -> DbResult<Vec<S>> => parse_sql_ext(sql, false);
+fn parse_sql_ext(sql: &str, no_backslash_escapes: bool) -> DbResult<Vec<S>> => {
+    let d = SimpleDbDialect { inner: MySqlDialect {}, no_bs: no_backslash_escapes };
+    let toks = Tokenizer::new(&d, sql).tokenize_with_location().map_err(|e| syn(e.to_string()))?;
     check_sql_token_complexity(&toks)?; Parser::new(&d).with_recursion_limit(MAX_SQL_PAREN_DEPTH)
         .with_tokens_with_locations(toks).parse_statements().map_err(|e| syn(e.to_string()))
 };
@@ -2005,11 +2035,14 @@ pub fn format_mysql_node<T: Visit + VisitMut + std::fmt::Display + Clone>(node: 
     (out.push_str(&rendered[pos..]), out).1
 }
 #[derive(Debug, Default)]
-struct SimpleDbDialect(MySqlDialect);
+struct SimpleDbDialect {
+    inner: MySqlDialect,
+    no_bs: bool,
+}
 macro_rules! impl_dialect {
     (t: $($t:ident)+; c: $($c:ident)+; b: $($b:ident)+; $(fn $m:ident($($a:ident: $ty:ty),*) -> $r:ty;)*) => { impl Dialect for SimpleDbDialect {
         fn parse_prefix(&self, p: &mut Parser) -> Pr<E> {
-            g!(r !p.parse_keyword(Kw::BINARY) => self.0.parse_prefix(p));
+            g!(r !p.parse_keyword(Kw::BINARY) => self.inner.parse_prefix(p));
             let mk = |e| g!(m E::Cast => kind: CastKind::Cast, expr: Box::new(e), data_type: DataType::Binary(None), format: None);
             Some(p.parse_subexpr(self.prec_value(Precedence::MulDivModOp)).map(mk))
         }
@@ -2019,23 +2052,24 @@ macro_rules! impl_dialect {
                     left: Box::new(e.clone()), op: sqlparser::ast::BinaryOperator::Modulo, right: Box::new(r),
                 }));
             }
-            self.0.parse_infix(p, e, pr)
+            self.inner.parse_infix(p, e, pr)
         }
         fn get_next_precedence(&self, p: &Parser) -> Pr<u8> {
             if matches!(p.peek_token().token, Tk::Word(ref w) if w.keyword == Kw::MOD) {
                 return Some(Ok(self.prec_value(Precedence::MulDivModOp)));
             }
-            self.0.get_next_precedence(p)
+            self.inner.get_next_precedence(p)
         }
+        fn supports_string_literal_backslash_escape(&self) -> bool { !self.no_bs }
         $(fn $t(&self) -> bool { true })+
-        $(fn $c(&self, c: char) -> bool { self.0.$c(c) })+
-        $(fn $b(&self) -> bool { self.0.$b() })+
-        $(fn $m(&self, $($a: $ty),*) -> $r { self.0.$m($($a),*) })*
+        $(fn $c(&self, c: char) -> bool { self.inner.$c(c) })+
+        $(fn $b(&self) -> bool { self.inner.$b() })+
+        $(fn $m(&self, $($a: $ty),*) -> $r { self.inner.$m($($a),*) })*
     } };
 }
 impl_dialect! {
     t: supports_filter_during_aggregation supports_bang_not_operator; c: is_identifier_start is_identifier_part is_delimited_identifier_start;
-    b: supports_string_literal_backslash_escape supports_string_literal_concatenation
+    b: supports_string_literal_concatenation
        ignores_wildcard_escapes supports_numeric_prefix supports_bitwise_shift_operators
        supports_literal_prefix_in_qualified_name supports_singular_value_keyword
        supports_multiline_comment_hints require_interval_qualifier supports_limit_comma

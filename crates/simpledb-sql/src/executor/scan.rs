@@ -287,7 +287,7 @@ impl<'a> ScanCtx<'a> {
                     return Ok(Some(r));
                 }
             }
-            if newly { t.unlock_provisional(self.0.lock_mgr, rk); }
+            if newly { t.unlock_provisional_async(self.0.lock_mgr, rk).await; }
             Ok(None)
         }
         pub(super) async fn key_ranges(self, mut tx: OptMutTx<'_>, r: RangeIn<'_>) -> Res<Vec<Row>> {

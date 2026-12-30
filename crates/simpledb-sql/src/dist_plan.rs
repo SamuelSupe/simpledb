@@ -160,6 +160,20 @@ pub(crate) fn check_parsed_not_internal_gidx(parsed: &ps::ParsedSql) -> DbResult
     if let Some(Ec::ShowIndexes { table, .. } | Ec::RenameIndex { table, .. } | Ec::ShowPartitions { table, .. }
         | Ec::SplitPartition { table, .. } | Ec::CreateGlobalIndex { table, .. }) = &parsed.extended
     { check_not_internal_gidx(table)?; }
+    match &parsed.extra_command {
+        Some(
+            ps::ExtraCommand::AlterTableKeys { table, .. }
+            | ps::ExtraCommand::AlterTableConvertCharset { table, .. }
+            | ps::ExtraCommand::AlterTableIndexVisibility { table, .. }
+            | ps::ExtraCommand::AlterTableTruncatePartition { table, .. }
+            | ps::ExtraCommand::AlterTableDropPartition { table, .. }
+            | ps::ExtraCommand::AlterTableAddPartition { table, .. }
+        ) => check_not_internal_gidx(table)?,
+        Some(ps::ExtraCommand::AnalyzeTables { tables }) => {
+            tables.iter().try_for_each(|(_, t)| check_not_internal_gidx(t))?;
+        }
+        _ => {}
+    }
     parsed.statements.iter().try_for_each(|stmt| {
         let chk = |n: &a::ObjectName| check_not_internal_gidx(&object_name_last(n)); match stmt {
             St::RenameTable(rs) => rs.iter().try_for_each(|r| { chk(&r.old_name)?; chk(&r.new_name) })?,

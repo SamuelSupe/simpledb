@@ -373,15 +373,21 @@ items! {
                         if name.0.len() == 1 && let Some(ec) = ectes.get(&tn)
                         { cols.extend(ec.iter().cloned()); } else if name.0.len() == 1 && let Some(e) = self.2.get(&tn)
                         { cols.extend(e.0.iter().map(|c| lc(&c.name))); } else if self.0.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn)
-                        { cols.extend(ts.columns.iter().map(|c| lc(&c.name))); } else if let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, self.1).await {
-                            cols.extend(s.columns.iter().map(|c| lc(&c.name)));
-                        } else if let Ok(Some(v)) = self.0.view_at(&db, &tn, self.1).await {
-                            if !v.columns.is_empty() {
-                                cols.extend(v.columns.iter().map(|c| lc(c)));
-                            } else if let Ok(vq) = parse_view_query_cached(&tn, &v.query_sql) {
-                                let (mut vc, ec, ee) = (self.0.with_db(&db), CteMap::new(), HashMap::new());
-                                vc.view_depth += 1;
-                                cols.extend(QEnv(&vc, self.1, &ec).query_cols(&vq, &ee, depth + 1).await);
+                        { cols.extend(ts.columns.iter().map(|c| lc(&c.name))); } else if check_not_internal_gidx(&raw).is_ok()
+                            && self.0.priv_check(&db, Some(&raw), P::Select).is_ok()
+                        {
+                            if let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, self.1).await {
+                                cols.extend(s.columns.iter().map(|c| lc(&c.name)));
+                            } else if self.0.view_depth < MAX_VIEW_DEPTH
+                                && let Ok(Some(v)) = self.0.view_at(&db, &tn, self.1).await
+                            {
+                                if !v.columns.is_empty() {
+                                    cols.extend(v.columns.iter().map(|c| lc(c)));
+                                } else if let Ok(vq) = parse_view_query_cached(&tn, &v.query_sql) {
+                                    let (mut vc, ec, ee) = (self.0.with_db(&db), CteMap::new(), HashMap::new());
+                                    vc.view_depth += 1;
+                                    cols.extend(QEnv(&vc, self.1, &ec).query_cols(&vq, &ee, depth + 1).await);
+                                }
                             }
                         }
                     }

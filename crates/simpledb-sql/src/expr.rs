@@ -1449,8 +1449,8 @@ pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> {
         SDT::Blob(_) | SDT::TinyBlob | SDT::MediumBlob | SDT::LongBlob | SDT::Bytea => DT::Blob,
         SDT::Binary(opt_n) => {
             let n = opt_n.unwrap_or(1);
-            let n32 = u32::try_from(n).map_err(|_| sem(format!("BINARY length out of range: {n}")))?;
-            DT::Binary(n32)
+            ret_if!(n > 255 => Err(sem(format!("BINARY length out of range (max 255): {n}"))));
+            DT::Binary(n as u32)
         },
         SDT::Varbinary(opt_len) => match opt_len {
             Some(BinaryLength::IntegerLength { length }) => {
@@ -1531,7 +1531,8 @@ fn eval_cast(v: Datum, data_type: &SqlDataType) -> DbResult<Datum> {
         // `BINARY expr` parses as `CAST(expr AS BINARY)` without length -> unbounded bytes.
         SDT::Binary(None) => return v.cast_to(&DT::Blob),
         SDT::Binary(Some(n)) => {
-            let lim = *n as usize;
+            let lim = usize::try_from(*n).unwrap_or(usize::MAX);
+            chk_str_len(lim, "CAST")?;
             let D::Bytes(b) = v.cast_to(&DT::Blob)? else { unreachable!() };
             let mut out = if b.len() > lim {
                 crate::session::push_warning(SqlWarning::warning(1292, format!("Truncated incorrect BINARY({lim}) value")));

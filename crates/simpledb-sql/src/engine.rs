@@ -380,7 +380,9 @@ impl SqlEngine {
         }
         crate::session::record_affected_rows(rc);
         let _ = SCRIPT_ROW_COUNT.try_with(|a| a.store(rc, Relaxed));
-    }; @s pub fn resolve_sql_exec_kind(t: &TenantContext, sql: &str) -> StatementKind => self.eff_kind(t, sql, &mut HashMap::new());
+    }; @s pub fn session_no_backslash_escapes(tid: TenantId, sid: Option<uuid::Uuid>) -> bool =>
+        sid.is_some_and(|id| self.sessions.has_no_backslash_escapes(tid, id));
+    @s pub fn resolve_sql_exec_kind(t: &TenantContext, sql: &str) -> StatementKind => self.eff_kind(t, sql, &mut HashMap::new());
     @s pub fn resolve_batch_has_write(t: &TenantContext, sqls: &[&str]) -> bool => {
         let mut loc = HashMap::new(); sqls.iter().any(|&s| matches!(self.eff_kind(t, s, &mut loc), Sk::Write | Sk::Ddl))
     }; @s fn eff_kind(t: &TenantContext, sql: &str, loc: &mut HashMap<String, Sk>) -> Sk => {
@@ -510,7 +512,9 @@ impl SqlEngine {
             &self.eng, &self.txn, &self.cat, &self.ten, &self.tmem, self.cfg.1, self.cfg.2, self, t, opts, sql, p,
         )).await
     }; @f pub async fn execute(t: &TenantContext, opts: QueryRequestOpts, sql: &str, p: &[Datum]) -> DbResult<ExecutionOutput> => {
-        if let Some(parts) = crate::parser::split_sql_statements(sql)? {
+        let no_bs = self.session_no_backslash_escapes(t.tenant_id, opts.session_id)
+            || crate::expr::no_backslash_escapes();
+        if let Some(parts) = crate::parser::split_sql_statements_ext(sql, no_bs)? {
             let mut out = ExecutionOutput::empty_ok(0); Box::pin(self.execute_script(t, opts, &parts, p, None, &mut out)).await?; return Ok(out);
         }
         self.execute_with_idem(t, opts, sql, p, None).await
@@ -660,6 +664,7 @@ impl SqlEngine {
         let cat_lsn = ctx.catalog_lsn(tx.as_deref());
         match cmd {
             XC::AlterTableKeys { database, table, enable: _ } => {
+                crate::dist_plan::check_not_internal_gidx(&table)?;
                 let eff_db = database.as_deref().unwrap_or(ctx.database);
                 ctx.tenant.check_privilege(eff_db, Some(&table), Privilege::Ddl)?;
                 let exists = crate::session::has_temp_table(eff_db, &table)
@@ -694,8 +699,10 @@ impl SqlEngine {
                 ex::execute_alter_table_drop_partition(&lctx, tx, &table, &partitions, if_exists).await
             }
             XC::AlterTableAddPartition { database, table, if_not_exists, partitions } => {
-                let tx = tx.ok_or(E::ReadOnly)?;
+                crate::dist_plan::check_not_internal_gidx(&table)?;
                 let eff_db = database.as_deref().unwrap_or(ctx.database);
+                ctx.tenant.check_privilege(eff_db, Some(&table), Privilege::Ddl)?;
+                let tx = tx.ok_or(E::ReadOnly)?;
                 let lctx = ExecCtx { database: eff_db, ..*ctx };
                 let Some(schema) = self.cat.get_table_with_partition_at(ctx.tenant.tenant_id, eff_db, &table, Some(tx), None).await? else {
                     return Err(E::TableNotFound(table));
@@ -826,12 +833,34 @@ impl SqlEngine {
                 if !ctx.tenant.can_see_database(eff_db) {
                     return Err(E::Forbidden(format!("access denied to database '{eff_db}'")));
                 }
+                fn has_db_wide_select(t: &TenantContext, db: &str) -> bool {
+                    let own_custom = t.enforce_rbac || !t.grants.is_empty() || !t.rbac_roles.is_empty();
+                    let own_ok = !own_custom
+                        || t.grants.iter().any(|g| {
+                            g.allows(Privilege::Select)
+                                && g.matches_db(db)
+                                && simpledb_common::is_rbac_wildcard(&g.table)
+                        });
+                    own_ok && t.privilege_ceiling.as_ref().is_none_or(|c| has_db_wide_select(c, db))
+                }
+                let has_db_select = has_db_wide_select(ctx.tenant, eff_db);
                 let trs = self.cat.list_triggers_at(ctx.tenant.tenant_id, eff_db, tx.as_deref(), cat_lsn).await?;
-                let tr = trs
+                let tr = match trs
                     .into_iter()
+                    .filter(|x| ctx.tenant.check_privilege(eff_db, Some(&x.table_name), Privilege::Select).is_ok())
                     .find(|x| x.name.eq_ignore_ascii_case(&name))
-                    .ok_or_else(|| E::SemanticError(format!("Trigger '{name}' does not exist")))?;
-                ctx.tenant.check_privilege(eff_db, Some(&tr.table_name), Privilege::Select)?;
+                {
+                    Some(t) => t,
+                    None if has_db_select => {
+                        return Err(E::SemanticError(format!("Trigger '{name}' does not exist")));
+                    }
+                    None => {
+                        return Err(E::Forbidden(format!(
+                            "principal '{}' lacks Select privilege on trigger '{eff_db}.{name}'",
+                            ctx.tenant.principal
+                        )));
+                    }
+                };
                 let timing = match tr.timing { TriggerTiming::Before => "BEFORE", TriggerTiming::After => "AFTER" };
                 let event = match tr.event { TriggerEvent::Insert => "INSERT", TriggerEvent::Update => "UPDATE", TriggerEvent::Delete => "DELETE" };
                 let esc = |s: &str| s.replace('`', "``");
@@ -883,7 +912,7 @@ impl SqlEngine {
             query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
             active_queries: Some(&self.active_queries),
             statement_stats: self.statement_stats.get(),
-            active_txns: self.txn.active_txn_count(),
+            active_txns: self.txn.active_tenant_txn_count(t.tenant_id) as usize,
             plan_cache_stats: (pc_hits, pc_misses),
         };
         let sid = active_session_id(None);
@@ -897,13 +926,24 @@ impl SqlEngine {
                 Some(EC::KillQuery { query_id }) if plan.0.kill_connection => {
                     let can_kill_others = ctx.tenant.is_tenant_admin();
                     let restrict = (!can_kill_others).then_some(ctx.tenant.principal.as_str());
-                    let killed_q = self.active_queries.kill(*query_id, Some(ctx.tenant.tenant_id), restrict)?;
-                    let killed_s = self.sessions.kill_by_conn_id(ctx.tenant.tenant_id, &ctx.tenant.principal, can_kill_others, *query_id)?;
+                    let res_q = self.active_queries.kill(*query_id, Some(ctx.tenant.tenant_id), restrict);
+                    let res_s = self.sessions.kill_by_conn_id(ctx.tenant.tenant_id, &ctx.tenant.principal, can_kill_others, *query_id);
+                    let killed_q = matches!(res_q, Ok(true));
+                    let killed_s = match res_s {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if !killed_q {
+                                return Err(e);
+                            }
+                            None
+                        }
+                    };
                     if let Some(ksid) = killed_s {
                         self.active_queries.cancel_session(ctx.tenant.tenant_id, &ksid.to_string());
                         self.clear_session_prepared(ctx.tenant.tenant_id, ksid);
                     }
                     if !killed_q && killed_s.is_none() {
+                        res_q?;
                         return Err(E::UnknownThreadId(*query_id));
                     }
                     Ok(ExecutionOutput::empty_ok(tx.as_deref().map_or(ctx.snapshot_lsn, |t| t.read_ts)))
@@ -1029,8 +1069,24 @@ impl SqlEngine {
             Some(s @ (St::Drop { object_type: Ot::Index, table: None, .. } | St::AlterIndex { .. })) if t.has_custom_grants() => {
                 for n in match s { St::Drop { names, .. } => names.as_slice(), St::AlterIndex { name, .. } => std::slice::from_ref(name), _ => &[] } {
                     let (d, i) = ex::resolve_db_and_table(db, n)?;
-                    if !t.grants.iter().any(|g| g.allows(Privilege::Ddl) && g.matches_db(&d)) { chk(&d, None)?; }
-                    if let Ok(ts) = self.cat.list_tables(t.tenant_id, &d, None).await && let Some(tb) = ts.into_iter().find(|tb| tb.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(&i))) { chk(&d, Some(&tb.name))?; }
+                    if matches!(s, St::Drop { .. }) && crate::session::find_temp_index_table(&d, &i).is_some() {
+                        continue;
+                    }
+                    if chk(&d, None).is_ok() {
+                        continue;
+                    }
+                    let visible_hit = self.cat.list_tables(t.tenant_id, &d, None).await.ok().is_some_and(|ts| {
+                        ts.into_iter().any(|tb| {
+                            chk(&d, Some(&tb.name)).is_ok()
+                                && tb.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(&i))
+                        })
+                    });
+                    if !visible_hit {
+                        return Err(E::Forbidden(format!(
+                            "principal '{}' lacks Ddl privilege on '{d}.{i}'",
+                            t.principal
+                        )));
+                    }
                 } Ok(())
             }
             _ => Ok(()),
@@ -1280,7 +1336,14 @@ impl SqlEngine {
                         ret!(err tx.read_only && is_mut && !is_temp_ddl => E::ReadOnlyTx); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
                         let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p, Some(&aq)).await; let dur = g.0.max_observed_read_ts().max(ts);
-                        g.3 = r.is_ok(); drop(g);
+                        if r.is_ok() {
+                            g.3 = true;
+                        } else {
+                            // CD-06: await remote lock release/downgrade BEFORE returning to caller
+                            // so subsequent statements in the same tx cannot race with stale releases.
+                            g.0.rollback_statement_async(sp.0, sp.1, txm.lock_manager()).await;
+                        }
+                        drop(g);
                         if matches!(r, Err(E::Deadlock)) {
                             let _ = txm.rollback(tid, tx_id).await;
                         }

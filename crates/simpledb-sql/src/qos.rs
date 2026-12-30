@@ -431,16 +431,13 @@ impl ActiveQueryRegistry {
             return Ok(false);
         };
         if caller_tenant.is_some_and(|tid| entry.tenant_id != tid) {
-            return Err(DbError::Forbidden(format!(
-                "cannot kill query {query_id} owned by another tenant"
-            )));
+            return Ok(false);
         }
         if let Some(p) = restrict_principal
             && entry.principal != p
         {
             return Err(DbError::Forbidden(format!(
-                "read-only principal '{p}' cannot kill query {query_id} owned by '{}'",
-                entry.principal
+                "principal '{p}' cannot kill query {query_id}"
             )));
         }
         entry.cancel.store(true, Release);

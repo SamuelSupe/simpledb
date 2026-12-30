@@ -643,8 +643,13 @@ fns! {
 }
 pub(super) type SelOpts<'a> = (Option<&'a OrderBy>, Option<&'a RowLock>, usize, OptU);
 #[inline(never)]
-fn rewrite_select_defaults_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptTx<'a>, sel: &'a mut Select) -> BoxFut<'a, Res<()>> {
-    Box::pin(rewrite_select_defaults(ctx, tx, sel))
+fn rewrite_select_defaults_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: OptTx<'a>,
+    ctes: &'a CteMap,
+    sel: &'a mut Select,
+) -> BoxFut<'a, Res<()>> {
+    Box::pin(rewrite_select_defaults(ctx, tx, ctes, sel))
 }
 #[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -665,16 +670,18 @@ fn exec_select_agg_win_boxed<'a>(
     Box::pin(exec_select_agg_win(ctx, qe, sel, rge, with_rollup, rows, scope, oe, oa, exp_al, in_sets, page))
 }
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn enrich_select_columns_boxed<'a>(
     ctx: &'a Ctx<'a>,
     tx: OptTx<'a>,
+    ctes: &'a CteMap,
     sel: &'a Select,
     scope: &'a Scope,
     col_types: &'a [Dt],
     columns: &'a mut [ColumnMeta],
     out_colls: &'a [Coll],
 ) -> BoxFut<'a, ()> {
-    Box::pin(enrich_select_columns(ctx, tx, sel, scope, col_types, columns, out_colls))
+    Box::pin(enrich_select_columns(ctx, tx, ctes, sel, scope, col_types, columns, out_colls))
 }
 afns! {
     pub(super) async fn exec_select(m: MutExec<'_>, sel: &mut Select, o: SelOpts<'_>) -> Res<QueryOut> {
@@ -693,7 +700,7 @@ afns! {
             .chain(sel.having.iter())
             .any(|e| expr_any_no_subquery(e, &|sub| matches!(sub, E::Function(f) if eq_ci(&object_name_last(&f.name), "DEFAULT"))));
         if has_default_fn && !sel.from.is_empty() {
-            rewrite_select_defaults_boxed(ctx, tx.as_deref(), sel).await?;
+            rewrite_select_defaults_boxed(ctx, tx.as_deref(), ctes, sel).await?;
         }
         let ob = resolved_ob.as_ref();
         let (group_exprs, with_rollup) = match &sel.group_by {
@@ -762,20 +769,27 @@ afns! {
             let ocols = scope_colls(&os); let res = finish_sel_rows(ctx, eff_ord, (pr, None), (&scope, pre_r, &os, &ocols, &exp_al), page)?;
             (c, res, ocols, ocoercs)
         };
-        enrich_select_columns_boxed(ctx, tx.as_deref(), sel, &scope, &col_types, &mut columns, &out_colls).await;
+        enrich_select_columns_boxed(ctx, tx.as_deref(), ctes, sel, &scope, &col_types, &mut columns, &out_colls).await;
         Ok(QueryOut::new(columns, out_rows, out_colls, out_coercs, ctx.snapshot_lsn))
     }
-    async fn rewrite_select_defaults(ctx: &Ctx<'_>, tx: OptTx<'_>, sel: &mut Select) -> Res<()> {
+    async fn rewrite_select_defaults(ctx: &Ctx<'_>, tx: OptTx<'_>, ctes: &CteMap, sel: &mut Select) -> Res<()> {
         let mut tbl_schemas: Vec<(Option<String>, ArcSchema)> = Vec::new();
         for f in from_factors(&sel.from) {
             if let Tf::Table { name, alias, .. } = f
                 && is_info_schema_name(ctx, name).is_none()
                 && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
             {
+                // Match `load_factor` precedence: unqualified CTE > temp table > authorized base table.
+                if name.0.len() == 1 && ctes.contains_key(&lc(&tn)) {
+                    continue;
+                }
                 let al = alias.as_ref().map(|a| ident_name(&a.name));
                 if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
                     tbl_schemas.push((al, Arc::new(ts)));
-                } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await {
+                } else if check_not_internal_gidx(&tn).is_ok()
+                    && ctx.priv_check(&db, Some(&tn), P::Select).is_ok()
+                    && let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await
+                {
                     tbl_schemas.push((al, s));
                 }
             }
@@ -870,9 +884,11 @@ afns! {
         let res = finish_sel_rows(ctx, eff_ov.as_deref(), (wor, None), (&os, pre_or, &wos, &wcols, exp_al), page)?;
         Ok((wc, res, wcols, wcoercs))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn enrich_select_columns(
         ctx: &Ctx<'_>,
         tx: OptTx<'_>,
+        ctes: &CteMap,
         sel: &Select,
         scope: &Scope,
         col_types: &[Dt],
@@ -888,11 +904,18 @@ afns! {
                 && is_info_schema_name(ctx, name).is_none()
                 && let Ok((db, tn)) = resolve_db_and_table(ctx.database, name)
             {
+                // Match `load_factor` precedence: unqualified CTE > temp table > authorized base table.
+                if name.0.len() == 1 && ctes.contains_key(&lc(&tn)) {
+                    continue;
+                }
                 let al = alias.as_ref().map(|a| ident_name(&a.name));
                 let eff_lc = lc(al.as_deref().unwrap_or(&tn));
                 if ctx.view_depth == 0 && let Some(ts) = crate::session::get_temp_table_schema(&db, &tn) {
                     base_tables.push((eff_lc, al, Arc::new(ts)));
-                } else if let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await {
+                } else if check_not_internal_gidx(&tn).is_ok()
+                    && ctx.priv_check(&db, Some(&tn), P::Select).is_ok()
+                    && let Ok(Some(s)) = ctx.table_arc_at(&db, &tn, tx).await
+                {
                     base_tables.push((eff_lc, al, s));
                 }
             }
