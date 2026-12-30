@@ -63,10 +63,72 @@ fn jt_path_str(vw: &sqlparser::ast::ValueWithSpan) -> Res<String> {
 }
 const MAX_JSON_TABLE_DEPTH: usize = 64;
 const MAX_JSON_TABLE_ITEMS: usize = 100_000;
+const MAX_JSON_TABLE_ARRAY_BYTES: usize = 16 << 20;
+const MAX_LATERAL_STATIC_COLS: usize = 16_384;
 
-fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonPath) -> Res<Vec<serde_json::Value>> {
+fn jt_estimate_json_bytes(v: &serde_json::Value, limit: usize) -> Res<usize> {
+    fn walk(v: &serde_json::Value, acc: &mut usize, limit: usize, depth: usize) -> Res<()> {
+        if depth > MAX_JSON_TABLE_DEPTH {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "JSON_TABLE value exceeded maximum nesting depth ({MAX_JSON_TABLE_DEPTH})"
+            )));
+        }
+        let add = match v {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => 8,
+            serde_json::Value::Number(_) => 16,
+            serde_json::Value::String(s) => s.len().saturating_add(4),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => 16,
+        };
+        *acc = acc.saturating_add(add);
+        if *acc > limit {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "JSON_TABLE JSON column value exceeds maximum size ({limit} bytes)"
+            )));
+        }
+        match v {
+            serde_json::Value::Array(a) => {
+                for item in a {
+                    walk(item, acc, limit, depth + 1)?;
+                }
+            }
+            serde_json::Value::Object(m) => {
+                for (k, val) in m {
+                    *acc = acc.saturating_add(k.len().saturating_add(4));
+                    if *acc > limit {
+                        return Err(DbError::QueryLimitExceeded(format!(
+                            "JSON_TABLE JSON column value exceeds maximum size ({limit} bytes)"
+                        )));
+                    }
+                    walk(val, acc, limit, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut acc = 0usize;
+    walk(v, &mut acc, limit, 0)?;
+    Ok(acc)
+}
+
+fn jt_extract_items<'a>(
+    qos: &QueryQos,
+    node: &'a serde_json::Value,
+    jp: &simpledb_common::jsonb::JsonPath,
+) -> Res<Vec<&'a serde_json::Value>> {
     use simpledb_common::jsonb::PathSegment as Ps;
-    fn walk(cur: &serde_json::Value, segs: &[Ps], out: &mut Vec<serde_json::Value>, depth: usize) -> Res<()> {
+    fn walk<'a>(
+        qos: &QueryQos,
+        cur: &'a serde_json::Value,
+        segs: &[Ps],
+        out: &mut Vec<&'a serde_json::Value>,
+        depth: usize,
+        steps: &mut usize,
+    ) -> Res<()> {
+        *steps = steps.saturating_add(1);
+        if (*steps & 63) == 0 {
+            qos.check_deadline()?;
+        }
         if depth > MAX_JSON_TABLE_DEPTH {
             return Err(DbError::QueryLimitExceeded(format!(
                 "JSON_TABLE path evaluation exceeded maximum nesting depth ({MAX_JSON_TABLE_DEPTH})"
@@ -78,42 +140,43 @@ fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonP
                     "JSON_TABLE exceeded maximum extracted item limit ({MAX_JSON_TABLE_ITEMS})"
                 )));
             }
-            out.push(cur.clone());
+            qos.try_alloc(std::mem::size_of::<&serde_json::Value>() as u64)?;
+            out.push(cur);
             return Ok(());
         };
         match seg {
             Ps::Field(k) => {
                 if let serde_json::Value::Object(m) = cur && let Some(v) = m.get(k) {
-                    walk(v, rest, out, depth + 1)?;
+                    walk(qos, v, rest, out, depth + 1, steps)?;
                 }
             }
             Ps::Index(i) => {
                 if let serde_json::Value::Array(a) = cur {
-                    if let Some(v) = a.get(*i) { walk(v, rest, out, depth + 1)?; }
+                    if let Some(v) = a.get(*i) { walk(qos, v, rest, out, depth + 1, steps)?; }
                 } else if *i == 0 {
-                    walk(cur, rest, out, depth + 1)?;
+                    walk(qos, cur, rest, out, depth + 1, steps)?;
                 }
             }
             Ps::LastIndex(off) => {
                 if let serde_json::Value::Array(a) = cur && !a.is_empty() && *off < a.len() {
-                    walk(&a[a.len() - 1 - *off], rest, out, depth + 1)?;
+                    walk(qos, &a[a.len() - 1 - *off], rest, out, depth + 1, steps)?;
                 }
             }
             Ps::WildcardArray => {
                 if let serde_json::Value::Array(a) = cur {
-                    for v in a { walk(v, rest, out, depth + 1)?; }
+                    for v in a { walk(qos, v, rest, out, depth + 1, steps)?; }
                 }
             }
             Ps::WildcardObject => {
                 if let serde_json::Value::Object(m) = cur {
-                    for v in m.values() { walk(v, rest, out, depth + 1)?; }
+                    for v in m.values() { walk(qos, v, rest, out, depth + 1, steps)?; }
                 }
             }
             Ps::DoubleStar => {
-                walk(cur, rest, out, depth + 1)?;
+                walk(qos, cur, rest, out, depth + 1, steps)?;
                 match cur {
-                    serde_json::Value::Array(a) => for v in a { walk(v, segs, out, depth + 1)?; },
-                    serde_json::Value::Object(m) => for v in m.values() { walk(v, segs, out, depth + 1)?; },
+                    serde_json::Value::Array(a) => for v in a { walk(qos, v, segs, out, depth + 1, steps)?; },
+                    serde_json::Value::Object(m) => for v in m.values() { walk(qos, v, segs, out, depth + 1, steps)?; },
                     _ => {}
                 }
             }
@@ -121,14 +184,15 @@ fn jt_extract_items(node: &serde_json::Value, jp: &simpledb_common::jsonb::JsonP
                 if let serde_json::Value::Array(a) = cur
                     && let Some(range) = simpledb_common::jsonb::IndexBound::resolve_range(*start, *end, a.len())
                 {
-                    for v in &a[range] { walk(v, rest, out, depth + 1)?; }
+                    for v in &a[range] { walk(qos, v, rest, out, depth + 1, steps)?; }
                 }
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(node, &jp.segments, &mut out, 0)?;
+    let mut steps = 0usize;
+    walk(qos, node, &jp.segments, &mut out, 0, &mut steps)?;
     Ok(out)
 }
 fn jt_check_str_len(s: &str, dt: &Dt) -> Res<()> {
@@ -221,7 +285,7 @@ fn jt_eval_columns(
             Jtc::Named(nc) => {
                 let dt = sql_type_to_data_type(&nc.r#type)?;
                 let jp = get_compiled_json_path(&jt_path_str(&nc.path)?)?;
-                let matches = jt_extract_items(node, &jp)?;
+                let matches = jt_extract_items(ctx.qos, node, &jp)?;
                 let val = if nc.exists {
                     D::Int64(i64::from(!matches.is_empty())).cast_to(&dt)?
                 } else if matches.is_empty() {
@@ -232,7 +296,15 @@ fn jt_eval_columns(
                     )?
                 } else if matches.len() > 1 {
                     if matches!(dt, Dt::Json) {
-                        D::Jsonb(Jsonb::try_from_serde_value(&serde_json::Value::Array(matches))?)
+                        let mut est_total = 0usize;
+                        for (mi, &m) in matches.iter().enumerate() {
+                            ctx.tick(mi)?;
+                            let sz = jt_estimate_json_bytes(m, MAX_JSON_TABLE_ARRAY_BYTES.saturating_sub(est_total))?;
+                            est_total = est_total.saturating_add(sz);
+                            ctx.charge_mem(sz as u64)?;
+                        }
+                        let owned: Vec<serde_json::Value> = matches.into_iter().cloned().collect();
+                        D::Jsonb(Jsonb::try_from_serde_value(&serde_json::Value::Array(owned))?)
                     } else {
                         jt_apply_handler(
                             nc.on_error.as_ref(),
@@ -241,7 +313,7 @@ fn jt_eval_columns(
                         )?
                     }
                 } else {
-                    match jt_json_val_to_datum(&matches[0], &dt) {
+                    match jt_json_val_to_datum(matches[0], &dt) {
                         Ok(d) => d,
                         Err(e) => jt_apply_handler(nc.on_error.as_ref(), &dt, e)?,
                     }
@@ -276,7 +348,7 @@ fn jt_eval_columns(
     for ni in nested_indices {
         let Jtc::Nested(nest) = &cols[ni] else { unreachable!() };
         let jp = get_compiled_json_path(&jt_path_str(&nest.path)?)?;
-        let items = jt_extract_items(node, &jp)?;
+        let items = jt_extract_items(ctx.qos, node, &jp)?;
         for (idx, item) in items.iter().enumerate() {
             ctx.tick(idx)?;
             let sub_rows = jt_eval_columns(ctx, item, (idx + 1) as u64, &nest.columns)?;
@@ -306,7 +378,7 @@ pub(super) fn eval_json_table_rows(
     let jb = datum_to_jsonb(doc_val)?;
     let root = jb.as_ref().to_serde_value();
     let jp = get_compiled_json_path(&jt_path_str(json_path)?)?;
-    let items = jt_extract_items(&root, &jp)?;
+    let items = jt_extract_items(ctx.qos, &root, &jp)?;
     let mut out = Vec::new();
     for (idx, item) in items.iter().enumerate() {
         ctx.tick(idx)?;
@@ -391,7 +463,7 @@ fn infer_static_expr_dt(e: &E, sc: &Scope, types: &[Dt]) -> Dt {
     }
 }
 fn derive_lateral_schema_static<'a>(
-    ctx: &'a Ctx<'a>,
+    ctx: Ctx<'a>,
     tx: OptTx<'a>,
     ctes: &'a CteMap,
     outer_scope: &'a Scope,
@@ -400,6 +472,8 @@ fn derive_lateral_schema_static<'a>(
     alias: Option<&'a TableAlias>,
 ) -> BoxFut<'a, Res<(Scope, Vec<Dt>)>> {
     Box::pin(async move {
+        ctx.check_timeout()?;
+        ctx.check_query_depth()?;
         let ca: Vec<String> = alias
             .as_ref()
             .map(|a| a.columns.iter().map(|c| ident_name(&c.name)).collect())
@@ -410,9 +484,10 @@ fn derive_lateral_schema_static<'a>(
         let mut local_ctes: HashMap<String, LocalCteSchema> = HashMap::new();
         if let Some(w) = &subquery.with {
             for cte in &w.cte_tables {
+                ctx.check_timeout()?;
                 let cn = lc(&ident_name(&cte.alias.name));
                 let (cs, ct) = derive_lateral_schema_static(
-                    ctx,
+                    ctx.deeper(),
                     tx,
                     ctes,
                     outer_scope,
@@ -421,6 +496,12 @@ fn derive_lateral_schema_static<'a>(
                     Some(&cte.alias),
                 )
                 .await?;
+                ensure!(
+                    ct.len() <= MAX_LATERAL_STATIC_COLS,
+                    DbError::QueryLimitExceeded(format!(
+                        "LATERAL schema derivation exceeded maximum column limit ({MAX_LATERAL_STATIC_COLS})"
+                    ))
+                );
                 let names: Vec<String> = cs.bindings.iter().map(|b| b.col_name.clone()).collect();
                 let colls: Vec<Coll> = cs.bindings.iter().map(|b| b.collation).collect();
                 local_ctes.insert(cn, (names, colls, ct));
@@ -446,59 +527,109 @@ fn derive_lateral_schema_static<'a>(
                 let mut inner_types: Vec<Dt> = Vec::new();
                 let factors = factors_recursive(&sel.from);
                 for f in factors {
+                    ctx.check_timeout()?;
                     let base_off = inner_types.len();
                     match f {
                         Tf::Table { name, alias: fal, .. } => {
                             let fal_name = fal.as_ref().map(|a| ident_name(&a.name));
-                            if let Ok((eff_db, tn)) = resolve_db_and_table(ctx.database, name) {
-                                if name.0.len() == 1 && let Some((ns, cs, ts)) = local_ctes.get(&lc(&tn)) {
-                                    let ta = Some(fal_name.unwrap_or(tn));
-                                    for (i, nm) in ns.iter().enumerate() {
-                                        inner_bindings.push(col_bind(
-                                            ta.clone(),
-                                            nm.clone(),
-                                            base_off + i,
-                                            cs.get(i).copied().unwrap_or(Coll::Utf8mb4Bin),
-                                        ));
+                            if let Some(info_tbl) = is_info_schema_name(&ctx, name) {
+                                ctx.priv_check("information_schema", Some(&info_tbl), P::Select)?;
+                                if let Some(is_cols) = crate::info_schema::information_schema_columns(&info_tbl) {
+                                    let ta = Some(fal_name.unwrap_or(info_tbl));
+                                    for (i, (cname, dt, coll)) in is_cols.into_iter().enumerate() {
+                                        inner_bindings.push(col_bind(ta.clone(), cname, base_off + i, coll));
+                                        inner_types.push(dt);
                                     }
-                                    inner_types.extend(ts.iter().cloned());
-                                } else if name.0.len() == 1 && let Some(entry) = ctes.get(&lc(&tn)) {
-                                    let (cols, colls, rows) = entry.as_ref();
-                                    let sc = scope_from_cols(Some(fal_name.unwrap_or(tn)), cols, colls);
-                                    inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
-                                        b.index += base_off;
-                                        b
-                                    }));
-                                    inner_types.extend(infer_col_types_from_meta(cols, rows));
-                                } else if ctx.view_depth == 0
-                                    && let Some(ts) = crate::session::get_temp_table_schema(&eff_db, &tn)
-                                {
-                                    let sc = table_scope(&ts, fal_name.as_deref());
-                                    inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
-                                        b.index += base_off;
-                                        b
-                                    }));
-                                    inner_types.extend(table_col_types(&ts));
-                                } else if let Ok(Some(s)) = ctx.table_arc_at(&eff_db, &tn, tx).await {
+                                }
+                                continue;
+                            }
+                            let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?;
+                            if name.0.len() == 1 && let Some((ns, cs, ts)) = local_ctes.get(&lc(&tn)) {
+                                ensure!(
+                                    inner_types.len().saturating_add(ts.len()) <= MAX_LATERAL_STATIC_COLS,
+                                    DbError::QueryLimitExceeded(format!(
+                                        "LATERAL schema derivation exceeded maximum column limit ({MAX_LATERAL_STATIC_COLS})"
+                                    ))
+                                );
+                                let ta = Some(fal_name.unwrap_or(tn));
+                                for (i, nm) in ns.iter().enumerate() {
+                                    inner_bindings.push(col_bind(
+                                        ta.clone(),
+                                        nm.clone(),
+                                        base_off + i,
+                                        cs.get(i).copied().unwrap_or(Coll::Utf8mb4Bin),
+                                    ));
+                                }
+                                inner_types.extend(ts.iter().cloned());
+                            } else if name.0.len() == 1 && let Some(entry) = ctes.get(&lc(&tn)) {
+                                let (cols, colls, rows) = entry.as_ref();
+                                ensure!(
+                                    inner_types.len().saturating_add(cols.len()) <= MAX_LATERAL_STATIC_COLS,
+                                    DbError::QueryLimitExceeded(format!(
+                                        "LATERAL schema derivation exceeded maximum column limit ({MAX_LATERAL_STATIC_COLS})"
+                                    ))
+                                );
+                                let sc = scope_from_cols(Some(fal_name.unwrap_or(tn)), cols, colls);
+                                inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
+                                    b.index += base_off;
+                                    b
+                                }));
+                                inner_types.extend(infer_col_types_from_meta(cols, rows));
+                            } else if ctx.view_depth == 0
+                                && let Some(ts) = crate::session::get_temp_table_schema(&eff_db, &tn)
+                            {
+                                let sc = table_scope(&ts, fal_name.as_deref());
+                                inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
+                                    b.index += base_off;
+                                    b
+                                }));
+                                inner_types.extend(table_col_types(&ts));
+                            } else {
+                                check_not_internal_gidx(&tn)?;
+                                let is_virtual_dual = name.0.len() == 1 && eq_ci(&tn, "DUAL");
+                                if !is_virtual_dual {
+                                    ctx.priv_check(&eff_db, Some(&tn), P::Select)?;
+                                }
+                                if let Some(s) = ctx.table_arc_at(&eff_db, &tn, tx).await? {
+                                    if is_virtual_dual {
+                                        ctx.priv_check(&eff_db, Some(&s.name), P::Select)?;
+                                    }
                                     let sc = table_scope(&s, fal_name.as_deref());
                                     inner_bindings.extend(sc.bindings.into_iter().map(|mut b| {
                                         b.index += base_off;
                                         b
                                     }));
                                     inner_types.extend(table_col_types(&s));
-                                } else if let Ok(Some(view)) = ctx.view_at(&eff_db, &tn, tx).await
-                                    && let Ok(vq) = parse_view_query_cached(&tn, &view.query_sql)
-                                {
+                                } else if let Some(view) = ctx.view_at(&eff_db, &tn, tx).await? {
+                                    if is_virtual_dual {
+                                        ctx.priv_check(&eff_db, Some(&view.name), P::Select)?;
+                                    }
+                                    ensure!(
+                                        ctx.view_depth < MAX_VIEW_DEPTH,
+                                        sem_err!("view recursion depth limit ({MAX_VIEW_DEPTH}) exceeded on '{tn}'")
+                                    );
+                                    let vq = parse_view_query_cached(&tn, &view.query_sql)?;
+                                    let mut vctx = ctx.with_db(&eff_db);
+                                    vctx.view_depth += 1;
+                                    vctx.query_depth += 1;
+                                    let empty_ctes = CteMap::new();
+                                    let empty_scope = Scope::default();
                                     let (vs, vt) = derive_lateral_schema_static(
-                                        ctx,
+                                        vctx,
                                         tx,
-                                        ctes,
-                                        outer_scope,
-                                        outer_types,
+                                        &empty_ctes,
+                                        &empty_scope,
+                                        &[],
                                         &vq,
                                         None,
                                     )
                                     .await?;
+                                    ensure!(
+                                        inner_types.len().saturating_add(vt.len()) <= MAX_LATERAL_STATIC_COLS,
+                                        DbError::QueryLimitExceeded(format!(
+                                            "LATERAL schema derivation exceeded maximum column limit ({MAX_LATERAL_STATIC_COLS})"
+                                        ))
+                                    );
                                     let ta = Some(fal_name.unwrap_or(tn));
                                     for (i, mut b) in vs.bindings.into_iter().enumerate() {
                                         if let Some(vc) = view.columns.get(i) {
@@ -522,7 +653,7 @@ fn derive_lateral_schema_static<'a>(
                         }
                         Tf::Derived { subquery: inner_sq, alias: dal, .. } => {
                             let (ds, dt) = derive_lateral_schema_static(
-                                ctx,
+                                ctx.deeper(),
                                 tx,
                                 ctes,
                                 outer_scope,
@@ -531,6 +662,12 @@ fn derive_lateral_schema_static<'a>(
                                 dal.as_ref(),
                             )
                             .await?;
+                            ensure!(
+                                inner_types.len().saturating_add(dt.len()) <= MAX_LATERAL_STATIC_COLS,
+                                DbError::QueryLimitExceeded(format!(
+                                    "LATERAL schema derivation exceeded maximum column limit ({MAX_LATERAL_STATIC_COLS})"
+                                ))
+                            );
                             inner_bindings.extend(ds.bindings.into_iter().map(|mut b| {
                                 b.index += base_off;
                                 b
@@ -993,9 +1130,10 @@ afns! {
             let Tf::Table { name, alias, index_directives, .. } = factor else { return Ok(None); };
             ret_if!(!index_directives.is_empty());
             ret_if!(is_info_schema_name(ctx, name).is_some());
-            let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?; ret_if!(name.0.len() == 1 && ctes.contains(&lc(&tn)));
+            let (eff_db, tn) = resolve_db_and_table(ctx.database, name)?; ret_if!(name.0.len() == 1 && (ctes.contains(&lc(&tn)) || eq_ci(&tn, "DUAL")));
             let al = alias.as_ref().map(|a| ident_name(&a.name)); let eff = lc(al.as_deref().unwrap_or(&tn));
             ret_if!(!ual.contains(&eff) || (ctx.view_depth == 0 && crate::session::has_temp_table(&eff_db, &tn)));
+            ctx.priv_check(&eff_db, Some(&tn), P::Select)?;
             let Some(schema) = ctx.table_arc_at(&eff_db, &tn, tx).await? else { return Ok(None); };
             ensure!(schema.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", schema.name));
             for col in &schema.columns {
@@ -1288,7 +1426,7 @@ impl<'a> FromCtx<'a> {
                     };
                     if lrows.is_empty() {
                         let (rscope, rtypes) = derive_lateral_schema_static(
-                            ctx,
+                            ctx.deeper(),
                             tx.as_deref(),
                             self.3,
                             &lscope,
@@ -1538,6 +1676,10 @@ impl<'a> FromCtx<'a> {
                         let (sc, types) = (table_scope(&ts, alias_name.as_deref()), table_col_types(&ts));
                         return Ok(((trows, sc, types), false, false));
                     }
+                    let is_virtual_dual = name.0.len() == 1 && eq_ci(&tn, "DUAL");
+                    if !is_virtual_dual {
+                        ctx.priv_check(&eff_db, Some(&tn), P::Select)?;
+                    }
                     let eff_lock = self.1.filter(|rl| rl.applies_to(&tn, alias_name.as_deref()));
                     let table_opt = if eff_lock.is_some() {
                         let t = match tx.as_deref_mut() {
@@ -1547,8 +1689,9 @@ impl<'a> FromCtx<'a> {
                         };
                         ctx.table_for_dml(&eff_db, &tn, t).await?
                     } else { ctx.table_arc_at(&eff_db, &tn, tx.as_deref()).await? }; if let Some(s) = table_opt {
+                        ctx.priv_check(&eff_db, Some(&s.name), P::Select)?;
                         ensure!(s.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
-                        ctx.priv_check(&eff_db, Some(&s.name), P::Select)?; let eff_rel = alias_name.as_deref().unwrap_or(&s.name);
+                        let eff_rel = alias_name.as_deref().unwrap_or(&s.name);
                         let hints = crate::planner::parse_and_validate_index_hints(&s, index_directives)?;
                         let (scope, types) = (table_scope(&s, alias_name.as_deref()), table_col_types(&s));
                         let needed = self.2.and_then(|(st, ex)| collect_referenced_col_ids(&s, ex, st));
@@ -2176,7 +2319,8 @@ mod tests {
         // 3. JSON_TABLE exceeding 100_000 extracted items returns QueryLimitExceeded (no silent truncation)
         let big_arr: Vec<serde_json::Value> = (0..100_005).map(serde_json::Value::from).collect();
         let jp = simpledb_common::jsonb::JsonPath::parse("$[*]").unwrap();
-        let err = super::jt_extract_items(&serde_json::Value::Array(big_arr), &jp).unwrap_err();
+        let qos = crate::qos::QueryQos::new(&t, std::time::Duration::from_secs(5), Arc::default());
+        let err = super::jt_extract_items(&qos, &serde_json::Value::Array(big_arr), &jp).unwrap_err();
         assert!(matches!(err, DbError::QueryLimitExceeded(_)), "expected QueryLimitExceeded, got: {err:?}");
 
         // 4. LATERAL / JSON_TABLE prunes unreferenced outer BLOB columns instead of blind star=true

@@ -1026,6 +1026,7 @@ pub async fn load_information_schema_table(
         dbs.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
+    let view_bind_budget = crate::describe::BindBudget::with_deadline(ctx.qos.deadline);
     for db in &dbs {
         ctx.check_timeout()?;
         let d = db.name.as_str();
@@ -1033,12 +1034,23 @@ pub async fn load_information_schema_table(
             1 => {
                 // Expose visible VIEW columns in INFORMATION_SCHEMA.COLUMNS (H2-6).
                 for v in cat.list_views_at(tid, d, tx, lsn).await? {
+                    ctx.check_timeout()?;
                     if !vis(d, &v.name) {
                         continue;
                     }
                     let privs_str = format_column_privileges(ten, d, &v.name);
-                    let Ok(vcols) = crate::describe::describe_view_columns(ctx, tx, d, &v).await else {
-                        continue;
+                    let vcols = match crate::describe::describe_view_columns_with_budget(
+                        ctx,
+                        tx,
+                        d,
+                        &v,
+                        &view_bind_budget,
+                    )
+                    .await
+                    {
+                        Ok(c) => c,
+                        Err(e @ (E::QueryLimitExceeded(_) | E::QueryCancelled(_))) => return Err(e),
+                        Err(_) => continue,
                     };
                     for (i, bc) in vcols.into_iter().enumerate() {
                         let dt = bc
@@ -1218,13 +1230,12 @@ pub async fn load_information_schema_table(
             }
         }
         12 => {
-            // STATEMENT_STATS (16 cols, SimpleDB extension)
-            if let Some(prov) = ctx.statement_stats {
-                let is_admin = ten.is_tenant_admin();
+            // STATEMENT_STATS (16 cols, SimpleDB extension): restrict to tenant admins so
+            // table-scoped principals cannot read SQL templates / latencies for hidden tables.
+            if let Some(prov) = ctx.statement_stats
+                && ten.is_tenant_admin()
+            {
                 for st in prov.snapshot(Some(&ten.tenant_slug), 512) {
-                    if !is_admin && !ten.can_see_database(&st.database) {
-                        continue;
-                    }
                     push_is_row(
                         ctx,
                         &mut rs,
@@ -2018,14 +2029,34 @@ pub fn execute_show_processlist(ctx: &ExecCtx<'_>, full: bool, lsn: Lsn) -> Exec
 }
 
 pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
+    let tid = ctx.tenant.tenant_id;
     if !ctx.tenant.is_tenant_admin() {
         let active_q = ctx.active_queries.map_or(0, |r| {
-            r.list(Some(ctx.tenant.tenant_id))
+            r.list(Some(tid))
                 .into_iter()
                 .filter(|q| q.principal == ctx.tenant.principal)
                 .count() as u64
         });
         return kv_zip("Active_queries", &[active_q], like, lsn);
+    }
+    let active_q = ctx.active_queries.map_or(0, |r| r.list(Some(tid)).len() as u64);
+    let tenant_hex_pfx = hex::encode(codec::tenant_key_prefix(tid));
+    let held_locks = ctx
+        .lock_mgr
+        .snapshot_diagnostics()
+        .entries
+        .iter()
+        .filter(|e| e.key_hex.starts_with(&tenant_hex_pfx))
+        .count() as u64;
+    // Non-default tenant admins only see tenant-scoped operational counters; global node/storage
+    // engine counters are gated to the cluster/default operator tenant.
+    if tid != simpledb_common::DEFAULT_TENANT_ID {
+        return kv_zip(
+            "Active_txns Active_queries Held_locks",
+            &[ctx.active_txns as u64, active_q, held_locks],
+            like,
+            lsn,
+        );
     }
     let s = ctx.engine.metrics_snapshot();
     let (vl, dl, we) = (s.visible_lsn, s.durable_lsn, s.writer_epoch);
@@ -2034,7 +2065,6 @@ pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> E
     let (l2, gc) = (s.l2_plus_sst_count as u64, s.group_commit_batches);
     let (gt, o) = (s.group_commit_txns, &s.object_store);
     let (g, p) = (o.gets, o.puts + o.conditional_puts);
-    let active_q = ctx.active_queries.map_or(0, |r| r.active_count() as u64);
     let v = [
         vl,
         dl,
@@ -2055,7 +2085,7 @@ pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> E
         s.scan_amp.mvcc_versions_skipped,
         ctx.active_txns as u64,
         active_q,
-        ctx.lock_mgr.held_entry_count() as u64,
+        held_locks,
         ctx.lock_mgr.deadlocks_total(),
         ctx.plan_cache_stats.0,
         ctx.plan_cache_stats.1,

@@ -658,7 +658,7 @@ impl DmlCtx<'_> {
                     (None, None) => true,
                 }; ret_if!(ok => Ok(Some((cells, row))));
             }
-            if newly { tx.unlock_provisional(self.0.lock_mgr, &rk); }
+            if newly { tx.unlock_provisional_async(self.0.lock_mgr, &rk).await; }
             Ok(None)
         }
         async fn eval_set(self, a: &[Assignment], (comp, exp): &AssignPlan, old: &Row) -> Res<Row> {
@@ -1025,7 +1025,7 @@ afns! {
             if selection.is_none() || ctx.eval_pred(pt.or(Some(t)), selection.unwrap(), &jrow, scope, ctes).await?
             { used.extend(pks.iter().flatten().cloned()); valid.push((jrow, pks)); }
         }
-        for (k, (rk, newly)) in prov { if newly && !used.contains(&k) { t.unlock_provisional(ctx.lock_mgr, &rk); } }
+        for (k, (rk, newly)) in prov { if newly && !used.contains(&k) { t.unlock_provisional_async(ctx.lock_mgr, &rk).await; } }
         Ok((valid, pre_data))
     }
 }

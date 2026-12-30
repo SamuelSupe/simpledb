@@ -302,6 +302,16 @@ async fn check_explain_virtual_dual(ctx: &Ctx<'_>, tx: OptTx<'_>, ctes: &[String
     }
     Ok(())
 }
+const MAX_EXPLAIN_ROWS: usize = 4096;
+
+struct DeferredSubplan {
+    row_idx: usize,
+    sub_id: i64,
+    sel_type: String,
+    query: Query,
+    view_db: Option<String>,
+}
+
 struct ExplainState {
     plan: Vec<String>,
     pkeys: Vec<String>,
@@ -315,6 +325,7 @@ struct ExplainState {
     used_stats: bool,
     pruned: usize,
     rows: Vec<ExplainRow>,
+    total_rows: usize,
     next_id: i64,
     cur_id: i64,
     cte_est_rows: HashMap<String, u64>,
@@ -335,6 +346,7 @@ impl Default for ExplainState {
             used_stats: false,
             pruned: 0,
             rows: Vec::new(),
+            total_rows: 0,
             next_id: 2,
             cur_id: 1,
             cte_est_rows: HashMap::new(),
@@ -344,27 +356,52 @@ impl Default for ExplainState {
 }
 impl ExplainState {
     fns! {
+        fn push_row(&mut self, ctx: &Ctx<'_>, row: ExplainRow) -> Res<()> {
+            ensure!(
+                self.total_rows < MAX_EXPLAIN_ROWS,
+                DbError::QueryLimitExceeded(format!(
+                    "EXPLAIN exceeded maximum row limit ({MAX_EXPLAIN_ROWS})"
+                ))
+            );
+            let est_bytes = 256u64
+                + row.select_type.len() as u64
+                + row.table.as_deref().map_or(0, str::len) as u64
+                + row.partitions.as_deref().map_or(0, str::len) as u64
+                + row.acc_type.as_deref().map_or(0, str::len) as u64
+                + row.possible_keys.as_deref().map_or(0, str::len) as u64
+                + row.key.as_deref().map_or(0, str::len) as u64
+                + row.key_len.as_deref().map_or(0, str::len) as u64
+                + row.ref_str.as_deref().map_or(0, str::len) as u64
+                + row.extra.as_deref().map_or(0, str::len) as u64;
+            ctx.charge_mem(est_bytes)?;
+            self.total_rows += 1;
+            self.rows.push(row);
+            Ok(())
+        }
         fn alloc_id(&mut self) -> i64 {
             let id = self.next_id;
             self.next_id += 1;
             id
         }
         fn set_stats(&mut self, ch: &CboAccessChoice) { (self.est_rows, self.est_cost, self.used_stats) = (ch.est_rows, ch.est_cost, ch.used_stats); }
+        #[allow(clippy::too_many_arguments)]
         fn record_ap(
             &mut self,
+            ctx: &Ctx<'_>,
             s: &Schema,
             rel: Option<&str>,
             ap: &Ap,
             nd: ColSet<'_>,
             flt: Option<&E>,
             est: (u64, Option<&TableStats>),
-        ) -> bool {
+        ) -> Res<bool> {
             let (base_rows, stats) = est;
-            self.record_ap_with_hints(s, rel, ap, nd, flt, None, base_rows, stats)
+            self.record_ap_with_hints(ctx, s, rel, ap, nd, flt, None, base_rows, stats)
         }
         #[allow(clippy::too_many_arguments)]
         fn record_ap_with_hints(
             &mut self,
+            ctx: &Ctx<'_>,
             s: &Schema,
             rel: Option<&str>,
             ap: &Ap,
@@ -373,7 +410,7 @@ impl ExplainState {
             hints: Option<&crate::planner::IndexHintFilter>,
             base_rows: u64,
             stats: Option<&TableStats>,
-        ) -> bool {
+        ) -> Res<bool> {
             self.pruned = nd.map_or(0, |ids| {
                 s.columns.iter().filter(|c| { matches!(c.data_type, Dt::Json | Dt::Blob | Dt::Text) && !ids.contains(&c.col_id) }).count()
             });
@@ -425,7 +462,7 @@ impl ExplainState {
             if let Some(e) = ex { row_ex.push(e.to_owned()); }
             if flt.is_some() { row_ex.push("Using where".into()); }
             if self.pruned > 0 { row_ex.push(format!("Pruned blobs={}", self.pruned)); }
-            self.rows.push(ExplainRow {
+            self.push_row(ctx, ExplainRow {
                 id: Some(self.cur_id),
                 select_type: self.sel_type.clone(),
                 table: Some(self.tbl.clone()),
@@ -438,11 +475,11 @@ impl ExplainState {
                 rows: Some(examined_rows as i64),
                 filtered: Some(filtered),
                 extra: (!row_ex.is_empty()).then(|| row_ex.join("; ")),
-            });
-            matches!(ap, Ap::TableScan | Ap::PkRangeScan { .. } | Ap::PkPointGet { .. })
+            })?;
+            Ok(matches!(ap, Ap::TableScan | Ap::PkRangeScan { .. } | Ap::PkPointGet { .. }))
         }
         fn push_both(&mut self, s: String) { self.plan.push(s.clone()); self.extra.push(s); }
-        fn step_join(&mut self, ctx: &Ctx<'_>, l: &mut ExpLeft, r: ExpJoin<'_>) {
+        fn step_join(&mut self, ctx: &Ctx<'_>, l: &mut ExpLeft, r: ExpJoin<'_>) -> Res<()> {
             use PhysicalJoinKind as Pjk;
             let (((rs, r_est, r_side, r_name, r_stats), jk, on), l_side) = (r, (&l.1[..], &l.0));
             let (cs, mut sp) = (combine_scopes(&l.0, r_side.1, l.1.len()), (Vec::new(), Vec::new()));
@@ -543,7 +580,7 @@ impl ExplainState {
                 100.0
             };
             let jparts = partitions_for_scan(rs, Some(r_name), None);
-            self.rows.push(ExplainRow {
+            self.push_row(ctx, ExplainRow {
                 id: Some(self.cur_id),
                 select_type: self.sel_type.clone(),
                 table: Some(r_name.to_owned()),
@@ -556,13 +593,14 @@ impl ExplainState {
                 rows: Some(jrows as i64),
                 filtered: Some(jfiltered),
                 extra: jextra,
-            });
+            })?;
             l.0 = cs; l.1.extend_from_slice(r_side.0); (l.2, l.3, l.4) = (l.2.min(r_est).max(1), None, false);
+            Ok(())
         }
     }
     fn plan_query_block<'a>(
         &'a mut self,
-        ctx: &'a Ctx<'a>,
+        ctx: Ctx<'a>,
         tx: OptTx<'a>,
         q: &'a Query,
         block_id: i64,
@@ -570,6 +608,8 @@ impl ExplainState {
         outer_ctes: &'a [String],
     ) -> BoxFut<'a, Res<Flags4>> {
         Box::pin(async move {
+            ctx.check_timeout()?;
+            ctx.check_query_depth()?;
             let prev_id = self.cur_id;
             let prev_sel_type = std::mem::replace(&mut self.sel_type, sel_type.to_owned());
             self.cur_id = block_id;
@@ -595,9 +635,10 @@ impl ExplainState {
             // when the outer query references them, then append the CTE rows in sequential id order.
             let mut deferred_cte_rows: Vec<ExplainRow> = Vec::new();
             for (cid, cn, cq) in pending_cte_explains {
+                ctx.check_timeout()?;
                 let saved_rows = std::mem::take(&mut self.rows);
                 let saved_est = self.est_rows;
-                let _ = self.plan_query_block(ctx, tx, cq, cid, "DERIVED", &local_ctes).await?;
+                let _ = self.plan_query_block(ctx.deeper(), tx, cq, cid, "DERIVED", &local_ctes).await?;
                 let cte_est = self.est_rows.max(1);
                 self.cte_est_rows.insert(lc(&cn), cte_est);
                 deferred_cte_rows.append(&mut self.rows);
@@ -606,10 +647,10 @@ impl ExplainState {
             }
 
             let flags = match &*q.body {
-                Se::Select(sel) => self.plan_select(ctx, tx, (q, sel, &local_ctes)).await?,
+                Se::Select(sel) => self.plan_select(&ctx, tx, (q, sel, &local_ctes)).await?,
                 Se::Query(inner) => {
                     let inner_st = self.sel_type.clone();
-                    self.plan_query_block(ctx, tx, inner, block_id, &inner_st, &local_ctes).await?
+                    self.plan_query_block(ctx.deeper(), tx, inner, block_id, &inner_st, &local_ctes).await?
                 }
                 Se::SetOperation { op, set_quantifier, .. } => {
                     let mut branches: Vec<(bool, &Se)> = Vec::new();
@@ -668,7 +709,7 @@ impl ExplainState {
                                 &synth_q
                             }
                         };
-                        let bf = self.plan_query_block(ctx, tx, target_q, bid, bst, &local_ctes).await?;
+                        let bf = self.plan_query_block(ctx.deeper(), tx, target_q, bid, bst, &local_ctes).await?;
                         out_flags.0 |= bf.0;
                         out_flags.1 |= bf.1;
                         total_rows = total_rows.saturating_add(self.est_rows.max(1));
@@ -677,7 +718,7 @@ impl ExplainState {
                     let id_list = branch_ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                     self.plan.push(format!("SetOperation({op:?})"));
                     if need_tmp {
-                        self.rows.push(ExplainRow {
+                        self.push_row(&ctx, ExplainRow {
                             id: None,
                             select_type: format!("{op_name} RESULT"),
                             table: Some(format!("<{}{id_list}>", op_name.to_ascii_lowercase())),
@@ -690,7 +731,7 @@ impl ExplainState {
                             rows: None,
                             filtered: None,
                             extra: Some("Using temporary".into()),
-                        });
+                        })?;
                     }
                     self.est_rows = total_rows.max(1);
                     out_flags
@@ -722,18 +763,18 @@ impl ExplainState {
             }
             let outer_aliases = collect_select_aliases(sel);
             let block_row_start = self.rows.len();
-            let mut deferred_subplans: Vec<(usize, i64, String, Query)> = Vec::new();
+            let mut deferred_subplans: Vec<DeferredSubplan> = Vec::new();
 
             if let Some(first) = sel.from.first() && let Tf::JsonTable { alias, .. } = &first.relation {
                 let tn = alias.as_ref().map_or_else(|| "json_table".into(), |a| ident_name(&a.name));
                 self.tbl = tn.clone();
                 self.acc_type = "ALL".into();
                 self.plan.push(format!("JsonTable({tn})"));
-                self.rows.push(ExplainRow {
+                self.push_row(ctx, ExplainRow {
                     id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(tn), partitions: None,
                     acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                     rows: None, filtered: Some(100.0), extra: Some("Table function: json_table".into()),
-                });
+                })?;
             } else if let Some(first) = sel.from.first() && let Tf::Derived { subquery, alias, .. } = &first.relation {
                 let sub_id = self.alloc_id();
                 let dname = alias.as_ref().map_or_else(|| format!("<derived{sub_id}>"), |a| ident_name(&a.name));
@@ -741,12 +782,18 @@ impl ExplainState {
                 self.acc_type = "ALL".into();
                 self.plan.push(format!("DerivedScan({dname})"));
                 let row_idx = self.rows.len();
-                self.rows.push(ExplainRow {
+                self.push_row(ctx, ExplainRow {
                     id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(dname), partitions: None,
                     acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                     rows: None, filtered: Some(100.0), extra: sel.selection.as_ref().map(|_| "Using where".into()),
+                })?;
+                deferred_subplans.push(DeferredSubplan {
+                    row_idx,
+                    sub_id,
+                    sel_type: "DERIVED".into(),
+                    query: (**subquery).clone(),
+                    view_db: None,
                 });
-                deferred_subplans.push((row_idx, sub_id, "DERIVED".into(), (**subquery).clone()));
             } else if let Some((first, (first_db, tname, talias))) = sel.from.first().and_then(|f| {
                 db_table_alias(ctx.database, &f.relation).ok().map(|x| (f, x))
             }) {
@@ -760,11 +807,11 @@ impl ExplainState {
                     self.acc_type = "SYSTEM".into();
                     self.plan.push(format!("InformationSchemaScan({ist})"));
                     let is_est = ctx.catalog.list_databases(ctx.tid(), tx).await.ok().map(|dbs| dbs.len().max(1) as i64);
-                    self.rows.push(ExplainRow {
+                    self.push_row(ctx, ExplainRow {
                         id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(self.tbl.clone()), partitions: None,
                         acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                         rows: is_est, filtered: Some(100.0), extra: Some("Open_full_table; Scanned all databases".into()),
-                    });
+                    })?;
                 } else {
                     let single = sel.from.len() == 1 && first.joins.is_empty();
                     let (star, brefs, orefs) = refine_select_ref_exprs(sel, collect_select_ref_exprs(sel, q.order_by.as_ref()));
@@ -785,7 +832,7 @@ impl ExplainState {
                         let (drv_stats, drv_base) = table_stats_and_rows(ctx, &drv.schema).await;
                         let ch = cbo_ap(ctx, &drv.schema, (None, flt, nd.as_ref())).await;
                         self.set_stats(&ch);
-                        let pk_ord = self.record_ap(&drv.schema, None, &ch.path, nd.as_ref(), flt, (drv_base, drv_stats.as_deref()));
+                        let pk_ord = self.record_ap(ctx, &drv.schema, None, &ch.path, nd.as_ref(), flt, (drv_base, drv_stats.as_deref()))?;
                         self.extra.push("CBO join reorder".into());
                         if let Some(last) = self.rows.last_mut() {
                             let ex = last.extra.get_or_insert_with(String::new);
@@ -797,7 +844,7 @@ impl ExplainState {
                             let rn = &cbo.nodes[step.0];
                             let (r_stats, _) = table_stats_and_rows(ctx, &rn.schema).await;
                             let ri = (&*rn.schema, rn.est_rows, (&rn.types[..], &rn.scope), rn.table_name.as_str(), r_stats.as_deref());
-                            self.step_join(ctx, &mut exp_l, (ri, Some(Jk::Inner), step.1.as_ref()));
+                            self.step_join(ctx, &mut exp_l, (ri, Some(Jk::Inner), step.1.as_ref()))?;
                         }
                         None
                     } else {
@@ -807,20 +854,20 @@ impl ExplainState {
                             self.acc_type = "ALL".into();
                             self.est_rows = cte_rows.unwrap_or(1);
                             self.plan.push(format!("CteScan({tname})"));
-                            self.rows.push(ExplainRow {
+                            self.push_row(ctx, ExplainRow {
                                 id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(self.tbl.clone()), partitions: None,
                                 acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                 rows: cte_rows.map(|r| r as i64), filtered: Some(100.0), extra: None,
-                            });
-                        } else if let Some(len) = crate::session::temp_table_size(&first_db, &tname) {
+                            })?;
+                        } else if ctx.view_depth == 0 && let Some(len) = crate::session::temp_table_size(&first_db, &tname) {
                             self.acc_type = "ALL".into();
                             self.est_rows = len.max(1) as u64;
                             self.plan.push(format!("TempTableScan({tname})"));
-                            self.rows.push(ExplainRow {
+                            self.push_row(ctx, ExplainRow {
                                 id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(self.tbl.clone()), partitions: None,
                                 acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                 rows: Some(self.est_rows as i64), filtered: Some(100.0), extra: Some("Using temporary".into()),
-                            });
+                            })?;
                         } else if let Some(s) = explain_table_arc_at(ctx, &first_db, &tname, tx).await? {
                             let hints = crate::planner::parse_and_validate_index_hints(&s, first_dirs)?;
                             let t_sc = table_scope(&s, talias.as_deref());
@@ -837,8 +884,8 @@ impl ExplainState {
                             has_sort &= !osat;
                             self.extra.extend(rev.then(|| "Backward index scan".into()));
                             let pk_ord = self.record_ap_with_hints(
-                                &s, Some(eff_rel), &ap, nd.as_ref(), flt, hints.as_ref(), base_rows, t_stats.as_deref(),
-                            );
+                                ctx, &s, Some(eff_rel), &ap, nd.as_ref(), flt, hints.as_ref(), base_rows, t_stats.as_deref(),
+                            )?;
                             if rev && let Some(last) = self.rows.last_mut() {
                                 let ex = last.extra.get_or_insert_with(String::new);
                                 if !ex.is_empty() { ex.push_str("; "); }
@@ -846,29 +893,44 @@ impl ExplainState {
                             }
                             exp_state = Some((t_sc, table_col_types(&s), self.est_rows, Some(s), pk_ord));
                         } else if let Some(view) = ctx.view_at(&first_db, &tname, tx).await? {
+                            ctx.check_timeout()?;
+                            ensure!(
+                                ctx.view_depth < MAX_VIEW_DEPTH,
+                                sem_err!("view recursion depth limit ({MAX_VIEW_DEPTH}) exceeded on '{tname}'")
+                            );
+                            ctx.check_query_depth()?;
+                            let vq = parse_view_query_cached(&tname, &view.query_sql)?;
+                            let mut vctx = ctx.with_db(&first_db);
+                            vctx.view_depth += 1;
+                            vctx.query_depth += 1;
+                            check_exp_q(&vctx, &vq, &HashSet::new())?;
                             if self.sel_type == "SIMPLE" {
                                 self.sel_type = "PRIMARY".into();
                             }
                             self.acc_type = "ALL".into();
                             self.plan.push(format!("ViewScan({tname})"));
                             let row_idx = self.rows.len();
-                            self.rows.push(ExplainRow {
+                            self.push_row(ctx, ExplainRow {
                                 id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(self.tbl.clone()), partitions: None,
                                 acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                 rows: None, filtered: Some(100.0), extra: Some(format!("ViewScan({tname})")),
+                            })?;
+                            let sub_id = self.alloc_id();
+                            deferred_subplans.push(DeferredSubplan {
+                                row_idx,
+                                sub_id,
+                                sel_type: "DERIVED".into(),
+                                query: (*vq).clone(),
+                                view_db: Some(first_db.into_owned()),
                             });
-                            if let Ok(vq) = parse_view_query_cached(&tname, &view.query_sql) {
-                                let sub_id = self.alloc_id();
-                                deferred_subplans.push((row_idx, sub_id, "DERIVED".into(), (*vq).clone()));
-                            }
                         } else if unqual && eq_ci(&tname, "DUAL") {
                             self.acc_type = "CONST".into();
                             self.plan.push("ConstantProjection".into());
-                            self.rows.push(ExplainRow {
+                            self.push_row(ctx, ExplainRow {
                                 id: Some(self.cur_id), select_type: self.sel_type.clone(), table: None, partitions: None,
                                 acc_type: None, possible_keys: None, key: None, key_len: None, ref_str: None,
                                 rows: None, filtered: None, extra: Some("No tables used".into()),
-                            });
+                            })?;
                         } else {
                             return Err(DbError::TableNotFound(tname));
                         }
@@ -876,11 +938,11 @@ impl ExplainState {
                             if let Tf::JsonTable { alias, .. } = &j.relation {
                                 let jt = alias.as_ref().map_or_else(|| "json_table".into(), |a| ident_name(&a.name));
                                 self.push_both(format!("JsonTable({jt})"));
-                                self.rows.push(ExplainRow {
+                                self.push_row(ctx, ExplainRow {
                                     id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(jt), partitions: None,
                                     acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                     rows: None, filtered: Some(100.0), extra: Some("Table function: json_table".into()),
-                                });
+                                })?;
                                 exp_state = None;
                                 continue;
                             }
@@ -889,27 +951,34 @@ impl ExplainState {
                                 let dn = alias.as_ref().map_or_else(|| format!("<derived{sub_id}>"), |a| ident_name(&a.name));
                                 self.push_both(format!("HashJoin({dn})"));
                                 let row_idx = self.rows.len();
-                                self.rows.push(ExplainRow {
+                                self.push_row(ctx, ExplainRow {
                                     id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(dn), partitions: None,
                                     acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                     rows: None, filtered: Some(100.0), extra: Some("Using join buffer (hash join)".into()),
+                                })?;
+                                deferred_subplans.push(DeferredSubplan {
+                                    row_idx,
+                                    sub_id,
+                                    sel_type: "DERIVED".into(),
+                                    query: (**subquery).clone(),
+                                    view_db: None,
                                 });
-                                deferred_subplans.push((row_idx, sub_id, "DERIVED".into(), (**subquery).clone()));
                                 exp_state = None;
                                 continue;
                             }
                             if let Ok((jdb, jt, jal)) = db_table_alias(ctx.database, &j.relation) {
                                 let (jk, jon) = join_kind_and_on(&j.join_operator);
-                                if !crate::session::has_temp_table(&jdb, &jt) && let Some(rs) = explain_table_arc_at(ctx, &jdb, &jt, tx).await?
+                                if !(ctx.view_depth == 0 && crate::session::has_temp_table(&jdb, &jt))
+                                    && let Some(rs) = explain_table_arc_at(ctx, &jdb, &jt, tx).await?
                                     && let Some(l) = exp_state.as_mut()
                                 {
                                     let (r_stats, _) = table_stats_and_rows(ctx, &rs).await;
                                     let r_est = estimate_filtered_rows_cbo(ctx, &rs, None).await;
                                     let (r_sc, r_t) = (table_scope(&rs, jal.as_deref()), table_col_types(&rs));
-                                    self.step_join(ctx, l, ((&rs, r_est, (&r_t, &r_sc), jal.as_deref().unwrap_or(&jt), r_stats.as_deref()), jk, jon));
+                                    self.step_join(ctx, l, ((&rs, r_est, (&r_t, &r_sc), jal.as_deref().unwrap_or(&jt), r_stats.as_deref()), jk, jon))?;
                                 } else {
                                     exp_state = None;
-                                    let jrows_est = if let Some(len) = crate::session::temp_table_size(&jdb, &jt) {
+                                    let jrows_est = if ctx.view_depth == 0 && let Some(len) = crate::session::temp_table_size(&jdb, &jt) {
                                         Some(len.max(1) as i64)
                                     } else if let Some(&cr) = self.cte_est_rows.get(&lc(&jt)) {
                                         Some(cr.max(1) as i64)
@@ -919,11 +988,11 @@ impl ExplainState {
                                         None
                                     };
                                     self.push_both(format!("HashJoin({jt})"));
-                                    self.rows.push(ExplainRow {
+                                    self.push_row(ctx, ExplainRow {
                                         id: Some(self.cur_id), select_type: self.sel_type.clone(), table: Some(jal.unwrap_or(jt)), partitions: None,
                                         acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                                         rows: jrows_est, filtered: Some(100.0), extra: Some("Using join buffer (hash join)".into()),
-                                    });
+                                    })?;
                                 }
                             }
                         }
@@ -942,11 +1011,11 @@ impl ExplainState {
             } else {
                 self.acc_type = "CONST".into();
                 self.plan.push("ConstantProjection".into());
-                self.rows.push(ExplainRow {
+                self.push_row(ctx, ExplainRow {
                     id: Some(self.cur_id), select_type: self.sel_type.clone(), table: None, partitions: None,
                     acc_type: None, possible_keys: None, key: None, key_len: None, ref_str: None,
                     rows: None, filtered: None, extra: Some("No tables used".into()),
-                });
+                })?;
             }
 
             self.extra.extend(self.used_stats.then(|| format!("Using table stats (est_rows={})", self.est_rows)));
@@ -973,11 +1042,19 @@ impl ExplainState {
             }
 
             // Explain derived tables / views and backfill their outer row's `rows` estimate.
-            for (outer_row_idx, sub_id, sub_st, sub_q) in deferred_subplans {
+            for sub in deferred_subplans {
+                ctx.check_timeout()?;
                 let saved_est = self.est_rows;
-                let _ = self.plan_query_block(ctx, tx, &sub_q, sub_id, &sub_st, ctes).await?;
+                if let Some(vdb) = sub.view_db {
+                    let mut vctx = ctx.with_db(&vdb);
+                    vctx.view_depth += 1;
+                    vctx.query_depth += 1;
+                    let _ = self.plan_query_block(vctx, tx, &sub.query, sub.sub_id, &sub.sel_type, &[]).await?;
+                } else {
+                    let _ = self.plan_query_block(ctx.deeper(), tx, &sub.query, sub.sub_id, &sub.sel_type, ctes).await?;
+                }
                 let sub_est = self.est_rows.max(1);
-                if let Some(r) = self.rows.get_mut(outer_row_idx) {
+                if let Some(r) = self.rows.get_mut(sub.row_idx) {
                     r.rows = Some(sub_est as i64);
                 }
                 self.est_rows = saved_est.max(sub_est);
@@ -985,6 +1062,7 @@ impl ExplainState {
 
             // Explain WHERE / SELECT / HAVING subqueries with sequential `id`s and standard MySQL select_type.
             for sq in subqueries {
+                ctx.check_timeout()?;
                 let sub_id = self.alloc_id();
                 let sq_st = if is_correlated_subquery_heuristic(&sq, &outer_aliases) {
                     "DEPENDENT SUBQUERY"
@@ -992,7 +1070,7 @@ impl ExplainState {
                     "SUBQUERY"
                 };
                 let saved_est = self.est_rows;
-                let _ = self.plan_query_block(ctx, tx, &sq, sub_id, sq_st, ctes).await?;
+                let _ = self.plan_query_block(ctx.deeper(), tx, &sq, sub_id, sq_st, ctes).await?;
                 self.est_rows = saved_est;
             }
 
@@ -1011,7 +1089,7 @@ impl ExplainState {
                 let (t_stats, base_rows) = table_stats_and_rows(ctx, &s).await;
                 let ch = cbo_ap_with_hints(ctx, &s, (Some(eff_rel), selection, None), hints.as_ref()).await;
                 self.set_stats(&ch);
-                self.record_ap_with_hints(&s, Some(eff_rel), &ch.path, None, selection, hints.as_ref(), base_rows, t_stats.as_deref());
+                let _ = self.record_ap_with_hints(ctx, &s, Some(eff_rel), &ch.path, None, selection, hints.as_ref(), base_rows, t_stats.as_deref())?;
                 if has_sort {
                     self.plan.push("Sort".into());
                     self.extra.push("Using filesort".into());
@@ -1025,12 +1103,12 @@ impl ExplainState {
                 self.acc_type = "ALL".into();
                 self.est_rows = len.max(1) as u64;
                 self.plan.push(format!("{sel_type}({tname})"));
-                self.rows.push(ExplainRow {
+                self.push_row(ctx, ExplainRow {
                     id: Some(self.cur_id), select_type: sel_type.into(), table: Some(self.tbl.clone()), partitions: None,
                     acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                     rows: Some(self.est_rows as i64), filtered: Some(100.0),
                     extra: selection.map(|_| "Using where".into()),
-                });
+                })?;
             } else {
                 return Err(DbError::TableNotFound(tname.into()));
             }
@@ -1066,26 +1144,53 @@ afns! {
     }
 }
 fns! {
+    fn check_exp_expr(ctx: &Ctx<'_>, e: &E, ctes: &StrSet) -> Res<()> {
+        if let Cf::Break(er) = visit_expressions(e, |sub| match sub {
+            E::Subquery(sq) | E::Exists { subquery: sq, .. } | E::In {
+                target: InTarget::Subquery(sq), ..
+            } => check_exp_q(ctx, sq, ctes).map_or_else(Cf::Break, Cf::Continue),
+            _ => Cf::Continue(()),
+        }) {
+            return Err(er);
+        }
+        Ok(())
+    }
+    fn check_exp_twj(ctx: &Ctx<'_>, twj: &Twj, ctes: &StrSet) -> Res<()> {
+        check_exp_tf(ctx, &twj.relation, ctes)?;
+        for j in &twj.joins {
+            check_exp_tf(ctx, &j.relation, ctes)?;
+            if let (_, Some(on_e)) = join_kind_and_on(&j.join_operator) {
+                check_exp_expr(ctx, on_e, ctes)?;
+            }
+        }
+        Ok(())
+    }
+    fn check_exp_tf(ctx: &Ctx<'_>, f: &Tf, ctes: &StrSet) -> Res<()> {
+        ctx.check_timeout()?;
+        match f {
+            Tf::Table { name, .. } if is_info_schema_name(ctx, name).is_none() => {
+                let (db, tn) = resolve_db_and_table(ctx.database, name)?;
+                check_not_internal_gidx(&tn)?;
+                if !(name.0.len() == 1 && (ctes.contains(&lc(&tn)) || eq_ci(&tn, "DUAL"))) {
+                    ctx.priv_check(&db, Some(&tn), P::Select)?;
+                }
+                Ok(())
+            }
+            Tf::Derived { subquery, .. } => check_exp_q(ctx, subquery, ctes),
+            Tf::NestedJoin { table_with_joins, .. } => check_exp_twj(ctx, table_with_joins, ctes),
+            Tf::JsonTable { json_expr, .. } => check_exp_expr(ctx, json_expr, ctes),
+            _ => Ok(()),
+        }
+    }
     pub(super) fn check_exp_se(ctx: &Ctx<'_>, body: &Se, ctes: &StrSet) -> Res<()> {
+        ctx.check_timeout()?;
         match body {
             Se::Select(sel) => {
-                for f in from_factors(&sel.from) {
-                    match f {
-                        Tf::Table { name, .. } if is_info_schema_name(ctx, name).is_none() => {
-                            let (db, tn) = resolve_db_and_table(ctx.database, name)?;
-                            if !(name.0.len() == 1 && (ctes.contains(&lc(&tn)) || eq_ci(&tn, "DUAL"))) {
-                                ctx.priv_check(&db, Some(&tn), P::Select)?;
-                            }
-                        }
-                        Tf::Derived { subquery, .. } => check_exp_q(ctx, subquery, ctes)?, _ => {}
-                    }
+                for twj in &sel.from {
+                    check_exp_twj(ctx, twj, ctes)?;
                 }
                 for e in collect_select_ref_exprs(sel, None).1 {
-                    if let Cf::Break(er) = visit_expressions(e, |sub| match sub {
-                        E::Subquery(sq) | E::Exists { subquery: sq, .. } | E::In {
-                            target: InTarget::Subquery(sq),..
-                        } => check_exp_q(ctx, sq, ctes).map_or_else(Cf::Break, Cf::Continue), _ => Cf::Continue(()),
-                    }) { return Err(er); }
+                    check_exp_expr(ctx, e, ctes)?;
                 }
                 Ok(())
             }
@@ -1095,13 +1200,16 @@ fns! {
         }
     }
     pub(super) fn check_exp_q(ctx: &Ctx<'_>, q: &Query, outer: &StrSet) -> Res<()> {
+        ctx.check_timeout()?;
+        ctx.check_query_depth()?;
+        let sub_ctx = ctx.deeper();
         let mut local = outer.clone(); if let Some(w) = &q.with {
             for cte in &w.cte_tables {
                 let cn = lc(&ident_name(&cte.alias.name)); if w.recursive { local.insert(cn.clone()); }
-                check_exp_q(ctx, &cte.query, &local)?; local.insert(cn);
+                check_exp_q(&sub_ctx, &cte.query, &local)?; local.insert(cn);
             }
         }
-        check_exp_se(ctx, &q.body, &local)
+        check_exp_se(&sub_ctx, &q.body, &local)
     }
 }
 afns! {
@@ -1114,7 +1222,7 @@ afns! {
                 if let Some(w) = &q.with {
                     cte_names = w.cte_tables.iter().map(|c| ident_name(&c.alias.name)).collect();
                 }
-                flags = st.plan_query_block(ctx, tx.as_deref(), q, 1, "SIMPLE", &[]).await?;
+                flags = st.plan_query_block(*ctx, tx.as_deref(), q, 1, "SIMPLE", &[]).await?;
             }
             Stmt::Insert(ins) => {
                 if let TableObject::TableName(tn_obj) = &ins.table {
@@ -1135,15 +1243,15 @@ afns! {
                     st.est_rows = row_est;
                     st.plan.push(format!("Insert({tn})"));
                     let ins_row_idx = st.rows.len();
-                    st.rows.push(ExplainRow {
+                    st.push_row(ctx, ExplainRow {
                         id: Some(1), select_type: "INSERT".into(), table: Some(tn), partitions: tgt_parts,
                         acc_type: Some("ALL".into()), possible_keys: None, key: None, key_len: None, ref_str: None,
                         rows: Some(row_est as i64), filtered: Some(100.0), extra: None,
-                    });
+                    })?;
                     if let Some(src) = &ins.source && !matches!(&*src.body, Se::Values(_)) {
                         check_exp_q(ctx, src, &HashSet::new())?;
                         let src_id = st.alloc_id();
-                        let _ = st.plan_query_block(ctx, tx.as_deref(), src, src_id, "SIMPLE", &[]).await?;
+                        let _ = st.plan_query_block(ctx.deeper(), tx.as_deref(), src, src_id, "SIMPLE", &[]).await?;
                         let src_est = st.est_rows.max(1);
                         if let Some(ir) = st.rows.get_mut(ins_row_idx) {
                             ir.rows = Some(src_est as i64);

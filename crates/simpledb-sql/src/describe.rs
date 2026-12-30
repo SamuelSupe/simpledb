@@ -26,11 +26,83 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AO};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_BIND_VIEW_DEPTH: usize = 16;
 const MAX_BIND_QUERY_DEPTH: usize = 32;
 const MAX_EXPR_BIND_DEPTH: usize = 96;
+const MAX_BIND_COLS: usize = 16_384;
+const MAX_BIND_VIEW_EXPANSIONS: usize = 64;
+
+type ViewColCache = HashMap<(String, String), Arc<Vec<BoundCol>>>;
+
+pub(crate) struct BindBudget {
+    deadline: Instant,
+    cols_allocated: AtomicUsize,
+    view_expansions: AtomicUsize,
+    view_cache: parking_lot::Mutex<ViewColCache>,
+}
+
+impl BindBudget {
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cols_allocated: AtomicUsize::new(0),
+            view_expansions: AtomicUsize::new(0),
+            view_cache: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check_deadline(&self) -> DbResult<()> {
+        if Instant::now() >= self.deadline {
+            return Err(E::QueryLimitExceeded(
+                "query execution timeout exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn charge_cols(&self, n: usize) -> DbResult<()> {
+        self.check_deadline()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let prev = self.cols_allocated.fetch_add(n, AO::Relaxed);
+        if prev.saturating_add(n) > MAX_BIND_COLS {
+            return Err(E::QueryLimitExceeded(format!(
+                "prepared statement schema binding exceeded maximum column budget ({MAX_BIND_COLS})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_view_expansion(&self) -> DbResult<()> {
+        self.check_deadline()?;
+        let prev = self.view_expansions.fetch_add(1, AO::Relaxed);
+        if prev >= MAX_BIND_VIEW_EXPANSIONS {
+            return Err(E::QueryLimitExceeded(format!(
+                "view expansion limit ({MAX_BIND_VIEW_EXPANSIONS}) exceeded during schema binding"
+            )));
+        }
+        Ok(())
+    }
+
+    fn get_cached_view(&self, db: &str, name: &str) -> Option<Arc<Vec<BoundCol>>> {
+        self.view_cache
+            .lock()
+            .get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase()))
+            .cloned()
+    }
+
+    fn put_cached_view(&self, db: &str, name: &str, cols: Arc<Vec<BoundCol>>) {
+        self.view_cache
+            .lock()
+            .insert((db.to_ascii_lowercase(), name.to_ascii_lowercase()), cols);
+    }
+}
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -220,7 +292,7 @@ impl BoundRel {
     }
 }
 
-type CteEnv = HashMap<String, Vec<BoundCol>>;
+type CteEnv = HashMap<String, Arc<Vec<BoundCol>>>;
 
 #[derive(Clone, Copy)]
 struct BindEnv<'a> {
@@ -230,6 +302,7 @@ struct BindEnv<'a> {
     session_id: Option<Uuid>,
     tx: Option<&'a Transaction>,
     catalog_lsn: Option<Lsn>,
+    budget: &'a BindBudget,
 }
 
 #[derive(Clone, Copy)]
@@ -406,71 +479,112 @@ pub(crate) async fn describe_prepared_sql_inner(
     session_id: Option<Uuid>,
     tx_id: Option<TxId>,
 ) -> DbResult<(usize, Vec<ColumnMeta>)> {
-    let parsed = parse_for_describe(sql)?;
-    if parsed.extended.is_none()
-        && parsed.extra_command.is_none()
-        && parsed.statements.len() != 1
-    {
-        return Err(E::SemanticError(
-            "PREPARE expects a single SQL statement".into(),
-        ));
-    }
-    crate::dist_plan::check_parsed_not_internal_gidx(&parsed)?;
-    let param_count = count_placeholders_in_parsed(&parsed);
+    let timeout_ms = tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
+    let timeout_dur = Duration::from_millis(timeout_ms);
+    let deadline = Instant::now()
+        .checked_add(timeout_dur)
+        .unwrap_or_else(Instant::now);
 
-    let tx_guard = match tx_id {
-        Some(id) => engine.txn_manager().lock_tx(tenant.tenant_id, id).await.ok(),
-        None => None,
-    };
-    let env = BindEnv {
-        catalog: engine.catalog().as_ref(),
-        sessions: Some(engine.sessions.as_ref()),
-        tenant,
-        session_id,
-        tx: tx_guard.as_deref(),
-        catalog_lsn: None,
-    };
-    let st = BindState {
-        env,
-        db,
-        view_depth: 0,
-        query_depth: 0,
-    };
+    tokio::time::timeout(timeout_dur, async move {
+        let parsed = parse_for_describe(sql)?;
+        if parsed.extended.is_none()
+            && parsed.extra_command.is_none()
+            && parsed.statements.len() != 1
+        {
+            return Err(E::SemanticError(
+                "PREPARE expects a single SQL statement".into(),
+            ));
+        }
+        crate::dist_plan::check_parsed_not_internal_gidx(&parsed)?;
+        let param_count = count_placeholders_in_parsed(&parsed);
 
-    let cols = describe_parsed(st, &parsed).await?;
-    Ok((param_count, cols))
+        let tx_guard = match tx_id {
+            Some(id) => engine.txn_manager().lock_tx(tenant.tenant_id, id).await.ok(),
+            None => None,
+        };
+        let budget = BindBudget::with_deadline(deadline);
+        let env = BindEnv {
+            catalog: engine.catalog().as_ref(),
+            sessions: Some(engine.sessions.as_ref()),
+            tenant,
+            session_id,
+            tx: tx_guard.as_deref(),
+            catalog_lsn: None,
+            budget: &budget,
+        };
+        let st = BindState {
+            env,
+            db,
+            view_depth: 0,
+            query_depth: 0,
+        };
+
+        let cols = describe_parsed(st, &parsed).await?;
+        Ok((param_count, cols))
+    })
+    .await
+    .map_err(|_| E::QueryLimitExceeded("query execution timeout exceeded".into()))?
 }
 
-/// Public entry point used by `DESCRIBE <view>`, `SHOW [FULL] COLUMNS FROM <view>`,
-/// and `INFORMATION_SCHEMA.COLUMNS` for views.
+/// Public entry point used by `DESCRIBE <view>` and `SHOW [FULL] COLUMNS FROM <view>`.
 pub(crate) async fn describe_view_columns(
     ctx: &ExecCtx<'_>,
     tx: Option<&Transaction>,
     db: &str,
     view: &ViewSchema,
 ) -> DbResult<Vec<BoundCol>> {
-    let parsed = parse_mysql_sql(&view.query_sql)?;
-    let Some(St::Query(vq)) = parsed.statements.into_iter().next() else {
-        return Err(E::Corruption(format!(
-            "view '{}' has invalid SQL",
-            view.name
-        )));
+    let budget = BindBudget::with_deadline(ctx.qos.deadline);
+    describe_view_columns_with_budget(ctx, tx, db, view, &budget).await
+}
+
+/// Shared-budget variant used by `INFORMATION_SCHEMA.COLUMNS` so DAG views across a
+/// database are memoized once and never trigger exponential re-expansion.
+pub(crate) async fn describe_view_columns_with_budget(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    db: &str,
+    view: &ViewSchema,
+    budget: &BindBudget,
+) -> DbResult<Vec<BoundCol>> {
+    ctx.check_timeout()?;
+    budget.check_deadline()?;
+    let mut cols = if let Some(cached) = budget.get_cached_view(db, &view.name) {
+        budget.charge_cols(cached.len())?;
+        (*cached).clone()
+    } else {
+        budget.charge_view_expansion()?;
+        let parsed = parse_mysql_sql(&view.query_sql)?;
+        let Some(St::Query(vq)) = parsed.statements.into_iter().next() else {
+            return Err(E::Corruption(format!(
+                "view '{}' has invalid SQL",
+                view.name
+            )));
+        };
+        let env = BindEnv {
+            catalog: ctx.catalog.as_ref(),
+            sessions: None,
+            tenant: ctx.tenant,
+            session_id: None,
+            tx,
+            catalog_lsn: ctx.catalog_lsn(tx),
+            budget,
+        };
+        let st = BindState {
+            env,
+            db,
+            view_depth: ctx.view_depth + 1,
+            query_depth: ctx.query_depth,
+        };
+        let mut bound = bind_query(st, &vq, &CteEnv::new(), &[]).await?;
+        if !view.columns.is_empty() && view.columns.len() == bound.len() {
+            for (c, vn) in bound.iter_mut().zip(&view.columns) {
+                c.meta.name = vn.clone();
+                c.meta.org_name = Some(vn.clone());
+            }
+        }
+        budget.put_cached_view(db, &view.name, Arc::new(bound.clone()));
+        bound
     };
-    let env = BindEnv {
-        catalog: ctx.catalog.as_ref(),
-        sessions: None,
-        tenant: ctx.tenant,
-        session_id: None,
-        tx,
-        catalog_lsn: ctx.catalog_lsn(tx),
-    };
-    let st = BindState {
-        env,
-        db,
-        view_depth: ctx.view_depth + 1,
-        query_depth: ctx.query_depth,
-    };
-    let mut cols = bind_query(st, &vq, &CteEnv::new(), &[]).await?;
     if !view.columns.is_empty() && view.columns.len() == cols.len() {
         for (c, vn) in cols.iter_mut().zip(&view.columns) {
             c.meta.name = vn.clone();
@@ -903,9 +1017,11 @@ fn bind_query<'a>(
     outer_rels: &'a [BoundRel],
 ) -> BoxFut<'a, DbResult<Vec<BoundCol>>> {
     Box::pin(async move {
+        st.env.budget.check_deadline()?;
         let mut ctes = outer_ctes.clone();
         if let Some(ref w) = q.with {
             for cte in &w.cte_tables {
+                st.env.budget.check_deadline()?;
                 let cte_name = ident_name(&cte.alias.name).to_ascii_lowercase();
                 let col_aliases: Vec<String> = cte
                     .alias
@@ -932,7 +1048,7 @@ fn bind_query<'a>(
                         c.meta.name = al.clone();
                     }
                 }
-                ctes.insert(cte_name, cols);
+                ctes.insert(cte_name, Arc::new(cols));
             }
         }
 
@@ -1025,13 +1141,14 @@ fn bind_recursive_cte<'a>(
         if let Se::SetOperation { left, right, .. } = q.body.as_ref() {
             let mut anchor_cols = bind_set_expr(st, left, ctes, outer_rels).await?;
             let mut rec_ctes = ctes.clone();
+            st.env.budget.charge_cols(anchor_cols.len())?;
             let mut seeded = anchor_cols.clone();
             if !col_aliases.is_empty() && col_aliases.len() == seeded.len() {
                 for (c, al) in seeded.iter_mut().zip(col_aliases) {
                     c.meta.name = al.clone();
                 }
             }
-            rec_ctes.insert(cte_name.to_owned(), seeded);
+            rec_ctes.insert(cte_name.to_owned(), Arc::new(seeded));
             let right_cols = bind_set_expr(st, right, &rec_ctes, outer_rels).await?;
             if anchor_cols.len() != right_cols.len() {
                 return Err(E::ColumnCountMismatch(format!(
@@ -1177,6 +1294,11 @@ fn bind_select<'a>(
                             message: "No tables used".into(),
                         });
                     }
+                    let add_cnt: usize = non_dual
+                        .iter()
+                        .map(|r| r.cols.iter().filter(|c| !c.hidden_in_star).count())
+                        .sum();
+                    st.env.budget.charge_cols(add_cnt)?;
                     for rel in non_dual {
                         for c in &rel.cols {
                             if !c.hidden_in_star {
@@ -1187,6 +1309,8 @@ fn bind_select<'a>(
                 }
                 Si::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(obj), _) => {
                     let matched = match_qualified_wildcard(obj, &rels)?;
+                    let add_cnt: usize = matched.iter().map(|r| r.cols.len()).sum();
+                    st.env.budget.charge_cols(add_cnt)?;
                     for rel in matched {
                         for c in &rel.cols {
                             out_cols.push(c.clone());
@@ -1194,6 +1318,7 @@ fn bind_select<'a>(
                     }
                 }
                 Si::UnnamedExpr(e) => {
+                    st.env.budget.charge_cols(1)?;
                     let name = default_expr_col_name(e);
                     let bc = bind_expr(st, e, &rels, outer_rels, ctes, None)
                         .await?
@@ -1201,12 +1326,14 @@ fn bind_select<'a>(
                     out_cols.push(bc);
                 }
                 Si::ExprWithAlias { expr, alias } => {
+                    st.env.budget.charge_cols(1)?;
                     let bc = bind_expr(st, expr, &rels, outer_rels, ctes, None)
                         .await?
                         .with_output_name(ident_name(alias));
                     out_cols.push(bc);
                 }
                 Si::ExprWithAliases { expr, aliases } => {
+                    st.env.budget.charge_cols(1)?;
                     let name = aliases
                         .first()
                         .map(ident_name)
@@ -1285,16 +1412,38 @@ fn bind_table_with_joins<'a>(
     preceding_rels: &'a [BoundRel],
 ) -> BoxFut<'a, DbResult<Vec<BoundRel>>> {
     Box::pin(async move {
-        let mut combined_outer: Vec<BoundRel> = outer_rels.to_vec();
-        combined_outer.extend_from_slice(preceding_rels);
-
-        let mut rels = bind_table_factor(st, &twj.relation, ctes, &combined_outer, Privilege::Select).await?;
+        st.env.budget.check_deadline()?;
+        let needs_outer = |tf: &Tf| {
+            matches!(
+                tf,
+                Tf::Derived { lateral: true, .. } | Tf::JsonTable { .. } | Tf::NestedJoin { .. }
+            )
+        };
+        let mut combined_outer: Vec<BoundRel> = Vec::new();
+        let mut combined_built = false;
+        let mut rels = if needs_outer(&twj.relation) {
+            combined_outer = outer_rels.to_vec();
+            combined_outer.extend_from_slice(preceding_rels);
+            combined_built = true;
+            bind_table_factor(st, &twj.relation, ctes, &combined_outer, Privilege::Select).await?
+        } else {
+            bind_table_factor(st, &twj.relation, ctes, &[], Privilege::Select).await?
+        };
 
         for join in &twj.joins {
-            let mut lateral_outer = combined_outer.clone();
-            lateral_outer.extend_from_slice(&rels);
-            let mut right_rels =
-                bind_table_factor(st, &join.relation, ctes, &lateral_outer, Privilege::Select).await?;
+            st.env.budget.check_deadline()?;
+            let mut right_rels = if needs_outer(&join.relation) {
+                if !combined_built {
+                    combined_outer = outer_rels.to_vec();
+                    combined_outer.extend_from_slice(preceding_rels);
+                    combined_built = true;
+                }
+                let mut lateral_outer = combined_outer.clone();
+                lateral_outer.extend_from_slice(&rels);
+                bind_table_factor(st, &join.relation, ctes, &lateral_outer, Privilege::Select).await?
+            } else {
+                bind_table_factor(st, &join.relation, ctes, &[], Privilege::Select).await?
+            };
 
             // Apply outer join nullability.
             let (null_left, null_right) = match &join.join_operator {
@@ -1538,15 +1687,17 @@ fn resolve_rel_by_parts<'a>(
     ctes: &'a CteEnv,
 ) -> BoxFut<'a, DbResult<BoundRel>> {
     Box::pin(async move {
+        st.env.budget.check_deadline()?;
         // 1. CTE lookup (unqualified names only).
         if ref_db.is_none()
             && let Some(cte_cols) = ctes.get(&tbl.to_ascii_lowercase())
         {
+            st.env.budget.charge_cols(cte_cols.len())?;
             return BoundRel::from_cols(
                 None,
                 None,
                 alias.unwrap_or(tbl).to_owned(),
-                cte_cols.clone(),
+                (**cte_cols).clone(),
                 col_aliases,
             );
         }
@@ -1567,6 +1718,7 @@ fn resolve_rel_by_parts<'a>(
                 .check_privilege("information_schema", Some(tbl), req_priv)?;
             let is_cols = crate::info_schema::information_schema_columns(tbl)
                 .ok_or_else(|| E::TableNotFound(format!("information_schema.{tbl}")))?;
+            st.env.budget.charge_cols(is_cols.len())?;
             let bound_cols: Vec<BoundCol> = is_cols
                 .into_iter()
                 .map(|(cname, dt, coll)| BoundCol::from_data_type(cname, dt, coll, true))
@@ -1594,6 +1746,7 @@ fn resolve_rel_by_parts<'a>(
                 crate::session::get_temp_table_schema(eff_db, tbl)
             };
             if let Some(schema) = temp_schema {
+                st.env.budget.charge_cols(schema.columns.len())?;
                 return BoundRel::from_schema(eff_db, &schema, alias, col_aliases);
             }
         }
@@ -1606,27 +1759,38 @@ fn resolve_rel_by_parts<'a>(
             .get_table_arc_at(tid, eff_db, tbl, st.env.tx, st.env.catalog_lsn)
             .await?
         {
+            st.env.budget.charge_cols(schema.columns.len())?;
             return BoundRel::from_schema(eff_db, &schema, alias, col_aliases);
         }
 
-        // 7. Catalog view (expanded recursively up to MAX_BIND_VIEW_DEPTH).
+        // 7. Catalog view (expanded recursively up to MAX_BIND_VIEW_DEPTH with DAG memoization).
         if let Some(view) = st
             .env
             .catalog
             .get_view_at(tid, eff_db, tbl, st.env.tx, st.env.catalog_lsn)
             .await?
         {
-            let vparsed = parse_mysql_sql(&view.query_sql)?;
-            let Some(St::Query(vq)) = vparsed.statements.into_iter().next() else {
-                return Err(E::Corruption(format!("view '{}' has invalid SQL", view.name)));
-            };
-            let vst = st.deeper_view(eff_db)?;
-            let mut vcols = bind_query(vst, &vq, &CteEnv::new(), &[]).await?;
-            if !view.columns.is_empty() && view.columns.len() == vcols.len() {
-                for (c, vn) in vcols.iter_mut().zip(&view.columns) {
-                    c.meta.name = vn.clone();
+            let vcols = if let Some(cached) = st.env.budget.get_cached_view(eff_db, &view.name) {
+                st.env.budget.charge_cols(cached.len())?;
+                (*cached).clone()
+            } else {
+                st.env.budget.charge_view_expansion()?;
+                let vparsed = parse_mysql_sql(&view.query_sql)?;
+                let Some(St::Query(vq)) = vparsed.statements.into_iter().next() else {
+                    return Err(E::Corruption(format!("view '{}' has invalid SQL", view.name)));
+                };
+                let vst = st.deeper_view(eff_db)?;
+                let mut bound = bind_query(vst, &vq, &CteEnv::new(), &[]).await?;
+                if !view.columns.is_empty() && view.columns.len() == bound.len() {
+                    for (c, vn) in bound.iter_mut().zip(&view.columns) {
+                        c.meta.name = vn.clone();
+                    }
                 }
-            }
+                st.env
+                    .budget
+                    .put_cached_view(eff_db, &view.name, Arc::new(bound.clone()));
+                bound
+            };
             return BoundRel::from_cols(
                 Some(eff_db.to_owned()),
                 Some(view.name.clone()),

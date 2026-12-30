@@ -460,8 +460,13 @@ impl<'a> ExecCtx<'a> {
             Ok(())
         }
         async fn find_idx_table(&self, db: &str, idx: &str, tx: &Tx) -> Res<Option<String>> {
+            let has_db_ddl = self.priv_check(db, None, P::Ddl).is_ok();
             let ts = self.catalog.list_tables(self.tid(), db, Some(tx)).await?;
-            Ok(ts.into_iter().find(|s| s.indexes.iter().any(|i| eq_ci(&i.name, idx))).map(|s| s.name))
+            Ok(ts
+                .into_iter()
+                .filter(|s| has_db_ddl || self.priv_check(db, Some(&s.name), P::Ddl).is_ok())
+                .find(|s| s.indexes.iter().any(|i| eq_ci(&i.name, idx)))
+                .map(|s| s.name))
         }
         async fn base_table(&self, tx: OptTx<'_>, f: &Tf, c: &CteMap) -> Res<Option<BaseTbl>> {
             let Tf::Table { name, alias, .. } = f else { return Ok(None); }; ret_if!(is_info_schema_name(self, name).is_some());
@@ -810,6 +815,7 @@ afns! {
         if explicit_tbl {
             for obj in tables {
                 let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?;
+                check_not_internal_gidx(&tn)?;
                 temp::require_persistent(&edb, &tn)?;
                 let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?
                     .ok_or(DbError::TableNotFound(tn))?;
@@ -818,6 +824,9 @@ afns! {
         } else {
             ctx.priv_check(ctx.database, None, P::Ddl)?;
             for t in ctx.catalog.list_tables_at(ctx.tid(), ctx.database, tx.as_deref(), None).await? {
+                if crate::dist_plan::is_internal_gidx_table(&t.name) {
+                    continue;
+                }
                 targets.push((ctx.database.to_owned(), t));
             }
         }
@@ -1117,21 +1126,17 @@ afns! {
             Stmt::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
                 let tx = need_tx(tx)?; let (eff_db, old_name) = resolve_db_and_table(ctx.database, &name)?;
                 ctx.can_see_db(&eff_db)?;
-                if ctx.tenant.has_custom_grants()
-                    && !ctx.tenant.grants.iter().any(|g| g.allows(P::Ddl) && g.matches_db(&eff_db))
-                {
-                    return Err(DbError::Forbidden(format!(
-                        "principal '{}' lacks Ddl privilege on '{eff_db}.{old_name}'",
-                        ctx.tenant.principal
-                    )));
-                }
-                let table = ctx.find_idx_table(&eff_db, &old_name, tx).await?.ok_or_else(|| DbError::IndexNotFound(old_name.clone()))?;
-                if ctx.priv_check(&eff_db, Some(&table), P::Ddl).is_err() {
-                    return Err(DbError::Forbidden(format!(
-                        "principal '{}' lacks Ddl privilege on '{eff_db}.{old_name}'",
-                        ctx.tenant.principal
-                    )));
-                }
+                let has_db_ddl = ctx.priv_check(&eff_db, None, P::Ddl).is_ok();
+                let table = match ctx.find_idx_table(&eff_db, &old_name, tx).await? {
+                    Some(t) => t,
+                    None if has_db_ddl => return Err(DbError::IndexNotFound(old_name)),
+                    None => {
+                        return Err(DbError::Forbidden(format!(
+                            "principal '{}' lacks Ddl privilege on '{eff_db}.{old_name}'",
+                            ctx.tenant.principal
+                        )));
+                    }
+                };
                 let cmd = ExtendedCommand::RenameIndex {
                     database: Some(eff_db.into_owned()), table, old_name, new_name: object_name_last(&index_name),
                 }; execute_extended_command(ctx, Some(tx), cmd).await

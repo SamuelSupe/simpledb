@@ -989,18 +989,9 @@ afns! {
                             drop_temp_index(&edb, &temp_tbl, &inm, ie)?;
                             continue;
                         }
-                        if ctx.tenant.has_custom_grants()
-                            && !ctx.tenant.grants.iter().any(|g| g.allows(P::Ddl) && g.matches_db(&edb))
-                        {
-                            return Err(DbError::Forbidden(format!(
-                                "principal '{}' lacks Ddl privilege on '{edb}.{inm}'",
-                                ctx.tenant.principal
-                            )));
-                        }
+                        let has_db_ddl = ctx.priv_check(&edb, None, P::Ddl).is_ok();
                         let tn = ctx.find_idx_table(&edb, &inm, tx).await?;
-                        if let Some(ref t) = tn
-                            && ctx.priv_check(&edb, Some(t), P::Ddl).is_err()
-                        {
+                        if tn.is_none() && !has_db_ddl {
                             return Err(DbError::Forbidden(format!(
                                 "principal '{}' lacks Ddl privilege on '{edb}.{inm}'",
                                 ctx.tenant.principal
@@ -1268,6 +1259,7 @@ afns! {
     pub async fn execute_alter_table_convert_charset(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, charset: &str, collation: Option<&str>,
     ) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         let target_coll = match collation {
             Some(c) => {
@@ -1336,6 +1328,7 @@ afns! {
     pub async fn execute_alter_table_index_visibility(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, index_name: &str, visible: bool,
     ) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         ensure!(!eq_ci(index_name, "PRIMARY"), sem_err!("A primary key index cannot be invisible"));
         if crate::session::has_temp_table(ctx.database, tbl) {
@@ -1366,6 +1359,7 @@ afns! {
     pub async fn execute_alter_table_truncate_partition(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, part_names: &[String],
     ) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         temp::require_persistent(ctx.database, tbl)?;
         let Some(mut schema) = ctx.catalog.get_table_with_partition_at(ctx.tid(), ctx.database, tbl, Some(tx), None).await? else {
@@ -1398,6 +1392,7 @@ afns! {
     pub async fn execute_alter_table_drop_partition(
         ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, part_names: &[String], if_exists: bool,
     ) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         temp::require_persistent(ctx.database, tbl)?;
         let Some(mut schema) = ctx.catalog.get_table_with_partition_at(ctx.tid(), ctx.database, tbl, Some(tx), None).await? else {
@@ -1434,6 +1429,7 @@ afns! {
         additions: Vec<(String, PartitionAddSpec)>,
         if_not_exists: bool,
     ) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         temp::require_persistent(ctx.database, tbl)?;
         let Some(mut schema) = ctx.catalog.get_table_with_partition_at(ctx.tid(), ctx.database, tbl, Some(tx), None).await? else {
@@ -1492,6 +1488,7 @@ afns! {
         Ok(())
     }
     pub(super) async fn execute_alter_table(ctx: &Ctx<'_>, tx: &mut Tx, tbl: &str, ops: Vec<Ato>) -> Res<Out> {
+        check_not_internal_gidx(tbl)?;
         ctx.priv_check(ctx.database, Some(tbl), P::Ddl)?;
         if crate::session::has_temp_table(ctx.database, tbl) {
             return execute_alter_temp_table(ctx, tx, tbl, ops);
@@ -1876,6 +1873,11 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
     let lim = ctx.tenant.quota.max_query_memory_bytes.min(crate::session::MAX_TEMP_TABLE_BYTES);
     let mut renamed_to: Option<String> = None;
     crate::session::with_temp_table_budgeted(None, ctx.database, tbl, lim, |orig_schema, orig_store, mem| {
+        ctx.check_timeout()?;
+        let other_bytes = mem.other_bytes();
+        let orig_table_bytes: u64 = orig_store.iter().map(|r| approx_row_bytes(r)).sum();
+        let mut running_total = orig_table_bytes;
+        ctx.charge_mem(orig_table_bytes)?;
         let mut s = orig_schema.clone();
         let mut rows = orig_store.clone();
         let mut ai_hi = mem.auto_inc_hi;
@@ -1894,7 +1896,8 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
             if to == from { return Ok(()); }
             let moved = s.columns.remove(from);
             s.columns.insert(to, moved);
-            for r in rows {
+            for (ri, r) in rows.iter_mut().enumerate() {
+                ctx.tick(ri)?;
                 if from < r.len() {
                     let v = r.remove(from);
                     r.insert(to.min(r.len()), v);
@@ -1968,8 +1971,15 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                     if !is_gen && !col.nullable && def_val.is_null() && !col.auto_increment {
                         ensure!(rows.is_empty(), DbError::NotNullViolation(cname));
                     }
+                    if !col.auto_increment && !rows.is_empty() {
+                        let per_row_add = approx_row_bytes(std::slice::from_ref(&def_val)).saturating_sub(64);
+                        let projected = running_total.saturating_add(per_row_add.saturating_mul(rows.len() as u64));
+                        mem.set_total(other_bytes.saturating_add(projected))?;
+                    }
                     let mut next_ai = 1u64;
-                    for r in &mut rows {
+                    for (ri, r) in rows.iter_mut().enumerate() {
+                        ctx.tick(ri)?;
+                        let old_b = approx_row_bytes(r);
                         let v = if col.auto_increment {
                             let x = D::UInt64(next_ai).cast_to(&col.data_type)?;
                             ai_hi = ai_hi.max(next_ai);
@@ -1979,6 +1989,9 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                             def_val.clone()
                         };
                         r.push(v);
+                        let new_b = approx_row_bytes(r);
+                        running_total = running_total.saturating_sub(old_b).saturating_add(new_b);
+                        mem.set_total(other_bytes.saturating_add(running_total))?;
                     }
                     s.columns.push(col);
                     s.next_col_id = next_cid;
@@ -1986,9 +1999,14 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                     if is_gen {
                         generated_col_eval_order(&s.columns)?;
                         let ci = s.column_index(&cname).unwrap();
-                        for r in &mut rows {
+                        for (ri, r) in rows.iter_mut().enumerate() {
+                            ctx.tick(ri)?;
+                            let old_b = approx_row_bytes(r);
                             populate_generated_columns(&s, r)?;
                             ensure!(s.columns[ci].nullable || !r[ci].is_null(), DbError::NotNullViolation(cname.clone()));
+                            let new_b = approx_row_bytes(r);
+                            running_total = running_total.saturating_sub(old_b).saturating_add(new_b);
+                            mem.set_total(other_bytes.saturating_add(running_total))?;
                         }
                     }
                     if is_uk {
@@ -2016,7 +2034,14 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                         check_col_expr_refs(&s, &cname, &cname, "drop", false)?;
                         s.indexes.retain(|i| !index_refs_col(i, &cname));
                         s.columns.remove(pos);
-                        for r in &mut rows { if pos < r.len() { r.remove(pos); } }
+                        for (ri, r) in rows.iter_mut().enumerate() {
+                            ctx.tick(ri)?;
+                            if pos < r.len() {
+                                let old_b = approx_row_bytes(r);
+                                r.remove(pos);
+                                running_total = running_total.saturating_sub(old_b).saturating_add(approx_row_bytes(r));
+                            }
+                        }
                     }
                 }
                 Ato::ModifyColumn { col_name, data_type, options, column_position } => {
@@ -2034,10 +2059,15 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                     }
                     s.columns[pos] = make_col_def(cid, cn.clone(), new_dt, &data_type, o);
                     validate_enum_definition(&s.columns[pos])?;
-                    for r in &mut rows {
+                    for (ri, r) in rows.iter_mut().enumerate() {
+                        ctx.tick(ri)?;
+                        let old_b = approx_row_bytes(r);
                         r[pos] = cast_column(&r[pos], &s.columns[pos])?;
                         ensure!(s.columns[pos].nullable || !r[pos].is_null(), DbError::NotNullViolation(cn.clone()));
                         populate_generated_columns(&s, r)?;
+                        let new_b = approx_row_bytes(r);
+                        running_total = running_total.saturating_sub(old_b).saturating_add(new_b);
+                        mem.set_total(other_bytes.saturating_add(running_total))?;
                     }
                     reposition_temp(&mut s, &mut rows, &cn, column_position)?;
                 }
@@ -2061,10 +2091,15 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                     }
                     s.columns[pos] = make_col_def(cid, nn.clone(), new_dt, &data_type, o);
                     validate_enum_definition(&s.columns[pos])?;
-                    for r in &mut rows {
+                    for (ri, r) in rows.iter_mut().enumerate() {
+                        ctx.tick(ri)?;
+                        let old_b = approx_row_bytes(r);
                         r[pos] = cast_column(&r[pos], &s.columns[pos])?;
                         ensure!(s.columns[pos].nullable || !r[pos].is_null(), DbError::NotNullViolation(nn.clone()));
                         populate_generated_columns(&s, r)?;
+                        let new_b = approx_row_bytes(r);
+                        running_total = running_total.saturating_sub(old_b).saturating_add(new_b);
+                        mem.set_total(other_bytes.saturating_add(running_total))?;
                     }
                     reposition_temp(&mut s, &mut rows, &nn, column_position)?;
                 }
@@ -2087,13 +2122,23 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
                             s.columns[pos].nullable = true;
                         }
                         Aco::SetNotNull => {
-                            for r in &rows { ensure!(!r[pos].is_null(), DbError::NotNullViolation(cname.clone())); }
+                            for (ri, r) in rows.iter().enumerate() {
+                                ctx.tick(ri)?;
+                                ensure!(!r[pos].is_null(), DbError::NotNullViolation(cname.clone()));
+                            }
                             s.columns[pos].nullable = false;
                         }
                         Aco::SetDataType { data_type, .. } => {
                             let new_dt = ddl_sql_type_to_data_type(&data_type)?;
                             s.columns[pos].data_type = new_dt;
-                            for r in &mut rows { r[pos] = cast_column(&r[pos], &s.columns[pos])?; }
+                            for (ri, r) in rows.iter_mut().enumerate() {
+                                ctx.tick(ri)?;
+                                let old_b = approx_row_bytes(r);
+                                r[pos] = cast_column(&r[pos], &s.columns[pos])?;
+                                let new_b = approx_row_bytes(r);
+                                running_total = running_total.saturating_sub(old_b).saturating_add(new_b);
+                                mem.set_total(other_bytes.saturating_add(running_total))?;
+                            }
                         }
                         other => return Err(unsup!("ALTER COLUMN {other}")),
                     }
@@ -2162,11 +2207,12 @@ fn execute_alter_temp_table(ctx: &Ctx<'_>, tx: &Tx, tbl: &str, ops: Vec<Ato>) ->
         let mut keys = temp::UniqueKeys::default();
         let mut total = 0u64;
         for (ri, r) in rows.iter().enumerate() {
+            ctx.tick(ri)?;
             validate_row(&s, r)?;
             keys.add(&s, r, ri)?;
             total = total.saturating_add(approx_row_bytes(r));
         }
-        mem.set_total(total)?;
+        mem.set_total(other_bytes.saturating_add(total))?;
         mem.auto_inc_hi = ai_hi;
         *orig_schema = s;
         *orig_store = rows;

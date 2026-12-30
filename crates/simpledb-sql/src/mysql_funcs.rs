@@ -599,16 +599,6 @@ pub(crate) fn try_eval_special_fn(name: &str, ae: &[&Expr], row: &[D], scope: &R
             let res = add_interval_to_datum(&dt_d, months, micros, false)?;
             Ok(format_dt_result_for_input(&dt_d, res))
         })()),
-        "JSON_ARRAY_INSERT" => Some((|| {
-            let mut vals = Vec::with_capacity(ae.len());
-            for &e in ae { vals.push(eval_expr(e, row, scope)?); }
-            eval_json_array_insert(&vals)
-        })()),
-        "JSON_STORAGE_SIZE" => Some((|| {
-            let mut vals = Vec::with_capacity(ae.len());
-            for &e in ae { vals.push(eval_expr(e, row, scope)?); }
-            eval_json_storage_size(&vals)
-        })()),
         "JSON_VALUE" => Some((|| {
             if ae.len() != 2 { return Err(sem("JSON_VALUE requires 2 arguments")); }
             let (doc_d, path_d) = (eval_expr(ae[0], row, scope)?, eval_expr(ae[1], row, scope)?);
@@ -1228,8 +1218,10 @@ pub(crate) fn eval_from_unixtime_tz_spec(args: &[D], tz: &simpledb_common::TimeZ
             (*s as i64) * 1_000_000
         }
         D::Decimal(dec) => {
-            let scaled = (*dec * Decimal::from(1_000_000)).round();
-            let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
+            let max_dec = Decimal::from_i128_with_scale(i128::from(MAX_UNIX_SECS) * 1_000_000 + 999_999, 6);
+            if dec.is_sign_negative() || *dec > max_dec { return Ok(D::Null); }
+            let Some(scaled) = dec.checked_mul(Decimal::from(1_000_000)) else { return Ok(D::Null); };
+            let Some(u) = scaled.round().to_i64() else { return Ok(D::Null); };
             if !(0..=MAX_UNIX_SECS * 1_000_000 + 999_999).contains(&u) { return Ok(D::Null); }
             u
         }
@@ -1270,8 +1262,10 @@ pub(crate) fn eval_from_unixtime_tz(args: &[D], tz_offset_secs: i32) -> DbResult
             (*s as i64) * 1_000_000
         }
         D::Decimal(dec) => {
-            let scaled = (*dec * Decimal::from(1_000_000)).round();
-            let Some(u) = scaled.to_i64() else { return Ok(D::Null); };
+            let max_dec = Decimal::from_i128_with_scale(i128::from(MAX_UNIX_SECS) * 1_000_000 + 999_999, 6);
+            if dec.is_sign_negative() || *dec > max_dec { return Ok(D::Null); }
+            let Some(scaled) = dec.checked_mul(Decimal::from(1_000_000)) else { return Ok(D::Null); };
+            let Some(u) = scaled.round().to_i64() else { return Ok(D::Null); };
             if !(0..=MAX_UNIX_SECS * 1_000_000 + 999_999).contains(&u) { return Ok(D::Null); }
             u
         }
@@ -2030,7 +2024,10 @@ pub(crate) fn eval_json_array_insert(args: &[D]) -> DbResult<D> {
     for pair in args[1..].as_chunks::<2>().0 {
         if pair[0].is_null() { return Ok(D::Null); }
     }
-    let mut doc = expr::datum_to_jsonb(&args[0])?.as_ref().to_serde_value();
+    let jb0 = expr::datum_to_jsonb(&args[0])?;
+    let mut running_bytes = jb0.as_bytes().len();
+    chk_len(running_bytes, "JSON_ARRAY_INSERT")?;
+    let mut doc = jb0.as_ref().to_serde_value();
     for [path_d, val_d] in args[1..].as_chunks::<2>().0 {
         let ps = path_d.as_str().ok_or_else(|| typ("JSON_ARRAY_INSERT path must be a string"))?;
         let path = expr::get_compiled_json_path(ps)?;
@@ -2056,6 +2053,15 @@ pub(crate) fn eval_json_array_insert(args: &[D]) -> DbResult<D> {
             if cur.is_none() { break; }
         }
         if let Some(Jv::Array(arr)) = cur {
+            let add_bytes = match val_d {
+                D::String(s) => s.len().saturating_add(4),
+                D::Bytes(b) => b.len().saturating_mul(2).saturating_add(4),
+                D::Jsonb(j) => j.as_bytes().len().saturating_add(4),
+                D::Enum(_, s) => s.len().saturating_add(4),
+                _ => 16,
+            };
+            running_bytes = running_bytes.saturating_add(add_bytes);
+            chk_len(running_bytes, "JSON_ARRAY_INSERT")?;
             let insert_pos = match last {
                 PathSegment::Index(idx) => (*idx).min(arr.len()),
                 PathSegment::LastIndex(off) => {
@@ -2306,9 +2312,10 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
             if args[0].is_null() || args[1].is_null() { return Ok(D::Null); }
             let year = args[0].as_i64().ok_or_else(|| typ("MAKEDATE year must be integer"))?;
             let doy = args[1].as_i64().ok_or_else(|| typ("MAKEDATE dayofyear must be integer"))?;
-            if !(0..=9999).contains(&year) || doy <= 0 { return Ok(D::Null); }
+            if !(0..=9999).contains(&year) || doy <= 0 || doy > 3_652_425 { return Ok(D::Null); }
             let Some(jan1) = NaiveDate::from_ymd_opt(year as i32, 1, 1) else { return Ok(D::Null); };
-            let Some(nd) = jan1.checked_add_signed(ChronoDuration::days(doy - 1)) else { return Ok(D::Null); };
+            let Some(delta) = ChronoDuration::try_days(doy - 1) else { return Ok(D::Null); };
+            let Some(nd) = jan1.checked_add_signed(delta) else { return Ok(D::Null); };
             if nd.year() > 9999 { return Ok(D::Null); }
             Ok(D::Date(days_since_epoch(nd)))
         }
@@ -2329,7 +2336,9 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
                 }
                 D::Decimal(dec) => {
                     if dec.is_sign_negative() || *dec >= Decimal::from(60) { return Ok(D::Null); }
-                    (*dec * Decimal::from(1_000_000)).round().to_i64().unwrap_or(0)
+                    dec.checked_mul(Decimal::from(1_000_000))
+                        .and_then(|s| s.round().to_i64())
+                        .unwrap_or(0)
                 }
                 other => {
                     let s = other.as_f64().ok_or_else(|| typ("MAKETIME second must be numeric"))?;
@@ -2639,7 +2648,11 @@ pub(crate) fn eval_extended_fn(n: &str, args: &[D], ae: &[&Expr], scope: &RowSco
         "QUOTE" => {
             req(1)?;
             if args[0].is_null() { return Ok(D::String("NULL".into())); }
-            Ok(D::String(crate::parser::quote_mysql_string(&d_str(&args[0]), '\'')))
+            let s = d_str(&args[0]);
+            chk_len(s.len(), n)?;
+            let exact_len = crate::parser::quote_mysql_string_len(&s, '\'');
+            chk_len(exact_len, n)?;
+            Ok(D::String(crate::parser::quote_mysql_string(&s, '\'')))
         }
         "STRCMP" => {
             req(2)?;

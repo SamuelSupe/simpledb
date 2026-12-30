@@ -30,7 +30,10 @@ pub use dist_plan::{DistributedPlan, ShuffleJoinType, SortLimit, eval_range_boun
 pub use engine::{PreparedStmtInfo, QueryRequestOpts, SqlEngine};
 pub use executor::ExecutionOutput;
 pub use online_index::IndexBuildJob;
-pub use parser::{ExtendedCommand, ParsedPartitionClause, ParsedPartitionKind, StatementKind, classify_sql};
+pub use parser::{
+    ExtendedCommand, ParsedPartitionClause, ParsedPartitionKind, StatementKind, classify_sql,
+    classify_sql_ext, split_sql_statements, split_sql_statements_ext,
+};
 pub use partial_agg::{
     PartialAggBatch, PartialAggItem, PartialAggOp, PartialAggPlan, PartialAggState, execute_partial_agg_on_cell, merge_partial_agg_batches,
 };
