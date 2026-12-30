@@ -1,5 +1,5 @@
 use crate::schema::{DatabaseSchema, ForeignKeyDef, IndexKind, TableSchema, TableStats, TriggerSchema, ViewSchema};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use moka::sync::Cache;
 use parking_lot::RwLock as SyncRwLock;
@@ -27,8 +27,22 @@ const CATALOG_CACHE_CAPACITY: u64 = 65_536;
 const RENAME_TABLE_MAX_PASSES: usize = 4;
 const DROP_TRIGGER_MAX_RETRIES: usize = 3;
 const JPATH_LOAD_MAX_RETRIES: usize = 16;
+const JPATH_ALLOC_CONFLICT_RETRIES: usize = 16;
 pub const DEFAULT_STATS_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>;
+
+/// Shared per-index counter key (`jpath_seq/<tbl>/<idx>`) committed alongside new `jpath/`
+/// allocations so MVCC strictly serializes cross-node `PathId` assignments.
+pub fn encode_jpath_seq_key(tid: TenantId, tbl: TableId, idx: IndexId) -> Bytes {
+    let mut b = BytesMut::with_capacity(28);
+    b.put_u8(simpledb_common::codec::NS_TENANT);
+    b.put_u64(tid);
+    b.put_u8(simpledb_common::codec::TENANT_NS_CATALOG);
+    b.put_slice(b"jpath_seq/");
+    b.put_u32(tbl);
+    b.put_u32(idx);
+    b.freeze()
+}
 
 fn default_db() -> DatabaseSchema { DatabaseSchema { db_id: 1, name: DEFAULT_DATABASE.into() } }
 #[inline]
@@ -172,7 +186,7 @@ impl CatalogManager {
         fn cache_epoch(tid: TenantId, key: &CatKey, base_ep: u64) -> u64 => { let tg = self.tenant_gen.get(&tid).map_or(0, |v| *v); let sg = match *key { CatKey::Stats(t, _, tb) => self.table_stats_gen.get(&(t, tb)).map_or(0, |v| *v).wrapping_add(self.engine.stats_meta_epoch()), _ => 0 }; base_ep.wrapping_mul(0x9e3779b97f4a7c15) ^ tg.wrapping_mul(0xbf58476d1ce4e5b9) ^ sg.wrapping_mul(0x94d049bb133111eb) };
         fn cache_st(tid: TenantId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> (u64, bool) => { let (ep, clsn) = self.engine.tenant_catalog_meta(tid); let ok = match (as_of, tx) { (Some(l), _) => l >= clsn, (None, Some(t)) => t.write_buffer.catalog_write_count() == 0 && t.effective_read_ts(&self.engine) >= clsn, (None, None) => self.engine.visible_lsn() >= clsn }; (ep, ok) };
         static fn staged_sequence(tx: &Transaction, table: TableId) -> DbResult<Option<u64>> => { if tx.write_buffer.catalog_write_count() == 0 { return Ok(None); } let Some(Some(raw)) = tx.write_buffer.get(&encode_seq_key(tx.tenant_id, table))? else { return Ok(None); }; let arr: [u8; 8] = raw.as_ref().try_into().map_err(|_| DbError::Corruption("bad sequence".into()))?; Ok(Some(u64::from_le_bytes(arr))) };
-        async fn cleanup_table_meta(tid: TenantId, db_id: DatabaseId, ts: &TableSchema, tx: &mut Transaction, lm: &LockManager, vis: Lsn) -> DbResult<()> => { tx.delete_metadata_unchecked(lm, encode_table_stats_key(tid, db_id, ts.table_id)).await?; tx.delete_metadata_unchecked(lm, encode_seq_key(tid, ts.table_id)).await?; for idx in ts.indexes.iter().filter(|i| matches!(i.kind, IndexKind::Inverted(_))) { let jp = encode_jpath_prefix(tid, ts.table_id, idx.index_id); for (jk, _) in self.scan_pfx(tid, tx, &jp, vis).await? { tx.delete_metadata_unchecked(lm, jk).await?; } } Ok(()) };
+        async fn cleanup_table_meta(tid: TenantId, db_id: DatabaseId, ts: &TableSchema, tx: &mut Transaction, lm: &LockManager, vis: Lsn) -> DbResult<()> => { tx.delete_metadata_unchecked(lm, encode_table_stats_key(tid, db_id, ts.table_id)).await?; tx.delete_metadata_unchecked(lm, encode_seq_key(tid, ts.table_id)).await?; for idx in ts.indexes.iter().filter(|i| matches!(i.kind, IndexKind::Inverted(_))) { let jp = encode_jpath_prefix(tid, ts.table_id, idx.index_id); for (jk, _) in self.scan_pfx(tid, tx, &jp, vis).await? { tx.delete_metadata_unchecked(lm, jk).await?; } tx.delete_metadata_unchecked(lm, encode_jpath_seq_key(tid, ts.table_id, idx.index_id)).await?; } Ok(()) };
         async fn read_key(tid: TenantId, key: &[u8], tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<Bytes>> => { let sc = self.scoped(tid); match (as_of, tx) { (Some(l), _) => sc.get(key, l).await, (None, Some(t)) => t.get_snapshot(&self.engine, &sc, key).await, (None, None) => sc.get(key, self.engine.visible_lsn()).await } };
         async fn scan_pfx(tid: TenantId, tx: &Transaction, pfx: &[u8], vis: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> => tx.scan_at(&self.scoped(tid), pfx, &prefix_end(pfx).unwrap(), vis).await;
         async fn lock_ex(tid: TenantId, k: Bytes, tx: &mut Transaction, lm: &LockManager) -> DbResult<Option<Bytes>> => tx.lock_and_get_latest(&self.engine, &self.scoped(tid), lm, k, LockMode::Exclusive).await;
@@ -435,49 +449,80 @@ impl CatalogManager {
                 && r.1 == cur_ig && paths.iter().all(|p| { r.2.get(*p).is_some_and(|&id| { out.push(id); true }) });
             if hit { return Ok(out); }
         }
-        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid)); for attempt in 0..JPATH_LOAD_MAX_RETRIES {
-            let ep_before = self.engine.tenant_catalog_meta(tid).0; let ig_before = cell.inv_gen.load(Ordering::Acquire);
-            if g.loaded && g.epoch == ep_before && g.inv_gen == ig_before { break; }
-            let (pfx, vis) = (encode_jpath_prefix(tid, tbl, idx), self.engine.visible_lsn());
-            let scanned = sc.scan(&pfx, &prefix_end(&pfx).unwrap(), vis).await?; let (ep_after, clsn_after) = self.engine.tenant_catalog_meta(tid);
-            let ig_after = cell.inv_gen.load(Ordering::Acquire); g.map.clear(); g.next_id = 1; for (k, v) in scanned {
-                if k.len() >= pfx.len() && v.len() == 4 {
-                    let pid = u32::from_le_bytes(v.as_ref().try_into().unwrap()); g.map
-                        .insert(String::from_utf8_lossy(&k[pfx.len()..]).into_owned(), pid);
-                    g.next_id = g.next_id.max(pid.saturating_add(1));
+        let multi_frontend = self.engine.sequence_epoch().is_some();
+        let seq_key = encode_jpath_seq_key(tid, tbl, idx);
+        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid));
+        for conflict_attempt in 0..JPATH_ALLOC_CONFLICT_RETRIES {
+            let need_refresh = multi_frontend && paths.iter().any(|p| !g.map.contains_key(*p));
+            if need_refresh {
+                g.loaded = false;
+            }
+            for attempt in 0..JPATH_LOAD_MAX_RETRIES {
+                let ep_before = self.engine.tenant_catalog_meta(tid).0; let ig_before = cell.inv_gen.load(Ordering::Acquire);
+                if g.loaded && g.epoch == ep_before && g.inv_gen == ig_before { break; }
+                let (pfx, vis) = (encode_jpath_prefix(tid, tbl, idx), self.engine.visible_lsn());
+                let scanned = sc.scan(&pfx, &prefix_end(&pfx).unwrap(), vis).await?;
+                let seq_raw = sc.get(&seq_key, vis).await?;
+                let (ep_after, clsn_after) = self.engine.tenant_catalog_meta(tid);
+                let ig_after = cell.inv_gen.load(Ordering::Acquire); g.map.clear(); g.next_id = dec_u32(seq_raw, 1).max(1);
+                for (k, v) in scanned {
+                    if k.len() >= pfx.len() && v.len() == 4 {
+                        let pid = u32::from_le_bytes(v.as_ref().try_into().unwrap()); g.map
+                            .insert(String::from_utf8_lossy(&k[pfx.len()..]).into_owned(), pid);
+                        g.next_id = g.next_id.max(pid.saturating_add(1));
+                    }
+                }
+                // BUG-61 / INV-CAT-2: never stamp stale scan into fast_read or allocate from it
+                // if catalog epoch or invalidation generation advanced concurrently.
+                let loaded_ok = {
+                    let mut w = cell.fast_read.write(); if ep_after == ep_before && ig_after == ig_before && vis >= clsn_after {
+                        (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (true, ep_after, ig_after, ep_after, ig_after); w.2.clone_from(&g.map); true
+                    } else { (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (false, 0, 0, 0, 0); w.2.clear(); false }
+                }; if loaded_ok { break; }
+                if attempt + 1 < JPATH_LOAD_MAX_RETRIES { tokio::task::yield_now().await; }
+            }
+            if !g.loaded { return Err(DbError::WriteConflict("concurrent catalog change during JSON path allocation; retry".into())); }
+            let (mut ops, mut pend, mut out, mut loc, mut next_id) = (Vec::new(), Vec::new(), Vec::with_capacity(paths.len()), HashMap::new(), g.next_id);
+            for &p in paths {
+                if let Some(&id) = g.map.get(p).or_else(|| loc.get(p)) { out.push(id); } else {
+                    let id = next_id.max(1); if g.map.len() + pend.len() >= MAX_JSON_PATHS_PER_INDEX || (id as usize) > MAX_JSON_PATHS_PER_INDEX
+                    { return Err(DbError::QueryLimitExceeded("inverted index exceeded maximum distinct JSON paths (65536)".into())); }
+                    next_id = id.checked_add(1).ok_or_else(|| { DbError::DataOutOfRange("inverted index path_id overflow".into()) })?;
+                    ops.push(WriteOp::Put { key: encode_jpath_key(tid, tbl, idx, p), value: le_u32(id) }); pend.push((p.to_string(), id));
+                    loc.insert(p, id); out.push(id);
                 }
             }
-            // BUG-61 / INV-CAT-2: never stamp stale scan into fast_read or allocate from it
-            // if catalog epoch or invalidation generation advanced concurrently.
-            let loaded_ok = {
-                let mut w = cell.fast_read.write(); if ep_after == ep_before && ig_after == ig_before && vis >= clsn_after {
-                    (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (true, ep_after, ig_after, ep_after, ig_after); w.2.clone_from(&g.map); true
-                } else { (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (false, 0, 0, 0, 0); w.2.clear(); false }
-            }; if loaded_ok { break; }
-            if attempt + 1 < JPATH_LOAD_MAX_RETRIES { tokio::task::yield_now().await; }
-        }
-        if !g.loaded { return Err(DbError::WriteConflict("concurrent catalog change during JSON path allocation; retry".into())); }
-        let (mut ops, mut pend, mut out, mut loc, mut next_id) = (Vec::new(), Vec::new(), Vec::with_capacity(paths.len()), HashMap::new(), g.next_id);
-        for &p in paths {
-            if let Some(&id) = g.map.get(p).or_else(|| loc.get(p)) { out.push(id); } else {
-                let id = next_id.max(1); if g.map.len() + pend.len() >= MAX_JSON_PATHS_PER_INDEX || (id as usize) > MAX_JSON_PATHS_PER_INDEX
-                { return Err(DbError::QueryLimitExceeded("inverted index exceeded maximum distinct JSON paths (65536)".into())); }
-                next_id = id.checked_add(1).ok_or_else(|| { DbError::DataOutOfRange("inverted index path_id overflow".into()) })?;
-                ops.push(WriteOp::Put { key: encode_jpath_key(tid, tbl, idx, p), value: le_u32(id) }); pend.push((p.to_string(), id));
-                loc.insert(p, id); out.push(id);
+            if ops.is_empty() {
+                return Ok(out);
             }
-        }
-        if !ops.is_empty() {
+            // CD-12: Commit a shared per-index counter key (`jpath_seq/<tbl>/<idx>`) alongside
+            // new `jpath/` puts so MVCC strictly serializes cross-node PathId allocations.
+            ops.push(WriteOp::Put { key: seq_key.clone(), value: le_u32(next_id) });
             g.loaded = false;
             // PERF-2: FIFO WAL commits persist jpath/ before subsequent Sync data commits.
-            sc.commit_ops(ops, Durability::Async).await?; g.next_id = next_id;
-            let ep_now = self.engine.tenant_catalog_meta(tid).0; let ig_now = cell.inv_gen.load(Ordering::Acquire);
-            let mut w = cell.fast_read.write(); if ep_now == g.epoch && ig_now == g.inv_gen && g.epoch != 0 {
-                if w.0 != ep_now || w.1 != ig_now { (w.0, w.1) = (ep_now, ig_now); w.2.clone_from(&g.map); }
-                for (p, id) in pend { w.2.insert(p.clone(), id); g.map.insert(p, id); }
-                g.loaded = true;
-            } else { w.0 = 0; w.2.clear(); }
+            match sc.commit_ops(ops, Durability::Async).await {
+                Ok(_) => {
+                    g.next_id = next_id;
+                    let ep_now = self.engine.tenant_catalog_meta(tid).0; let ig_now = cell.inv_gen.load(Ordering::Acquire);
+                    let mut w = cell.fast_read.write(); if ep_now == g.epoch && ig_now == g.inv_gen && g.epoch != 0 {
+                        if w.0 != ep_now || w.1 != ig_now { (w.0, w.1) = (ep_now, ig_now); w.2.clone_from(&g.map); }
+                        for (p, id) in pend { w.2.insert(p.clone(), id); g.map.insert(p, id); }
+                        g.loaded = true;
+                    } else { w.0 = 0; w.2.clear(); }
+                    return Ok(out);
+                }
+                Err(DbError::WriteConflict(_)) if conflict_attempt + 1 < JPATH_ALLOC_CONFLICT_RETRIES => {
+                    {
+                        let mut w = cell.fast_read.write();
+                        w.0 = 0;
+                        w.2.clear();
+                    }
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(out)
+        Err(DbError::WriteConflict("concurrent JSON path allocation conflict; retry".into()))
     }
 }

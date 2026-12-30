@@ -19,6 +19,10 @@ pub enum HashAlgo {
 
 /// Maximum number of partitions per table (matches MySQL 8.0 limit).
 pub const MAX_PARTITIONS: usize = 8192;
+/// Maximum total number of values across all LIST partitions on a table.
+pub const MAX_LIST_VALUES_TOTAL: usize = 65_536;
+const MAX_RANGE_EXPR_TOKENS: usize = 64;
+const MAX_RANGE_EXPR_DEPTH: usize = 16;
 
 /// Partitioning expressions supported over a single column for `PARTITION BY RANGE (expr)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,18 +109,30 @@ fn tokenize_range_expr(input: &str) -> Option<Vec<ExprTok>> {
         }
         match b {
             b'(' => {
+                if tokens.len() >= MAX_RANGE_EXPR_TOKENS {
+                    return None;
+                }
                 tokens.push(ExprTok::LParen);
                 i += 1;
             }
             b')' => {
+                if tokens.len() >= MAX_RANGE_EXPR_TOKENS {
+                    return None;
+                }
                 tokens.push(ExprTok::RParen);
                 i += 1;
             }
             b',' => {
+                if tokens.len() >= MAX_RANGE_EXPR_TOKENS {
+                    return None;
+                }
                 tokens.push(ExprTok::Comma);
                 i += 1;
             }
             b'`' | b'"' => {
+                if tokens.len() >= MAX_RANGE_EXPR_TOKENS {
+                    return None;
+                }
                 // Quoted identifier: MySQL backtick `` `...` `` or ANSI_QUOTES `"..."`.
                 let quote = b;
                 i += 1;
@@ -144,6 +160,9 @@ fn tokenize_range_expr(input: &str) -> Option<Vec<ExprTok>> {
                 tokens.push(ExprTok::Ident(ident));
             }
             _ if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                if tokens.len() >= MAX_RANGE_EXPR_TOKENS {
+                    return None;
+                }
                 let start = i;
                 i += 1;
                 while i < bytes.len()
@@ -159,11 +178,14 @@ fn tokenize_range_expr(input: &str) -> Option<Vec<ExprTok>> {
     Some(tokens)
 }
 
-fn parse_range_expr_ast(tokens: &[ExprTok], pos: &mut usize) -> Option<ExprAst> {
+fn parse_range_expr_ast(tokens: &[ExprTok], pos: &mut usize, depth: usize) -> Option<ExprAst> {
+    if depth >= MAX_RANGE_EXPR_DEPTH {
+        return None;
+    }
     match tokens.get(*pos)? {
         ExprTok::LParen => {
             *pos += 1;
-            let inner = parse_range_expr_ast(tokens, pos)?;
+            let inner = parse_range_expr_ast(tokens, pos, depth + 1)?;
             if tokens.get(*pos) != Some(&ExprTok::RParen) {
                 return None;
             }
@@ -178,7 +200,7 @@ fn parse_range_expr_ast(tokens: &[ExprTok], pos: &mut usize) -> Option<ExprAst> 
                 let mut args = Vec::new();
                 if tokens.get(*pos) != Some(&ExprTok::RParen) {
                     loop {
-                        args.push(parse_range_expr_ast(tokens, pos)?);
+                        args.push(parse_range_expr_ast(tokens, pos, depth + 1)?);
                         match tokens.get(*pos) {
                             Some(ExprTok::Comma) => *pos += 1,
                             Some(ExprTok::RParen) => break,
@@ -266,7 +288,7 @@ impl RangeExpr {
             return None;
         }
         let mut pos = 0usize;
-        let ast = parse_range_expr_ast(&tokens, &mut pos)?;
+        let ast = parse_range_expr_ast(&tokens, &mut pos, 0)?;
         if pos != tokens.len() {
             return None;
         }
@@ -542,12 +564,34 @@ fn validate_range_columns_order(arity: usize, ranges: &[RangeColumnsPartitionDef
     Ok(())
 }
 
+fn encode_list_tuple_key(tup: &[Datum], buf: &mut BytesMut) -> Vec<u8> {
+    buf.clear();
+    for d in tup {
+        match d {
+            Datum::Enum(rank, _) => {
+                encode_datum_memcomparable(&Datum::Enum(*rank, String::new()), buf);
+            }
+            Datum::UInt64(u) if *u <= i64::MAX as u64 => {
+                encode_datum_memcomparable(&Datum::Int64(*u as i64), buf);
+            }
+            Datum::Date(days) => {
+                let micros = i64::from(*days).saturating_mul(86_400_000_000);
+                encode_datum_memcomparable(&Datum::Timestamp(micros), buf);
+            }
+            other => encode_datum_memcomparable(other, buf),
+        }
+    }
+    buf.to_vec()
+}
+
 fn validate_list_defs(arity: usize, lists: &[ListPartitionDef]) -> DbResult<()> {
     if arity == 0 || lists.is_empty() || lists.len() > MAX_PARTITIONS {
         return Err(sem("invalid LIST partition count or columns"));
     }
     let mut seen_names = BTreeSet::new();
-    let mut seen_tuples: Vec<&[Datum]> = Vec::new();
+    let mut seen_tuples: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut enc_buf = BytesMut::with_capacity(arity * 16);
+    let mut total_values = 0usize;
     let mut default_count = 0usize;
     for l in lists {
         if l.name.trim().is_empty() || !seen_names.insert(l.name.to_ascii_lowercase()) {
@@ -561,6 +605,12 @@ fn validate_list_defs(arity: usize, lists: &[ListPartitionDef]) -> DbResult<()> 
         } else if l.values.is_empty() {
             return Err(sem(format!("LIST partition '{}' must specify at least one value", l.name)));
         }
+        total_values = total_values.saturating_add(l.values.len());
+        if total_values > MAX_LIST_VALUES_TOTAL {
+            return Err(sem(format!(
+                "maximum LIST partition values ({MAX_LIST_VALUES_TOTAL}) exceeded"
+            )));
+        }
         for tup in &l.values {
             if tup.len() != arity {
                 return Err(sem(format!(
@@ -569,13 +619,13 @@ fn validate_list_defs(arity: usize, lists: &[ListPartitionDef]) -> DbResult<()> 
                     tup.len()
                 )));
             }
-            if seen_tuples.iter().any(|prev| datum_tuple_eq(prev, tup)) {
+            let key = encode_list_tuple_key(tup, &mut enc_buf);
+            if !seen_tuples.insert(key) {
                 return Err(sem(format!(
                     "duplicate value {:?} in LIST partition '{}'",
                     tup, l.name
                 )));
             }
-            seen_tuples.push(tup.as_slice());
         }
     }
     Ok(())
@@ -1655,6 +1705,20 @@ impl PartitionSpec {
         if !is_default && values.is_empty() {
             return Err(sem(format!("LIST partition '{name}' requires at least one value")));
         }
+        let existing_total: usize = lists.iter().map(|l| l.values.len()).sum();
+        if existing_total.saturating_add(values.len()) > MAX_LIST_VALUES_TOTAL {
+            return Err(sem(format!(
+                "maximum LIST partition values ({MAX_LIST_VALUES_TOTAL}) exceeded"
+            )));
+        }
+        let mut enc_buf = BytesMut::with_capacity(columns.len() * 16);
+        let mut seen_existing: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for l in lists.iter() {
+            for prev in &l.values {
+                seen_existing.insert(encode_list_tuple_key(prev, &mut enc_buf));
+            }
+        }
+        let mut seen_new: BTreeSet<Vec<u8>> = BTreeSet::new();
         for tup in &values {
             if tup.len() != columns.len() {
                 return Err(sem(format!(
@@ -1663,25 +1727,18 @@ impl PartitionSpec {
                     columns.len()
                 )));
             }
-            if lists
-                .iter()
-                .any(|l| l.values.iter().any(|prev| datum_tuple_eq(prev, tup)))
-            {
+            let key = encode_list_tuple_key(tup, &mut enc_buf);
+            if seen_existing.contains(&key) {
                 return Err(sem(format!(
                     "duplicate value {:?} already belongs to another LIST partition",
                     tup
                 )));
             }
-        }
-        // Check intra-partition duplicates as well.
-        for i in 0..values.len() {
-            for j in (i + 1)..values.len() {
-                if datum_tuple_eq(&values[i], &values[j]) {
-                    return Err(sem(format!(
-                        "duplicate value {:?} in LIST partition '{name}'",
-                        values[i]
-                    )));
-                }
+            if !seen_new.insert(key) {
+                return Err(sem(format!(
+                    "duplicate value {:?} in LIST partition '{name}'",
+                    tup
+                )));
             }
         }
         lists.push(ListPartitionDef {
@@ -2455,6 +2512,71 @@ mod tests {
                 &cells
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn cd09_range_expr_deep_nesting_and_token_limit_fail_safely() {
+        // Valid shallow nesting still parses cleanly.
+        assert_eq!(
+            RangeExpr::parse_column_expr("(((YEAR((`created_at`)))))"),
+            Some((RangeExpr::Year, "created_at".into()))
+        );
+        // 50,000 nested parens must return None cleanly without stack overflow.
+        let deep = format!("{}YEAR(id){}", "(".repeat(50_000), ")".repeat(50_000));
+        assert_eq!(RangeExpr::parse_column_expr(&deep), None);
+        // Depth >= 16 must also be rejected cleanly even when token count <= 64.
+        let depth17 = format!("{}YEAR(id){}", "(".repeat(17), ")".repeat(17));
+        assert_eq!(RangeExpr::parse_column_expr(&depth17), None);
+        // > 64 tokens must be rejected by tokenizer.
+        let many_args = format!("YEAR({})", vec!["a"; 40].join(","));
+        assert_eq!(RangeExpr::parse_column_expr(&many_args), None);
+    }
+
+    #[test]
+    fn cd16_list_values_cap_and_fast_dedup() {
+        let cells = vec!["c1".into()];
+        // Large valid LIST partition (10,000 distinct values) validates quickly via BTreeSet (O(V log V)).
+        let vals: Vec<Vec<Datum>> = (0..10_000i64).map(|i| vec![Datum::Int64(i)]).collect();
+        let mut spec = PartitionSpec::new_list(
+            vec!["k".into()],
+            false,
+            vec![("p0".into(), vals, false)],
+            &cells,
+        )
+        .unwrap();
+        // Duplicate value across partitions rejected in add_list_partition.
+        assert!(spec
+            .add_list_partition("p1".into(), vec![vec![Datum::Int64(9999)]], false, "c1".into())
+            .is_err());
+        // Duplicate intra-partition value rejected in add_list_partition.
+        assert!(spec
+            .add_list_partition(
+                "p1".into(),
+                vec![vec![Datum::Int64(20_000)], vec![Datum::UInt64(20_000)]],
+                false,
+                "c1".into(),
+            )
+            .is_err());
+        // Exceeding MAX_LIST_VALUES_TOTAL rejected on both new_list and add_list_partition.
+        let over_cap: Vec<Vec<Datum>> = (0..=(MAX_LIST_VALUES_TOTAL as i64))
+            .map(|i| vec![Datum::Int64(i)])
+            .collect();
+        assert!(
+            PartitionSpec::new_list(
+                vec!["k".into()],
+                false,
+                vec![("p0".into(), over_cap, false)],
+                &cells,
+            )
+            .is_err()
+        );
+        let overflow_add: Vec<Vec<Datum>> = (100_000..100_000 + (MAX_LIST_VALUES_TOTAL as i64))
+            .map(|i| vec![Datum::Int64(i)])
+            .collect();
+        assert!(
+            spec.add_list_partition("p_big".into(), overflow_add, false, "c1".into())
+                .is_err()
         );
     }
 }

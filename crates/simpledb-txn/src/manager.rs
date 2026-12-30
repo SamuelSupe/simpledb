@@ -17,6 +17,8 @@ use uuid::Uuid;
 const SNAP_SHARDS: usize = 64;
 const BYPASS_QUOTA_BIT: usize = SNAP_SHARDS;
 const DEFAULT_QUOTA_LEASE_CHUNK: u32 = 16;
+const MAX_FENCED_TXS: usize = 16_384;
+const FENCED_TX_TTL: Duration = Duration::from_secs(3600);
 type ActiveTxEntry = (TenantId, Arc<ActiveTxnMeta>, Arc<Mutex<Transaction>>);
 static NEXT_SNAP_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static TLS_SNAP_SHARD: usize = NEXT_SNAP_SHARD.fetch_add(1, Ordering::Relaxed) & (SNAP_SHARDS - 1); }
@@ -68,7 +70,7 @@ pub(crate) struct TxnManagerInner {
     active_txns: DashMap<TxId, ActiveTxEntry>, tenant_tx_counts: DashMap<TenantId, AtomicU32>,
     tenant_rw_tx_counts: DashMap<TenantId, AtomicU32>, tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
     default_tx_leased: AtomicU32, default_quota_seen: AtomicU32, snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
-    ephemeral_prefix: u64, ephemeral_seq: AtomicU64,
+    ephemeral_prefix: u64, ephemeral_seq: AtomicU64, fenced_txs: DashMap<TxId, Instant>,
 }
 macro_rules! mgr_fns {
     ($s:ident;) => {}; ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
@@ -87,8 +89,9 @@ impl TxnManagerInner {
         fn encode_idem_op(tid: TenantId, ik: &str, body: &Bytes) -> (Bytes, Bytes) => { let exp = if self.cfg.idempotency_ttl_secs > 0 { now_unix_ms().saturating_add(self.cfg.idempotency_ttl_secs.saturating_mul(1_000)) } else { 0 }; (encode_idem_key(tid, ik), encode_idem_value(exp, body)) };
         fn tx_receipt_ttl_ms() -> u64 => if self.cfg.idempotency_ttl_secs > 0 { self.cfg.idempotency_ttl_secs.saturating_mul(1_000) } else { TX_RECEIPT_TTL_MS };
         fn encode_tx_receipt_op(tid: TenantId, tx_id: &str) -> (Bytes, Bytes) => { let exp = now_unix_ms().saturating_add(self.tx_receipt_ttl_ms()); (encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), encode_idem_value(exp, b"OK")) };
-        pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() { self.lock_mgr.release_all(t.1, held); } self.release_tracking(t); };
-        pub(crate) async fn release_res_async(t: TxTrack, held: &[Bytes]) -> () => { if !held.is_empty() { self.lock_mgr.release_all_async(t.1, held).await; } self.release_tracking(t); };
+        pub(crate) fn is_tx_fenced(tx_id: TxId) -> bool => (!self.fenced_txs.is_empty() && self.fenced_txs.contains_key(&tx_id)) || self.lock_mgr.is_tx_fenced(tx_id);
+        pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() || self.lock_mgr.has_distributed() { self.lock_mgr.release_tx_all(t.1, held); } self.release_tracking(t); };
+        pub(crate) async fn release_res_async(t: TxTrack, held: &[Bytes]) -> () => { if !held.is_empty() || self.lock_mgr.has_distributed() { self.lock_mgr.release_tx_all_async(t.1, held).await; } self.release_tracking(t); };
         fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
         fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
         pub(crate) fn release_tracking(t: TxTrack) => { let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t; let (sh, bypass) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & BYPASS_QUOTA_BIT != 0); if !inter || self.active_txns.remove(&tx_id).is_some() { self.mod_snap(tid, rts, !ro, false, sh); if tid == DEFAULT_TENANT_ID { let shard = &self.snap_shards[sh]; dec_atomic(&shard.default_tx_cnt); if !bypass { let can_park = self.default_tx_leased.load(Ordering::Acquire) <= self.default_quota_seen.load(Ordering::Acquire); if !can_park || shard.default_tx_reserve.try_update(Ordering::AcqRel, Ordering::Acquire, |r| (r < DEFAULT_QUOTA_LEASE_CHUNK).then_some(r + 1)).is_err() { dec_atomic(&self.default_tx_leased); } } if !ro { dec_atomic(&shard.default_rw_tx_cnt); } } else { if let Some(c) = self.tenant_tx_counts.get(&tid) { dec_atomic(&c); } if !ro && let Some(c) = self.tenant_rw_tx_counts.get(&tid) { dec_atomic(&c); } } } };
@@ -215,16 +218,32 @@ impl TxnManagerInner {
         };
         (t, max_rts, baselines, lg, tg, pres)
     }
-    // BUG-59c: ELR releases locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
+    // BUG-59c: ELR releases local locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
+    // CD-05: `RemoteReleaseGuard` guarantees remote distributed row locks are STILL released on
+    // `Drop` if this commit future is cancelled after `on_ord()` empties `lg.keys`.
     async fn execute_payload(
         &self, tid: TenantId, max_rts: Lsn, dur: Durability, payload: TxCommitPayload, baselines: HashMap<Bytes, Lsn>, guards: (LockGuard, TrackGuard),
     ) -> DbResult<Lsn> {
         let (mut lg, _tg) = guards;
         let tx_id = lg.tx_id;
-        let dist_keys = (self.lock_mgr.has_distributed() && !lg.keys.is_empty()).then(|| {
+        let mut remote_guard = self.lock_mgr.has_distributed().then(|| {
             lg.defer_remote = true;
-            lg.keys.clone()
+            RemoteReleaseGuard {
+                mgr: self.lock_mgr.clone(),
+                tx_id,
+                keys: lg.keys.clone(),
+                armed: true,
+            }
         });
+        if self.is_tx_fenced(tx_id) {
+            lg.release_now();
+            if let Some(mut rg) = remote_guard.take() {
+                let ks = rg.keys.clone();
+                self.lock_mgr.release_remote_tx_async(tx_id, &ks).await;
+                rg.armed = false;
+            }
+            return Err(DbError::WriterFenced);
+        }
         let on_ord: ElrReleaseFn = Box::new(move || lg.release_now());
         let run = async {
             match payload {
@@ -255,8 +274,10 @@ impl TxnManagerInner {
                 .scope(Arc::new(baselines), run)
                 .await
         };
-        if let Some(keys) = dist_keys {
-            self.lock_mgr.release_remote_only_async(tx_id, &keys).await;
+        if let Some(mut rg) = remote_guard.take() {
+            let ks = rg.keys.clone();
+            self.lock_mgr.release_remote_tx_async(tx_id, &ks).await;
+            rg.armed = false;
         }
         res
     }
@@ -280,6 +301,7 @@ impl TxnManager {
             default_tx_leased: AtomicU32::new(0), default_quota_seen: AtomicU32::new(0),
             snap_gate: SyncRwLock::new(()), snap_shards: std::array::from_fn(|_| SnapShard::default()),
             ephemeral_prefix: Uuid::new_v4().as_u64_pair().0, ephemeral_seq: AtomicU64::new(1),
+            fenced_txs: DashMap::new(),
         }); let mgr = Arc::new(Self { inner });
         let (weak, bg, ttl) = (
             Arc::downgrade(&mgr),
@@ -295,8 +317,46 @@ impl TxnManager {
         }); mgr
     }
     fn check_live(tx: &mut Transaction, tx_id: TxId) -> DbResult<()> {
+        if tx.is_lease_lost() { return Err(DbError::WriterFenced); }
         if tx.terminated || tx.is_killed() { return Err(DbError::TransactionNotFound(tx_id.to_string())); }
         tx.touch(); Ok(())
+    }
+    /// CD-04: Fence and abort a transaction whose distributed row lock lease was lost or evicted
+    /// on a Data-group leader, rejecting all subsequent operations and commits with `WriterFenced`.
+    pub fn abort_lost_lease(&self, tx_id: TxId) {
+        let now = Instant::now();
+        if self.inner.fenced_txs.len() >= MAX_FENCED_TXS {
+            self.inner
+                .fenced_txs
+                .retain(|_, ts| now.saturating_duration_since(*ts) < FENCED_TX_TTL);
+            if self.inner.fenced_txs.len() >= MAX_FENCED_TXS {
+                let victims: Vec<TxId> = self
+                    .inner
+                    .fenced_txs
+                    .iter()
+                    .take(MAX_FENCED_TXS / 4)
+                    .map(|e| *e.key())
+                    .collect();
+                for v in victims {
+                    self.inner.fenced_txs.remove(&v);
+                }
+            }
+        }
+        self.inner.fenced_txs.insert(tx_id, now);
+        self.inner.lock_mgr.mark_tx_fenced(tx_id);
+        if let Some((_, meta, arc)) = self.inner.active_txns.get(&tx_id).map(|e| e.value().clone()) {
+            meta.lease_lost.store(true, Ordering::SeqCst);
+            self.signal_kill(tx_id, &meta);
+            let inner = self.inner.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = Self::terminate_tx_inner(&inner, arc, None, None).await;
+                });
+            }
+        }
+    }
+    pub fn is_tx_fenced(&self, tx_id: TxId) -> bool {
+        self.inner.is_tx_fenced(tx_id)
     }
     mgr_fns! { self;
         fn wgate(tid: TenantId) -> Arc<RwLock<()>> => self.inner.tenant_write_gates.entry(tid).or_insert_with(|| Arc::new(RwLock::new(()))).clone();
@@ -320,7 +380,7 @@ impl TxnManager {
             min_ts
         };
         fn pin_ro_with(f: impl FnOnce(&dyn StorageEngine) -> Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = f(&*self.inner.engine)?; s.snaps.lock().ro.upd(read_ts, true); Some(ReadSnapshotGuard { mgr: self, read_ts, shard }) };
-        fn lookup_active_tx(tid: TenantId, tx_id: TxId, chk_kill: bool) -> DbResult<Arc<Mutex<Transaction>>> => { let (etid, meta, arc) = self.inner.active_txns.get(&tx_id).ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string()))?.value().clone(); if etid != tid { return Err(DbError::Forbidden("cannot access transaction belonging to another tenant".into())); } if chk_kill && meta.kill_requested.load(Ordering::Acquire) { return Err(DbError::TransactionNotFound(tx_id.to_string())); } Ok(arc) };
+        fn lookup_active_tx(tid: TenantId, tx_id: TxId, chk_kill: bool) -> DbResult<Arc<Mutex<Transaction>>> => { let (etid, meta, arc) = self.inner.active_txns.get(&tx_id).ok_or_else(|| if self.inner.is_tx_fenced(tx_id) { DbError::WriterFenced } else { DbError::TransactionNotFound(tx_id.to_string()) })?.value().clone(); if etid != tid { return Err(DbError::Forbidden("cannot access transaction belonging to another tenant".into())); } if chk_kill && (meta.lease_lost.load(Ordering::Acquire) || self.inner.is_tx_fenced(tx_id)) { return Err(DbError::WriterFenced); } if chk_kill && meta.kill_requested.load(Ordering::Acquire) { return Err(DbError::TransactionNotFound(tx_id.to_string())); } Ok(arc) };
         async fn finish_tx(tid: TenantId, tx_id: TxId, commit: Option<(Durability, Option<(String, Bytes)>)>) -> DbResult<Lsn> => { let arc = self.lookup_active_tx(tid, tx_id, false)?; Self::terminate_tx_inner(&self.inner, arc, Some(tid), commit).await?.ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string())) };
         fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, flags: (bool, bool, bool), lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => {
             let (ro, bypass, eph) = flags;
@@ -392,6 +452,11 @@ impl TxnManager {
         pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => {
             let mut tx = tx;
             tx.auto_cleanup = None;
+            if self.inner.is_tx_fenced(tx.tx_id) {
+                let held = tx.drain_held_locks();
+                self.inner.release_res_async(tx.track(false), &held).await;
+                return Err(DbError::WriterFenced);
+            }
             let changes = std::mem::take(&mut tx.session_changes);
             let (t, mr, baselines, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))).await;
             drop(tx);
@@ -425,7 +490,19 @@ impl TxnManager {
     async fn terminate_tx_inner(
         inner: &Arc<TxnManagerInner>, arc: Arc<Mutex<Transaction>>, exp_tid: Option<TenantId>, commit: Option<(Durability, Option<(String, Bytes)>)>,
     ) -> DbResult<Option<Lsn>> {
-        let mut tx = arc.lock().await; if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
+        let mut tx = arc.lock().await;
+        if commit.is_some() && (tx.is_lease_lost() || inner.is_tx_fenced(tx.tx_id)) {
+            if !tx.terminated {
+                tx.mark_terminated();
+                let (t, _, _, mut lg, _tg, _) = inner.prepare_commit(&mut tx, true, None).await;
+                tx.write_buffer.clear_async().await;
+                drop(tx);
+                let _ = t;
+                lg.release_now_async().await;
+            }
+            return Err(DbError::WriterFenced);
+        }
+        if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
         if exp_tid.is_some_and(|et| tx.tenant_id != et) { return Err(DbError::Forbidden("tenant mismatch".into())); }
         let pin = tx.start_pin.take();
         let changes = std::mem::take(&mut tx.session_changes);
@@ -492,29 +569,56 @@ struct LockGuard {
     tx_id: TxId,
     keys: Vec<Bytes>,
     defer_remote: bool,
+    released: bool,
 }
 impl LockGuard {
     fn new(mgr: Arc<LockManager>, tx_id: TxId, keys: Vec<Bytes>) -> Self {
-        Self { mgr, tx_id, keys, defer_remote: false }
+        Self { mgr, tx_id, keys, defer_remote: false, released: false }
     }
     fn release_now(&mut self) {
-        if !self.keys.is_empty() {
-            let ks = std::mem::take(&mut self.keys);
-            if self.defer_remote {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let ks = std::mem::take(&mut self.keys);
+        if self.defer_remote {
+            if !ks.is_empty() {
                 self.mgr.release_local_only(self.tx_id, &ks);
-            } else {
-                self.mgr.release_all(self.tx_id, &ks);
             }
+        } else if !ks.is_empty() || self.mgr.has_distributed() {
+            self.mgr.release_tx_all(self.tx_id, &ks);
         }
     }
     async fn release_now_async(&mut self) {
-        if !self.keys.is_empty() {
-            let ks = std::mem::take(&mut self.keys);
-            self.mgr.release_all_async(self.tx_id, &ks).await;
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let ks = std::mem::take(&mut self.keys);
+        if !ks.is_empty() || self.mgr.has_distributed() {
+            self.mgr.release_tx_all_async(self.tx_id, &ks).await;
         }
     }
 }
-impl Drop for LockGuard { fn drop(&mut self) { self.defer_remote = false; self.release_now(); } }
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+struct RemoteReleaseGuard {
+    mgr: Arc<LockManager>,
+    tx_id: TxId,
+    keys: Vec<Bytes>,
+    armed: bool,
+}
+impl Drop for RemoteReleaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let ks = std::mem::take(&mut self.keys);
+            self.mgr.dispatch_remote_release_tx(self.tx_id, ks);
+        }
+    }
+}
 struct TrackGuard(Arc<TxnManagerInner>, TxTrack);
 impl Drop for TrackGuard { fn drop(&mut self) { self.0.release_tracking(self.1); } }
 

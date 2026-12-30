@@ -130,21 +130,216 @@ fn is_oltp_index_lookup(sl: &simpledb_sql::dist_plan::SortLimit) -> bool {
     }
 }
 
+fn object_name_last(obj: &sqlparser::ast::ObjectName) -> String {
+    obj.0
+        .last()
+        .map(|p| match p {
+            sqlparser::ast::ObjectNamePart::Identifier(id) => id.value.clone(),
+            other => other.to_string().trim_matches('`').to_owned(),
+        })
+        .unwrap_or_default()
+}
+
+fn check_not_internal_gidx(table: &str) -> DbResult<()> {
+    if simpledb_sql::dist_plan::is_internal_gidx_table(table) {
+        return Err(DbError::Forbidden(format!(
+            "access to internal global index table '{table}' is forbidden"
+        )));
+    }
+    Ok(())
+}
+
+/// CD-14: Enforce the `__gidx_*` internal shadow-table guard across all parsed statements and
+/// extended commands (including inner SQL inside `EXPLAIN DISTRIBUTED`).
+fn check_parsed_not_internal_gidx(parsed: &ParsedSql) -> DbResult<()> {
+    use sqlparser::ast as a;
+    use std::ops::ControlFlow::{Break, Continue};
+    if let Some(
+        ExtendedCommand::ShowIndexes { table, .. }
+        | ExtendedCommand::RenameIndex { table, .. }
+        | ExtendedCommand::ShowPartitions { table, .. }
+        | ExtendedCommand::SplitPartition { table, .. }
+        | ExtendedCommand::CreateGlobalIndex { table, .. },
+    ) = &parsed.extended
+    {
+        check_not_internal_gidx(table)?;
+    }
+    for stmt in &parsed.statements {
+        let chk = |n: &a::ObjectName| check_not_internal_gidx(&object_name_last(n));
+        match stmt {
+            a::Statement::RenameTable(rs) => {
+                for r in rs {
+                    chk(&r.old_name)?;
+                    chk(&r.new_name)?;
+                }
+            }
+            a::Statement::Drop { names, table, .. } => {
+                for n in names {
+                    chk(n)?;
+                }
+                if let Some(t) = table {
+                    chk(t)?;
+                }
+            }
+            a::Statement::CreateTrigger(ct) => chk(&ct.table_name)?,
+            a::Statement::ShowCreate { obj_name, .. } => chk(obj_name)?,
+            a::Statement::CreateIndex(ci) => chk(&ci.table_name)?,
+            a::Statement::Truncate(tr) => {
+                for t in &tr.table_names {
+                    chk(&t.name)?;
+                }
+            }
+            a::Statement::Analyze(an) => {
+                if let Some(t) = &an.table_name {
+                    chk(t)?;
+                }
+            }
+            a::Statement::LockTables { tables } => {
+                for tb in tables {
+                    check_not_internal_gidx(&tb.table.value)?;
+                }
+            }
+            a::Statement::CreateTable(ct) => {
+                chk(&ct.name)?;
+                if let Some(like_kind) = &ct.like {
+                    let src = match like_kind {
+                        a::CreateTableLikeKind::Plain(l)
+                        | a::CreateTableLikeKind::Parenthesized(l) => &l.name,
+                    };
+                    chk(src)?;
+                }
+                for col in &ct.columns {
+                    for opt in &col.options {
+                        if let a::ColumnOption::ForeignKey(fk) = &opt.option {
+                            chk(&fk.foreign_table)?;
+                        }
+                    }
+                }
+                for con in &ct.constraints {
+                    if let a::TableConstraint::ForeignKey(fk) = con {
+                        chk(&fk.foreign_table)?;
+                    }
+                }
+            }
+            a::Statement::AlterTable(at) => {
+                chk(&at.name)?;
+                for op in &at.operations {
+                    match op {
+                        a::AlterTableOperation::RenameTable {
+                            table_name:
+                                a::RenameTableNameKind::As(n) | a::RenameTableNameKind::To(n),
+                        } => chk(n)?,
+                        a::AlterTableOperation::AddColumn { column_def, .. } => {
+                            for opt in &column_def.options {
+                                if let a::ColumnOption::ForeignKey(fk) = &opt.option {
+                                    chk(&fk.foreign_table)?;
+                                }
+                            }
+                        }
+                        a::AlterTableOperation::AddConstraint {
+                            constraint: a::TableConstraint::ForeignKey(fk),
+                            ..
+                        } => chk(&fk.foreign_table)?,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Break(e) = a::visit_relations(stmt, |n| match chk(n) {
+            Err(e) => Break(e),
+            Ok(()) => Continue(()),
+        }) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn collect_cte_names(stmt: &sqlparser::ast::Statement) -> HashSet<String> {
+    use sqlparser::ast::{Visit, Visitor};
+    struct CteCollector(HashSet<String>);
+    impl Visitor for CteCollector {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+            if let Some(ref with) = query.with {
+                for cte in &with.cte_tables {
+                    self.0.insert(cte.alias.name.value.to_ascii_lowercase());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut c = CteCollector(HashSet::new());
+    let _ = stmt.visit(&mut c);
+    c.0
+}
+
 fn referenced_tables_from_stmt(
     default_db: &str,
     stmt: &sqlparser::ast::Statement,
 ) -> Vec<(String, String)> {
     use sqlparser::ast::visit_relations;
+    let ctes = collect_cte_names(stmt);
     let mut out = Vec::new();
-    let _ = visit_relations(stmt, |obj| {
-        if let Ok(pair) = extract_db_table(default_db, obj)
-            && !out.contains(&pair)
-        {
-            out.push(pair);
+    let mut push_obj = |obj: &sqlparser::ast::ObjectName| {
+        if let Ok(pair) = extract_db_table(default_db, obj) {
+            let is_unqualified = obj.0.len() == 1;
+            if is_unqualified && (ctes.contains(&pair.1) || pair.1 == "dual") {
+                return;
+            }
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
         }
+    };
+    if let sqlparser::ast::Statement::ShowCreate { obj_name, .. } = stmt {
+        push_obj(obj_name);
+    }
+    let _ = visit_relations(stmt, |obj| {
+        push_obj(obj);
         std::ops::ControlFlow::<()>::Continue(())
     });
     out
+}
+
+fn referenced_tables_from_parsed(default_db: &str, parsed: &ParsedSql) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(
+        ExtendedCommand::ShowPartitions { database, table }
+        | ExtendedCommand::ShowIndexes { database, table }
+        | ExtendedCommand::RenameIndex { database, table, .. }
+        | ExtendedCommand::SplitPartition { database, table, .. }
+        | ExtendedCommand::CreateGlobalIndex { database, table, .. },
+    ) = &parsed.extended
+    {
+        let db = database
+            .as_deref()
+            .unwrap_or(default_db)
+            .to_ascii_lowercase();
+        let tbl = table.to_ascii_lowercase();
+        out.push((db, tbl));
+    }
+    for st in &parsed.statements {
+        for pair in referenced_tables_from_stmt(default_db, st) {
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+fn check_table_lock_read(
+    sql: &OnceLock<Weak<SqlEngine>>,
+    tid: TenantId,
+    db: &str,
+    table: &str,
+) -> DbResult<()> {
+    if let Some(eng) = sql.get().and_then(Weak::upgrade) {
+        eng.catalog().table_locks.check(tid, db, table, false)?;
+    }
+    Ok(())
 }
 
 /// Unified native dispatch & fallback classifier shared by BOTH `NativeQueries::dispatch()`
@@ -373,6 +568,12 @@ fn explain_distributed_output(
             "nested EXPLAIN DISTRIBUTED is not supported".into(),
         ));
     }
+    // CD-14: Enforce `__gidx_*` guard and `Privilege::Select` on ALL referenced relations BEFORE
+    // invoking `classify_native_dispatch` to eliminate schema/partition/column planning oracles.
+    check_parsed_not_internal_gidx(&inner_parsed)?;
+    for (db, tbl) in referenced_tables_from_parsed(default_db, &inner_parsed) {
+        t.check_privilege(&db, Some(&tbl), Privilege::Select)?;
+    }
     let context = (&*t.tenant_slug, default_db, global);
     let summary: Vec<(String, String)> =
         match classify_native_dispatch(context, inner_sql, &inner_parsed, params)? {
@@ -426,6 +627,7 @@ impl DistributedQuery for NativeQueries {
         if PHYSICAL_LEAF.try_with(|_| ()).is_ok() {
             return Ok(None);
         }
+        check_parsed_not_internal_gidx(parsed)?;
         let f = frame()?;
         *f.draft.lock() = None;
         let draft_spec = parsed
@@ -500,6 +702,7 @@ impl DistributedQuery for NativeQueries {
                 && let Some(fast) = tmpl.instantiate_single_shard_fast(t.tenant_id, params)
             {
                 t.check_privilege(&tmpl.db, Some(&tmpl.table), Privilege::Select)?;
+                check_table_lock_read(&self.sql, t.tenant_id, &tmpl.db, &tmpl.table)?;
                 if let Ok(gid) = f.cell_group_id(&fast.cell_id)
                     && let Some((read_ts, entries)) = f
                         .cluster()
@@ -563,6 +766,7 @@ impl DistributedQuery for NativeQueries {
         if let Some(ExtendedCommand::ShowPartitions { database, table }) = &parsed.extended {
             let db = database.as_ref().unwrap_or(&opts.database);
             t.check_privilege(db, Some(table), Privilege::Select)?;
+            check_table_lock_read(&self.sql, t.tenant_id, db, table)?;
             let Some(meta) = state.cat.global.get_cached(&t.tenant_slug, db, table) else {
                 // Unpartitioned or temporary table (or nonexistent table): let SqlEngine resolve
                 // via CatalogManager / session temp tables and return empty rows or TableNotFound.
@@ -600,10 +804,11 @@ impl DistributedQuery for NativeQueries {
         ] = parsed.statements.as_slice()
         {
             let (eff_db, table) = extract_db_table(&opts.database, obj_name)?;
+            t.check_privilege(&eff_db, Some(&table), Privilege::Select)?;
+            check_table_lock_read(&self.sql, t.tenant_id, &eff_db, &table)?;
             if let Some(meta) = state.cat.global.get_cached(&t.tenant_slug, &eff_db, &table)
                 && meta.schema.partition.is_some()
             {
-                t.check_privilege(&eff_db, Some(&table), Privilege::Select)?;
                 let next_ai = if meta.schema.has_visible_auto_increment() {
                     let sql_eng = self
                         .sql
@@ -647,6 +852,13 @@ impl DistributedQuery for NativeQueries {
         if state.cat.global.is_empty_fast() {
             return Ok(None);
         }
+        // CD-14 & CD-15: Enforce `Privilege::Select` and `table_locks.check(..., false)` on ALL
+        // referenced relations BEFORE `select_cache` lookup, `classify_native_dispatch`, or
+        // `select_cache` insertion.
+        for (db, tbl) in referenced_tables_from_stmt(&opts.database, &parsed.statements[0]) {
+            t.check_privilege(&db, Some(&tbl), Privilege::Select)?;
+            check_table_lock_read(&self.sql, t.tenant_id, &db, &tbl)?;
+        }
         let cache_key = (!params.is_empty() && raw.len() <= MAX_CACHED_SELECT_SQL_BYTES)
             .then(|| (t.tenant_id, opts.database.to_ascii_lowercase(), state.cat.version, raw.to_owned()));
         if let Some(ref key) = cache_key
@@ -660,6 +872,10 @@ impl DistributedQuery for NativeQueries {
                 .get()
                 .and_then(Weak::upgrade)
                 .ok_or(DbError::WriterFenced)?;
+            sql_eng
+                .catalog()
+                .table_locks
+                .check(t.tenant_id, &tmpl.db, &tmpl.table, false)?;
             let ts = state.snap.ts;
             let rt = Arc::new(DistributedRuntime {
                 sql: sql_eng,
@@ -697,6 +913,10 @@ impl DistributedQuery for NativeQueries {
                 } => {
                     let plan = *plan;
                     let precompiled_select = precompiled_select.map(|b| *b);
+                    for (db, name) in plan.referenced_tables() {
+                        t.check_privilege(&db, Some(&name), Privilege::Select)?;
+                        check_table_lock_read(&self.sql, t.tenant_id, &db, &name)?;
+                    }
                     if let Some(ref key) = cache_key
                         && !self.select_cache.contains_key(key)
                         && let DistributedPlan::DistributedSelect { meta, sl, .. } = &plan
@@ -723,9 +943,6 @@ impl DistributedQuery for NativeQueries {
                 }
                 NativeDispatchDecision::SingleCellPassthrough { .. } => return Ok(None),
             };
-        for (db, name) in plan.referenced_tables() {
-            t.check_privilege(&db, Some(&name), Privilege::Select)?;
-        }
         let sql = self
             .sql
             .get()
@@ -1852,5 +2069,134 @@ mod tests {
             vec!["p0_a", "p0_b", "p1", "pmax"],
             "SHOW PARTITIONS must hide Retired placements and iterate in logical range order"
         );
+    }
+
+    #[test]
+    fn cd14_preauth_blocks_schema_oracle_and_internal_gidx_in_explain_distributed() {
+        use simpledb_common::RbacGrant;
+
+        let g = make_global_with_orders();
+        // Restricted user with SELECT ONLY on `public.allowed` (zero privileges on `default.*`).
+        let mut restricted = TenantContext::default_tenant();
+        restricted.enforce_rbac = true;
+        restricted.grants = vec![RbacGrant {
+            database: "public".into(),
+            table: "allowed".into(),
+            privileges: vec![Privilege::Select],
+        }];
+
+        // 1. Existing partitioned table, nonexistent column -> MUST return Forbidden (NOT ColumnNotFound!).
+        let err_col = explain_distributed_output(
+            &restricted,
+            "default",
+            "SELECT nonexistent_probe_col FROM orders",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_col, DbError::Forbidden(_)),
+            "CD-14: missing column probe on restricted table must fail with Forbidden, got {err_col:?}"
+        );
+
+        // 2. Unpartitioned / nonexistent table -> MUST also return Forbidden (not 200 SingleCellPassthrough!).
+        let err_unpart = explain_distributed_output(
+            &restricted,
+            "default",
+            "SELECT * FROM unpartitioned_secret",
+            &[],
+            &g,
+            100,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_unpart, DbError::Forbidden(_)),
+            "CD-14: restricted EXPLAIN DISTRIBUTED must not leak SingleCellPassthrough, got {err_unpart:?}"
+        );
+
+        // 3. Even full-admin tenant cannot bypass `__gidx_*` guard via EXPLAIN DISTRIBUTED!
+        let admin = TenantContext::default_tenant();
+        for gidx_sql in [
+            "SELECT * FROM __gidx_10_idx",
+            "SHOW PARTITIONS FROM __gidx_10_idx",
+            "SHOW CREATE TABLE __gidx_10_idx",
+        ] {
+            let err_gidx = explain_distributed_output(&admin, "default", gidx_sql, &[], &g, 100)
+                .unwrap_err();
+            assert!(
+                matches!(err_gidx, DbError::Forbidden(_)),
+                "CD-14: `{gidx_sql}` must be blocked with Forbidden, got {err_gidx:?}"
+            );
+        }
+
+        // 4. CTE aliases do not falsely trigger Forbidden for authorized users.
+        let mut orders_reader = TenantContext::default_tenant();
+        orders_reader.enforce_rbac = true;
+        orders_reader.grants = vec![RbacGrant {
+            database: "default".into(),
+            table: "orders".into(),
+            privileges: vec![Privilege::Select],
+        }];
+        let cte_res = explain_distributed_output(
+            &orders_reader,
+            "default",
+            "WITH recent AS (SELECT id FROM orders) SELECT * FROM recent",
+            &[],
+            &g,
+            100,
+        );
+        assert!(cte_res.is_ok(), "CTE alias must not be misidentified as unauthorized table: {cte_res:?}");
+    }
+
+    #[tokio::test]
+    async fn cd15_table_locks_write_blocks_partitioned_read_helper() {
+        use simpledb_catalog::txn::{LockMode, TxnManager};
+        use simpledb_catalog::{CatalogManager, TenantRegistry};
+        use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+        use simpledb_storage::PrimaryStorage;
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = PrimaryStorage::open(StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs {
+                root: tmp.path().to_string_lossy().into(),
+            },
+            group_commit_interval_ms: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let cat = CatalogManager::new(storage.clone());
+        let tenants = TenantRegistry::new(storage.clone());
+        let txn = TxnManager::new("c1", TxnConfig::default(), storage.clone());
+        let sql = SqlEngine::new(storage, txn, cat.clone(), tenants, 4096, 500);
+        let slot: OnceLock<Weak<SqlEngine>> = OnceLock::new();
+        slot.set(Arc::downgrade(&sql)).unwrap();
+
+        // Acquire EXCLUSIVE (WRITE) table lock for session A.
+        let sess_a = Uuid::new_v4();
+        let mut locked = BTreeMap::new();
+        locked.insert("orders".to_owned(), LockMode::Exclusive);
+        cat.table_locks
+            .install(
+                sess_a,
+                1,
+                "default",
+                locked,
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+
+        // Session B (outside session A's lock context) MUST be blocked by check_table_lock_read!
+        let err = check_table_lock_read(&slot, 1, "default", "orders").unwrap_err();
+        assert!(
+            matches!(err, DbError::LockWaitTimeout),
+            "CD-15: WRITE table lock must reject concurrent partitioned reads, got {err:?}"
+        );
+
+        // Unlocking restores read access.
+        cat.table_locks.release(sess_a);
+        check_table_lock_read(&slot, 1, "default", "orders").unwrap();
     }
 }
