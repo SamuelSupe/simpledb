@@ -772,6 +772,7 @@ pub fn authorize_trigger_statements(
     Ok(())
 }
 
+#[inline(never)]
 pub fn fire_triggers<'a>(
     ctx: &'a ExecCtx<'a>,
     tx: &'a mut simpledb_txn::Transaction,
@@ -838,6 +839,7 @@ pub fn fire_triggers<'a>(
     })
 }
 
+#[inline(never)]
 fn exec_trigger_stmts<'a, 'b>(
     ctx: &'b ExecCtx<'a>,
     ch: &'b ExecCtx<'b>,
@@ -876,7 +878,8 @@ fn exec_trigger_stmts<'a, 'b>(
     })
 }
 
-async fn exec_trigger_if<'a, 'b>(
+#[inline(never)]
+fn exec_trigger_if<'a, 'b>(
     ctx: &'b ExecCtx<'a>,
     ch: &'b ExecCtx<'b>,
     tx: &'b mut simpledb_txn::Transaction,
@@ -884,38 +887,40 @@ async fn exec_trigger_if<'a, 'b>(
     old_row: Option<&'b Row>,
     new_row: Option<&'b mut Row>,
     if_stmt: &'b IfStatement,
-) -> DbResult<()> {
-    let cond = if_stmt
-        .if_block
-        .condition
-        .as_ref()
-        .ok_or_else(|| E::SyntaxError("IF statement missing condition".into()))?;
-    if eval_trigger_expr(schema, cond, old_row, new_row.as_deref())?.as_bool() == Some(true) {
-        return exec_trigger_stmts(
-            ctx,
-            ch,
-            tx,
-            schema,
-            old_row,
-            new_row,
-            if_stmt.if_block.statements(),
-        )
-        .await;
-    }
-    for eb in &if_stmt.elseif_blocks {
-        let econd = eb
+) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'b>> {
+    Box::pin(async move {
+        let cond = if_stmt
+            .if_block
             .condition
             .as_ref()
-            .ok_or_else(|| E::SyntaxError("ELSEIF statement missing condition".into()))?;
-        if eval_trigger_expr(schema, econd, old_row, new_row.as_deref())?.as_bool() == Some(true) {
-            return exec_trigger_stmts(ctx, ch, tx, schema, old_row, new_row, eb.statements()).await;
-        }
-    }
-    if let Some(else_blk) = &if_stmt.else_block {
-        return exec_trigger_stmts(ctx, ch, tx, schema, old_row, new_row, else_blk.statements())
+            .ok_or_else(|| E::SyntaxError("IF statement missing condition".into()))?;
+        if eval_trigger_expr(schema, cond, old_row, new_row.as_deref())?.as_bool() == Some(true) {
+            return exec_trigger_stmts(
+                ctx,
+                ch,
+                tx,
+                schema,
+                old_row,
+                new_row,
+                if_stmt.if_block.statements(),
+            )
             .await;
-    }
-    Ok(())
+        }
+        for eb in &if_stmt.elseif_blocks {
+            let econd = eb
+                .condition
+                .as_ref()
+                .ok_or_else(|| E::SyntaxError("ELSEIF statement missing condition".into()))?;
+            if eval_trigger_expr(schema, econd, old_row, new_row.as_deref())?.as_bool() == Some(true) {
+                return exec_trigger_stmts(ctx, ch, tx, schema, old_row, new_row, eb.statements()).await;
+            }
+        }
+        if let Some(else_blk) = &if_stmt.else_block {
+            return exec_trigger_stmts(ctx, ch, tx, schema, old_row, new_row, else_blk.statements())
+                .await;
+        }
+        Ok(())
+    })
 }
 
 fn exec_trigger_signal(

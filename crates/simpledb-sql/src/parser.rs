@@ -1974,7 +1974,8 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> => {
     };
     g!(r out.extended.is_some() || out.extra_command.is_some() => Ok(out));
     let (sql_no_part, pc, epc) = extract_partition_clause_extended(sql)?;
-    let (rw, hint, dml_ignore) = preprocess_extended_mysql(&sql_no_part)?; let (mut stmts, ms) = (parse_sql(&rw)?, out.max_execution_time_ms);
+    let (rw, hint, dml_ignore) = preprocess_extended_mysql(&sql_no_part)?;
+    let (mut stmts, ms) = (parse_sql_ext(&rw, crate::expr::no_backslash_escapes())?, out.max_execution_time_ms);
     stmts.iter_mut().try_for_each(norm_stmt)?; out.max_execution_time_ms = ms.or_else(|| extract_max_execution_time_hint(&rw));
     (out.statements, out.inverted_index_hint, out.dml_ignore, out.partition_clause, out.extended_partition) = (stmts, hint, dml_ignore, pc, epc);
     Ok(out)

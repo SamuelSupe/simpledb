@@ -247,6 +247,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteTimeoutIo<
 async fn serve_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     io: S, app: Router, mut sd: watch::Receiver<bool>, lbl: &str, peer: std::net::SocketAddr,
 ) {
+    // F-04: Attach verified TCP peer address to both HTTP and TLS connections so
+    // `CallerTrust` and `ConnectInfo<SocketAddr>` observe the real client IP.
+    let app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
     let mut b = HyperAutoBuilder::new(TokioExecutor::new()); b.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
     b.http2().timer(TokioTimer::new()).adaptive_window(true).keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10)).max_concurrent_streams(1024);

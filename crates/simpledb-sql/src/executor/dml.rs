@@ -124,9 +124,41 @@ pub(super) fn rewrite_default_fn(expr: &mut E, schema: &Schema, alias: Option<&s
 pub(super) type TrigKind = (TriggerTiming, TriggerEvent);
 #[derive(Clone, Copy)]
 pub(super) struct RowMut<'a>(pub(super) &'a Ctx<'a>, pub(super) &'a Schema);
-impl RowMut<'_> {
-    async fn trig(self, t: &mut Tx, k: TrigKind, o: Option<&Row>, n: Option<&mut Row>) -> Res<()> {
-        fire_triggers(self.0, t, self.1, k.0, k.1, o, n).await
+impl<'a> RowMut<'a> {
+    #[inline(never)]
+    fn trig<'b>(self, t: &'b mut Tx, k: TrigKind, o: Option<&'b Row>, n: Option<&'b mut Row>) -> BoxFut<'b, Res<()>>
+    where
+        'a: 'b,
+    {
+        fire_triggers(self.0, t, self.1, k.0, k.1, o, n)
+    }
+    #[inline(never)]
+    fn duplicate_row_boxed<'b>(
+        self,
+        tx: &'b Tx,
+        rows: (&'b Row, &'b Row),
+        targets: &'b [usize],
+        assigns: &'b [Assignment],
+        insert_alias: Option<&'b sqlparser::ast::InsertAliases>,
+        ctes: &'b CteMap,
+    ) -> BoxFut<'b, Res<Row>>
+    where
+        'a: 'b,
+    {
+        Box::pin(self.duplicate_row(tx, rows, targets, assigns, insert_alias, ctes))
+    }
+    #[inline(never)]
+    fn commit_upd_boxed<'b>(
+        self,
+        tx: &'b mut Tx,
+        epk: &'b [u8],
+        old: RowCells,
+        nr: &'b mut Row,
+    ) -> BoxFut<'b, Res<Option<u64>>>
+    where
+        'a: 'b,
+    {
+        Box::pin(self.commit_upd(tx, epk, old, nr))
     }
     fn refresh_ts(self, old: &[D], new: &mut [D], assigned: impl Fn(usize) -> bool) {
         if old == new { return; }
@@ -259,7 +291,8 @@ afns! {
         Ok(Out { columns, rows, ..Out::affected(aff, lid, tx.read_ts) })
     }
     pub(super) async fn execute_insert(ctx: &Ctx<'_>, tx: &mut Tx, ins: Insert) -> Res<Out> {
-        Box::pin(execute_insert_with_ctes(ctx, tx, ins, &CteMap::new())).await
+        let empty = CteMap::new();
+        execute_insert_with_ctes_boxed(ctx, tx, ins, &empty).await
     }
     pub(super) async fn execute_insert_with_ctes(ctx: &Ctx<'_>, tx: &mut Tx, ins: Insert, ctes: &CteMap) -> Res<Out> {
         let orig_ctx = ctx; let TableObject::TableName(ref tn_obj) = ins.table else { return Err(unsup!("INSERT target {}", ins.table)); };
@@ -367,7 +400,7 @@ afns! {
                         out
                     }
                 }
-                _ => { exec_query((orig_ctx, Some(tx), ctes), *src).await?.out.rows }
+                _ => { exec_insert_query_boxed(orig_ctx, tx, ctes, *src).await? }
             };
             (targets, raw_rows)
         };
@@ -386,8 +419,8 @@ afns! {
                 targets, replace: replace_into, ignore: ignore_errs, returning: returning.is_some(),
                 on_dup: on_dup.as_deref(), alias: insert_alias.as_ref(),
             };
-            let res = plan.execute(orig_ctx, tx, ctx.database, &schema, raw_rows, ctes).await?;
-            return finish_dml(ctx, tx, &schema, (None, returning, res)).await;
+            let res = temp_insert_execute_boxed(plan, orig_ctx, tx, ctx.database, &schema, raw_rows, ctes).await?;
+            return finish_dml_boxed(ctx, tx, &schema, (None, returning, res)).await;
         }
         let (rm, want_ret, sp) = (RowMut(ctx, &schema), returning.is_some(), tx.savepoint());
         let conditional = plain_insert && !schema.has_implicit_rowid
@@ -560,17 +593,17 @@ afns! {
                     } {
                         let assigns = on_dup.as_ref().ok_or_else(|| DbError::DuplicateKey("PRIMARY".into()))?;
                         let (oc, or) = ctx.dec_cells(Some(tx), &schema, &cpk, &old_raw).await?;
-                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row(tx, (&or, &row), &targets, assigns, insert_alias.as_ref(), ctes).await?;
+                        let mut upd = RowMut(orig_ctx, &schema).duplicate_row_boxed(tx, (&or, &row), &targets, assigns, insert_alias.as_ref(), ctes).await?;
                         if !schema.has_triggers && upd == or {
                             return Ok((0, 0, (None, None), want_ret.then_some(upd)));
                         }
                         let orig_or = or.clone();
-                        let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
+                        let d = rm.commit_upd_boxed(tx, &cpk, (oc, or), &mut upd).await?;
                         let changed = d.is_some() && upd != orig_or;
                         return Ok((u64::from(changed) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
                     } else if pre_epk.is_none() { validate_insert_row(&schema, &row, &prov_tmpl)?; }
-                    let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
-                    validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
+                    let d = write_row_and_indexes_boxed(ctx, tx, &schema, &row, None, pre_epk.as_deref()).await?.max(0) as u64;
+                    validate_child_foreign_keys_boxed(ctx, tx, &schema, &row).await?;
                     rm.trig(tx, (TriggerTiming::After, TriggerEvent::Insert), None, Some(&mut row)).await?;
                     Ok((row_aff + 1, d, ids, want_ret.then_some(row)))
                 }.await; match row_res {
@@ -586,8 +619,68 @@ afns! {
             }
             if wb > 0 { ctx.check_storage_quota(wb)?; }
             Ok((aff, first_gen.or(last_exp), ret_rows))
-        }.await; let (a, lid, rr) = finish_sp(tx, sp, res)?; finish_dml(ctx, tx, &schema, (None, returning, (rr, a, lid))).await
+        }.await; let (a, lid, rr) = finish_sp(tx, sp, res)?; finish_dml_boxed(ctx, tx, &schema, (None, returning, (rr, a, lid))).await
     }
+}
+#[inline(never)]
+fn execute_insert_with_ctes_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: &'a mut Tx,
+    ins: Insert,
+    ctes: &'a CteMap,
+) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_insert_with_ctes(ctx, tx, ins, ctes))
+}
+#[inline(never)]
+fn exec_insert_query_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: &'a mut Tx,
+    ctes: &'a CteMap,
+    src: Query,
+) -> BoxFut<'a, Res<Vec<Row>>> {
+    Box::pin(async move { Ok(exec_query((ctx, Some(tx), ctes), src).await?.out.rows) })
+}
+type TempInsertOut = (Vec<Row>, u64, Option<u64>);
+#[inline(never)]
+fn temp_insert_execute_boxed<'a>(
+    plan: temp::InsertPlan<'a>,
+    orig_ctx: &'a Ctx<'a>,
+    tx: &'a mut Tx,
+    db: &'a str,
+    schema: &'a Schema,
+    raw_rows: Vec<Vec<D>>,
+    ctes: &'a CteMap,
+) -> BoxFut<'a, Res<TempInsertOut>> {
+    Box::pin(async move { plan.execute(orig_ctx, tx, db, schema, raw_rows, ctes).await })
+}
+#[inline(never)]
+fn write_row_and_indexes_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: &'a mut Tx,
+    schema: &'a Schema,
+    row: &'a Row,
+    old: Option<(&'a Row, &'a [simpledb_common::codec::StoredCell])>,
+    pre: Option<&'a [u8]>,
+) -> BoxFut<'a, Res<i64>> {
+    Box::pin(write_row_and_indexes_with_epk(ctx, tx, schema, row, old, pre))
+}
+#[inline(never)]
+fn validate_child_foreign_keys_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: &'a mut Tx,
+    schema: &'a Schema,
+    row: &'a Row,
+) -> BoxFut<'a, Res<()>> {
+    Box::pin(validate_child_foreign_keys(ctx, tx, schema, row))
+}
+#[inline(never)]
+fn finish_dml_boxed<'a>(
+    ctx: &'a Ctx<'a>,
+    tx: &'a Tx,
+    s: &'a ArcSchema,
+    r: DmlRet<'a>,
+) -> BoxFut<'a, Res<Out>> {
+    Box::pin(finish_dml(ctx, tx, s, r))
 }
 pub(super) fn snapshot_tx_for_dml(tx: &Tx) -> Tx {
     let mut c = Tx::new(tx.tx_id, tx.tenant_id, tx.read_ts, tx.isolation, true, std::time::Duration::from_secs(1)); c.stmt_read_ts = tx.stmt_read_ts;

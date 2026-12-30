@@ -105,6 +105,7 @@ async fn remote_group_commit_replay_and_read_barrier() {
         .unwrap();
     };
     ready().await;
+    let record_key = simpledb_common::codec::encode_row_key_from_pk_bytes(7, 1, b"record");
     let input = BatchCommand {
         request: Uuid::new_v4(),
         tenant: 7,
@@ -115,7 +116,7 @@ async fn remote_group_commit_replay_and_read_barrier() {
         timestamp: 123,
         unix_ms: 42,
         writes: vec![WriteOp::Put {
-            key: "record".into(),
+            key: record_key.clone(),
             value: "first".into(),
         }],
     };
@@ -166,7 +167,7 @@ async fn remote_group_commit_replay_and_read_barrier() {
         .read_group(
             2,
             DataRead::Point {
-                key: "record".into(),
+                key: record_key,
                 ts: None,
             },
         )

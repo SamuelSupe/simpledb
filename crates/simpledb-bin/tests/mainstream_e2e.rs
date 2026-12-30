@@ -101,13 +101,17 @@ async fn test_full_mainstream_production_e2e_over_router_cluster() {
     .await.unwrap(); let rurl = primary.url(); let http = reqwest::Client::new();
     let (st, h, _) = req_json(&http, reqwest::Method::GET, &format!("{rurl}/v1/health"), None, None, None, &[], None).await;
     assert_eq!(st, 200); assert_eq!(h["status"], json!("ok"));
-    // 1. Control plane: UI, OpenAPI, Docs, Metrics, OIDC public config
+    // 1. Control plane: UI, OpenAPI, Docs, Metrics (fail-closed auth), OIDC public config
     for (path, expected_substr) in [
-        ("/ui", "<html"), ("/ui/", "<html"), ("/v1/docs", "Swagger"), ("/v1/openapi.json", "\"openapi\""), ("/v1/metrics", "simpledb_"),
+        ("/ui", "<html"), ("/ui/", "<html"), ("/v1/docs", "Swagger"), ("/v1/openapi.json", "\"openapi\""),
     ] {
         let resp = http.get(format!("{rurl}{path}")).send().await.unwrap(); assert_eq!(resp.status(), 200, "GET {path} failed");
         let body = resp.text().await.unwrap(); assert!(body.contains(expected_substr), "GET {path} missing {expected_substr}");
     }
+    assert_eq!(http.get(format!("{rurl}/v1/metrics")).send().await.unwrap().status(), 401);
+    let m_resp = http.get(format!("{rurl}/v1/metrics")).header("authorization", format!("Bearer {admin_tok}")).send().await.unwrap();
+    assert_eq!(m_resp.status(), 200, "authenticated GET /v1/metrics failed");
+    assert!(m_resp.text().await.unwrap().contains("simpledb_"), "GET /v1/metrics missing simpledb_");
     let (st, oidc_pub, _) = req_json(&http, reqwest::Method::GET, &format!("{rurl}/v1/auth/oidc/config"), None, None, None, &[], None).await;
     assert_eq!(st, 200); assert_eq!(oidc_pub["enabled"], json!(true));
     // 2. Multi-tenant provisioning + custom RBAC role + OIDC JWT principal + /v1/auth/me

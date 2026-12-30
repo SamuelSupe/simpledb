@@ -31,8 +31,8 @@ use simpledb_common::{
     RbacRole, TenantContext, TenantId, TenantStatus, TxId, TxToken, config::*,
 };
 use simpledb_sql::engine::IdemEnvelope;
-use simpledb_sql::parser::{MAX_BATCH_STATEMENTS, split_sql_statements};
-use simpledb_sql::{ExecutionOutput, QueryQos, QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
+use simpledb_sql::parser::{MAX_BATCH_STATEMENTS, split_sql_statements_ext};
+use simpledb_sql::{ExecutionOutput, QueryQos, QueryRequestOpts, SqlEngine, StatementKind, classify_sql_ext};
 use simpledb_storage::{PrimaryStorage, StorageEngine};
 use simpledb_txn::TxnManager;
 use std::net::SocketAddr;
@@ -79,7 +79,6 @@ structs! {
         pub metrics_auth_token: Option<String>, pub max_prometheus_groups: usize,
         pub max_query_body_bytes: usize, pub max_compressed_body_bytes: usize,
         pub max_ingress_body_bytes: usize, pub ingress_body_bytes: Arc<AtomicUsize>,
-        pub(crate) session_no_bs: Arc<DashMap<Uuid, bool>>,
         pub diagnostics: Arc<DiagnosticsStore>, pub otel: OtelTracer,
         pub shutting_down: Arc<AtomicBool>, pub idem_locks: Arc<IdemLockMap>,
         pub dump_sessions: Arc<DumpSessionManager>, pub shutdown_rx: watch::Receiver<bool>,
@@ -92,8 +91,6 @@ structs! {
 
 /// F-04: Optional peer address + mTLS client-certificate trust extractor for gating
 /// `x-db-client-host` / `x-db-conn-id` overrides.
-// SECFIX_HOOK(F-04): attach `axum::extract::ConnectInfo(peer)` in `tls.rs::serve_axum_with_optional_tls`
-// so TCP peer IPs are automatically populated on every live HTTP/TLS connection.
 #[derive(Clone, Copy, Debug, Default)]
 struct CallerTrust {
     peer: Option<SocketAddr>,
@@ -819,7 +816,7 @@ fns! {
         let max_groups = std::env::var("SIMPLEDB_MAX_PROMETHEUS_GROUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
         let diagnostics = DiagnosticsStore::new_with_sink(diag, audit);
         let _ = rt.sql.statement_stats.set(diagnostics.clone());
-        AppState { native_identity: None, native_cluster: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), metrics_auth_token: None, max_prometheus_groups: max_groups, max_query_body_bytes: QUERY_BODY_LIMIT, max_compressed_body_bytes: COMPRESSED_WIRE_LIMIT, max_ingress_body_bytes: DEFAULT_MAX_INGRESS_BODY_BYTES, ingress_body_bytes: Default::default(), session_no_bs: Default::default(), diagnostics, otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
+        AppState { native_identity: None, native_cluster: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), metrics_auth_token: None, max_prometheus_groups: max_groups, max_query_body_bytes: QUERY_BODY_LIMIT, max_compressed_body_bytes: COMPRESSED_WIRE_LIMIT, max_ingress_body_bytes: DEFAULT_MAX_INGRESS_BODY_BYTES, ingress_body_bytes: Default::default(), diagnostics, otel, shutting_down: Default::default(), idem_locks: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, detached_ops: Default::default() }
     }
     fn wrap_idem(h: &str, b: Value, tx_receipt_id: Option<String>) -> Bytes {
         let envelope = IdemEnvelope { h: h.into(), b, script_step: false };
@@ -1136,58 +1133,59 @@ impl Drop for PiggybackTxGuard {
 /// F-05: Bit mask for `NO_BACKSLASH_ESCAPES` matching `simpledb_sql::session::MODE_NO_BACKSLASH_ESCAPES`.
 const MODE_NO_BACKSLASH_ESCAPES: u32 = 1 << 17;
 
-fn sql_mode_enables_no_bs(mode: &str) -> bool {
-    mode.split(',')
-        .any(|p| p.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+fn session_has_no_bs(rt: &NodeRuntime, tid: TenantId, h: &HeaderMap) -> Result<bool, ApiError> {
+    Ok(rt.sql.session_no_backslash_escapes(tid, sql_session_hdr(h)?))
 }
-fn contains_ascii_ci(hay: &str, needle: &[u8]) -> bool {
-    hay.as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+
+#[inline(never)]
+fn exec_sql_with_idem_boxed<'a>(
+    sql_eng: &'a SqlEngine,
+    tenant: &'a TenantContext,
+    opts: QueryRequestOpts,
+    sql: &'a str,
+    params: &'a [simpledb_common::Datum],
+    fmt: Option<QueryIdemFmt>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
+    Box::pin(sql_eng.execute_with_idem(tenant, opts, sql, params, fmt))
 }
-fn session_has_no_bs(s: &AppState, rt: &NodeRuntime, h: &HeaderMap) -> Result<bool, ApiError> {
-    let Some(sid) = sql_session_hdr(h)? else {
-        return Ok(false);
-    };
-    if !rt.sql.sessions.has_session(sid) {
-        s.session_no_bs.remove(&sid);
-        return Ok(false);
-    }
-    Ok(s.session_no_bs.get(&sid).is_some_and(|v| *v))
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_create_index_online_boxed<'a>(
+    sql_eng: &'a SqlEngine,
+    tenant: &'a TenantContext,
+    db: &'a str,
+    sql: &'a str,
+    async_ddl: bool,
+    timeout_ms: Option<u64>,
+    fmt: Option<QueryIdemFmt>,
+    tx_receipt_id: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
+    Box::pin(sql_eng.execute_create_index_online_with_receipt(
+        tenant,
+        db,
+        sql,
+        async_ddl,
+        timeout_ms,
+        fmt,
+        tx_receipt_id,
+    ))
 }
-async fn classify_with_session_mode<T>(no_bs: bool, f: impl FnOnce() -> T) -> T {
-    // SECFIX_HOOK(F-05): once `simpledb-sql` exposes `Sessions::has_no_backslash_escapes`,
-    // `split_sql_statements_ext`, and `classify_sql_ext`, read `rt.sql.sessions.has_no_backslash_escapes`
-    // directly and call `split_sql_statements_ext` / `classify_sql_ext` (dropping `session_no_bs`).
-    if no_bs {
-        simpledb_sql::session::scope_sql_mode_flags(MODE_NO_BACKSLASH_ESCAPES, async move { f() }).await
-    } else {
-        f()
-    }
-}
-async fn refresh_session_no_bs_if_needed(
-    s: &AppState,
-    rt: &NodeRuntime,
-    ten: &TenantContext,
-    sid: Option<Uuid>,
-    db: &str,
-    sql: &str,
-) {
-    let Some(sid) = sid else { return };
-    if !contains_ascii_ci(sql, b"sql_mode") {
-        return;
-    }
-    let opts = QueryRequestOpts {
-        session_id: Some(sid),
-        database: db.to_owned(),
-        require_read_only: true,
-        ..QueryRequestOpts::default()
-    };
-    if let Ok(out) = rt.sql.execute(ten, opts, "SHOW VARIABLES LIKE 'sql_mode'", &[]).await
-        && let Some(mode) = out.rows.first().and_then(|r| r.get(1)).and_then(|d| d.as_str())
-    {
-        s.session_no_bs.insert(sid, sql_mode_enables_no_bs(mode));
-    }
+
+#[inline(never)]
+fn exec_sql_script_boxed<'a>(
+    sql_eng: &'a SqlEngine,
+    tenant: &'a TenantContext,
+    opts: QueryRequestOpts,
+    parts: &'a [&'a str],
+    params: &'a [simpledb_common::Datum],
+    idem_hash: Option<&'a str>,
+    out: &'a mut ExecutionOutput,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<()>> + Send + 'a>> {
+    Box::pin(simpledb_storage::engine::MULTI_STMT.scope(
+        (),
+        sql_eng.execute_script(tenant, opts, parts, params, idem_hash, out),
+    ))
 }
 
 afns! {
@@ -1200,10 +1198,11 @@ afns! {
             s.max_query_body_bytes,
             IngressMemGuard::for_tenant(&s, &pre.rt, &pre.tenant),
         ).await { Ok(r) => r, Err(r) => return Ok(r) };
-        let no_bs = session_has_no_bs(&s, &pre.rt, &h)?;
-        let (parts, base_kind) = classify_with_session_mode(no_bs, || -> DbResult<_> {
-            Ok((split_sql_statements(&req.sql)?, classify_sql(&req.sql)))
-        }).await?;
+        let no_bs = session_has_no_bs(&pre.rt, pre.tenant.tenant_id, &h)?;
+        let (parts, base_kind) = (
+            split_sql_statements_ext(&req.sql, no_bs)?,
+            classify_sql_ext(&req.sql, no_bs),
+        );
         let wait = resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn);
         TenantReq::wait_lsn(&s, &mut pre, wait, &h).await?;
         let (kind, qcost) = if let Some(p) = &parts { (base_kind, Some(p.len() as u32)) } else {
@@ -1238,7 +1237,6 @@ afns! {
         let client_tx_pub = client_tx_pair.as_ref().map(|(p, _)| p.clone());
         let client_tx_store = client_tx_pair.map(|(_, st)| st);
         opts.tx_receipt_id = client_tx_store;
-        let explicit_sid = had_explicit_session.then_some(opts.session_id).flatten();
         if let Some(parts) = parts {
             let tm = tr.rt.sql.txn_manager();
             // SRV-P0-1: Pre-check `script:0:{ik}` hash before running any prefix statement.
@@ -1246,25 +1244,21 @@ afns! {
                 return Err(ApiError(sem_err("Idempotency-Key reused with different request payload or privileges")));
             }
             let mut out = ExecutionOutput::empty_ok(0);
-            let res = simpledb_storage::engine::MULTI_STMT
-                .scope(
-                    (),
-                    tr.rt.sql.execute_script(
-                        &tr.tenant,
-                        opts,
-                        &parts,
-                        &req.params,
-                        ik_pair.as_ref().map(|(_, h)| h.as_str()),
-                        &mut out,
-                    ),
-                )
-                .await;
+            let res = exec_sql_script_boxed(
+                &tr.rt.sql,
+                &tr.tenant,
+                opts,
+                &parts,
+                &req.params,
+                ik_pair.as_ref().map(|(_, h)| h.as_str()),
+                &mut out,
+            )
+            .await;
             let (mut cur_db, mut rows) = (db.as_str(), 0u64); for (&stmt, r) in parts.iter().zip(&out.results) {
                 when!(r.executed_ddl => tr.audit_ddl(&s, cur_db, stmt)); if let Some(ndb) = &r.new_database { cur_db = ndb; }
                 rows += r.rows.len() as u64;
             }
             if let Err(err) = res { return Ok(tr.err_resp_sql(&s, ("simpledb.query", "/v1/query"), (&db, &req.sql), err, out.lsn, Some(out.results.len() + 1))); }
-            refresh_session_no_bs_if_needed(&s, &tr.rt, &tr.tenant, explicit_sid, cur_db, &req.sql).await;
             let lsn = out.lsn;
             let bin_mode = query_bin_mode(&h);
             // SRV-P0-1: Persist whole-script `IdemEnvelope { script_step: false }` under root `ik`.
@@ -1304,11 +1298,11 @@ afns! {
         }
         let fmt = make_query_idem_fmt(ik_pair, tr.rt.role, &client_tx_pub);
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && !had_explicit_session && tr.rt.sql.is_create_index_sql(&req.sql) {
-            drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_receipt(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
-        } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
-        if res.is_ok() {
-            refresh_session_no_bs_if_needed(&s, &tr.rt, &tr.tenant, explicit_sid, &db, &req.sql).await;
-        }
+            drop(tr._wgate.take());
+            exec_create_index_online_boxed(&tr.rt.sql, &tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt, opts.tx_receipt_id).await
+        } else {
+            exec_sql_with_idem_boxed(&tr.rt.sql, &tr.tenant, opts, &req.sql, &req.params, fmt).await
+        };
         let bin_mode = query_bin_mode(&h);
         let pb_tok = match (&res, piggyback_tx) {
             (Ok(_), Some(guard)) => guard.disarm(),
@@ -1336,12 +1330,9 @@ afns! {
             IngressMemGuard::for_tenant(&s, &pre.rt, &pre.tenant),
         ).await { Ok(r) => r, Err(r) => return Ok(r) };
         check_batch_len(req.queries.len(), "query batch")?;
-        let no_bs = session_has_no_bs(&s, &pre.rt, &h)?;
-        let (has_w, has_p) = classify_with_session_mode(no_bs, || {
-            let has_w = req.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Write | StatementKind::Ddl));
-            let has_p = !has_w && req.queries.iter().any(|q| classify_sql(&q.sql) == StatementKind::Prepared);
-            (has_w, has_p)
-        }).await;
+        let no_bs = session_has_no_bs(&pre.rt, pre.tenant.tenant_id, &h)?;
+        let has_w = req.queries.iter().any(|q| matches!(classify_sql_ext(&q.sql, no_bs), StatementKind::Write | StatementKind::Ddl));
+        let has_p = !has_w && req.queries.iter().any(|q| classify_sql_ext(&q.sql, no_bs) == StatementKind::Prepared);
         let as_of = req.as_of_lsn.or_else(|| extract_u64_header(&h, HDR_AS_OF_LSN));
         let (min_req, qcost) = (resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), Some(req.queries.len().max(1) as u32));
         TenantReq::wait_lsn(&s, &mut pre, min_req, &h).await?; let is_w = if has_p {
@@ -1356,14 +1347,12 @@ afns! {
         let tmo = extract_u64_header(&h, HDR_TIMEOUT_MS).filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)); let now = Instant::now();
         let timeout = Duration::from_millis(tmo); let dl = now.checked_add(timeout).unwrap_or(now);
         let qos = QueryQos::new_with_global(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget());
-        let mut saw_sql_mode = false;
         let run: DbResult<()> = simpledb_storage::engine::MULTI_STMT.scope((), async {
             for q in req.queries {
                 let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
                 bail_if!(rem == 0, DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
                 let opts = mk_batch_qopts(sess_id, db.clone(), dur, min_req, as_of, Some(rem), !tr.is_write);
                 let out = tr.rt.sql.execute_with_idem(&tr.tenant, opts, &q.sql, &q.params, None).await?;
-                if had_explicit_session && contains_ascii_ci(&q.sql, b"sql_mode") { saw_sql_mode = true; }
                 qos.try_alloc(rows_mem_bytes(&out.rows, 64))?; when!(out.executed_ddl => tr.audit_ddl(&s, &db, &q.sql));
                 if let Some(ref ndb) = out.new_database { db = ndb.clone(); }
                 (lsn, rows) = (lsn.max(out.lsn), rows + out.rows.len() as u64); results.push(QueryResponse::from_output(out, tr.rt.role, 0.0));
@@ -1373,9 +1362,6 @@ afns! {
             }
             Ok(())
         }).await; if let Err(e) = run { return Ok(tr.stmt_err(&s, "simpledb.query_batch", e, lsn, None)); }
-        if saw_sql_mode {
-            refresh_session_no_bs_if_needed(&s, &tr.rt, &tr.tenant, sess_id, &db, "sql_mode").await;
-        }
         let (lbl, ms) = (format!("<batch {} queries>", results.len()), tr.exec_ms()); let body = mk_qbatch_resp(results, lsn, tr.rt.role, ms);
         Ok(tr.finish_ok(&s, ("simpledb.query_batch", "/v1/query/batch"), (&db, &lbl), (rows, lsn), body))
     }
@@ -1388,8 +1374,8 @@ afns! {
             s.max_query_body_bytes,
             IngressMemGuard::for_tenant(&s, &pre.rt, &pre.tenant),
         ).await { Ok(r) => r, Err(r) => return Ok(r) };
-        let no_bs = session_has_no_bs(&s, &pre.rt, &h)?;
-        let base = classify_with_session_mode(no_bs, || classify_sql(&req.sql)).await;
+        let no_bs = session_has_no_bs(&pre.rt, pre.tenant.tenant_id, &h)?;
+        let base = classify_sql_ext(&req.sql, no_bs);
         TenantReq::wait_lsn(&s, &mut pre, resolve_wait_lsn(&h, req.min_lsn, req.as_of_lsn), &h).await?;
         let kind = if base == StatementKind::Prepared { pre.rt.sql.resolve_sql_exec_kind(&pre.tenant, &req.sql) } else { base };
         let mut tr = TenantReq::finalize(&s, pre, (matches!(kind, StatementKind::Write | StatementKind::Ddl), Some(1), false)).await?;
@@ -1398,7 +1384,6 @@ afns! {
         let had_explicit_session = opts.session_id.is_some();
         enforce_session_header_trust(&mut sess_hdrs, caller, &tr.tenant, tr.used_signed, had_explicit_session);
         let ephem_sess = apply_or_open_session_headers(&tr.rt, &tr.tenant, &mut opts.session_id, &sess_hdrs)?;
-        let explicit_sid = had_explicit_session.then_some(opts.session_id).flatten();
         let role = tr.rt.role;
         // Phase 1.4: True backpressured streaming scan (O(1) peak memory, low TTFB) + BytesMut zero-copy NDJSON.
         if !is_w && ik_pair.is_none() {
@@ -1433,7 +1418,6 @@ afns! {
         let out = match tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp_sql(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), e, 0, None)),
         }; drop(ephem_sess);
-        refresh_session_no_bs_if_needed(&s, &tr.rt, &tr.tenant, explicit_sid, &db, &req.sql).await;
         when!(out.executed_ddl || kind == StatementKind::Ddl => tr.audit_ddl(&s, &db, &req.sql));
         let (hdr, rc, lsn, rows) = (encode_stream_hdr_parts(&out.columns, out.lsn, role, out.rows_affected), out.rows.len() as u64, out.lsn, out.rows);
         let sqos = QueryQos::new_with_global(&tr.tenant, Duration::ZERO, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget());
@@ -1693,7 +1677,6 @@ async fn handle_session_config(State(s): SState, caller: CallerTrust, h: HeaderM
     let trusted = is_trusted_session_header_caller(caller, &tr.tenant, tr.used_signed);
     if let Some(ref mode) = req.sql_mode {
         tr.rt.sql.sessions.set_mode(&tr.tenant, id, mode)?;
-        s.session_no_bs.insert(id, sql_mode_enables_no_bs(mode));
     }
     if let Some(ref tz) = req.time_zone {
         tr.rt.sql.sessions.set_time_zone(&tr.tenant, id, tz)?;
@@ -1736,9 +1719,8 @@ async fn handle_session_config(State(s): SState, caller: CallerTrust, h: HeaderM
     Ok(tr.ok_resp(Json(json!({"ok": true, "session_id": id})).into_response(), tr.rt.sql.storage().visible_lsn()))
 }
 tenant_ep! {
-    close_sql_session(None, Path(id): Path<Uuid>) -> |s, _h, tr| {
+    close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| {
         tr.rt.sql.close_session(&tr.tenant, id)?;
-        s.session_no_bs.remove(&id);
         StatusCode::NO_CONTENT.into_response()
     }
     handle_list_prepared(Some(1)) -> |_s, h, tr| {
@@ -1759,7 +1741,7 @@ tenant_ep! {
         ).await { Ok(r) => r, Err(r) => return Ok(r) };
         let db = extract_database(&h, req.database.as_deref());
         let sess_id = sql_session_hdr(&h)?;
-        let no_bs = session_has_no_bs(&s, &tr.rt, &h)?;
+        let no_bs = tr.rt.sql.session_no_backslash_escapes(tr.tenant.tenant_id, sess_id);
         let tx_id = opt_tx_id(&s, &tr.rt, &tr.tenant, &h, None)?;
         let desc = match describe_prepared_sql(&tr.rt, &tr.tenant, &db, sess_id, tx_id, &req.sql, no_bs).await {
             Ok(d) => d,
@@ -1776,7 +1758,15 @@ tenant_ep! {
                 columns: desc.columns,
             }
         } else {
-            let info = match tr.rt.sql.prepare_statement_for_session(&tr.tenant, sess_id, &db, req.name, &req.sql) {
+            let prep_res = if no_bs {
+                simpledb_sql::session::scope_sql_mode_flags(MODE_NO_BACKSLASH_ESCAPES, async {
+                    tr.rt.sql.prepare_statement_for_session(&tr.tenant, sess_id, &db, req.name, &req.sql)
+                })
+                .await
+            } else {
+                tr.rt.sql.prepare_statement_for_session(&tr.tenant, sess_id, &db, req.name, &req.sql)
+            };
+            let info = match prep_res {
                 Ok(i) => i,
                 Err(e) => return Ok(tr.err_resp(&s, "simpledb.prepare", e)),
             };
@@ -1878,7 +1868,6 @@ admin_ep! {
             rt.sql.cancel_tenant_index_jobs(m.tenant_id); rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
             let _freeze = rt.sql.txn_manager().freeze_tenant_writes(m.tenant_id).await; rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
             s.dump_sessions.close_tenant_sessions(&rt, m.tenant_id).await; rt.sql.remove_tenant_sessions(m.tenant_id);
-            s.session_no_bs.retain(|id, _| rt.sql.sessions.has_session(*id));
         }
         s.audit_admin("tenant.update", Some(slug.clone()), &slug, detail); Json(tenant_summary(&rt, &m)).into_response()
     }
@@ -1889,7 +1878,6 @@ admin_ep! {
         let tid = rt.sql.tenants().delete_tenant(&slug).await?;
         drop(_freeze); // SRV-P1-4: Release `_freeze` before `remove_tenant_state`.
         s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); s.diagnostics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid); s.idem_locks.retain(|(t, _), _| *t != tid);
-        s.session_no_bs.retain(|id, _| rt.sql.sessions.has_session(*id));
         s.audit_admin("tenant.delete", Some(slug.clone()), &slug, format!("tenant_id={tid}"));
         Json(json!({"deleted": true, "tenant_id": tid, "slug": slug})).into_response()
     }
@@ -2087,9 +2075,6 @@ pub_ep! {
         } else if s.auth_cfg.auth_enabled || s.oidc.is_some() {
             // F-10: Fail closed when auth/OIDC is enabled and `metrics_auth_token` is unset:
             // require `admin_token` or an OIDC admin JWT instead of serving metrics unauthenticated.
-            // SECFIX_HOOK(F-10): update `crates/simpledb-bin/tests/security_observability_e2e.rs`
-            // (lines 166, 190, 193) and `crates/simpledb-bin/tests/mainstream_e2e.rs` (line 106)
-            // to send `Authorization: Bearer <admin_token>` when scraping `/v1/metrics` with `auth_enabled: true`.
             let admin_ok = match_secret(s.auth_cfg.admin_token.as_deref(), tok);
             if !admin_ok {
                 let mut oidc_err: Option<ApiError> = None;
@@ -2852,14 +2837,14 @@ async fn describe_prepared_sql(
     let fut = rt
         .sql
         .describe_prepared_sql_with_tx(tenant, db, sql, session_id, tx_id);
-    // SECFIX_HOOK(F-05): scope NO_BACKSLASH_ESCAPES around prepare description too so
-    // `SimpleDbDialect` sees the session mode once `simpledb-sql` wires it in Wave 2/3.
+    // F-05: Scope NO_BACKSLASH_ESCAPES around prepare description so `SimpleDbDialect`
+    // honors the session sql_mode while tokenizing and binding the statement.
     let (param_count, columns) = if no_bs {
         simpledb_sql::session::scope_sql_mode_flags(MODE_NO_BACKSLASH_ESCAPES, fut).await?
     } else {
         fut.await?
     };
-    let kind = classify_with_session_mode(no_bs, || classify_sql(sql)).await;
+    let kind = classify_sql_ext(sql, no_bs);
     Ok(PreparedDesc {
         param_count,
         statement_kind: stmt_kind_str(kind),

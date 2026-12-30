@@ -345,7 +345,6 @@ fns! {
                                 prev_live = live;
                             }
                             rt.sql.sessions.reap_expired();
-                            state.session_no_bs.retain(|id, _| rt.sql.sessions.has_session(*id));
                         }
                     }
                 }

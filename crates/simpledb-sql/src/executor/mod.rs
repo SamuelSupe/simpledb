@@ -858,14 +858,61 @@ afns! {
 fn exec_stmt_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, stmt: Stmt) -> BoxFut<'a, Res<Out>> {
     Box::pin(exec_stmt(ctx, tx, stmt))
 }
+#[inline(never)]
+fn exec_query_root_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, q: Query) -> BoxFut<'a, Res<Out>> {
+    Box::pin(async move {
+        let empty = CteMap::new();
+        Ok(exec_query((ctx, tx, &empty), q).await?.out)
+    })
+}
+#[inline(never)]
+fn execute_create_table_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, ct: CreateTable) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_create_table(ctx, tx, ct))
+}
+#[inline(never)]
+fn execute_create_index_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, ci: CreateIndex) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_create_index(ctx, tx, ci))
+}
+#[inline(never)]
+fn execute_extended_command_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, cmd: ExtendedCommand) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_extended_command(ctx, tx, cmd))
+}
+#[inline(never)]
+fn execute_analyze_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, an: Analyze) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_analyze(ctx, tx, an))
+}
+#[inline(never)]
+fn execute_explain_boxed<'a>(ctx: &'a Ctx<'a>, tx: OptMutTx<'a>, fmt: ExplainFmt, stmt: Stmt) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_explain(ctx, tx, fmt, stmt))
+}
+#[inline(never)]
+fn execute_drop_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, d: DropArgs) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_drop(ctx, tx, d))
+}
+#[inline(never)]
+fn execute_alter_table_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, tbl: &'a str, ops: Vec<Ato>) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_alter_table(ctx, tx, tbl, ops))
+}
+#[inline(never)]
+fn execute_insert_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, ins: Insert) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_insert(ctx, tx, ins))
+}
+#[inline(never)]
+fn execute_update_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, u: Update) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_update(ctx, tx, u))
+}
+#[inline(never)]
+fn execute_delete_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, del: Delete) -> BoxFut<'a, Res<Out>> {
+    Box::pin(execute_delete(ctx, tx, del))
+}
+#[inline(never)]
 pub fn execute_statement<'a>(
     ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, mut stmt: Statement, params: &'a [Datum],
 ) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
     Box::pin(async move {
         bind_params(&mut stmt, params, &mut 0)?;
         if let Stmt::Query(q) = stmt {
-            let empty = CteMap::new();
-            return Ok(exec_query((ctx, tx, &empty), *q).await?.out);
+            return exec_query_root_boxed(ctx, tx, *q).await;
         }
         exec_stmt_boxed(ctx, tx, stmt).await
     })
@@ -1028,7 +1075,7 @@ afns! {
                     }
                 }
             }
-            Stmt::Analyze(an) => execute_analyze(ctx, tx, an).await, Stmt::Explain { analyze, format, statement, .. } => {
+            Stmt::Analyze(an) => execute_analyze_boxed(ctx, tx, an).await, Stmt::Explain { analyze, format, statement, .. } => {
                 let fmt = if analyze {
                     ExplainFmt::Analyze
                 } else if let Some(ref f) = format {
@@ -1037,13 +1084,13 @@ afns! {
                     else if u.contains("TREE") { ExplainFmt::Tree }
                     else { ExplainFmt::Traditional }
                 } else { ExplainFmt::Traditional };
-                Box::pin(execute_explain(ctx, tx, fmt, *statement)).await
+                execute_explain_boxed(ctx, tx, fmt, *statement).await
             }
             Stmt::Set(set_stmt) => execute_set_statement(set_stmt, ro_lsn).await,
             Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0, ro_lsn),
             Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1, ro_lsn),
             Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2, ro_lsn),
-            Stmt::Query(q) => Ok(Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?.out), Stmt::Truncate(tr) => {
+            Stmt::Query(q) => exec_query_root_boxed(ctx, tx, *q).await, Stmt::Truncate(tr) => {
                 let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
                 if let Some(result) = crate::session::truncate_temp_table(tx, &db, &name) {
                     result?;
@@ -1059,7 +1106,7 @@ afns! {
                 let (tx, dbn) = (need_tx(tx)?, object_name_last(&db_name)); ctx.priv_check(&dbn, None, P::Ddl)?;
                 ctx.catalog.create_database(ctx.tid(), &dbn, if_not_exists, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
             }
-            Stmt::CreateTable(ct) => Box::pin(execute_create_table(ctx, need_tx(tx)?, ct)).await, Stmt::CreateView(cv) => {
+            Stmt::CreateTable(ct) => execute_create_table_boxed(ctx, need_tx(tx)?, ct).await, Stmt::CreateView(cv) => {
                 let tx = need_tx(tx)?; let (eff_db, name) = ctx.res_priv(&cv.name, P::Ddl)?;
                 // Explicitly reject WITH [CASCADED|LOCAL] CHECK OPTION instead of silently ignoring.
                 let opt_slice = match &cv.options {
@@ -1122,7 +1169,7 @@ afns! {
                 ctx.priv_check(&eff_db, None, P::Ddl)?; ctx.catalog.drop_trigger(ctx.tid(), &eff_db, &tr_name, dt.if_exists, tx, ctx.lock_mgr).await?;
                 Ok(Out::empty_ok(tx.read_ts))
             }
-            Stmt::CreateIndex(ci) => execute_create_index(ctx, need_tx(tx)?, ci).await,
+            Stmt::CreateIndex(ci) => execute_create_index_boxed(ctx, need_tx(tx)?, ci).await,
             Stmt::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
                 let tx = need_tx(tx)?; let (eff_db, old_name) = resolve_db_and_table(ctx.database, &name)?;
                 ctx.can_see_db(&eff_db)?;
@@ -1139,7 +1186,7 @@ afns! {
                 };
                 let cmd = ExtendedCommand::RenameIndex {
                     database: Some(eff_db.into_owned()), table, old_name, new_name: object_name_last(&index_name),
-                }; execute_extended_command(ctx, Some(tx), cmd).await
+                }; execute_extended_command_boxed(ctx, Some(tx), cmd).await
             }
             Stmt::RenameTable(renames) => {
                 let tx = need_tx(tx)?; for r in renames {
@@ -1152,15 +1199,15 @@ afns! {
                 Ok(Out::empty_ok(tx.read_ts))
             }
             Stmt::Drop { object_type, if_exists, names, table, temporary, .. } => {
-                Box::pin(execute_drop(ctx, need_tx(tx)?, (object_type, if_exists, names, table, temporary))).await
+                execute_drop_boxed(ctx, need_tx(tx)?, (object_type, if_exists, names, table, temporary)).await
             }
             Stmt::AlterTable(at) => {
                 let tx = need_tx(tx)?; let (eff_db, tname) = resolve_db_and_table(ctx.database, &at.name)?;
-                check_not_internal_gidx(&tname)?; Box::pin(execute_alter_table(&ctx.with_db(&eff_db), tx, &tname, at.operations)).await
+                check_not_internal_gidx(&tname)?; execute_alter_table_boxed(&ctx.with_db(&eff_db), tx, &tname, at.operations).await
             }
-            Stmt::Insert(ins) => Box::pin(execute_insert(ctx, need_tx(tx)?, ins)).await,
-            Stmt::Update(u) => Box::pin(execute_update(ctx, need_tx(tx)?, u)).await,
-            Stmt::Delete(del) => Box::pin(execute_delete(ctx, need_tx(tx)?, del)).await, other => Err(unsup!("unsupported SQL statement: {other}")),
+            Stmt::Insert(ins) => execute_insert_boxed(ctx, need_tx(tx)?, ins).await,
+            Stmt::Update(u) => execute_update_boxed(ctx, need_tx(tx)?, u).await,
+            Stmt::Delete(del) => execute_delete_boxed(ctx, need_tx(tx)?, del).await, other => Err(unsup!("unsupported SQL statement: {other}")),
         }
     }
 }

@@ -533,15 +533,22 @@ async fn f05_proxy_no_backslash_escapes_multi_stmt_gate_and_prepare() {
         "expected read-only rejection message, got: {e_ro:?}"
     );
 
+    // 2b. Real `simpledb-server` `/v1/prepare` honors `NO_BACKSLASH_ESCAPES` via `SimpleDbDialect`
+    //     so `SELECT '\', ?` prepares cleanly with 2 result columns and 1 live `?` placeholder.
+    let (_real_sid, real_ncols, real_nparams) = c.prepare("SELECT '\\', ?").await.unwrap();
+    assert_eq!(
+        (real_ncols, real_nparams),
+        (2, 1),
+        "F-05: real simpledb-server /v1/prepare must honor NO_BACKSLASH_ESCAPES"
+    );
+
     drop(c);
     proxy.shutdown().await;
     primary.shutdown().await;
 
     // 3. COM_STMT_PREPARE + COM_STMT_EXECUTE on `SELECT '\', ?` + proxy write routing under NO_BACKSLASH_ESCAPES:
-    //    Mock upstream returns 404 on `/v1/prepare` so proxy exercises `validate_prepared_sql_ext`
-    //    and `count_placeholders_ext(&single, no_bs)` end-to-end over the MySQL binary protocol!
-    //    (SECFIX_HOOK(F-05): real `simpledb-server` `/v1/prepare` also scopes `MODE_NO_BACKSLASH_ESCAPES`
-    //    and will accept `SELECT '\', ?` once `simpledb-sql`'s `SimpleDbDialect` merges in Wave 3.)
+    //    Mock upstream returns 404 on `/v1/prepare` so proxy also exercises its local fallback
+    //    `validate_prepared_sql_ext` and `count_placeholders_ext(&single, no_bs)` end-to-end.
     let seen_params: Arc<std::sync::Mutex<Vec<simpledb_common::Datum>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_read_pref: Arc<std::sync::Mutex<Option<String>>> =

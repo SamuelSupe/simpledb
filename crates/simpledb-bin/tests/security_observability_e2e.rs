@@ -163,7 +163,8 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
         .iter().filter_map(|e| e["action"].as_str()).collect();
     assert!(actions.contains(&"auth.admin")); assert!(actions.contains(&"auth.tenant"));
     assert!(actions.contains(&"tenant.create")); assert!(actions.contains(&"ddl.execute")); assert!(actions.contains(&"txn.kill"));
-    let prom = client.get(format!("{url}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(client.get(format!("{url}/v1/metrics")).send().await.unwrap().status(), 401);
+    let prom = client.get(format!("{url}/v1/metrics")).header("authorization", "Bearer adm-secret").send().await.unwrap().text().await.unwrap();
     assert!(prom.contains("simpledb_slow_queries_total{")); assert!(prom.contains("simpledb_deadlocks_total{"));
     assert!(prom.contains("simpledb_auth_failures_total{")); assert!(prom.contains("simpledb_held_locks{"));
     // 7. Enforce hard storage quota (512B), compact, COLD RESTART Primary, verify quota STILL enforced!
@@ -187,10 +188,10 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
         .json(&json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (4, 400, ?)", "params": [big_note]})).send().await.unwrap();
     assert_eq!(over.status().as_u16(), 507);
     // Deleting tenant must purge its in-memory Prometheus metric series & quota state!
-    let prom_before_del = client.get(format!("{url2}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+    let prom_before_del = client.get(format!("{url2}/v1/metrics")).header("authorization", "Bearer adm-secret").send().await.unwrap().text().await.unwrap();
     assert!(prom_before_del.contains(r#"tenant="quota_t""#));
     assert_eq!(client.delete(format!("{url2}/v1/admin/tenants/quota_t")).header("authorization", "Bearer adm-secret").send().await.unwrap().status(), 200);
-    let prom_after_del = client.get(format!("{url2}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+    let prom_after_del = client.get(format!("{url2}/v1/metrics")).header("authorization", "Bearer adm-secret").send().await.unwrap().text().await.unwrap();
     assert!(!prom_after_del.contains(r#"tenant="quota_t""#), "deleted tenant metrics must be cleaned up"); primary2.shutdown().await;
 }
 

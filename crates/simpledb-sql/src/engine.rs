@@ -442,7 +442,9 @@ impl SqlEngine {
         }
     }; @s fn parse_cached(sql: &str) -> DbResult<Arc<CachedPlan>> => {
         const MAX_CACHED_PLAN_SQL_BYTES: usize = 16_384;
-        if sql.len() > MAX_CACHED_PLAN_SQL_BYTES { return Ok(cached_plan(crate::parser::parse_mysql_sql(sql)?)); }
+        if sql.len() > MAX_CACHED_PLAN_SQL_BYTES || crate::expr::no_backslash_escapes() {
+            return Ok(cached_plan(crate::parser::parse_mysql_sql(sql)?));
+        }
         let id = self.cfg.0; let hit = TLS_PLAN_CACHE.with(|c| { c.borrow().iter().find(|x| x.0 == id && x.1.as_ref() == sql).map(|x| x.2.clone()) });
         if let Some(p) = hit { self.plans.hits.fetch_add(1, Relaxed); return Ok(p); }
         let plan = if let Some(p) = self.plans.cache.get(sql) { self.plans.hits.fetch_add(1, Relaxed); p } else {
