@@ -200,3 +200,187 @@ async fn cat1_corrupt_partition_json_propagates_corruption_and_stats_timeout_con
     assert!(matches!(stats_res, Err(DbError::LockWaitTimeout)));
     assert!(elapsed < Duration::from_secs(1), "must honor configured 40ms timeout, took {elapsed:?}");
 }
+
+#[tokio::test]
+async fn cd12_multinode_jpath_allocation_serializes_via_shared_seq_and_refreshes_on_miss() {
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use simpledb_catalog::encode_jpath_seq_key;
+    use simpledb_common::{Durability, Lsn, TenantId};
+    use simpledb_storage::{StorageEngine, StorageMetricsSnapshot, WriteOp};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// Multi-frontend mock storage simulating two SQL nodes sharing one Data shard:
+    /// - `sequence_epoch()` returns `Some(1)` (never bumped on jpath commits, matching Native Multi-Raft)
+    /// - Optionally injects a one-shot MVCC `WriteConflict` when a batch writes `jpath_seq/`
+    ///   to prove `get_or_alloc_path_ids_batch` commits `jpath_seq/` and retries cleanly.
+    struct MultiFrontendEngine {
+        inner: Arc<PrimaryStorage>,
+        inject_seq_conflict: AtomicBool,
+        seq_writes_seen: AtomicU64,
+        seq_key: Bytes,
+    }
+
+    #[async_trait]
+    impl StorageEngine for MultiFrontendEngine {
+        fn sequence_epoch(&self) -> Option<u64> { Some(1) }
+        fn visible_lsn(&self) -> Lsn { self.inner.visible_lsn() }
+        fn writer_epoch(&self) -> u64 { self.inner.writer_epoch() }
+        fn is_read_only(&self) -> bool { self.inner.is_read_only() }
+        fn cluster_meta_epoch(&self) -> u64 { 1 }
+        fn catalog_meta_epoch(&self) -> u64 { 1 }
+        fn catalog_meta_lsn(&self) -> Lsn { 0 }
+        fn tenant_catalog_meta(&self, _tid: TenantId) -> (u64, Lsn) { (1, 0) }
+        async fn commit_batch(&self, tid: TenantId, ops: Vec<WriteOp>, dur: Durability) -> simpledb_common::DbResult<Lsn> {
+            let writes_seq = ops.iter().any(|op| op.key() == &self.seq_key);
+            if writes_seq {
+                self.seq_writes_seen.fetch_add(1, Ordering::AcqRel);
+                if self.inject_seq_conflict.swap(false, Ordering::AcqRel) {
+                    return Err(DbError::WriteConflict("simulated concurrent jpath_seq conflict".into()));
+                }
+            }
+            self.inner.commit_batch(tid, ops, dur).await
+        }
+        async fn get_raw_with_ts(&self, uk: &[u8], ts: Lsn) -> simpledb_common::DbResult<Option<(Lsn, Bytes)>> {
+            self.inner.get_raw_with_ts(uk, ts).await
+        }
+        async fn get_latest_commit_ts(&self, uk: &[u8], ts: Lsn) -> simpledb_common::DbResult<Option<Lsn>> {
+            self.inner.get_latest_commit_ts(uk, ts).await
+        }
+        async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> simpledb_common::DbResult<Vec<(Bytes, Bytes)>> {
+            self.inner.scan_raw(s, e, ts).await
+        }
+        async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> simpledb_common::DbResult<Vec<(Bytes, Option<Bytes>)>> {
+            self.inner.scan_changes_since(s, e, a, u).await
+        }
+        async fn scan_changes_since_page(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn, n: usize, b: usize) -> simpledb_common::DbResult<(Vec<(Bytes, Option<Bytes>)>, bool)> {
+            self.inner.scan_changes_since_page(s, e, a, u, n, b).await
+        }
+        async fn wait_for_lsn(&self, min_lsn: Lsn, timeout: Duration) -> simpledb_common::DbResult<Lsn> {
+            self.inner.wait_for_lsn(min_lsn, timeout).await
+        }
+        fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
+            self.inner.metrics_snapshot()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = PrimaryStorage::open(StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let seq_key = encode_jpath_seq_key(1, 10, 1);
+    let eng = Arc::new(MultiFrontendEngine {
+        inner: inner.clone(),
+        inject_seq_conflict: AtomicBool::new(false),
+        seq_writes_seen: AtomicU64::new(0),
+        seq_key: seq_key.clone(),
+    });
+    let node1 = CatalogManager::new(eng.clone());
+    let node2 = CatalogManager::new(eng.clone());
+
+    // 1. Both nodes warm their local cache with $.common (epoch stays 1 on both nodes).
+    let p_common_1 = node1.get_or_alloc_path_ids_batch(1, 10, 1, &["$.common"]).await.unwrap();
+    let p_common_2 = node2.get_or_alloc_path_ids_batch(1, 10, 1, &["$.common"]).await.unwrap();
+    assert_eq!(p_common_1, p_common_2);
+    assert!(eng.seq_writes_seen.load(Ordering::Acquire) >= 1, "jpath_seq key must be committed");
+
+    // 2. Node 1 allocates $.alpha; epoch does NOT bump.
+    let p_alpha_1 = node1.get_or_alloc_path_ids_batch(1, 10, 1, &["$.alpha"]).await.unwrap()[0];
+
+    // 3. Node 2 misses locally on $.beta (with a simulated MVCC WriteConflict on jpath_seq) ->
+    //    must refresh from storage, see $.alpha, retry on WriteConflict, and allocate a DISTINCT PathId!
+    eng.inject_seq_conflict.store(true, Ordering::Release);
+    let p_beta_2 = node2.get_or_alloc_path_ids_batch(1, 10, 1, &["$.beta"]).await.unwrap()[0];
+    assert_ne!(p_alpha_1, p_beta_2, "CD-12: cross-node PathId collision between $.alpha and $.beta!");
+
+    // 4. Node 2 later sees $.alpha -> must return Node 1's existing PathId without overwriting it!
+    let p_alpha_2 = node2.get_or_alloc_path_ids_batch(1, 10, 1, &["$.alpha"]).await.unwrap()[0];
+    assert_eq!(p_alpha_1, p_alpha_2, "CD-12: Node 2 must not overwrite Node 1's $.alpha PathId");
+}
+
+#[tokio::test]
+async fn cd13_oidc_deleted_or_emptied_rbac_role_fails_closed_and_preserves_ceiling() {
+    use simpledb_common::{Privilege, RbacGrant, RbacRole, TenantContext};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = PrimaryStorage::open(StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tenants = TenantRegistry::new(engine);
+    tenants.bootstrap().await.unwrap();
+    let _ = tenants.create_tenant("corp".into(), None).await.unwrap();
+    let meta = tenants
+        .upsert_rbac_role(
+            "corp",
+            RbacRole {
+                name: "custom_writer".into(),
+                grants: vec![RbacGrant {
+                    database: "*".into(),
+                    table: "*".into(),
+                    privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Authenticate OIDC user holding custom role `custom_writer`, and attach a privilege_ceiling.
+    let mut ctx = tenants
+        .authenticate_jwt_principal(
+            "corp",
+            "alice".into(),
+            vec!["custom_writer".into()],
+            vec![],
+            "readonly",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx.role, ApiKeyRole::ReadWrite);
+    assert!(!ctx.grants.is_empty());
+
+    let mut ceiling = TenantContext::default_tenant();
+    ceiling.tenant_id = meta.tenant_id;
+    ceiling.enforce_rbac = true;
+    ceiling.grants = vec![RbacGrant {
+        database: "sales".into(),
+        table: "*".into(),
+        privileges: vec![Privilege::Select],
+    }];
+    ctx = ctx.with_privilege_ceiling(ceiling);
+
+    // Case 1: Custom role `custom_writer` still exists -> revalidation preserves Write + privilege_ceiling.
+    let live_ok = tenants.revalidate_live_context(&meta, &ctx).unwrap();
+    assert_eq!(live_ok.role, ApiKeyRole::ReadWrite);
+    assert!(live_ok.privilege_ceiling.is_some(), "CD-13: privilege_ceiling must be preserved");
+    assert!(live_ok.check_privilege("hr", Some("salaries"), Privilege::Select).is_err());
+
+    // Case 2: Admin empties grants on `custom_writer` -> MUST fail closed to ReadOnly with empty grants!
+    let emptied_meta = tenants
+        .upsert_rbac_role("corp", RbacRole { name: "custom_writer".into(), grants: vec![] })
+        .await
+        .unwrap();
+    let reval_empty = tenants.revalidate_live_context(&emptied_meta, &ctx).unwrap();
+    assert_eq!(reval_empty.role, ApiKeyRole::ReadOnly, "CD-13: emptied OIDC role must become ReadOnly");
+    assert!(reval_empty.grants.is_empty(), "CD-13: emptied OIDC role must not retain stale grants");
+    assert!(reval_empty.check_privilege("sales", Some("t"), Privilege::Insert).is_err());
+    assert!(reval_empty.privilege_ceiling.is_some(), "CD-13: privilege_ceiling must be preserved");
+
+    // Case 3: Admin deletes `custom_writer` role -> MUST fail closed to ReadOnly with empty grants!
+    let deleted_meta = tenants.delete_rbac_role("corp", "custom_writer").await.unwrap();
+    let reval_del = tenants.revalidate_live_context(&deleted_meta, &ctx).unwrap();
+    assert_eq!(reval_del.role, ApiKeyRole::ReadOnly, "CD-13: deleted OIDC role must become ReadOnly");
+    assert!(reval_del.grants.is_empty(), "CD-13: deleted OIDC role must not restore stale grants");
+    assert!(reval_del.check_privilege("sales", Some("t"), Privilege::Select).is_err());
+    assert!(reval_del.privilege_ceiling.is_some());
+}

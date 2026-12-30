@@ -797,6 +797,17 @@ impl Directory {
                     return Ok(());
                 }
                 if j.cancel {
+                    // CD-17: Remove phantom joining node from `self.nodes` when cancelling a
+                    // stalled Join before any placement references it.
+                    if let Intent::Join(n) = &j.request.intent
+                        && j.completed.is_empty()
+                        && !self
+                            .placements
+                            .values()
+                            .any(|p| p.peers.values().any(|&node| node == n.id))
+                    {
+                        self.nodes.remove(&n.id);
+                    }
                     return {
                         j.phase = Phase::Cancelled;
                         Ok(())
@@ -1140,9 +1151,9 @@ mod tests {
             let req = Request {
                 job: join_id,
                 expected: image.layout.fleet.revision,
-                intent: Intent::Join(new_node),
+                intent: Intent::Join(new_node.clone()),
             };
-            image.schedule(&s, at, Command::Submit(req, resources)).unwrap();
+            image.schedule(&s, at, Command::Submit(req, resources.clone())).unwrap();
             assert_eq!(image.layout.fleet.current.as_ref().unwrap().phase, Phase::Joining);
             at.index += 1;
             let rev = image.layout.fleet.revision;
@@ -1155,6 +1166,22 @@ mod tests {
             }).unwrap();
             assert!(image.layout.fleet.current.is_none());
             assert_eq!(image.history[&join_id].phase, Phase::Cancelled);
+            // CD-17: Cancelled stalled Join must remove phantom node 5 from Directory.nodes
+            // and allow re-submitting a Join with the same node ID/host/store/endpoints.
+            assert!(
+                !image.layout.nodes.contains_key(&5),
+                "CD-17: cancelled stalled Join must not leak phantom node 5 in Directory.nodes"
+            );
+            image.layout.validate(&s).unwrap();
+            at.index += 1;
+            let retry_id = Uuid::new_v4();
+            let retry_req = Request {
+                job: retry_id,
+                expected: image.layout.fleet.revision,
+                intent: Intent::Join(new_node),
+            };
+            image.schedule(&s, at, Command::Submit(retry_req, resources)).unwrap();
+            assert!(image.layout.nodes.contains_key(&5));
         }
 
         // 2. Stalled Maintain in Phase::Quiescing can be cancelled and clears `fleet.current`.

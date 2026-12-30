@@ -708,3 +708,435 @@ async fn txn1_txn2_remote_downgrade_non_tokio_release_adaptive_reaper_and_receip
     );
     assert!(mgr.get_tx(1, tok.tx_id).await.is_err());
 }
+
+#[tokio::test]
+async fn cd04_cd05_cd06_cd07_cd08_distributed_lock_safety_regressions() {
+    use simpledb_common::{DbResult, Lsn, TenantId};
+    use simpledb_storage::{ElrReleaseFn, StorageEngine, StorageMetricsSnapshot, WriteOp};
+    use simpledb_txn::{DistributedLockClient, LockManager};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct SharedLeaderClient {
+        leader: Arc<LockManager>,
+        slow_release: Arc<AtomicBool>,
+        release_count: Arc<AtomicUsize>,
+    }
+    impl DistributedLockClient for SharedLeaderClient {
+        fn acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+            Box::pin(async move { self.leader.lock(tx_id, key, mode, timeout).await })
+        }
+        fn try_acquire<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            mode: LockMode,
+        ) -> Pin<Box<dyn Future<Output = DbResult<bool>> + Send + 'a>> {
+            Box::pin(async move { Ok(self.leader.try_lock(tx_id, key, mode)) })
+        }
+        fn release<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            keys: Vec<Bytes>,
+        ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.slow_release.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                self.release_count.fetch_add(1, Ordering::AcqRel);
+                self.leader.release_all(tx_id, &keys);
+                Ok(())
+            })
+        }
+        fn downgrade<'a>(
+            &'a self,
+            tx_id: simpledb_common::TxId,
+            key: Bytes,
+            to_mode: LockMode,
+        ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.leader.downgrade(tx_id, &key, to_mode);
+                Ok(())
+            })
+        }
+    }
+
+    // 1. CD-08: 3-way cross-node deadlock on same leader MUST be detected immediately (no local-before-remote hide)!
+    let leader = Arc::new(LockManager::new());
+    let slow_rel = Arc::new(AtomicBool::new(false));
+    let rel_cnt = Arc::new(AtomicUsize::new(0));
+    let mk_node = || {
+        Arc::new(LockManager::with_distributed(Arc::new(SharedLeaderClient {
+            leader: leader.clone(),
+            slow_release: slow_rel.clone(),
+            release_count: rel_cnt.clone(),
+        })))
+    };
+    let node_a = mk_node();
+    let node_b = mk_node();
+    let (t1, t2, t3) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let k1 = encode_row_key(1, 30, &[Datum::Int64(1)]);
+    let k2 = encode_row_key(1, 30, &[Datum::Int64(2)]);
+    let k3 = encode_row_key(1, 30, &[Datum::Int64(3)]);
+    node_a.lock(t1, k1.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    node_a.lock(t2, k2.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    node_b.lock(t3, k3.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+
+    // T1 (Node A) waits for K3 (held by T3 on Node B): T1 -> T3 on leader.
+    let na1 = node_a.clone();
+    let k3_1 = k3.clone();
+    let h1 = tokio::spawn(async move {
+        na1.lock(t1, k3_1, LockMode::Exclusive, Duration::from_secs(3)).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    // T2 (Node A) also waits for K3: with remote-first, T2 waits on leader (T2 -> T1 -> T3), NOT hidden locally!
+    let na2 = node_a.clone();
+    let k3_2 = k3.clone();
+    let h2 = tokio::spawn(async move {
+        na2.lock(t2, k3_2, LockMode::Exclusive, Duration::from_secs(3)).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    // T3 (Node B) requests K2 (held by T2): leader immediately detects cycle T3 -> T2 -> T1 -> T3!
+    let t0 = std::time::Instant::now();
+    let dl_err = node_b
+        .lock(t3, k2.clone(), LockMode::Exclusive, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dl_err, DbError::Deadlock),
+        "CD-08: 3-way cross-node deadlock must return Deadlock immediately, got {dl_err:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(1), "deadlock must not hang until timeout");
+    node_b.release_all_async(t3, std::slice::from_ref(&k3)).await;
+    h1.await.unwrap().unwrap();
+    node_a.release_all_async(t1, &[k1.clone(), k3.clone()]).await;
+    h2.await.unwrap().unwrap();
+    node_a.release_all_async(t2, &[k2.clone(), k3.clone()]).await;
+    assert_eq!(leader.held_entry_count(), 0);
+
+    // 2. CD-07: LockManager::downgrade rejects illegal Shared -> Exclusive upgrade!
+    let (s1, s2, s3) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let ks = encode_row_key(1, 30, &[Datum::Int64(50)]);
+    node_a.lock(s1, ks.clone(), LockMode::Shared, Duration::from_secs(1)).await.unwrap();
+    node_b.lock(s2, ks.clone(), LockMode::Shared, Duration::from_secs(1)).await.unwrap();
+    node_a.downgrade(s1, &ks, LockMode::Exclusive);
+    node_a.downgrade_async(s1, &ks, LockMode::Exclusive).await;
+    assert!(
+        node_b.try_lock_async(s3, ks.clone(), LockMode::Shared).await.unwrap(),
+        "CD-07: illegal downgrade(Exclusive) must NOT upgrade Shared holder"
+    );
+    node_a.release_all_async(s1, std::slice::from_ref(&ks)).await;
+    node_b.release_all_async(s2, std::slice::from_ref(&ks)).await;
+    node_b.release_all_async(s3, std::slice::from_ref(&ks)).await;
+    assert_eq!(leader.held_entry_count(), 0);
+
+    // 3. CD-06: Fire-and-forget synchronous `release_all` followed immediately by `lock` on same key
+    //    must serialize so the old release NEVER revokes the newly re-acquired lock!
+    slow_rel.store(true, Ordering::Release);
+    let tx_seq = uuid::Uuid::new_v4();
+    let tx_other = uuid::Uuid::new_v4();
+    let kr = encode_row_key(1, 30, &[Datum::Int64(60)]);
+    node_a.lock(tx_seq, kr.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    node_a.release_all(tx_seq, std::slice::from_ref(&kr));
+    node_a.lock(tx_seq, kr.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    // Wait past slow_release delay: tx_seq MUST still hold exclusive lock on leader!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !node_b.try_lock_async(tx_other, kr.clone(), LockMode::Exclusive).await.unwrap(),
+        "CD-06: delayed fire-and-forget release must never revoke re-acquired exclusive lock"
+    );
+    slow_rel.store(false, Ordering::Release);
+    node_a.release_all_async(tx_seq, std::slice::from_ref(&kr)).await;
+    assert_eq!(leader.held_entry_count(), 0);
+
+    // 4. CD-05: Cancelling `release_all_async` mid-remote-RPC immediately releases local locks
+    //    AND dispatches remote release on Drop!
+    slow_rel.store(true, Ordering::Release);
+    let tx_c = uuid::Uuid::new_v4();
+    let kc = encode_row_key(1, 30, &[Datum::Int64(70)]);
+    node_a.lock(tx_c, kc.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(15),
+        node_a.release_all_async(tx_c, std::slice::from_ref(&kc)),
+    )
+    .await;
+    assert_eq!(node_a.held_entry_count(), 0, "CD-05: local lock must be freed immediately even if remote RPC cancelled");
+    // Wait for Drop fallback remote release to complete.
+    let mut leader_cleared = false;
+    for _ in 0..30 {
+        if leader.held_entry_count() == 0 {
+            leader_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(leader_cleared, "CD-05: cancelled release_all_async must still release remote lock via Drop");
+    slow_rel.store(false, Ordering::Release);
+
+    // 5. CD-04 + CD-05 (ELR commit cancellation):
+    //    - `RemoteReleaseGuard` releases remote locks when commit future is cancelled AFTER `on_ord()`!
+    //    - `TxnManager::abort_lost_lease` fences active interactive tx so subsequent ops & commit return WriterFenced!
+    struct DistElrEngine {
+        inner: Arc<PrimaryStorage>,
+        leader: Arc<LockManager>,
+        ord_fired: Arc<Notify>,
+        block_after_ord: Arc<AtomicBool>,
+        remote_release_calls: Arc<AtomicUsize>,
+    }
+    impl StorageEngine for DistElrEngine {
+        fn has_distributed_row_locks(&self) -> bool { true }
+        fn acquire_distributed_row_lock<'life0, 'async_trait>(
+            &'life0 self,
+            tx_id: uuid::Uuid,
+            key: Bytes,
+            exclusive: bool,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mode = if exclusive { LockMode::Exclusive } else { LockMode::Shared };
+                self.leader.lock(tx_id, key, mode, timeout).await
+            })
+        }
+        fn try_acquire_distributed_row_lock<'life0, 'async_trait>(
+            &'life0 self,
+            tx_id: uuid::Uuid,
+            key: Bytes,
+            exclusive: bool,
+        ) -> Pin<Box<dyn Future<Output = DbResult<bool>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mode = if exclusive { LockMode::Exclusive } else { LockMode::Shared };
+                Ok(self.leader.try_lock(tx_id, key, mode))
+            })
+        }
+        fn release_distributed_row_locks<'life0, 'async_trait>(
+            &'life0 self,
+            tx_id: uuid::Uuid,
+            keys: Vec<Bytes>,
+        ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.remote_release_calls.fetch_add(1, Ordering::AcqRel);
+                if keys.is_empty() {
+                    let all_keys: Vec<Bytes> = self
+                        .leader
+                        .snapshot_diagnostics()
+                        .entries
+                        .into_iter()
+                        .filter(|e| e.holders.iter().any(|h| h.tx_id == tx_id))
+                        .filter_map(|e| hex::decode(&e.key_hex).ok().map(Bytes::from))
+                        .collect();
+                    self.leader.release_all(tx_id, &all_keys);
+                } else {
+                    self.leader.release_all(tx_id, &keys);
+                }
+                Ok(())
+            })
+        }
+        fn commit_batch_elr<'life0, 'async_trait>(
+            &'life0 self,
+            tid: TenantId,
+            ops: Vec<WriteOp>,
+            dur: Durability,
+            on_ordered: Option<ElrReleaseFn>,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Lsn>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if let Some(cb) = on_ordered {
+                    cb();
+                }
+                self.ord_fired.notify_waiters();
+                if self.block_after_ord.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                self.inner.commit_batch(tid, ops, dur).await
+            })
+        }
+        fn visible_lsn(&self) -> Lsn { self.inner.visible_lsn() }
+        fn writer_epoch(&self) -> u64 { self.inner.writer_epoch() }
+        fn is_read_only(&self) -> bool { self.inner.is_read_only() }
+        fn cluster_meta_epoch(&self) -> u64 { self.inner.cluster_meta_epoch() }
+        fn catalog_meta_epoch(&self) -> u64 { self.inner.catalog_meta_epoch() }
+        fn catalog_meta_lsn(&self) -> Lsn { self.inner.catalog_meta_lsn() }
+        fn commit_batch<'life0, 'async_trait>(
+            &'life0 self,
+            tid: TenantId,
+            ops: Vec<WriteOp>,
+            dur: Durability,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Lsn>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.commit_batch(tid, ops, dur)
+        }
+        fn get_raw_with_ts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            uk: &'life1 [u8],
+            ts: Lsn,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Option<(Lsn, Bytes)>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_raw_with_ts(uk, ts)
+        }
+        fn get_latest_commit_ts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            uk: &'life1 [u8],
+            ts: Lsn,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Option<Lsn>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_latest_commit_ts(uk, ts)
+        }
+        fn scan_raw<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            s: &'life1 [u8],
+            e: &'life2 [u8],
+            ts: Lsn,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Vec<(Bytes, Bytes)>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.scan_raw(s, e, ts)
+        }
+        fn scan_changes_since<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            s: &'life1 [u8],
+            e: &'life2 [u8],
+            a: Lsn,
+            u: Lsn,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Vec<(Bytes, Option<Bytes>)>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.scan_changes_since(s, e, a, u)
+        }
+        fn scan_changes_since_page<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            s: &'life1 [u8],
+            e: &'life2 [u8],
+            a: Lsn,
+            u: Lsn,
+            n: usize,
+            b: usize,
+        ) -> Pin<Box<dyn Future<Output = DbResult<(Vec<(Bytes, Option<Bytes>)>, bool)>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.scan_changes_since_page(s, e, a, u, n, b)
+        }
+        fn wait_for_lsn<'life0, 'async_trait>(
+            &'life0 self,
+            min_lsn: Lsn,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = DbResult<Lsn>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.wait_for_lsn(min_lsn, timeout)
+        }
+        fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
+            self.inner.metrics_snapshot()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = PrimaryStorage::open(StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let dist_leader = Arc::new(LockManager::new());
+    let ord_fired = Arc::new(Notify::new());
+    let block_after_ord = Arc::new(AtomicBool::new(true));
+    let remote_rel_calls = Arc::new(AtomicUsize::new(0));
+    let eng: Arc<dyn StorageEngine> = Arc::new(DistElrEngine {
+        inner,
+        leader: dist_leader.clone(),
+        ord_fired: ord_fired.clone(),
+        block_after_ord: block_after_ord.clone(),
+        remote_release_calls: remote_rel_calls.clone(),
+    });
+    let tm = TxnManager::new("cd05-cell", TxnConfig::default(), eng.clone());
+    let tenant = TenantContext::default_tenant();
+    let sc = tm.scoped_storage(1);
+    let k_elr = encode_row_key(1, 31, &[Datum::Int64(1)]);
+    let mut tx_elr = tm.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
+    tx_elr.put(tm.engine(), &sc, tm.lock_manager(), k_elr.clone(), Bytes::from_static(b"v1")).await.unwrap();
+    assert_eq!(dist_leader.held_entry_count(), 1);
+
+    // Spawn commit_ephemeral, wait for ELR `on_ord()` to empty local LockGuard, then ABORT future!
+    let tm_c = tm.clone();
+    let commit_task = tokio::spawn(async move {
+        tm_c.commit_ephemeral(tx_elr, Durability::Sync, None).await
+    });
+    ord_fired.notified().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    commit_task.abort();
+    let _ = commit_task.await;
+
+    // CD-05: RemoteReleaseGuard::drop MUST have dispatched remote release so leader clears k_elr!
+    let mut cleared = false;
+    for _ in 0..40 {
+        if dist_leader.held_entry_count() == 0 && remote_rel_calls.load(Ordering::Acquire) >= 1 {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(cleared, "CD-05: cancelling commit after ELR on_ord() must still release remote locks");
+
+    // CD-04: `TxnManager::abort_lost_lease` fences active interactive tx -> subsequent lock/commit returns WriterFenced!
+    block_after_ord.store(false, Ordering::Release);
+    let (tok, _) = tm.begin(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
+    {
+        let mut tx = tm.lock_tx(1, tok.tx_id).await.unwrap();
+        tx.acquire_lock(tm.lock_manager(), k_elr.clone(), LockMode::Exclusive).await.unwrap();
+    }
+    tm.abort_lost_lease(tok.tx_id);
+    assert!(tm.is_tx_fenced(tok.tx_id));
+    let commit_err = tm.commit(1, tok.tx_id, Durability::Sync, None).await.unwrap_err();
+    assert!(
+        matches!(commit_err, DbError::WriterFenced),
+        "CD-04: committing lost-lease transaction must return WriterFenced, got {commit_err:?}"
+    );
+}

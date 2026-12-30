@@ -166,6 +166,16 @@ impl Store {
     pub(super) fn lock_service(&self) -> Arc<locks::LeaderLockService> {
         self.lock_service.clone()
     }
+    /// CD-04: Wire `NativeLockCoordinator`'s lease-loss fencing hook into `TxnManager::abort_lost_lease`
+    /// so expired/evicted distributed row lock leases immediately abort active transactions.
+    pub(super) fn bind_txn_manager(&self, txn_mgr: &Arc<simpledb_catalog::txn::TxnManager>) {
+        let weak = Arc::downgrade(txn_mgr);
+        self.lock_coord.set_on_tx_fenced(Arc::new(move |tx_id| {
+            if let Some(tm) = weak.upgrade() {
+                tm.abort_lost_lease(tx_id);
+            }
+        }));
+    }
     /// Fail-closed row key routing used for distributed row lock operations: returns `Err`
     /// whenever the owning Data-group cannot be determined rather than silently skipping locks.
     fn route_key(&self, k: &[u8]) -> DbResult<u64> {
@@ -353,6 +363,7 @@ impl Store {
         {
             return Err(stale());
         }
+        let is_jpath_only = !ops.is_empty() && ops.iter().all(|op| jpath(op.key()));
         let mut automatic = None;
         for op in ops {
             if Some(op.key()) == original.as_ref() && matches!(op, WriteOp::Put { .. }) {
@@ -372,7 +383,9 @@ impl Store {
         // snapshot refresh) when it used either an auto-generated server receipt
         // (`automatic.is_some()`) or explicit zero-receipt mode (`x-db-no-receipt: 1`,
         // where both `generated` and explicit idempotency/tx-id `owner` are absent).
+        // Autonomous `jpath/` dictionary allocations must never poison the enclosing statement frame.
         let terminal = !multi_stmt
+            && !is_jpath_only
             && self.tx.cluster.optimizations.lazy_refresh
             && (((automatic.is_some() || (generated.is_none() && owner.is_none()))
                 && FINAL_DML.try_with(|_| ()).is_ok()
@@ -1519,32 +1532,27 @@ impl StorageEngine for Store {
         if metadata(&key) || codec::is_idem_key(&key) {
             return Ok(());
         }
-        let gid = self.route_key(&key)?;
+        let gid = self.route_key(&key).unwrap_or(0);
         self.lock_coord
             .downgrade(gid, tx_id, key, exclusive)
             .await
     }
     async fn release_distributed_row_locks(&self, tx_id: Uuid, keys: Vec<Bytes>) -> DbResult<()> {
-        let mut grouped: std::collections::HashMap<u64, Vec<Bytes>> =
-            std::collections::HashMap::new();
-        let mut unrouted = false;
-        for k in keys {
-            if metadata(&k) || codec::is_idem_key(&k) {
-                continue;
-            }
-            if let Ok(gid) = self.route_key(&k) {
-                grouped.entry(gid).or_default().push(k);
-            } else {
-                unrouted = true;
-            }
-        }
-        if unrouted {
+        if keys.is_empty() {
             return self.lock_coord.release_tx_all_groups(tx_id).await;
         }
-        if grouped.is_empty() {
+        let data_keys: Vec<Bytes> = keys
+            .into_iter()
+            .filter(|k| !metadata(k) && !codec::is_idem_key(k))
+            .collect();
+        if data_keys.is_empty() {
             return Ok(());
         }
-        self.lock_coord.release_grouped(tx_id, grouped).await
+        // CD-05: Resolve target groups from `NativeLockCoordinator::tx_groups` first so
+        // post-split / post-drop rerouting can never strand locks on the original group.
+        self.lock_coord
+            .release_keys(tx_id, data_keys, |k| self.route_key(k).ok())
+            .await
     }
     fn supports_partitioned_fast_read(&self) -> bool {
         true
@@ -2382,6 +2390,7 @@ impl Store {
             (snap_ref, cat_ref) = (ctx.snap.clone(), ctx.cat.clone());
             ctx_hold = Some(ctx);
         }
+        let is_jpath_alloc = !ops.is_empty() && ops.iter().all(|op| jpath(op.key()));
         let (ts, next, terminal) = if ddl {
             let ctx = match ctx_hold {
                 Some(c) => c,
@@ -2389,8 +2398,22 @@ impl Store {
             };
             (self.commit_catalog(&f, &ctx, tid, ops).await?, None, false)
         } else {
-            self.commit_data(&snap_ref, &cat_ref, tid, ops, absent, absent_batch)
-                .await?
+            match self
+                .commit_data(&snap_ref, &cat_ref, tid, ops, absent, absent_batch)
+                .await
+            {
+                Ok(v) => v,
+                Err(e @ DbError::WriteConflict(_)) if is_jpath_alloc => {
+                    // CD-12: Refresh the active frame snapshot on `jpath_seq` MVCC conflict so
+                    // `CatalogManager::get_or_alloc_path_ids_batch`'s retry immediately observes
+                    // the winning node's committed `jpath/` and `jpath_seq/` entries!
+                    if let Ok(fresh) = self.snapshot(snap_ref.ts, None).await {
+                        *f.current.write() = Some(fresh);
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
         };
         let c = &self.tx.cluster;
         c.record_refresh(terminal);

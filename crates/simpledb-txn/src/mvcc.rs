@@ -22,6 +22,7 @@ pub(crate) struct ActiveTxnMeta {
     pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
     pub isolation: IsolationLevel, pub read_only: bool, pub created_at: Instant, pub last_active_ms: AtomicU64,
     pub held_locks_hint: AtomicUsize, pub staged_writes_hint: AtomicUsize, pub terminated: AtomicBool, pub kill_requested: AtomicBool,
+    pub lease_lost: AtomicBool,
 }
 pub(crate) struct EphemeralCleanup { pub(crate) inner: Arc<TxnManagerInner> }
 impl std::fmt::Debug for EphemeralCleanup { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("EphemeralCleanup") } }
@@ -126,6 +127,7 @@ impl Transaction {
                 isolation, read_only, created_at: now, last_active_ms: AtomicU64::new(now_unix_ms()),
                 held_locks_hint: AtomicUsize::new(0), staged_writes_hint: AtomicUsize::new(0),
                 terminated: AtomicBool::new(false), kill_requested: AtomicBool::new(false),
+                lease_lost: AtomicBool::new(false),
             })
         }); Self {
             tx_id, tenant_id, owner_principal, read_ts, start_pin: None, session_changes: SessionChanges::default(),
@@ -383,6 +385,7 @@ impl Transaction {
         static pub fn new_with_spill(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration, spill_bytes: usize, spill_dir: Option<PathBuf>) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, spill_bytes, spill_dir, true, 0);
         pub(crate) fn track(interactive: bool) -> TxTrack => TxTrack(self.tenant_id, self.tx_id, self.read_ts, interactive, self.read_only, self.snap_shard);
         pub(crate) fn is_killed() -> bool => self.meta.as_ref().is_some_and(|m| m.kill_requested.load(AO::Acquire));
+        pub(crate) fn is_lease_lost() -> bool => self.meta.as_ref().is_some_and(|m| m.lease_lost.load(AO::Acquire));
         mut pub(crate) fn mark_terminated() => { self.terminated = true; if let Some(ref m) = self.meta { m.terminated.store(true, AO::Release); } };
         mut pub(crate) fn drain_held_locks() -> Vec<Bytes> => { self.lock_log.clear(); self.explicit_lock_log.clear(); self.explicit_locks.clear(); self.held_locks.drain().map(|(k, _)| k).collect() };
         mut pub fn touch() => { self.last_active = Instant::now(); if let Some(ref m) = self.meta { m.last_active_ms.store(now_unix_ms(), AO::Release); } };
@@ -476,6 +479,7 @@ impl Transaction {
             self.acquire_lock_with_timeout(lm, k, mode, None).await
         };
         mut pub async fn acquire_lock_with_timeout(lm: &LockManager, k: Bytes, mode: LockMode, timeout_ms: Option<u64>) -> DbResult<()> => {
+            if self.is_lease_lost() || lm.is_tx_fenced(self.tx_id) { return Err(DbError::WriterFenced); }
             if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
             let prev = self.held_locks.get(&k).copied();
             if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(()); }
@@ -487,6 +491,7 @@ impl Transaction {
             Ok(())
         };
         mut pub fn try_acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<bool> => {
+            if self.is_lease_lost() || lm.is_tx_fenced(self.tx_id) { return Err(DbError::WriterFenced); }
             if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
             let prev = self.held_locks.get(&k).copied();
             if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(true); }
@@ -497,6 +502,7 @@ impl Transaction {
             Ok(true)
         };
         mut pub async fn try_acquire_lock_async(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<bool> => {
+            if self.is_lease_lost() || lm.is_tx_fenced(self.tx_id) { return Err(DbError::WriterFenced); }
             if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }
             let prev = self.held_locks.get(&k).copied();
             if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(true); }

@@ -71,7 +71,7 @@ pub(super) fn sequence(k: &[u8]) -> bool {
 pub(super) fn jpath(k: &[u8]) -> bool {
     k.first() == Some(&codec::NS_TENANT)
         && k.get(9) == Some(&codec::TENANT_NS_CATALOG)
-        && k.get(10..16) == Some(b"jpath/")
+        && (k.get(10..16) == Some(b"jpath/") || k.get(10..20) == Some(b"jpath_seq/"))
 }
 pub(super) fn table_stats(k: &[u8]) -> bool {
     k.len() == 24
@@ -680,22 +680,85 @@ impl Catalog {
         } else {
             None
         };
-        // Detect same-batch table renames (`Delete(old_tbl_key)` + `Put(new_tbl_key)` sharing
-        // `(tenant_id, table_id)`) so `PartitionSpec` and `GlobalTableMeta` are preserved across
-        // `ALTER TABLE ... RENAME TO` / `RENAME TABLE`.
+        // CD-11: Collect prior `GlobalTableMeta` AND physical `table_id`s from EVERY touched
+        // `tbl/` key in `ops` (both `Delete` and `Put`) so multi-table `RENAME TABLE` atomic
+        // swaps (including partitioned <-> unpartitioned swaps and 3-way swaps) preserve exact
+        // `PartitionSpec` ownership per `(tenant_id, table_id)`.
         let mut renamed_metas: HashMap<(u64, u32), GlobalTableMeta> = HashMap::new();
+        let mut touched_prior_ids: std::collections::HashSet<(u64, u32)> =
+            std::collections::HashSet::new();
+        let mut put_table_keys: HashMap<(u64, u32), Bytes> = HashMap::new();
         for op in &ops {
-            if let WriteOp::Delete { key } = op
-                && key.get(10..14) == Some(b"tbl/")
-                && let Some(prev_e) = self.entries.get(key)
-                && prev_e.logical.is_some()
-                && let Some((_, Some(old_meta))) = prev_e.history()?.into_iter().next_back()
-            {
-                renamed_metas.insert((old_meta.tenant_id, old_meta.schema.table_id), old_meta);
+            let key = op.key();
+            if key.get(10..14) == Some(b"tbl/") {
+                if let Some(prev_e) = self.entries.get(key) {
+                    if prev_e.logical.is_some()
+                        && let Some((_, Some(old_meta))) = prev_e.history()?.into_iter().next_back()
+                    {
+                        renamed_metas
+                            .insert((old_meta.tenant_id, old_meta.schema.table_id), old_meta);
+                    }
+                    if let Some((_, Some(raw_prev))) = prev_e.versions.last()
+                        && let Ok(prev_schema) = serde_json::from_slice::<TableSchema>(raw_prev)
+                        && let Some(tid) = codec::extract_tenant_id(key)
+                    {
+                        touched_prior_ids.insert((tid, prev_schema.table_id));
+                    }
+                }
+                if let WriteOp::Put { value, .. } = op
+                    && let Ok(put_schema) = serde_json::from_slice::<TableSchema>(value)
+                    && let Some(tid) = codec::extract_tenant_id(key)
+                {
+                    put_table_keys.insert((tid, put_schema.table_id), key.clone());
+                }
             }
         }
+        let apply_meta_update = |mut meta: GlobalTableMeta,
+                                 mut schema: TableSchema,
+                                 next_ver: u64|
+         -> DbResult<(GlobalTableMeta, Bytes)> {
+            // CD-10: When `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION` writes an updated
+            // `PartitionSpec` in `schema.partition`, validate it against `schema` and active
+            // cluster `cells`, update `meta.schema.partition` + `meta.partition_epoch`, and
+            // strip `phys.partition = None; phys.partition_group = None;` before storing into
+            // `entry.versions`!
+            if let Some(new_part) = schema.partition.take() {
+                new_part.validate_against_schema(&schema)?;
+                for pl in new_part.all_active_placements() {
+                    if !cells.iter().any(|c| c == &pl.cell_id) {
+                        return Err(DbError::SemanticError(format!(
+                            "partition '{}' references unknown cell '{}'",
+                            pl.name, pl.cell_id
+                        )));
+                    }
+                }
+                meta.partition_epoch = new_part.epoch;
+                let new_pg = schema
+                    .partition_group
+                    .take()
+                    .or_else(|| meta.schema.partition_group.take());
+                schema.partition = Some(new_part);
+                schema.partition_group = new_pg;
+            } else {
+                if let Some(part) = &meta.schema.partition {
+                    part.validate_against_schema(&schema)?;
+                }
+                schema.partition = meta.schema.partition.take();
+                schema.partition_group = meta.schema.partition_group.take();
+            }
+            schema.schema_version = next_ver;
+            meta.db_id = schema.db_id;
+            meta.schema = schema;
+            meta.schema_version = next_ver;
+            meta.updated_at_ms = now_unix_ms();
+            let mut phys = meta.schema.clone();
+            phys.partition = None;
+            phys.partition_group = None;
+            let phys_bytes = Bytes::from(serde_json::to_vec(&phys).map_err(corrupt)?);
+            Ok((meta, phys_bytes))
+        };
         for op in ops {
-            let (key, v) = match op {
+            let (key, mut v) = match op {
                 WriteOp::Put { key, value } => (key, Some(value)),
                 WriteOp::Delete { key } => (key, None),
             };
@@ -725,37 +788,48 @@ impl Catalog {
                     (None, _, _) => None,
                     (Some(value), true, None) => {
                         let plan = draft.take().unwrap();
-                        Some(plan.complete(&key, value, cells, self.version + 1)?)
-                    }
-                    (Some(value), _, Some(old)) => {
-                        let mut meta = old.clone();
-                        let mut schema: TableSchema =
-                            serde_json::from_slice(value).map_err(corrupt)?;
-                        if let Some(part) = &meta.schema.partition {
-                            part.validate_against_schema(&schema)?;
-                        }
-                        schema.partition = meta.schema.partition.take();
-                        schema.partition_group = meta.schema.partition_group.take();
-                        schema.schema_version = self.version + 1;
-                        meta.schema = schema;
-                        meta.schema_version = self.version + 1;
+                        let meta = plan.complete(&key, value, cells, self.version + 1)?;
+                        let mut phys = meta.schema.clone();
+                        phys.partition = None;
+                        phys.partition_group = None;
+                        v = Some(Bytes::from(serde_json::to_vec(&phys).map_err(corrupt)?));
                         Some(meta)
                     }
-                    (Some(value), false, None) => {
-                        let mut schema: TableSchema =
+                    (Some(value), _, Some(old)) => {
+                        let schema: TableSchema =
                             serde_json::from_slice(value).map_err(corrupt)?;
                         let tid = codec::extract_tenant_id(&key).ok_or(DbError::WriterFenced)?;
-                        if let Some(mut meta) = renamed_metas.remove(&(tid, schema.table_id)) {
-                            if let Some(part) = &meta.schema.partition {
-                                part.validate_against_schema(&schema)?;
-                            }
-                            schema.partition = meta.schema.partition.take();
-                            schema.partition_group = meta.schema.partition_group.take();
-                            schema.schema_version = self.version + 1;
-                            meta.db_id = schema.db_id;
-                            meta.schema = schema;
-                            meta.schema_version = self.version + 1;
-                            meta.updated_at_ms = now_unix_ms();
+                        let same_table = old.schema.table_id == schema.table_id;
+                        // A `TRUNCATE TABLE` replaces `old` in-place with a freshly allocated
+                        // `table_id` absent from `by_id`, `renamed_metas`, and `touched_prior_ids`,
+                        // while `old`'s ID is not moved to any other table key in this batch.
+                        let is_truncate = !same_table
+                            && !self.by_id.contains_key(&(tid, schema.table_id))
+                            && !renamed_metas.contains_key(&(tid, schema.table_id))
+                            && !touched_prior_ids.contains(&(tid, schema.table_id))
+                            && !put_table_keys.contains_key(&(tid, old.schema.table_id));
+                        if same_table || is_truncate {
+                            let (meta, phys_bytes) =
+                                apply_meta_update(old.clone(), schema, self.version + 1)?;
+                            v = Some(phys_bytes);
+                            Some(meta)
+                        } else if let Some(meta) = renamed_metas.remove(&(tid, schema.table_id)) {
+                            let (meta, phys_bytes) =
+                                apply_meta_update(meta, schema, self.version + 1)?;
+                            v = Some(phys_bytes);
+                            Some(meta)
+                        } else {
+                            None
+                        }
+                    }
+                    (Some(value), false, None) => {
+                        let schema: TableSchema =
+                            serde_json::from_slice(value).map_err(corrupt)?;
+                        let tid = codec::extract_tenant_id(&key).ok_or(DbError::WriterFenced)?;
+                        if let Some(meta) = renamed_metas.remove(&(tid, schema.table_id)) {
+                            let (meta, phys_bytes) =
+                                apply_meta_update(meta, schema, self.version + 1)?;
+                            v = Some(phys_bytes);
                             Some(meta)
                         } else {
                             None
@@ -1246,5 +1320,298 @@ mod tests {
             matches!(bad_res, Err(DbError::SemanticError(_))),
             "RCAT-1: YEAR(VARCHAR) must fail at CREATE TABLE, got {bad_res:?}"
         );
+    }
+
+    #[test]
+    fn cd10_cd11_cd12_alter_partition_strips_physical_and_multitable_rename_swaps_preserve_specs() {
+        let tid = 1u64;
+        let db_key = codec::encode_db_key(tid, "default");
+        let db_val = serde_json::to_vec(&DatabaseSchema { db_id: 1, name: "default".into() }).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            db_key.clone(),
+            Arc::new(Entry {
+                key: db_key,
+                versions: vec![(10, Some(Bytes::from(db_val)))],
+                logical: None,
+            }),
+        );
+        let cat = Catalog {
+            version: 1,
+            latest: 10,
+            entries: Arc::new(entries),
+            by_id: HashMap::new(),
+            global: GlobalCatalogCache::new(MemoryGlobalCatalog::new()),
+        };
+        let cells = vec!["c1".into(), "c2".into()];
+
+        // CD-12: `jpath_seq/` must be classified as `jpath` (data-routed), NOT Meta-Raft `metadata`.
+        let jp_seq = simpledb_catalog::encode_jpath_seq_key(tid, 10, 1);
+        assert!(jpath(&jp_seq));
+        assert!(!metadata(&jp_seq));
+
+        // Create partitioned `orders` (id=10, RANGE p0<100, p1<200) and `orders_new` (id=11, HASH 4)
+        // and unpartitioned `staging` (id=12).
+        let orders_key = codec::encode_table_key(tid, 1, "orders");
+        let orders_new_key = codec::encode_table_key(tid, 1, "orders_new");
+        let staging_key = codec::encode_table_key(tid, 1, "staging");
+        let d_orders = Draft {
+            slug: "default".into(),
+            tenant_id: tid,
+            db: "default".into(),
+            table: "orders".into(),
+            spec: DraftSpec::Standard(ParsedPartitionClause {
+                kind: ParsedPartitionKind::Range {
+                    column: "id".into(),
+                    ranges: vec![
+                        ("p0".into(), Some("100".into())),
+                        ("p1".into(), Some("200".into())),
+                    ],
+                },
+                partition_group: None,
+            }),
+        };
+        let Change::Schema { definitions: def1, .. } = cat
+            .change(
+                vec![
+                    WriteOp::Put {
+                        key: orders_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders")).unwrap()),
+                    },
+                    WriteOp::Put {
+                        key: staging_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 12, "staging")).unwrap()),
+                    },
+                ],
+                20,
+                &cells,
+                Some(d_orders),
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat2 = Catalog::apply_deltas(2, [def1], Some(&cat)).unwrap();
+
+        let d_new = Draft {
+            slug: "default".into(),
+            tenant_id: tid,
+            db: "default".into(),
+            table: "orders_new".into(),
+            spec: DraftSpec::Standard(ParsedPartitionClause {
+                kind: ParsedPartitionKind::Hash {
+                    columns: vec!["id".into()],
+                    algo: simpledb_catalog::HashAlgo::ConsistentFmix,
+                    num_partitions: 4,
+                },
+                partition_group: None,
+            }),
+        };
+        let Change::Schema { definitions: def2, .. } = cat2
+            .change(
+                vec![WriteOp::Put {
+                    key: orders_new_key.clone(),
+                    value: Bytes::from(serde_json::to_vec(&mk_table(1, 11, "orders_new")).unwrap()),
+                }],
+                30,
+                &cells,
+                Some(d_new),
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat3 = Catalog::apply_deltas(3, [def2], Some(&cat2)).unwrap();
+
+        // CD-10: Simulate `ALTER TABLE orders ADD PARTITION (p2 < 300)` saving `schema.partition = Some(new_spec)`
+        // through `Catalog::change`: MUST update logical `GlobalTableMeta` + `partition_epoch`,
+        // AND strip `partition = None` in physical `entry.versions`!
+        let mut altered = cat3.by_id[&(tid, 10)].schema.clone();
+        altered
+            .partition
+            .as_mut()
+            .unwrap()
+            .add_range_partition("p2".into(), Some(Datum::Int64(300)), "c2".into())
+            .unwrap();
+        let expected_epoch = altered.partition.as_ref().unwrap().epoch;
+        let Change::Schema { definitions: def3, .. } = cat3
+            .change(
+                vec![WriteOp::Put {
+                    key: orders_key.clone(),
+                    value: Bytes::from(serde_json::to_vec(&altered).unwrap()),
+                }],
+                40,
+                &cells,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat4 = Catalog::apply_deltas(4, [def3], Some(&cat3)).unwrap();
+        let phys_raw = cat4.get(&orders_key, u64::MAX).unwrap().1.unwrap();
+        let phys_schema: TableSchema = serde_json::from_slice(&phys_raw).unwrap();
+        assert!(
+            phys_schema.partition.is_none() && phys_schema.partition_group.is_none(),
+            "CD-10: physical entry.versions must have partition stripped so CatalogManager::check_local succeeds"
+        );
+        let logical_meta = &cat4.by_id[&(tid, 10)];
+        assert_eq!(logical_meta.partition_epoch, expected_epoch);
+        assert!(
+            logical_meta
+                .schema
+                .partition
+                .as_ref()
+                .unwrap()
+                .find_partition("p2")
+                .is_some(),
+            "CD-10: ADD PARTITION must persist into GlobalTableMeta"
+        );
+
+        // CD-10: Invalid cell_id in updated PartitionSpec MUST be rejected!
+        let mut bad_cell = logical_meta.schema.clone();
+        bad_cell
+            .partition
+            .as_mut()
+            .unwrap()
+            .add_range_partition("p_bad".into(), Some(Datum::Int64(400)), "ghost-cell".into())
+            .unwrap();
+        assert!(matches!(
+            cat4.change(
+                vec![WriteOp::Put {
+                    key: orders_key.clone(),
+                    value: Bytes::from(serde_json::to_vec(&bad_cell).unwrap()),
+                }],
+                45,
+                &cells,
+                None,
+            ),
+            Err(DbError::SemanticError(_))
+        ));
+
+        // CD-11 (Case 1): Atomic swap `RENAME TABLE orders(10, RANGE) TO orders_old, orders_new(11, HASH 4) TO orders`
+        let orders_old_key = codec::encode_table_key(tid, 1, "orders_old");
+        let Change::Schema { definitions: def4, .. } = cat4
+            .change(
+                vec![
+                    WriteOp::Put {
+                        key: orders_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 11, "orders")).unwrap()),
+                    },
+                    WriteOp::Put {
+                        key: orders_old_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders_old")).unwrap()),
+                    },
+                    WriteOp::Delete {
+                        key: orders_new_key.clone(),
+                    },
+                ],
+                50,
+                &cells,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat5 = Catalog::apply_deltas(5, [def4], Some(&cat4)).unwrap();
+        let m11 = cat5.by_id.get(&(tid, 11)).expect("orders (id=11) must retain HASH 4");
+        assert_eq!(m11.schema.name, "orders");
+        assert!(matches!(
+            m11.schema.partition.as_ref().unwrap().strategy,
+            simpledb_catalog::PartitionStrategy::Hash { num_partitions: 4, .. }
+        ));
+        let m10 = cat5.by_id.get(&(tid, 10)).expect("orders_old (id=10) must retain RANGE");
+        assert_eq!(m10.schema.name, "orders_old");
+        assert!(matches!(
+            m10.schema.partition.as_ref().unwrap().strategy,
+            simpledb_catalog::PartitionStrategy::Range { .. }
+        ));
+
+        // CD-11 (Case 2): 3-way swap `RENAME TABLE orders(11) TO tmp, orders_old(10) TO orders, tmp TO orders_old`
+        // Coalesced ops: Put(orders, id=10), Put(orders_old, id=11)
+        let Change::Schema { definitions: def5, .. } = cat5
+            .change(
+                vec![
+                    WriteOp::Put {
+                        key: orders_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders")).unwrap()),
+                    },
+                    WriteOp::Put {
+                        key: orders_old_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 11, "orders_old")).unwrap()),
+                    },
+                ],
+                60,
+                &cells,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat6 = Catalog::apply_deltas(6, [def5], Some(&cat5)).unwrap();
+        assert_eq!(cat6.by_id[&(tid, 10)].schema.name, "orders");
+        assert!(matches!(
+            cat6.by_id[&(tid, 10)].schema.partition.as_ref().unwrap().strategy,
+            simpledb_catalog::PartitionStrategy::Range { .. }
+        ));
+        assert_eq!(cat6.by_id[&(tid, 11)].schema.name, "orders_old");
+        assert!(matches!(
+            cat6.by_id[&(tid, 11)].schema.partition.as_ref().unwrap().strategy,
+            simpledb_catalog::PartitionStrategy::Hash { num_partitions: 4, .. }
+        ));
+
+        // CD-11 (Case 3): Swap partitioned `orders(10)` with UNPARTITIONED `staging(12)`!
+        // `orders` becomes unpartitioned (12), `orders_bak` gets partitioned (10)!
+        let orders_bak_key = codec::encode_table_key(tid, 1, "orders_bak");
+        let Change::Schema { definitions: def6, .. } = cat6
+            .change(
+                vec![
+                    WriteOp::Put {
+                        key: orders_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 12, "orders")).unwrap()),
+                    },
+                    WriteOp::Put {
+                        key: orders_bak_key.clone(),
+                        value: Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders_bak")).unwrap()),
+                    },
+                    WriteOp::Delete {
+                        key: staging_key,
+                    },
+                ],
+                70,
+                &cells,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat7 = Catalog::apply_deltas(7, [def6], Some(&cat6)).unwrap();
+        assert!(
+            !cat7.by_id.contains_key(&(tid, 12)),
+            "CD-11: unpartitioned table swapped onto partitioned name must NOT inherit PartitionSpec"
+        );
+        assert_eq!(cat7.by_id[&(tid, 10)].schema.name, "orders_bak");
+
+        // TRUNCATE TABLE `orders_old` (id=11 -> freshly allocated id=99) STILL preserves PartitionSpec!
+        let Change::Schema { definitions: def7, .. } = cat7
+            .change(
+                vec![WriteOp::Put {
+                    key: orders_old_key,
+                    value: Bytes::from(serde_json::to_vec(&mk_table(1, 99, "orders_old")).unwrap()),
+                }],
+                80,
+                &cells,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat8 = Catalog::apply_deltas(8, [def7], Some(&cat7)).unwrap();
+        assert!(cat8.by_id.contains_key(&(tid, 99)), "TRUNCATE TABLE must preserve PartitionSpec");
+        assert!(!cat8.by_id.contains_key(&(tid, 11)));
     }
 }

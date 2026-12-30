@@ -238,7 +238,7 @@ impl TenantRegistry {
         if meta.tenant_id != ctx.tenant_id {
             return Err(DbError::Unauthorized("tenant identity mismatch".into()));
         }
-        if let Some(kid) = ctx.principal.strip_prefix("apikey:") {
+        let mut out = if let Some(kid) = ctx.principal.strip_prefix("apikey:") {
             let rec = meta
                 .api_keys
                 .iter()
@@ -250,23 +250,22 @@ impl TenantRegistry {
                 Vec::new()
             };
             let enforce = !rec.rbac_roles.is_empty() || !rec.grants.is_empty();
-            Ok(build_ctx(meta, rec.role, ctx.principal.clone(), rec.rbac_roles.clone(), eff, enforce))
+            build_ctx(meta, rec.role, ctx.principal.clone(), rec.rbac_roles.clone(), eff, enforce)
         } else if ctx.principal.starts_with("oidc:") {
-            let direct: Vec<RbacGrant> = if ctx.rbac_roles.is_empty() {
+            // CD-13: Fail closed when custom OIDC RBAC roles are deleted or stripped of grants.
+            let eff: Vec<RbacGrant> = if ctx.rbac_roles.is_empty() {
                 ctx.grants.clone()
             } else {
-                let mut re = resolve_tenant_grants(meta, &ctx.rbac_roles, &[]);
-                if re.is_empty() && !ctx.grants.is_empty() {
-                    re = ctx.grants.clone();
-                }
-                re
+                resolve_tenant_grants(meta, &ctx.rbac_roles, &[])
             };
-            let rw = direct.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select));
+            let rw = eff.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select));
             let role = if rw { ApiKeyRole::ReadWrite } else { ApiKeyRole::ReadOnly };
-            Ok(build_ctx(meta, role, ctx.principal.clone(), ctx.rbac_roles.clone(), direct, ctx.enforce_rbac))
+            build_ctx(meta, role, ctx.principal.clone(), ctx.rbac_roles.clone(), eff, ctx.enforce_rbac)
         } else {
-            Ok(build_ctx(meta, ctx.role, ctx.principal.clone(), ctx.rbac_roles.clone(), ctx.grants.clone(), ctx.enforce_rbac))
-        }
+            build_ctx(meta, ctx.role, ctx.principal.clone(), ctx.rbac_roles.clone(), ctx.grants.clone(), ctx.enforce_rbac)
+        };
+        out.privilege_ceiling = ctx.privilege_ceiling.clone();
+        Ok(out)
     }
     /// Re-validate a Router-signed `TenantContext` against live `TenantMeta`, re-deriving
     /// effective `role`, `rbac_roles`, `grants`, and `quota` so RBAC/quota mutations take effect immediately.
@@ -274,14 +273,16 @@ impl TenantRegistry {
     pub fn revalidate_signed_context(&self, meta: &TenantMeta, ctx: &TenantContext) -> Option<TenantContext> {
         if !matches!(meta.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) || meta.tenant_id != ctx.tenant_id
         { return None; }
-        if let Some(kid) = ctx.principal.strip_prefix("apikey:") {
+        let mut out = if let Some(kid) = ctx.principal.strip_prefix("apikey:") {
             let rec = meta.api_keys.iter().find(|k| k.key_id == kid)?;
             let eff = if !rec.rbac_roles.is_empty() || !rec.grants.is_empty() { resolve_tenant_grants(meta, &rec.rbac_roles, &rec.grants) } else { Vec::new() };
             let enforce = !rec.rbac_roles.is_empty() || !eff.is_empty();
-            Some(build_ctx(meta, rec.role, ctx.principal.clone(), rec.rbac_roles.clone(), eff, enforce))
+            build_ctx(meta, rec.role, ctx.principal.clone(), rec.rbac_roles.clone(), eff, enforce)
         } else if ctx.principal == "anonymous" {
-            Some(build_ctx(meta, ApiKeyRole::ReadWrite, "anonymous".into(), Vec::new(), Vec::new(), false))
-        } else { None }
+            build_ctx(meta, ApiKeyRole::ReadWrite, "anonymous".into(), Vec::new(), Vec::new(), false)
+        } else { return None; };
+        out.privilege_ceiling = ctx.privilege_ceiling.clone();
+        Some(out)
     }
     pub async fn create_tenant_with_status(&self, slug: String, quota: Option<TenantQuota>, status: TenantStatus) -> DbResult<(TenantMeta, String)> {
         self.check_writable()?; if !is_valid_tenant_slug(&slug) { return Err(DbError::SemanticError(format!("invalid tenant slug '{slug}'"))); }

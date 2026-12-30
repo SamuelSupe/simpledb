@@ -638,6 +638,7 @@ async fn build(
         )
         .await?;
     dispatcher.bind(&app.sql())?;
+    store.bind_txn_manager(app.sql().txn_manager());
     let _ = stop;
     let id = c.spec.identity;
     let hdrs = IdentityHeaders::new(id);
