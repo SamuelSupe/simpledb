@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU32, Ordering::Relaxed},
+    atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
 };
 use std::time::Duration;
 use tokio::{
@@ -25,6 +25,8 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use upstream::UpstreamClient;
+
+pub(crate) type ConnEntry = (String, String, bool, watch::Sender<bool>);
 
 pub(crate) struct ServerCtx {
     pub cfg: MysqlProxyConfig,
@@ -36,7 +38,10 @@ pub(crate) struct ServerCtx {
     pub metrics: Arc<ProxyMetrics>,
     pub otel: ProxyOtelTracer,
     pub pre_auth_sem: Arc<Semaphore>,
-    pub conns: Mutex<HashMap<u32, (String, watch::Sender<bool>)>>,
+    /// F-03: `(tenant_slug, principal, is_ro, kill_tx)` per active proxy connection ID.
+    pub conns: Mutex<HashMap<u32, ConnEntry>>,
+    /// F-08: Global buffered cursor memory currently held across all proxy connections.
+    pub buffered_cursor_bytes: Arc<AtomicUsize>,
 }
 
 pub struct RunningMysqlProxy {
@@ -98,6 +103,7 @@ pub async fn start_mysql_proxy(cfg: MysqlProxyConfig) -> ProxyResult<RunningMysq
         otel,
         pre_auth_sem: Arc::new(Semaphore::new(pre_auth_limit)),
         conns: Mutex::new(HashMap::new()),
+        buffered_cursor_bytes: Arc::new(AtomicUsize::new(0)),
     });
     let mut sd = sd_rx.clone();
     let accept_handle = tokio::spawn(async move {

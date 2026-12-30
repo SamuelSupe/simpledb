@@ -35,6 +35,68 @@ pub use simpledb_common::codec::{
 const WIRE_QUERY_REQ_MAGIC: [u8; 4] = *b"SDQ1";
 const WIRE_MULTI_BIN_MAGIC: [u8; 4] = *b"SDM1";
 pub const MAX_QUERY_PARAMS: usize = 65_536;
+/// Defense-in-depth limits on binary `SDQ1` `CELL_WIDE_DECIMAL` parameters (F-01),
+/// preventing O(N^2) `BigDecimal::from_str` CPU DoS before `decode_row_cells_bytes`.
+pub const MAX_BINARY_WIDE_DECIMAL_BYTES: usize = 512;
+pub const MAX_BINARY_WIDE_DECIMAL_DIGITS: usize = 65;
+
+fn prevalidate_binary_params(raw: &[u8]) -> DbResult<()> {
+    let bad = |m: &str| DbError::SemanticError(format!("invalid binary query request: {m}"));
+    let mut pos = 0usize;
+    let take_n = |p: &mut usize, n: usize| -> DbResult<&[u8]> {
+        let end = p.checked_add(n).ok_or_else(|| bad("params overflow"))?;
+        let s = raw.get(*p..end).ok_or_else(|| bad("truncated params"))?;
+        *p = end;
+        Ok(s)
+    };
+    let count = u16::from_le_bytes(take_n(&mut pos, 2)?.try_into().unwrap()) as usize;
+    if count > MAX_QUERY_PARAMS {
+        return Err(DbError::SemanticError(format!(
+            "parameter count exceeds limit ({MAX_QUERY_PARAMS})"
+        )));
+    }
+    for _ in 0..count {
+        let tag = take_n(&mut pos, 1)?[0];
+        match tag {
+            0 => {}                              // CELL_NULL
+            1 => { take_n(&mut pos, 1)?; }       // CELL_BOOL
+            7 => { take_n(&mut pos, 4)?; }       // CELL_DATE
+            2 | 3 | 8 | 11 | 14 => {             // INT64, FLOAT64, TIMESTAMP, UINT64, TIME
+                take_n(&mut pos, 8)?;
+            }
+            4 => { take_n(&mut pos, 16)?; }      // CELL_DECIMAL
+            10 => return Err(bad("unexpected BlobRef param")), // CELL_JSONB_BLOB_REF
+            13 => {                              // CELL_WIDE_DECIMAL
+                let len = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
+                if len == 0 || len > MAX_BINARY_WIDE_DECIMAL_BYTES {
+                    return Err(DbError::DataOutOfRange(format!(
+                        "wide decimal parameter length {len} exceeds limit ({MAX_BINARY_WIDE_DECIMAL_BYTES})"
+                    )));
+                }
+                let slice = take_n(&mut pos, len)?;
+                let s = std::str::from_utf8(slice).map_err(|_| bad("invalid UTF-8 in wide decimal"))?;
+                if s.contains(['e', 'E']) {
+                    return Err(bad("scientific notation not allowed in wide decimal"));
+                }
+                let digits = s.bytes().filter(u8::is_ascii_digit).count();
+                if digits == 0 || digits > MAX_BINARY_WIDE_DECIMAL_DIGITS {
+                    return Err(DbError::DataOutOfRange(format!(
+                        "wide decimal parameter digits {digits} exceeds limit ({MAX_BINARY_WIDE_DECIMAL_DIGITS})"
+                    )));
+                }
+            }
+            5 | 6 | 9 | 12 => {                  // STRING, BYTES, JSONB_INLINE, ENUM
+                let len = u32::from_le_bytes(take_n(&mut pos, 4)?.try_into().unwrap()) as usize;
+                take_n(&mut pos, len)?;
+            }
+            _ => return Err(bad("unknown param cell tag")),
+        }
+    }
+    if pos != raw.len() {
+        return Err(bad("trailing bytes in params"));
+    }
+    Ok(())
+}
 
 fn de_bounded_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Datum>, D::Error> {
     struct ParamsVisitor; impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
@@ -365,6 +427,7 @@ fns! {
             if end > buf.len() { return Err(bad("truncated params")); }
             let slice = raw.slice(pos..end);
             pos = end;
+            prevalidate_binary_params(&slice)?;
             let cells = simpledb_common::codec::decode_row_cells_bytes(&slice)?;
             if cells.len() > MAX_QUERY_PARAMS {
                 return Err(DbError::SemanticError(format!("parameter count exceeds limit ({MAX_QUERY_PARAMS})")));
@@ -592,5 +655,59 @@ mod tests {
         assert!(!dec.results[0].tx_committed_implicitly);
         assert!(dec.results[1].tx_committed_implicitly);
         assert_eq!(dec.results[1].rows_changed, Some(1));
+    }
+
+    #[test]
+    fn f01_sdq1_rejects_oversized_wide_decimal_before_bigint_parse() {
+        let mk_sdq1_with_wide_dec = |dec_bytes: &[u8]| -> Bytes {
+            let mut params = BytesMut::new();
+            params.put_u16_le(1); // 1 cell
+            params.put_u8(13); // CELL_WIDE_DECIMAL
+            params.put_u32_le(dec_bytes.len() as u32);
+            params.put_slice(dec_bytes);
+
+            let mut buf = BytesMut::new();
+            buf.put_slice(&WIRE_QUERY_REQ_MAGIC);
+            buf.put_u8(128); // flags: params only
+            let sql = "SELECT ?";
+            buf.put_u32_le(sql.len() as u32);
+            buf.put_slice(sql.as_bytes());
+            buf.put_u32_le(params.len() as u32);
+            buf.put_slice(&params);
+            buf.freeze()
+        };
+
+        // 1. 500,000-digit WideDecimal DoS payload MUST fail immediately (< 100ms) before BigDecimal::from_str.
+        let huge = vec![b'9'; 500_000];
+        let t0 = std::time::Instant::now();
+        let err = decode_binary_query_req(&mk_sdq1_with_wide_dec(&huge)).unwrap_err();
+        assert!(
+            matches!(err, DbError::DataOutOfRange(_)),
+            "expected DataOutOfRange, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "oversized wide decimal rejection took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. 66-digit WideDecimal (> 65 digits, aligned with `simpledb-common::codec`) rejected cleanly.
+        let too_many_digits = vec![b'1'; 66];
+        assert!(matches!(
+            decode_binary_query_req(&mk_sdq1_with_wide_dec(&too_many_digits)),
+            Err(DbError::DataOutOfRange(_))
+        ));
+
+        // 3. Scientific notation rejected cleanly.
+        assert!(matches!(
+            decode_binary_query_req(&mk_sdq1_with_wide_dec(b"1e99999")),
+            Err(DbError::SemanticError(_))
+        ));
+
+        // 4. Valid 65-digit WideDecimal still decodes cleanly.
+        let valid_65 = vec![b'7'; 65];
+        let ok = decode_binary_query_req(&mk_sdq1_with_wide_dec(&valid_65)).unwrap();
+        assert_eq!(ok.params.len(), 1);
+        assert!(matches!(ok.params[0], Datum::WideDecimal(_)));
     }
 }

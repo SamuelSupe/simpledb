@@ -84,6 +84,7 @@ pub struct AuthenticatedIdentity(
     pub Option<Rp>,
     pub bool,
     pub String,
+    pub String,
 );
 
 pub struct RsaKeyPair {
@@ -576,8 +577,13 @@ async fn verify_and_bind_user(
         let r = up.query(&req).await?;
         db = r.new_database.unwrap_or_else(|| rd.clone());
     }
+    let principal = if me.authenticated && !me.principal.is_empty() && me.principal != "anonymous" {
+        me.principal.clone()
+    } else {
+        user.clone()
+    };
     Ok((
-        AuthenticatedIdentity(user, def_db, read_pref, ro, tenant),
+        AuthenticatedIdentity(user, def_db, read_pref, ro, tenant, principal),
         db,
     ))
 }

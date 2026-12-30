@@ -1697,7 +1697,7 @@ enum SplitTok {
     Punct(u8, usize),
 }
 
-fn next_split_tok(s: &str, mut i: usize) -> Option<(SplitTok, usize)> {
+fn next_split_tok(s: &str, mut i: usize, bs: bool) -> Option<(SplitTok, usize)> {
     let b = s.as_bytes();
     while i < b.len() {
         match b[i] {
@@ -1712,20 +1712,20 @@ fn next_split_tok(s: &str, mut i: usize) -> Option<(SplitTok, usize)> {
                     }
                 }
                 let mut dummy = false;
-                i = skip_non_code(b, i, &mut dummy);
+                i = skip_non_code_ext(b, i, &mut dummy, bs);
             }
             b'#' => {
                 let mut dummy = false;
-                i = skip_non_code(b, i, &mut dummy);
+                i = skip_non_code_ext(b, i, &mut dummy, bs);
             }
             b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c <= b' ') => {
                 let mut dummy = false;
-                i = skip_non_code(b, i, &mut dummy);
+                i = skip_non_code_ext(b, i, &mut dummy, bs);
             }
             q @ (b'\'' | b'"' | b'`') => {
                 let st = i;
                 let mut dummy = false;
-                i = skip_non_code(b, i, &mut dummy);
+                i = skip_non_code_ext(b, i, &mut dummy, bs);
                 return Some((SplitTok::Quoted(st, q), i));
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
@@ -1745,13 +1745,13 @@ fn next_split_tok(s: &str, mut i: usize) -> Option<(SplitTok, usize)> {
     None
 }
 
-fn skip_balanced_split_parens(s: &str, mut pos: usize) -> Option<usize> {
-    let Some((SplitTok::Punct(b'(', next), _)) = next_split_tok(s, pos) else {
+fn skip_balanced_split_parens(s: &str, mut pos: usize, bs: bool) -> Option<usize> {
+    let Some((SplitTok::Punct(b'(', next), _)) = next_split_tok(s, pos, bs) else {
         return None;
     };
     pos = next;
     let mut depth = 1usize;
-    while let Some((tok, next_pos)) = next_split_tok(s, pos) {
+    while let Some((tok, next_pos)) = next_split_tok(s, pos, bs) {
         pos = next_pos;
         match tok {
             SplitTok::Punct(b'(', _) => depth += 1,
@@ -1767,12 +1767,12 @@ fn skip_balanced_split_parens(s: &str, mut pos: usize) -> Option<usize> {
     None
 }
 
-fn skip_opt_if_not_exists(s: &str, pos: usize) -> usize {
-    if let Some((SplitTok::Word(s1, e1), p1)) = next_split_tok(s, pos)
+fn skip_opt_if_not_exists(s: &str, pos: usize, bs: bool) -> usize {
+    if let Some((SplitTok::Word(s1, e1), p1)) = next_split_tok(s, pos, bs)
         && ci(&s[s1..e1], "IF")
-        && let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+        && let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1, bs)
         && ci(&s[s2..e2], "NOT")
-        && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2)
+        && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2, bs)
         && ci(&s[s3..e3], "EXISTS")
     {
         return p3;
@@ -1780,14 +1780,14 @@ fn skip_opt_if_not_exists(s: &str, pos: usize) -> usize {
     pos
 }
 
-fn skip_qualified_name(s: &str, pos: usize) -> Option<usize> {
-    let (tok, mut after) = next_split_tok(s, pos)?;
+fn skip_qualified_name(s: &str, pos: usize, bs: bool) -> Option<usize> {
+    let (tok, mut after) = next_split_tok(s, pos, bs)?;
     if !matches!(tok, SplitTok::Word(_, _) | SplitTok::Quoted(_, b'`')) {
         return None;
     }
-    if let Some((SplitTok::Punct(b'.', _), after_dot)) = next_split_tok(s, after)
+    if let Some((SplitTok::Punct(b'.', _), after_dot)) = next_split_tok(s, after, bs)
         && let Some((SplitTok::Word(_, _) | SplitTok::Quoted(_, b'`'), after2)) =
-            next_split_tok(s, after_dot)
+            next_split_tok(s, after_dot, bs)
     {
         after = after2;
     }
@@ -1796,14 +1796,14 @@ fn skip_qualified_name(s: &str, pos: usize) -> Option<usize> {
 
 /// Check if the SQL at `pos` starts a MySQL compound statement (`BEGIN`, `IF`, `CASE`, `LOOP`,
 /// `WHILE`, `REPEAT`, or `<label>: BEGIN|LOOP|WHILE|REPEAT`) and return its starting byte offset.
-fn check_compound_body_at(s: &str, pos: usize) -> Option<usize> {
-    let (tok1, after1) = next_split_tok(s, pos)?;
+fn check_compound_body_at(s: &str, pos: usize, bs: bool) -> Option<usize> {
+    let (tok1, after1) = next_split_tok(s, pos, bs)?;
     match tok1 {
         SplitTok::Word(st1, en1) => {
             let w1 = &s[st1..en1];
-            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1)
+            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1, bs)
                 && s.as_bytes().get(after_colon) != Some(&b'=')
-                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon)
+                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon, bs)
                 && eq_any(&s[st2..en2], &["BEGIN", "LOOP", "WHILE", "REPEAT"])
             {
                 return Some(st1);
@@ -1811,9 +1811,9 @@ fn check_compound_body_at(s: &str, pos: usize) -> Option<usize> {
             eq_any(w1, &["BEGIN", "IF", "CASE", "LOOP", "WHILE", "REPEAT"]).then_some(st1)
         }
         SplitTok::Quoted(st1, b'`') => {
-            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1)
+            if let Some((SplitTok::Punct(b':', after_colon), _)) = next_split_tok(s, after1, bs)
                 && s.as_bytes().get(after_colon) != Some(&b'=')
-                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon)
+                && let Some((SplitTok::Word(st2, en2), _)) = next_split_tok(s, after_colon, bs)
                 && eq_any(&s[st2..en2], &["BEGIN", "LOOP", "WHILE", "REPEAT"])
             {
                 Some(st1)
@@ -1825,17 +1825,17 @@ fn check_compound_body_at(s: &str, pos: usize) -> Option<usize> {
     }
 }
 
-fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
-    while let Some((SplitTok::Word(st, en), p1)) = next_split_tok(s, pos) {
+fn skip_routine_characteristics(s: &str, mut pos: usize, bs: bool) -> usize {
+    while let Some((SplitTok::Word(st, en), p1)) = next_split_tok(s, pos, bs) {
         let w = &s[st..en];
         if ci(w, "COMMENT") {
-            if let Some((SplitTok::Quoted(_, _), p2)) = next_split_tok(s, p1) {
+            if let Some((SplitTok::Quoted(_, _), p2)) = next_split_tok(s, p1, bs) {
                 pos = p2;
                 continue;
             }
             break;
         } else if ci(w, "LANGUAGE") {
-            if let Some((SplitTok::Word(_, _), p2)) = next_split_tok(s, p1) {
+            if let Some((SplitTok::Word(_, _), p2)) = next_split_tok(s, p1, bs) {
                 pos = p2;
                 continue;
             }
@@ -1843,7 +1843,7 @@ fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
         } else if ci(w, "DETERMINISTIC") {
             pos = p1;
         } else if ci(w, "NOT") {
-            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1, bs)
                 && ci(&s[s2..e2], "DETERMINISTIC")
             {
                 pos = p2;
@@ -1851,7 +1851,7 @@ fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
             }
             break;
         } else if ci(w, "CONTAINS") || ci(w, "NO") {
-            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1, bs)
                 && ci(&s[s2..e2], "SQL")
             {
                 pos = p2;
@@ -1859,9 +1859,9 @@ fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
             }
             break;
         } else if ci(w, "READS") || ci(w, "MODIFIES") {
-            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1, bs)
                 && ci(&s[s2..e2], "SQL")
-                && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2)
+                && let Some((SplitTok::Word(s3, e3), p3)) = next_split_tok(s, p2, bs)
                 && ci(&s[s3..e3], "DATA")
             {
                 pos = p3;
@@ -1869,9 +1869,9 @@ fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
             }
             break;
         } else if ci(w, "SQL") {
-            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1)
+            if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(s, p1, bs)
                 && ci(&s[s2..e2], "SECURITY")
-                && let Some((SplitTok::Word(_, _), p3)) = next_split_tok(s, p2)
+                && let Some((SplitTok::Word(_, _), p3)) = next_split_tok(s, p2, bs)
             {
                 pos = p3;
                 continue;
@@ -1886,30 +1886,30 @@ fn skip_routine_characteristics(s: &str, mut pos: usize) -> usize {
 
 /// Return the starting byte offset of a compound statement body for `CREATE [OR REPLACE]
 /// [DEFINER=...] TRIGGER|PROCEDURE|FUNCTION|EVENT`, or `None` for non-compound statements.
-fn compound_body_start(seg: &str) -> Option<usize> {
-    let (SplitTok::Word(s1, e1), mut pos) = next_split_tok(seg, 0)? else {
+fn compound_body_start(seg: &str, bs: bool) -> Option<usize> {
+    let (SplitTok::Word(s1, e1), mut pos) = next_split_tok(seg, 0, bs)? else {
         return None;
     };
     if !ci(&seg[s1..e1], "CREATE") {
         return None;
     }
-    let (mut tok, mut next_pos) = next_split_tok(seg, pos)?;
+    let (mut tok, mut next_pos) = next_split_tok(seg, pos, bs)?;
     if let SplitTok::Word(st, en) = tok
         && ci(&seg[st..en], "OR")
     {
-        let (SplitTok::Word(rs, re), p_rep) = next_split_tok(seg, next_pos)? else {
+        let (SplitTok::Word(rs, re), p_rep) = next_split_tok(seg, next_pos, bs)? else {
             return None;
         };
         if !ci(&seg[rs..re], "REPLACE") {
             return None;
         }
-        (tok, next_pos) = next_split_tok(seg, p_rep)?;
+        (tok, next_pos) = next_split_tok(seg, p_rep, bs)?;
     }
     let kind_kw = match tok {
         SplitTok::Word(st, en) if ci(&seg[st..en], "DEFINER") => {
             let mut scan = next_pos;
             let mut found = None;
-            while let Some((t, np)) = next_split_tok(seg, scan) {
+            while let Some((t, np)) = next_split_tok(seg, scan, bs) {
                 scan = np;
                 if let SplitTok::Word(ws, we) = t {
                     let word = &seg[ws..we];
@@ -1937,7 +1937,7 @@ fn compound_body_start(seg: &str) -> Option<usize> {
 
     if ci(kind_kw, "TRIGGER") {
         let mut stage = 0u8;
-        while let Some((t, np)) = next_split_tok(seg, pos) {
+        while let Some((t, np)) = next_split_tok(seg, pos, bs) {
             pos = np;
             if let SplitTok::Word(ws, we) = t {
                 let w = &seg[ws..we];
@@ -1959,26 +1959,26 @@ fn compound_body_start(seg: &str) -> Option<usize> {
             return None;
         }
         // Optional MySQL trigger order clause: `{FOLLOWS | PRECEDES} other_trigger_name`.
-        if let Some((SplitTok::Word(ws, we), after_ord)) = next_split_tok(seg, pos)
+        if let Some((SplitTok::Word(ws, we), after_ord)) = next_split_tok(seg, pos, bs)
             && eq_any(&seg[ws..we], &["FOLLOWS", "PRECEDES"])
-            && let Some(after_name) = skip_qualified_name(seg, after_ord)
+            && let Some(after_name) = skip_qualified_name(seg, after_ord, bs)
         {
             pos = after_name;
         }
-        return check_compound_body_at(seg, pos);
+        return check_compound_body_at(seg, pos, bs);
     }
 
     if ci(kind_kw, "EVENT") {
-        pos = skip_opt_if_not_exists(seg, pos);
-        pos = skip_qualified_name(seg, pos)?;
+        pos = skip_opt_if_not_exists(seg, pos, bs);
+        pos = skip_qualified_name(seg, pos, bs)?;
         let mut paren_depth = 0usize;
-        while let Some((t, np)) = next_split_tok(seg, pos) {
+        while let Some((t, np)) = next_split_tok(seg, pos, bs) {
             pos = np;
             match t {
                 SplitTok::Punct(b'(', _) => paren_depth += 1,
                 SplitTok::Punct(b')', _) => paren_depth = paren_depth.saturating_sub(1),
                 SplitTok::Word(ws, we) if paren_depth == 0 && ci(&seg[ws..we], "DO") => {
-                    return check_compound_body_at(seg, pos);
+                    return check_compound_body_at(seg, pos, bs);
                 }
                 _ => {}
             }
@@ -1987,43 +1987,43 @@ fn compound_body_start(seg: &str) -> Option<usize> {
     }
 
     // `PROCEDURE` or `FUNCTION`:
-    pos = skip_opt_if_not_exists(seg, pos);
-    pos = skip_qualified_name(seg, pos)?;
-    pos = skip_balanced_split_parens(seg, pos)?;
+    pos = skip_opt_if_not_exists(seg, pos, bs);
+    pos = skip_qualified_name(seg, pos, bs)?;
+    pos = skip_balanced_split_parens(seg, pos, bs)?;
     if ci(kind_kw, "FUNCTION") {
-        let (SplitTok::Word(rs, re), after_ret) = next_split_tok(seg, pos)? else {
+        let (SplitTok::Word(rs, re), after_ret) = next_split_tok(seg, pos, bs)? else {
             return None;
         };
         if !ci(&seg[rs..re], "RETURNS") {
             return None;
         }
         // Consume return type name, optional `(len[,scale])`, and optional type modifiers.
-        let (SplitTok::Word(_, _), mut p) = next_split_tok(seg, after_ret)? else {
+        let (SplitTok::Word(_, _), mut p) = next_split_tok(seg, after_ret, bs)? else {
             return None;
         };
         loop {
-            if let Some(after_p) = skip_balanced_split_parens(seg, p) {
+            if let Some(after_p) = skip_balanced_split_parens(seg, p, bs) {
                 p = after_p;
                 continue;
             }
-            if check_compound_body_at(seg, p).is_some() {
+            if check_compound_body_at(seg, p, bs).is_some() {
                 break;
             }
-            let Some((SplitTok::Word(ws, we), p1)) = next_split_tok(seg, p) else {
+            let Some((SplitTok::Word(ws, we), p1)) = next_split_tok(seg, p, bs) else {
                 break;
             };
             let w = &seg[ws..we];
             if ci(w, "CHARACTER") {
-                if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(seg, p1)
+                if let Some((SplitTok::Word(s2, e2), p2)) = next_split_tok(seg, p1, bs)
                     && ci(&seg[s2..e2], "SET")
-                    && let Some((_, p3)) = next_split_tok(seg, p2)
+                    && let Some((_, p3)) = next_split_tok(seg, p2, bs)
                 {
                     p = p3;
                     continue;
                 }
                 break;
             } else if ci(w, "CHARSET") || ci(w, "COLLATE") {
-                if let Some((_, p2)) = next_split_tok(seg, p1) {
+                if let Some((_, p2)) = next_split_tok(seg, p1, bs) {
                     p = p2;
                     continue;
                 }
@@ -2056,13 +2056,13 @@ fn compound_body_start(seg: &str) -> Option<usize> {
         }
         pos = p;
     }
-    pos = skip_routine_characteristics(seg, pos);
-    check_compound_body_at(seg, pos)
+    pos = skip_routine_characteristics(seg, pos, bs);
+    check_compound_body_at(seg, pos, bs)
 }
 
 #[cfg(test)]
 fn is_create_compound_begin(seg: &str) -> bool {
-    compound_body_start(seg).is_some()
+    compound_body_start(seg, true).is_some()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2090,10 +2090,10 @@ impl CompoundDepthState {
         }
     }
 
-    fn feed_piece(&mut self, piece: &str) {
+    fn feed_piece(&mut self, piece: &str, bs: bool) {
         let mut pos = 0usize;
         let mut prev_dot = false;
-        while let Some((tok, next_pos)) = next_split_tok(piece, pos) {
+        while let Some((tok, next_pos)) = next_split_tok(piece, pos, bs) {
             pos = next_pos;
             match tok {
                 SplitTok::Punct(b'.', _) => {
@@ -2110,7 +2110,7 @@ impl CompoundDepthState {
                     if !prev_dot
                         && self.at_stmt_start
                         && let Some((SplitTok::Punct(b':', end_colon), after_colon)) =
-                            next_split_tok(piece, pos)
+                            next_split_tok(piece, pos, bs)
                         && piece.as_bytes().get(end_colon) != Some(&b'=')
                     {
                         pos = after_colon;
@@ -2135,7 +2135,7 @@ impl CompoundDepthState {
                     // Labeled block (`lbl: BEGIN|LOOP|WHILE|REPEAT`) keeps `at_stmt_start = true`.
                     if self.at_stmt_start
                         && let Some((SplitTok::Punct(b':', end_colon), after_colon)) =
-                            next_split_tok(piece, pos)
+                            next_split_tok(piece, pos, bs)
                         && piece.as_bytes().get(end_colon) != Some(&b'=')
                     {
                         pos = after_colon;
@@ -2165,7 +2165,7 @@ impl CompoundDepthState {
                         self.at_stmt_start = false;
                     } else if ci(cur, "END") {
                         if let Some((SplitTok::Word(nst, nen), after_nw)) =
-                            next_split_tok(piece, pos)
+                            next_split_tok(piece, pos, bs)
                         {
                             let nw = &piece[nst..nen];
                             let target = if ci(nw, "IF") {
@@ -2218,11 +2218,16 @@ impl CompoundDepthState {
 }
 
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
+    split_sql_statements_ext(sql, false)
+}
+
+pub fn split_sql_statements_ext(sql: &str, no_backslash_escapes: bool) -> Vec<&str> {
+    let bs = !no_backslash_escapes;
     let (b, mut out, mut i, mut st, mut tok, mut sub_st) =
         (sql.as_bytes(), vec![], 0, 0, false, 0usize);
     let mut compound: Option<CompoundDepthState> = None;
     while i < b.len() {
-        let n = skip_non_code(b, i, &mut tok);
+        let n = skip_non_code_ext(b, i, &mut tok, bs);
         if n > i {
             i = n;
             continue;
@@ -2241,14 +2246,14 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
                     continue;
                 }
                 if let Some(state) = compound.as_mut() {
-                    state.feed_piece(piece);
+                    state.feed_piece(piece, bs);
                     if state.is_open() {
                         continue;
                     }
                     compound = None;
-                } else if let Some(body_off) = compound_body_start(raw_seg) {
+                } else if let Some(body_off) = compound_body_start(raw_seg, bs) {
                     let mut state = CompoundDepthState::new();
-                    state.feed_piece(&raw_seg[body_off..]);
+                    state.feed_piece(&raw_seg[body_off..], bs);
                     if state.is_open() {
                         compound = Some(state);
                         continue;
@@ -2297,8 +2302,8 @@ fn has_session_fn_hint(s: &str) -> bool {
 }
 
 /// Returns `true` when an `A::Upstream` statement can return a resultset (cursor-eligible).
-pub(crate) fn is_cursor_eligible_upstream(raw_sql: &str) -> bool {
-    let s = strip_lead(raw_sql);
+pub(crate) fn is_cursor_eligible_upstream_ext(raw_sql: &str, no_backslash_escapes: bool) -> bool {
+    let s = strip_lead_ext(raw_sql, !no_backslash_escapes);
     if s.is_empty() {
         return false;
     }
@@ -2322,15 +2327,22 @@ pub(crate) fn has_last_insert_id_hint(s: &str) -> bool {
 }
 
 /// Returns `true` if a `SELECT` statement contains locking reads, writes, or `LAST_INSERT_ID(arg)`.
-pub(crate) fn is_select_write(raw_sql: &str) -> bool {
-    let lead = strip_lead(raw_sql);
+pub(crate) fn is_select_write_ext(raw_sql: &str, no_backslash_escapes: bool) -> bool {
+    let bs = !no_backslash_escapes;
+    let lead = strip_lead_ext(raw_sql, bs);
     let (_, after) = next_ident(&lead);
-    scan_select(after, false).3
+    scan_select_ext(after, false, bs).3
 }
 
 /// Ultra-fast zero-alloc SQL classifier (>100x faster than AST parsing on OLTP hot paths).
 #[inline]
 pub fn classify_statement(raw_sql: &str) -> Res<A> {
+    classify_statement_ext(raw_sql, false)
+}
+
+#[inline]
+pub fn classify_statement_ext(raw_sql: &str, no_backslash_escapes: bool) -> Res<A> {
+    let bs = !no_backslash_escapes;
     let b = raw_sql.as_bytes();
     if b.is_empty() {
         return Ok(A::Empty);
@@ -2338,14 +2350,14 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
     let s_cow = if b[0].is_ascii_alphabetic() {
         Cow::Borrowed(raw_sql)
     } else {
-        strip_lead(raw_sql)
+        strip_lead_ext(raw_sql, bs)
     };
     let s = s_cow.as_ref();
     if s.is_empty() {
         return Ok(A::Empty);
     }
     if s.as_bytes()[0] == b'(' {
-        let (_, _, sess, wr) = scan_select(s, false);
+        let (_, _, sess, wr) = scan_select_ext(s, false, bs);
         let sess = sess || has_last_insert_id_hint(s);
         return Ok(A::Upstream {
             f: UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS),
@@ -2353,11 +2365,11 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
     }
     let (kw, after) = next_ident(s);
     let sfn =
-        |x: &str| has_session_fn_hint(x) && (scan_select(x, false).2 || has_last_insert_id_hint(x));
+        |x: &str| has_session_fn_hint(x) && (scan_select_ext(x, false, bs).2 || has_last_insert_id_hint(x));
     let up = |f| Ok(A::Upstream { f });
     match (kw.len(), kw.as_bytes().first().copied().unwrap_or(0) | 0x20) {
         (6, b's') if ci(kw, "SELECT") => {
-            let (from, proxy, sess, wr) = scan_select(after, false);
+            let (from, proxy, sess, wr) = scan_select_ext(after, false, bs);
             if !from && proxy && !sess {
                 return Ok(A::LocalSelect);
             }
@@ -2368,7 +2380,7 @@ pub fn classify_statement(raw_sql: &str) -> Res<A> {
         (6, b'c') if ci(kw, "COMMIT") => Ok(parse_tx_end(true, after)),
         (8, b'r') if ci(kw, "ROLLBACK") => Ok(parse_tx_end(false, after)),
         (4..=6, b'w' | b't' | b'v') if eq_any(kw, &["WITH", "TABLE", "VALUES"]) => {
-            let (_, _, sess, wr) = scan_select(after, ci(kw, "WITH"));
+            let (_, _, sess, wr) = scan_select_ext(after, ci(kw, "WITH"), bs);
             let sess = sess || has_last_insert_id_hint(after);
             up(UP_TX | (u8::from(!wr && !sess) * UP_RO) | (u8::from(sess) * UP_SESS))
         }
@@ -2477,8 +2489,8 @@ fn escape_backslashes_in_quotes_for_parser(src: &str) -> String {
 }
 
 pub fn validate_prepared_sql_ext(sql: &str, no_backslash_escapes: bool) -> Res<A> {
-    let act = classify_statement(sql)?;
-    let s = strip_lead(sql);
+    let act = classify_statement_ext(sql, no_backslash_escapes)?;
+    let s = strip_lead_ext(sql, !no_backslash_escapes);
     check_lexical_balance(&s, no_backslash_escapes)?;
     if matches!(act, A::Upstream { .. }) {
         let (w1, rest) = next_ident(&s);
@@ -3689,26 +3701,27 @@ pub(crate) fn substitute_load_set_expr(
     out
 }
 
-/// Incrementally parse complete delimited records from `buf` into `out_rows`, draining consumed
-/// bytes from the front of `buf`. When `is_eof == false`, stops before any incomplete trailing
-/// record (missing `line_term`) so streaming `0xFB` packets can load files larger than RAM!
-pub fn parse_delimited_chunk(
-    buf: &mut Vec<u8>,
+/// Incrementally parse at most `max_rows` complete delimited records from `data` into `out_rows`,
+/// returning the exact number of consumed bytes so callers can advance a `BytesMut` cursor in O(1)
+/// without 48x memory amplification or O(N^2) `Vec::drain` memmoves (F-06).
+pub fn parse_delimited_chunk_slice(
+    data: &[u8],
     skipped: &mut usize,
     spec: &LoadDataSpec,
     is_eof: bool,
+    max_rows: usize,
     out_rows: &mut Vec<Vec<D>>,
-) -> Res<()> {
-    let data = buf.as_slice();
+) -> Res<usize> {
     let fterm = spec.field_term.as_slice();
     let lterm = spec.line_term.as_slice();
     let enc = spec.field_enclosed;
     let esc = spec.field_escaped;
     let is_latin1 = spec.charset.as_deref() == Some("latin1");
+    let row_cap = max_rows.max(1);
     let mut pos = 0usize;
     let mut committed = 0usize;
 
-    while pos < data.len() {
+    while pos < data.len() && out_rows.len() < row_cap {
         let row_start = pos;
         if !spec.line_start.is_empty() {
             if let Some(rel) = data[pos..]
@@ -3931,6 +3944,20 @@ pub fn parse_delimited_chunk(
             out_rows.push(row);
         }
     }
+    Ok(committed)
+}
+
+/// Incrementally parse at most `max_rows` complete delimited records from `buf` into `out_rows`,
+/// draining consumed bytes from the front of `buf`.
+pub fn parse_delimited_chunk(
+    buf: &mut Vec<u8>,
+    skipped: &mut usize,
+    spec: &LoadDataSpec,
+    is_eof: bool,
+    max_rows: usize,
+    out_rows: &mut Vec<Vec<D>>,
+) -> Res<()> {
+    let committed = parse_delimited_chunk_slice(buf, skipped, spec, is_eof, max_rows, out_rows)?;
     if committed > 0 {
         buf.drain(..committed);
     }
@@ -3942,7 +3969,7 @@ pub fn parse_delimited_rows(data: &[u8], spec: &LoadDataSpec) -> Res<Vec<Vec<D>>
     let mut buf = data.to_vec();
     let mut skipped = 0usize;
     let mut rows = Vec::new();
-    parse_delimited_chunk(&mut buf, &mut skipped, spec, true, &mut rows)?;
+    parse_delimited_chunk(&mut buf, &mut skipped, spec, true, usize::MAX, &mut rows)?;
     Ok(rows)
 }
 
@@ -3972,7 +3999,7 @@ fn bytes_to_load_datum(bytes: Vec<u8>, is_latin1: bool) -> D {
 }
 
 #[inline]
-fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
+fn scan_select_ext(after: &str, in_with: bool, bs: bool) -> (bool, bool, bool, bool) {
     let b = after.as_bytes();
     let (mut from, mut proxy, mut sess, mut wr, mut i, mut d, mut paren_depth) =
         (false, false, false, false, 0, false, 0usize);
@@ -3991,7 +4018,7 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
         }
         if c.is_ascii_alphabetic() || c == b'_' || c == b'`' {
             let (word_slice, next_i, quoted) = if c == b'`' {
-                let end = skip_non_code(b, i, &mut d);
+                let end = skip_non_code_ext(b, i, &mut d, bs);
                 let inner = if end >= i + 2 && b[end - 1] == b'`' {
                     &after[i + 1..end - 1]
                 } else {
@@ -4100,7 +4127,7 @@ fn scan_select(after: &str, in_with: bool) -> (bool, bool, bool, bool) {
         } else if c == b'@' {
             (proxy, i) = (true, i + 1);
         } else if matches!(c, b'\'' | b'"' | b'#' | b'-' | b'/') {
-            let n = skip_non_code(b, i, &mut d);
+            let n = skip_non_code_ext(b, i, &mut d, bs);
             i = if n > i { n } else { i + 1 };
         } else {
             i += 1;
@@ -4266,12 +4293,12 @@ fn next_quoted_or_ident(s: &str) -> (&str, &str) {
 }
 /// Find the closing `*/` of a conditional comment while skipping quoted string/identifier
 /// literals so `/*!80000 SELECT '*/' */ INSERT ...` cannot truncate early inside a string.
-fn find_comment_close_quote_aware(s: &str) -> Option<usize> {
+fn find_comment_close_quote_aware_ext(s: &str, bs: bool) -> Option<usize> {
     let b = s.as_bytes();
     let (mut i, mut d) = (0usize, false);
     while i < b.len() {
         match b[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut d),
+            b'\'' | b'"' | b'`' => i = skip_non_code_ext(b, i, &mut d, bs),
             b'*' if b.get(i + 1) == Some(&b'/') => return Some(i),
             _ => i += 1,
         }
@@ -4292,6 +4319,9 @@ fn strip_plain_comments(s: &str) -> &str {
     s
 }
 fn strip_lead(sql: &str) -> Cow<'_, str> {
+    strip_lead_ext(sql, true)
+}
+fn strip_lead_ext(sql: &str, bs: bool) -> Cow<'_, str> {
     let mut s = strip_plain_comments(sql);
     if !s.starts_with("/*!") {
         return Cow::Borrowed(s);
@@ -4301,7 +4331,7 @@ fn strip_lead(sql: &str) -> Cow<'_, str> {
         let Some(after_open) = s.strip_prefix("/*!") else {
             return Cow::Borrowed(s);
         };
-        let Some(close_rel) = find_comment_close_quote_aware(after_open) else {
+        let Some(close_rel) = find_comment_close_quote_aware_ext(after_open, bs) else {
             // Unclosed leading conditional comment: unwrap opener so tokens remain visible.
             let (d, _) = cond_ver_enabled(after_open.as_bytes());
             return Cow::Borrowed(after_open[d..].trim_ascii_start());
@@ -4634,5 +4664,59 @@ mod tx_begin_tests {
         assert_eq!(glob_map.get("sql_safe_updates"), Some(&"OFF"));
         assert!(!glob_map.contains_key("last_insert_id"));
         assert!(!glob_map.contains_key("@secret_uvar"));
+    }
+
+    #[test]
+    fn f05_no_backslash_escapes_splitter_classifier_and_placeholders() {
+        // 1. Statement splitter under NO_BACKSLASH_ESCAPES must NOT let `\'` swallow `;`.
+        let multi = "SELECT '\\'; DROP TABLE victim -- '";
+        assert_eq!(split_sql_statements_ext(multi, false).len(), 1);
+        let stmts = split_sql_statements_ext(multi, true);
+        assert_eq!(stmts.len(), 2, "F-05: NO_BACKSLASH_ESCAPES must split after '\\'");
+        assert_eq!(stmts[0], "SELECT '\\'");
+        assert_eq!(stmts[1], "DROP TABLE victim -- '");
+
+        // 2. Classifier under NO_BACKSLASH_ESCAPES must NOT let `\'` hide FOR UPDATE / GET_LOCK / DELETE.
+        let lock_sel = "SELECT '\\' FROM t FOR UPDATE -- '";
+        assert!(matches!(
+            classify_statement_ext(lock_sel, true).unwrap(),
+            A::Upstream { f } if f & UP_RO == 0
+        ));
+        let get_lock = "SELECT '\\', GET_LOCK('k', 10) -- '";
+        assert!(matches!(
+            classify_statement_ext(get_lock, true).unwrap(),
+            A::Upstream { f } if f & UP_RO == 0 && f & UP_SESS != 0
+        ));
+        let cte_del = "WITH c AS (SELECT '\\') DELETE FROM t -- '";
+        assert!(matches!(
+            classify_statement_ext(cte_del, true).unwrap(),
+            A::Upstream { f } if f & UP_RO == 0
+        ));
+        assert!(is_select_write_ext(lock_sel, true));
+
+        // 3. Placeholder counting under NO_BACKSLASH_ESCAPES.
+        assert_eq!(count_placeholders_ext("SELECT '\\', ?", false), 0);
+        assert_eq!(count_placeholders_ext("SELECT '\\', ?", true), 1);
+    }
+
+    #[test]
+    fn f06_parse_delimited_chunk_slice_bounds_rows_per_step() {
+        use bytes::{Buf as _, BytesMut};
+        let spec = parse_load_data_local("LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE t FIELDS TERMINATED BY ','").unwrap();
+        let mut buf = BytesMut::from("a,b\n".repeat(1000).as_bytes());
+        let mut skipped = 0usize;
+        let mut total_rows = 0usize;
+        let mut steps = 0usize;
+        while !buf.is_empty() {
+            let mut batch = Vec::new();
+            let consumed = parse_delimited_chunk_slice(&buf, &mut skipped, &spec, true, 64, &mut batch).unwrap();
+            assert!(consumed > 0);
+            assert!(batch.len() <= 64, "F-06: parsed batch exceeded max_rows cap: {}", batch.len());
+            buf.advance(consumed);
+            total_rows += batch.len();
+            steps += 1;
+        }
+        assert_eq!(total_rows, 1000);
+        assert!(steps >= 16);
     }
 }

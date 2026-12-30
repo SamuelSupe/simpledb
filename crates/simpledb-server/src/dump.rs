@@ -31,16 +31,42 @@ dto! {
     pub struct CreateDumpSessionResponse { pub session_id: String, pub as_of_lsn: Lsn, pub expires_in_secs: u64, pub tables: Vec<DumpTableInfo>, #[serde(default)] pub sequence_ddls: Vec<DumpDdlItem>, #[serde(default)] pub foreign_key_ddls: Vec<DumpDdlItem>, pub views: Vec<DumpViewInfo>, pub triggers: Vec<DumpTriggerInfo>, pub node_role: NodeRole }
     pub struct DumpScanRequest { pub table: String, pub after_key_b64: Option<String>, pub max_rows: Option<usize>, pub max_bytes: Option<usize> }
 }
+#[derive(Default)]
+struct DumpSlotCounters {
+    global: usize,
+    per_tenant: HashMap<TenantId, usize>,
+}
+struct DumpSlotGuard {
+    counters: Arc<parking_lot::Mutex<DumpSlotCounters>>,
+    tenant_id: TenantId,
+    active: bool,
+}
+impl Drop for DumpSlotGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut c = self.counters.lock();
+            c.global = c.global.saturating_sub(1);
+            if let Some(v) = c.per_tenant.get_mut(&self.tenant_id) {
+                *v = v.saturating_sub(1);
+                if *v == 0 {
+                    c.per_tenant.remove(&self.tenant_id);
+                }
+            }
+        }
+    }
+}
 structs! {
     pub struct DumpScanOutput { pub body: Bytes, pub row_count: u64, pub as_of_lsn: Lsn, pub database: String }
-    struct DumpSession { session_id: String, pin_name: String, tenant_id: TenantId, principal: String, database: String, snap_lsn: Lsn, writer_epoch: Epoch, tables: HashMap<String, Arc<TableSchema>>, created_at_ms: u64, idle_ttl_ms: u64, max_lifetime_ms: u64, last_active_ms: AtomicU64, in_flight: AtomicUsize, closed: AtomicBool }
-    pub struct DumpSessionManager { sessions: DashMap<String, Arc<DumpSession>>, pending_unpins: Arc<DashSet<String>>, max_sessions_global: usize, max_sessions_tenant: usize }
+    struct DumpSession { session_id: String, pin_name: String, tenant_id: TenantId, principal: String, database: String, snap_lsn: Lsn, writer_epoch: Epoch, tables: HashMap<String, Arc<TableSchema>>, created_at_ms: u64, idle_ttl_ms: u64, max_lifetime_ms: u64, last_active_ms: AtomicU64, in_flight: AtomicUsize, closed: AtomicBool, _slot: DumpSlotGuard }
+    pub struct DumpSessionManager { sessions: DashMap<String, Arc<DumpSession>>, pending_unpins: Arc<DashSet<String>>, slot_counters: Arc<parking_lot::Mutex<DumpSlotCounters>>, max_sessions_global: usize, max_sessions_tenant: usize }
 }
 impl Default for DumpSessionManager {
     fn default() -> Self {
         Self {
             sessions: DashMap::new(),
             pending_unpins: Arc::new(DashSet::new()),
+            slot_counters: Arc::new(parking_lot::Mutex::new(DumpSlotCounters::default())),
             max_sessions_global: DEFAULT_MAX_DUMP_SESSIONS_GLOBAL,
             max_sessions_tenant: DEFAULT_MAX_DUMP_SESSIONS_TENANT,
         }
@@ -95,17 +121,21 @@ impl DumpSessionManager {
             Arc::new(Self {
                 sessions: DashMap::new(),
                 pending_unpins: Arc::new(DashSet::new()),
+                slot_counters: Arc::new(parking_lot::Mutex::new(DumpSlotCounters::default())),
                 max_sessions_global: if max_global > 0 { max_global } else { DEFAULT_MAX_DUMP_SESSIONS_GLOBAL },
                 max_sessions_tenant: if max_tenant > 0 { max_tenant } else { DEFAULT_MAX_DUMP_SESSIONS_TENANT },
             })
         }
         pub fn active_count(&self) -> usize { self.sessions.len() }
-        fn check_limits(&self, t: &TenantContext) -> DbResult<()> {
+        fn reserve_slot(&self, t: &TenantContext) -> DbResult<DumpSlotGuard> {
             let (mg, mt) = (self.max_sessions_global, self.max_sessions_tenant);
-            bail_if!(self.sessions.len() >= mg, busy_err(format!("too many concurrent dump sessions (limit {mg})")));
-            let cnt = self.sessions.iter().filter(|e| e.value().tenant_id == t.tenant_id).count();
+            let mut c = self.slot_counters.lock();
+            bail_if!(c.global >= mg, busy_err(format!("too many concurrent dump sessions (limit {mg})")));
+            let cnt = c.per_tenant.get(&t.tenant_id).copied().unwrap_or(0);
             bail_if!(cnt >= mt, DbError::RateLimited(format!("tenant '{}' exceeded max concurrent dump sessions ({mt})", t.tenant_slug)));
-            Ok(())
+            c.global += 1;
+            *c.per_tenant.entry(t.tenant_id).or_insert(0) += 1;
+            Ok(DumpSlotGuard { counters: self.slot_counters.clone(), tenant_id: t.tenant_id, active: true })
         }
         fn check_owner(s: &DumpSession, t: &TenantContext, sid: &str) -> DbResult<()> {
             bail_if!(s.tenant_id != t.tenant_id || s.principal != t.principal, DbError::Forbidden(format!("principal '{}' does not own dump session '{sid}'", t.principal)));
@@ -116,7 +146,9 @@ impl DumpSessionManager {
         pub async fn create_session(&self, rt: &NodeRuntime, tenant: &TenantContext, database: String, as_of_lsn: Option<Lsn>, ttl_secs: Option<u64>) -> DbResult<CreateDumpSessionResponse> {
             bail_if!(rt.role != NodeRole::Primary, DbError::ReadOnly);
             bail_if!(!tenant.can_see_database(&database), DbError::Forbidden(format!("access denied to database '{database}'")));
-            self.check_limits(tenant)?; let st = rt.sql.storage(); let snap_lsn = match as_of_lsn {
+            // F-09: Atomically reserve global and per-tenant dump session slots BEFORE pinning a snapshot.
+            let slot_guard = self.reserve_slot(tenant)?;
+            let st = rt.sql.storage(); let snap_lsn = match as_of_lsn {
                 Some(a) => {
                     let vis = st.visible_lsn(); bail_if!(a > vis, sem_err(format!("as_of_lsn {a} exceeds visible_lsn {vis}")));
                     check_gc_watermark(a, st.min_retained_gc_ts())?; st.ensure_external_read_durable(a).await?; a
@@ -153,16 +185,20 @@ impl DumpSessionManager {
                 }
                 let mut views = Vec::new();
                 for v in raw_v { when!(chk_vis(&v.name)? => views.push(DumpViewInfo { ddl: format_view_ddl(&v), name: v.name })); }
-                let triggers = raw_tr.into_iter().filter(|tr| tenant.can_see_table(&database, &tr.table_name)).map(|tr| DumpTriggerInfo { ddl: format_trigger_ddl(&tr), name: tr.name }).collect();
+                // F-09: Enforce `Privilege::Select` on triggers matching tables and views.
+                let mut triggers = Vec::new();
+                for tr in raw_tr {
+                    when!(chk_vis(&tr.table_name)? => triggers.push(DumpTriggerInfo { ddl: format_trigger_ddl(&tr), name: tr.name }));
+                }
                 let resp = CreateDumpSessionResponse { session_id: sid.clone(), as_of_lsn: snap_lsn, expires_in_secs: ttl.as_secs(), tables, sequence_ddls: seq_ddls, foreign_key_ddls: fk_ddls, views, triggers, node_role: rt.role };
                 Ok((resp, tmap))
-            }.await; let (resp, tables) = match init.and_then(|v| self.check_limits(tenant).map(|()| v)) {
+            }.await; let (resp, tables) = match init {
                 Ok(v) => v, Err(e) => { when!(st.unpin_snapshot(&pin).await.is_ok() => pin_guard.pin = None); return Err(e); }
             };
             let now_ms = now_unix_ms();
             let idle_ttl_ms = ttl.as_millis() as u64;
             let max_lifetime_ms = (resolve_max_lifetime().as_millis() as u64).max(idle_ttl_ms);
-            let sess = DumpSession { session_id: sid.clone(), pin_name: pin, tenant_id: tenant.tenant_id, principal: tenant.principal.clone(), database, snap_lsn, writer_epoch: st.writer_epoch(), tables, created_at_ms: now_ms, idle_ttl_ms, max_lifetime_ms, last_active_ms: AtomicU64::new(now_ms), in_flight: AtomicUsize::new(0), closed: AtomicBool::new(false) };
+            let sess = DumpSession { session_id: sid.clone(), pin_name: pin, tenant_id: tenant.tenant_id, principal: tenant.principal.clone(), database, snap_lsn, writer_epoch: st.writer_epoch(), tables, created_at_ms: now_ms, idle_ttl_ms, max_lifetime_ms, last_active_ms: AtomicU64::new(now_ms), in_flight: AtomicUsize::new(0), closed: AtomicBool::new(false), _slot: slot_guard };
             self.sessions.insert(sid, Arc::new(sess)); pin_guard.pin = None; Ok(resp)
         }
         pub async fn scan_batch(&self, rt: &NodeRuntime, tenant: &TenantContext, sid: &str, req: &DumpScanRequest) -> DbResult<DumpScanOutput> {
@@ -309,6 +345,7 @@ fns! {
                                 prev_live = live;
                             }
                             rt.sql.sessions.reap_expired();
+                            state.session_no_bs.retain(|id, _| rt.sql.sessions.has_session(*id));
                         }
                     }
                 }
@@ -867,6 +904,130 @@ mod tests {
         assert_eq!(stateless_txb["results"][0]["rows"][0][0], "anonymous@203.0.113.88");
         assert_eq!(stateless_txb["results"][0]["rows"][0][1], "anonymous@%");
         assert_eq!(stateless_txb["results"][0]["rows"][0][2], 7777);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn f09_dump_session_slot_reservation_atomic_and_trigger_rbac() {
+        use crate::server::{ServerOptions, start_primary_node_with_options};
+        use simpledb_common::{ApiKeyRole, RbacGrant};
+
+        let opts = ServerOptions {
+            max_dump_sessions_global: 3,
+            max_dump_sessions_per_tenant: 2,
+            ..ServerOptions::default()
+        };
+        let node = start_primary_node_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            "default",
+            StorageConfig::default(),
+            TxnConfig::default(),
+            AuthConfig::default(),
+            opts,
+        )
+        .await
+        .unwrap();
+        let rt = node.state.current_runtime();
+        let admin = TenantContext::default_tenant();
+        rt.sql
+            .execute(
+                &admin,
+                simpledb_sql::QueryRequestOpts::default(),
+                "CREATE TABLE trig_t (id INT PRIMARY KEY, v INT)",
+                &[],
+            )
+            .await
+            .unwrap();
+        rt.sql
+            .execute(
+                &admin,
+                simpledb_sql::QueryRequestOpts::default(),
+                "CREATE TABLE trig_log (id INT PRIMARY KEY)",
+                &[],
+            )
+            .await
+            .unwrap();
+        rt.sql
+            .execute(
+                &admin,
+                simpledb_sql::QueryRequestOpts::default(),
+                "CREATE TRIGGER tr_ins AFTER INSERT ON trig_t FOR EACH ROW INSERT INTO trig_log VALUES (NEW.id)",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        // 1. Atomic slot reservation under concurrent burst: 16 parallel create_session calls
+        //    must allow AT MOST `max_dump_sessions_per_tenant` (2), never bypassing via TOCTOU.
+        let futs = (0..16).map(|_| {
+            let mgr = node.state.dump_sessions.clone();
+            let rt_c = rt.clone();
+            let t_c = admin.clone();
+            async move { mgr.create_session(&rt_c, &t_c, "default".into(), None, Some(60)).await }
+        });
+        let results = futures::future::join_all(futs).await;
+        let ok_ids: Vec<String> = results
+            .into_iter()
+            .filter_map(|r| r.ok().map(|s| s.session_id))
+            .collect();
+        assert_eq!(ok_ids.len(), 2, "concurrent burst must not bypass max_sessions_tenant=2");
+        assert_eq!(node.state.dump_sessions.active_count(), 2);
+
+        for sid in ok_ids {
+            assert!(node.state.dump_sessions.close_session(&rt, &admin, &sid).await.unwrap());
+        }
+        assert_eq!(node.state.dump_sessions.active_count(), 0);
+
+        // Slot guard released cleanly: creating a new session succeeds again.
+        let s_again = node
+            .state
+            .dump_sessions
+            .create_session(&rt, &admin, "default".into(), None, Some(60))
+            .await
+            .unwrap();
+        assert!(s_again.triggers.iter().any(|tr| tr.name == "tr_ins"));
+        node.state
+            .dump_sessions
+            .close_session(&rt, &admin, &s_again.session_id)
+            .await
+            .unwrap();
+
+        // 2. Trigger RBAC: principal with INSERT-only on `trig_t` (no SELECT) MUST be rejected!
+        let mut insert_only = TenantContext::default_tenant();
+        insert_only.principal = "writer_no_select".into();
+        insert_only.role = ApiKeyRole::ReadWrite;
+        insert_only.enforce_rbac = true;
+        insert_only.grants = vec![RbacGrant {
+            database: "default".into(),
+            table: "trig_t".into(),
+            privileges: vec![Privilege::Insert],
+        }];
+        let err = node
+            .state
+            .dump_sessions
+            .create_session(&rt, &insert_only, "default".into(), None, Some(60))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Forbidden(_)),
+            "F-09: INSERT-only principal must be forbidden from dumping triggers, got {err:?}"
+        );
+        // Verify failed create_session released its reserved slot (still 0 active / can create 2 more).
+        let s1 = node
+            .state
+            .dump_sessions
+            .create_session(&rt, &admin, "default".into(), None, Some(60))
+            .await
+            .unwrap();
+        let s2 = node
+            .state
+            .dump_sessions
+            .create_session(&rt, &admin, "default".into(), None, Some(60))
+            .await
+            .unwrap();
+        node.state.dump_sessions.close_session(&rt, &admin, &s1.session_id).await.unwrap();
+        node.state.dump_sessions.close_session(&rt, &admin, &s2.session_id).await.unwrap();
 
         node.shutdown().await;
     }

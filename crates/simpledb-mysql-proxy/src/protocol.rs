@@ -748,6 +748,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketIo<S> {
             prev = Some(s);
         }
     }
+    /// F-06: Packet read with `net_read_timeout` enforced on the initial 4-byte header AND total
+    /// packet receipt (used inside `LOAD DATA LOCAL INFILE` main and drain loops).
+    pub async fn read_packet_timed(&mut self, max: usize) -> Res<Bytes> {
+        let timeout = self.net_read_timeout;
+        tokio::time::timeout(timeout, self.read_packet(max))
+            .await
+            .map_err(|_| {
+                E::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "net_read_timeout exceeded",
+                ))
+            })?
+    }
     pub async fn write_packet(&mut self, p: &[u8]) -> Res<()> {
         self.w.frame(p);
         if self.w.buf.len() >= 65_536 {
@@ -1148,8 +1161,10 @@ fn parse_quoted_type_members(arg: &str) -> Vec<String> {
             while i < b.len() {
                 if b[i] == b'\\' && i + 1 < b.len() {
                     i += 1;
-                    s.push(b[i] as char);
-                    i += 1;
+                    if let Some(ch) = arg[i..].chars().next() {
+                        s.push(ch);
+                        i += ch.len_utf8();
+                    }
                 } else if b[i] == q {
                     if b.get(i + 1) == Some(&q) {
                         s.push(q as char);
@@ -1548,4 +1563,18 @@ fn decode_param(d: &[u8], p: &mut usize, fty: u8, u: bool, tz: &TimeZoneSpec) ->
         }
         o => return Err(E::mysql(1235, "42000", format!("bad param 0x{o:02x}"))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latent_parse_quoted_type_members_backslash_before_multibyte_utf8_no_panic() {
+        let members = parse_quoted_type_members(r"'a\中b','\😀','ok'");
+        assert_eq!(members, vec!["a中b", "😀", "ok"]);
+        let ty = col_ty_from_simpledb(r"ENUM('a\中','\🚀')", &[], 0);
+        assert_eq!(ty.0, MYSQL_TYPE_STRING);
+        assert_ne!(ty.1 & ENUM_FLAG, 0);
+    }
 }

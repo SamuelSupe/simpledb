@@ -217,6 +217,10 @@ def_cfg! {
         pub max_connections: u32 = 4096,
         pub max_allowed_packet: usize = 64 * 1024 * 1024,
         pub max_prepared_stmts_per_conn: usize = 256,
+        pub max_open_cursors_per_conn: usize = 16,
+        pub max_buffered_cursor_bytes_per_conn: usize = 64 * 1024 * 1024,
+        pub max_buffered_cursor_bytes_global: usize = 256 * 1024 * 1024,
+        pub cursor_idle_timeout_secs: u64 = 120,
         pub max_multi_statements: usize = 4096,
         pub max_user_vars: usize = 256,
         pub max_user_vars_bytes: usize = 4 * 1024 * 1024,
@@ -259,6 +263,10 @@ impl MysqlProxyConfig {
         );
         let ok = self.max_connections > 0
             && (1024..=MAX_ALLOWED_PACKET_CAP).contains(&self.max_allowed_packet)
+            && self.max_open_cursors_per_conn > 0
+            && self.max_buffered_cursor_bytes_per_conn > 0
+            && self.max_buffered_cursor_bytes_global > 0
+            && self.cursor_idle_timeout_secs > 0
             && self.max_multi_statements > 0
             && self.max_upstream_response_bytes >= 4096;
         ensure!(ok, E::cfg("invalid limits"));
