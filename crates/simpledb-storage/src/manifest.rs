@@ -140,6 +140,18 @@ def_fns! {
     pub fn parse_manifest_id(p: &str) -> Option<u64> { p.rsplit('/').next()?.strip_suffix(".manifest")?.parse().ok() }
     pub fn parse_epoch_manifest_path(p: &str) -> Option<(Epoch, u64)> { parse_epoch_seq(p, "_m", ".manifest") }
     pub fn parse_any_manifest_path(p: &str) -> Option<(Option<Epoch>, u64)> { parse_epoch_manifest_path(p).map(|(e, i)| (Some(e), i)).or_else(|| parse_manifest_id(p).map(|i| (None, i))) }
+    pub fn is_valid_manifest_path(p: &str) -> bool {
+        let Some(file) = p.strip_prefix("manifest/") else { return false; };
+        !file.is_empty()
+            && file.ends_with(".manifest")
+            && !file.contains('/')
+            && !p.contains("..")
+            && !p.contains("//")
+            && !p.contains('\\')
+            && !p.contains('\0')
+            && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && parse_any_manifest_path(p).is_some()
+    }
     fn verify_framed<'a>(rest: &'a [u8], tag: &str) -> R<&'a [u8]> {
         bail_if!(rest.len() < 4, cor(format!("truncated {tag} header")));
         bail_if!(crc32fast::hash(&rest[4..]) != u32_le(rest, 0), cor(format!("{tag} crc32 mismatch"))); Ok(&rest[4..])
@@ -157,9 +169,17 @@ def_fns! {
     pub async fn decode_manifest_with_store(store: &Osc, raw: &[u8]) -> R<Manifest> {
         if !raw.starts_with(MNF4) { return Manifest::decode(raw); }
         let first = ManifestDeltaFrame::decode(raw)?;
+        bail_if!(
+            !is_valid_manifest_path(&first.prev_manifest_path),
+            cor(format!("invalid manifest delta prev path: {}", first.prev_manifest_path))
+        );
         let (mut prev_path, mut frames, mut hops) = (first.prev_manifest_path.clone(), vec![(None::<String>, first)], 0usize);
         let max_hops = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8;
         let mut base = loop {
+            bail_if!(
+                !is_valid_manifest_path(&prev_path),
+                cor(format!("invalid manifest delta prev path: {prev_path}"))
+            );
             if let Some(cached) = store.get_cached_manifest(&prev_path) {
                 break (*cached).clone();
             }
@@ -167,6 +187,10 @@ def_fns! {
             let prev_raw = store.get(&prev_path).await?.ok_or_else(|| sto(format!("manifest delta ancestor missing: {prev_path}")))?;
             if prev_raw.starts_with(MNF4) {
                 let df = ManifestDeltaFrame::decode(&prev_raw)?;
+                bail_if!(
+                    !is_valid_manifest_path(&df.prev_manifest_path),
+                    cor(format!("invalid manifest delta prev path: {}", df.prev_manifest_path))
+                );
                 let cur_path = prev_path;
                 prev_path = df.prev_manifest_path.clone();
                 frames.push((Some(cur_path), df));
@@ -188,6 +212,9 @@ def_fns! {
     /// (`SMDBMNF1/2/3`) and incremental delta frames (`SMDBMNF4`), reusing already-decoded parents
     /// in memory before falling back to `decode_manifest_with_store` for cross-window ancestors.
     pub async fn load_manifest_history_from_store(store: &Osc, entries: &[(u64, String)]) -> R<Vec<(u64, String, Manifest)>> {
+        for (_, p) in entries {
+            bail_if!(!is_valid_manifest_path(p), cor(format!("invalid manifest history path: {p}")));
+        }
         let mut sorted: Vec<(u64, String)> = entries.to_vec();
         sorted.sort_by_key(|(id, _)| *id);
         let raw_list = crate::load_parallel(sorted, 32, |(id, p)| {
@@ -199,6 +226,10 @@ def_fns! {
         for (id, path, raw) in raw_list {
             let m = if raw.starts_with(MNF4) {
                 let frame = ManifestDeltaFrame::decode(&raw)?;
+                bail_if!(
+                    !is_valid_manifest_path(&frame.prev_manifest_path),
+                    cor(format!("invalid manifest delta prev path: {}", frame.prev_manifest_path))
+                );
                 if let Some(&prev_idx) = by_path.get(&frame.prev_manifest_path) {
                     let mut next = out[prev_idx].2.clone();
                     next.apply_delta(&frame)?;
@@ -359,6 +390,27 @@ impl Manifest {
         None
     }
     pub fn apply_delta(&mut self, frame: &ManifestDeltaFrame) -> R<()> {
+        bail_if!(
+            !is_valid_manifest_path(&frame.prev_manifest_path),
+            cor(format!("invalid manifest delta prev path: {}", frame.prev_manifest_path))
+        );
+        bail_if!(
+            self.manifest_id.checked_add(1) != Some(frame.manifest_id),
+            cor(format!("non-monotonic manifest delta id {} after {}", frame.manifest_id, self.manifest_id))
+        );
+        bail_if!(
+            frame.writer_epoch < self.writer_epoch,
+            cor(format!("regressed manifest delta writer_epoch {} < {}", frame.writer_epoch, self.writer_epoch))
+        );
+        // Validate Compact structural bounds before mutating `self` so failures leave `self` intact.
+        if let ManifestDelta::Compact { added_levels, new_level_count, .. } = &frame.delta {
+            const MAX_LSM_LEVELS: usize = 64;
+            bail_if!(*new_level_count > MAX_LSM_LEVELS, cor(format!("manifest delta new_level_count {} exceeds max {MAX_LSM_LEVELS}", *new_level_count)));
+            let eff_levels = self.levels.len().max(*new_level_count);
+            for (lvl, _, _) in added_levels {
+                bail_if!((*lvl as usize) >= eff_levels, cor(format!("manifest delta level {} out of bounds", *lvl)));
+            }
+        }
         (self.manifest_id, self.prev_manifest_path, self.writer_epoch, self.compactor_epoch, self.lease_term, self.delta_chain_depth, self.pending_delta) =
             (frame.manifest_id, Some(frame.prev_manifest_path.clone()), frame.writer_epoch, frame.compactor_epoch, frame.lease_term, frame.chain_depth, None);
         match &frame.delta {
@@ -578,5 +630,86 @@ mod tests {
             ..oom_frame
         };
         assert!(matches!(m.apply_delta(&oob_frame), Err(DbError::Corruption(_))));
+    }
+
+    #[tokio::test]
+    async fn sec_cd20_manifest_path_validation_and_delta_monotonicity() {
+        assert!(is_valid_manifest_path(&manifest_path(1)));
+        assert!(is_valid_manifest_path(&epoch_manifest_path(2, 5)));
+        assert!(is_valid_manifest_path(&epoch_manifest_path_unique(2, 5)));
+        for bad in [
+            "",
+            "../manifest/00000000000000000001.manifest",
+            "manifest/../00000000000000000001.manifest",
+            "manifest//00000000000000000001.manifest",
+            "manifest\\00000000000000000001.manifest",
+            "manifest/sub/00000000000000000001.manifest",
+            "wal/00000000000000000001.wal",
+            "sst/00000000000000000001.sst",
+            "manifest/not_a_manifest.txt",
+            "manifest/arbitrary.manifest",
+            "/manifest/00000000000000000001.manifest",
+        ] {
+            assert!(!is_valid_manifest_path(bad), "expected invalid manifest path: {bad:?}");
+        }
+
+        // 1. `decode_manifest_with_store` rejects delta frame with invalid `prev_manifest_path`
+        //    BEFORE issuing any `store.get` or polluting cache.
+        let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let base = Manifest::initial();
+        store.put("secret/outside.txt", base.encode().unwrap()).await.unwrap();
+        let evil_frame = ManifestDeltaFrame {
+            manifest_id: 2,
+            prev_manifest_path: "secret/outside.txt".into(),
+            writer_epoch: 1,
+            compactor_epoch: 1,
+            lease_term: 0,
+            chain_depth: 1,
+            delta: ManifestDelta::PinSnapshot { name: "s".into(), lsn: 1 },
+        };
+        let encoded_evil = evil_frame.encode().unwrap();
+        let gets_before = store.metrics().gets;
+        assert!(matches!(
+            decode_manifest_with_store(&store, &encoded_evil).await,
+            Err(DbError::Corruption(_))
+        ));
+        assert_eq!(store.metrics().gets, gets_before, "invalid prev_manifest_path must fail before store.get");
+
+        // 2. `apply_delta` enforces `manifest_id == self.manifest_id + 1` and `writer_epoch >= self.writer_epoch`.
+        let mut m = Manifest::initial();
+        m.manifest_id = 5;
+        m.writer_epoch = 3;
+        for bad_id in [4u64, 5, 7] {
+            let f = ManifestDeltaFrame {
+                manifest_id: bad_id,
+                prev_manifest_path: manifest_path(5),
+                writer_epoch: 3,
+                compactor_epoch: 1,
+                lease_term: 0,
+                chain_depth: 1,
+                delta: ManifestDelta::PinSnapshot { name: "s".into(), lsn: 1 },
+            };
+            assert!(
+                matches!(m.apply_delta(&f), Err(DbError::Corruption(_))),
+                "expected non-monotonic manifest_id={bad_id} after 5 to be rejected"
+            );
+            assert_eq!(m.manifest_id, 5);
+        }
+        let regressed_ep = ManifestDeltaFrame {
+            manifest_id: 6,
+            prev_manifest_path: manifest_path(5),
+            writer_epoch: 2,
+            compactor_epoch: 1,
+            lease_term: 0,
+            chain_depth: 1,
+            delta: ManifestDelta::PinSnapshot { name: "s".into(), lsn: 1 },
+        };
+        assert!(matches!(m.apply_delta(&regressed_ep), Err(DbError::Corruption(_))));
+        assert_eq!((m.manifest_id, m.writer_epoch), (5, 3));
+
+        // Valid monotonic delta applies cleanly.
+        let ok_frame = ManifestDeltaFrame { writer_epoch: 3, ..regressed_ep };
+        m.apply_delta(&ok_frame).unwrap();
+        assert_eq!((m.manifest_id, m.writer_epoch), (6, 3));
     }
 }

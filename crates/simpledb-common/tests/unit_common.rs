@@ -1038,3 +1038,69 @@ fn wave_a_types_coercion_json_range_sdb3_sdm2_and_structured_errors() {
     assert_eq!(DbError::PayloadTooLarge("big".into()).error_kind(), "payload_too_large");
     assert_eq!(ERROR_KIND_GENERATION_MISMATCH, "generation_mismatch");
 }
+
+#[test]
+fn sec_cd01_parse_time_zone_multibyte_utf8_no_panic() {
+    use simpledb_common::{DbError, TimeZoneSpec, parse_time_zone};
+    for bad in ["🔥", "é+01:00", "a中", "éé", "中+08:00", "🔥🔥"] {
+        assert!(
+            matches!(parse_time_zone(bad), Err(DbError::UnknownTimeZone(_))),
+            "expected UnknownTimeZone for {bad:?}"
+        );
+    }
+    assert_eq!(parse_time_zone("UTC+8").unwrap(), TimeZoneSpec::FixedOffset(8 * 3600));
+    assert_eq!(parse_time_zone("gmt-05:30").unwrap(), TimeZoneSpec::FixedOffset(-(5 * 3600 + 1800)));
+}
+
+#[test]
+fn sec_cd02_cast_binary_enforces_max_255_bound() {
+    use simpledb_common::{DataType, DbError};
+    let ok = Datum::String("ab".into()).cast_to(&DataType::Binary(255)).unwrap();
+    assert!(matches!(ok, Datum::Bytes(ref b) if b.len() == 255 && &b[..2] == b"ab" && b[2..].iter().all(|&x| x == 0)));
+    for bad_n in [256u32, 65_536, u32::MAX] {
+        let res = Datum::String("a".into()).cast_to(&DataType::Binary(bad_n));
+        assert!(
+            matches!(res, Err(DbError::DataOutOfRange(_))),
+            "expected DataOutOfRange for BINARY({bad_n}), got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn sec_f01_decode_cells_rejects_huge_wide_decimal() {
+    use simpledb_common::DbError;
+    let build_wide_cell = |s: &str| -> Bytes {
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&1u16.to_le_bytes()); // 1 cell
+        buf.extend_from_slice(&[13u8]); // CELL_WIDE_DECIMAL
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.freeze()
+    };
+    // Valid 65-digit DECIMAL(65,30) round-trips cleanly.
+    let ok_s = format!("{}.{}", "9".repeat(35), "1".repeat(30));
+    let vals = decode_row_cells_bytes(&build_wide_cell(&ok_s)).unwrap();
+    assert_eq!(vals.len(), 1);
+    assert!(matches!(vals[0], StoredCell::Inline(Datum::WideDecimal(_))));
+
+    // 66 digits (> MySQL DECIMAL(65,30) max) rejected BEFORE BigDecimal::from_str.
+    let too_many_digits = "9".repeat(66);
+    assert!(matches!(
+        decode_row_cells_bytes(&build_wide_cell(&too_many_digits)),
+        Err(DbError::Corruption(_))
+    ));
+
+    // > 512 bytes (multi-megabyte CPU DoS payload) rejected immediately.
+    let huge = "9".repeat(100_000);
+    assert!(matches!(
+        decode_row_cells_bytes(&build_wide_cell(&huge)),
+        Err(DbError::Corruption(_))
+    ));
+
+    // Leading-zero padded > 512 bytes also rejected.
+    let padded_huge = format!("0.{}1", "0".repeat(600));
+    assert!(matches!(
+        decode_row_cells_bytes(&build_wide_cell(&padded_huge)),
+        Err(DbError::Corruption(_))
+    ));
+}

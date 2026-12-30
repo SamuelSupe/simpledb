@@ -588,10 +588,13 @@ def_fns! {
     bail_if!(coord.is_fenced(), E::WriterFenced); let (mut m, bk, now) = (coord.current().await, coord.backend(), now_unix_secs());
     when!(has_newer_ep(coord, &m).await? => coord.mark_fenced(); return Err(E::WriterFenced));
     let is_old = |mt: Option<u64>| mt.map_or(grace == 0, |t| now.saturating_sub(t) >= grace); let (mut del, mut exp) = (0usize, BTreeSet::new());
+    m = coord.current().await;
     if m.pinned_snapshots.is_empty() {
         for obj in &m.retired_objects {
             bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
             if !old { continue; }
+            // CD-24: Refresh manifest snapshot before each retired-object deletion to avoid TOCTOU with concurrent `pin_snapshot`.
+            if !coord.current().await.pinned_snapshots.is_empty() { break; }
             // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
             if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
                 continue;
@@ -601,12 +604,16 @@ def_fns! {
     }
     if !exp.is_empty() {
         match coord.update(|cm| cm.retired_objects.retain(|o| !exp.contains(&o.path))).await {
-            Ok(u) => { on_manifest(u.clone()); m = u; }
+            Ok(u) => { on_manifest(u); }
             Err(E::WriterFenced) => return Err(E::WriterFenced), Err(_) => {}
         }
     }
-    bail_if!(coord.is_fenced(), E::WriterFenced); let need_w = wal_gc != WalGc::Skip && (m.last_flushed_wal_seq > 16 || bk.uses_epoch_paths());
+    bail_if!(coord.is_fenced(), E::WriterFenced);
+    m = coord.current().await;
+    let need_w = wal_gc != WalGc::Skip && (m.last_flushed_wal_seq > 16 || bk.uses_epoch_paths());
     let wal_objs = pick!(need_w => store.list_prefix_with_meta("wal/").await.ok() ; None); let mut pruned = 0u64;
+    // CD-24: Refresh manifest right before WAL pruning so a concurrent `pin_snapshot` is never raced.
+    m = coord.current().await;
     if m.pinned_snapshots.is_empty() && m.last_flushed_wal_seq > 16 && let Some(es) = &wal_objs {
         let cut = m.last_flushed_wal_seq - 16;
         let (mut by_s, mut contig) = (BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new(), cut);
@@ -615,14 +622,20 @@ def_fns! {
         }
         for (&s, objs) in &by_s { when!(!objs.iter().all(|(_, mt)| is_old(*mt)) => contig = contig.min(s.saturating_sub(1)); break); }
         if contig > 0 {
-            bail_if!(coord.is_fenced(), E::WriterFenced); match bk.prune_wal_index_le(contig, m.writer_epoch).await {
-                Ok(()) => {
-                    pruned = contig; bail_if!(coord.is_fenced(), E::WriterFenced);
-                    let ps: Vec<_> = by_s.range(..=contig).flat_map(|(_, o)| o.iter().map(|(p, _)| *p)).collect();
-                    del += store.delete_pruned_wals(&ps, wal_gc == WalGc::Paced, || coord.is_fenced()).await?;
+            bail_if!(coord.is_fenced(), E::WriterFenced);
+            m = coord.current().await;
+            if m.pinned_snapshots.is_empty() {
+                match bk.prune_wal_index_le(contig, m.writer_epoch).await {
+                    Ok(()) => {
+                        pruned = contig; bail_if!(coord.is_fenced(), E::WriterFenced);
+                        if coord.current().await.pinned_snapshots.is_empty() {
+                            let ps: Vec<_> = by_s.range(..=contig).flat_map(|(_, o)| o.iter().map(|(p, _)| *p)).collect();
+                            del += store.delete_pruned_wals(&ps, wal_gc == WalGc::Paced, || coord.is_fenced()).await?;
+                        }
+                    }
+                    Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
+                    Err(_) => {}
                 }
-                Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
-                Err(_) => {}
             }
         }
     }

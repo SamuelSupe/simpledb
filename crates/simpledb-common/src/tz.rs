@@ -167,9 +167,10 @@ pub fn parse_time_zone(raw: &str) -> DbResult<TimeZoneSpec> {
             .ok_or_else(|| DbError::UnknownTimeZone(raw.to_owned()));
     }
     // Offset aliases: `UTC+8`, `UTC-5`, `UTC+05:30`, `GMT+8`, `GMT-5`, `GMT+05:30`
-    if s.len() > 3
-        && (s[..3].eq_ignore_ascii_case("UTC") || s[..3].eq_ignore_ascii_case("GMT"))
-        && matches!(s.as_bytes()[3], b'+' | b'-')
+    let sb = s.as_bytes();
+    if sb.len() > 3
+        && (sb[..3].eq_ignore_ascii_case(b"UTC") || sb[..3].eq_ignore_ascii_case(b"GMT"))
+        && matches!(sb[3], b'+' | b'-')
     {
         return parse_signed_offset(&s[3..], true)
             .ok_or_else(|| DbError::UnknownTimeZone(raw.to_owned()));

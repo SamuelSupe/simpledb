@@ -64,9 +64,20 @@ pub(super) struct Image {
     identity: Identity,
     digest: [u8; 32],
     manifest: B,
-    state: State,
+    pub(super) state: State,
     active: Table,
     frozen: Vec<Table>,
+}
+#[cfg(test)]
+pub(super) fn mutate_snapshot_state_for_test(bytes: &[u8], f: impl FnOnce(&mut State)) -> Vec<u8> {
+    let raw = lz4_flex::decompress_size_prepended(&bytes[36..]).unwrap();
+    let mut image: Image = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX as u64)
+        .deserialize(&raw)
+        .unwrap();
+    f(&mut image.state);
+    DataMachine::pack_image(image).unwrap().unwrap()
 }
 enum ActiveCapture {
     Immediate(Table),
@@ -242,6 +253,10 @@ impl DataMachine {
         } else if cur.read_floor != 0 {
             return Err(cor("read floor without guard"));
         }
+        image
+            .state
+            .transactions
+            .verify_consistency(cur.prewrite_bytes)?;
         let old = self.active.read().core.clone();
         let cfg = old.cfg.clone();
         let store = old.store.clone();

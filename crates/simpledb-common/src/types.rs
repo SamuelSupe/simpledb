@@ -825,6 +825,7 @@ impl Datum {
                 Ok(Self::String(s))
             }
             DataType::Binary(n) => {
+                ensure!(*n <= 255 => DbError::DataOutOfRange(format!("BINARY({n}) exceeds max length 255")));
                 let lim = *n as usize;
                 let raw = match self {
                     Self::Bytes(b) => b.as_ref().to_vec(),

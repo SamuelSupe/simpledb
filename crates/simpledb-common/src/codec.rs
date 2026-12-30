@@ -934,10 +934,21 @@ fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>,
                         .ok_or_else(|| cor("invalid ENUM payload"))?;
                     Datum::Enum(u16::from_le_bytes(p[..2].try_into().unwrap()), lbl.into())
                 }
-                CELL_WIDE_DECIMAL => Datum::WideDecimal(Box::new(
-                    take_s(raw, &mut pos).ok().filter(|s| !s.contains(['e', 'E'])).and_then(|s| s.parse().ok())
-                        .ok_or_else(|| cor("invalid wide decimal"))?,
-                )), CELL_DECIMAL => {
+                CELL_WIDE_DECIMAL => {
+                    let s = take_s(raw, &mut pos).map_err(|_| cor("invalid wide decimal"))?;
+                    let digits = s.bytes().filter(u8::is_ascii_digit).count();
+                    ensure!(
+                        !s.is_empty()
+                            && s.len() <= 512
+                            && digits > 0
+                            && digits <= 65
+                            && !s.contains(['e', 'E'])
+                            => cor("invalid wide decimal")
+                    );
+                    Datum::WideDecimal(Box::new(
+                        s.parse().map_err(|_| cor("invalid wide decimal"))?,
+                    ))
+                } CELL_DECIMAL => {
                     let b: [u8; 16] = take(raw, &mut pos, 16)?.try_into().unwrap();
                     let ok = b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0; ensure!(ok => cor("invalid decimal payload in row"));
                     Datum::Decimal(Decimal::deserialize(b))

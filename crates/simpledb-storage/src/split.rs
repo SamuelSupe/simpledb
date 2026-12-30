@@ -195,7 +195,23 @@ impl PrimaryStorage {
     pub async fn install_zero_copy_split_ssts(&self, desc: &SplitSnapshotDescriptor) -> R<usize> {
         ret_if!(desc.shared_ssts.is_empty(), Ok(0));
         for s in &desc.shared_ssts { bail_if!(!is_valid_sst_path(&s.path), E::Forbidden(format!("invalid SST '{}'", s.path))); }
-        let src = desc.source_object_store_json.as_deref().and_then(|s| serde_json::from_str::<Ocfg>(s).ok()).filter(|c| matches!(c, Ocfg::LocalFs { .. }));
+        let src = match desc.source_object_store_json.as_deref() {
+            None => None,
+            Some(raw) => {
+                let parsed = serde_json::from_str::<Ocfg>(raw)
+                    .map_err(|e| E::Forbidden(format!("invalid split source store config: {e}")))?;
+                match parsed {
+                    Ocfg::LocalFs { .. } => {
+                        bail_if!(
+                            !matches!(self.object_store_config(), Ocfg::LocalFs { .. }),
+                            E::Forbidden("LocalFs split source forbidden for non-LocalFs destination".into())
+                        );
+                        Some(parsed)
+                    }
+                    _ => return Err(E::Forbidden("unsupported split source store config".into())),
+                }
+            }
+        };
         let mut max_ts = desc.cutover_lsn;
         for s in &desc.shared_ssts { self.object_store().ensure_sst_from_source(&s.path, src.as_ref()).await?; max_ts = max_ts.max(s.max_ts); }
         let (tracker_opt, mut added) = (self.sst_ref_tracker(), Vec::new()); if let Some((ref holder, ref tracker)) = tracker_opt {

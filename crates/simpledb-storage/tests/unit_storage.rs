@@ -943,3 +943,283 @@ async fn wave2_wave4_htap_overlay_pax_footer_l2_and_coalesced_multi_get() {
     assert!(used_rg <= 4, "60 cold multi_get keys should coalesce into <=4 S3 Range GETs (1 footer + 1-2 coalesced spans), got {used_rg}");
     p3_cold.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sec_cd18_split_source_validation_no_mkdir_no_symlink_and_non_local_guard() {
+    use simpledb_storage::manifest::SstMeta;
+    use simpledb_storage::split::SplitSnapshotDescriptor;
+    use simpledb_storage::store::ObjectStoreClient;
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let cluster_dir = root.path().join("cluster");
+    let dst_dir = cluster_dir.join("cell_dst");
+    let ok_src_dir = cluster_dir.join("cell_src");
+    let outside_dir = root.path().join("outside_evil");
+    std::fs::create_dir_all(ok_src_dir.join("sst")).unwrap();
+    std::fs::create_dir_all(outside_dir.join("sst")).unwrap();
+    std::fs::write(ok_src_dir.join("sst/valid.sst"), b"legit-sst-bytes").unwrap();
+    std::fs::write(outside_dir.join("sst/secret.sst"), b"secret-bytes").unwrap();
+
+    let dst_cfg = test_cfg(&dst_dir);
+    let dst_primary = PrimaryStorage::open(dst_cfg.clone()).await.unwrap();
+    let dst_store = ObjectStoreClient::new(&dst_cfg.object_store).unwrap();
+
+    // 1. Non-LocalFs destination (Memory) MUST reject LocalFs source descriptor!
+    let mem_cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, ..StorageConfig::default() };
+    let mem_primary = PrimaryStorage::open(mem_cfg).await.unwrap();
+    let mem_store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let ok_src_cfg = ObjectStoreConfig::LocalFs { root: ok_src_dir.to_string_lossy().into() };
+    assert!(matches!(
+        mem_store.ensure_sst_from_source("sst/valid.sst", Some(&ok_src_cfg)).await,
+        Err(DbError::Forbidden(_))
+    ));
+    let mk_desc = |path: &str, src_json: Option<String>| SplitSnapshotDescriptor {
+        split_id: "sp-cd18".into(),
+        source_cell_id: "src".into(),
+        tenant_id: 1,
+        table_id: 10,
+        cutover_lsn: 1,
+        clip_start: None,
+        clip_end: None,
+        shared_ssts: vec![SstMeta {
+            id: "s1".into(),
+            path: path.into(),
+            level: 0,
+            file_size: 16,
+            meta_tail_offset: 0,
+            min_user_key: Bytes::from_static(b"a"),
+            max_user_key: Bytes::from_static(b"z"),
+            min_ts: 1,
+            max_ts: 1,
+            entry_count: 1,
+            tenant_bytes: BTreeMap::new(),
+        }],
+        source_object_store_json: src_json,
+        per_sst_clips: BTreeMap::new(),
+    };
+    let desc_local_to_mem = mk_desc("sst/valid.sst", Some(serde_json::to_string(&ok_src_cfg).unwrap()));
+    assert!(matches!(
+        mem_primary.install_zero_copy_split_ssts(&desc_local_to_mem).await,
+        Err(DbError::Forbidden(_))
+    ));
+
+    // 2. Nonexistent LocalFs source MUST fail WITHOUT creating the directory!
+    let ghost_dir = cluster_dir.join("must_not_be_created");
+    let ghost_cfg = ObjectStoreConfig::LocalFs { root: ghost_dir.to_string_lossy().into() };
+    assert!(!ghost_dir.exists());
+    assert!(matches!(
+        dst_store.ensure_sst_from_source("sst/valid.sst", Some(&ghost_cfg)).await,
+        Err(DbError::Forbidden(_))
+    ));
+    assert!(!ghost_dir.exists(), "ensure_sst_from_source must never create missing source directory");
+    assert!(ObjectStoreClient::open_read_only(&ghost_cfg).is_err());
+    assert!(!ghost_dir.exists(), "open_read_only must never create missing directory");
+
+    // 3. Arbitrary unrelated filesystem roots (`/etc` and `outside_evil`) MUST be rejected!
+    let etc_cfg = ObjectStoreConfig::LocalFs { root: "/etc".into() };
+    assert!(matches!(
+        dst_store.ensure_sst_from_source("sst/valid.sst", Some(&etc_cfg)).await,
+        Err(DbError::Forbidden(_))
+    ));
+    let outside_cfg = ObjectStoreConfig::LocalFs { root: outside_dir.to_string_lossy().into() };
+    assert!(matches!(
+        dst_store.ensure_sst_from_source("sst/secret.sst", Some(&outside_cfg)).await,
+        Err(DbError::Forbidden(_))
+    ));
+
+    // 4. Symlink source root AND symlink SST file MUST be rejected!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_root = cluster_dir.join("sym_src");
+        symlink(&outside_dir, &sym_root).unwrap();
+        let sym_root_cfg = ObjectStoreConfig::LocalFs { root: sym_root.to_string_lossy().into() };
+        assert!(matches!(
+            dst_store.ensure_sst_from_source("sst/secret.sst", Some(&sym_root_cfg)).await,
+            Err(DbError::Forbidden(_))
+        ));
+
+        symlink(outside_dir.join("sst/secret.sst"), ok_src_dir.join("sst/linked.sst")).unwrap();
+        assert!(matches!(
+            dst_store.ensure_sst_from_source("sst/linked.sst", Some(&ok_src_cfg)).await,
+            Err(DbError::Forbidden(_))
+        ));
+    }
+
+    // 5. Legitimate sibling LocalFs source succeeds cleanly!
+    assert!(dst_store.ensure_sst_from_source("sst/valid.sst", Some(&ok_src_cfg)).await.unwrap());
+    assert_eq!(dst_store.get("sst/valid.sst").await.unwrap().unwrap(), Bytes::from_static(b"legit-sst-bytes"));
+
+    dst_primary.graceful_shutdown().await.unwrap();
+    mem_primary.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sec_cd20_pitr_rejects_invalid_prev_path_and_non_decreasing_manifest_id() {
+    use simpledb_storage::manifest::{Manifest, epoch_manifest_path};
+    use simpledb_storage::pitr::{PitrTarget, restore_pitr_with_backends};
+    use simpledb_storage::store::ObjectStoreClient;
+
+    // Case 1: Tip manifest points to invalid `prev_manifest_path` outside `manifest/` -> Corruption!
+    let src1 = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let dst1 = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let mut m_tip = Manifest::initial();
+    m_tip.manifest_id = 2;
+    m_tip.writer_epoch = 1;
+    m_tip.prev_manifest_path = Some("../evil/secret.manifest".into());
+    src1.put(&epoch_manifest_path(1, 2), m_tip.encode().unwrap()).await.unwrap();
+    let res1 = restore_pitr_with_backends(src1, None, dst1, PitrTarget::Lsn(1)).await;
+    assert!(matches!(res1, Err(DbError::Corruption(_))), "expected Corruption for invalid PITR prev_manifest_path, got {res1:?}");
+
+    // Case 2: Tip manifest (id=2) points to valid path whose decoded manifest_id is 2 (non-decreasing!) -> Corruption!
+    let src2 = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let dst2 = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let mut m2 = Manifest::initial();
+    m2.manifest_id = 2;
+    m2.writer_epoch = 1;
+    m2.prev_manifest_path = Some(epoch_manifest_path(1, 1));
+    let mut m1_bad = Manifest::initial();
+    m1_bad.manifest_id = 2; // non-decreasing!
+    m1_bad.writer_epoch = 1;
+    src2.put(&epoch_manifest_path(1, 2), m2.encode().unwrap()).await.unwrap();
+    src2.put(&epoch_manifest_path(1, 1), m1_bad.encode().unwrap()).await.unwrap();
+    let res2 = restore_pitr_with_backends(src2, None, dst2, PitrTarget::Lsn(1)).await;
+    assert!(matches!(res2, Err(DbError::Corruption(_))), "expected Corruption for non-decreasing PITR manifest_id, got {res2:?}");
+}
+
+#[test]
+fn sec_cd25_cell_lock_table_concurrent_replace_all_preserves_shard_count() {
+    use simpledb_common::codec::encode_mvcc_lock_key;
+    use simpledb_storage::{CellLockTable, LockKind, MvccLock};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lt = Arc::new(CellLockTable::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tid, tbl) = (1u64, 42u32);
+    let mk_lock = |sts: u64, pk: &[u8]| MvccLock {
+        lock_type: LockKind::Put,
+        start_ts: sts,
+        primary_key: Bytes::copy_from_slice(pk),
+        primary_partition: 0,
+        ttl_ms: 60_000,
+        created_unix_ms: 1,
+        min_commit_ts: sts + 1,
+        use_async_commit: false,
+        secondaries: Vec::new(),
+        short_value: None,
+    };
+
+    let mut handles = Vec::new();
+    // Writer 1: repeated `try_insert_tentative` + `remove_if_owned` on overlapping keys.
+    {
+        let lt = lt.clone();
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..800u64 {
+                if stop.load(Ordering::Relaxed) { break; }
+                let pk = format!("k{}", i % 8);
+                let lk = encode_mvcc_lock_key(tid, tbl, pk.as_bytes());
+                if let Ok(Some(_)) = lt.try_insert_tentative(lk.clone(), mk_lock(100 + i, pk.as_bytes())) {
+                    let _ = lt.remove_if_owned(&lk, 100 + i);
+                }
+            }
+        }));
+    }
+    // Writer 2: repeated `apply_wal_lock_op` put/delete on same shard.
+    {
+        let lt = lt.clone();
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..800u64 {
+                if stop.load(Ordering::Relaxed) { break; }
+                let pk = format!("k{}", i % 8);
+                let lk = encode_mvcc_lock_key(tid, tbl, pk.as_bytes());
+                let raw = mk_lock(200 + i, pk.as_bytes()).encode().unwrap();
+                lt.apply_wal_lock_op(&lk, Some(&raw));
+                lt.apply_wal_lock_op(&lk, None);
+            }
+        }));
+    }
+    // Writer 3: concurrent `replace_all` resetting shard with a known set of live locks.
+    {
+        let lt = lt.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..300u64 {
+                let entries: Vec<_> = (0..4u64)
+                    .map(|j| {
+                        let pk = format!("k{j}");
+                        (encode_mvcc_lock_key(tid, tbl, pk.as_bytes()), Arc::new(mk_lock(10 + i, pk.as_bytes())))
+                    })
+                    .collect();
+                lt.replace_all(entries);
+            }
+        }));
+    }
+    handles.pop().unwrap().join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+    // Shard count MUST NEVER underflow (e.g. usize::MAX) and MUST stay consistent with live entries!
+    let len_after = lt.len();
+    assert!(len_after <= 16, "CellLockTable shard count corrupted/underflowed: {len_after}");
+    // Clearing all keys via replace_all(vec![]) must leave len() == 0, and re-inserting 1 lock must be visible!
+    lt.replace_all(Vec::new());
+    assert_eq!(lt.len(), 0);
+    let k_live = encode_mvcc_lock_key(tid, tbl, b"live");
+    lt.try_insert_tentative(k_live.clone(), mk_lock(999, b"live")).unwrap();
+    assert_eq!(lt.len(), 1);
+    assert!(lt.get_lock(&k_live).is_some());
+}
+
+#[tokio::test]
+async fn sec_cd24_gc_now_serializes_and_respects_pinned_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(dir.path());
+    cfg.gc_grace_period_secs = 0;
+    let p = PrimaryStorage::open(cfg).await.unwrap();
+    for i in 0..4i64 {
+        p.commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 31, &[Datum::Int64(i)]),
+                value: Bytes::from(vec![b'Z'; 128]),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+        p.flush_memtable().await.unwrap();
+    }
+    p.compact_now(0).await.unwrap();
+    let snap_lsn = p.visible_lsn();
+    p.pin_snapshot("hold-gc".into(), snap_lsn).await.unwrap();
+    // Write & compact again so retired objects exist while snapshot is pinned.
+    p.commit_batch(
+        1,
+        vec![WriteOp::Put {
+            key: encode_row_key(1, 31, &[Datum::Int64(99)]),
+            value: Bytes::from(vec![b'Q'; 128]),
+        }],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+    p.flush_memtable().await.unwrap();
+    p.compact_now(0).await.unwrap();
+    let retired_before = p.current_manifest_snapshot().retired_objects.len();
+    assert!(retired_before > 0);
+
+    // Concurrent `gc_now_with_sst_grace` calls must serialize cleanly under L_GC and delete 0 objects while pinned!
+    let (r1, r2) = tokio::join!(p.gc_now_with_sst_grace(0, 0), p.gc_now_with_sst_grace(0, 0));
+    assert_eq!(r1.unwrap(), 0);
+    assert_eq!(r2.unwrap(), 0);
+    assert_eq!(p.current_manifest_snapshot().retired_objects.len(), retired_before);
+
+    p.unpin_snapshot("hold-gc").await.unwrap();
+    let deleted = p.gc_now_with_sst_grace(0, 0).await.unwrap();
+    assert!(deleted >= retired_before);
+    p.graceful_shutdown().await.unwrap();
+}

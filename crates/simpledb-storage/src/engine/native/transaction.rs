@@ -466,9 +466,48 @@ impl Transactions {
             }
         }
     }
+    pub(super) fn verify_consistency(&self, prewrite_bytes: u64) -> R<()> {
+        let mut expected_bytes = 0u64;
+        let mut expected_locks: BTreeMap<&[u8], Uuid> = BTreeMap::new();
+        for (&tx_id, intent) in &self.redo {
+            if !matches!(self.records.get(&tx_id), Some(Status::Prepared(_, _))) {
+                return Err(cor("snapshot redo without matching prepared transaction record"));
+            }
+            for op in &intent.writes {
+                let sz = op.approx_bytes() as u64;
+                expected_bytes = expected_bytes
+                    .checked_add(sz)
+                    .ok_or_else(|| cor("snapshot prewrite_bytes overflow"))?;
+                if expected_locks.insert(op.key().as_ref(), tx_id).is_some() {
+                    return Err(cor("snapshot duplicate lock key across redo intents"));
+                }
+                if self.locks.get(op.key()) != Some(&tx_id) {
+                    return Err(cor("snapshot redo key missing from transaction locks"));
+                }
+            }
+        }
+        if self.locks.len() != expected_locks.len() {
+            return Err(cor("snapshot transaction locks do not match redo intents"));
+        }
+        for (&tx_id, status) in &self.records {
+            match status {
+                Status::Prepared(_, _) if !self.redo.contains_key(&tx_id) => {
+                    return Err(cor("snapshot prepared transaction missing redo intent"));
+                }
+                Status::Final { .. } if self.redo.contains_key(&tx_id) => {
+                    return Err(cor("snapshot final transaction retains redo intent"));
+                }
+                _ => {}
+            }
+        }
+        if expected_bytes != prewrite_bytes {
+            return Err(cor("snapshot prewrite_bytes mismatch"));
+        }
+        Ok(())
+    }
     #[inline]
     pub(super) fn check_key(&self, k: &[u8], tenant: Tid) -> R<()> {
-        if k.is_empty() || (k[0] == NS_TENANT && extract_tenant_id(k) != Some(tenant)) {
+        if extract_tenant_id(k) != Some(tenant) {
             return Err(reject("wrong tenant or empty key"));
         }
         if self.private.contains_key(k) {
@@ -483,10 +522,7 @@ impl Transactions {
         let mut distinct = BTreeSet::new();
         for w in writes {
             let k = w.key();
-            if k.is_empty()
-                || (k[0] == NS_TENANT && extract_tenant_id(k) != Some(tenant))
-                || !distinct.insert(k)
-            {
+            if extract_tenant_id(k) != Some(tenant) || !distinct.insert(k) {
                 return Err(reject("duplicate key or wrong tenant in participant"));
             }
             if self.private.contains_key(k) {
@@ -1154,9 +1190,11 @@ impl DataMachine {
                     };
                     for op in &writes {
                         state.transactions.locks.insert(op.key().clone(), p.id);
+                        state.cursor.prewrite_bytes = state
+                            .cursor
+                            .prewrite_bytes
+                            .saturating_add(op.approx_bytes() as u64);
                     }
-                    state.cursor.prewrite_bytes +=
-                        writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
                     state.transactions.redo.insert(p.id, Intent { writes });
                     Status::Prepared(p, w)
                 }
@@ -1313,7 +1351,10 @@ impl DataMachine {
         };
         if let Some(intent) = state.transactions.redo.remove(&p.id) {
             for op in intent.writes {
-                state.cursor.prewrite_bytes -= op.approx_bytes() as u64;
+                state.cursor.prewrite_bytes = state
+                    .cursor
+                    .prewrite_bytes
+                    .saturating_sub(op.approx_bytes() as u64);
                 state.transactions.locks.remove(op.key());
             }
         }

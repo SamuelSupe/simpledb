@@ -33,6 +33,8 @@ pub const SST_MAGIC_V4: &[u8; 8] = b"SMDBSST4";
 const FOOTER_LEN: usize = 64;
 const MAX_ZONEMAP_COLS: usize = 16;
 const COMPACT_PREFETCH_BLOCKS: usize = 16;
+pub(crate) const MIN_ENCODED_BLOCK_BYTES: usize = 5;
+pub(crate) const MAX_ENCODED_BLOCK_BYTES: usize = crate::wal::MAX_LZ4_DECOMPRESS_BYTES + 64;
 
 /// Block-level Min/Max envelope for numeric/date/string-prefix columns inside an SST v4/v4.1 data block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,7 +614,7 @@ fn encode_index_v4(index: &[Bie], compression: SstCompression) -> Vec<u8> {
     compress_framed(&plain, compression)
 }
 
-fn decode_index_v4(raw: &[u8]) -> R<Vec<Bie>> {
+fn decode_index_v4(raw: &[u8], data_end: u64) -> R<Vec<Bie>> {
     let plain = decompress_framed(raw, crate::wal::MAX_LZ4_DECOMPRESS_BYTES)?;
     bail_if!(plain.len() < 4, cor("sst4 index truncated"));
     let count = u32_le(&plain, 0) as usize;
@@ -634,9 +636,18 @@ fn decode_index_v4(raw: &[u8]) -> R<Vec<Bie>> {
         key_buf.truncate(shared);
         key_buf.extend_from_slice(&plain[pos..end]);
         pos = end;
+        bail_if!(key_buf.len() < 8, cor("sst4 index key shorter than mvcc timestamp"));
+        bail_if!(
+            (len as usize) < MIN_ENCODED_BLOCK_BYTES || (len as usize) > MAX_ENCODED_BLOCK_BYTES,
+            cor("sst4 index block len out of bounds")
+        );
         off = off
             .checked_add(off_delta)
             .ok_or_else(|| cor("sst4 index offset overflow"))?;
+        let blk_end = off
+            .checked_add(len as u64)
+            .ok_or_else(|| cor("sst4 index block end overflow"))?;
+        bail_if!(blk_end > data_end, cor("sst4 index block exceeds data section"));
         out.push(Bie {
             first_internal_key: B::copy_from_slice(&key_buf),
             offset: off,
@@ -1083,11 +1094,12 @@ fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
         bail_if!(e > body_end, cor("sst4 tail out of bounds"));
         Ok((s, e))
     };
+    let data_end = u64_le(f, 0);
     let (fs, fe) = part_range(0)?;
     let (is, ie) = part_range(16)?;
     let (ms, me) = part_range(32)?;
     let bloom = BloomFilter::decode(tail.slice(fs..fe))?;
-    let index = decode_index_v4(&tail[is..ie])?;
+    let index = decode_index_v4(&tail[is..ie], data_end)?;
     let meta_plain = decompress_framed(&tail[ms..me], crate::wal::MAX_LZ4_DECOMPRESS_BYTES)?;
     let meta_v4: SstMetaV4 =
         de_exact(&meta_plain).ok_or_else(|| cor("sst4 meta: corrupt or trailing bytes"))?;
@@ -1502,6 +1514,7 @@ impl SstCursor {
                     return Ok((false, 0));
                 }
                 if kts <= ts {
+                    cur.ensure_materialized()?;
                     return Ok((true, 0));
                 }
             }
@@ -1840,6 +1853,10 @@ impl<'a> PointLookup<'a> {
 
 impl Sfm {
     async fn fetch_and_decode_block(&self, st: &Osc, e: &Bie) -> R<(Arc<Db>, B)> {
+        bail_if!(
+            (e.len as usize) < MIN_ENCODED_BLOCK_BYTES || (e.len as usize) > MAX_ENCODED_BLOCK_BYTES,
+            cor("sst block len out of bounds")
+        );
         let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
         let raw = st.get_range(&self.sst_path, e.offset, end).await?;
         let dec = if raw.len() >= 8192 {
@@ -3290,7 +3307,7 @@ mod tests {
         raw_idx.extend_from_slice(&50_000_000u32.to_le_bytes());
         raw_idx.extend_from_slice(&[0u8; 16]);
         let framed = compress_framed(&raw_idx, SstCompression::None);
-        assert!(matches!(decode_index_v4(&framed), Err(DbError::Corruption(_))));
+        assert!(matches!(decode_index_v4(&framed, u64::MAX), Err(DbError::Corruption(_))));
         // Corrupt StrPrefix16 with out-of-range length > 16 must never panic in may_match.
         let zm = BlockZoneMap {
             cols: vec![(
@@ -3382,5 +3399,127 @@ mod tests {
         }
         asc_rows.reverse();
         assert_eq!(desc_rows, asc_rows);
+    }
+
+    #[tokio::test]
+    async fn sec_cd19_sst4_index_rejects_huge_len_oob_offset_and_short_key() {
+        let valid_ik = encode_mvcc_key(b"k1", 10);
+        // 1. Crafted BlockIndexEntry with huge len (1 GiB / u32::MAX) -> rejected before any Range-GET!
+        for bad_len in [0u32, 4, (MAX_ENCODED_BLOCK_BYTES as u32) + 1, 1 << 30, u32::MAX] {
+            let idx = encode_index_v4(
+                &[Bie {
+                    first_internal_key: valid_ik.clone(),
+                    offset: 0,
+                    len: bad_len,
+                }],
+                SstCompression::None,
+            );
+            assert!(
+                matches!(decode_index_v4(&idx, u64::MAX), Err(DbError::Corruption(_))),
+                "expected Corruption for bad BlockIndexEntry.len={bad_len}"
+            );
+        }
+        // 2. Entry whose offset + len exceeds data_end -> rejected!
+        let oob_idx = encode_index_v4(
+            &[Bie {
+                first_internal_key: valid_ik.clone(),
+                offset: 64,
+                len: 64,
+            }],
+            SstCompression::None,
+        );
+        assert!(matches!(decode_index_v4(&oob_idx, 100), Err(DbError::Corruption(_))));
+        assert!(decode_index_v4(&oob_idx, 128).is_ok());
+
+        // 3. Entry with first_internal_key.len() < 8 -> rejected!
+        let short_key_idx = encode_index_v4(
+            &[Bie {
+                first_internal_key: B::from_static(b"short"),
+                offset: 0,
+                len: 16,
+            }],
+            SstCompression::None,
+        );
+        assert!(matches!(decode_index_v4(&short_key_idx, 128), Err(DbError::Corruption(_))));
+
+        // 4. End-to-end crafted SST v4 file with valid footer/tail CRCs and huge block len=1GiB
+        //    must be rejected in SstReader::open / parse_tail without OOM.
+        let mut b = SstBuilder::with_options(4096, 10, SstCompression::None, false);
+        b.add(valid_ik.clone(), Ev::Put(B::from_static(b"val"))).unwrap();
+        let built = b.finish().unwrap();
+        let data_end = built.meta_tail_offset;
+        let data_part = &built.bytes[..data_end as usize];
+        let flt = BloomFilter::from_hashes_with_prefix(std::iter::once(crate::bloom::double_hash(b"k1")), 10, false).encode();
+        let evil_idx = encode_index_v4(
+            &[Bie { first_internal_key: valid_ik, offset: 0, len: 1 << 30 }],
+            SstCompression::None,
+        );
+        let meta_plain = bincode::serialize(&SstMetaV4 { bounds: built.bounds.clone(), zonemaps: vec![] }).unwrap();
+        let meta_enc = compress_framed(&meta_plain, SstCompression::None);
+        let mut crafted = BytesMut::new();
+        crafted.put_slice(data_part);
+        let mut f = BytesMut::with_capacity(FOOTER_LEN);
+        for s in [flt.as_ref(), evil_idx.as_ref(), meta_enc.as_ref()] {
+            f.put_u64_le(crafted.len() as u64);
+            crafted.put_slice(s);
+            f.put_u64_le(s.len() as u64);
+        }
+        let tail_crc = crc32fast::hash(&crafted[data_end as usize..]);
+        f.put_u32_le(crc32fast::hash(&f));
+        f.put_u32_le(tail_crc);
+        f.put_slice(SST_MAGIC_V4);
+        crafted.put_slice(&f);
+        let crafted_bytes = crafted.freeze();
+
+        let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let path = "sst/crafted_huge_len.sst";
+        store.put(path, crafted_bytes.clone()).await.unwrap();
+        let sm = Sm {
+            id: "crafted".into(),
+            path: path.into(),
+            level: 0,
+            file_size: crafted_bytes.len() as u64,
+            meta_tail_offset: data_end,
+            min_user_key: built.bounds.min_user_key,
+            max_user_key: built.bounds.max_user_key,
+            min_ts: built.bounds.min_ts,
+            max_ts: built.bounds.max_ts,
+            entry_count: built.bounds.entry_count,
+            tenant_bytes: BTreeMap::new(),
+        };
+        let cache = Tc::new(4 << 20, None);
+        let opened = SstReader::open(store, cache, &sm, 1024).await;
+        assert!(matches!(opened, Err(DbError::Corruption(_))), "expected Corruption on crafted huge BlockIndexEntry.len");
+    }
+
+    #[tokio::test]
+    async fn sec_cd27_sst_cursor_seek_ge_fast_path_materializes_value() {
+        let mut b = SstBuilder::with_options(4096, 10, SstCompression::None, false);
+        b.add(encode_mvcc_key(b"k1", 10), Ev::Put(B::from_static(b"v1"))).unwrap();
+        b.add(encode_mvcc_key(b"k2", 10), Ev::Put(B::from_static(b"v2"))).unwrap();
+        b.add(encode_mvcc_key(b"k3", 10), Ev::Put(B::from_static(b"v3"))).unwrap();
+        let built = b.finish().unwrap();
+        let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        let path = "sst/cd27_seek_ge.sst";
+        store.put(path, built.bytes.clone()).await.unwrap();
+        let meta = mk_meta("cd27", path, &built);
+        let cache = Tc::new(4 << 20, None);
+        let reader = SstReader::open(store, cache, &meta, 1024).await.unwrap();
+        let mut cur = reader.into_cursor_range(b"k0", b"k9");
+
+        // `next_internal` returns k1/v1 and advances `blk_cur` lazily onto k2 (val_materialized == false).
+        let first = cur.next_internal(None).await.unwrap().expect("first entry");
+        assert_eq!(decode_mvcc_key(&first.0).unwrap().0, b"k1");
+        assert_eq!(first.1, Ev::Put(B::from_static(b"v1")));
+
+        // `seek_ge(b"k2", 100)` takes the fast path (current key is already k2 >= k2 && kts <= 100)
+        // and MUST materialize k2's value before returning Ok((true, 0))!
+        let (found, _) = cur.seek_ge(b"k2", 100).await.unwrap();
+        assert!(found);
+        let (peek_ik, peek_ev) = cur.peek().expect("cursor positioned at k2");
+        assert_eq!(decode_mvcc_key(peek_ik).unwrap().0, b"k2");
+        assert_eq!(peek_ev, &Ev::Put(B::from_static(b"v2")));
+        let owned = cur.blk_cur.as_ref().unwrap().current_owned();
+        assert_eq!(owned.1, Ev::Put(B::from_static(b"v2")));
     }
 }

@@ -948,11 +948,10 @@ impl DataMachine {
                         "noncurrent LSN, schema, round, timestamp or routing epoch",
                     ));
                 }
-                if b.writes.iter().any(|op| {
-                    op.key().is_empty()
-                        || (op.key()[0] == NS_TENANT
-                            && extract_tenant_id(op.key()) != Some(b.tenant))
-                }) {
+                if b.writes
+                    .iter()
+                    .any(|op| extract_tenant_id(op.key()) != Some(b.tenant))
+                {
                     return Err(reject("tenant key mismatch"));
                 }
                 let result = self.apply_batch(state, core, at, b, digest, command.len() as u64)?;
