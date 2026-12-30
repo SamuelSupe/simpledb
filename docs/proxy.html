@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <base href="../">
   <title>MySQL 代理 · SimpleDB 开发文档</title>
-  <meta name="description" content="SimpleDB v2.5.5 开发文档 · 应用开发 · MySQL 代理">
+  <meta name="description" content="SimpleDB v2.5.6 开发文档 · 应用开发 · MySQL 代理">
   <link rel="alternate" hreflang="en" href="en/docs/proxy.html">
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg?v=2">
   <link rel="preload" as="font" type="font/woff2" href="assets/geist.woff2" crossorigin>
@@ -30,7 +30,7 @@
       <div class="doc-menu"><button aria-controls="sidebar" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h20M2 12h20M2 19h20"/></svg> 文档目录 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></button></div>
       <div class="guide">
         <aside id="sidebar" aria-label="文档导航">
-    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.5</a></div>
+    <div class="doc-brand">SimpleDB <a href="changelog.html">v2.5.6</a></div>
     <h2>入门</h2><a href="docs/" >快速开始</a><a href="docs/studio.html" >Studio 控制台</a><a href="docs/concepts.html" >核心概念与存储</a><a href="docs/build.html" >环境准备与编译</a><a href="docs/cli.html" >命令行入门</a><h2>应用开发</h2><a href="docs/sql.html" >SQL 与 JSONB</a><a href="docs/transactions.html" >分区与分布式事务</a><a href="docs/api.html" >HTTP API 参考</a><a href="docs/proxy.html" aria-current="page">MySQL 代理</a><a href="docs/sdk.html" >多语言 SDK 与 ORM</a><h2>部署与运维</h2><a href="docs/deploy.html" >部署与配置</a><a href="docs/cluster.html" >Multi-Raft 集群</a><a href="docs/kubernetes.html" >Kubernetes 运维</a><a href="docs/backup.html" >备份与恢复</a><a href="docs/operations.html" >监控与租户管理</a><a href="docs/benchmark.html" >三节点性能对比</a>
     <a class="spec" href="docs/openapi.json" download>OpenAPI 3.1 JSON <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg></a>
   </aside>
@@ -53,6 +53,7 @@
 <p>使用 <code>--require-native</code> 可要求上游提供原生集群身份。配置 <code>--upstream</code> 指向集群 SQL 服务，并用 <code>--upstream-tls-ca</code> 指定上游 CA 文件。交互式事务需要上游会话保持在同一节点。</p>
 <p>代理连接时读取 <code>/v1/identity</code>，并绑定集群 UUID 和代际。遇到代际变化时，旧连接会断开。对结果未知的写入，应先<a href="docs/cluster.html#part-10">查证事务结果</a>，再决定是否重试。自 v2.5.0 起，代理默认通过 <code>Accept: application/x-simpledb-bin</code> 与兼容服务端协商紧凑二进制响应编码以降低序列化开销，并在错误、多语句脚本或旧版服务端场景下自动回退 JSON。自 v2.5.1 起，连接原生 Multi-Raft 集群时，代理还会后台刷新 <code>/v1/topology/routes</code> 路由缓存，将单分区读写、批量插入和延迟 <code>BEGIN</code> 交互事务直接路由至目标分区 Raft Leader，并默认启用 <code>X-DB-No-Receipt: 1</code> 消除非幂等写入的冗余回执开销。自 v2.5.2 起，代理将所有条件注释（<code>/*!...*/</code>）解析与上游 SQL 引擎完全对齐，强制只读账号（<code>ro_user</code>）不可被 <code>START TRANSACTION READ WRITE</code> 覆盖，为 <code>COM_STMT_SEND_LONG_DATA</code> 计入每参数内存开销，并对慢查询日志中的 SQL 字面量归一化脱敏。部署示例见 <a href="docs/kubernetes.html">Kubernetes 运维</a>。</p>
 <p>自 v2.5.5 起，代理与服务端全面升级至 MySQL 8.4 兼容栈（统一汇报 <code>8.4.4-SimpleDB-...</code>）：升级为无损 <code>SDB3</code>/<code>SDM2</code> 二进制响应帧（支持单语句与多语句脚本及 64 MiB <code>SDQ1</code> 二进制参数上传），接入真实 AST + Schema-Binder <code>/v1/prepare</code>（在预处理阶段即完成 RBAC 与表存在性校验并返回精确 <code>ColumnDefinition41</code>），原生兼容未修改的 <code>mysqldump 8.4.8 --single-transaction</code>（含视图 <code>SHOW COLUMNS</code>/<code>LOCK TABLES READ</code>），加固流式 <code>COM_STMT_FETCH</code> 游标与原子流式 <code>LOAD DATA LOCAL INFILE</code>（支持 <code>SET</code>/<code>@var</code>/<code>PARTITION</code>），支持动态 <code>SHOW SESSION/GLOBAL VARIABLES</code> 叠层与精确 <code>USER()</code>/<code>CURRENT_USER()</code> 主机拆分，并通过结构化 <code>ErrorBody.kind</code> 与 <code>X-SimpleDB-Error-Kind</code> 响应头驱动故障转移、会话自愈与死锁处理。</p>
+<p>自 v2.5.6 起，代理与服务端进一步完成安全与稳定性加固：强制 <code>COM_PROCESS_KILL</code> / <code>KILL</code> RBAC（只读账号跨主体强杀直接拒绝 <code>1095</code>，其余均先经上游鉴权后再断本地连接）；全链路对齐 <code>NO_BACKSLASH_ESCAPES</code> 词法切分与多语句变量改写；<code>SDQ1</code> 限制参数数量 <code>&lt;= 65,536</code> 且 <code>CELL_WIDE_DECIMAL &lt;= 512</code> 字节 / 65 位数字；<code>LOAD DATA LOCAL INFILE</code> 改为分批增量解析并强制 <code>net_read_timeout</code>、回滚优先排空与 <code>transaction_read_only</code>；服务端游标引入每连接数量（16）、单连接/全局缓冲内存（64/256 MiB）与独立 120 秒空闲超时（<code>cursor_idle_timeout_secs</code>）；上游 <code>@user_var</code> 纳入单会话 8 MiB <code>TenantMemRegistry</code> 配额；代理透传的 <code>x-db-client-host</code> / <code>x-db-conn-id</code> 经 <code>CallerTrust</code>（mTLS、签名路由、回环、管理员或 <code>SIMPLEDB_TRUSTED_PROXY_IPS</code>）校验，且认证启用后 <code>/v1/metrics</code> 默认 fail-closed。</p>
 
           </article>
           <nav class="pager" aria-label="相邻章节">
@@ -64,7 +65,7 @@
       </div>
 <footer><div class="wrap foot">
   <a class="brand" href="./"><img src="assets/mark.svg?v=2" alt="" width="34" height="34">SimpleDB</a>
-  <a href="changelog.html">v2.5.5</a>
+  <a href="changelog.html">v2.5.6</a>
   <div><a href="docs/">开发文档</a><a href="https://github.com/SamuelSupe/simpledb/releases/latest">GitHub Releases <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache 2.0 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg></a></div>
 </div></footer>
 <dialog class="search-dialog" aria-label="搜索文档">

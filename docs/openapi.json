@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.5.5",
+    "version": "2.5.6",
     "description": "Cloud-native multi-tenant MySQL 8.0/8.4-compatible OLTP & semi-structured JSON database over HTTP/2 JSON and lossless SDB3/SDM2 binary framing supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE/RANGE COLUMNS/LIST up to 8,192 partitions), native cross-shard Percolator 2PC & Async Commit, Data-group Raft Leader distributed row locking, AST/Schema-Binder /v1/prepare with RBAC, structured ErrorBody.kind & X-SimpleDB-Error-Kind responses, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
@@ -28,6 +28,8 @@
       "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
       "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
       "TimeoutMsHeader": { "name": "X-DB-Timeout-Ms", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Per-request SQL execution timeout in milliseconds" },
+      "ClientHostHeader": { "name": "x-db-client-host", "in": "header", "required": false, "schema": { "type": "string", "maxLength": 255 }, "description": "Forwarded client host for USER() / PROCESSLIST attribution. Honored only from trusted callers (CallerTrust: mTLS client cert, signed internal route, loopback, tenant admin, or SIMPLEDB_TRUSTED_PROXY_IPS)." },
+      "ConnIdHeader": { "name": "x-db-conn-id", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Forwarded proxy connection ID for CONNECTION_ID() / PROCESSLIST / KILL attribution. Honored only from trusted callers (CallerTrust: mTLS client cert, signed internal route, loopback, tenant admin, or SIMPLEDB_TRUSTED_PROXY_IPS)." },
       "TraceparentHeader": { "name": "traceparent", "in": "header", "required": false, "schema": { "type": "string" }, "description": "W3C Trace Context header" }
     },
     "schemas": {
@@ -82,7 +84,7 @@
       "post": {
         "tags": ["Data Plane"],
         "summary": "Open a primary-local SQL session for the authenticated tenant and principal",
-        "description": "The session expires after one idle hour or a primary failover.",
+        "description": "The session expires after one idle hour or a primary failover. Request body is capped at 4 KiB; x-db-client-host and x-db-conn-id overrides require a trusted caller (mTLS, signed route, loopback, tenant admin, or SIMPLEDB_TRUSTED_PROXY_IPS).",
         "security": [{ "TenantApiKey": [] }],
         "responses": { "200": { "description": "Session opened", "content": { "application/json": { "schema": { "type": "object", "required": ["session_id"], "properties": { "session_id": { "type": "string", "format": "uuid" } } } } } } }
       }
@@ -279,7 +281,7 @@
     },
     "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
     "/v1/ready": { "get": { "tags": ["Observability"], "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
-    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Scrape Prometheus metrics", "description": "Cluster generation headers are optional. When a metrics token is configured, use it on both the main and dedicated metrics ports.", "security": [{}, { "MetricsToken": [] }], "responses": { "200": { "description": "Prometheus text exposition format 0.0.4" }, "401": { "description": "Missing or invalid metrics token" } } } },
+    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Scrape Prometheus metrics", "description": "Cluster generation headers are optional. When a metrics token is configured, use it on both the main and dedicated metrics ports. When auth_enabled or OIDC is active and no metrics_auth_token is configured, /v1/metrics fails closed and requires admin_token or an OIDC admin JWT.", "security": [{}, { "MetricsToken": [] }, { "AdminToken": [] }], "responses": { "200": { "description": "Prometheus text exposition format 0.0.4" }, "401": { "description": "Missing or invalid metrics or admin token" }, "403": { "description": "Authenticated OIDC principal lacks admin role for metrics" } } } },
     "/v1/schema": {
       "get": {
         "tags": ["Query"],
