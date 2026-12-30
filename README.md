@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.5.5-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.5)
+[![Release](https://img.shields.io/badge/release-v2.5.6-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.6)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -29,7 +29,7 @@
 
 ## ✨ Highlights
 
-**New in [v2.5.5](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.5)** · [MySQL 8.0/8.4 compatibility & full-stack architecture hardening](CHANGELOG.md#255---2026-12-30) · [Three-node benchmarks](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12)
+**New in [v2.5.6](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.6)** · [Full-stack security & stability hardening (60 verified fixes)](CHANGELOG.md#256---2026-12-30) · [Three-node benchmarks](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12)
 
 <table>
   <tr>
@@ -236,7 +236,7 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.5.5 .
+docker build -t simpledb:v2.5.6 .
 ```
 
 Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.
@@ -314,7 +314,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions on single-node and Native Multi-Raft nodes (including partitioned tables with `PARTITION BY` DDL; bounded memory under default 64 MiB quota) |
 | `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench (with OIDC PKCE / JWT login) & RBAC-filtered schema API |
 | `GET /v1/docs` · `GET /v1/openapi.json` | Interactive OpenAPI 3.1 documentation explorer & schema |
-| `GET /v1/metrics` · `GET /v1/health` · `GET /v1/ready` | Prometheus metrics, health and readiness. Configure a separate listener with `--metrics-bind` and protect scrapes with `SIMPLEDB_METRICS_AUTH_TOKEN`. |
+| `GET /v1/metrics` · `GET /v1/health` · `GET /v1/ready` | Prometheus metrics, health and readiness. Configure a separate listener with `--metrics-bind` and protect scrapes with `SIMPLEDB_METRICS_AUTH_TOKEN` (when auth/OIDC is enabled without a metrics token, `/v1/metrics` fails closed requiring admin authentication). |
 | `GET /v1/admin/diagnostics/statements` · `GET /v1/admin/diagnostics/queries` | SQL digest statistics and active queries on the addressed node |
 
 ---
