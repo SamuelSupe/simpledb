@@ -1026,6 +1026,51 @@ pub fn sort_range_partitions_logical<T>(
     }
 }
 
+/// Computes a shard-count-aware geometric wave schedule for unordered `LIMIT`
+/// probing across `shard_count` candidate shards.
+///
+/// Always probes 1 preferred (local-home leader) shard first, then expands
+/// geometrically (`min(4, (n/4).max(2))`, `min(16, (n/2).max(4))`, `64`, ...)
+/// up to the remaining shards while absorbing small trailing remainders so wave
+/// sizes are positive, monotonically non-decreasing, and sum to `shard_count`.
+pub(super) fn unordered_limit_waves(shard_count: usize) -> Vec<usize> {
+    if shard_count == 0 {
+        return Vec::new();
+    }
+    if shard_count == 1 {
+        return vec![1];
+    }
+    let w2 = (shard_count / 4).clamp(2, 4);
+    let w3 = (shard_count / 2).clamp(4, 16).max(w2);
+    let mut waves = Vec::with_capacity(5);
+    waves.push(1);
+    let mut rem = shard_count - 1;
+    let mut prev = 1usize;
+    let mut push_step = |step: usize, rem: &mut usize, prev: &mut usize| {
+        if *rem == 0 || step <= *prev {
+            return;
+        }
+        if *rem >= step.saturating_mul(2) {
+            waves.push(step);
+            *rem -= step;
+            *prev = step;
+        }
+    };
+    push_step(w2, &mut rem, &mut prev);
+    push_step(w3, &mut rem, &mut prev);
+    let mut next = prev.saturating_mul(4);
+    while next > prev && rem >= next.saturating_mul(2) {
+        waves.push(next);
+        rem -= next;
+        prev = next;
+        next = prev.saturating_mul(4);
+    }
+    if rem > 0 {
+        waves.push(rem);
+    }
+    waves
+}
+
 pub(crate) fn meta_target(m: &GlobalTableMeta) -> TableTarget {
     TableTarget {
         tenant: m.tenant_slug.clone(),
@@ -1435,8 +1480,8 @@ impl DistributedRuntime {
                             && dedup_cells.len() > 1
                         {
                             // Unordered LIMIT: prioritize local-home leader shards first and
-                            // probe progressively (1 -> 3 -> rest) to avoid waking all 12 shards
-                            // when the first local shard already fills LIMIT.
+                            // probe progressively along a shard-count-aware geometric schedule
+                            // to avoid waking all shards when early local shards already fill LIMIT.
                             let local_node = self.state.cluster.net.local();
                             dedup_cells.sort_by_key(|(_, cid)| {
                                 let Ok(gid) = self.state.cell_id(cid) else {
@@ -1457,8 +1502,7 @@ impl DistributedRuntime {
                                 }
                             });
                             let mut idx = 0usize;
-                            let waves = [1usize, 3usize, usize::MAX];
-                            for wave_sz in waves {
+                            for wave_sz in unordered_limit_waves(dedup_cells.len()) {
                                 if idx >= dedup_cells.len() || all_rows.len() >= cap {
                                     break;
                                 }
@@ -2198,5 +2242,38 @@ mod tests {
         // Unlocking restores read access.
         cat.table_locks.release(sess_a);
         check_table_lock_read(&slot, 1, "default", "orders").unwrap();
+    }
+
+    #[test]
+    fn unordered_limit_wave_schedule_scales_geometrically_across_shard_counts() {
+        assert!(unordered_limit_waves(0).is_empty());
+        assert_eq!(unordered_limit_waves(1), vec![1]);
+        assert_eq!(unordered_limit_waves(2), vec![1, 1]);
+        assert_eq!(unordered_limit_waves(3), vec![1, 2]);
+        assert_eq!(unordered_limit_waves(12), vec![1, 3, 8]);
+        assert_eq!(unordered_limit_waves(64), vec![1, 4, 16, 43]);
+        assert_eq!(unordered_limit_waves(256), vec![1, 4, 16, 64, 171]);
+
+        for n in [1usize, 2, 3, 4, 5, 8, 12, 16, 32, 64, 128, 256, 1024, 4096] {
+            let waves = unordered_limit_waves(n);
+            assert_eq!(
+                waves.first().copied(),
+                Some(1),
+                "first wave must always probe 1 preferred shard for n={n}"
+            );
+            assert_eq!(
+                waves.iter().sum::<usize>(),
+                n,
+                "waves {waves:?} must cover all {n} shards exactly once"
+            );
+            assert!(
+                waves.iter().all(|&w| w > 0),
+                "waves {waves:?} must be strictly positive for n={n}"
+            );
+            assert!(
+                waves.windows(2).all(|w| w[0] <= w[1]),
+                "waves {waves:?} must be monotonically non-decreasing for n={n}"
+            );
+        }
     }
 }

@@ -581,7 +581,10 @@ async fn gate(
     let dispatch = |req| {
         CURRENT.scope(
             f.clone(),
-            simpledb_server::native::receipt::scope_with_placement(store::receipt_group, next.run(req)),
+            simpledb_server::native::receipt::scope_with_placement(
+                store::receipt_placement_bucket,
+                next.run(req),
+            ),
         )
     };
     let r = if (store.tx.cluster.optimizations.trace

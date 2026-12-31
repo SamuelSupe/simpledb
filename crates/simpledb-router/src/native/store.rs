@@ -43,6 +43,7 @@ fn dual_source(k: &[u8]) -> bool {
 pub(super) struct Store {
     pub tx: TxnRouter,
     buckets: Vec<u64>,
+    group_to_bucket: BTreeMap<u64, u16>,
     cells: Vec<String>,
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_refresh: tokio::sync::Mutex<()>,
@@ -87,8 +88,25 @@ tokio::task_local! { pub(super) static CURRENT: Arc<Frame>; }
 pub(super) fn frame() -> DbResult<Arc<Frame>> {
     CURRENT.try_with(Clone::clone).map_err(|_| stale())
 }
-pub(super) fn receipt_group(key: &[u8]) -> u64 {
-    CURRENT.with(|f| f.store.receipt_group(key))
+pub(super) fn receipt_placement_bucket(key: &[u8]) -> Option<u16> {
+    CURRENT
+        .try_with(|f| f.store.placement_bucket_for_key(key))
+        .ok()
+        .flatten()
+}
+pub(super) fn build_group_to_bucket(buckets: &[u64]) -> BTreeMap<u64, u16> {
+    let mut map = BTreeMap::new();
+    for (bucket, &group) in buckets.iter().enumerate() {
+        if bucket < simpledb_server::native::receipt::BUCKET_COUNT {
+            map.entry(group).or_insert(bucket as u16);
+        }
+    }
+    map
+}
+#[inline]
+pub(super) fn receipt_group_in_buckets(buckets: &[u64], k: &[u8]) -> u64 {
+    let bucket = usize::from(simpledb_server::native::receipt::bucket_for_key(k));
+    buckets[bucket % buckets.len()]
 }
 fn read() -> DbResult<Arc<Read>> {
     frame()?.read()
@@ -125,7 +143,7 @@ impl Store {
             return Err(stale());
         };
         let cells: Vec<_> = cluster.spec.streams.keys().cloned().collect();
-        if buckets.len() != 4096
+        if buckets.len() != simpledb_server::native::receipt::BUCKET_COUNT
             || buckets
                 .iter()
                 .any(|&g| g < 2 || g as usize >= cells.len() + 2)
@@ -133,6 +151,7 @@ impl Store {
         {
             return Err(stale());
         }
+        let group_to_bucket = build_group_to_bucket(&buckets);
         let lock_service = cluster.lock_service();
         let lock_transport = locks::HttpLeaderLockTransport::with_config(
             cluster.clone(),
@@ -149,6 +168,7 @@ impl Store {
             tx: TxnRouter::with_config(cluster, dist_cfg),
             cells,
             buckets,
+            group_to_bucket,
             catalog: Default::default(),
             catalog_refresh: Default::default(),
             self_arc: std::sync::OnceLock::new(),
@@ -274,8 +294,51 @@ impl Store {
         self.catalog.read().clone()
     }
     fn receipt_group(&self, k: &[u8]) -> u64 {
-        let h = Sha256::digest(k);
-        self.buckets[usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096]
+        receipt_group_in_buckets(&self.buckets, k)
+    }
+    #[inline]
+    fn bucket_for_group(&self, group: u64) -> Option<u16> {
+        self.group_to_bucket.get(&group).copied()
+    }
+    #[inline]
+    fn placement_bucket_for_key(&self, k: &[u8]) -> Option<u16> {
+        self.bucket_for_group(self.receipt_group(k))
+    }
+    #[inline]
+    fn placement_bucket_for_group(
+        &self,
+        receipt: &simpledb_server::native::receipt::Generated,
+        group: u64,
+    ) -> Option<u16> {
+        if let Some(b) = receipt.initial_bucket()
+            && self.buckets.get(usize::from(b)).copied() == Some(group)
+        {
+            return Some(b);
+        }
+        self.bucket_for_group(group)
+    }
+    #[inline]
+    fn placement_bucket_for_groups(
+        &self,
+        receipt: &simpledb_server::native::receipt::Generated,
+        preferred_owner: Option<u64>,
+        groups: &Changes,
+    ) -> Option<u16> {
+        if groups.is_empty() {
+            return None;
+        }
+        if let Some(owner) = preferred_owner.filter(|g| groups.contains_key(g)) {
+            return self.placement_bucket_for_group(receipt, owner);
+        }
+        if let Some(b) = receipt.initial_bucket()
+            && self
+                .buckets
+                .get(usize::from(b))
+                .is_some_and(|g| groups.contains_key(g))
+        {
+            return Some(b);
+        }
+        groups.keys().find_map(|&g| self.bucket_for_group(g))
     }
     #[inline]
     fn is_local_btree_index(
@@ -392,9 +455,8 @@ impl Store {
                 && COMMIT_PIN.try_with(|_| ()).is_err())
                 || FINAL_TX.try_with(|_| ()).is_ok());
         if let (Some(receipt), Some(WriteOp::Put { value, .. })) = (generated, automatic) {
-            let key = receipt.place_slice(tid, |k| {
-                groups.is_empty() || groups.contains_key(&self.receipt_group(k))
-            });
+            let target_bucket = self.placement_bucket_for_groups(&receipt, owner, &groups);
+            let key = receipt.place_bucket(tid, target_bucket);
             let id = self.receipt_group(&key);
             groups
                 .entry(id)
@@ -1371,7 +1433,8 @@ impl Store {
         if generated.original_key(tid) != codec::encode_idem_key(tid, &codec::tx_receipt_idem_key(receipt_id)) {
             return None;
         }
-        let rk = generated.place_slice(tid, |k| self.receipt_group(k) == group_id);
+        let target_bucket = self.placement_bucket_for_group(&generated, group_id);
+        let rk = generated.place_bucket(tid, target_bucket);
         if self.receipt_group(&rk) != group_id {
             return None;
         }
@@ -1837,7 +1900,8 @@ impl StorageEngine for Store {
         if all_same_group {
             let receipt_opt = match &generated {
                 Some(g) => {
-                    let rk = g.place_slice(tid, |k| self.receipt_group(k) == first_gid);
+                    let target_bucket = self.placement_bucket_for_group(g, first_gid);
+                    let rk = g.place_bucket(tid, target_bucket);
                     (self.receipt_group(&rk) == first_gid).then_some(rk)
                 }
                 None => Some(Bytes::new()),
@@ -1893,9 +1957,8 @@ impl StorageEngine for Store {
                 .push(WriteOp::Put { key: ek, value: ev });
         }
         let primary = if let Some(g) = generated {
-            let receipt_key = g.place_slice(tid, |k| {
-                groups.is_empty() || groups.contains_key(&self.receipt_group(k))
-            });
+            let target_bucket = self.placement_bucket_for_groups(&g, None, &groups);
+            let receipt_key = g.place_bucket(tid, target_bucket);
             let primary = self.receipt_group(&receipt_key);
             groups.entry(primary).or_default().push(WriteOp::Put {
                 key: receipt_key,
@@ -2297,7 +2360,8 @@ impl StorageEngine for Store {
         let Ok(group) = self.route(&ctx.cat, key) else {
             return false;
         };
-        let placed = generated.place(tid, |k| self.receipt_group(k) == group);
+        let target_bucket = self.placement_bucket_for_group(&generated, group);
+        let placed = generated.place_bucket(tid, target_bucket);
         self.receipt_group(&placed) == group
     }
     fn can_defer_batch_insert(&self, _tid: u64, rows: usize) -> bool {
@@ -2917,5 +2981,131 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn receipt_o1_bucket_routing_colocates_and_matches_lookup_across_12_256_4096_groups() {
+        use simpledb_server::native::receipt;
+
+        let select_bucket = |buckets: &[u64],
+                             group_to_bucket: &BTreeMap<u64, u16>,
+                             g: &receipt::Generated,
+                             target_groups: &[u64]|
+         -> Option<u16> {
+            if target_groups.is_empty() {
+                return None;
+            }
+            if let Some(b) = g.initial_bucket()
+                && buckets
+                    .get(usize::from(b))
+                    .is_some_and(|grp| target_groups.contains(grp))
+            {
+                return Some(b);
+            }
+            target_groups
+                .iter()
+                .find_map(|grp| group_to_bucket.get(grp).copied())
+        };
+
+        for num_groups in [12usize, 256, 4096] {
+            let buckets: Vec<u64> = (0..receipt::BUCKET_COUNT)
+                .map(|b| 2 + (b % num_groups) as u64)
+                .collect();
+            let group_to_bucket = build_group_to_bucket(&buckets);
+            assert_eq!(group_to_bucket.len(), num_groups);
+
+            for target_gid in 2..(2 + num_groups as u64) {
+                let buckets_ref = &buckets;
+                let map_ref = &group_to_bucket;
+                receipt::scope(async move {
+                    let original = receipt::generate(true);
+                    let generated = receipt::current().unwrap();
+                    let target_bucket =
+                        select_bucket(buckets_ref, map_ref, &generated, &[target_gid]);
+                    let placed_key = generated.place_bucket(7, target_bucket);
+                    let put_group = receipt_group_in_buckets(buckets_ref, &placed_key);
+                    assert_eq!(
+                        put_group, target_gid,
+                        "O(1) placement missed target shard {target_gid} in {num_groups}-group cluster"
+                    );
+
+                    // Verify GET /v1/tx/status/{id} key parity using response_id(&original).
+                    let public_id = receipt::response_id(&original).unwrap();
+                    let parsed = Uuid::parse_str(&public_id).expect("valid 32-hex UUID");
+                    assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+                    assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+                    let status_lookup_key =
+                        codec::encode_idem_key(7, &codec::tx_receipt_idem_key(&public_id));
+                    assert_eq!(status_lookup_key, placed_key);
+                    assert_eq!(
+                        receipt_group_in_buckets(buckets_ref, &status_lookup_key),
+                        put_group
+                    );
+                })
+                .await;
+            }
+        }
+
+        // Verify edge cases: empty target group set and unmapped group fall back safely to random UUIDv4.
+        let buckets_12: Vec<u64> = (0..receipt::BUCKET_COUNT)
+            .map(|b| 2 + (b % 12) as u64)
+            .collect();
+        let map_12 = build_group_to_bucket(&buckets_12);
+        for missing_groups in [&[][..], &[9999u64][..]] {
+            receipt::scope(async {
+                let original = receipt::generate(true);
+                let generated = receipt::current().unwrap();
+                let target_bucket =
+                    select_bucket(&buckets_12, &map_12, &generated, missing_groups);
+                assert!(target_bucket.is_none());
+                let placed = generated.place_bucket(7, target_bucket);
+                let public_id = receipt::response_id(&original).unwrap();
+                assert_eq!(public_id, original);
+                assert_eq!(
+                    placed,
+                    codec::encode_idem_key(7, &codec::tx_receipt_idem_key(&public_id))
+                );
+            })
+            .await;
+        }
+
+        // Verify `generate_bound` + `Store` bucket map parity with `GET /v1/tx/status/{id}` and
+        // `POST /v1/recovery/lookup` (`idem/` key via Sha256).
+        fn resolve_custom_buckets(k: &[u8]) -> Option<u16> {
+            // Non-trivial reversed/permuted bucket ownership across 64 groups.
+            let b = usize::from(receipt::bucket_for_key(k));
+            let owner = 2 + ((4095 - b) % 64) as u64;
+            // First bucket whose `(4095 - idx) % 64 == owner - 2`.
+            (0..receipt::BUCKET_COUNT)
+                .find(|&idx| 2 + ((4095 - idx) % 64) as u64 == owner)
+                .map(|idx| idx as u16)
+        }
+        let custom_buckets: Vec<u64> = (0..receipt::BUCKET_COUNT)
+            .map(|b| 2 + ((4095 - b) % 64) as u64)
+            .collect();
+        let custom_map = build_group_to_bucket(&custom_buckets);
+        for i in 0..128u64 {
+            let idem = format!("v1:query:principal-hash:key-{i}");
+            let idem_key = codec::encode_idem_key(7, &idem);
+            let idem_group = receipt_group_in_buckets(&custom_buckets, &idem_key);
+            let bound_id = receipt::scope_with_placement(resolve_custom_buckets, async {
+                receipt::generate_bound(7, &idem)
+            })
+            .await;
+            let parsed = Uuid::parse_str(&bound_id).expect("valid UUIDv4");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            let status_key = codec::encode_idem_key(7, &codec::tx_receipt_idem_key(&bound_id));
+            let status_group = receipt_group_in_buckets(&custom_buckets, &status_key);
+            assert_eq!(status_group, idem_group);
+            assert_eq!(
+                custom_map.get(&idem_group).copied(),
+                receipt::embedded_bucket(&status_key)
+            );
+            // Non-receipt idem/ recovery key MUST remain routed via Sha256 % 4096.
+            let h = Sha256::digest(&idem_key);
+            let expected_idem_bucket = usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096;
+            assert_eq!(custom_buckets[expected_idem_bucket], idem_group);
+        }
     }
 }
