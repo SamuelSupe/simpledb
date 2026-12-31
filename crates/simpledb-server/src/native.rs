@@ -97,6 +97,13 @@ impl Baseline {
         }
     }
 }
+/// Maximum number of background 2PC `Step::Resolve` / `Step::Decide` steps
+/// coalesced into a single `Action::Wave` Raft proposal.
+pub const BG_STEP_BATCH_MAX: usize = 64;
+/// Maximum linger duration spent coalescing background `Step::Resolve` / `Step::Decide`
+/// steps before dispatching an `Action::Wave`.
+pub const BG_STEP_BATCH_LINGER: Duration = Duration::from_millis(4);
+
 type ResolveBatchItem = (
     simpledb_storage::engine::native::transaction::Step,
     tokio::sync::oneshot::Sender<DbResult<simpledb_storage::engine::native::transaction::Status>>,
@@ -269,8 +276,9 @@ impl Cluster {
         let _ = tx.send(step);
     }
     /// Coalesce background secondary `Step::Resolve` steps per target shard into a single
-    /// `Action::Wave` RPC + Raft entry (up to 32 items or 2ms linger), slashing background
-    /// Raft index & RPC churn on `BatchInsert50` and `CrossShard_2PC` without delaying readers.
+    /// `Action::Wave` RPC + Raft entry (up to `BG_STEP_BATCH_MAX` = 64 items or
+    /// `BG_STEP_BATCH_LINGER` = 4ms linger), slashing background Raft index & RPC churn on
+    /// `BatchInsert50` and `CrossShard_2PC` without delaying readers.
     pub async fn resolve_step_batched(
         self: &Arc<Self>,
         group: u64,
@@ -279,7 +287,8 @@ impl Cluster {
         self.batch_bg_tx_step(&self.resolve_batchers, group, step).await
     }
     /// Coalesce background Async-1RTT primary `Step::Decide` steps per primary group into a
-    /// single `Action::Wave` RPC + Raft entry in Balanced mode (up to 32 items or 2ms linger).
+    /// single `Action::Wave` RPC + Raft entry in Balanced mode (up to `BG_STEP_BATCH_MAX` = 64
+    /// items or `BG_STEP_BATCH_LINGER` = 4ms linger).
     pub async fn decide_step_batched(
         self: &Arc<Self>,
         group: u64,
@@ -312,8 +321,8 @@ impl Cluster {
                 map.insert(group, tx.clone());
                 let cluster = Arc::downgrade(self);
                 tokio::spawn(async move {
-                    let mut steps = Vec::with_capacity(64);
-                    let mut waiters = Vec::with_capacity(64);
+                    let mut steps = Vec::with_capacity(BG_STEP_BATCH_MAX);
+                    let mut waiters = Vec::with_capacity(BG_STEP_BATCH_MAX);
                     loop {
                         let Some((first_step, first_tx)) = rx.recv().await else {
                             break;
@@ -322,8 +331,8 @@ impl Cluster {
                         waiters.clear();
                         steps.push(first_step);
                         waiters.push(first_tx);
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(4);
-                        while steps.len() < 64 {
+                        let deadline = tokio::time::Instant::now() + BG_STEP_BATCH_LINGER;
+                        while steps.len() < BG_STEP_BATCH_MAX {
                             match rx.try_recv() {
                                 Ok((s, w)) => {
                                     steps.push(s);
@@ -448,6 +457,7 @@ impl Cluster {
             Ok(v) => Optimizations::parse(&v)?,
             Err(_) => Optimizations::recommended(),
         };
+        optimizations.warn_if_experimental();
         if optimizations.read_reply {
             net.enable_read_replies();
         }
@@ -662,5 +672,16 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.end.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bg_step_batch_constants_match_documented_limits() {
+        assert_eq!(BG_STEP_BATCH_MAX, 64);
+        assert_eq!(BG_STEP_BATCH_LINGER, Duration::from_millis(4));
     }
 }

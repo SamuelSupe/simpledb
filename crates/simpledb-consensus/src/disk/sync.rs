@@ -4,11 +4,36 @@ use super::*;
 use std::{
     collections::VecDeque,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::{Context, Poll, ready},
     time::Instant,
 };
 use tokio::sync::oneshot;
+
+pub(crate) const FSYNC_EWMA_INIT_US: u64 = 300;
+pub(crate) const FSYNC_EWMA_MIN_US: u64 = 50;
+pub(crate) const FSYNC_EWMA_MAX_US: u64 = 20_000;
+
+/// Update an `fdatasync` EWMA (alpha = 1/8) in microseconds, clamping both the
+/// incoming sample and resulting estimate to `[FSYNC_EWMA_MIN_US, FSYNC_EWMA_MAX_US]`.
+#[inline]
+pub(super) fn update_fsync_ewma(prev: u64, sample_us: u64) -> u64 {
+    let sample = sample_us.clamp(FSYNC_EWMA_MIN_US, FSYNC_EWMA_MAX_US);
+    let next = if sample >= prev {
+        // Round toward `sample` so steady upward latency shifts converge cleanly.
+        (prev.saturating_mul(7).saturating_add(sample).saturating_add(7)) / 8
+    } else {
+        (prev.saturating_mul(7).saturating_add(sample)) / 8
+    };
+    next.clamp(FSYNC_EWMA_MIN_US, FSYNC_EWMA_MAX_US)
+}
+
+/// Adaptive micro-linger budget derived from the lane's `fdatasync` EWMA:
+/// ~60us on 300us NVMe, scaling up gracefully to 250us on 1-5ms cloud disks (EBS).
+#[inline]
+pub(super) fn adaptive_linger_us(ewma_us: u64) -> u64 {
+    (ewma_us / 5).clamp(40, 250)
+}
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SyncStats {
@@ -70,12 +95,12 @@ struct State {
     solo_lingers: u8,
     counters: SyncStats,
 }
-#[derive(Default)]
 pub(super) struct Lane {
     state: Mutex<State>,
     wake: parking_lot::Condvar,
     separate: AtomicBool,
     syncing: AtomicBool,
+    fsync_ewma_us: AtomicU64,
     sync_done: tokio::sync::Notify,
     append: Mutex<()>,
     failure: std::sync::OnceLock<DbError>,
@@ -83,6 +108,25 @@ pub(super) struct Lane {
     panic_sync: AtomicBool,
     #[cfg(test)]
     crash_cut: std::sync::OnceLock<(bool, tokio::sync::Notify)>,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            wake: parking_lot::Condvar::new(),
+            separate: AtomicBool::new(false),
+            syncing: AtomicBool::new(false),
+            fsync_ewma_us: AtomicU64::new(FSYNC_EWMA_INIT_US),
+            sync_done: tokio::sync::Notify::new(),
+            append: Mutex::new(()),
+            failure: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            panic_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            crash_cut: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 struct SyncGuard<'a>(&'a Lane);
@@ -103,6 +147,25 @@ impl Lane {
     #[inline]
     pub(super) fn is_syncing(&self) -> bool {
         self.syncing.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub(super) fn fsync_ewma_us(&self) -> u64 {
+        self.fsync_ewma_us.load(Ordering::Acquire)
+    }
+    pub(super) fn record_fsync_us(&self, sample_us: u64) -> u64 {
+        let mut cur = self.fsync_ewma_us.load(Ordering::Acquire);
+        loop {
+            let next = update_fsync_ewma(cur, sample_us);
+            match self.fsync_ewma_us.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
     pub(super) async fn wait_sync_done(&self) {
         if !self.is_syncing() {
@@ -369,7 +432,6 @@ impl Journal {
         })
     }
     fn drain_once(&self) {
-        const LINGER_MAX: std::time::Duration = std::time::Duration::from_micros(60);
         const LINGER_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
         const LINGER_TARGET_BATCH: usize = 8;
         loop {
@@ -399,8 +461,9 @@ impl Journal {
                         s.solo_lingers = 0;
                     }
                     // Adaptive micro-linger: under active write traffic (last flush < 10ms) and a
-                    // small batch (< 8 groups), pause up to 60us so concurrent shard Ready flushes
-                    // coalesce into one fdatasync. Self-disables on sequential c=1 traffic
+                    // small batch (< 8 groups), pause up to `(fsync_ewma_us / 5).clamp(40, 250)` us
+                    // (~60us on 300us NVMe, up to 250us on 1-5ms EBS) so concurrent shard Ready
+                    // flushes coalesce into one fdatasync. Self-disables on sequential c=1 traffic
                     // (`solo_lingers >= 2`, probing once every 16 flushes) so cold/serial latency
                     // pays ~0us.
                     let may_linger = initial_len > 1
@@ -415,7 +478,10 @@ impl Journal {
                         && s.last_flush
                             .is_some_and(|t| t.elapsed() < LINGER_ACTIVE_WINDOW)
                     {
-                        let deadline = Instant::now() + LINGER_MAX;
+                        let linger = std::time::Duration::from_micros(adaptive_linger_us(
+                            self.2.fsync_ewma_us(),
+                        ));
+                        let deadline = Instant::now() + linger;
                         while v.len() < LINGER_TARGET_BATCH
                             && bytes < (4 << 20)
                             && !s.closed
@@ -476,6 +542,10 @@ impl Journal {
                     Ok(batch)
                 })
             };
+            let sync_elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            if result.is_ok() {
+                self.2.record_fsync_us(sync_elapsed_us);
+            }
             let n = work.len() as u64;
             {
                 let mut s = self.2.state.lock();
@@ -489,7 +559,7 @@ impl Journal {
                     .iter()
                     .map(|w| start.duration_since(w.queued).as_micros() as u64)
                     .sum::<u64>();
-                c.sync_us += start.elapsed().as_micros() as u64;
+                c.sync_us += sync_elapsed_us;
                 if result.is_err() {
                     c.failures += 1;
                     work.extend(s.queue.drain(..));
@@ -506,7 +576,7 @@ impl Journal {
                 .then(|| self.2.state.lock().counters.flushes);
             for w in work {
                 if let (Some((group, ready)), Some(flush)) = (w.trace, flush) {
-                    tracing::debug!(target:"simpledb::native_perf",group,ready,flush,merged=n,queue_us=start.duration_since(w.queued).as_micros() as u64, service_us=start.elapsed().as_micros() as u64,ok=result.is_ok(),"journal");
+                    tracing::debug!(target:"simpledb::native_perf",group,ready,flush,merged=n,queue_us=start.duration_since(w.queued).as_micros() as u64, service_us=sync_elapsed_us,ok=result.is_ok(),"journal");
                 }
                 drop(w.lease);
                 let _ = w.done.send(result.clone());
@@ -721,5 +791,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fsync_ewma_adapts_between_nvme_and_ebs_and_clamps_extremes() {
+        let lane = Lane::default();
+        assert_eq!(lane.fsync_ewma_us(), FSYNC_EWMA_INIT_US);
+        assert_eq!(adaptive_linger_us(lane.fsync_ewma_us()), 60);
+
+        // Fast NVMe (~200us): EWMA converges down smoothly to 200us and linger settles at 40us.
+        for _ in 0..40 {
+            lane.record_fsync_us(200);
+        }
+        assert_eq!(lane.fsync_ewma_us(), 200);
+        assert_eq!(adaptive_linger_us(lane.fsync_ewma_us()), 40);
+
+        // Slow cloud EBS (~3000us): EWMA adapts upward monotonically to 3000us and linger hits 250us.
+        let mut prev = lane.fsync_ewma_us();
+        for _ in 0..64 {
+            let next = lane.record_fsync_us(3_000);
+            assert!(next >= prev, "ewma should adapt monotonically upward: {prev} -> {next}");
+            prev = next;
+        }
+        assert_eq!(lane.fsync_ewma_us(), 3_000);
+        assert_eq!(adaptive_linger_us(lane.fsync_ewma_us()), 250);
+
+        // Single huge outlier (500ms) is clamped & damped by alpha = 1/8 rather than jumping to max.
+        let after_spike = lane.record_fsync_us(500_000);
+        assert!(after_spike > 3_000 && after_spike < 6_000, "unexpected spike jump: {after_spike}");
+
+        // Sustained extremes respect [FSYNC_EWMA_MIN_US, FSYNC_EWMA_MAX_US] bounds.
+        for _ in 0..128 {
+            lane.record_fsync_us(500_000);
+        }
+        assert_eq!(lane.fsync_ewma_us(), FSYNC_EWMA_MAX_US);
+        assert_eq!(adaptive_linger_us(lane.fsync_ewma_us()), 250);
+
+        for _ in 0..128 {
+            lane.record_fsync_us(0);
+        }
+        assert_eq!(lane.fsync_ewma_us(), FSYNC_EWMA_MIN_US);
+        assert_eq!(adaptive_linger_us(lane.fsync_ewma_us()), 40);
+    }
+
+    #[tokio::test]
+    async fn journal_exposes_bounded_fsync_ewma_after_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = Journal::open(dir.path()).unwrap();
+        assert_eq!(j.fsync_ewma_us(), FSYNC_EWMA_INIT_US);
+        let mut batch = LogBatch::default();
+        batch.put(2, b"k".to_vec(), vec![1]).unwrap();
+        j.sync(batch).await.unwrap();
+        let ewma = j.fsync_ewma_us();
+        assert!(
+            (FSYNC_EWMA_MIN_US..=FSYNC_EWMA_MAX_US).contains(&ewma),
+            "ewma out of bounds: {ewma}"
+        );
     }
 }

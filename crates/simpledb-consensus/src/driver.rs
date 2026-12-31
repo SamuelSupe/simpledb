@@ -659,6 +659,13 @@ impl Peer {
             .upgrade()
             .is_some_and(|j| j.is_syncing())
     }
+    #[inline]
+    pub fn journal_fsync_ewma_us(&self) -> u64 {
+        self.0
+            .journal
+            .upgrade()
+            .map_or(crate::disk::FSYNC_EWMA_INIT_US, |j| j.fsync_ewma_us())
+    }
     pub async fn wait_journal_idle(&self) {
         if let Some(j) = self.0.journal.upgrade() {
             j.wait_sync_done().await;

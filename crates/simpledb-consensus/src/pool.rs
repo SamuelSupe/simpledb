@@ -158,6 +158,15 @@ impl Pool {
             .fold(0u64, |acc, j| acc.saturating_add(j.bytes()))
     }
 
+    #[inline]
+    pub fn fsync_ewma_us(&self) -> u64 {
+        self.lanes
+            .iter()
+            .map(Journal::fsync_ewma_us)
+            .max()
+            .unwrap_or(crate::disk::FSYNC_EWMA_INIT_US)
+    }
+
     pub fn sync_stats(&self) -> SyncStats {
         let mut total = SyncStats::default();
         for j in &self.lanes {

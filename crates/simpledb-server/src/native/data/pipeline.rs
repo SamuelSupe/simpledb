@@ -16,6 +16,35 @@ const MAX_WAVE: usize = 64;
 const MAX_QUEUED: u32 = 32 << 20;
 const UNCERTAIN: u64 = u64::MAX;
 
+/// Sync-aligned wave coalescing wait cap while the WAL lane is mid-`fdatasync`.
+/// Scales from 1.2ms on NVMe (<=300us) up to 8ms on slow cloud storage (EBS).
+#[inline]
+pub(super) fn sync_wait_cap_us(ewma_us: u64) -> u64 {
+    ewma_us.saturating_mul(4).clamp(1_200, 8_000)
+}
+
+/// Adaptive idle micro-linger before proposing when the WAL lane is idle.
+/// Scales from 60us on NVMe (<=300us) up to 250us on slow cloud storage (EBS),
+/// while preserving zero-penalty c=1 auto-disable (`solo_lingers >= 2`).
+#[inline]
+pub(super) fn idle_linger_us(ewma_us: u64) -> u64 {
+    (ewma_us / 5).clamp(60, 250)
+}
+
+/// Sync-aligned wait cap for speculative successor wave accumulation while
+/// the predecessor is syncing in Raft. Scales from 350us on NVMe up to 2ms on EBS.
+#[inline]
+pub(super) fn successor_sync_cap_us(ewma_us: u64) -> u64 {
+    ewma_us.clamp(350, 2_000)
+}
+
+/// Idle accumulation linger for speculative successor waves (raced against `head_finish`).
+/// Scales from 180us on NVMe (<=300us) up to 600us on slow cloud storage (EBS).
+#[inline]
+pub(super) fn successor_idle_linger_us(ewma_us: u64) -> u64 {
+    (ewma_us.saturating_mul(3) / 5).clamp(180, 600)
+}
+
 pub(super) struct Reservation(Arc<std::sync::atomic::AtomicU64>, u64);
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -701,22 +730,22 @@ impl Worker {
         let mut solo_lingers: u8 = 0;
         let mut wave_seq: u64 = 0;
         loop {
-            let conflict = !pending.buffer.is_empty();
             let Some(first) = pending.first().await else {
                 return;
             };
             let (Some(slot), Some(data)) = (self.slot.upgrade(), self.data.upgrade()) else {
                 return;
             };
-            let _ = conflict;
             // Sync-lane-aligned wave coalescing BEFORE acquiring `slot.serial.write()` so
             // concurrent reads are never stalled during accumulation:
-            // - When the shared WAL `sync::Lane` is actively mid-`fdatasync` (~1-2.5ms), proposing
-            //   early would only queue behind disk I/O. Accumulate up to 16 incoming writes and
-            //   wake the instant `fdatasync` completes (`wait_journal_idle`), collapsing width-1
-            //   waves into packed `Action::FastWave`s at ~0us extra critical-path latency.
-            // - When the journal is idle, fall back to a brief 60us adaptive micro-linger that
-            //   self-disables on sequential c=1 traffic (`solo_lingers >= 2`, probing 1/16 waves).
+            // - When the shared WAL `sync::Lane` is actively mid-`fdatasync`, proposing early
+            //   would only queue behind disk I/O. Accumulate up to 32 incoming writes (capped
+            //   by `sync_wait_cap_us(ewma)` = `(ewma * 4).clamp(1_200, 8_000)` us) and wake the
+            //   instant `fdatasync` completes (`wait_journal_idle`), collapsing width-1 waves
+            //   into packed `Action::FastWave`s at ~0us extra critical-path latency.
+            // - When the journal is idle, fall back to a brief adaptive micro-linger
+            //   (`idle_linger_us(ewma)` = `(ewma / 5).clamp(60, 250)` us) that self-disables on
+            //   sequential c=1 traffic (`solo_lingers >= 2`, probing 1/16 waves).
             wave_seq = wave_seq.wrapping_add(1);
             let is_first_batch = first
                 .fast_op
@@ -735,9 +764,10 @@ impl Worker {
                     && self.peer.journal_syncing()
                     && pending.buffer.len() + 1 < target
                 {
+                    let ewma = self.peer.journal_fsync_ewma_us();
                     let idle = self.peer.wait_journal_idle();
                     tokio::pin!(idle);
-                    let deadline = tokio::time::sleep(Duration::from_micros(1_200));
+                    let deadline = tokio::time::sleep(Duration::from_micros(sync_wait_cap_us(ewma)));
                     tokio::pin!(deadline);
                     let mut got_extra = false;
                     while pending.buffer.len() + 1 < target && !slot.pipeline.waiting() {
@@ -763,8 +793,10 @@ impl Worker {
                     && last_wave.is_some_and(|t| t.elapsed() < Duration::from_millis(5))
                     && (solo_lingers < 2 || wave_seq.is_multiple_of(16))
                 {
+                    let ewma = self.peer.journal_fsync_ewma_us();
                     let target = 8.min(self.width);
-                    let deadline = tokio::time::Instant::now() + Duration::from_micros(60);
+                    let deadline =
+                        tokio::time::Instant::now() + Duration::from_micros(idle_linger_us(ewma));
                     let mut got_extra = false;
                     while pending.buffer.len() + 1 < target && !slot.pipeline.waiting() {
                         let now = tokio::time::Instant::now();
@@ -1814,5 +1846,38 @@ mod tests {
         next.identity = clock.identity;
         next.revision = 7;
         assert!(!covered_start(&cur, next, 80));
+    }
+
+    #[test]
+    fn adaptive_pipeline_caps_scale_between_nvme_and_ebs() {
+        // Fast NVMe (200us) & default baseline (300us) preserve tight NVMe wait caps.
+        assert_eq!(sync_wait_cap_us(200), 1_200);
+        assert_eq!(sync_wait_cap_us(300), 1_200);
+        assert_eq!(idle_linger_us(200), 60);
+        assert_eq!(idle_linger_us(300), 60);
+        assert_eq!(successor_sync_cap_us(200), 350);
+        assert_eq!(successor_sync_cap_us(300), 350);
+        assert_eq!(successor_idle_linger_us(200), 180);
+        assert_eq!(successor_idle_linger_us(300), 180);
+
+        // Mid-tier cloud SSD (1000us) scales proportionally.
+        assert_eq!(sync_wait_cap_us(1_000), 4_000);
+        assert_eq!(idle_linger_us(1_000), 200);
+        assert_eq!(successor_sync_cap_us(1_000), 1_000);
+        assert_eq!(successor_idle_linger_us(1_000), 600);
+
+        // Slow cloud EBS (3000us) expands coalescing windows up to their bounded caps.
+        assert_eq!(sync_wait_cap_us(3_000), 8_000);
+        assert_eq!(idle_linger_us(3_000), 250);
+        assert_eq!(successor_sync_cap_us(3_000), 2_000);
+        assert_eq!(successor_idle_linger_us(3_000), 600);
+
+        // Extreme EWMA bounds stay safely clamped.
+        assert_eq!(sync_wait_cap_us(50), 1_200);
+        assert_eq!(sync_wait_cap_us(20_000), 8_000);
+        assert_eq!(idle_linger_us(50), 60);
+        assert_eq!(idle_linger_us(20_000), 250);
+        assert_eq!(successor_sync_cap_us(50), 350);
+        assert_eq!(successor_sync_cap_us(20_000), 2_000);
     }
 }

@@ -498,9 +498,10 @@ impl Worker {
             }
         }
         // While predecessor is syncing in Raft, align successor packing with the shared WAL
-        // `sync::Lane` (up to 16 items until `fdatasync` completes or 1ms cap), or spend 180us
-        // collecting up to 8 items when the journal is idle. Racing `head_finish` in `drain`'s
-        // `tokio::select!` ensures 0us extra wait if Wave 1 completes earlier.
+        // `sync::Lane` (up to 32 items until `fdatasync` completes or `successor_sync_cap_us(ewma)`),
+        // or spend `successor_idle_linger_us(ewma)` collecting up to 8 items when the journal is
+        // idle. Racing `head_finish` in `drain`'s `tokio::select!` ensures 0us extra wait if
+        // Wave 1 completes earlier.
         let first_is_batch = pending
             .buffer
             .front()
@@ -509,9 +510,11 @@ impl Worker {
         if !base_state.guarded && !first_is_batch && self.width > 1 {
             let sync_target = 32.min(self.width);
             if self.peer.journal_syncing() && pending.buffer.len() < sync_target {
+                let ewma = self.peer.journal_fsync_ewma_us();
                 let idle = self.peer.wait_journal_idle();
                 tokio::pin!(idle);
-                let deadline = tokio::time::sleep(Duration::from_micros(350));
+                let deadline =
+                    tokio::time::sleep(Duration::from_micros(successor_sync_cap_us(ewma)));
                 tokio::pin!(deadline);
                 while pending.buffer.len() < sync_target && !slot.pipeline.waiting() {
                     tokio::select! {
@@ -528,8 +531,10 @@ impl Worker {
                     return None;
                 }
             } else if pending.buffer.len() < 8 && pending.rx.is_empty() {
+                let ewma = self.peer.journal_fsync_ewma_us();
                 let target = 8.min(self.width);
-                let deadline = tokio::time::Instant::now() + Duration::from_micros(180);
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_micros(successor_idle_linger_us(ewma));
                 while pending.buffer.len() < target && !slot.pipeline.waiting() {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {

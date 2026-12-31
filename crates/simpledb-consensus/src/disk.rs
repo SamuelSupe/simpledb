@@ -11,7 +11,7 @@ use simpledb_common::{DbError, DbResult};
 use std::{collections::HashSet, path::Path, sync::Arc};
 mod sync;
 pub use sync::SyncStats;
-pub(crate) use sync::SyncTicket;
+pub(crate) use sync::{FSYNC_EWMA_INIT_US, SyncTicket};
 
 const BIND: &[u8] = b"replica/v1";
 const HS: &[u8] = b"hard-state";
@@ -268,6 +268,10 @@ impl Journal {
     #[inline]
     pub fn is_syncing(&self) -> bool {
         self.2.is_syncing()
+    }
+    #[inline]
+    pub fn fsync_ewma_us(&self) -> u64 {
+        self.2.fsync_ewma_us()
     }
     pub async fn wait_sync_done(&self) {
         self.2.wait_sync_done().await
