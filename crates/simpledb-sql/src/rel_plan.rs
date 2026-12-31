@@ -937,6 +937,20 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         }
     }
 
+    // Universal Null-Rejecting Outer-to-Inner Join Simplification before single-table WHERE pushdown.
+    let factor_aliases: Vec<String> = factors
+        .iter()
+        .map(|f| f.alias().to_ascii_lowercase())
+        .collect();
+    optimize::simplify_from_outer_joins(
+        &factor_aliases,
+        &mut join_ops,
+        &normal_conjs,
+        &subqueries,
+        &col_owners,
+        has_unknown_factor,
+    );
+
     // Safe single-table WHERE pushdown (BUG-T7: skip bare-ident pushdown if any factor has unknown cols).
     let mut pushable = vec![true; factors.len()];
     let mut all_inner = true;
@@ -965,6 +979,8 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         }
         residual_where.push(cj);
     }
+    // Promote null-rejected decorrelated scalar aggregate LEFT JOINs to INNER JOINs.
+    optimize::simplify_scalar_joins(&mut grouped, &residual_where);
 
     // Column pruning across every clause (BUG-T8: visible_columns() only!).
     let (mut qual_refs, mut bare_refs, mut wildcard_all, mut wildcard_aliases) =
@@ -985,7 +1001,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     }
     let mut ref_expr = |e: &E| collect_refs_in_expr(e, &mut qual_refs, &mut bare_refs, &mut wildcard_all, &mut wildcard_aliases);
     for cj in &residual_where { ref_expr(cj); }
-    for g in &grouped { for (oe, _) in &g.keys { ref_expr(oe); } }
+    for g in &grouped { for (oe, _, _, _) in &g.keys { ref_expr(oe); } }
     if let a::GroupByExpr::Expressions(ges, _) = &sel.group_by { for g in ges { ref_expr(g); } }
     if let Some(ref h) = sel.having { ref_expr(h); }
     if let Some(a::OrderByKind::Expressions(oes)) = q.order_by.as_ref().map(|o| &o.kind) { for o in oes { ref_expr(&o.expr); } }
@@ -1035,9 +1051,19 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         factor_plans.push((al_low, p));
     }
 
+    // Push non-negated IN semi-joins on shared keys into INNER-simplified decorrelated
+    // scalar aggregate inputs before their GROUP BY (subsuming ad-hoc Q20 group restriction).
+    optimize::push_in_into_scalar_joins(
+        &mut grouped,
+        &mut subqueries,
+        &alias_set,
+        &col_owners,
+        has_unknown_factor,
+    );
+
     // An IN predicate depending only on a single input can eliminate rows before
-    // they enter the inner join. Never move it through an outer join.
-    if all_inner && factor_plans.len() > 1 {
+    // they enter the inner join or scalar join. Never move it through an outer FROM join.
+    if all_inner && (factor_plans.len() > 1 || !grouped.is_empty()) {
         let mut rest = Vec::new();
         for sq in subqueries {
             if let PlannedSubquery::In { lhs_expr, inner, negated } = sq {
@@ -1113,8 +1139,8 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
 
     for g in grouped {
         cur_plan = RelPlan::HashJoin {
-            left: Box::new(cur_plan), right: Box::new(g.plan), join_type: ShuffleJoinType::Left,
-            equi_pairs_sql: g.keys.into_iter().map(|(e, name)| (fmt_sql(&e),name)).collect(),
+            left: Box::new(cur_plan), right: Box::new(g.plan), join_type: g.join_type,
+            equi_pairs_sql: g.keys.into_iter().map(|(e, name, _, _)| (fmt_sql(&e), name)).collect(),
             residual_on_sql: None,
         };
     }
@@ -1762,5 +1788,638 @@ mod tests {
             vec![Datum::Int64(2), Datum::Int64(12)],
             vec![Datum::Int64(3), Datum::Int64(9)],
         ]);
+    }
+
+    fn mk_col_nn(col_id: u16, name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable,
+            default_expr_sql: None,
+            auto_increment: false,
+            collation: Collation::Utf8mb4Bin,
+            generated: None,
+            on_update_precision: None,
+            comment: None,
+        }
+    }
+
+    async fn setup_tpch_like_cache() -> Arc<GlobalCatalogCache> {
+        let store = MemoryGlobalCatalog::new();
+        let cells = vec!["c0".into(), "c1".into()];
+        let mk_tbl = |table_id: u32,
+                      name: &str,
+                      cols: Vec<ColumnDef>,
+                      pk: Vec<&str>,
+                      part_cols: Vec<&str>| {
+            let part = PartitionSpec::new_hash(
+                part_cols.into_iter().map(str::to_owned).collect(),
+                HashAlgo::ConsistentFmix,
+                2,
+                &cells,
+            )
+            .unwrap();
+            let next_col_id = (cols.len() + 1) as u16;
+            TableSchema {
+                default_collation: Collation::Utf8mb4Bin,
+                table_id,
+                db_id: 1,
+                name: name.into(),
+                columns: cols,
+                primary_key: pk.into_iter().map(str::to_owned).collect(),
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 32,
+                partition: Some(part),
+                schema_version: 1,
+                partition_group: None,
+                comment: None,
+                created_at_unix: 0,
+            }
+        };
+
+        let part_sch = mk_tbl(
+            401,
+            "part",
+            vec![
+                mk_col_nn(1, "p_partkey", DataType::BigInt, false),
+                mk_col_nn(2, "p_name", DataType::Varchar(Some(64)), false),
+                mk_col_nn(3, "p_brand", DataType::Varchar(Some(16)), false),
+                mk_col_nn(4, "p_container", DataType::Varchar(Some(16)), false),
+            ],
+            vec!["p_partkey"],
+            vec!["p_partkey"],
+        );
+        let partsupp_sch = mk_tbl(
+            402,
+            "partsupp",
+            vec![
+                mk_col_nn(1, "ps_partkey", DataType::BigInt, false),
+                mk_col_nn(2, "ps_suppkey", DataType::BigInt, false),
+                mk_col_nn(3, "ps_availqty", DataType::BigInt, false),
+                mk_col_nn(4, "ps_supplycost", DataType::Decimal { precision: 15, scale: 2 }, false),
+            ],
+            vec!["ps_partkey", "ps_suppkey"],
+            vec!["ps_partkey"],
+        );
+        let lineitem_sch = mk_tbl(
+            403,
+            "lineitem",
+            vec![
+                mk_col_nn(1, "l_orderkey", DataType::BigInt, false),
+                mk_col_nn(2, "l_partkey", DataType::BigInt, false),
+                mk_col_nn(3, "l_suppkey", DataType::BigInt, false),
+                mk_col_nn(4, "l_linenumber", DataType::BigInt, false),
+                mk_col_nn(5, "l_quantity", DataType::Decimal { precision: 15, scale: 2 }, false),
+                mk_col_nn(6, "l_extendedprice", DataType::Decimal { precision: 15, scale: 2 }, false),
+                mk_col_nn(7, "l_shipdate", DataType::Date, false),
+            ],
+            vec!["l_orderkey", "l_linenumber"],
+            vec!["l_orderkey"],
+        );
+        let supplier_sch = mk_tbl(
+            404,
+            "supplier",
+            vec![
+                mk_col_nn(1, "s_suppkey", DataType::BigInt, false),
+                mk_col_nn(2, "s_name", DataType::Varchar(Some(32)), false),
+                mk_col_nn(3, "s_nationkey", DataType::BigInt, false),
+            ],
+            vec!["s_suppkey"],
+            vec!["s_suppkey"],
+        );
+        let customer_sch = mk_tbl(
+            405,
+            "customer",
+            vec![
+                mk_col_nn(1, "c_custkey", DataType::BigInt, false),
+                mk_col_nn(2, "c_name", DataType::Varchar(Some(32)), false),
+                mk_col_nn(3, "c_mktsegment", DataType::Varchar(Some(16)), false),
+                mk_col_nn(4, "c_nationkey", DataType::BigInt, false),
+            ],
+            vec!["c_custkey"],
+            vec!["c_custkey"],
+        );
+        let orders_sch = mk_tbl(
+            406,
+            "orders",
+            vec![
+                mk_col_nn(1, "o_orderkey", DataType::BigInt, false),
+                mk_col_nn(2, "o_custkey", DataType::BigInt, false),
+                mk_col_nn(3, "o_totalprice", DataType::Decimal { precision: 15, scale: 2 }, true),
+                mk_col_nn(4, "o_orderdate", DataType::Date, true),
+                mk_col_nn(5, "o_comment", DataType::Varchar(Some(128)), true),
+            ],
+            vec!["o_orderkey"],
+            vec!["o_orderkey"],
+        );
+        let comp_left_sch = mk_tbl(
+            407,
+            "comp_left",
+            vec![
+                mk_col_nn(1, "k1", DataType::BigInt, false),
+                mk_col_nn(2, "k2", DataType::BigInt, false),
+                mk_col_nn(3, "label", DataType::Varchar(Some(32)), true),
+            ],
+            vec!["k1", "k2"],
+            vec!["k1"],
+        );
+        let comp_right_sch = mk_tbl(
+            408,
+            "comp_right",
+            vec![
+                mk_col_nn(1, "id", DataType::BigInt, false),
+                mk_col_nn(2, "rk1", DataType::BigInt, false),
+                mk_col_nn(3, "rk2", DataType::BigInt, false),
+                mk_col_nn(4, "amt", DataType::BigInt, true),
+            ],
+            vec!["id"],
+            vec!["id"],
+        );
+
+        for sch in [
+            part_sch,
+            partsupp_sch,
+            lineitem_sch,
+            supplier_sch,
+            customer_sch,
+            orders_sch,
+            comp_left_sch,
+            comp_right_sch,
+        ] {
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: 1,
+                    db_name: "default".into(),
+                    db_id: 1,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        cache
+    }
+
+    fn plan_rel(cache: &GlobalCatalogCache, sql: &str) -> RelPlan {
+        let stmts = ps::parse_sql(sql).unwrap();
+        let St::Query(q) = &stmts[0] else { panic!() };
+        let DistributedPlan::Relational { root, .. } =
+            plan_relational_query(("default", "default", cache), q).unwrap()
+        else {
+            panic!("expected Relational plan for {sql}");
+        };
+        *root
+    }
+
+    #[tokio::test]
+    async fn generalized_scalar_join_decorrelates_arbitrary_agg_expressions_and_preserves_empty_semantics() {
+        let cache = setup_tpch_like_cache().await;
+
+        // 1. Strictly NULL-on-empty expressions decorrelate via Path A AND get promoted to INNER
+        //    by the null-rejecting `<` comparison in outer WHERE.
+        for expr in [
+            "0.2 * AVG(l_quantity)",
+            "AVG(l_quantity) * 0.2",
+            "10 + 0.5 * SUM(l_quantity)",
+            "SUM(l_extendedprice) / COUNT(l_linenumber)",
+        ] {
+            let sql = format!(
+                "SELECT p_partkey FROM part, lineitem \
+                 WHERE p_partkey = l_partkey AND l_quantity < \
+                 (SELECT {expr} FROM lineitem l2 WHERE l2.l_partkey = part.p_partkey)"
+            );
+            let root = plan_rel(&cache, &sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = root else {
+                panic!("expected ProjectFilter for {expr}");
+            };
+            let RelPlan::HashJoin { join_type, right, .. } = input.as_ref() else {
+                panic!("expected decorrelated HashJoin for {expr}, got {}", input.describe());
+            };
+            assert_eq!(
+                *join_type,
+                ShuffleJoinType::Inner,
+                "null-rejecting `<` must promote decorrelated scalar join to INNER for {expr}"
+            );
+            assert!(
+                matches!(right.as_ref(), RelPlan::ReAlias { alias, .. } if alias == "__smdb_group_0"),
+                "expected decorrelated group alias for {expr}"
+            );
+            assert!(
+                query_sql.contains("__smdb_group_0.__smdb_group_0_value"),
+                "strictly-null-on-empty {expr} should use Path A single value col: {query_sql}"
+            );
+        }
+
+        // 2. Non-NULL-on-empty expressions (`COALESCE(SUM(x), 0)`, `COUNT(*) + 1`) MUST use Path B
+        //    (outer COALESCE) AND stay LEFT JOIN (never promoted to INNER!).
+        for (expr, expect_substr) in [
+            ("COALESCE(SUM(l_quantity), 0)", "COALESCE(__smdb_group_0.__smdb_group_0_agg0, 0)"),
+            ("COUNT(*) + 1", "COALESCE(`__smdb_group_0`.`__smdb_group_0_agg0`, 0) + 1"),
+        ] {
+            let sql = format!(
+                "SELECT ps_suppkey FROM partsupp \
+                 WHERE ps_availqty > (SELECT {expr} FROM lineitem WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey)"
+            );
+            let root = plan_rel(&cache, &sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = root else {
+                panic!("expected ProjectFilter for {expr}");
+            };
+            let RelPlan::HashJoin { join_type, .. } = input.as_ref() else {
+                panic!("expected HashJoin for {expr}");
+            };
+            assert_eq!(
+                *join_type,
+                ShuffleJoinType::Left,
+                "{expr} is non-NULL on empty groups and MUST stay LEFT JOIN!"
+            );
+            assert!(
+                query_sql.contains(expect_substr),
+                "expected `{expect_substr}` in outer query_sql, got: {query_sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn universal_null_rejecting_outer_to_inner_and_q20_generalized_variants() {
+        let cache = setup_tpch_like_cache().await;
+
+        // 1. Standard LEFT JOIN with null-rejecting WHERE converts to INNER AND pushes filter into right leaf.
+        let r1 = plan_rel(
+            &cache,
+            "SELECT c.c_custkey, o.o_totalprice FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey WHERE o.o_totalprice > 100",
+        );
+        let RelPlan::ProjectFilterAggWindow { input, .. } = r1 else { panic!() };
+        let RelPlan::HashJoin { join_type, right, .. } = input.as_ref() else { panic!() };
+        assert_eq!(*join_type, ShuffleJoinType::Inner);
+        let RelPlan::Leaf { scan: Some(rscan), .. } = right.as_ref() else { panic!() };
+        assert!(
+            !rscan.filters().is_empty(),
+            "right filter o.o_totalprice > 100 must push into right leaf scan after LEFT->INNER"
+        );
+
+        // 2. Cascading 2-hop LEFT JOIN -> both become INNER.
+        let r2 = plan_rel(
+            &cache,
+            "SELECT c.c_custkey FROM customer c \
+             LEFT JOIN orders o ON c.c_custkey = o.o_custkey \
+             LEFT JOIN lineitem l ON o.o_orderkey = l.l_orderkey \
+             WHERE l.l_quantity > 5",
+        );
+        let RelPlan::ProjectFilterAggWindow { input, .. } = r2 else { panic!() };
+        let RelPlan::HashJoin { join_type: jt_outer, left, .. } = input.as_ref() else { panic!() };
+        assert_eq!(*jt_outer, ShuffleJoinType::Inner);
+        let RelPlan::HashJoin { join_type: jt_inner, .. } = left.as_ref() else { panic!() };
+        assert_eq!(*jt_inner, ShuffleJoinType::Inner);
+
+        // 3. Non-null-rejecting predicates MUST preserve LEFT JOIN.
+        for non_rejecting in [
+            "o.o_orderkey IS NULL",
+            "COALESCE(o.o_totalprice, 0) > 10",
+            "o.o_orderkey <=> NULL",
+            "o.o_totalprice > 100 OR c.c_nationkey = 1",
+            "NOT (o.o_orderkey IS NOT NULL)",
+        ] {
+            let sql = format!(
+                "SELECT c.c_custkey FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey WHERE {non_rejecting}"
+            );
+            let r = plan_rel(&cache, &sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = r else { panic!() };
+            let RelPlan::HashJoin { join_type, .. } = input.as_ref() else { panic!() };
+            assert_eq!(
+                *join_type,
+                ShuffleJoinType::Left,
+                "predicate `{non_rejecting}` must NOT convert LEFT JOIN to INNER JOIN"
+            );
+        }
+
+        // 4. Q20 exact shape AND generalized variants (flipped agg * 0.5, extra cols, extra table,
+        //    single join key with SUM/COUNT): universal logical optimizer converts LEFT -> INNER
+        //    AND pushes IN semi-join below lineitem GROUP BY (subsuming retired restrict_groups!).
+        for (label, sql) in [
+            (
+                "Q20 exact",
+                "SELECT ps_suppkey FROM partsupp \
+                 WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+                 AND ps_availqty > (SELECT 0.5 * SUM(l_quantity) FROM lineitem \
+                                    WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey \
+                                      AND l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01')",
+            ),
+            (
+                "Q20 flipped agg*0.5 + extra cols",
+                "SELECT ps_suppkey, ps_availqty, ps_supplycost FROM partsupp \
+                 WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+                 AND ps_availqty > (SELECT SUM(l_quantity) * 0.5 FROM lineitem \
+                                    WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey)",
+            ),
+            (
+                "Q20 with extra supplier join + 10 + 0.5 * AVG",
+                "SELECT s_name, ps_availqty FROM partsupp, supplier \
+                 WHERE ps_suppkey = s_suppkey \
+                 AND ps_partkey IN (SELECT p_partkey FROM part WHERE p_brand = 'Brand#23') \
+                 AND ps_availqty > (SELECT 10 + 0.5 * AVG(l_quantity) FROM lineitem \
+                                    WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey)",
+            ),
+            (
+                "Q20 1-key variant with SUM/COUNT",
+                "SELECT ps_suppkey FROM partsupp \
+                 WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+                 AND ps_availqty > (SELECT SUM(l_extendedprice) / COUNT(l_linenumber) FROM lineitem \
+                                    WHERE l_partkey = ps_partkey)",
+            ),
+        ] {
+            let root = plan_rel(&cache, sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = root else {
+                panic!("{label}: expected ProjectFilter");
+            };
+            // Root input must be INNER HashJoin (NOT wrapped in redundant outer SemiAntiJoin!).
+            let RelPlan::HashJoin { join_type, right, .. } = input.as_ref() else {
+                panic!("{label}: expected HashJoin at root, got {}", input.describe());
+            };
+            assert_eq!(
+                *join_type,
+                ShuffleJoinType::Inner,
+                "{label}: decorrelated scalar join must be simplified to INNER"
+            );
+            // Inside `__smdb_group_0`, the grouped lineitem input must have SemiJoinIn pushed below GROUP BY!
+            let RelPlan::ReAlias { input: grp_pf, .. } = right.as_ref() else {
+                panic!("{label}: expected ReAlias on right");
+            };
+            let RelPlan::ProjectFilterAggWindow { input: grp_base, .. } = grp_pf.as_ref() else {
+                panic!("{label}: expected ProjectFilterAggWindow inside ReAlias");
+            };
+            assert!(
+                matches!(
+                    grp_base.as_ref(),
+                    RelPlan::SemiAntiJoin {
+                        kind: SemiAntiKind::InSubquery { negated: false, .. },
+                        ..
+                    }
+                ),
+                "{label}: expected SemiJoinIn pushed below GROUP BY, got {}",
+                grp_base.describe()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generalized_eager_join_agg_plans_q13_variants_multi_agg_inner_and_composite_pk() {
+        let cache = setup_tpch_like_cache().await;
+
+        let check_eager = |sql: &str| -> Option<physical::EagerJoinAggPlan> {
+            let root = plan_rel(&cache, sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, scalar_subs } = root else {
+                panic!("expected ProjectFilter for {sql}");
+            };
+            assert!(scalar_subs.is_empty());
+            match physical::plan_project(&input, &query_sql) {
+                Some(physical::PhysicalProject::EagerJoinAgg(p)) => Some(*p),
+                _ => None,
+            }
+        };
+
+        // 1. TPC-H Q13 exact shape -> EagerJoinAgg with parent GroupStage (`post.is_some()`).
+        let q13 = check_eager(
+            "SELECT c_count, COUNT(*) AS custdist FROM (\
+                SELECT c_custkey, COUNT(o_orderkey) \
+                FROM customer LEFT OUTER JOIN orders \
+                  ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' \
+                GROUP BY c_custkey\
+             ) AS c_orders (c_custkey, c_count) \
+             GROUP BY c_count ORDER BY custdist DESC, c_count DESC",
+        )
+        .expect("Q13 exact shape must plan EagerJoinAgg");
+        assert_eq!(q13.join_type, ShuffleJoinType::Left);
+        assert!(q13.post.is_some());
+        assert_eq!(q13.left_unmatched_defaults, vec![Datum::Int64(0)]);
+        assert_eq!(q13.right_filters.len(), 1);
+
+        // 2. Q13 with extra projected left columns + SUM aggregate streaming into outer GroupStage.
+        let q13_extra = check_eager(
+            "SELECT c_mktsegment, c_count, COUNT(*) AS custdist, SUM(c_total) AS seg_total FROM (\
+                SELECT c_custkey, c_mktsegment, COUNT(o_orderkey) AS c_count, SUM(o_totalprice) AS c_total \
+                FROM customer LEFT JOIN orders ON c_custkey = o_custkey \
+                GROUP BY c_custkey, c_mktsegment\
+             ) AS t GROUP BY c_mktsegment, c_count ORDER BY c_mktsegment, c_count",
+        )
+        .expect("Q13 with extra columns + SUM must plan EagerJoinAgg");
+        assert!(q13_extra.post.is_some());
+        assert_eq!(q13_extra.partial.agg_items.len(), 2);
+        assert_eq!(
+            q13_extra.left_unmatched_defaults,
+            vec![Datum::Int64(0), Datum::Null]
+        );
+
+        // 3. LEFT JOIN with COUNT(*) + COUNT(r_col) + SUM + MIN + MAX -> exact empty defaults!
+        let multi_left = check_eager(
+            "SELECT c.c_custkey, c.c_name, COUNT(*), COUNT(o.o_orderkey), SUM(o.o_totalprice), MIN(o.o_orderdate), MAX(o.o_orderdate) \
+             FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey \
+             GROUP BY c.c_custkey, c.c_name",
+        )
+        .expect("LEFT JOIN multi-agg must plan EagerJoinAgg");
+        assert_eq!(multi_left.join_type, ShuffleJoinType::Left);
+        assert_eq!(multi_left.partial.agg_items.len(), 5);
+        assert_eq!(
+            multi_left.left_unmatched_defaults,
+            vec![
+                Datum::Int64(1), // COUNT(*) counts the null-extended row!
+                Datum::Int64(0), // COUNT(o_orderkey) ignores NULL
+                Datum::Null,     // SUM
+                Datum::Null,     // MIN
+                Datum::Null,     // MAX
+            ]
+        );
+        assert!(multi_left.direct_proj.is_some());
+
+        // 4. INNER JOIN eager agg with WHERE filter + HAVING + ORDER BY + LIMIT (post_select_sql).
+        let inner_eager = check_eager(
+            "SELECT c.c_custkey, c.c_name, COUNT(*) AS n, SUM(o.o_totalprice) AS s, MAX(o.o_orderdate) AS last_dt \
+             FROM customer c INNER JOIN orders o ON c.c_custkey = o.o_custkey \
+             WHERE o.o_totalprice > 50 \
+             GROUP BY c.c_custkey, c.c_name \
+             HAVING COUNT(*) >= 2 \
+             ORDER BY s DESC LIMIT 10",
+        )
+        .expect("INNER JOIN eager agg must plan EagerJoinAgg");
+        assert_eq!(inner_eager.join_type, ShuffleJoinType::Inner);
+        assert!(inner_eager.post_select_sql.is_some());
+        assert_eq!(inner_eager.partial.agg_items.len(), 3);
+
+        // 5. Composite PK + composite join key.
+        let comp = check_eager(
+            "SELECT l.k1, l.k2, l.label, COUNT(r.id), SUM(r.amt), MAX(r.amt) \
+             FROM comp_left l LEFT JOIN comp_right r ON l.k1 = r.rk1 AND l.k2 = r.rk2 \
+             GROUP BY l.k1, l.k2, l.label",
+        )
+        .expect("composite-PK eager agg must plan EagerJoinAgg");
+        assert!(matches!(comp.key_kind, physical::EagerJoinKeyKind::Composite(_)));
+        assert_eq!(comp.left_keys.len(), 2);
+        assert_eq!(comp.partial.agg_items.len(), 3);
+
+        // 6. Negative safety guards: non-PK GROUP BY, anti-join WHERE on LEFT JOIN, and
+        //    non-strict-null COALESCE inside LEFT JOIN agg must NOT use EagerJoinAgg.
+        assert!(check_eager(
+            "SELECT c.c_nationkey, COUNT(o.o_orderkey) FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey GROUP BY c.c_nationkey"
+        ).is_none());
+        assert!(check_eager(
+            "SELECT c.c_custkey, COUNT(o.o_orderkey) FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey WHERE o.o_orderkey IS NULL GROUP BY c.c_custkey"
+        ).is_none());
+        assert!(check_eager(
+            "SELECT c.c_custkey, SUM(COALESCE(o.o_totalprice, 1)) FROM customer c LEFT JOIN orders o ON c.c_custkey = o.o_custkey GROUP BY c.c_custkey"
+        ).is_none());
+    }
+
+    #[tokio::test]
+    async fn ci_collation_scalar_join_does_not_push_in_below_group_by() {
+        // Verifier finding #1: outer p.k & inner c.k use normalizing `MysqlGeneralCi`, while
+        // IN subquery `s.k` uses binary `Utf8mb4Bin`. Pushing `c.k IN (SELECT s.k ...)` below
+        // `GROUP BY c.k` would coerce `c.k` to binary and drop case-equivalent rows (`'A'`)
+        // out of group `'a'` before `SUM`, corrupting aggregate results.
+        let store = MemoryGlobalCatalog::new();
+        let cells = vec!["c0".into(), "c1".into()];
+        let mk_ci_col = |col_id: u16, name: &str, data_type: DataType, collation: Collation| ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            auto_increment: false,
+            collation,
+            generated: None,
+            on_update_precision: None,
+            comment: None,
+        };
+        let mk_tbl = |table_id: u32, name: &str, cols: Vec<ColumnDef>| {
+            let part = PartitionSpec::new_hash(
+                vec!["id".into()],
+                HashAlgo::ConsistentFmix,
+                2,
+                &cells,
+            )
+            .unwrap();
+            let next_col_id = (cols.len() + 1) as u16;
+            TableSchema {
+                default_collation: Collation::MysqlGeneralCi,
+                table_id,
+                db_id: 1,
+                name: name.into(),
+                columns: cols,
+                primary_key: vec!["id".into()],
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 32,
+                partition: Some(part),
+                schema_version: 1,
+                partition_group: None,
+                comment: None,
+                created_at_unix: 0,
+            }
+        };
+        let p_sch = mk_tbl(
+            491,
+            "ci_parent",
+            vec![
+                mk_ci_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+                mk_ci_col(2, "k", DataType::Varchar(Some(16)), Collation::MysqlGeneralCi),
+                mk_ci_col(3, "lim", DataType::BigInt, Collation::Utf8mb4Bin),
+            ],
+        );
+        let c_sch = mk_tbl(
+            492,
+            "ci_child",
+            vec![
+                mk_ci_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+                mk_ci_col(2, "k", DataType::Varchar(Some(16)), Collation::MysqlGeneralCi),
+                mk_ci_col(3, "v", DataType::BigInt, Collation::Utf8mb4Bin),
+            ],
+        );
+        let s_sch = mk_tbl(
+            493,
+            "bin_filter",
+            vec![
+                mk_ci_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+                mk_ci_col(2, "k", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+            ],
+        );
+        for sch in [p_sch, c_sch, s_sch] {
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: 1,
+                    db_name: "default".into(),
+                    db_id: 1,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+
+        let root = plan_rel(
+            &cache,
+            "SELECT p.id FROM ci_parent p \
+             WHERE p.k IN (SELECT s.k FROM bin_filter s) \
+             AND p.lim < (SELECT SUM(c.v) FROM ci_child c WHERE c.k = p.k)",
+        );
+        let RelPlan::ProjectFilterAggWindow { input, .. } = root else { panic!() };
+        let RelPlan::HashJoin {
+            join_type,
+            left,
+            right,
+            ..
+        } = input.as_ref()
+        else {
+            panic!("expected HashJoin, got {}", input.describe());
+        };
+        assert_eq!(*join_type, ShuffleJoinType::Inner);
+        // The IN filter stays on the outer side (`left`), NOT pushed below `GROUP BY c.k`!
+        assert!(
+            matches!(
+                left.as_ref(),
+                RelPlan::SemiAntiJoin {
+                    kind: SemiAntiKind::InSubquery { negated: false, .. },
+                    ..
+                }
+            ),
+            "CI-collation IN must remain on outer parent, got {}",
+            left.describe()
+        );
+        let RelPlan::ReAlias { input: grp_pf, .. } = right.as_ref() else { panic!() };
+        let RelPlan::ProjectFilterAggWindow { input: grp_base, .. } = grp_pf.as_ref() else {
+            panic!()
+        };
+        assert!(
+            matches!(grp_base.as_ref(), RelPlan::Leaf { .. }),
+            "CI-collation scalar group input MUST NOT have IN pushed below GROUP BY, got {}",
+            grp_base.describe()
+        );
     }
 }

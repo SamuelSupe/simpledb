@@ -218,6 +218,20 @@ define_storage_engine! {
             -> tokio::task::JoinHandle<()> { tokio::spawn(task) }
         fn visible_lsn(&self) -> Lsn;
         fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
+        fn approx_table_rows(&self, tid: Tid, table_id: TableId) -> u64 {
+            let pfx = simpledb_common::codec::encode_table_row_prefix(tid, table_id);
+            let direct = prefix_end(&pfx).map_or(0, |end| self.approx_range_entries(&pfx, &end));
+            if self.direct_cell_rows() {
+                return direct;
+            }
+            let mvcc_pfx = simpledb_common::codec::encode_mvcc_write_subtag_prefix(
+                tid,
+                table_id,
+                simpledb_common::codec::MVCC_SUBTAG_ROW,
+            );
+            let mvcc = prefix_end(&mvcc_pfx).map_or(0, |end| self.approx_range_entries(&mvcc_pfx, &end));
+            direct.max(mvcc)
+        }
         fn writer_epoch(&self) -> Epoch;
         fn is_read_only(&self) -> bool;
         /// True when snapshot-pinned catalog/DDL rewrites (e.g., Native Multi-Raft `Change::Rewrite`)
@@ -497,6 +511,9 @@ impl TenantScopedStorage {
     tenant_fwd! {
         sync_range try_visit_memtable_puts(ts: Lsn, f: &mut dyn FnMut(&[u8], &B) -> R<bool>) [Some(Ok(()))] => try_visit_memtable_puts : Option<R<()>>;
         approx_range_entries() [0] => approx_range_entries : u64;
+    }
+    pub fn approx_table_rows(&self, table_id: TableId) -> u64 {
+        self.0.approx_table_rows(self.1, table_id)
     }
 }
 struct LsmState(Arc<MemTable>, VecDeque<Arc<MemTable>>, Arc<Mf>);
@@ -1159,10 +1176,25 @@ impl LsmCore {
         fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 {
             ret_if!(s >= e, 0); let g = self.state.read();
             let mut est = g.all_mems().fold(0u64, |a, m| a.saturating_add(m.approx_range_entries(s, e)));
-            let mut add = |x: &Sm| when!(x.max_user_key.as_ref() >= s && x.min_user_key.as_ref() < e => est = est.saturating_add(x.entry_count.max(1)));
+            let mut add = |x: &Sm| when!(x.matches_range_cf(s, e) && x.max_user_key.as_ref() >= s && x.min_user_key.as_ref() < e => est = est.saturating_add(x.entry_count.max(1)));
             g.2.l0_ssts.iter().for_each(&mut add);
             for (li, lvl) in g.2.levels.iter().enumerate() { level_slice(lvl, g.2.level_is_disjoint(li), s, e, false).iter().for_each(&mut add); }
             est
+        }
+        fn approx_table_rows(&self, tid: Tid, table_id: TableId) -> u64 {
+            {
+                let g = self.state.read();
+                ret_if!(g.2.dropped_tenants.contains_key(&tid), 0);
+            }
+            let pfx = simpledb_common::codec::encode_table_row_prefix(tid, table_id);
+            let direct = prefix_end(&pfx).map_or(0, |end| self.approx_range_entries(&pfx, &end));
+            let mvcc_pfx = simpledb_common::codec::encode_mvcc_write_subtag_prefix(
+                tid,
+                table_id,
+                simpledb_common::codec::MVCC_SUBTAG_ROW,
+            );
+            let mvcc = prefix_end(&mvcc_pfx).map_or(0, |end| self.approx_range_entries(&mvcc_pfx, &end));
+            direct.max(mvcc)
         }
         fn tenant_storage_bytes(&self, tid: Tid) -> u64 {
             let g = self.state.read(); ret_if!(g.2.dropped_tenants.contains_key(&tid), 0);
@@ -2664,6 +2696,7 @@ macro_rules! impl_storage_engine {
             fn tenant_catalog_meta(&self, tid: Tid) -> (u64, Lsn) { self.lsm_core().tenant_catalog_meta(tid) }
             fn min_retained_gc_ts(&self) -> Lsn { self.lsm_core().state.read().2.min_retained_gc_ts }
             fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.lsm_core().approx_range_entries(s, e) }
+            fn approx_table_rows(&self, tid: Tid, table_id: TableId) -> u64 { self.lsm_core().approx_table_rows(tid, table_id) }
             async fn sample_range_boundaries(&self, s: &[u8], e: &[u8], max_samples: usize) -> Vec<B> {
                 self.lsm_core().sample_range_boundaries(s, e, max_samples).await
             }

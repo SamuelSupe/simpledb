@@ -1,6 +1,10 @@
 //! Distribution and key properties shared by the planner and Router.
 use super::*;
-use crate::cbo::{DistJoinStrategy, choose_dist_join_strategy, estimate_leaf_rows};
+use crate::dist_cell::join::JoinScan;
+use crate::cbo::{
+    DistJoinStrategy, choose_dist_join_strategy, estimate_leaf_rows_online,
+    lookup_online_table_rows,
+};
 use crate::cell_task::{MAX_BROADCAST_BUILD_BYTES, MAX_BROADCAST_BUILD_ROWS};
 
 #[derive(Debug)]
@@ -32,7 +36,7 @@ impl InnerCandidate {
 }
 
 impl LeafRef<'_> {
-    fn estimate(&self, keys: &[usize], both_filtered: bool) -> Option<Estimate> {
+    fn estimate(&self, keys: &[usize], both_filtered: bool, approx_rows: Option<u64>) -> Option<Estimate> {
         let schema = &self.meta.schema;
         // JoinScan::projected folds all pushed conjuncts into one SQL string.
         let mut predicates = 0;
@@ -53,7 +57,24 @@ impl LeafRef<'_> {
         if both_filtered {
             predicates = predicates.min(1);
         }
-        let rows = estimate_leaf_rows(schema, predicates).ceil() as u64;
+        let live_rows = approx_rows.or_else(|| {
+            lookup_online_table_rows(
+                self.meta.tenant_id,
+                self.meta.db_id,
+                schema.table_id,
+                self.meta.schema_version,
+                self.meta.partition_epoch,
+            )
+        });
+        let rows = estimate_leaf_rows_online(
+            schema,
+            Some(self.scan.alias()),
+            None,
+            None,
+            live_rows,
+            predicates,
+        )
+        .ceil() as u64;
         // Estimate the projected payload, not the width of unused table columns.
         // Real row bytes and actual cardinality are checked after the build.
         let width: u64 = self
@@ -91,6 +112,17 @@ pub fn plan_inner(
     r: &LeafRef<'_>,
     pairs: &[(String, String)],
 ) -> Option<InnerCandidate> {
+    plan_inner_with_rows(l, r, pairs, None, None)
+}
+
+/// Candidate for a pure inner equijoin with optional explicit live base row counts.
+pub fn plan_inner_with_rows(
+    l: &LeafRef<'_>,
+    r: &LeafRef<'_>,
+    pairs: &[(String, String)],
+    left_approx_rows: Option<u64>,
+    right_approx_rows: Option<u64>,
+) -> Option<InnerCandidate> {
     if pairs.is_empty()
         || std::env::var_os("SIMPLEDB_LEAF_CBO").as_deref() == Some(std::ffi::OsStr::new("off"))
     {
@@ -114,8 +146,8 @@ pub fn plan_inner(
     }
     let both_filtered = !l.scan.filters().is_empty() && !r.scan.filters().is_empty();
     let (left, right) = (
-        l.estimate(&lkeys, both_filtered)?,
-        r.estimate(&rkeys, both_filtered)?,
+        l.estimate(&lkeys, both_filtered, left_approx_rows)?,
+        r.estimate(&rkeys, both_filtered, right_approx_rows)?,
     );
     let strategy = choose_dist_join_strategy(
         are_leaves_colocated(l, r, pairs, false),
@@ -188,18 +220,27 @@ impl LeafRef<'_> {
     }
 
     // A per-partition unique index alone does not prove global uniqueness.
-    pub(super) fn global_primary_key(&self, projected: usize) -> bool {
+    // Returns true iff the projected column set covers every NOT NULL column of
+    // this leaf's global primary key (where all partition columns lie within the PK).
+    pub(super) fn global_primary_key_covered(&self, projected_cols: &[usize]) -> bool {
         let schema = &self.meta.schema;
-        let Some(&physical) = self.scan.columns().get(projected) else {
+        let pk = schema.pk_col_indices();
+        if schema.has_implicit_rowid || pk.is_empty() {
             return false;
-        };
-        !schema.has_implicit_rowid
-            && schema.pk_col_indices() == [physical]
-            && !schema.columns[physical].nullable
+        }
+        let mut covered_phys = Vec::with_capacity(projected_cols.len());
+        for &p in projected_cols {
+            let Some(&phys) = self.scan.columns().get(p) else {
+                return false;
+            };
+            covered_phys.push(phys);
+        }
+        pk.iter()
+            .all(|&ci| !schema.columns[ci].nullable && covered_phys.contains(&ci))
             && schema.partition.as_ref().is_some_and(|spec| {
                 spec.partition_columns()
                     .iter()
-                    .all(|col| schema.column_index(col) == Some(physical))
+                    .all(|col| schema.column_index(col).is_some_and(|ci| pk.contains(&ci)))
             })
     }
 }

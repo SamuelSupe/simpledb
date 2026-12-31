@@ -29,7 +29,7 @@ use simpledb_sql::rel_plan::{RelCol, RelPlan, RelTable, SemiAntiKind};
 use simpledb_sql::row_io::parse_single_expr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) use simpledb_sql::rel_plan::physical::leaf::{LeafRef, extract_leaf, are_leaves_colocated};
-use simpledb_sql::rel_plan::physical::leaf::{is_signed_int, is_unsigned_int, plan_inner};
+use simpledb_sql::rel_plan::physical::leaf::{is_signed_int, is_unsigned_int, plan_inner_with_rows};
 
 const MAX_CELL_TASK_CONCURRENCY: usize = 16;
 
@@ -198,6 +198,28 @@ fn broadcast_allowed(kind: CellJoinKind, local_is_left: bool) -> bool {
     }
 }
 
+pub(super) fn record_leaf_rows(meta: &GlobalTableMeta, scan: &JoinScan, rows: u64) {
+    simpledb_sql::cbo::record_online_table_rows(
+        meta.tenant_id,
+        meta.db_id,
+        meta.schema.table_id,
+        meta.schema_version,
+        meta.partition_epoch,
+        rows,
+        scan.filters().is_empty(),
+    );
+}
+
+fn leaf_online_rows(leaf: &LeafRef<'_>) -> Option<u64> {
+    simpledb_sql::cbo::lookup_online_table_rows(
+        leaf.meta.tenant_id,
+        leaf.meta.db_id,
+        leaf.meta.schema.table_id,
+        leaf.meta.schema_version,
+        leaf.meta.partition_epoch,
+    )
+}
+
 fn prefer_eval_left_first(left: &RelPlan, right: &RelPlan, jp: &JoinParams, clean: bool) -> bool {
     match (extract_leaf(left), extract_leaf(right)) {
         (None, Some(_)) | (None, None) => true,
@@ -206,15 +228,29 @@ fn prefer_eval_left_first(left: &RelPlan, right: &RelPlan, jp: &JoinParams, clea
             CellJoinKind::Semi | CellJoinKind::Anti | CellJoinKind::Left => false,
             CellJoinKind::Right => true,
             CellJoinKind::Inner => {
+                let (l_rows, r_rows) = (leaf_online_rows(&ll), leaf_online_rows(&rr));
                 if clean && jp.residual_on.is_none()
-                    && let Some(plan) = plan_inner(&ll, &rr, &jp.equi_pairs)
+                    && let Some(plan) = plan_inner_with_rows(&ll, &rr, &jp.equi_pairs, l_rows, r_rows)
                     && let Some(build_left) = plan.build_left()
                 {
                     tracing::debug!(candidate = ?plan, build_left, "distributed join build");
                     return build_left;
                 }
-                simpledb_sql::cbo::estimate_leaf_join_cost(&ll.meta.schema, ll.scan.filters().len())
-                    <= simpledb_sql::cbo::estimate_leaf_join_cost(&rr.meta.schema, rr.scan.filters().len())
+                simpledb_sql::cbo::estimate_leaf_join_cost_online(
+                    &ll.meta.schema,
+                    Some(ll.scan.alias()),
+                    None,
+                    None,
+                    l_rows,
+                    ll.scan.filters().len(),
+                ) <= simpledb_sql::cbo::estimate_leaf_join_cost_online(
+                    &rr.meta.schema,
+                    Some(rr.scan.alias()),
+                    None,
+                    None,
+                    r_rows,
+                    rr.scan.filters().len(),
+                )
             }
         },
     }
@@ -413,7 +449,7 @@ pub(super) async fn execute_join_with_pushdown(
     {
         return Ok((batch, true));
     }
-    if jp.kind == CellJoinKind::Left
+    if matches!(jp.kind, CellJoinKind::Left | CellJoinKind::Inner)
         && let [(outer_key, right_key)] = jp.equi_pairs.as_slice()
         && let RelPlan::ReAlias { input, alias, scalar_group_key: Some(key), .. } = &right
         && key == right_key
@@ -744,7 +780,15 @@ async fn try_exec_compact_star_join_agg(
         if dsch.has_implicit_rowid || dsch.pk_col_indices() != [dim_key_phys] {
             continue;
         }
-        let dim_est = simpledb_sql::cbo::estimate_leaf_rows(dsch, dim.scan.filters().len()).ceil() as u64;
+        let dim_est = simpledb_sql::cbo::estimate_leaf_rows_online(
+            dsch,
+            Some(dim.scan.alias()),
+            None,
+            None,
+            leaf_online_rows(dim),
+            dim.scan.filters().len(),
+        )
+        .ceil() as u64;
         if dim_est > MAX_BROADCAST_BUILD_ROWS as u64 {
             continue;
         }
@@ -923,9 +967,11 @@ async fn try_exec_compact_star_join_agg(
     }
 
     if total_keys == 0 {
+        record_leaf_rows(dim.meta, dim.scan, 0);
         let tbl = merge_fused_partial_agg(&fused_plan, Vec::new(), &ctx.budget.qos)?;
         return Ok(Some(Batch::from_table(tbl, &ctx.budget)?));
     }
+    record_leaf_rows(dim.meta, dim.scan, total_keys as u64);
 
     let span = (max_key as i128) - (min_key as i128) + 1;
     let dense_limit = ((total_keys as i128).saturating_mul(4)).clamp(4096, 2_000_000);
@@ -1027,5 +1073,391 @@ async fn try_exec_compact_star_join_agg(
         Ok(batch) => Ok(Some(batch)),
         Err(e) if needs_paged_join(&e) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_catalog::{
+        ColumnDef, GlobalCatalogCache, GlobalCatalogStore, HashAlgo, MemoryGlobalCatalog,
+        PartitionSpec, TableSchema,
+    };
+    use simpledb_sql::DistributedPlan;
+    use std::sync::Arc;
+
+    fn mk_schema_for_join(table_id: u32, name: &str, pk: Vec<&str>, ncols: usize) -> TableSchema {
+        let columns: Vec<ColumnDef> = (0..ncols)
+            .map(|i| ColumnDef {
+                col_id: (i + 1) as u16,
+                name: pk
+                    .get(i)
+                    .map(|s| (*s).to_owned())
+                    .unwrap_or_else(|| format!("c{i}")),
+                data_type: DataType::BigInt,
+                declared_type: None,
+                nullable: false,
+                default_expr_sql: None,
+                auto_increment: false,
+                collation: Collation::Utf8mb4Bin,
+                generated: None,
+                on_update_precision: None,
+                comment: None,
+            })
+            .collect();
+        let part = PartitionSpec::new_hash(
+            vec![pk[0].to_owned()],
+            HashAlgo::ConsistentFmix,
+            2,
+            &["c0".into(), "c1".into()],
+        )
+        .unwrap();
+        TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id,
+            db_id: 1,
+            name: name.into(),
+            columns,
+            primary_key: pk.into_iter().map(str::to_owned).collect(),
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: (ncols + 1) as u16,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 32,
+            partition: Some(part),
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_eval_left_first_uses_live_online_row_counts_instead_of_tpch_shape_priors() {
+        // Composite-PK 12-col table on the left vs single-PK 3-col table on the right.
+        let store = MemoryGlobalCatalog::new();
+        for sch in [
+            mk_schema_for_join(9701, "l_comp", vec!["k1", "k2"], 12),
+            mk_schema_for_join(9702, "r_narrow", vec!["id"], 3),
+        ] {
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: 77,
+                    db_name: "default".into(),
+                    db_id: 1,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        let stmts = simpledb_sql::parser::parse_sql(
+            "SELECT l_comp.k1, r_narrow.id FROM l_comp JOIN r_narrow ON l_comp.k1 = r_narrow.id",
+        )
+        .unwrap();
+        let sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!() };
+        let DistributedPlan::Relational { root, .. } =
+            simpledb_sql::rel_plan::plan_relational_query(("default", "default", &cache), q)
+                .unwrap()
+        else {
+            panic!()
+        };
+        let RelPlan::ProjectFilterAggWindow { input, .. } = *root else { panic!() };
+        let RelPlan::HashJoin {
+            left,
+            right,
+            equi_pairs_sql,
+            ..
+        } = *input
+        else {
+            panic!()
+        };
+        let jp = JoinParams {
+            kind: CellJoinKind::Inner,
+            equi_pairs: equi_pairs_sql,
+            inequalities: vec![],
+            residual_on: None,
+            membership: false,
+        };
+
+        // 1. Live online observation: left has ONLY 40 rows, right has 500_000 rows!
+        //    Must evaluate LEFT first (build_left = true), reversing old TPC-H shape prior.
+        simpledb_sql::cbo::record_online_table_rows(77, 1, 9701, 1, 1, 40, true);
+        simpledb_sql::cbo::record_online_table_rows(77, 1, 9702, 1, 1, 500_000, true);
+        assert!(
+            prefer_eval_left_first(&left, &right, &jp, true),
+            "live online counts (40 vs 500k) must pick left as build side"
+        );
+
+        // 2. Flip live counts: left has 500_000 rows, right has 40 rows -> evaluate RIGHT first!
+        simpledb_sql::cbo::record_online_table_rows(77, 1, 9701, 1, 1, 500_000, true);
+        simpledb_sql::cbo::record_online_table_rows(77, 1, 9702, 1, 1, 40, true);
+        assert!(
+            !prefer_eval_left_first(&left, &right, &jp, true),
+            "live online counts (500k vs 40) must pick right as build side"
+        );
+
+        simpledb_sql::cbo::clear_online_table_rows(77, 1, 9701);
+        simpledb_sql::cbo::clear_online_table_rows(77, 1, 9702);
+    }
+
+    /// Recursively evaluate a planned `RelPlan` tree over in-memory table data using
+    /// the router's `hash::execute` and `eval_rel_select` to verify exact SQL semantics
+    /// of decorrelated scalar joins, null-rejecting LEFT->INNER, and pushed IN semi-joins.
+    fn eval_plan_in_memory(
+        node: &RelPlan,
+        tables: &HashMap<String, (TableSchema, Vec<simpledb_common::Row>)>,
+        budget: &crate::dist_rel::spool::Budget,
+    ) -> RelTable {
+        match node {
+            RelPlan::Leaf {
+                plan,
+                scan: Some(scan),
+                out_cols: Some(cols),
+            } => {
+                let DistributedPlan::DistributedSelect { meta, .. } = plan.as_ref() else {
+                    panic!("expected DistributedSelect leaf");
+                };
+                let (sch, base_rows) = &tables[&meta.schema.name];
+                let full_cols: Vec<RelCol> = sch
+                    .columns
+                    .iter()
+                    .map(|c| RelCol {
+                        alias: Some(scan.alias().to_owned()),
+                        name: c.name.clone(),
+                        data_type: c.data_type.clone(),
+                        collation: c.collation,
+                    })
+                    .collect();
+                let full_scope = scope_of(&full_cols);
+                let preds: Vec<EvalStep> = scan
+                    .filters()
+                    .iter()
+                    .map(|f| EvalStep::compile(parse_single_expr(f).unwrap().as_ref(), &full_scope))
+                    .collect();
+                let rows = base_rows
+                    .iter()
+                    .filter(|r| {
+                        preds
+                            .iter()
+                            .all(|p| p.eval(r, &full_scope).unwrap().as_bool() == Some(true))
+                    })
+                    .map(|r| scan.columns().iter().map(|&ci| r[ci].clone()).collect())
+                    .collect();
+                RelTable {
+                    cols: cols.clone(),
+                    rows,
+                }
+            }
+            RelPlan::ReAlias {
+                input,
+                alias,
+                col_aliases,
+                ..
+            } => eval_plan_in_memory(input, tables, budget)
+                .re_alias(alias, col_aliases)
+                .unwrap(),
+            RelPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                equi_pairs_sql,
+                residual_on_sql,
+            } => {
+                let l = Batch::from_table(eval_plan_in_memory(left, tables, budget), budget).unwrap();
+                let r = Batch::from_table(eval_plan_in_memory(right, tables, budget), budget).unwrap();
+                hash::execute(
+                    l,
+                    r,
+                    hash::Operation::Join(*join_type, equi_pairs_sql.clone(), residual_on_sql.clone()),
+                    budget,
+                )
+                .unwrap()
+                .collect(budget)
+                .unwrap()
+            }
+            RelPlan::SemiAntiJoin { outer, inner, kind } => {
+                let l = Batch::from_table(eval_plan_in_memory(outer, tables, budget), budget).unwrap();
+                let r = Batch::from_table(eval_plan_in_memory(inner, tables, budget), budget).unwrap();
+                hash::execute(l, r, hash::Operation::Filter(kind.clone()), budget)
+                    .unwrap()
+                    .collect(budget)
+                    .unwrap()
+            }
+            RelPlan::ProjectFilterAggWindow {
+                input,
+                query_sql,
+                scalar_subs,
+            } => {
+                assert!(scalar_subs.is_empty());
+                let inp = eval_plan_in_memory(input, tables, budget);
+                simpledb_sql::rel_plan::eval_rel_select(inp, query_sql, &HashMap::new(), &budget.qos)
+                    .unwrap()
+            }
+            other => panic!("unexpected RelPlan node in test evaluator: {}", other.describe()),
+        }
+    }
+
+    #[tokio::test]
+    async fn rel_plan_decorrelation_outer_to_inner_and_q20_parity_against_sql_engine() {
+        use simpledb_catalog::{
+            CatalogManager, GlobalCatalogCache, GlobalCatalogStore, MemoryGlobalCatalog,
+            TenantRegistry,
+            txn::TxnManager,
+        };
+        use simpledb_common::{
+            Durability, TenantContext,
+            config::{ObjectStoreConfig, StorageConfig, TxnConfig},
+        };
+        use simpledb_sql::{QueryQos, QueryRequestOpts, SqlEngine, rel_plan::plan_relational_query};
+        use simpledb_storage::{PrimaryStorage, StorageEngine};
+        use std::time::Duration;
+
+        // 1. Reference single-node SqlEngine oracle.
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..StorageConfig::default()
+        };
+        let primary = PrimaryStorage::open(cfg).await.unwrap();
+        let eng: Arc<dyn StorageEngine> = primary.clone();
+        let tenants = TenantRegistry::new(eng.clone());
+        tenants.bootstrap().await.unwrap();
+        let catalog = CatalogManager::new(eng.clone());
+        let txn_mgr = TxnManager::new("parity", TxnConfig::default(), eng.clone());
+        let sql_eng = SqlEngine::new(eng, txn_mgr, catalog.clone(), tenants, 256, 2000);
+        let tenant = TenantContext::default_tenant();
+        let opts = QueryRequestOpts {
+            durability: Durability::Async,
+            ..QueryRequestOpts::default()
+        };
+        let run_sql = |q: &str| {
+            let sql_eng = &sql_eng;
+            let tenant = &tenant;
+            let opts = opts.clone();
+            let q = q.to_owned();
+            async move { sql_eng.execute(tenant, opts, &q, &[]).await.unwrap().rows }
+        };
+
+        run_sql("CREATE TABLE part (p_partkey BIGINT PRIMARY KEY, p_name VARCHAR(64))").await;
+        run_sql("CREATE TABLE partsupp (ps_partkey BIGINT, ps_suppkey BIGINT, ps_availqty BIGINT, ps_supplycost BIGINT, PRIMARY KEY (ps_partkey, ps_suppkey))").await;
+        run_sql("CREATE TABLE lineitem (l_orderkey BIGINT, l_linenumber BIGINT, l_partkey BIGINT, l_suppkey BIGINT, l_quantity BIGINT, l_extendedprice BIGINT, l_shipdate DATE, PRIMARY KEY (l_orderkey, l_linenumber))").await;
+
+        run_sql("INSERT INTO part VALUES (1, 'forest green'), (2, 'forest blue'), (3, 'ocean red'), (4, 'forest empty')").await;
+        run_sql("INSERT INTO partsupp VALUES (1, 10, 100, 50), (1, 20, 5, 60), (2, 10, 30, 70), (3, 10, 200, 80), (4, 10, 2, 90), (4, 20, 0, 95)").await;
+        run_sql("INSERT INTO lineitem VALUES \
+            (100, 1, 1, 10, 40, 400, DATE '1994-03-01'), \
+            (101, 1, 1, 10, 60, 600, DATE '1994-06-01'), \
+            (102, 1, 1, 20, 50, 500, DATE '1994-05-01'), \
+            (103, 1, 2, 10, 100, 1000, DATE '1994-07-01'), \
+            (104, 1, 2, 10, 20, 200, DATE '1993-12-31'), \
+            (105, 1, 3, 10, 10, 100, DATE '1994-04-01')").await;
+
+        // 2. Mirror identical schemas + rows into a partitioned GlobalCatalogCache for RelPlan.
+        let store = MemoryGlobalCatalog::new();
+        let cells = vec!["c0".into(), "c1".into()];
+        let mut tables = HashMap::new();
+        for (name, pcol) in [
+            ("part", "p_partkey"),
+            ("partsupp", "ps_partkey"),
+            ("lineitem", "l_orderkey"),
+        ] {
+            let mut sch = catalog
+                .get_table(tenant.tenant_id, "default", name, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = run_sql(&format!("SELECT * FROM {name}")).await;
+            sch.partition = Some(
+                PartitionSpec::new_hash(vec![pcol.into()], HashAlgo::ConsistentFmix, 2, &cells)
+                    .unwrap(),
+            );
+            tables.insert(name.to_owned(), (sch.clone(), rows));
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: tenant.tenant_id,
+                    db_name: "default".into(),
+                    db_id: sch.db_id,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+        let budget = crate::dist_rel::spool::Budget::new(&qos);
+
+        let queries = [
+            // Q20 exact inner shape (LEFT->INNER + IN pushed below lineitem GROUP BY)
+            "SELECT ps_suppkey FROM partsupp \
+             WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+             AND ps_availqty > (SELECT 0.5 * SUM(l_quantity) FROM lineitem \
+                                WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey \
+                                  AND l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01') \
+             ORDER BY ps_suppkey",
+            // Q20 variant: flipped agg * 0.5 + extra projected columns
+            "SELECT ps_partkey, ps_suppkey, ps_supplycost FROM partsupp \
+             WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%') \
+             AND ps_availqty > (SELECT SUM(l_quantity) * 0.5 FROM lineitem \
+                                WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) \
+             ORDER BY ps_partkey, ps_suppkey",
+            // Generalized scalar_join: 10 + 0.5 * AVG(q)
+            "SELECT ps_partkey, ps_suppkey FROM partsupp \
+             WHERE ps_availqty > (SELECT 10 + 0.5 * AVG(l_quantity) FROM lineitem \
+                                  WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) \
+             ORDER BY ps_partkey, ps_suppkey",
+            // Generalized scalar_join: SUM(a) / COUNT(b)
+            "SELECT ps_partkey, ps_suppkey FROM partsupp \
+             WHERE ps_availqty < (SELECT SUM(l_extendedprice) / COUNT(l_linenumber) FROM lineitem \
+                                  WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) \
+             ORDER BY ps_partkey, ps_suppkey",
+            // Non-NULL-on-empty scalar_join: COALESCE(SUM(x), 0) MUST include empty-group (4, 10) with availqty=2 > 0!
+            "SELECT ps_partkey, ps_suppkey FROM partsupp \
+             WHERE ps_availqty > (SELECT COALESCE(SUM(l_quantity), 0) FROM lineitem \
+                                  WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) \
+             ORDER BY ps_partkey, ps_suppkey",
+            // Non-NULL-on-empty scalar_join: COUNT(*) + 1 MUST include empty-group (4, 10) with availqty=2 > 1 and exclude (4, 20) with availqty=0!
+            "SELECT ps_partkey, ps_suppkey FROM partsupp \
+             WHERE ps_availqty > (SELECT COUNT(*) + 1 FROM lineitem \
+                                  WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey) \
+             ORDER BY ps_partkey, ps_suppkey",
+            // Null-rejecting LEFT -> INNER on FROM join
+            "SELECT p.p_partkey, l.l_orderkey FROM part p LEFT JOIN lineitem l ON p.p_partkey = l.l_partkey WHERE l.l_quantity >= 50 ORDER BY p.p_partkey, l.l_orderkey",
+            // Non-null-rejecting LEFT JOIN (anti-join IS NULL) must preserve unmatched part 4
+            "SELECT p.p_partkey FROM part p LEFT JOIN lineitem l ON p.p_partkey = l.l_partkey WHERE l.l_orderkey IS NULL ORDER BY p.p_partkey",
+        ];
+
+        for qsql in queries {
+            let stmts = simpledb_sql::parser::parse_sql(qsql).unwrap();
+            let sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!() };
+            let DistributedPlan::Relational { root, .. } =
+                plan_relational_query(("default", "default", &cache), q).unwrap()
+            else {
+                panic!("expected Relational plan for {qsql}");
+            };
+            let rel_rows = eval_plan_in_memory(&root, &tables, &budget).rows;
+            let oracle_rows = run_sql(qsql).await;
+            assert_eq!(rel_rows, oracle_rows, "RelPlan execution diverged from SqlEngine oracle for:\n{qsql}");
+        }
+
+        primary.graceful_shutdown().await.unwrap();
     }
 }

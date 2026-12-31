@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 
 mod group_reuse;
 pub(in crate::dist_rel) mod peers;
-use group_reuse::{carry_sum, restrict_groups};
+use group_reuse::carry_sum;
 pub(super) use group_reuse::{reuse_groups, reuse_map};
 
 type Pair = (String, String);
@@ -221,10 +221,6 @@ pub(in crate::dist_rel) fn rewrite(
                 .map(unchanged)
                 .or_else(|| carry_sum(ctx, input, &q))
         }
-        RelPlan::SemiAntiJoin {
-            kind: SemiAntiKind::InSubquery { negated: false, .. },
-            ..
-        } => restrict_groups(input, &*query(stmt)?).map(unchanged),
         _ => None,
     }
 }

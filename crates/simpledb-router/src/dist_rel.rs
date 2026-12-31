@@ -229,12 +229,13 @@ impl BatchContext<'_>{
             match node{
                 RelPlan::Leaf{plan,scan:Some(scan),out_cols:Some(cols)}=>{
                     let DistributedPlan::DistributedSelect{meta,..}=*plan else{return Err(int_err("expected a projected scan"));};
-                    let (mut input,_)=Input::with_qos(self.rt,&meta,scan,self.ts,self.pref,false,&b.qos)?;
+                    let (mut input,_)=Input::with_qos(self.rt,&meta,scan.clone(),self.ts,self.pref,false,&b.qos)?;
                     let mut batch=Batch::empty(cols,b)?;
                     while let Some(rows)=input.next().await?{
                         b.qos.check_deadline()?;
                         for row in rows{batch.run.push_owned(row)?;}
                     }
+                    pushdown::record_leaf_rows(&meta, &scan, batch.run.count as u64);
                     tracing::debug!(read_ts = self.ts, table = meta.schema.table_id, rows = batch.run.count,
                         bytes = batch.run.bytes, "distributed paged input");
                     Ok(batch)
@@ -280,7 +281,7 @@ impl BatchContext<'_>{
                         use simpledb_sql::rel_plan::physical::PhysicalProject;
                         let started = std::time::Instant::now();
                         let (strategy, batch) = match plan {
-                            PhysicalProject::OuterCount(p) => ("outer_count", pushdown::outer_count::try_execute(self, &input, *p).await?),
+                            PhysicalProject::EagerJoinAgg(p) => ("eager_join_agg", pushdown::outer_count::try_execute(self, &input, *p).await?),
                             PhysicalProject::Compound(p) => ("compound", pushdown::compound::try_execute(self, *p).await?),
                         };
                         tracing::debug!(read_ts = self.ts, strategy, fallback = batch.is_none(),
