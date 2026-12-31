@@ -137,6 +137,16 @@ impl TenantRegistry {
             true
         }
     }
+    /// Immediately invalidate all cached `TenantMeta` entries and the tenant list cache
+    /// (e.g., on receiving a cluster-wide `InvalidateSecurityEpoch` push invalidation).
+    /// Setting each entry's epoch to `0` forces `get_tenant_arc` to reload from a linearizable
+    /// snapshot while preserving known-key DoS precheck resistance for unaffected tenants.
+    pub fn invalidate_security_cache(&self) {
+        for mut entry in self.cache_by_slug.iter_mut() {
+            entry.value_mut().0 = 0;
+        }
+        *self.list_cache.write() = None;
+    }
     /// Zero-TSO pre-authentication check for API keys prior to allocating a Meta snapshot.
     pub fn precheck_cached_api_key(&self, slug: &str, raw_key: &str) -> PrecheckKeyResult {
         if !is_valid_tenant_slug(slug) || !is_valid_api_key_format(raw_key) {
@@ -165,8 +175,8 @@ impl TenantRegistry {
         fn check_writable() -> DbResult<()> => if self.engine.is_read_only() { Err(DbError::ReadOnly) } else { Ok(()) };
         fn evict(slug: &str) => { self.cache_by_slug.remove(slug); *self.list_cache.write() = None; };
         fn cache_insert(slug: String, ep: u64, meta: Arc<TenantMeta>, retain_ep: bool) => { if self.cache_by_slug.len() >= 16_384 { if retain_ep { self.cache_by_slug.retain(|_, (ce, _)| *ce == ep); } if self.cache_by_slug.len() >= 16_384 { self.cache_by_slug.clear(); } } self.cache_by_slug.insert(slug, (ep, meta)); };
-        fn meta_cacheable(ep: u64, rlsn: u64, mlsn: u64) -> bool => rlsn >= mlsn && self.engine.cluster_meta_epoch() == ep && rlsn >= self.engine.cluster_meta_lsn();
-        async fn commit_meta(ops: Vec<WriteOp>, meta: &TenantMeta) -> DbResult<()> => { self.engine.commit_batch(0, ops, Durability::Sync).await?; self.cache_insert(meta.slug.clone(), self.engine.cluster_meta_epoch(), Arc::new(meta.clone()), true); *self.list_cache.write() = None; Ok(()) };
+        fn meta_cacheable(ep: u64, rlsn: u64, mlsn: u64) -> bool => ep != 0 && rlsn >= mlsn && self.engine.cluster_meta_epoch() == ep && rlsn >= self.engine.cluster_meta_lsn();
+        async fn commit_meta(ops: Vec<WriteOp>, meta: &TenantMeta) -> DbResult<()> => { self.engine.commit_batch(0, ops, Durability::Sync).await?; let ep = self.engine.cluster_meta_epoch(); if ep != 0 { self.cache_insert(meta.slug.clone(), ep, Arc::new(meta.clone()), true); } else { self.evict(&meta.slug); } *self.list_cache.write() = None; Ok(()) };
         async fn persist_new(m: &TenantMeta) -> DbResult<()> => { let nid = self.next_tid().await?.max(m.tenant_id + 1); let def_db = DatabaseSchema { db_id: 1, name: DEFAULT_DATABASE.into() }; let ops = vec![put_json(encode_tenant_slug_key(&m.slug), m)?, put_op(encode_tenant_next_id_key(), Bytes::copy_from_slice(&nid.to_le_bytes())), put_json(encode_db_key(m.tenant_id, DEFAULT_DATABASE), &def_db)?, put_op(encode_next_object_id_key(m.tenant_id), Bytes::copy_from_slice(&2u32.to_le_bytes())), put_op(encode_catalog_version_key(m.tenant_id), Bytes::copy_from_slice(&1u64.to_le_bytes()))]; self.commit_meta(ops, m).await };
         async fn load_at(slug: &str, lsn: u64) -> DbResult<Option<TenantMeta>> => self.engine.get_raw(&encode_tenant_slug_key(slug), lsn).await?.map(|b| dec_json(&b)).transpose();
         async fn next_tid() -> DbResult<u64> => Ok(match self.engine.get_raw(&encode_tenant_next_id_key(), self.engine.visible_lsn()).await? { Some(b) if b.len() == 8 => u64::from_le_bytes(b.as_ref().try_into().unwrap()), _ => DEFAULT_TENANT_ID + 1 });
@@ -174,9 +184,9 @@ impl TenantRegistry {
         pub fn approx_storage_bytes(tid: TenantId) -> u64 => self.engine.tenant_storage_bytes(tid);
         pub async fn bootstrap() -> DbResult<()> => { if self.engine.is_read_only() { return Ok(()); } let _w = self.write_mu.lock().await; if self.load_at(DEFAULT_TENANT_SLUG, self.engine.visible_lsn()).await?.is_none() { self.persist_new(&default_meta()).await?; } Ok(()) };
         pub async fn get_tenant(slug: &str) -> DbResult<Option<TenantMeta>> => Ok(self.get_tenant_arc(slug).await?.map(|a| (*a).clone()));
-        pub async fn get_tenant_arc(slug: &str) -> DbResult<Option<Arc<TenantMeta>>> => { if !is_valid_tenant_slug(slug) { return Ok(None); } let ep = self.engine.cluster_meta_epoch(); if let Some(h) = self.cache_by_slug.get(slug) && h.value().0 == ep { return Ok(Some(h.value().1.clone())); } self.engine.ensure_snapshot().await?; let ep = self.engine.cluster_meta_epoch(); if let Some(h) = self.cache_by_slug.get(slug) && h.value().0 == ep { return Ok(Some(h.value().1.clone())); } let (rlsn, mlsn) = (self.engine.visible_lsn(), self.engine.cluster_meta_lsn()); let meta = self.load_at(slug, rlsn).await?.map(Arc::new); if let Some(ref m) = meta && self.meta_cacheable(ep, rlsn, mlsn) { self.cache_insert(slug.into(), ep, m.clone(), false); } Ok(meta) };
+        pub async fn get_tenant_arc(slug: &str) -> DbResult<Option<Arc<TenantMeta>>> => { if !is_valid_tenant_slug(slug) { return Ok(None); } let ep = self.engine.cluster_meta_epoch(); if ep != 0 && let Some(h) = self.cache_by_slug.get(slug) && h.value().0 == ep { return Ok(Some(h.value().1.clone())); } self.engine.ensure_snapshot().await?; let ep = self.engine.cluster_meta_epoch(); if ep != 0 && let Some(h) = self.cache_by_slug.get(slug) && h.value().0 == ep { return Ok(Some(h.value().1.clone())); } let (rlsn, mlsn) = (self.engine.visible_lsn(), self.engine.cluster_meta_lsn()); let meta = self.load_at(slug, rlsn).await?.map(Arc::new); if let Some(ref m) = meta && self.meta_cacheable(ep, rlsn, mlsn) { self.cache_insert(slug.into(), ep, m.clone(), false); } Ok(meta) };
         pub async fn list_tenants() -> DbResult<Vec<TenantMeta>> => Ok((*self.list_tenants_arc().await?).clone());
-        pub async fn list_tenants_arc() -> DbResult<Arc<Vec<TenantMeta>>> => { let ep = self.engine.cluster_meta_epoch(); if let Some((ce, ref list)) = *self.list_cache.read() && ce == ep { return Ok(list.clone()); } self.engine.ensure_snapshot().await?; let ep = self.engine.cluster_meta_epoch(); if let Some((ce, ref list)) = *self.list_cache.read() && ce == ep { return Ok(list.clone()); } let (rlsn, mlsn, p) = (self.engine.visible_lsn(), self.engine.cluster_meta_lsn(), encode_tenant_slug_prefix()); let mut out: Vec<TenantMeta> = self.engine.scan_raw(&p, &prefix_end(&p).unwrap(), rlsn).await?.into_iter().map(|(_, v)| dec_json(&v)).collect::<DbResult<_>>()?; out.sort_by_key(|t| t.tenant_id); let arc = Arc::new(out); if self.meta_cacheable(ep, rlsn, mlsn) { *self.list_cache.write() = Some((ep, arc.clone())); } Ok(arc) };
+        pub async fn list_tenants_arc() -> DbResult<Arc<Vec<TenantMeta>>> => { let ep = self.engine.cluster_meta_epoch(); if ep != 0 && let Some((ce, ref list)) = *self.list_cache.read() && ce == ep { return Ok(list.clone()); } self.engine.ensure_snapshot().await?; let ep = self.engine.cluster_meta_epoch(); if ep != 0 && let Some((ce, ref list)) = *self.list_cache.read() && ce == ep { return Ok(list.clone()); } let (rlsn, mlsn, p) = (self.engine.visible_lsn(), self.engine.cluster_meta_lsn(), encode_tenant_slug_prefix()); let mut out: Vec<TenantMeta> = self.engine.scan_raw(&p, &prefix_end(&p).unwrap(), rlsn).await?.into_iter().map(|(_, v)| dec_json(&v)).collect::<DbResult<_>>()?; out.sort_by_key(|t| t.tenant_id); let arc = Arc::new(out); if self.meta_cacheable(ep, rlsn, mlsn) { *self.list_cache.write() = Some((ep, arc.clone())); } Ok(arc) };
         pub async fn authenticate_jwt_principal(slug: &str, subject: String, role_names: Vec<String>, direct_grants: Vec<RbacGrant>, default_role: &str, apply_default_role: bool) -> DbResult<TenantContext> => { let meta = self.resolve_active_meta(slug, true).await?; let eff_roles = if apply_default_role && role_names.is_empty() && direct_grants.is_empty() { vec![default_role.to_string()] } else { role_names }; let grants = resolve_tenant_grants(&meta, &eff_roles, &direct_grants); let rw = grants.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select)); let role = if rw { ApiKeyRole::ReadWrite } else { ApiKeyRole::ReadOnly }; Ok(build_ctx(&meta, role, format!("oidc:{subject}"), eff_roles, grants, true)) };
         pub async fn create_tenant(slug: String, quota: Option<TenantQuota>) -> DbResult<(TenantMeta, String)> => self.create_tenant_with_status(slug, quota, TenantStatus::Active).await;
         pub async fn update_tenant(slug: &str, status: Option<TenantStatus>, quota: Option<TenantQuota>) -> DbResult<TenantMeta> => { if status == Some(TenantStatus::Deleting) { return Err(DbError::SemanticError("cannot set tenant status to Deleting directly".into())); } let quota = quota.map(sanitize_quota); Ok(self.mutate_tenant(slug, |m| { if let Some(s) = status { m.status = s; } if let Some(q) = quota { m.quota = q; } Ok(()) }).await?.0) };
@@ -321,5 +331,113 @@ impl TenantRegistry {
             put_json(encode_tenant_slug_key(&meta.slug), &meta)?,
             put_op(encode_tenant_next_id_key(), Bytes::copy_from_slice(&(nid + 1).to_le_bytes())),
         ]; self.commit_meta(ops, &meta).await?; Ok(meta)
+    }
+}
+
+#[cfg(test)]
+mod security_cache_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+    use simpledb_storage::{PrimaryStorage, ScanPage, StorageMetricsSnapshot};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct EpochShimEngine {
+        inner: Arc<PrimaryStorage>,
+        override_epoch: AtomicU64,
+        ensure_calls: AtomicU64,
+    }
+
+    #[async_trait]
+    impl StorageEngine for EpochShimEngine {
+        fn visible_lsn(&self) -> u64 { self.inner.visible_lsn() }
+        fn writer_epoch(&self) -> u64 { self.inner.writer_epoch() }
+        fn is_read_only(&self) -> bool { self.inner.is_read_only() }
+        fn cluster_meta_epoch(&self) -> u64 {
+            let ov = self.override_epoch.load(Ordering::Acquire);
+            if ov == u64::MAX { self.inner.cluster_meta_epoch() } else { ov }
+        }
+        fn catalog_meta_epoch(&self) -> u64 { self.inner.catalog_meta_epoch() }
+        fn cluster_meta_lsn(&self) -> u64 { self.inner.cluster_meta_lsn() }
+        fn catalog_meta_lsn(&self) -> u64 { self.inner.catalog_meta_lsn() }
+        async fn ensure_snapshot(&self) -> DbResult<()> {
+            self.ensure_calls.fetch_add(1, Ordering::AcqRel);
+            // Simulate linearizable Meta refresh restoring a fresh epoch!
+            if self.override_epoch.load(Ordering::Acquire) == 0 {
+                self.override_epoch.store(u64::MAX, Ordering::Release);
+            }
+            Ok(())
+        }
+        async fn wait_for_lsn(&self, lsn: u64, timeout: Duration) -> DbResult<u64> {
+            self.inner.wait_for_lsn(lsn, timeout).await
+        }
+        async fn get_raw_with_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
+            self.inner.get_raw_with_ts(k, ts).await
+        }
+        async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
+            self.inner.get_latest_commit_ts(k, ts).await
+        }
+        async fn scan_raw(&self, s: &[u8], e: &[u8], ts: u64) -> DbResult<Vec<(Bytes, Bytes)>> {
+            self.inner.scan_raw(s, e, ts).await
+        }
+        async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: u64, n: usize) -> DbResult<Vec<(Bytes, Bytes)>> {
+            self.inner.scan_raw_limit(s, e, ts, n).await
+        }
+        async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: u64, n: Option<usize>, rev: bool) -> DbResult<Vec<(Bytes, Bytes)>> {
+            self.inner.scan_raw_ordered(s, e, ts, n, rev).await
+        }
+        async fn scan_raw_budgeted(&self, s: &[u8], e: &[u8], ts: u64, n: usize, mb: usize) -> DbResult<ScanPage> {
+            self.inner.scan_raw_budgeted(s, e, ts, n, mb).await
+        }
+        async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: u64, u: u64) -> DbResult<Vec<(Bytes, Option<Bytes>)>> {
+            self.inner.scan_changes_since(s, e, a, u).await
+        }
+        async fn scan_changes_since_page(&self, s: &[u8], e: &[u8], a: u64, u: u64, n: usize, b: usize) -> DbResult<(Vec<(Bytes, Option<Bytes>)>, bool)> {
+            self.inner.scan_changes_since_page(s, e, a, u, n, b).await
+        }
+        async fn commit_batch(&self, tid: TenantId, ops: Vec<WriteOp>, dur: Durability) -> DbResult<u64> {
+            self.inner.commit_batch(tid, ops, dur).await
+        }
+        fn metrics_snapshot(&self) -> StorageMetricsSnapshot { self.inner.metrics_snapshot() }
+    }
+
+    #[tokio::test]
+    async fn invalidate_security_cache_and_zero_epoch_force_linearizable_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs {
+                root: dir.path().to_string_lossy().into(),
+            },
+            group_commit_interval_ms: 2,
+            ..StorageConfig::default()
+        };
+        let primary = PrimaryStorage::open(scfg).await.unwrap();
+        let shim = Arc::new(EpochShimEngine {
+            inner: primary,
+            override_epoch: AtomicU64::new(u64::MAX),
+            ensure_calls: AtomicU64::new(0),
+        });
+        let reg = TenantRegistry::new(shim.clone());
+        reg.bootstrap().await.unwrap();
+        let (_meta, key) = reg.create_tenant("acme".into(), None).await.unwrap();
+
+        // Warm steady state: get_tenant_arc hits cache with 0 ensure_snapshot calls.
+        let calls_before = shim.ensure_calls.load(Ordering::Acquire);
+        let ctx = reg.authenticate("acme", Some(&key), true).await.unwrap();
+        assert_eq!(ctx.tenant_slug, "acme");
+        assert_eq!(shim.ensure_calls.load(Ordering::Acquire), calls_before);
+
+        // 1. Push invalidation clears cached epochs -> MUST call ensure_snapshot before auth!
+        reg.invalidate_security_cache();
+        let ctx2 = reg.authenticate("acme", Some(&key), true).await.unwrap();
+        assert_eq!(ctx2.tenant_slug, "acme");
+        assert!(shim.ensure_calls.load(Ordering::Acquire) > calls_before);
+
+        // 2. Lease-expired epoch == 0 MUST NEVER hit cache even after warming!
+        let calls_before_zero = shim.ensure_calls.load(Ordering::Acquire);
+        shim.override_epoch.store(0, Ordering::Release);
+        let ctx3 = reg.authenticate("acme", Some(&key), true).await.unwrap();
+        assert_eq!(ctx3.tenant_slug, "acme");
+        assert!(shim.ensure_calls.load(Ordering::Acquire) > calls_before_zero);
     }
 }

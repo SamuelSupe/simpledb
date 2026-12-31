@@ -24,7 +24,58 @@ use tokio::sync::Semaphore;
 mod diagnostics;
 
 const RPC: &str = "/internal/v1/cluster";
+pub const INTERNAL_SECURITY_PATH: &str = "/internal/v1/security";
 const MAX: usize = (36 << 20) + simpledb_consensus::transport::FRAME_HEADER_LEN;
+
+/// Versioned authenticated internal RPC for bounded Meta lease renewal and
+/// 2-phase push invalidation of `security_epoch` across all cluster nodes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SecurityRpcRequest {
+    InvalidateSecurityEpoch {
+        identity: simpledb_common::native::Identity,
+        security_epoch: u64,
+        catalog_version: u64,
+    },
+    RenewMetaLease {
+        identity: simpledb_common::native::Identity,
+    },
+    EnsureSecurityBroadcast {
+        identity: simpledb_common::native::Identity,
+        #[serde(default)]
+        min_security_epoch: u64,
+        #[serde(default)]
+        min_catalog_version: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SecurityRpcResponse {
+    Ack {
+        #[serde(default)]
+        local_security_epoch: u64,
+        #[serde(default)]
+        local_catalog_version: u64,
+    },
+    Lease {
+        identity: simpledb_common::native::Identity,
+        security_epoch: u64,
+        catalog_version: u64,
+        round: u64,
+        sealing: bool,
+        ttl_ms: u64,
+        #[serde(default)]
+        meta_ts: u64,
+    },
+    Redirect {
+        leader_node_id: u64,
+    },
+    Error(String),
+}
+
+pub(super) enum SecurityRpcErr {
+    NotFound404,
+    Other(DbError),
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Call {
@@ -337,6 +388,9 @@ pub(super) async fn remote_traced(
                 32
             }
         }
+        Call::Change(MetaCommand::Admission(
+            simpledb_catalog::native::admission::Command::Expose(_),
+        )) => 15,
         _ => 6,
     };
     let lane = if cmd.is_heavy_olap() {
@@ -462,16 +516,234 @@ async fn accept(
     }
 }
 
+async fn handle_internal_security(
+    State(cluster): State<Arc<Cluster>>,
+    leaf: Option<axum::Extension<[u8; 32]>>,
+    frame: Bytes,
+) -> Result<Vec<u8>, StatusCode> {
+    let req = cluster
+        .net
+        .verify(INTERNAL_SECURITY_PATH, frame, leaf)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let rpc_req: SecurityRpcRequest =
+        serde_json::from_slice(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let resp = cluster.execute_security_rpc(req.from, &rpc_req).await;
+    let body = serde_json::to_vec(&resp).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(cluster.net.reply(INTERNAL_SECURITY_PATH, &req, &body))
+}
+
 impl Cluster {
     pub(super) fn router(self: &Arc<Self>) -> Router {
         self.net.router().merge(
             Router::new()
                 .route(RPC, post(accept))
+                .route(INTERNAL_SECURITY_PATH, post(handle_internal_security))
                 .route(locks::INTERNAL_LOCKS_PATH, post(locks::handle_internal_locks))
                 .route("/live", get(|| async { "ok" }))
                 .layer(DefaultBodyLimit::max(MAX))
                 .with_state(self.clone()),
         )
+    }
+
+    pub(super) async fn execute_security_rpc(
+        &self,
+        from_node: u64,
+        req: &SecurityRpcRequest,
+    ) -> SecurityRpcResponse {
+        match req {
+            SecurityRpcRequest::InvalidateSecurityEpoch {
+                identity,
+                security_epoch,
+                catalog_version,
+            } => {
+                if *identity != self.spec.identity {
+                    return SecurityRpcResponse::Error("cluster identity mismatch".into());
+                }
+                let (local_security_epoch, local_catalog_version) =
+                    self.apply_security_invalidation(*security_epoch, *catalog_version);
+                SecurityRpcResponse::Ack {
+                    local_security_epoch,
+                    local_catalog_version,
+                }
+            }
+            SecurityRpcRequest::RenewMetaLease { identity } => {
+                if *identity != self.spec.identity {
+                    return SecurityRpcResponse::Error("cluster identity mismatch".into());
+                }
+                let Some(peer) = self.net.peer(META) else {
+                    let hint = self.dispatch.hints.read().get(&META).copied().unwrap_or(0);
+                    return SecurityRpcResponse::Redirect {
+                        leader_node_id: hint,
+                    };
+                };
+                if !peer.is_serving_leader() {
+                    let leader_node_id = self
+                        .net
+                        .node(META, peer.leader_id())
+                        .unwrap_or(0);
+                    return SecurityRpcResponse::Redirect { leader_node_id };
+                }
+                let _ = self.meta_leader_serving_since();
+                let verified_term = if let Some(at) = peer.wait_lease_read().await {
+                    at.term
+                } else {
+                    match peer.read_index().await {
+                        Ok(at) => at.term,
+                        Err(e) => return SecurityRpcResponse::Error(e.to_string()),
+                    }
+                };
+                if !peer.is_leader_fast() || peer.current_term() != verified_term {
+                    let leader_node_id = self.net.node(META, peer.leader_id()).unwrap_or(0);
+                    return SecurityRpcResponse::Redirect { leader_node_id };
+                }
+                let snap = match self.meta.lease_snapshot() {
+                    Ok(s) => s,
+                    Err(e) => return SecurityRpcResponse::Error(e.to_string()),
+                };
+                if snap.retiring {
+                    return SecurityRpcResponse::Error("cluster retiring".into());
+                }
+                let ttl = self.meta_lease_ttl();
+                if from_node != self.net.local() && from_node != 0 {
+                    self.record_peer_meta_lease(from_node, Instant::now() + ttl);
+                }
+                SecurityRpcResponse::Lease {
+                    identity: self.spec.identity,
+                    security_epoch: snap.security_epoch,
+                    catalog_version: snap.catalog_version,
+                    round: snap.round,
+                    sealing: snap.sealing,
+                    ttl_ms: ttl.as_millis() as u64,
+                    meta_ts: self.max_known_m_ts(),
+                }
+            }
+            SecurityRpcRequest::EnsureSecurityBroadcast {
+                identity,
+                min_security_epoch,
+                min_catalog_version,
+            } => {
+                if *identity != self.spec.identity {
+                    return SecurityRpcResponse::Error("cluster identity mismatch".into());
+                }
+                let Some(peer) = self.net.peer(META) else {
+                    let hint = self.dispatch.hints.read().get(&META).copied().unwrap_or(0);
+                    return SecurityRpcResponse::Redirect {
+                        leader_node_id: hint,
+                    };
+                };
+                if !peer.is_serving_leader() {
+                    let leader_node_id = self.net.node(META, peer.leader_id()).unwrap_or(0);
+                    return SecurityRpcResponse::Redirect { leader_node_id };
+                }
+                if peer.wait_lease_read().await.is_none()
+                    && let Err(e) = peer.read_index().await
+                {
+                    return SecurityRpcResponse::Error(e.to_string());
+                }
+                let snap = match self.meta.lease_snapshot() {
+                    Ok(s) => s,
+                    Err(e) => return SecurityRpcResponse::Error(e.to_string()),
+                };
+                let target_sec = snap.security_epoch.max(*min_security_epoch);
+                let target_cat = snap.catalog_version.max(*min_catalog_version);
+                if target_sec > self.last_broadcast_security_epoch() {
+                    self.broadcast_invalidate_security_epoch(target_sec, target_cat)
+                        .await;
+                }
+                SecurityRpcResponse::Ack {
+                    local_security_epoch: target_sec,
+                    local_catalog_version: target_cat,
+                }
+            }
+        }
+    }
+
+    pub(super) async fn send_security_rpc(
+        &self,
+        node: u64,
+        req: &SecurityRpcRequest,
+        timeout: Duration,
+    ) -> Result<SecurityRpcResponse, SecurityRpcErr> {
+        let body = serde_json::to_vec(req).map_err(|e| SecurityRpcErr::Other(crate::int_err(e)))?;
+        let hdr = simpledb_consensus::transport::FRAME_HEADER_LEN;
+        let mut framed = Vec::with_capacity(hdr + body.len());
+        framed.resize(hdr, 0);
+        framed.extend_from_slice(&body);
+        let raw = self
+            .net
+            .call_framed_lane(
+                simpledb_consensus::transport::TransportLane::Control,
+                node,
+                INTERNAL_SECURITY_PATH,
+                framed,
+                timeout,
+            )
+            .await
+            .map_err(|e| {
+                if matches!(&e, DbError::Storage(m) if m.contains("HTTP 404 Not Found")) {
+                    SecurityRpcErr::NotFound404
+                } else {
+                    SecurityRpcErr::Other(e)
+                }
+            })?;
+        serde_json::from_slice(&raw).map_err(|e| SecurityRpcErr::Other(crate::cor_err(e)))
+    }
+
+    pub(super) async fn route_security_to_meta(
+        &self,
+        req: &SecurityRpcRequest,
+        timeout: Duration,
+    ) -> DbResult<SecurityRpcResponse> {
+        let leader = self
+            .net
+            .peer(META)
+            .and_then(|p| self.net.node(META, p.leader_id()))
+            .or_else(|| self.dispatch.hints.read().get(&META).copied());
+        let mut targets = self.net.targets(META);
+        let mut others = self.net.nodes();
+        others.retain(|n| !targets.contains(n));
+        targets.extend(others);
+        targets.reverse();
+        if let Some(n) = leader {
+            targets.push(n);
+        }
+        let mut attempted = std::collections::BTreeSet::new();
+        let mut last_err = crate::busy_err("no responding Meta leader for security lease");
+        while let Some(node) = targets.pop() {
+            if node == 0 || !attempted.insert(node) {
+                continue;
+            }
+            let reply = if node == self.net.local() {
+                Ok(self.execute_security_rpc(self.net.local(), req).await)
+            } else {
+                self.send_security_rpc(node, req, timeout).await
+            };
+            match reply {
+                Ok(SecurityRpcResponse::Redirect { leader_node_id }) => {
+                    if leader_node_id != 0 {
+                        targets.push(leader_node_id);
+                    }
+                }
+                Ok(SecurityRpcResponse::Error(msg)) => {
+                    last_err = crate::busy_err(msg);
+                }
+                Ok(resp) => {
+                    if self.dispatch.hints.read().get(&META).copied() != Some(node) {
+                        self.dispatch.hints.write().insert(META, node);
+                    }
+                    return Ok(resp);
+                }
+                Err(SecurityRpcErr::NotFound404) => {
+                    return Err(crate::busy_err(
+                        "Meta leader does not support /internal/v1/security (legacy peer)",
+                    ));
+                }
+                Err(SecurityRpcErr::Other(e)) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
     }
     pub fn info(&self) -> Info {
         let groups = self.net.peers().iter().map(|p| p.status()).collect();
@@ -716,8 +988,33 @@ impl Cluster {
                 Ok(Reply::Meta(result))
             }
             Call::Change(c) => {
+                let is_expose = matches!(
+                    c,
+                    MetaCommand::Admission(
+                        simpledb_catalog::native::admission::Command::Expose(_)
+                    )
+                );
+                let sec_before = if is_expose {
+                    self.meta.security_epoch().unwrap_or(0)
+                } else {
+                    0
+                };
                 let ack = peer.propose(encode(c)?).await?;
-                Ok(Reply::Meta(decode::<DbResult<MetaReply>>(&ack.result)??))
+                let meta_reply = decode::<DbResult<MetaReply>>(&ack.result)??;
+                if is_expose
+                    && let Ok(snap) = self.meta.lease_snapshot()
+                    && (snap.security_epoch > sec_before
+                        || (snap.security_epoch
+                            > simpledb_catalog::native::admission::INITIAL_SECURITY_EPOCH
+                            && snap.security_epoch > self.last_broadcast_security_epoch()))
+                {
+                    self.broadcast_invalidate_security_epoch(
+                        snap.security_epoch,
+                        snap.catalog_version,
+                    )
+                    .await;
+                }
+                Ok(Reply::Meta(meta_reply))
             }
         }
     }

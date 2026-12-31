@@ -171,12 +171,44 @@ impl Image {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaLeaseSnapshot {
+    pub security_epoch: u64,
+    pub catalog_version: u64,
+    pub round: u64,
+    pub sealing: bool,
+    pub retiring: bool,
+}
+
+#[derive(Deserialize)]
+struct LegacyImage {
+    history: BTreeMap<Uuid, membership::Job>,
+    layout: Directory,
+    recovery: Recovery,
+    objects: Objects,
+    admission: admission::LegacyAdmission,
+    buckets: Vec<u64>,
+}
+impl From<LegacyImage> for Image {
+    fn from(l: LegacyImage) -> Self {
+        Self {
+            history: l.history,
+            layout: l.layout,
+            recovery: l.recovery,
+            objects: l.objects,
+            admission: l.admission.into(),
+            buckets: l.buckets,
+        }
+    }
+}
+
 pub struct MetaMachine {
     spec: Arc<ClusterSpec>,
     image: RwLock<Option<Image>>,
     last_applied_index: std::sync::atomic::AtomicU64,
     publications: tokio::sync::watch::Sender<u64>,
     sealed_for: tokio::sync::watch::Sender<u64>,
+    security_updates: tokio::sync::watch::Sender<(u64, u64)>,
 }
 
 fn bad(s: impl std::fmt::Display) -> DbError {
@@ -190,6 +222,7 @@ impl MetaMachine {
             .store(0, std::sync::atomic::Ordering::Release);
         self.publications.send_replace(0);
         self.sealed_for.send_replace(0);
+        self.security_updates.send_replace((0, 0));
     }
     /// A scheduling hint only. Notifications never substitute for a
     /// quorum read or a check of the manifest and participant positions.
@@ -201,6 +234,34 @@ impl MetaMachine {
     pub fn seal_updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.sealed_for.subscribe()
     }
+    /// Monotonic `(security_epoch, catalog_version)` updates applied locally.
+    pub fn security_updates(&self) -> tokio::sync::watch::Receiver<(u64, u64)> {
+        self.security_updates.subscribe()
+    }
+    /// Local unbarriered Meta lease metadata snapshot. Callers MUST pair this
+    /// with a Raft leader quorum lease or `read_index` before granting remote leases.
+    pub fn lease_snapshot(&self) -> DbResult<MetaLeaseSnapshot> {
+        let guard = self.image.read();
+        let state = guard.as_ref().ok_or(DbError::WriterFenced)?;
+        let a = &state.admission;
+        let r = &state.recovery;
+        if r.active.is_none() {
+            return Err(DbError::ServerBusy(
+                "catalog, recovery or snapshot barrier pending".into(),
+            ));
+        }
+        Ok(MetaLeaseSnapshot {
+            security_epoch: a.security_epoch.max(admission::INITIAL_SECURITY_EPOCH),
+            catalog_version: a.schema,
+            round: a.round,
+            sealing: r.closing.as_ref().is_some_and(|c| c.seals.is_empty()),
+            retiring: r.retirement.is_some(),
+        })
+    }
+    /// Local unbarriered `security_epoch` of the Meta state machine.
+    pub fn security_epoch(&self) -> DbResult<u64> {
+        Ok(self.lease_snapshot()?.security_epoch)
+    }
     pub fn new(spec: Arc<ClusterSpec>) -> Self {
         Self {
             spec,
@@ -208,6 +269,7 @@ impl MetaMachine {
             last_applied_index: std::sync::atomic::AtomicU64::new(0),
             publications: tokio::sync::watch::channel(0).0,
             sealed_for: tokio::sync::watch::channel(0).0,
+            security_updates: tokio::sync::watch::channel((0, 0)).0,
         }
     }
     /// Finish only a catalog decision covered by the verified archive. This
@@ -323,6 +385,12 @@ impl MetaMachine {
                         .map(|b| 2 + (b % self.spec.streams.len()) as u64)
                         .collect(),
                 });
+                let sec = state
+                    .admission
+                    .security_epoch
+                    .max(admission::INITIAL_SECURITY_EPOCH);
+                self.security_updates
+                    .send_replace((sec, state.admission.schema));
                 state.query(&MetaQuery::Directory)
             }
             MetaCommand::Close {
@@ -460,12 +528,28 @@ impl MetaMachine {
                 let state = guard
                     .as_mut()
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
-                Ok(MetaReply::Admission(Box::new(state.admission.apply(
+                let is_expose = matches!(cmd, admission::Command::Expose(_));
+                let reply = state.admission.apply(
                     &state.layout,
                     &state.recovery,
                     at,
                     cmd,
-                )?)))
+                )?;
+                if is_expose {
+                    let sec = state
+                        .admission
+                        .security_epoch
+                        .max(admission::INITIAL_SECURITY_EPOCH);
+                    let schema = state.admission.schema;
+                    self.security_updates.send_if_modified(|cur| {
+                        if *cur == (sec, schema) {
+                            return false;
+                        }
+                        *cur = (sec, schema);
+                        true
+                    });
+                }
+                Ok(MetaReply::Admission(Box::new(reply)))
             }
             MetaCommand::Object(op) => {
                 let state = guard
@@ -554,16 +638,35 @@ impl StateMachine for MetaMachine {
             .as_ref()
             .is_some_and(|c| c.seals.is_empty());
         let ready = image.admission.round.saturating_sub(u64::from(sealing));
+        let sec_pair = (
+            image
+                .admission
+                .security_epoch
+                .max(admission::INITIAL_SECURITY_EPOCH),
+            image.admission.schema,
+        );
         *self.image.write() = Some(image);
         self.last_applied_index
             .store(at.index, std::sync::atomic::Ordering::Release);
         self.sealed_for.send_replace(ready);
+        self.security_updates.send_replace(sec_pair);
         Ok(())
     }
 }
 impl MetaMachine {
     fn checked_image(&self, at: Position, bytes: &[u8]) -> DbResult<Image> {
-        let (pos, image): (Position, Option<Image>) = bincode::deserialize(bytes).map_err(bad)?;
+        use bincode::Options as _;
+        let opts = bincode::options()
+            .with_fixint_encoding()
+            .reject_trailing_bytes();
+        let (pos, image): (Position, Option<Image>) = match opts.deserialize(bytes) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                let (legacy_pos, legacy_image): (Position, Option<LegacyImage>) =
+                    opts.deserialize(bytes).map_err(bad)?;
+                (legacy_pos, legacy_image.map(Image::from))
+            }
+        };
         let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
         image.layout.validate(&self.spec)?;
         if image.buckets.len() != 4096
@@ -721,5 +824,89 @@ mod tests {
         assert!(copy.restore(at, &snap).await.is_err());
         copy.restore(again, &snap).await.unwrap();
         assert_eq!(copy.image.read().as_ref().unwrap().layout.initialized, at);
+    }
+
+    #[tokio::test]
+    async fn restore_accepts_legacy_bincode_snapshot_without_security_epoch() {
+        #[derive(Serialize)]
+        struct LegacyAdmissionOut {
+            clock: simpledb_tso::native::Clock,
+            round: u64,
+            schema: u64,
+            gc: u64,
+            floors: BTreeMap<Uuid, u64>,
+            current: Option<Uuid>,
+            jobs: BTreeMap<Uuid, admission::Job>,
+            readers: BTreeMap<Uuid, (Uuid, u64)>,
+            revoked: std::collections::BTreeSet<Uuid>,
+            drained: std::collections::BTreeSet<Uuid>,
+            definitions: BTreeMap<u64, Vec<u8>>,
+            history: std::collections::VecDeque<admission::Delta>,
+        }
+        #[derive(Serialize)]
+        struct LegacyImageOut {
+            history: BTreeMap<Uuid, membership::Job>,
+            layout: Directory,
+            recovery: Recovery,
+            objects: Objects,
+            admission: LegacyAdmissionOut,
+            buckets: Vec<u64>,
+        }
+
+        let spec = Arc::new(
+            ClusterSpec::parse(include_bytes!(
+                "../../../deploy/native/cluster.example.json"
+            ))
+            .unwrap(),
+        );
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 2,
+        };
+        let mut recovery = Recovery::new(&spec, Uuid::new_v4());
+        recovery.active = Some(simpledb_common::native::Published {
+            strict_delta: false,
+            identity: spec.identity,
+            sequence: 1,
+            round: 1,
+            manifest: [7; 32],
+            through: Default::default(),
+        });
+        let legacy = LegacyImageOut {
+            history: Default::default(),
+            layout: Directory::initial(&spec, at),
+            recovery,
+            objects: Objects::default(),
+            admission: LegacyAdmissionOut {
+                clock: Default::default(),
+                round: 3,
+                schema: 9,
+                gc: 0,
+                floors: Default::default(),
+                current: None,
+                jobs: Default::default(),
+                readers: Default::default(),
+                revoked: Default::default(),
+                drained: Default::default(),
+                definitions: Default::default(),
+                history: Default::default(),
+            },
+            buckets: (0..4096)
+                .map(|b| 2 + (b % spec.streams.len()) as u64)
+                .collect(),
+        };
+        let legacy_bytes = bincode::serialize(&(at, Some(legacy))).unwrap();
+
+        let machine = MetaMachine::new(spec);
+        machine.restore(at, &legacy_bytes).await.unwrap();
+        let snap = machine.lease_snapshot().unwrap();
+        assert_eq!(snap.security_epoch, admission::INITIAL_SECURITY_EPOCH);
+        assert_eq!(snap.catalog_version, 9);
+        assert_eq!(snap.round, 3);
+        assert_eq!(
+            *machine.security_updates().borrow(),
+            (admission::INITIAL_SECURITY_EPOCH, 9)
+        );
     }
 }

@@ -9,12 +9,66 @@ use simpledb_common::now_unix_ms;
 use simpledb_storage::engine::native::gate::Operation;
 use simpledb_tso::native::{Allocator, Request, Ticket};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::AcqRel, Ordering::Relaxed, Ordering::Release},
     time::Instant,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+/// Default bounded metadata lease TTL for non-Meta and Meta-follower nodes.
+pub const DEFAULT_META_LEASE_TTL: Duration = Duration::from_secs(2);
+pub const MIN_META_LEASE_TTL_MS: u64 = 100;
+pub const MAX_META_LEASE_TTL_MS: u64 = 30_000;
+/// Conservative monotonic clock skew guard added when waiting for an unreachable peer's lease to expire.
+pub(super) const LEASE_EXPIRY_SKEW_MARGIN: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug, Default)]
+pub struct MetaLeaseState {
+    pub security_epoch: u64,
+    pub catalog_version: u64,
+    pub required_security_epoch: u64,
+    pub required_catalog_version: u64,
+    pub round: u64,
+    pub sealing: bool,
+    pub leased_until: Option<Instant>,
+    pub leased_from_self: bool,
+    pub invalidated: bool,
+    pub invalidation_seq: u64,
+}
+
+type InvalidationHook = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) struct MetaLeaseController {
+    state: parking_lot::RwLock<MetaLeaseState>,
+    ttl_ms: AtomicU64,
+    peer_leases: Mutex<HashMap<u64, Instant>>,
+    leader_term: Mutex<Option<(u64, Instant)>>,
+    last_broadcast_epoch: AtomicU64,
+    hooks: parking_lot::RwLock<Vec<InvalidationHook>>,
+    notify: tokio::sync::Notify,
+    renew_mu: tokio::sync::Mutex<()>,
+}
+
+impl MetaLeaseController {
+    pub(super) fn new() -> Self {
+        let ttl_ms = std::env::var("SIMPLEDB_META_LEASE_TTL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.clamp(MIN_META_LEASE_TTL_MS, MAX_META_LEASE_TTL_MS))
+            .unwrap_or(DEFAULT_META_LEASE_TTL.as_millis() as u64);
+        Self {
+            state: parking_lot::RwLock::new(MetaLeaseState::default()),
+            ttl_ms: AtomicU64::new(ttl_ms),
+            peer_leases: Mutex::new(HashMap::new()),
+            leader_term: Mutex::new(None),
+            last_broadcast_epoch: AtomicU64::new(0),
+            hooks: parking_lot::RwLock::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
+            renew_mu: tokio::sync::Mutex::new(()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Demand {
@@ -144,6 +198,12 @@ pub struct Snapshot {
     id: Uuid,
     readers: Arc<Readers>,
     release: Option<mpsc::UnboundedSender<Uuid>>,
+}
+impl Snapshot {
+    #[inline]
+    pub fn is_historical(&self) -> bool {
+        self.historical
+    }
 }
 /// Keep primary resolution and any detached secondary finalization inside
 /// the process drain barrier, even after the originating HTTP future is gone.
@@ -923,6 +983,616 @@ impl Cluster {
                     }
                 }
             }
+        }
+    }
+
+    pub fn meta_lease_ttl(&self) -> Duration {
+        Duration::from_millis(self.meta_lease.ttl_ms.load(Acquire))
+    }
+
+    /// Override the metadata lease TTL (clamped to `[100ms, 30s]`). Useful for
+    /// deterministic partition-expiry tests and tuning.
+    pub fn set_meta_lease_ttl(&self, ttl: Duration) {
+        let ms = (ttl.as_millis() as u64).clamp(MIN_META_LEASE_TTL_MS, MAX_META_LEASE_TTL_MS);
+        self.meta_lease.ttl_ms.store(ms, Release);
+        self.meta_lease.notify.notify_one();
+    }
+
+    pub fn meta_lease_state(&self) -> MetaLeaseState {
+        self.meta_lease.state.read().clone()
+    }
+
+    pub fn register_security_invalidation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.meta_lease.hooks.write().push(hook);
+    }
+
+    fn invoke_security_invalidation_hooks(&self) {
+        let hooks: Vec<InvalidationHook> = self.meta_lease.hooks.read().clone();
+        for h in hooks {
+            h();
+        }
+    }
+
+    #[inline]
+    pub fn required_security_epoch(&self) -> u64 {
+        self.meta_lease.state.read().required_security_epoch
+    }
+
+    #[inline]
+    pub fn required_catalog_version(&self) -> u64 {
+        self.meta_lease.state.read().required_catalog_version
+    }
+
+    #[inline]
+    pub(super) fn last_broadcast_security_epoch(&self) -> u64 {
+        self.meta_lease.last_broadcast_epoch.load(Acquire)
+    }
+
+    pub fn note_catalog_version_observed(&self, catalog_version: u64) {
+        if catalog_version == 0 {
+            return;
+        }
+        let mut st = self.meta_lease.state.write();
+        if catalog_version > st.required_catalog_version {
+            st.required_catalog_version = catalog_version;
+        }
+    }
+
+    pub(super) fn record_peer_meta_lease(&self, peer_node_id: u64, expires_at: Instant) {
+        let mut pl = self.meta_lease.peer_leases.lock();
+        let entry = pl.entry(peer_node_id).or_insert(expires_at);
+        if expires_at > *entry {
+            *entry = expires_at;
+        }
+    }
+
+    fn mark_peer_lease_expired(&self, peer_node_id: u64) {
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        self.meta_lease.peer_leases.lock().insert(peer_node_id, past);
+    }
+
+    pub(super) fn meta_leader_serving_since(&self) -> Instant {
+        let term = self.net.peer(META).map(|p| p.current_term()).unwrap_or(0);
+        let mut g = self.meta_lease.leader_term.lock();
+        match *g {
+            Some((t, since)) if t == term && term != 0 => since,
+            _ => {
+                let now = Instant::now();
+                *g = Some((term, now));
+                now
+            }
+        }
+    }
+
+    fn invalidate_meta_lease_locally(&self) {
+        {
+            let mut st = self.meta_lease.state.write();
+            st.leased_until = None;
+            st.invalidated = true;
+            st.invalidation_seq = st.invalidation_seq.saturating_add(1);
+        }
+        self.invoke_security_invalidation_hooks();
+    }
+
+    /// Force local metadata lease expiration immediately (for testing fail-closed behavior).
+    pub fn expire_meta_lease_now(&self) {
+        self.invalidate_meta_lease_locally();
+    }
+
+    /// Apply a push invalidation from Meta Leader (`InvalidateSecurityEpoch`).
+    /// Immediately marks cached security state stale, clears the active lease, triggers
+    /// registered `TenantRegistry` cache invalidation hooks, and wakes background renewal.
+    pub fn apply_security_invalidation(
+        &self,
+        security_epoch: u64,
+        catalog_version: u64,
+    ) -> (u64, u64) {
+        let (should_fire_hooks, req_pair) = {
+            let mut st = self.meta_lease.state.write();
+            let prev_req_sec = st.required_security_epoch;
+            let prev_req_cat = st.required_catalog_version;
+            st.required_security_epoch = st.required_security_epoch.max(security_epoch);
+            st.required_catalog_version = st.required_catalog_version.max(catalog_version);
+            st.invalidation_seq = st.invalidation_seq.saturating_add(1);
+            let stale = st.security_epoch < st.required_security_epoch
+                || st.catalog_version < st.required_catalog_version;
+            if stale {
+                st.leased_until = None;
+                st.invalidated = true;
+            }
+            let advanced = st.required_security_epoch > prev_req_sec
+                || st.required_catalog_version > prev_req_cat;
+            (
+                stale || advanced,
+                (st.required_security_epoch, st.required_catalog_version),
+            )
+        };
+        if should_fire_hooks {
+            self.invoke_security_invalidation_hooks();
+            self.meta_lease.notify.notify_one();
+        }
+        req_pair
+    }
+
+    /// Returns true iff this node currently holds a valid, non-invalidated bounded metadata
+    /// lease that certifies `catalog_version` is up to date with the latest `security_epoch`
+    /// and `catalog_version`. Works uniformly on Meta Leader, Meta Followers, and Non-Meta nodes.
+    pub fn is_meta_lease_valid_for_catalog(&self, catalog_version: u64) -> bool {
+        if catalog_version == 0 {
+            return false;
+        }
+        // Serving Meta Leader with an active monotonic Raft quorum lease validates directly
+        // against its authoritative local MetaMachine state with zero network RTTs.
+        if let Some(peer) = self.net.peer(META)
+            && peer.is_serving_leader()
+            && peer.has_valid_lease()
+            && let Ok(snap) = self.meta.lease_snapshot()
+        {
+            if snap.retiring {
+                return false;
+            }
+            let st = self.meta_lease.state.read();
+            return snap.security_epoch >= st.required_security_epoch
+                && snap.catalog_version >= st.required_catalog_version
+                && catalog_version >= snap.catalog_version
+                && catalog_version >= st.required_catalog_version;
+        }
+        // Meta Followers and Non-Meta Data Nodes MUST hold a valid bounded lease from Meta Leader.
+        let st = self.meta_lease.state.read();
+        if st.invalidated || st.leased_from_self {
+            return false;
+        }
+        let Some(until) = st.leased_until else {
+            return false;
+        };
+        if Instant::now() >= until {
+            return false;
+        }
+        if st.security_epoch == 0
+            || st.catalog_version == 0
+            || st.security_epoch < st.required_security_epoch
+            || st.catalog_version < st.required_catalog_version
+            || catalog_version < st.catalog_version
+            || catalog_version < st.required_catalog_version
+        {
+            return false;
+        }
+        // Defense-in-depth on Meta Followers: if local Meta Raft has already applied a newer
+        // security_epoch or catalog_version than our lease or catalog, fail closed immediately.
+        if let Ok(snap) = self.meta.lease_snapshot()
+            && (snap.retiring
+                || snap.security_epoch > st.security_epoch
+                || snap.catalog_version > st.catalog_version
+                || catalog_version < snap.catalog_version)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `(sealing, round, schema)` iff `is_meta_lease_valid_for_catalog(catalog_version)`
+    /// holds, allowing interactive `/v1/tx/commit` on Meta Followers and Non-Meta nodes to skip
+    /// a redundant Meta TSO RTT while remaining fail-closed on lease expiry or invalidation.
+    pub fn leased_clock_summary(&self, catalog_version: u64) -> Option<(bool, u64, u64)> {
+        if !self.is_meta_lease_valid_for_catalog(catalog_version) {
+            return None;
+        }
+        if let Some(peer) = self.net.peer(META)
+            && peer.is_serving_leader()
+            && peer.has_valid_lease()
+            && let Ok(snap) = self.meta.lease_snapshot()
+        {
+            return Some((snap.sealing, snap.round, snap.catalog_version));
+        }
+        let st = self.meta_lease.state.read();
+        if st.invalidated || st.leased_from_self {
+            return None;
+        }
+        let until = st.leased_until?;
+        if Instant::now() >= until {
+            return None;
+        }
+        Some((st.sealing, st.round, st.catalog_version))
+    }
+
+    /// Refresh this node's bounded metadata lease from Meta Leader (or local Meta Raft leader lease).
+    pub async fn renew_meta_lease(&self) -> DbResult<MetaLeaseState> {
+        let _guard = self.meta_lease.renew_mu.lock().await;
+        let ttl = self.meta_lease_ttl();
+        if let Some(peer) = self.net.peer(META)
+            && peer.is_serving_leader()
+            && peer.has_valid_lease()
+        {
+            let _ = self.meta_leader_serving_since();
+            let snap = self.meta.lease_snapshot()?;
+            if snap.retiring {
+                self.invalidate_meta_lease_locally();
+                return Err(DbError::WriterFenced);
+            }
+            let now = Instant::now();
+            let mut fire_hooks = false;
+            let snapshot = {
+                let mut st = self.meta_lease.state.write();
+                if snap.security_epoch > st.required_security_epoch
+                    && st.required_security_epoch > 0
+                {
+                    fire_hooks = true;
+                }
+                st.required_security_epoch = st.required_security_epoch.max(snap.security_epoch);
+                st.required_catalog_version = st.required_catalog_version.max(snap.catalog_version);
+                if snap.security_epoch >= st.required_security_epoch
+                    && snap.catalog_version >= st.required_catalog_version
+                {
+                    st.security_epoch = snap.security_epoch;
+                    st.catalog_version = snap.catalog_version;
+                    st.round = snap.round;
+                    st.sealing = snap.sealing;
+                    st.leased_until = Some(now + ttl);
+                    st.leased_from_self = true;
+                    st.invalidated = false;
+                }
+                st.clone()
+            };
+            if fire_hooks {
+                self.invoke_security_invalidation_hooks();
+            }
+            return Ok(snapshot);
+        }
+
+        let sent_at = Instant::now();
+        let req = super::rpc::SecurityRpcRequest::RenewMetaLease {
+            identity: self.spec.identity,
+        };
+        let resp = self
+            .route_security_to_meta(&req, Duration::from_secs(2))
+            .await?;
+        let super::rpc::SecurityRpcResponse::Lease {
+            identity,
+            security_epoch,
+            catalog_version,
+            round,
+            sealing,
+            ttl_ms,
+            meta_ts,
+        } = resp
+        else {
+            return Err(crate::busy_err("unexpected meta lease response"));
+        };
+        if identity != self.spec.identity
+            || security_epoch == 0
+            || catalog_version == 0
+            || ttl_ms == 0
+        {
+            return Err(DbError::WriterFenced);
+        }
+        if meta_ts > 0 {
+            self.note_m_ts(meta_ts);
+        }
+        let bounded_ttl = Duration::from_millis(
+            ttl_ms.clamp(MIN_META_LEASE_TTL_MS, MAX_META_LEASE_TTL_MS),
+        );
+        let lease_end = sent_at + bounded_ttl;
+        let mut fire_hooks = false;
+        let snapshot = {
+            let mut st = self.meta_lease.state.write();
+            if security_epoch > st.required_security_epoch && st.required_security_epoch > 0 {
+                fire_hooks = true;
+            }
+            st.required_security_epoch = st.required_security_epoch.max(security_epoch);
+            st.required_catalog_version = st.required_catalog_version.max(catalog_version);
+            if security_epoch < st.required_security_epoch
+                || catalog_version < st.required_catalog_version
+            {
+                // A newer `InvalidateSecurityEpoch` arrived while `RenewMetaLease` was in flight.
+                st.leased_until = None;
+                st.invalidated = true;
+                return Err(crate::busy_err(
+                    "meta lease superseded by newer security epoch",
+                ));
+            }
+            st.security_epoch = security_epoch;
+            st.catalog_version = catalog_version;
+            st.round = round;
+            st.sealing = sealing;
+            st.leased_from_self = false;
+            if Instant::now() < lease_end {
+                st.leased_until = Some(lease_end);
+                st.invalidated = false;
+            } else {
+                st.leased_until = None;
+                st.invalidated = true;
+            }
+            st.clone()
+        };
+        if fire_hooks {
+            self.invoke_security_invalidation_hooks();
+        }
+        Ok(snapshot)
+    }
+
+    /// 2-Phase Push Invalidation: broadcast `InvalidateSecurityEpoch` concurrently to all
+    /// active cluster peers and wait for ACK (or peer lease expiry bound for partitioned peers)
+    /// BEFORE returning success to the caller.
+    pub async fn broadcast_invalidate_security_epoch(
+        &self,
+        security_epoch: u64,
+        catalog_version: u64,
+    ) {
+        // First update and invalidate local security state synchronously.
+        {
+            let mut st = self.meta_lease.state.write();
+            st.required_security_epoch = st.required_security_epoch.max(security_epoch);
+            st.required_catalog_version = st.required_catalog_version.max(catalog_version);
+            st.invalidation_seq = st.invalidation_seq.saturating_add(1);
+            if let Ok(snap) = self.meta.lease_snapshot()
+                && snap.security_epoch >= st.required_security_epoch
+                && snap.catalog_version >= st.required_catalog_version
+                && !snap.retiring
+            {
+                st.security_epoch = snap.security_epoch;
+                st.catalog_version = snap.catalog_version;
+                st.round = snap.round;
+                st.sealing = snap.sealing;
+                st.invalidated = false;
+            } else {
+                st.leased_until = None;
+                st.invalidated = true;
+            }
+        }
+        self.invoke_security_invalidation_hooks();
+
+        let local_id = self.net.local();
+        let now = Instant::now();
+        let mut target_peers = BTreeSet::new();
+        if let Ok(MetaReply::Directory(d)) = self.meta.query(&MetaQuery::Directory) {
+            target_peers.extend(d.nodes.keys().copied());
+        } else if let Some(d) = self.topology.load() {
+            target_peers.extend(d.nodes.keys().copied());
+        } else {
+            target_peers.extend(self.net.nodes());
+            for n in &self.spec.nodes {
+                target_peers.insert(n.id);
+            }
+        }
+        let peer_leases_snap: HashMap<u64, Instant> = {
+            let pl = self.meta_lease.peer_leases.lock();
+            for (&id, &exp) in pl.iter() {
+                if exp > now {
+                    target_peers.insert(id);
+                }
+            }
+            pl.clone()
+        };
+        target_peers.remove(&local_id);
+
+        let lease_ttl = self.meta_lease_ttl();
+        let leader_since = self.meta_leader_serving_since();
+        let req = super::rpc::SecurityRpcRequest::InvalidateSecurityEpoch {
+            identity: self.spec.identity,
+            security_epoch,
+            catalog_version,
+        };
+
+        let futs = target_peers.into_iter().map(|peer_id| {
+            let req = req.clone();
+            let known_exp = peer_leases_snap.get(&peer_id).copied();
+            async move {
+                let start = Instant::now();
+                let lease_expiry = match known_exp {
+                    Some(exp) => exp.min(start + lease_ttl),
+                    None => (leader_since + lease_ttl).min(start + lease_ttl),
+                };
+                let wait_deadline = lease_expiry + LEASE_EXPIRY_SKEW_MARGIN;
+                loop {
+                    let cur = Instant::now();
+                    let rem = wait_deadline.saturating_duration_since(cur);
+                    let rpc_timeout = if rem.is_zero() {
+                        Duration::from_millis(150)
+                    } else {
+                        rem.clamp(Duration::from_millis(100), Duration::from_millis(500))
+                    };
+                    match self.send_security_rpc(peer_id, &req, rpc_timeout).await {
+                        Ok(super::rpc::SecurityRpcResponse::Ack { .. }) => {
+                            self.mark_peer_lease_expired(peer_id);
+                            break;
+                        }
+                        Err(super::rpc::SecurityRpcErr::NotFound404) => {
+                            // Legacy peer without `/internal/v1/security` does not enable
+                            // `allow_lazy` for auth/non-default/non-Meta requests.
+                            tracing::debug!(
+                                peer = peer_id,
+                                security_epoch,
+                                "peer returned 404 for InvalidateSecurityEpoch (legacy peer)"
+                            );
+                            break;
+                        }
+                        Ok(other) => {
+                            tracing::debug!(
+                                peer = peer_id,
+                                ?other,
+                                "unexpected InvalidateSecurityEpoch reply"
+                            );
+                        }
+                        Err(super::rpc::SecurityRpcErr::Other(e)) => {
+                            tracing::debug!(
+                                peer = peer_id,
+                                %e,
+                                "InvalidateSecurityEpoch RPC failed"
+                            );
+                        }
+                    }
+                    let after = Instant::now();
+                    if after >= wait_deadline {
+                        tracing::warn!(
+                            peer = peer_id,
+                            security_epoch,
+                            catalog_version,
+                            "peer unreachable during security invalidation; waited until peer lease expiry"
+                        );
+                        self.mark_peer_lease_expired(peer_id);
+                        break;
+                    }
+                    let sleep_for = Duration::from_millis(60)
+                        .min(wait_deadline.saturating_duration_since(after));
+                    tokio::time::sleep(sleep_for).await;
+                }
+            }
+        });
+        futures::future::join_all(futs).await;
+        self.meta_lease
+            .last_broadcast_epoch
+            .fetch_max(security_epoch, AcqRel);
+    }
+
+    /// Ensure Meta Leader has completed 2-phase push invalidation for at least
+    /// `(min_security_epoch, min_catalog_version)` (fallback path when `Expose` reply was lost
+    /// and later confirmed via `confirm_change`).
+    pub async fn ensure_security_broadcast(
+        &self,
+        min_security_epoch: u64,
+        min_catalog_version: u64,
+    ) -> DbResult<()> {
+        let req = super::rpc::SecurityRpcRequest::EnsureSecurityBroadcast {
+            identity: self.spec.identity,
+            min_security_epoch,
+            min_catalog_version,
+        };
+        let timeout = (self.meta_lease_ttl() + Duration::from_secs(4)).max(Duration::from_secs(6));
+        match self.route_security_to_meta(&req, timeout).await {
+            Ok(super::rpc::SecurityRpcResponse::Ack { .. }) => Ok(()),
+            Ok(super::rpc::SecurityRpcResponse::Error(m)) => Err(crate::busy_err(m)),
+            Ok(_) => Err(crate::busy_err("unexpected security broadcast reply")),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Periodic background metadata lease refresher (runs on every node: Meta Leader,
+    /// Meta Followers, and Non-Meta Data Nodes).
+    pub(super) async fn maintain_meta_lease(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        loop {
+            let ttl = self.meta_lease_ttl();
+            let interval = (ttl / 3).clamp(Duration::from_millis(50), Duration::from_secs(2));
+            if self.accepts_sql() && self.is_registered() {
+                if let Err(e) = self.renew_meta_lease().await {
+                    tracing::debug!(%e, "meta lease renewal pending");
+                }
+            } else if let Some(peer) = self.net.peer(META)
+                && peer.is_serving_leader()
+            {
+                let _ = self.meta_leader_serving_since();
+            }
+            tokio::select! {
+                _ = crate::tls::wait_shutdown(&mut stop) => break,
+                _ = self.meta_lease.notify.notified() => {}
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod meta_lease_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn meta_lease_controller_tracks_invalidation_hooks_and_monotonic_watermarks() {
+        let ctrl = MetaLeaseController::new();
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hook_hits.clone();
+        ctrl.hooks.write().push(Arc::new(move || {
+            hits_clone.fetch_add(1, Relaxed);
+        }));
+
+        // Seed a valid remote lease at (security_epoch=2, catalog_version=5).
+        {
+            let mut st = ctrl.state.write();
+            st.security_epoch = 2;
+            st.catalog_version = 5;
+            st.required_security_epoch = 2;
+            st.required_catalog_version = 5;
+            st.leased_until = Some(Instant::now() + Duration::from_secs(2));
+            st.leased_from_self = false;
+            st.invalidated = false;
+        }
+
+        // Push invalidation for (sec=3, cat=6) MUST immediately clear lease & raise watermarks.
+        {
+            let mut st = ctrl.state.write();
+            st.required_security_epoch = st.required_security_epoch.max(3);
+            st.required_catalog_version = st.required_catalog_version.max(6);
+            st.invalidation_seq += 1;
+            if st.security_epoch < st.required_security_epoch
+                || st.catalog_version < st.required_catalog_version
+            {
+                st.leased_until = None;
+                st.invalidated = true;
+            }
+        }
+        for h in ctrl.hooks.read().clone() {
+            h();
+        }
+        let st = ctrl.state.read().clone();
+        assert!(st.invalidated);
+        assert!(st.leased_until.is_none());
+        assert_eq!(st.required_security_epoch, 3);
+        assert_eq!(st.required_catalog_version, 6);
+        assert_eq!(hook_hits.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn security_rpc_serde_roundtrip_and_backward_compat_defaults() {
+        let id = simpledb_common::native::Identity {
+            cluster_uuid: Uuid::new_v4(),
+            generation: 1,
+        };
+        let inv = super::super::rpc::SecurityRpcRequest::InvalidateSecurityEpoch {
+            identity: id,
+            security_epoch: 7,
+            catalog_version: 19,
+        };
+        let raw = serde_json::to_vec(&inv).unwrap();
+        let dec: super::super::rpc::SecurityRpcRequest = serde_json::from_slice(&raw).unwrap();
+        match dec {
+            super::super::rpc::SecurityRpcRequest::InvalidateSecurityEpoch {
+                identity,
+                security_epoch,
+                catalog_version,
+            } => {
+                assert_eq!(identity, id);
+                assert_eq!(security_epoch, 7);
+                assert_eq!(catalog_version, 19);
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        // Legacy Lease payload omitting optional `meta_ts` must deserialize cleanly with default 0.
+        let legacy_lease_json = serde_json::json!({
+            "Lease": {
+                "identity": id,
+                "security_epoch": 3,
+                "catalog_version": 8,
+                "round": 2,
+                "sealing": false,
+                "ttl_ms": 2000
+            }
+        });
+        let dec_resp: super::super::rpc::SecurityRpcResponse =
+            serde_json::from_value(legacy_lease_json).unwrap();
+        match dec_resp {
+            super::super::rpc::SecurityRpcResponse::Lease {
+                security_epoch,
+                catalog_version,
+                meta_ts,
+                ..
+            } => {
+                assert_eq!(security_epoch, 3);
+                assert_eq!(catalog_version, 8);
+                assert_eq!(meta_ts, 0);
+            }
+            _ => panic!("unexpected variant"),
         }
     }
 }

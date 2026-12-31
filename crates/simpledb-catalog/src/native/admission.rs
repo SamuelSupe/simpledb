@@ -6,6 +6,34 @@ use simpledb_storage::engine::native::gate::{Barrier, Decision, Operation, Witne
 use simpledb_tso::native::{Clock, Request, Window};
 use std::collections::{BTreeSet, VecDeque};
 
+/// Initial monotonic `security_epoch` for a newly initialized Meta admission state.
+/// Valid epochs are always `>= 1` so `0` unambiguously represents "uninitialized / invalidated".
+pub const INITIAL_SECURITY_EPOCH: u64 = 1;
+
+fn default_security_epoch() -> u64 {
+    INITIAL_SECURITY_EPOCH
+}
+
+/// Returns true if a physical metadata key belongs to cluster-level security /
+/// tenant / API-key / RBAC metadata (`NS_CLUSTER_META`).
+#[inline]
+pub fn is_security_meta_key(key: &[u8]) -> bool {
+    key.first() == Some(&simpledb_common::codec::NS_CLUSTER_META)
+}
+
+/// Inspects a bincode-encoded catalog `Entry` (whose first field is `key: Bytes`)
+/// and returns true when its key belongs to security / tenant / API-key / RBAC metadata.
+pub fn is_security_definition_entry(raw: &[u8]) -> bool {
+    if raw.len() < 9 {
+        return false;
+    }
+    let len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    if len == 0 || raw.len().saturating_sub(8) < len {
+        return false;
+    }
+    is_security_meta_key(&raw[8..8 + len])
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Definitions(pub BTreeMap<u64, Option<Vec<u8>>>);
 
@@ -190,6 +218,43 @@ pub struct Admission {
     drained: BTreeSet<Uuid>,
     definitions: BTreeMap<u64, Vec<u8>>,
     history: VecDeque<Delta>,
+    #[serde(default = "default_security_epoch")]
+    pub security_epoch: u64,
+}
+/// Pre-`security_epoch` bincode snapshot layout for backward-compatible Meta checkpoint restore.
+#[derive(Deserialize)]
+pub(super) struct LegacyAdmission {
+    clock: Clock,
+    round: u64,
+    schema: u64,
+    gc: u64,
+    floors: BTreeMap<Uuid, u64>,
+    current: Option<Uuid>,
+    jobs: BTreeMap<Uuid, Job>,
+    readers: BTreeMap<Uuid, (Uuid, u64)>,
+    revoked: BTreeSet<Uuid>,
+    drained: BTreeSet<Uuid>,
+    definitions: BTreeMap<u64, Vec<u8>>,
+    history: VecDeque<Delta>,
+}
+impl From<LegacyAdmission> for Admission {
+    fn from(l: LegacyAdmission) -> Self {
+        Self {
+            clock: l.clock,
+            round: l.round,
+            schema: l.schema,
+            gc: l.gc,
+            floors: l.floors,
+            current: l.current,
+            jobs: l.jobs,
+            readers: l.readers,
+            revoked: l.revoked,
+            drained: l.drained,
+            definitions: l.definitions,
+            history: l.history,
+            security_epoch: INITIAL_SECURITY_EPOCH,
+        }
+    }
 }
 impl Default for Admission {
     fn default() -> Self {
@@ -206,6 +271,7 @@ impl Default for Admission {
             jobs: Default::default(),
             definitions: Default::default(),
             history: Default::default(),
+            security_epoch: INITIAL_SECURITY_EPOCH,
         }
     }
 }
@@ -261,6 +327,7 @@ impl Admission {
             schema: self.schema,
             gc: self.gc,
             definitions: self.definitions.clone(),
+            security_epoch: self.security_epoch.max(INITIAL_SECURITY_EPOCH),
             ..Default::default()
         };
         next.clock.skip(limits.timestamp, limits.id)?;
@@ -655,12 +722,28 @@ impl Admission {
                             } else {
                                 Definitions::default()
                             };
+                            let mut security_mutated = false;
                             for (k, v) in &values.0 {
                                 if let Some(v) = v {
-                                    self.definitions.insert(*k, v.clone());
-                                } else {
-                                    self.definitions.remove(k);
+                                    if is_security_definition_entry(v) {
+                                        security_mutated = true;
+                                    }
+                                    if let Some(prev) = self.definitions.insert(*k, v.clone())
+                                        && is_security_definition_entry(&prev)
+                                    {
+                                        security_mutated = true;
+                                    }
+                                } else if let Some(prev) = self.definitions.remove(k)
+                                    && is_security_definition_entry(&prev)
+                                {
+                                    security_mutated = true;
                                 }
+                            }
+                            if security_mutated {
+                                self.security_epoch = self
+                                    .security_epoch
+                                    .max(INITIAL_SECURITY_EPOCH)
+                                    .saturating_add(1);
                             }
                             self.history.push_back(Delta {
                                 at,
@@ -795,5 +878,161 @@ mod tests {
             .is_err()
         );
         assert_eq!(a.gc, 0);
+    }
+
+    #[test]
+    fn security_epoch_increments_only_on_security_meta_mutations_and_survives_successor() {
+        let spec = ClusterSpec::parse(include_bytes!(
+            "../../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let mut at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 2,
+        };
+        let dir = Directory::initial(&spec, at);
+        let mut r = Recovery::new(&spec, Uuid::new_v4());
+        r.revision = 1;
+        r.limits.timestamp = 90000 << 18;
+        r.safe_ts = 70000 << 18;
+        r.active = Some(simpledb_common::native::Published {
+            strict_delta: false,
+            identity: dir.identity,
+            sequence: 1,
+            round: 1,
+            manifest: [1; 32],
+            through: Default::default(),
+        });
+        let mut a = Admission::default();
+        assert_eq!(a.security_epoch, INITIAL_SECURITY_EPOCH);
+
+        #[derive(Serialize)]
+        struct FakeEntry {
+            key: bytes::Bytes,
+            versions: Vec<(u64, Option<bytes::Bytes>)>,
+            logical: Option<Vec<u8>>,
+        }
+        let mk_entry = |key: bytes::Bytes| {
+            bincode::serialize(&FakeEntry {
+                key,
+                versions: vec![(10, Some(bytes::Bytes::from_static(b"{}")))],
+                logical: None,
+            })
+            .unwrap()
+        };
+
+        let mut commit_schema = |a: &mut Admission, defs: Definitions| {
+            let job = Uuid::new_v4();
+            at.index += 1;
+            let Reply::Job(Some(j)) = a
+                .apply(
+                    &dir,
+                    &r,
+                    at,
+                    Command::Begin {
+                        job,
+                        change: Change::Schema {
+                            expected: a.schema,
+                            definitions: defs,
+                        },
+                    },
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            let prepared: BTreeMap<u64, Witness> = j
+                .groups
+                .iter()
+                .map(|(&gid, &(guuid, epoch))| {
+                    (
+                        gid,
+                        Witness {
+                            epoch,
+                            position: Position {
+                                group: guuid,
+                                index: at.index,
+                                term: 1,
+                            },
+                            barrier: j.barrier.clone(),
+                            decision: None,
+                        },
+                    )
+                })
+                .collect();
+            at.index += 1;
+            let Reply::Job(Some(decided)) = a
+                .apply(
+                    &dir,
+                    &r,
+                    at,
+                    Command::Decide {
+                        job,
+                        commit: true,
+                        prepared,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!()
+            };
+            let done: BTreeMap<u64, Witness> = j
+                .groups
+                .iter()
+                .map(|(&gid, &(guuid, epoch))| {
+                    (
+                        gid,
+                        Witness {
+                            epoch,
+                            position: Position {
+                                group: guuid,
+                                index: at.index + 1,
+                                term: 1,
+                            },
+                            barrier: j.barrier.clone(),
+                            decision: decided.decision.clone(),
+                        },
+                    )
+                })
+                .collect();
+            at.index += 1;
+            a.apply(&dir, &r, at, Command::Finish { job, done })
+                .unwrap();
+            at.index += 1;
+            a.apply(&dir, &r, at, Command::Expose(job)).unwrap();
+        };
+
+        // 1. Regular table DDL (NS_TENANT) bumps `schema`, NOT `security_epoch`.
+        let tbl_raw = mk_entry(simpledb_common::codec::encode_table_key(1, 1, "orders"));
+        assert!(!is_security_definition_entry(&tbl_raw));
+        commit_schema(&mut a, Definitions(BTreeMap::from([(100, Some(tbl_raw))])));
+        assert_eq!(a.schema, 2);
+        assert_eq!(a.security_epoch, INITIAL_SECURITY_EPOCH);
+
+        // 2. Tenant / API-key / RBAC mutation (NS_CLUSTER_META) bumps BOTH `schema` and `security_epoch`!
+        let tenant_raw = mk_entry(simpledb_common::codec::encode_tenant_slug_key("acme"));
+        assert!(is_security_definition_entry(&tenant_raw));
+        commit_schema(
+            &mut a,
+            Definitions(BTreeMap::from([(200, Some(tenant_raw))])),
+        );
+        assert_eq!(a.schema, 3);
+        assert_eq!(a.security_epoch, INITIAL_SECURITY_EPOCH + 1);
+
+        // 3. Removing a security slot also bumps `security_epoch`.
+        commit_schema(&mut a, Definitions(BTreeMap::from([(200, None)])));
+        assert_eq!(a.schema, 4);
+        assert_eq!(a.security_epoch, INITIAL_SECURITY_EPOCH + 2);
+
+        // 4. Generation successor preserves `security_epoch`.
+        let succ = a.successor(r.limits).unwrap();
+        assert_eq!(succ.security_epoch, INITIAL_SECURITY_EPOCH + 2);
+
+        // 5. JSON backward compatibility: missing `security_epoch` defaults to INITIAL_SECURITY_EPOCH.
+        let mut val = serde_json::to_value(&a).unwrap();
+        val.as_object_mut().unwrap().remove("security_epoch");
+        let parsed: Admission = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.security_epoch, INITIAL_SECURITY_EPOCH);
     }
 }

@@ -557,16 +557,14 @@ async fn gate(
         let resp = record_gate_reject(&app, &path, &method_str, gate_t0, e.into_response(), None);
         return identify(resp, &hdrs);
     }
-    // SEC-2: Require a linearizable Meta snapshot when auth/OIDC is active or targeting a
-    // non-default tenant so API key revocations, tenant suspensions, and RBAC downgrades
-    // take effect immediately across all nodes (Meta leader, followers, and non-Meta nodes).
+    // P0-1 / SEC-2: `Store::can_lazy_begin()` enforces a valid, non-invalidated bounded
+    // metadata lease (`security_epoch` + `catalog_version`) backed by 2-phase push invalidation
+    // on every tenant/API-key/RBAC mutation — safely unlocking 0-Meta-TSO lazy frames for
+    // Auth/OIDC, all tenants, and non-Meta data nodes.
     let allow_lazy = matches!(
         path.as_str(),
         "/v1/query" | "/v1/topology/routes" | "/v1/tx/commit" | "/v1/tx/rollback"
-    ) && store.can_lazy_begin()
-        && !app.auth_cfg.auth_enabled
-        && app.oidc.is_none()
-        && server::native_request_is_default_tenant(req.headers());
+    ) && store.can_lazy_begin();
     let f = if allow_lazy {
         store.begin_lazy()
     } else {
@@ -642,6 +640,13 @@ async fn build(
         .await?;
     dispatcher.bind(&app.sql())?;
     store.bind_txn_manager(app.sql().txn_manager());
+    let tenants_weak = Arc::downgrade(app.sql().tenants());
+    c.register_security_invalidation_hook(Arc::new(move || {
+        if let Some(tenants) = tenants_weak.upgrade() {
+            tenants.invalidate_security_cache();
+        }
+    }));
+    let _ = c.renew_meta_lease().await;
     let _ = stop;
     let id = c.spec.identity;
     let hdrs = IdentityHeaders::new(id);
@@ -794,6 +799,7 @@ mod tests {
         assert!(!allowed("/v1/dump"));
         assert!(!allowed("/v1/nonexistent"));
         assert!(!allowed(locks::INTERNAL_LOCKS_PATH));
+        assert!(!allowed(simpledb_server::native::INTERNAL_SECURITY_PATH));
     }
 
     #[test]

@@ -241,6 +241,10 @@ impl Store {
                 next
             }
         };
+        c.note_catalog_version_observed(cat.version);
+        if history.is_none() && !c.is_meta_lease_valid_for_catalog(cat.version) {
+            let _ = c.renew_meta_lease().await;
+        }
         let cat = match history {
             Some(ts) if ts < cat.latest => Arc::new(cat.historical(ts)?),
             _ => cat,
@@ -272,14 +276,17 @@ impl Store {
     }
     pub fn can_lazy_begin(&self) -> bool {
         let c = &self.tx.cluster;
-        // SEC-2: Non-Meta nodes (`local_clock().is_err()`) cannot track Meta schema updates
-        // locally, so they must never enter lazy frames with an indefinitely stale catalog.
-        c.spec.dr.mode == Mode::Balanced
-            && !c.baseline.clock
-            && !c.baseline.separate_point
-            && c.is_registered()
-            && c.local_clock().is_ok()
-            && self.catalog.read().is_some()
+        if c.spec.dr.mode != Mode::Balanced
+            || c.baseline.clock
+            || c.baseline.separate_point
+            || !c.is_registered()
+        {
+            return false;
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return false;
+        };
+        c.is_meta_lease_valid_for_catalog(cat.version)
     }
     pub fn begin_lazy(self: &Arc<Self>) -> Arc<Frame> {
         Arc::new(Frame {
@@ -617,6 +624,9 @@ impl Store {
         if ctx.cat.version != ticket.schema {
             return Err(stale());
         }
+        let touches_security = entries
+            .iter()
+            .any(|op| simpledb_catalog::native::admission::is_security_meta_key(op.key()));
         let ts = ticket.guard.next_commit(ticket.first)?;
         let mut change = ctx
             .cat
@@ -646,6 +656,7 @@ impl Store {
         }
         let id = Uuid::new_v4();
         let begun = c.begin_change_with_retry(id, change).await?;
+        let mut confirmed_fallback = false;
         let job = match c.finish_with_rows(id, true, &rows).await {
             Ok(j) => j,
             Err(e) if !rows.is_empty() && c.finish_change(id, false).await.is_ok() => {
@@ -653,6 +664,7 @@ impl Store {
             }
             Err(e) => {
                 tracing::debug!(job=%id, %e, "checking DDL outcome after incomplete acknowledgement");
+                confirmed_fallback = true;
                 c.confirm_change(&begun, true)
                     .await
                     .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
@@ -660,6 +672,11 @@ impl Store {
         };
         if job.final_at.is_none() || !job.decision.is_some_and(|d| d.commit) {
             return Err(stale());
+        }
+        if confirmed_fallback && touches_security {
+            c.ensure_security_broadcast(0, ctx.cat.version.saturating_add(1))
+                .await
+                .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?;
         }
         Ok(ts)
     }
@@ -675,7 +692,12 @@ impl Frame {
         !self.poisoned.load(std::sync::atomic::Ordering::Acquire) && self.current.read().is_none()
     }
     pub(super) fn cached_catalog(&self) -> Option<Arc<Catalog>> {
-        self.store.cached_catalog()
+        let cat = self.store.cached_catalog()?;
+        self.store
+            .tx
+            .cluster
+            .is_meta_lease_valid_for_catalog(cat.version)
+            .then_some(cat)
     }
     pub(super) fn cluster(&self) -> &Arc<Cluster> {
         &self.store.tx.cluster
@@ -1412,7 +1434,6 @@ impl Store {
             || c.baseline.write
             || !c.optimizations.conditional
             || !c.optimizations.lazy_refresh
-            || c.local_clock().is_err()
             || MULTI_STMT.try_with(|_| ()).is_ok()
             || COMMIT_PIN.try_with(|_| ()).is_ok()
         {
@@ -1423,6 +1444,9 @@ impl Store {
             return None;
         }
         let cat = self.catalog.read().clone()?;
+        if !c.is_meta_lease_valid_for_catalog(cat.version) {
+            return None;
+        }
         Some((c, f, cat))
     }
     fn fast_single_receipt(&self, tid: u64, group_id: u64, receipt_id: &str) -> Option<(Bytes, Bytes)> {
@@ -1649,15 +1673,21 @@ impl StorageEngine for Store {
         false
     }
     fn cluster_meta_epoch(&self) -> u64 {
-        read()
-            .ok()
-            .map(|r| r.cat.version)
-            .or_else(|| {
-                let cached = self.catalog.read().as_ref().map(|c| c.version).unwrap_or(0);
-                let live = self.tx.cluster.local_clock().ok().map(|s| s.schema).unwrap_or(0);
-                Some(cached.max(live))
-            })
-            .unwrap_or(0)
+        let c = &self.tx.cluster;
+        if let Ok(r) = read() {
+            if r.cat.version < c.required_catalog_version() {
+                return 0;
+            }
+            return r.cat.version;
+        }
+        let Some(cat) = self.catalog.read().clone() else {
+            return 0;
+        };
+        if c.is_meta_lease_valid_for_catalog(cat.version) {
+            cat.version
+        } else {
+            0
+        }
     }
     fn catalog_meta_epoch(&self) -> u64 {
         self.cluster_meta_epoch()
@@ -1674,7 +1704,12 @@ impl StorageEngine for Store {
     }
     async fn ensure_snapshot(&self) -> DbResult<()> {
         if let Ok(f) = frame() {
-            f.ensure_read().await?;
+            let r = f.ensure_read().await?;
+            let req_cat = self.tx.cluster.required_catalog_version();
+            if r.cat.version < req_cat && !r.snap.is_historical() {
+                let fresh = self.snapshot(r.snap.ts, None).await?;
+                *f.current.write() = Some(fresh);
+            }
         }
         Ok(())
     }
@@ -1696,7 +1731,9 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
-        if cat.version != expected_schema {
+        if cat.version != expected_schema
+            || !self.tx.cluster.is_meta_lease_valid_for_catalog(cat.version)
+        {
             return Ok(None);
         }
         let id = self.route(&cat, k)?;
@@ -1738,7 +1775,9 @@ impl StorageEngine for Store {
         let Some(cat) = self.catalog.read().clone() else {
             return Ok(None);
         };
-        if cat.version != expected_schema {
+        if cat.version != expected_schema
+            || !self.tx.cluster.is_meta_lease_valid_for_catalog(cat.version)
+        {
             return Ok(None);
         }
         let (Some(ids), _) = self.group_ids_for_range_cat(&cat, start, end)? else {
@@ -2414,8 +2453,8 @@ impl Store {
         });
         // Zero-Meta-RTT interactive commit fast path: when `/v1/tx/commit` entered lazily
         // (`f.is_lazy()`) and `COMMIT_PIN` carries the transaction's pinned `start` snapshot
-        // from `BEGIN`, reuse `start` + `cached_catalog()` whenever `local_clock()` confirms
-        // the round/schema is current and not sealing — saving 1 full Meta TSO RTT per commit!
+        // from `BEGIN`, reuse `start` + `cached_catalog()` whenever the node's bounded Meta
+        // lease confirms the round/schema/security_epoch is current and not sealing.
         let pinned_fast = if !ddl && f.is_lazy() {
             let max_bl = COMMIT_KEY_BASELINES
                 .try_with(|m| m.values().copied().max().unwrap_or(0))
@@ -2427,12 +2466,12 @@ impl Store {
                 .and_then(|start| {
                     let c = &self.tx.cluster;
                     let cat = self.catalog.read().clone()?;
-                    let clk = c.local_clock().ok()?;
+                    let (sealing, round, schema) = c.leased_clock_summary(cat.version)?;
                     (start.instance == c.instance()
                         && cat.version == start.ticket.schema
-                        && !clk.sealing
-                        && clk.round == start.ticket.round
-                        && clk.schema == start.ticket.schema
+                        && !sealing
+                        && round == start.ticket.round
+                        && schema == start.ticket.schema
                         && (max_bl <= start.ts || start.ticket.guard.next_commit(max_bl).is_ok()))
                         .then_some((start, cat))
                 })

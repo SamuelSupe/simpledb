@@ -18,12 +18,15 @@ pub use restore::{
     Isolation, RecoveryPlan, RestoreReport, inspect_archive, restore_native, retire_native,
 };
 mod strict;
-pub use clock::{ClockStats, CommitGuard, Demand, Snapshot};
+pub use clock::{ClockStats, CommitGuard, DEFAULT_META_LEASE_TTL, Demand, MetaLeaseState, Snapshot};
 pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;
 pub use data::{DataRead, DataReply, FastWriteOp};
 mod volume;
-pub use rpc::{Info, RpcMetricsSnapshot, inspect};
+pub use rpc::{
+    INTERNAL_SECURITY_PATH, Info, RpcMetricsSnapshot, SecurityRpcRequest, SecurityRpcResponse,
+    inspect,
+};
 use simpledb_catalog::native::{MetaCommand, MetaMachine, MetaQuery, MetaReply};
 use simpledb_common::{
     DbError, DbResult,
@@ -123,6 +126,7 @@ pub struct Cluster {
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
+    meta_lease: clock::MetaLeaseController,
     complete_batchers: parking_lot::Mutex<
         std::collections::BTreeMap<
             u64,
@@ -500,6 +504,7 @@ impl Cluster {
             volume,
             dispatch: rpc::Dispatch::new(),
             clock,
+            meta_lease: clock::MetaLeaseController::new(),
             complete_batchers: Default::default(),
             resolve_batchers: Default::default(),
             decide_batchers: Default::default(),
@@ -637,6 +642,7 @@ async fn start_member(
         tokio::spawn(cluster.clone().archive_worker(stop.clone())),
         tokio::spawn(cluster.clone().checkpoint_worker(stop.clone())),
         tokio::spawn(cluster.clone().reap_locks_worker(stop.clone())),
+        tokio::spawn(cluster.clone().maintain_meta_lease(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {
