@@ -307,6 +307,7 @@ pub struct QueryReq<'a> {
     pub sql: &'a str,
     pub params: &'a [Datum],
     pub is_read_only: bool,
+    pub(crate) route_template: Option<&'a simpledb_common::native::RouteTemplate>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -315,6 +316,8 @@ pub(crate) struct PrepareDescribeResp {
     pub columns: Vec<ColumnMeta>,
     pub param_count: usize,
     pub statement_kind: String,
+    #[serde(default)]
+    pub route_template: Option<simpledb_common::native::RouteTemplate>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1071,6 +1074,7 @@ impl UpstreamClient {
         db: &str,
         sql: &str,
         params: &[Datum],
+        route_template: Option<&simpledb_common::native::RouteTemplate>,
     ) -> Option<(u64, Arc<EndpointUrls>)> {
         if !self.is_native() {
             return None;
@@ -1078,9 +1082,16 @@ impl UpstreamClient {
         let tenant_str = self.tenant.to_str().ok()?;
         let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
         self.maybe_spawn_route_refresh(tenant_str, now_ms);
-        self.pool
-            .routes
-            .resolve_leader(tenant_str, db, sql, params, now_ms)
+        match route_template {
+            Some(tpl) => self
+                .pool
+                .routes
+                .resolve_leader_from_template(tenant_str, tpl, params, now_ms),
+            None => self
+                .pool
+                .routes
+                .resolve_leader(tenant_str, db, sql, params, now_ms),
+        }
     }
 
     fn maybe_spawn_route_refresh(&self, tenant_str: &str, now_ms: u64) {
@@ -1127,6 +1138,7 @@ impl UpstreamClient {
                 sql: r.sql,
                 params: r.params,
                 is_read_only: r.is_read_only,
+                route_template: r.route_template,
             };
             match self.query_ep_direct(&pinned, &ep).await {
                 Ok(res) => return Ok((res, Some(ep))),
@@ -1316,11 +1328,17 @@ impl UpstreamClient {
         {
             let now_ms = self.pool.epoch.elapsed().as_millis() as u64;
             self.maybe_spawn_route_refresh(tenant_str, now_ms);
-            if let Some((leader_id, leader_ep)) =
-                self.pool
+            let routed = match r.route_template {
+                Some(tpl) => self
+                    .pool
                     .routes
-                    .resolve_leader(tenant_str, r.database, r.sql, r.params, now_ms)
-            {
+                    .resolve_leader_from_template(tenant_str, tpl, r.params, now_ms),
+                None => self
+                    .pool
+                    .routes
+                    .resolve_leader(tenant_str, r.database, r.sql, r.params, now_ms),
+            };
+            if let Some((leader_id, leader_ep)) = routed {
                 match self
                     .send_ep(
                         &leader_ep,

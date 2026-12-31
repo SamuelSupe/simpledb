@@ -1,4 +1,5 @@
 use crate::config::{ProxyError as E, ProxyResult as Res, ensure};
+use simpledb_common::sql_lex::{self, LexConfig, Op as LexOp, Punct as LexPunct, SqlLexer, TokenKind};
 use simpledb_common::{
     Collation, ColumnMeta, Datum as D, IsolationLevel as Iso, SqlWarning, TimeZoneSpec,
     parse_time_zone,
@@ -125,32 +126,7 @@ fn is_q(s: &str, qs: &[u8]) -> bool {
     is_q_ext(s, qs, true)
 }
 fn is_q_ext(s: &str, qs: &[u8], bs: bool) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 2 || !qs.contains(&b[0]) || b[0] != b[b.len() - 1] {
-        return false;
-    }
-    let q = b[0];
-    let mut i = 1;
-    while i < b.len() {
-        if bs && b[i] == b'\\' && q != b'`' {
-            i += 2;
-            if i >= b.len() {
-                return false;
-            }
-        } else if b[i] == q {
-            if i + 1 == b.len() {
-                return true;
-            }
-            if b.get(i + 1) == Some(&q) {
-                i += 2;
-            } else {
-                return false;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
+    sql_lex::is_single_quoted_token(s, qs, !bs)
 }
 fn derive_innodb_version(ver: &str) -> String {
     let head = ver.split('-').next().unwrap_or("").trim();
@@ -215,13 +191,10 @@ fn body_after_kw(sql: &str) -> Cow<'_, str> {
         }
     }
 }
-fn digits6(b: &[u8]) -> usize {
-    b.iter().take(6).take_while(|c| c.is_ascii_digit()).count()
-}
 /// SEC-5: Align conditional comment handling with upstream `simpledb-sql/src/parser.rs`,
 /// which executes all `/*!<digits> ... */` blocks regardless of numeric version tag.
 fn cond_ver_enabled(b: &[u8]) -> (usize, bool) {
-    (digits6(b), true)
+    (sql_lex::conditional_digits_len(b), true)
 }
 fn set_tx<T>(sess: bool, cur: &mut T, nxt: &mut Option<T>, v: Option<T>) {
     if let Some(v) = v {
@@ -1341,7 +1314,7 @@ impl SessionVars {
         let (mut i, mut last, mut changed, mut tok) = (0usize, 0usize, false, false);
         while i < b.len() {
             if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-                let n = skip_non_code_ext(b, i, &mut tok, !no_bs);
+                let n = skip_non_code_str(sql, i, &mut tok, !no_bs);
                 if n > i {
                     i = n;
                     continue;
@@ -1354,7 +1327,7 @@ impl SessionVars {
                 if !prev_is_ident {
                     if b.get(i + 1) == Some(&b'@') {
                         let st = i;
-                        let j = scan_sysvar_end(b, i + 2);
+                        let j = scan_sysvar_end(sql, i + 2);
                         if j > st + 2 {
                             let raw_var = &sql[st..j];
                             let (is_global, k) = parse_var_scope(raw_var);
@@ -1386,7 +1359,7 @@ impl SessionVars {
                         let mut j = i + 1;
                         if j < b.len() && matches!(b[j], b'`' | b'\'' | b'"') {
                             let mut d = false;
-                            j = skip_non_code_ext(b, j, &mut d, !no_bs);
+                            j = skip_non_code_str(sql, j, &mut d, !no_bs);
                         } else {
                             while j < b.len()
                                 && (b[j].is_ascii_alphanumeric()
@@ -1632,11 +1605,12 @@ fn strip_local_select_limit_and_dual(raw_proj: &str) -> (&str, bool) {
     (proj, empty_lim)
 }
 
-fn scan_sysvar_end(b: &[u8], mut j: usize) -> usize {
+fn scan_sysvar_end(sql: &str, mut j: usize) -> usize {
+    let b = sql.as_bytes();
     let mut d = false;
     loop {
         if j < b.len() && b[j] == b'`' {
-            j = skip_non_code_ext(b, j, &mut d, false);
+            j = skip_non_code_str(sql, j, &mut d, false);
         } else {
             let start = j;
             while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
@@ -1697,52 +1671,23 @@ enum SplitTok {
     Punct(u8, usize),
 }
 
-fn next_split_tok(s: &str, mut i: usize, bs: bool) -> Option<(SplitTok, usize)> {
-    let b = s.as_bytes();
-    while i < b.len() {
-        match b[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                if b.get(i + 2) == Some(&b'!') {
-                    let (d, enabled) = cond_ver_enabled(&b[i + 3..]);
-                    if enabled {
-                        i += 3 + d;
-                        continue;
-                    }
-                }
-                let mut dummy = false;
-                i = skip_non_code_ext(b, i, &mut dummy, bs);
-            }
-            b'#' => {
-                let mut dummy = false;
-                i = skip_non_code_ext(b, i, &mut dummy, bs);
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c <= b' ') => {
-                let mut dummy = false;
-                i = skip_non_code_ext(b, i, &mut dummy, bs);
-            }
-            q @ (b'\'' | b'"' | b'`') => {
-                let st = i;
-                let mut dummy = false;
-                i = skip_non_code_ext(b, i, &mut dummy, bs);
-                return Some((SplitTok::Quoted(st, q), i));
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let st = i;
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                return Some((SplitTok::Word(st, i), i));
-            }
-            c => {
-                i += 1;
-                return Some((SplitTok::Punct(c, i), i));
-            }
+fn next_split_tok(s: &str, i: usize, bs: bool) -> Option<(SplitTok, usize)> {
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(!bs)
+        .with_unwrap_conditional_comments(true);
+    let mut lex = SqlLexer::from_offset(s, i, cfg);
+    let tok = lex.next_token()?;
+    match tok.kind {
+        TokenKind::Word => Some((SplitTok::Word(tok.start, tok.end), tok.end)),
+        TokenKind::SingleQuoted { .. } => Some((SplitTok::Quoted(tok.start, b'\''), tok.end)),
+        TokenKind::DoubleQuoted { .. } => Some((SplitTok::Quoted(tok.start, b'"'), tok.end)),
+        TokenKind::BacktickIdent { .. } => Some((SplitTok::Quoted(tok.start, b'`'), tok.end)),
+        _ => {
+            let first = s.as_bytes()[tok.start];
+            let next = tok.start + 1;
+            Some((SplitTok::Punct(first, next), next))
         }
     }
-    None
 }
 
 fn skip_balanced_split_parens(s: &str, mut pos: usize, bs: bool) -> Option<usize> {
@@ -2227,7 +2172,7 @@ pub fn split_sql_statements_ext(sql: &str, no_backslash_escapes: bool) -> Vec<&s
         (sql.as_bytes(), vec![], 0, 0, false, 0usize);
     let mut compound: Option<CompoundDepthState> = None;
     while i < b.len() {
-        let n = skip_non_code_ext(b, i, &mut tok, bs);
+        let n = skip_non_code_str(sql, i, &mut tok, bs);
         if n > i {
             i = n;
             continue;
@@ -2264,7 +2209,11 @@ pub fn split_sql_statements_ext(sql: &str, no_backslash_escapes: bool) -> Vec<&s
                 }
                 (st, tok) = (i, false);
             }
-            _ => (tok, i) = (true, i + 1),
+            c if c < 0x80 => (tok, i) = (true, i + 1),
+            _ => {
+                tok = true;
+                i += sql[i..].chars().next().map_or(1, char::len_utf8);
+            }
         }
     }
     if tok && !sql[st..].trim().is_empty() {
@@ -2278,17 +2227,7 @@ pub fn count_placeholders(sql: &str) -> usize {
 }
 
 pub fn count_placeholders_ext(sql: &str, no_backslash_escapes: bool) -> usize {
-    let (b, mut i, mut cnt, mut d) = (sql.as_bytes(), 0, 0, false);
-    while i < b.len() {
-        let n = skip_non_code_ext(b, i, &mut d, !no_backslash_escapes);
-        if n > i {
-            i = n;
-        } else {
-            cnt += usize::from(b[i] == b'?');
-            i += 1;
-        }
-    }
-    cnt
+    sql_lex::count_placeholders(sql, no_backslash_escapes)
 }
 
 #[inline]
@@ -2640,22 +2579,17 @@ fn is_wrapped_parens(s: &str) -> bool {
     if b.len() < 2 || b[0] != b'(' || b[b.len() - 1] != b')' {
         return false;
     }
-    let (mut i, mut depth, mut tok) = (0usize, 0usize, false);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code(b, i, &mut tok),
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
+    let mut depth = 0usize;
+    for tok in SqlLexer::with_config(s, LexConfig::new().with_unwrap_conditional_comments(true)) {
+        match tok.kind {
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => {
                 depth = depth.saturating_sub(1);
-                i += 1;
-                if depth == 0 && i < b.len() {
+                if depth == 0 && tok.end < b.len() {
                     return false;
                 }
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     depth == 0
@@ -3036,15 +2970,12 @@ fn parse_tx_end(commit: bool, after: &str) -> A {
     }
 }
 fn find_dot_outside_quotes(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    let (mut i, mut d) = (0usize, false);
-    while i < b.len() {
-        if matches!(b[i], b'\'' | b'"' | b'`') {
-            i = skip_non_code_ext(b, i, &mut d, false);
-        } else if b[i] == b'.' {
-            return Some(i);
-        } else {
-            i += 1;
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(true)
+        .with_unwrap_conditional_comments(true);
+    for tok in SqlLexer::with_config(s, cfg) {
+        if tok.kind == TokenKind::Punct(LexPunct::Dot) {
+            return Some(tok.start);
         }
     }
     None
@@ -3076,103 +3007,56 @@ fn parse_trim_args(inner: &str) -> (u8, Option<&str>, &str) {
     } else {
         (0u8, inner)
     };
-    // Look for top-level `FROM` keyword.
-    let b = rest.as_bytes();
-    let (mut i, mut depth, mut tok) = (0usize, 0usize, false);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' | b'#' | b'-' | b'/' => {
-                let n = skip_non_code(b, i, &mut tok);
-                i = if n > i { n } else { i + 1 };
+    let mut depth = 0usize;
+    for tok in SqlLexer::with_config(rest, LexConfig::new().with_unwrap_conditional_comments(true)) {
+        match tok.kind {
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => depth = depth.saturating_sub(1),
+            TokenKind::Word if depth == 0 && tok.slice(rest).eq_ignore_ascii_case("FROM") => {
+                let pat = rest[..tok.start].trim();
+                let src = rest[tok.end..].trim();
+                return (mode, (!pat.is_empty()).then_some(pat), src);
             }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ if depth == 0 && (b[i].is_ascii_alphabetic() || b[i] == b'_') => {
-                let st = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                if b[st..i].eq_ignore_ascii_case(b"FROM") {
-                    let pat = rest[..st].trim();
-                    let src = rest[i..].trim();
-                    return (mode, (!pat.is_empty()).then_some(pat), src);
-                }
-            }
-            _ => i += 1,
+            _ => {}
         }
     }
     (0, None, inner)
 }
 
 fn strip_trailing_from_dual(proj: &str) -> Option<&str> {
-    let b = proj.as_bytes();
-    let (mut i, mut depth, mut tok) = (0usize, 0usize, false);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' | b'#' | b'-' | b'/' => {
-                let n = skip_non_code(b, i, &mut tok);
-                i = if n > i { n } else { i + 1 };
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ if depth == 0 && (b[i].is_ascii_alphabetic() || b[i] == b'_') => {
-                let st = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
+    let mut depth = 0usize;
+    for tok in SqlLexer::with_config(proj, LexConfig::new().with_unwrap_conditional_comments(true)) {
+        match tok.kind {
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => depth = depth.saturating_sub(1),
+            TokenKind::Word if depth == 0 && tok.slice(proj).eq_ignore_ascii_case("FROM") => {
+                let (w_dual, after_dual) = next_tok(&proj[tok.end..]);
+                if ci(w_dual, "DUAL") && strip_trail(strip_comments(after_dual)).is_empty() {
+                    return Some(strip_trail(&proj[..tok.start]));
                 }
-                if b[st..i].eq_ignore_ascii_case(b"FROM") {
-                    let (w_dual, after_dual) = next_tok(&proj[i..]);
-                    if ci(w_dual, "DUAL") && strip_trail(strip_comments(after_dual)).is_empty() {
-                        return Some(strip_trail(&proj[..st]));
-                    }
-                    return None;
-                }
+                return None;
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     None
 }
 
 fn has_unquoted_colon_eq_or_into_var_ext(sql: &str, no_backslash_escapes: bool) -> bool {
-    let b = sql.as_bytes();
-    let (mut i, mut tok) = (0usize, false);
-    while i < b.len() {
-        if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-            let n = skip_non_code_ext(b, i, &mut tok, !no_backslash_escapes);
-            if n > i {
-                i = n;
-                continue;
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(no_backslash_escapes)
+        .with_unwrap_conditional_comments(true);
+    let mut lex = SqlLexer::with_config(sql, cfg);
+    while let Some(tok) = lex.next_token() {
+        match tok.kind {
+            TokenKind::Op(LexOp::Assign) => return true,
+            TokenKind::Word if tok.slice(sql).eq_ignore_ascii_case("INTO") => {
+                if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(LexPunct::At))) {
+                    return true;
+                }
             }
+            _ => {}
         }
-        if b[i] == b':' && b.get(i + 1) == Some(&b'=') {
-            return true;
-        }
-        if b[i].is_ascii_alphabetic() {
-            let st = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            if b[st..i].eq_ignore_ascii_case(b"INTO")
-                && strip_comments(&sql[i..]).starts_with('@')
-            {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
     }
     false
 }
@@ -3266,45 +3150,23 @@ fn classify_load_data(after: &str) -> Res<A> {
 }
 
 fn check_lexical_balance(s: &str, no_backslash_escapes: bool) -> Res<()> {
-    let b = s.as_bytes();
-    let bs = !no_backslash_escapes;
-    let (mut i, mut depth) = (0usize, 0i32);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = b[i];
-                i += 1;
-                let mut closed = false;
-                while i < b.len() {
-                    if bs && b[i] == b'\\' && q != b'`' {
-                        i = (i + 2).min(b.len());
-                    } else if b[i] == q && b.get(i + 1) == Some(&q) {
-                        i += 2;
-                    } else if b[i] == q {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                ensure!(closed, E::syntax("unterminated quoted literal in SQL"));
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(no_backslash_escapes)
+        .with_unwrap_conditional_comments(true);
+    let mut depth = 0i32;
+    for tok in SqlLexer::with_config(s, cfg) {
+        match tok.kind {
+            TokenKind::SingleQuoted { terminated: false }
+            | TokenKind::DoubleQuoted { terminated: false }
+            | TokenKind::BacktickIdent { terminated: false } => {
+                return Err(E::syntax("unterminated quoted literal in SQL"));
             }
-            b'#' | b'-' | b'/' => {
-                let mut d = false;
-                let n = skip_non_code_ext(b, i, &mut d, bs);
-                i = if n > i { n } else { i + 1 };
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => {
                 depth -= 1;
                 ensure!(depth >= 0, E::syntax("unmatched ')' in SQL"));
-                i += 1;
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     ensure!(depth == 0, E::syntax("unclosed '(' in SQL"));
@@ -3395,23 +3257,17 @@ fn parse_single_byte_sep(bytes: &[u8]) -> Res<Option<u8>> {
 }
 
 fn find_matching_paren(s: &str) -> Res<usize> {
-    let rb = s.as_bytes();
-    let (mut depth, mut tok, mut i) = (0usize, false, 0usize);
-    while i < rb.len() {
-        match rb[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code(rb, i, &mut tok),
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
+    let mut depth = 0usize;
+    for tok in SqlLexer::with_config(s, LexConfig::new().with_unwrap_conditional_comments(true)) {
+        match tok.kind {
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Ok(i);
+                    return Ok(tok.start);
                 }
-                i += 1;
             }
-            _ => i += 1,
+            _ => {}
         }
     }
     Err(E::syntax("unclosed '(' in LOAD DATA"))
@@ -3656,7 +3512,7 @@ pub(crate) fn substitute_load_set_expr(
     let (mut i, mut last, mut tok) = (0usize, 0usize, false);
     while i < b.len() {
         if matches!(b[i], b'\'' | b'"' | b'`' | b'#' | b'-' | b'/') {
-            let n = skip_non_code_ext(b, i, &mut tok, bs);
+            let n = skip_non_code_str(expr_sql, i, &mut tok, bs);
             if n > i {
                 i = n;
                 continue;
@@ -3671,7 +3527,7 @@ pub(crate) fn substitute_load_set_expr(
                 let mut j = i + 1;
                 if j < b.len() && matches!(b[j], b'`' | b'\'' | b'"') {
                     let mut d = false;
-                    j = skip_non_code_ext(b, j, &mut d, bs);
+                    j = skip_non_code_str(expr_sql, j, &mut d, bs);
                 } else {
                     while j < b.len()
                         && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'$'))
@@ -4000,137 +3856,136 @@ fn bytes_to_load_datum(bytes: Vec<u8>, is_latin1: bool) -> D {
 
 #[inline]
 fn scan_select_ext(after: &str, in_with: bool, bs: bool) -> (bool, bool, bool, bool) {
-    let b = after.as_bytes();
-    let (mut from, mut proxy, mut sess, mut wr, mut i, mut d, mut paren_depth) =
-        (false, false, false, false, 0, false, 0usize);
-    let nw = |x| next_ident(strip_comments(x));
-    while i < b.len() {
-        let c = b[i];
-        if c == b'(' {
-            paren_depth += 1;
-            i += 1;
-            continue;
-        }
-        if c == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == b'_' || c == b'`' {
-            let (word_slice, next_i, quoted) = if c == b'`' {
-                let end = skip_non_code_ext(b, i, &mut d, bs);
-                let inner = if end >= i + 2 && b[end - 1] == b'`' {
-                    &after[i + 1..end - 1]
-                } else {
-                    ""
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(!bs)
+        .with_unwrap_conditional_comments(true);
+    let mut lex = SqlLexer::with_config(after, cfg);
+    let (mut from, mut proxy, mut sess, mut wr, mut paren_depth) =
+        (false, false, false, false, 0usize);
+    while let Some(tok) = lex.next_token() {
+        match tok.kind {
+            TokenKind::Punct(LexPunct::LParen) => paren_depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => paren_depth = paren_depth.saturating_sub(1),
+            TokenKind::Punct(LexPunct::At) => proxy = true,
+            TokenKind::Word | TokenKind::BacktickIdent { .. } => {
+                let (word_slice, quoted) = match tok.kind {
+                    TokenKind::BacktickIdent { terminated: true } if tok.len() >= 2 => {
+                        (&after[tok.start + 1..tok.end - 1], true)
+                    }
+                    TokenKind::BacktickIdent { .. } => ("", true),
+                    _ => (tok.slice(after), false),
                 };
-                (inner, end, true)
-            } else {
-                let s = i;
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                (&after[s..i], i, false)
-            };
-            i = next_i;
-            let follows_paren = strip_comments(&after[i..]).starts_with('(');
-            let tok = word_slice.as_bytes();
-            if !quoted {
-                match (tok.len(), tok.first().copied().unwrap_or(0) | 0x20) {
-                    (4, b'f') if paren_depth == 0 && tok.eq_ignore_ascii_case(b"FROM") => {
-                        let (w_dual, after_dual) = nw(&after[i..]);
-                        let after_dual_tok = nw(after_dual).0;
-                        let only_dual = ci(w_dual, "DUAL")
-                            && (after_dual_tok.is_empty() || ci(after_dual_tok, "LIMIT"));
-                        if !only_dual {
-                            from = true;
+                let follows_paren = matches!(
+                    lex.peek().map(|t| t.kind),
+                    Some(TokenKind::Punct(LexPunct::LParen))
+                );
+                let tb = word_slice.as_bytes();
+                if !quoted {
+                    match (tb.len(), tb.first().copied().unwrap_or(0) | 0x20) {
+                        (4, b'f') if paren_depth == 0 && tb.eq_ignore_ascii_case(b"FROM") => {
+                            let (t1, t2) = lex.peek2();
+                            let only_dual = t1.is_some_and(|t| t.is_word_ci(after, "DUAL"))
+                                && match t2 {
+                                    None => true,
+                                    Some(t) => {
+                                        t.kind == TokenKind::Punct(LexPunct::Semi)
+                                            || t.is_word_ci(after, "LIMIT")
+                                    }
+                                };
+                            if !only_dual {
+                                from = true;
+                            }
+                            continue;
                         }
-                        continue;
+                        (12, b'c')
+                            if !follows_paren && tb.eq_ignore_ascii_case(b"CURRENT_USER") =>
+                        {
+                            proxy = true;
+                            continue;
+                        }
+                        (4, b'i') if tb.eq_ignore_ascii_case(b"INTO") => {
+                            wr = true;
+                            continue;
+                        }
+                        (4, b'd') if tb.eq_ignore_ascii_case(b"DROP") => {
+                            wr = true;
+                            continue;
+                        }
+                        (5, b'a') if tb.eq_ignore_ascii_case(b"ALTER") => {
+                            wr = true;
+                            continue;
+                        }
+                        (6, b'c') if tb.eq_ignore_ascii_case(b"CREATE") => {
+                            wr = true;
+                            continue;
+                        }
+                        (8, b't') if tb.eq_ignore_ascii_case(b"TRUNCATE") => {
+                            wr = true;
+                            continue;
+                        }
+                        (6, b'i' | b'u' | b'd')
+                            if !follows_paren
+                                && (in_with || !from)
+                                && (tb.eq_ignore_ascii_case(b"INSERT")
+                                    || tb.eq_ignore_ascii_case(b"UPDATE")
+                                    || tb.eq_ignore_ascii_case(b"DELETE")) =>
+                        {
+                            wr = true;
+                            continue;
+                        }
+                        (7, b'r')
+                            if !follows_paren
+                                && in_with
+                                && tb.eq_ignore_ascii_case(b"REPLACE") =>
+                        {
+                            wr = true;
+                            continue;
+                        }
+                        (3, b'f') if tb.eq_ignore_ascii_case(b"FOR") => {
+                            wr |= lex.peek().is_some_and(|t| {
+                                t.kind == TokenKind::Word
+                                    && eq_any(t.slice(after), &["UPDATE", "SHARE"])
+                            });
+                            continue;
+                        }
+                        (4, b'l') if tb.eq_ignore_ascii_case(b"LOCK") => {
+                            let mut la = lex;
+                            let w1 = la.next_token();
+                            let w2 = la.next_token();
+                            let w3 = la.next_token();
+                            wr |= w1.is_some_and(|t| t.is_word_ci(after, "IN"))
+                                && w2.is_some_and(|t| t.is_word_ci(after, "SHARE"))
+                                && w3.is_some_and(|t| t.is_word_ci(after, "MODE"));
+                            continue;
+                        }
+                        _ => {}
                     }
-                    (12, b'c') if !follows_paren && tok.eq_ignore_ascii_case(b"CURRENT_USER") => {
-                        proxy = true;
-                        continue;
-                    }
-                    (4, b'i') if tok.eq_ignore_ascii_case(b"INTO") => {
-                        wr = true;
-                        continue;
-                    }
-                    (4, b'd') if tok.eq_ignore_ascii_case(b"DROP") => {
-                        wr = true;
-                        continue;
-                    }
-                    (5, b'a') if tok.eq_ignore_ascii_case(b"ALTER") => {
-                        wr = true;
-                        continue;
-                    }
-                    (6, b'c') if tok.eq_ignore_ascii_case(b"CREATE") => {
-                        wr = true;
-                        continue;
-                    }
-                    (8, b't') if tok.eq_ignore_ascii_case(b"TRUNCATE") => {
-                        wr = true;
-                        continue;
-                    }
-                    (6, b'i' | b'u' | b'd')
-                        if !follows_paren
-                            && (in_with || !from)
-                            && (tok.eq_ignore_ascii_case(b"INSERT")
-                                || tok.eq_ignore_ascii_case(b"UPDATE")
-                                || tok.eq_ignore_ascii_case(b"DELETE")) =>
-                    {
-                        wr = true;
-                        continue;
-                    }
-                    (7, b'r')
-                        if !follows_paren && in_with && tok.eq_ignore_ascii_case(b"REPLACE") =>
-                    {
-                        wr = true;
-                        continue;
-                    }
-                    (3, b'f') if tok.eq_ignore_ascii_case(b"FOR") => {
-                        wr |= eq_any(nw(&after[i..]).0, &["UPDATE", "SHARE"]);
-                        continue;
-                    }
-                    (4, b'l') if tok.eq_ignore_ascii_case(b"LOCK") => {
-                        let (w1, r1) = nw(&after[i..]);
-                        let (w2, r2) = nw(r1);
-                        wr |= ci(w1, "IN") && ci(w2, "SHARE") && ci(nw(r2).0, "MODE");
-                        continue;
-                    }
-                    _ => {}
                 }
-            }
-            if tok.len() >= 4 && follows_paren {
-                if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"]) {
-                    (sess, wr) = (true, true);
-                } else if eq_any(word_slice, &["IS_FREE_LOCK", "IS_USED_LOCK", "FOUND_ROWS"]) {
-                    sess = true;
-                } else if ci(word_slice, "LAST_INSERT_ID") {
-                    let after_p = strip_comments(&after[i..])
-                        .strip_prefix('(')
-                        .map(strip_comments)
-                        .unwrap_or("");
-                    if after_p.starts_with(')') {
-                        (proxy, wr) = (true, true);
-                    } else {
-                        // `LAST_INSERT_ID(expr)` mutates session last_insert_id -> run upstream in session.
+                if tb.len() >= 4 && follows_paren {
+                    if eq_any(word_slice, &["GET_LOCK", "RELEASE_LOCK", "RELEASE_ALL_LOCKS"]) {
                         (sess, wr) = (true, true);
+                    } else if eq_any(word_slice, &["IS_FREE_LOCK", "IS_USED_LOCK", "FOUND_ROWS"]) {
+                        sess = true;
+                    } else if ci(word_slice, "LAST_INSERT_ID") {
+                        let (_, after_lp) = lex.peek2();
+                        if matches!(
+                            after_lp.map(|t| t.kind),
+                            Some(TokenKind::Punct(LexPunct::RParen))
+                        ) {
+                            (proxy, wr) = (true, true);
+                        } else {
+                            // `LAST_INSERT_ID(expr)` mutates session last_insert_id -> run upstream in session.
+                            (sess, wr) = (true, true);
+                        }
+                    } else if LFN
+                        .split('|')
+                        .any(|k| k.len() == word_slice.len() && ci(k, word_slice))
+                    {
+                        proxy = true;
                     }
-                } else if LFN
-                    .split('|')
-                    .any(|k| k.len() == word_slice.len() && ci(k, word_slice))
-                {
-                    proxy = true;
                 }
             }
-        } else if c == b'@' {
-            (proxy, i) = (true, i + 1);
-        } else if matches!(c, b'\'' | b'"' | b'#' | b'-' | b'/') {
-            let n = skip_non_code_ext(b, i, &mut d, bs);
-            i = if n > i { n } else { i + 1 };
-        } else {
-            i += 1;
+            _ => {}
         }
     }
     (from, proxy, sess, wr)
@@ -4140,26 +3995,45 @@ fn scan_top(s: &str, f: impl FnMut(usize, u8) -> bool) {
     scan_top_ext(s, true, f);
 }
 fn scan_top_ext(s: &str, bs: bool, mut f: impl FnMut(usize, u8) -> bool) {
-    let (b, mut i, mut d, mut t) = (s.as_bytes(), 0, 0usize, false);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code_ext(b, i, &mut t, bs),
-            b'#' | b'-' | b'/' => {
-                let n = skip_non_code_ext(b, i, &mut t, bs);
-                if n > i {
-                    i = n;
-                } else {
-                    if d == 0 && f(i, b[i]) {
-                        return;
-                    }
-                    i += 1;
+    let b = s.as_bytes();
+    let cfg = LexConfig::new()
+        .with_no_backslash_escapes(!bs)
+        .with_unwrap_conditional_comments(true)
+        .with_emit_comments(true);
+    let mut depth = 0usize;
+    let mut prev_end = 0usize;
+    for tok in SqlLexer::with_config(s, cfg) {
+        if depth == 0 {
+            for (j, &c) in b[prev_end..tok.start].iter().enumerate() {
+                if c.is_ascii_whitespace() && f(prev_end + j, c) {
+                    return;
                 }
             }
-            b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
-            b'(' => (d, i) = (d + 1, i + 1),
-            b')' => (d, i) = (d.saturating_sub(1), i + 1),
-            c if d == 0 && f(i, c) => return,
-            _ => i += 1,
+        }
+        prev_end = tok.end;
+        match tok.kind {
+            TokenKind::LineComment
+            | TokenKind::BlockComment { .. }
+            | TokenKind::SingleQuoted { .. }
+            | TokenKind::DoubleQuoted { .. }
+            | TokenKind::BacktickIdent { .. } => {}
+            TokenKind::Punct(LexPunct::LParen) => depth += 1,
+            TokenKind::Punct(LexPunct::RParen) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                for (j, &c) in b[tok.start..tok.end].iter().enumerate() {
+                    if f(tok.start + j, c) {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        for (j, &c) in b[prev_end..].iter().enumerate() {
+            if c.is_ascii_whitespace() && f(prev_end + j, c) {
+                return;
+            }
         }
     }
 }
@@ -4284,171 +4158,59 @@ fn next_quoted_or_ident(s: &str) -> (&str, &str) {
         return ("", "");
     }
     if matches!(b[0], b'\'' | b'"' | b'`') {
-        let mut d = false;
-        let end = skip_non_code(b, 0, &mut d);
+        let (end, _) = sql_lex::scan_quoted(t, 0, b[0], false);
         (&t[..end], &t[end..])
     } else {
         next_ident(t)
     }
 }
-/// Find the closing `*/` of a conditional comment while skipping quoted string/identifier
-/// literals so `/*!80000 SELECT '*/' */ INSERT ...` cannot truncate early inside a string.
-fn find_comment_close_quote_aware_ext(s: &str, bs: bool) -> Option<usize> {
-    let b = s.as_bytes();
-    let (mut i, mut d) = (0usize, false);
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' => i = skip_non_code_ext(b, i, &mut d, bs),
-            b'*' if b.get(i + 1) == Some(&b'/') => return Some(i),
-            _ => i += 1,
-        }
-    }
-    None
-}
-fn strip_plain_comments(s: &str) -> &str {
-    let mut s = s.trim_ascii_start();
-    while !s.is_empty() && !s.starts_with("/*!") && !matches!(s.as_bytes()[0], b'\'' | b'"' | b'`')
-    {
-        let mut had_tok = false;
-        let n = skip_non_code(s.as_bytes(), 0, &mut had_tok);
-        if n == 0 || had_tok {
-            break;
-        }
-        s = s[n..].trim_ascii_start();
-    }
-    s
-}
 fn strip_lead(sql: &str) -> Cow<'_, str> {
     strip_lead_ext(sql, true)
 }
 fn strip_lead_ext(sql: &str, bs: bool) -> Cow<'_, str> {
-    let mut s = strip_plain_comments(sql);
-    if !s.starts_with("/*!") {
-        return Cow::Borrowed(s);
-    }
-    loop {
-        s = strip_plain_comments(s);
-        let Some(after_open) = s.strip_prefix("/*!") else {
-            return Cow::Borrowed(s);
-        };
-        let Some(close_rel) = find_comment_close_quote_aware_ext(after_open, bs) else {
-            // Unclosed leading conditional comment: unwrap opener so tokens remain visible.
-            let (d, _) = cond_ver_enabled(after_open.as_bytes());
-            return Cow::Borrowed(after_open[d..].trim_ascii_start());
-        };
-        let inner = &after_open[..close_rel];
-        let rest = &after_open[close_rel + 2..];
-        let (d, _) = cond_ver_enabled(inner.as_bytes());
-        let body = inner[d..].trim();
-        let tail = rest.trim_ascii_start();
-        if tail.is_empty() || tail == ";" {
-            s = body;
-            continue;
-        }
-        // Partial leading conditional comment (e.g. `/*!40101 COMMIT */ AND CHAIN`):
-        // unwrap the prefix and preserve trailing SQL tokens.
-        let mut combined = String::with_capacity(body.len() + 1 + tail.len());
-        combined.push_str(body);
-        combined.push(' ');
-        combined.push_str(tail);
-        return Cow::Owned(combined);
-    }
+    sql_lex::strip_leading_comments(sql, !bs)
 }
 fn strip_trail(s: &str) -> &str {
-    let (b, mut i, mut end, mut d) = (s.as_bytes(), 0, 0, false);
-    while i < b.len() {
-        match b[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'\'' | b'"' | b'`' => {
-                i = skip_non_code(b, i, &mut d);
-                end = i;
-            }
-            b'*' if b.get(i + 1) == Some(&b'/') => i += 2,
-            b'#' | b'-' | b'/' => {
-                let mut had_tok = false;
-                let n = skip_non_code(b, i, &mut had_tok);
-                if n > i && !had_tok {
-                    i = n;
-                } else {
-                    i += 1;
-                    end = i;
-                }
-            }
-            _ => {
-                i += 1;
-                end = i;
-            }
+    let cfg = LexConfig::new()
+        .with_unwrap_conditional_comments(true)
+        .with_emit_comments(true);
+    let mut end = 0usize;
+    for tok in SqlLexer::with_config(s, cfg) {
+        if !matches!(
+            tok.kind,
+            TokenKind::LineComment | TokenKind::BlockComment { terminated: true }
+        ) {
+            end = tok.end;
         }
     }
     &s[..end]
 }
 fn strip_comments(s: &str) -> &str {
-    let mut s = s.trim_ascii_start();
-    while !s.is_empty() && !matches!(s.as_bytes()[0], b'\'' | b'"' | b'`') {
-        if let Some(after) = s.strip_prefix("/*!") {
-            let (d, _) = cond_ver_enabled(after.as_bytes());
-            s = after[d..].trim_ascii_start();
-            continue;
-        }
-        if let Some(after) = s.strip_prefix("*/") {
-            s = after.trim_ascii_start();
-            continue;
-        }
-        let mut had_tok = false;
-        let n = skip_non_code(s.as_bytes(), 0, &mut had_tok);
-        if n == 0 || had_tok {
-            break;
-        }
-        s = s[n..].trim_ascii_start();
-    }
-    s
+    let cfg = LexConfig::new().with_unwrap_conditional_comments(true);
+    &s[sql_lex::skip_ws_and_comments(s, 0, cfg)..]
 }
-fn skip_non_code(b: &[u8], i: usize, tok: &mut bool) -> usize {
-    skip_non_code_ext(b, i, tok, true)
-}
-
-fn skip_non_code_ext(b: &[u8], mut i: usize, tok: &mut bool, backslash_escapes: bool) -> usize {
-    let eol = || {
-        b[i..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map_or(b.len(), |k| i + k)
-    };
+fn skip_non_code_str(sql: &str, i: usize, tok: &mut bool, backslash_escapes: bool) -> usize {
+    let b = sql.as_bytes();
     match b[i] {
-        b'\'' | b'"' | b'`' => {
-            let q = b[i];
-            (*tok, i) = (true, i + 1);
-            while i < b.len() {
-                if backslash_escapes && b[i] == b'\\' && q != b'`' {
-                    i = (i + 2).min(b.len());
-                } else if b[i] == q && b.get(i + 1) == Some(&q) {
-                    i += 2;
-                } else if b[i] == q {
-                    return i + 1;
-                } else {
-                    i += 1;
-                }
-            }
-            i
+        q @ (b'\'' | b'"' | b'`') => {
+            *tok = true;
+            sql_lex::scan_quoted(sql, i, q, !backslash_escapes).0
         }
-        b'#' => eol(),
-        b'-' if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c <= b' ') => eol(),
         b'/' if b.get(i + 1) == Some(&b'*') => {
-            if b.get(i + 2) == Some(&b'!') {
-                let (d, enabled) = cond_ver_enabled(&b[i + 3..]);
+            if let Some(pfx) = sql_lex::conditional_comment_prefix_len(&sql[i..]) {
+                let (_, enabled) = cond_ver_enabled(&b[i + 3..]);
                 if enabled {
                     *tok = true;
-                    return i + 3 + d;
+                    return i + pfx;
                 }
             }
-            match b[i + 2..].windows(2).position(|w| w == b"*/") {
-                Some(k) => i + k + 4,
-                None => {
-                    *tok = true;
-                    b.len()
-                }
+            let (end, terminated) = sql_lex::scan_comment(sql, i).unwrap();
+            if !terminated {
+                *tok = true;
             }
+            end
         }
+        b'#' | b'-' => sql_lex::scan_comment(sql, i).map_or(i, |(end, _)| end),
         _ => i,
     }
 }

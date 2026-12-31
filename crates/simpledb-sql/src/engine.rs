@@ -568,6 +568,11 @@ impl SqlEngine {
     }; @f pub async fn describe_prepared_sql_with_tx(
         tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>, tx_id: Option<TxId>
     ) -> DbResult<(usize, Vec<ColumnMeta>)> => {
+        let d = self.describe_prepared_sql_full(tenant, db, sql, session_id, tx_id).await?;
+        Ok((d.param_count, d.columns))
+    }; @f pub async fn describe_prepared_sql_full(
+        tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>, tx_id: Option<TxId>
+    ) -> DbResult<crate::describe::PreparedSqlDescription> => {
         let fut = crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, tx_id);
         match session_id {
             Some(sid) => self.sessions.scope_readonly(tenant, sid, fut).await,
@@ -1643,19 +1648,10 @@ impl SqlEngine {
 /// `UPDATE ... SET/WHERE ...`, `DELETE ... WHERE ...`) so literal OLTP workloads hit
 /// `TLS_PLAN_CACHE`, Moka plan cache, and `FastReadTemplate`'s resolved schema cache.
 fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
+    use simpledb_common::sql_lex::{LexConfig, Op, Punct, SqlLexer, TokenKind};
+
     if sql.is_empty() || sql.len() > 2048 {
         return None;
-    }
-    let bytes = sql.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b'?' | b'$' | b';' | b'#' | b'\\' | b'"') {
-            return None;
-        }
-        if (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
-            || (b == b'/' && bytes.get(i + 1) == Some(&b'*'))
-        {
-            return None;
-        }
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -1664,12 +1660,20 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
         Update,
         Delete,
     }
-    let trimmed = sql.trim_start();
-    let kw_end = trimmed
-        .bytes()
-        .position(|b| !b.is_ascii_alphabetic())
-        .unwrap_or(trimmed.len());
-    let head = &trimmed[..kw_end];
+    const BAIL_KW: &[&str] = &[
+        "CAST", "CONVERT", "INTERVAL", "COLLATE", "BINARY", "JSON", "DATE", "TIME",
+        "TIMESTAMP", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "EXCEPT",
+        "JOIN", "STRAIGHT_JOIN", "LATERAL", "MATCH", "AGAINST", "MEMBER",
+        "RETURNING", "DUPLICATE", "WINDOW", "OVER", "FETCH",
+    ];
+
+    let bytes = sql.as_bytes();
+    let mut lexer = SqlLexer::with_config(sql, LexConfig::new().with_emit_comments(true));
+    let first = lexer.next_token()?;
+    if first.kind != TokenKind::Word {
+        return None;
+    }
+    let head = first.slice(sql);
     let mode = if head.eq_ignore_ascii_case("SELECT") {
         Mode::Select
     } else if head.eq_ignore_ascii_case("INSERT") {
@@ -1682,158 +1686,189 @@ fn normalize_oltp_literals(sql: &str) -> Option<(String, Vec<Datum>)> {
         return None;
     };
 
-    // Scan tokens cleanly once: bail on keywords that change literal typing/semantics
-    // or require exact AST structure (e.g. GROUP/ORDER ordinals, CAST, DATE/TIMESTAMP,
-    // JSON, ON DUPLICATE KEY, subqueries/joins).
     let mut out = String::with_capacity(sql.len());
+    out.push_str(&sql[..first.end]);
+    let mut last_end = first.end;
     let mut params = Vec::new();
-    let mut i = 0usize;
     let mut active = false;
     let mut stopped = false;
     let mut can_param = false;
-    let mut prev_ident_char = false;
+    let mut prev_word_end: Option<usize> = Some(first.end);
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            out.push(b as char);
-            prev_ident_char = false;
-            i += 1;
-            continue;
-        }
-        // Single-quoted string literal
-        if b == b'\'' {
-            if prev_ident_char {
-                // Typed/prefixed literal like X'...', b'...', N'...', _utf8mb4'...'
-                return None;
-            }
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() && bytes[j] != b'\'' {
-                j += 1;
-            }
-            if j >= bytes.len() || bytes.get(j + 1) == Some(&b'\'') {
-                // Unterminated or escaped '' quote: leave untouched by bailing out.
-                return None;
-            }
-            // MySQL adjacent string literal concatenation (`'foo' 'bar'`): bail out so parser concatenates them.
-            let mut k = j + 1;
-            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if bytes.get(k) == Some(&b'\'') {
-                return None;
-            }
-            if active && !stopped && can_param {
-                out.push('?');
-                params.push(Datum::String(sql[start..j].to_owned()));
-                can_param = false;
-            } else {
-                out.push_str(&sql[i..=j]);
-                can_param = false;
-            }
-            prev_ident_char = false;
-            i = j + 1;
-            continue;
-        }
-        // Backtick-quoted identifier
-        if b == b'`' {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    if bytes.get(j + 1) == Some(&b'`') {
-                        j += 2;
-                        continue;
-                    }
-                    break;
+    while let Some(tok) = lexer.next_token() {
+        out.push_str(&sql[last_end..tok.start]);
+        match tok.kind {
+            // Conservatively bail on comments, placeholders, semicolons, double quotes, `$`, `\`, or unterminated tokens.
+            TokenKind::LineComment
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Placeholder
+            | TokenKind::DoubleQuoted { .. }
+            | TokenKind::SingleQuoted { terminated: false }
+            | TokenKind::BacktickIdent { terminated: false }
+            | TokenKind::Punct(Punct::Semi | Punct::Dollar)
+            | TokenKind::Other => return None,
+
+            TokenKind::SingleQuoted { terminated: true } => {
+                // Reject typed/prefixed literal like X'...', b'...', N'...', _utf8mb4'...'
+                if prev_word_end == Some(tok.start) {
+                    return None;
                 }
-                j += 1;
+                let inner = &sql[tok.start + 1..tok.end - 1];
+                // Conservatively bail on backslash escapes or doubled '' quotes.
+                if inner.bytes().any(|c| c == b'\\' || c == b'\'') {
+                    return None;
+                }
+                // MySQL adjacent string literal concatenation (`'foo' 'bar'`): bail out.
+                if matches!(
+                    lexer.peek().map(|t| t.kind),
+                    Some(TokenKind::SingleQuoted { .. })
+                ) {
+                    return None;
+                }
+                if active && !stopped && can_param {
+                    out.push('?');
+                    params.push(Datum::String(inner.to_owned()));
+                } else {
+                    out.push_str(tok.slice(sql));
+                }
+                can_param = false;
+                prev_word_end = None;
+                last_end = tok.end;
             }
-            if j >= bytes.len() {
-                return None;
+
+            TokenKind::BacktickIdent { terminated: true } => {
+                out.push_str(tok.slice(sql));
+                can_param = false;
+                prev_word_end = None;
+                last_end = tok.end;
             }
-            out.push_str(&sql[i..=j]);
-            can_param = false;
-            prev_ident_char = false;
-            i = j + 1;
-            continue;
-        }
-        // Plain integer literal (with optional leading '-') in parameterizable position
-        let neg_num = b == b'-'
-            && active
-            && !stopped
-            && can_param
-            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
-        if (b.is_ascii_digit() || neg_num) && active && !stopped && can_param {
-            let mut j = if neg_num { i + 1 } else { i };
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let next = bytes.get(j).copied();
-            if next.is_some_and(|c| {
-                matches!(c, b'.' | b'e' | b'E' | b'x' | b'X') || c.is_ascii_alphanumeric() || c == b'_'
-            }) {
-                // Float, scientific notation, hex, or identifier suffix: keep raw SQL.
-                return None;
-            }
-            let num_str = &sql[i..j];
-            if num_str.len() > 19 {
-                return None;
-            }
-            let val = num_str.parse::<i64>().ok()?;
-            out.push('?');
-            params.push(Datum::Int64(val));
-            can_param = false;
-            prev_ident_char = false;
-            i = j;
-            continue;
-        }
-        // Identifier or SQL keyword
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let word = &sql[start..j];
-            const BAIL_KW: &[&str] = &[
-                "CAST", "CONVERT", "INTERVAL", "COLLATE", "BINARY", "JSON", "DATE", "TIME",
-                "TIMESTAMP", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "EXCEPT",
-                "JOIN", "STRAIGHT_JOIN", "LATERAL", "MATCH", "AGAINST", "MEMBER",
-                "RETURNING", "DUPLICATE", "WINDOW", "OVER", "FETCH",
-            ];
-            let is_json_fn = word.len() > 5 && word[..5].eq_ignore_ascii_case("JSON_");
-            if is_json_fn
-                || BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
-                || (word.eq_ignore_ascii_case("SELECT") && start > 0)
-                || (word.eq_ignore_ascii_case("INTO") && mode != Mode::Insert)
+
+            TokenKind::Op(Op::Minus)
+                if active
+                    && !stopped
+                    && can_param
+                    && lexer
+                        .peek()
+                        .is_some_and(|n| n.kind == TokenKind::Number && n.start == tok.end) =>
             {
-                return None;
-            }
-            match mode {
-                Mode::Select | Mode::Delete if !active && word.eq_ignore_ascii_case("WHERE") => { active = true; can_param = false; }
-                Mode::Insert if !active && word.eq_ignore_ascii_case("VALUES") => { active = true; can_param = false; }
-                Mode::Update if !active && word.eq_ignore_ascii_case("SET") => { active = true; can_param = false; }
-                _ if active && ["LIMIT", "OFFSET", "FOR", "LOCK"].iter().any(|k| word.eq_ignore_ascii_case(k)) => {
-                    stopped = true; can_param = false;
+                let num = lexer.next_token().unwrap();
+                let digits = num.slice(sql);
+                if !digits.bytes().all(|c| c.is_ascii_digit())
+                    || bytes.get(num.end).is_some_and(|&c| {
+                        c == b'.' || c.is_ascii_alphanumeric() || c == b'_'
+                    })
+                {
+                    return None;
                 }
-                _ if active && !stopped && (word.eq_ignore_ascii_case("BETWEEN") || word.eq_ignore_ascii_case("AND")) => {
-                    can_param = true;
+                let full = &sql[tok.start..num.end];
+                if full.len() > 19 {
+                    return None;
                 }
-                _ => { can_param = false; }
+                let val = full.parse::<i64>().ok()?;
+                out.push('?');
+                params.push(Datum::Int64(val));
+                can_param = false;
+                prev_word_end = None;
+                last_end = num.end;
             }
-            out.push_str(word);
-            prev_ident_char = true;
-            i = j;
-            continue;
+
+            TokenKind::Number if active && !stopped && can_param => {
+                let num_str = tok.slice(sql);
+                if !num_str.bytes().all(|c| c.is_ascii_digit())
+                    || bytes.get(tok.end).is_some_and(|&c| {
+                        c == b'.' || c.is_ascii_alphanumeric() || c == b'_'
+                    })
+                {
+                    return None;
+                }
+                if num_str.len() > 19 {
+                    return None;
+                }
+                let val = num_str.parse::<i64>().ok()?;
+                out.push('?');
+                params.push(Datum::Int64(val));
+                can_param = false;
+                prev_word_end = None;
+                last_end = tok.end;
+            }
+
+            TokenKind::Number => {
+                out.push_str(tok.slice(sql));
+                can_param = false;
+                prev_word_end = None;
+                last_end = tok.end;
+            }
+
+            TokenKind::Word => {
+                let word = tok.slice(sql);
+                let is_json_fn = word.len() > 5 && word[..5].eq_ignore_ascii_case("JSON_");
+                if is_json_fn
+                    || BAIL_KW.iter().any(|k| word.eq_ignore_ascii_case(k))
+                    || word.eq_ignore_ascii_case("SELECT")
+                    || (word.eq_ignore_ascii_case("INTO") && mode != Mode::Insert)
+                {
+                    return None;
+                }
+                match mode {
+                    Mode::Select | Mode::Delete
+                        if !active && word.eq_ignore_ascii_case("WHERE") =>
+                    {
+                        active = true;
+                        can_param = false;
+                    }
+                    Mode::Insert if !active && word.eq_ignore_ascii_case("VALUES") => {
+                        active = true;
+                        can_param = false;
+                    }
+                    Mode::Update if !active && word.eq_ignore_ascii_case("SET") => {
+                        active = true;
+                        can_param = false;
+                    }
+                    _ if active
+                        && ["LIMIT", "OFFSET", "FOR", "LOCK"]
+                            .iter()
+                            .any(|k| word.eq_ignore_ascii_case(k)) =>
+                    {
+                        stopped = true;
+                        can_param = false;
+                    }
+                    _ if active
+                        && !stopped
+                        && (word.eq_ignore_ascii_case("BETWEEN")
+                            || word.eq_ignore_ascii_case("AND")) =>
+                    {
+                        can_param = true;
+                    }
+                    _ => {
+                        can_param = false;
+                    }
+                }
+                out.push_str(word);
+                prev_word_end = Some(tok.end);
+                last_end = tok.end;
+            }
+
+            TokenKind::Op(op) => {
+                out.push_str(tok.slice(sql));
+                can_param = active
+                    && !stopped
+                    && matches!(
+                        op,
+                        Op::Eq | Op::Neq | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::NullSafeEq
+                    );
+                prev_word_end = None;
+                last_end = tok.end;
+            }
+
+            TokenKind::Punct(p) => {
+                out.push_str(tok.slice(sql));
+                can_param = active && !stopped && matches!(p, Punct::LParen | Punct::Comma);
+                prev_word_end = None;
+                last_end = tok.end;
+            }
         }
-        // Punctuation / operators
-        let ch = sql[i..].chars().next()?;
-        out.push(ch);
-        can_param = active && !stopped && matches!(b, b'=' | b'(' | b',' | b'<' | b'>');
-        prev_ident_char = false;
-        i += ch.len_utf8();
     }
+    out.push_str(&sql[last_end..]);
     if params.is_empty() {
         return None;
     }

@@ -1258,210 +1258,109 @@ pub(crate) struct FastBatchInsert {
     pub(crate) rows: Vec<Vec<D>>,
 }
 
-/// Fast byte-level parser for plain multi-row literal `INSERT INTO ... VALUES (...), (...)`
+/// Fast zero-alloc lexer parser for plain multi-row literal `INSERT INTO ... VALUES (...), (...)`
 /// (>= 2 rows) that bypasses `sqlparser` AST construction and Moka plan cache churn.
 /// Conservatively returns `None` on any syntax outside plain literals (placeholders, comments,
 /// backslash escapes, expressions, subqueries, `ON DUPLICATE`, `RETURNING`, multiple statements).
 pub(crate) fn try_parse_fast_batch_insert(sql: &str) -> Option<FastBatchInsert> {
-    let b = sql.as_bytes();
-    let n = b.len();
-    let mut i = 0usize;
-    let skip_ws = |i: &mut usize| {
-        while *i < n && b[*i].is_ascii_whitespace() {
-            *i += 1;
-        }
+    use simpledb_common::sql_lex::{LexConfig, Op, Punct, SqlLexer, TokenKind, unquote_single};
+
+    let bytes = sql.as_bytes();
+    let mut lexer = SqlLexer::with_config(sql, LexConfig::new().with_emit_comments(true));
+    let expect_kw = |lex: &mut SqlLexer<'_>, kw: &str| -> bool {
+        lex.next_token().is_some_and(|t| t.is_word_ci(sql, kw))
     };
-    let match_kw = |i: &mut usize, kw: &[u8]| -> bool {
-        skip_ws(i);
-        if *i + kw.len() > n {
-            return false;
-        }
-        if !b[*i..*i + kw.len()].eq_ignore_ascii_case(kw) {
-            return false;
-        }
-        let end = *i + kw.len();
-        if end < n && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
-            return false;
-        }
-        *i = end;
-        true
-    };
-    let parse_ident = |i: &mut usize| -> Option<String> {
-        skip_ws(i);
-        if *i >= n {
-            return None;
-        }
-        if b[*i] == b'`' {
-            *i += 1;
-            let start = *i;
-            while *i < n && b[*i] != b'`' {
-                *i += 1;
+    let parse_ident = |lex: &mut SqlLexer<'_>| -> Option<String> {
+        let tok = lex.next_token()?;
+        match tok.kind {
+            TokenKind::BacktickIdent { terminated: true } => {
+                let inner = &sql[tok.start + 1..tok.end - 1];
+                if inner.is_empty() || inner.contains('`') {
+                    return None; // empty or escaped backtick -> fallback
+                }
+                Some(inner.to_owned())
             }
-            if *i >= n || *i == start {
-                return None;
+            TokenKind::Word => {
+                let s = tok.slice(sql);
+                let first = s.as_bytes().first().copied()?;
+                if !(first.is_ascii_alphabetic() || first == b'_')
+                    || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    return None;
+                }
+                Some(s.to_owned())
             }
-            let s = std::str::from_utf8(&b[start..*i]).ok()?.to_owned();
-            *i += 1;
-            if *i < n && b[*i] == b'`' {
-                return None; // escaped backtick -> fallback
-            }
-            Some(s)
-        } else if b[*i].is_ascii_alphabetic() || b[*i] == b'_' {
-            let start = *i;
-            *i += 1;
-            while *i < n && (b[*i].is_ascii_alphanumeric() || b[*i] == b'_') {
-                *i += 1;
-            }
-            Some(std::str::from_utf8(&b[start..*i]).ok()?.to_owned())
-        } else {
-            None
+            _ => None,
         }
     };
 
-    if !match_kw(&mut i, b"INSERT") || !match_kw(&mut i, b"INTO") {
+    if !expect_kw(&mut lexer, "INSERT") || !expect_kw(&mut lexer, "INTO") {
         return None;
     }
-    let first = parse_ident(&mut i)?;
-    skip_ws(&mut i);
-    let (db, table) = if i < n && b[i] == b'.' {
-        i += 1;
-        (Some(first), parse_ident(&mut i)?)
+    let first = parse_ident(&mut lexer)?;
+    let (db, table) = if matches!(lexer.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Dot))) {
+        let _ = lexer.next_token();
+        (Some(first), parse_ident(&mut lexer)?)
     } else {
         (None, first)
     };
-    skip_ws(&mut i);
     let mut columns = Vec::new();
-    if i < n && b[i] == b'(' {
-        i += 1;
+    if matches!(
+        lexer.peek().map(|t| t.kind),
+        Some(TokenKind::Punct(Punct::LParen))
+    ) {
+        let _ = lexer.next_token();
         loop {
-            columns.push(parse_ident(&mut i)?);
-            skip_ws(&mut i);
-            if i < n && b[i] == b',' {
-                i += 1;
-                continue;
+            columns.push(parse_ident(&mut lexer)?);
+            match lexer.next_token()?.kind {
+                TokenKind::Punct(Punct::Comma) => continue,
+                TokenKind::Punct(Punct::RParen) => break,
+                _ => return None,
             }
-            if i < n && b[i] == b')' {
-                i += 1;
-                break;
-            }
-            return None;
         }
     }
-    if !match_kw(&mut i, b"VALUES") {
+    if !expect_kw(&mut lexer, "VALUES") {
         return None;
     }
 
     let mut rows: Vec<Vec<D>> = Vec::with_capacity(64);
     let mut expected_cols: Option<usize> = None;
     loop {
-        skip_ws(&mut i);
-        if i >= n || b[i] != b'(' {
+        if !matches!(
+            lexer.next_token().map(|t| t.kind),
+            Some(TokenKind::Punct(Punct::LParen))
+        ) {
             return None;
         }
-        i += 1;
+        if rows.len() >= 4096 {
+            return None;
+        }
         let mut row = Vec::with_capacity(expected_cols.unwrap_or(8));
         loop {
-            skip_ws(&mut i);
-            if i >= n {
-                return None;
-            }
-            let datum = match b[i] {
-                b'\'' => {
-                    i += 1;
-                    let start = i;
-                    let mut owned: Option<String> = None;
-                    let mut seg_start = start;
-                    while i < n {
-                        let ch = b[i];
-                        if ch == b'\\' {
-                            return None; // conservative fallback on backslash escape
-                        }
-                        if ch == b'\'' {
-                            if i + 1 < n && b[i + 1] == b'\'' {
-                                let buf = owned.get_or_insert_with(String::new);
-                                buf.push_str(std::str::from_utf8(&b[seg_start..i]).ok()?);
-                                buf.push('\'');
-                                i += 2;
-                                seg_start = i;
-                                continue;
-                            }
-                            let val = match owned {
-                                Some(mut buf) => {
-                                    buf.push_str(std::str::from_utf8(&b[seg_start..i]).ok()?);
-                                    buf
-                                }
-                                None => std::str::from_utf8(&b[start..i]).ok()?.to_owned(),
-                            };
-                            i += 1;
-                            owned = Some(val);
-                            break;
-                        }
-                        i += 1;
+            let tok = lexer.next_token()?;
+            let datum = match tok.kind {
+                TokenKind::SingleQuoted { terminated: true } => {
+                    let inner = &sql[tok.start + 1..tok.end - 1];
+                    if inner.as_bytes().contains(&b'\\') {
+                        return None; // conservative fallback on backslash escape
                     }
-                    D::String(owned?)
+                    D::String(unquote_single(tok.slice(sql), true)?.into_owned())
                 }
-                b'-' | b'0'..=b'9' => {
-                    let start = i;
-                    if b[i] == b'-' {
-                        i += 1;
-                        if i >= n || !b[i].is_ascii_digit() {
-                            return None;
-                        }
-                    }
-                    while i < n && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    let mut has_dot = false;
-                    let mut has_exp = false;
-                    if i < n && b[i] == b'.' {
-                        has_dot = true;
-                        i += 1;
-                        if i >= n || !b[i].is_ascii_digit() {
-                            return None;
-                        }
-                        while i < n && b[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                    }
-                    if i < n && (b[i] == b'e' || b[i] == b'E') {
-                        has_exp = true;
-                        i += 1;
-                        if i < n && (b[i] == b'+' || b[i] == b'-') {
-                            i += 1;
-                        }
-                        if i >= n || !b[i].is_ascii_digit() {
-                            return None;
-                        }
-                        while i < n && b[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                    }
-                    let num_s = std::str::from_utf8(&b[start..i]).ok()?;
-                    if has_exp {
-                        let f = num_s.parse::<f64>().ok()?;
-                        if !f.is_finite() {
-                            return None;
-                        }
-                        D::Float64(f)
-                    } else if !has_dot && let Ok(v) = num_s.parse::<i64>() {
-                        D::Int64(v)
-                    } else if let Ok(d) = rust_decimal::Decimal::from_str_exact(num_s) {
-                        D::Decimal(d)
-                    } else {
+                TokenKind::Op(Op::Minus) => {
+                    let num = lexer.next_token()?;
+                    if num.kind != TokenKind::Number || num.start != tok.end {
                         return None;
                     }
+                    parse_fast_batch_number(sql, bytes, tok.start, num.end)?
                 }
-                c if c.is_ascii_alphabetic() => {
-                    let start = i;
-                    while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                        i += 1;
-                    }
-                    let word = &b[start..i];
-                    if word.eq_ignore_ascii_case(b"NULL") {
+                TokenKind::Number => parse_fast_batch_number(sql, bytes, tok.start, tok.end)?,
+                TokenKind::Word => {
+                    let w = tok.slice(sql);
+                    if w.eq_ignore_ascii_case("NULL") {
                         D::Null
-                    } else if word.eq_ignore_ascii_case(b"TRUE") {
+                    } else if w.eq_ignore_ascii_case("TRUE") {
                         D::Bool(true)
-                    } else if word.eq_ignore_ascii_case(b"FALSE") {
+                    } else if w.eq_ignore_ascii_case("FALSE") {
                         D::Bool(false)
                     } else {
                         return None;
@@ -1470,16 +1369,11 @@ pub(crate) fn try_parse_fast_batch_insert(sql: &str) -> Option<FastBatchInsert> 
                 _ => return None,
             };
             row.push(datum);
-            skip_ws(&mut i);
-            if i < n && b[i] == b',' {
-                i += 1;
-                continue;
+            match lexer.next_token()?.kind {
+                TokenKind::Punct(Punct::Comma) => continue,
+                TokenKind::Punct(Punct::RParen) => break,
+                _ => return None,
             }
-            if i < n && b[i] == b')' {
-                i += 1;
-                break;
-            }
-            return None;
         }
         if row.is_empty() {
             return None;
@@ -1490,9 +1384,11 @@ pub(crate) fn try_parse_fast_batch_insert(sql: &str) -> Option<FastBatchInsert> 
             _ => {}
         }
         rows.push(row);
-        skip_ws(&mut i);
-        if i < n && b[i] == b',' {
-            i += 1;
+        if matches!(
+            lexer.peek().map(|t| t.kind),
+            Some(TokenKind::Punct(Punct::Comma))
+        ) {
+            let _ = lexer.next_token();
             continue;
         }
         break;
@@ -1500,15 +1396,46 @@ pub(crate) fn try_parse_fast_batch_insert(sql: &str) -> Option<FastBatchInsert> 
     if rows.len() < 2 {
         return None;
     }
-    skip_ws(&mut i);
-    if i < n && b[i] == b';' {
-        i += 1;
-        skip_ws(&mut i);
+    if matches!(
+        lexer.peek().map(|t| t.kind),
+        Some(TokenKind::Punct(Punct::Semi))
+    ) {
+        let _ = lexer.next_token();
     }
-    if i != n {
+    if lexer.next_token().is_some() {
         return None;
     }
     Some(FastBatchInsert { db, table, columns, rows })
+}
+
+fn parse_fast_batch_number(sql: &str, bytes: &[u8], start: usize, end: usize) -> Option<D> {
+    let num_s = &sql[start..end];
+    let body = num_s.strip_prefix('-').unwrap_or(num_s);
+    // Reject hex (`0x...`), leading dot (`.5`), or trailing identifier/dot suffix.
+    if body.is_empty()
+        || !body.as_bytes()[0].is_ascii_digit()
+        || body.as_bytes().get(1).is_some_and(|&c| matches!(c, b'x' | b'X'))
+        || bytes
+            .get(end)
+            .is_some_and(|&c| c == b'.' || c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    let has_exp = body.bytes().any(|c| matches!(c, b'e' | b'E'));
+    let has_dot = body.bytes().any(|c| c == b'.');
+    if has_exp {
+        let f = num_s.parse::<f64>().ok()?;
+        if !f.is_finite() {
+            return None;
+        }
+        Some(D::Float64(f))
+    } else if !has_dot && let Ok(v) = num_s.parse::<i64>() {
+        Some(D::Int64(v))
+    } else if let Ok(d) = rust_decimal::Decimal::from_str_exact(num_s) {
+        Some(D::Decimal(d))
+    } else {
+        None
+    }
 }
 
 /// Direct multi-row `INSERT` bypassing local `Transaction`, `LockManager`, and `WriteBuffer`

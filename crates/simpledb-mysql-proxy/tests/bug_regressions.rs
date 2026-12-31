@@ -3554,3 +3554,330 @@ async fn bug_px3_and_px4_native_draining_primary_failover_and_dead_sid_ep() {
     srv2.abort();
     srv3.abort();
 }
+
+/// P1-1: `/v1/prepare` returns an AST-bound `RouteTemplate`, cached on `PreparedStmt`, and
+/// `COM_STMT_EXECUTE` resolves the target partition leader in O(1) directly from binary `params`
+/// without SQL re-parsing (verified with a `WITH` CTE statement that `extract_route_probe` does
+/// NOT parse, plus a composite `(tenant VARCHAR, uid BIGINT)` `HashMulti` table!).
+#[tokio::test]
+async fn p1_1_prepare_route_template_routes_com_stmt_execute_without_sql_reparse() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, HeaderValue, StatusCode},
+        routing::{delete, get, post},
+    };
+    use simpledb_common::native::{
+        HEADER_CLUSTER, HEADER_GENERATION, Identity, RouteHints, RouteKeySlot, RouteKeyType,
+        RouteStrategyHint, RouteTemplate, RouteTemplateKind, TableRouteHint, partition_for_hint,
+    };
+    use simpledb_common::{Collation, Datum};
+    use std::collections::BTreeMap;
+
+    let cluster_uuid = uuid::Uuid::new_v4();
+    let cluster_hdr = cluster_uuid.to_string();
+    let mk_hdrs = move || {
+        let mut h = HeaderMap::new();
+        h.insert(HEADER_CLUSTER, HeaderValue::from_str(&cluster_hdr).unwrap());
+        h.insert(HEADER_GENERATION, HeaderValue::from_static("1"));
+        h
+    };
+
+    let ln1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ln3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = ln1.local_addr().unwrap();
+    let addr2 = ln2.local_addr().unwrap();
+    let addr3 = ln3.local_addr().unwrap();
+    let (url1, url2, url3) = (
+        format!("http://{addr1}"),
+        format!("http://{addr2}"),
+        format!("http://{addr3}"),
+    );
+
+    let comp_hint = TableRouteHint {
+        db: "default".into(),
+        table: "events".into(),
+        col: "tenant".into(),
+        unsigned_bigint: false,
+        strategy: RouteStrategyHint::HashMulti {
+            columns: vec!["tenant".into(), "uid".into()],
+            col_types: vec![
+                RouteKeyType::String {
+                    collation_id: Collation::Utf8mb4Bin.id(),
+                },
+                RouteKeyType::Int64,
+            ],
+            algo_mod_int: false,
+            num_partitions: 3,
+        },
+        placements: vec![(0, "c0".into()), (1, "c1".into()), (2, "c2".into())],
+    };
+    // Find a `uid` where `("acme", uid)` routes to a non-primary node (c1 -> node 2 or c2 -> node 3).
+    let target_uid: i64 = (1..100i64)
+        .find(|&u| {
+            let p = partition_for_hint(
+                &comp_hint,
+                &[Datum::String("acme".into()), Datum::Int64(u)],
+            )
+            .unwrap();
+            p == 1 || p == 2
+        })
+        .unwrap();
+    let expected_comp_node: i64 = i64::from(
+        partition_for_hint(
+            &comp_hint,
+            &[Datum::String("acme".into()), Datum::Int64(target_uid)],
+        )
+        .unwrap(),
+    ) + 1;
+
+    let make_router = |node_id: i64, u1: String, u2: String, u3: String, ch: TableRouteHint| {
+        let mk1 = mk_hdrs.clone();
+        let mk2 = mk_hdrs.clone();
+        let mk3 = mk_hdrs.clone();
+        let mk4 = mk_hdrs.clone();
+        let mk5 = mk_hdrs.clone();
+        let mk6 = mk_hdrs.clone();
+        let mk7 = mk_hdrs.clone();
+        Router::new()
+            .route(
+                "/v1/identity",
+                get(move || async move {
+                    (
+                        StatusCode::OK,
+                        mk1(),
+                        Json(Identity {
+                            cluster_uuid,
+                            generation: 1,
+                        }),
+                    )
+                }),
+            )
+            .route(
+                "/v1/ready",
+                get(move || async move {
+                    (StatusCode::OK, mk2(), Json(json!({"status": "ok"})))
+                }),
+            )
+            .route(
+                "/v1/auth/me",
+                get(move || async move {
+                    (
+                        StatusCode::OK,
+                        mk3(),
+                        Json(json!({"tenant_slug":"default","role":"admin","grants":[]})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/topology/routes",
+                get(move || {
+                    let (u1, u2, u3, ch) = (u1.clone(), u2.clone(), u3.clone(), ch.clone());
+                    let mk4 = mk4.clone();
+                    async move {
+                        let hints = RouteHints {
+                            catalog_version: 1,
+                            nodes: BTreeMap::from([(1, u1), (2, u2), (3, u3)]),
+                            cell_leaders: BTreeMap::from([
+                                ("c0".into(), 1),
+                                ("c1".into(), 2),
+                                ("c2".into(), 3),
+                            ]),
+                            tables: vec![
+                                TableRouteHint {
+                                    db: "default".into(),
+                                    table: "kv".into(),
+                                    col: "id".into(),
+                                    unsigned_bigint: false,
+                                    strategy: RouteStrategyHint::Range {
+                                        bounds: vec![(1000, 0), (2000, 1)],
+                                        max_partition: Some(2),
+                                    },
+                                    placements: vec![
+                                        (0, "c0".into()),
+                                        (1, "c1".into()),
+                                        (2, "c2".into()),
+                                    ],
+                                },
+                                ch,
+                            ],
+                        };
+                        (
+                            StatusCode::OK,
+                            mk4(),
+                            Json(serde_json::to_value(hints).unwrap()),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/prepare",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let mk5 = mk5.clone();
+                    async move {
+                        let sql = body["sql"].as_str().unwrap_or("");
+                        let tpl = if sql.contains("events") {
+                            Some(RouteTemplate {
+                                db: "default".into(),
+                                table: "events".into(),
+                                columns: vec!["tenant".into(), "uid".into()],
+                                kind: RouteTemplateKind::Point,
+                                key_slots: vec![
+                                    RouteKeySlot::Literal(Datum::String("acme".into())),
+                                    RouteKeySlot::Param(0),
+                                ],
+                            })
+                        } else {
+                            Some(RouteTemplate {
+                                db: "default".into(),
+                                table: "kv".into(),
+                                columns: vec!["id".into()],
+                                kind: RouteTemplateKind::Point,
+                                key_slots: vec![RouteKeySlot::Param(0)],
+                            })
+                        };
+                        (
+                            StatusCode::CREATED,
+                            mk5(),
+                            Json(json!({
+                                "stmt_id": "",
+                                "database": "default",
+                                "param_count": 1,
+                                "statement_kind": "read_only",
+                                "created_at_unix": 0,
+                                "exec_count": 0,
+                                "columns": [{"name": "node", "type": "BIGINT"}],
+                                "route_template": tpl,
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(move || async move { (StatusCode::NO_CONTENT, mk6()) }),
+            )
+            .route(
+                "/v1/query",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        mk7(),
+                        Json(json!({
+                            "columns": [{"name": "node", "type": "BIGINT"}],
+                            "rows": [[node_id]],
+                            "rows_affected": 0,
+                            "lsn": 1
+                        })),
+                    )
+                }),
+            )
+    };
+
+    let r1 = make_router(1, url1.clone(), url2.clone(), url3.clone(), comp_hint.clone());
+    let r2 = make_router(2, url1.clone(), url2.clone(), url3.clone(), comp_hint.clone());
+    let r3 = make_router(3, url1, url2, url3, comp_hint);
+    let srv1 = tokio::spawn(async move {
+        let _ = axum::serve(ln1, r1).await;
+    });
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(ln2, r2).await;
+    });
+    let srv3 = tokio::spawn(async move {
+        let _ = axum::serve(ln3, r3).await;
+    });
+
+    let proxy = start_mysql_proxy(MysqlProxyConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream_url: format!("http://{addr1}"),
+        require_native: true,
+        ..MysqlProxyConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut c = RawClient::connect(proxy.addr, "root", AUTH_PLUGIN_CACHING_SHA2, &[])
+        .await
+        .unwrap();
+
+    // Warm route cache via one query until id=1500 routes to node 2.
+    let mut warmed = false;
+    for _ in 0..40 {
+        let (_, _, rows) = c.query("SELECT node FROM kv WHERE id = 1500").await.unwrap();
+        if rows == vec![vec![Some("2".into())]] {
+            warmed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(warmed, "route cache failed to warm");
+
+    // Helper: COM_STMT_PREPARE a 1-param, 1-col query.
+    async fn prep_1p_1c(c: &mut RawClient, sql: &str) -> u32 {
+        c.seq = 0;
+        let mut p = vec![COM_STMT_PREPARE];
+        p.extend_from_slice(sql.as_bytes());
+        c.write_pkt(&p).await;
+        let ok = c.read_pkt().await.unwrap();
+        assert_eq!(ok[0], 0x00, "prepare ok");
+        let stmt_id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+        let _param_def = c.read_pkt().await.unwrap();
+        let _col_def = c.read_pkt().await.unwrap();
+        stmt_id
+    }
+
+    // Helper: COM_STMT_EXECUTE with one i64 binary parameter and read back single BIGINT row.
+    async fn exec_i64_node(c: &mut RawClient, stmt_id: u32, param: i64) -> i64 {
+        c.seq = 0;
+        let mut ex = BytesMut::new();
+        ex.put_u8(COM_STMT_EXECUTE);
+        ex.put_u32_le(stmt_id);
+        ex.put_u8(0);
+        ex.put_u32_le(1);
+        ex.put_u8(0); // null bitmap
+        ex.put_u8(1); // new_params_bound
+        ex.put_u8(MYSQL_TYPE_LONGLONG);
+        ex.put_u8(0);
+        ex.put_i64_le(param);
+        c.write_pkt(&ex).await;
+
+        let col_cnt = c.read_pkt().await.unwrap();
+        assert_eq!(col_cnt[0], 1);
+        let _col_def = c.read_pkt().await.unwrap();
+        let row = c.read_pkt().await.unwrap();
+        assert_eq!(row[0], 0x00, "binary row header");
+        // Binary row: [0x00][null_bitmap (1 byte for 1 col)][i64 LE]
+        let node = i64::from_le_bytes(row[2..10].try_into().unwrap());
+        let eof = c.read_pkt().await.unwrap();
+        assert_eq!(eof[0], 0xFE, "rowset EOF");
+        node
+    }
+
+    // 1. `WITH` CTE statement cannot be parsed by `extract_route_probe`; routing MUST happen via
+    //    the cached `/v1/prepare` `RouteTemplate`!
+    let stmt_kv = prep_1p_1c(
+        &mut c,
+        "WITH dummy AS (SELECT 1) SELECT node FROM kv WHERE id = ?",
+    )
+    .await;
+    assert_eq!(exec_i64_node(&mut c, stmt_kv, 1500).await, 2);
+    assert_eq!(exec_i64_node(&mut c, stmt_kv, 2500).await, 3);
+    assert_eq!(exec_i64_node(&mut c, stmt_kv, 500).await, 1);
+
+    // 2. Composite `(tenant VARCHAR, uid BIGINT)` `HashMulti` table via cached `RouteTemplate`!
+    let stmt_ev = prep_1p_1c(
+        &mut c,
+        "WITH dummy AS (SELECT 1) SELECT node FROM events WHERE tenant = 'acme' AND uid = ?",
+    )
+    .await;
+    assert_eq!(
+        exec_i64_node(&mut c, stmt_ev, target_uid).await,
+        expected_comp_node
+    );
+
+    c.quit().await;
+    proxy.shutdown().await;
+    srv1.abort();
+    srv2.abort();
+    srv3.abort();
+}

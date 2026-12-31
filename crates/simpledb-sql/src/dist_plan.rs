@@ -457,98 +457,84 @@ fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
 /// with no placeholders, no compound boolean/sort/lock clauses, and replaces only the trailing
 /// integer literal with `?` so both Router and Cell reuse the cached `CompiledPointSql` plan.
 fn extract_literal_point_template(sql: &str) -> Option<(String, Datum)> => {
+    use simpledb_common::sql_lex::{LexConfig, Op, Punct, SqlLexer, TokenKind};
+
     let b = sql.as_bytes();
     if b.len() > MAX_CACHED_SQL_BYTES || b.len() < 16 { return None; }
-    let (mut i, mut depth, mut where_end) = (0usize, 0usize, None::<usize>);
-    let mut in_sq = false; let mut in_dq = false; let mut in_bt = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_sq {
-            if c == b'\\' { i += 2; continue; }
-            if c == b'\'' { if b.get(i + 1) == Some(&b'\'') { i += 2; continue; } in_sq = false; }
-            i += 1; continue;
-        }
-        if in_dq {
-            if c == b'\\' { i += 2; continue; }
-            if c == b'"' { in_dq = false; }
-            i += 1; continue;
-        }
-        if in_bt {
-            if c == b'`' { in_bt = false; }
-            i += 1; continue;
-        }
-        if c == b'\'' { in_sq = true; i += 1; continue; }
-        if c == b'"' { in_dq = true; i += 1; continue; }
-        if c == b'`' { in_bt = true; i += 1; continue; }
-        if c == b'-' && b.get(i + 1) == Some(&b'-') { return None; }
-        if c == b'/' && b.get(i + 1) == Some(&b'*') { return None; }
-        if c == b'?' || c == b'$' { return None; }
-        if c == b'(' { depth += 1; i += 1; continue; }
-        if c == b')' { depth = depth.checked_sub(1)?; i += 1; continue; }
-        if depth == 0 && i + 5 <= b.len() && b[i..i + 5].eq_ignore_ascii_case(b"WHERE") {
-            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'`');
-            let next_ok = b.get(i + 5).is_some_and(|x| x.is_ascii_whitespace());
-            if prev_ok && next_ok {
-                if where_end.is_some() { return None; }
-                where_end = Some(i + 5);
-                i += 5;
-                continue;
+    let mut lexer = SqlLexer::with_config(sql, LexConfig::new().with_emit_comments(true));
+    let mut depth = 0usize;
+    let mut found_where = false;
+    while let Some(tok) = lexer.next_token() {
+        match tok.kind {
+            TokenKind::LineComment
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Placeholder
+            | TokenKind::Punct(Punct::Dollar)
+            | TokenKind::SingleQuoted { terminated: false }
+            | TokenKind::DoubleQuoted { terminated: false }
+            | TokenKind::BacktickIdent { terminated: false } => return None,
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => depth = depth.checked_sub(1)?,
+            TokenKind::Word if depth == 0 && tok.slice(sql).eq_ignore_ascii_case("WHERE") => {
+                found_where = true;
+                break;
             }
+            _ => {}
         }
-        i += 1;
     }
-    if in_sq || in_dq || in_bt || depth != 0 { return None; }
-    let mut p = where_end?;
-    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
-    // Parse `<ident>` or `<ident>.<ident>` (optionally backtick-quoted).
-    let skip_ident = |mut k: usize| -> Option<usize> {
-        if k >= b.len() { return None; }
-        if b[k] == b'`' {
-            k += 1;
-            let start = k;
-            while k < b.len() && b[k] != b'`' { k += 1; }
-            (k > start && k < b.len()).then_some(k + 1)
-        } else if b[k].is_ascii_alphabetic() || b[k] == b'_' {
-            k += 1;
-            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') { k += 1; }
-            Some(k)
-        } else { None }
+    if !found_where || depth != 0 { return None; }
+
+    let is_ident = |tok: simpledb_common::sql_lex::Token| -> bool {
+        match tok.kind {
+            TokenKind::BacktickIdent { terminated: true } => tok.end > tok.start + 2,
+            TokenKind::Word => {
+                let s = tok.slice(sql);
+                s.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            }
+            _ => false,
+        }
     };
-    p = skip_ident(p)?;
-    if b.get(p) == Some(&b'.') { p = skip_ident(p + 1)?; }
-    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
-    if b.get(p) != Some(&b'=') || b.get(p + 1) == Some(&b'=') { return None; }
-    p += 1;
-    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
-    let lit_start = p;
-    if lit_start >= b.len() || !b[lit_start].is_ascii_digit() { return None; }
-    while p < b.len() && b[p].is_ascii_digit() { p += 1; }
-    let lit_end = p;
-    // Reject float/hex/scientific/identifier suffix attached to digits.
-    if b.get(lit_end).is_some_and(|&c| c == b'.' || c.is_ascii_alphanumeric() || c == b'_') { return None; }
-    // Reject leading zero multi-digit strings like `0123` (ambiguous on string/octal casts).
-    if lit_end - lit_start > 1 && b[lit_start] == b'0' { return None; }
-    let val: i64 = sql[lit_start..lit_end].parse().ok()?;
-    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
-    if p + 5 <= b.len() && b[p..p + 5].eq_ignore_ascii_case(b"LIMIT")
-        && b.get(p + 5).is_some_and(|x| x.is_ascii_whitespace())
+    let col1 = lexer.next_token()?;
+    if !is_ident(col1) { return None; }
+    if matches!(lexer.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Dot))) {
+        let _ = lexer.next_token();
+        let col2 = lexer.next_token()?;
+        if !is_ident(col2) { return None; }
+    }
+    let eq_tok = lexer.next_token()?;
+    if eq_tok.kind != TokenKind::Op(Op::Eq) { return None; }
+    let lit = lexer.next_token()?;
+    if lit.kind != TokenKind::Number { return None; }
+    let lit_s = lit.slice(sql);
+    // Reject float/hex/scientific/identifier suffix attached to digits or leading-zero multi-digit literals.
+    if !lit_s.bytes().all(|c| c.is_ascii_digit())
+        || (lit_s.len() > 1 && lit_s.as_bytes()[0] == b'0')
+        || b.get(lit.end).is_some_and(|&c| c == b'.' || c.is_ascii_alphanumeric() || c == b'_')
     {
-        p += 5;
-        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
-        let ls = p;
-        while p < b.len() && b[p].is_ascii_digit() { p += 1; }
-        if p == ls || b.get(p).is_some_and(|&c| c == b',' || c == b'.' || c.is_ascii_alphanumeric() || c == b'_') { return None; }
-        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+        return None;
     }
-    if b.get(p) == Some(&b';') {
-        p += 1;
-        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    let val: i64 = lit_s.parse().ok()?;
+    if let Some(next) = lexer.peek()
+        && next.is_word_ci(sql, "LIMIT")
+    {
+        let _ = lexer.next_token();
+        let lim = lexer.next_token()?;
+        if lim.kind != TokenKind::Number
+            || !lim.slice(sql).bytes().all(|c| c.is_ascii_digit())
+            || b.get(lim.end).is_some_and(|&c| c == b',' || c == b'.' || c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return None;
+        }
     }
-    if p != b.len() { return None; }
-    let mut tpl = String::with_capacity(sql.len() - (lit_end - lit_start) + 1);
-    tpl.push_str(&sql[..lit_start]);
+    if matches!(lexer.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Semi))) {
+        let _ = lexer.next_token();
+    }
+    if lexer.next_token().is_some() { return None; }
+    let mut tpl = String::with_capacity(sql.len() - lit.len() + 1);
+    tpl.push_str(&sql[..lit.start]);
     tpl.push('?');
-    tpl.push_str(&sql[lit_end..]);
+    tpl.push_str(&sql[lit.end..]);
     Some((tpl, Datum::Int64(val)))
 };
 fn plan_inner(c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8) -> DbResult<Option<DistributedPlan>> => {

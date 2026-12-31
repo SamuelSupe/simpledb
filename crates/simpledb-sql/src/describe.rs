@@ -8,9 +8,10 @@ use crate::expr::{
     object_name_part, schema_col_meta, sql_type_to_data_type,
 };
 use crate::parser::{ExtendedCommand as EC, ExtraCommand as XC, ParsedSql, parse_mysql_sql};
-use simpledb_catalog::{CatalogManager, TableSchema, ViewSchema};
+use simpledb_catalog::{CatalogManager, PartitionStrategy, RangeExpr, TableSchema, ViewSchema};
+use simpledb_common::native::{RouteKeySlot, RouteTemplate, RouteTemplateKind};
 use simpledb_common::{
-    Collation, ColumnFlags, ColumnMeta, DataType, DbError as E, DbResult, Lsn, Privilege,
+    Collation, ColumnFlags, ColumnMeta, DataType, Datum, DbError as E, DbResult, Lsn, Privilege,
     TenantContext, TxId,
 };
 use simpledb_txn::Transaction;
@@ -392,51 +393,25 @@ fn count_placeholders_in_parsed(parsed: &ParsedSql) -> usize {
     qm.max(mx)
 }
 
+/// Rich metadata returned by [`SqlEngine::describe_prepared_sql_full`], including optional
+/// AST-bound [`RouteTemplate`] for O(1) partition-leader routing on `COM_STMT_EXECUTE`.
+#[derive(Clone, Debug)]
+pub struct PreparedSqlDescription {
+    pub param_count: usize,
+    pub columns: Vec<ColumnMeta>,
+    pub route_template: Option<RouteTemplate>,
+}
+
 /// Skip leading whitespace and SQL comments (`-- ...`, `# ...`, `/* ... */`) and return
 /// the byte span of the first bare keyword token if present.
 fn first_leading_keyword(sql: &str) -> Option<(usize, usize)> {
-    let b = sql.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i + 1 < b.len() && b[i] == b'-' && b[i + 1] == b'-' {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i < b.len() && b[i] == b'#' {
-            i += 1;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < b.len() {
-                i += 2;
-            } else {
-                return None;
-            }
-            continue;
-        }
-        break;
-    }
-    if i >= b.len() || !b[i].is_ascii_alphabetic() {
+    use simpledb_common::sql_lex::{LexConfig, SqlLexer, TokenKind};
+    let mut lexer = SqlLexer::with_config(sql, LexConfig::new());
+    let tok = lexer.next_token()?;
+    if lexer.had_unterminated_comment() || tok.kind != TokenKind::Word {
         return None;
     }
-    let start = i;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-        i += 1;
-    }
-    Some((start, i))
+    Some((tok.start, tok.end))
 }
 
 /// Parse SQL for `describe_prepared_sql`, handling MySQL 8.0 standalone `TABLE [db.]t`
@@ -470,7 +445,7 @@ fn parse_for_describe(sql: &str) -> DbResult<ParsedSql> {
     }
 }
 
-/// Public entry point called by `SqlEngine::describe_prepared_sql_with_tx`.
+/// Public entry point called by `SqlEngine::describe_prepared_sql_full`.
 pub(crate) async fn describe_prepared_sql_inner(
     engine: &SqlEngine,
     tenant: &TenantContext,
@@ -478,7 +453,7 @@ pub(crate) async fn describe_prepared_sql_inner(
     sql: &str,
     session_id: Option<Uuid>,
     tx_id: Option<TxId>,
-) -> DbResult<(usize, Vec<ColumnMeta>)> {
+) -> DbResult<PreparedSqlDescription> {
     let timeout_ms = tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
     let timeout_dur = Duration::from_millis(timeout_ms);
     let deadline = Instant::now()
@@ -520,7 +495,12 @@ pub(crate) async fn describe_prepared_sql_inner(
         };
 
         let cols = describe_parsed(st, &parsed).await?;
-        Ok((param_count, cols))
+        let route_template = extract_route_template(st, &parsed).await.unwrap_or(None);
+        Ok(PreparedSqlDescription {
+            param_count,
+            columns: cols,
+            route_template,
+        })
     })
     .await
     .map_err(|_| E::QueryLimitExceeded("query execution timeout exceeded".into()))?
@@ -3987,5 +3967,985 @@ fn widen_data_types(a: &DataType, b: &DataType) -> DataType {
         | (Dt::Binary(_) | Dt::Varbinary(_), Dt::Blob) => Dt::Blob,
         // Incompatible families widen to VARCHAR per MySQL standard
         _ => Dt::Varchar(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AST-Bound RouteTemplate Extraction for `/v1/prepare`
+// ---------------------------------------------------------------------------
+
+const MAX_ROUTE_TEMPLATE_MULTI_POINTS: usize = 64;
+const MAX_ROUTE_TEMPLATE_INSERT_ROWS: usize = 512;
+
+fn build_placeholder_index_map(stmt: &St) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let mut cur = 0usize;
+    let _ = visit_expressions(stmt, |e| {
+        if let Expr::Value(vw) = e
+            && let Value::Placeholder(p) = &vw.value
+        {
+            if p == "?" {
+                map.insert(e as *const Expr as usize, cur);
+                cur += 1;
+            } else if let Some(n) = p.strip_prefix('$').and_then(|s| s.parse::<usize>().ok())
+                && n > 0
+            {
+                map.insert(e as *const Expr as usize, n - 1);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    map
+}
+
+fn unwrap_nested_expr(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+    e
+}
+
+fn flatten_and_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match unwrap_nested_expr(e) {
+        Expr::BinaryOp {
+            left,
+            op: Bo::And,
+            right,
+        } => {
+            flatten_and_conjuncts(left, out);
+            flatten_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn match_route_col_idx(
+    e: &Expr,
+    eff_db: &str,
+    tbl_name: &str,
+    rel_alias: &str,
+    pcols: &[&str],
+) -> Option<usize> {
+    let col_name = match unwrap_nested_expr(e) {
+        Expr::Identifier(id) => ident_name(id),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [c] => ident_name(c),
+            [t, c] => {
+                let tn = ident_name(t);
+                if tn.eq_ignore_ascii_case(rel_alias) || tn.eq_ignore_ascii_case(tbl_name) {
+                    ident_name(c)
+                } else {
+                    return None;
+                }
+            }
+            [d, t, c] => {
+                let dn = ident_name(d);
+                let tn = ident_name(t);
+                if dn.eq_ignore_ascii_case(eff_db)
+                    && (tn.eq_ignore_ascii_case(rel_alias) || tn.eq_ignore_ascii_case(tbl_name))
+                {
+                    ident_name(c)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    pcols.iter().position(|pc| pc.eq_ignore_ascii_case(&col_name))
+}
+
+fn expr_to_route_slot(
+    e: &Expr,
+    ph_map: &HashMap<usize, usize>,
+    col: &simpledb_catalog::ColumnDef,
+) -> Option<RouteKeySlot> {
+    let cur = unwrap_nested_expr(e);
+    if let Some(&idx) = ph_map.get(&(cur as *const Expr as usize)) {
+        return Some(RouteKeySlot::Param(idx));
+    }
+    if crate::planner::explicit_collation_conflicts(cur, col.collation) {
+        return None;
+    }
+    let val = crate::planner::eval_const(cur)?;
+    if val.is_null() {
+        return Some(RouteKeySlot::Literal(Datum::Null));
+    }
+    let casted = crate::row_io::cast_column(&val, col).ok()?;
+    Some(RouteKeySlot::Literal(casted))
+}
+
+fn is_partition_range_strategy_routable(schema: &TableSchema) -> bool {
+    let Some(spec) = schema.partition.as_ref() else {
+        return false;
+    };
+    match &spec.strategy {
+        PartitionStrategy::Range { .. } => true,
+        PartitionStrategy::RangeColumns { columns, .. } => columns.len() == 1,
+        PartitionStrategy::RangeExpr {
+            column,
+            expr: RangeExpr::Year,
+            ..
+        } => schema.column_index(column).is_some_and(|ci| {
+            matches!(
+                schema.columns[ci].data_type,
+                DataType::TinyInt
+                    | DataType::SmallInt
+                    | DataType::MediumInt
+                    | DataType::Int
+                    | DataType::BigInt
+                    | DataType::UnsignedTinyInt
+                    | DataType::UnsignedSmallInt
+                    | DataType::UnsignedMediumInt
+                    | DataType::UnsignedInt
+                    | DataType::UnsignedBigInt
+                    | DataType::Year
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_partition_strategy_routable(schema: &TableSchema) -> bool {
+    let Some(spec) = schema.partition.as_ref() else {
+        return false;
+    };
+    match &spec.strategy {
+        PartitionStrategy::Hash { .. }
+        | PartitionStrategy::Key { .. }
+        | PartitionStrategy::Range { .. }
+        | PartitionStrategy::RangeColumns { .. }
+        | PartitionStrategy::List { .. } => true,
+        PartitionStrategy::RangeExpr { .. } => is_partition_range_strategy_routable(schema),
+    }
+}
+
+async fn load_partitioned_table_for_route(
+    st: BindState<'_>,
+    name: &ObjectName,
+) -> DbResult<Option<(String, TableSchema)>> {
+    let (eff_db, tbl) = resolve_db_and_table(st.db, name)?;
+    if eff_db.eq_ignore_ascii_case("information_schema") || tbl.eq_ignore_ascii_case("dual") {
+        return Ok(None);
+    }
+    // Skip session temporary tables (they are never distributed/partitioned).
+    if let (Some(sessions), Some(sid)) = (st.env.sessions, st.env.session_id)
+        && sessions
+            .lookup_temp_table_schema(st.env.tenant, sid, &eff_db, &tbl)
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let tid = st.env.tenant.tenant_id;
+    let Some(schema) = st
+        .env
+        .catalog
+        .get_table_with_partition_at(tid, &eff_db, &tbl, st.env.tx, st.env.catalog_lsn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !is_partition_strategy_routable(&schema) {
+        return Ok(None);
+    }
+    Ok(Some((eff_db.into_owned(), schema)))
+}
+
+fn extract_where_route_template(
+    eff_db: &str,
+    schema: &TableSchema,
+    rel_alias: &str,
+    selection: &Expr,
+    ph_map: &HashMap<usize, usize>,
+) -> Option<RouteTemplate> {
+    let spec = schema.partition.as_ref()?;
+    let pcols = spec.partition_columns();
+    if pcols.is_empty() {
+        return None;
+    }
+    let col_defs: Vec<&simpledb_catalog::ColumnDef> = pcols
+        .iter()
+        .map(|pc| schema.column_index(pc).map(|ci| &schema.columns[ci]))
+        .collect::<Option<Vec<_>>>()?;
+    let columns_lower: Vec<String> = pcols.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+    let mut conjuncts = Vec::new();
+    flatten_and_conjuncts(selection, &mut conjuncts);
+
+    let mut eq_slots: Vec<Option<RouteKeySlot>> = vec![None; pcols.len()];
+    let mut in_slots: Vec<Option<Vec<RouteKeySlot>>> = vec![None; pcols.len()];
+    let mut composite_in_tuples: Option<Vec<RouteKeySlot>> = None;
+    let mut range_lo: Option<(RouteKeySlot, bool)> = None;
+    let mut range_hi: Option<(RouteKeySlot, bool)> = None;
+    let range_ok = pcols.len() == 1 && is_partition_range_strategy_routable(schema);
+
+    for cur in conjuncts {
+        match unwrap_nested_expr(cur) {
+            Expr::BinaryOp { left, op, right } => {
+                let (pc_idx, val_expr, col_on_left) = if let Some(idx) =
+                    match_route_col_idx(left, eff_db, &schema.name, rel_alias, &pcols)
+                {
+                    (idx, right.as_ref(), true)
+                } else if let Some(idx) =
+                    match_route_col_idx(right, eff_db, &schema.name, rel_alias, &pcols)
+                {
+                    (idx, left.as_ref(), false)
+                } else {
+                    continue;
+                };
+                match (op, col_on_left) {
+                    (Bo::Eq, _) => {
+                        if eq_slots[pc_idx].is_none()
+                            && let Some(slot) = expr_to_route_slot(val_expr, ph_map, col_defs[pc_idx])
+                        {
+                            eq_slots[pc_idx] = Some(slot);
+                        }
+                    }
+                    (Bo::Gt, true) | (Bo::Lt, false) if range_ok && pc_idx == 0 => {
+                        if range_lo.is_none()
+                            && let Some(slot) = expr_to_route_slot(val_expr, ph_map, col_defs[0])
+                        {
+                            range_lo = Some((slot, false));
+                        }
+                    }
+                    (Bo::GtEq, true) | (Bo::LtEq, false) if range_ok && pc_idx == 0 => {
+                        if range_lo.is_none()
+                            && let Some(slot) = expr_to_route_slot(val_expr, ph_map, col_defs[0])
+                        {
+                            range_lo = Some((slot, true));
+                        }
+                    }
+                    (Bo::Lt, true) | (Bo::Gt, false) if range_ok && pc_idx == 0 => {
+                        if range_hi.is_none()
+                            && let Some(slot) = expr_to_route_slot(val_expr, ph_map, col_defs[0])
+                        {
+                            range_hi = Some((slot, false));
+                        }
+                    }
+                    (Bo::LtEq, true) | (Bo::GtEq, false) if range_ok && pc_idx == 0 => {
+                        if range_hi.is_none()
+                            && let Some(slot) = expr_to_route_slot(val_expr, ph_map, col_defs[0])
+                        {
+                            range_hi = Some((slot, true));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } if pcols.len() == 1
+                && match_route_col_idx(expr, eff_db, &schema.name, rel_alias, &pcols) == Some(0) =>
+            {
+                if let (Some(lo_slot), Some(hi_slot)) = (
+                    expr_to_route_slot(low, ph_map, col_defs[0]),
+                    expr_to_route_slot(high, ph_map, col_defs[0]),
+                ) {
+                    if range_lo.is_none() {
+                        range_lo = Some((lo_slot, true));
+                    }
+                    if range_hi.is_none() {
+                        range_hi = Some((hi_slot, true));
+                    }
+                }
+            }
+            Expr::In {
+                expr,
+                negated: false,
+                target: sqlparser::ast::InTarget::List(list),
+                ..
+            } if !list.is_empty() && list.len() <= MAX_ROUTE_TEMPLATE_MULTI_POINTS => {
+                if let Some(pc_idx) =
+                    match_route_col_idx(expr, eff_db, &schema.name, rel_alias, &pcols)
+                {
+                    if in_slots[pc_idx].is_none()
+                        && let Some(vals) = list
+                            .iter()
+                            .map(|item| expr_to_route_slot(item, ph_map, col_defs[pc_idx]))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        in_slots[pc_idx] = Some(vals);
+                    }
+                } else if pcols.len() > 1
+                    && composite_in_tuples.is_none()
+                    && let Expr::Tuple(cols) = unwrap_nested_expr(expr)
+                    && cols.len() == pcols.len()
+                {
+                    // Composite tuple IN: `(c1, c2) IN ((?, ?), (?, ?))`
+                    let col_map: Option<Vec<usize>> = cols
+                        .iter()
+                        .map(|c| match_route_col_idx(c, eff_db, &schema.name, rel_alias, &pcols))
+                        .collect();
+                    if let Some(map) = col_map {
+                        let mut uniq = vec![false; pcols.len()];
+                        if map.iter().all(|&i| {
+                            let fresh = !uniq[i];
+                            uniq[i] = true;
+                            fresh
+                        }) {
+                            let mut flat = Vec::with_capacity(list.len() * pcols.len());
+                            let mut ok = true;
+                            for item in list {
+                                let Expr::Tuple(vals) = unwrap_nested_expr(item) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if vals.len() != pcols.len() {
+                                    ok = false;
+                                    break;
+                                }
+                                let mut ordered: Vec<Option<RouteKeySlot>> = vec![None; pcols.len()];
+                                for (pos, v) in vals.iter().enumerate() {
+                                    let pc_idx = map[pos];
+                                    let Some(slot) = expr_to_route_slot(v, ph_map, col_defs[pc_idx])
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    ordered[pc_idx] = Some(slot);
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                for s in ordered {
+                                    flat.push(s?);
+                                }
+                            }
+                            if ok && !flat.is_empty() {
+                                composite_in_tuples = Some(flat);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Exact Point: every partition column has an equality slot.
+    if eq_slots.iter().all(Option::is_some) {
+        let key_slots = eq_slots.into_iter().map(Option::unwrap).collect();
+        return Some(RouteTemplate {
+            db: eff_db.to_ascii_lowercase(),
+            table: schema.name.to_ascii_lowercase(),
+            columns: columns_lower,
+            kind: RouteTemplateKind::Point,
+            key_slots,
+        });
+    }
+
+    // 2. Composite tuple IN list.
+    if let Some(flat) = composite_in_tuples {
+        let arity = pcols.len();
+        let kind = if flat.len() == arity {
+            RouteTemplateKind::Point
+        } else {
+            RouteTemplateKind::SameCellMultiPoint { arity }
+        };
+        return Some(RouteTemplate {
+            db: eff_db.to_ascii_lowercase(),
+            table: schema.name.to_ascii_lowercase(),
+            columns: columns_lower,
+            kind,
+            key_slots: flat,
+        });
+    }
+
+    // 3. Per-column Eq / IN Cartesian product (capped at MAX_ROUTE_TEMPLATE_MULTI_POINTS tuples).
+    if eq_slots
+        .iter()
+        .zip(in_slots.iter())
+        .all(|(eq, ins)| eq.is_some() || ins.is_some())
+    {
+        let mut total = 1usize;
+        let mut domains: Vec<Vec<RouteKeySlot>> = Vec::with_capacity(pcols.len());
+        for (eq, ins) in eq_slots.into_iter().zip(in_slots) {
+            let dom = match eq {
+                Some(s) => vec![s],
+                None => ins?,
+            };
+            total = total.checked_mul(dom.len())?;
+            if total == 0 || total > MAX_ROUTE_TEMPLATE_MULTI_POINTS {
+                return None;
+            }
+            domains.push(dom);
+        }
+        let mut tuples: Vec<Vec<RouteKeySlot>> = vec![Vec::with_capacity(pcols.len())];
+        for dom in domains {
+            let mut next = Vec::with_capacity(tuples.len() * dom.len());
+            for prefix in &tuples {
+                for slot in &dom {
+                    let mut row = prefix.clone();
+                    row.push(slot.clone());
+                    next.push(row);
+                }
+            }
+            tuples = next;
+        }
+        let arity = pcols.len();
+        let kind = if tuples.len() == 1 {
+            RouteTemplateKind::Point
+        } else {
+            RouteTemplateKind::SameCellMultiPoint { arity }
+        };
+        let key_slots = tuples.into_iter().flatten().collect();
+        return Some(RouteTemplate {
+            db: eff_db.to_ascii_lowercase(),
+            table: schema.name.to_ascii_lowercase(),
+            columns: columns_lower,
+            kind,
+            key_slots,
+        });
+    }
+
+    // 4. Single-column bounded range `[lo, hi]`.
+    if pcols.len() == 1
+        && let (Some((lo_slot, lo_inclusive)), Some((hi_slot, hi_inclusive))) = (range_lo, range_hi)
+    {
+        return Some(RouteTemplate {
+            db: eff_db.to_ascii_lowercase(),
+            table: schema.name.to_ascii_lowercase(),
+            columns: columns_lower,
+            kind: RouteTemplateKind::Range {
+                lo_inclusive,
+                hi_inclusive,
+            },
+            key_slots: vec![lo_slot, hi_slot],
+        });
+    }
+
+    None
+}
+
+fn default_slot_for_col(col: &simpledb_catalog::ColumnDef) -> Option<RouteKeySlot> {
+    if col.generated.is_some() || col.auto_increment {
+        return None;
+    }
+    if let Some(ref def_sql) = col.default_expr_sql {
+        let parsed = parse_mysql_sql(&format!("SELECT {def_sql}")).ok()?;
+        let St::Query(q) = parsed.statements.into_iter().next()? else {
+            return None;
+        };
+        let Se::Select(sel) = q.body.as_ref() else {
+            return None;
+        };
+        let Si::UnnamedExpr(e) = sel.projection.first()? else {
+            return None;
+        };
+        let val = crate::planner::eval_const(e)?;
+        if val.is_null() {
+            return Some(RouteKeySlot::Literal(Datum::Null));
+        }
+        let casted = crate::row_io::cast_column(&val, col).ok()?;
+        Some(RouteKeySlot::Literal(casted))
+    } else if col.nullable {
+        Some(RouteKeySlot::Literal(Datum::Null))
+    } else {
+        None
+    }
+}
+
+fn extract_insert_route_template(
+    eff_db: &str,
+    schema: &TableSchema,
+    ins: &Insert,
+    ph_map: &HashMap<usize, usize>,
+) -> Option<RouteTemplate> {
+    let spec = schema.partition.as_ref()?;
+    let pcols = spec.partition_columns();
+    if pcols.is_empty() {
+        return None;
+    }
+    let pcol_indices: Vec<usize> = pcols
+        .iter()
+        .map(|pc| schema.column_index(pc))
+        .collect::<Option<Vec<_>>>()?;
+    let columns_lower: Vec<String> = pcols.iter().map(|c| c.to_ascii_lowercase()).collect();
+
+    // Form A: `INSERT [IGNORE] INTO t SET c1 = e1, c2 = e2 [ON DUPLICATE KEY UPDATE ...]`
+    if !ins.assignments.is_empty() && ins.source.is_none() {
+        let mut by_ci: HashMap<usize, &Expr> = HashMap::with_capacity(ins.assignments.len());
+        for a in &ins.assignments {
+            let AssignmentTarget::ColumnName(obj) = &a.target else {
+                return None;
+            };
+            let cname = object_name_last(obj);
+            let ci = schema.column_index(&cname)?;
+            by_ci.insert(ci, &a.value);
+        }
+        let mut key_slots = Vec::with_capacity(pcol_indices.len());
+        for &ci in &pcol_indices {
+            let col = &schema.columns[ci];
+            let slot = match by_ci.get(&ci) {
+                Some(&expr) => expr_to_route_slot(expr, ph_map, col)?,
+                None => default_slot_for_col(col)?,
+            };
+            key_slots.push(slot);
+        }
+        return Some(RouteTemplate {
+            db: eff_db.to_ascii_lowercase(),
+            table: schema.name.to_ascii_lowercase(),
+            columns: columns_lower,
+            kind: RouteTemplateKind::Point,
+            key_slots,
+        });
+    }
+
+    // Form B: `INSERT [IGNORE] INTO t [(cols)] VALUES (...), (...) [ON DUPLICATE KEY UPDATE ...]`
+    let src = ins.source.as_ref()?;
+    if src.with.is_some() {
+        return None;
+    }
+    let Se::Values(vals) = src.body.as_ref() else {
+        return None;
+    };
+    if vals.rows.is_empty() || vals.rows.len() > MAX_ROUTE_TEMPLATE_INSERT_ROWS {
+        return None;
+    }
+    let target_cols: Vec<usize> = if ins.columns.is_empty() {
+        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
+    } else {
+        ins.columns
+            .iter()
+            .map(|c| schema.column_index(&object_name_last(c)))
+            .collect::<Option<Vec<_>>>()?
+    };
+    let pcol_pos: Vec<Option<usize>> = pcol_indices
+        .iter()
+        .map(|&ci| target_cols.iter().position(|&tc| tc == ci))
+        .collect();
+
+    let mut key_slots = Vec::with_capacity(vals.rows.len() * pcol_indices.len());
+    for row in &vals.rows {
+        if row.len() != target_cols.len() {
+            return None;
+        }
+        for (&ci, &pos_opt) in pcol_indices.iter().zip(pcol_pos.iter()) {
+            let col = &schema.columns[ci];
+            let slot = match pos_opt {
+                Some(pos) => {
+                    let e = &row[pos];
+                    let is_def = matches!(
+                        unwrap_nested_expr(e),
+                        Expr::Identifier(id)
+                            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default")
+                    );
+                    if is_def {
+                        default_slot_for_col(col)?
+                    } else {
+                        expr_to_route_slot(e, ph_map, col)?
+                    }
+                }
+                None => default_slot_for_col(col)?,
+            };
+            key_slots.push(slot);
+        }
+    }
+    let arity = pcol_indices.len();
+    let kind = if vals.rows.len() == 1 {
+        RouteTemplateKind::Point
+    } else {
+        RouteTemplateKind::SameCellMultiPoint { arity }
+    };
+    Some(RouteTemplate {
+        db: eff_db.to_ascii_lowercase(),
+        table: schema.name.to_ascii_lowercase(),
+        columns: columns_lower,
+        kind,
+        key_slots,
+    })
+}
+
+async fn extract_route_template(
+    st: BindState<'_>,
+    parsed: &ParsedSql,
+) -> DbResult<Option<RouteTemplate>> {
+    if parsed.extended.is_some()
+        || parsed.extra_command.is_some()
+        || parsed.statements.len() != 1
+    {
+        return Ok(None);
+    }
+    let stmt = &parsed.statements[0];
+    match stmt {
+        St::Query(q) => {
+            if q.with.is_some() {
+                return Ok(None);
+            }
+            let Se::Select(sel) = q.body.as_ref() else {
+                return Ok(None);
+            };
+            if sel.from.len() != 1 || !sel.from[0].joins.is_empty() {
+                return Ok(None);
+            }
+            let Tf::Table { name, alias, .. } = &sel.from[0].relation else {
+                return Ok(None);
+            };
+            let Some(ref selection) = sel.selection else {
+                return Ok(None);
+            };
+            let Some((eff_db, schema)) = load_partitioned_table_for_route(st, name).await? else {
+                return Ok(None);
+            };
+            let ph_map = build_placeholder_index_map(stmt);
+            let rel_alias = alias
+                .as_ref()
+                .map(|a| ident_name(&a.name))
+                .unwrap_or_else(|| schema.name.clone());
+            Ok(extract_where_route_template(
+                &eff_db, &schema, &rel_alias, selection, &ph_map,
+            ))
+        }
+        St::Update(upd) => {
+            if !upd.table.joins.is_empty() || upd.from.is_some() {
+                return Ok(None);
+            }
+            let Tf::Table { name, alias, .. } = &upd.table.relation else {
+                return Ok(None);
+            };
+            let Some(ref selection) = upd.selection else {
+                return Ok(None);
+            };
+            let Some((eff_db, schema)) = load_partitioned_table_for_route(st, name).await? else {
+                return Ok(None);
+            };
+            let ph_map = build_placeholder_index_map(stmt);
+            let rel_alias = alias
+                .as_ref()
+                .map(|a| ident_name(&a.name))
+                .unwrap_or_else(|| schema.name.clone());
+            Ok(extract_where_route_template(
+                &eff_db, &schema, &rel_alias, selection, &ph_map,
+            ))
+        }
+        St::Delete(del) => {
+            if !del.tables.is_empty() || del.using.is_some() {
+                return Ok(None);
+            }
+            let from_twjs = match &del.from {
+                FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
+            };
+            if from_twjs.len() != 1 || !from_twjs[0].joins.is_empty() {
+                return Ok(None);
+            }
+            let Tf::Table { name, alias, .. } = &from_twjs[0].relation else {
+                return Ok(None);
+            };
+            let Some(ref selection) = del.selection else {
+                return Ok(None);
+            };
+            let Some((eff_db, schema)) = load_partitioned_table_for_route(st, name).await? else {
+                return Ok(None);
+            };
+            let ph_map = build_placeholder_index_map(stmt);
+            let rel_alias = alias
+                .as_ref()
+                .map(|a| ident_name(&a.name))
+                .unwrap_or_else(|| schema.name.clone());
+            Ok(extract_where_route_template(
+                &eff_db, &schema, &rel_alias, selection, &ph_map,
+            ))
+        }
+        St::Insert(ins) => {
+            let TableObject::TableName(ref tn) = ins.table else {
+                return Ok(None);
+            };
+            let Some((eff_db, schema)) = load_partitioned_table_for_route(st, tn).await? else {
+                return Ok(None);
+            };
+            let ph_map = build_placeholder_index_map(stmt);
+            Ok(extract_insert_route_template(&eff_db, &schema, ins, &ph_map))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod route_template_tests {
+    use super::*;
+    use crate::engine::QueryRequestOpts;
+    use simpledb_catalog::{HashAlgo, PartitionSpec, TenantRegistry};
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+    use simpledb_common::{Durability, IsolationLevel};
+    use simpledb_storage::PrimaryStorage;
+    use simpledb_txn::TxnManager;
+
+    async fn setup_engine_with_partitioned_tables() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs {
+                root: dir.path().to_string_lossy().into(),
+            },
+            ..Default::default()
+        };
+        let storage = PrimaryStorage::open(scfg).await.unwrap();
+        let ten = TenantRegistry::new(storage.clone());
+        ten.bootstrap().await.unwrap();
+        let cat = CatalogManager::new(storage.clone());
+        let txn = TxnManager::new("cell-rt", TxnConfig::default(), storage.clone());
+        let sql = SqlEngine::new(storage, txn.clone(), cat.clone(), ten, 4096, 100);
+        let admin = TenantContext::default_tenant();
+
+        sql.execute(&admin, QueryRequestOpts::default(), "CREATE DATABASE app", &[])
+            .await
+            .unwrap();
+        let opts = QueryRequestOpts {
+            database: "app".into(),
+            ..Default::default()
+        };
+        sql.execute(
+            &admin,
+            opts.clone(),
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, status INT NOT NULL, val VARCHAR(64))",
+            &[],
+        )
+        .await
+        .unwrap();
+        sql.execute(
+            &admin,
+            opts,
+            "CREATE TABLE events (tenant VARCHAR(32) NOT NULL, dt DATE NOT NULL, payload TEXT, PRIMARY KEY (tenant, dt))",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        // Attach PartitionSpecs to `orders` and `events` via catalog schema update.
+        let mut orders = cat
+            .get_table(admin.tenant_id, "app", "orders", None)
+            .await
+            .unwrap()
+            .unwrap();
+        orders.partition = Some(
+            PartitionSpec::new_range(
+                "id".into(),
+                vec![
+                    ("p0".into(), Some(Datum::Int64(1000))),
+                    ("p1".into(), Some(Datum::Int64(2000))),
+                    ("p2".into(), None),
+                ],
+                &["c0".into(), "c1".into(), "c2".into()],
+            )
+            .unwrap(),
+        );
+        let mut events = cat
+            .get_table(admin.tenant_id, "app", "events", None)
+            .await
+            .unwrap()
+            .unwrap();
+        events.partition = Some(
+            PartitionSpec::new_hash(
+                vec!["tenant".into(), "dt".into()],
+                HashAlgo::ConsistentFmix,
+                4,
+                &["c0".into(), "c1".into()],
+            )
+            .unwrap(),
+        );
+        let mut tx = txn
+            .begin_ephemeral(&admin, IsolationLevel::RepeatableRead, false)
+            .unwrap();
+        cat.save_table_schema(admin.tenant_id, &orders, &mut tx, txn.lock_manager())
+            .await
+            .unwrap();
+        cat.save_table_schema(admin.tenant_id, &events, &mut tx, txn.lock_manager())
+            .await
+            .unwrap();
+        txn.commit_ephemeral(tx, Durability::Sync, None)
+            .await
+            .unwrap();
+        (dir, sql, admin)
+    }
+
+    #[tokio::test]
+    async fn describe_extracts_route_templates_for_complex_predicates_and_dml() {
+        let (_dir, sql, admin) = setup_engine_with_partitioned_tables().await;
+
+        // Reordered AND + comment + flipped literal/param + leading projection placeholder
+        let d1 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "/*traceparent='00-abc'*/ SELECT ? AS tag, val FROM orders o WHERE o.status = ? AND (? = o.id)",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d1.param_count, 3);
+        assert_eq!(
+            d1.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                kind: RouteTemplateKind::Point,
+                key_slots: vec![RouteKeySlot::Param(2)],
+            })
+        );
+
+        // Symmetric reversed range: `id < ? AND id >= ?`
+        let d2 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "SELECT id FROM orders WHERE status = 1 AND id < ? AND id >= ?",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            d2.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                kind: RouteTemplateKind::Range {
+                    lo_inclusive: true,
+                    hi_inclusive: false,
+                },
+                key_slots: vec![RouteKeySlot::Param(1), RouteKeySlot::Param(0)],
+            })
+        );
+
+        // BETWEEN
+        let d3 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "SELECT id FROM orders WHERE id BETWEEN ? AND 1999",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            d3.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                kind: RouteTemplateKind::Range {
+                    lo_inclusive: true,
+                    hi_inclusive: true,
+                },
+                key_slots: vec![RouteKeySlot::Param(0), RouteKeySlot::Literal(Datum::Int64(1999))],
+            })
+        );
+
+        // IN list (SameCellMultiPoint)
+        let d4 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "DELETE FROM orders WHERE status = ? AND id IN (?, 42)",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            d4.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                kind: RouteTemplateKind::SameCellMultiPoint { arity: 1 },
+                key_slots: vec![RouteKeySlot::Param(1), RouteKeySlot::Literal(Datum::Int64(42))],
+            })
+        );
+
+        // UPDATE with SET params before WHERE param
+        let d5 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "UPDATE orders SET val = ?, status = ? WHERE id = ?",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            d5.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "orders".into(),
+                columns: vec!["id".into()],
+                kind: RouteTemplateKind::Point,
+                key_slots: vec![RouteKeySlot::Param(2)],
+            })
+        );
+
+        // Composite key (tenant VARCHAR, dt DATE) with INSERT IGNORE + ON DUPLICATE KEY UPDATE
+        let d6 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "INSERT IGNORE INTO events (payload, dt, tenant) VALUES (?, '2024-05-01', ?) ON DUPLICATE KEY UPDATE payload = ?",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let expected_date = simpledb_common::types::parse_date_str("2024-05-01").unwrap();
+        assert_eq!(
+            d6.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "events".into(),
+                columns: vec!["tenant".into(), "dt".into()],
+                kind: RouteTemplateKind::Point,
+                key_slots: vec![
+                    RouteKeySlot::Param(1),
+                    RouteKeySlot::Literal(Datum::Date(expected_date)),
+                ],
+            })
+        );
+
+        // Multi-row INSERT -> SameCellMultiPoint with arity 2
+        let d7 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "INSERT INTO events (tenant, dt, payload) VALUES (?, ?, 'a'), (?, ?, 'b')",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            d7.route_template,
+            Some(RouteTemplate {
+                db: "app".into(),
+                table: "events".into(),
+                columns: vec!["tenant".into(), "dt".into()],
+                kind: RouteTemplateKind::SameCellMultiPoint { arity: 2 },
+                key_slots: vec![
+                    RouteKeySlot::Param(0),
+                    RouteKeySlot::Param(1),
+                    RouteKeySlot::Param(2),
+                    RouteKeySlot::Param(3),
+                ],
+            })
+        );
+
+        // Disjunction `OR` at top level must NOT produce a route template
+        let d8 = sql
+            .describe_prepared_sql_full(
+                &admin,
+                "app",
+                "SELECT id FROM orders WHERE id = ? OR id = ?",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d8.route_template, None);
     }
 }

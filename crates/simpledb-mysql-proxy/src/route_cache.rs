@@ -1,15 +1,22 @@
 //! Lightweight Native-cluster partition-leader routing cache for `simpledb-mysql-proxy`.
 //!
-//! Periodically refreshes `/v1/topology/routes` in the background and performs a zero-AST
-//! (<200ns) SQL probe on stateless auto-commit queries (`SELECT`/`UPDATE`/`DELETE`/`INSERT`)
-//! to route requests directly to the current Raft leader node for the target partition,
-//! eliminating the 66.7% leader-forwarding hop on 3-node Native clusters.
+//! Periodically refreshes `/v1/topology/routes` in the background and resolves the current
+//! Raft leader for stateless auto-commit queries and 0-RTT transaction affinity either:
+//! - in O(1) directly from an AST-bound [`RouteTemplate`] cached on `PreparedStmt` (zero SQL
+//!   re-parsing on `COM_STMT_EXECUTE`), or
+//! - via a zero-AST [`simpledb_common::sql_lex::SqlLexer`] probe for `COM_QUERY` and fallback
+//!   prepared statements.
 
 use crate::upstream::EndpointUrls;
-use bytes::BytesMut;
 use simpledb_common::Datum;
-use simpledb_common::codec::{encode_datum_memcomparable, partition_hash_fmix64};
-use simpledb_common::native::{RouteHints, RouteStrategyHint};
+use simpledb_common::native::{
+    RouteHints, RouteKeySlot, RouteTemplate, RouteTemplateKind, TableRouteHint,
+    partition_for_hint, partition_range_ids_for_hint,
+};
+use simpledb_common::sql_lex::{
+    LexConfig, Op, Punct, SqlLexer, Token, TokenKind, unquote_backtick, unquote_double,
+    unquote_single,
+};
 use std::collections::HashMap;
 use std::sync::{
     Arc, RwLock,
@@ -18,62 +25,288 @@ use std::sync::{
 
 const REFRESH_INTERVAL_MS: u64 = 3_000;
 const ERROR_BACKOFF_MS: u64 = 5_000;
+const MAX_MULTI_POINT_COMBINATIONS: usize = 64;
+const MAX_INSERT_PROBE_ROWS: usize = 512;
 
 struct TableRouteEntry {
-    col_lower: String,
-    unsigned_bigint: bool,
-    strategy: RouteStrategyHint,
+    hint: TableRouteHint,
+    cols_lower: Vec<String>,
     cell_by_part: HashMap<u32, String>,
 }
 
 impl TableRouteEntry {
-    fn route_i64(&self, key: i64) -> Option<u32> {
-        match &self.strategy {
-            RouteStrategyHint::Hash {
-                algo_mod_int,
-                num_partitions,
-            } => {
-                let n = *num_partitions;
-                if n == 0 {
-                    return None;
-                }
-                if *algo_mod_int {
-                    if self.unsigned_bigint {
-                        let u = u64::try_from(key).ok()?;
-                        Some((u % u64::from(n)) as u32)
-                    } else {
-                        Some(key.rem_euclid(i64::from(n)) as u32)
-                    }
-                } else {
-                    let mut buf = BytesMut::with_capacity(16);
-                    if self.unsigned_bigint {
-                        let u = u64::try_from(key).ok()?;
-                        encode_datum_memcomparable(&Datum::UInt64(u), &mut buf);
-                    } else {
-                        encode_datum_memcomparable(&Datum::Int64(key), &mut buf);
-                    }
-                    Some((partition_hash_fmix64(&buf) % u64::from(n)) as u32)
-                }
-            }
-            RouteStrategyHint::Range {
-                bounds,
-                max_partition,
-            } => {
-                // `bounds` is ascending `(upper_bound_exclusive, partition_id)`.
-                // Partition covers `key < upper_bound_exclusive`.
-                let idx = bounds.partition_point(|&(ub, _)| ub <= key);
-                if let Some(&(_, pid)) = bounds.get(idx) {
-                    Some(pid)
-                } else {
-                    *max_partition
-                }
-            }
+    fn from_hint(hint: TableRouteHint) -> Self {
+        let cols_lower = hint
+            .effective_columns()
+            .into_iter()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let cell_by_part: HashMap<u32, String> = hint.placements.iter().cloned().collect();
+        Self {
+            hint,
+            cols_lower,
+            cell_by_part,
         }
     }
 
-    fn cell_for_i64(&self, key: i64) -> Option<&str> {
-        let pid = self.route_i64(key)?;
+    fn cell_for_values(&self, vals: &[Datum]) -> Option<&str> {
+        let pid = partition_for_hint(&self.hint, vals)?;
         self.cell_by_part.get(&pid).map(String::as_str)
+    }
+
+    fn cell_for_range(
+        &self,
+        lo: &Datum,
+        lo_inclusive: bool,
+        hi: &Datum,
+        hi_inclusive: bool,
+    ) -> Option<&str> {
+        let pids = partition_range_ids_for_hint(&self.hint, lo, lo_inclusive, hi, hi_inclusive)?;
+        let first_pid = *pids.first()?;
+        let first_cell = self.cell_by_part.get(&first_pid)?.as_str();
+        for pid in pids.iter().skip(1) {
+            if self.cell_by_part.get(pid).map(String::as_str) != Some(first_cell) {
+                return None;
+            }
+        }
+        Some(first_cell)
+    }
+
+    fn cell_for_where(&self, preds: &[ColPredicate]) -> Option<&str> {
+        let arity = self.cols_lower.len();
+        if arity == 0 {
+            return None;
+        }
+        let mut eq_vals: Vec<Option<&Datum>> = vec![None; arity];
+        let mut in_vals: Vec<Option<&[Datum]>> = vec![None; arity];
+        let mut range_lo: Option<(&Datum, bool)> = None;
+        let mut range_hi: Option<(&Datum, bool)> = None;
+
+        for p in preds {
+            match p {
+                ColPredicate::Eq { col, val } => {
+                    if let Some(idx) = self.cols_lower.iter().position(|c| c == col)
+                        && eq_vals[idx].is_none()
+                    {
+                        eq_vals[idx] = Some(val);
+                    }
+                }
+                ColPredicate::In { col, vals } => {
+                    if !vals.is_empty()
+                        && vals.len() <= MAX_MULTI_POINT_COMBINATIONS
+                        && let Some(idx) = self.cols_lower.iter().position(|c| c == col)
+                        && in_vals[idx].is_none()
+                    {
+                        in_vals[idx] = Some(vals.as_slice());
+                    }
+                }
+                ColPredicate::Lower {
+                    col,
+                    val,
+                    inclusive,
+                } if arity == 1 && self.cols_lower[0] == *col && range_lo.is_none() => {
+                    range_lo = Some((val, *inclusive));
+                }
+                ColPredicate::Upper {
+                    col,
+                    val,
+                    inclusive,
+                } if arity == 1 && self.cols_lower[0] == *col && range_hi.is_none() => {
+                    range_hi = Some((val, *inclusive));
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Exact point match across all partition columns.
+        if eq_vals.iter().all(Option::is_some) {
+            if arity == 1 {
+                return self.cell_for_values(std::slice::from_ref(eq_vals[0].unwrap()));
+            }
+            let tuple: Vec<Datum> = eq_vals.into_iter().map(|v| v.unwrap().clone()).collect();
+            return self.cell_for_values(&tuple);
+        }
+
+        // 2. Same-cell multi-point (`IN` or composite `Eq` + `IN`).
+        if eq_vals
+            .iter()
+            .zip(in_vals.iter())
+            .all(|(eq, ins)| eq.is_some() || ins.is_some())
+        {
+            let mut total = 1usize;
+            let mut domains: Vec<Vec<&Datum>> = Vec::with_capacity(arity);
+            for (eq, ins) in eq_vals.into_iter().zip(in_vals) {
+                let dom: Vec<&Datum> = match eq {
+                    Some(v) => vec![v],
+                    None => ins?.iter().collect(),
+                };
+                total = total.checked_mul(dom.len())?;
+                if total == 0 || total > MAX_MULTI_POINT_COMBINATIONS {
+                    return None;
+                }
+                domains.push(dom);
+            }
+            if arity == 1 {
+                let mut cell: Option<&str> = None;
+                for v in &domains[0] {
+                    let c = self.cell_for_values(std::slice::from_ref(v))?;
+                    match cell {
+                        None => cell = Some(c),
+                        Some(prev) if prev != c => return None,
+                        _ => {}
+                    }
+                }
+                return cell;
+            }
+            let mut tuples: Vec<Vec<Datum>> = vec![Vec::with_capacity(arity)];
+            for dom in domains {
+                let mut next = Vec::with_capacity(tuples.len() * dom.len());
+                for pfx in &tuples {
+                    for &d in &dom {
+                        let mut row = pfx.clone();
+                        row.push(d.clone());
+                        next.push(row);
+                    }
+                }
+                tuples = next;
+            }
+            let first_cell = self.cell_for_values(tuples.first()?)?;
+            for t in tuples.iter().skip(1) {
+                if self.cell_for_values(t)? != first_cell {
+                    return None;
+                }
+            }
+            return Some(first_cell);
+        }
+
+        // 3. Single-column bounded range (`>=`/`>` + `<=`/`<` or `BETWEEN`).
+        if arity == 1
+            && let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (range_lo, range_hi)
+        {
+            return self.cell_for_range(lo, lo_inc, hi, hi_inc);
+        }
+
+        None
+    }
+
+    fn cell_for_insert(
+        &self,
+        cols: Option<&[String]>,
+        rows: &[Vec<Option<Datum>>],
+    ) -> Option<&str> {
+        let arity = self.cols_lower.len();
+        if arity == 0 || rows.is_empty() {
+            return None;
+        }
+        let positions: Vec<usize> = match cols {
+            Some(cs) => self
+                .cols_lower
+                .iter()
+                .map(|pc| cs.iter().position(|c| c == pc))
+                .collect::<Option<Vec<_>>>()?,
+            None if arity == 1 => vec![0],
+            None => return None,
+        };
+        let mut first_cell: Option<&str> = None;
+        let mut tuple = Vec::with_capacity(arity);
+        for row in rows {
+            let cell = if arity == 1 {
+                let val = row.get(positions[0])?.as_ref()?;
+                self.cell_for_values(std::slice::from_ref(val))?
+            } else {
+                tuple.clear();
+                for &p in &positions {
+                    tuple.push(row.get(p)?.as_ref()?.clone());
+                }
+                self.cell_for_values(&tuple)?
+            };
+            match first_cell {
+                None => first_cell = Some(cell),
+                Some(prev) if prev != cell => return None,
+                _ => {}
+            }
+        }
+        first_cell
+    }
+
+    fn cell_for_template(&self, tpl: &RouteTemplate, params: &[Datum]) -> Option<&str> {
+        let arity = self.cols_lower.len();
+        if arity == 0 {
+            return None;
+        }
+        if !tpl.columns.is_empty()
+            && (tpl.columns.len() != arity
+                || !tpl
+                    .columns
+                    .iter()
+                    .zip(self.cols_lower.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b)))
+        {
+            return None;
+        }
+        fn eval_slot<'a>(slot: &'a RouteKeySlot, params: &'a [Datum]) -> Option<&'a Datum> {
+            match slot {
+                RouteKeySlot::Param(idx) => params.get(*idx),
+                RouteKeySlot::Literal(d) => Some(d),
+            }
+        }
+        match tpl.kind {
+            RouteTemplateKind::Point => {
+                if tpl.key_slots.len() != arity {
+                    return None;
+                }
+                if arity == 1 {
+                    let v = eval_slot(&tpl.key_slots[0], params)?;
+                    self.cell_for_values(std::slice::from_ref(v))
+                } else {
+                    let tuple: Vec<Datum> = tpl
+                        .key_slots
+                        .iter()
+                        .map(|s| eval_slot(s, params).cloned())
+                        .collect::<Option<Vec<_>>>()?;
+                    self.cell_for_values(&tuple)
+                }
+            }
+            RouteTemplateKind::SameCellMultiPoint { arity: tpl_arity } => {
+                if tpl_arity != arity
+                    || tpl.key_slots.is_empty()
+                    || !tpl.key_slots.len().is_multiple_of(arity)
+                {
+                    return None;
+                }
+                let mut first_cell: Option<&str> = None;
+                let mut tuple = Vec::with_capacity(arity);
+                for chunk in tpl.key_slots.chunks_exact(arity) {
+                    let cell = if arity == 1 {
+                        let v = eval_slot(&chunk[0], params)?;
+                        self.cell_for_values(std::slice::from_ref(v))?
+                    } else {
+                        tuple.clear();
+                        for s in chunk {
+                            tuple.push(eval_slot(s, params)?.clone());
+                        }
+                        self.cell_for_values(&tuple)?
+                    };
+                    match first_cell {
+                        None => first_cell = Some(cell),
+                        Some(prev) if prev != cell => return None,
+                        _ => {}
+                    }
+                }
+                first_cell
+            }
+            RouteTemplateKind::Range {
+                lo_inclusive,
+                hi_inclusive,
+            } => {
+                if arity != 1 || tpl.key_slots.len() != 2 {
+                    return None;
+                }
+                let lo = eval_slot(&tpl.key_slots[0], params)?;
+                let hi = eval_slot(&tpl.key_slots[1], params)?;
+                self.cell_for_range(lo, lo_inclusive, hi, hi_inclusive)
+            }
+        }
     }
 }
 
@@ -190,16 +423,8 @@ impl RouteCache {
         let cell_leaders: HashMap<String, u64> = hints.cell_leaders.into_iter().collect();
         let mut tables = HashMap::with_capacity(hints.tables.len());
         for t in hints.tables {
-            let cell_by_part: HashMap<u32, String> = t.placements.into_iter().collect();
-            tables.insert(
-                (t.db.to_ascii_lowercase(), t.table.to_ascii_lowercase()),
-                TableRouteEntry {
-                    col_lower: t.col.to_ascii_lowercase(),
-                    unsigned_bigint: t.unsigned_bigint,
-                    strategy: t.strategy,
-                    cell_by_part,
-                },
-            );
+            let key = (t.db.to_ascii_lowercase(), t.table.to_ascii_lowercase());
+            tables.insert(key, TableRouteEntry::from_hint(t));
         }
         let snap = Arc::new(RouteSnapshot {
             nodes,
@@ -401,7 +626,46 @@ impl RouteCache {
         self.partition_peers(tenant, exclude_base, now_ms, rr_seed).0
     }
 
-    /// Resolve a non-primary leader `EndpointUrls` for a stateless query, or `None` to use primary.
+    fn finish_cell_route(
+        &self,
+        snap: &RouteSnapshot,
+        cell: &str,
+        now_ms: u64,
+    ) -> Option<(u64, Arc<EndpointUrls>)> {
+        let &leader_id = snap.cell_leaders.get(cell)?;
+        if self.is_cooled_down(leader_id, now_ms) {
+            return None;
+        }
+        let ep = snap.nodes.get(&leader_id)?;
+        if ep.base == self.primary_base || self.is_endpoint_cooled_down(&ep.base, now_ms) {
+            return None;
+        }
+        Some((leader_id, ep.clone()))
+    }
+
+    /// Resolve a non-primary leader `EndpointUrls` in O(1) directly from an AST-bound
+    /// [`RouteTemplate`] cached on `PreparedStmt` (zero SQL re-parsing!).
+    pub(crate) fn resolve_leader_from_template(
+        &self,
+        tenant: &str,
+        tpl: &RouteTemplate,
+        params: &[Datum],
+        now_ms: u64,
+    ) -> Option<(u64, Arc<EndpointUrls>)> {
+        let slot = self.tenants.read().ok()?.get(tenant).cloned()?;
+        let snap = slot.state.read().ok()?.clone()?;
+        if snap.tables.is_empty() || snap.nodes.len() <= 1 {
+            return None;
+        }
+        let entry = snap
+            .tables
+            .get(&(tpl.db.to_ascii_lowercase(), tpl.table.to_ascii_lowercase()))?;
+        let cell = entry.cell_for_template(tpl, params)?;
+        self.finish_cell_route(&snap, cell, now_ms)
+    }
+
+    /// Resolve a non-primary leader `EndpointUrls` for a stateless query via lexical SQL probing,
+    /// or `None` to use primary.
     pub(crate) fn resolve_leader(
         &self,
         tenant: &str,
@@ -417,39 +681,9 @@ impl RouteCache {
         }
         let probe = extract_route_probe(sql, default_db, params)?;
         let cell = match probe {
-            SqlRouteProbe::Point {
-                db,
-                table,
-                col,
-                key,
-            } => {
+            SqlRouteProbe::Where { db, table, preds } => {
                 let entry = snap.tables.get(&(db, table))?;
-                if entry.col_lower != col {
-                    return None;
-                }
-                entry.cell_for_i64(key)?
-            }
-            SqlRouteProbe::Range {
-                db,
-                table,
-                col,
-                lo,
-                hi_incl,
-            } => {
-                if lo > hi_incl {
-                    return None;
-                }
-                let entry = snap.tables.get(&(db, table))?;
-                if entry.col_lower != col || !matches!(entry.strategy, RouteStrategyHint::Range { .. })
-                {
-                    return None;
-                }
-                let c_lo = entry.cell_for_i64(lo)?;
-                let c_hi = entry.cell_for_i64(hi_incl)?;
-                if c_lo != c_hi {
-                    return None;
-                }
-                c_lo
+                entry.cell_for_where(&preds)?
             }
             SqlRouteProbe::Insert {
                 db,
@@ -458,30 +692,10 @@ impl RouteCache {
                 rows,
             } => {
                 let entry = snap.tables.get(&(db, table))?;
-                let pos = match cols {
-                    Some(cs) => cs.iter().position(|c| c == &entry.col_lower)?,
-                    None => 0,
-                };
-                let first_key = (*rows.first()?.get(pos)?)?;
-                let first_cell = entry.cell_for_i64(first_key)?;
-                for row in rows.iter().skip(1) {
-                    let k = (*row.get(pos)?)?;
-                    if entry.cell_for_i64(k)? != first_cell {
-                        return None;
-                    }
-                }
-                first_cell
+                entry.cell_for_insert(cols.as_deref(), &rows)?
             }
         };
-        let &leader_id = snap.cell_leaders.get(cell)?;
-        if self.is_cooled_down(leader_id, now_ms) {
-            return None;
-        }
-        let ep = snap.nodes.get(&leader_id)?;
-        if ep.base == self.primary_base || self.is_endpoint_cooled_down(&ep.base, now_ms) {
-            return None;
-        }
-        Some((leader_id, ep.clone()))
+        self.finish_cell_route(&snap, cell, now_ms)
     }
 }
 
@@ -511,345 +725,841 @@ fn normalize_peer_url(raw: &str, required_scheme: &str) -> Option<String> {
     Some(parsed.origin().ascii_serialization())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ColPredicate {
+    Eq { col: String, val: Datum },
+    In { col: String, vals: Vec<Datum> },
+    Lower { col: String, val: Datum, inclusive: bool },
+    Upper { col: String, val: Datum, inclusive: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SqlRouteProbe {
-    Point {
+    Where {
         db: String,
         table: String,
-        col: String,
-        key: i64,
-    },
-    Range {
-        db: String,
-        table: String,
-        col: String,
-        lo: i64,
-        hi_incl: i64,
+        preds: Vec<ColPredicate>,
     },
     Insert {
         db: String,
         table: String,
         cols: Option<Vec<String>>,
-        rows: Vec<Vec<Option<i64>>>,
+        rows: Vec<Vec<Option<Datum>>>,
     },
 }
 
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && b[*i].is_ascii_whitespace() {
-        *i += 1;
+fn read_ident(lex: &mut SqlLexer<'_>, sql: &str) -> Option<String> {
+    let tok = lex.next_token()?;
+    match tok.kind {
+        TokenKind::Word => Some(tok.slice(sql).to_ascii_lowercase()),
+        TokenKind::BacktickIdent { terminated: true } => {
+            unquote_backtick(tok.slice(sql)).map(|s| s.to_ascii_lowercase())
+        }
+        TokenKind::DoubleQuoted { terminated: true } => {
+            unquote_double(tok.slice(sql), false).map(|s| s.to_ascii_lowercase())
+        }
+        _ => None,
     }
 }
 
-fn read_word(b: &[u8], i: &mut usize) -> Option<String> {
-    skip_ws(b, i);
-    if *i >= b.len() {
-        return None;
-    }
-    if b[*i] == b'`' || b[*i] == b'"' {
-        let q = b[*i];
-        *i += 1;
-        let start = *i;
-        while *i < b.len() && b[*i] != q {
-            *i += 1;
-        }
-        if *i >= b.len() {
-            return None;
-        }
-        let s = std::str::from_utf8(&b[start..*i]).ok()?.to_ascii_lowercase();
-        *i += 1;
-        return Some(s);
-    }
-    let start = *i;
-    while *i < b.len() && (b[*i].is_ascii_alphanumeric() || b[*i] == b'_') {
-        *i += 1;
-    }
-    if *i == start {
-        return None;
-    }
-    Some(std::str::from_utf8(&b[start..*i]).ok()?.to_ascii_lowercase())
-}
-
-fn read_table_name(b: &[u8], i: &mut usize, default_db: &str) -> Option<(String, String)> {
-    let first = read_word(b, i)?;
-    skip_ws(b, i);
-    if *i < b.len() && b[*i] == b'.' {
-        *i += 1;
-        let second = read_word(b, i)?;
+fn read_table_name(lex: &mut SqlLexer<'_>, sql: &str, default_db: &str) -> Option<(String, String)> {
+    let first = read_ident(lex, sql)?;
+    if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Dot))) {
+        let _ = lex.next_token();
+        let second = read_ident(lex, sql)?;
         Some((first, second))
     } else {
         Some((default_db.to_ascii_lowercase(), first))
     }
 }
 
-/// Find keyword (ASCII case-insensitive) outside single/double/backtick quotes and parens,
-/// returning `(byte_offset_after_keyword, qmarks_seen_before_keyword)`.
-fn find_top_keyword(b: &[u8], start: usize, kw: &[u8]) -> Option<(usize, usize)> {
-    let mut i = start;
-    let mut depth = 0usize;
-    let mut qmarks = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = b[i];
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' && q == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    if b[i] == q {
-                        if i + 1 < b.len() && b[i + 1] == q {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
+fn is_clause_end_kw(w: &str) -> bool {
+    w.eq_ignore_ascii_case("ORDER")
+        || w.eq_ignore_ascii_case("GROUP")
+        || w.eq_ignore_ascii_case("HAVING")
+        || w.eq_ignore_ascii_case("LIMIT")
+        || w.eq_ignore_ascii_case("FOR")
+        || w.eq_ignore_ascii_case("LOCK")
+        || w.eq_ignore_ascii_case("INTO")
+        || w.eq_ignore_ascii_case("UNION")
+        || w.eq_ignore_ascii_case("INTERSECT")
+        || w.eq_ignore_ascii_case("EXCEPT")
+        || w.eq_ignore_ascii_case("WINDOW")
+}
+
+fn is_table_alias_stop_kw(w: &str) -> bool {
+    w.eq_ignore_ascii_case("WHERE")
+        || w.eq_ignore_ascii_case("SET")
+        || w.eq_ignore_ascii_case("JOIN")
+        || w.eq_ignore_ascii_case("INNER")
+        || w.eq_ignore_ascii_case("LEFT")
+        || w.eq_ignore_ascii_case("RIGHT")
+        || w.eq_ignore_ascii_case("CROSS")
+        || w.eq_ignore_ascii_case("STRAIGHT_JOIN")
+        || w.eq_ignore_ascii_case("NATURAL")
+        || w.eq_ignore_ascii_case("USE")
+        || w.eq_ignore_ascii_case("FORCE")
+        || w.eq_ignore_ascii_case("IGNORE")
+        || w.eq_ignore_ascii_case("ON")
+        || is_clause_end_kw(w)
+}
+
+fn read_opt_alias(lex: &mut SqlLexer<'_>, sql: &str) -> Option<String> {
+    let saved = *lex;
+    let tok = lex.next_token()?;
+    if tok.is_word_ci(sql, "AS") {
+        return read_ident(lex, sql);
+    }
+    if tok.kind == TokenKind::Word && !is_table_alias_stop_kw(tok.slice(sql)) {
+        return Some(tok.slice(sql).to_ascii_lowercase());
+    }
+    if matches!(tok.kind, TokenKind::BacktickIdent { terminated: true }) {
+        return unquote_backtick(tok.slice(sql)).map(|s| s.to_ascii_lowercase());
+    }
+    *lex = saved;
+    None
+}
+
+fn read_col_ref(
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
+    table: &str,
+    alias: Option<&str>,
+) -> Option<String> {
+    let saved = *lex;
+    let first = read_ident(lex, sql)?;
+    // Reject SQL keywords that cannot be bare column names in predicate position.
+    if first == "not"
+        || first == "null"
+        || first == "true"
+        || first == "false"
+        || first == "and"
+        || first == "or"
+        || first == "exists"
+        || first == "case"
+        || first == "date"
+        || first == "timestamp"
+    {
+        *lex = saved;
+        return None;
+    }
+    if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Dot))) {
+        let _ = lex.next_token();
+        let second = read_ident(lex, sql)?;
+        if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Dot))) {
+            // 3-part `db.table.col`
+            let _ = lex.next_token();
+            let third = read_ident(lex, sql)?;
+            if second == table || alias.is_some_and(|a| second == a) {
+                return Some(third);
             }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'?' => qmarks += 1,
-            _ if depth == 0 && i + kw.len() <= b.len() => {
-                let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-                let next_ok = i + kw.len() == b.len()
-                    || !(b[i + kw.len()].is_ascii_alphanumeric() || b[i + kw.len()] == b'_');
-                if prev_ok && next_ok && b[i..i + kw.len()].eq_ignore_ascii_case(kw) {
-                    return Some((i + kw.len(), qmarks));
+            *lex = saved;
+            return None;
+        }
+        if first == table || alias.is_some_and(|a| first == a) {
+            return Some(second);
+        }
+        *lex = saved;
+        return None;
+    }
+    // Reject function calls like `fn(x) = 1`.
+    if matches!(
+        lex.peek().map(|t| t.kind),
+        Some(TokenKind::Punct(Punct::LParen))
+    ) {
+        *lex = saved;
+        return None;
+    }
+    Some(first)
+}
+
+fn is_expr_continuation(tok: Option<Token>) -> bool {
+    matches!(
+        tok.map(|t| t.kind),
+        Some(
+            TokenKind::Op(
+                Op::Plus
+                    | Op::Minus
+                    | Op::Star
+                    | Op::Slash
+                    | Op::Percent
+                    | Op::Pipe2
+                    | Op::Amp2
+                    | Op::Amp
+                    | Op::Pipe
+                    | Op::Caret
+                    | Op::Shl
+                    | Op::Shr
+                    | Op::Arrow
+                    | Op::Arrow2
+            ) | TokenKind::Punct(Punct::Dot | Punct::LParen)
+        )
+    )
+}
+
+fn parse_int_literal(sql: &str, bytes: &[u8], start: usize, end: usize) -> Option<Datum> {
+    let s = &sql[start..end];
+    let body = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    if body.is_empty()
+        || !body.bytes().all(|c| c.is_ascii_digit())
+        || bytes
+            .get(end)
+            .is_some_and(|&c| c == b'.' || c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        Some(Datum::Int64(v))
+    } else if !s.starts_with('-')
+        && let Ok(u) = body.parse::<u64>()
+    {
+        Some(Datum::UInt64(u))
+    } else {
+        None
+    }
+}
+
+fn read_datum_or_param(
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
+    params: &[Datum],
+    pidx: &mut usize,
+) -> Option<Datum> {
+    let saved_lex = *lex;
+    let saved_pidx = *pidx;
+    let bytes = sql.as_bytes();
+    let tok = lex.next_token()?;
+    let val = match tok.kind {
+        TokenKind::Placeholder => {
+            let p = params.get(*pidx)?.clone();
+            *pidx += 1;
+            p
+        }
+        TokenKind::SingleQuoted { terminated: true } => {
+            // Reject adjacent string concatenation `'a' 'b'`.
+            if matches!(
+                lex.peek().map(|t| t.kind),
+                Some(TokenKind::SingleQuoted { .. })
+            ) {
+                *lex = saved_lex;
+                *pidx = saved_pidx;
+                return None;
+            }
+            Datum::String(unquote_single(tok.slice(sql), false)?.into_owned())
+        }
+        TokenKind::Number => parse_int_literal(sql, bytes, tok.start, tok.end)?,
+        TokenKind::Op(Op::Minus | Op::Plus) => {
+            let num = lex.next_token()?;
+            if num.kind != TokenKind::Number {
+                *lex = saved_lex;
+                *pidx = saved_pidx;
+                return None;
+            }
+            parse_int_literal(sql, bytes, tok.start, num.end)?
+        }
+        TokenKind::Word => {
+            let w = tok.slice(sql);
+            if w.eq_ignore_ascii_case("NULL") {
+                Datum::Null
+            } else if w.eq_ignore_ascii_case("TRUE") {
+                Datum::Bool(true)
+            } else if w.eq_ignore_ascii_case("FALSE") {
+                Datum::Bool(false)
+            } else if (w.eq_ignore_ascii_case("DATE") || w.eq_ignore_ascii_case("TIMESTAMP"))
+                && let Some(str_tok) = lex.peek()
+                && matches!(str_tok.kind, TokenKind::SingleQuoted { terminated: true })
+            {
+                let _ = lex.next_token();
+                Datum::String(unquote_single(str_tok.slice(sql), false)?.into_owned())
+            } else {
+                *lex = saved_lex;
+                *pidx = saved_pidx;
+                return None;
+            }
+        }
+        _ => {
+            *lex = saved_lex;
+            *pidx = saved_pidx;
+            return None;
+        }
+    };
+    // Reject compound expressions like `? + 1` or `1 * 2`.
+    if is_expr_continuation(lex.peek()) {
+        *lex = saved_lex;
+        *pidx = saved_pidx;
+        return None;
+    }
+    Some(val)
+}
+
+fn is_conjunct_boundary(tok: Option<Token>, sql: &str, stop_at_rparen: bool) -> bool {
+    match tok {
+        None => true,
+        Some(t) => match t.kind {
+            TokenKind::Punct(Punct::Semi) => true,
+            TokenKind::Punct(Punct::RParen) => stop_at_rparen,
+            TokenKind::Word => {
+                let w = t.slice(sql);
+                w.eq_ignore_ascii_case("AND") || is_clause_end_kw(w)
+            }
+            _ => false,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_parse_atomic_predicate(
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
+    table: &str,
+    alias: Option<&str>,
+    params: &[Datum],
+    pidx: &mut usize,
+    stop_at_rparen: bool,
+    out: &mut Vec<ColPredicate>,
+) -> bool {
+    let saved_lex = *lex;
+    let saved_pidx = *pidx;
+
+    // Form A: `<col> <op> <val>` | `<col> BETWEEN <lo> AND <hi>` | `<col> IN (<v1>, ...)`
+    if let Some(col) = read_col_ref(lex, sql, table, alias)
+        && let Some(op_tok) = lex.next_token()
+    {
+        match op_tok.kind {
+            TokenKind::Op(op @ (Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)) => {
+                if let Some(val) = read_datum_or_param(lex, sql, params, pidx)
+                    && is_conjunct_boundary(lex.peek(), sql, stop_at_rparen)
+                {
+                    let pred = match op {
+                        Op::Eq => ColPredicate::Eq { col, val },
+                        Op::Gt => ColPredicate::Lower {
+                            col,
+                            val,
+                            inclusive: false,
+                        },
+                        Op::Ge => ColPredicate::Lower {
+                            col,
+                            val,
+                            inclusive: true,
+                        },
+                        Op::Lt => ColPredicate::Upper {
+                            col,
+                            val,
+                            inclusive: false,
+                        },
+                        Op::Le => ColPredicate::Upper {
+                            col,
+                            val,
+                            inclusive: true,
+                        },
+                        _ => unreachable!(),
+                    };
+                    out.push(pred);
+                    return true;
+                }
+            }
+            TokenKind::Word if op_tok.slice(sql).eq_ignore_ascii_case("BETWEEN") => {
+                if let Some(lo) = read_datum_or_param(lex, sql, params, pidx)
+                    && lex.next_token().is_some_and(|t| t.is_word_ci(sql, "AND"))
+                    && let Some(hi) = read_datum_or_param(lex, sql, params, pidx)
+                    && is_conjunct_boundary(lex.peek(), sql, stop_at_rparen)
+                {
+                    out.push(ColPredicate::Lower {
+                        col: col.clone(),
+                        val: lo,
+                        inclusive: true,
+                    });
+                    out.push(ColPredicate::Upper {
+                        col,
+                        val: hi,
+                        inclusive: true,
+                    });
+                    return true;
+                }
+            }
+            TokenKind::Word if op_tok.slice(sql).eq_ignore_ascii_case("IN") => {
+                if matches!(
+                    lex.next_token().map(|t| t.kind),
+                    Some(TokenKind::Punct(Punct::LParen))
+                ) {
+                    let mut vals = Vec::new();
+                    let mut ok = true;
+                    loop {
+                        if vals.len() >= MAX_MULTI_POINT_COMBINATIONS {
+                            ok = false;
+                            break;
+                        }
+                        let Some(v) = read_datum_or_param(lex, sql, params, pidx) else {
+                            ok = false;
+                            break;
+                        };
+                        vals.push(v);
+                        match lex.next_token().map(|t| t.kind) {
+                            Some(TokenKind::Punct(Punct::Comma)) => continue,
+                            Some(TokenKind::Punct(Punct::RParen)) => break,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok
+                        && !vals.is_empty()
+                        && is_conjunct_boundary(lex.peek(), sql, stop_at_rparen)
+                    {
+                        out.push(ColPredicate::In { col, vals });
+                        return true;
+                    }
                 }
             }
             _ => {}
         }
-        i += 1;
+    }
+
+    // Rewind and try Form B (flipped operand order): `<val> <op> <col>` (e.g. `42 = id`, `? <= id`).
+    *lex = saved_lex;
+    *pidx = saved_pidx;
+    if let Some(val) = read_datum_or_param(lex, sql, params, pidx)
+        && let Some(op_tok) = lex.next_token()
+        && let TokenKind::Op(op @ (Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge)) = op_tok.kind
+        && let Some(col) = read_col_ref(lex, sql, table, alias)
+        && is_conjunct_boundary(lex.peek(), sql, stop_at_rparen)
+    {
+        let pred = match op {
+            Op::Eq => ColPredicate::Eq { col, val },
+            // `val < col`  <=>  `col > val`
+            Op::Lt => ColPredicate::Lower {
+                col,
+                val,
+                inclusive: false,
+            },
+            // `val <= col` <=>  `col >= val`
+            Op::Le => ColPredicate::Lower {
+                col,
+                val,
+                inclusive: true,
+            },
+            // `val > col`  <=>  `col < val`
+            Op::Gt => ColPredicate::Upper {
+                col,
+                val,
+                inclusive: false,
+            },
+            // `val >= col` <=>  `col <= val`
+            Op::Ge => ColPredicate::Upper {
+                col,
+                val,
+                inclusive: true,
+            },
+            _ => unreachable!(),
+        };
+        out.push(pred);
+        return true;
+    }
+
+    *lex = saved_lex;
+    *pidx = saved_pidx;
+    false
+}
+
+/// Skip an unrecognized conjunct up to the next top-level `AND`, closing `)` (if inside a
+/// paren group), or end of `WHERE` clause, while accurately counting skipped `?` placeholders.
+fn skip_conjunct(lex: &mut SqlLexer<'_>, sql: &str, pidx: &mut usize, stop_at_rparen: bool) {
+    let mut depth = 0usize;
+    let mut pending_between_and = false;
+    while let Some(tok) = lex.peek() {
+        match tok.kind {
+            TokenKind::Punct(Punct::LParen) => {
+                depth += 1;
+                let _ = lex.next_token();
+            }
+            TokenKind::Punct(Punct::RParen) => {
+                if depth == 0 {
+                    if stop_at_rparen {
+                        break;
+                    }
+                    let _ = lex.next_token();
+                    break;
+                }
+                depth -= 1;
+                let _ = lex.next_token();
+            }
+            TokenKind::Punct(Punct::Semi) if depth == 0 => break,
+            TokenKind::Word if depth == 0 => {
+                let w = tok.slice(sql);
+                if w.eq_ignore_ascii_case("BETWEEN") {
+                    pending_between_and = true;
+                    let _ = lex.next_token();
+                } else if w.eq_ignore_ascii_case("AND") {
+                    if pending_between_and {
+                        pending_between_and = false;
+                        let _ = lex.next_token();
+                    } else {
+                        break;
+                    }
+                } else if is_clause_end_kw(w) {
+                    break;
+                } else {
+                    let _ = lex.next_token();
+                }
+            }
+            TokenKind::Placeholder => {
+                *pidx += 1;
+                let _ = lex.next_token();
+            }
+            _ => {
+                let _ = lex.next_token();
+            }
+        }
+    }
+}
+
+/// Check whether a parenthesized group (starting right after `(`) contains any top-level
+/// `OR`/`XOR` before its matching `)`. Returns `Some(true)` if pure `AND`-conjunction,
+/// `Some(false)` if it contains `OR`/`XOR`, or `None` if unbalanced.
+fn check_paren_group_has_no_or(lex: SqlLexer<'_>, sql: &str) -> Option<bool> {
+    let mut scan = lex;
+    let mut depth = 0usize;
+    while let Some(tok) = scan.next_token() {
+        match tok.kind {
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => {
+                if depth == 0 {
+                    return Some(true);
+                }
+                depth -= 1;
+            }
+            TokenKind::Word if depth == 0 => {
+                let w = tok.slice(sql);
+                if w.eq_ignore_ascii_case("OR") || w.eq_ignore_ascii_case("XOR") {
+                    return Some(false);
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
 
-fn read_int_or_param(b: &[u8], i: &mut usize, params: &[Datum], pidx: &mut usize) -> Option<i64> {
-    skip_ws(b, i);
-    if *i >= b.len() {
-        return None;
+#[allow(clippy::too_many_arguments)]
+fn parse_conjunction_stream(
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
+    table: &str,
+    alias: Option<&str>,
+    params: &[Datum],
+    pidx: &mut usize,
+    stop_at_rparen: bool,
+    out: &mut Vec<ColPredicate>,
+    depth_limit: u8,
+) {
+    while let Some(tok) = lex.peek() {
+        if tok.kind == TokenKind::Punct(Punct::Semi)
+            || (stop_at_rparen && tok.kind == TokenKind::Punct(Punct::RParen))
+            || (tok.kind == TokenKind::Word && is_clause_end_kw(tok.slice(sql)))
+        {
+            break;
+        }
+        if tok.kind == TokenKind::Punct(Punct::LParen) && depth_limit > 0 {
+            let saved_lex = *lex;
+            let saved_pidx = *pidx;
+            let _ = lex.next_token(); // consume `(`
+            if check_paren_group_has_no_or(*lex, sql) == Some(true) {
+                let before_len = out.len();
+                parse_conjunction_stream(
+                    lex,
+                    sql,
+                    table,
+                    alias,
+                    params,
+                    pidx,
+                    true,
+                    out,
+                    depth_limit - 1,
+                );
+                if matches!(
+                    lex.next_token().map(|t| t.kind),
+                    Some(TokenKind::Punct(Punct::RParen))
+                ) && is_conjunct_boundary(lex.peek(), sql, stop_at_rparen)
+                {
+                    if let Some(next) = lex.peek()
+                        && next.is_word_ci(sql, "AND")
+                    {
+                        let _ = lex.next_token();
+                        continue;
+                    }
+                    break;
+                }
+                // Paren group was followed by an operator (e.g. `(a + b) = 1`) -> rewind & skip!
+                out.truncate(before_len);
+            }
+            *lex = saved_lex;
+            *pidx = saved_pidx;
+            skip_conjunct(lex, sql, pidx, stop_at_rparen);
+        } else if !try_parse_atomic_predicate(
+            lex,
+            sql,
+            table,
+            alias,
+            params,
+            pidx,
+            stop_at_rparen,
+            out,
+        ) {
+            skip_conjunct(lex, sql, pidx, stop_at_rparen);
+        }
+        if let Some(next) = lex.peek()
+            && next.is_word_ci(sql, "AND")
+        {
+            let _ = lex.next_token();
+            continue;
+        }
+        break;
     }
-    if b[*i] == b'?' {
-        *i += 1;
-        let p = params.get(*pidx)?;
-        *pidx += 1;
-        return match p {
-            Datum::Int64(v) => Some(*v),
-            Datum::UInt64(u) => i64::try_from(*u).ok(),
-            _ => None,
-        };
-    }
-    let start = *i;
-    if b[*i] == b'-' || b[*i] == b'+' {
-        *i += 1;
-    }
-    let digits = *i;
-    while *i < b.len() && b[*i].is_ascii_digit() {
-        *i += 1;
-    }
-    if *i == digits {
-        return None;
-    }
-    // Reject decimal/scientific literals like 12.5 or 1e5.
-    if *i < b.len() && matches!(b[*i], b'.' | b'e' | b'E') {
-        return None;
-    }
-    std::str::from_utf8(&b[start..*i]).ok()?.parse::<i64>().ok()
 }
 
 fn parse_where_probe(
-    b: &[u8],
-    mut i: usize,
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
     db: String,
     table: String,
+    alias: Option<&str>,
     params: &[Datum],
     mut pidx: usize,
 ) -> Option<SqlRouteProbe> {
-    // Bail out on top-level OR so disjunctions never misroute.
-    if find_top_keyword(b, i, b"OR").is_some() {
-        return None;
-    }
-    let col = read_word(b, &mut i)?;
-    // Handle `table.col` qualifier cleanly.
-    let col = {
-        skip_ws(b, &mut i);
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            read_word(b, &mut i)?
-        } else {
-            col
+    // Reject top-level OR / XOR inside WHERE and any top-level set operation (`UNION`/`INTERSECT`/`EXCEPT`).
+    {
+        let mut scan = *lex;
+        let mut depth = 0usize;
+        let mut in_where = true;
+        while let Some(tok) = scan.next_token() {
+            match tok.kind {
+                TokenKind::Punct(Punct::LParen) => depth += 1,
+                TokenKind::Punct(Punct::RParen) => {
+                    depth = depth.checked_sub(1)?;
+                }
+                TokenKind::Word if depth == 0 => {
+                    let w = tok.slice(sql);
+                    if w.eq_ignore_ascii_case("UNION")
+                        || w.eq_ignore_ascii_case("INTERSECT")
+                        || w.eq_ignore_ascii_case("EXCEPT")
+                    {
+                        return None;
+                    }
+                    if in_where {
+                        if w.eq_ignore_ascii_case("OR") || w.eq_ignore_ascii_case("XOR") {
+                            return None;
+                        }
+                        if is_clause_end_kw(w) {
+                            in_where = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-    };
-    skip_ws(b, &mut i);
-    if i >= b.len() {
-        return None;
-    }
-    if b[i] == b'=' {
-        i += 1;
-        let key = read_int_or_param(b, &mut i, params, &mut pidx)?;
-        return Some(SqlRouteProbe::Point {
-            db,
-            table,
-            col,
-            key,
-        });
-    }
-    // Range: `col >= lo AND col < hi` (or `>` / `<=`).
-    let lo_inc = if b[i..].starts_with(b">=") {
-        i += 2;
-        true
-    } else if b[i] == b'>' {
-        i += 1;
-        false
-    } else {
-        return None;
-    };
-    let lo_raw = read_int_or_param(b, &mut i, params, &mut pidx)?;
-    let lo = if lo_inc { lo_raw } else { lo_raw.checked_add(1)? };
-    let and_kw = read_word(b, &mut i)?;
-    if and_kw != "and" {
-        return None;
-    }
-    let col2 = read_word(b, &mut i)?;
-    let col2 = {
-        skip_ws(b, &mut i);
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            read_word(b, &mut i)?
-        } else {
-            col2
+        if depth != 0 || scan.had_unterminated_comment() {
+            return None;
         }
-    };
-    if col2 != col {
+    }
+
+    let mut preds = Vec::new();
+    parse_conjunction_stream(lex, sql, &table, alias, params, &mut pidx, false, &mut preds, 8);
+    if preds.is_empty() || lex.had_unterminated_comment() {
         return None;
     }
-    skip_ws(b, &mut i);
-    if i >= b.len() {
-        return None;
+    Some(SqlRouteProbe::Where { db, table, preds })
+}
+
+fn skip_insert_value_expr(lex: &mut SqlLexer<'_>, pidx: &mut usize) -> Option<()> {
+    let mut depth = 0usize;
+    while let Some(tok) = lex.peek() {
+        match tok.kind {
+            TokenKind::Punct(Punct::LParen) => {
+                depth += 1;
+                let _ = lex.next_token();
+            }
+            TokenKind::Punct(Punct::RParen) => {
+                if depth == 0 {
+                    return Some(());
+                }
+                depth -= 1;
+                let _ = lex.next_token();
+            }
+            TokenKind::Punct(Punct::Comma) if depth == 0 => return Some(()),
+            TokenKind::Placeholder => {
+                *pidx += 1;
+                let _ = lex.next_token();
+            }
+            TokenKind::SingleQuoted { terminated: false }
+            | TokenKind::DoubleQuoted { terminated: false }
+            | TokenKind::BacktickIdent { terminated: false } => return None,
+            _ => {
+                let _ = lex.next_token();
+            }
+        }
     }
-    let hi_inc = if b[i..].starts_with(b"<=") {
-        i += 2;
-        true
-    } else if b[i] == b'<' {
-        i += 1;
-        false
-    } else {
-        return None;
-    };
-    let hi_raw = read_int_or_param(b, &mut i, params, &mut pidx)?;
-    let hi_incl = if hi_inc { hi_raw } else { hi_raw.checked_sub(1)? };
-    Some(SqlRouteProbe::Range {
-        db,
-        table,
-        col,
-        lo,
-        hi_incl,
-    })
+    None
 }
 
 fn parse_insert_probe(
-    b: &[u8],
-    mut i: usize,
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
     default_db: &str,
     params: &[Datum],
 ) -> Option<SqlRouteProbe> {
-    let into_or_tbl = read_word(b, &mut i)?;
-    let (db, table) = if into_or_tbl == "into" {
-        read_table_name(b, &mut i, default_db)?
-    } else {
-        skip_ws(b, &mut i);
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            (into_or_tbl, read_word(b, &mut i)?)
+    // Optional modifiers: LOW_PRIORITY | DELAYED | HIGH_PRIORITY, IGNORE, INTO
+    while let Some(tok) = lex.peek() {
+        if tok.kind == TokenKind::Word
+            && (tok.is_word_ci(sql, "LOW_PRIORITY")
+                || tok.is_word_ci(sql, "DELAYED")
+                || tok.is_word_ci(sql, "HIGH_PRIORITY")
+                || tok.is_word_ci(sql, "IGNORE"))
+        {
+            let _ = lex.next_token();
         } else {
-            (default_db.to_ascii_lowercase(), into_or_tbl)
+            break;
         }
-    };
-    skip_ws(b, &mut i);
-    let cols = if i < b.len() && b[i] == b'(' {
-        i += 1;
-        let mut cs = Vec::new();
+    }
+    if lex.peek().is_some_and(|t| t.is_word_ci(sql, "INTO")) {
+        let _ = lex.next_token();
+    }
+    let (db, table) = read_table_name(lex, sql, default_db)?;
+
+    // Form A: `INSERT [IGNORE] [INTO] t SET c1 = v1, c2 = v2 [ON DUPLICATE KEY UPDATE ...]`
+    if lex.peek().is_some_and(|t| t.is_word_ci(sql, "SET")) {
+        let _ = lex.next_token();
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        let mut pidx = 0usize;
         loop {
-            cs.push(read_word(b, &mut i)?);
-            skip_ws(b, &mut i);
-            if i < b.len() && b[i] == b',' {
-                i += 1;
+            let col = read_ident(lex, sql)?;
+            if !matches!(lex.next_token().map(|t| t.kind), Some(TokenKind::Op(Op::Eq))) {
+                return None;
+            }
+            let saved_lex = *lex;
+            let saved_pidx = pidx;
+            let val = if let Some(v) = read_datum_or_param(lex, sql, params, &mut pidx)
+                && (matches!(
+                    lex.peek().map(|t| t.kind),
+                    None | Some(TokenKind::Punct(Punct::Comma | Punct::Semi))
+                ) || lex.peek().is_some_and(|t| t.is_word_ci(sql, "ON")))
+            {
+                Some(v)
+            } else {
+                *lex = saved_lex;
+                pidx = saved_pidx;
+                let mut depth = 0usize;
+                while let Some(tok) = lex.peek() {
+                    match tok.kind {
+                        TokenKind::Punct(Punct::LParen) => {
+                            depth += 1;
+                            let _ = lex.next_token();
+                        }
+                        TokenKind::Punct(Punct::RParen) => {
+                            depth = depth.checked_sub(1)?;
+                            let _ = lex.next_token();
+                        }
+                        TokenKind::Punct(Punct::Comma | Punct::Semi) if depth == 0 => break,
+                        TokenKind::Word if depth == 0 && tok.is_word_ci(sql, "ON") => break,
+                        TokenKind::Placeholder => {
+                            pidx += 1;
+                            let _ = lex.next_token();
+                        }
+                        _ => {
+                            let _ = lex.next_token();
+                        }
+                    }
+                }
+                None
+            };
+            cols.push(col);
+            vals.push(val);
+            if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Comma))) {
+                let _ = lex.next_token();
                 continue;
             }
-            if i < b.len() && b[i] == b')' {
-                i += 1;
-                break;
-            }
+            break;
+        }
+        if !insert_tail_ok(lex, sql) {
             return None;
+        }
+        return Some(SqlRouteProbe::Insert {
+            db,
+            table,
+            cols: Some(cols),
+            rows: vec![vals],
+        });
+    }
+
+    // Form B: `INSERT [IGNORE] [INTO] t [(cols)] VALUES (...), (...) [ON DUPLICATE KEY UPDATE ...]`
+    let cols = if matches!(
+        lex.peek().map(|t| t.kind),
+        Some(TokenKind::Punct(Punct::LParen))
+    ) {
+        let _ = lex.next_token();
+        let mut cs = Vec::new();
+        loop {
+            cs.push(read_ident(lex, sql)?);
+            match lex.next_token()?.kind {
+                TokenKind::Punct(Punct::Comma) => continue,
+                TokenKind::Punct(Punct::RParen) => break,
+                _ => return None,
+            }
         }
         Some(cs)
     } else {
         None
     };
-    let kw = read_word(b, &mut i)?;
-    if kw != "values" && kw != "value" {
+
+    let kw = lex.next_token()?;
+    if !(kw.is_word_ci(sql, "VALUES") || kw.is_word_ci(sql, "VALUE")) {
         return None;
     }
+
     let mut rows = Vec::new();
     let mut pidx = 0usize;
     loop {
-        skip_ws(b, &mut i);
-        if i >= b.len() || b[i] != b'(' || rows.len() >= 512 {
+        if rows.len() >= MAX_INSERT_PROBE_ROWS
+            || !matches!(
+                lex.next_token().map(|t| t.kind),
+                Some(TokenKind::Punct(Punct::LParen))
+            )
+        {
             return None;
         }
-        i += 1;
         let mut vals = Vec::new();
         loop {
-            skip_ws(b, &mut i);
-            if i >= b.len() {
-                return None;
-            }
-            let saved = i;
+            let saved_lex = *lex;
             let saved_pidx = pidx;
-            if let Some(v) = read_int_or_param(b, &mut i, params, &mut pidx) {
-                skip_ws(b, &mut i);
-                if i < b.len() && matches!(b[i], b',' | b')') {
-                    vals.push(Some(v));
-                } else {
-                    // Expression starting with int/param -> rewind both cursor and param index
-                    i = saved;
-                    pidx = saved_pidx;
-                    skip_value_token(b, &mut i, &mut pidx)?;
-                    vals.push(None);
-                }
+            if let Some(v) = read_datum_or_param(lex, sql, params, &mut pidx)
+                && matches!(
+                    lex.peek().map(|t| t.kind),
+                    Some(TokenKind::Punct(Punct::Comma | Punct::RParen))
+                )
+            {
+                vals.push(Some(v));
             } else {
-                i = saved;
+                *lex = saved_lex;
                 pidx = saved_pidx;
-                skip_value_token(b, &mut i, &mut pidx)?;
+                skip_insert_value_expr(lex, &mut pidx)?;
                 vals.push(None);
             }
-            skip_ws(b, &mut i);
-            if i < b.len() && b[i] == b',' {
-                i += 1;
-                continue;
+            match lex.next_token()?.kind {
+                TokenKind::Punct(Punct::Comma) => continue,
+                TokenKind::Punct(Punct::RParen) => break,
+                _ => return None,
             }
-            if i < b.len() && b[i] == b')' {
-                i += 1;
-                break;
-            }
-            return None;
         }
         rows.push(vals);
-        skip_ws(b, &mut i);
-        if i < b.len() && b[i] == b',' {
-            i += 1;
+        if matches!(lex.peek().map(|t| t.kind), Some(TokenKind::Punct(Punct::Comma))) {
+            let _ = lex.next_token();
             continue;
         }
         break;
     }
-    if i < b.len() && b[i] == b';' {
-        i += 1;
-        skip_ws(b, &mut i);
-    }
-    if i != b.len() {
+
+    if !insert_tail_ok(lex, sql) || lex.had_unterminated_comment() {
         return None;
     }
     Some(SqlRouteProbe::Insert {
@@ -860,37 +1570,91 @@ fn parse_insert_probe(
     })
 }
 
-fn skip_value_token(b: &[u8], i: &mut usize, pidx: &mut usize) -> Option<()> {
-    let mut depth = 0usize;
-    while *i < b.len() {
-        match b[*i] {
-            b'\'' | b'"' => {
-                let q = b[*i];
-                *i += 1;
-                while *i < b.len() {
-                    if b[*i] == b'\\' && q == b'\'' {
-                        *i += 2;
-                        continue;
-                    }
-                    if b[*i] == q {
-                        if *i + 1 < b.len() && b[*i + 1] == q {
-                            *i += 2;
-                            continue;
+fn insert_tail_ok(lex: &mut SqlLexer<'_>, sql: &str) -> bool {
+    let Some(tok) = lex.peek() else {
+        return true;
+    };
+    if tok.kind == TokenKind::Punct(Punct::Semi) {
+        let _ = lex.next_token();
+        return lex.next_token().is_none();
+    }
+    // MySQL 8.0+ `INSERT ... VALUES (...) AS new_alias ON DUPLICATE KEY UPDATE ...`
+    if tok.is_word_ci(sql, "AS") {
+        let _ = lex.next_token();
+        if read_ident(lex, sql).is_none() {
+            return false;
+        }
+        // Optional column alias list `(c1, c2)`
+        if matches!(
+            lex.peek().map(|t| t.kind),
+            Some(TokenKind::Punct(Punct::LParen))
+        ) {
+            let _ = lex.next_token();
+            let mut depth = 1usize;
+            while let Some(t) = lex.next_token() {
+                match t.kind {
+                    TokenKind::Punct(Punct::LParen) => depth += 1,
+                    TokenKind::Punct(Punct::RParen) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
                         }
-                        *i += 1;
-                        break;
                     }
-                    *i += 1;
+                    _ => {}
                 }
-                continue;
             }
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b',' | b')' if depth == 0 => return Some(()),
-            b'?' => *pidx += 1,
+            if depth != 0 {
+                return false;
+            }
+        }
+    }
+    // Accept `ON DUPLICATE KEY UPDATE ...` cleanly.
+    if let Some(t) = lex.peek()
+        && t.is_word_ci(sql, "ON")
+    {
+        let _ = lex.next_token();
+        return lex.next_token().is_some_and(|t2| t2.is_word_ci(sql, "DUPLICATE"));
+    }
+    false
+}
+
+/// Scan forward at paren depth 0 until `target_kw`, counting all `?` placeholders into `pidx`
+/// and bailing if `reject_kw` or `,` (when `reject_comma`) appears at depth 0.
+fn scan_to_top_keyword(
+    lex: &mut SqlLexer<'_>,
+    sql: &str,
+    target_kw: &str,
+    pidx: &mut usize,
+    reject_comma: bool,
+    reject_join: bool,
+) -> Option<()> {
+    let mut depth = 0usize;
+    while let Some(tok) = lex.next_token() {
+        match tok.kind {
+            TokenKind::Punct(Punct::LParen) => depth += 1,
+            TokenKind::Punct(Punct::RParen) => depth = depth.checked_sub(1)?,
+            TokenKind::Placeholder => *pidx += 1,
+            TokenKind::Punct(Punct::Comma) if depth == 0 && reject_comma => return None,
+            TokenKind::Punct(Punct::Semi) if depth == 0 => return None,
+            TokenKind::Word if depth == 0 => {
+                let w = tok.slice(sql);
+                if w.eq_ignore_ascii_case(target_kw) {
+                    return Some(());
+                }
+                if w.eq_ignore_ascii_case("UNION")
+                    || w.eq_ignore_ascii_case("INTERSECT")
+                    || w.eq_ignore_ascii_case("EXCEPT")
+                {
+                    return None;
+                }
+                if reject_join
+                    && (w.eq_ignore_ascii_case("JOIN") || w.eq_ignore_ascii_case("STRAIGHT_JOIN"))
+                {
+                    return None;
+                }
+            }
             _ => {}
         }
-        *i += 1;
     }
     None
 }
@@ -900,56 +1664,76 @@ pub(crate) fn extract_route_probe(
     default_db: &str,
     params: &[Datum],
 ) -> Option<SqlRouteProbe> {
-    let b = sql.as_bytes();
-    if b.len() > 8192 {
+    if sql.len() > 8192 {
         return None;
     }
-    let mut i = 0usize;
-    let first = read_word(b, &mut i)?;
-    match first.as_str() {
-        "select" => {
-            let (after_from, pre_from_q) = find_top_keyword(b, i, b"FROM")?;
-            if pre_from_q > 0 {
-                return None;
+    let cfg = LexConfig::new().with_unwrap_conditional_comments(true);
+    let mut lex = SqlLexer::with_config(sql, cfg);
+    let first = lex.next_token()?;
+    if lex.had_unterminated_comment() || first.kind != TokenKind::Word {
+        return None;
+    }
+    let head = first.slice(sql);
+    if head.eq_ignore_ascii_case("SELECT") {
+        let mut pidx = 0usize;
+        scan_to_top_keyword(&mut lex, sql, "FROM", &mut pidx, false, false)?;
+        let (db, table) = read_table_name(&mut lex, sql, default_db)?;
+        let alias = read_opt_alias(&mut lex, sql);
+        // Reject comma-joins (`FROM a, b`) and `JOIN`s between table name and `WHERE`.
+        scan_to_top_keyword(&mut lex, sql, "WHERE", &mut pidx, true, true)?;
+        parse_where_probe(&mut lex, sql, db, table, alias.as_deref(), params, pidx)
+    } else if head.eq_ignore_ascii_case("UPDATE") {
+        while let Some(tok) = lex.peek() {
+            if tok.is_word_ci(sql, "LOW_PRIORITY") || tok.is_word_ci(sql, "IGNORE") {
+                let _ = lex.next_token();
+            } else {
+                break;
             }
-            let mut pos = after_from;
-            let (db, table) = read_table_name(b, &mut pos, default_db)?;
-            // Reject joins/multi-table queries.
-            if find_top_keyword(b, pos, b"JOIN").is_some() {
-                return None;
-            }
-            let (after_where, pre_where_q) = find_top_keyword(b, pos, b"WHERE")?;
-            if pre_where_q > 0 {
-                return None;
-            }
-            parse_where_probe(b, after_where, db, table, params, 0)
         }
-        "update" => {
-            let (db, table) = read_table_name(b, &mut i, default_db)?;
-            let (after_where, pre_where_q) = find_top_keyword(b, i, b"WHERE")?;
-            parse_where_probe(b, after_where, db, table, params, pre_where_q)
+        let (db, table) = read_table_name(&mut lex, sql, default_db)?;
+        let alias = read_opt_alias(&mut lex, sql);
+        // Require `SET` immediately after single table target (rejects multi-table `UPDATE t1, t2` / `JOIN`).
+        if !lex.next_token().is_some_and(|t| t.is_word_ci(sql, "SET")) {
+            return None;
         }
-        "delete" => {
-            let next = read_word(b, &mut i)?;
-            if next != "from" {
-                return None;
+        let mut pidx = 0usize;
+        scan_to_top_keyword(&mut lex, sql, "WHERE", &mut pidx, false, false)?;
+        parse_where_probe(&mut lex, sql, db, table, alias.as_deref(), params, pidx)
+    } else if head.eq_ignore_ascii_case("DELETE") {
+        while let Some(tok) = lex.peek() {
+            if tok.is_word_ci(sql, "LOW_PRIORITY")
+                || tok.is_word_ci(sql, "QUICK")
+                || tok.is_word_ci(sql, "IGNORE")
+            {
+                let _ = lex.next_token();
+            } else {
+                break;
             }
-            let (db, table) = read_table_name(b, &mut i, default_db)?;
-            let (after_where, pre_where_q) = find_top_keyword(b, i, b"WHERE")?;
-            if pre_where_q > 0 {
-                return None;
-            }
-            parse_where_probe(b, after_where, db, table, params, 0)
         }
-        "insert" => parse_insert_probe(b, i, default_db, params),
-        _ => None,
+        if !lex.next_token().is_some_and(|t| t.is_word_ci(sql, "FROM")) {
+            return None;
+        }
+        let (db, table) = read_table_name(&mut lex, sql, default_db)?;
+        let alias = read_opt_alias(&mut lex, sql);
+        let mut pidx = 0usize;
+        scan_to_top_keyword(&mut lex, sql, "WHERE", &mut pidx, true, true)?;
+        parse_where_probe(&mut lex, sql, db, table, alias.as_deref(), params, pidx)
+    } else if head.eq_ignore_ascii_case("INSERT") {
+        parse_insert_probe(&mut lex, sql, default_db, params)
+    } else {
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simpledb_common::native::TableRouteHint;
+    use bytes::BytesMut;
+    use simpledb_common::Collation;
+    use simpledb_common::codec::{encode_datum_memcomparable, partition_hash_fmix64};
+    use simpledb_common::native::{
+        RouteKeyType, RouteStrategyHint, TableRouteHint, encode_route_datum_bytes,
+    };
     use std::collections::BTreeMap;
 
     #[test]
@@ -960,11 +1744,13 @@ mod tests {
                 "bench",
                 &[Datum::Int64(42)],
             ),
-            Some(SqlRouteProbe::Point {
+            Some(SqlRouteProbe::Where {
                 db: "bench".into(),
                 table: "bench_kv".into(),
-                col: "id".into(),
-                key: 42,
+                preds: vec![ColPredicate::Eq {
+                    col: "id".into(),
+                    val: Datum::Int64(42),
+                }],
             })
         );
         assert_eq!(
@@ -973,20 +1759,24 @@ mod tests {
                 "other",
                 &[Datum::String("hello".into()), Datum::Int64(999)],
             ),
-            Some(SqlRouteProbe::Point {
+            Some(SqlRouteProbe::Where {
                 db: "bench".into(),
                 table: "bench_kv".into(),
-                col: "id".into(),
-                key: 999,
+                preds: vec![ColPredicate::Eq {
+                    col: "id".into(),
+                    val: Datum::Int64(999),
+                }],
             })
         );
         assert_eq!(
             extract_route_probe("DELETE FROM bench_kv WHERE id = 77", "bench", &[]),
-            Some(SqlRouteProbe::Point {
+            Some(SqlRouteProbe::Where {
                 db: "bench".into(),
                 table: "bench_kv".into(),
-                col: "id".into(),
-                key: 77,
+                preds: vec![ColPredicate::Eq {
+                    col: "id".into(),
+                    val: Datum::Int64(77),
+                }],
             })
         );
         assert_eq!(
@@ -995,12 +1785,21 @@ mod tests {
                 "bench",
                 &[Datum::Int64(100), Datum::Int64(200)],
             ),
-            Some(SqlRouteProbe::Range {
+            Some(SqlRouteProbe::Where {
                 db: "bench".into(),
                 table: "bench_kv".into(),
-                col: "id".into(),
-                lo: 100,
-                hi_incl: 199,
+                preds: vec![
+                    ColPredicate::Lower {
+                        col: "id".into(),
+                        val: Datum::Int64(100),
+                        inclusive: true,
+                    },
+                    ColPredicate::Upper {
+                        col: "id".into(),
+                        val: Datum::Int64(200),
+                        inclusive: false,
+                    },
+                ],
             })
         );
         assert_eq!(
@@ -1013,7 +1812,11 @@ mod tests {
                 db: "bench".into(),
                 table: "bench_kv".into(),
                 cols: Some(vec!["grp".into(), "id".into(), "val".into()]),
-                rows: vec![vec![Some(3), Some(55), None]],
+                rows: vec![vec![
+                    Some(Datum::Int64(3)),
+                    Some(Datum::Int64(55)),
+                    Some(Datum::String("x".into())),
+                ]],
             })
         );
         // OR predicate and JOIN must return None.
@@ -1032,6 +1835,307 @@ mod tests {
                 &[],
             ),
             None
+        );
+    }
+
+    #[test]
+    fn handles_comments_reordered_and_flipped_parens_between_in_symmetric_range_and_insert_ignore_odku() {
+        let cache = RouteCache::new("http://127.0.0.1:8001");
+        let hints = RouteHints {
+            catalog_version: 10,
+            nodes: BTreeMap::from([
+                (1, "http://127.0.0.1:8001".into()),
+                (2, "http://127.0.0.1:8002".into()),
+                (3, "http://127.0.0.1:8003".into()),
+            ]),
+            cell_leaders: BTreeMap::from([
+                ("c0".into(), 1),
+                ("c1".into(), 2),
+                ("c2".into(), 3),
+            ]),
+            tables: vec![TableRouteHint {
+                db: "bench".into(),
+                table: "bench_kv".into(),
+                col: "id".into(),
+                unsigned_bigint: false,
+                strategy: RouteStrategyHint::Range {
+                    bounds: vec![(1000, 0), (2000, 1)],
+                    max_partition: Some(2),
+                },
+                placements: vec![(0, "c0".into()), (1, "c1".into()), (2, "c2".into())],
+            }],
+        };
+        cache.update("default", hints, 100);
+
+        // Leading SQLCommenter + inline comments + reordered AND predicates (`status = 1 AND id = 1500`)
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "/*traceparent='00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'*/ SELECT /* c */ id FROM bench_kv WHERE status = 1 AND id = 1500",
+                    &[],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+
+        // Flipped literal = column (`1500 = id`) and parenthesized predicate (`WHERE (id = 1500)`)
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE (status = 1) AND (1500 = id)",
+                    &[],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+
+        // Skipped complex conjunct containing `?` before partition predicate preserves param index
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE COALESCE(val, ?) = ? AND id = ?",
+                    &[
+                        Datum::String("a".into()),
+                        Datum::String("b".into()),
+                        Datum::Int64(2500),
+                    ],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(3)
+        );
+
+        // BETWEEN within single partition p1 [1100, 1999] -> node 2
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE id BETWEEN ? AND ?",
+                    &[Datum::Int64(1100), Datum::Int64(1999)],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+        // BETWEEN spanning p1..p2 -> None
+        assert!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE id BETWEEN 1500 AND 2000",
+                    &[],
+                    150,
+                )
+                .is_none()
+        );
+
+        // IN (?, ?) same-cell -> routes to node 3; cross-cell -> None
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE status = 1 AND id IN (?, ?)",
+                    &[Datum::Int64(2100), Datum::Int64(2900)],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(3)
+        );
+        assert!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE id IN (?, ?)",
+                    &[Datum::Int64(1500), Datum::Int64(2500)],
+                    150,
+                )
+                .is_none()
+        );
+
+        // Symmetric reversed range: `id < ? AND id >= ?`
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "SELECT id FROM bench_kv WHERE id < ? AND id >= ?",
+                    &[Datum::Int64(2000), Datum::Int64(1000)],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+
+        // INSERT IGNORE + ON DUPLICATE KEY UPDATE
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "bench",
+                    "/*cmt*/ INSERT IGNORE INTO bench_kv (val, id) VALUES ('v', ?) ON DUPLICATE KEY UPDATE val = ?",
+                    &[Datum::Int64(1500), Datum::String("v2".into())],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn routes_string_date_uint64_composite_keys_and_route_template_in_o1() {
+        let cache = RouteCache::new("http://127.0.0.1:8001");
+        let d2024 = simpledb_common::types::parse_date_str("2024-01-01").unwrap();
+        let d2025 = simpledb_common::types::parse_date_str("2025-01-01").unwrap();
+        let comp_hint = TableRouteHint {
+            db: "app".into(),
+            table: "events".into(),
+            col: "tenant".into(),
+            unsigned_bigint: false,
+            strategy: RouteStrategyHint::HashMulti {
+                columns: vec!["tenant".into(), "uid".into()],
+                col_types: vec![
+                    RouteKeyType::String {
+                        collation_id: Collation::MysqlGeneralCi.id(),
+                    },
+                    RouteKeyType::UInt64,
+                ],
+                algo_mod_int: false,
+                num_partitions: 3,
+            },
+            placements: vec![(0, "c0".into()), (1, "c1".into()), (2, "c2".into())],
+        };
+        let date_hint = TableRouteHint {
+            db: "app".into(),
+            table: "logs".into(),
+            col: "dt".into(),
+            unsigned_bigint: false,
+            strategy: RouteStrategyHint::RangeBytes {
+                columns: vec!["dt".into()],
+                col_types: vec![RouteKeyType::Date],
+                bounds: vec![
+                    (vec![Some(encode_route_datum_bytes(&Datum::Date(d2024)))], 0),
+                    (vec![Some(encode_route_datum_bytes(&Datum::Date(d2025)))], 1),
+                ],
+                max_partition: Some(2),
+            },
+            placements: vec![(0, "c0".into()), (1, "c1".into()), (2, "c2".into())],
+        };
+        // Find a UInt64 > i64::MAX whose composite hash with "acme" maps to partition 1 or 2 (non-primary).
+        let big_u = (u64::MAX - 100..=u64::MAX)
+            .find(|&u| {
+                let p = partition_for_hint(
+                    &comp_hint,
+                    &[Datum::String("acme".into()), Datum::UInt64(u)],
+                )
+                .unwrap();
+                p == 1 || p == 2
+            })
+            .unwrap();
+        let expected_part = partition_for_hint(
+            &comp_hint,
+            &[Datum::String("acme".into()), Datum::UInt64(big_u)],
+        )
+        .unwrap();
+        let expected_nid = u64::from(expected_part) + 1;
+
+        let hints = RouteHints {
+            catalog_version: 2,
+            nodes: BTreeMap::from([
+                (1, "http://127.0.0.1:8001".into()),
+                (2, "http://127.0.0.1:8002".into()),
+                (3, "http://127.0.0.1:8003".into()),
+            ]),
+            cell_leaders: BTreeMap::from([
+                ("c0".into(), 1),
+                ("c1".into(), 2),
+                ("c2".into(), 3),
+            ]),
+            tables: vec![comp_hint, date_hint],
+        };
+        cache.update("default", hints, 100);
+
+        // Lexical probe on composite (VARCHAR CI, UInt64 > i64::MAX)
+        let sql = format!("SELECT payload FROM events WHERE uid = {big_u} AND tenant = 'ACME'");
+        assert_eq!(
+            cache
+                .resolve_leader("default", "app", &sql, &[], 150)
+                .map(|(n, _)| n),
+            Some(expected_nid)
+        );
+
+        // Lexical probe on DATE range `[2024-02-01, 2024-12-31]` -> p1 -> node 2
+        assert_eq!(
+            cache
+                .resolve_leader(
+                    "default",
+                    "app",
+                    "SELECT * FROM logs WHERE dt >= '2024-02-01' AND dt < '2025-01-01'",
+                    &[],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
+        );
+
+        // O(1) RouteTemplate resolution directly from binary params WITHOUT SQL text!
+        let tpl = RouteTemplate {
+            db: "app".into(),
+            table: "events".into(),
+            columns: vec!["tenant".into(), "uid".into()],
+            kind: RouteTemplateKind::Point,
+            key_slots: vec![
+                RouteKeySlot::Literal(Datum::String("ACME".into())),
+                RouteKeySlot::Param(1),
+            ],
+        };
+        assert_eq!(
+            cache
+                .resolve_leader_from_template(
+                    "default",
+                    &tpl,
+                    &[Datum::String("ignored".into()), Datum::UInt64(big_u)],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(expected_nid)
+        );
+
+        // RouteTemplate Range for DATE table
+        let date_tpl = RouteTemplate {
+            db: "app".into(),
+            table: "logs".into(),
+            columns: vec!["dt".into()],
+            kind: RouteTemplateKind::Range {
+                lo_inclusive: true,
+                hi_inclusive: false,
+            },
+            key_slots: vec![
+                RouteKeySlot::Param(0),
+                RouteKeySlot::Literal(Datum::Date(d2025)),
+            ],
+        };
+        assert_eq!(
+            cache
+                .resolve_leader_from_template(
+                    "default",
+                    &date_tpl,
+                    &[Datum::Date(d2024)],
+                    150,
+                )
+                .map(|(n, _)| n),
+            Some(2)
         );
     }
 
@@ -1239,7 +2343,7 @@ mod tests {
                     db: "bench".into(),
                     table: "t".into(),
                     cols: Some(vec!["a".into(), "id".into()]),
-                    rows: vec![vec![None, Some(v)]],
+                    rows: vec![vec![None, Some(Datum::Int64(v))]],
                 }),
                 "MEDIUM-3: pidx must rewind when `? + 1` is not a bare placeholder"
             );

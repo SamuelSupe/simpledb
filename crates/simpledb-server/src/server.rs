@@ -1756,6 +1756,7 @@ tenant_ep! {
                 created_at_unix: 0,
                 exec_count: 0,
                 columns: desc.columns,
+                route_template: desc.route_template,
             }
         } else {
             let prep_res = if no_bs {
@@ -1778,6 +1779,7 @@ tenant_ep! {
                 created_at_unix: info.created_at_unix,
                 exec_count: info.exec_count,
                 columns: desc.columns,
+                route_template: desc.route_template,
             }
         };
         let prep_lbl = format!("PREPARE {}", req.sql);
@@ -2810,6 +2812,7 @@ struct PreparedDesc {
     param_count: usize,
     statement_kind: &'static str,
     columns: Vec<simpledb_common::ColumnMeta>,
+    route_template: Option<simpledb_common::native::RouteTemplate>,
 }
 
 fn stmt_kind_str(k: StatementKind) -> &'static str {
@@ -2836,19 +2839,20 @@ async fn describe_prepared_sql(
 ) -> DbResult<PreparedDesc> {
     let fut = rt
         .sql
-        .describe_prepared_sql_with_tx(tenant, db, sql, session_id, tx_id);
+        .describe_prepared_sql_full(tenant, db, sql, session_id, tx_id);
     // F-05: Scope NO_BACKSLASH_ESCAPES around prepare description so `SimpleDbDialect`
     // honors the session sql_mode while tokenizing and binding the statement.
-    let (param_count, columns) = if no_bs {
+    let desc = if no_bs {
         simpledb_sql::session::scope_sql_mode_flags(MODE_NO_BACKSLASH_ESCAPES, fut).await?
     } else {
         fut.await?
     };
     let kind = classify_sql_ext(sql, no_bs);
     Ok(PreparedDesc {
-        param_count,
+        param_count: desc.param_count,
         statement_kind: stmt_kind_str(kind),
-        columns,
+        columns: desc.columns,
+        route_template: desc.route_template,
     })
 }
 
@@ -3372,6 +3376,132 @@ mod secfix_server_tests {
                 .status(),
             200
         );
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_endpoint_returns_route_template_for_partitioned_tables() {
+        use simpledb_catalog::{HashAlgo, PartitionSpec};
+        use simpledb_common::{
+            Datum, IsolationLevel,
+            native::{RouteKeySlot, RouteTemplate, RouteTemplateKind},
+        };
+
+        let node = start_primary_node_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            "rt-cell",
+            StorageConfig::default(),
+            TxnConfig::default(),
+            AuthConfig::default(),
+            ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let base = node.url();
+        let http = reqwest::Client::new();
+        assert_eq!(
+            http.post(format!("{base}/v1/query"))
+                .json(&json!({"sql": "CREATE TABLE pt_items (tenant VARCHAR(32) NOT NULL, id BIGINT NOT NULL, val VARCHAR(64), PRIMARY KEY (tenant, id))"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            http.post(format!("{base}/v1/query"))
+                .json(&json!({"sql": "CREATE TABLE plain_items (id BIGINT PRIMARY KEY)"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let rt = node.state.current_runtime();
+        let tenant = TenantContext::default_tenant();
+        let mut part_tbl = rt
+            .sql
+            .catalog()
+            .get_table(tenant.tenant_id, "default", "pt_items", None)
+            .await
+            .unwrap()
+            .unwrap();
+        part_tbl.partition = Some(
+            PartitionSpec::new_hash(
+                vec!["tenant".into(), "id".into()],
+                HashAlgo::ConsistentFmix,
+                4,
+                &["c0".into(), "c1".into()],
+            )
+            .unwrap(),
+        );
+        let mut tx = rt
+            .sql
+            .txn_manager()
+            .begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false)
+            .unwrap();
+        rt.sql
+            .catalog()
+            .save_table_schema(
+                tenant.tenant_id,
+                &part_tbl,
+                &mut tx,
+                rt.sql.txn_manager().lock_manager(),
+            )
+            .await
+            .unwrap();
+        rt.sql
+            .txn_manager()
+            .commit_ephemeral(tx, Durability::Sync, None)
+            .await
+            .unwrap();
+
+        // Partitioned table: /v1/prepare returns AST-bound RouteTemplate.
+        let resp: PrepareResponse = http
+            .post(format!("{base}/v1/prepare"))
+            .json(&json!({
+                "sql": "/*traceparent='00-abc'*/ SELECT val FROM pt_items WHERE id = ? AND tenant = 'acme'",
+                "database": "default",
+                "describe_only": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp.param_count, 1);
+        assert_eq!(
+            resp.route_template,
+            Some(RouteTemplate {
+                db: "default".into(),
+                table: "pt_items".into(),
+                columns: vec!["tenant".into(), "id".into()],
+                kind: RouteTemplateKind::Point,
+                key_slots: vec![
+                    RouteKeySlot::Literal(Datum::String("acme".into())),
+                    RouteKeySlot::Param(0),
+                ],
+            })
+        );
+
+        // Non-partitioned table: `route_template` is omitted cleanly for backward compatibility.
+        let raw_plain: Value = http
+            .post(format!("{base}/v1/prepare"))
+            .json(&json!({
+                "sql": "SELECT id FROM plain_items WHERE id = ?",
+                "database": "default",
+                "describe_only": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(raw_plain.get("route_template").is_none());
+
         node.shutdown().await;
     }
 }

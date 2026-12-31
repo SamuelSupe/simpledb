@@ -139,7 +139,7 @@ struct StmtCursor {
 }
 
 struct PreparedStmt(
-    Arc<(String, A)>,
+    Arc<(String, A, Option<simpledb_common::native::RouteTemplate>)>,
     usize,
     Vec<(u8, u8)>,
     HashMap<u16, Vec<u8>>,
@@ -456,6 +456,7 @@ impl ConnState {
             sql,
             params,
             is_read_only: ro,
+            route_template: None,
         }
     }
     fn observe(&mut self, m: &RespMeta, body_lsn: u64) {
@@ -628,6 +629,7 @@ impl ConnState {
         Err(E::tx("session command retry exhausted"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_q_impl(
         &mut self,
         sql: &str,
@@ -636,8 +638,10 @@ impl ConnState {
         dur: Dur,
         allow_sess_heal: bool,
         allow_begin_tx: bool,
+        route_template: Option<&simpledb_common::native::RouteTemplate>,
     ) -> Res<UpRes> {
         let mut req = self.qreq(sql, params, ro, dur);
+        req.route_template = route_template;
         if !allow_begin_tx {
             req.begin_tx = None;
         }
@@ -645,9 +649,12 @@ impl ConnState {
         let pending_explicit = self.pending_tx.is_some_and(|(_, _, exp)| exp);
         let (query_res, failed_ep_base) =
             if pending_used.is_some() && self.sid.is_none() && req.tx_ep.is_none() {
-                let cand = self
-                    .up
-                    .resolve_route_leader(&self.vars.database, sql, params);
+                let cand = self.up.resolve_route_leader(
+                    &self.vars.database,
+                    sql,
+                    params,
+                    route_template,
+                );
                 (
                     self.up
                         .query_with_begin_affinity(&req, cand)
@@ -712,15 +719,19 @@ impl ConnState {
                         // auto-commits statement #1 of a transaction.
                         self.heal_session_if_needed(dur).await?;
                         let mut retry = self.qreq(sql, params, ro, dur);
+                        retry.route_template = route_template;
                         if !allow_begin_tx {
                             retry.begin_tx = None;
                         }
                         let retry_pb = retry.begin_tx;
                         let retry_res =
                             if retry_pb.is_some() && self.sid.is_none() && retry.tx_ep.is_none() {
-                                let cand = self
-                                    .up
-                                    .resolve_route_leader(&self.vars.database, sql, params);
+                                let cand = self.up.resolve_route_leader(
+                                    &self.vars.database,
+                                    sql,
+                                    params,
+                                    route_template,
+                                );
                                 self.up.query_with_begin_affinity(&retry, cand).await
                             } else {
                                 self.up
@@ -762,10 +773,10 @@ impl ConnState {
         }
     }
     async fn run_q(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
-        self.run_q_impl(sql, params, ro, dur, true, true).await
+        self.run_q_impl(sql, params, ro, dur, true, true, None).await
     }
     async fn run_q_meta(&mut self, sql: &str, params: &[D], ro: bool, dur: Dur) -> Res<UpRes> {
-        self.run_q_impl(sql, params, ro, dur, true, false).await
+        self.run_q_impl(sql, params, ro, dur, true, false, None).await
     }
     fn drop_tx(&mut self) -> Option<(String, bool, Iso, Option<Arc<EndpointUrls>>)> {
         self.pending_tx = None;
@@ -1502,6 +1513,19 @@ impl ConnState {
     }
 
     async fn exec_action(&mut self, sql: &str, act: A, ps: &[D], bin: bool, more: bool) -> Res<()> {
+        self.exec_action_with_route(sql, act, ps, bin, more, None)
+            .await
+    }
+
+    async fn exec_action_with_route(
+        &mut self,
+        sql: &str,
+        act: A,
+        ps: &[D],
+        bin: bool,
+        more: bool,
+        route_template: Option<&simpledb_common::native::RouteTemplate>,
+    ) -> Res<()> {
         let (dur, mut ok_db) = (self.ctx.cfg.durability, None::<Option<String>>);
         if self.sid_lid_synced.is_none()
             && matches!(act, A::LocalSelect | A::Set)
@@ -1553,7 +1577,7 @@ impl ConnState {
                 }
                 self.ensure_session().await?;
                 let o = self.opts(bin, more);
-                let r = self.run_q_impl(sql, ps, false, dur, false, true).await?;
+                let r = self.run_q_impl(sql, ps, false, dur, false, true, None).await?;
                 self.has_table_locks = true;
                 self.apply_res(&r, o).await?;
             }
@@ -1568,7 +1592,7 @@ impl ConnState {
                     }
                     self.ensure_session().await?;
                     let o = self.opts(bin, more);
-                    let r = self.run_q_impl(sql, ps, false, dur, false, true).await?;
+                    let r = self.run_q_impl(sql, ps, false, dur, false, true, None).await?;
                     self.has_table_locks = false;
                     self.apply_res(&r, o).await?;
                 } else {
@@ -1784,8 +1808,9 @@ impl ConnState {
                 let o = self.opts(bin, more);
                 // Temporary DDL shares the active snapshot without committing it.
                 let allow_heal = f & UP_SESS == 0;
+                let eff_tpl = rewritten.is_none().then_some(route_template).flatten();
                 let r = self
-                    .run_q_impl(eff_sql, ps, f & UP_RO != 0, dur, allow_heal, true)
+                    .run_q_impl(eff_sql, ps, f & UP_RO != 0, dur, allow_heal, true, eff_tpl)
                     .await?;
                 if uses_insert_id && r.last_insert_id.is_none() {
                     self.sid_lid_synced = None;
@@ -2409,7 +2434,7 @@ impl ConnState {
         let np = count_placeholders_ext(&single, no_bs);
         let ok = np <= u16::MAX as usize;
         ensure!(ok, E::mysql(1390, "HY000", "too many ?"));
-        let (plan, columns) = match act {
+        let (plan, columns, route_template) = match act {
             A::Upstream { .. } => {
                 let rewritten = self.vars.rewrite_proxy_vars_in_sql(&single, None)?;
                 let desc_sql = rewritten.as_deref().unwrap_or(&single);
@@ -2425,12 +2450,16 @@ impl ConnState {
                     )
                     .await?
                 {
-                    Some(desc) => (act, desc.columns),
-                    None => (validate_prepared_sql_ext(&single, no_bs)?, Vec::new()),
+                    Some(desc) => (
+                        act,
+                        desc.columns,
+                        rewritten.is_none().then_some(desc.route_template).flatten(),
+                    ),
+                    None => (validate_prepared_sql_ext(&single, no_bs)?, Vec::new(), None),
                 }
             }
             A::LocalSelect => match self.vars.describe_local_select_cols(&single)? {
-                Some(cols) => (act, cols),
+                Some(cols) => (act, cols, None),
                 None => {
                     let rewritten = self.vars.rewrite_proxy_vars_in_sql(&single, None)?;
                     let desc_sql = rewritten.as_deref().unwrap_or(&single);
@@ -2446,8 +2475,12 @@ impl ConnState {
                         )
                         .await?
                     {
-                        Some(desc) => (act, desc.columns),
-                        None => (validate_prepared_sql_ext(&single, no_bs)?, Vec::new()),
+                        Some(desc) => (
+                            act,
+                            desc.columns,
+                            rewritten.is_none().then_some(desc.route_template).flatten(),
+                        ),
+                        None => (validate_prepared_sql_ext(&single, no_bs)?, Vec::new(), None),
                     }
                 }
             },
@@ -2457,6 +2490,7 @@ impl ConnState {
                     ColumnMeta::simple("Variable_name", "VARCHAR"),
                     ColumnMeta::simple("Value", "VARCHAR"),
                 ],
+                None,
             ),
             A::ShowWarnings(_) => (
                 act,
@@ -2465,6 +2499,7 @@ impl ConnState {
                     ColumnMeta::simple("Code", "INT UNSIGNED"),
                     ColumnMeta::simple("Message", "VARCHAR"),
                 ],
+                None,
             ),
             A::ShowCount(err) => (
                 act,
@@ -2476,8 +2511,9 @@ impl ConnState {
                     },
                     "BIGINT UNSIGNED",
                 )],
+                None,
             ),
-            other => (other, Vec::new()),
+            other => (other, Vec::new(), None),
         };
         let mut id = self.next_stmt.max(1);
         while self.stmts.contains_key(&id) {
@@ -2485,7 +2521,13 @@ impl ConnState {
         }
         self.next_stmt = id.wrapping_add(1).max(1);
         self.prep_sql_bytes = self.prep_sql_bytes.saturating_add(single.len());
-        let ps = PreparedStmt(Arc::new((single, plan)), np, vec![], HashMap::new(), None);
+        let ps = PreparedStmt(
+            Arc::new((single, plan, route_template)),
+            np,
+            vec![],
+            HashMap::new(),
+            None,
+        );
         self.stmts.insert(id, ps);
         self.ctx.metrics.add(7, 1);
         let nc = columns.len().min(u16::MAX as usize) as u16;
@@ -2582,6 +2624,7 @@ impl ConnState {
         sql: &str,
         act: A,
         params: &[D],
+        route_template: Option<&simpledb_common::native::RouteTemplate>,
     ) -> Res<()> {
         // F-08: Reap expired cursors and enforce `max_open_cursors_per_conn`.
         self.reap_idle_cursors();
@@ -2729,7 +2772,10 @@ impl ConnState {
             }
         }
         // Fallback: buffered upstream cursor via `/v1/query`
-        let r = self.run_q(eff_sql, params, ro, dur).await?;
+        let eff_tpl = rewritten.is_none().then_some(route_template).flatten();
+        let r = self
+            .run_q_impl(eff_sql, params, ro, dur, true, true, eff_tpl)
+            .await?;
         if r.columns.is_empty() {
             let o = self.opts(true, false);
             return self.apply_res(&r, o).await;
@@ -2851,11 +2897,18 @@ impl ConnState {
                         _ => false,
                     };
                 if use_cursor {
-                    self.exec_cursor_open(id, &compiled.0, compiled.1, &params)
+                    self.exec_cursor_open(id, &compiled.0, compiled.1, &params, compiled.2.as_ref())
                         .await?;
                 } else {
-                    self.exec_action(&compiled.0, compiled.1, &params, true, false)
-                        .await?;
+                    self.exec_action_with_route(
+                        &compiled.0,
+                        compiled.1,
+                        &params,
+                        true,
+                        false,
+                        compiled.2.as_ref(),
+                    )
+                    .await?;
                 }
                 self.io.flush().await
             })
