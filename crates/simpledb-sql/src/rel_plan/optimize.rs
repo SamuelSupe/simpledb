@@ -50,8 +50,202 @@ pub(super) fn local_or(e: &E, alias: &str, aliases: &HashSet<String>, owners: &H
     })
 }
 
-// Stay within a comma-separated inner block. Keep the original order for unqualified
-// wildcards, where the output layout itself is part of the query contract.
+#[derive(Clone, PartialEq, Eq)]
+enum JoinColDomain {
+    SignedInt,
+    NarrowUnsignedInt,
+    UnsignedBigInt,
+    Date,
+    Timestamp,
+    Decimal,
+    Boolean,
+    Str(Collation),
+}
+
+fn col_domain_for_dt(dt: &DataType, coll: Collation) -> Option<JoinColDomain> {
+    match dt {
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
+            Some(JoinColDomain::SignedInt)
+        }
+        DataType::UnsignedTinyInt | DataType::UnsignedSmallInt | DataType::UnsignedInt => {
+            Some(JoinColDomain::NarrowUnsignedInt)
+        }
+        DataType::UnsignedBigInt => Some(JoinColDomain::UnsignedBigInt),
+        DataType::Date => Some(JoinColDomain::Date),
+        DataType::Timestamp => Some(JoinColDomain::Timestamp),
+        DataType::Decimal { .. } => Some(JoinColDomain::Decimal),
+        DataType::Boolean => Some(JoinColDomain::Boolean),
+        DataType::Varchar(_) | DataType::Text if coll != Collation::GbkChineseCi => {
+            Some(JoinColDomain::Str(coll))
+        }
+        _ => None,
+    }
+}
+
+/// Unwrap top-level `SemiAntiJoin` filters around a partitioned `Leaf` so join ordering
+/// still sees the leaf's schema, primary key, colocation, and live online row counts.
+fn unwrap_factor_leaf(
+    mut p: &RelPlan,
+) -> Option<(&Arc<GlobalTableMeta>, Option<&crate::dist_cell::join::JoinScan>, usize)> {
+    let mut semi_count = 0usize;
+    while let RelPlan::SemiAntiJoin { outer, kind, .. } = p {
+        if matches!(
+            kind,
+            SemiAntiKind::InSubquery { negated: false, .. }
+                | SemiAntiKind::CorrelatedExists { negated: false, .. }
+        ) {
+            semi_count += 1;
+        }
+        p = outer;
+    }
+    if let RelPlan::Leaf { plan, scan, .. } = p
+        && let DistributedPlan::DistributedSelect { meta, .. } = plan.as_ref()
+    {
+        return Some((meta, scan.as_ref(), semi_count));
+    }
+    None
+}
+
+fn estimate_pushed_filter_selectivity(filters: &[String]) -> f64 {
+    if filters.is_empty() {
+        return 1.0;
+    }
+    let mut sel = 1.0f64;
+    let mut range_cols: HashMap<String, usize> = HashMap::new();
+    for fsql in filters {
+        let Ok(expr) = parse_single_expr(fsql) else {
+            sel *= 0.33;
+            continue;
+        };
+        let mut terms = Vec::new();
+        collect_and_conjuncts_norm(&expr, &mut terms);
+        for t in terms {
+            match dp::strip_nested(&t) {
+                E::BinaryOp {
+                    left,
+                    op: Op::Eq,
+                    right,
+                } if matches!(dp::strip_nested(left), E::Value(_) | E::TypedString(_))
+                    || matches!(dp::strip_nested(right), E::Value(_) | E::TypedString(_)) =>
+                {
+                    sel *= 0.10;
+                }
+                E::BinaryOp {
+                    left,
+                    op: Op::Lt | Op::LtEq | Op::Gt | Op::GtEq,
+                    right,
+                } => {
+                    if let Some(col) = dp::col_id_bare(left).or_else(|| dp::col_id_bare(right)) {
+                        let c = range_cols.entry(col.to_ascii_lowercase()).or_insert(0);
+                        *c += 1;
+                        sel *= if *c == 2 { 0.45 } else { 0.33 };
+                    } else {
+                        sel *= 0.33;
+                    }
+                }
+                E::BinaryOp {
+                    op: Op::NotEq, ..
+                } => sel *= 0.85,
+                E::Between { negated: false, .. } => sel *= 0.15,
+                E::Between { negated: true, .. } => sel *= 0.85,
+                E::Like { negated: false, .. } | E::ILike { negated: false, .. } => sel *= 0.20,
+                E::Like { negated: true, .. } | E::ILike { negated: true, .. } => sel *= 0.80,
+                E::In {
+                    target: a::InTarget::List(list),
+                    negated: false,
+                    ..
+                } => sel *= ((list.len() as f64) * 0.08).clamp(0.05, 0.85),
+                E::In {
+                    target: a::InTarget::List(list),
+                    negated: true,
+                    ..
+                } => sel *= (1.0 - (list.len() as f64) * 0.08).clamp(0.15, 0.95),
+                E::IsNull(_) => sel *= 0.05,
+                E::IsNotNull(_) => sel *= 0.95,
+                E::BinaryOp { op: Op::Or, .. } => sel *= 0.50,
+                _ => sel *= 0.33,
+            }
+        }
+    }
+    sel.clamp(1e-4, 1.0)
+}
+
+fn factor_cardinalities(plan: &RelPlan, score: usize) -> (f64, f64, bool) {
+    if let Some((meta, scan_opt, semi_count)) = unwrap_factor_leaf(plan) {
+        let live = crate::cbo::lookup_online_table_rows(
+            meta.tenant_id,
+            meta.db_id,
+            meta.schema.table_id,
+            meta.schema_version,
+            meta.partition_epoch,
+        );
+        let base = live.map_or(crate::cbo::NEUTRAL_LEAF_ROW_PRIOR, |n| n.max(1) as f64);
+        let f_sel = scan_opt.map_or(1.0, |s| estimate_pushed_filter_selectivity(s.filters()));
+        let s_sel = 0.15_f64.powi(semi_count.min(4) as i32);
+        let est = (base * f_sel * s_sel).max(1.0);
+        (base, est, live.is_some())
+    } else {
+        let base = crate::cbo::NEUTRAL_LEAF_ROW_PRIOR;
+        let est = (base * 0.5_f64.powi(score.min(4) as i32)).max(1.0);
+        (base, est, false)
+    }
+}
+
+struct EquivMember {
+    factor: usize,
+    col_low: String,
+    expr: E,
+    is_single_pk: bool,
+}
+
+struct EquivClass {
+    members: Vec<EquivMember>,
+    factor_mask: u64,
+}
+
+struct DirectEdge {
+    l: usize,
+    r: usize,
+    l_col: Option<String>,
+    r_col: Option<String>,
+    expr: E,
+}
+
+struct FactorMeta {
+    meta: Option<Arc<GlobalTableMeta>>,
+    pk_cols: Vec<String>,
+    part_cols: Vec<String>,
+    base_rows: f64,
+    est_rows: f64,
+    has_live_rows: bool,
+}
+
+impl FactorMeta {
+    fn is_colocated_with(&self, other: &FactorMeta, eq_pairs: &[(String, String)]) -> bool {
+        let (Some(lm), Some(rm)) = (self.meta.as_deref(), other.meta.as_deref()) else {
+            return false;
+        };
+        let (Some(ls), Some(rs)) = (&lm.schema.partition, &rm.schema.partition) else {
+            return false;
+        };
+        if !ls.is_colocated_with(rs)
+            || self.part_cols.is_empty()
+            || self.part_cols.len() != other.part_cols.len()
+        {
+            return false;
+        }
+        self.part_cols
+            .iter()
+            .zip(&other.part_cols)
+            .all(|(lp, rp)| eq_pairs.iter().any(|(a, b)| a == lp && b == rp))
+    }
+}
+
+// Cost- and colocation-aware graph join orderer over an inner/cross join block.
+// Uses exact subset DP for <= 10 factors (with greedy fallback for > 10), live online
+// table row counts, PK/FK join selectivity, domain-safe transitive equivalence classes,
+// cycle-edge closure, and partition colocation affinity.
+// Keep the original order for unqualified wildcards, where output layout is part of the contract.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn join_graph(
     factors: &mut Vec<(String, RelPlan)>,
@@ -63,85 +257,522 @@ pub(super) fn join_graph(
     scores: &[usize],
     reorder: bool,
 ) {
-    if ops.is_empty() || !ops.iter().all(|op| matches!(op, Jo::CrossJoin(a::JoinConstraint::None))) {
+    let n = factors.len();
+    if n < 2 || ops.len() + 1 != n {
         return;
     }
-    let owner = |e: &E| {
+    let all_cross_none = ops
+        .iter()
+        .all(|op| matches!(op, Jo::CrossJoin(a::JoinConstraint::None)));
+    let all_pure_inner = ops.iter().all(|op| {
+        matches!(
+            op,
+            Jo::CrossJoin(a::JoinConstraint::None | On(_))
+                | Jo::Inner(a::JoinConstraint::None | On(_))
+                | Jo::Join(a::JoinConstraint::None | On(_))
+        )
+    });
+    if !all_pure_inner {
+        return;
+    }
+    if (!reorder || n == 2) && !all_cross_none {
+        return;
+    }
+    let do_reorder = reorder && n >= 3;
+
+    let owner = |e: &E| -> Option<usize> {
         let (refs, ambig) = expr_referenced_aliases(e, aliases, owners, unknown);
-        if ambig || refs.len() != 1 || !matches!(dp::strip_nested(e), E::Identifier(_) | E::CompoundIdentifier(_)) {
+        if ambig
+            || refs.len() != 1
+            || !matches!(dp::strip_nested(e), E::Identifier(_) | E::CompoundIdentifier(_))
+        {
             return None;
         }
         factors.iter().position(|(al, _)| refs.contains(al))
     };
-    let key = |index: usize, e: &E| {
-        let Some(name) = dp::col_id_bare(e) else { return false };
-        if let RelPlan::Leaf { plan, .. } = &factors[index].1
-            && let DistributedPlan::DistributedSelect { meta, .. } = plan.as_ref()
-        {
-            return meta.schema.primary_key.len() == 1 && ieq(&meta.schema.primary_key[0], &name);
-        }
-        false
+
+    let factor_metas: Vec<FactorMeta> = factors
+        .iter()
+        .enumerate()
+        .map(|(i, (_, plan))| {
+            let (base_rows, est_rows, has_live_rows) =
+                factor_cardinalities(plan, scores.get(i).copied().unwrap_or(0));
+            if let Some((meta, _, _)) = unwrap_factor_leaf(plan) {
+                let pk_cols = if !meta.schema.has_implicit_rowid {
+                    meta.schema
+                        .primary_key
+                        .iter()
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let part_cols = meta
+                    .schema
+                    .partition
+                    .as_ref()
+                    .map(|p| {
+                        p.partition_columns()
+                            .into_iter()
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                FactorMeta {
+                    meta: Some(Arc::clone(meta)),
+                    pk_cols,
+                    part_cols,
+                    base_rows,
+                    est_rows,
+                    has_live_rows,
+                }
+            } else {
+                FactorMeta {
+                    meta: None,
+                    pk_cols: Vec::new(),
+                    part_cols: Vec::new(),
+                    base_rows,
+                    est_rows,
+                    has_live_rows,
+                }
+            }
+        })
+        .collect();
+
+    let col_info = |fidx: usize, e: &E| -> Option<(String, Option<JoinColDomain>, bool)> {
+        let bare = dp::col_id_bare(e)?.to_ascii_lowercase();
+        let fm = &factor_metas[fidx];
+        let is_single_pk = fm.pk_cols.len() == 1 && fm.pk_cols[0] == bare;
+        let dom = fm.meta.as_deref().and_then(|m| {
+            let ci = m.schema.column_index(&bare)?;
+            let col = &m.schema.columns[ci];
+            col_domain_for_dt(&col.data_type, col.collation)
+        });
+        Some((bare, dom, is_single_pk))
     };
-    let mut edges = vec![];
-    residual.retain(|e| {
-        if let E::BinaryOp { left, op: Op::Eq, right } = dp::strip_nested(e)
+
+    // Gather candidate conjuncts from both `residual` and inner-join `ON` clauses.
+    let mut on_conjs: Vec<E> = Vec::new();
+    for op in ops.iter() {
+        if let Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::CrossJoin(On(e)) = op {
+            collect_and_conjuncts_norm(e, &mut on_conjs);
+        }
+    }
+    let mut all_conjs: Vec<E> = Vec::with_capacity(residual.len() + on_conjs.len());
+    all_conjs.extend(residual.iter().cloned());
+    all_conjs.extend(on_conjs);
+
+    // Separate equi-join edges from remaining non-equi conjuncts.
+    let mut raw_edges: Vec<(usize, E, usize, E, E)> = Vec::new();
+    let mut leftover_conjs: Vec<E> = Vec::new();
+    for e in all_conjs {
+        if let E::BinaryOp {
+            left,
+            op: Op::Eq,
+            right,
+        } = dp::strip_nested(&e)
             && let (Some(l), Some(r)) = (owner(left), owner(right))
             && l != r
         {
-            edges.push((l, r, key(l, left) || key(r, right), e.clone()));
-            false
+            raw_edges.push((l, (**left).clone(), r, (**right).clone(), e));
         } else {
-            true
+            leftover_conjs.push(e);
         }
-    });
-    if edges.is_empty() {
+    }
+    if raw_edges.is_empty() {
         return;
     }
-    let mut done = vec![false; factors.len()];
-    let mut remaining: Vec<_> = std::mem::take(factors).into_iter().enumerate().collect();
-    ops.clear();
-    while !remaining.is_empty() {
-        let pos = if reorder {
-            remaining
-                .iter()
-                .enumerate()
-                .max_by_key(|(p, (i, _))| {
-                    let mut links = 0;
-                    let mut unique = false;
-                    for (l, r, pk, _) in &edges {
-                        if (l == i && done[*r]) || (r == i && done[*l]) {
-                            links += 1;
-                            unique |= *pk;
-                        }
-                    }
-                    // A PK edge bounds fanout. Joining two foreign keys first can
-                    // multiply every supplier by every customer in the same region.
-                    (links > 0, unique, scores[*i], links, std::cmp::Reverse(*p))
-                })
-                .unwrap()
-                .0
-        } else {
-            0
-        };
-        let (idx, factor) = remaining.remove(pos);
-        done[idx] = true;
-        if !factors.is_empty() {
-            let mut terms = vec![];
-            edges.retain(|(l, r, _, e)| {
-                if done[*l] && done[*r] {
-                    terms.push(e.clone());
-                    false
-                } else {
-                    true
-                }
+
+    // Build domain-safe transitive equivalence classes for reorderable blocks, keeping
+    // cross-domain / unresolved-type equalities as direct edges.
+    let mut node_ids: HashMap<(usize, String), usize> = HashMap::new();
+    let mut nodes: Vec<(usize, String, E, bool)> = Vec::new();
+    let mut uf_parent: Vec<usize> = Vec::new();
+    let mut direct_edges: Vec<DirectEdge> = Vec::new();
+
+    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+
+    for (l, le, r, re, orig) in raw_edges {
+        if do_reorder
+            && let (Some((lc, Some(ld), lpk)), Some((rc, Some(rd), rpk))) =
+                (col_info(l, &le), col_info(r, &re))
+            && ld == rd
+        {
+            let lid = *node_ids.entry((l, lc.clone())).or_insert_with(|| {
+                let id = nodes.len();
+                nodes.push((l, lc, le, lpk));
+                uf_parent.push(id);
+                id
             });
+            let rid = *node_ids.entry((r, rc.clone())).or_insert_with(|| {
+                let id = nodes.len();
+                nodes.push((r, rc, re, rpk));
+                uf_parent.push(id);
+                id
+            });
+            let ra = uf_find(&mut uf_parent, lid);
+            let rb = uf_find(&mut uf_parent, rid);
+            if ra != rb {
+                uf_parent[rb] = ra;
+            }
+        } else {
+            let l_col = dp::col_id_bare(&le).map(|s| s.to_ascii_lowercase());
+            let r_col = dp::col_id_bare(&re).map(|s| s.to_ascii_lowercase());
+            direct_edges.push(DirectEdge {
+                l,
+                r,
+                l_col,
+                r_col,
+                expr: orig,
+            });
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<EquivMember>> = HashMap::new();
+    for (id, (factor, col_low, expr, is_single_pk)) in nodes.into_iter().enumerate() {
+        let root = uf_find(&mut uf_parent, id);
+        groups.entry(root).or_default().push(EquivMember {
+            factor,
+            col_low,
+            expr,
+            is_single_pk,
+        });
+    }
+    let mut ecs: Vec<EquivClass> = groups
+        .into_values()
+        .map(|mut members| {
+            members.sort_by(|a, b| a.factor.cmp(&b.factor).then_with(|| a.col_low.cmp(&b.col_low)));
+            let mut factor_mask = 0u64;
+            for m in &members {
+                if m.factor < 64 {
+                    factor_mask |= 1u64 << m.factor;
+                }
+            }
+            EquivClass {
+                members,
+                factor_mask,
+            }
+        })
+        .collect();
+    ecs.sort_by_key(|ec| (ec.members[0].factor, ec.members[0].col_low.clone()));
+
+    // Evaluate a single transition: attaching `next` onto already-joined `done_factors`.
+    let eval_step = |done: &[bool], cur_rows: f64, done_count: usize, next: usize| -> (f64, f64) {
+        let nf = &factor_metas[next];
+        let mut num_links = 0usize;
+        let mut bound_next_cols: Vec<String> = Vec::new();
+        let mut src_bound_cols: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+
+        for ec in &ecs {
+            let next_members: Vec<&EquivMember> =
+                ec.members.iter().filter(|m| m.factor == next).collect();
+            if next_members.is_empty() {
+                continue;
+            }
+            let done_members: Vec<&EquivMember> =
+                ec.members.iter().filter(|m| done[m.factor]).collect();
+            if done_members.is_empty() {
+                continue;
+            }
+            num_links += next_members.len();
+            for nm in &next_members {
+                if !bound_next_cols.contains(&nm.col_low) {
+                    bound_next_cols.push(nm.col_low.clone());
+                }
+                for dm in &done_members {
+                    src_bound_cols
+                        .entry(dm.factor)
+                        .or_default()
+                        .push((dm.col_low.clone(), nm.col_low.clone()));
+                }
+            }
+        }
+        for de in &direct_edges {
+            if de.l == next && done[de.r] {
+                num_links += 1;
+                if let Some(ref lc) = de.l_col
+                    && !bound_next_cols.contains(lc)
+                {
+                    bound_next_cols.push(lc.clone());
+                }
+                if let (Some(rc), Some(lc)) = (&de.r_col, &de.l_col) {
+                    src_bound_cols
+                        .entry(de.r)
+                        .or_default()
+                        .push((rc.clone(), lc.clone()));
+                }
+            } else if de.r == next && done[de.l] {
+                num_links += 1;
+                if let Some(ref rc) = de.r_col
+                    && !bound_next_cols.contains(rc)
+                {
+                    bound_next_cols.push(rc.clone());
+                }
+                if let (Some(lc), Some(rc)) = (&de.l_col, &de.r_col) {
+                    src_bound_cols
+                        .entry(de.l)
+                        .or_default()
+                        .push((lc.clone(), rc.clone()));
+                }
+            }
+        }
+
+        if num_links == 0 {
+            let new_rows = (cur_rows * nf.est_rows).max(1.0);
+            return (new_rows * 1000.0, new_rows);
+        }
+
+        let next_pk_bound = !nf.pk_cols.is_empty()
+            && nf.pk_cols.iter().all(|pkc| bound_next_cols.contains(pkc));
+        let next_leading_pk_bound = nf
+            .pk_cols
+            .first()
+            .is_some_and(|pk0| bound_next_cols.contains(pk0));
+
+        let mut bound_src_pk_base: Option<f64> = None;
+        let mut is_colocated = false;
+        for (&src_idx, pairs) in &src_bound_cols {
+            let sf = &factor_metas[src_idx];
+            if !sf.pk_cols.is_empty()
+                && sf
+                    .pk_cols
+                    .iter()
+                    .all(|pkc| pairs.iter().any(|(sc, _)| sc == pkc))
+            {
+                bound_src_pk_base = Some(
+                    bound_src_pk_base.map_or(sf.base_rows, |prev| prev.min(sf.base_rows)),
+                );
+            }
+            if sf.is_colocated_with(nf, pairs) {
+                is_colocated = true;
+            }
+        }
+
+        let next_sel = (nf.est_rows / nf.base_rows.max(1.0)).clamp(1e-4, 1.0);
+        let base_out = if next_pk_bound {
+            cur_rows * next_sel
+        } else if let Some(src_base) = bound_src_pk_base {
+            // Without live table row counts, a 1-to-many child FK join (especially onto a
+            // composite-PK detail table) typically expands cardinality; modeling that expansion
+            // keeps selective dimension PK joins ahead of 1-to-many child scans.
+            let child_fanout = if !nf.has_live_rows && nf.pk_cols.len() > 1 {
+                4.0
+            } else {
+                1.0
+            };
+            (cur_rows * nf.est_rows * child_fanout) / src_base.max(1.0)
+        } else {
+            // Non-PK to non-PK equi-join: can multiply rows dramatically (e.g. c_nationkey = s_nationkey).
+            let fk_ndv = nf
+                .base_rows
+                .min(cur_rows.max(1.0))
+                .sqrt()
+                .clamp(5.0, 250.0);
+            (cur_rows * nf.est_rows) / fk_ndv
+        };
+        let cycle_factor = 0.2_f64.powi((num_links.saturating_sub(1)).min(4) as i32);
+        let new_rows = (base_out * cycle_factor).max(1.0);
+
+        let mut step_cost = if next_pk_bound && cur_rows < nf.est_rows * 0.25 {
+            // Routed BatchKeys / selective PK lookup into `next`.
+            cur_rows * 2.0 + new_rows
+        } else if next_leading_pk_bound && cur_rows < nf.est_rows * 0.10 {
+            // Selective PK-prefix / ExactI64 RuntimeFilter probe into child table.
+            cur_rows * 2.5 + new_rows * 1.2
+        } else if done_count == 1 && is_colocated {
+            // Direct single-roundtrip CellStage::ColocatedJoin.
+            (cur_rows + nf.est_rows) * 0.5 + new_rows
+        } else if cur_rows <= nf.est_rows {
+            // Broadcast / RuntimeFilter `cur` onto `next`.
+            cur_rows * 1.5 + nf.est_rows * 0.6 + new_rows
+        } else {
+            // Broadcast `next` onto `cur` or router hash.
+            nf.est_rows * 1.5 + cur_rows * 0.8 + new_rows
+        };
+        if is_colocated && done_count > 1 {
+            step_cost *= 0.90;
+        }
+        if !next_pk_bound && bound_src_pk_base.is_none() {
+            step_cost *= 4.0;
+        }
+        (step_cost, new_rows)
+    };
+
+    // Choose join order: exact subset DP for <= 10 factors, greedy fallback for > 10,
+    // or original order when `!do_reorder` (`SELECT *` or 2-factor join).
+    let order: Vec<usize> = if !do_reorder {
+        (0..n).collect()
+    } else if n <= 10 {
+        let states = 1usize << n;
+        let mut dp_cost = vec![f64::INFINITY; states];
+        let mut dp_rows = vec![1.0f64; states];
+        let mut dp_prev = vec![0usize; states];
+        let mut dp_last = vec![0usize; states];
+        for (i, fm) in factor_metas.iter().enumerate() {
+            let m = 1usize << i;
+            dp_cost[m] = fm.est_rows;
+            dp_rows[m] = fm.est_rows;
+            dp_last[m] = i;
+        }
+        let mut done_buf = vec![false; n];
+        for mask in 1..states {
+            let cur_cost = dp_cost[mask];
+            if !cur_cost.is_finite() {
+                continue;
+            }
+            let cur_rows = dp_rows[mask];
+            let done_count = mask.count_ones() as usize;
+            for (i, d) in done_buf.iter_mut().enumerate() {
+                *d = (mask & (1 << i)) != 0;
+            }
+            for next in 0..n {
+                if done_buf[next] {
+                    continue;
+                }
+                let (step_cost, new_rows) = eval_step(&done_buf, cur_rows, done_count, next);
+                let cand_cost = cur_cost + step_cost;
+                let nmask = mask | (1 << next);
+                if cand_cost + 1e-9 < dp_cost[nmask] {
+                    dp_cost[nmask] = cand_cost;
+                    dp_rows[nmask] = new_rows;
+                    dp_prev[nmask] = mask;
+                    dp_last[nmask] = next;
+                }
+            }
+        }
+        let mut seq = Vec::with_capacity(n);
+        let mut cur = states - 1;
+        while cur != 0 {
+            let last = dp_last[cur];
+            seq.push(last);
+            cur = dp_prev[cur];
+        }
+        seq.reverse();
+        seq
+    } else {
+        let mut done = vec![false; n];
+        let first = (0..n)
+            .min_by(|&a, &b| {
+                factor_metas[a]
+                    .est_rows
+                    .total_cmp(&factor_metas[b].est_rows)
+                    .then_with(|| a.cmp(&b))
+            })
+            .unwrap();
+        done[first] = true;
+        let mut seq = vec![first];
+        let mut cur_rows = factor_metas[first].est_rows;
+        while seq.len() < n {
+            let done_count = seq.len();
+            let (best_next, best_rows) = (0..n)
+                .filter(|&i| !done[i])
+                .map(|i| {
+                    let (cost, rows) = eval_step(&done, cur_rows, done_count, i);
+                    (i, cost, rows)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+                .map(|(i, _, r)| (i, r))
+                .unwrap();
+            done[best_next] = true;
+            cur_rows = best_rows;
+            seq.push(best_next);
+        }
+        seq
+    };
+
+    // Materialize the reordered factors, join ops, and residual predicates.
+    let mut old_factors: Vec<Option<(String, RelPlan)>> =
+        std::mem::take(factors).into_iter().map(Some).collect();
+    ops.clear();
+    *residual = leftover_conjs;
+    let mut done = vec![false; n];
+    let mut direct_used = vec![false; direct_edges.len()];
+
+    for (pos, idx) in order.into_iter().enumerate() {
+        let factor = old_factors[idx].take().unwrap();
+        if pos > 0 {
+            let mut terms: Vec<E> = Vec::new();
+            for ec in &ecs {
+                let mut next_members = ec.members.iter().filter(|m| m.factor == idx);
+                let Some(first_nm) = next_members.next() else {
+                    continue;
+                };
+                // Pick the best already-joined partner in this EC: prefer co-located partner,
+                // then single-PK partner, then earliest partner.
+                let done_members: Vec<&EquivMember> =
+                    ec.members.iter().filter(|m| done[m.factor]).collect();
+                if let Some(partner) = done_members
+                    .iter()
+                    .copied()
+                    .min_by_key(|dm| {
+                        let coloc = factor_metas[dm.factor].is_colocated_with(
+                            &factor_metas[idx],
+                            &[(dm.col_low.clone(), first_nm.col_low.clone())],
+                        );
+                        (!coloc, !dm.is_single_pk, dm.factor)
+                    })
+                {
+                    terms.push(E::BinaryOp {
+                        left: Box::new(partner.expr.clone()),
+                        op: Op::Eq,
+                        right: Box::new(first_nm.expr.clone()),
+                    });
+                    for extra_nm in next_members {
+                        terms.push(E::BinaryOp {
+                            left: Box::new(partner.expr.clone()),
+                            op: Op::Eq,
+                            right: Box::new(extra_nm.expr.clone()),
+                        });
+                    }
+                } else {
+                    // First factor seen in this EC; preserve any intra-factor equality if multiple cols share the EC.
+                    for extra_nm in next_members {
+                        residual.push(E::BinaryOp {
+                            left: Box::new(first_nm.expr.clone()),
+                            op: Op::Eq,
+                            right: Box::new(extra_nm.expr.clone()),
+                        });
+                    }
+                }
+            }
+            for (ei, de) in direct_edges.iter().enumerate() {
+                if !direct_used[ei]
+                    && ((de.l == idx && done[de.r]) || (de.r == idx && done[de.l]))
+                {
+                    direct_used[ei] = true;
+                    terms.push(de.expr.clone());
+                }
+            }
             ops.push(match combine_and(terms) {
                 Some(pred) => Jo::Inner(On(pred)),
                 None => Jo::CrossJoin(a::JoinConstraint::None),
             });
+        } else {
+            // Preserve any intra-factor equality on the very first factor.
+            for ec in &ecs {
+                let mut next_members = ec.members.iter().filter(|m| m.factor == idx);
+                if let Some(first_nm) = next_members.next() {
+                    for extra_nm in next_members {
+                        residual.push(E::BinaryOp {
+                            left: Box::new(first_nm.expr.clone()),
+                            op: Op::Eq,
+                            right: Box::new(extra_nm.expr.clone()),
+                        });
+                    }
+                }
+            }
         }
+        done[idx] = true;
         factors.push(factor);
     }
+    // Suppress unused field warning on factor_mask while keeping it available for bitmask checks.
+    let _ = ecs.first().map(|e| e.factor_mask);
 }
 
 // A scalar aggregate without GROUP BY has one value per outer key. A missing group

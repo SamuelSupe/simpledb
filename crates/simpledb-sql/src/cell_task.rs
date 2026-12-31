@@ -417,6 +417,10 @@ pub struct FusedAggPlan {
     pub post_input_cols: Vec<RelCol>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CellStage {
     BroadcastHashJoin {
@@ -448,13 +452,26 @@ pub enum CellStage {
         order_by: Vec<(usize, bool, Option<bool>)>,
         limit: usize,
     },
-    /// EXISTS(other peer) AND NOT EXISTS(other qualifying peer) in
-    /// complete, ordered groups. Peer filtering is applied at group close.
+    /// Collapse correlated self-semi/anti-join peer tests `(group = g, peer != p)` in
+    /// complete, PK-ordered, co-partitioned groups.
+    ///
+    /// Defaults preserve backward wire compatibility with legacy Q21 payloads.
     PeerGroups {
         group: usize,
         peer: usize,
         predicate_sql: String,
-        allowed: Vec<i64>,
+        #[serde(default)]
+        allowed: Option<Vec<i64>>,
+        #[serde(default = "default_true")]
+        require_other_peer: bool,
+        #[serde(default = "default_true")]
+        forbid_other_qualifying_peer: bool,
+        #[serde(default)]
+        qualifying_predicate_sql: Option<String>,
+        #[serde(default)]
+        require_predicate_sql: Option<String>,
+        #[serde(default)]
+        output_cols: Vec<usize>,
     },
     /// PAX-direct dictionary-encoded `(i64_key -> dict_group_id)` extraction for star-schema dimensions.
     CompactIntDimExtract {
@@ -2041,15 +2058,43 @@ pub async fn execute_cell_task_ref_cached(
             trim(&mut rows, &mut retained_bytes, &mut budget);
             Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() })
         }
-        [CellStage::PeerGroups { group, peer, predicate_sql, allowed }] => {
+        [CellStage::PeerGroups {
+            group,
+            peer,
+            predicate_sql,
+            allowed,
+            require_other_peer,
+            forbid_other_qualifying_peer,
+            qualifying_predicate_sql,
+            require_predicate_sql,
+            output_cols,
+        }] => {
             prof.streaming_aggs.fetch_add(1, Ordering::Relaxed);
-            let mut groups = peer_groups::Groups::new(primary, &spec.scan, &comp_scan.out_cols, *group, *peer, predicate_sql, allowed)?;
+            let out_indices: Vec<usize> = if output_cols.is_empty() {
+                vec![*group.min(peer), *group.max(peer)]
+            } else {
+                output_cols.clone()
+            };
+            let mut groups = peer_groups::Groups::new(
+                primary,
+                &spec.scan,
+                &comp_scan.out_cols,
+                *group,
+                *peer,
+                predicate_sql,
+                allowed.as_deref(),
+                *require_other_peer,
+                *forbid_other_qualifying_peer,
+                qualifying_predicate_sql.as_deref(),
+                require_predicate_sql.as_deref(),
+                &out_indices,
+            )?;
             stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
                 groups.push(&row, b)?;
                 Ok(true)
             }).await?;
             groups.flush(&mut budget)?;
-            let cols = [*group.min(peer), *group.max(peer)].map(|i| comp_scan.out_cols[i].clone()).to_vec();
+            let cols = out_indices.iter().map(|&i| comp_scan.out_cols[i].clone()).collect();
             Ok(CellTaskOutput::Rows { cols, rows: groups.rows, profile: prof.snapshot() })
         }
         [CellStage::StreamingGroupAgg { projected_group_cols, agg, having_post_sql }] => {
@@ -2083,7 +2128,8 @@ pub async fn execute_cell_task_ref_cached(
             .await?;
             Ok(CellTaskOutput::PartialAgg { batch: sink.into_batch(), profile: prof.snapshot() })
         }
-        [CellStage::BroadcastHashJoin { .. }, CellStage::ColocatedJoin { .. }, CellStage::FusedPartialAgg(_)] => {
+        [CellStage::BroadcastHashJoin { .. }, CellStage::ColocatedJoin { .. }]
+        | [CellStage::BroadcastHashJoin { .. }, CellStage::ColocatedJoin { .. }, CellStage::FusedPartialAgg(_)] => {
             let header = secondary.ok_or_else(|| DbError::SemanticError("compound join requires secondary table".into()))?;
             let mut stages = spec.stages.clone();
             compound::execute(engine, primary, header, tid, read_ts, &spec.scan, &comp_scan, &mut stages, &mut budget, &prof).await
@@ -3550,5 +3596,575 @@ mod param_range_cache_tests {
         .unwrap()
         .unwrap();
         assert!(try_compile_param_range_select(&meta, sql_grp, &init).is_none());
+    }
+}
+
+#[cfg(test)]
+mod olap_part2_stage_tests {
+    use super::*;
+    use crate::dist_cell::cell_stage_insert_rows_budgeted;
+    use simpledb_catalog::{ColumnDef, HashAlgo, PartitionSpec};
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+    use simpledb_common::{TenantContext, TenantQuota};
+    use simpledb_storage::PrimaryStorage;
+    use std::time::Duration;
+
+    fn mk_col(col_id: u16, name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
+        ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable,
+            default_expr_sql: None,
+            auto_increment: false,
+            collation: Collation::Utf8mb4Bin,
+            generated: None,
+            on_update_precision: None,
+            comment: None,
+        }
+    }
+
+    fn mk_part_schema(
+        table_id: u32,
+        name: &str,
+        cols: Vec<ColumnDef>,
+        pk: Vec<&str>,
+        part_col: &str,
+    ) -> TableSchema {
+        let part = PartitionSpec::new_hash(
+            vec![part_col.into()],
+            HashAlgo::ConsistentFmix,
+            1,
+            &["c0".into()],
+        )
+        .unwrap();
+        let next_col_id = (cols.len() + 1) as u16;
+        TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id,
+            db_id: 1,
+            name: name.into(),
+            columns: cols,
+            primary_key: pk.into_iter().map(str::to_owned).collect(),
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 32,
+            partition: Some(part),
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_groups_wire_serde_backward_compat_and_all_modes_execution() {
+        // 1. Legacy JSON payload without the new fields deserializes with Q21 defaults.
+        let legacy_json = r#"{"PeerGroups":{"group":0,"peer":1,"predicate_sql":"l1.l_receiptdate > l1.l_commitdate","allowed":[10,20]}}"#;
+        let decoded: CellStage = serde_json::from_str(legacy_json).unwrap();
+        match decoded {
+            CellStage::PeerGroups {
+                group,
+                peer,
+                predicate_sql,
+                allowed,
+                require_other_peer,
+                forbid_other_qualifying_peer,
+                qualifying_predicate_sql,
+                require_predicate_sql,
+                output_cols,
+            } => {
+                assert_eq!((group, peer), (0, 1));
+                assert_eq!(predicate_sql, "l1.l_receiptdate > l1.l_commitdate");
+                assert_eq!(allowed, Some(vec![10, 20]));
+                assert!(require_other_peer);
+                assert!(forbid_other_qualifying_peer);
+                assert!(qualifying_predicate_sql.is_none());
+                assert!(require_predicate_sql.is_none());
+                assert!(output_cols.is_empty());
+            }
+            other => panic!("expected PeerGroups, got {other:?}"),
+        }
+
+        // JSON roundtrip of generalized PeerGroups stage.
+        let stage_gen = CellStage::PeerGroups {
+            group: 0,
+            peer: 2,
+            predicate_sql: String::new(),
+            allowed: None,
+            require_other_peer: false,
+            forbid_other_qualifying_peer: true,
+            qualifying_predicate_sql: Some("l1.l_receiptdate > l1.l_commitdate".into()),
+            require_predicate_sql: None,
+            output_cols: vec![0, 1, 2, 3],
+        };
+        let encoded = serde_json::to_string(&stage_gen).unwrap();
+        let _: CellStage = serde_json::from_str(&encoded).unwrap();
+
+        // 2. Real storage execution across ALL modes.
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..StorageConfig::default()
+        };
+        let primary = PrimaryStorage::open(cfg).await.unwrap();
+        let eng: Arc<dyn StorageEngine> = primary.clone();
+        let tenant = TenantContext::default_tenant();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+
+        let li_sch = mk_part_schema(
+            610,
+            "lineitem",
+            vec![
+                mk_col(1, "l_orderkey", DataType::BigInt, false),
+                mk_col(2, "l_linenumber", DataType::BigInt, false),
+                mk_col(3, "l_suppkey", DataType::BigInt, false),
+                mk_col(4, "l_quantity", DataType::BigInt, false),
+                mk_col(5, "l_commitdate", DataType::BigInt, false),
+                mk_col(6, "l_receiptdate", DataType::BigInt, false),
+            ],
+            vec!["l_orderkey", "l_linenumber"],
+            "l_orderkey",
+        );
+        // Groups:
+        // Order 1: supp 10 (late, q=5), supp 10 (late, q=7), supp 20 (ontime, q=3)
+        //   -> supp 10 is ONLY late supplier, has other peer (20).
+        // Order 2: supp 10 (late, q=9), supp 20 (late, q=4)
+        //   -> TWO distinct late suppliers -> fails NOT EXISTS late!
+        // Order 3: supp 10 (late, q=11) only
+        //   -> NO other peer -> fails EXISTS other peer, PASSES standalone NOT EXISTS!
+        // Order 4: supp 10 (ontime, q=2), supp 20 (ontime, q=6)
+        //   -> NO late rows at all!
+        let rows = vec![
+            vec![Datum::Int64(1), Datum::Int64(1), Datum::Int64(10), Datum::Int64(5), Datum::Int64(100), Datum::Int64(110)],
+            vec![Datum::Int64(1), Datum::Int64(2), Datum::Int64(10), Datum::Int64(7), Datum::Int64(100), Datum::Int64(105)],
+            vec![Datum::Int64(1), Datum::Int64(3), Datum::Int64(20), Datum::Int64(3), Datum::Int64(100), Datum::Int64(90)],
+            vec![Datum::Int64(2), Datum::Int64(1), Datum::Int64(10), Datum::Int64(9), Datum::Int64(100), Datum::Int64(120)],
+            vec![Datum::Int64(2), Datum::Int64(2), Datum::Int64(20), Datum::Int64(4), Datum::Int64(100), Datum::Int64(130)],
+            vec![Datum::Int64(3), Datum::Int64(1), Datum::Int64(10), Datum::Int64(11), Datum::Int64(100), Datum::Int64(150)],
+            vec![Datum::Int64(4), Datum::Int64(1), Datum::Int64(10), Datum::Int64(2), Datum::Int64(100), Datum::Int64(80)],
+            vec![Datum::Int64(4), Datum::Int64(2), Datum::Int64(20), Datum::Int64(6), Datum::Int64(100), Datum::Int64(70)],
+        ];
+        let mut ov = HashMap::new();
+        let (_, muts) = cell_stage_insert_rows_budgeted(
+            &eng,
+            &li_sch,
+            1,
+            &rows,
+            false,
+            10,
+            &mut ov,
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        PercolatorStorage::new(eng.clone())
+            .commit_1pc(1, li_sch.table_id, 20, muts)
+            .await
+            .unwrap();
+
+        let base_scan = CellScanSpec {
+            alias: "l1".into(),
+            columns: vec![0, 1, 2, 3, 4, 5],
+            filters: vec![],
+            access: CellAccess::Full,
+            runtime_filters: vec![],
+        };
+
+        // Mode A: Q21 paired EXISTS + NOT EXISTS, allowed = Some([10]), 2 cols (fast_pair_mode).
+        let out_a = execute_cell_task(
+            &eng,
+            &li_sch,
+            None,
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: base_scan.clone(),
+                stages: vec![CellStage::PeerGroups {
+                    group: 0,
+                    peer: 2,
+                    predicate_sql: "l1.l_receiptdate > l1.l_commitdate".into(),
+                    allowed: Some(vec![10]),
+                    require_other_peer: true,
+                    forbid_other_qualifying_peer: true,
+                    qualifying_predicate_sql: None,
+                    require_predicate_sql: None,
+                    output_cols: vec![0, 2],
+                }],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::Rows { rows: ra, .. } = out_a else { panic!() };
+        assert_eq!(
+            ra,
+            vec![
+                vec![Datum::Int64(1), Datum::Int64(10)],
+                vec![Datum::Int64(1), Datum::Int64(10)],
+            ]
+        );
+
+        // Mode B: Standalone NOT EXISTS (filtered qualifying pred, unfiltered outer, allowed = None, 4 extra cols!).
+        // Order 1: supp 10 rows PASS (supp 20 is not late), supp 20 row FAILS (supp 10 IS late).
+        // Order 2: both FAIL.
+        // Order 3: supp 10 PASSES.
+        // Order 4: BOTH supp 10 & supp 20 PASS (no late rows at all).
+        let out_b = execute_cell_task(
+            &eng,
+            &li_sch,
+            None,
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: base_scan.clone(),
+                stages: vec![CellStage::PeerGroups {
+                    group: 0,
+                    peer: 2,
+                    predicate_sql: String::new(),
+                    allowed: None,
+                    require_other_peer: false,
+                    forbid_other_qualifying_peer: true,
+                    qualifying_predicate_sql: Some("l1.l_receiptdate > l1.l_commitdate".into()),
+                    require_predicate_sql: None,
+                    output_cols: vec![0, 1, 2, 3],
+                }],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::Rows { rows: rb, .. } = out_b else { panic!() };
+        assert_eq!(
+            rb,
+            vec![
+                vec![Datum::Int64(1), Datum::Int64(1), Datum::Int64(10), Datum::Int64(5)],
+                vec![Datum::Int64(1), Datum::Int64(2), Datum::Int64(10), Datum::Int64(7)],
+                vec![Datum::Int64(3), Datum::Int64(1), Datum::Int64(10), Datum::Int64(11)],
+                vec![Datum::Int64(4), Datum::Int64(1), Datum::Int64(10), Datum::Int64(2)],
+                vec![Datum::Int64(4), Datum::Int64(2), Datum::Int64(20), Datum::Int64(6)],
+            ]
+        );
+
+        // Mode C: Standalone EXISTS other peer (outer late filter, allowed = None, extra col l_quantity).
+        // Order 1: supp 10 rows (2 rows); Order 2: supp 10 & 20 (2 rows); Order 3: FAILS (no other peer); Order 4: fails outer filter.
+        let out_c = execute_cell_task(
+            &eng,
+            &li_sch,
+            None,
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: base_scan.clone(),
+                stages: vec![CellStage::PeerGroups {
+                    group: 0,
+                    peer: 2,
+                    predicate_sql: "l1.l_receiptdate > l1.l_commitdate".into(),
+                    allowed: None,
+                    require_other_peer: true,
+                    forbid_other_qualifying_peer: false,
+                    qualifying_predicate_sql: None,
+                    require_predicate_sql: None,
+                    output_cols: vec![0, 2, 3],
+                }],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::Rows { rows: rc, .. } = out_c else { panic!() };
+        assert_eq!(
+            rc,
+            vec![
+                vec![Datum::Int64(1), Datum::Int64(10), Datum::Int64(5)],
+                vec![Datum::Int64(1), Datum::Int64(10), Datum::Int64(7)],
+                vec![Datum::Int64(2), Datum::Int64(10), Datum::Int64(9)],
+                vec![Datum::Int64(2), Datum::Int64(20), Datum::Int64(4)],
+            ]
+        );
+
+        // Mode D: Tight memory budget triggers paged_join_refusal cleanly without leaking.
+        let mut tight_t = TenantContext::default_tenant();
+        tight_t.quota = TenantQuota {
+            max_query_memory_bytes: 64 << 10,
+            max_tenant_memory_bytes: 128 << 10,
+            ..TenantQuota::default()
+        };
+        let tight_qos = QueryQos::new(&tight_t, Duration::from_secs(10), Default::default());
+        let pre_hold = (64 << 10) - 64;
+        tight_qos.try_alloc(pre_hold).unwrap();
+        let err = execute_cell_task(
+            &eng,
+            &li_sch,
+            None,
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: base_scan,
+                stages: vec![CellStage::PeerGroups {
+                    group: 0,
+                    peer: 2,
+                    predicate_sql: String::new(),
+                    allowed: None,
+                    require_other_peer: false,
+                    forbid_other_qualifying_peer: true,
+                    qualifying_predicate_sql: Some("l1.l_receiptdate > l1.l_commitdate".into()),
+                    require_predicate_sql: None,
+                    output_cols: vec![0, 1, 2, 3],
+                }],
+            },
+            CellBudget::from_qos(&tight_qos),
+        )
+        .await
+        .unwrap_err();
+        assert!(needs_paged_join(&err.error), "tight budget must return PAGED_JOIN refusal");
+        tight_qos.release_mem(pre_hold);
+        assert_eq!(tight_qos.used_bytes(), 0);
+
+        primary.graceful_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compound_cell_task_supports_1key_2key_duplicates_and_optional_agg() {
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..StorageConfig::default()
+        };
+        let primary = PrimaryStorage::open(cfg).await.unwrap();
+        let eng: Arc<dyn StorageEngine> = primary.clone();
+        let tenant = TenantContext::default_tenant();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+
+        let fact_sch = mk_part_schema(
+            620,
+            "lineitem",
+            vec![
+                mk_col(1, "l_orderkey", DataType::BigInt, false),
+                mk_col(2, "l_linenumber", DataType::BigInt, false),
+                mk_col(3, "l_partkey", DataType::BigInt, false),
+                mk_col(4, "l_suppkey", DataType::BigInt, false),
+                mk_col(5, "l_quantity", DataType::BigInt, false),
+                mk_col(6, "l_extendedprice", DataType::BigInt, false),
+            ],
+            vec!["l_orderkey", "l_linenumber"],
+            "l_orderkey",
+        );
+        let hdr_sch = mk_part_schema(
+            621,
+            "orders",
+            vec![
+                mk_col(1, "o_orderkey", DataType::BigInt, false),
+                mk_col(2, "o_year", DataType::BigInt, false),
+            ],
+            vec!["o_orderkey"],
+            "o_orderkey",
+        );
+        let fact_rows = vec![
+            vec![Datum::Int64(1), Datum::Int64(1), Datum::Int64(10), Datum::Int64(100), Datum::Int64(25), Datum::Int64(500)],
+            vec![Datum::Int64(1), Datum::Int64(2), Datum::Int64(20), Datum::Int64(200), Datum::Int64(5), Datum::Int64(100)],
+            vec![Datum::Int64(2), Datum::Int64(1), Datum::Int64(10), Datum::Int64(100), Datum::Int64(10), Datum::Int64(300)],
+        ];
+        let hdr_rows = vec![
+            vec![Datum::Int64(1), Datum::Int64(1995)],
+            vec![Datum::Int64(2), Datum::Int64(1996)],
+        ];
+        for (sch, rws) in [(&fact_sch, &fact_rows), (&hdr_sch, &hdr_rows)] {
+            let mut ov = HashMap::new();
+            let (_, muts) = cell_stage_insert_rows_budgeted(
+                &eng,
+                sch,
+                1,
+                rws,
+                false,
+                10,
+                &mut ov,
+                CellBudget::from_qos(&qos),
+            )
+            .await
+            .unwrap();
+            PercolatorStorage::new(eng.clone())
+                .commit_1pc(1, sch.table_id, 20, muts)
+                .await
+                .unwrap();
+        }
+
+        let fact_scan = CellScanSpec {
+            alias: "l".into(),
+            columns: vec![0, 2, 3, 4, 5],
+            filters: vec![],
+            access: CellAccess::Full,
+            runtime_filters: vec![],
+        };
+        let hdr_scan = CellScanSpec {
+            alias: "o".into(),
+            columns: vec![0, 1],
+            filters: vec![],
+            access: CellAccess::Full,
+            runtime_filters: vec![],
+        };
+        let dim_cols_1k = vec![
+            RelCol { alias: Some("p".into()), name: "p_partkey".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+            RelCol { alias: Some("p".into()), name: "p_type".into(), data_type: DataType::Varchar(Some(16)), collation: Collation::Utf8mb4Bin },
+        ];
+        let dim_rows_1k = vec![
+            vec![Datum::Int64(10), Datum::String("PROMO".into())],
+        ];
+        let mut stage_input_cols = fact_scan.out_cols(&fact_sch).unwrap();
+        stage_input_cols.extend(hdr_scan.out_cols(&hdr_sch).unwrap());
+        stage_input_cols.extend(dim_cols_1k.clone());
+
+        // 1. 1-key lookup + ColocatedJoin(orders) + FusedPartialAgg with CASE WHEN expression.
+        let fused = try_plan_fused_agg(
+            &stage_input_cols,
+            "SELECT p.p_type, SUM(CASE WHEN l.l_quantity > 20 THEN l.l_extendedprice * 2 ELSE l.l_extendedprice END) AS adj FROM __in GROUP BY p.p_type",
+            &HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let out_1k = execute_cell_task(
+            &eng,
+            &fact_sch,
+            Some(&hdr_sch),
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: fact_scan.clone(),
+                stages: vec![
+                    CellStage::BroadcastHashJoin {
+                        local_is_left: true,
+                        kind: CellJoinKind::Inner,
+                        build_cols: dim_cols_1k.clone(),
+                        build_rows: dim_rows_1k.clone(),
+                        equi_pairs_sql: vec![("l.l_partkey".into(), "p.p_partkey".into())],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                        right_has_null: false,
+                    },
+                    CellStage::ColocatedJoin {
+                        right_scan: hdr_scan.clone(),
+                        kind: CellJoinKind::Inner,
+                        equi_pairs_sql: vec![("l.l_orderkey".into(), "o.o_orderkey".into())],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                    },
+                    CellStage::FusedPartialAgg(fused.cell_spec.clone()),
+                ],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::PartialAgg { batch, .. } = out_1k else { panic!() };
+        let merged = merge_fused_partial_agg(&fused, vec![batch], &qos).unwrap();
+        // Order 1 (qty=25 > 20 -> 500*2 = 1000) + Order 2 (qty=10 -> 300) = 1300!
+        assert_eq!(merged.rows, vec![vec![Datum::String("PROMO".into()), Datum::Int64(1300)]]);
+
+        // 2. 1-key lookup + ColocatedJoin(orders) WITHOUT FusedPartialAgg (returns Rows).
+        let out_rows = execute_cell_task(
+            &eng,
+            &fact_sch,
+            Some(&hdr_sch),
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: fact_scan.clone(),
+                stages: vec![
+                    CellStage::BroadcastHashJoin {
+                        local_is_left: true,
+                        kind: CellJoinKind::Inner,
+                        build_cols: dim_cols_1k,
+                        build_rows: dim_rows_1k,
+                        equi_pairs_sql: vec![("l.l_partkey".into(), "p.p_partkey".into())],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                        right_has_null: false,
+                    },
+                    CellStage::ColocatedJoin {
+                        right_scan: hdr_scan.clone(),
+                        kind: CellJoinKind::Inner,
+                        equi_pairs_sql: vec![("l.l_orderkey".into(), "o.o_orderkey".into())],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                    },
+                ],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::Rows { rows: jr, .. } = out_rows else { panic!() };
+        assert_eq!(jr.len(), 2);
+
+        // 3. 2-key lookup with duplicate dimension keys falls back seamlessly from PairI64Unique to General!
+        let dim_cols_2k = vec![
+            RelCol { alias: Some("ps".into()), name: "ps_partkey".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+            RelCol { alias: Some("ps".into()), name: "ps_suppkey".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+            RelCol { alias: Some("ps".into()), name: "tag".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+        ];
+        let dim_rows_dup = vec![
+            vec![Datum::Int64(10), Datum::Int64(100), Datum::Int64(1)],
+            vec![Datum::Int64(10), Datum::Int64(100), Datum::Int64(2)],
+        ];
+        let out_dup = execute_cell_task(
+            &eng,
+            &fact_sch,
+            Some(&hdr_sch),
+            1,
+            30,
+            CellTaskSpec {
+                version: CELL_TASK_VERSION,
+                scan: fact_scan,
+                stages: vec![
+                    CellStage::BroadcastHashJoin {
+                        local_is_left: true,
+                        kind: CellJoinKind::Inner,
+                        build_cols: dim_cols_2k,
+                        build_rows: dim_rows_dup,
+                        equi_pairs_sql: vec![
+                            ("l.l_partkey".into(), "ps.ps_partkey".into()),
+                            ("l.l_suppkey".into(), "ps.ps_suppkey".into()),
+                        ],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                        right_has_null: false,
+                    },
+                    CellStage::ColocatedJoin {
+                        right_scan: hdr_scan,
+                        kind: CellJoinKind::Inner,
+                        equi_pairs_sql: vec![("l.l_orderkey".into(), "o.o_orderkey".into())],
+                        inequalities_sql: vec![],
+                        residual_on_sql: None,
+                        membership: false,
+                    },
+                ],
+            },
+            CellBudget::from_qos(&qos),
+        )
+        .await
+        .unwrap();
+        let CellTaskOutput::Rows { rows: dr, .. } = out_dup else { panic!() };
+        // 2 matching fact rows * 2 duplicate dim rows = 4 output rows!
+        assert_eq!(dr.len(), 4);
+
+        primary.graceful_shutdown().await.unwrap();
     }
 }

@@ -29,7 +29,7 @@ use simpledb_sql::rel_plan::{RelCol, RelPlan, RelTable, SemiAntiKind};
 use simpledb_sql::row_io::parse_single_expr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) use simpledb_sql::rel_plan::physical::leaf::{LeafRef, extract_leaf, are_leaves_colocated};
-use simpledb_sql::rel_plan::physical::leaf::{is_signed_int, is_unsigned_int, plan_inner_with_rows};
+use simpledb_sql::rel_plan::physical::leaf::{is_narrow_unsigned_int, is_signed_int, is_unsigned_int, plan_inner_with_rows};
 
 const MAX_CELL_TASK_CONCURRENCY: usize = 16;
 
@@ -444,22 +444,24 @@ pub(super) async fn execute_join_with_pushdown(
         return router_join(ctx, left, right, op).await;
     };
 
-    if let Some((stmt, scalars)) = fused_agg_sql && scalars.is_empty()
-        && let Some(batch) = reduce::filtered_local(ctx, &left, &right, &jp, stmt, scalars).await?
+    if let Some((batch, aggregated)) =
+        reduce::filtered_local(ctx, &left, &right, &jp, fused_agg_sql).await?
     {
-        return Ok((batch, true));
+        return Ok((batch, aggregated));
     }
     if matches!(jp.kind, CellJoinKind::Left | CellJoinKind::Inner)
-        && let [(outer_key, right_key)] = jp.equi_pairs.as_slice()
+        && !jp.equi_pairs.is_empty()
         && let RelPlan::ReAlias { input, alias, scalar_group_key: Some(key), .. } = &right
-        && key == right_key
+        && jp.equi_pairs.first().is_some_and(|(_, rk)| rk == key)
         && extract_leaf(&left).is_none()
     {
-        let map = reduce::reuse_map(&left, outer_key, input);
+        let map = reduce::reuse_map(&left, &jp.equi_pairs, input);
         let l = ctx.eval(left).await?;
         let r = if let Some(grouped) = reduce::reuse_groups(ctx, &l, alias, map).await? {
             grouped
-        } else if let Some(grouped) = filtered_scalar_groups(ctx, &l, outer_key, input, alias).await? {
+        } else if jp.equi_pairs.len() == 1
+            && let Some(grouped) = filtered_scalar_groups(ctx, &l, &jp.equi_pairs[0].0, input, alias).await?
+        {
             grouped
         } else {
             ctx.eval(right).await?
@@ -1459,5 +1461,882 @@ mod tests {
         }
 
         primary.graceful_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn olap_part2_tpch_exact_shapes_and_generalized_variants_parity_against_sql_engine() {
+        use simpledb_catalog::{
+            CatalogManager, GlobalCatalogCache, GlobalCatalogStore, MemoryGlobalCatalog,
+            TenantRegistry, txn::TxnManager,
+        };
+        use simpledb_common::{
+            Durability, TenantContext,
+            config::{ObjectStoreConfig, StorageConfig, TxnConfig},
+        };
+        use simpledb_sql::{
+            QueryQos, QueryRequestOpts, SqlEngine,
+            cell_task::{execute_cell_task, merge_fused_partial_agg},
+            dist_cell::{CellBudget, cell_stage_insert_rows_budgeted},
+            rel_plan::{physical, plan_relational_query},
+        };
+        use simpledb_storage::{PercolatorStorage, PrimaryStorage, StorageEngine};
+        use std::time::Duration;
+
+        // 1. Reference single-node SqlEngine oracle with full TPC-H schema + `brand` table.
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..StorageConfig::default()
+        };
+        let primary = PrimaryStorage::open(cfg).await.unwrap();
+        let eng: Arc<dyn StorageEngine> = primary.clone();
+        let tenants = TenantRegistry::new(eng.clone());
+        tenants.bootstrap().await.unwrap();
+        let catalog = CatalogManager::new(eng.clone());
+        let txn_mgr = TxnManager::new("olap2-parity", TxnConfig::default(), eng.clone());
+        let sql_eng = SqlEngine::new(eng, txn_mgr, catalog.clone(), tenants, 256, 2000);
+        let tenant = TenantContext::default_tenant();
+        let opts = QueryRequestOpts {
+            durability: Durability::Async,
+            ..QueryRequestOpts::default()
+        };
+        let run_sql = |q: &str| {
+            let sql_eng = &sql_eng;
+            let tenant = &tenant;
+            let opts = opts.clone();
+            let q = q.to_owned();
+            async move { sql_eng.execute(tenant, opts, &q, &[]).await.unwrap().rows }
+        };
+
+        run_sql("CREATE TABLE region (r_regionkey BIGINT PRIMARY KEY, r_name VARCHAR(32))").await;
+        run_sql("CREATE TABLE nation (n_nationkey BIGINT PRIMARY KEY, n_name VARCHAR(32), n_regionkey BIGINT)").await;
+        run_sql("CREATE TABLE supplier (s_suppkey BIGINT PRIMARY KEY, s_name VARCHAR(32), s_nationkey BIGINT)").await;
+        run_sql("CREATE TABLE customer (c_custkey BIGINT PRIMARY KEY, c_name VARCHAR(32), c_mktsegment VARCHAR(16), c_nationkey BIGINT)").await;
+        run_sql("CREATE TABLE brand (b_brandkey BIGINT PRIMARY KEY, b_name VARCHAR(16), b_tier VARCHAR(16))").await;
+        run_sql("CREATE TABLE part (p_partkey BIGINT PRIMARY KEY, p_name VARCHAR(64), p_brand VARCHAR(16), p_brandkey BIGINT, p_type VARCHAR(32), p_container VARCHAR(16))").await;
+        run_sql("CREATE TABLE partsupp (ps_partkey BIGINT, ps_suppkey BIGINT, ps_availqty BIGINT, ps_supplycost BIGINT, PRIMARY KEY (ps_partkey, ps_suppkey))").await;
+        run_sql("CREATE TABLE orders (o_orderkey BIGINT PRIMARY KEY, o_custkey BIGINT, o_orderstatus VARCHAR(4), o_totalprice BIGINT, o_orderdate DATE, o_orderpriority VARCHAR(16), o_shippriority BIGINT)").await;
+        run_sql("CREATE TABLE lineitem (l_orderkey BIGINT NOT NULL, l_linenumber BIGINT NOT NULL, l_partkey BIGINT NOT NULL, l_suppkey BIGINT NOT NULL, l_quantity BIGINT NOT NULL, l_extendedprice BIGINT NOT NULL, l_discount BIGINT NOT NULL, l_shipdate DATE NOT NULL, l_commitdate DATE NOT NULL, l_receiptdate DATE NOT NULL, PRIMARY KEY (l_orderkey, l_linenumber))").await;
+
+        run_sql("INSERT INTO region VALUES (1, 'ASIA'), (2, 'EUROPE')").await;
+        run_sql("INSERT INTO nation VALUES (10, 'JAPAN', 1), (11, 'SAUDI ARABIA', 1), (20, 'FRANCE', 2)").await;
+        run_sql("INSERT INTO supplier VALUES (100, 'Supp_SA_1', 11), (101, 'Supp_SA_2', 11), (200, 'Supp_JP_1', 10), (300, 'Supp_FR_1', 20)").await;
+        run_sql("INSERT INTO customer VALUES \
+            (1, 'Cust_A', 'BUILDING', 10), \
+            (2, 'Cust_B', 'BUILDING', 11), \
+            (3, 'Cust_C', 'AUTO', 20), \
+            (4, 'Cust_D', 'BUILDING', 20)").await;
+        run_sql("INSERT INTO brand VALUES (1, 'Brand#23', 'GOLD'), (2, 'Brand#99', 'BASIC')").await;
+        run_sql("INSERT INTO part VALUES \
+            (10, 'forest green bolt', 'Brand#23', 1, 'PROMO', 'MED BOX'), \
+            (20, 'mint green nut', 'Brand#23', 1, 'STANDARD', 'MED BOX'), \
+            (30, 'red washer', 'Brand#99', 2, 'PROMO', 'SM PKG')").await;
+        run_sql("INSERT INTO partsupp VALUES \
+            (10, 100, 50, 10), (10, 200, 40, 12), \
+            (20, 100, 30, 15), (20, 300, 25, 18), \
+            (30, 200, 60, 5)").await;
+        run_sql("INSERT INTO orders VALUES \
+            (1001, 1, 'F', 5000, DATE '1994-06-15', '1-URGENT', 1), \
+            (1002, 2, 'F', 7000, DATE '1994-08-20', '2-HIGH', 2), \
+            (1003, 1, 'O', 2000, DATE '1995-01-10', '3-MEDIUM', 0), \
+            (1004, 3, 'F', 9000, DATE '1994-05-01', '1-URGENT', 1), \
+            (1005, 4, 'F', 4000, DATE '1995-06-01', '2-HIGH', 0)").await;
+        // Carefully crafted lineitems covering Q3, Q4, Q5, Q9, Q17, Q18, Q21 & all variants:
+        // Order 1001 (cust 1, JAPAN/ASIA, F, 1994-06-15):
+        //   line 1: part 10, supp 100 (SAUDI ARABIA), qty=10, price=1000, disc=0, late (receipt>commit)
+        //   line 2: part 10, supp 200 (JAPAN, same nation as cust 1!), qty=100, price=2000, disc=0, ontime
+        //   -> Q21: supp 100 is ONLY late supplier and has other peer 200!
+        //   -> Q5: cust 1 (JAPAN) matches supp 200 (JAPAN) in ASIA!
+        // Order 1002 (cust 2, SAUDI ARABIA/ASIA, F, 1994-08-20):
+        //   line 1: part 20, supp 100 (SA), qty=25, price=1500, disc=0, late
+        //   line 2: part 20, supp 101 (SA), qty=30, price=1800, disc=0, late
+        //   -> Q21: TWO late suppliers (100 & 101) -> fails NOT EXISTS!
+        //   -> Q5: both supp 100 & 101 match cust 2 (SAUDI ARABIA) in ASIA!
+        // Order 1003 (cust 1, O, 1995-01-10):
+        //   line 1: part 10, supp 100 (SA), qty=200, price=4000, disc=0, late, shipdate > 1995-03-15
+        //   -> Q21: only 1 supplier -> fails EXISTS, PASSES standalone NOT EXISTS!
+        //   -> Q18: SUM(qty)=200 > 150!
+        //   -> Q3: BUILDING, o_orderdate < 1995-03-15, l_shipdate > 1995-03-15!
+        // Order 1004 (cust 3, EUROPE, F, 1994-05-01):
+        //   line 1: part 30, supp 300 (FR), qty=80, price=1200, disc=0, ontime
+        //   line 2: part 10, supp 100 (SA), qty=90, price=1600, disc=0, late
+        //   -> Q18: SUM(qty)=170 > 150!
+        //   -> Q21: supp 100 is ONLY late supplier and has peer 300!
+        // Order 1005 (cust 4, EUROPE, F, 1995-06-01):
+        //   line 1: part 20, supp 300 (FR), qty=2, price=500, disc=0, ontime
+        //   line 2: part 20, supp 200 (JP), qty=3, price=600, disc=0, ontime
+        //   -> Q17: qty=2 & 3 < 0.2 * AVG(part 20)!
+        run_sql("INSERT INTO lineitem VALUES \
+            (1001, 1, 10, 100, 10, 1000, 0, DATE '1995-04-01', DATE '1994-07-01', DATE '1994-07-10'), \
+            (1001, 2, 10, 200, 100, 2000, 0, DATE '1995-04-05', DATE '1994-07-05', DATE '1994-07-01'), \
+            (1002, 1, 20, 100, 25, 1500, 0, DATE '1995-04-10', DATE '1994-09-01', DATE '1994-09-12'), \
+            (1002, 2, 20, 101, 30, 1800, 0, DATE '1995-02-01', DATE '1994-09-01', DATE '1994-09-15'), \
+            (1003, 1, 10, 100, 200, 4000, 0, DATE '1995-05-01', DATE '1995-02-01', DATE '1995-02-20'), \
+            (1004, 1, 30, 300, 80, 1200, 0, DATE '1994-06-01', DATE '1994-06-10', DATE '1994-06-05'), \
+            (1004, 2, 10, 100, 90, 1600, 0, DATE '1994-06-02', DATE '1994-06-10', DATE '1994-06-25'), \
+            (1005, 1, 20, 300, 2, 500, 0, DATE '1995-07-01', DATE '1995-07-10', DATE '1995-07-05'), \
+            (1005, 2, 20, 200, 3, 600, 0, DATE '1995-07-02', DATE '1995-07-10', DATE '1995-07-04')").await;
+
+        // 2. Mirror identical schemas + rows into a 2-shard partitioned GlobalCatalogCache
+        //    AND real PrimaryStorage shards so we can execute actual CellTasks!
+        let open_shard = || async {
+            let c = StorageConfig {
+                object_store: ObjectStoreConfig::Memory,
+                group_commit_interval_ms: 1,
+                ..StorageConfig::default()
+            };
+            let p = PrimaryStorage::open(c).await.unwrap();
+            let e: Arc<dyn StorageEngine> = p.clone();
+            (p, e)
+        };
+        let (p0, e0) = open_shard().await;
+        let (p1, e1) = open_shard().await;
+        let shards: HashMap<String, Arc<dyn StorageEngine>> =
+            HashMap::from([("c0".into(), e0), ("c1".into(), e1)]);
+        let cells = vec!["c0".into(), "c1".into()];
+
+        let store = MemoryGlobalCatalog::new();
+        let mut tables = HashMap::new();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+        let budget = crate::dist_rel::spool::Budget::new(&qos);
+
+        for (name, pcol) in [
+            ("region", "r_regionkey"),
+            ("nation", "n_nationkey"),
+            ("supplier", "s_suppkey"),
+            ("customer", "c_custkey"),
+            ("brand", "b_brandkey"),
+            ("part", "p_partkey"),
+            ("partsupp", "ps_partkey"),
+            ("orders", "o_orderkey"),
+            ("lineitem", "l_orderkey"),
+        ] {
+            let mut sch = catalog
+                .get_table(tenant.tenant_id, "default", name, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let rows = run_sql(&format!("SELECT * FROM {name}")).await;
+            let spec = PartitionSpec::new_hash(vec![pcol.into()], HashAlgo::ConsistentFmix, 2, &cells).unwrap();
+            let pcol_idx = sch.column_index(pcol).unwrap();
+            let mut by_cell: HashMap<String, Vec<simpledb_common::Row>> = HashMap::new();
+            for r in &rows {
+                let pid = spec.route_values(&[r[pcol_idx].clone()]).unwrap();
+                let cid = spec.placement_for(pid).unwrap().cell_id.clone();
+                by_cell.entry(cid).or_default().push(r.clone());
+            }
+            sch.partition = Some(spec);
+            for (cid, crows) in by_cell {
+                let sh_eng = &shards[&cid];
+                let mut ov = HashMap::new();
+                let (_, muts) = cell_stage_insert_rows_budgeted(
+                    sh_eng,
+                    &sch,
+                    tenant.tenant_id,
+                    &crows,
+                    false,
+                    10,
+                    &mut ov,
+                    CellBudget::from_qos(&qos),
+                )
+                .await
+                .unwrap();
+                PercolatorStorage::new(sh_eng.clone())
+                    .commit_1pc(tenant.tenant_id, sch.table_id, 20, muts)
+                    .await
+                    .unwrap();
+            }
+            tables.insert(name.to_owned(), (sch.clone(), rows));
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: tenant.tenant_id,
+                    db_name: "default".into(),
+                    db_id: sch.db_id,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+
+        let plan_rel = |sql: &str| -> RelPlan {
+            let stmts = simpledb_sql::parser::parse_sql(sql).unwrap();
+            let sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!() };
+            let DistributedPlan::Relational { root, .. } =
+                plan_relational_query(("default", "default", &cache), q).unwrap()
+            else {
+                panic!("expected Relational plan for {sql}");
+            };
+            *root
+        };
+
+        // --- A. Generalized PeerGroups (Q21 exact + 2-table + 1-table standalone NOT EXISTS/EXISTS + extra cols) ---
+        for (label, sql, exp_req, exp_forbid, min_out_cols, exp_distinct_qual) in [
+            (
+                "Q21 exact 6-table",
+                "SELECT s_name, COUNT(*) AS numwait \
+                 FROM supplier, lineitem l1, orders, nation \
+                 WHERE s_suppkey = l1.l_suppkey AND o_orderkey = l1.l_orderkey \
+                   AND o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate \
+                   AND EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) \
+                   AND NOT EXISTS (SELECT * FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) \
+                   AND s_nationkey = n_nationkey AND n_name = 'SAUDI ARABIA' \
+                 GROUP BY s_name ORDER BY numwait DESC, s_name LIMIT 100",
+                true, true, 2, false,
+            ),
+            (
+                "PeerGroups 2-table standalone NOT EXISTS + extra projected cols",
+                "SELECT o.o_orderkey, l1.l_suppkey, l1.l_linenumber, l1.l_quantity \
+                 FROM orders o JOIN lineitem l1 ON o.o_orderkey = l1.l_orderkey \
+                 WHERE l1.l_receiptdate > l1.l_commitdate \
+                   AND NOT EXISTS (SELECT 1 FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) \
+                 ORDER BY o.o_orderkey, l1.l_linenumber",
+                false, true, 4, false,
+            ),
+            (
+                "PeerGroups 1-table standalone EXISTS + extra cols",
+                "SELECT l1.l_orderkey, l1.l_suppkey, l1.l_quantity \
+                 FROM lineitem l1 \
+                 WHERE l1.l_receiptdate > l1.l_commitdate \
+                   AND EXISTS (SELECT 1 FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) \
+                 ORDER BY l1.l_orderkey, l1.l_suppkey",
+                true, false, 3, false,
+            ),
+            (
+                "PeerGroups 1-table unfiltered outer + filtered NOT EXISTS",
+                "SELECT l1.l_orderkey, l1.l_linenumber, l1.l_suppkey \
+                 FROM lineitem l1 \
+                 WHERE NOT EXISTS (SELECT 1 FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) \
+                 ORDER BY l1.l_orderkey, l1.l_linenumber",
+                false, true, 3, true,
+            ),
+            (
+                "PeerGroups 4-table + extra SUM(l_quantity)",
+                "SELECT s.s_name, COUNT(*) AS cnt, SUM(l1.l_quantity) AS tot_q \
+                 FROM supplier s, orders o, lineitem l1 \
+                 WHERE s.s_suppkey = l1.l_suppkey AND o.o_orderkey = l1.l_orderkey \
+                   AND l1.l_receiptdate > l1.l_commitdate \
+                   AND EXISTS (SELECT 1 FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) \
+                   AND NOT EXISTS (SELECT 1 FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) \
+                 GROUP BY s.s_name ORDER BY s.s_name",
+                true, true, 3, false,
+            ),
+        ] {
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let dbg = reduce::peers::debug_inspect_peer_plan(input)
+                .unwrap_or_else(|| panic!("{label}: expected generalized PeerGroups plan to match!"));
+            assert_eq!(dbg.require_other_peer, exp_req, "{label}: require_other_peer mismatch");
+            assert_eq!(dbg.forbid_other_qualifying_peer, exp_forbid, "{label}: forbid_other_qualifying_peer mismatch");
+            assert!(dbg.output_cols_len >= min_out_cols, "{label}: expected >= {min_out_cols} output cols, got {}", dbg.output_cols_len);
+            assert_eq!(dbg.distinct_qual_pred, exp_distinct_qual, "{label}: distinct_qual_pred mismatch");
+
+            // Execute the actual CellStage::PeerGroups across both shards on real PrimaryStorage!
+            let li_sch = &tables["lineitem"].0;
+            let mut peer_rows = Vec::new();
+            for cid in &cells {
+                let out = execute_cell_task(
+                    &shards[cid],
+                    li_sch,
+                    None,
+                    tenant.tenant_id,
+                    30,
+                    CellTaskSpec {
+                        version: CELL_TASK_VERSION,
+                        scan: dbg.scan.clone(),
+                        stages: vec![dbg.stage.clone()],
+                    },
+                    CellBudget::from_qos(&qos),
+                )
+                .await
+                .unwrap();
+                let CellTaskOutput::Rows { rows, .. } = out else { panic!() };
+                peer_rows.extend(rows);
+            }
+            // Verify full RelPlan matches SqlEngine oracle, AND for 1-table queries verify CellStage rows directly!
+            let rel_rows = eval_plan_in_memory(&root, &tables, &budget).rows;
+            let oracle_rows = run_sql(sql).await;
+            assert_eq!(rel_rows, oracle_rows, "{label}: RelPlan diverged from SqlEngine oracle");
+            if label.contains("1-table") {
+                let mut sorted_peer = peer_rows;
+                sorted_peer.sort_by(|a, b| a.iter().zip(b).map(|(x, y)| x.cmp_total(y)).find(|&o| o != std::cmp::Ordering::Equal).unwrap_or(std::cmp::Ordering::Equal));
+                let mut sorted_oracle = oracle_rows.clone();
+                sorted_oracle.sort_by(|a, b| a.iter().zip(b).map(|(x, y)| x.cmp_total(y)).find(|&o| o != std::cmp::Ordering::Equal).unwrap_or(std::cmp::Ordering::Equal));
+                assert_eq!(sorted_peer, sorted_oracle, "{label}: CellStage::PeerGroups output diverged from SqlEngine oracle");
+            }
+        }
+
+        // --- B. Generalized Grouped IN-Subquery Aggregate Reuse (Q18 exact + 2-table + 5-table + multi-agg + compatible filter) ---
+        for (label, sql) in [
+            (
+                "Q18 exact",
+                "SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, SUM(l_quantity) \
+                 FROM customer, orders, lineitem \
+                 WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 150) \
+                   AND c_custkey = o_custkey AND o_orderkey = l_orderkey \
+                 GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice \
+                 ORDER BY o_totalprice DESC, o_orderdate LIMIT 100",
+            ),
+            (
+                "Q18 variant: 2-table with SUM + COUNT(*) + COUNT(col) + MIN + MAX",
+                "SELECT o.o_orderkey, SUM(l.l_quantity) AS tot_q, COUNT(*) AS cnt_all, \
+                        COUNT(l.l_extendedprice) AS cnt_p, MIN(l.l_quantity) AS min_q, MAX(l.l_extendedprice) AS max_p \
+                 FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey \
+                 WHERE o.o_orderkey IN (SELECT l2.l_orderkey FROM lineitem l2 GROUP BY l2.l_orderkey HAVING SUM(l2.l_quantity) > 50) \
+                 GROUP BY o.o_orderkey ORDER BY o.o_orderkey",
+            ),
+            (
+                "Q18 variant: 5-table + compatible filters + SUM + COUNT(*) + MAX",
+                "SELECT r.r_name, n.n_name, c.c_name, o.o_orderkey, SUM(l.l_quantity) AS sum_q, COUNT(*) AS cnt, MAX(l.l_extendedprice) AS max_p \
+                 FROM region r, nation n, customer c, orders o, lineitem l \
+                 WHERE r.r_regionkey = n.n_regionkey AND n.n_nationkey = c.c_nationkey \
+                   AND c.c_custkey = o.o_custkey AND o.o_orderkey = l.l_orderkey \
+                   AND l.l_shipdate >= DATE '1994-06-01' \
+                   AND o.o_orderkey IN (SELECT l2.l_orderkey FROM lineitem l2 WHERE l2.l_shipdate >= DATE '1994-06-01' GROUP BY l2.l_orderkey HAVING SUM(l2.l_quantity) > 50) \
+                 GROUP BY r.r_name, n.n_name, c.c_name, o.o_orderkey ORDER BY o.o_orderkey",
+            ),
+        ] {
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = &root else { panic!() };
+            let (rw_input, rw_sql) = reduce::debug_rewrite_without_ctx(input, query_sql, &qos)
+                .unwrap_or_else(|| panic!("{label}: expected generalized carry_in_aggs rewrite to fire!"));
+            let rw_root = RelPlan::ProjectFilterAggWindow {
+                input: Box::new(rw_input),
+                query_sql: rw_sql.unwrap_or_else(|| query_sql.clone()),
+                scalar_subs: vec![],
+            };
+            let rw_rows = eval_plan_in_memory(&rw_root, &tables, &budget).rows;
+            let oracle_rows = run_sql(sql).await;
+            assert_eq!(rw_rows, oracle_rows, "{label}: rewritten carry_in_aggs diverged from SqlEngine oracle");
+        }
+        // Negative safety check: incompatible filters must NOT fire carry_in_aggs!
+        {
+            let sql = "SELECT o.o_orderkey, SUM(l.l_quantity) FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey \
+                       WHERE l.l_quantity > 50 AND o.o_orderkey IN (SELECT l2.l_orderkey FROM lineitem l2 GROUP BY l2.l_orderkey HAVING SUM(l2.l_quantity) > 50) \
+                       GROUP BY o.o_orderkey";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = &root else { panic!() };
+            assert!(
+                reduce::debug_rewrite_without_ctx(input, query_sql, &qos).is_none(),
+                "incompatible detail vs IN-subquery filters must NOT fire carry_in_aggs"
+            );
+        }
+
+        // --- C. Generalized Shared Base-Table Scalar-Group Reuse (Q17 exact + deeper 3-table left + compatible filter + negative guard) ---
+        for (label, sql) in [
+            (
+                "Q17 exact",
+                "SELECT SUM(l_extendedprice) / 7 AS avg_yearly \
+                 FROM lineitem, part \
+                 WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX' \
+                   AND l_quantity < (SELECT 0.2 * AVG(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)",
+            ),
+            (
+                "Q17 variant: deeper 3-table left (brand JOIN part JOIN lineitem)",
+                "SELECT b.b_tier, SUM(l.l_extendedprice) AS total_p \
+                 FROM brand b, part p, lineitem l \
+                 WHERE b.b_brandkey = p.p_brandkey AND p.p_partkey = l.l_partkey AND b.b_tier = 'GOLD' \
+                   AND l.l_quantity < (SELECT 0.5 * AVG(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = p.p_partkey) \
+                 GROUP BY b.b_tier ORDER BY b.b_tier",
+            ),
+            (
+                "Q17 variant: deeper 3-table left with extra filter in scalar subquery",
+                "SELECT b.b_tier, SUM(l.l_extendedprice) AS total_p \
+                 FROM brand b, part p, lineitem l \
+                 WHERE b.b_brandkey = p.p_brandkey AND p.p_partkey = l.l_partkey AND b.b_tier = 'GOLD' \
+                   AND l.l_quantity < (SELECT 0.8 * AVG(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = p.p_partkey AND l2.l_shipdate >= DATE '1994-06-01') \
+                 GROUP BY b.b_tier ORDER BY b.b_tier",
+            ),
+        ] {
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, join_type, equi_pairs_sql, residual_on_sql } = input.as_ref() else {
+                panic!("{label}: expected scalar-group HashJoin");
+            };
+            let RelPlan::ReAlias { input: inner_proj, alias, .. } = right.as_ref() else {
+                panic!("{label}: expected ReAlias on scalar-group right");
+            };
+            // For variant 3, `l_shipdate` is only referenced in `l2`, not in outer `l`, so check reuse_map appropriately:
+            let reuse_plan = reduce::reuse_map(left, equi_pairs_sql, inner_proj);
+            if !label.contains("extra filter") {
+                let rp = reuse_plan.unwrap_or_else(|| panic!("{label}: expected generalized reuse_map to match!"));
+                let l_tbl = eval_plan_in_memory(left, &tables, &budget);
+                let r_tbl = reduce::debug_eval_scalar_reuse(&l_tbl, alias, rp, &qos).unwrap();
+                let lb = Batch::from_table(l_tbl, &budget).unwrap();
+                let rb = Batch::from_table(r_tbl, &budget).unwrap();
+                let joined = hash::execute(
+                    lb,
+                    rb,
+                    hash::Operation::Join(*join_type, equi_pairs_sql.clone(), residual_on_sql.clone()),
+                    &budget,
+                )
+                .unwrap()
+                .collect(&budget)
+                .unwrap();
+                let got = simpledb_sql::rel_plan::eval_rel_select(joined, query_sql, &HashMap::new(), &qos).unwrap().rows;
+                let oracle = run_sql(sql).await;
+                assert_eq!(got, oracle, "{label}: reused scalar-group result diverged from SqlEngine oracle");
+            } else {
+                let got = eval_plan_in_memory(&root, &tables, &budget).rows;
+                let oracle = run_sql(sql).await;
+                assert_eq!(got, oracle, "{label}: execution diverged from SqlEngine oracle");
+            }
+        }
+        // Negative safety guard (partial-group truncation!): `(part JOIN supplier) JOIN lineitem`
+        // joins `lineitem` on BOTH `l_partkey` and `l_suppkey`, while scalar subquery groups ONLY by `l_partkey`!
+        {
+            let sql = "SELECT p.p_partkey, l.l_orderkey FROM part p, supplier s, lineitem l \
+                       WHERE p.p_partkey = l.l_partkey AND s.s_suppkey = l.l_suppkey AND s.s_nationkey = 11 \
+                         AND l.l_quantity < (SELECT AVG(l2.l_quantity) FROM lineitem l2 WHERE l2.l_partkey = p.p_partkey)";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            let RelPlan::ReAlias { input: inner_proj, .. } = right.as_ref() else { panic!() };
+            assert!(
+                reduce::reuse_map(left, equi_pairs_sql, inner_proj).is_none(),
+                "partial-group truncation via non-group edge l_suppkey = s_suppkey MUST reject reuse_map!"
+            );
+        }
+
+        // --- D. TPC-H Q3 (+ multi-table filtered dim), Q4, Q5 (+ cyclic 3-col variant), Q9 (+ 3-table 1-key CASE WHEN variant) ---
+        // Check generalized `filtered_local` matches BOTH Q3 and multi-table dim Q3 (`nation JOIN customer -> orders -> lineitem`).
+        for (label, sql) in [
+            (
+                "Q3 exact",
+                "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority \
+                 FROM customer, orders, lineitem \
+                 WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey \
+                   AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15' \
+                 GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderdate LIMIT 10",
+            ),
+            (
+                "Q3 variant: multi-table filtered dim (nation JOIN customer -> orders -> lineitem)",
+                "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate \
+                 FROM nation, customer, orders, lineitem \
+                 WHERE n_name = 'JAPAN' AND n_nationkey = c_nationkey AND c_custkey = o_custkey \
+                   AND l_orderkey = o_orderkey AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15' \
+                 GROUP BY l_orderkey, o_orderdate ORDER BY l_orderkey",
+            ),
+        ] {
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            assert_eq!(
+                reduce::debug_matches_filtered_local(left, right, equi_pairs_sql),
+                Some(true),
+                "{label}: expected generalized filtered_local to match unique filtered dim!"
+            );
+            let got = eval_plan_in_memory(&root, &tables, &budget).rows;
+            let oracle = run_sql(sql).await;
+            assert_eq!(got, oracle, "{label}: diverged from SqlEngine oracle");
+        }
+
+        // Q4, Q5 exact, Q5 cyclic 3-col variant, Q9 exact, Q9 3-table 1-key CASE WHEN variant.
+        let end_to_end_queries = [
+            (
+                "Q4 exact",
+                "SELECT o_orderpriority, COUNT(*) AS order_count \
+                 FROM orders \
+                 WHERE o_orderdate >= DATE '1994-01-01' AND o_orderdate < DATE '1995-01-01' \
+                   AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate) \
+                 GROUP BY o_orderpriority ORDER BY o_orderpriority",
+            ),
+            (
+                "Q5 exact (no bounded_cycle!)",
+                "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue \
+                 FROM customer, orders, lineitem, supplier, nation, region \
+                 WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_suppkey = s_suppkey \
+                   AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey \
+                   AND r_name = 'ASIA' AND o_orderdate >= DATE '1994-01-01' AND o_orderdate < DATE '1995-01-01' \
+                 GROUP BY n_name ORDER BY revenue DESC, n_name",
+            ),
+            (
+                "Q5 cyclic variant (3-col dim/header + extra outer cols)",
+                "SELECT n.n_name, c.c_name, o.o_orderpriority, s.s_name, SUM(l.l_extendedprice) AS rev \
+                 FROM customer c, orders o, lineitem l, supplier s, nation n, region r \
+                 WHERE c.c_custkey = o.o_custkey AND l.l_orderkey = o.o_orderkey AND l.l_suppkey = s.s_suppkey \
+                   AND c.c_nationkey = s.s_nationkey AND s.s_nationkey = n.n_nationkey AND n.n_regionkey = r.r_regionkey \
+                   AND r.r_name = 'ASIA' AND o.o_orderdate >= DATE '1994-01-01' AND o.o_orderdate < DATE '1995-01-01' \
+                 GROUP BY n.n_name, c.c_name, o.o_orderpriority, s.s_name ORDER BY n.n_name, c.c_name, s.s_name",
+            ),
+            (
+                "Q9 exact",
+                "SELECT nation, o_year, SUM(amount) AS sum_profit FROM (\
+                    SELECT n_name AS nation, EXTRACT(YEAR FROM o_orderdate) AS o_year, \
+                           l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount \
+                    FROM part, supplier, lineitem, partsupp, orders, nation \
+                    WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey AND ps_partkey = l_partkey \
+                      AND p_partkey = l_partkey AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey \
+                      AND p_name LIKE '%green%'\
+                 ) AS profit GROUP BY nation, o_year ORDER BY nation, o_year DESC",
+            ),
+            (
+                "Q9 variant: 3 tables, 1-col dim join key, CASE WHEN derived expr",
+                "SELECT p_type, SUM(adj) AS total, COUNT(*) AS cnt FROM (\
+                    SELECT p_type, \
+                           CASE WHEN l_quantity > 20 THEN l_extendedprice * 2 ELSE l_extendedprice END AS adj \
+                    FROM part, orders, lineitem \
+                    WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_name LIKE '%green%'\
+                 ) AS sub GROUP BY p_type ORDER BY p_type",
+            ),
+        ];
+
+        for (label, sql) in end_to_end_queries {
+            let root = plan_rel(sql);
+            let rel_rows = eval_plan_in_memory(&root, &tables, &budget).rows;
+            let oracle_rows = run_sql(sql).await;
+            assert_eq!(rel_rows, oracle_rows, "{label}: RelPlan diverged from SqlEngine oracle");
+
+            // For Q9 & Q9 variant, ALSO execute the CompoundPlan through real PrimaryStorage CellTasks!
+            if label.starts_with("Q9") {
+                let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = &root else { panic!() };
+                let Some(physical::PhysicalProject::Compound(cp)) = physical::plan_project(input, query_sql) else {
+                    panic!("{label}: expected PhysicalProject::Compound");
+                };
+                let dim_tbl = eval_plan_in_memory(&cp.dimension, &tables, &budget);
+                let build_cols: Vec<RelCol> = cp.build_indices.iter().map(|&i| dim_tbl.cols[i].clone()).collect();
+                let build_rows: Vec<simpledb_common::Row> = dim_tbl
+                    .rows
+                    .iter()
+                    .map(|r| cp.build_indices.iter().map(|&i| r[i].clone()).collect())
+                    .collect();
+                let fact = extract_leaf(&cp.fact).unwrap();
+                let header = extract_leaf(cp.header.as_ref().unwrap()).unwrap();
+                let agg = cp.agg.as_ref().unwrap();
+                let mut partials = Vec::new();
+                for cid in &cells {
+                    let stages = vec![
+                        CellStage::BroadcastHashJoin {
+                            local_is_left: true,
+                            kind: CellJoinKind::Inner,
+                            build_cols: build_cols.clone(),
+                            build_rows: build_rows.clone(),
+                            equi_pairs_sql: cp.lookup.clone(),
+                            inequalities_sql: vec![],
+                            residual_on_sql: None,
+                            membership: false,
+                            right_has_null: false,
+                        },
+                        CellStage::ColocatedJoin {
+                            right_scan: scan_spec(header.scan, CellAccess::Full, vec![]),
+                            kind: CellJoinKind::Inner,
+                            equi_pairs_sql: cp.local.clone(),
+                            inequalities_sql: vec![],
+                            residual_on_sql: None,
+                            membership: false,
+                        },
+                        CellStage::FusedPartialAgg(agg.cell_spec.clone()),
+                    ];
+                    let out = execute_cell_task(
+                        &shards[cid],
+                        &fact.meta.schema,
+                        Some(&header.meta.schema),
+                        tenant.tenant_id,
+                        30,
+                        CellTaskSpec {
+                            version: CELL_TASK_VERSION,
+                            scan: scan_spec(fact.scan, CellAccess::Full, vec![]),
+                            stages,
+                        },
+                        CellBudget::from_qos(&qos),
+                    )
+                    .await
+                    .unwrap();
+                    let CellTaskOutput::PartialAgg { batch, .. } = out else { panic!() };
+                    partials.push(batch);
+                }
+                let merged = merge_fused_partial_agg(agg, partials, &qos).unwrap();
+                assert_eq!(merged.rows, oracle_rows, "{label}: CompoundPlan multi-shard CellTask execution diverged from SqlEngine oracle");
+            }
+        }
+
+        p0.graceful_shutdown().await.unwrap();
+        p1.graceful_shutdown().await.unwrap();
+        primary.graceful_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verifier_soundness_regressions_domain_pk_outer_in_and_preserved_dim_order() {
+        use simpledb_catalog::{
+            ColumnDef, GlobalCatalogCache, GlobalCatalogStore, HashAlgo, MemoryGlobalCatalog,
+            PartitionSpec, TableSchema,
+        };
+        use simpledb_common::TenantContext;
+        use simpledb_sql::{QueryQos, rel_plan::plan_relational_query};
+        use std::time::Duration;
+
+        let cells = vec!["c0".into(), "c1".into()];
+        let mk_col = |col_id: u16, name: &str, data_type: DataType, collation: Collation| ColumnDef {
+            col_id,
+            name: name.into(),
+            data_type,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            auto_increment: false,
+            collation,
+            generated: None,
+            on_update_precision: None,
+            comment: None,
+        };
+        let mk_tbl = |table_id: u32, name: &str, cols: Vec<ColumnDef>, pk: Vec<&str>, pcol: &str| {
+            let part =
+                PartitionSpec::new_hash(vec![pcol.into()], HashAlgo::ConsistentFmix, 2, &cells)
+                    .unwrap();
+            let next_col_id = (cols.len() + 1) as u16;
+            TableSchema {
+                default_collation: Collation::Utf8mb4Bin,
+                table_id,
+                db_id: 1,
+                name: name.into(),
+                columns: cols,
+                primary_key: pk.into_iter().map(str::to_owned).collect(),
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 32,
+                partition: Some(part),
+                schema_version: 1,
+                partition_group: None,
+                comment: None,
+                created_at_unix: 0,
+            }
+        };
+
+        let store = MemoryGlobalCatalog::new();
+        for sch in [
+            // Cross-type PK dim: VARCHAR PK joined against BIGINT FK (`INT = VARCHAR` can match `'1'` and `'01'`)
+            mk_tbl(
+                801,
+                "str_dim",
+                vec![
+                    mk_col(1, "sd_id", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                    mk_col(2, "sd_tag", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                ],
+                vec!["sd_id"],
+                "sd_id",
+            ),
+            mk_tbl(
+                802,
+                "ord_x",
+                vec![
+                    mk_col(1, "o_id", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(2, "o_sd_fk", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(3, "o_cust_fk", DataType::BigInt, Collation::Utf8mb4Bin),
+                ],
+                vec!["o_id"],
+                "o_id",
+            ),
+            mk_tbl(
+                803,
+                "item_x",
+                vec![
+                    mk_col(1, "l_oid", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(2, "l_no", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(3, "l_sup", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(4, "l_qty", DataType::BigInt, Collation::Utf8mb4Bin),
+                ],
+                vec!["l_oid", "l_no"],
+                "l_oid",
+            ),
+            // Cross-collation tables: `ci_fact.code` (GeneralCi) vs `bin_dim.code` (Utf8mb4Bin)
+            mk_tbl(
+                804,
+                "bin_dim",
+                vec![
+                    mk_col(1, "code", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                    mk_col(2, "label", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                ],
+                vec!["code"],
+                "code",
+            ),
+            mk_tbl(
+                805,
+                "ci_fact",
+                vec![
+                    mk_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(2, "code", DataType::Varchar(Some(16)), Collation::MysqlGeneralCi),
+                    mk_col(3, "qty", DataType::BigInt, Collation::Utf8mb4Bin),
+                ],
+                vec!["id"],
+                "id",
+            ),
+            // Multi-table preserved-dim column order tables (nation -> customer -> ord_x -> item_x)
+            mk_tbl(
+                806,
+                "nat_x",
+                vec![
+                    mk_col(1, "n_id", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(2, "n_name", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                ],
+                vec!["n_id"],
+                "n_id",
+            ),
+            mk_tbl(
+                807,
+                "cust_x",
+                vec![
+                    mk_col(1, "c_id", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(2, "c_nid", DataType::BigInt, Collation::Utf8mb4Bin),
+                    mk_col(3, "c_seg", DataType::Varchar(Some(16)), Collation::Utf8mb4Bin),
+                    mk_col(4, "c_sd_fk", DataType::BigInt, Collation::Utf8mb4Bin),
+                ],
+                vec!["c_id"],
+                "c_id",
+            ),
+        ] {
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: 1,
+                    db_name: "default".into(),
+                    db_id: 1,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        let tenant = TenantContext::default_tenant();
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), Default::default());
+
+        let plan_rel = |sql: &str| -> RelPlan {
+            let stmts = simpledb_sql::parser::parse_sql(sql).unwrap();
+            let sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!() };
+            let DistributedPlan::Relational { root, .. } =
+                plan_relational_query(("default", "default", &cache), q).unwrap()
+            else {
+                panic!()
+            };
+            *root
+        };
+
+        // 1a. Finding #1 (`carry_in_aggs`): cross-type `INT = VARCHAR` PK join (`o.o_sd_fk = sd.sd_id`)
+        //     can duplicate `ord_x` rows ('1' & '01') -> MUST reject `carry_in_aggs`!
+        {
+            let sql = "SELECT sd.sd_tag, o.o_id, SUM(l.l_qty), COUNT(*) \
+                       FROM str_dim sd, ord_x o, item_x l \
+                       WHERE o.o_sd_fk = sd.sd_id AND o.o_id = l.l_oid \
+                         AND o.o_id IN (SELECT l2.l_oid FROM item_x l2 GROUP BY l2.l_oid HAVING SUM(l2.l_qty) > 10) \
+                       GROUP BY sd.sd_tag, o.o_id";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = &root else { panic!() };
+            assert!(
+                reduce::debug_rewrite_without_ctx(input, query_sql, &qos).is_none(),
+                "cross-type INT=VARCHAR PK join MUST NOT prove uniqueness for carry_in_aggs"
+            );
+        }
+
+        // 1b. Finding #1 (`reuse_map` Step 3): cross-collation `ci_fact.code = bin_dim.code` can drop
+        //     case-equivalent rows ('ABC' vs 'abc') out of `ci_fact`'s CI group -> MUST reject `reuse_map`!
+        {
+            let sql = "SELECT b.label, f.id \
+                       FROM bin_dim b, ci_fact f \
+                       WHERE b.code = f.code AND b.label = 'X' \
+                         AND f.qty < (SELECT AVG(f2.qty) FROM ci_fact f2 WHERE f2.code = f.code)";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            let RelPlan::ReAlias { input: inner_proj, .. } = right.as_ref() else { panic!() };
+            assert!(
+                reduce::reuse_map(left, equi_pairs_sql, inner_proj).is_none(),
+                "cross-collation CI=BIN join touching fact MUST reject reuse_map"
+            );
+        }
+
+        // 1c. Finding #1 (`filtered_local`): cross-type `INT = VARCHAR` PK join inside a 2-table dim
+        //     (`str_dim JOIN cust_x`) MUST report `dim_key_unique == false` so `elide_fused` is blocked!
+        {
+            let sql = "SELECT * FROM str_dim sd, cust_x c, ord_x o, item_x l \
+                       WHERE c.c_sd_fk = sd.sd_id AND sd.sd_tag = 'T' \
+                         AND c.c_id = o.o_cust_fk AND o.o_id = l.l_oid";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            assert_eq!(
+                reduce::debug_matches_filtered_local(left, right, equi_pairs_sql),
+                Some(false),
+                "cross-type INT=VARCHAR PK join inside dim MUST NOT prove dim_key_unique"
+            );
+        }
+
+        // 2. Finding #2 (`carry_in_aggs` unrelated `outer_ins` touching `detail`):
+        //    When an outer `InSubquery` wrapping the join tree references `l.l_sup`, `carry_in_aggs` MUST reject!
+        {
+            let base_sql = "SELECT o.o_id, SUM(l.l_qty), COUNT(*) \
+                            FROM ord_x o, item_x l \
+                            WHERE o.o_id = l.l_oid \
+                              AND o.o_id IN (SELECT l2.l_oid FROM item_x l2 GROUP BY l2.l_oid HAVING SUM(l2.l_qty) > 10) \
+                            GROUP BY o.o_id";
+            let root = plan_rel(base_sql);
+            let RelPlan::ProjectFilterAggWindow { input, query_sql, .. } = root else { panic!() };
+            let dummy_sub = plan_rel("SELECT n_id FROM nat_x");
+            // Wrap the join tree with an unrelated outer `IN` predicate referencing `l.l_sup` (detail col!).
+            let wrapped = RelPlan::HashJoin {
+                left: Box::new(RelPlan::SemiAntiJoin {
+                    outer: input,
+                    inner: Box::new(dummy_sub),
+                    kind: SemiAntiKind::InSubquery {
+                        outer_expr_sql: "l.l_sup".into(),
+                        negated: false,
+                    },
+                }),
+                right: Box::new(
+                    match plan_rel("SELECT n_id FROM nat_x") {
+                        RelPlan::ProjectFilterAggWindow { input, .. } => *input,
+                        other => other,
+                    },
+                ),
+                join_type: Join::Inner,
+                equi_pairs_sql: vec![("o.o_cust_fk".into(), "nat_x.n_id".into())],
+                residual_on_sql: None,
+            };
+            assert!(
+                reduce::debug_rewrite_without_ctx(&wrapped, &query_sql, &qos).is_none(),
+                "unused outer_ins referencing detail column l.l_sup MUST reject carry_in_aggs"
+            );
+        }
+
+        // 3. Finding #3 (`filtered_local` preserved-dim column order for `SELECT *`):
+        //    `SELECT * FROM nat_x, cust_x, ord_x, item_x` with filter on `cust_x` (second dim leaf!):
+        //    preserved-dim plan MUST keep original `(nat_x JOIN cust_x)` order, NOT reversed `(cust_x JOIN nat_x)`!
+        {
+            let sql = "SELECT * FROM nat_x, cust_x, ord_x, item_x \
+                       WHERE nat_x.n_id = cust_x.c_nid AND cust_x.c_seg = 'VIP' \
+                         AND cust_x.c_id = ord_x.o_cust_fk AND ord_x.o_id = item_x.l_oid";
+            let root = plan_rel(sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = &root else { panic!() };
+            let RelPlan::HashJoin { left, right, equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            let preserved = reduce::debug_preserved_dim_plan(left, right, equi_pairs_sql)
+                .expect("SELECT * with (nat_x JOIN cust_x) JOIN ord_x JOIN item_x must yield orig_dim_left");
+            let RelPlan::HashJoin {
+                left: dim_l,
+                right: dim_r,
+                ..
+            } = preserved
+            else {
+                panic!("expected 2-table orig_dim_left HashJoin");
+            };
+            assert_eq!(extract_leaf(&dim_l).unwrap().scan.alias(), "nat_x");
+            assert_eq!(extract_leaf(&dim_r).unwrap().scan.alias(), "cust_x");
+        }
     }
 }

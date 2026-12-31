@@ -2422,4 +2422,399 @@ mod tests {
             grp_base.describe()
         );
     }
+
+    async fn setup_full_tpch_cache() -> Arc<GlobalCatalogCache> {
+        let store = MemoryGlobalCatalog::new();
+        let cells = vec!["c0".into(), "c1".into()];
+        let mk_tbl = |table_id: u32,
+                      name: &str,
+                      cols: Vec<ColumnDef>,
+                      pk: Vec<&str>,
+                      part_cols: Vec<&str>| {
+            let part = PartitionSpec::new_hash(
+                part_cols.into_iter().map(str::to_owned).collect(),
+                HashAlgo::ConsistentFmix,
+                2,
+                &cells,
+            )
+            .unwrap();
+            let next_col_id = (cols.len() + 1) as u16;
+            TableSchema {
+                default_collation: Collation::Utf8mb4Bin,
+                table_id,
+                db_id: 1,
+                name: name.into(),
+                columns: cols,
+                primary_key: pk.into_iter().map(str::to_owned).collect(),
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 32,
+                partition: Some(part),
+                schema_version: 1,
+                partition_group: None,
+                comment: None,
+                created_at_unix: 0,
+            }
+        };
+
+        let tables = vec![
+            mk_tbl(
+                701,
+                "region",
+                vec![
+                    mk_col_nn(1, "r_regionkey", DataType::BigInt, false),
+                    mk_col_nn(2, "r_name", DataType::Varchar(Some(32)), false),
+                    mk_col_nn(3, "r_comment", DataType::Varchar(Some(64)), true),
+                ],
+                vec!["r_regionkey"],
+                vec!["r_regionkey"],
+            ),
+            mk_tbl(
+                702,
+                "nation",
+                vec![
+                    mk_col_nn(1, "n_nationkey", DataType::BigInt, false),
+                    mk_col_nn(2, "n_name", DataType::Varchar(Some(32)), false),
+                    mk_col_nn(3, "n_regionkey", DataType::BigInt, false),
+                ],
+                vec!["n_nationkey"],
+                vec!["n_nationkey"],
+            ),
+            mk_tbl(
+                703,
+                "supplier",
+                vec![
+                    mk_col_nn(1, "s_suppkey", DataType::BigInt, false),
+                    mk_col_nn(2, "s_name", DataType::Varchar(Some(32)), false),
+                    mk_col_nn(3, "s_nationkey", DataType::BigInt, false),
+                ],
+                vec!["s_suppkey"],
+                vec!["s_suppkey"],
+            ),
+            mk_tbl(
+                704,
+                "customer",
+                vec![
+                    mk_col_nn(1, "c_custkey", DataType::BigInt, false),
+                    mk_col_nn(2, "c_name", DataType::Varchar(Some(32)), false),
+                    mk_col_nn(3, "c_mktsegment", DataType::Varchar(Some(16)), false),
+                    mk_col_nn(4, "c_nationkey", DataType::BigInt, false),
+                ],
+                vec!["c_custkey"],
+                vec!["c_custkey"],
+            ),
+            mk_tbl(
+                705,
+                "part",
+                vec![
+                    mk_col_nn(1, "p_partkey", DataType::BigInt, false),
+                    mk_col_nn(2, "p_name", DataType::Varchar(Some(64)), false),
+                    mk_col_nn(3, "p_brand", DataType::Varchar(Some(16)), false),
+                    mk_col_nn(4, "p_type", DataType::Varchar(Some(32)), false),
+                    mk_col_nn(5, "p_container", DataType::Varchar(Some(16)), false),
+                ],
+                vec!["p_partkey"],
+                vec!["p_partkey"],
+            ),
+            mk_tbl(
+                706,
+                "partsupp",
+                vec![
+                    mk_col_nn(1, "ps_partkey", DataType::BigInt, false),
+                    mk_col_nn(2, "ps_suppkey", DataType::BigInt, false),
+                    mk_col_nn(3, "ps_availqty", DataType::BigInt, false),
+                    mk_col_nn(4, "ps_supplycost", DataType::Decimal { precision: 15, scale: 2 }, false),
+                ],
+                vec!["ps_partkey", "ps_suppkey"],
+                vec!["ps_partkey"],
+            ),
+            mk_tbl(
+                707,
+                "orders",
+                vec![
+                    mk_col_nn(1, "o_orderkey", DataType::BigInt, false),
+                    mk_col_nn(2, "o_custkey", DataType::BigInt, false),
+                    mk_col_nn(3, "o_orderstatus", DataType::Varchar(Some(4)), false),
+                    mk_col_nn(4, "o_totalprice", DataType::Decimal { precision: 15, scale: 2 }, false),
+                    mk_col_nn(5, "o_orderdate", DataType::Date, false),
+                    mk_col_nn(6, "o_orderpriority", DataType::Varchar(Some(16)), false),
+                    mk_col_nn(7, "o_shippriority", DataType::BigInt, false),
+                ],
+                vec!["o_orderkey"],
+                vec!["o_orderkey"],
+            ),
+            mk_tbl(
+                708,
+                "lineitem",
+                vec![
+                    mk_col_nn(1, "l_orderkey", DataType::BigInt, false),
+                    mk_col_nn(2, "l_partkey", DataType::BigInt, false),
+                    mk_col_nn(3, "l_suppkey", DataType::BigInt, false),
+                    mk_col_nn(4, "l_linenumber", DataType::BigInt, false),
+                    mk_col_nn(5, "l_quantity", DataType::Decimal { precision: 15, scale: 2 }, false),
+                    mk_col_nn(6, "l_extendedprice", DataType::Decimal { precision: 15, scale: 2 }, false),
+                    mk_col_nn(7, "l_discount", DataType::Decimal { precision: 15, scale: 2 }, false),
+                    mk_col_nn(8, "l_shipdate", DataType::Date, false),
+                    mk_col_nn(9, "l_commitdate", DataType::Date, false),
+                    mk_col_nn(10, "l_receiptdate", DataType::Date, false),
+                ],
+                vec!["l_orderkey", "l_linenumber"],
+                vec!["l_orderkey"],
+            ),
+        ];
+
+        for sch in tables {
+            store
+                .upsert_table(GlobalTableMeta {
+                    tenant_slug: "default".into(),
+                    tenant_id: 1,
+                    db_name: "default".into(),
+                    db_id: 1,
+                    schema: sch,
+                    schema_version: 1,
+                    partition_epoch: 1,
+                    updated_at_ms: 0,
+                    state: Default::default(),
+                    index_states: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+        let cache = GlobalCatalogCache::new(store);
+        cache.refresh().await.unwrap();
+        cache
+    }
+
+    fn collect_left_deep_join_aliases(node: &RelPlan, out: &mut Vec<String>) {
+        match node {
+            RelPlan::HashJoin { left, right, .. } => {
+                collect_left_deep_join_aliases(left, out);
+                collect_left_deep_join_aliases(right, out);
+            }
+            RelPlan::SemiAntiJoin { outer, .. } => collect_left_deep_join_aliases(outer, out),
+            RelPlan::Leaf {
+                scan: Some(scan), ..
+            } => out.push(scan.alias().to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_dp_join_ordering_handles_q3_q5_cyclic_variants_and_greedy_fallback() {
+        let cache = setup_full_tpch_cache().await;
+
+        // 1. TPC-H Q3: filtered customer -> orders -> lineitem (co-located chain preserved).
+        let q3 = plan_rel(
+            &cache,
+            "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority \
+             FROM customer, orders, lineitem \
+             WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey \
+               AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15' \
+             GROUP BY l_orderkey, o_orderdate, o_shippriority \
+             ORDER BY revenue DESC, o_orderdate LIMIT 10",
+        );
+        let RelPlan::ProjectFilterAggWindow { input: q3_in, .. } = &q3 else { panic!() };
+        let mut q3_order = Vec::new();
+        collect_left_deep_join_aliases(q3_in, &mut q3_order);
+        assert_eq!(q3_order, vec!["customer", "orders", "lineitem"]);
+
+        // 2. TPC-H Q5 exact AND cyclic 3-col dim/header + extra outer cols variant (both comma & explicit INNER JOIN):
+        //    DP + equivalence-class closure MUST prune via (orders, customer, nation, region) BEFORE scanning lineitem,
+        //    and MUST close the cycle with 2 equi-join edges on the closing table (NO cross-product, NO bounded_cycle!).
+        for (label, sql) in [
+            (
+                "Q5 exact",
+                "SELECT n_name, SUM(l_extendedprice * (1 - l_discount)) AS revenue \
+                 FROM customer, orders, lineitem, supplier, nation, region \
+                 WHERE c_custkey = o_custkey AND l_orderkey = o_orderkey AND l_suppkey = s_suppkey \
+                   AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey \
+                   AND r_name = 'ASIA' AND o_orderdate >= DATE '1994-01-01' AND o_orderdate < DATE '1995-01-01' \
+                 GROUP BY n_name ORDER BY revenue DESC",
+            ),
+            (
+                "Q5 cyclic variant (3-col dim/header + extra outer cols + explicit INNER JOIN)",
+                "SELECT n.n_name, c.c_name, o.o_orderpriority, s.s_name, SUM(l.l_extendedprice * (1 - l.l_discount)) AS rev \
+                 FROM customer c \
+                 INNER JOIN orders o ON c.c_custkey = o.o_custkey \
+                 INNER JOIN lineitem l ON l.l_orderkey = o.o_orderkey \
+                 INNER JOIN supplier s ON l.l_suppkey = s.s_suppkey AND c.c_nationkey = s.s_nationkey \
+                 INNER JOIN nation n ON s.s_nationkey = n.n_nationkey \
+                 INNER JOIN region r ON n.n_regionkey = r.r_regionkey \
+                 WHERE r.r_name = 'ASIA' AND o.o_orderdate >= DATE '1994-01-01' AND o.o_orderdate < DATE '1995-01-01' \
+                 GROUP BY n.n_name, c.c_name, o.o_orderpriority, s.s_name",
+            ),
+        ] {
+            let root = plan_rel(&cache, sql);
+            let RelPlan::ProjectFilterAggWindow { input, .. } = root else { panic!() };
+            // Verify zero CrossJoins in the planned tree.
+            assert!(
+                !input.describe().contains("CrossJoin"),
+                "{label}: cyclic graph must NOT introduce CrossJoin: {}",
+                input.describe()
+            );
+            let mut order = Vec::new();
+            collect_left_deep_join_aliases(&input, &mut order);
+            let pos_l = order.iter().position(|a| a == "lineitem" || a == "l").unwrap();
+            let pos_o = order.iter().position(|a| a == "orders" || a == "o").unwrap();
+            let pos_r = order.iter().position(|a| a == "region" || a == "r").unwrap();
+            assert!(
+                pos_o < pos_l && pos_r < pos_l,
+                "{label}: filtered orders & region must precede lineitem scan! order={order:?}"
+            );
+            // The closing top HashJoin must carry >= 2 equi-join edges (closing the cycle!).
+            let RelPlan::HashJoin { equi_pairs_sql, .. } = input.as_ref() else { panic!() };
+            assert!(
+                equi_pairs_sql.len() >= 2,
+                "{label}: expected cycle-closing multi-edge join at top, got {equi_pairs_sql:?}"
+            );
+        }
+
+        // 3. > 10 factors greedy fallback (11-table chain) produces zero CrossJoins.
+        let chain_sql = "SELECT t0.n_nationkey, t10.n_name \
+            FROM nation t0, nation t1, nation t2, nation t3, nation t4, nation t5, \
+                 nation t6, nation t7, nation t8, nation t9, nation t10 \
+            WHERE t0.n_nationkey = t1.n_nationkey AND t1.n_nationkey = t2.n_nationkey \
+              AND t2.n_nationkey = t3.n_nationkey AND t3.n_nationkey = t4.n_nationkey \
+              AND t4.n_nationkey = t5.n_nationkey AND t5.n_nationkey = t6.n_nationkey \
+              AND t6.n_nationkey = t7.n_nationkey AND t7.n_nationkey = t8.n_nationkey \
+              AND t8.n_nationkey = t9.n_nationkey AND t9.n_nationkey = t10.n_nationkey \
+              AND t10.n_regionkey = 1";
+        let chain = plan_rel(&cache, chain_sql);
+        let RelPlan::ProjectFilterAggWindow { input: c_in, .. } = chain else { panic!() };
+        assert!(
+            !c_in.describe().contains("CrossJoin"),
+            "11-table greedy fallback must connect all factors without CrossJoin: {}",
+            c_in.describe()
+        );
+    }
+
+    #[tokio::test]
+    async fn generalized_compound_plan_covers_q9_and_3table_1key_case_when_and_optional_agg() {
+        let cache = setup_full_tpch_cache().await;
+
+        let check_compound = |sql: &str| -> Option<compound::CompoundPlan> {
+            let root = plan_rel(&cache, sql);
+            let RelPlan::ProjectFilterAggWindow {
+                input,
+                query_sql,
+                scalar_subs,
+            } = root
+            else {
+                panic!("expected ProjectFilter for {sql}");
+            };
+            assert!(scalar_subs.is_empty());
+            match physical::plan_project(&input, &query_sql) {
+                Some(physical::PhysicalProject::Compound(p)) => Some(*p),
+                _ => None,
+            }
+        };
+
+        // 1. TPC-H Q9 exact shape -> 2-key lookup, co-located header=orders, FusedPartialAgg.
+        let q9 = check_compound(
+            "SELECT nation, o_year, SUM(amount) AS sum_profit FROM (\
+                SELECT n_name AS nation, EXTRACT(YEAR FROM o_orderdate) AS o_year, \
+                       l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount \
+                FROM part, supplier, lineitem, partsupp, orders, nation \
+                WHERE s_suppkey = l_suppkey AND ps_suppkey = l_suppkey AND ps_partkey = l_partkey \
+                  AND p_partkey = l_partkey AND o_orderkey = l_orderkey AND s_nationkey = n_nationkey \
+                  AND p_name LIKE '%green%'\
+             ) AS profit GROUP BY nation, o_year ORDER BY nation, o_year DESC",
+        )
+        .expect("TPC-H Q9 must plan CompoundPlan");
+        assert!(q9.header.is_some());
+        assert_eq!(q9.lookup.len(), 2);
+        assert!(q9.agg.is_some());
+        assert!(matches!(q9.fact, RelPlan::Leaf { scan: Some(ref s), .. } if s.alias() == "lineitem"));
+
+        // 2. Q9 variant: 3 tables (part, orders, lineitem), 1-col dimension join key, CASE WHEN derived expr!
+        let q9_v3 = check_compound(
+            "SELECT p_type, SUM(adj) AS total, COUNT(*) AS cnt FROM (\
+                SELECT p_type, \
+                       CASE WHEN l_quantity > 20 THEN l_extendedprice * (1 - l_discount) ELSE l_extendedprice END AS adj \
+                FROM part, orders, lineitem \
+                WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_name LIKE '%green%'\
+             ) AS sub GROUP BY p_type ORDER BY p_type",
+        )
+        .expect("3-table 1-key CASE WHEN derived variant must plan CompoundPlan");
+        assert!(q9_v3.header.is_some());
+        assert_eq!(q9_v3.lookup.len(), 1);
+        assert!(q9_v3.agg.is_some());
+
+        // 3. Direct 3-table query (NO derived subquery wrapper!) with CASE WHEN + AVG + MAX.
+        let direct_v3 = check_compound(
+            "SELECT p_type, AVG(CASE WHEN l_quantity > 10 THEN l_extendedprice ELSE 0 END) AS avg_v, MAX(o_orderdate) AS max_d \
+             FROM part, orders, lineitem \
+             WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_brand = 'Brand#23' \
+             GROUP BY p_type",
+        )
+        .expect("direct 3-table CASE WHEN + AVG + MAX must plan CompoundPlan");
+        assert!(direct_v3.header.is_some());
+        assert_eq!(direct_v3.lookup.len(), 1);
+        assert!(direct_v3.agg.is_some());
+
+        // 4. 2-table derived subquery (header = None!) with CASE WHEN.
+        let derived_v2 = check_compound(
+            "SELECT p_type, SUM(adj) FROM (\
+                SELECT p_type, CASE WHEN l_quantity > 5 THEN l_extendedprice ELSE 0 END AS adj \
+                FROM part, lineitem WHERE p_partkey = l_partkey AND p_brand = 'Brand#11'\
+             ) AS sub GROUP BY p_type",
+        )
+        .expect("2-table derived subquery with CASE WHEN must plan single-fact CompoundPlan");
+        assert!(derived_v2.header.is_none());
+        assert_eq!(derived_v2.lookup.len(), 1);
+        assert!(derived_v2.agg.is_some());
+
+        // 5. 3-table non-aggregate query (optional FusedPartialAgg = None!).
+        let non_agg = check_compound(
+            "SELECT p_type, o_orderdate, l_extendedprice \
+             FROM part, orders, lineitem \
+             WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_name LIKE '%green%' \
+             ORDER BY o_orderdate LIMIT 20",
+        )
+        .expect("3-table filtered non-agg query must plan CompoundPlan with agg=None");
+        assert!(non_agg.header.is_some());
+        assert!(non_agg.agg.is_none());
+        assert!(non_agg.post_query_sql.is_some());
+
+        // 6. Q3 synergy: 1-leaf unused filtered PK dim leaves Q3 for zero-hash-table filtered_local!
+        let q3_comp = check_compound(
+            "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority \
+             FROM customer, orders, lineitem \
+             WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey \
+               AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15' \
+             GROUP BY l_orderkey, o_orderdate, o_shippriority",
+        );
+        assert!(
+            q3_comp.is_none(),
+            "TPC-H Q3 unused 1-leaf PK dim should defer to zero-hash-table filtered_local"
+        );
+
+        // 7. Non-deterministic derived expression safely refuses CompoundPlan.
+        let nondet = check_compound(
+            "SELECT p_type, SUM(v) FROM (\
+                SELECT p_type, l_extendedprice + RAND() AS v \
+                FROM part, orders, lineitem WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_brand = 'Brand#11'\
+             ) AS sub GROUP BY p_type",
+        );
+        assert!(nondet.is_none(), "non-deterministic RAND() must NOT plan CompoundPlan");
+
+        // 8. Verifier regression #4: non-aggregate HAVING (MySQL/SimpleDB permits HAVING without GROUP BY)
+        //    must safely refuse Branch 2 CompoundPlan rather than dropping HAVING or pruning its columns.
+        let non_agg_having = check_compound(
+            "SELECT p_type, o_orderdate, l_extendedprice \
+             FROM part, orders, lineitem \
+             WHERE p_partkey = l_partkey AND o_orderkey = l_orderkey AND p_name LIKE '%green%' \
+             HAVING l_extendedprice > 100",
+        );
+        assert!(
+            non_agg_having.is_none(),
+            "non-aggregate HAVING must NOT plan Branch 2 CompoundPlan"
+        );
+    }
 }

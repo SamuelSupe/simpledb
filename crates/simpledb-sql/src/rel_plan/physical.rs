@@ -1025,8 +1025,14 @@ pub(super) fn describe_project(input: &RelPlan, sql: &str, scalar_subs: bool) ->
         Some(PhysicalProject::EagerJoinAgg(_)) => {
             "[EagerJoinAgg: inner unique key, shard partial agg -> merge -> probe]"
         }
+        Some(PhysicalProject::Compound(p)) if p.header.is_some() && p.agg.is_some() => {
+            "[CompoundPushdown: broadcast -> colocated join -> partial aggregate]"
+        }
+        Some(PhysicalProject::Compound(p)) if p.header.is_some() => {
+            "[CompoundPushdown: broadcast -> colocated join]"
+        }
         Some(PhysicalProject::Compound(_)) => {
-            "[DualColocatedJoin: composite broadcast -> partial aggregate; check placement and build budget]"
+            "[CompoundPushdown: broadcast -> partial aggregate]"
         }
         None if matches!(
             input,

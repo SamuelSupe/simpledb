@@ -294,11 +294,15 @@ impl BatchContext<'_>{
                         if aggregated { return Ok(batch); }
                         return self.worker(move|b|aggregate::project(batch,query_sql,values,scalar_colls,b)).await;
                     }
-                    let (input, output) = if can_reduce && let Some(rewrite) =
+                    let (input, query_sql, output) = if can_reduce && let Some(rewrite) =
                         pushdown::reduce::rewrite(self, &input, &query_sql)
                     {
-                        (Box::new(rewrite.input), rewrite.output)
-                    } else { (input, None) };
+                        (
+                            Box::new(rewrite.input),
+                            rewrite.query_sql.unwrap_or(query_sql),
+                            rewrite.output,
+                        )
+                    } else { (input, query_sql, None) };
                     // Stage 3a: Fuse `FusedPartialAgg` directly into `ColocatedJoin` / `BroadcastHashJoin`!
                     let push_scalars = (!has_non_default_scalar_coll).then_some((&query_sql, &values));
                     match *input {

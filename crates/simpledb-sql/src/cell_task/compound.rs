@@ -1,23 +1,26 @@
-//! An exact two-key dimension lookup, a local inner join and an aggregate.
-//! Both scans use the original snapshot. No intermediate row escapes this
-//! task, so a late quota refusal can discard the entire attempt.
+//! Composable multi-stage Cell pipeline: broadcast dimension lookup (1-key, 2-key, or
+//! multi-key) + co-located header inner join + optional fused partial aggregation.
+//!
+//! Both scans use the original snapshot. No intermediate row escapes this task, so a
+//! late quota refusal can discard the entire attempt cleanly via `paged_join_refusal`.
 use super::paged_join_refusal as refuse;
 use super::*;
+use crate::expr::combine_collation;
 
-fn column(cols: &[RelCol], sql: &str) -> DbResult<usize> {
+fn resolve_col_idx(cols: &[RelCol], sql: &str) -> DbResult<usize> {
     let scope = RelTable {
         cols: cols.to_vec(),
         rows: Vec::new(),
     }
     .build_scope();
-    let i = ex::try_resolve_col(parse_single_expr(sql)?.as_ref(), &scope).ok_or_else(refuse)?;
-    if !matches!(
-        cols[i].data_type,
+    ex::try_resolve_col(parse_single_expr(sql)?.as_ref(), &scope).ok_or_else(refuse)
+}
+
+fn is_signed_int_dt(dt: &DataType) -> bool {
+    matches!(
+        dt,
         DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
-    ) {
-        return Err(refuse());
-    }
-    Ok(i)
+    )
 }
 
 fn integer(row: &[Datum], col: usize) -> DbResult<Option<i64>> {
@@ -28,21 +31,23 @@ fn integer(row: &[Datum], col: usize) -> DbResult<Option<i64>> {
     }
 }
 
-// The two key slots are stored in the hash map itself. Keep the rest in a
-// single flat vector and reconstruct key slots from the matched fact row.
-// Account for hash buckets at <= 7/8 load including the power-of-two rounding.
+/// Conservative memory bound for a broadcast dimension table (1+ columns, any key arity).
+/// Accounts for hash buckets at <= 7/8 load including power-of-two rounding.
 pub fn build_bytes(rows: &[Row]) -> Option<u64> {
-    if rows.len() > MAX_BROADCAST_BUILD_ROWS {
+    if rows.is_empty() || rows.len() > MAX_BROADCAST_BUILD_ROWS {
         return None;
     }
-    let width = rows.first()?.len().checked_sub(2)?;
+    let width = rows[0].len();
+    if width == 0 {
+        return None;
+    }
     let buckets = (rows.len() * 8).div_ceil(7).next_power_of_two().max(8);
     let mut bytes = (buckets * (std::mem::size_of::<([i64; 2], usize)>() + 1) + 16) as u64;
     for row in rows {
-        if row.len() != width + 2 {
+        if row.len() != width {
             return None;
         }
-        bytes += approx_row_bytes(&row[2..]) - approx_row_bytes(&[]);
+        bytes = bytes.saturating_add(approx_row_bytes(row));
         if bytes > MAX_BROADCAST_BUILD_BYTES {
             return None;
         }
@@ -50,48 +55,370 @@ pub fn build_bytes(rows: &[Row]) -> Option<u64> {
     Some(bytes)
 }
 
-struct Dimension {
-    index: crate::vec_batch::FastMap<[i64; 2], usize>,
-    payload: Vec<Datum>,
-    width: usize,
+enum DimIndex {
+    /// Fast path: 1 signed-int key (`i64`) with linked-list chaining for duplicate keys.
+    SingleI64 {
+        fact_col: usize,
+        index: crate::vec_batch::FastMap<i64, usize>,
+        next: Vec<usize>,
+        rows: Vec<Row>,
+    },
+    /// Fast path: 2 unique signed-int keys at build columns `[0, 1]` with flat payload storage.
+    PairI64Unique {
+        fact_x: usize,
+        fact_y: usize,
+        index: crate::vec_batch::FastMap<[i64; 2], usize>,
+        payload: Vec<Datum>,
+        width: usize,
+    },
+    /// General path: arbitrary K >= 1 keys of any hashable/collated type with duplicate support.
+    General {
+        fact_cols: Vec<usize>,
+        colls: Vec<Collation>,
+        index: crate::vec_batch::FastMap<Vec<EqKey>, usize>,
+        next: Vec<usize>,
+        rows: Vec<Row>,
+    },
 }
 
-impl Dimension {
-    fn build(rows: Vec<Row>, budget: &mut CellBudget) -> DbResult<Self> {
+#[derive(Clone, Copy)]
+enum DimHit {
+    PairOffset(usize),
+    ChainHead(usize),
+}
+
+impl DimIndex {
+    fn build(
+        fact_cols: &[RelCol],
+        build_cols: &[RelCol],
+        lookup: &[(String, String)],
+        rows: Vec<Row>,
+        budget: &mut CellBudget,
+    ) -> DbResult<Self> {
+        if lookup.is_empty() {
+            return Err(refuse());
+        }
         let bytes = build_bytes(&rows).ok_or_else(refuse)?;
         let incoming = rows.iter().map(|row| approx_row_bytes(row)).sum::<u64>();
         if bytes + incoming > budget.remaining_bytes() {
             return Err(refuse());
         }
         budget.charge_mem(bytes + incoming)?;
-        let width = rows[0].len() - 2;
-        let mut index = crate::vec_batch::FastMap::with_capacity_and_hasher(rows.len(), Default::default());
-        let mut payload = Vec::with_capacity(width * rows.len());
-        for (n, row) in rows.into_iter().enumerate() {
-            budget.tick(n)?;
-            let (Some(x), Some(y)) = (integer(&row, 0)?, integer(&row, 1)?) else {
-                continue;
-            };
-            // The planner proves uniqueness through PK joins. Refuse rather
-            // than silently suppress a duplicate if that proof is unavailable.
-            if index.insert([x, y], payload.len()).is_some() {
+
+        let mut f_idx = Vec::with_capacity(lookup.len());
+        let mut b_idx = Vec::with_capacity(lookup.len());
+        let mut colls = Vec::with_capacity(lookup.len());
+        let mut all_signed_i64 = true;
+        for (fsql, bsql) in lookup {
+            let fi = resolve_col_idx(fact_cols, fsql)?;
+            let bi = resolve_col_idx(build_cols, bsql)?;
+            let (fdt, bdt) = (&fact_cols[fi].data_type, &build_cols[bi].data_type);
+            all_signed_i64 &= is_signed_int_dt(fdt) && is_signed_int_dt(bdt);
+            let coll = combine_collation(fact_cols[fi].collation, build_cols[bi].collation);
+            if coll == Collation::GbkChineseCi {
+                budget.release_mem(bytes + incoming);
                 return Err(refuse());
             }
-            payload.extend(row.into_iter().skip(2));
+            f_idx.push(fi);
+            b_idx.push(bi);
+            colls.push(coll);
+        }
+
+        // Fast path 1: single signed-int key.
+        if f_idx.len() == 1 && all_signed_i64 {
+            let (fc, bc) = (f_idx[0], b_idx[0]);
+            let mut index =
+                crate::vec_batch::FastMap::with_capacity_and_hasher(rows.len(), Default::default());
+            let mut next = Vec::with_capacity(rows.len());
+            let mut stored = Vec::with_capacity(rows.len());
+            for (n, row) in rows.into_iter().enumerate() {
+                budget.tick(n)?;
+                let Some(k) = integer(&row, bc)? else {
+                    continue;
+                };
+                let prev = index.insert(k, stored.len()).unwrap_or(END);
+                next.push(prev);
+                stored.push(row);
+            }
+            budget.release_mem(incoming);
+            return Ok(Self::SingleI64 {
+                fact_col: fc,
+                index,
+                next,
+                rows: stored,
+            });
+        }
+
+        // Fast path 2: two unique signed-int keys at build slots [0, 1].
+        if f_idx.len() == 2 && all_signed_i64 && b_idx == [0, 1] {
+            let width = rows[0].len() - 2;
+            let mut index =
+                crate::vec_batch::FastMap::with_capacity_and_hasher(rows.len(), Default::default());
+            let mut payload = Vec::with_capacity(width * rows.len());
+            let mut has_dup = false;
+            for (n, row) in rows.iter().enumerate() {
+                budget.tick(n)?;
+                let (Some(x), Some(y)) = (integer(row, 0)?, integer(row, 1)?) else {
+                    continue;
+                };
+                if index.insert([x, y], payload.len()).is_some() {
+                    has_dup = true;
+                    break;
+                }
+                payload.extend(row.iter().skip(2).cloned());
+            }
+            if !has_dup {
+                budget.release_mem(incoming);
+                return Ok(Self::PairI64Unique {
+                    fact_x: f_idx[0],
+                    fact_y: f_idx[1],
+                    index,
+                    payload,
+                    width,
+                });
+            }
+            // Fall through to General path on duplicate 2-key build rows!
+        }
+
+        // General path: arbitrary K >= 1 keys with exact EqKey collation handling.
+        let mut index =
+            crate::vec_batch::FastMap::with_capacity_and_hasher(rows.len(), Default::default());
+        let mut next = Vec::with_capacity(rows.len());
+        let mut stored = Vec::with_capacity(rows.len());
+        for (n, row) in rows.into_iter().enumerate() {
+            budget.tick(n)?;
+            let mut key = Vec::with_capacity(b_idx.len());
+            let mut has_null = false;
+            for (&bi, &coll) in b_idx.iter().zip(&colls) {
+                let d = row.get(bi).ok_or_else(refuse)?;
+                if d.is_null() {
+                    has_null = true;
+                    break;
+                }
+                key.push(EqKey::from_datum(d, coll));
+            }
+            if has_null {
+                continue;
+            }
+            let prev = index.insert(key, stored.len()).unwrap_or(END);
+            next.push(prev);
+            stored.push(row);
         }
         budget.release_mem(incoming);
-        Ok(Self {
+        Ok(Self::General {
+            fact_cols: f_idx,
+            colls,
             index,
-            payload,
-            width,
+            next,
+            rows: stored,
         })
+    }
+
+    #[inline]
+    fn probe(&self, fact_row: &[Datum], key_buf: &mut Vec<EqKey>) -> DbResult<Option<DimHit>> {
+        match self {
+            Self::SingleI64 {
+                fact_col, index, ..
+            } => {
+                let Some(k) = integer(fact_row, *fact_col)? else {
+                    return Ok(None);
+                };
+                Ok(index.get(&k).copied().map(DimHit::ChainHead))
+            }
+            Self::PairI64Unique {
+                fact_x,
+                fact_y,
+                index,
+                ..
+            } => {
+                let (Some(u), Some(v)) = (integer(fact_row, *fact_x)?, integer(fact_row, *fact_y)?)
+                else {
+                    return Ok(None);
+                };
+                Ok(index.get(&[u, v]).copied().map(DimHit::PairOffset))
+            }
+            Self::General {
+                fact_cols,
+                colls,
+                index,
+                ..
+            } => {
+                key_buf.clear();
+                for (&fi, &coll) in fact_cols.iter().zip(colls) {
+                    let d = fact_row.get(fi).ok_or_else(refuse)?;
+                    if d.is_null() {
+                        return Ok(None);
+                    }
+                    key_buf.push(EqKey::from_datum(d, coll));
+                }
+                Ok(index.get(key_buf).copied().map(DimHit::ChainHead))
+            }
+        }
+    }
+
+    fn emit_joined(
+        &self,
+        hit_row: &[Datum],
+        header: &[Datum],
+        dim_hit: DimHit,
+        joined: &mut Row,
+        mut emit: impl FnMut(&[Datum]) -> DbResult<()>,
+    ) -> DbResult<()> {
+        match (self, dim_hit) {
+            (
+                Self::PairI64Unique {
+                    fact_x,
+                    fact_y,
+                    payload,
+                    width,
+                    ..
+                },
+                DimHit::PairOffset(off),
+            ) => {
+                joined.clear();
+                joined.extend_from_slice(hit_row);
+                joined.extend_from_slice(header);
+                joined.push(hit_row[*fact_x].clone());
+                joined.push(hit_row[*fact_y].clone());
+                joined.extend_from_slice(&payload[off..off + *width]);
+                emit(joined)
+            }
+            (Self::SingleI64 { next, rows, .. }, DimHit::ChainHead(mut idx))
+            | (Self::General { next, rows, .. }, DimHit::ChainHead(mut idx)) => {
+                while idx != END {
+                    joined.clear();
+                    joined.extend_from_slice(hit_row);
+                    joined.extend_from_slice(header);
+                    joined.extend_from_slice(&rows[idx]);
+                    emit(joined)?;
+                    idx = next[idx];
+                }
+                Ok(())
+            }
+            _ => Err(refuse()),
+        }
     }
 }
 
 struct Match {
     row: Row,
-    payload: usize,
+    dim_hit: DimHit,
     next: usize,
+}
+
+enum LocalIndex {
+    SingleI64 {
+        fact_col: usize,
+        header_col: usize,
+        heads: crate::vec_batch::FastMap<i64, usize>,
+    },
+    General {
+        fact_cols: Vec<usize>,
+        header_cols: Vec<usize>,
+        colls: Vec<Collation>,
+        heads: crate::vec_batch::FastMap<Vec<EqKey>, usize>,
+    },
+}
+
+impl LocalIndex {
+    fn new(
+        fact_cols: &[RelCol],
+        header_cols: &[RelCol],
+        local: &[(String, String)],
+    ) -> DbResult<Self> {
+        if local.is_empty() {
+            return Err(refuse());
+        }
+        let mut f_idx = Vec::with_capacity(local.len());
+        let mut h_idx = Vec::with_capacity(local.len());
+        let mut colls = Vec::with_capacity(local.len());
+        let mut all_signed = true;
+        for (fsql, hsql) in local {
+            let fi = resolve_col_idx(fact_cols, fsql)?;
+            let hi = resolve_col_idx(header_cols, hsql)?;
+            all_signed &=
+                is_signed_int_dt(&fact_cols[fi].data_type) && is_signed_int_dt(&header_cols[hi].data_type);
+            let coll = combine_collation(fact_cols[fi].collation, header_cols[hi].collation);
+            if coll == Collation::GbkChineseCi {
+                return Err(refuse());
+            }
+            f_idx.push(fi);
+            h_idx.push(hi);
+            colls.push(coll);
+        }
+        if f_idx.len() == 1 && all_signed {
+            Ok(Self::SingleI64 {
+                fact_col: f_idx[0],
+                header_col: h_idx[0],
+                heads: Default::default(),
+            })
+        } else {
+            Ok(Self::General {
+                fact_cols: f_idx,
+                header_cols: h_idx,
+                colls,
+                heads: Default::default(),
+            })
+        }
+    }
+
+    fn insert_fact(&mut self, row: &[Datum], pos: usize) -> DbResult<Option<usize>> {
+        match self {
+            Self::SingleI64 {
+                fact_col, heads, ..
+            } => {
+                let Some(k) = integer(row, *fact_col)? else {
+                    return Ok(None);
+                };
+                Ok(Some(heads.insert(k, pos).unwrap_or(END)))
+            }
+            Self::General {
+                fact_cols,
+                colls,
+                heads,
+                ..
+            } => {
+                let mut key = Vec::with_capacity(fact_cols.len());
+                for (&fi, &coll) in fact_cols.iter().zip(colls.iter()) {
+                    let d = row.get(fi).ok_or_else(refuse)?;
+                    if d.is_null() {
+                        return Ok(None);
+                    }
+                    key.push(EqKey::from_datum(d, coll));
+                }
+                Ok(Some(heads.insert(key, pos).unwrap_or(END)))
+            }
+        }
+    }
+
+    fn probe_header(&self, header: &[Datum], key_buf: &mut Vec<EqKey>) -> DbResult<usize> {
+        match self {
+            Self::SingleI64 {
+                header_col, heads, ..
+            } => {
+                let Some(id) = integer(header, *header_col)? else {
+                    return Ok(END);
+                };
+                Ok(heads.get(&id).copied().unwrap_or(END))
+            }
+            Self::General {
+                header_cols,
+                colls,
+                heads,
+                ..
+            } => {
+                key_buf.clear();
+                for (&hi, &coll) in header_cols.iter().zip(colls) {
+                    let d = header.get(hi).ok_or_else(refuse)?;
+                    if d.is_null() {
+                        return Ok(END);
+                    }
+                    key_buf.push(EqKey::from_datum(d, coll));
+                }
+                Ok(heads.get(key_buf).copied().unwrap_or(END))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,52 +434,61 @@ pub(super) async fn execute(
     budget: &mut CellBudget,
     prof: &QueryProfileCounters,
 ) -> Result<CellTaskOutput, InputError> {
-    let [
-        CellStage::BroadcastHashJoin {
-            kind: CellJoinKind::Inner,
-            local_is_left: true,
-            build_cols,
-            build_rows,
-            equi_pairs_sql: lookup,
-            inequalities_sql: inequalities,
-            residual_on_sql: None,
-            membership: false,
-            ..
-        },
-        CellStage::ColocatedJoin {
-            kind: CellJoinKind::Inner,
-            right_scan,
-            equi_pairs_sql: local,
-            inequalities_sql: other,
-            residual_on_sql: None,
-            membership: false,
-        },
-        CellStage::FusedPartialAgg(agg),
-    ] = stages
+    let (bcast, coloc, agg_opt) = match stages {
+        [b @ CellStage::BroadcastHashJoin { .. }, c @ CellStage::ColocatedJoin { .. }] => {
+            (b, c, None)
+        }
+        [
+            b @ CellStage::BroadcastHashJoin { .. },
+            c @ CellStage::ColocatedJoin { .. },
+            CellStage::FusedPartialAgg(agg),
+        ] => (b, c, Some(agg as &FusedAggSpec)),
+        _ => return Err(refuse().into()),
+    };
+    let CellStage::BroadcastHashJoin {
+        kind: CellJoinKind::Inner,
+        local_is_left: true,
+        build_cols,
+        build_rows,
+        equi_pairs_sql: lookup,
+        inequalities_sql: inequalities,
+        residual_on_sql: None,
+        membership: false,
+        ..
+    } = bcast
     else {
         return Err(refuse().into());
     };
-    let ([(ax, bx), (ay, by)], [(fk, pk)]) = (lookup.as_slice(), local.as_slice()) else {
+    let CellStage::ColocatedJoin {
+        kind: CellJoinKind::Inner,
+        right_scan,
+        equi_pairs_sql: local,
+        inequalities_sql: other,
+        residual_on_sql: None,
+        membership: false,
+    } = coloc
+    else {
         return Err(refuse().into());
     };
     if !inequalities.is_empty()
         || !other.is_empty()
+        || lookup.is_empty()
+        || local.is_empty()
         || build_rows.first().map(Vec::len) != Some(build_cols.len())
-        || column(build_cols, bx)? != 0
-        || column(build_cols, by)? != 1
     {
         return Err(refuse().into());
     }
-    let x = column(&compiled.out_cols, ax)?;
-    let y = column(&compiled.out_cols, ay)?;
-    let fk = column(&compiled.out_cols, fk)?;
     let right = CompiledCellScan::compile(header, right_scan)?;
-    let pk = column(&right.out_cols, pk)?;
-    let dimension = Dimension::build(std::mem::take(build_rows), budget)?;
-    let group = CompiledFusedAgg::compile(agg)?;
-    let mut sink = FusedAggSink::new(&group);
+    let dimension = DimIndex::build(
+        &compiled.out_cols,
+        build_cols,
+        lookup,
+        std::mem::take(build_rows),
+        budget,
+    )?;
+    let mut local_index = LocalIndex::new(&compiled.out_cols, &right.out_cols, local)?;
     let mut matches = Vec::<Match>::new();
-    let mut heads = crate::vec_batch::FastMap::<i64, usize>::default();
+    let mut dim_key_buf = Vec::new();
     prof.broadcast_joins.fetch_add(1, Ordering::Relaxed);
     prof.colocated_joins.fetch_add(1, Ordering::Relaxed);
     stream_scan_range_opts(
@@ -169,12 +505,7 @@ pub(super) async fn execute(
         budget,
         prof,
         |mut row, b| {
-            let (Some(u), Some(v), Some(k)) =
-                (integer(&row, x)?, integer(&row, y)?, integer(&row, fk)?)
-            else {
-                return Ok(true);
-            };
-            let Some(&payload) = dimension.index.get(&[u, v]) else {
+            let Some(dim_hit) = dimension.probe(&row, &mut dim_key_buf)? else {
                 return Ok(true);
             };
             // Reserve the chain link, index and spare vector capacity separately
@@ -182,56 +513,106 @@ pub(super) async fn execute(
             if b.remaining_bytes() < approx_row_bytes(&row) + 96 {
                 return Err(refuse());
             }
+            let Some(next) = local_index.insert_fact(&row, matches.len())? else {
+                return Ok(true);
+            };
             charge_join_row(b, &row)?;
             b.charge_mem(96)?;
-            // The scan may return a projection in a full-schema allocation.
             row.shrink_to_fit();
-            let next = heads.insert(k, matches.len()).unwrap_or(END);
-            matches.push(Match { row, payload, next });
+            matches.push(Match { row, dim_hit, next });
             Ok(true)
         },
     )
     .await?;
 
-    if !matches.is_empty() {
-        let mut joined = Vec::with_capacity(agg.input_cols.len());
-        stream_scan_range(
-            engine,
-            header,
-            tid,
-            read_ts,
-            right_scan,
-            &right,
-            None,
-            true,
-            1,
-            budget,
-            prof,
-            |header, b| {
-                let Some(id) = integer(&header, pk)? else {
-                    return Ok(true);
-                };
-                let mut pos = heads.get(&id).copied().unwrap_or(END);
-                while pos != END {
-                    let hit = &matches[pos];
-                    joined.clear();
-                    joined.extend_from_slice(&hit.row);
-                    joined.extend_from_slice(&header);
-                    joined.push(hit.row[x].clone());
-                    joined.push(hit.row[y].clone());
-                    joined.extend_from_slice(
-                        &dimension.payload[hit.payload..hit.payload + dimension.width],
-                    );
-                    sink.feed(&joined, b)?;
-                    pos = hit.next;
-                }
-                Ok(true)
-            },
-        )
-        .await?;
+    let joined_width = compiled.out_cols.len() + right.out_cols.len() + build_cols.len();
+    if let Some(agg) = agg_opt {
+        let group = CompiledFusedAgg::compile(agg)?;
+        let mut sink = FusedAggSink::new(&group);
+        if !matches.is_empty() {
+            let mut joined = Vec::with_capacity(joined_width);
+            let mut loc_key_buf = Vec::new();
+            stream_scan_range(
+                engine,
+                header,
+                tid,
+                read_ts,
+                right_scan,
+                &right,
+                None,
+                true,
+                1,
+                budget,
+                prof,
+                |header_row, b| {
+                    let mut pos = local_index.probe_header(&header_row, &mut loc_key_buf)?;
+                    while pos != END {
+                        let hit = &matches[pos];
+                        dimension.emit_joined(
+                            &hit.row,
+                            &header_row,
+                            hit.dim_hit,
+                            &mut joined,
+                            |row_slice| sink.feed(row_slice, b),
+                        )?;
+                        pos = hit.next;
+                    }
+                    Ok(true)
+                },
+            )
+            .await?;
+        }
+        Ok(CellTaskOutput::PartialAgg {
+            batch: sink.into_batch(),
+            profile: prof.snapshot(),
+        })
+    } else {
+        let mut out_cols = Vec::with_capacity(joined_width);
+        out_cols.extend_from_slice(&compiled.out_cols);
+        out_cols.extend_from_slice(&right.out_cols);
+        out_cols.extend_from_slice(build_cols);
+        let mut out_rows = Vec::new();
+        if !matches.is_empty() {
+            let mut joined = Vec::with_capacity(joined_width);
+            let mut loc_key_buf = Vec::new();
+            stream_scan_range(
+                engine,
+                header,
+                tid,
+                read_ts,
+                right_scan,
+                &right,
+                None,
+                true,
+                1,
+                budget,
+                prof,
+                |header_row, b| {
+                    let mut pos = local_index.probe_header(&header_row, &mut loc_key_buf)?;
+                    while pos != END {
+                        let hit = &matches[pos];
+                        dimension.emit_joined(
+                            &hit.row,
+                            &header_row,
+                            hit.dim_hit,
+                            &mut joined,
+                            |row_slice| {
+                                charge_join_row(b, row_slice)?;
+                                out_rows.push(row_slice.to_vec());
+                                Ok(())
+                            },
+                        )?;
+                        pos = hit.next;
+                    }
+                    Ok(true)
+                },
+            )
+            .await?;
+        }
+        Ok(CellTaskOutput::Rows {
+            cols: out_cols,
+            rows: out_rows,
+            profile: prof.snapshot(),
+        })
     }
-    Ok(CellTaskOutput::PartialAgg {
-        batch: sink.into_batch(),
-        profile: prof.snapshot(),
-    })
 }

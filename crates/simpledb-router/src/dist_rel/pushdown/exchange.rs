@@ -71,6 +71,9 @@ async fn execute<T>(
                     CellStage::BroadcastHashJoin { .. },
                     CellStage::ColocatedJoin { .. },
                     CellStage::FusedPartialAgg(_),
+                ] | [
+                    CellStage::BroadcastHashJoin { .. },
+                    CellStage::ColocatedJoin { .. },
                 ])
             );
             let result = rt
